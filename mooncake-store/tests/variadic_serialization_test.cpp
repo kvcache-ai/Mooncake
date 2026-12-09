@@ -27,27 +27,24 @@ TEST(VariadicSerializationTest, PreservesAllCompatibleFields) {
     };
 
     ReplicateConfig config;
-    config.session_ids = std::vector<std::string>{"session-a"};
     config.preferred_hca_names = std::vector<std::string>{"mlx5_0"};
-    config.per_key_preferred_hca_names =
-        std::vector<std::vector<std::string>>{{"mlx5_1"}};
-    config.residency_affinity_ids = std::vector<std::string>{"affinity-a"};
+    config.key_hints = std::vector<KeyHints>{
+        KeyHints{.session_id = "session-a",
+                 .residency_affinity_id = "affinity-a",
+                 .preferred_hca_names = std::vector<std::string>{"mlx5_1"}}};
     auto decoded = round_trip(config);
     ASSERT_TRUE(decoded);
     const auto& actual = std::get<3>(*decoded);
-    EXPECT_EQ(actual.session_ids, config.session_ids);
     EXPECT_EQ(actual.preferred_hca_names, config.preferred_hca_names);
-    EXPECT_EQ(actual.per_key_preferred_hca_names,
-              config.per_key_preferred_hca_names);
-    EXPECT_EQ(actual.residency_affinity_ids, config.residency_affinity_ids);
+    EXPECT_EQ(actual.key_hints, config.key_hints);
 
     ReplicateConfig empty;
-    empty.residency_affinity_ids = std::vector<std::string>{};
+    empty.key_hints = std::vector<KeyHints>{};
     auto empty_decoded = round_trip(empty);
     ASSERT_TRUE(empty_decoded);
     const auto& empty_actual = std::get<3>(*empty_decoded);
-    ASSERT_TRUE(empty_actual.residency_affinity_ids);
-    EXPECT_TRUE(empty_actual.residency_affinity_ids->empty());
+    ASSERT_TRUE(empty_actual.key_hints);
+    EXPECT_TRUE(empty_actual.key_hints->empty());
 }
 
 }  // namespace mooncake

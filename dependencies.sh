@@ -228,6 +228,8 @@ elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS
                      python3-devel \
                      openssl-devel \
                      protobuf-devel \
+                     protobuf-compiler \
+                     zlib-devel \
                      yaml-cpp-devel \
                      libcurl-devel \
                      hiredis-devel \
@@ -253,6 +255,35 @@ elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS
     # The TENT CLI needs CLI11 headers; some releases do not package them.
     yum install -y cli11-devel || echo -e "${YELLOW}cli11-devel is not available; install CLI11 headers manually to build the TENT CLI.${NC}"
 
+    # brpc-fast requires Protobuf >= 3.12 (proto3 optional & FieldDescriptor::has_presence).
+    # Older EL8-family distros (e.g. AlmaLinux 8 / manylinux2_28) ship Protobuf 3.5.0;
+    # upgrade to v3.21.12 (pre-Abseil, lightweight) when the distro package is too old.
+    PROTOC_VER=$(protoc --version 2>/dev/null | awk '{print $2}')
+    if [ -z "$PROTOC_VER" ] || [ "$(printf '%s\n' "3.12.0" "$PROTOC_VER" | sort -V | head -n1)" != "3.12.0" ]; then
+        echo -e "${YELLOW}System protobuf (${PROTOC_VER:-missing}) < 3.12.0; building Protobuf v3.21.12 from source...${NC}"
+        yum remove -y protobuf-devel protobuf-compiler || true
+        PB_TMP=$(mktemp -d)
+        (
+            cd "$PB_TMP"
+            curl --retry 3 --retry-delay 2 -fsSL \
+                "${GITHUB_PROXY}/protocolbuffers/protobuf/archive/refs/tags/v21.12.tar.gz" \
+                -o protobuf.tar.gz
+            tar xzf protobuf.tar.gz
+            cmake -S protobuf-21.12 -B pb-build -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX=/usr/local \
+                -Dprotobuf_BUILD_TESTS=OFF \
+                -DBUILD_SHARED_LIBS=ON
+            cmake --build pb-build -j"$(nproc)"
+            cmake --install pb-build
+        )
+        check_success "Failed to build Protobuf v3.21.12"
+        rm -rf "$PB_TMP"
+        echo "/usr/local/lib" > /etc/ld.so.conf.d/mooncake-local-protobuf.conf
+        echo "/usr/local/lib64" >> /etc/ld.so.conf.d/mooncake-local-protobuf.conf
+        ldconfig
+    fi
+
 elif [ "$OS" = "kylin" ]; then
     SYSTEM_PACKAGES="@development \
                      cmake \
@@ -268,6 +299,8 @@ elif [ "$OS" = "kylin" ]; then
                      python3-devel \
                      openssl-devel \
                      protobuf-devel \
+                     protobuf-compiler \
+                     zlib-devel \
                      yaml-cpp-devel \
                      libcurl-devel \
                      hiredis-devel \

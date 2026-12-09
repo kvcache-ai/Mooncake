@@ -209,7 +209,8 @@ TEST_P(KVCacheKindDfsEvictionTest, ReclaimsOrdinaryThenDeferredLastReplicas) {
         config.replica_num = 0;
         config.dfs_replica_num = 1;
         config.data_type = ObjectDataType::KVCACHE;
-        config.kv_cache_kinds = std::vector<KVCacheKind>{kind};
+        config.key_hints =
+            std::vector<KeyHints>{KeyHints{.kv_cache_kind = kind}};
         ASSERT_TRUE(service.PutStart(client, key, tenant, 4096, config)) << key;
         ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::DFS))
             << key;
@@ -277,7 +278,8 @@ TEST(KVCacheKindBucketEviction, KindHoldContinuesAndDefers) {
         config.dfs_replica_num = 1;
         config.with_hard_pin = hard_pin;
         config.data_type = ObjectDataType::KVCACHE;
-        config.kv_cache_kinds = std::vector<KVCacheKind>{kind};
+        config.key_hints =
+            std::vector<KeyHints>{KeyHints{.kv_cache_kind = kind}};
         ASSERT_TRUE(service.PutStart(client, key, tenant, 4096, config)) << key;
         ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::DFS))
             << key;
@@ -362,10 +364,9 @@ TEST_F(ManagedWeightDfsEvictionTest,
     payload_config.replica_num = 1;
     payload_config.dfs_replica_num = 1;
     payload_config.data_type = ObjectDataType::WEIGHT;
-    payload_config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
-    payload_config.residency_affinity_ids =
-        std::vector<std::string>{payload_key};
+    payload_config.key_hints = std::vector<KeyHints>{
+        KeyHints{.group_id = importing->manifest.payload_group_id,
+                 .residency_affinity_id = payload_key}};
     ASSERT_TRUE(service.PutStart(client_id, payload_key, TenantId::Default(),
                                  4096, payload_config));
     ASSERT_TRUE(service.PutEnd(client_id, payload_key, TenantId::Default(),
@@ -373,7 +374,7 @@ TEST_F(ManagedWeightDfsEvictionTest,
 
     auto manifest_config = payload_config;
     manifest_config.data_type = ObjectDataType::METADATA;
-    manifest_config.residency_affinity_ids.reset();
+    manifest_config.key_hints->front().residency_affinity_id.reset();
     ASSERT_TRUE(service.PutStart(client_id, manifest_key, TenantId::Default(),
                                  4096, manifest_config));
     ASSERT_TRUE(service.PutEnd(client_id, manifest_key, TenantId::Default(),

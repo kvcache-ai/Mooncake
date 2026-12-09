@@ -589,13 +589,14 @@ class FileStorageTest : public ::testing::Test {
             ReplicateConfig config;
             config.replica_num = 1;
             if (i != 0) {
-                config.group_ids = {(*begin)->manifest.payload_group_id};
+                KeyHints hint;
+                hint.group_id = (*begin)->manifest.payload_group_id;
                 config.data_type =
                     i == 1 ? ObjectDataType::WEIGHT : ObjectDataType::METADATA;
                 if (i == 1) {
-                    config.residency_affinity_ids =
-                        std::vector<std::string>{"payload"};
+                    hint.residency_affinity_id = "payload";
                 }
+                config.key_hints = std::vector<KeyHints>{std::move(hint)};
             }
             std::vector<Slice> slices{{buffer, values[i].size()}};
             ASSERT_TRUE(client->Put(keys[i], slices, config));
@@ -2951,20 +2952,26 @@ TEST_F(FileStorageTest,
 TEST_F(FileStorageTest,
        SessionAndHcaBatchPutAfterPhysicalWipeHealsDanglingLocalDiskReplica) {
     ReplicateConfig config;
-    config.session_ids =
-        std::vector<std::string>{"fresh", "wiped-a", "wiped-b"};
-    config.group_ids =
-        std::vector<std::string>{"fresh-group", "a-group", "b-group"};
-    config.per_key_preferred_hca_names =
-        std::vector<std::vector<std::string>>{{"mlx5_0"}, {}, {"mlx5_1"}};
+    config.key_hints = std::vector<KeyHints>{
+        KeyHints{.group_id = "fresh-group",
+                 .session_id = "fresh",
+                 .preferred_hca_names = std::vector<std::string>{"mlx5_0"}},
+        KeyHints{.group_id = "a-group",
+                 .session_id = "wiped-a",
+                 .preferred_hca_names = std::vector<std::string>{}},
+        KeyHints{.group_id = "b-group",
+                 .session_id = "wiped-b",
+                 .preferred_hca_names = std::vector<std::string>{"mlx5_1"}}};
     RunBatchPutHealWipeScenario(data_path, config);
 }
 
 TEST_F(FileStorageTest,
        AffinityOnlyBatchPutAfterPhysicalWipeHealsDanglingLocalDiskReplica) {
     ReplicateConfig config;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"fresh-unit", "unit-a", "unit-b"};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.residency_affinity_id = "fresh-unit"},
+                              KeyHints{.residency_affinity_id = "unit-a"},
+                              KeyHints{.residency_affinity_id = "unit-b"}};
     RunBatchPutHealWipeScenario(data_path, config);
 }
 
@@ -2972,8 +2979,10 @@ TEST_F(FileStorageTest,
        KindOnlyBatchPutAfterPhysicalWipeHealsDanglingLocalDiskReplica) {
     ReplicateConfig config;
     config.data_type = ObjectDataType::KVCACHE;
-    config.kv_cache_kinds = std::vector<KVCacheKind>{
-        KVCacheKind::FULL, KVCacheKind::SWA, KVCacheKind::MAMBA};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.kv_cache_kind = KVCacheKind::FULL},
+                              KeyHints{.kv_cache_kind = KVCacheKind::SWA},
+                              KeyHints{.kv_cache_kind = KVCacheKind::MAMBA}};
     RunBatchPutHealWipeScenario(data_path, config);
 }
 

@@ -1,0 +1,225 @@
+syntax = "proto3";
+
+package mooncake.master.rpc;
+
+import "common.proto";
+
+// ============================================================================
+// TaskDrainService: replica copy/move, async task queue, and segment drain.
+// ============================================================================
+
+enum TaskType {
+  TASK_TYPE_REPLICA_COPY = 0;
+  TASK_TYPE_REPLICA_MOVE = 1;
+}
+
+enum TaskStatus {
+  TASK_STATUS_PENDING = 0;
+  TASK_STATUS_PROCESSING = 1;
+  TASK_STATUS_FAILED = 2;
+  TASK_STATUS_SUCCESS = 3;
+  TASK_STATUS_CANCELED = 4;
+}
+
+enum JobType {
+  JOB_TYPE_DRAIN = 0;
+}
+
+enum JobStatus {
+  JOB_STATUS_CREATED = 0;
+  JOB_STATUS_PLANNING = 1;
+  JOB_STATUS_RUNNING = 2;
+  JOB_STATUS_SUCCEEDED = 3;
+  JOB_STATUS_FAILED = 4;
+  JOB_STATUS_CANCELED = 5;
+  JOB_STATUS_CANCELING = 6;
+  JOB_STATUS_TIMED_OUT = 7;
+}
+
+// Fencing token pair shared by dynamic replication copy start & finish calls.
+message DynamicReplicationFence {
+  UUID lease_id = 1;
+  uint64 version_epoch = 2;
+}
+
+message TransferReplicaStartRequest {
+  UUID client_id = 1;
+  TaskType op = 2;
+  string key = 3;
+  string tenant_id = 4;
+  string src_segment = 5;
+  repeated string tgt_segments = 6;
+  optional DynamicReplicationFence dynamic_replication = 7;
+}
+
+message TransferReplicaStartResponse {
+  int32 error_code = 1;
+  ReplicaDescriptor source = 2;
+  repeated ReplicaDescriptor targets = 3;
+}
+
+message TransferReplicaFinishRequest {
+  UUID client_id = 1;
+  TaskType op = 2;
+  bool revoke = 3;
+  string key = 4;
+  string tenant_id = 5;
+  optional DynamicReplicationFence dynamic_replication = 6;
+}
+
+message CopyTaskSpec {
+  repeated string targets = 1;
+}
+
+message MoveTaskSpec {
+  string source = 1;
+  string target = 2;
+}
+
+message CreateTaskRequest {
+  string key = 1;
+  string tenant_id = 2;
+  oneof spec {
+    CopyTaskSpec copy = 3;
+    MoveTaskSpec move = 4;
+  }
+}
+
+message QueryTaskRequest {
+  UUID task_id = 1;
+}
+
+message TaskInfo {
+  UUID id = 1;
+  TaskType type = 2;
+  TaskStatus status = 3;
+  TimestampPair timestamps = 4;
+  UUID assigned_client = 5;
+  string message = 6;
+}
+
+message QueryTaskResponse {
+  int32 error_code = 1;
+  TaskInfo task = 2;
+}
+
+message ListTasksRequest {
+  string tenant_id = 1;
+  optional TaskStatus status = 2;
+  optional TaskType type = 3;
+  optional UUID assigned_client = 4;
+  optional string key = 5;
+  PageRequest page = 6;
+}
+
+message ListTasksResponse {
+  int32 error_code = 1;
+  repeated TaskInfo tasks = 2;
+  string next_page_token = 3;
+}
+
+message CancelTaskRequest {
+  UUID task_id = 1;
+  string tenant_id = 2;
+}
+
+message IsTaskCancellationRequestedRequest {
+  UUID client_id = 1;
+  UUID task_id = 2;
+}
+
+message FetchTasksRequest {
+  UUID client_id = 1;
+  uint64 batch_size = 2;
+}
+
+message TaskAssignment {
+  UUID id = 1;
+  TaskType type = 2;
+  string payload = 3;
+  int64 created_at_ms_epoch = 4;
+  uint32 max_retry_attempts = 5;
+  bool retry_capacity_on_master = 6;
+}
+
+message FetchTasksResponse {
+  int32 error_code = 1;
+  repeated TaskAssignment tasks = 2;
+}
+
+message MarkTaskToCompleteRequest {
+  UUID client_id = 1;
+  UUID id = 2;
+  TaskStatus status = 3;
+  string message = 4;
+  bool target_allocation_failed = 5;
+}
+
+message CreateDrainJobRequest {
+  repeated string segments = 1;
+  repeated string target_segments = 2;
+  uint32 max_concurrency = 3;
+  uint64 timeout_ms = 4;
+}
+
+message QueryDrainJobRequest {
+  UUID job_id = 1;
+}
+
+message DrainJobProgress {
+  uint64 succeeded_units = 1;
+  uint64 failed_units = 2;
+  uint64 blocked_units = 3;
+  uint64 active_units = 4;
+  uint64 migrated_bytes = 5;
+}
+
+message DrainJobInfo {
+  UUID id = 1;
+  JobType type = 2;
+  JobStatus status = 3;
+  TimestampPair timestamps = 4;
+  repeated string segments = 5;
+  DrainJobProgress progress = 6;
+  string message = 7;
+}
+
+message QueryDrainJobResponse {
+  int32 error_code = 1;
+  DrainJobInfo job = 2;
+}
+
+message ListDrainJobsRequest {
+  optional JobStatus status = 1;
+  optional string segment = 2;
+  PageRequest page = 3;
+}
+
+message ListDrainJobsResponse {
+  int32 error_code = 1;
+  repeated DrainJobInfo jobs = 2;
+  string next_page_token = 3;
+}
+
+message CancelDrainJobRequest {
+  UUID job_id = 1;
+}
+
+service TaskDrainService {
+  rpc TransferReplicaStart(TransferReplicaStartRequest)
+      returns (TransferReplicaStartResponse);
+  rpc TransferReplicaFinish(TransferReplicaFinishRequest)
+      returns (StatusResponse);
+  rpc CreateTask(CreateTaskRequest) returns (UuidResponse);
+  rpc QueryTask(QueryTaskRequest) returns (QueryTaskResponse);
+  rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
+  rpc CancelTask(CancelTaskRequest) returns (StatusResponse);
+  rpc IsTaskCancellationRequested(IsTaskCancellationRequestedRequest)
+      returns (BoolResponse);
+  rpc FetchTasks(FetchTasksRequest) returns (FetchTasksResponse);
+  rpc MarkTaskToComplete(MarkTaskToCompleteRequest) returns (StatusResponse);
+  rpc CreateDrainJob(CreateDrainJobRequest) returns (UuidResponse);
+  rpc QueryDrainJob(QueryDrainJobRequest) returns (QueryDrainJobResponse);
+  rpc ListDrainJobs(ListDrainJobsRequest) returns (ListDrainJobsResponse);
+  rpc CancelDrainJob(CancelDrainJobRequest) returns (StatusResponse);
+}

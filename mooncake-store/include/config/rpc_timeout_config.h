@@ -13,4 +13,22 @@ struct RpcTimeoutConfig {
     static RpcTimeoutConfig FromEnvironment();
 };
 
+namespace detail {
+
+// Applies the RPC timeout overrides to any mooncake-store RPC client config
+// (such as store->store offload pools). Absent overrides leave the caller's
+// defaults in place. A negative request timeout disables the per-request timer.
+template <typename ClientConfig>
+inline void ApplyRpcTimeoutOverrides(ClientConfig& client_config,
+                                     const RpcTimeoutConfig& config) {
+    if (config.request_timeout.has_value()) {
+        client_config.request_timeout_duration = *config.request_timeout;
+    }
+    if (config.connect_timeout.has_value()) {
+        client_config.connect_timeout_duration = *config.connect_timeout;
+    }
+}
+
+}  // namespace detail
+
 }  // namespace mooncake

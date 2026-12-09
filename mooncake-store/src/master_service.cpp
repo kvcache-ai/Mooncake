@@ -132,36 +132,6 @@ bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
            allocated_nof_replicas == config.nof_replica_num;
 }
 
-tl::expected<std::string, ErrorCode> GetGroupIdForKey(
-    const ReplicateConfig& config, size_t key_count, size_t key_index) {
-    if (!config.group_ids.has_value()) {
-        return "";
-    }
-    if (config.group_ids->size() != key_count || key_index >= key_count) {
-        LOG(ERROR) << "group_ids.size()=" << config.group_ids->size()
-                   << ", key_count=" << key_count
-                   << ", error=invalid_group_ids";
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return config.group_ids->at(key_index);
-}
-
-tl::expected<std::string, ErrorCode> GetResidencyAffinityIdForKey(
-    const ReplicateConfig& config, size_t key_count, size_t key_index) {
-    if (!config.residency_affinity_ids.has_value()) {
-        return "";
-    }
-    if (config.residency_affinity_ids->size() != key_count ||
-        key_index >= key_count) {
-        LOG(ERROR) << "residency_affinity_ids.size()="
-                   << config.residency_affinity_ids->size()
-                   << ", key_count=" << key_count
-                   << ", error=invalid_residency_affinity_ids";
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return config.residency_affinity_ids->at(key_index);
-}
-
 // A completed memory replica whose allocator is gone has no transport endpoint,
 // so it stays out of a PUT_END payload until the stale-handle sweep removes it
 // (the rule PersistStaleHandleCleanupForHA applies).
@@ -3049,6 +3019,9 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
     const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
     const TenantId& tenant_id) {
     if (keys.empty()) return {};
+    if (policy.lease_mode == ProbeLeaseMode::All) {
+        return BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/true);
+    }
     std::string_view invalid_reason;
     if (policy.lease_mode != ProbeLeaseMode::None &&
         policy.lease_mode != ProbeLeaseMode::LastHitOnly) {
@@ -4994,9 +4967,14 @@ auto MasterService::AllocateReplicas(const std::string& key,
         }
 
         if (StoreHcaAffinityEnabled()) {
-            allocator_snapshot.SetHcaAffinity(
-                config.preferred_hca_names.value_or(
-                    std::vector<std::string>{}));
+            const auto* hints = config.KeyHintsFor(0);
+            if (hints && hints->preferred_hca_names) {
+                allocator_snapshot.SetHcaAffinity(*hints->preferred_hca_names);
+            } else {
+                allocator_snapshot.SetHcaAffinity(
+                    config.preferred_hca_names.value_or(
+                        std::vector<std::string>{}));
+            }
         }
         auto allocation_result = allocation_strategy_->AllocateForRequest(
             allocator_snapshot, value_length, config, preferred_segments);
@@ -5376,12 +5354,8 @@ auto MasterService::PrepareWriteStart(
     VLOG(1) << "key=" << key << ", value_length=" << slice_length
             << ", config=" << config << ", action=" << action << "_begin";
 
-    if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1)) {
+    if (!config.HasValidKeyHints(1)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    auto group_id = GetGroupIdForKey(config, 1, 0);
-    if (!group_id) {
-        return tl::make_unexpected(group_id.error());
     }
     // Refused before the key is taken: taking it creates the tenant's
     // namespace, which stays once created. Grow(0) under the key still has
@@ -5389,14 +5363,16 @@ auto MasterService::PrepareWriteStart(
     if (!IsTenantRegistered(tenant_id)) {
         return tl::make_unexpected(ErrorCode::TENANT_NOT_REGISTERED);
     }
-    auto affinity_id = GetResidencyAffinityIdForKey(config, 1, 0);
-    if (!affinity_id) {
-        return tl::make_unexpected(affinity_id.error());
-    }
+    const auto* hints = config.KeyHintsFor(0);
+    std::string group_id =
+        (hints && hints->group_id) ? *hints->group_id : std::string{};
+    std::string affinity_id = (hints && hints->residency_affinity_id)
+                                  ? *hints->residency_affinity_id
+                                  : std::string{};
     return WriteStartPlan{.soft_pin_request = std::move(*soft_pin_request),
                           .writer_host_id = std::move(writer_host_id),
-                          .group_id = std::move(*group_id),
-                          .residency_affinity_id = std::move(*affinity_id)};
+                          .group_id = std::move(group_id),
+                          .residency_affinity_id = std::move(affinity_id)};
 }
 
 auto MasterService::CleanupStaleBeforeWrite(const char* why,
@@ -5983,6 +5959,58 @@ auto MasterService::PutEnd(const UUID& client_id, const std::string& key,
                   replica_type);
 }
 
+std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+MasterService::BatchPutStart(const UUID& client_id,
+                             const std::vector<PutStartItem>& items,
+                             const TenantId& tenant_id,
+                             const ReplicateConfig& policy) {
+    assert(tenant_id.IsValid());
+    if (!std::all_of(items.begin(), items.end(), [](const PutStartItem& item) {
+            return item.hints.Valid();
+        })) {
+        return std::vector<
+            tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>(
+            items.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+        results;
+    results.reserve(items.size());
+    ReplicateConfig key_config = policy.PolicyOnly();
+    std::vector<KeyHints> single_hint_storage(1);
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        if (!item.hints.empty()) {
+            if (!key_config.key_hints) {
+                key_config.key_hints = std::move(single_hint_storage);
+            }
+            (*key_config.key_hints)[0] = item.hints;
+        } else if (key_config.key_hints) {
+            single_hint_storage = std::move(*key_config.key_hints);
+            key_config.key_hints.reset();
+        }
+        auto result =
+            PutStart(client_id, item.key, tenant_id, item.size, key_config);
+        results.emplace_back(std::move(result));
+        if (policy.prefer_alloc_in_same_node && i == 0 &&
+            results.back().has_value()) {
+            std::string preferred_segment;
+            for (const auto& replica : results.back().value()) {
+                if (replica.is_memory_replica()) {
+                    const auto& handles =
+                        replica.get_memory_descriptor().buffer_descriptor;
+                    if (!handles.transport_endpoint_.empty()) {
+                        preferred_segment = handles.transport_endpoint_;
+                    }
+                }
+            }
+            if (!preferred_segment.empty()) {
+                key_config.preferred_segment = std::move(preferred_segment);
+            }
+        }
+    }
+    return results;
+}
+
 std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutEnd(
     const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
     const TenantId& tenant_id, ReplicaType replica_type) {
@@ -5992,6 +6020,20 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutEnd(
     for (const auto& object_meta : object_metas) {
         results.emplace_back(
             PutEnd(client_id, object_meta, tenant_id, replica_type));
+    }
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutRevoke(
+    const UUID& client_id, const std::vector<PutRevokeItem>& items,
+    const TenantId& tenant_id, ReplicaType replica_type) {
+    assert(tenant_id.IsValid());
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(items.size());
+    for (const auto& item : items) {
+        results.emplace_back(PutRevoke(client_id, item.key, tenant_id,
+                                       replica_type,
+                                       item.shared_allocation_id));
     }
     return results;
 }
@@ -6082,14 +6124,17 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
 
             // Group membership is immutable while an object exists, including
             // when stale replicas need cleanup.
-            if (accessor.IsPublished() && config.group_ids.has_value() &&
+            const auto* hints = config.KeyHintsFor(0);
+            if (accessor.IsPublished() && hints &&
+                hints->group_id.has_value() &&
                 accessor.Get().group_id != group_id) {
                 LOG(ERROR) << "key=" << key
                            << ", error=group_membership_is_immutable";
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
 
-            if (accessor.IsPublished() && config.residency_affinity_ids &&
+            if (accessor.IsPublished() && hints &&
+                hints->residency_affinity_id.has_value() &&
                 accessor.Get().residency_affinity_id != residency_affinity_id) {
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
@@ -6122,12 +6167,14 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     current.data_type == ObjectDataType::KVCACHE) {
                     allocation_config.data_type = current.data_type;
                 }
-                if (!config.kv_cache_kinds &&
+                if ((!hints || !hints->kv_cache_kind.has_value()) &&
                     current.data_type == ObjectDataType::KVCACHE &&
                     allocation_config.data_type == ObjectDataType::KVCACHE &&
                     current.kv_cache_kind != KVCacheKind::UNSPECIFIED) {
-                    allocation_config.kv_cache_kinds =
-                        std::vector<KVCacheKind>{current.kv_cache_kind};
+                    KeyHints preserved = hints ? *hints : KeyHints{};
+                    preserved.kv_cache_kind = current.kv_cache_kind;
+                    allocation_config.key_hints =
+                        std::vector<KeyHints>{std::move(preserved)};
                 }
                 CleanupInvalidMemoryReplicas(accessor);
             }
@@ -6510,6 +6557,40 @@ auto MasterService::UpsertRevoke(const UUID& client_id, const std::string& key,
 
 std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
 MasterService::BatchUpsertStart(const UUID& client_id,
+                                const std::vector<PutStartItem>& items,
+                                const TenantId& tenant_id,
+                                const ReplicateConfig& policy) {
+    assert(tenant_id.IsValid());
+    if (!std::all_of(items.begin(), items.end(), [](const PutStartItem& item) {
+            return item.hints.Valid();
+        })) {
+        return std::vector<
+            tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>(
+            items.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+        results;
+    results.reserve(items.size());
+    ReplicateConfig key_config = policy.PolicyOnly();
+    std::vector<KeyHints> single_hint_storage(1);
+    for (const auto& item : items) {
+        if (!item.hints.empty()) {
+            if (!key_config.key_hints) {
+                key_config.key_hints = std::move(single_hint_storage);
+            }
+            (*key_config.key_hints)[0] = item.hints;
+        } else if (key_config.key_hints) {
+            single_hint_storage = std::move(*key_config.key_hints);
+            key_config.key_hints.reset();
+        }
+        results.emplace_back(
+            UpsertStart(client_id, item.key, tenant_id, item.size, key_config));
+    }
+    return results;
+}
+
+std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+MasterService::BatchUpsertStart(const UUID& client_id,
                                 const std::vector<std::string>& keys,
                                 const TenantId& tenant_id,
                                 const std::vector<uint64_t>& slice_lengths,
@@ -6522,26 +6603,15 @@ MasterService::BatchUpsertStart(const UUID& client_id,
             tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>(
             keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
     }
-    if (!config.ValidSessionIds(keys.size())) {
-        return {keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS)};
-    }
     if (!config.HasValidKeyHints(keys.size())) {
         LOG(ERROR)
-            << "BatchUpsertStart: per-key hint count does not match keys";
+            << "BatchUpsertStart: per-key hint count or values are invalid";
         return std::vector<
             tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>(
             keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
     }
-    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
-        results;
-    results.reserve(keys.size());
-    ReplicateConfig key_config = config;
-    for (size_t i = 0; i < keys.size(); ++i) {
-        key_config.SetKeyIds(config, i);
-        results.emplace_back(UpsertStart(client_id, keys[i], tenant_id,
-                                         slice_lengths[i], key_config));
-    }
-    return results;
+    auto items = config.BuildPutStartItems(keys, slice_lengths);
+    return BatchUpsertStart(client_id, items, tenant_id, config);
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterService::BatchUpsertEnd(
@@ -6715,6 +6785,44 @@ auto MasterService::EvictDiskReplicaIfCurrent(const UUID& client_id,
     -> tl::expected<bool, ErrorCode> {
     return EvictDiskReplicaImpl(client_id, key, tenant_id, replica_type,
                                 &expected_replica_id);
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterService::BatchInvalidateSharedKv(
+    const std::vector<InvalidateSharedKvItem>& items,
+    const TenantId& tenant_id) {
+    assert(tenant_id.IsValid());
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(items.size());
+    for (const auto& item : items) {
+        results.emplace_back(InvalidateSharedKv(item.key, tenant_id,
+                                                item.expected_allocation_id));
+    }
+    return results;
+}
+
+std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchEvictDiskReplica(
+    const UUID& client_id, const std::vector<EvictDiskReplicaItem>& items,
+    const TenantId& tenant_id, ReplicaType replica_type) {
+    assert(tenant_id.IsValid());
+    std::vector<tl::expected<bool, ErrorCode>> results;
+    results.reserve(items.size());
+    for (const auto& item : items) {
+        if (item.expected_replica_id.has_value()) {
+            results.push_back(EvictDiskReplicaIfCurrent(
+                client_id, item.key, tenant_id, replica_type,
+                *item.expected_replica_id));
+        } else {
+            auto r =
+                EvictDiskReplica(client_id, item.key, tenant_id, replica_type);
+            if (!r) {
+                results.push_back(tl::make_unexpected(r.error()));
+            } else {
+                results.push_back(true);
+            }
+        }
+    }
+    return results;
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterService::BatchEvictDiskReplica(
@@ -8507,6 +8615,20 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
         }
     }
     return {};
+}
+
+auto MasterService::NotifyOffloadSuccess(
+    const UUID& client_id, const std::vector<OffloadSuccessItem>& items)
+    -> tl::expected<void, ErrorCode> {
+    std::vector<OffloadTaskItem> tasks;
+    std::vector<StorageObjectMetadata> metadatas;
+    tasks.reserve(items.size());
+    metadatas.reserve(items.size());
+    for (const auto& item : items) {
+        tasks.push_back(item.task);
+        metadatas.push_back(item.metadata);
+    }
+    return NotifyOffloadSuccess(client_id, tasks, metadatas);
 }
 
 auto MasterService::NotifyOffloadSuccess(

@@ -44,19 +44,25 @@ linker_flags=(
     "-L$GITHUB_WORKSPACE/build/mooncake-store/src"
     "-L$GITHUB_WORKSPACE/build/mooncake-store/src/cachelib_memory_allocator"
     "-L$GITHUB_WORKSPACE/build/mooncake-store/src/local_ssd"
+    "-L$GITHUB_WORKSPACE/build/_deps/brpc_fast-build"
+    "-L$GITHUB_WORKSPACE/build/_deps/brpc-build/output/lib"
     "-L$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src"
     "-L$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src/common/base"
     "-L$GITHUB_WORKSPACE/build/mooncake-common"
     "-L$GITHUB_WORKSPACE/build/mooncake-common/src"
     "-L$GITHUB_WORKSPACE/build/mooncake-common/etcd"
     -Wl,--start-group
-    -lmooncake_store -lmooncake_local_ssd -lcachelib_memory_allocator -ltransfer_engine -lbase
+    -lmooncake_store -lmooncake_store_master_proto -lbrpc_fast -lbrpc
+    -lmooncake_local_ssd -lcachelib_memory_allocator -ltransfer_engine -lbase
     -lmooncake_common
     -Wl,--end-group
 )
+protobuf_libs=$(pkg-config --libs protobuf 2>/dev/null || echo "-lprotobuf")
+# shellcheck disable=SC2206
 linker_flags+=(
     -lasio -letcd_wrapper -lstdc++ -lnuma -lglog -lgflags -libverbs -lmlx5
     -ljsoncpp -lzstd -lcurl -luring
+    ${protobuf_libs} -lssl -lcrypto -lz -lrt -ldl
 )
 if $sanitized; then
     linker_flags+=(-lasan)

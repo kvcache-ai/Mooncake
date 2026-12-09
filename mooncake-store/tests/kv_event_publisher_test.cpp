@@ -526,7 +526,8 @@ TEST(KvEventPublisherTest, MemoryEvictionRetractsLastReplica) {
         const std::string key = "kv_event_eviction_key";
         ReplicateConfig replication;
         if (grouped) {
-            replication.group_ids = std::vector<std::string>{"event-group"};
+            replication.key_hints =
+                std::vector<KeyHints>{KeyHints{.group_id = "event-group"}};
         }
         ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 1024,
                                      replication));
@@ -946,7 +947,8 @@ TEST(KvEventPublisherTest, PendingRemovalDoesNotHideUpsertOrTierRecovery) {
     const std::string key = "pending_removal_recovery";
     ReplicateConfig write_config;
     write_config.replica_num = 2;
-    write_config.session_ids = std::vector<std::string>{"old-session"};
+    write_config.key_hints =
+        std::vector<KeyHints>{KeyHints{.session_id = "old-session"}};
     auto started = service.PutStart(client, key, tenant, 1024, write_config);
     ASSERT_TRUE(started);
     ASSERT_EQ(started->size(), 2u);
@@ -967,7 +969,8 @@ TEST(KvEventPublisherTest, PendingRemovalDoesNotHideUpsertOrTierRecovery) {
     }
     EXPECT_TRUE(ExpectNoMessage(subscriber.sub));
 
-    write_config.session_ids = std::vector<std::string>{"new-session"};
+    write_config.key_hints =
+        std::vector<KeyHints>{KeyHints{.session_id = "new-session"}};
     ASSERT_TRUE(service.UpsertStart(client, key, tenant, 1024, write_config));
     ASSERT_TRUE(ReceivePayload(subscriber.sub, &payload));
     ASSERT_EQ(EventCount(payload), 1u);

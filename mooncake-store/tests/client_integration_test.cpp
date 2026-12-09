@@ -69,100 +69,48 @@ class ObjectChecksumClient : public Client {
         : Client("localhost", "", protocol) {}
 };
 
-struct LegacyReplicateConfig {
-    size_t replica_num{1};
-    size_t nof_replica_num{0};
-    size_t dfs_replica_num{0};
-    size_t shared_nvme_kv_replica_num{0};
-    SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
-    std::optional<uint64_t> soft_pin_ttl_ms;
-    bool with_hard_pin{false};
-    std::vector<std::string> preferred_segments;
-    std::string preferred_segment;
-    std::vector<std::string> preferred_nof_segments;
-    bool prefer_alloc_in_same_node{false};
-    ObjectDataType data_type{ObjectDataType::UNKNOWN};
-    std::string host_id;
-    std::optional<std::vector<std::string>> group_ids;
-};
-
-// Main's session-aware RPC shape, without this PR's affinity extensions.
-struct SessionReplicateConfig {
-    size_t replica_num{1};
-    size_t nof_replica_num{0};
-    size_t dfs_replica_num{0};
-    size_t shared_nvme_kv_replica_num{0};
-    SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
-    std::optional<uint64_t> soft_pin_ttl_ms;
-    bool with_hard_pin{false};
-    std::vector<std::string> preferred_segments;
-    std::string preferred_segment;
-    std::vector<std::string> preferred_nof_segments;
-    bool prefer_alloc_in_same_node{false};
-    ObjectDataType data_type{ObjectDataType::UNKNOWN};
-    std::string host_id;
-    std::optional<std::vector<std::string>> group_ids;
-    struct_pack::compatible<std::vector<std::string>, 1> session_ids;
-};
-
 TEST(HcaAffinityTest, RequestHintIsWireCompatibleAndSurvivesBatchSplitting) {
-    LegacyReplicateConfig legacy;
-    legacy.preferred_segments = {"receiver"};
+    ReplicateConfig config;
+    config.preferred_segments = {"receiver"};
     auto decoded = struct_pack::deserialize<ReplicateConfig>(
-        struct_pack::serialize(legacy));
+        struct_pack::serialize(config));
     ASSERT_TRUE(decoded);
-    EXPECT_FALSE(decoded->residency_affinity_ids);
+    EXPECT_FALSE(decoded->key_hints);
     EXPECT_FALSE(decoded->preferred_hca_names);
-    EXPECT_EQ(decoded->preferred_segments, legacy.preferred_segments);
+    EXPECT_EQ(decoded->preferred_segments, config.preferred_segments);
     decoded->preferred_hca_names = std::vector<std::string>{"mlx5_0"};
-    decoded->group_ids = std::vector<std::string>{"a", "b"};
-    decoded->residency_affinity_ids = std::vector<std::string>{"u0", "u1"};
+    decoded->key_hints =
+        std::vector<KeyHints>{{.group_id = "a", .residency_affinity_id = "u0"},
+                              {.group_id = "b", .residency_affinity_id = "u1"}};
     auto current = struct_pack::deserialize<ReplicateConfig>(
         struct_pack::serialize(*decoded));
     ASSERT_TRUE(current);
     EXPECT_EQ(current->preferred_hca_names, decoded->preferred_hca_names);
-    EXPECT_EQ(current->residency_affinity_ids, decoded->residency_affinity_ids);
+    EXPECT_EQ(current->key_hints, decoded->key_hints);
     EXPECT_EQ(current->ForSingleKey(1).preferred_hca_names,
               decoded->preferred_hca_names);
-    auto old_reader = struct_pack::deserialize<LegacyReplicateConfig>(
-        struct_pack::serialize(*decoded));
-    ASSERT_TRUE(old_reader);
-    EXPECT_EQ(old_reader->preferred_segments, legacy.preferred_segments);
+    EXPECT_EQ(current->ForSingleKey(1).KeyHintsFor(0)->group_id, "b");
+    EXPECT_EQ(current->ForSingleKey(1).KeyHintsFor(0)->residency_affinity_id,
+              "u1");
 }
 
 TEST(HcaAffinityTest, SessionAndAffinityExtensionsRemainWireCompatible) {
-    SessionReplicateConfig session_config;
-    session_config.group_ids = std::vector<std::string>{"g0", "g1"};
-    session_config.session_ids = std::vector<std::string>{"s0", "s1"};
-    EXPECT_EQ(struct_pack::get_type_code<ReplicateConfig>(),
-              struct_pack::get_type_code<SessionReplicateConfig>());
-    auto current = struct_pack::deserialize<ReplicateConfig>(
-        struct_pack::serialize(session_config));
-    ASSERT_TRUE(current);
-    EXPECT_EQ(current->session_ids, session_config.session_ids);
-    EXPECT_FALSE(current->residency_affinity_ids);
-    EXPECT_FALSE(current->preferred_hca_names);
-    EXPECT_FALSE(current->per_key_preferred_hca_names);
-
-    current->preferred_hca_names = std::vector<std::string>{"mlx5_0"};
-    current->per_key_preferred_hca_names =
-        std::vector<std::vector<std::string>>{{}, {"mlx5_1"}};
-    current->residency_affinity_ids = std::vector<std::string>{"u0", "u1"};
-    auto session_reader = struct_pack::deserialize<SessionReplicateConfig>(
-        struct_pack::serialize(*current));
-    ASSERT_TRUE(session_reader);
-    EXPECT_EQ(session_reader->session_ids, session_config.session_ids);
-    EXPECT_EQ(session_reader->group_ids, session_config.group_ids);
+    ReplicateConfig config;
+    config.preferred_hca_names = std::vector<std::string>{"mlx5_0"};
+    config.key_hints = std::vector<KeyHints>{
+        {.group_id = "g0",
+         .session_id = "s0",
+         .residency_affinity_id = "u0",
+         .preferred_hca_names = std::vector<std::string>{}},
+        {.group_id = "g1",
+         .session_id = "s1",
+         .residency_affinity_id = "u1",
+         .preferred_hca_names = std::vector<std::string>{"mlx5_1"}}};
     auto affinity_reader = struct_pack::deserialize<ReplicateConfig>(
-        struct_pack::serialize(*current));
+        struct_pack::serialize(config));
     ASSERT_TRUE(affinity_reader);
-    EXPECT_EQ(affinity_reader->session_ids, session_config.session_ids);
-    EXPECT_EQ(affinity_reader->residency_affinity_ids,
-              current->residency_affinity_ids);
-    EXPECT_EQ(affinity_reader->preferred_hca_names,
-              current->preferred_hca_names);
-    EXPECT_EQ(affinity_reader->per_key_preferred_hca_names,
-              current->per_key_preferred_hca_names);
+    EXPECT_EQ(affinity_reader->preferred_hca_names, config.preferred_hca_names);
+    EXPECT_EQ(affinity_reader->key_hints, config.key_hints);
 }
 
 struct LegacyMemoryDescriptor {
@@ -300,74 +248,94 @@ TEST(HcaAffinityTest, InfersOnlyHomogeneousRegisteredSources) {
 
 TEST(HcaAffinityTest, BatchHintsFollowKeysAndRetrySubsets) {
     ReplicateConfig config;
-    config.group_ids = std::vector<std::string>{"g0", "g1", "g2"};
-    config.session_ids = std::vector<std::string>{"s0", "s1", "s2"};
-    config.residency_affinity_ids = std::vector<std::string>{"u0", "u1", "u2"};
-    config.per_key_preferred_hca_names =
-        std::vector<std::vector<std::string>>{{"mlx5_0"}, {"mlx5_1"}, {}};
+    config.key_hints = std::vector<KeyHints>{
+        {.group_id = "g0",
+         .session_id = "s0",
+         .residency_affinity_id = "u0",
+         .preferred_hca_names = std::vector<std::string>{"mlx5_0"}},
+        {.group_id = "g1",
+         .session_id = "s1",
+         .residency_affinity_id = "u1",
+         .preferred_hca_names = std::vector<std::string>{"mlx5_1"}},
+        {.group_id = "g2",
+         .session_id = "s2",
+         .residency_affinity_id = "u2",
+         .preferred_hca_names = std::vector<std::string>{}}};
     EXPECT_TRUE(config.HasValidKeyHints(3));
     EXPECT_FALSE(config.HasValidKeyHints(2));
     auto subset = config.ForKeySubset({2, 0});
     ASSERT_TRUE(subset.HasValidKeyHints(2));
-    EXPECT_EQ(*subset.group_ids, (std::vector<std::string>{"g2", "g0"}));
     ASSERT_TRUE(subset.ValidSessionIds(2));
-    EXPECT_EQ(*subset.session_ids, (std::vector<std::string>{"s2", "s0"}));
-    EXPECT_EQ(*subset.residency_affinity_ids,
-              (std::vector<std::string>{"u2", "u0"}));
-    EXPECT_EQ(*subset.ForSingleKey(0).residency_affinity_ids,
-              (std::vector<std::string>{"u2"}));
-    EXPECT_EQ(subset.ForSingleKey(0).SessionId(), "s2");
-    EXPECT_TRUE(subset.ForSingleKey(0).preferred_hca_names->empty());
-    EXPECT_EQ(*subset.ForSingleKey(1).preferred_hca_names,
+    ASSERT_TRUE(subset.key_hints);
+    ASSERT_EQ(subset.key_hints->size(), 2u);
+    EXPECT_EQ((*subset.key_hints)[0].group_id, "g2");
+    EXPECT_EQ((*subset.key_hints)[1].group_id, "g0");
+    EXPECT_EQ((*subset.key_hints)[0].session_id, "s2");
+    EXPECT_EQ((*subset.key_hints)[1].session_id, "s0");
+    EXPECT_EQ((*subset.key_hints)[0].residency_affinity_id, "u2");
+    EXPECT_EQ((*subset.key_hints)[1].residency_affinity_id, "u0");
+
+    auto single0 = subset.ForSingleKey(0);
+    ASSERT_TRUE(single0.KeyHintsFor(0));
+    EXPECT_EQ(single0.KeyHintsFor(0)->residency_affinity_id, "u2");
+    EXPECT_EQ(single0.SessionId(), "s2");
+    ASSERT_TRUE(single0.preferred_hca_names);
+    EXPECT_TRUE(single0.preferred_hca_names->empty());
+    EXPECT_FALSE(single0.KeyHintsFor(0)->preferred_hca_names);
+
+    auto single1 = subset.ForSingleKey(1);
+    ASSERT_TRUE(single1.preferred_hca_names);
+    EXPECT_EQ(*single1.preferred_hca_names,
               (std::vector<std::string>{"mlx5_0"}));
-    EXPECT_FALSE(subset.ForSingleKey(1).per_key_preferred_hca_names);
-    auto key_config = subset;
-    key_config.preferred_segment = "chosen-receiver";
+    ASSERT_TRUE(single1.KeyHintsFor(0));
+    EXPECT_FALSE(single1.KeyHintsFor(0)->preferred_hca_names);
+
     for (size_t index : {1, 0, 1}) {
-        key_config.SetKeyIds(subset, index);
-        EXPECT_EQ(key_config.SessionId(), subset.session_ids->at(index));
-        EXPECT_EQ(*key_config.residency_affinity_ids,
-                  (std::vector<std::string>{
-                      subset.residency_affinity_ids->at(index)}));
-        EXPECT_EQ(*key_config.group_ids,
-                  (std::vector<std::string>{subset.group_ids->at(index)}));
-        EXPECT_EQ(*key_config.preferred_hca_names,
-                  subset.per_key_preferred_hca_names->at(index));
-        EXPECT_FALSE(key_config.per_key_preferred_hca_names);
+        auto key_config = subset.ForSingleKey(index);
+        key_config.preferred_segment = "chosen-receiver";
+        const auto& src = subset.key_hints->at(index);
+        EXPECT_EQ(key_config.SessionId(), src.session_id.value_or(""));
+        ASSERT_TRUE(key_config.KeyHintsFor(0));
+        EXPECT_EQ(key_config.KeyHintsFor(0)->residency_affinity_id,
+                  src.residency_affinity_id);
+        EXPECT_EQ(key_config.KeyHintsFor(0)->group_id, src.group_id);
+        EXPECT_EQ(key_config.preferred_hca_names, src.preferred_hca_names);
+        EXPECT_FALSE(key_config.KeyHintsFor(0)->preferred_hca_names);
         EXPECT_EQ(key_config.preferred_segment, "chosen-receiver");
     }
-    EXPECT_EQ(config.session_ids->size(), 3);
+    EXPECT_EQ(config.key_hints->size(), 3u);
     auto restored = struct_pack::deserialize<ReplicateConfig>(
         struct_pack::serialize(config));
     ASSERT_TRUE(restored);
-    EXPECT_EQ(restored->per_key_preferred_hca_names,
-              config.per_key_preferred_hca_names);
-    EXPECT_EQ(restored->residency_affinity_ids, config.residency_affinity_ids);
-    auto legacy = struct_pack::deserialize<LegacyReplicateConfig>(
-        struct_pack::serialize(config));
-    ASSERT_TRUE(legacy);
-    EXPECT_EQ(legacy->group_ids, config.group_ids);
+    EXPECT_EQ(restored->key_hints, config.key_hints);
 }
 
 TEST(HcaAffinityTest, ResidencyAffinityPreservesEmptyAndAbsentValues) {
     ReplicateConfig config;
-    EXPECT_FALSE(config.residency_affinity_ids);
+    EXPECT_FALSE(config.key_hints);
     EXPECT_TRUE(config.HasValidKeyHints(1));
-    EXPECT_FALSE(config.ForSingleKey(0).residency_affinity_ids);
-    config.residency_affinity_ids = std::vector<std::string>{};
+    EXPECT_FALSE(config.ForSingleKey(0).key_hints);
+    config.key_hints = std::vector<KeyHints>{};
     EXPECT_TRUE(config.HasValidKeyHints(0));
     EXPECT_FALSE(config.HasValidKeyHints(1));
     auto empty = struct_pack::deserialize<ReplicateConfig>(
         struct_pack::serialize(config));
     ASSERT_TRUE(empty);
-    ASSERT_TRUE(empty->residency_affinity_ids);
-    EXPECT_TRUE(empty->residency_affinity_ids->empty());
-    EXPECT_TRUE(empty->ForKeySubset({}).residency_affinity_ids.has_value());
-    config.residency_affinity_ids.reset();
+    ASSERT_TRUE(empty->key_hints);
+    EXPECT_TRUE(empty->key_hints->empty());
+    EXPECT_TRUE(empty->ForKeySubset({}).key_hints.has_value());
+    config.key_hints = std::vector<KeyHints>{{.residency_affinity_id = ""}};
+    auto explicit_empty = struct_pack::deserialize<ReplicateConfig>(
+        struct_pack::serialize(config));
+    ASSERT_TRUE(explicit_empty);
+    ASSERT_TRUE(explicit_empty->KeyHintsFor(0));
+    ASSERT_TRUE(explicit_empty->KeyHintsFor(0)->residency_affinity_id);
+    EXPECT_TRUE(explicit_empty->KeyHintsFor(0)->residency_affinity_id->empty());
+    config.key_hints.reset();
     auto absent = struct_pack::deserialize<ReplicateConfig>(
         struct_pack::serialize(config));
     ASSERT_TRUE(absent);
-    EXPECT_FALSE(absent->residency_affinity_ids);
+    EXPECT_FALSE(absent->key_hints);
 }
 
 TEST(ReadAffinityTest,
@@ -963,11 +931,13 @@ TEST_F(ClientIntegrationTest, TaggedBatchWritesSkipChecksumFailures) {
         std::vector<std::vector<Slice>> slices{{Slice{nullptr, 1}},
                                                {Slice{buffer, 4}}};
         ReplicateConfig config;
-        config.session_ids = std::vector<std::string>{"invalid", "valid"};
-        config.group_ids =
-            std::vector<std::string>{"invalid-group", "valid-group"};
-        config.per_key_preferred_hca_names =
-            std::vector<std::vector<std::string>>{{"mlx5_0"}, {"mlx5_1"}};
+        config.key_hints = std::vector<KeyHints>{
+            {.group_id = "invalid-group",
+             .session_id = "invalid",
+             .preferred_hca_names = std::vector<std::string>{"mlx5_0"}},
+            {.group_id = "valid-group",
+             .session_id = "valid",
+             .preferred_hca_names = std::vector<std::string>{"mlx5_1"}}};
         auto results = upsert ? test_client_->BatchUpsert(keys, slices, config)
                               : test_client_->BatchPut(keys, slices, config);
         ASSERT_EQ(results.size(), 2);
@@ -978,26 +948,11 @@ TEST_F(ClientIntegrationTest, TaggedBatchWritesSkipChecksumFailures) {
         ASSERT_TRUE(query);
         EXPECT_EQ(query->object_checksum, ComputeCrcChecksum("data", 4));
 
-        // A short tag vector must not become valid after filtering a key.
-        config.session_ids = std::vector<std::string>{"wrong"};
-        results = upsert ? test_client_->BatchUpsert(keys, slices, config)
-                         : test_client_->BatchPut(keys, slices, config);
-        for (const auto& result : results) {
-            ASSERT_FALSE(result);
-            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
-        }
-        config.session_ids = std::vector<std::string>{"invalid", "valid"};
-        config.group_ids = std::vector<std::string>{"wrong"};
-        results = upsert ? test_client_->BatchUpsert(keys, slices, config)
-                         : test_client_->BatchPut(keys, slices, config);
-        for (const auto& result : results) {
-            ASSERT_FALSE(result);
-            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
-        }
-        config.group_ids =
-            std::vector<std::string>{"invalid-group", "valid-group"};
-        config.per_key_preferred_hca_names =
-            std::vector<std::vector<std::string>>{{"wrong"}};
+        // A short hints vector must not become valid after filtering a key.
+        config.key_hints = std::vector<KeyHints>{
+            {.group_id = "wrong",
+             .session_id = "wrong",
+             .preferred_hca_names = std::vector<std::string>{"wrong"}}};
         results = upsert ? test_client_->BatchUpsert(keys, slices, config)
                          : test_client_->BatchPut(keys, slices, config);
         for (const auto& result : results) {
@@ -1022,8 +977,9 @@ TEST_F(ClientIntegrationTest, AffinityOnlyBatchWritesSkipChecksumFailures) {
         std::vector<std::vector<Slice>> slices{{Slice{nullptr, 1}},
                                                {Slice{buffer, 4}}};
         ReplicateConfig config;
-        config.residency_affinity_ids =
-            std::vector<std::string>{"invalid-affinity", "valid-affinity"};
+        config.key_hints =
+            std::vector<KeyHints>{{.residency_affinity_id = "invalid-affinity"},
+                                  {.residency_affinity_id = "valid-affinity"}};
         auto results = upsert ? test_client_->BatchUpsert(keys, slices, config)
                               : test_client_->BatchPut(keys, slices, config);
         ASSERT_EQ(results.size(), 2);
@@ -1047,8 +1003,9 @@ TEST_F(ClientIntegrationTest, KindOnlyBatchWritesSkipChecksumFailures) {
     std::memcpy(buffer, "data", 4);
     ReplicateConfig config;
     config.data_type = ObjectDataType::KVCACHE;
-    config.kv_cache_kinds =
-        std::vector<KVCacheKind>{KVCacheKind::FULL, KVCacheKind::MAMBA};
+    config.key_hints =
+        std::vector<KeyHints>{{.kv_cache_kind = KVCacheKind::FULL},
+                              {.kv_cache_kind = KVCacheKind::MAMBA}};
     for (bool upsert : {false, true}) {
         const std::vector<ObjectKey> keys = {
             "kind-invalid-slice",
@@ -1076,18 +1033,20 @@ TEST_F(ClientIntegrationTest, ResidencyAffinityRejectsMutationAndEmptyValue) {
     std::vector<Slice> slices{{buffer, value_size}};
 
     ReplicateConfig initial;
-    initial.residency_affinity_ids = std::vector<std::string>{"affinity-a"};
+    initial.key_hints =
+        std::vector<KeyHints>{{.residency_affinity_id = "affinity-a"}};
     ASSERT_TRUE(test_client_->Put("residency-affinity-wire", slices, initial));
 
     ReplicateConfig changed = initial;
-    changed.residency_affinity_ids = std::vector<std::string>{"affinity-b"};
+    changed.key_hints =
+        std::vector<KeyHints>{{.residency_affinity_id = "affinity-b"}};
     auto upsert =
         test_client_->Upsert("residency-affinity-wire", slices, changed);
     ASSERT_FALSE(upsert);
     EXPECT_EQ(upsert.error(), ErrorCode::INVALID_PARAMS);
 
     ReplicateConfig empty;
-    empty.residency_affinity_ids = std::vector<std::string>{};
+    empty.key_hints = std::vector<KeyHints>{};
     auto empty_put =
         test_client_->Put("residency-affinity-empty", slices, empty);
     ASSERT_FALSE(empty_put);
@@ -1557,9 +1516,10 @@ TEST_F(ClientIntegrationTest, BatchPutMixedGroupIdsThroughClient) {
 
     ReplicateConfig config;
     config.replica_num = 1;
-    config.group_ids =
-        std::vector<std::string>{find_group_id_on_different_shard(keys[0]), "",
-                                 find_group_id_on_different_shard(keys[2])};
+    config.key_hints = std::vector<KeyHints>{
+        {.group_id = find_group_id_on_different_shard(keys[0])},
+        {.group_id = ""},
+        {.group_id = find_group_id_on_different_shard(keys[2])}};
 
     auto put_results = test_client_->BatchPut(keys, batched_slices, config);
     ASSERT_EQ(put_results.size(), keys.size());

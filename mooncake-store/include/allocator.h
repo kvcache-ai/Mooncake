@@ -170,8 +170,8 @@ class AllocatedBuffer {
 
     // Represents the serializable state
     struct Descriptor {
-        uint64_t size_;
-        uintptr_t buffer_address_;
+        uint64_t size_{0};
+        uintptr_t buffer_address_{0};
         std::string protocol_;
         std::string transport_endpoint_;
         YLT_REFL(Descriptor, size_, buffer_address_, protocol_,

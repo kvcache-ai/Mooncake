@@ -22,11 +22,34 @@ struct ObjectMeta {
 };
 YLT_REFL(ObjectMeta, key, object_checksum, shared_kv_allocation_id);
 
-struct SharedKvObjectRef {
+struct PutRevokeItem {
     std::string key;
-    uint64_t allocation_id = 0;
+    uint64_t shared_allocation_id = 0;
+
+    bool operator==(const PutRevokeItem&) const = default;
 };
-YLT_REFL(SharedKvObjectRef, key, allocation_id);
+YLT_REFL(PutRevokeItem, key, shared_allocation_id);
+
+struct EvictDiskReplicaItem {
+    std::string key;
+    std::optional<ReplicaID> expected_replica_id;
+
+    bool operator==(const EvictDiskReplicaItem&) const = default;
+};
+
+struct InvalidateSharedKvItem {
+    std::string key;
+    uint64_t expected_allocation_id = 0;
+
+    bool operator==(const InvalidateSharedKvItem&) const = default;
+};
+
+struct OffloadSuccessItem {
+    OffloadTaskItem task;
+    StorageObjectMetadata metadata;
+
+    bool operator==(const OffloadSuccessItem&) const = default;
+};
 
 enum class ReplicaActionType {
     ADD = 0,
@@ -248,17 +271,17 @@ struct CreateDrainJobRequest {
 YLT_REFL(CreateDrainJobRequest, segments, target_segments, max_concurrency);
 
 struct QueryJobResponse {
-    UUID id;
-    JobType type;
-    JobStatus status;
-    int64_t created_at_ms_epoch;
-    int64_t last_updated_at_ms_epoch;
+    UUID id{0, 0};
+    JobType type{JobType::DRAIN};
+    JobStatus status{JobStatus::CREATED};
+    int64_t created_at_ms_epoch{0};
+    int64_t last_updated_at_ms_epoch{0};
     std::vector<std::string> segments;
-    uint64_t succeeded_units;
-    uint64_t failed_units;
-    uint64_t blocked_units;
-    uint64_t active_units;
-    uint64_t migrated_bytes;
+    uint64_t succeeded_units{0};
+    uint64_t failed_units{0};
+    uint64_t blocked_units{0};
+    uint64_t active_units{0};
+    uint64_t migrated_bytes{0};
     std::string message;
 };
 YLT_REFL(QueryJobResponse, id, type, status, created_at_ms_epoch,
@@ -283,12 +306,12 @@ YLT_REFL(ListDrainJobsResponse, jobs, next_page_token);
  * @brief Response structure for QueryTask operation
  */
 struct QueryTaskResponse {
-    UUID id;
-    TaskType type;
-    TaskStatus status;
-    int64_t created_at_ms_epoch;
-    int64_t last_updated_at_ms_epoch;
-    UUID assigned_client;
+    UUID id{0, 0};
+    TaskType type{TaskType::REPLICA_COPY};
+    TaskStatus status{TaskStatus::PENDING};
+    int64_t created_at_ms_epoch{0};
+    int64_t last_updated_at_ms_epoch{0};
+    UUID assigned_client{0, 0};
     std::string message;
 
     QueryTaskResponse() = default;

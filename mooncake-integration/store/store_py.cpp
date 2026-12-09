@@ -649,6 +649,218 @@ class RangedReadSnapshotPy {
     std::mutex mutex_;
 };
 
+// Python-facing ReplicateConfig subclass that preserves exact legacy parallel-
+// array presence and per-column lengths (group_ids, session_ids,
+// residency_affinity_ids, kv_cache_kinds, per_key_preferred_hca_names) on top
+// of the C++ AoS ReplicateConfig::key_hints vector without modifying the C++
+// wire struct.
+struct PyReplicateConfig : public ReplicateConfig {
+    enum class HintCol : size_t {
+        kGroupId = 0,
+        kSessionId = 1,
+        kResidencyAffinityId = 2,
+        kKvCacheKind = 3,
+        kPreferredHcaNames = 4,
+        kCount = 5,
+    };
+
+    struct ColState {
+        bool present{false};
+        size_t len{0};
+    };
+
+    std::array<ColState, static_cast<size_t>(HintCol::kCount)> cols{};
+
+    bool HasAnyLegacyCol() const noexcept {
+        for (const auto &c : cols) {
+            if (c.present) return true;
+        }
+        return false;
+    }
+
+    void ClearLegacyCols() noexcept { cols = {}; }
+
+    void ResizeHintsToMaxActiveCol() {
+        bool any = false;
+        size_t max_len = 0;
+        for (const auto &c : cols) {
+            if (c.present) {
+                any = true;
+                max_len = std::max(max_len, c.len);
+            }
+        }
+        if (!any) {
+            key_hints.reset();
+        } else if (!key_hints) {
+            key_hints.emplace(max_len);
+        } else {
+            key_hints->resize(max_len);
+        }
+    }
+
+    template <typename MemberPtr>
+    auto GetCol(HintCol col, MemberPtr member) const
+        -> std::optional<std::vector<
+            typename std::decay_t<decltype(KeyHints{}.*member)>::value_type>> {
+        using ValueT =
+            typename std::decay_t<decltype(KeyHints{}.*member)>::value_type;
+        const auto &st = cols[static_cast<size_t>(col)];
+        if (st.present) {
+            std::vector<ValueT> out;
+            out.reserve(st.len);
+            if (key_hints) {
+                for (size_t i = 0; i < st.len && i < key_hints->size(); ++i) {
+                    const auto &opt = (*key_hints)[i].*member;
+                    out.push_back(opt ? *opt : ValueT{});
+                }
+            }
+            return out;
+        }
+        if (HasAnyLegacyCol() || !key_hints) {
+            return std::nullopt;
+        }
+        bool any = false;
+        for (const auto &h : *key_hints) {
+            if ((h.*member).has_value()) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) {
+            return std::nullopt;
+        }
+        std::vector<ValueT> out;
+        out.reserve(key_hints->size());
+        for (const auto &h : *key_hints) {
+            const auto &opt = h.*member;
+            out.push_back(opt ? *opt : ValueT{});
+        }
+        return out;
+    }
+
+    template <typename MemberPtr, typename VecT>
+    void SetCol(HintCol col, MemberPtr member, std::optional<VecT> values) {
+        if (!HasAnyLegacyCol() && key_hints) {
+            auto sync_if_any = [&](HintCol c, auto m) {
+                for (const auto &h : *key_hints) {
+                    if ((h.*m).has_value()) {
+                        cols[static_cast<size_t>(c)] = {true,
+                                                        key_hints->size()};
+                        break;
+                    }
+                }
+            };
+            sync_if_any(HintCol::kGroupId, &KeyHints::group_id);
+            sync_if_any(HintCol::kSessionId, &KeyHints::session_id);
+            sync_if_any(HintCol::kResidencyAffinityId,
+                        &KeyHints::residency_affinity_id);
+            sync_if_any(HintCol::kKvCacheKind, &KeyHints::kv_cache_kind);
+            sync_if_any(HintCol::kPreferredHcaNames,
+                        &KeyHints::preferred_hca_names);
+        }
+
+        auto &st = cols[static_cast<size_t>(col)];
+        if (!values) {
+            st = {false, 0};
+            if (key_hints) {
+                for (auto &h : *key_hints) {
+                    (h.*member).reset();
+                }
+            }
+            ResizeHintsToMaxActiveCol();
+            return;
+        }
+
+        st = {true, values->size()};
+        ResizeHintsToMaxActiveCol();
+        if (key_hints) {
+            for (size_t i = 0; i < key_hints->size(); ++i) {
+                if (i < values->size()) {
+                    ((*key_hints)[i].*member) = std::move((*values)[i]);
+                } else {
+                    ((*key_hints)[i].*member).reset();
+                }
+            }
+        }
+    }
+
+    bool HasValidBatchHints(size_t key_count) const {
+        for (const auto &c : cols) {
+            if (c.present && c.len != key_count) {
+                return false;
+            }
+        }
+        return HasValidKeyHints(key_count);
+    }
+
+    // Builds the shard-expanded ReplicateConfig for single-tensor TP writes:
+    // source-tensor-level fields (session_id, residency_affinity_id,
+    // kv_cache_kind) require length 1 and broadcast across tp_size shards;
+    // per-shard fields (group_id, preferred_hca_names) require length tp_size.
+    std::optional<ReplicateConfig> BuildSingleTpConfig(size_t tp_size) const {
+        if (tp_size == 0) {
+            return std::nullopt;
+        }
+        ReplicateConfig tp_config = static_cast<const ReplicateConfig &>(*this);
+        if (HasAnyLegacyCol()) {
+            const auto &grp = cols[static_cast<size_t>(HintCol::kGroupId)];
+            const auto &ses = cols[static_cast<size_t>(HintCol::kSessionId)];
+            const auto &aff =
+                cols[static_cast<size_t>(HintCol::kResidencyAffinityId)];
+            const auto &kind = cols[static_cast<size_t>(HintCol::kKvCacheKind)];
+            const auto &hca =
+                cols[static_cast<size_t>(HintCol::kPreferredHcaNames)];
+
+            if ((ses.present && ses.len != 1) ||
+                (aff.present && aff.len != 1) ||
+                (kind.present && kind.len != 1)) {
+                return std::nullopt;
+            }
+            if ((grp.present && grp.len != tp_size) ||
+                (hca.present && hca.len != tp_size)) {
+                return std::nullopt;
+            }
+            std::vector<KeyHints> expanded(tp_size);
+            for (size_t rank = 0; rank < tp_size; ++rank) {
+                if (grp.present && key_hints && rank < key_hints->size()) {
+                    expanded[rank].group_id = (*key_hints)[rank].group_id;
+                }
+                if (hca.present && key_hints && rank < key_hints->size()) {
+                    expanded[rank].preferred_hca_names =
+                        (*key_hints)[rank].preferred_hca_names;
+                }
+                if (ses.present && key_hints && !key_hints->empty()) {
+                    expanded[rank].session_id = (*key_hints)[0].session_id;
+                }
+                if (aff.present && key_hints && !key_hints->empty()) {
+                    expanded[rank].residency_affinity_id =
+                        (*key_hints)[0].residency_affinity_id;
+                }
+                if (kind.present && key_hints && !key_hints->empty()) {
+                    expanded[rank].kv_cache_kind =
+                        (*key_hints)[0].kv_cache_kind;
+                }
+            }
+            tp_config.key_hints = std::move(expanded);
+        } else if (key_hints) {
+            const auto &src = *key_hints;
+            if (src.size() == 1 && tp_size > 1) {
+                if (src[0].group_id.has_value() ||
+                    src[0].preferred_hca_names.has_value()) {
+                    return std::nullopt;
+                }
+                tp_config.key_hints = std::vector<KeyHints>(tp_size, src[0]);
+            } else if (src.size() != tp_size) {
+                return std::nullopt;
+            }
+        }
+        if (!tp_config.HasValidKeyHints(tp_size)) {
+            return std::nullopt;
+        }
+        return tp_config;
+    }
+};
+
 // Python-specific wrapper functions that handle GIL and return Python objects
 class MooncakeStorePyWrapper {
    public:
@@ -1311,15 +1523,23 @@ class MooncakeStorePyWrapper {
     std::vector<int> ValidateBatchKeyHints(const ReplicateConfig &config,
                                            size_t key_count,
                                            const char *operation_name) const {
-        if (!config.ValidSessionIds(key_count)) {
-            LOG(ERROR) << operation_name << ": invalid per-key session IDs";
+        if (!config.HasValidKeyHints(key_count)) {
+            LOG(ERROR) << operation_name
+                       << ": invalid per-key session, group, affinity, HCA or "
+                          "KV cache kind hints";
             return std::vector<int>(key_count,
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
         }
-        if (!config.HasValidKeyHints(key_count)) {
+        return {};
+    }
+
+    std::vector<int> ValidatePyBatchKeyHints(const PyReplicateConfig &config,
+                                             size_t key_count,
+                                             const char *operation_name) const {
+        if (!config.HasValidBatchHints(key_count)) {
             LOG(ERROR) << operation_name
-                       << ": invalid per-key group, affinity, HCA or KV cache "
-                          "kind hints";
+                       << ": invalid per-key session, group, affinity, HCA or "
+                          "KV cache kind hints";
             return std::vector<int>(key_count,
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
         }
@@ -1328,26 +1548,17 @@ class MooncakeStorePyWrapper {
 
     int put_tensor_with_tp_impl(
         const std::string &key, py::object tensor,
-        const ReplicateConfig &config = ReplicateConfig{}, int tp_rank = 0,
+        const PyReplicateConfig &config = PyReplicateConfig{}, int tp_rank = 0,
         int tp_size = 1, int split_dim = 0) {
-        // Group and HCA hints are per shard. Session, residency affinity and
-        // KV cache kind describe the source tensor.
-        if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1) ||
-            (config.residency_affinity_ids &&
-             config.residency_affinity_ids->size() != 1))
+        if (tp_size <= 0) {
             return to_py_ret(ErrorCode::INVALID_PARAMS);
+        }
         try {
-            ReplicateConfig tp_config = config;
-            if (config.kv_cache_kinds) {
-                tp_config.kv_cache_kinds = std::vector<KVCacheKind>(
-                    tp_size, config.kv_cache_kinds->front());
-            }
-            if (config.residency_affinity_ids) {
-                tp_config.residency_affinity_ids = std::vector<std::string>(
-                    tp_size, config.residency_affinity_ids->front());
-            }
-            if (!tp_config.HasValidKeyHints(tp_size))
+            auto tp_config =
+                config.BuildSingleTpConfig(static_cast<size_t>(tp_size));
+            if (!tp_config) {
                 return to_py_ret(ErrorCode::INVALID_PARAMS);
+            }
             std::vector<std::string> tp_keys;
             tp_keys.reserve(tp_size);
             for (int rank = 0; rank < tp_size; ++rank) {
@@ -1359,12 +1570,8 @@ class MooncakeStorePyWrapper {
             if (!infos.has_value()) {
                 return to_py_ret(ErrorCode::INVALID_PARAMS);
             }
-            if (config.session_ids) {
-                tp_config.session_ids =
-                    std::vector<std::string>(tp_size, config.SessionId());
-            }
             auto results =
-                batch_put_tensor_infos_impl(tp_keys, *infos, tp_config);
+                batch_put_tensor_infos_impl(tp_keys, *infos, *tp_config);
             for (int ret : results) {
                 if (ret != 0) return ret;
             }
@@ -1385,8 +1592,8 @@ class MooncakeStorePyWrapper {
         }
         if (tp_size <= 1) return put_tensor(key, tensor);
 
-        return put_tensor_with_tp_impl(key, tensor, ReplicateConfig{}, tp_rank,
-                                       tp_size, split_dim);
+        return put_tensor_with_tp_impl(key, tensor, PyReplicateConfig{},
+                                       tp_rank, tp_size, split_dim);
     }
 
     std::vector<int> batch_put_tensor_infos_impl(
@@ -1691,8 +1898,8 @@ class MooncakeStorePyWrapper {
         if (!tensor.has_value()) {
             return to_py_ret(ErrorCode::INVALID_PARAMS);
         }
-        return put_tensor_with_tp_impl(key, *tensor, ReplicateConfig{}, tp_rank,
-                                       tp_size, split_dim);
+        return put_tensor_with_tp_impl(key, *tensor, PyReplicateConfig{},
+                                       tp_rank, tp_size, split_dim);
     }
 
     std::vector<int> batch_put_tensor_with_tp_from(
@@ -2194,8 +2401,9 @@ class MooncakeStorePyWrapper {
         return 0;
     }
 
-    int upsert_pub_tensor(const std::string &key, py::object tensor,
-                          const ReplicateConfig &config = ReplicateConfig{}) {
+    int upsert_pub_tensor(
+        const std::string &key, py::object tensor,
+        const PyReplicateConfig &config = PyReplicateConfig{}) {
         if (!is_client_initialized()) {
             LOG(ERROR) << "Client not initialized";
             return to_py_ret(ErrorCode::INVALID_PARAMS);
@@ -2203,13 +2411,16 @@ class MooncakeStorePyWrapper {
 
         int validate_result = validate_replicate_config(config);
         if (validate_result) return validate_result;
+        if (!config.HasValidBatchHints(1)) {
+            return to_py_ret(ErrorCode::INVALID_PARAMS);
+        }
 
         return upsert_tensor_impl(key, tensor, config);
     }
 
     std::vector<int> batch_upsert_pub_tensor(
         const std::vector<std::string> &keys, const py::list &tensors_list,
-        const ReplicateConfig &config = ReplicateConfig{}) {
+        const PyReplicateConfig &config = PyReplicateConfig{}) {
         if (!is_client_initialized())
             return std::vector<int>(keys.size(),
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
@@ -2225,13 +2436,18 @@ class MooncakeStorePyWrapper {
         if (validate_result)
             return std::vector<int>(keys.size(),
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
+        auto hint_error =
+            ValidatePyBatchKeyHints(config, keys.size(), "upsert");
+        if (!hint_error.empty()) {
+            return hint_error;
+        }
 
         return batch_upsert_tensor_impl(keys, tensors_list, config);
     }
 
     // --- End Upsert tensor methods ---
     int pub_tensor(const std::string &key, py::object tensor,
-                   const ReplicateConfig &config = ReplicateConfig{}) {
+                   const PyReplicateConfig &config = PyReplicateConfig{}) {
         if (!is_client_initialized()) {
             LOG(ERROR) << "Client not initialized";
             return to_py_ret(ErrorCode::INVALID_PARAMS);
@@ -2239,14 +2455,17 @@ class MooncakeStorePyWrapper {
 
         int validate_result = validate_replicate_config(config);
         if (validate_result) return validate_result;
+        if (!config.HasValidBatchHints(1)) {
+            return to_py_ret(ErrorCode::INVALID_PARAMS);
+        }
 
         return put_tensor_impl(key, tensor, config);
     }
 
-    int pub_tensor_with_tp(const std::string &key, py::object tensor,
-                           const ReplicateConfig &config = ReplicateConfig{},
-                           int tp_rank = 0, int tp_size = 1,
-                           int split_dim = 0) {
+    int pub_tensor_with_tp(
+        const std::string &key, py::object tensor,
+        const PyReplicateConfig &config = PyReplicateConfig{}, int tp_rank = 0,
+        int tp_size = 1, int split_dim = 0) {
         if (!is_client_initialized()) {
             LOG(ERROR) << "Client not initialized";
             return to_py_ret(ErrorCode::INVALID_PARAMS);
@@ -2255,7 +2474,8 @@ class MooncakeStorePyWrapper {
         int validate_result = validate_replicate_config(config);
         if (validate_result) return validate_result;
 
-        if (tp_size <= 1) return pub_tensor(key, tensor, config);
+        if (tp_size <= 0) return to_py_ret(ErrorCode::INVALID_PARAMS);
+        if (tp_size == 1) return pub_tensor(key, tensor, config);
 
         return put_tensor_with_tp_impl(key, tensor, config, tp_rank, tp_size,
                                        split_dim);
@@ -2263,7 +2483,7 @@ class MooncakeStorePyWrapper {
 
     std::vector<int> batch_pub_tensor(
         const std::vector<std::string> &keys, const py::list &tensors_list,
-        const ReplicateConfig &config = ReplicateConfig{}) {
+        const PyReplicateConfig &config = PyReplicateConfig{}) {
         if (!is_client_initialized())
             return std::vector<int>(keys.size(),
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
@@ -2279,13 +2499,17 @@ class MooncakeStorePyWrapper {
             return std::vector<int>(keys.size(),
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
         }
+        auto hint_error = ValidatePyBatchKeyHints(config, keys.size(), "put");
+        if (!hint_error.empty()) {
+            return hint_error;
+        }
 
         return batch_put_tensor_impl(keys, tensors_list, config);
     }
 
     std::vector<int> batch_pub_tensor_with_tp(
         const std::vector<std::string> &base_keys, const py::list &tensors_list,
-        const ReplicateConfig &config = ReplicateConfig{}, int tp_rank = 0,
+        const PyReplicateConfig &config = PyReplicateConfig{}, int tp_rank = 0,
         int tp_size = 1, int split_dim = 0) {
         if (tp_size <= 1)
             return batch_pub_tensor(base_keys, tensors_list, config);
@@ -2303,6 +2527,11 @@ class MooncakeStorePyWrapper {
         if (validate_result) {
             return std::vector<int>(base_keys.size(),
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
+        }
+        auto hint_error = ValidatePyBatchKeyHints(config, base_keys.size(),
+                                                  "batch_put_tensor_with_tp");
+        if (!hint_error.empty()) {
+            return hint_error;
         }
 
         return batch_put_tensor_with_tp_impl(base_keys, tensors_list, config,
@@ -2579,83 +2808,126 @@ NB_MODULE(_store, m) {
         .def_rw("physical_gpu", &PhysicalPlacement::physical_gpu)
         .def_rw("numa_node", &PhysicalPlacement::numa_node);
 
-    // Define the ReplicateConfig class
-    py::class_<ReplicateConfig>(m, "ReplicateConfig")
+    // Define KeyHints and ReplicateConfig classes
+    py::class_<KeyHints>(m, "KeyHints")
         .def(py::init<>())
-        .def_rw("replica_num", &ReplicateConfig::replica_num)
-        .def_rw("nof_replica_num", &ReplicateConfig::nof_replica_num)
-        .def_rw("dfs_replica_num", &ReplicateConfig::dfs_replica_num)
+        .def_rw("group_id", &KeyHints::group_id)
+        .def_prop_rw(
+            "session_id",
+            [](const KeyHints &h) -> std::optional<std::string> {
+                return h.session_id;
+            },
+            [](KeyHints &h,
+               std::optional<
+                   std::variant<std::string, py::bytes, py::bytearray>>
+                   id) {
+                if (!id) {
+                    h.session_id.reset();
+                    return;
+                }
+                std::visit(
+                    [&h](const auto &value) {
+                        h.session_id.emplace(value.c_str(), value.size());
+                    },
+                    *id);
+            })
+        .def_rw("residency_affinity_id", &KeyHints::residency_affinity_id)
+        .def_rw("kv_cache_kind", &KeyHints::kv_cache_kind)
+        .def_rw("preferred_hca_names", &KeyHints::preferred_hca_names);
+
+    py::class_<PyReplicateConfig>(m, "ReplicateConfig")
+        .def(py::init<>())
+        .def("__copy__",
+             [](const PyReplicateConfig &c) { return PyReplicateConfig(c); })
+        .def_rw("replica_num", &PyReplicateConfig::replica_num)
+        .def_rw("nof_replica_num", &PyReplicateConfig::nof_replica_num)
+        .def_rw("dfs_replica_num", &PyReplicateConfig::dfs_replica_num)
         .def_rw("shared_nvme_kv_replica_num",
-                &ReplicateConfig::shared_nvme_kv_replica_num)
-        .def_rw("soft_pin_action", &ReplicateConfig::soft_pin_action)
-        .def_rw("soft_pin_ttl_ms", &ReplicateConfig::soft_pin_ttl_ms)
-        .def_rw("with_hard_pin", &ReplicateConfig::with_hard_pin)
-        .def_rw("preferred_segments", &ReplicateConfig::preferred_segments)
+                &PyReplicateConfig::shared_nvme_kv_replica_num)
+        .def_rw("soft_pin_action", &PyReplicateConfig::soft_pin_action)
+        .def_rw("soft_pin_ttl_ms", &PyReplicateConfig::soft_pin_ttl_ms)
+        .def_rw("with_hard_pin", &PyReplicateConfig::with_hard_pin)
+        .def_rw("preferred_segments", &PyReplicateConfig::preferred_segments)
         .def_rw("preferred_nof_segments",
-                &ReplicateConfig::preferred_nof_segments)
-        .def_rw("preferred_segment", &ReplicateConfig::preferred_segment)
+                &PyReplicateConfig::preferred_nof_segments)
+        .def_rw("preferred_segment", &PyReplicateConfig::preferred_segment)
         .def_rw("prefer_alloc_in_same_node",
-                &ReplicateConfig::prefer_alloc_in_same_node)
-        .def_rw("data_type", &ReplicateConfig::data_type)
+                &PyReplicateConfig::prefer_alloc_in_same_node)
+        .def_rw("data_type", &PyReplicateConfig::data_type)
+        .def_prop_rw(
+            "key_hints", [](const PyReplicateConfig &c) { return c.key_hints; },
+            [](PyReplicateConfig &c,
+               std::optional<std::vector<KeyHints>> hints) {
+                c.ClearLegacyCols();
+                c.key_hints = std::move(hints);
+            })
         .def_prop_rw(
             "kv_cache_kinds",
-            [](const ReplicateConfig &config)
-                -> std::optional<std::vector<KVCacheKind>> {
-                if (!config.kv_cache_kinds) return std::nullopt;
-                return *config.kv_cache_kinds;
+            [](const PyReplicateConfig &config) {
+                return config.GetCol(PyReplicateConfig::HintCol::kKvCacheKind,
+                                     &KeyHints::kv_cache_kind);
             },
-            [](ReplicateConfig &config,
+            [](PyReplicateConfig &config,
                std::optional<std::vector<KVCacheKind>> kinds) {
-                config.kv_cache_kinds.reset();
-                if (kinds) config.kv_cache_kinds = std::move(*kinds);
+                config.SetCol(PyReplicateConfig::HintCol::kKvCacheKind,
+                              &KeyHints::kv_cache_kind, std::move(kinds));
             })
-        .def_rw("group_ids", &ReplicateConfig::group_ids)
+        .def_prop_rw(
+            "group_ids",
+            [](const PyReplicateConfig &config) {
+                return config.GetCol(PyReplicateConfig::HintCol::kGroupId,
+                                     &KeyHints::group_id);
+            },
+            [](PyReplicateConfig &config,
+               std::optional<std::vector<std::string>> ids) {
+                config.SetCol(PyReplicateConfig::HintCol::kGroupId,
+                              &KeyHints::group_id, std::move(ids));
+            })
         .def_prop_rw(
             "requester_self_id",
-            [](const ReplicateConfig &c) {
+            [](const PyReplicateConfig &c) {
                 return c.requester_self_id ? *c.requester_self_id
                                            : std::string{};
             },
-            [](ReplicateConfig &c, const std::string &id) {
+            [](PyReplicateConfig &c, const std::string &id) {
                 c.requester_self_id.reset();
                 if (!id.empty()) c.requester_self_id = id;
             })
         .def_prop_rw(
             "fabric_domain",
-            [](const ReplicateConfig &c) {
+            [](const PyReplicateConfig &c) {
                 return c.fabric_domain ? *c.fabric_domain : std::string{};
             },
-            [](ReplicateConfig &c, const std::string &id) {
+            [](PyReplicateConfig &c, const std::string &id) {
                 c.fabric_domain.reset();
                 if (!id.empty()) c.fabric_domain = id;
             })
         .def_prop_rw(
             "requester_placement",
-            [](const ReplicateConfig &c) -> std::optional<PhysicalPlacement> {
+            [](const PyReplicateConfig &c) -> std::optional<PhysicalPlacement> {
                 if (!c.requester_placement) return std::nullopt;
                 return *c.requester_placement;
             },
-            [](ReplicateConfig &c, std::optional<PhysicalPlacement> p) {
+            [](PyReplicateConfig &c, std::optional<PhysicalPlacement> p) {
                 c.requester_placement.reset();
                 if (p) c.requester_placement = std::move(*p);
             })
         .def_prop_rw(
             "session_ids",
-            [](const ReplicateConfig &config)
-                -> std::optional<std::vector<std::string>> {
-                if (!config.session_ids) return std::nullopt;
-                return *config.session_ids;
+            [](const PyReplicateConfig &config) {
+                return config.GetCol(PyReplicateConfig::HintCol::kSessionId,
+                                     &KeyHints::session_id);
             },
-            [](ReplicateConfig &config,
+            [](PyReplicateConfig &config,
                std::optional<std::vector<
                    std::variant<std::string, py::bytes, py::bytearray>>>
                    ids) {
                 if (!ids) {
-                    config.session_ids.reset();
+                    config.SetCol(PyReplicateConfig::HintCol::kSessionId,
+                                  &KeyHints::session_id,
+                                  std::optional<std::vector<std::string>>{});
                     return;
                 }
-                // Keep the old binding's raw bytes support. The store
-                // validates UTF-8 when the IDs are used in a write.
                 std::vector<std::string> session_ids;
                 session_ids.reserve(ids->size());
                 for (const auto &id : *ids) {
@@ -2666,41 +2938,46 @@ NB_MODULE(_store, m) {
                         },
                         id);
                 }
-                config.session_ids = std::move(session_ids);
+                config.SetCol(PyReplicateConfig::HintCol::kSessionId,
+                              &KeyHints::session_id,
+                              std::optional<std::vector<std::string>>(
+                                  std::move(session_ids)));
             })
         .def_prop_rw(
             "residency_affinity_ids",
-            [](const ReplicateConfig &config)
-                -> std::optional<std::vector<std::string>> {
-                if (!config.residency_affinity_ids) return std::nullopt;
-                return *config.residency_affinity_ids;
+            [](const PyReplicateConfig &config) {
+                return config.GetCol(
+                    PyReplicateConfig::HintCol::kResidencyAffinityId,
+                    &KeyHints::residency_affinity_id);
             },
-            [](ReplicateConfig &config,
+            [](PyReplicateConfig &config,
                std::optional<std::vector<std::string>> ids) {
-                config.residency_affinity_ids.reset();
-                if (ids) config.residency_affinity_ids = std::move(*ids);
+                config.SetCol(PyReplicateConfig::HintCol::kResidencyAffinityId,
+                              &KeyHints::residency_affinity_id, std::move(ids));
             })
         .def_prop_rw(
             "preferred_hca_names",
-            [](const ReplicateConfig &config)
+            [](const PyReplicateConfig &config)
                 -> std::optional<std::vector<std::string>> {
                 return config.preferred_hca_names;
             },
-            [](ReplicateConfig &config,
+            [](PyReplicateConfig &config,
                std::optional<std::vector<std::string>> value) {
                 config.preferred_hca_names = std::move(value);
             })
         .def_prop_rw(
             "per_key_preferred_hca_names",
-            [](const ReplicateConfig &config)
-                -> std::optional<std::vector<std::vector<std::string>>> {
-                return config.per_key_preferred_hca_names;
+            [](const PyReplicateConfig &config) {
+                return config.GetCol(
+                    PyReplicateConfig::HintCol::kPreferredHcaNames,
+                    &KeyHints::preferred_hca_names);
             },
-            [](ReplicateConfig &config,
+            [](PyReplicateConfig &config,
                std::optional<std::vector<std::vector<std::string>>> value) {
-                config.per_key_preferred_hca_names = std::move(value);
+                config.SetCol(PyReplicateConfig::HintCol::kPreferredHcaNames,
+                              &KeyHints::preferred_hca_names, std::move(value));
             })
-        .def("__str__", [](const ReplicateConfig &config) {
+        .def("__str__", [](const PyReplicateConfig &config) {
             std::ostringstream oss;
             oss << config;
             return oss.str();
@@ -3345,16 +3622,16 @@ NB_MODULE(_store, m) {
              "If the provided key is not found in the safetensor file, the "
              "first tensor in the file is used and a warning is logged.")
         .def("pub_tensor", &MooncakeStorePyWrapper::pub_tensor, py::arg("key"),
-             py::arg("tensor"), py::arg("config") = ReplicateConfig{},
+             py::arg("tensor"), py::arg("config") = PyReplicateConfig{},
              "Publish a PyTorch tensor with configurable replication settings")
         .def("batch_pub_tensor", &MooncakeStorePyWrapper::batch_pub_tensor,
              py::arg("keys"), py::arg("tensors_list"),
-             py::arg("config") = ReplicateConfig{},
+             py::arg("config") = PyReplicateConfig{},
              "Publish a batch of PyTorch tensors into the store with "
              "configurable replication settings")
         .def("pub_tensor_with_tp", &MooncakeStorePyWrapper::pub_tensor_with_tp,
              py::arg("key"), py::arg("tensor"),
-             py::arg("config") = ReplicateConfig{}, py::arg("tp_rank") = 0,
+             py::arg("config") = PyReplicateConfig{}, py::arg("tp_rank") = 0,
              py::arg("tp_size") = 1, py::arg("split_dim") = 0,
              "Publish a PyTorch tensor into the store with configurable "
              "replication settings, split into shards for "
@@ -3364,7 +3641,7 @@ NB_MODULE(_store, m) {
         .def("batch_pub_tensor_with_tp",
              &MooncakeStorePyWrapper::batch_pub_tensor_with_tp,
              py::arg("base_keys"), py::arg("tensors_list"),
-             py::arg("config") = ReplicateConfig{}, py::arg("tp_rank") = 0,
+             py::arg("config") = PyReplicateConfig{}, py::arg("tp_rank") = 0,
              py::arg("tp_size") = 1, py::arg("split_dim") = 0,
              "Publish a batch of PyTorch tensors into the store with "
              "configurable replication settings, splitting each "
@@ -3451,20 +3728,23 @@ NB_MODULE(_store, m) {
              "update)")
         .def("upsert_pub_tensor", &MooncakeStorePyWrapper::upsert_pub_tensor,
              py::arg("key"), py::arg("tensor"),
-             py::arg("config") = ReplicateConfig{},
+             py::arg("config") = PyReplicateConfig{},
              "Upsert a PyTorch tensor with configurable replication settings")
         .def("batch_upsert_pub_tensor",
              &MooncakeStorePyWrapper::batch_upsert_pub_tensor, py::arg("keys"),
-             py::arg("tensors_list"), py::arg("config") = ReplicateConfig{},
+             py::arg("tensors_list"), py::arg("config") = PyReplicateConfig{},
              "Batch upsert PyTorch tensors with configurable replication "
              "settings")
         .def(
             "upsert_from",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                uintptr_t buffer_ptr, size_t size,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                if (!config.HasValidBatchHints(1)) {
                     return to_py_ret(ErrorCode::INVALID_PARAMS);
                 }
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
@@ -3472,7 +3752,7 @@ NB_MODULE(_store, m) {
                 return self.store_->upsert_from(key, buffer, size, config);
             },
             py::arg("key"), py::arg("buffer_ptr"), py::arg("size"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = PyReplicateConfig{},
             "Upsert object data directly from a pre-allocated buffer")
         .def(
             "batch_upsert_from",
@@ -3480,9 +3760,13 @@ NB_MODULE(_store, m) {
                const std::vector<std::string> &keys,
                const std::vector<uintptr_t> &buffer_ptrs,
                const std::vector<size_t> &sizes,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
+                if (!config.HasValidBatchHints(keys.size())) {
                     return std::vector<int>(
                         keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
                 }
@@ -3496,16 +3780,19 @@ NB_MODULE(_store, m) {
                                                       config);
             },
             py::arg("keys"), py::arg("buffer_ptrs"), py::arg("sizes"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = PyReplicateConfig{},
             "Upsert object data directly from pre-allocated buffers for "
             "multiple keys")
         .def(
             "upsert",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                py::handle buf,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                if (!config.HasValidBatchHints(1)) {
                     return to_py_ret(ErrorCode::INVALID_PARAMS);
                 }
                 PythonBuffer buffer(buf);
@@ -3515,15 +3802,18 @@ NB_MODULE(_store, m) {
                 return self.store_->upsert(key, value, config);
             },
             py::arg("key"), py::arg("value"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = PyReplicateConfig{},
             "Upsert raw bytes into the store (insert or update)")
         .def(
             "upsert_parts",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                py::args parts,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                if (!config.HasValidBatchHints(1)) {
                     return to_py_ret(ErrorCode::INVALID_PARAMS);
                 }
                 std::vector<PythonBuffer> infos;
@@ -3545,16 +3835,19 @@ NB_MODULE(_store, m) {
                 return self.store_->upsert_parts(key, spans, config);
             },
             py::arg("key"), py::arg("parts"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = PyReplicateConfig{},
             "Upsert multiple byte parts as a single object (insert or update)")
         .def(
             "upsert_batch",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
                const std::vector<py::object> &buffers,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                if (!config.HasValidBatchHints(keys.size())) {
                     return to_py_ret(ErrorCode::INVALID_PARAMS);
                 }
                 std::vector<PythonBuffer> infos;
@@ -3572,7 +3865,7 @@ NB_MODULE(_store, m) {
                 return self.store_->upsert_batch(keys, spans, config);
             },
             py::arg("keys"), py::arg("values"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = PyReplicateConfig{},
             "Batch upsert raw bytes for multiple keys (insert or update)")
         .def(
             "register_buffer",
@@ -3711,9 +4004,12 @@ NB_MODULE(_store, m) {
             "put_from",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                uintptr_t buffer_ptr, size_t size,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                if (!config.HasValidBatchHints(1)) {
                     return to_py_ret(ErrorCode::INVALID_PARAMS);
                 }
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
@@ -3721,16 +4017,19 @@ NB_MODULE(_store, m) {
                 return self.store_->put_from(key, buffer, size, config);
             },
             py::arg("key"), py::arg("buffer_ptr"), py::arg("size"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = PyReplicateConfig{},
             "Put object data directly from a pre-allocated buffer")
         .def(
             "put_from_with_metadata",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                uintptr_t buffer_ptr, uintptr_t metadata_buffer_ptr, size_t size,
                size_t metadata_size,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                if (!config.HasValidBatchHints(1)) {
                     return to_py_ret(ErrorCode::INVALID_PARAMS);
                 }
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
@@ -3742,7 +4041,7 @@ NB_MODULE(_store, m) {
             },
             py::arg("key"), py::arg("buffer_ptr"),
             py::arg("metadata_buffer_ptr"), py::arg("size"),
-            py::arg("metadata_size"), py::arg("config") = ReplicateConfig{},
+            py::arg("metadata_size"), py::arg("config") = PyReplicateConfig{},
             "Put object data directly from a pre-allocated buffer with "
             "metadata")
         .def(
@@ -3751,7 +4050,11 @@ NB_MODULE(_store, m) {
                const std::vector<std::string> &keys,
                const std::vector<uintptr_t> &buffer_ptrs,
                const std::vector<size_t> &sizes,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
+                if (!config.HasValidBatchHints(keys.size())) {
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
@@ -3762,7 +4065,7 @@ NB_MODULE(_store, m) {
                                                    config);
             },
             py::arg("keys"), py::arg("buffer_ptrs"), py::arg("sizes"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = PyReplicateConfig{},
             "Put object data directly from pre-allocated buffers for "
             "multiple "
             "keys")
@@ -3770,7 +4073,10 @@ NB_MODULE(_store, m) {
             "put",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                py::handle buf,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
+                if (!config.HasValidBatchHints(1)) {
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 PythonBuffer buffer(buf);
                 const auto &info = buffer.view();
                 const auto value = contiguous_buffer_span(info);
@@ -3778,12 +4084,15 @@ NB_MODULE(_store, m) {
                 return self.store_->put(key, value, config);
             },
             py::arg("key"), py::arg("value"),
-            py::arg("config") = ReplicateConfig{})
+            py::arg("config") = PyReplicateConfig{})
         .def(
             "put_parts",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                py::args parts,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
+                if (!config.HasValidBatchHints(1)) {
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 // 1) Python buffer → span
                 std::vector<PythonBuffer> infos;
                 std::vector<std::span<const char>> spans;
@@ -3805,13 +4114,16 @@ NB_MODULE(_store, m) {
                 return self.store_->put_parts(key, spans, config);
             },
             py::arg("key"), py::arg("parts"),
-            py::arg("config") = ReplicateConfig{})
+            py::arg("config") = PyReplicateConfig{})
         .def(
             "put_batch",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
                const std::vector<py::object> &buffers,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
+                if (!config.HasValidBatchHints(keys.size())) {
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 // Convert pybuffers to spans without copying
                 std::vector<PythonBuffer> infos;
                 std::vector<std::span<const char>> spans;
@@ -3828,7 +4140,7 @@ NB_MODULE(_store, m) {
                 return self.store_->put_batch(keys, spans, config);
             },
             py::arg("keys"), py::arg("values"),
-            py::arg("config") = ReplicateConfig{})
+            py::arg("config") = PyReplicateConfig{})
         .def("get_hostname",
              [](MooncakeStorePyWrapper &self) {
                  return self.store_->get_hostname();
@@ -3839,17 +4151,21 @@ NB_MODULE(_store, m) {
                const std::vector<std::string> &keys,
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
+                }
+                if (!config.HasValidBatchHints(keys.size())) {
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
                 }
                 py::gil_scoped_release release;
                 return self.store_->batch_put_from_multi_buffers(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes, config);
             },
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = PyReplicateConfig{},
             "Put object data directly from multiple pre-allocated buffers for "
             "multiple "
             "keys")
@@ -3920,17 +4236,21 @@ NB_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
                const std::vector<size_t> &sizes,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const PyReplicateConfig &config = PyReplicateConfig{}) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
+                }
+                if (!config.HasValidBatchHints(keys.size())) {
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
                 }
                 py::gil_scoped_release release;
                 return self.store_->batch_put_session_start(keys, sizes,
                                                             config);
             },
             py::arg("keys"), py::arg("sizes"),
-            py::arg("config") = ReplicateConfig{},
+            py::arg("config") = PyReplicateConfig{},
             "Start a put session: reserve objects without transfer")
         .def(
             "batch_put_from_multi_buffer_ranges",

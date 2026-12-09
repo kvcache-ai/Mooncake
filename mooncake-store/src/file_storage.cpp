@@ -287,23 +287,16 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
     {
         MutexLocker locker(&offloading_mutex_);
         enable_offloading_ = enable_offloading_result.value();
+        std::optional<int64_t> ssd_capacity =
+            config_.total_size_limit > 0
+                ? std::optional<int64_t>(config_.total_size_limit)
+                : std::nullopt;
         auto mount_file_storage_result =
-            client_->MountLocalDiskSegment(enable_offloading_);
+            client_->MountLocalDiskSegment(enable_offloading_, ssd_capacity);
         if (!mount_file_storage_result) {
             LOG(ERROR) << "Failed to mount file storage: "
                        << mount_file_storage_result.error();
             return mount_file_storage_result;
-        }
-    }
-    // Report configured SSD capacity to Master so it can populate
-    // file_total_capacity_ (the denominator in "SSD Storage: X / Y").
-    // Called once at init; old Masters that lack this RPC will log an error
-    // but FileStorage continues normally.
-    if (config_.total_size_limit > 0) {
-        auto cap_result = client_->ReportSsdCapacity(config_.total_size_limit);
-        if (!cap_result) {
-            LOG(WARNING) << "ReportSsdCapacity failed (old Master?): "
-                         << cap_result.error();
         }
     }
 
@@ -1329,22 +1322,13 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                 // or the retried heartbeat below is lost.
                 segment_lost_epoch_.fetch_add(1);
                 reclaim_dead_keys_.clear();
-                auto remount_result =
-                    client_->MountLocalDiskSegment(enable_offloading_);
+                std::optional<int64_t> ssd_capacity =
+                    config_.total_size_limit > 0
+                        ? std::optional<int64_t>(config_.total_size_limit)
+                        : std::nullopt;
+                auto remount_result = client_->MountLocalDiskSegment(
+                    enable_offloading_, ssd_capacity);
                 if (remount_result) {
-                    // Report configured SSD capacity so the Master can
-                    // restore file_total_capacity_ (the denominator in
-                    // "SSD Storage: X / Y").  This was lost on restart;
-                    // re-reporting it here avoids the 0 B display.
-                    if (config_.total_size_limit > 0) {
-                        auto cap_result = client_->ReportSsdCapacity(
-                            config_.total_size_limit);
-                        if (!cap_result) {
-                            LOG(WARNING)
-                                << "ReportSsdCapacity failed during "
-                                << "heartbeat recovery: " << cap_result.error();
-                        }
-                    }
                     heartbeat_result = fetch_offload_tasks();
                     if (!heartbeat_result) {
                         LOG(ERROR) << "Heartbeat failed after re-registration: "

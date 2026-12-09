@@ -745,8 +745,8 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     const std::string key = "snapshot-affinity-key";
     ASSERT_TRUE(primary.MountSegment(segment, client_id));
     ReplicateConfig replicate;
-    replicate.residency_affinity_ids = std::vector<std::string>{"opaque-unit"};
-    replicate.session_ids = std::vector<std::string>{"write-session"};
+    replicate.key_hints = std::vector<KeyHints>{KeyHints{
+        .session_id = "write-session", .residency_affinity_id = "opaque-unit"}};
     ASSERT_TRUE(primary.PutStart(client_id, key, tenant, 1024, replicate));
     ASSERT_TRUE(primary.PutEnd(client_id, ObjectMeta{key, 0x1234}, tenant,
                                ReplicaType::MEMORY));
@@ -965,10 +965,9 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
-    config.residency_affinity_ids =
-        std::vector<std::string>{"inflight-import-affinity"};
+    config.key_hints = std::vector<KeyHints>{
+        KeyHints{.group_id = importing->manifest.payload_group_id,
+                 .residency_affinity_id = "inflight-import-affinity"}};
     ASSERT_TRUE(primary.PutStart(client, "inflight-import-payload",
                                  TenantId::Default(), 1024, config));
     const auto now_ms = [] {
@@ -1071,18 +1070,16 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     ReplicateConfig replicate;
     replicate.replica_num = 1;
     replicate.with_hard_pin = true;
-    replicate.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
     uint64_t put_sequence = 3;
     for (const auto& key : {payload_key, manifest_key}) {
         replicate.data_type = key == payload_key ? ObjectDataType::WEIGHT
                                                  : ObjectDataType::METADATA;
+        KeyHints hint;
+        hint.group_id = importing->manifest.payload_group_id;
         if (key == payload_key) {
-            replicate.residency_affinity_ids =
-                std::vector<std::string>{"snapshot-weight-affinity"};
-        } else {
-            replicate.residency_affinity_ids.reset();
+            hint.residency_affinity_id = "snapshot-weight-affinity";
         }
+        replicate.key_hints = std::vector<KeyHints>{std::move(hint)};
         ASSERT_TRUE(primary.PutStart(client_id, key, TenantId::Default(),
                                      key == payload_key ? 1024 : 128,
                                      replicate));

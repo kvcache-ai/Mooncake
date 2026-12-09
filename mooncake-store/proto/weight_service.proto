@@ -1,0 +1,265 @@
+syntax = "proto3";
+
+package mooncake.master.rpc;
+
+import "common.proto";
+
+// ============================================================================
+// WeightService: managed weight revision, lease, and residency lifecycle.
+// ============================================================================
+
+enum WeightAvailabilityState {
+  WEIGHT_AVAILABILITY_IMPORTING = 0;
+  WEIGHT_AVAILABILITY_READY = 1;
+  WEIGHT_AVAILABILITY_DEGRADED = 2;
+  WEIGHT_AVAILABILITY_DELETING = 3;
+  WEIGHT_AVAILABILITY_DELETED = 4;
+}
+
+enum WeightResidencyState {
+  WEIGHT_RESIDENCY_UNKNOWN = 0;
+  WEIGHT_RESIDENCY_HOT = 1;
+  WEIGHT_RESIDENCY_COLD = 2;
+  WEIGHT_RESIDENCY_MIXED = 3;
+  WEIGHT_RESIDENCY_ABSENT = 4;
+}
+
+enum WeightMigrationMode {
+  WEIGHT_MIGRATION_PINNED = 0;
+  WEIGHT_MIGRATION_MANUAL = 1;
+  WEIGHT_MIGRATION_AUTO = 2;
+}
+
+enum WeightOperationKind {
+  WEIGHT_OPERATION_MIGRATING = 0;
+  WEIGHT_OPERATION_REPAIRING = 1;
+}
+
+enum WeightManagementError {
+  WEIGHT_ERROR_OK = 0;
+  WEIGHT_ERROR_INVALID_ARGUMENT = 1;
+  WEIGHT_ERROR_NOT_FOUND = 2;
+  WEIGHT_ERROR_CONFLICT = 3;
+  WEIGHT_ERROR_STALE_GENERATION = 4;
+  WEIGHT_ERROR_NOT_READY = 5;
+  WEIGHT_ERROR_BUSY = 6;
+  WEIGHT_ERROR_LEASE_EXPIRED = 7;
+  WEIGHT_ERROR_GENERATION_EXHAUSTED = 8;
+  WEIGHT_ERROR_DURABILITY_FAILED = 9;
+  WEIGHT_ERROR_POLICY_UNSATISFIABLE = 10;
+}
+
+message WeightRevisionIdentity {
+  string tenant_id = 1;
+  string name_space = 2;
+  string resource_id = 3;
+  string revision = 4;
+  uint64 weight_generation = 5;
+}
+
+// Optimistic concurrency target shared by all CAS weight mutations.
+message WeightRevisionFence {
+  WeightRevisionIdentity identity = 1;
+  uint64 expected_metadata_generation = 2;
+}
+
+message WeightManifestReference {
+  string manifest_key = 1;
+  string manifest_sha256 = 2;
+  string payload_group_id = 3;
+  string payload_keys_sha256 = 4;
+  uint64 payload_count = 5;
+  uint64 logical_bytes = 6;
+}
+
+message WeightStoragePolicy {
+  WeightResidencyState preferred_residency = 1;
+  double mixed_hot_ratio = 2;
+  WeightMigrationMode migration_mode = 3;
+}
+
+message WeightAffinityMappingEntry {
+  string key = 1;
+  uint64 size = 2;
+  string affinity_id = 3;
+}
+
+message WeightAffinitySummary {
+  uint64 affinity_count = 1;
+  string affinity_digest = 2;
+}
+
+message WeightRevisionStatus {
+  WeightAvailabilityState availability = 1;
+  WeightResidencyState residency = 2;
+  optional uint64 operation_id = 3;
+  double observed_hot_ratio = 4;
+}
+
+message WeightRevisionMetadata {
+  WeightRevisionIdentity identity = 1;
+  WeightManifestReference manifest = 2;
+  WeightStoragePolicy policy = 3;
+  WeightRevisionStatus status = 4;
+  WeightAffinitySummary affinity_summary = 5;
+  uint64 metadata_generation = 6;
+  TimestampPair timestamps = 7;
+  repeated WeightAffinityMappingEntry import_layout = 8;
+}
+
+message WeightRevisionLease {
+  uint64 lease_id = 1;
+  WeightRevisionIdentity identity = 2;
+  string holder = 3;
+  uint64 expires_at_ms = 4;
+  uint64 fenced_metadata_generation = 5;
+}
+
+message WeightResidencyTarget {
+  WeightResidencyState residency = 1;
+  optional double hot_ratio = 2;
+}
+
+message WeightOperationProgress {
+  uint64 processed_units = 1;
+  uint64 total_units = 2;
+  uint64 processed_bytes = 3;
+  uint64 total_bytes = 4;
+  string cursor = 5;
+}
+
+message WeightResidencyOperation {
+  uint64 operation_id = 1;
+  WeightRevisionIdentity identity = 2;
+  WeightOperationKind kind = 3;
+  WeightResidencyTarget target = 4;
+  uint64 fenced_metadata_generation = 5;
+  TimestampPair timestamps = 6;
+  WeightOperationProgress progress = 7;
+  string message = 8;
+}
+
+message WeightRevisionView {
+  WeightRevisionMetadata metadata = 1;
+  uint64 active_lease_count = 2;
+  optional uint64 nearest_lease_expiry_ms = 3;
+}
+
+message BeginWeightImportRequest {
+  string tenant_id = 1;
+  WeightRevisionIdentity identity = 2;
+  string payload_group_id = 3;
+  uint64 expected_payload_count = 4;
+  uint64 expected_logical_bytes = 5;
+  optional WeightStoragePolicy policy = 6;
+  WeightAffinitySummary affinity_summary = 7;
+  repeated WeightAffinityMappingEntry payload_layout = 8;
+}
+
+// Finalizes a weight import: commits when abort == false (requires manifest),
+// or aborts when abort == true.
+message FinishWeightImportRequest {
+  string tenant_id = 1;
+  WeightRevisionFence target = 2;
+  bool abort = 3;
+  optional WeightManifestReference manifest = 4;
+}
+
+message GetWeightRevisionRequest {
+  string tenant_id = 1;
+  WeightRevisionIdentity identity = 2;
+}
+
+message ListWeightRevisionsRequest {
+  string tenant_id = 1;
+  string name_space = 2;
+  string resource_id = 3;
+  PageRequest page = 4;
+}
+
+message UpdateWeightPolicyRequest {
+  string tenant_id = 1;
+  WeightRevisionFence target = 2;
+  WeightStoragePolicy policy = 3;
+}
+
+message AcquireWeightRevisionLeaseRequest {
+  string tenant_id = 1;
+  WeightRevisionFence target = 2;
+  string holder = 3;
+  uint64 ttl_ms = 4;
+}
+
+// Renews a lease when release == false (using ttl_ms), or releases it when
+// release == true.
+message UpdateWeightRevisionLeaseRequest {
+  string tenant_id = 1;
+  uint64 lease_id = 2;
+  bool release = 3;
+  uint64 ttl_ms = 4;
+}
+
+message StartWeightResidencyOperationRequest {
+  string tenant_id = 1;
+  WeightRevisionFence target = 2;
+  WeightResidencyTarget desired = 3;
+}
+
+message QueryWeightOperationRequest {
+  string tenant_id = 1;
+  uint64 operation_id = 2;
+}
+
+message DeleteWeightRevisionRequest {
+  string tenant_id = 1;
+  WeightRevisionFence target = 2;
+}
+
+message WeightRevisionMetadataResponse {
+  WeightManagementError weight_error = 1;
+  WeightRevisionMetadata value = 2;
+}
+
+message WeightRevisionViewResponse {
+  WeightManagementError weight_error = 1;
+  WeightRevisionView value = 2;
+}
+
+message ListWeightRevisionsResponse {
+  WeightManagementError weight_error = 1;
+  repeated WeightRevisionView revisions = 2;
+  string next_page_token = 3;
+}
+
+message WeightRevisionLeaseResponse {
+  WeightManagementError weight_error = 1;
+  optional WeightRevisionLease value = 2;
+}
+
+message WeightResidencyOperationResponse {
+  WeightManagementError weight_error = 1;
+  WeightResidencyOperation value = 2;
+}
+
+service WeightService {
+  rpc BeginWeightImport(BeginWeightImportRequest)
+      returns (WeightRevisionMetadataResponse);
+  rpc FinishWeightImport(FinishWeightImportRequest)
+      returns (WeightRevisionMetadataResponse);
+  rpc GetWeightRevision(GetWeightRevisionRequest)
+      returns (WeightRevisionViewResponse);
+  rpc ListWeightRevisions(ListWeightRevisionsRequest)
+      returns (ListWeightRevisionsResponse);
+  rpc UpdateWeightPolicy(UpdateWeightPolicyRequest)
+      returns (WeightRevisionMetadataResponse);
+  rpc AcquireWeightRevisionLease(AcquireWeightRevisionLeaseRequest)
+      returns (WeightRevisionLeaseResponse);
+  rpc UpdateWeightRevisionLease(UpdateWeightRevisionLeaseRequest)
+      returns (WeightRevisionLeaseResponse);
+  rpc StartWeightResidencyOperation(StartWeightResidencyOperationRequest)
+      returns (WeightResidencyOperationResponse);
+  rpc QueryWeightOperation(QueryWeightOperationRequest)
+      returns (WeightResidencyOperationResponse);
+  rpc DeleteWeightRevision(DeleteWeightRevisionRequest)
+      returns (WeightRevisionMetadataResponse);
+}

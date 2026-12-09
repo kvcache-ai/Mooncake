@@ -9,7 +9,6 @@
 #include <string>
 #include <thread>  // For std::thread
 #include <utility>
-#include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include <ylt/easylog/record.hpp>
 
 #include "allocator_status.h"
@@ -22,15 +21,11 @@
 #include "master_admin_service.h"
 #include "master_config.h"
 #include "master_metric_manager.h"
+#include "master_rpc_server.h"
 #include "rpc_service.h"
-#include "rpc_worker_pool.h"
 #include "shutdown_request.h"
 #include "types.h"
 #include "version.h"
-
-using namespace coro_rpc;
-using namespace async_simple;
-using namespace async_simple::coro;
 
 // Only the bootstrap config-file meta-flag lives in gflags; every Master
 // runtime option is declared once in config/master_config_spec.cpp.
@@ -215,15 +210,9 @@ int main(int argc, char* argv[]) {
     } else {
         // version is not used in non-HA mode, just pass a dummy value
         mooncake::ViewVersionId version = 0;
-        coro_rpc::coro_rpc_server server(
-            master_config.rpc.thread_num, master_config.rpc.port,
-            master_config.rpc.address,
-            std::chrono::seconds(master_config.rpc.conn_timeout_seconds),
-            master_config.rpc.enable_tcp_no_delay);
         if (master_config.rpc.protocol.use_rdma) {
-#ifdef YLT_ENABLE_IBV
-            server.init_ibv();
-#endif
+            LOG(WARNING)
+                << "RDMA Master RPC is not supported by brpc-fast; using TCP";
         }
         auto wrapped_master_service =
             std::make_shared<mooncake::WrappedMasterService>(
@@ -248,12 +237,23 @@ int main(int argc, char* argv[]) {
         wrapped_master_service->MarkReadyForServing();
         wrapped_master_service->ActivateServing();
 
-        // Declared after the service so that it drains before the service
-        // is destroyed.
-        mooncake::RpcWorkerPool worker_pool(
-            master_config.rpc.handler_worker_thread_num);
-        mooncake::RegisterRpcService(server, *wrapped_master_service,
-                                     &worker_pool);
+        mooncake::MasterRpcServer server;
+        if (!server.RegisterService(*wrapped_master_service)) {
+            LOG(ERROR) << "Failed to register master RPC services";
+            return 1;
+        }
+        mooncake::MasterRpcServer::Options rpc_opts;
+        rpc_opts.address = master_config.rpc.address;
+        rpc_opts.port = master_config.rpc.port;
+        rpc_opts.num_threads = static_cast<int>(
+            std::max(master_config.rpc.thread_num,
+                     master_config.rpc.handler_worker_thread_num));
+        rpc_opts.idle_timeout_seconds =
+            static_cast<int>(master_config.rpc.conn_timeout_seconds);
+        if (!server.Start(rpc_opts)) {
+            LOG(ERROR) << "Failed to start master RPC server";
+            return 1;
+        }
 
         static std::atomic<bool> shutdown_requested{false};
         auto signal_handler = [](int /* signum */) {
@@ -262,24 +262,21 @@ int main(int argc, char* argv[]) {
         std::signal(SIGINT, signal_handler);
         std::signal(SIGTERM, signal_handler);
 
-        int server_result = 0;
-        std::atomic<bool> server_done{false};
-        std::thread server_thread([&server, &server_result, &server_done]() {
-            server_result = server.start();
-            server_done.store(true);
+        std::thread signal_watcher([&server]() {
+            while (!shutdown_requested.load(std::memory_order_acquire) &&
+                   server.is_running()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (shutdown_requested.load(std::memory_order_acquire)) {
+                server.RequestStop();
+            }
         });
 
-        while (!shutdown_requested.load() && !server_done.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
+        server.Join();
+        shutdown_requested.store(true, std::memory_order_release);
+        signal_watcher.join();
 
-        server.stop();
-        server_thread.join();
-
-        if (shutdown_requested.load()) {
-            LOG(INFO) << "Shutdown signal received, exiting gracefully";
-            return 0;
-        }
-        return server_result;
+        LOG(INFO) << "Shutdown signal received, exiting gracefully";
+        return 0;
     }
 }

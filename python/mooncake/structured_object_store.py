@@ -6909,6 +6909,7 @@ def _call_write_with_optional_config(fn: Any, *args: Any, config: Any = None) ->
 
 _WRITE_CONFIG_COPY_FIELDS = (
     "data_type",
+    "key_hints",
     "kv_cache_kinds",
     "dfs_replica_num",
     "shared_nvme_kv_replica_num",
@@ -7008,6 +7009,8 @@ def _copy_write_config(config: Any) -> Any:
         try:
             value = getattr(config, name)
         except Exception:
+            continue
+        if name == "key_hints" and value is None:
             continue
         if isinstance(value, list):
             value = list(value)

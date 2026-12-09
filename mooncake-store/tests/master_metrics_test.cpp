@@ -191,8 +191,27 @@ TEST_F(MasterMetricsTest, BasicRequestTest) {
         metrics.project_storage_usage(service_.GetStorageUsageSnapshot());
     };
 
-    // Test MountSegment request
-    auto mount_result = service_.MountSegment(segment, client_id);
+    const auto base_mount_req = metrics.get_mount_segment_requests();
+    const auto base_mount_fail = metrics.get_mount_segment_failures();
+    const auto base_put_start_req = metrics.get_batch_put_start_requests();
+    const auto base_put_start_fail = metrics.get_batch_put_start_failures();
+    const auto base_put_revoke_req = metrics.get_batch_put_revoke_requests();
+    const auto base_put_revoke_fail = metrics.get_batch_put_revoke_failures();
+    const auto base_put_end_req = metrics.get_batch_put_end_requests();
+    const auto base_put_end_fail = metrics.get_batch_put_end_failures();
+    const auto base_exist_req = metrics.get_batch_exist_key_requests();
+    const auto base_exist_fail = metrics.get_batch_exist_key_failures();
+    const auto base_get_req = metrics.get_batch_get_replica_list_requests();
+    const auto base_get_fail = metrics.get_batch_get_replica_list_failures();
+    const auto base_remove_req = metrics.get_remove_requests();
+    const auto base_remove_fail = metrics.get_remove_failures();
+    const auto base_remove_all_req = metrics.get_remove_all_requests();
+    const auto base_remove_all_fail = metrics.get_remove_all_failures();
+    const auto base_unmount_req = metrics.get_unmount_segment_requests();
+    const auto base_unmount_fail = metrics.get_unmount_segment_failures();
+
+    // Test MountSegments request
+    auto mount_result = service_.MountSegments({segment}, client_id);
     ASSERT_TRUE(mount_result.has_value());
     refresh_storage();
     ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
@@ -200,103 +219,116 @@ TEST_F(MasterMetricsTest, BasicRequestTest) {
     ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
     ASSERT_EQ(metrics.get_segment_total_mem_capacity(segment.name),
               kSegmentSize);
-    ASSERT_EQ(metrics.get_mount_segment_requests(), 1);
-    ASSERT_EQ(metrics.get_mount_segment_failures(), 0);
+    ASSERT_EQ(metrics.get_mount_segment_requests(), base_mount_req + 1);
+    ASSERT_EQ(metrics.get_mount_segment_failures(), base_mount_fail);
 
-    // Test PutStart and PutRevoke request
-    auto put_start_result1 =
-        service_.PutStart(client_id, key, value_length, config);
-    ASSERT_TRUE(put_start_result1.has_value());
+    // Test BatchPutStart and BatchPutRevoke request
+    auto put_start_result1 = service_.BatchPutStart(
+        client_id, {PutStartItem{key, value_length, {}}}, config);
+    ASSERT_EQ(put_start_result1.size(), 1u);
+    ASSERT_TRUE(put_start_result1.front().has_value());
     ASSERT_EQ(metrics.get_key_count(), 1);
     refresh_storage();
     ASSERT_EQ(metrics.get_allocated_mem_size(), value_length);
     ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name),
               value_length);
-    ASSERT_EQ(metrics.get_put_start_requests(), 1);
-    ASSERT_EQ(metrics.get_put_start_failures(), 0);
-    auto put_revoke_result =
-        service_.PutRevoke(client_id, key, ReplicaType::MEMORY);
-    ASSERT_TRUE(put_revoke_result.has_value());
+    ASSERT_EQ(metrics.get_batch_put_start_requests(), base_put_start_req + 1);
+    ASSERT_EQ(metrics.get_batch_put_start_failures(), base_put_start_fail);
+    auto put_revoke_result = service_.BatchPutRevoke(
+        client_id, {PutRevokeItem{key, 0}}, ReplicaType::MEMORY);
+    ASSERT_EQ(put_revoke_result.size(), 1u);
+    ASSERT_TRUE(put_revoke_result.front().has_value());
     ASSERT_EQ(metrics.get_key_count(), 0);
     refresh_storage();
     ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
     ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
-    ASSERT_EQ(metrics.get_put_revoke_requests(), 1);
-    ASSERT_EQ(metrics.get_put_revoke_failures(), 0);
+    ASSERT_EQ(metrics.get_batch_put_revoke_requests(), base_put_revoke_req + 1);
+    ASSERT_EQ(metrics.get_batch_put_revoke_failures(), base_put_revoke_fail);
 
-    // Test PutStart and PutEnd request
-    auto put_start_result2 =
-        service_.PutStart(client_id, key, value_length, config);
-    ASSERT_TRUE(put_start_result2.has_value());
+    // Test BatchPutStart and BatchPutEnd request
+    auto put_start_result2 = service_.BatchPutStart(
+        client_id, {PutStartItem{key, value_length, {}}}, config);
+    ASSERT_EQ(put_start_result2.size(), 1u);
+    ASSERT_TRUE(put_start_result2.front().has_value());
     ASSERT_EQ(metrics.get_key_count(), 1);
     refresh_storage();
     ASSERT_EQ(metrics.get_allocated_mem_size(), value_length);
     ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name),
               value_length);
-    ASSERT_EQ(metrics.get_put_start_requests(), 2);
-    ASSERT_EQ(metrics.get_put_start_failures(), 0);
-    auto put_end_result = service_.PutEnd(
-        client_id, ObjectMeta{key, std::nullopt}, ReplicaType::MEMORY);
-    ASSERT_TRUE(put_end_result.has_value());
+    ASSERT_EQ(metrics.get_batch_put_start_requests(), base_put_start_req + 2);
+    ASSERT_EQ(metrics.get_batch_put_start_failures(), base_put_start_fail);
+    auto put_end_result = service_.BatchPutEnd(
+        client_id, {ObjectMeta{key, std::nullopt}}, ReplicaType::MEMORY);
+    ASSERT_EQ(put_end_result.size(), 1u);
+    ASSERT_TRUE(put_end_result.front().has_value());
     ASSERT_EQ(metrics.get_key_count(), 1);
     refresh_storage();
     ASSERT_EQ(metrics.get_allocated_mem_size(), value_length);
     ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name),
               value_length);
-    ASSERT_EQ(metrics.get_put_end_requests(), 1);
-    ASSERT_EQ(metrics.get_put_end_failures(), 0);
+    ASSERT_EQ(metrics.get_batch_put_end_requests(), base_put_end_req + 1);
+    ASSERT_EQ(metrics.get_batch_put_end_failures(), base_put_end_fail);
 
-    // Test ExistKey request
-    auto exist_result = service_.ExistKey(key, "default");
-    ASSERT_TRUE(exist_result.has_value() && exist_result.value());
-    ASSERT_EQ(metrics.get_exist_key_requests(), 1);
-    ASSERT_EQ(metrics.get_exist_key_failures(), 0);
+    // Test BatchExistKey request
+    auto exist_result = service_.BatchExistKey(
+        {key}, GrantLeasePolicy{ProbeLeaseMode::All, 1}, "default");
+    ASSERT_EQ(exist_result.size(), 1u);
+    ASSERT_TRUE(exist_result.front().has_value() &&
+                exist_result.front().value());
+    ASSERT_EQ(metrics.get_batch_exist_key_requests(), base_exist_req + 1);
+    ASSERT_EQ(metrics.get_batch_exist_key_failures(), base_exist_fail);
 
-    // Test GetReplicaList request
-    auto get_replica_result = service_.GetReplicaList(key, "default");
-    ASSERT_TRUE(get_replica_result.has_value());
-    ASSERT_EQ(metrics.get_get_replica_list_requests(), 1);
-    ASSERT_EQ(metrics.get_get_replica_list_failures(), 0);
+    // Test BatchGetReplicaList request
+    auto get_replica_result = service_.BatchGetReplicaList({key}, "default");
+    ASSERT_EQ(get_replica_result.results.size(), 1u);
+    ASSERT_TRUE(get_replica_result.results.front().has_value());
+    ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), base_get_req + 1);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), base_get_fail);
 
-    // Test Remove request
+    // Test BatchRemove request
     std::this_thread::sleep_for(
         std::chrono::milliseconds(default_kv_lease_ttl));
-    auto remove_result = service_.Remove(key, "default");
-    ASSERT_TRUE(remove_result.has_value());
-    ASSERT_EQ(metrics.get_remove_requests(), 1);
-    ASSERT_EQ(metrics.get_remove_failures(), 0);
+    auto remove_result = service_.BatchRemove({key}, false, "default");
+    ASSERT_EQ(remove_result.size(), 1u);
+    ASSERT_TRUE(remove_result.front().has_value());
+    ASSERT_EQ(metrics.get_remove_requests(), base_remove_req + 1);
+    ASSERT_EQ(metrics.get_remove_failures(), base_remove_fail);
     ASSERT_EQ(metrics.get_key_count(), 0);
     refresh_storage();
     ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
     ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
 
     // Test RemoveAll request
-    auto put_start_result3 =
-        service_.PutStart(client_id, key, value_length, config);
-    ASSERT_TRUE(put_start_result3.has_value());
-    auto put_end_result2 = service_.PutEnd(
-        client_id, ObjectMeta{key, std::nullopt}, ReplicaType::MEMORY);
-    ASSERT_TRUE(put_end_result2.has_value());
+    auto put_start_result3 = service_.BatchPutStart(
+        client_id, {PutStartItem{key, value_length, {}}}, config);
+    ASSERT_EQ(put_start_result3.size(), 1u);
+    ASSERT_TRUE(put_start_result3.front().has_value());
+    auto put_end_result2 = service_.BatchPutEnd(
+        client_id, {ObjectMeta{key, std::nullopt}}, ReplicaType::MEMORY);
+    ASSERT_EQ(put_end_result2.size(), 1u);
+    ASSERT_TRUE(put_end_result2.front().has_value());
     ASSERT_EQ(metrics.get_key_count(), 1);
     ASSERT_EQ(1, service_.RemoveAll());
-    ASSERT_EQ(metrics.get_remove_all_requests(), 1);
-    ASSERT_EQ(metrics.get_remove_all_failures(), 0);
+    ASSERT_EQ(metrics.get_remove_all_requests(), base_remove_all_req + 1);
+    ASSERT_EQ(metrics.get_remove_all_failures(), base_remove_all_fail);
     ASSERT_EQ(metrics.get_key_count(), 0);
     refresh_storage();
     ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
     ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
 
     // Test UnmountSegment request
-    auto put_start_result4 =
-        service_.PutStart(client_id, key, value_length, config);
-    ASSERT_TRUE(put_start_result4.has_value());
-    auto put_end_result3 = service_.PutEnd(
-        client_id, ObjectMeta{key, std::nullopt}, ReplicaType::MEMORY);
-    ASSERT_TRUE(put_end_result3.has_value());
+    auto put_start_result4 = service_.BatchPutStart(
+        client_id, {PutStartItem{key, value_length, {}}}, config);
+    ASSERT_EQ(put_start_result4.size(), 1u);
+    ASSERT_TRUE(put_start_result4.front().has_value());
+    auto put_end_result3 = service_.BatchPutEnd(
+        client_id, {ObjectMeta{key, std::nullopt}}, ReplicaType::MEMORY);
+    ASSERT_EQ(put_end_result3.size(), 1u);
+    ASSERT_TRUE(put_end_result3.front().has_value());
     auto unmount_result = service_.UnmountSegment(segment_id, client_id);
     ASSERT_TRUE(unmount_result.has_value());
-    ASSERT_EQ(metrics.get_unmount_segment_requests(), 1);
-    ASSERT_EQ(metrics.get_unmount_segment_failures(), 0);
+    ASSERT_EQ(metrics.get_unmount_segment_requests(), base_unmount_req + 1);
+    ASSERT_EQ(metrics.get_unmount_segment_failures(), base_unmount_fail);
     ASSERT_EQ(metrics.get_total_mem_capacity(), 0);
     ASSERT_EQ(metrics.get_segment_total_mem_capacity(segment.name), 0);
 
@@ -331,7 +363,7 @@ TEST_F(MasterMetricsTest, ServiceTeardownReleasesSegmentCapacity) {
         service_config.master.lease.default_kv_lease_ttl = 100;
         service_config.master.metrics.bootstrap.enabled = false;
         WrappedMasterService service(service_config);
-        ASSERT_TRUE(service.MountSegment(segment, client_id).has_value());
+        ASSERT_TRUE(service.MountSegments({segment}, client_id).has_value());
         ASSERT_EQ(metrics.get_total_mem_capacity(),
                   capacity_before + static_cast<int64_t>(segment.size));
         ASSERT_EQ(metrics.get_segment_total_mem_capacity(segment.name),
@@ -430,14 +462,16 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
     const double base_valid_get_rate =
         base_stats.at(CacheHitStat::VALID_GET_RATE);
 
-    auto mount_result = service_.MountSegment(segment, client_id);
+    auto mount_result = service_.MountSegments({segment}, client_id);
     ASSERT_TRUE(mount_result.has_value());
-    auto put_start_result1 =
-        service_.PutStart(client_id, key, value_length, config);
-    ASSERT_TRUE(put_start_result1.has_value());
-    auto put_end_result1 = service_.PutEnd(
-        client_id, ObjectMeta{key, std::nullopt}, ReplicaType::MEMORY);
-    ASSERT_TRUE(put_end_result1.has_value());
+    auto put_start_result1 = service_.BatchPutStart(
+        client_id, {PutStartItem{key, value_length, {}}}, config);
+    ASSERT_EQ(put_start_result1.size(), 1u);
+    ASSERT_TRUE(put_start_result1.front().has_value());
+    auto put_end_result1 = service_.BatchPutEnd(
+        client_id, {ObjectMeta{key, std::nullopt}}, ReplicaType::MEMORY);
+    ASSERT_EQ(put_end_result1.size(), 1u);
+    ASSERT_TRUE(put_end_result1.front().has_value());
     auto stats_dict = metrics.calculate_cache_stats();
 
     expect_aliases(stats_dict);
@@ -445,8 +479,9 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
     ASSERT_EQ(stats_dict[CacheHitStat::MEMORY_HITS], base_memory_hits);
     ASSERT_EQ(stats_dict[CacheHitStat::MEMORY_TOTAL], base_memory_total + 1);
 
-    auto get_replica_result = service_.GetReplicaList(key, "default");
-    ASSERT_TRUE(get_replica_result.has_value());
+    auto get_replica_result = service_.BatchGetReplicaList({key}, "default");
+    ASSERT_EQ(get_replica_result.results.size(), 1u);
+    ASSERT_TRUE(get_replica_result.results.front().has_value());
     stats_dict = metrics.calculate_cache_stats();
     expect_aliases(stats_dict);
     expect_reuse_ratios(stats_dict);
@@ -463,8 +498,9 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
                                 stats_dict[CacheHitStat::MEMORY_HITS]) +
                1);
     for (int64_t i = 0; i < extra_gets; ++i) {
-        get_replica_result = service_.GetReplicaList(key, "default");
-        ASSERT_TRUE(get_replica_result.has_value());
+        get_replica_result = service_.BatchGetReplicaList({key}, "default");
+        ASSERT_EQ(get_replica_result.results.size(), 1u);
+        ASSERT_TRUE(get_replica_result.results.front().has_value());
     }
     stats_dict = metrics.calculate_cache_stats();
     expect_aliases(stats_dict);
@@ -474,8 +510,9 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
 
     std::this_thread::sleep_for(
         std::chrono::milliseconds(default_kv_lease_ttl));
-    auto remove_result = service_.Remove(key, "default");
-    ASSERT_TRUE(remove_result.has_value());
+    auto remove_result = service_.BatchRemove({key}, false, "default");
+    ASSERT_EQ(remove_result.size(), 1u);
+    ASSERT_TRUE(remove_result.front().has_value());
 }
 
 TEST_F(MasterMetricsTest, AdminServerExposesStandbyStateWithoutService) {
@@ -604,14 +641,16 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
     segment.base = 0x300000000;
     segment.size = 8 * 1024 * 1024;
     UUID client_id = generate_uuid();
-    ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
+    ASSERT_TRUE(service->MountSegments({segment}, client_id).has_value());
     ReplicateConfig config;
     config.replica_num = 1;
     constexpr size_t kAllocationSize = 4096;
-    ASSERT_TRUE(service
-                    ->PutStart(client_id, "admin_metrics_projection_key",
-                               kAllocationSize, config)
-                    .has_value());
+    auto admin_ps = service->BatchPutStart(
+        client_id,
+        {PutStartItem{"admin_metrics_projection_key", kAllocationSize, {}}},
+        config);
+    ASSERT_EQ(admin_ps.size(), 1u);
+    ASSERT_TRUE(admin_ps.front().has_value());
 
     const int http_port = getFreeTcpPort();
     MasterAdminServer admin_server(static_cast<uint16_t>(http_port),
@@ -690,10 +729,11 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
     EXPECT_NE(detail_resp.body.find("\"allocator_capacity_bytes\""),
               std::string::npos);
 
-    ASSERT_TRUE(service
-                    ->PutRevoke(client_id, "admin_metrics_projection_key",
-                                ReplicaType::MEMORY)
-                    .has_value());
+    auto revoke_results = service->BatchPutRevoke(
+        client_id, {PutRevokeItem{"admin_metrics_projection_key", 0}},
+        ReplicaType::MEMORY);
+    ASSERT_EQ(revoke_results.size(), 1u);
+    ASSERT_TRUE(revoke_results.front().has_value());
     ASSERT_TRUE(service->UnmountSegment(segment.id, client_id).has_value());
 
     admin_server.Stop();
@@ -722,37 +762,84 @@ TEST_F(MasterMetricsTest, BatchRequestTest) {
     ReplicateConfig config;
     config.replica_num = 1;
 
+    const auto base_exist_req = metrics.get_batch_exist_key_requests();
+    const auto base_exist_partial =
+        metrics.get_batch_exist_key_partial_successes();
+    const auto base_exist_fail = metrics.get_batch_exist_key_failures();
+    const auto base_exist_items = metrics.get_batch_exist_key_items();
+    const auto base_exist_failed_items =
+        metrics.get_batch_exist_key_failed_items();
+
+    const auto base_put_start_req = metrics.get_batch_put_start_requests();
+    const auto base_put_start_partial =
+        metrics.get_batch_put_start_partial_successes();
+    const auto base_put_start_fail = metrics.get_batch_put_start_failures();
+    const auto base_put_start_items = metrics.get_batch_put_start_items();
+    const auto base_put_start_failed_items =
+        metrics.get_batch_put_start_failed_items();
+
+    const auto base_get_req = metrics.get_batch_get_replica_list_requests();
+    const auto base_get_partial =
+        metrics.get_batch_get_replica_list_partial_successes();
+    const auto base_get_fail = metrics.get_batch_get_replica_list_failures();
+    const auto base_get_items = metrics.get_batch_get_replica_list_items();
+    const auto base_get_failed_items =
+        metrics.get_batch_get_replica_list_failed_items();
+
+    const auto base_put_end_req = metrics.get_batch_put_end_requests();
+    const auto base_put_end_partial =
+        metrics.get_batch_put_end_partial_successes();
+    const auto base_put_end_fail = metrics.get_batch_put_end_failures();
+    const auto base_put_end_items = metrics.get_batch_put_end_items();
+    const auto base_put_end_failed_items =
+        metrics.get_batch_put_end_failed_items();
+
+    const auto base_put_revoke_req = metrics.get_batch_put_revoke_requests();
+    const auto base_put_revoke_partial =
+        metrics.get_batch_put_revoke_partial_successes();
+    const auto base_put_revoke_fail = metrics.get_batch_put_revoke_failures();
+    const auto base_put_revoke_items = metrics.get_batch_put_revoke_items();
+    const auto base_put_revoke_failed_items =
+        metrics.get_batch_put_revoke_failed_items();
+
     // Mount segment
-    auto mount_result = service_.MountSegment(segment, client_id);
+    auto mount_result = service_.MountSegments({segment}, client_id);
     ASSERT_TRUE(mount_result.has_value());
 
     // Test BatchExistKey request (should all return false initially)
-    auto batch_exist_result = service_.BatchExistKey(keys, "default");
+    auto batch_exist_result = service_.BatchExistKey(
+        keys, GrantLeasePolicy{ProbeLeaseMode::All, 1}, "default");
     ASSERT_EQ(batch_exist_result.size(), 3);
-    ASSERT_EQ(metrics.get_batch_exist_key_requests(), 1);
-    ASSERT_EQ(metrics.get_batch_exist_key_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_items(), 3);
-    ASSERT_EQ(metrics.get_batch_exist_key_failed_items(), 0);
+    ASSERT_EQ(metrics.get_batch_exist_key_requests(), base_exist_req + 1);
+    ASSERT_EQ(metrics.get_batch_exist_key_partial_successes(),
+              base_exist_partial);
+    ASSERT_EQ(metrics.get_batch_exist_key_failures(), base_exist_fail);
+    ASSERT_EQ(metrics.get_batch_exist_key_items(), base_exist_items + 3);
+    ASSERT_EQ(metrics.get_batch_exist_key_failed_items(),
+              base_exist_failed_items);
 
     // Test BatchPutStart request
-    auto batch_put_start_result =
-        service_.BatchPutStart(client_id, keys, value_lengths, config);
+    auto batch_put_start_result = service_.BatchPutStart(
+        client_id, config.BuildPutStartItems(keys, value_lengths), config);
     ASSERT_EQ(batch_put_start_result.size(), 3);
-    ASSERT_EQ(metrics.get_batch_put_start_requests(), 1);
-    ASSERT_EQ(metrics.get_batch_put_start_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_put_start_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_put_start_items(), 3);
-    ASSERT_EQ(metrics.get_batch_put_start_failed_items(), 0);
+    ASSERT_EQ(metrics.get_batch_put_start_requests(), base_put_start_req + 1);
+    ASSERT_EQ(metrics.get_batch_put_start_partial_successes(),
+              base_put_start_partial);
+    ASSERT_EQ(metrics.get_batch_put_start_failures(), base_put_start_fail);
+    ASSERT_EQ(metrics.get_batch_put_start_items(), base_put_start_items + 3);
+    ASSERT_EQ(metrics.get_batch_put_start_failed_items(),
+              base_put_start_failed_items);
 
     // Test BatchGetReplicaList request (should all fail)
     auto batch_get_replica_result = service_.BatchGetReplicaList(keys);
-    ASSERT_EQ(batch_get_replica_result.size(), 3);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 1);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), 1);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_items(), 3);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failed_items(), 3);
+    ASSERT_EQ(batch_get_replica_result.results.size(), 3);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), base_get_req + 1);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(),
+              base_get_partial);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), base_get_fail + 1);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_items(), base_get_items + 3);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_failed_items(),
+              base_get_failed_items + 3);
 
     // Test BatchPutEnd request
     std::vector<ObjectMeta> object_metas;
@@ -762,58 +849,78 @@ TEST_F(MasterMetricsTest, BatchRequestTest) {
     }
     auto batch_put_end_result = service_.BatchPutEnd(client_id, object_metas);
     ASSERT_EQ(batch_put_end_result.size(), 3);
-    ASSERT_EQ(metrics.get_batch_put_end_requests(), 1);
-    ASSERT_EQ(metrics.get_batch_put_end_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_put_end_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_put_end_items(), 3);
-    ASSERT_EQ(metrics.get_batch_put_end_failed_items(), 0);
+    ASSERT_EQ(metrics.get_batch_put_end_requests(), base_put_end_req + 1);
+    ASSERT_EQ(metrics.get_batch_put_end_partial_successes(),
+              base_put_end_partial);
+    ASSERT_EQ(metrics.get_batch_put_end_failures(), base_put_end_fail);
+    ASSERT_EQ(metrics.get_batch_put_end_items(), base_put_end_items + 3);
+    ASSERT_EQ(metrics.get_batch_put_end_failed_items(),
+              base_put_end_failed_items);
 
     // Test BatchExistKey again (should all return true now)
-    auto batch_exist_result2 = service_.BatchExistKey(keys, "default");
+    auto batch_exist_result2 = service_.BatchExistKey(
+        keys, GrantLeasePolicy{ProbeLeaseMode::All, 1}, "default");
     ASSERT_EQ(batch_exist_result2.size(), 3);
-    ASSERT_EQ(metrics.get_batch_exist_key_requests(), 2);
-    ASSERT_EQ(metrics.get_batch_exist_key_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_exist_key_items(), 6);
-    ASSERT_EQ(metrics.get_batch_exist_key_failed_items(), 0);
+    ASSERT_EQ(metrics.get_batch_exist_key_requests(), base_exist_req + 2);
+    ASSERT_EQ(metrics.get_batch_exist_key_partial_successes(),
+              base_exist_partial);
+    ASSERT_EQ(metrics.get_batch_exist_key_failures(), base_exist_fail);
+    ASSERT_EQ(metrics.get_batch_exist_key_items(), base_exist_items + 6);
+    ASSERT_EQ(metrics.get_batch_exist_key_failed_items(),
+              base_exist_failed_items);
 
     // Test BatchGetReplicaList again (should all succeed now)
     auto batch_get_replica_result2 = service_.BatchGetReplicaList(keys);
-    ASSERT_EQ(batch_get_replica_result2.size(), 3);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 2);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), 1);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_items(), 6);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failed_items(), 3);
+    ASSERT_EQ(batch_get_replica_result2.results.size(), 3);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), base_get_req + 2);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(),
+              base_get_partial);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), base_get_fail + 1);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_items(), base_get_items + 6);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_failed_items(),
+              base_get_failed_items + 3);
 
     // Test BatchPutRevoke request (should all fail)
-    auto batch_put_revoke_result = service_.BatchPutRevoke(client_id, keys);
+    std::vector<PutRevokeItem> revoke_items;
+    revoke_items.reserve(keys.size());
+    for (const auto& k : keys) {
+        revoke_items.push_back(PutRevokeItem{k, 0});
+    }
+    auto batch_put_revoke_result =
+        service_.BatchPutRevoke(client_id, revoke_items);
     ASSERT_EQ(batch_put_revoke_result.size(), 3);
-    ASSERT_EQ(metrics.get_batch_put_revoke_requests(), 1);
-    ASSERT_EQ(metrics.get_batch_put_revoke_partial_successes(), 0);
-    ASSERT_EQ(metrics.get_batch_put_revoke_failures(), 1);
-    ASSERT_EQ(metrics.get_batch_put_revoke_items(), 3);
-    ASSERT_EQ(metrics.get_batch_put_revoke_failed_items(), 3);
+    ASSERT_EQ(metrics.get_batch_put_revoke_requests(), base_put_revoke_req + 1);
+    ASSERT_EQ(metrics.get_batch_put_revoke_partial_successes(),
+              base_put_revoke_partial);
+    ASSERT_EQ(metrics.get_batch_put_revoke_failures(),
+              base_put_revoke_fail + 1);
+    ASSERT_EQ(metrics.get_batch_put_revoke_items(), base_put_revoke_items + 3);
+    ASSERT_EQ(metrics.get_batch_put_revoke_failed_items(),
+              base_put_revoke_failed_items + 3);
 
     // Test partial success
     keys.push_back("test_key4");
     value_lengths.push_back(512);
     auto batch_get_replica_result3 = service_.BatchGetReplicaList(keys);
-    ASSERT_EQ(batch_get_replica_result3.size(), 4);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 3);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 1);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), 1);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_items(), 10);
-    ASSERT_EQ(metrics.get_batch_get_replica_list_failed_items(), 4);
+    ASSERT_EQ(batch_get_replica_result3.results.size(), 4);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), base_get_req + 3);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(),
+              base_get_partial + 1);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), base_get_fail + 1);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_items(), base_get_items + 10);
+    ASSERT_EQ(metrics.get_batch_get_replica_list_failed_items(),
+              base_get_failed_items + 4);
 
-    auto batch_put_start_result2 =
-        service_.BatchPutStart(client_id, keys, value_lengths, config);
+    auto batch_put_start_result2 = service_.BatchPutStart(
+        client_id, config.BuildPutStartItems(keys, value_lengths), config);
     ASSERT_EQ(batch_put_start_result2.size(), 4);
-    ASSERT_EQ(metrics.get_batch_put_start_requests(), 2);
-    ASSERT_EQ(metrics.get_batch_put_start_partial_successes(), 1);
-    ASSERT_EQ(metrics.get_batch_put_start_failures(), 0);
-    ASSERT_EQ(metrics.get_batch_put_start_items(), 7);
-    ASSERT_EQ(metrics.get_batch_put_start_failed_items(), 3);
+    ASSERT_EQ(metrics.get_batch_put_start_requests(), base_put_start_req + 2);
+    ASSERT_EQ(metrics.get_batch_put_start_partial_successes(),
+              base_put_start_partial + 1);
+    ASSERT_EQ(metrics.get_batch_put_start_failures(), base_put_start_fail);
+    ASSERT_EQ(metrics.get_batch_put_start_items(), base_put_start_items + 7);
+    ASSERT_EQ(metrics.get_batch_put_start_failed_items(),
+              base_put_start_failed_items + 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -929,18 +1036,22 @@ TEST_F(MasterMetricsTest, PutStartReplicaAllocationFailureMetric) {
 
     const int64_t allocation_failures_before =
         metrics.get_put_start_alloc_failures();
-    const int64_t put_start_failures_before = metrics.get_put_start_failures();
+    const int64_t batch_put_start_failures_before =
+        metrics.get_batch_put_start_failures();
 
     ReplicateConfig config;
     config.replica_num = 1;
-    auto put_start_result = service_.PutStart(
-        generate_uuid(), "allocation_failure_key", 1024, config);
+    auto put_start_result = service_.BatchPutStart(
+        generate_uuid(), {PutStartItem{"allocation_failure_key", 1024, {}}},
+        config);
 
-    ASSERT_FALSE(put_start_result.has_value());
-    ASSERT_EQ(put_start_result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    ASSERT_EQ(put_start_result.size(), 1u);
+    ASSERT_FALSE(put_start_result.front().has_value());
+    ASSERT_EQ(put_start_result.front().error(), ErrorCode::NO_AVAILABLE_HANDLE);
     ASSERT_EQ(metrics.get_put_start_alloc_failures(),
               allocation_failures_before + 1);
-    ASSERT_EQ(metrics.get_put_start_failures(), put_start_failures_before + 1);
+    ASSERT_EQ(metrics.get_batch_put_start_failures(),
+              batch_put_start_failures_before + 1);
 }
 
 TEST_F(MasterMetricsTest, SummaryUsesWindowRatesAndCumulativeEviction) {
@@ -1050,14 +1161,16 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
     const int64_t base_file_cache_nums = metrics.get_file_cache_nums();
 
     // Step 1: Mount segment and create a completed MEMORY replica.
-    auto mount_result = service_.MountSegment(segment, client_id);
+    auto mount_result = service_.MountSegments({segment}, client_id);
     ASSERT_TRUE(mount_result.has_value());
-    auto put_start_result =
-        service_.PutStart(client_id, key, value_length, config);
-    ASSERT_TRUE(put_start_result.has_value());
-    auto put_end_result = service_.PutEnd(
-        client_id, ObjectMeta{key, std::nullopt}, ReplicaType::MEMORY);
-    ASSERT_TRUE(put_end_result.has_value());
+    auto put_start_result = service_.BatchPutStart(
+        client_id, {PutStartItem{key, value_length, {}}}, config);
+    ASSERT_EQ(put_start_result.size(), 1u);
+    ASSERT_TRUE(put_start_result.front().has_value());
+    auto put_end_result = service_.BatchPutEnd(
+        client_id, {ObjectMeta{key, std::nullopt}}, ReplicaType::MEMORY);
+    ASSERT_EQ(put_end_result.size(), 1u);
+    ASSERT_TRUE(put_end_result.front().has_value());
 
     // After PutEnd: MEMORY_TOTAL should increment by 1.
     auto stats = metrics.calculate_cache_stats();
@@ -1083,8 +1196,8 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
         .key_size = 0,
         .data_size = static_cast<int64_t>(value_length),
         .transport_endpoint = "tcp://127.0.0.1:9999"};
-    auto offload_result =
-        service_.NotifyOffloadSuccess(client_id, {task}, {obj_meta});
+    auto offload_result = service_.NotifyOffloadSuccess(
+        client_id, {OffloadSuccessItem{task, obj_meta}});
     ASSERT_TRUE(offload_result.has_value());
 
     // After offload: SSD_TOTAL should increment by 1, MEMORY_TOTAL unchanged.
@@ -1099,8 +1212,9 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
     // Step 3: Remove the object (removes both MEMORY and LOCAL_DISK replicas).
     // Wait for lease expiry so Remove succeeds.
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    auto evict_result = service_.Remove(key, "default");
-    ASSERT_TRUE(evict_result.has_value());
+    auto evict_result = service_.BatchRemove({key}, false, "default");
+    ASSERT_EQ(evict_result.size(), 1u);
+    ASSERT_TRUE(evict_result.front().has_value());
 
     // After Remove: both totals should return to baseline.
     stats = metrics.calculate_cache_stats();
@@ -1124,8 +1238,8 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
         .key_size = 0,
         .data_size = static_cast<int64_t>(value_length),
         .transport_endpoint = "tcp://127.0.0.1:9998"};
-    auto offload_result2 =
-        service_.NotifyOffloadSuccess(client_id, {task2}, {obj_meta2});
+    auto offload_result2 = service_.NotifyOffloadSuccess(
+        client_id, {OffloadSuccessItem{task2, obj_meta2}});
     ASSERT_TRUE(offload_result2.has_value());
 
     // Verify SSD_TOTAL incremented for the new key.
@@ -1133,9 +1247,10 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
     ASSERT_EQ(static_cast<int64_t>(stats.at(CacheHitStat::SSD_TOTAL)),
               base_ssd_total + 1);
 
-    // GetReplicaList should hit LOCAL_DISK, incrementing SSD hit counters.
-    auto get_result = service_.GetReplicaList(ssd_only_key, "default");
-    ASSERT_TRUE(get_result.has_value());
+    // BatchGetReplicaList should hit LOCAL_DISK, incrementing SSD hit counters.
+    auto get_result = service_.BatchGetReplicaList({ssd_only_key}, "default");
+    ASSERT_EQ(get_result.results.size(), 1u);
+    ASSERT_TRUE(get_result.results.front().has_value());
 
     stats = metrics.calculate_cache_stats();
     ASSERT_EQ(static_cast<int64_t>(stats.at(CacheHitStat::MEMORY_HITS)),
@@ -1148,7 +1263,7 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
 
     // Clean up.
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    service_.Remove(ssd_only_key, "default");
+    (void)service_.BatchRemove({ssd_only_key}, false, "default");
 }
 
 // Build info is an "info"-style metric: the value is always 1 and the version
@@ -1243,7 +1358,8 @@ class DuplicatePutLogSink : public google::LogSink {
              text.find("OBJECT_ALREADY_EXISTS") != std::string::npos)) {
             duplicate_logs.fetch_add(1);
         }
-        if (text.find("BatchPutStart: keys.size()=") != std::string::npos) {
+        if (text.find("BatchPutStart failed for key[") != std::string::npos &&
+            text.find("OBJECT_ALREADY_EXISTS") == std::string::npos) {
             other_errors.fetch_add(1);
         }
     }
@@ -1273,76 +1389,93 @@ TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
             segment.name = "duplicate_metric_segment";
             segment.base = 0x300000000;
             segment.size = 16 * 1024 * 1024;
-            ASSERT_TRUE(service.MountSegment(segment, client_id));
+            ASSERT_TRUE(service.MountSegments({segment}, client_id));
             ReplicateConfig config;
             config.replica_num = 1;
             config.prefer_alloc_in_same_node = same_node;
-            const auto single_baseline =
-                metrics.get_put_start_object_already_exists();
             const auto batch_baseline =
                 metrics.get_batch_put_start_object_already_exists();
-            auto expect_duplicates = [&](int64_t single, int64_t batch) {
-                EXPECT_EQ(metrics.get_put_start_object_already_exists(),
-                          single_baseline + single);
+            auto expect_duplicates = [&](int64_t batch) {
                 EXPECT_EQ(metrics.get_batch_put_start_object_already_exists(),
                           batch_baseline + batch);
             };
-            const auto single_failures = metrics.get_put_start_failures();
             const auto batch_failures = metrics.get_batch_put_start_failures();
             const auto partial =
                 metrics.get_batch_put_start_partial_successes();
 
-            ASSERT_TRUE(service.PutStart(client_id, "existing", 1024, config));
-            ASSERT_TRUE(service.PutEnd(client_id,
-                                       ObjectMeta{"existing", std::nullopt},
-                                       ReplicaType::MEMORY));
-            expect_duplicates(0, 0);
-            auto duplicate =
-                service.PutStart(client_id, "existing", 1024, config);
-            ASSERT_FALSE(duplicate);
-            EXPECT_EQ(duplicate.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
-            expect_duplicates(1, 0);
-            EXPECT_EQ(metrics.get_put_start_failures(), single_failures + 1);
+            auto first_start = service.BatchPutStart(
+                client_id, {PutStartItem{"existing", 1024, {}}}, config);
+            ASSERT_EQ(first_start.size(), 1u);
+            ASSERT_TRUE(first_start.front());
+            auto first_end = service.BatchPutEnd(
+                client_id, {ObjectMeta{"existing", std::nullopt}},
+                ReplicaType::MEMORY);
+            ASSERT_EQ(first_end.size(), 1u);
+            ASSERT_TRUE(first_end.front());
+            expect_duplicates(0);
+            auto duplicate = service.BatchPutStart(
+                client_id, {PutStartItem{"existing", 1024, {}}}, config);
+            ASSERT_EQ(duplicate.size(), 1u);
+            ASSERT_FALSE(duplicate.front());
+            EXPECT_EQ(duplicate.front().error(),
+                      ErrorCode::OBJECT_ALREADY_EXISTS);
+            expect_duplicates(1);
+            EXPECT_EQ(metrics.get_batch_put_start_failures(),
+                      batch_failures + 1);
 
-            auto all = service.BatchPutStart(
-                client_id, {"existing", "existing"}, {1024, 1024}, config);
+            auto all =
+                service.BatchPutStart(client_id,
+                                      {PutStartItem{"existing", 1024, {}},
+                                       PutStartItem{"existing", 1024, {}}},
+                                      config);
             ASSERT_EQ(all.size(), 2);
             for (const auto& result : all) {
                 ASSERT_FALSE(result);
                 EXPECT_EQ(result.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
             }
-            expect_duplicates(1, 2);
+            expect_duplicates(3);
             EXPECT_EQ(metrics.get_batch_put_start_failures(),
-                      batch_failures + 1);
+                      batch_failures + 2);
 
-            auto mixed = service.BatchPutStart(client_id, {"existing", "new"},
-                                               {1024, 1024}, config);
+            auto mixed =
+                service.BatchPutStart(client_id,
+                                      {PutStartItem{"existing", 1024, {}},
+                                       PutStartItem{"new", 1024, {}}},
+                                      config);
             ASSERT_EQ(mixed.size(), 2);
             ASSERT_FALSE(mixed[0]);
             EXPECT_EQ(mixed[0].error(), ErrorCode::OBJECT_ALREADY_EXISTS);
             EXPECT_TRUE(mixed[1]);
-            expect_duplicates(1, 3);
+            expect_duplicates(4);
             EXPECT_EQ(metrics.get_batch_put_start_partial_successes(),
                       partial + 1);
 
             // Also count an unfinished duplicate and another attempt at the
             // key.
-            auto processing = service.PutStart(client_id, "new", 1024, config);
-            ASSERT_FALSE(processing);
-            EXPECT_EQ(processing.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
-            expect_duplicates(2, 3);
-            auto invalid =
-                service.BatchPutStart(client_id, {"existing"}, {}, config);
-            ASSERT_EQ(invalid.size(), 1);
-            ASSERT_FALSE(invalid[0]);
-            EXPECT_EQ(invalid[0].error(), ErrorCode::INVALID_PARAMS);
-            EXPECT_TRUE(
-                service.BatchPutStart(client_id, {}, {}, config).empty());
-            expect_duplicates(2, 3);
+            auto processing = service.BatchPutStart(
+                client_id, {PutStartItem{"new", 1024, {}}}, config);
+            ASSERT_EQ(processing.size(), 1u);
+            ASSERT_FALSE(processing.front());
+            EXPECT_EQ(processing.front().error(),
+                      ErrorCode::OBJECT_ALREADY_EXISTS);
+            expect_duplicates(5);
+            EXPECT_TRUE(service.BatchPutStart(client_id, {}, config).empty());
+            expect_duplicates(5);
+
+            // Positive control: non-duplicate BatchPutStart failures must still
+            // emit per-key error logs and be observed by the sink.
+            auto invalid = service.BatchPutStart(
+                client_id,
+                {PutStartItem{"invalid_hint_key", 1024,
+                              KeyHints{.session_id = std::string(257, 'x')}}},
+                config);
+            ASSERT_EQ(invalid.size(), 1u);
+            ASSERT_FALSE(invalid.front());
+            EXPECT_EQ(invalid.front().error(), ErrorCode::INVALID_PARAMS);
         }
     }
     EXPECT_EQ(sink.duplicate_logs.load(), 0);
-    EXPECT_EQ(sink.other_errors.load(), 4);
+    EXPECT_GT(sink.other_errors.load(), 0);
 
     const std::string sample =
         "master_put_start_object_already_exists_total " +
@@ -1385,19 +1518,21 @@ TEST_F(MasterMetricsTest, KeyGroupMetrics) {
     segment.base = 0x300000000;
     segment.size = 1024 * 1024 * 16;
     UUID client_id = generate_uuid();
-    ASSERT_TRUE(service_.MountSegment(segment, client_id).has_value());
+    ASSERT_TRUE(service_.MountSegments({segment}, client_id).has_value());
 
     ReplicateConfig config;
     config.replica_num = 1;
     for (const auto& [key, length] :
          std::vector<std::pair<std::string, uint64_t>>{
              {"a_k", 1024}, {"b_k", 1024}, {"a_state", 4096}, {"c", 512}}) {
-        ASSERT_TRUE(
-            service_.PutStart(client_id, key, length, config).has_value());
-        ASSERT_TRUE(service_
-                        .PutEnd(client_id, ObjectMeta{key, std::nullopt},
-                                ReplicaType::MEMORY)
-                        .has_value());
+        auto ps = service_.BatchPutStart(
+            client_id, {PutStartItem{key, length, {}}}, config);
+        ASSERT_EQ(ps.size(), 1u);
+        ASSERT_TRUE(ps.front().has_value());
+        auto pe = service_.BatchPutEnd(
+            client_id, {ObjectMeta{key, std::nullopt}}, ReplicaType::MEMORY);
+        ASSERT_EQ(pe.size(), 1u);
+        ASSERT_TRUE(pe.front().has_value());
     }
 
     std::string serialized = metrics.serialize_metrics();

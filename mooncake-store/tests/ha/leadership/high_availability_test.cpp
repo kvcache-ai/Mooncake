@@ -883,7 +883,7 @@ tl::expected<void, ErrorCode> MountTestSegment(MasterClient& client,
     segment.base = 0x300000000;
     segment.size = kTestSegmentSize;
     segment.te_endpoint = "127.0.0.1:1";
-    return client.MountSegment(segment);
+    return client.MountSegments({segment});
 }
 
 // Reads the lease ID that the child publishes in the warming value of

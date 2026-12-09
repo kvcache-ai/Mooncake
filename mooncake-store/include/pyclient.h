@@ -12,11 +12,15 @@
 #include <unordered_map>
 #include <vector>
 
+#include <ylt/coro_io/client_pool.hpp>
+#include <ylt/coro_rpc/coro_rpc_client.hpp>
+
 #include "client_service.h"
 #include "client_buffer.h"
 #include "mutex.h"
 #include "common/result.h"
 #include "file_storage.h"
+#include "store_rpc_client_io_context.h"
 
 namespace mooncake {
 

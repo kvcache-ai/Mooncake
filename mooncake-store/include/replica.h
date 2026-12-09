@@ -109,6 +109,58 @@ inline std::ostream& operator<<(std::ostream& os,
  */
 inline constexpr size_t kMaxSharedKvReplicaCount = 1;
 
+// Per-key placement and lifecycle metadata (AoS element).
+// Every field is optional so omitted hints preserve existing object metadata on
+// Upsert while explicitly supplied values (including empty strings) are
+// enforced against immutability rules.
+struct KeyHints {
+    std::optional<std::string> group_id{};
+    std::optional<std::string> session_id{};
+    std::optional<std::string> residency_affinity_id{};
+    std::optional<KVCacheKind> kv_cache_kind{};
+    std::optional<std::vector<std::string>> preferred_hca_names{};
+
+    bool operator==(const KeyHints&) const = default;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return !group_id && !session_id && !residency_affinity_id &&
+               !kv_cache_kind && !preferred_hca_names;
+    }
+
+    [[nodiscard]] bool ValidSessionId() const {
+        if (!session_id) return true;
+        if (session_id->size() > 256) return false;
+        auto it = session_id->begin();
+        while (it != session_id->end()) {
+            namespace utf = boost::locale::utf;
+            if (!utf::is_valid_codepoint(
+                    utf::utf_traits<char>::decode(it, session_id->end()))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool ValidKVCacheKind() const noexcept {
+        return !kv_cache_kind || IsKnownKVCacheKind(*kv_cache_kind);
+    }
+
+    [[nodiscard]] bool Valid() const {
+        return ValidSessionId() && ValidKVCacheKind();
+    }
+};
+YLT_REFL(KeyHints, group_id, session_id, residency_affinity_id, kv_cache_kind,
+         preferred_hca_names);
+
+// AoS item for BatchPutStart / BatchUpsertStart.
+struct PutStartItem {
+    std::string key;
+    uint64_t size{0};
+    KeyHints hints{};
+
+    bool operator==(const PutStartItem&) const = default;
+};
+
 struct ReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
@@ -128,90 +180,113 @@ struct ReplicateConfig {
     bool prefer_alloc_in_same_node{false};
     ObjectDataType data_type{ObjectDataType::UNKNOWN};
     std::string host_id{};
-    // Optional per-key group IDs. Empty string keeps that key
-    // ungrouped. Group IDs tie keys into a lifecycle group: the background
-    // eviction treats the group as a unit (all-or-none). Object routing is
-    // always hash(tenant, key) and is decoupled from groups.
-    std::optional<std::vector<std::string>> group_ids{};
-    // Per-key write attribution, independent of key identity and eviction
-    // groups. Preserve the session extension already used by main.
-    struct_pack::compatible<std::vector<std::string>, 1> session_ids;
     // Best-effort receiver affinity. A matching range is local to every
     // named HCA on that receiver; NUMA IDs are never compared across hosts.
-    struct_pack::compatible<std::vector<std::string>, 2> preferred_hca_names;
-    // Batch hints follow the key order; an empty entry means no preference.
-    struct_pack::compatible<std::vector<std::vector<std::string>>, 3>
-        per_key_preferred_hca_names;
-    // Per-key opaque residency affinity metadata.
-    struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
+    std::optional<std::vector<std::string>> preferred_hca_names{};
+    // Physical placement identity (separate from host_id and transport
+    // endpoints).
+    std::optional<std::string> requester_self_id{};
+    std::optional<std::string> fabric_domain{};
+    std::optional<PhysicalPlacement> requester_placement{};
+    // AoS per-key hints aligned with batch key order. Omitted means no per-key
+    // overrides; when present, size must equal the batch key count.
+    std::optional<std::vector<KeyHints>> key_hints{};
 
-    bool HasPerKeyHints() const {
-        return group_ids || session_ids || residency_affinity_ids ||
-               per_key_preferred_hca_names || kv_cache_kinds;
+    [[nodiscard]] bool HasPerKeyHints() const noexcept {
+        return key_hints.has_value();
     }
 
-    bool ValidKVCacheKinds(size_t key_count) const {
-        if (!kv_cache_kinds) return true;
-        return kv_cache_kinds->size() == key_count &&
-               std::all_of(kv_cache_kinds->begin(), kv_cache_kinds->end(),
-                           IsKnownKVCacheKind);
+    [[nodiscard]] bool ValidSessionIds(size_t key_count) const {
+        if (!key_hints) return true;
+        return key_hints->size() == key_count &&
+               std::all_of(
+                   key_hints->begin(), key_hints->end(),
+                   [](const KeyHints& h) { return h.ValidSessionId(); });
     }
 
-    // The kind selected for one key after SetKeyIds / ForSingleKey. An
-    // absent list is UNSPECIFIED.
-    KVCacheKind KVCacheKindForKey(size_t key_index) const {
-        if (!kv_cache_kinds || key_index >= kv_cache_kinds->size()) {
-            return KVCacheKind::UNSPECIFIED;
-        }
-        return kv_cache_kinds->at(key_index);
+    [[nodiscard]] bool ValidKVCacheKinds(size_t key_count) const {
+        if (!key_hints) return true;
+        return key_hints->size() == key_count &&
+               std::all_of(
+                   key_hints->begin(), key_hints->end(),
+                   [](const KeyHints& h) { return h.ValidKVCacheKind(); });
     }
 
-    bool HasValidKeyHints(size_t key_count) const {
-        return (!group_ids || group_ids->size() == key_count) &&
-               (!residency_affinity_ids ||
-                residency_affinity_ids->size() == key_count) &&
-               (!per_key_preferred_hca_names ||
-                per_key_preferred_hca_names->size() == key_count) &&
-               ValidKVCacheKinds(key_count);
+    [[nodiscard]] bool HasValidKeyHints(size_t key_count) const {
+        if (!key_hints) return true;
+        return key_hints->size() == key_count &&
+               std::all_of(key_hints->begin(), key_hints->end(),
+                           [](const KeyHints& h) { return h.Valid(); });
     }
 
-    ReplicateConfig ForKeySubset(const std::vector<size_t>& indices) const {
-        ReplicateConfig result = *this;
-        if (residency_affinity_ids) {
-            result.residency_affinity_ids = std::vector<std::string>{};
-            for (auto index : indices)
-                result.residency_affinity_ids->push_back(
-                    residency_affinity_ids->at(index));
+    [[nodiscard]] const KeyHints* KeyHintsFor(size_t key_index) const noexcept {
+        if (!key_hints || key_index >= key_hints->size()) {
+            return nullptr;
         }
-        if (group_ids) {
-            result.group_ids = std::vector<std::string>{};
-            for (auto index : indices)
-                result.group_ids->push_back(group_ids->at(index));
+        return &(*key_hints)[key_index];
+    }
+
+    [[nodiscard]] KeyHints ExtractKeyHints(size_t key_index) const {
+        if (const auto* hints = KeyHintsFor(key_index)) {
+            return *hints;
         }
-        if (session_ids) {
-            result.session_ids = std::vector<std::string>{};
-            for (auto index : indices)
-                result.session_ids->push_back(session_ids->at(index));
+        return KeyHints{};
+    }
+
+    [[nodiscard]] KVCacheKind KVCacheKindForKey(
+        size_t key_index) const noexcept {
+        if (const auto* hints = KeyHintsFor(key_index);
+            hints && hints->kv_cache_kind) {
+            return *hints->kv_cache_kind;
         }
-        if (per_key_preferred_hca_names) {
-            result.per_key_preferred_hca_names =
-                std::vector<std::vector<std::string>>{};
+        return KVCacheKind::UNSPECIFIED;
+    }
+
+    [[nodiscard]] std::string SessionId() const {
+        if (const auto* hints = KeyHintsFor(0); hints && hints->session_id) {
+            return *hints->session_id;
+        }
+        return "";
+    }
+
+    [[nodiscard]] ReplicateConfig PolicyOnly() const {
+        ReplicateConfig policy;
+        policy.replica_num = replica_num;
+        policy.nof_replica_num = nof_replica_num;
+        policy.dfs_replica_num = dfs_replica_num;
+        policy.shared_nvme_kv_replica_num = shared_nvme_kv_replica_num;
+        policy.soft_pin_action = soft_pin_action;
+        policy.soft_pin_ttl_ms = soft_pin_ttl_ms;
+        policy.with_hard_pin = with_hard_pin;
+        policy.preferred_segments = preferred_segments;
+        policy.preferred_segment = preferred_segment;
+        policy.preferred_nof_segments = preferred_nof_segments;
+        policy.prefer_alloc_in_same_node = prefer_alloc_in_same_node;
+        policy.data_type = data_type;
+        policy.host_id = host_id;
+        policy.preferred_hca_names = preferred_hca_names;
+        policy.requester_self_id = requester_self_id;
+        policy.fabric_domain = fabric_domain;
+        policy.requester_placement = requester_placement;
+        return policy;
+    }
+
+    [[nodiscard]] ReplicateConfig ForKeySubset(
+        const std::vector<size_t>& indices) const {
+        ReplicateConfig result = PolicyOnly();
+        if (key_hints) {
+            std::vector<KeyHints> subset;
+            subset.reserve(indices.size());
             for (auto index : indices) {
-                result.per_key_preferred_hca_names->push_back(
-                    per_key_preferred_hca_names->at(index));
+                subset.push_back(key_hints->at(index));
             }
-        }
-        if (kv_cache_kinds) {
-            result.kv_cache_kinds = std::vector<KVCacheKind>{};
-            for (auto index : indices) {
-                result.kv_cache_kinds->push_back(kv_cache_kinds->at(index));
-            }
+            result.key_hints = std::move(subset);
         }
         return result;
     }
 
-    ReplicateConfig ForRepeatedKeySubset(const std::vector<size_t>& indices,
-                                         size_t shards_per_key) const {
+    [[nodiscard]] ReplicateConfig ForRepeatedKeySubset(
+        const std::vector<size_t>& indices, size_t shards_per_key) const {
         if (!HasPerKeyHints()) return *this;
         std::vector<size_t> shard_indices;
         shard_indices.reserve(indices.size() * shards_per_key);
@@ -221,71 +296,35 @@ struct ReplicateConfig {
         return ForKeySubset(shard_indices);
     }
 
-    // Versioned RPC additions: physical identity is separate from host_id and
-    // from the returned replica's routable transport endpoint. Version 4 is
-    // reserved for upstream residency affinity; placement starts at version 5.
-    struct_pack::compatible<std::string, 5> requester_self_id;
-    struct_pack::compatible<std::string, 5> fabric_domain;
-    struct_pack::compatible<PhysicalPlacement, 5> requester_placement;
-    // Per-key KV cache kind, aligned with the request's keys. Absent means
-    // every key is UNSPECIFIED, which keeps the legacy eviction behavior.
-    // Version 5 is physical placement on main, so the kind is the next
-    // extension and stays behind those fields on the wire.
-    struct_pack::compatible<std::vector<KVCacheKind>, 6> kv_cache_kinds;
-
-    bool ValidSessionIds(size_t key_count) const {
-        return !session_ids ||
-               (session_ids->size() == key_count &&
-                std::all_of(session_ids->begin(), session_ids->end(),
-                            [](const auto& id) {
-                                if (id.size() > 256) return false;
-                                auto it = id.begin();
-                                while (it != id.end()) {
-                                    namespace utf = boost::locale::utf;
-                                    if (!utf::is_valid_codepoint(
-                                            utf::utf_traits<char>::decode(
-                                                it, id.end()))) {
-                                        return false;
-                                    }
-                                }
-                                return true;
-                            }));
-    }
-
-    std::string SessionId() const {
-        return session_ids && !session_ids->empty() ? session_ids->front() : "";
-    }
-
-    // Reuse a copy of the batch config; select metadata from the original
-    // batch.
-    void SetKeyIds(const ReplicateConfig& batch_config, size_t key_index) {
-        if (batch_config.group_ids.has_value()) {
-            group_ids =
-                std::vector<std::string>{batch_config.group_ids->at(key_index)};
+    [[nodiscard]] ReplicateConfig ForSingleKey(size_t key_index) const {
+        ReplicateConfig key_config = PolicyOnly();
+        if (key_hints) {
+            const auto& h = key_hints->at(key_index);
+            key_config.key_hints = std::vector<KeyHints>{h};
+            if (h.preferred_hca_names) {
+                key_config.preferred_hca_names = *h.preferred_hca_names;
+                key_config.key_hints->front().preferred_hca_names.reset();
+            }
         }
-        if (batch_config.session_ids) {
-            session_ids = std::vector<std::string>{
-                batch_config.session_ids->at(key_index)};
-        }
-        if (batch_config.per_key_preferred_hca_names) {
-            preferred_hca_names =
-                batch_config.per_key_preferred_hca_names->at(key_index);
-            per_key_preferred_hca_names.reset();
-        }
-        if (batch_config.residency_affinity_ids) {
-            residency_affinity_ids = std::vector<std::string>{
-                batch_config.residency_affinity_ids->at(key_index)};
-        }
-        if (batch_config.kv_cache_kinds) {
-            kv_cache_kinds = std::vector<KVCacheKind>{
-                batch_config.kv_cache_kinds->at(key_index)};
-        }
-    }
-
-    ReplicateConfig ForSingleKey(size_t key_index) const {
-        ReplicateConfig key_config = *this;
-        key_config.SetKeyIds(*this, key_index);
         return key_config;
+    }
+
+    // Build AoS PutStartItems from keys, sizes, and this config's key_hints.
+    [[nodiscard]] std::vector<PutStartItem> BuildPutStartItems(
+        const std::vector<std::string>& keys,
+        const std::vector<uint64_t>& sizes) const {
+        std::vector<PutStartItem> items;
+        items.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            PutStartItem item;
+            item.key = keys[i];
+            item.size = i < sizes.size() ? sizes[i] : 0;
+            if (key_hints && i < key_hints->size()) {
+                item.hints = (*key_hints)[i];
+            }
+            items.push_back(std::move(item));
+        }
+        return items;
     }
 
     friend std::ostream& operator<<(std::ostream& os,
@@ -322,14 +361,6 @@ struct ReplicateConfig {
         os << ", prefer_alloc_in_same_node: "
            << config.prefer_alloc_in_same_node
            << ", data_type: " << config.data_type;
-        if (config.kv_cache_kinds.has_value()) {
-            os << ", kv_cache_kinds: [";
-            for (size_t i = 0; i < config.kv_cache_kinds->size(); ++i) {
-                os << config.kv_cache_kinds->at(i);
-                if (i + 1 < config.kv_cache_kinds->size()) os << ", ";
-            }
-            os << "]";
-        }
         if (!config.host_id.empty()) {
             os << ", host_id: " << config.host_id;
         }
@@ -339,26 +370,19 @@ struct ReplicateConfig {
         if (config.fabric_domain) {
             os << ", fabric_domain: " << *config.fabric_domain;
         }
-        if (config.group_ids.has_value()) {
-            os << ", group_ids: [";
-            for (size_t i = 0; i < config.group_ids->size(); ++i) {
-                os << config.group_ids->at(i);
-                if (i + 1 < config.group_ids->size()) os << ", ";
-            }
-            os << "]";
-        }
-        if (config.residency_affinity_ids.has_value()) {
-            os << ", residency_affinity_ids: [";
-            for (size_t i = 0; i < config.residency_affinity_ids->size(); ++i) {
-                os << config.residency_affinity_ids->at(i);
-                if (i + 1 < config.residency_affinity_ids->size()) os << ", ";
-            }
-            os << "]";
+        if (config.key_hints) {
+            os << ", key_hints_count: " << config.key_hints->size();
         }
         os << " }";
         return os;
     }
 };
+YLT_REFL(ReplicateConfig, replica_num, nof_replica_num, dfs_replica_num,
+         shared_nvme_kv_replica_num, soft_pin_action, soft_pin_ttl_ms,
+         with_hard_pin, preferred_segments, preferred_segment,
+         preferred_nof_segments, prefer_alloc_in_same_node, data_type, host_id,
+         preferred_hca_names, requester_self_id, fabric_domain,
+         requester_placement, key_hints);
 
 enum class ReplicaWriteMode {
     SINGLE_REPLICA,

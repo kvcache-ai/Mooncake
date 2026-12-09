@@ -1,0 +1,121 @@
+syntax = "proto3";
+
+package mooncake.master.rpc;
+
+message UUID {
+  uint64 high = 1;
+  uint64 low = 2;
+}
+
+message PageRequest {
+  string page_token = 1;
+  uint32 limit = 2;
+}
+
+message TimestampPair {
+  int64 created_at_ms = 1;
+  int64 updated_at_ms = 2;
+}
+
+enum ReplicaType {
+  REPLICA_TYPE_MEMORY = 0;
+  REPLICA_TYPE_DISK = 1;
+  REPLICA_TYPE_LOCAL_DISK = 2;
+  REPLICA_TYPE_NOF_SSD = 3;
+  REPLICA_TYPE_ALL = 4;
+  REPLICA_TYPE_DFS = 100;
+  REPLICA_TYPE_SHARED_NVME_KV = 101;
+}
+
+enum ReplicaStatus {
+  REPLICA_STATUS_UNDEFINED = 0;
+  REPLICA_STATUS_INITIALIZED = 1;
+  REPLICA_STATUS_PROCESSING = 2;
+  REPLICA_STATUS_COMPLETE = 3;
+  REPLICA_STATUS_REMOVED = 4;
+  REPLICA_STATUS_FAILED = 5;
+}
+
+message SegmentLocality {
+  int32 numa_node = 1;
+  repeated string hca_names = 2;
+}
+
+message PhysicalPlacement {
+  string fabric_domain = 1;
+  string rack = 2;
+  string tray = 3;
+  int32 physical_gpu = 4;
+  int32 numa_node = 5;
+}
+
+message BufferDescriptor {
+  uint64 size = 1;
+  uint64 buffer_address = 2;
+  string protocol = 3;
+  string transport_endpoint = 4;
+}
+
+message MemoryDescriptor {
+  BufferDescriptor buffer = 1;
+  optional SegmentLocality locality = 2;
+}
+
+message NoFDescriptor {
+  BufferDescriptor buffer = 1;
+}
+
+message DiskDescriptor {
+  string file_path = 1;
+  uint64 object_size = 2;
+}
+
+message LocalDiskDescriptor {
+  UUID client_id = 1;
+  uint64 object_size = 2;
+  string transport_endpoint = 3;
+}
+
+message DistributedFSDescriptor {
+  string file_path = 1;
+  uint64 offset = 2;
+  uint64 object_size = 3;
+  uint64 aligned_size = 4;
+  int32 shard_idx = 5;
+}
+
+message SharedKvDescriptor {
+  uint64 object_size = 1;
+  uint64 allocation_id = 2;
+}
+
+message ReplicaDescriptor {
+  uint64 id = 1;
+  ReplicaStatus status = 2;
+  oneof backend {
+    MemoryDescriptor memory = 3;
+    NoFDescriptor nof = 4;
+    DiskDescriptor disk = 5;
+    LocalDiskDescriptor local_disk = 6;
+    DistributedFSDescriptor dfs = 7;
+    SharedKvDescriptor shared_kv = 8;
+  }
+}
+
+message StatusResponse {
+  int32 error_code = 1;
+}
+
+message BatchStatusResponse {
+  repeated int32 error_codes = 1;
+}
+
+message BoolResponse {
+  int32 error_code = 1;
+  bool value = 2;
+}
+
+message UuidResponse {
+  int32 error_code = 1;
+  UUID value = 2;
+}

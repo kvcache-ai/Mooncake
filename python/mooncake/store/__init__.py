@@ -13,6 +13,7 @@ _CPP_EXPORTS = frozenset(
         "ObjectDataType",
         "KVCacheKind",
         "SoftPinAction",
+        "KeyHints",
         "ReplicateConfig",
         "ExistOptions",
         "PhysicalPlacement",

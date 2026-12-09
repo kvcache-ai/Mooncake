@@ -88,18 +88,18 @@ class WeightManualResidencyE2ETest : public ::testing::Test {
         EXPECT_EQ((*begin)->policy.migration_mode, WeightMigrationMode::MANUAL);
         ReplicateConfig config;
         config.replica_num = 1;
-        config.group_ids = {
-            std::vector<std::string>{(*begin)->manifest.payload_group_id}};
         config.data_type = ObjectDataType::WEIGHT;
         for (size_t i = 0; i < 4; ++i) {
             keys_.push_back("manual-payload-" + std::to_string(i));
             payloads_.emplace_back(kBytes, static_cast<char>('a' + i));
-            config.residency_affinity_ids = {
-                std::vector<std::string>{i < 2 ? "tensor-a" : "tensor-b"}};
+            config.key_hints = std::vector<KeyHints>{KeyHints{
+                .group_id = (*begin)->manifest.payload_group_id,
+                .residency_affinity_id = i < 2 ? "tensor-a" : "tensor-b"}};
             ASSERT_EQ(0, reader_->put(keys_.back(), payloads_.back(), config));
         }
         config.data_type = ObjectDataType::METADATA;
-        config.residency_affinity_ids.reset();
+        config.key_hints = std::vector<KeyHints>{
+            KeyHints{.group_id = (*begin)->manifest.payload_group_id}};
         const std::string manifest = "{}";
         ASSERT_EQ(0, reader_->put(MakeWeightManifestKey(Identity()), manifest,
                                   config));

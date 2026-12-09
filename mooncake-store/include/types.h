@@ -22,10 +22,11 @@
 
 namespace mooncake {
 
-enum class ProbeLeaseMode : uint8_t { None = 0, LastHitOnly = 1 };
+enum class ProbeLeaseMode : uint8_t { None = 0, LastHitOnly = 1, All = 2 };
 
 // Candidates are consecutive groups of candidate_size keys in caller order.
 // None preserves the lease-free existence probe and ignores candidate_size.
+// All grants a read lease to every readable key (equivalent to BatchExistKey).
 struct GrantLeasePolicy {
     ProbeLeaseMode lease_mode{ProbeLeaseMode::None};
     uint64_t candidate_size{1};
@@ -284,7 +285,7 @@ static constexpr size_t DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC = 30;
 struct OffloadTaskItem {
     std::string tenant_id;
     std::string key;
-    int64_t size;
+    int64_t size{0};
 
     bool operator==(const OffloadTaskItem& other) const {
         return tenant_id == other.tenant_id && key == other.key &&
@@ -296,7 +297,7 @@ YLT_REFL(OffloadTaskItem, tenant_id, key, size);
 struct PromotionTaskItem {
     std::string tenant_id;
     std::string key;
-    int64_t size;
+    int64_t size{0};
 
     bool operator==(const PromotionTaskItem& other) const {
         return tenant_id == other.tenant_id && key == other.key &&
@@ -654,10 +655,10 @@ inline std::ostream& operator<<(std::ostream& os,
 }
 
 struct StorageObjectMetadata {
-    int64_t bucket_id;
-    int64_t offset;
-    int64_t key_size;
-    int64_t data_size;
+    int64_t bucket_id{0};
+    int64_t offset{0};
+    int64_t key_size{0};
+    int64_t data_size{0};
     std::string transport_endpoint;
     YLT_REFL(StorageObjectMetadata, bucket_id, offset, key_size, data_size,
              transport_endpoint);

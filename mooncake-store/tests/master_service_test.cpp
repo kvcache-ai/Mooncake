@@ -452,8 +452,9 @@ TEST_F(MasterServiceTest, MixedGpuBatchUsesEachKeysHcaHint) {
     ASSERT_TRUE(service.MountSegment(first, owner));
     ASSERT_TRUE(service.MountSegment(second, owner));
     ReplicateConfig config;
-    config.per_key_preferred_hca_names =
-        std::vector<std::vector<std::string>>{{"mlx5_0"}, {"mlx5_1"}};
+    config.key_hints = std::vector<KeyHints>{
+        KeyHints{.preferred_hca_names = std::vector<std::string>{"mlx5_0"}},
+        KeyHints{.preferred_hca_names = std::vector<std::string>{"mlx5_1"}}};
     auto results = service.BatchUpsertStart(
         owner, {"gpu0", "gpu1"}, TenantId::Default(), {1024, 1024}, config);
     ASSERT_EQ(results.size(), 2);
@@ -463,7 +464,7 @@ TEST_F(MasterServiceTest, MixedGpuBatchUsesEachKeysHcaHint) {
         ASSERT_TRUE(memory.locality);
         EXPECT_EQ(memory.locality->numa_node, i == 0 ? 7 : 0);
     }
-    config.per_key_preferred_hca_names->pop_back();
+    config.key_hints->pop_back();
     results =
         service.BatchUpsertStart(owner, {"invalid0", "invalid1"},
                                  TenantId::Default(), {1024, 1024}, config);
@@ -917,7 +918,8 @@ TEST_F(MasterServiceTest,
     const auto client = generate_uuid();
     ReplicateConfig config;
     config.with_hard_pin = true;
-    config.session_ids = std::vector<std::string>{"writing-session"};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.session_id = "writing-session"}};
     for (const auto& tenant : {TenantId("pin-a"), TenantId("pin-b")}) {
         ASSERT_TRUE(
             service.PutStart(client, "shared-key", tenant, 1024, config));
@@ -3645,8 +3647,8 @@ TEST_F(MasterServiceTest, SoftPinDeadlineIndexExpiresOnlyDueEntries) {
     PutCompletedObject(*service, client_id, "deadline_key", config);
 
     ReplicateConfig grouped_config = config;
-    grouped_config.group_ids =
-        std::vector<std::string>{"grouped_deadline_key_group"};
+    grouped_config.key_hints = std::vector<KeyHints>{
+        KeyHints{.group_id = "grouped_deadline_key_group"}};
     PutCompletedObject(*service, client_id, "grouped_deadline_key",
                        grouped_config);
 
@@ -4086,7 +4088,7 @@ TEST_F(MasterServiceTest, WrappedBatchExistKeyUsesTenantAwareBatchPath) {
 
     Segment segment = MakeSegment("wrapped_batch_exist_segment");
     const UUID client_id = generate_uuid();
-    ASSERT_TRUE(service_.MountSegment(segment, client_id).has_value());
+    ASSERT_TRUE(service_.MountSegments({segment}, client_id).has_value());
 
     ReplicateConfig config;
     config.replica_num = 1;
@@ -4096,29 +4098,33 @@ TEST_F(MasterServiceTest, WrappedBatchExistKeyUsesTenantAwareBatchPath) {
     const std::string missing_key = "wrapped_batch_missing";
 
     std::vector<std::string> tenant_keys = {tenant_key_a, tenant_key_b};
-    std::vector<uint64_t> tenant_sizes = {1024, 2048};
+    std::vector<PutStartItem> tenant_items = {
+        PutStartItem{tenant_key_a, 1024, {}},
+        PutStartItem{tenant_key_b, 2048, {}},
+    };
     auto tenant_put_start = service_.BatchPutStart(
-        client_id, tenant_keys, tenant_sizes, config, tenant_id.value());
+        client_id, tenant_items, config, false, tenant_id.value());
     ASSERT_EQ(tenant_put_start.size(), tenant_keys.size());
     for (const auto& result : tenant_put_start) {
         ASSERT_TRUE(result.has_value()) << toString(result.error());
     }
     auto tenant_put_end =
         service_.BatchPutEnd(client_id, MakeObjectMetas(tenant_keys),
-                             ReplicaType::MEMORY, tenant_id.value());
+                             ReplicaType::MEMORY, false, tenant_id.value());
     ASSERT_EQ(tenant_put_end.size(), tenant_keys.size());
     for (const auto& result : tenant_put_end) {
         ASSERT_TRUE(result.has_value()) << toString(result.error());
     }
 
-    auto default_put_start =
-        service_.PutStart(client_id, default_only_key, 1024, config);
-    ASSERT_TRUE(default_put_start.has_value());
-    ASSERT_TRUE(service_
-                    .PutEnd(client_id,
-                            ObjectMeta{default_only_key, std::nullopt},
-                            ReplicaType::MEMORY)
-                    .has_value());
+    auto default_put_start = service_.BatchPutStart(
+        client_id, {PutStartItem{default_only_key, 1024, {}}}, config);
+    ASSERT_EQ(default_put_start.size(), 1u);
+    ASSERT_TRUE(default_put_start.front().has_value());
+    auto default_put_end = service_.BatchPutEnd(
+        client_id, {ObjectMeta{default_only_key, std::nullopt}},
+        ReplicaType::MEMORY);
+    ASSERT_EQ(default_put_end.size(), 1u);
+    ASSERT_TRUE(default_put_end.front().has_value());
 
     auto& metrics = MasterMetricManager::instance();
     const auto base_requests = metrics.get_batch_exist_key_requests();
@@ -4129,7 +4135,9 @@ TEST_F(MasterServiceTest, WrappedBatchExistKeyUsesTenantAwareBatchPath) {
 
     std::vector<std::string> lookup_keys = {tenant_key_a, default_only_key,
                                             missing_key, tenant_key_b};
-    auto resp = service_.BatchExistKey(lookup_keys, tenant_id.value());
+    auto resp = service_.BatchExistKey(lookup_keys,
+                                       GrantLeasePolicy{ProbeLeaseMode::All, 1},
+                                       tenant_id.value());
     ASSERT_EQ(resp.size(), lookup_keys.size());
     EXPECT_TRUE(resp[0].value());
     EXPECT_FALSE(resp[1].value());
@@ -4151,45 +4159,50 @@ TEST_F(MasterServiceTest, WrappedWriteBoundaryRejectsInvalidTenantIds) {
     config.replica_num = 1;
     const UUID client_id = generate_uuid();
 
-    auto empty =
-        service.PutStart(client_id, "empty-tenant-key", 1024, config, "");
-    ASSERT_FALSE(empty.has_value());
-    EXPECT_EQ(empty.error(), ErrorCode::TENANT_NOT_REGISTERED);
+    auto empty = service.BatchPutStart(
+        client_id, {PutStartItem{"empty-tenant-key", 1024, {}}}, config, false,
+        "");
+    ASSERT_EQ(empty.size(), 1u);
+    ASSERT_FALSE(empty.front().has_value());
+    EXPECT_EQ(empty.front().error(), ErrorCode::TENANT_NOT_REGISTERED);
 
     const std::string control_tenant("tenant\0bad", 10);
-    auto invalid = service.PutStart(client_id, "invalid-tenant-key", 1024,
-                                    config, control_tenant);
-    ASSERT_FALSE(invalid.has_value());
-    EXPECT_EQ(invalid.error(), ErrorCode::TENANT_NOT_REGISTERED);
+    auto invalid = service.BatchPutStart(
+        client_id, {PutStartItem{"invalid-tenant-key", 1024, {}}}, config,
+        false, control_tenant);
+    ASSERT_EQ(invalid.size(), 1u);
+    ASSERT_FALSE(invalid.front().has_value());
+    EXPECT_EQ(invalid.front().error(), ErrorCode::TENANT_NOT_REGISTERED);
 }
 
 TEST_F(MasterServiceTest, WrappedRequestBoundaryRejectsInvalidTenantIds) {
     WrappedMasterService service(
         MakeStrictWrappedConfig({std::string(TenantId::kDefaultValue)}));
 
-    auto invalid = service.GetReplicaList("missing-key", "_invalid-tenant");
-    ASSERT_FALSE(invalid.has_value());
-    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+    auto invalid =
+        service.BatchGetReplicaList({"missing-key"}, "_invalid-tenant");
+    ASSERT_EQ(invalid.results.size(), 1u);
+    ASSERT_FALSE(invalid.results.front().has_value());
+    EXPECT_EQ(invalid.results.front().error(), ErrorCode::INVALID_PARAMS);
 
     const std::string control_tenant("tenant\0bad", 10);
     auto batch =
         service.BatchGetReplicaList({"key-a", "key-b"}, control_tenant);
-    ASSERT_EQ(batch.size(), 2u);
-    for (const auto& result : batch) {
+    ASSERT_EQ(batch.results.size(), 2u);
+    for (const auto& result : batch.results) {
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
     }
 
-    std::vector<OffloadTaskItem> tasks = {
-        {.tenant_id = "_invalid-tenant", .key = "key", .size = 1}};
-    std::vector<StorageObjectMetadata> metadatas = {
-        {.bucket_id = 0,
-         .offset = 0,
-         .key_size = 3,
-         .data_size = 1,
-         .transport_endpoint = "segment"}};
-    auto offload =
-        service.NotifyOffloadSuccess(generate_uuid(), tasks, metadatas);
+    std::vector<OffloadSuccessItem> offload_items = {OffloadSuccessItem{
+        OffloadTaskItem{
+            .tenant_id = "_invalid-tenant", .key = "key", .size = 1},
+        StorageObjectMetadata{.bucket_id = 0,
+                              .offset = 0,
+                              .key_size = 3,
+                              .data_size = 1,
+                              .transport_endpoint = "segment"}}};
+    auto offload = service.NotifyOffloadSuccess(generate_uuid(), offload_items);
     ASSERT_FALSE(offload.has_value());
     EXPECT_EQ(offload.error(), ErrorCode::INVALID_PARAMS);
 
@@ -4200,19 +4213,23 @@ TEST_F(MasterServiceTest, WrappedRequestBoundaryRejectsInvalidTenantIds) {
 TEST_F(MasterServiceTest, WrappedRequestBoundaryPreservesTenantNormalization) {
     WrappedMasterService multi_tenant_service(
         MakeStrictWrappedConfig({std::string(TenantId::kDefaultValue)}));
-    auto empty = multi_tenant_service.ExistKey("missing-key", "");
-    ASSERT_TRUE(empty.has_value());
-    EXPECT_FALSE(empty.value());
+    auto empty = multi_tenant_service.BatchExistKey(
+        {"missing-key"}, GrantLeasePolicy{ProbeLeaseMode::All, 1}, "");
+    ASSERT_EQ(empty.size(), 1u);
+    ASSERT_TRUE(empty.front().has_value());
+    EXPECT_FALSE(empty.front().value());
 
     WrappedMasterServiceConfig single_tenant_config;
     single_tenant_config.master.lease.default_kv_lease_ttl = 100;
     single_tenant_config.master.metrics.bootstrap.enabled = false;
     single_tenant_config.master.storage.enable_multi_tenants = false;
     WrappedMasterService single_tenant_service(single_tenant_config);
-    auto invalid =
-        single_tenant_service.ExistKey("missing-key", "_invalid-tenant");
-    ASSERT_TRUE(invalid.has_value());
-    EXPECT_FALSE(invalid.value());
+    auto invalid = single_tenant_service.BatchExistKey(
+        {"missing-key"}, GrantLeasePolicy{ProbeLeaseMode::All, 1},
+        "_invalid-tenant");
+    ASSERT_EQ(invalid.size(), 1u);
+    ASSERT_TRUE(invalid.front().has_value());
+    EXPECT_FALSE(invalid.front().value());
 }
 
 TEST_F(MasterServiceTest, PutStartExpiringTest) {

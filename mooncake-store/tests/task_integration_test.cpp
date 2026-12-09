@@ -674,7 +674,8 @@ TEST_F(TaskExecutorIntegrationTest, DrainCompletesWhileGroupedKeyStaysHot) {
     std::vector<Slice> source{{value.data(), value.size()}};
     ReplicateConfig placement;
     placement.replica_num = 1;
-    placement.group_ids = std::vector<std::string>{"drain_hot_group"};
+    placement.key_hints =
+        std::vector<KeyHints>{KeyHints{.group_id = "drain_hot_group"}};
     placement.preferred_segment = kClient1Endpoint;
     ASSERT_TRUE(client1_->Put(key, source, placement));
     placement.preferred_segment = kClient2Endpoint;

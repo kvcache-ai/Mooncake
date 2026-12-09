@@ -685,6 +685,10 @@ Client::HcaAffinity Client::MakeHcaAffinity() const {
 void Client::AttachHcaAffinity(ReplicateConfig& config,
                                const std::vector<Slice>& slices) const {
     if (config.preferred_hca_names) return;
+    if (config.key_hints && !config.key_hints->empty() &&
+        config.key_hints->front().preferred_hca_names) {
+        return;
+    }
     if (auto infer = MakeHcaAffinity()) {
         auto hcas = infer(slices);
         if (!hcas.empty()) config.preferred_hca_names = std::move(hcas);
@@ -1304,38 +1308,8 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     // Initialize storage backend if storage_root_dir is valid
     auto config_response = client->master_client_.GetStorageConfig();
     if (!config_response) {
-        LOG(ERROR) << "Failed to get storage config from master";
-        // Fallback to GetFsdir for backward compatibility
-        auto response = client->master_client_.GetFsdir();
-        if (!response) {
-            LOG(ERROR) << "Failed to get fsdir from master";
-        } else if (response.value().empty()) {
-            LOG(INFO)
-                << "Storage root directory is not set. persisting data is "
-                   "disabled.";
-        } else {
-            auto dir_string = response.value();
-            size_t pos = dir_string.find_last_of('/');
-            if (pos != std::string::npos) {
-                std::string storage_root_dir = dir_string.substr(0, pos);
-                std::string fs_subdir = dir_string.substr(pos + 1);
-                LOG(INFO) << "Storage root directory is: " << storage_root_dir;
-                LOG(INFO) << "Fs subdir is: " << fs_subdir;
-                // Initialize storage backend with default eviction settings
-                auto prep_err = client->PrepareStorageBackend(
-                    storage_root_dir, fs_subdir, true, 0);
-                if (prep_err != ErrorCode::OK) {
-                    LOG(ERROR)
-                        << "Failed to initialize storage backend: " << prep_err
-                        << ". Persistence was requested via fsdir but is "
-                           "unavailable.";
-                    return std::nullopt;
-                }
-            } else {
-                LOG(ERROR) << "Invalid fsdir format: " << dir_string;
-                return std::nullopt;
-            }
-        }
+        LOG(ERROR) << "Failed to get storage config from master: "
+                   << toString(config_response.error());
     } else {
         auto config = config_response.value();
         if (config.fsdir.empty()) {
@@ -1485,7 +1459,11 @@ tl::expected<QueryResult, ErrorCode> Client::Query(
     const std::string& object_key) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto result = master_client_.GetReplicaList(object_key);
+    auto batch = master_client_.BatchGetReplicaList({object_key});
+    if (batch.size() != 1) {
+        return tl::unexpected(ErrorCode::RPC_FAIL);
+    }
+    auto& result = batch.front();
     if (!result) {
         return tl::unexpected(result.error());
     }
@@ -1499,7 +1477,12 @@ tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
     const std::string& object_key) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto result = master_client_.GetReplicaListReadOnly(object_key);
+    auto batch =
+        master_client_.BatchGetReplicaList({object_key}, /*read_only=*/true);
+    if (batch.size() != 1) {
+        return tl::unexpected(ErrorCode::RPC_FAIL);
+    }
+    auto& result = batch.front();
     if (!result) {
         return tl::unexpected(result.error());
     }
@@ -1558,8 +1541,8 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQueryReadOnly(
     const std::vector<std::string>& object_keys, const std::string& tenant_id) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
-    auto response =
-        master_client_.BatchGetReplicaListReadOnly(object_keys, tenant_id);
+    auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id,
+                                                       /*read_only=*/true);
 
     // Check if we got the expected number of responses
     if (response.size() != object_keys.size()) {
@@ -2218,6 +2201,9 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     }
 
     ReplicateConfig client_cfg = AttachHostId(config);
+    if (!client_cfg.HasValidKeyHints(1)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     AttachHcaAffinity(client_cfg, slices);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -2226,13 +2212,32 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     if (hot_cache_) {
         hot_cache_->RemoveHotKey(key);
     }
+    uint64_t total_size = 0;
+    for (const auto& sl : slice_lengths) {
+        total_size += sl;
+    }
+    const std::vector<PutStartItem> start_items =
+        client_cfg.BuildPutStartItems({key}, {total_size});
+    const ReplicateConfig start_policy = client_cfg.PolicyOnly();
 
     // Start put operation
-    auto start_result = master_client_.PutStart(key, slice_lengths, client_cfg);
+    auto start_batch = master_client_.BatchPutStart(start_items, start_policy,
+                                                    /*upsert=*/false);
+    tl::expected<std::vector<Replica::Descriptor>, ErrorCode> start_result =
+        start_batch.size() == 1
+            ? std::move(start_batch.front())
+            : tl::expected<std::vector<Replica::Descriptor>, ErrorCode>(
+                  tl::unexpected(ErrorCode::RPC_FAIL));
     if (!start_result &&
         start_result.error() == ErrorCode::OBJECT_ALREADY_EXISTS &&
         healDanglingLocalDiskReplica(key) == DiskReplicaHealResult::kEvicted) {
-        start_result = master_client_.PutStart(key, slice_lengths, client_cfg);
+        auto retry_batch = master_client_.BatchPutStart(
+            start_items, start_policy, /*upsert=*/false);
+        start_result =
+            retry_batch.size() == 1
+                ? std::move(retry_batch.front())
+                : tl::expected<std::vector<Replica::Descriptor>, ErrorCode>(
+                      tl::unexpected(ErrorCode::RPC_FAIL));
     }
     if (!start_result) {
         ErrorCode err = start_result.error();
@@ -2348,22 +2353,27 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         DetermineFinalizeDecision(client_cfg, transfer_summary);
 
     if (finalize_decision.end_type.has_value()) {
-        auto end_result = master_client_.PutEnd(
-            ObjectMeta{key, object_checksum, shared_kv_allocation_id},
-            *finalize_decision.end_type);
-        if (!end_result) {
-            ErrorCode err = end_result.error();
+        auto end_batch = master_client_.BatchPutEnd(
+            {ObjectMeta{key, object_checksum, shared_kv_allocation_id}},
+            *finalize_decision.end_type, /*upsert=*/false);
+        if (end_batch.size() != 1 || !end_batch.front()) {
+            ErrorCode err = end_batch.size() == 1 ? end_batch.front().error()
+                                                  : ErrorCode::RPC_FAIL;
             LOG(ERROR) << "Failed to end put operation: " << err;
             return tl::unexpected(err);
         }
     }
 
     if (finalize_decision.revoke_type.has_value()) {
-        auto revoke_result = master_client_.PutRevoke(
-            key, *finalize_decision.revoke_type, shared_kv_allocation_id);
-        if (!revoke_result) {
+        auto revoke_batch = master_client_.BatchPutRevoke(
+            {PutRevokeItem{key, shared_kv_allocation_id}},
+            *finalize_decision.revoke_type, /*upsert=*/false);
+        if (revoke_batch.size() != 1 || !revoke_batch.front()) {
+            ErrorCode err = revoke_batch.size() == 1
+                                ? revoke_batch.front().error()
+                                : ErrorCode::RPC_FAIL;
             LOG(ERROR) << "Failed to revoke put operation";
-            return tl::unexpected(revoke_result.error());
+            return tl::unexpected(err);
         }
     }
 
@@ -2403,9 +2413,11 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
     const ObjectKey& key) {
     // This lookup supports a write-path repair, not a client read. Do not
     // extend read leases or record read hits while inspecting the old replica.
-    auto replicas = master_client_.GetReplicaListReadOnly(key);
-    if (!replicas ||
-        !HasOnlyClientLocalDiskReplicas(replicas->replicas, client_id_) ||
+    auto replicas_batch =
+        master_client_.BatchGetReplicaList({key}, /*read_only=*/true);
+    if (replicas_batch.size() != 1 || !replicas_batch.front() ||
+        !HasOnlyClientLocalDiskReplicas(replicas_batch.front()->replicas,
+                                        client_id_) ||
         !local_disk_probe_fn_) {
         return DiskReplicaHealResult::kNotDangling;
     }
@@ -2423,11 +2435,14 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
     if (file_gone != true) {
         return DiskReplicaHealResult::kUnknown;
     }
-    auto evicted =
-        master_client_.EvictDiskReplica(key, ReplicaType::LOCAL_DISK);
-    if (!evicted) {
+    auto evicted_batch = master_client_.BatchEvictDiskReplica(
+        {EvictDiskReplicaItem{key, std::nullopt}}, ReplicaType::LOCAL_DISK);
+    if (evicted_batch.size() != 1 || !evicted_batch.front()) {
+        ErrorCode err = evicted_batch.size() == 1
+                            ? evicted_batch.front().error()
+                            : ErrorCode::RPC_FAIL;
         LOG(WARNING) << "Failed to evict dangling LOCAL_DISK replica for key="
-                     << key << ": " << toString(evicted.error());
+                     << key << ": " << toString(err);
         return DiskReplicaHealResult::kUnknown;
     }
     LOG(WARNING) << "Evicted dangling LOCAL_DISK replica for key=" << key
@@ -2455,6 +2470,9 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     }
 
     ReplicateConfig client_cfg = AttachHostId(config);
+    if (!client_cfg.HasValidKeyHints(1)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     AttachHcaAffinity(client_cfg, slices);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -2463,10 +2481,19 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     if (hot_cache_) {
         hot_cache_->RemoveHotKey(key);
     }
-
+    uint64_t total_size = 0;
+    for (const auto& sl : slice_lengths) {
+        total_size += sl;
+    }
     // Start upsert operation
-    auto start_result =
-        master_client_.UpsertStart(key, slice_lengths, client_cfg);
+    auto start_batch = master_client_.BatchPutStart(
+        client_cfg.BuildPutStartItems({key}, {total_size}),
+        client_cfg.PolicyOnly(), /*upsert=*/true);
+    tl::expected<std::vector<Replica::Descriptor>, ErrorCode> start_result =
+        start_batch.size() == 1
+            ? std::move(start_batch.front())
+            : tl::expected<std::vector<Replica::Descriptor>, ErrorCode>(
+                  tl::unexpected(ErrorCode::RPC_FAIL));
     if (!start_result) {
         ErrorCode err = start_result.error();
         if (err == ErrorCode::NO_AVAILABLE_HANDLE) {
@@ -2552,20 +2579,26 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     const auto finalize_decision =
         DetermineFinalizeDecision(client_cfg, transfer_summary);
     if (finalize_decision.end_type.has_value()) {
-        auto end_result = master_client_.UpsertEnd(
-            ObjectMeta{key, object_checksum}, *finalize_decision.end_type);
-        if (!end_result) {
-            ErrorCode err = end_result.error();
+        auto end_batch = master_client_.BatchPutEnd(
+            {ObjectMeta{key, object_checksum}}, *finalize_decision.end_type,
+            /*upsert=*/true);
+        if (end_batch.size() != 1 || !end_batch.front()) {
+            ErrorCode err = end_batch.size() == 1 ? end_batch.front().error()
+                                                  : ErrorCode::RPC_FAIL;
             LOG(ERROR) << "Failed to end upsert operation: " << err;
             return tl::unexpected(err);
         }
     }
     if (finalize_decision.revoke_type.has_value()) {
-        auto revoke_result =
-            master_client_.UpsertRevoke(key, *finalize_decision.revoke_type);
-        if (!revoke_result) {
+        auto revoke_batch = master_client_.BatchPutRevoke(
+            {PutRevokeItem{key, 0}}, *finalize_decision.revoke_type,
+            /*upsert=*/true);
+        if (revoke_batch.size() != 1 || !revoke_batch.front()) {
+            ErrorCode err = revoke_batch.size() == 1
+                                ? revoke_batch.front().error()
+                                : ErrorCode::RPC_FAIL;
             LOG(ERROR) << "Failed to revoke upsert operation";
-            return tl::unexpected(revoke_result.error());
+            return tl::unexpected(err);
         }
     }
     if (!finalize_decision.success) {
@@ -2741,16 +2774,25 @@ ReplicateConfig Client::AttachBatchHcaAffinity(
     const std::vector<size_t>& indices) const {
     if (!StoreHcaAffinityEnabled()) return config;
     auto request = config.ForKeySubset(indices);
-    if (request.preferred_hca_names || request.per_key_preferred_hca_names)
-        return request;
-    if (auto infer = MakeHcaAffinity()) {
-        std::vector<std::vector<std::string>> hints;
-        bool has_hint = false;
-        for (auto index : indices) {
-            hints.push_back(infer(ops[index].slices));
-            has_hint |= !hints.back().empty();
+    if (request.preferred_hca_names) return request;
+    if (request.key_hints) {
+        for (const auto& hint : *request.key_hints) {
+            if (hint.preferred_hca_names) return request;
         }
-        if (has_hint) request.per_key_preferred_hca_names = std::move(hints);
+    }
+    if (auto infer = MakeHcaAffinity()) {
+        std::vector<KeyHints> hints =
+            request.key_hints.value_or(std::vector<KeyHints>(indices.size()));
+        if (hints.size() != indices.size()) return request;
+        bool has_hint = false;
+        for (size_t i = 0; i < indices.size(); ++i) {
+            auto hcas = infer(ops[indices[i]].slices);
+            if (!hcas.empty()) {
+                hints[i].preferred_hca_names = std::move(hcas);
+                has_hint = true;
+            }
+        }
+        if (has_hint) request.key_hints = std::move(hints);
     }
     return request;
 }
@@ -2774,11 +2816,11 @@ void Client::healDanglingLocalDiskBatchStarts(
     // is a local filesystem probe. This is write-path bookkeeping, so the
     // query must not grant read leases or generate read-side follow-ups.
     auto replica_lists =
-        master_client_.BatchGetReplicaListReadOnly(candidate_keys);
+        master_client_.BatchGetReplicaList(candidate_keys, /*read_only=*/true);
     if (replica_lists.size() != candidate_keys.size()) {
         return;
     }
-    std::vector<std::string> evict_keys;
+    std::vector<EvictDiskReplicaItem> evict_items;
     std::vector<size_t> evict_positions;
     for (size_t j = 0; j < candidate_keys.size(); ++j) {
         if (!replica_lists[j] || !HasOnlyClientLocalDiskReplicas(
@@ -2790,35 +2832,40 @@ void Client::healDanglingLocalDiskBatchStarts(
         if (file_gone != true) {
             continue;
         }
-        evict_keys.emplace_back(candidate_keys[j]);
+        evict_items.push_back(
+            EvictDiskReplicaItem{candidate_keys[j], std::nullopt});
         evict_positions.emplace_back(j);
     }
-    if (evict_keys.empty()) {
+    if (evict_items.empty()) {
         return;
     }
     auto evicted = master_client_.BatchEvictDiskReplica(
-        evict_keys, ReplicaType::LOCAL_DISK);
-    if (evicted.size() != evict_keys.size()) {
+        evict_items, ReplicaType::LOCAL_DISK);
+    if (evicted.size() != evict_items.size()) {
         return;
     }
     std::vector<std::string> retry_keys;
-    std::vector<std::vector<uint64_t>> retry_slices;
+    std::vector<uint64_t> retry_sizes;
     std::vector<size_t> retry_positions;
     std::vector<size_t> retry_config_indices;
-    for (size_t j = 0; j < evict_keys.size(); ++j) {
+    for (size_t j = 0; j < evict_items.size(); ++j) {
         if (!evicted[j]) {
             LOG(WARNING) << "Failed to evict dangling LOCAL_DISK replica for "
-                         << "key=" << evict_keys[j] << ": "
+                         << "key=" << evict_items[j].key << ": "
                          << toString(evicted[j].error());
             continue;
         }
         LOG(WARNING) << "Evicted dangling LOCAL_DISK replica for key="
-                     << evict_keys[j] << " (backing file already gone)";
+                     << evict_items[j].key << " (backing file already gone)";
         retry_positions.emplace_back(evict_positions[j]);
-        retry_config_indices.push_back(already_exists[evict_positions[j]]);
-        retry_keys.emplace_back(keys[already_exists[evict_positions[j]]]);
-        retry_slices.emplace_back(
-            slice_lengths[already_exists[evict_positions[j]]]);
+        const size_t src_idx = already_exists[evict_positions[j]];
+        retry_config_indices.push_back(src_idx);
+        retry_keys.emplace_back(keys[src_idx]);
+        uint64_t total_size = 0;
+        for (uint64_t sl : slice_lengths[src_idx]) {
+            total_size += sl;
+        }
+        retry_sizes.push_back(total_size);
     }
     if (retry_keys.empty()) {
         return;
@@ -2827,8 +2874,11 @@ void Client::healDanglingLocalDiskBatchStarts(
         config.HasPerKeyHints()
             ? std::make_optional(config.ForKeySubset(retry_config_indices))
             : std::nullopt;
+    const ReplicateConfig& effective_retry_config =
+        retry_config ? *retry_config : config;
     auto retry_responses = master_client_.BatchPutStart(
-        retry_keys, retry_slices, retry_config ? *retry_config : config);
+        effective_retry_config.BuildPutStartItems(retry_keys, retry_sizes),
+        effective_retry_config.PolicyOnly(), /*upsert=*/false);
     if (retry_responses.size() != retry_keys.size()) {
         return;
     }
@@ -2893,6 +2943,14 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
         return;
     }
 
+    if (base_config.key_hints && base_config.key_hints->size() != ops.size()) {
+        for (size_t index : active_indices) {
+            ops[index].SetTerminalError(
+                ErrorCode::INVALID_PARAMS, PutOperationState::MASTER_FAILED,
+                "ReplicateConfig::key_hints size mismatch");
+        }
+        return;
+    }
     std::optional<ReplicateConfig> active_config;
     if (StoreHcaAffinityEnabled()) {
         active_config =
@@ -2902,8 +2960,16 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
         active_config = base_config.ForKeySubset(active_indices);
     }
     const auto& config = active_config ? *active_config : base_config;
-    auto start_responses =
-        master_client_.BatchPutStart(keys, slice_lengths, config);
+    std::vector<uint64_t> total_sizes;
+    total_sizes.reserve(slice_lengths.size());
+    for (const auto& sl : slice_lengths) {
+        uint64_t total = 0;
+        for (uint64_t s : sl) total += s;
+        total_sizes.push_back(total);
+    }
+    auto start_responses = master_client_.BatchPutStart(
+        config.BuildPutStartItems(keys, total_sizes), config.PolicyOnly(),
+        /*upsert=*/false);
 
     // Ensure response size matches request size
     if (start_responses.size() != active_indices.size()) {
@@ -3001,6 +3067,14 @@ void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
         return;
     }
 
+    if (base_config.key_hints && base_config.key_hints->size() != ops.size()) {
+        for (size_t index : active_indices) {
+            ops[index].SetTerminalError(
+                ErrorCode::INVALID_PARAMS, PutOperationState::MASTER_FAILED,
+                "ReplicateConfig::key_hints size mismatch");
+        }
+        return;
+    }
     std::optional<ReplicateConfig> active_config;
     if (StoreHcaAffinityEnabled()) {
         active_config =
@@ -3010,8 +3084,16 @@ void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
         active_config = base_config.ForKeySubset(active_indices);
     }
     const auto& config = active_config ? *active_config : base_config;
-    auto start_responses =
-        master_client_.BatchUpsertStart(keys, slice_lengths, config);
+    std::vector<uint64_t> total_sizes;
+    total_sizes.reserve(slice_lengths.size());
+    for (const auto& sl : slice_lengths) {
+        uint64_t total = 0;
+        for (uint64_t s : sl) total += s;
+        total_sizes.push_back(total);
+    }
+    auto start_responses = master_client_.BatchPutStart(
+        config.BuildPutStartItems(keys, total_sizes), config.PolicyOnly(),
+        /*upsert=*/true);
 
     // Ensure response size matches request size
     if (start_responses.size() != active_indices.size()) {
@@ -3456,22 +3538,15 @@ void Client::SubmitSharedKvWrites(std::vector<PutOperation>& ops) {
 
 namespace {
 
-std::vector<uint64_t> CollectSharedKvAllocationIds(
+std::vector<PutRevokeItem> BuildPutRevokeItems(
     const std::vector<PutOperation>& ops, const std::vector<size_t>& indices) {
-    std::vector<uint64_t> allocation_ids;
-    allocation_ids.reserve(indices.size());
-    bool has_shared = false;
-
+    std::vector<PutRevokeItem> items;
+    items.reserve(indices.size());
     for (const auto index : indices) {
-        const auto id = ops[index].shared_kv_allocation_id;
-        allocation_ids.push_back(id);
-        has_shared |= id != 0;
+        items.push_back(
+            PutRevokeItem{ops[index].key, ops[index].shared_kv_allocation_id});
     }
-
-    if (!has_shared) {
-        allocation_ids.clear();
-    }
-    return allocation_ids;
+    return items;
 }
 
 }  // namespace
@@ -3610,8 +3685,8 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
             return;
         }
         auto responses = master_client_.BatchPutRevoke(
-            group.keys, replica_type,
-            CollectSharedKvAllocationIds(ops, group.indices));
+            BuildPutRevokeItems(ops, group.indices), replica_type,
+            /*upsert=*/false);
         if (responses.size() != group.keys.size()) {
             for (size_t idx : group.indices) {
                 finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
@@ -3733,8 +3808,8 @@ void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
     std::vector<std::string> finalized_keys;
     if (!successful_object_metas.empty()) {
         finalized_keys.reserve(successful_object_metas.size());
-        auto end_responses =
-            master_client_.BatchUpsertEnd(successful_object_metas);
+        auto end_responses = master_client_.BatchPutEnd(
+            successful_object_metas, ReplicaType::ALL, /*upsert=*/true);
         if (end_responses.size() != successful_object_metas.size()) {
             LOG(ERROR) << "BatchUpsertEnd response size mismatch: expected "
                        << successful_object_metas.size() << ", got "
@@ -3773,7 +3848,13 @@ void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
 
     // Process failed operations that need cleanup
     if (!failed_keys.empty()) {
-        auto revoke_responses = master_client_.BatchUpsertRevoke(failed_keys);
+        std::vector<PutRevokeItem> revoke_items;
+        revoke_items.reserve(failed_keys.size());
+        for (const auto& k : failed_keys) {
+            revoke_items.push_back(PutRevokeItem{k, 0});
+        }
+        auto revoke_responses = master_client_.BatchPutRevoke(
+            revoke_items, ReplicaType::ALL, /*upsert=*/true);
         if (revoke_responses.size() != failed_keys.size()) {
             LOG(ERROR) << "BatchUpsertRevoke response size mismatch: expected "
                        << failed_keys.size() << ", got "
@@ -4025,7 +4106,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutEnd(
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPutRevoke(
     const std::vector<std::string>& keys, ReplicaType replica_type) {
-    return master_client_.BatchPutRevoke(keys, replica_type);
+    std::vector<PutRevokeItem> items;
+    items.reserve(keys.size());
+    for (const auto& k : keys) {
+        items.push_back(PutRevokeItem{k, 0});
+    }
+    return master_client_.BatchPutRevoke(items, replica_type, /*upsert=*/false);
 }
 
 tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
@@ -4039,12 +4125,12 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
     if (hot_cache_) {
         hot_cache_->BumpKeyGeneration(key);
     }
-    auto result = master_client_.Remove(key, force);
-    // if (storage_backend_) {
-    //     storage_backend_->RemoveFile(key);
-    // }
-    if (!result) {
-        return tl::unexpected(result.error());
+    auto batch = master_client_.BatchRemove({key}, force);
+    if (batch.size() != 1) {
+        return tl::unexpected(ErrorCode::RPC_FAIL);
+    }
+    if (!batch.front()) {
+        return tl::unexpected(batch.front().error());
     }
     if (hot_cache_) {
         hot_cache_->RemoveHotKey(key);
@@ -4135,31 +4221,65 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
 
 tl::expected<void, ErrorCode> Client::EvictDiskReplica(
     const std::string& key, ReplicaType replica_type) {
-    return master_client_.EvictDiskReplica(key, replica_type);
+    auto batch = master_client_.BatchEvictDiskReplica(
+        {EvictDiskReplicaItem{key, std::nullopt}}, replica_type);
+    if (batch.size() != 1) {
+        return tl::unexpected(ErrorCode::RPC_FAIL);
+    }
+    return batch.front() ? tl::expected<void, ErrorCode>{}
+                         : tl::unexpected(batch.front().error());
 }
 
 tl::expected<void, ErrorCode> Client::EvictDiskReplica(
     const std::string& key, const std::string& tenant_id,
     ReplicaType replica_type) {
-    return master_client_.EvictDiskReplica(key, tenant_id, replica_type);
+    auto batch = master_client_.BatchEvictDiskReplica(
+        {EvictDiskReplicaItem{key, std::nullopt}}, tenant_id, replica_type);
+    if (batch.size() != 1) {
+        return tl::unexpected(ErrorCode::RPC_FAIL);
+    }
+    return batch.front() ? tl::expected<void, ErrorCode>{}
+                         : tl::unexpected(batch.front().error());
 }
 
 tl::expected<bool, ErrorCode> Client::EvictDiskReplicaIfCurrent(
     const std::string& key, const std::string& tenant_id,
     ReplicaType replica_type, ReplicaID expected_replica_id) {
-    return master_client_.EvictDiskReplicaIfCurrent(
-        key, tenant_id, replica_type, expected_replica_id);
+    auto batch = master_client_.BatchEvictDiskReplica(
+        {EvictDiskReplicaItem{key, expected_replica_id}}, tenant_id,
+        replica_type);
+    if (batch.size() != 1) {
+        return tl::unexpected(ErrorCode::RPC_FAIL);
+    }
+    return batch.front();
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchEvictDiskReplica(
     const std::vector<std::string>& keys, ReplicaType replica_type) {
-    return master_client_.BatchEvictDiskReplica(keys, replica_type);
+    return BatchEvictDiskReplica(keys, master_client_.tenant_id(),
+                                 replica_type);
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchEvictDiskReplica(
     const std::vector<std::string>& keys, const std::string& tenant_id,
     ReplicaType replica_type) {
-    return master_client_.BatchEvictDiskReplica(keys, tenant_id, replica_type);
+    std::vector<EvictDiskReplicaItem> items;
+    items.reserve(keys.size());
+    for (const auto& k : keys) {
+        items.push_back(EvictDiskReplicaItem{k, std::nullopt});
+    }
+    auto batch =
+        master_client_.BatchEvictDiskReplica(items, tenant_id, replica_type);
+    std::vector<tl::expected<void, ErrorCode>> out;
+    out.reserve(batch.size());
+    for (const auto& r : batch) {
+        if (r) {
+            out.emplace_back();
+        } else {
+            out.emplace_back(tl::make_unexpected(r.error()));
+        }
+    }
+    return out;
 }
 
 std::vector<int> Client::GetNicNumaNodes() const {
@@ -4331,7 +4451,8 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                 LOG(WARNING) << "Store gather unavailable: " << e.what();
             }
         }
-        auto mount_result = master_client_.MountSegment(segment);
+        auto mount_result =
+            master_client_.MountSegments({segment}, /*remount=*/false);
         if (!mount_result) {
             ErrorCode err = mount_result.error();
             if (gather_service_)
@@ -4363,8 +4484,7 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentById(
         return UnmountSegmentImpl(segment);
     }
 
-    auto result =
-        master_client_.GracefulUnmountSegment(segment_id, grace_period_ms);
+    auto result = master_client_.UnmountSegment(segment_id, grace_period_ms);
     if (!result) {
         ErrorCode err = result.error();
         LOG(ERROR) << "Failed to graceful unmount segment from master: "
@@ -4503,18 +4623,27 @@ tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
 }
 
 tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
-    auto result = master_client_.ExistKey(key);
-    return result;
+    auto batch = master_client_.BatchExistKey(
+        {key}, GrantLeasePolicy{ProbeLeaseMode::All, 1});
+    if (batch.size() != 1) {
+        return tl::unexpected(ErrorCode::RPC_FAIL);
+    }
+    return batch.front();
 }
 
 tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
-    auto result = master_client_.ProbeKey(key);
-    return result;
+    auto batch = master_client_.BatchExistKey(
+        {key}, GrantLeasePolicy{ProbeLeaseMode::None, 1});
+    if (batch.size() != 1) {
+        return tl::unexpected(ErrorCode::RPC_FAIL);
+    }
+    return batch.front();
 }
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
     const std::vector<std::string>& keys) {
-    auto response = master_client_.BatchExistKey(keys);
+    auto response = master_client_.BatchExistKey(
+        keys, GrantLeasePolicy{ProbeLeaseMode::All, 1});
 
     // Check if we got the expected number of responses
     if (response.size() != keys.size()) {
@@ -4536,7 +4665,7 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchProbeKey(
     const std::vector<std::string>& keys, const GrantLeasePolicy& policy) {
-    auto response = master_client_.BatchProbeKey(keys, policy);
+    auto response = master_client_.BatchExistKey(keys, policy);
 
     // Check if we got the expected number of responses
     if (response.size() != keys.size()) {
@@ -4612,9 +4741,9 @@ WeightRpcResult<WeightRevisionMetadata> Client::DeleteWeightRevision(
 void* Client::GetBaseAddr() { return transfer_engine_->getBaseAddr(); }
 
 tl::expected<void, ErrorCode> Client::MountLocalDiskSegment(
-    bool enable_offloading) {
-    auto response =
-        master_client_.MountLocalDiskSegment(client_id_, enable_offloading);
+    bool enable_offloading, std::optional<int64_t> ssd_total_capacity_bytes) {
+    auto response = master_client_.MountLocalDiskSegment(
+        client_id_, enable_offloading, ssd_total_capacity_bytes);
 
     if (!response) {
         LOG(ERROR) << "MountLocalDiskSegment failed, error code is "
@@ -4645,22 +4774,6 @@ tl::expected<void, ErrorCode> Client::OffloadObjectHeartbeat(
         return tl::make_unexpected(response.error());
     }
     offloading_objects = std::move(response.value());
-    return {};
-}
-
-tl::expected<bool, ErrorCode> Client::PollRemoveAll() {
-    return master_client_.PollRemoveAll();
-}
-
-tl::expected<void, ErrorCode> Client::ReportSsdCapacity(
-    int64_t ssd_total_capacity_bytes) {
-    auto response =
-        master_client_.ReportSsdCapacity(client_id_, ssd_total_capacity_bytes);
-    if (!response) {
-        LOG(ERROR) << "ReportSsdCapacity failed, error code is "
-                   << response.error();
-        return tl::make_unexpected(response.error());
-    }
     return {};
 }
 
@@ -4699,15 +4812,36 @@ tl::expected<void, ErrorCode> Client::BatchGetOffloadObject(
 tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
     const std::vector<std::string>& keys,
     const std::vector<StorageObjectMetadata>& metadatas) {
-    auto response =
-        master_client_.NotifyOffloadSuccess(client_id_, keys, metadatas);
-    return response;
+    if (keys.size() != metadatas.size()) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    std::vector<OffloadSuccessItem> items;
+    items.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        items.push_back(OffloadSuccessItem{
+            OffloadTaskItem{
+                .tenant_id = master_client_.tenant_id(),
+                .key = keys[i],
+                .size = 0,
+            },
+            metadatas[i],
+        });
+    }
+    return master_client_.NotifyOffloadSuccess(client_id_, items);
 }
 
 tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
     const std::vector<OffloadTaskItem>& tasks,
     const std::vector<StorageObjectMetadata>& metadatas) {
-    return master_client_.NotifyOffloadSuccess(client_id_, tasks, metadatas);
+    if (tasks.size() != metadatas.size()) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    std::vector<OffloadSuccessItem> items;
+    items.reserve(tasks.size());
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        items.push_back(OffloadSuccessItem{tasks[i], metadatas[i]});
+    }
+    return master_client_.NotifyOffloadSuccess(client_id_, items);
 }
 
 void Client::SetDfsStorageBackend(
@@ -4935,13 +5069,14 @@ tl::expected<void, ErrorCode> Client::Copy(
     LOG(INFO) << "action=replica_copy_start" << ", key=" << key
               << ", targets_count=" << targets.size();
 
+    const std::optional<UUID> lease_opt =
+        dynamic_replication_lease_id == UUID{}
+            ? std::nullopt
+            : std::make_optional(dynamic_replication_lease_id);
     // Call CopyStart first - it validates existence and allocates replicas
     auto start_result =
-        dynamic_replication_lease_id == UUID{}
-            ? master_client_.CopyStart(key, tenant_id, source, targets)
-            : master_client_.DynamicReplicaCopyStart(
-                  key, tenant_id, source, targets, dynamic_replication_lease_id,
-                  dynamic_replication_version_epoch);
+        master_client_.CopyStart(key, tenant_id, source, targets, lease_opt,
+                                 dynamic_replication_version_epoch);
     if (!start_result.has_value()) {
         ErrorCode error = start_result.error();
         if (dynamic_replication_lease_id != UUID{} &&
@@ -4959,18 +5094,12 @@ tl::expected<void, ErrorCode> Client::Copy(
 
     const auto& response = start_result.value();
     auto copy_end = [&]() {
-        return dynamic_replication_lease_id == UUID{}
-                   ? master_client_.CopyEnd(key, tenant_id)
-                   : master_client_.DynamicReplicaCopyEnd(
-                         key, tenant_id, dynamic_replication_lease_id,
-                         dynamic_replication_version_epoch);
+        return master_client_.CopyEnd(key, tenant_id, lease_opt,
+                                      dynamic_replication_version_epoch);
     };
     auto copy_revoke = [&]() {
-        return dynamic_replication_lease_id == UUID{}
-                   ? master_client_.CopyRevoke(key, tenant_id)
-                   : master_client_.DynamicReplicaCopyRevoke(
-                         key, tenant_id, dynamic_replication_lease_id,
-                         dynamic_replication_version_epoch);
+        return master_client_.CopyRevoke(key, tenant_id, lease_opt,
+                                         dynamic_replication_version_epoch);
     };
     auto result =
         ExecuteReplicaTransfer(key, "copy", copy_end, copy_revoke,
@@ -5048,7 +5177,7 @@ tl::expected<UUID, ErrorCode> Client::CreateDrainJob(
 
 tl::expected<UUID, ErrorCode> Client::CreateTimedDrainJob(
     const CreateDrainJobRequest& request, uint64_t timeout_ms) {
-    return master_client_.CreateTimedDrainJob(request, timeout_ms);
+    return master_client_.CreateDrainJob(request, timeout_ms);
 }
 
 tl::expected<QueryJobResponse, ErrorCode> Client::QueryDrainJob(
@@ -5150,9 +5279,10 @@ void Client::PutToLocalFile(const std::string& key,
                            << ", triggering PutRevoke for disk replica";
                 pinned_buffer_pool_->Release(std::move(buf));
                 // Must revoke to avoid phantom replica in master
-                auto revoke_result =
-                    master_client_.PutRevoke(key, ReplicaType::DISK);
-                if (!revoke_result) {
+                auto revoke_batch = master_client_.BatchPutRevoke(
+                    {PutRevokeItem{key, 0}}, ReplicaType::DISK,
+                    /*upsert=*/false);
+                if (revoke_batch.size() != 1 || !revoke_batch.front()) {
                     LOG(ERROR)
                         << "Failed to revoke put operation for key: " << key;
                 }
@@ -5174,8 +5304,14 @@ void Client::PutToLocalFile(const std::string& key,
             path, value, key,
             [this, replica_type](const std::vector<std::string>& evicted_keys)
                 -> tl::expected<void, ErrorCode> {
+                std::vector<EvictDiskReplicaItem> evict_items;
+                evict_items.reserve(evicted_keys.size());
+                for (const auto& k : evicted_keys) {
+                    evict_items.push_back(
+                        EvictDiskReplicaItem{k, std::nullopt});
+                }
                 auto evict_results = master_client_.BatchEvictDiskReplica(
-                    evicted_keys, replica_type);
+                    evict_items, replica_type);
                 if (evict_results.size() != evicted_keys.size()) {
                     return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
                 }
@@ -5200,17 +5336,18 @@ void Client::PutToLocalFile(const std::string& key,
         if (!store_result) {
             // If storage failed, revoke the put operation
             LOG(ERROR) << "Failed to store object for key: " << key;
-            auto revoke_result = master_client_.PutRevoke(key, replica_type);
-            if (!revoke_result) {
+            auto revoke_batch = master_client_.BatchPutRevoke(
+                {PutRevokeItem{key, 0}}, replica_type, /*upsert=*/false);
+            if (revoke_batch.size() != 1 || !revoke_batch.front()) {
                 LOG(ERROR) << "Failed to revoke put operation for key: " << key;
             }
             return;
         }
 
         // If storage succeeded, end the put operation
-        auto end_result =
-            master_client_.PutEnd(ObjectMeta{key, std::nullopt}, replica_type);
-        if (!end_result) {
+        auto end_batch = master_client_.BatchPutEnd(
+            {ObjectMeta{key, std::nullopt}}, replica_type, /*upsert=*/false);
+        if (end_batch.size() != 1 || !end_batch.front()) {
             LOG(ERROR) << "Failed to end put operation for key: " << key;
         }
     });
@@ -5673,9 +5810,12 @@ void Client::ReconcileMissingKvcsReplica(
         return;
     }
 
-    auto evicted = master_client_.EvictDiskReplicaIfCurrent(
-        key, *query_result.resolved_tenant_id, ReplicaType::DFS,
-        replica_descriptor.id);
+    auto evicted_batch = master_client_.BatchEvictDiskReplica(
+        {EvictDiskReplicaItem{key, replica_descriptor.id}},
+        *query_result.resolved_tenant_id, ReplicaType::DFS);
+    tl::expected<bool, ErrorCode> evicted =
+        evicted_batch.size() == 1 ? evicted_batch.front()
+                                  : tl::unexpected(ErrorCode::RPC_FAIL);
     if (!evicted) {
         LOG(WARNING) << "Failed to reconcile missing KVCS replica, key=" << key
                      << ", replica_id=" << replica_descriptor.id
@@ -5830,14 +5970,19 @@ std::vector<tl::expected<void, ErrorCode>> Client::ReadSharedKvReplicas(
     }
 
     auto read_results = shared_kv_backend_->BatchRead(reads);
+    std::vector<InvalidateSharedKvItem> stale_shared_items;
     for (size_t i = 0; i < reads.size(); ++i) {
         results[indices[i]] = read_results[i];
         if (!read_results[i] &&
             read_results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
-            auto ignored = master_client_.InvalidateSharedKv(
-                reads[i].key, reads[i].descriptor.allocation_id);
-            (void)ignored;
+            stale_shared_items.push_back(InvalidateSharedKvItem{
+                reads[i].key, reads[i].descriptor.allocation_id});
         }
+    }
+    if (!stale_shared_items.empty()) {
+        auto ignored =
+            master_client_.BatchInvalidateSharedKv(stale_shared_items);
+        (void)ignored;
     }
     return results;
 }
@@ -6053,7 +6198,8 @@ void Client::StorageHeartbeatThreadMain() {
             auto& segment = it.second;
             segments.emplace_back(segment);
         }
-        auto remount_result = master_client_.ReMountSegment(segments);
+        auto remount_result =
+            master_client_.MountSegments(segments, /*remount=*/true);
         if (!remount_result) {
             ErrorCode err = remount_result.error();
             LOG(ERROR) << "Failed to remount segments: " << err;

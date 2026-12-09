@@ -7,10 +7,10 @@
 #include <thread>
 
 #include <glog/logging.h>
-#include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include "http_metadata_server.h"
 #include "master_admin_service.h"
+#include "master_rpc_server.h"
 #include "types.h"
 
 namespace mooncake {
@@ -43,17 +43,10 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             http_metadata_port_ = meta_server_->port();
         }
 
-        server_ = std::make_unique<coro_rpc::coro_rpc_server>(
-            /*thread_num=*/4, /*port=*/rpc_port_, /*address=*/"127.0.0.1",
-            std::chrono::seconds(0), /*tcp_no_delay=*/true);
         const char* value = std::getenv("MC_RPC_PROTOCOL");
         if (value && std::string_view(value) == "rdma") {
-#ifdef YLT_ENABLE_IBV
-            server_->init_ibv();
-#else
             LOG(WARNING)
-                << "RDMA RPC is disabled at compile time; using TCP RPC";
-#endif
+                << "RDMA Master RPC is not supported by brpc-fast; using TCP";
         }
 
         uint64_t default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
@@ -152,17 +145,23 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         wrapped_->MarkReadyForServing();
         wrapped_->ActivateServing();
 
-        RegisterRpcService(*server_, *wrapped_);
-
-        auto ec = server_->async_start();
-        if (ec.hasResult()) {
+        server_ = std::make_unique<MasterRpcServer>();
+        if (!server_->RegisterService(*wrapped_)) {
+            LOG(ERROR) << "Failed to register embedded master RPC services";
+            Stop();
+            return false;
+        }
+        MasterRpcServer::Options rpc_opts;
+        rpc_opts.address = "127.0.0.1";
+        rpc_opts.port = rpc_port_;
+        rpc_opts.num_threads = 4;
+        if (!server_->Start(rpc_opts)) {
             LOG(ERROR) << "Failed to start embedded master RPC server on port "
                        << rpc_port_;
             Stop();
             return false;
         }
         rpc_port_ = server_->port();
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         LOG(INFO) << "Embedded master started on " << master_address()
                   << ", metrics_port=" << http_metrics_port_
                   << ", metadata_port=" << http_metadata_port_;
@@ -184,7 +183,8 @@ void EmbeddedMaster::Stop() {
         admin_server_.reset();
     }
     if (server_) {
-        server_->stop();
+        server_->RequestStop();
+        server_->Join();
         server_.reset();
     }
     wrapped_.reset();

@@ -3,11 +3,10 @@
 #include <memory>
 #include <string>
 
-#include <ylt/coro_rpc/coro_rpc_server.hpp>
-
 #include "http_metadata_server.h"
 #include "master_admin_service.h"
 #include "master_config.h"
+#include "master_rpc_server.h"
 #include "rpc_service.h"
 
 namespace mooncake {
@@ -47,7 +46,7 @@ class EmbeddedMaster {
     std::shared_ptr<WrappedMasterService> service() const { return wrapped_; }
 
    private:
-    std::unique_ptr<coro_rpc::coro_rpc_server> server_;
+    std::unique_ptr<MasterRpcServer> server_;
     std::shared_ptr<WrappedMasterService> wrapped_;
     std::unique_ptr<MasterAdminServer> admin_server_;
     std::unique_ptr<HttpMetadataServer> meta_server_;

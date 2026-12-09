@@ -150,8 +150,8 @@ TEST_F(ClientMetricsTest, MasterClientMetricsSummaryTest) {
     EXPECT_TRUE(summary.find("No RPC calls recorded") != std::string::npos);
 
     // Add some RPC calls
-    std::array<std::string, 1> get_replica_label = {"GetReplicaList"};
-    std::array<std::string, 1> mount_segment_label = {"MountSegment"};
+    std::array<std::string, 1> get_replica_label = {"BatchGetReplicaList"};
+    std::array<std::string, 1> mount_segment_label = {"MountSegments"};
     std::array<std::string, 1> unmount_segment_label = {"UnmountSegment"};
 
     // Simulate RPC calls
@@ -169,8 +169,9 @@ TEST_F(ClientMetricsTest, MasterClientMetricsSummaryTest) {
     summary = metrics.summary_metrics();
 
     // Check that RPC calls are recorded
-    EXPECT_TRUE(summary.find("GetReplicaList: count=2") != std::string::npos);
-    EXPECT_TRUE(summary.find("MountSegment: count=1") != std::string::npos);
+    EXPECT_TRUE(summary.find("BatchGetReplicaList: count=2") !=
+                std::string::npos);
+    EXPECT_TRUE(summary.find("MountSegments: count=1") != std::string::npos);
     EXPECT_TRUE(summary.find("UnmountSegment: count=1") != std::string::npos);
 
     // Check percentiles are present for RPCs with data
@@ -191,7 +192,7 @@ TEST_F(ClientMetricsTest, ClientMetricsSummaryTest) {
     metrics.transfer_metric.batch_put_latency_us.observe(2000);  // 2ms
 
     // Add some RPC data
-    std::array<std::string, 1> exist_key_label = {"ExistKey"};
+    std::array<std::string, 1> exist_key_label = {"BatchExistKey"};
     metrics.master_client_metric.rpc_count.inc(exist_key_label);
     metrics.master_client_metric.rpc_latency.observe(exist_key_label, 180);
     metrics.ObserveTransferOperation(TransferOperationKind::kRead, "get_buffer",
@@ -208,7 +209,7 @@ TEST_F(ClientMetricsTest, ClientMetricsSummaryTest) {
                 std::string::npos);
     EXPECT_TRUE(summary.find("Total Read: 5.00 MB") != std::string::npos);
     EXPECT_TRUE(summary.find("Total Write: 10.00 MB") != std::string::npos);
-    EXPECT_TRUE(summary.find("ExistKey: count=1") != std::string::npos);
+    EXPECT_TRUE(summary.find("BatchExistKey: count=1") != std::string::npos);
     EXPECT_TRUE(summary.find("get_buffer: count=1") != std::string::npos);
     EXPECT_TRUE(summary.find("put_batch: count=1") != std::string::npos);
     // The build is named inline so the summary alone identifies the binary.
@@ -248,7 +249,7 @@ TEST_F(ClientMetricsTest, CompareWithSerializedMetrics) {
     metrics.transfer_metric.total_read_bytes.inc(1024 * 1024);
     metrics.transfer_metric.get_latency_us.observe(200);
 
-    std::array<std::string, 1> get_replica_label = {"GetReplicaList"};
+    std::array<std::string, 1> get_replica_label = {"BatchGetReplicaList"};
     metrics.master_client_metric.rpc_count.inc(get_replica_label);
     metrics.master_client_metric.rpc_latency.observe(get_replica_label, 250);
 
@@ -344,7 +345,7 @@ TEST_F(ClientMetricsTest, SerializeWithDynamicLabels) {
         {"cluster_id", "cluster1"},
         {"replica_id", "replica1"},
         {"mount_segment_id", "mount1"}};
-    std::array<std::string, 1> get_replica_label = {"GetReplicaList"};
+    std::array<std::string, 1> get_replica_label = {"BatchGetReplicaList"};
     {
         ClientMetric metrics(0, static_labels);
         metrics.transfer_metric.total_read_bytes.inc(1024 * 1024);
@@ -387,7 +388,7 @@ TEST_F(ClientMetricsTest, SerializeWithoutDynamicLabels) {
         EXPECT_TRUE(str.find("mount_segment_id") == std::string::npos);
     };
 
-    std::array<std::string, 1> get_replica_label = {"GetReplicaList"};
+    std::array<std::string, 1> get_replica_label = {"BatchGetReplicaList"};
     {
         ClientMetric metrics(0);
         metrics.transfer_metric.total_read_bytes.inc(1024 * 1024);

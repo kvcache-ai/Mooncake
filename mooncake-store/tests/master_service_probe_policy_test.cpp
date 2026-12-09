@@ -192,7 +192,8 @@ TEST_F(BatchProbePolicyTest, PreservesExistingSharedGroupLease) {
     const auto context = PrepareSimpleSegment(service);
     ReplicateConfig config;
     config.replica_num = 1;
-    config.group_ids = std::vector<std::string>{"shared-group"};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.group_id = "shared-group"}};
     for (const auto& key : {"old", "selected"}) {
         PutCompletedObject(service, context.client_id, key, config);
     }
@@ -213,26 +214,30 @@ TEST_F(BatchProbePolicyTest, TenantIsolationAndErrorsThroughWrapper) {
     WrappedMasterService service(MakeStrictWrappedConfig({"left", "right"}));
     const auto segment = MakeSegment("tenant-probe-segment");
     const UUID client_id = generate_uuid();
-    ASSERT_TRUE(service.MountSegment(segment, client_id).has_value());
+    ASSERT_TRUE(service.MountSegments({segment}, client_id).has_value());
     const std::vector<std::string> keys = {"a", "b", "c", "d"};
     for (const auto& tenant : {std::string("left"), std::string("right")}) {
         const size_t offset = tenant == "left" ? 0 : 2;
         const std::vector<std::string> present = {keys[offset],
                                                   keys[offset + 1]};
-        auto started = service.BatchPutStart(client_id, present, {1024, 1024},
-                                             {.replica_num = 1}, tenant);
+        std::vector<PutStartItem> items;
+        for (const auto& k : present) {
+            items.push_back(PutStartItem{k, 1024, {}});
+        }
+        auto started = service.BatchPutStart(client_id, items,
+                                             {.replica_num = 1}, false, tenant);
         for (const auto& item : started) ASSERT_TRUE(item.has_value());
         auto ended = service.BatchPutEnd(client_id, MakeObjectMetas(present),
-                                         ReplicaType::MEMORY, tenant);
+                                         ReplicaType::MEMORY, false, tenant);
         for (const auto& item : ended) ASSERT_TRUE(item.has_value());
     }
-    ExpectResults(service.BatchProbeKey(kLastPair, keys, "left"),
+    ExpectResults(service.BatchExistKey(keys, kLastPair, "left"),
                   {true, true, false, false});
-    ExpectResults(service.BatchProbeKey(kLastPair, keys, "right"),
+    ExpectResults(service.BatchExistKey(keys, kLastPair, "right"),
                   {false, false, true, true});
-    ExpectResults(service.BatchProbeKey(kLastPair, keys, "unregistered"),
+    ExpectResults(service.BatchExistKey(keys, kLastPair, "unregistered"),
                   {false, false, false, false});
-    auto invalid = service.BatchProbeKey(kLastPair, keys, "_invalid-tenant");
+    auto invalid = service.BatchExistKey(keys, kLastPair, "_invalid-tenant");
     ASSERT_EQ(invalid.size(), keys.size());
     for (const auto& item : invalid) {
         ASSERT_FALSE(item.has_value());

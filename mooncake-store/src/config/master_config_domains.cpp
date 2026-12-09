@@ -176,18 +176,14 @@ void DescribeRpc(ConfigSchema& schema, MasterRpcConfig& c,
                     origins, "rpc_protocol", ConfigOrigin::kEnv,
                     RpcProtocolEnvironmentVariables::MC_RPC_PROTOCOL.name);
             }
-#ifndef YLT_ENABLE_IBV
             if (c.protocol.use_rdma) {
                 ConfigWarn(warnings, "rpc.protocol",
-                           "RDMA RPC is disabled at compile time; using TCP "
-                           "RPC");
+                           "RDMA Master RPC is not supported by brpc-fast; "
+                           "using TCP RPC");
                 c.protocol.use_rdma = false;
                 SetConfigOrigin(origins, "rpc_protocol",
-                                ConfigOrigin::kNormalized, "ibv_disabled");
+                                ConfigOrigin::kNormalized, "brpc_tcp_only");
             }
-#else
-            (void)warnings;
-#endif
             return {};
         })
         .FormatWith([&c]() {

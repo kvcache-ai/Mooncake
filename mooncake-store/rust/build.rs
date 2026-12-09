@@ -264,7 +264,20 @@ fn main() {
         lib_path.join("local_ssd").display()
     );
 
+    // Master RPC uses brpc-fast + static bRPC archives under build/_deps/.
+    println!(
+        "cargo:rustc-link-search=native={}",
+        build_dir.join("_deps/brpc_fast-build").display()
+    );
+    println!(
+        "cargo:rustc-link-search=native={}",
+        build_dir.join("_deps/brpc-build/output/lib").display()
+    );
+
     println!("cargo:rustc-link-lib=mooncake_store");
+    println!("cargo:rustc-link-lib=mooncake_store_master_proto");
+    println!("cargo:rustc-link-lib=brpc_fast");
+    println!("cargo:rustc-link-lib=brpc");
     println!("cargo:rustc-link-lib=mooncake_local_ssd");
 
     // Dependencies of mooncake_store that must be satisfied at link time.
@@ -304,6 +317,8 @@ fn main() {
             build_dir.join("mooncake-store/src"),
             build_dir.join("mooncake-store/src/local_ssd"),
             build_dir.join("mooncake-store/src/cachelib_memory_allocator"),
+            build_dir.join("_deps/brpc_fast-build"),
+            build_dir.join("_deps/brpc-build/output/lib"),
             build_dir.join("mooncake-transfer-engine/src"),
             build_dir.join("mooncake-transfer-engine/src/common/base"),
             build_dir.join("mooncake-asio"),
@@ -319,6 +334,8 @@ fn main() {
         default_build_dir.join("mooncake-store/src"),
         default_build_dir.join("mooncake-store/src/local_ssd"),
         default_build_dir.join("mooncake-store/src/cachelib_memory_allocator"),
+        default_build_dir.join("_deps/brpc_fast-build"),
+        default_build_dir.join("_deps/brpc-build/output/lib"),
         default_build_dir.join("mooncake-transfer-engine/src"),
         default_build_dir.join("mooncake-transfer-engine/src/common/base"),
         default_build_dir.join("mooncake-asio"),
@@ -378,6 +395,9 @@ fn main() {
 
     for library in [
         "mooncake_store",
+        "mooncake_store_master_proto",
+        "brpc_fast",
+        "brpc",
         "mooncake_local_ssd",
         "cachelib_memory_allocator",
         "transfer_engine",
@@ -386,7 +406,12 @@ fn main() {
         "stdc++",
         "glog",
         "gflags",
+        "ssl",
+        "crypto",
+        "z",
         "pthread",
+        "rt",
+        "dl",
         "xxhash",
         "numa",
         "ibverbs",
@@ -396,6 +421,32 @@ fn main() {
         "m",
     ] {
         println!("cargo:rustc-link-lib={library}");
+    }
+
+    // Protobuf v22+ requires transitive Abseil libraries; discover them via
+    // pkg-config when available, otherwise fall back to bare -lprotobuf.
+    let mut emitted_protobuf = false;
+    if let Ok(output) = Command::new("pkg-config").args(["--libs", "protobuf"]).output() {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for token in stdout.split_whitespace() {
+                if let Some(dir) = token.strip_prefix("-L") {
+                    if !dir.is_empty() {
+                        println!("cargo:rustc-link-search=native={dir}");
+                    }
+                } else if let Some(lib) = token.strip_prefix("-l") {
+                    if !lib.is_empty() {
+                        println!("cargo:rustc-link-lib={lib}");
+                        if lib == "protobuf" {
+                            emitted_protobuf = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !emitted_protobuf {
+        println!("cargo:rustc-link-lib=protobuf");
     }
 
     for (link_name, candidates) in [

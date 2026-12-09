@@ -416,14 +416,13 @@ class WeightReconciliationTest : public MasterServiceTest {
         ReplicateConfig config;
         config.replica_num = 1;
         config.with_hard_pin = true;
-        config.group_ids =
-            std::vector<std::string>{importing->manifest.payload_group_id};
-        config.residency_affinity_ids =
-            std::vector<std::string>{"affinity-" + identity.revision};
+        config.key_hints = std::vector<KeyHints>{
+            {.group_id = importing->manifest.payload_group_id,
+             .residency_affinity_id = "affinity-" + identity.revision}};
         config.data_type = ObjectDataType::WEIGHT;
         PutCompletedObject(service, client_id, payload_key, config, 1024);
         config.data_type = ObjectDataType::METADATA;
-        config.residency_affinity_ids.reset();
+        config.key_hints->front().residency_affinity_id.reset();
         PutCompletedObject(service, client_id, ManifestKey(identity), config,
                            128);
         auto ready = service.CommitWeightImport(CommitWeightImportRequest{
@@ -537,10 +536,9 @@ TEST_F(WeightReconciliationTest, AcceptedPutStartRefreshesImportInactivity) {
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
-    config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.key_hints = std::vector<KeyHints>{
+        {.group_id = importing->manifest.payload_group_id,
+         .residency_affinity_id = "affinity-" + importing->identity.revision}};
     ASSERT_TRUE(service.PutStart(context.client_id, "active-start-payload",
                                  TenantId::Default(), 1024, config));
     MasterServiceTestPeer(service).RunWeightReconciliationForTesting(
@@ -561,10 +559,9 @@ TEST_F(WeightReconciliationTest, AcceptedPutEndRefreshesImportInactivity) {
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
-    config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.key_hints = std::vector<KeyHints>{
+        {.group_id = importing->manifest.payload_group_id,
+         .residency_affinity_id = "affinity-" + importing->identity.revision}};
     ASSERT_TRUE(service.PutStart(context.client_id, "active-end-payload",
                                  TenantId::Default(), 1024, config));
     const auto before_end_ms = static_cast<uint64_t>(
@@ -593,10 +590,9 @@ TEST_F(WeightReconciliationTest,
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
-    config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.key_hints = std::vector<KeyHints>{
+        {.group_id = importing->manifest.payload_group_id,
+         .residency_affinity_id = "affinity-" + importing->identity.revision}};
     PutCompletedObject(service, context.client_id, "active-upsert-payload",
                        config, 1024);
     const auto before_upsert_ms = static_cast<uint64_t>(
@@ -659,10 +655,9 @@ TEST_F(WeightReconciliationTest,
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
-    config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.key_hints = std::vector<KeyHints>{
+        {.group_id = importing->manifest.payload_group_id,
+         .residency_affinity_id = "affinity-" + importing->identity.revision}};
     PutCompletedObject(service, context.client_id, "upsert-deleting-payload",
                        config, 1024);
     const auto deleting = service.AbortWeightImport({
@@ -673,7 +668,7 @@ TEST_F(WeightReconciliationTest,
     ASSERT_EQ(WeightAvailabilityState::DELETING, deleting->availability);
     ASSERT_TRUE(
         service.GetReplicaList("upsert-deleting-payload", TenantId::Default()));
-    config.group_ids.reset();
+    config.key_hints->front().group_id.reset();
     const auto result =
         service.UpsertStart(context.client_id, "upsert-deleting-payload",
                             TenantId::Default(), 1024, config);
@@ -716,20 +711,18 @@ TEST_F(WeightReconciliationTest,
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
-    config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.key_hints = std::vector<KeyHints>{
+        {.group_id = importing->manifest.payload_group_id,
+         .residency_affinity_id = "affinity-" + importing->identity.revision}};
     PutCompletedObject(service, context.client_id, "upsert-importing-payload",
                        config, 1024);
-    config.group_ids.reset();
+    config.key_hints->front().group_id.reset();
     const auto result =
         service.UpsertStart(context.client_id, "upsert-importing-payload",
                             TenantId::Default(), 1024, config);
     ASSERT_FALSE(result);
     EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, result.error());
-    config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.key_hints->front().group_id = importing->manifest.payload_group_id;
     ASSERT_TRUE(service.UpsertStart(context.client_id,
                                     "upsert-importing-payload",
                                     TenantId::Default(), 1024, config));
@@ -754,8 +747,8 @@ TEST_F(WeightReconciliationTest,
         config.replica_num = 1;
         config.data_type =
             manifest ? ObjectDataType::METADATA : ObjectDataType::WEIGHT;
-        config.group_ids =
-            std::vector<std::string>{importing->manifest.payload_group_id};
+        config.key_hints = std::vector<KeyHints>{
+            {.group_id = importing->manifest.payload_group_id}};
         const size_t length = manifest ? 128 : 1024;
         const auto live = service.UpsertStart(
             context.client_id, key, TenantId::Default(), length, config);
@@ -793,10 +786,11 @@ TEST_F(WeightReconciliationTest,
         const auto context = PrepareSimpleSegment(service);
         ReplicateConfig config;
         config.replica_num = 1;
-        config.group_ids = std::vector<std::string>{"ordinary-group"};
+        config.key_hints =
+            std::vector<KeyHints>{{.group_id = "ordinary-group"}};
         PutCompletedObject(service, context.client_id, "ordinary-payload",
                            config, 1024);
-        config.group_ids.reset();
+        config.key_hints.reset();
         ASSERT_TRUE(service.UpsertStart(context.client_id, "ordinary-payload",
                                         TenantId::Default(), length, config));
         ASSERT_TRUE(service.UpsertEnd(context.client_id, "ordinary-payload",
@@ -818,10 +812,9 @@ TEST_F(WeightReconciliationTest,
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
-    config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.key_hints = std::vector<KeyHints>{
+        {.group_id = importing->manifest.payload_group_id,
+         .residency_affinity_id = "affinity-" + importing->identity.revision}};
     PutCompletedObject(service, context.client_id, "idle-retries-payload",
                        config, 1024);
     const auto last_write_ms = static_cast<uint64_t>(
@@ -954,15 +947,14 @@ TEST_F(WeightReconciliationTest,
     ReplicateConfig config;
     config.replica_num = 1;
     config.with_hard_pin = true;
-    config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
+    config.key_hints = std::vector<KeyHints>{
+        {.group_id = importing->manifest.payload_group_id,
+         .residency_affinity_id = "affinity-" + importing->identity.revision}};
     config.data_type = ObjectDataType::WEIGHT;
     PutCompletedObject(service, context.client_id, "unbounded-delete-payload",
                        config, 1024);
     config.data_type = ObjectDataType::METADATA;
-    config.residency_affinity_ids.reset();
+    config.key_hints->front().residency_affinity_id.reset();
     PutCompletedObject(service, context.client_id, ManifestKey(identity),
                        config, 128);
     ASSERT_TRUE(service.AbortWeightImport({
@@ -1145,15 +1137,14 @@ TEST_F(WeightReconciliationTest, MemberBudgetBoundsDeletionAndResumes) {
     ReplicateConfig config;
     config.replica_num = 1;
     config.with_hard_pin = true;
-    config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
+    config.key_hints = std::vector<KeyHints>{
+        {.group_id = importing->manifest.payload_group_id,
+         .residency_affinity_id = "affinity-" + importing->identity.revision}};
     config.data_type = ObjectDataType::WEIGHT;
     PutCompletedObject(service, context.client_id, "bounded-a", config, 1024);
     PutCompletedObject(service, context.client_id, "bounded-b", config, 1024);
     config.data_type = ObjectDataType::METADATA;
-    config.residency_affinity_ids.reset();
+    config.key_hints->front().residency_affinity_id.reset();
     PutCompletedObject(service, context.client_id, ManifestKey(identity),
                        config, 128);
     ASSERT_TRUE(service.AbortWeightImport({
@@ -1195,10 +1186,10 @@ TEST_F(WeightReconciliationTest, MemberBudgetIsSharedAcrossRevisions) {
         ReplicateConfig config;
         config.replica_num = 1;
         config.with_hard_pin = true;
-        config.group_ids =
-            std::vector<std::string>{importing->manifest.payload_group_id};
-        config.residency_affinity_ids = std::vector<std::string>{
-            "affinity-" + importing->identity.revision};
+        config.key_hints = std::vector<KeyHints>{
+            {.group_id = importing->manifest.payload_group_id,
+             .residency_affinity_id =
+                 "affinity-" + importing->identity.revision}};
         config.data_type = ObjectDataType::WEIGHT;
         for (int i = 0; i < 2; ++i) {
             keys.push_back(std::string(revision) + std::to_string(i));
@@ -1206,7 +1197,7 @@ TEST_F(WeightReconciliationTest, MemberBudgetIsSharedAcrossRevisions) {
                                1024);
         }
         config.data_type = ObjectDataType::METADATA;
-        config.residency_affinity_ids.reset();
+        config.key_hints->front().residency_affinity_id.reset();
         keys.push_back(ManifestKey(identity));
         PutCompletedObject(service, context.client_id, keys.back(), config,
                            128);

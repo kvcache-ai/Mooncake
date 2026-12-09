@@ -166,120 +166,57 @@ TEST_F(ObjectDataTypeTest, EmptyKVCacheKindPoliciesKeepNormalEviction) {
 TEST_F(ObjectDataTypeTest, PerKeyKindsSplitWithTheBatch) {
     ReplicateConfig config;
     config.data_type = ObjectDataType::KVCACHE;
-    config.kv_cache_kinds = std::vector<KVCacheKind>{
-        KVCacheKind::DSA, KVCacheKind::INDEXER, KVCacheKind::SWA};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.kv_cache_kind = KVCacheKind::DSA},
+                              KeyHints{.kv_cache_kind = KVCacheKind::INDEXER},
+                              KeyHints{.kv_cache_kind = KVCacheKind::SWA}};
     EXPECT_TRUE(config.ValidKVCacheKinds(3));
     EXPECT_FALSE(config.HasValidKeyHints(2));
-    config.kv_cache_kinds->push_back(static_cast<KVCacheKind>(200));
+    config.key_hints->push_back(
+        KeyHints{.kv_cache_kind = static_cast<KVCacheKind>(200)});
     EXPECT_FALSE(config.ValidKVCacheKinds(4));
 
-    config.kv_cache_kinds = std::vector<KVCacheKind>{
-        KVCacheKind::DSA, KVCacheKind::INDEXER, KVCacheKind::MAMBA};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.kv_cache_kind = KVCacheKind::DSA},
+                              KeyHints{.kv_cache_kind = KVCacheKind::INDEXER},
+                              KeyHints{.kv_cache_kind = KVCacheKind::MAMBA}};
     auto subset = config.ForKeySubset({2, 0});
-    ASSERT_TRUE(subset.kv_cache_kinds);
-    EXPECT_EQ(subset.kv_cache_kinds->at(0), KVCacheKind::MAMBA);
-    EXPECT_EQ(subset.kv_cache_kinds->at(1), KVCacheKind::DSA);
+    ASSERT_TRUE(subset.key_hints);
+    ASSERT_EQ(subset.key_hints->size(), 2u);
+    EXPECT_EQ(subset.KVCacheKindForKey(0), KVCacheKind::MAMBA);
+    EXPECT_EQ(subset.KVCacheKindForKey(1), KVCacheKind::DSA);
     EXPECT_EQ(config.ForSingleKey(1).KVCacheKindForKey(0),
               KVCacheKind::INDEXER);
 
     std::ostringstream oss;
     oss << config;
-    EXPECT_NE(oss.str().find("kv_cache_kinds: [DSA, INDEXER, MAMBA]"),
-              std::string::npos);
+    EXPECT_NE(oss.str().find("key_hints_count: 3"), std::string::npos);
 }
 
-// Main's aggregate wire layout, including shared NVMe and placement, before
-// the optional kind extension.
-struct PreKindReplicateConfig {
-    size_t replica_num{1};
-    size_t nof_replica_num{0};
-    size_t dfs_replica_num{0};
-    size_t shared_nvme_kv_replica_num{0};
-    SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
-    std::optional<uint64_t> soft_pin_ttl_ms;
-    bool with_hard_pin{false};
-    std::vector<std::string> preferred_segments;
-    std::string preferred_segment;
-    std::vector<std::string> preferred_nof_segments;
-    bool prefer_alloc_in_same_node{false};
-    ObjectDataType data_type{ObjectDataType::UNKNOWN};
-    std::string host_id;
-    std::optional<std::vector<std::string>> group_ids;
-    struct_pack::compatible<std::vector<std::string>, 1> session_ids;
-    struct_pack::compatible<std::vector<std::string>, 2> preferred_hca_names;
-    struct_pack::compatible<std::vector<std::vector<std::string>>, 3>
-        per_key_preferred_hca_names;
-    struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
-    struct_pack::compatible<std::string, 5> requester_self_id;
-    struct_pack::compatible<std::string, 5> fabric_domain;
-    struct_pack::compatible<PhysicalPlacement, 5> requester_placement;
-};
-
-TEST_F(ObjectDataTypeTest, KindFieldIsWireCompatibleAndRoundTrips) {
-    PreKindReplicateConfig legacy;
-    legacy.data_type = ObjectDataType::KVCACHE;
-    legacy.preferred_segments = {"seg"};
-    legacy.shared_nvme_kv_replica_num = 1;
-    auto decoded = struct_pack::deserialize<ReplicateConfig>(
-        struct_pack::serialize(legacy));
-    ASSERT_TRUE(decoded);
-    EXPECT_FALSE(decoded->kv_cache_kinds);
-    EXPECT_EQ(decoded->shared_nvme_kv_replica_num, 1u);
-    EXPECT_EQ(decoded->data_type, ObjectDataType::KVCACHE);
-    EXPECT_EQ(decoded->KVCacheKindForKey(0), KVCacheKind::UNSPECIFIED);
-
-    decoded->kv_cache_kinds =
-        std::vector<KVCacheKind>{KVCacheKind::SWA, KVCacheKind::MAMBA};
-    auto current = struct_pack::deserialize<ReplicateConfig>(
-        struct_pack::serialize(*decoded));
-    ASSERT_TRUE(current);
-    ASSERT_TRUE(current->kv_cache_kinds);
-    EXPECT_EQ(*current->kv_cache_kinds, *decoded->kv_cache_kinds);
-
-    auto old_reader = struct_pack::deserialize<PreKindReplicateConfig>(
-        struct_pack::serialize(*current));
-    ASSERT_TRUE(old_reader);
-    EXPECT_EQ(old_reader->data_type, ObjectDataType::KVCACHE);
-    EXPECT_EQ(old_reader->shared_nvme_kv_replica_num, 1u);
-    EXPECT_EQ(old_reader->preferred_segments, legacy.preferred_segments);
-
-    EXPECT_EQ(struct_pack::get_type_code<ReplicateConfig>(),
-              struct_pack::get_type_code<PreKindReplicateConfig>());
-    PreKindReplicateConfig placement;
-    placement.data_type = ObjectDataType::KVCACHE;
-    placement.session_ids = std::vector<std::string>{"session"};
-    placement.requester_self_id = "rack1.host1#g3";
-    placement.fabric_domain = "fabric1";
-    placement.requester_placement =
+TEST_F(ObjectDataTypeTest, KindFieldRoundTripsInAoSReplicateConfigAndMetadata) {
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::KVCACHE;
+    config.preferred_segments = {"seg"};
+    config.shared_nvme_kv_replica_num = 1;
+    config.requester_self_id = "rack1.host1#g3";
+    config.fabric_domain = "fabric1";
+    config.requester_placement =
         PhysicalPlacement{"fabric1", "rack1", "host1", 3, 2};
-    auto from_placement = struct_pack::deserialize<ReplicateConfig>(
-        struct_pack::serialize(placement));
-    ASSERT_TRUE(from_placement);
-    EXPECT_FALSE(from_placement->kv_cache_kinds);
-    EXPECT_EQ(from_placement->KVCacheKindForKey(0), KVCacheKind::UNSPECIFIED);
-    ASSERT_TRUE(from_placement->session_ids);
-    EXPECT_EQ(from_placement->session_ids->front(), "session");
-    ASSERT_TRUE(from_placement->requester_self_id);
-    EXPECT_EQ(*from_placement->requester_self_id, "rack1.host1#g3");
-    ASSERT_TRUE(from_placement->requester_placement);
-    EXPECT_EQ(*from_placement->requester_placement,
-              *placement.requester_placement);
+    config.key_hints = std::vector<KeyHints>{
+        KeyHints{.session_id = "session", .kv_cache_kind = KVCacheKind::SWA},
+        KeyHints{.kv_cache_kind = KVCacheKind::MAMBA}};
 
-    from_placement->kv_cache_kinds =
-        std::vector<KVCacheKind>{KVCacheKind::MAMBA};
-    const auto placement_bytes = struct_pack::serialize(*from_placement);
-    auto placement_reader =
-        struct_pack::deserialize<PreKindReplicateConfig>(placement_bytes);
-    ASSERT_TRUE(placement_reader);
-    EXPECT_EQ(placement_reader->session_ids, placement.session_ids);
-    EXPECT_EQ(placement_reader->requester_self_id, placement.requester_self_id);
-    EXPECT_EQ(placement_reader->fabric_domain, placement.fabric_domain);
-    EXPECT_EQ(placement_reader->requester_placement,
-              placement.requester_placement);
-    auto restored = struct_pack::deserialize<ReplicateConfig>(placement_bytes);
-    ASSERT_TRUE(restored);
-    ASSERT_TRUE(restored->kv_cache_kinds);
-    EXPECT_EQ(restored->kv_cache_kinds->front(), KVCacheKind::MAMBA);
+    auto current = struct_pack::deserialize<ReplicateConfig>(
+        struct_pack::serialize(config));
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->shared_nvme_kv_replica_num, 1u);
+    EXPECT_EQ(current->data_type, ObjectDataType::KVCACHE);
+    EXPECT_EQ(current->requester_self_id, config.requester_self_id);
+    EXPECT_EQ(current->fabric_domain, config.fabric_domain);
+    EXPECT_EQ(current->requester_placement, config.requester_placement);
+    EXPECT_EQ(current->key_hints, config.key_hints);
+    EXPECT_EQ(current->KVCacheKindForKey(0), KVCacheKind::SWA);
+    EXPECT_EQ(current->KVCacheKindForKey(1), KVCacheKind::MAMBA);
 
     MetadataPayload payload;
     payload.data_type = ObjectDataType::KVCACHE;
@@ -343,8 +280,8 @@ TEST_P(KVCacheKindEvictionTest, ControlsOnlyApplyToKVCacheObjects) {
             ReplicateConfig replicate_config;
             replicate_config.data_type = data_type;
             if (kind != KVCacheKind::UNSPECIFIED) {
-                replicate_config.kv_cache_kinds =
-                    std::vector<KVCacheKind>{kind};
+                replicate_config.key_hints =
+                    std::vector<KeyHints>{KeyHints{.kv_cache_kind = kind}};
             }
             const auto client_id = generate_uuid();
             ASSERT_TRUE(service
@@ -398,7 +335,8 @@ TEST_F(ObjectDataTypeTest, PutStartRecordsTheKVCacheKind) {
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::KVCACHE;
-    config.kv_cache_kinds = std::vector<KVCacheKind>{KVCacheKind::MAMBA};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.kv_cache_kind = KVCacheKind::MAMBA}};
     auto started = service.PutStart(put_client, "mamba-state",
                                     TenantId::Default(), 1024, config);
     ASSERT_TRUE(started.has_value());
@@ -414,8 +352,9 @@ TEST_F(ObjectDataTypeTest, PutStartRecordsTheKVCacheKind) {
     EXPECT_EQ(accessor.Get().data_type, ObjectDataType::KVCACHE);
     EXPECT_EQ(accessor.Get().kv_cache_kind, KVCacheKind::MAMBA);
 
-    config.kv_cache_kinds =
-        std::vector<KVCacheKind>{KVCacheKind::SWA, KVCacheKind::DSA};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.kv_cache_kind = KVCacheKind::SWA},
+                              KeyHints{.kv_cache_kind = KVCacheKind::DSA}};
     auto rejected = service.PutStart(generate_uuid(), "bad-kind-count",
                                      TenantId::Default(), 1024, config);
     EXPECT_FALSE(rejected.has_value());
@@ -434,7 +373,8 @@ TEST_F(ObjectDataTypeTest,
     ASSERT_TRUE(service.MountSegment(MakeSegment(), writer));
     ReplicateConfig tagged;
     tagged.data_type = ObjectDataType::KVCACHE;
-    tagged.kv_cache_kinds = std::vector<KVCacheKind>{KVCacheKind::FULL};
+    tagged.key_hints =
+        std::vector<KeyHints>{KeyHints{.kv_cache_kind = KVCacheKind::FULL}};
     ASSERT_TRUE(service.PutStart(writer, key, tenant, 1024, tagged));
     ASSERT_TRUE(service.PutEnd(writer, key, tenant, ReplicaType::MEMORY));
 
@@ -450,36 +390,41 @@ TEST_F(ObjectDataTypeTest,
         EXPECT_EQ(object.Get().kv_cache_kind, expected);
         EXPECT_EQ(object.Get().TotalLength(), size);
     };
-    tagged.kv_cache_kinds = std::vector<KVCacheKind>{KVCacheKind::MAMBA};
+    tagged.key_hints =
+        std::vector<KeyHints>{KeyHints{.kv_cache_kind = KVCacheKind::MAMBA}};
     check(1024, tagged, ObjectDataType::KVCACHE, KVCacheKind::MAMBA);
     check(1024, {}, ObjectDataType::KVCACHE, KVCacheKind::MAMBA);
     check(2048, {}, ObjectDataType::KVCACHE, KVCacheKind::MAMBA);
-    tagged.kv_cache_kinds = std::vector<KVCacheKind>{KVCacheKind::SWA};
+    tagged.key_hints =
+        std::vector<KeyHints>{KeyHints{.kv_cache_kind = KVCacheKind::SWA}};
     check(4096, tagged, ObjectDataType::KVCACHE, KVCacheKind::SWA);
-    tagged.kv_cache_kinds = std::vector<KVCacheKind>{KVCacheKind::UNSPECIFIED};
+    tagged.key_hints = std::vector<KeyHints>{
+        KeyHints{.kv_cache_kind = KVCacheKind::UNSPECIFIED}};
     check(4096, tagged, ObjectDataType::KVCACHE, KVCacheKind::UNSPECIFIED);
     ReplicateConfig tensor;
     tensor.data_type = ObjectDataType::TENSOR;
     check(4096, tensor, ObjectDataType::TENSOR, KVCacheKind::UNSPECIFIED);
-    tagged.kv_cache_kinds = std::vector<KVCacheKind>{KVCacheKind::DSA};
+    tagged.key_hints =
+        std::vector<KeyHints>{KeyHints{.kv_cache_kind = KVCacheKind::DSA}};
     check(4096, tagged, ObjectDataType::KVCACHE, KVCacheKind::DSA);
 }
 
 TEST_F(ObjectDataTypeTest,
        KindOnlyTensorBatchesKeepTheOriginalIndexForEveryShard) {
     ReplicateConfig config;
-    config.kv_cache_kinds =
-        std::vector<KVCacheKind>{KVCacheKind::FULL, KVCacheKind::MAMBA};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.kv_cache_kind = KVCacheKind::FULL},
+                              KeyHints{.kv_cache_kind = KVCacheKind::MAMBA}};
     const auto all = config.ForRepeatedKeySubset({0, 1}, 2);
     ASSERT_TRUE(all.ValidKVCacheKinds(4));
-    EXPECT_EQ(
-        *all.kv_cache_kinds,
-        (std::vector<KVCacheKind>{KVCacheKind::FULL, KVCacheKind::FULL,
-                                  KVCacheKind::MAMBA, KVCacheKind::MAMBA}));
+    EXPECT_EQ(all.KVCacheKindForKey(0), KVCacheKind::FULL);
+    EXPECT_EQ(all.KVCacheKindForKey(1), KVCacheKind::FULL);
+    EXPECT_EQ(all.KVCacheKindForKey(2), KVCacheKind::MAMBA);
+    EXPECT_EQ(all.KVCacheKindForKey(3), KVCacheKind::MAMBA);
     const auto partial = config.ForRepeatedKeySubset({1}, 2);
     ASSERT_TRUE(partial.ValidKVCacheKinds(2));
-    EXPECT_EQ(*partial.kv_cache_kinds,
-              std::vector<KVCacheKind>(2, KVCacheKind::MAMBA));
+    EXPECT_EQ(partial.KVCacheKindForKey(0), KVCacheKind::MAMBA);
+    EXPECT_EQ(partial.KVCacheKindForKey(1), KVCacheKind::MAMBA);
     EXPECT_TRUE(config.ValidKVCacheKinds(2));
 }
 

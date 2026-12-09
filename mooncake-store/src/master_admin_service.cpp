@@ -639,7 +639,12 @@ void MasterAdminServer::HandleQueryKey(coro_http::coro_http_request& req,
                                        coro_http::coro_http_response& resp) {
     WithActiveService(resp, [&](auto service) {
         auto key = req.get_query_value("key");
-        auto get_result = service->GetReplicaList(std::string(key), "default");
+        auto batch = service->BatchGetReplicaList({std::string(key)}, "default",
+                                                  /*read_only=*/false);
+        auto get_result = batch.results.empty()
+                              ? tl::expected<GetReplicaListResponse, ErrorCode>(
+                                    tl::make_unexpected(ErrorCode::RPC_FAIL))
+                              : std::move(batch.results.front());
         resp.add_header("Content-Type", "application/json; charset=utf-8");
         if (get_result) {
             std::string ss = "{\"success\":true,\"data\":[";
@@ -1185,7 +1190,9 @@ void MasterAdminServer::HandleBatchQueryKeys(
             return;
         }
 
-        auto results = service->BatchGetReplicaListForAdmin(keys, "default");
+        auto batch =
+            service->BatchGetReplicaList(keys, "default", /*read_only=*/true);
+        const auto& results = batch.results;
         const size_t n = std::min(keys.size(), results.size());
         HttpBatchQueryKeysResponse payload;
         payload.success = true;

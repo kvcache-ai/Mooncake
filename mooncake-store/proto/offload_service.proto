@@ -1,0 +1,89 @@
+syntax = "proto3";
+
+package mooncake.master.rpc;
+
+import "common.proto";
+
+// ============================================================================
+// OffloadPromotionService: L2 / SSD offload & promotion task scheduling.
+// ============================================================================
+
+enum StorageTaskKind {
+  STORAGE_TASK_OFFLOAD = 0;
+  STORAGE_TASK_PROMOTION = 1;
+}
+
+message StorageTaskItem {
+  string tenant_id = 1;
+  string key = 2;
+  int64 size = 3;
+}
+
+message StorageObjectMetadata {
+  int64 bucket_id = 1;
+  int64 offset = 2;
+  int64 key_size = 3;
+  int64 data_size = 4;
+  string transport_endpoint = 5;
+}
+
+message PollStorageTasksRequest {
+  UUID client_id = 1;
+  StorageTaskKind kind = 2;
+  // Used when kind == STORAGE_TASK_OFFLOAD.
+  optional bool enable_offloading = 3;
+}
+
+message PollStorageTasksResponse {
+  int32 error_code = 1;
+  repeated StorageTaskItem tasks = 2;
+}
+
+message OffloadSuccessItem {
+  StorageTaskItem task = 1;
+  StorageObjectMetadata metadata = 2;
+}
+
+message NotifyOffloadSuccessRequest {
+  UUID client_id = 1;
+  repeated OffloadSuccessItem items = 2;
+}
+
+message RegisterPrefetchTaskRequest {
+  UUID client_id = 1;
+  string key = 2;
+  string tenant_id = 3;
+}
+
+message PromotionAllocStartRequest {
+  UUID client_id = 1;
+  string key = 2;
+  string tenant_id = 3;
+  uint64 size = 4;
+  repeated string preferred_segments = 5;
+}
+
+message PromotionAllocStartResponse {
+  int32 error_code = 1;
+  ReplicaDescriptor memory_descriptor = 2;
+}
+
+message NotifyPromotionResultRequest {
+  UUID client_id = 1;
+  string key = 2;
+  string tenant_id = 3;
+  bool success = 4;
+}
+
+service OffloadPromotionService {
+  rpc PollStorageTasks(PollStorageTasksRequest)
+      returns (PollStorageTasksResponse);
+  rpc NotifyOffloadSuccess(NotifyOffloadSuccessRequest)
+      returns (StatusResponse);
+  rpc RegisterPrefetchTask(RegisterPrefetchTaskRequest)
+      returns (StatusResponse);
+  rpc PromotionAllocStart(PromotionAllocStartRequest)
+      returns (PromotionAllocStartResponse);
+  rpc NotifyPromotionResult(NotifyPromotionResultRequest)
+      returns (StatusResponse);
+}

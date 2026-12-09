@@ -63,10 +63,12 @@ class MasterServiceWeightManagementTest : public MasterServiceTest {
         config.replica_num = 1;
         config.with_hard_pin = true;
         config.data_type = data_type;
-        config.group_ids = std::vector<std::string>{group_id};
+        KeyHints hint;
+        hint.group_id = group_id;
         if (data_type == ObjectDataType::WEIGHT) {
-            config.residency_affinity_ids = std::vector<std::string>{key};
+            hint.residency_affinity_id = key;
         }
+        config.key_hints = std::vector<KeyHints>{std::move(hint)};
         PutCompletedObject(service, client_id, key, config, size);
     }
 

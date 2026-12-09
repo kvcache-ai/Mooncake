@@ -31,6 +31,7 @@
 #endif
 
 #include "config.h"
+#include "master_rpc_server.h"
 #include "real_client.h"
 #include "nof/dma_buffer_allocator.h"
 #include "nof/nvmeof_initiator.h"
@@ -2593,20 +2594,22 @@ TEST_F(RealClientTest, TestPutSessionStartFiltersSessionGroupAndHcaHints) {
         static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
 
     ReplicateConfig first_config;
-    first_config.group_ids = std::vector<std::string>{"group_a"};
-    first_config.session_ids = std::vector<std::string>{"session_a"};
-    first_config.per_key_preferred_hca_names =
-        std::vector<std::vector<std::string>>{{"mlx5_0"}};
+    first_config.key_hints = std::vector<KeyHints>{
+        KeyHints{.group_id = "group_a",
+                 .session_id = "session_a",
+                 .preferred_hca_names = std::vector<std::string>{"mlx5_0"}}};
     ASSERT_EQ(py_client_->batch_put_session_start({"group_key_a"}, {kSize},
                                                   first_config)[0],
               0);
 
     ReplicateConfig batch_config;
-    batch_config.group_ids = std::vector<std::string>{"group_a", "group_b"};
-    batch_config.session_ids =
-        std::vector<std::string>{"session_a", "session_b"};
-    batch_config.per_key_preferred_hca_names =
-        std::vector<std::vector<std::string>>{{"mlx5_0"}, {"mlx5_1"}};
+    batch_config.key_hints = std::vector<KeyHints>{
+        KeyHints{.group_id = "group_a",
+                 .session_id = "session_a",
+                 .preferred_hca_names = std::vector<std::string>{"mlx5_0"}},
+        KeyHints{.group_id = "group_b",
+                 .session_id = "session_b",
+                 .preferred_hca_names = std::vector<std::string>{"mlx5_1"}}};
     auto rcs = py_client_->batch_put_session_start(
         {"group_key_a", "group_key_b"}, {kSize, kSize}, batch_config);
     ASSERT_EQ(rcs.size(), 2u);
@@ -2749,9 +2752,11 @@ TEST_F(DiskPutSessionTest, RevokedSessionsReleaseUnwrittenDiskReplicas) {
         ASSERT_EQ(py_client_->batch_put_session_revoke(keys),
                   (std::vector<int>{0, 0}));
         for (const auto& key : keys) {
-            auto result = master_.service()->GetReplicaListForAdmin(key);
-            ASSERT_FALSE(result.has_value());
-            EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
+            auto batch = master_.service()->BatchGetReplicaList({key});
+            ASSERT_EQ(batch.results.size(), 1u);
+            ASSERT_FALSE(batch.results.front().has_value());
+            EXPECT_EQ(batch.results.front().error(),
+                      ErrorCode::OBJECT_NOT_FOUND);
         }
     }
     EXPECT_EQ(py_client_->unregister_buffer(src.data()), 0);
@@ -2796,42 +2801,45 @@ class DiskPutSessionRpcTest : public DiskPutSessionTest {
         RealClientTest::SetUp();
         ASSERT_NO_FATAL_FAILURE(StartDiskMaster());
         service_ = master_.service();
-        server_.register_handler<
-            &WrappedMasterService::Ping, &WrappedMasterService::ServiceReady,
-            &WrappedMasterService::MountSegment,
-            &WrappedMasterService::ReMountSegment,
-            &WrappedMasterService::UnmountSegment,
-            &WrappedMasterService::GracefulUnmountSegment,
-            &WrappedMasterService::GetStorageConfig,
-            &WrappedMasterService::FetchTasks,
-            &WrappedMasterService::BatchGetReplicaList,
-            &WrappedMasterService::BatchPutEnd, &WrappedMasterService::Remove>(
-            service_.get());
-        server_.register_handler<&DiskPutSessionRpcTest::Start>(
-            this, coro_rpc::func_id<&WrappedMasterService::BatchPutStart>());
-        server_.register_handler<&DiskPutSessionRpcTest::Revoke>(
-            this, coro_rpc::func_id<&WrappedMasterService::BatchPutRevoke>());
-        auto serving = server_.async_start();
-        ASSERT_FALSE(serving.hasResult());
+        MasterRpcKvHooks hooks;
+        hooks.batch_put_start = [this](const UUID& client_id,
+                                       const std::vector<PutStartItem>& items,
+                                       const ReplicateConfig& policy,
+                                       bool upsert, const std::string& tenant) {
+            return Start(client_id, items, policy, upsert, tenant);
+        };
+        hooks.batch_put_revoke = [this](const UUID& client_id,
+                                        const std::vector<PutRevokeItem>& items,
+                                        ReplicaType type, bool upsert,
+                                        const std::string& tenant) {
+            return Revoke(client_id, items, type, upsert, tenant);
+        };
+        ASSERT_TRUE(server_.RegisterService(*service_, std::move(hooks)));
+        MasterRpcServer::Options rpc_opts;
+        rpc_opts.address = "127.0.0.1";
+        rpc_opts.port = 0;
+        rpc_opts.num_threads = 4;
+        ASSERT_TRUE(server_.Start(rpc_opts));
         SetupDiskClient("127.0.0.1:" + std::to_string(server_.port()));
     }
 
     void TearDown() override {
         DiskPutSessionTest::TearDown();
-        server_.stop();
+        server_.RequestStop();
+        server_.Join();
     }
 
     std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
-    Start(const UUID& client_id, const std::vector<std::string>& keys,
-          const std::vector<uint64_t>& sizes, const ReplicateConfig& config,
+    Start(const UUID& client_id, const std::vector<PutStartItem>& items,
+          const ReplicateConfig& policy, bool upsert,
           const std::string& tenant) {
         const bool no_memory = no_memory_response_.exchange(false);
-        auto master_config = config;
+        auto master_policy = policy;
         if (no_memory) {
-            master_config.nof_replica_num = 0;
+            master_policy.nof_replica_num = 0;
         }
-        auto results = service_->BatchPutStart(client_id, keys, sizes,
-                                               master_config, tenant);
+        auto results = service_->BatchPutStart(client_id, items, master_policy,
+                                               upsert, tenant);
         if (no_memory) {
             for (auto& result : results) {
                 if (result) {
@@ -2852,12 +2860,13 @@ class DiskPutSessionRpcTest : public DiskPutSessionTest {
     }
 
     std::vector<tl::expected<void, ErrorCode>> Revoke(
-        const UUID& client_id, const std::vector<std::string>& keys,
-        ReplicaType type, const std::string& tenant) {
+        const UUID& client_id, const std::vector<PutRevokeItem>& items,
+        ReplicaType type, bool upsert, const std::string& tenant) {
         if (type == ReplicaType::DISK && fail_revoke_.exchange(false)) {
-            return {keys.size(), tl::unexpected(ErrorCode::INVALID_WRITE)};
+            return {items.size(), tl::unexpected(ErrorCode::INVALID_WRITE)};
         }
-        auto results = service_->BatchPutRevoke(client_id, keys, type, tenant);
+        auto results =
+            service_->BatchPutRevoke(client_id, items, type, upsert, tenant);
         if (type == ReplicaType::DISK && delay_revoke_.exchange(false)) {
             revoke_applied_.set_value();
             auto release = release_revoke_.get_future();
@@ -2868,7 +2877,7 @@ class DiskPutSessionRpcTest : public DiskPutSessionTest {
     }
 
     std::shared_ptr<WrappedMasterService> service_;
-    coro_rpc::coro_rpc_server server_{4, 0, "127.0.0.1"};
+    MasterRpcServer server_;
     std::atomic<bool> no_memory_response_{false};
     std::atomic<bool> fail_revoke_{false};
     std::atomic<bool> delay_revoke_{false};
@@ -4706,9 +4715,11 @@ TEST_F(RealClientTest, ConditionalEvictLeavesReplacedReplicaUntouched) {
 
     // The id the reader carries no longer matches the current record: the
     // eviction is refused and R1 stays.
-    auto stale = master_.service()->EvictDiskReplicaIfCurrent(
-        owner_id, key, std::string(TenantId::kDefaultValue),
-        ReplicaType::LOCAL_DISK, r1.id + 1000);
+    auto stale_batch = master_.service()->BatchEvictDiskReplica(
+        owner_id, {EvictDiskReplicaItem{key, r1.id + 1000}},
+        std::string(TenantId::kDefaultValue), ReplicaType::LOCAL_DISK);
+    ASSERT_EQ(stale_batch.size(), 1u);
+    auto stale = stale_batch.front();
     ASSERT_TRUE(stale.has_value());
     EXPECT_FALSE(*stale) << "an id that is not current must not evict";
     bool r1_survives = false;
@@ -4720,9 +4731,11 @@ TEST_F(RealClientTest, ConditionalEvictLeavesReplacedReplicaUntouched) {
     EXPECT_TRUE(r1_survives);
 
     // The same call with the current id is the positive control: it evicts.
-    auto current = master_.service()->EvictDiskReplicaIfCurrent(
-        owner_id, key, std::string(TenantId::kDefaultValue),
-        ReplicaType::LOCAL_DISK, r1.id);
+    auto current_batch = master_.service()->BatchEvictDiskReplica(
+        owner_id, {EvictDiskReplicaItem{key, r1.id}},
+        std::string(TenantId::kDefaultValue), ReplicaType::LOCAL_DISK);
+    ASSERT_EQ(current_batch.size(), 1u);
+    auto current = current_batch.front();
     ASSERT_TRUE(current.has_value());
     EXPECT_TRUE(*current);
     for (const auto& replica : py_client_->get_replica_desc(key)) {
@@ -4764,9 +4777,11 @@ TEST_F(RealClientTest, ConditionalEvictLeavesReplacedReplicaUntouched) {
             << "re-put did not advertise a fresh memory replica";
     }
 
-    auto after_reput = master_.service()->EvictDiskReplicaIfCurrent(
-        owner_id, key, std::string(TenantId::kDefaultValue),
-        ReplicaType::LOCAL_DISK, r1.id);
+    auto after_reput_batch = master_.service()->BatchEvictDiskReplica(
+        owner_id, {EvictDiskReplicaItem{key, r1.id}},
+        std::string(TenantId::kDefaultValue), ReplicaType::LOCAL_DISK);
+    ASSERT_EQ(after_reput_batch.size(), 1u);
+    auto after_reput = after_reput_batch.front();
     ASSERT_TRUE(after_reput.has_value());
     EXPECT_FALSE(*after_reput)
         << "the replaced record must not answer a stale eviction";

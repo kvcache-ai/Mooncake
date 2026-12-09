@@ -73,10 +73,9 @@ class WeightGroupLifecycleTest : public MasterServiceTest {
             ReplicateConfig config;
             config.replica_num = 1;
             config.with_hard_pin = true;
-            config.group_ids =
-                std::vector<std::string>{importing->manifest.payload_group_id};
-            config.residency_affinity_ids =
-                std::vector<std::string>{payload.affinity_id};
+            config.key_hints = std::vector<KeyHints>{
+                KeyHints{.group_id = importing->manifest.payload_group_id,
+                         .residency_affinity_id = payload.affinity_id}};
             config.data_type = ObjectDataType::WEIGHT;
             PutCompletedObject(service, client_id, payload.key, config,
                                payload.size);
@@ -84,8 +83,8 @@ class WeightGroupLifecycleTest : public MasterServiceTest {
         ReplicateConfig manifest_config;
         manifest_config.replica_num = 1;
         manifest_config.with_hard_pin = true;
-        manifest_config.group_ids =
-            std::vector<std::string>{importing->manifest.payload_group_id};
+        manifest_config.key_hints = std::vector<KeyHints>{
+            KeyHints{.group_id = importing->manifest.payload_group_id}};
         manifest_config.data_type = ObjectDataType::METADATA;
         PutCompletedObject(service, client_id, ManifestKey(), manifest_config,
                            128);
@@ -443,10 +442,11 @@ TEST_F(WeightGroupLifecycleTest, CommitRejectsSwappedAffinityMapping) {
         ReplicateConfig config;
         config.replica_num = 1;
         config.with_hard_pin = true;
-        config.group_ids =
-            std::vector<std::string>{importing->manifest.payload_group_id};
-        config.residency_affinity_ids = std::vector<std::string>{
-            payload.affinity_id == "affinity-a" ? "affinity-b" : "affinity-a"};
+        config.key_hints = std::vector<KeyHints>{KeyHints{
+            .group_id = importing->manifest.payload_group_id,
+            .residency_affinity_id = payload.affinity_id == "affinity-a"
+                                         ? "affinity-b"
+                                         : "affinity-a"}};
         config.data_type = ObjectDataType::WEIGHT;
         PutCompletedObject(service, client_id, payload.key, config,
                            payload.size);
@@ -454,8 +454,8 @@ TEST_F(WeightGroupLifecycleTest, CommitRejectsSwappedAffinityMapping) {
     ReplicateConfig manifest_config;
     manifest_config.replica_num = 1;
     manifest_config.with_hard_pin = true;
-    manifest_config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
+    manifest_config.key_hints = std::vector<KeyHints>{
+        KeyHints{.group_id = importing->manifest.payload_group_id}};
     manifest_config.data_type = ObjectDataType::METADATA;
     PutCompletedObject(service, client_id, ManifestKey(), manifest_config, 128);
     auto ready = service.CommitWeightImport(CommitWeightImportRequest{
@@ -836,7 +836,8 @@ TEST_F(WeightGroupLifecycleTest, RecreatedMetadataStartsFreshMemberSelection) {
     ReplicateConfig put;
     put.replica_num = 1;
     put.with_hard_pin = true;
-    put.group_ids = std::vector<std::string>{ready.manifest.payload_group_id};
+    put.key_hints = std::vector<KeyHints>{
+        KeyHints{.group_id = ready.manifest.payload_group_id}};
     for (const auto& key : {std::string("payload-a"), ManifestKey()}) {
         ASSERT_TRUE(service.Remove(key, TenantId::Default(), true));
         put.data_type = key == "payload-a" ? ObjectDataType::WEIGHT

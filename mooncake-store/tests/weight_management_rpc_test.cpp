@@ -10,8 +10,8 @@
 #include "client_service.h"
 #include "common/client_buffer_allocation.h"
 #include "master_client.h"
+#include "master_rpc_server.h"
 #include "rpc_service.h"
-#include "rpc_worker_pool.h"
 #include "test_server_helpers.h"
 
 namespace mooncake::testing {
@@ -36,23 +36,21 @@ const tl::expected<T, WeightManagementError>& Domain(
 
 TEST(WeightManagementRpcTest,
      PooledHandlersPreserveWeightResultsAndTenantBinding) {
-    const auto ports = getFreeTcpPorts(1);
-    ASSERT_EQ(1u, ports.size());
     WrappedMasterServiceConfig config;
     config.master.lease.default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
     config.master.metrics.bootstrap.enabled = false;
-    // Reverse destruction stops the server before draining the pool and
-    // service.
+    // Reverse destruction stops and joins the server before destroying service.
     WrappedMasterService service(config);
-    RpcWorkerPool pool(2);
-    coro_rpc::coro_rpc_server server(1, ports.front(), "127.0.0.1",
-                                     std::chrono::seconds(0), true);
-    RegisterRpcService(server, service, &pool);
-    auto started = server.async_start();
-    ASSERT_FALSE(started.hasResult());
+    MasterRpcServer server;
+    ASSERT_TRUE(server.RegisterService(service));
+    MasterRpcServer::Options rpc_opts;
+    rpc_opts.address = "127.0.0.1";
+    rpc_opts.port = 0;
+    rpc_opts.num_threads = 2;
+    ASSERT_TRUE(server.Start(rpc_opts));
     MasterClient client(generate_uuid(), nullptr, "default");
     ASSERT_EQ(ErrorCode::OK,
-              client.Connect("127.0.0.1:" + std::to_string(ports.front())));
+              client.Connect("127.0.0.1:" + std::to_string(server.port())));
 
     const auto begin = client.BeginWeightImport({
         .identity = Identity(),
@@ -84,7 +82,8 @@ TEST(WeightManagementRpcTest,
     ASSERT_TRUE(Domain(aborted).has_value());
     EXPECT_EQ("default", Domain(aborted)->identity.tenant_id);
     EXPECT_EQ(WeightAvailabilityState::DELETING, Domain(aborted)->availability);
-    server.stop();
+    server.RequestStop();
+    server.Join();
 }
 
 TEST(WeightManagementRpcTest, RegistersEveryApiAndBindsTenant) {
@@ -314,14 +313,16 @@ TEST_F(WeightManagementTcpTest, LeaseProtectsPublishedBytesUntilManagedDelete) {
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.group_ids =
-        std::vector<std::string>{(*begin)->manifest.payload_group_id};
+    KeyHints payload_hints;
+    payload_hints.group_id = (*begin)->manifest.payload_group_id;
     // No hard pin: protection must come from managed group membership.
     ASSERT_FALSE(config.with_hard_pin);
-    config.residency_affinity_ids = std::vector<std::string>{"payload"};
+    payload_hints.residency_affinity_id = "payload";
+    config.key_hints = std::vector<KeyHints>{payload_hints};
     ASSERT_NO_FATAL_FAILURE(PutBytes(payload_key, payload, config));
     config.data_type = ObjectDataType::METADATA;
-    config.residency_affinity_ids.reset();
+    payload_hints.residency_affinity_id.reset();
+    config.key_hints = std::vector<KeyHints>{payload_hints};
     ASSERT_NO_FATAL_FAILURE(PutBytes(manifest_key, manifest, config));
     auto ready = reader_->CommitWeightImport(CommitWeightImportRequest{
         .identity = Identity(),
@@ -402,10 +403,12 @@ TEST_F(WeightManagementTcpTest, LeaseProtectsPublishedBytesUntilManagedDelete) {
     ASSERT_EQ(ErrorCode::OK, pressure.Connect(server_.master_address()));
     ReplicateConfig pressure_config;
     pressure_config.replica_num = 1;
-    auto allocation = pressure.PutStart(
-        "pressure", {kSegmentSize - kPayloadSize}, pressure_config);
-    ASSERT_FALSE(allocation.has_value());
-    EXPECT_EQ(ErrorCode::NO_AVAILABLE_HANDLE, allocation.error());
+    auto allocations = pressure.BatchPutStart(
+        {PutStartItem{"pressure", kSegmentSize - kPayloadSize, {}}},
+        pressure_config);
+    ASSERT_EQ(1u, allocations.size());
+    ASSERT_FALSE(allocations[0].has_value());
+    EXPECT_EQ(ErrorCode::NO_AVAILABLE_HANDLE, allocations[0].error());
     // Allocation failure wakes the asynchronous eviction worker.
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
 

@@ -782,7 +782,7 @@ TEST_F(MasterAdminServerTest, TenantQuotaAdminLifecycleEndpoints) {
     segment.base = 0x600000000;
     segment.size = 2000;
     UUID client_id = generate_uuid();
-    ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
+    ASSERT_TRUE(service->MountSegments({segment}, client_id).has_value());
 
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);
@@ -815,14 +815,16 @@ TEST_F(MasterAdminServerTest, TenantQuotaAdminLifecycleEndpoints) {
 
     ReplicateConfig cfg;
     cfg.replica_num = 1;
-    auto put =
-        service->PutStart(client_id, "quota_admin_key", 100, cfg, "tenant-a");
-    ASSERT_TRUE(put.has_value()) << toString(put.error());
-    ASSERT_TRUE(service
-                    ->PutEnd(client_id,
-                             ObjectMeta{"quota_admin_key", std::nullopt},
-                             ReplicaType::MEMORY, "tenant-a")
-                    .has_value());
+    auto put = service->BatchPutStart(
+        client_id, {PutStartItem{"quota_admin_key", 100, {}}}, cfg, false,
+        "tenant-a");
+    ASSERT_EQ(put.size(), 1u);
+    ASSERT_TRUE(put.front().has_value()) << toString(put.front().error());
+    auto put_end = service->BatchPutEnd(
+        client_id, {ObjectMeta{"quota_admin_key", std::nullopt}},
+        ReplicaType::MEMORY, false, "tenant-a");
+    ASSERT_EQ(put_end.size(), 1u);
+    ASSERT_TRUE(put_end.front().has_value());
 
     auto metrics = HttpGet(port, "/metrics");
     EXPECT_EQ(metrics.http_status, 200);
@@ -845,8 +847,10 @@ TEST_F(MasterAdminServerTest, TenantQuotaAdminLifecycleEndpoints) {
     EXPECT_NE(delete_non_empty.body.find("TENANT_NOT_EMPTY"),
               std::string::npos);
 
-    ASSERT_TRUE(service->Remove("quota_admin_key", /*force=*/true, "tenant-a")
-                    .has_value());
+    auto rem =
+        service->BatchRemove({"quota_admin_key"}, /*force=*/true, "tenant-a");
+    ASSERT_EQ(rem.size(), 1u);
+    ASSERT_TRUE(rem.front().has_value());
 
     auto deleted = HttpDelete(port, "/api/v1/tenant_quotas?tenant_id=tenant-a");
     EXPECT_EQ(deleted.http_status, 200);
@@ -951,15 +955,16 @@ class MasterAdminServerWithServiceTest : public ::testing::Test {
         segment_.base = 0x300000000;
         segment_.size = 8 * 1024 * 1024;
         UUID client_id = generate_uuid();
-        (void)service_->MountSegment(segment_, client_id);
+        (void)service_->MountSegments({segment_}, client_id);
 
         ReplicateConfig cfg;
         cfg.replica_num = 1;
-        auto ps = service_->PutStart(client_id, kDefaultKey, 1024, cfg);
-        if (ps.has_value()) {
-            (void)service_->PutEnd(client_id,
-                                   ObjectMeta{kDefaultKey, std::nullopt},
-                                   ReplicaType::MEMORY);
+        auto ps = service_->BatchPutStart(
+            client_id, {PutStartItem{kDefaultKey, 1024, {}}}, cfg);
+        if (ps.size() == 1 && ps.front().has_value()) {
+            (void)service_->BatchPutEnd(client_id,
+                                        {ObjectMeta{kDefaultKey, std::nullopt}},
+                                        ReplicaType::MEMORY);
         }
 
         port_ = getFreeTcpPort();
@@ -1033,7 +1038,9 @@ TEST_F(MasterAdminServerWithServiceTest, StandaloneSoftPinHttp) {
                      std::string("{\"keys\":[\"") + kDefaultKey + "\"]}");
     ASSERT_EQ(unpin.http_status, 200);
     EXPECT_NE(unpin.body.find("\"error_code\":0"), std::string::npos);
-    EXPECT_TRUE(service_->ExistKey(kDefaultKey).value());
+    auto ex = service_->BatchExistKey({kDefaultKey});
+    ASSERT_EQ(ex.size(), 1u);
+    EXPECT_TRUE(ex.front().value());
     for (const auto& body :
          {"not-json", "{}", "{\"keys\":[\"a\"]}", "{\"keys\":[],\"ttl_ms\":1}",
           "{\"keys\":[\"a\"],\"ttl_ms\":-1}"}) {
@@ -1090,12 +1097,13 @@ TEST_F(MasterAdminServerWithServiceTest, GetAllKeysExcludesRemovedKey) {
     UUID client_id = generate_uuid();
     ReplicateConfig cfg;
     cfg.replica_num = 1;
-    auto ps = service_->PutStart(client_id, key, 1024, cfg);
-    if (ps.has_value()) {
-        (void)service_->PutEnd(client_id, ObjectMeta{key, std::nullopt},
-                               ReplicaType::MEMORY);
+    auto ps =
+        service_->BatchPutStart(client_id, {PutStartItem{key, 1024, {}}}, cfg);
+    if (ps.size() == 1 && ps.front().has_value()) {
+        (void)service_->BatchPutEnd(client_id, {ObjectMeta{key, std::nullopt}},
+                                    ReplicaType::MEMORY);
     }
-    (void)service_->Remove(key, "default");
+    (void)service_->BatchRemove({key}, false, "default");
 
     auto resp = HttpGet("/get_all_keys");
     EXPECT_EQ(resp.http_status, 200);
@@ -1183,7 +1191,7 @@ TEST_F(MasterAdminServerWithServiceTest,
     s.name = seg;
     s.base = 0x600000000;
     s.size = 4 * 1024 * 1024;
-    (void)service_->MountSegment(s, generate_uuid());
+    (void)service_->MountSegments({s}, generate_uuid());
 
     std::string body = R"({"segments":[")" + seg + R"("]})";
     auto resp = HttpPostJson("/api/v1/drain_jobs", body);
@@ -1221,7 +1229,7 @@ TEST_F(MasterAdminServerWithServiceTest, QueryDrainJobReturnsCreatedJob) {
     s.name = seg;
     s.base = 0x700000000;
     s.size = 4 * 1024 * 1024;
-    (void)service_->MountSegment(s, generate_uuid());
+    (void)service_->MountSegments({s}, generate_uuid());
 
     std::string body = R"({"segments":[")" + seg + R"("]})";
     auto create_resp = HttpPostJson("/api/v1/drain_jobs", body);
@@ -1268,7 +1276,7 @@ TEST_F(MasterAdminServerWithServiceTest, CancelDrainJobSucceeds) {
     s.name = seg;
     s.base = 0x800000000;
     s.size = 4 * 1024 * 1024;
-    (void)service_->MountSegment(s, generate_uuid());
+    (void)service_->MountSegments({s}, generate_uuid());
 
     std::string body = R"({"segments":[")" + seg + R"("]})";
     auto create_resp = HttpPostJson("/api/v1/drain_jobs", body);
@@ -1308,16 +1316,21 @@ TEST_F(MasterAdminServerTest, CancelDrainJobReportsInFlightStatus) {
     target.te_endpoint = target.name;
     target.base = 0x400000000;
     target.size = 8 * 1024 * 1024;
-    ASSERT_TRUE(service->MountSegment(source, source_client));
-    ASSERT_TRUE(service->MountSegment(target, generate_uuid()));
+    ASSERT_TRUE(service->MountSegments({source}, source_client));
+    ASSERT_TRUE(service->MountSegments({target}, generate_uuid()));
     ReplicateConfig replica_config;
     replica_config.replica_num = 1;
     replica_config.preferred_segments = {source.name};
-    ASSERT_TRUE(service->PutStart(source_client, "admin_cancel_key", 1024,
-                                  replica_config));
-    ASSERT_TRUE(service->PutEnd(source_client,
-                                ObjectMeta{"admin_cancel_key", std::nullopt},
-                                ReplicaType::MEMORY));
+    auto ps_cancel = service->BatchPutStart(
+        source_client, {PutStartItem{"admin_cancel_key", 1024, {}}},
+        replica_config);
+    ASSERT_EQ(ps_cancel.size(), 1u);
+    ASSERT_TRUE(ps_cancel.front());
+    auto pe_cancel = service->BatchPutEnd(
+        source_client, {ObjectMeta{"admin_cancel_key", std::nullopt}},
+        ReplicaType::MEMORY);
+    ASSERT_EQ(pe_cancel.size(), 1u);
+    ASSERT_TRUE(pe_cancel.front());
 
     CreateDrainJobRequest request;
     request.segments = {source.name};
@@ -1408,7 +1421,7 @@ TEST_F(MasterAdminServerWithServiceTest,
     s.name = seg;
     s.base = 0xB00000000;
     s.size = 4 * 1024 * 1024;
-    (void)service_->MountSegment(s, generate_uuid());
+    (void)service_->MountSegments({s}, generate_uuid());
     const std::string path = "/api/v1/segments/status?segment=" + seg;
 
     for (const std::string target : {"DRAINING", "DRAINING", "OK"}) {
@@ -1461,7 +1474,7 @@ TEST_F(MasterAdminServerWithServiceTest,
     s.name = seg;
     s.base = 0xC00000000;
     s.size = 4 * 1024 * 1024;
-    (void)service_->MountSegment(s, generate_uuid());
+    (void)service_->MountSegments({s}, generate_uuid());
 
     auto create_resp = HttpPostJson("/api/v1/drain_jobs",
                                     R"({"segments":[")" + seg + R"("]})");
@@ -1509,11 +1522,12 @@ TEST_F(MasterAdminServerWithServiceTest, BatchQueryKeysMultipleKeys) {
     UUID client_id = generate_uuid();
     ReplicateConfig cfg;
     cfg.replica_num = 1;
-    auto ps = service_->PutStart(client_id, "second_key", 512, cfg);
-    if (ps.has_value()) {
-        (void)service_->PutEnd(client_id,
-                               ObjectMeta{"second_key", std::nullopt},
-                               ReplicaType::MEMORY);
+    auto ps = service_->BatchPutStart(
+        client_id, {PutStartItem{"second_key", 512, {}}}, cfg);
+    if (ps.size() == 1 && ps.front().has_value()) {
+        (void)service_->BatchPutEnd(client_id,
+                                    {ObjectMeta{"second_key", std::nullopt}},
+                                    ReplicaType::MEMORY);
     }
 
     auto resp = HttpGet("/batch_query_keys?keys=" + std::string(kDefaultKey) +
@@ -1522,7 +1536,7 @@ TEST_F(MasterAdminServerWithServiceTest, BatchQueryKeysMultipleKeys) {
     EXPECT_NE(resp.body.find(kDefaultKey), std::string::npos);
     EXPECT_NE(resp.body.find("second_key"), std::string::npos);
 
-    (void)service_->Remove("second_key", "default");
+    (void)service_->BatchRemove({"second_key"}, false, "default");
 }
 
 TEST_F(MasterAdminServerWithServiceTest,
@@ -1542,7 +1556,7 @@ TEST_F(MasterAdminServerWithServiceTest, DrainJobFullLifecycle) {
     s.name = seg;
     s.base = 0x900000000;
     s.size = 4 * 1024 * 1024;
-    (void)service_->MountSegment(s, generate_uuid());
+    (void)service_->MountSegments({s}, generate_uuid());
 
     std::string body = R"({"segments":[")" + seg + R"("]})";
     auto create_resp = HttpPostJson("/api/v1/drain_jobs", body);
@@ -1644,26 +1658,30 @@ TEST_F(MasterAdminServerTest, MultipleSegmentsAndKeys) {
     seg1.name = "seg_alpha";
     seg1.base = 0x400000000;
     seg1.size = 8 * 1024 * 1024;
-    ASSERT_TRUE(service->MountSegment(seg1, client_id).has_value());
+    ASSERT_TRUE(service->MountSegments({seg1}, client_id).has_value());
 
     Segment seg2;
     seg2.id = generate_uuid();
     seg2.name = "seg_beta";
     seg2.base = 0x500000000;
     seg2.size = 4 * 1024 * 1024;
-    ASSERT_TRUE(service->MountSegment(seg2, client_id).has_value());
+    ASSERT_TRUE(service->MountSegments({seg2}, client_id).has_value());
 
     ReplicateConfig cfg;
     cfg.replica_num = 1;
-    auto ps1 = service->PutStart(client_id, "key_one", 1024, cfg);
-    if (ps1.has_value()) {
-        (void)service->PutEnd(client_id, ObjectMeta{"key_one", std::nullopt},
-                              ReplicaType::MEMORY);
+    auto ps1 = service->BatchPutStart(client_id,
+                                      {PutStartItem{"key_one", 1024, {}}}, cfg);
+    if (ps1.size() == 1 && ps1.front().has_value()) {
+        (void)service->BatchPutEnd(client_id,
+                                   {ObjectMeta{"key_one", std::nullopt}},
+                                   ReplicaType::MEMORY);
     }
-    auto ps2 = service->PutStart(client_id, "key_two", 2048, cfg);
-    if (ps2.has_value()) {
-        (void)service->PutEnd(client_id, ObjectMeta{"key_two", std::nullopt},
-                              ReplicaType::MEMORY);
+    auto ps2 = service->BatchPutStart(client_id,
+                                      {PutStartItem{"key_two", 2048, {}}}, cfg);
+    if (ps2.size() == 1 && ps2.front().has_value()) {
+        (void)service->BatchPutEnd(client_id,
+                                   {ObjectMeta{"key_two", std::nullopt}},
+                                   ReplicaType::MEMORY);
     }
 
     int port = getFreeTcpPort();
@@ -1736,7 +1754,7 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     segment.name = "ld_segment";
     segment.base = 0x600000000;
     segment.size = 8 * 1024 * 1024;
-    ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
+    ASSERT_TRUE(service->MountSegments({segment}, client_id).has_value());
     ASSERT_TRUE(service->MountLocalDiskSegment(client_id, true).has_value());
 
     const std::string key = "ld_only_key";
@@ -1749,7 +1767,8 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     sm.transport_endpoint = endpoint;
     OffloadTaskItem task{.tenant_id = "default", .key = key, .size = 2048};
     ASSERT_TRUE(
-        service->NotifyOffloadSuccess(client_id, {task}, {sm}).has_value());
+        service->NotifyOffloadSuccess(client_id, {OffloadSuccessItem{task, sm}})
+            .has_value());
 
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);

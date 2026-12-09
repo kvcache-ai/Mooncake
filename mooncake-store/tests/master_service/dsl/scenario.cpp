@@ -458,7 +458,12 @@ MasterScenario& MasterScenario::WhenPutStart(PutStartActionData action) {
     config.soft_pin_ttl_ms = action.soft_pin_ttl_ms;
     config.with_hard_pin = action.with_hard_pin;
     if (action.group_ids.has_value()) {
-        config.group_ids = std::move(action.group_ids);
+        std::vector<KeyHints> hints;
+        hints.reserve(action.group_ids->size());
+        for (const auto& g : *action.group_ids) {
+            hints.push_back(KeyHints{.group_id = g});
+        }
+        config.key_hints = std::move(hints);
     }
     const auto actor_id = ActorId(action.actor);
     const TenantId tenant_id(action.tenant);
@@ -493,7 +498,8 @@ MasterScenario& MasterScenario::WhenUpsertStart(UpsertStartActionData action) {
     config.replica_num = action.requested_replica_count;
     config.preferred_segment = action.preferred_node;
     if (action.group_id.has_value()) {
-        config.group_ids = {*action.group_id};
+        config.key_hints =
+            std::vector<KeyHints>{KeyHints{.group_id = *action.group_id}};
     }
     const auto result =
         service_->UpsertStart(ActorId(action.actor), action.key,
@@ -603,7 +609,14 @@ MasterScenario& MasterScenario::When(BatchUpsertStartAction action) {
     ReplicateConfig config;
     config.replica_num = action.requested_replica_count;
     config.preferred_segment = action.preferred_node;
-    config.group_ids = action.group_ids;
+    if (action.group_ids.has_value()) {
+        std::vector<KeyHints> hints;
+        hints.reserve(action.group_ids->size());
+        for (const auto& g : *action.group_ids) {
+            hints.push_back(KeyHints{.group_id = g});
+        }
+        config.key_hints = std::move(hints);
+    }
     const auto results = service_->BatchUpsertStart(
         ActorId(action.actor), action.keys, TenantId(action.tenant),
         action.sizes, config);
@@ -1325,7 +1338,8 @@ MasterScenario& MasterScenario::When(RacePutStartAction action) {
                 const auto& group =
                     action.group_ids[index % action.group_ids.size()];
                 if (!group.empty()) {
-                    config.group_ids = {group};
+                    config.key_hints =
+                        std::vector<KeyHints>{KeyHints{.group_id = group}};
                 }
             }
             ready.fetch_add(1);

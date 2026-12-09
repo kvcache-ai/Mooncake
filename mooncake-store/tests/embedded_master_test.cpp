@@ -237,8 +237,7 @@ TEST_P(EmbeddedMasterStartFailureTest, ReleasesListenersAndCanRestart) {
 INSTANTIATE_TEST_SUITE_P(BindFailures, EmbeddedMasterStartFailureTest,
                          ::testing::Values(0, 1, 2));
 
-#ifndef YLT_ENABLE_IBV
-TEST_F(EmbeddedMasterTest, RdmaEnvironmentFallsBackToTcpWhenIbvIsDisabled) {
+TEST_F(EmbeddedMasterTest, RdmaEnvironmentFallsBackToTcp) {
     ASSERT_EQ(setenv("MC_RPC_PROTOCOL", "rdma", 1), 0);
     EmbeddedMaster master;
     ASSERT_TRUE(master.Start({}));
@@ -249,7 +248,6 @@ TEST_F(EmbeddedMasterTest, RdmaEnvironmentFallsBackToTcpWhenIbvIsDisabled) {
         tcp::endpoint(asio::ip::address_v4::loopback(), master.rpc_port()), ec);
     EXPECT_FALSE(ec) << ec.message();
 }
-#endif
 
 }  // namespace
 }  // namespace mooncake::testing

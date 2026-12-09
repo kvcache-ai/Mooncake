@@ -480,12 +480,26 @@ class MasterService {
         -> tl::expected<void, ErrorCode>;
 
     /**
+     * @brief Start a batch of put operations (AoS items + shared policy).
+     */
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+    BatchPutStart(const UUID& client_id, const std::vector<PutStartItem>& items,
+                  const TenantId& tenant_id, const ReplicateConfig& policy);
+
+    /**
      * @brief Complete a batch of put operations
      * @return ErrorCode::OK on success, ErrorCode::OBJECT_NOT_FOUND if not
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
     std::vector<tl::expected<void, ErrorCode>> BatchPutEnd(
         const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
+        const TenantId& tenant_id, ReplicaType replica_type = ReplicaType::ALL);
+
+    /**
+     * @brief Revoke a batch of put operations (AoS items).
+     */
+    std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
+        const UUID& client_id, const std::vector<PutRevokeItem>& items,
         const TenantId& tenant_id, ReplicaType replica_type = ReplicaType::ALL);
 
     /**
@@ -530,6 +544,14 @@ class MasterService {
         -> tl::expected<void, ErrorCode>;
 
     /**
+     * @brief Start a batch of upsert operations (AoS items + shared policy).
+     */
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+    BatchUpsertStart(const UUID& client_id,
+                     const std::vector<PutStartItem>& items,
+                     const TenantId& tenant_id, const ReplicateConfig& policy);
+
+    /**
      * @brief Start a batch of upsert operations.
      */
     std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
@@ -556,6 +578,10 @@ class MasterService {
     tl::expected<void, ErrorCode> InvalidateSharedKv(
         const std::string& key, const TenantId& tenant_id,
         uint64_t expected_allocation_id);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchInvalidateSharedKv(
+        const std::vector<InvalidateSharedKvItem>& items,
+        const TenantId& tenant_id);
 
     /**
      * @brief Evict a disk replica for a key (triggered by client-side disk
@@ -590,6 +616,15 @@ class MasterService {
                                    ReplicaType replica_type,
                                    ReplicaID expected_replica_id)
         -> tl::expected<bool, ErrorCode>;
+
+    /**
+     * @brief Batch evict disk replicas (AoS items with optional expected
+     * replica_id precondition). Returns true if evicted, false if precondition
+     * did not match.
+     */
+    std::vector<tl::expected<bool, ErrorCode>> BatchEvictDiskReplica(
+        const UUID& client_id, const std::vector<EvictDiskReplicaItem>& items,
+        const TenantId& tenant_id, ReplicaType replica_type);
 
     /**
      * @brief Batch evict disk replicas for multiple keys.
@@ -800,6 +835,10 @@ class MasterService {
      * @param metadatas    The corresponding metadata for each offloaded object,
      * including size, storage location, etc.
      */
+    auto NotifyOffloadSuccess(const UUID& client_id,
+                              const std::vector<OffloadSuccessItem>& items)
+        -> tl::expected<void, ErrorCode>;
+
     auto NotifyOffloadSuccess(
         const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
         const std::vector<StorageObjectMetadata>& metadatas)

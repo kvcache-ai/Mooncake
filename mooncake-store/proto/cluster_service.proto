@@ -1,0 +1,223 @@
+syntax = "proto3";
+
+package mooncake.master.rpc;
+
+import "common.proto";
+
+// ============================================================================
+// ClusterService: liveness, all-media segment lifecycle, config & discovery.
+// ============================================================================
+
+enum ClientStatus {
+  CLIENT_STATUS_UNDEFINED = 0;
+  CLIENT_STATUS_OK = 1;
+  CLIENT_STATUS_NEED_REMOUNT = 2;
+}
+
+enum SegmentStatus {
+  SEGMENT_STATUS_UNDEFINED = 0;
+  SEGMENT_STATUS_OK = 1;
+  SEGMENT_STATUS_DRAINING = 2;
+  SEGMENT_STATUS_DRAINED = 3;
+  SEGMENT_STATUS_GRACEFULLY_UNMOUNTING = 4;
+  SEGMENT_STATUS_UNMOUNTING = 5;
+}
+
+// Addressable storage region shared by memory segments and NoF segments.
+message SegmentRegion {
+  UUID id = 1;
+  string name = 2;
+  uint64 base = 3;
+  uint64 size = 4;
+  string te_endpoint = 5;
+}
+
+message SegmentTopology {
+  optional SegmentLocality locality = 1;
+  optional PhysicalPlacement physical_placement = 2;
+}
+
+message Segment {
+  SegmentRegion region = 1;
+  string protocol = 2;
+  string host_id = 3;
+  optional SegmentTopology topology = 4;
+}
+
+message NoFSegmentOwnerInfo {
+  UUID segment_id = 1;
+  UUID client_id = 2;
+}
+
+message PingRequest {
+  UUID client_id = 1;
+}
+
+message PingResponse {
+  int32 error_code = 1;
+  int64 view_version_id = 2;
+  ClientStatus client_status = 3;
+}
+
+message ServiceReadyRequest {}
+
+message ServiceReadyResponse {
+  int32 error_code = 1;
+  string version = 2;
+}
+
+message MemoryMount {
+  bool remount = 1;
+  repeated Segment segments = 2;
+}
+
+message NoFMount {
+  SegmentRegion segment = 1;
+}
+
+message LocalDiskMount {
+  bool enable_offloading = 1;
+  // Optional total SSD capacity reported alongside local disk mount.
+  optional int64 ssd_total_capacity_bytes = 2;
+}
+
+message MountSegmentsRequest {
+  UUID client_id = 1;
+  oneof target {
+    MemoryMount memory = 2;
+    NoFMount nof = 3;
+    LocalDiskMount local_disk = 4;
+  }
+}
+
+message MemoryUnmount {
+  UUID segment_id = 1;
+  uint64 grace_period_ms = 2;
+}
+
+message NoFUnmount {
+  UUID segment_id = 1;
+}
+
+message LocalDiskUnmount {}
+
+message UnmountSegmentRequest {
+  UUID client_id = 1;
+  oneof target {
+    MemoryUnmount memory = 2;
+    NoFUnmount nof = 3;
+    LocalDiskUnmount local_disk = 4;
+  }
+}
+
+message GetNoFSegmentsByNameRequest {
+  string segment_name = 1;
+}
+
+message GetNoFSegmentsByNameResponse {
+  int32 error_code = 1;
+  repeated NoFSegmentOwnerInfo owners = 2;
+}
+
+message QuerySegmentStatusByIdRequest {
+  UUID segment_id = 1;
+}
+
+message QuerySegmentStatusResponse {
+  int32 error_code = 1;
+  SegmentStatus status = 2;
+}
+
+message GetStorageConfigRequest {}
+
+message GetStorageConfigResponse {
+  int32 error_code = 1;
+  string fsdir = 2;
+  bool enable_disk_eviction = 3;
+  uint64 quota_bytes = 4;
+}
+
+message BatchQueryIpRequest {
+  repeated UUID client_ids = 1;
+}
+
+message ClientIpEntry {
+  UUID client_id = 1;
+  repeated string endpoints = 2;
+}
+
+message BatchQueryIpResponse {
+  int32 error_code = 1;
+  repeated ClientIpEntry entries = 2;
+}
+
+message PublishGatherEndpointRequest {
+  string owner = 1;
+  string endpoint = 2;
+  bool remove = 3;
+}
+
+message ResolveGatherEndpointRequest {
+  string owner = 1;
+}
+
+message ResolveGatherEndpointResponse {
+  int32 error_code = 1;
+  string endpoint = 2;
+}
+
+message EngramMemberIdentity {
+  string pool = 1;
+  string node = 2;
+  string incarnation = 3;
+}
+
+message EngramGroupPlacement {
+  string group = 1;
+  int32 shard = 2;
+  int32 group_size = 3;
+  string boot = 4;
+  uint64 generation = 5;
+}
+
+message EngramRecord {
+  string key = 1;
+  string value = 2;
+}
+
+message EngramControlRequest {
+  string action = 1;
+  EngramMemberIdentity member = 2;
+  string mode = 3;
+  int32 num_callers = 4;
+  optional EngramGroupPlacement placement = 5;
+  optional EngramRecord record = 6;
+}
+
+message EngramControlResponse {
+  string error = 1;
+  bool retry = 2;
+  bool full = 3;
+  bool found = 4;
+  optional EngramGroupPlacement placement = 5;
+  string value = 6;
+}
+
+service ClusterService {
+  rpc Ping(PingRequest) returns (PingResponse);
+  rpc ServiceReady(ServiceReadyRequest) returns (ServiceReadyResponse);
+  rpc MountSegments(MountSegmentsRequest) returns (StatusResponse);
+  rpc UnmountSegment(UnmountSegmentRequest) returns (StatusResponse);
+  rpc GetNoFSegmentsByName(GetNoFSegmentsByNameRequest)
+      returns (GetNoFSegmentsByNameResponse);
+  rpc QuerySegmentStatusById(QuerySegmentStatusByIdRequest)
+      returns (QuerySegmentStatusResponse);
+  rpc GetStorageConfig(GetStorageConfigRequest)
+      returns (GetStorageConfigResponse);
+  rpc BatchQueryIp(BatchQueryIpRequest) returns (BatchQueryIpResponse);
+  rpc PublishGatherEndpoint(PublishGatherEndpointRequest)
+      returns (StatusResponse);
+  rpc ResolveGatherEndpoint(ResolveGatherEndpointRequest)
+      returns (ResolveGatherEndpointResponse);
+  rpc EngramControl(EngramControlRequest) returns (EngramControlResponse);
+}

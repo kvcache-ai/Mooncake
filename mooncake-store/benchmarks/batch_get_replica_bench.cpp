@@ -97,7 +97,8 @@ class SegmentClient {
         segment_.base = segment_base;
         segment_.size = segment_size;
         segment_.te_endpoint = name;
-        auto mount_ec = master_client_.MountSegment(segment_);
+        auto mount_ec =
+            master_client_.MountSegments({segment_}, /*remount=*/false);
         if (!mount_ec.has_value()) {
             throw std::runtime_error("Failed to mount segment " + name +
                                      ", ec=" + toString(mount_ec.error()));
@@ -132,7 +133,8 @@ class SegmentClient {
                 mooncake::ClientStatus::NEED_REMOUNT &&
             !remount_future_.valid()) {
             remount_future_ = std::async(std::launch::async, [&]() {
-                auto remount_ec = master_client_.ReMountSegment({segment_});
+                auto remount_ec =
+                    master_client_.MountSegments({segment_}, /*remount=*/true);
                 if (!remount_ec.has_value()) {
                     throw std::runtime_error("Failed to remount segment");
                 }
@@ -220,17 +222,16 @@ std::vector<std::string> MakeSequentialKeys(uint64_t start_id, uint64_t count) {
     return keys;
 }
 
-std::vector<std::vector<uint64_t>> MakeSliceLengths(size_t count) {
-    return std::vector<std::vector<uint64_t>>(
-        count, std::vector<uint64_t>{FLAGS_value_size});
-}
-
 WriteStats PutCompletedBatch(mooncake::MasterClient& client,
                              const std::vector<std::string>& keys) {
     WriteStats stats;
     const mooncake::ReplicateConfig config;
-    auto put_start_result =
-        client.BatchPutStart(keys, MakeSliceLengths(keys.size()), config);
+    std::vector<mooncake::PutStartItem> items;
+    items.reserve(keys.size());
+    for (const auto& k : keys) {
+        items.push_back(mooncake::PutStartItem{k, FLAGS_value_size, {}});
+    }
+    auto put_start_result = client.BatchPutStart(items, config);
 
     std::vector<std::string> started_keys;
     started_keys.reserve(keys.size());

@@ -1,5 +1,31 @@
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
+# Generate brpc-fast C++ structs, codecs, services, and stubs for Master RPC.
+brpc_fast_generate(
+  OUT_HDRS
+  MOONCAKE_MASTER_RPC_HDRS
+  OUT_SRCS
+  MOONCAKE_MASTER_RPC_SRCS
+  OUT_DIR
+  "${CMAKE_CURRENT_BINARY_DIR}/generated"
+  PROTO_ROOT
+  "${CMAKE_CURRENT_SOURCE_DIR}/../proto"
+  PROTO_FILES
+  common.proto
+  kv_service.proto
+  cluster_service.proto
+  offload_service.proto
+  task_drain_service.proto
+  weight_service.proto)
+
+add_library(mooncake_store_master_proto STATIC ${MOONCAKE_MASTER_RPC_SRCS}
+                                               ${MOONCAKE_MASTER_RPC_HDRS})
+set_target_properties(mooncake_store_master_proto
+                      PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(mooncake_store_master_proto
+                           PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(mooncake_store_master_proto PUBLIC brpc_fast::brpc_fast)
+
 add_subdirectory(cachelib_memory_allocator)
 add_subdirectory(local_ssd)
 
@@ -20,6 +46,7 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     common/file_util.cpp
     storage/distributed/kvcs/kvcs_efc_target.cpp
     storage/distributed/kvcs/kvcs_capi_driver.cpp
+    master_proto_convert.cpp
     nof/nof_runtime.cpp)
 
 set(MOONCAKE_STORE_MASTER_SOURCES
@@ -67,6 +94,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     tenant/quota_policy_store.cpp
     weight_metadata_store.cpp
     rpc_service.cpp
+    master_rpc_server.cpp
     master_admin_service.cpp
     offset_allocator.cpp
     http_metadata_server.cpp
@@ -585,8 +613,9 @@ add_library(mooncake_store_shared_objects OBJECT
             ${MOONCAKE_STORE_SHARED_SOURCES})
 set_target_properties(mooncake_store_shared_objects
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(mooncake_store_shared_objects
-                           PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS})
+target_include_directories(
+  mooncake_store_shared_objects PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS}
+                                        ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(
   mooncake_store_shared_objects
   PRIVATE Mooncake::boost
@@ -597,7 +626,8 @@ target_link_libraries(
           mooncake_common
           $<$<PLATFORM_ID:Linux>:numa>
           asio_shared
-          yalantinglibs::yalantinglibs)
+          yalantinglibs::yalantinglibs
+          mooncake_store_master_proto)
 if(MOONCAKE_KVCS_SDK_FOUND)
   target_compile_definitions(mooncake_store_shared_objects
                              PRIVATE MOONCAKE_HAVE_KVCS_SDK=1)
@@ -633,7 +663,8 @@ target_link_libraries(
           Mooncake::xxhash
           OpenSSL::Crypto
           asio_shared
-          yalantinglibs::yalantinglibs)
+          yalantinglibs::yalantinglibs
+          mooncake_store_master_proto)
 if(KV_EVENTS_ZMQ_FOUND)
   target_compile_definitions(mooncake_store_master_objects
                              PRIVATE MOONCAKE_ENABLE_KV_EVENTS=1)
@@ -675,7 +706,8 @@ target_link_libraries(
           mooncake_common
           $<$<PLATFORM_ID:Linux>:numa>
           asio_shared
-          yalantinglibs::yalantinglibs)
+          yalantinglibs::yalantinglibs
+          mooncake_store_master_proto)
 if(BUILD_UNIT_TESTS)
   target_compile_definitions(mooncake_store_client_objects
                              PRIVATE MOONCAKE_ENABLE_NVME_KV_TEST_STUB=1)
@@ -735,6 +767,7 @@ target_link_libraries(
           Mooncake::zstd
           asio_shared
           yalantinglibs::yalantinglibs
+          mooncake_store_master_proto
           gflags::gflags
           JsonCpp::JsonCpp
           yaml-cpp
@@ -781,8 +814,13 @@ target_link_libraries(
          transfer_engine
          mooncake_nof_core
          yalantinglibs::yalantinglibs
-  PRIVATE gflags::gflags JsonCpp::JsonCpp yaml-cpp Mooncake::xxhash
-          OpenSSL::Crypto $<$<PLATFORM_ID:Linux>:numa>)
+  PRIVATE mooncake_store_master_proto
+          gflags::gflags
+          JsonCpp::JsonCpp
+          yaml-cpp
+          Mooncake::xxhash
+          OpenSSL::Crypto
+          $<$<PLATFORM_ID:Linux>:numa>)
 if(USE_NOF)
   # SPDK/DPDK stay confined to mooncake_nof_spdk (PRIVATE) instead of
   # propagating to every mooncake_store consumer.
@@ -853,7 +891,6 @@ target_link_libraries(
   PRIVATE mooncake_store_master
           cachelib_memory_allocator
           pthread
-          $<$<BOOL:${YLT_ENABLE_IBV}>:ibverbs>
           mooncake_common
           glog::glog
           gflags::gflags

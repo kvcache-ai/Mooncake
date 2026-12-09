@@ -12,7 +12,6 @@
 #include <thread>
 
 #include <glog/logging.h>
-#include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include "config/rpc_protocol_config.h"
 #include "ha/leadership/leader_coordinator_factory.h"
@@ -23,8 +22,8 @@
 #include "ha/standby_controller.h"
 #include "k8s_lease_helper.h"
 #include "master_admin_service.h"
+#include "master_rpc_server.h"
 #include "rpc_service.h"
-#include "rpc_worker_pool.h"
 #include "shutdown_request.h"
 
 namespace mooncake {
@@ -731,21 +730,20 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
 
         LOG(INFO) << "Starting serve phase...";
-        coro_rpc::coro_rpc_server server(
-            config.master.rpc.thread_num, config.master.rpc.port,
-            config.master.rpc.address,
-            std::chrono::seconds(config.master.rpc.conn_timeout_seconds),
-            config.master.rpc.enable_tcp_no_delay);
+        mooncake::MasterRpcServer::Options rpc_opts;
+        rpc_opts.address = config.master.rpc.address;
+        rpc_opts.port = config.master.rpc.port;
+        rpc_opts.num_threads = static_cast<int>(
+            std::max(config.master.rpc.thread_num,
+                     config.master.rpc.handler_worker_thread_num));
+        rpc_opts.idle_timeout_seconds =
+            static_cast<int>(config.master.rpc.conn_timeout_seconds);
         const RpcProtocolConfig rpc_protocol =
             config.has_frozen_env ? config.master.rpc.protocol
                                   : RpcProtocolConfig::FromEnvironment();
         if (rpc_protocol.use_rdma) {
-#ifdef YLT_ENABLE_IBV
-            server.init_ibv();
-#else
-            LOG(WARNING)
-                << "RDMA RPC is disabled at compile time; using TCP RPC";
-#endif
+            LOG(WARNING) << "RDMA RPC is not supported by Master bRPC server; "
+                            "using TCP RPC";
         }
 
         mooncake::WrappedMasterServiceConfig wrapped_config(
@@ -758,9 +756,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         auto wrapped_master_service = std::make_shared<WrappedMasterService>(
             wrapped_config, config.http_metadata_server,
             config.master.http_metadata.remote_url);
-        // Runs the term's handlers once they are registered. It drains before
-        // the service goes, so release the service through release_service.
-        std::unique_ptr<RpcWorkerPool> worker_pool;
+        // Declared after wrapped_master_service so server stops/joins all
+        // in-flight RPC bthreads before the service is destroyed.
+        mooncake::MasterRpcServer server;
         // Stops the term's resources that exist, in the serving-exit order,
         // and keeps the service, the index and the gate alive through the
         // exit. Each step is a no-op on a resource not yet created or
@@ -772,7 +770,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 // captures wrapped_master_service by reference.
                 serving_state.RequestShutdown([] {});
                 wrapped_master_service->RequestStopBatchOpLogPruningWorker();
-                worker_pool.reset();
+                server.RequestStop();
+                server.Join();
                 StopLeadershipMonitor(monitor);
                 wrapped_master_service->StopBatchOpLogPruningWorker();
                 wrapped_master_service->StopBatchOpLogWriter();
@@ -793,7 +792,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             }
             serving_state.RequestShutdown([] {});
             wrapped_master_service->RequestStopBatchOpLogPruningWorker();
-            worker_pool.reset();
+            server.RequestStop();
+            server.Join();
             wrapped_master_service->StopBatchOpLogPruningWorker();
             wrapped_master_service->StopBatchOpLogWriter();
             wrapped_master_service.reset();
@@ -807,7 +807,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
                     wrapped_master_service
                         ->RequestStopBatchOpLogPruningWorker();
-                    server.stop();
+                    server.RequestStop();
                 });
             });
 
@@ -928,12 +928,17 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                       << config.master.oplog.prune_max_batches_per_second;
         }
 
-        worker_pool = std::make_unique<RpcWorkerPool>(
-            config.master.rpc.handler_worker_thread_num != 0
-                ? config.master.rpc.handler_worker_thread_num
-                : config.master.rpc.thread_num);
-        mooncake::RegisterRpcService(server, *wrapped_master_service,
-                                     worker_pool.get());
+        if (!server.RegisterService(*wrapped_master_service)) {
+            LOG(ERROR) << "Failed to register master RPC services";
+            release_service();
+            DeactivateServingState(admin_server, label_reconciler);
+            return_to_standby(leadership_session->view);
+            auto err = release_term("rpc_register_failure");
+            if (err != ErrorCode::OK) {
+                LOG(ERROR) << "Failed to release leadership: " << toString(err);
+            }
+            return -1;
+        }
 
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
             *leadership_session,
@@ -947,7 +952,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                               << LeadershipLossReasonToString(reason);
                     wrapped_master_service
                         ->RequestStopBatchOpLogPruningWorker();
-                    server.stop();
+                    server.RequestStop();
                 });
             });
         if (ShutdownObserved(shutdown_requested)) {
@@ -979,18 +984,20 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
                 LOG(INFO) << "Trying to stop server, reason=shutdown requested";
                 wrapped_master_service->RequestStopBatchOpLogPruningWorker();
-                server.stop();
+                server.RequestStop();
             });
         });
 
-        std::optional<async_simple::Future<coro_rpc::err_code>> ec;
+        bool start_attempted = false;
+        bool server_started = false;
         TestFailPoint::Wait("supervisor_before_serve_start");
         serving_state.RunIfActive([&]() {
             if (!ShutdownObserved(shutdown_requested)) {
-                ec.emplace(server.async_start());
+                start_attempted = true;
+                server_started = server.Start(rpc_opts);
             }
         });
-        if (!ec.has_value()) {
+        if (!start_attempted) {
             shutdown_trigger.Stop();
             if (ShutdownObserved(shutdown_requested)) {
                 stop_term_resources(leadership_monitor_handle);
@@ -1004,10 +1011,10 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                         release_term("serve_start_cancel"));
             continue;
         }
-        if (ec->hasResult()) {
+        if (!server_started) {
             shutdown_trigger.Stop();
-            LOG(ERROR) << "Failed to start master service: "
-                       << ec->result().value();
+            LOG(ERROR) << "Failed to start master RPC server on "
+                       << rpc_opts.address << ":" << rpc_opts.port;
             if (ShutdownObserved(shutdown_requested)) {
                 stop_term_resources(leadership_monitor_handle);
                 return shutdown_exit("serve_start_failure", term_lease);
@@ -1047,7 +1054,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             } else {
                 serving_state.RequestShutdown([&]() {
                     DeactivateServingState(admin_server, label_reconciler);
-                    server.stop();
+                    server.RequestStop();
                 });
             }
         }
@@ -1056,10 +1063,10 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             LOG(ERROR) << "Failed to publish master service readiness: "
                        << toString(publish_ready_err);
             StopLeadershipMonitor(leadership_monitor_handle);
-            auto server_err = std::move(ec.value()).get();
+            server.RequestStop();
+            server.Join();
             shutdown_trigger.Stop();
-            LOG(ERROR) << "Master service stopped after readiness failure: "
-                       << server_err;
+            LOG(ERROR) << "Master service stopped after readiness failure";
             if (ShutdownObserved(shutdown_requested)) {
                 stop_term_resources(leadership_monitor_handle);
                 return shutdown_exit("readiness_failure", term_lease);
@@ -1076,13 +1083,10 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
-        auto server_err = std::move(ec.value()).get();
+        server.Join();
         shutdown_trigger.Stop();
         wrapped_master_service->RequestStopBatchOpLogPruningWorker();
-        // Finish the calls the workers still hold before the term's OpLog
-        // writer and leadership go, as inline handlers would have.
-        worker_pool.reset();
-        LOG(ERROR) << "Master service stopped: " << server_err;
+        LOG(ERROR) << "Master service stopped: ok";
 
         StopLeadershipMonitor(leadership_monitor_handle);
         wrapped_master_service->StopBatchOpLogPruningWorker();

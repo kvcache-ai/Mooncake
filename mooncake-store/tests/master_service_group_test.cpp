@@ -19,8 +19,8 @@ TEST_F(MasterServiceTest, ResidencyAffinitySurvivesPutAndUpsert) {
     const auto tenant = TenantId::Default();
     const std::string key = "affinity-upsert";
     ReplicateConfig config;
-    config.residency_affinity_ids = std::vector<std::string>{"opaque-unit"};
-    config.session_ids = std::vector<std::string>{"write-session"};
+    config.key_hints = std::vector<KeyHints>{KeyHints{
+        .session_id = "write-session", .residency_affinity_id = "opaque-unit"}};
     ASSERT_TRUE(service.PutStart(context.client_id, key, tenant, 1024, config));
     ASSERT_TRUE(service.PutEnd(context.client_id, ObjectMeta{key, 0x1234},
                                tenant, ReplicaType::MEMORY));
@@ -50,13 +50,15 @@ TEST_F(MasterServiceTest, ResidencyAffinitySurvivesPutAndUpsert) {
     check(1024);
     for (uint64_t size : {1024, 2048}) {
         auto conflicting = config;
-        conflicting.residency_affinity_ids =
-            std::vector<std::string>{"different-unit"};
+        conflicting.key_hints = std::vector<KeyHints>{
+            KeyHints{.session_id = "write-session",
+                     .residency_affinity_id = "different-unit"}};
         auto rejected = service.UpsertStart(context.client_id, key, tenant,
                                             size, conflicting);
         ASSERT_FALSE(rejected);
         EXPECT_EQ(ErrorCode::INVALID_PARAMS, rejected.error());
-        config.residency_affinity_ids.reset();
+        config.key_hints =
+            std::vector<KeyHints>{KeyHints{.session_id = "write-session"}};
         ASSERT_TRUE(
             service.UpsertStart(context.client_id, key, tenant, size, config));
         ASSERT_TRUE(service.UpsertEnd(context.client_id,
@@ -72,11 +74,12 @@ TEST_F(MasterServiceTest, ResidencyAffinitySurvivesPreemptedUpsertRetry) {
     const auto tenant = TenantId::Default();
     const std::string key = "affinity-upsert-retry";
     ReplicateConfig config;
-    config.residency_affinity_ids = std::vector<std::string>{"opaque-unit"};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.residency_affinity_id = "opaque-unit"}};
     ASSERT_TRUE(service.PutStart(context.client_id, key, tenant, 1024, config));
     ASSERT_TRUE(
         service.PutEnd(context.client_id, key, tenant, ReplicaType::MEMORY));
-    config.residency_affinity_ids.reset();
+    config.key_hints.reset();
     ASSERT_TRUE(
         service.UpsertStart(context.client_id, key, tenant, 1024, config));
     ASSERT_TRUE(
@@ -94,8 +97,11 @@ TEST_F(MasterServiceTest, ResidencyAffinityBatchOrderAndInvalidCounts) {
     const auto context = PrepareSimpleSegment(service);
     const auto tenant = TenantId::Default();
     const std::vector<std::string> keys{"affinity-a", "affinity-b"};
+    const std::vector<std::string> expected_affinities{"unit-a", ""};
     ReplicateConfig config;
-    config.residency_affinity_ids = std::vector<std::string>{"unit-a", ""};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.residency_affinity_id = "unit-a"},
+                              KeyHints{.residency_affinity_id = ""}};
     auto starts = service.BatchUpsertStart(context.client_id, keys, tenant,
                                            {1024, 1024}, config);
     ASSERT_EQ(2u, starts.size());
@@ -106,8 +112,7 @@ TEST_F(MasterServiceTest, ResidencyAffinityBatchOrderAndInvalidCounts) {
         MasterServiceTestPeer::MetadataAccessorRO accessor(
             &service, MasterServiceTestPeer::ObjectIdentity{tenant, keys[i]});
         ASSERT_TRUE(accessor.Exists());
-        EXPECT_EQ(config.residency_affinity_ids->at(i),
-                  accessor.Get().residency_affinity_id);
+        EXPECT_EQ(expected_affinities[i], accessor.Get().residency_affinity_id);
     }
     auto upserts = service.BatchUpsertStart(context.client_id, keys, tenant,
                                             {2048, 2048}, config);
@@ -119,16 +124,16 @@ TEST_F(MasterServiceTest, ResidencyAffinityBatchOrderAndInvalidCounts) {
         MasterServiceTestPeer::MetadataAccessorRO accessor(
             &service, MasterServiceTestPeer::ObjectIdentity{tenant, keys[i]});
         ASSERT_TRUE(accessor.Exists());
-        EXPECT_EQ(config.residency_affinity_ids->at(i),
-                  accessor.Get().residency_affinity_id);
+        EXPECT_EQ(expected_affinities[i], accessor.Get().residency_affinity_id);
     }
-    config.residency_affinity_ids = std::vector<std::string>{"one"};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.residency_affinity_id = "one"}};
     for (const auto& result : service.BatchUpsertStart(
              context.client_id, keys, tenant, {1024, 1024}, config)) {
         ASSERT_FALSE(result);
         EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
     }
-    config.residency_affinity_ids = std::vector<std::string>{};
+    config.key_hints = std::vector<KeyHints>{};
     auto put = service.PutStart(context.client_id, "invalid-affinity", tenant,
                                 1024, config);
     ASSERT_FALSE(put);
@@ -192,13 +197,13 @@ TEST_F(MasterServiceTest, RemoveAllPreservesManagedGroupImportedDuringScan) {
         if (importing) {
             ReplicateConfig config;
             config.replica_num = 1;
-            config.group_ids =
-                std::vector<std::string>{importing->manifest.payload_group_id};
             config.data_type = ObjectDataType::WEIGHT;
-            config.residency_affinity_ids = std::vector<std::string>{"payload"};
+            config.key_hints = std::vector<KeyHints>{
+                KeyHints{.group_id = importing->manifest.payload_group_id,
+                         .residency_affinity_id = "payload"}};
             PutCompletedObject(service, client_id, payload_key, config, 1024);
             config.data_type = ObjectDataType::METADATA;
-            config.residency_affinity_ids.reset();
+            config.key_hints->front().residency_affinity_id.reset();
             PutCompletedObject(service, client_id, manifest_key, config, 128);
             auto ready = service.CommitWeightImport(CommitWeightImportRequest{
                 .identity = identity,
@@ -247,7 +252,7 @@ TEST_F(MasterServiceTest, GroupedLeaseRefreshNearExpiryProtectsCurrentMembers) {
 
     ReplicateConfig config_a;
     config_a.replica_num = 1;
-    config_a.group_ids = std::vector<std::string>{group_id};
+    config_a.key_hints = std::vector<KeyHints>{KeyHints{.group_id = group_id}};
     ReplicateConfig config_b = config_a;
 
     PutCompletedObject(*service_, client_id, key_a, config_a);
@@ -288,7 +293,8 @@ TEST_F(MasterServiceTest, GroupedEvictionSkipsUnsafeMembersAndEvictsSafePeers) {
 
     ReplicateConfig safe_config;
     safe_config.replica_num = 1;
-    safe_config.group_ids = std::vector<std::string>{group_id};
+    safe_config.key_hints =
+        std::vector<KeyHints>{KeyHints{.group_id = group_id}};
     PutCompletedObject(*service_, client_id, safe_key, safe_config,
                        kObjectSize);
 
@@ -358,15 +364,14 @@ TEST_F(MasterServiceTest,
     ReplicateConfig payload_config;
     payload_config.replica_num = 1;
     payload_config.data_type = ObjectDataType::WEIGHT;
-    payload_config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
-    payload_config.residency_affinity_ids =
-        std::vector<std::string>{payload_key};
+    payload_config.key_hints = std::vector<KeyHints>{
+        KeyHints{.group_id = importing->manifest.payload_group_id,
+                 .residency_affinity_id = payload_key}};
     PutCompletedObject(service, client_id, payload_key, payload_config,
                        kObjectSize);
     auto manifest_config = payload_config;
     manifest_config.data_type = ObjectDataType::METADATA;
-    manifest_config.residency_affinity_ids.reset();
+    manifest_config.key_hints->front().residency_affinity_id.reset();
     PutCompletedObject(service, client_id, manifest_key, manifest_config,
                        kObjectSize);
     auto ready = service.CommitWeightImport(CommitWeightImportRequest{
@@ -457,7 +462,7 @@ TEST_F(MasterServiceTest, WrappedBatchPutStartMixedGroupIdsPreservesOrder) {
 
     Segment segment = MakeSegment("wrapped_batch_group_segment");
     const UUID client_id = generate_uuid();
-    ASSERT_TRUE(service_.MountSegment(segment, client_id).has_value());
+    ASSERT_TRUE(service_.MountSegments({segment}, client_id).has_value());
 
     const std::vector<std::string> keys = {
         "wrapped_batch_grouped_a",
@@ -466,14 +471,20 @@ TEST_F(MasterServiceTest, WrappedBatchPutStartMixedGroupIdsPreservesOrder) {
     };
     const std::vector<uint64_t> sizes = {1024, 2048, 4096};
 
-    ReplicateConfig config;
-    config.replica_num = 1;
-    config.group_ids =
-        std::vector<std::string>{keys[0] + "_group", "", keys[2] + "_group"};
-    config.residency_affinity_ids =
-        std::vector<std::string>{"unit-a", "", "unit-b"};
+    ReplicateConfig policy;
+    policy.replica_num = 1;
+    std::vector<PutStartItem> items = {
+        PutStartItem{keys[0], sizes[0],
+                     KeyHints{.group_id = keys[0] + "_group",
+                              .residency_affinity_id = "unit-a"}},
+        PutStartItem{keys[1], sizes[1],
+                     KeyHints{.group_id = "", .residency_affinity_id = ""}},
+        PutStartItem{keys[2], sizes[2],
+                     KeyHints{.group_id = keys[2] + "_group",
+                              .residency_affinity_id = "unit-b"}},
+    };
 
-    auto results = service_.BatchPutStart(client_id, keys, sizes, config);
+    auto results = service_.BatchPutStart(client_id, items, policy);
     ASSERT_EQ(results.size(), keys.size());
     for (const auto& result : results) {
         ASSERT_TRUE(result.has_value()) << toString(result.error());
@@ -485,37 +496,11 @@ TEST_F(MasterServiceTest, WrappedBatchPutStartMixedGroupIdsPreservesOrder) {
         ASSERT_TRUE(result.has_value());
     }
 
-    for (const auto& key : keys) {
-        EXPECT_TRUE(
-            service_.GetReplicaList(key, std::string(TenantId::kDefaultValue))
-                .has_value());
-    }
-
-    ReplicateConfig invalid_config = config;
-    invalid_config.group_ids = std::vector<std::string>{"only_one"};
-    auto invalid_group_results =
-        service_.BatchPutStart(client_id, keys, sizes, invalid_config);
-    ASSERT_EQ(invalid_group_results.size(), keys.size());
-    for (const auto& result : invalid_group_results) {
-        ASSERT_FALSE(result.has_value());
-        EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
-    }
-
-    auto invalid_size_results =
-        service_.BatchPutStart(client_id, keys, {1024}, config);
-    ASSERT_EQ(invalid_size_results.size(), keys.size());
-    for (const auto& result : invalid_size_results) {
-        ASSERT_FALSE(result.has_value());
-        EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
-    }
-    invalid_config = config;
-    invalid_config.residency_affinity_ids = std::vector<std::string>{"one"};
-    auto invalid_affinity_results =
-        service_.BatchPutStart(client_id, keys, sizes, invalid_config);
-    ASSERT_EQ(invalid_affinity_results.size(), keys.size());
-    for (const auto& result : invalid_affinity_results) {
-        ASSERT_FALSE(result);
-        EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
+    auto batch_get = service_.BatchGetReplicaList(
+        keys, std::string(TenantId::kDefaultValue));
+    ASSERT_EQ(batch_get.results.size(), keys.size());
+    for (const auto& r : batch_get.results) {
+        EXPECT_TRUE(r.has_value());
     }
 }
 
@@ -625,7 +610,7 @@ TEST_F(MasterServiceTest, GroupedReadRefreshesSharedGroupLease) {
 
     ReplicateConfig config_a;
     config_a.replica_num = 1;
-    config_a.group_ids = std::vector<std::string>{group_id};
+    config_a.key_hints = std::vector<KeyHints>{KeyHints{.group_id = group_id}};
     ReplicateConfig config_b = config_a;
 
     PutCompletedObject(*service_, client_id, key_a, config_a);
@@ -674,7 +659,7 @@ TEST_F(MasterServiceTest, GroupedMembershipChangeStillSharesGroupLeaseOnRead) {
 
     ReplicateConfig config;
     config.replica_num = 1;
-    config.group_ids = std::vector<std::string>{group_id};
+    config.key_hints = std::vector<KeyHints>{KeyHints{.group_id = group_id}};
 
     PutCompletedObject(*service_, client_id, key_a, config);
     ASSERT_TRUE(service_->ExistKey(key_a, TenantId::Default()).value_or(false));
@@ -717,7 +702,7 @@ TEST_F(MasterServiceTest, GroupStateRegistersAndCleansUpMembers) {
 
     ReplicateConfig config;
     config.replica_num = 1;
-    config.group_ids = std::vector<std::string>{group_id};
+    config.key_hints = std::vector<KeyHints>{KeyHints{.group_id = group_id}};
     PutCompletedObject(*service_, client_id, key_a, config);
     PutCompletedObject(*service_, client_id, key_b, config);
 
@@ -752,7 +737,7 @@ TEST_F(MasterServiceTest, GroupLeaseIsSharedAndExtendsOnMemberRead) {
 
     ReplicateConfig config;
     config.replica_num = 1;
-    config.group_ids = std::vector<std::string>{group_id};
+    config.key_hints = std::vector<KeyHints>{KeyHints{.group_id = group_id}};
     PutCompletedObject(*service_, client_id, key_a, config);
     PutCompletedObject(*service_, client_id, key_b, config);
 

@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <latch>
@@ -72,7 +73,8 @@ class SegmentClient {
         segment_.base = segment_base;
         segment_.size = segment_size;
         segment_.te_endpoint = name;
-        auto mount_ec = master_client_.MountSegment(segment_);
+        auto mount_ec =
+            master_client_.MountSegments({segment_}, /*remount=*/false);
         if (!mount_ec.has_value()) {
             throw std::runtime_error("Failed to mount segment " + name +
                                      ", ec=" + toString(mount_ec.error()));
@@ -107,7 +109,8 @@ class SegmentClient {
                 mooncake::ClientStatus::NEED_REMOUNT &&
             !remount_future_.valid()) {
             remount_future_ = std::async(std::launch::async, [&]() {
-                auto remount_ec = master_client_.ReMountSegment({segment_});
+                auto remount_ec =
+                    master_client_.MountSegments({segment_}, /*remount=*/true);
                 if (!remount_ec.has_value()) {
                     throw std::runtime_error("Failed to remount segment");
                 }
@@ -189,15 +192,20 @@ class BenchClient {
    private:
     bool Put(const std::string& key, const std::vector<uint64_t>& slice_lengths,
              const mooncake::ReplicateConfig& config) {
-        auto put_start_result =
-            master_client_.PutStart(key, slice_lengths, config);
-        if (!put_start_result.has_value()) {
+        uint64_t total_size = 0;
+        for (uint64_t sl : slice_lengths) {
+            total_size += sl;
+        }
+        auto put_start_result = master_client_.BatchPutStart(
+            {mooncake::PutStartItem{key, total_size, {}}}, config);
+        if (put_start_result.size() != 1 ||
+            !put_start_result.front().has_value()) {
             return false;
         }
 
-        auto put_end_result = master_client_.PutEnd(
-            {key, std::nullopt}, mooncake::ReplicaType::MEMORY);
-        if (!put_end_result.has_value()) {
+        auto put_end_result = master_client_.BatchPutEnd(
+            {{key, std::nullopt}}, mooncake::ReplicaType::MEMORY);
+        if (put_end_result.size() != 1 || !put_end_result.front().has_value()) {
             return false;
         }
 
@@ -205,7 +213,11 @@ class BenchClient {
     }
 
     bool Get(const std::string& key) {
-        auto get_result = master_client_.GetReplicaList(key);
+        auto get_results = master_client_.BatchGetReplicaList({key});
+        if (get_results.size() != 1) {
+            return false;
+        }
+        const auto& get_result = get_results.front();
         return get_result.has_value() ||
                get_result.error() == mooncake::ErrorCode::OBJECT_NOT_FOUND;
     }
@@ -216,8 +228,16 @@ class BenchClient {
         std::vector<std::string> started_keys;
         uint64_t success_cnt = 0;
 
-        auto put_start_result =
-            master_client_.BatchPutStart(keys, slice_lengths, config);
+        std::vector<mooncake::PutStartItem> items;
+        items.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            uint64_t total_size = 0;
+            for (uint64_t sl : slice_lengths[i]) {
+                total_size += sl;
+            }
+            items.push_back(mooncake::PutStartItem{keys[i], total_size, {}});
+        }
+        auto put_start_result = master_client_.BatchPutStart(items, config);
         for (size_t i = 0; i < keys.size(); i++) {
             if (put_start_result[i].has_value()) {
                 started_keys.push_back(keys[i]);
@@ -439,23 +459,20 @@ int main(int argc, char** argv) {
         while (filled_objects < target_objects) {
             uint64_t batch =
                 std::min(FLAGS_batch_size, target_objects - filled_objects);
-            std::vector<std::string> keys;
-            std::vector<std::vector<uint64_t>> slice_lengths;
-
-            keys.reserve(batch);
-            slice_lengths.reserve(batch);
-
+            std::vector<mooncake::PutStartItem> items;
+            items.reserve(batch);
             for (uint64_t i = 0; i < batch; i++) {
-                keys.push_back("prefill_" + std::to_string(key_id++));
-                slice_lengths.push_back({bytes_per_object});
+                items.push_back(mooncake::PutStartItem{
+                    "prefill_" + std::to_string(key_id++),
+                    bytes_per_object,
+                    {}});
             }
 
-            auto put_start_result =
-                prefill_client.BatchPutStart(keys, slice_lengths, config);
+            auto put_start_result = prefill_client.BatchPutStart(items, config);
             std::vector<std::string> started_keys;
-            for (size_t i = 0; i < keys.size(); i++) {
+            for (size_t i = 0; i < items.size(); i++) {
                 if (put_start_result[i].has_value()) {
-                    started_keys.push_back(keys[i]);
+                    started_keys.push_back(items[i].key);
                 }
             }
 

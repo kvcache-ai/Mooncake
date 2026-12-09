@@ -8572,18 +8572,16 @@ TEST_F(MasterServiceHATest,
     ReplicateConfig replicate;
     replicate.replica_num = 1;
     replicate.with_hard_pin = true;
-    replicate.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
     uint64_t put_sequence = 3;
     for (const auto& key : {payload_key, manifest_key}) {
         replicate.data_type = key == payload_key ? ObjectDataType::WEIGHT
                                                  : ObjectDataType::METADATA;
+        KeyHints hint;
+        hint.group_id = importing->manifest.payload_group_id;
         if (key == payload_key) {
-            replicate.residency_affinity_ids =
-                std::vector<std::string>{"affinity-a"};
-        } else {
-            replicate.residency_affinity_ids.reset();
+            hint.residency_affinity_id = "affinity-a";
         }
+        replicate.key_hints = std::vector<KeyHints>{std::move(hint)};
         ASSERT_TRUE(service.PutStart(segment.client_id, key, kDefaultTenant,
                                      key == payload_key ? 1024 : 128,
                                      replicate));

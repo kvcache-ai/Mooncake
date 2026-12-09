@@ -664,10 +664,14 @@ class Client {
     void* GetBaseAddr();
 
     /**
-     * @brief Mounts a local disk segment into the master.
+     * @brief Mounts a local disk segment into the master, optionally reporting
+     * configured SSD total capacity in the same RPC.
      * @param enable_offloading If true, enables offloading (write-to-file).
+     * @param ssd_total_capacity_bytes Optional total SSD capacity in bytes.
      */
-    tl::expected<void, ErrorCode> MountLocalDiskSegment(bool enable_offloading);
+    tl::expected<void, ErrorCode> MountLocalDiskSegment(
+        bool enable_offloading,
+        std::optional<int64_t> ssd_total_capacity_bytes = std::nullopt);
 
     /**
      * @brief Deregisters this client's local disk segment from the master.
@@ -699,11 +703,6 @@ class Client {
     tl::expected<void, ErrorCode> OffloadObjectHeartbeat(
         bool enable_offloading,
         std::vector<OffloadTaskItem>& offloading_objects);
-
-    tl::expected<bool, ErrorCode> PollRemoveAll();
-
-    tl::expected<void, ErrorCode> ReportSsdCapacity(
-        int64_t ssd_total_capacity_bytes);
 
     /**
      * @brief Heartbeat-driven pull of pending L2->L1 promotion work for this
@@ -825,11 +824,6 @@ class Client {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
         return metrics_->summary_metrics();
-    }
-
-    tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
-    CalcCacheStats() {
-        return master_client_.CalcCacheStats();
     }
 
     void ObserveTransferOperation(TransferOperationKind kind,

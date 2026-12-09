@@ -255,23 +255,36 @@ struct MasterClientMetric {
         // Get all available RPC names from the dynamic metrics
         // We'll iterate through all possible RPC names instead of using a fixed
         // list
-        std::vector<std::string> all_rpc_names = {"GetReplicaList",
-                                                  "PutStart",
-                                                  "PutEnd",
-                                                  "PutRevoke",
-                                                  "ExistKey",
-                                                  "Remove",
-                                                  "RemoveAll",
-                                                  "MountSegment",
-                                                  "UnmountSegment",
-                                                  "GetFsdir",
+        std::vector<std::string> all_rpc_names = {"Ping",
+                                                  "ServiceReady",
+                                                  "BatchExistKey",
                                                   "BatchGetReplicaList",
+                                                  "GetReplicaListByRegex",
                                                   "BatchPutStart",
                                                   "BatchPutEnd",
                                                   "BatchPutRevoke",
+                                                  "BatchRemove",
+                                                  "RemoveByRegex",
+                                                  "RemoveAll",
+                                                  "BatchUpdateSoftPin",
+                                                  "BatchReplicaClear",
+                                                  "BatchEvictDiskReplica",
+                                                  "BatchInvalidateSharedKv",
+                                                  "MountSegments",
+                                                  "UnmountSegment",
+                                                  "MountNoFSegment",
+                                                  "UnmountNoFSegment",
+                                                  "GetStorageConfig",
+                                                  "BatchQueryIp",
                                                   "MountLocalDiskSegment",
+                                                  "UnmountLocalDiskSegment",
                                                   "OffloadObjectHeartbeat",
-                                                  "NotifyOffloadSuccess"};
+                                                  "NotifyOffloadSuccess",
+                                                  "PromotionObjectHeartbeat",
+                                                  "RegisterPrefetchTask",
+                                                  "PromotionAllocStart",
+                                                  "NotifyPromotionSuccess",
+                                                  "NotifyPromotionFailure"};
 
         bool found_any = false;
         for (const auto& rpc_name : all_rpc_names) {

@@ -239,7 +239,6 @@ set_tests_properties(master_service_hca_affinity_test
 add_store_test(soft_pin_rpc_test soft_pin_rpc_test.cpp)
 add_store_test(batch_replica_clear_tenant_rpc_test
                batch_replica_clear_tenant_rpc_test.cpp)
-add_store_test(rpc_worker_pool_test rpc_worker_pool_test.cpp)
 add_test(
   NAME object_checksum_client_test
   COMMAND
@@ -250,6 +249,28 @@ set_tests_properties(object_checksum_client_test
                      PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
 add_store_test(rpc_timeout_test rpc_timeout_test.cpp
                rpc_timeout_config_test.cpp)
+# Standalone unit test for master_rpc_fast_views & master_proto_convert.
+# Deliberately does NOT link mooncake_store so BUILD_SHARED_LIBS=ON never
+# pulls two copies of static libbrpc.a (and its global gflags) into one binary.
+add_executable(
+  master_rpc_fast_views_test
+  master_rpc_fast_views_test.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/master_proto_convert.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/types.cpp)
+target_include_directories(
+  master_rpc_fast_views_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+                                     ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(
+  master_rpc_fast_views_test
+  PRIVATE mooncake_store_master_proto
+          cachelib_memory_allocator
+          yalantinglibs::yalantinglibs
+          Mooncake::boost
+          glog::glog
+          gtest
+          gtest_main
+          pthread)
+add_test(NAME master_rpc_fast_views_test COMMAND master_rpc_fast_views_test)
 if(USE_CXL)
   add_store_test(cxl_client_integration_test cxl_client_integration_test.cpp)
 endif()

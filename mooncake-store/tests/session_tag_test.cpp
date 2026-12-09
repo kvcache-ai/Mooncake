@@ -83,54 +83,46 @@ std::string SessionTag(MasterService& service, const std::string& key) {
 
 ReplicateConfig Tagged(std::string id) {
     ReplicateConfig config;
-    config.session_ids = std::vector<std::string>{std::move(id)};
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.session_id = std::move(id)}};
     return config;
 }
 }  // namespace
 
-TEST(SessionTagTest, RpcCompatibilityAndBatchValidation) {
-    EXPECT_EQ(struct_pack::get_type_code<ReplicateConfig>(),
-              struct_pack::get_type_code<LegacyReplicateConfig>());
-    LegacyReplicateConfig legacy;
-    legacy.group_ids = std::vector<std::string>{"group"};
-    auto decoded = struct_pack::deserialize<ReplicateConfig>(
-        struct_pack::serialize(legacy));
-    ASSERT_TRUE(decoded);
-    EXPECT_FALSE(decoded->session_ids);
-    EXPECT_EQ(decoded->group_ids, legacy.group_ids);
-
+TEST(SessionTagTest, RpcRoundTripAndBatchValidation) {
     auto config = Tagged("session");
-    config.group_ids = legacy.group_ids;
-    auto old_reader = struct_pack::deserialize<LegacyReplicateConfig>(
-        struct_pack::serialize(config));
-    ASSERT_TRUE(old_reader);
-    EXPECT_EQ(old_reader->group_ids, legacy.group_ids);
+    config.key_hints->front().group_id = "group";
     auto new_reader = struct_pack::deserialize<ReplicateConfig>(
         struct_pack::serialize(config));
     ASSERT_TRUE(new_reader);
     EXPECT_EQ(new_reader->SessionId(), "session");
-    config.session_ids = std::vector<std::string>{"a", "", "b"};
-    config.group_ids = std::vector<std::string>{"g1", "g2", "g3"};
+    ASSERT_TRUE(new_reader->key_hints);
+    EXPECT_EQ(new_reader->key_hints->front().group_id, "group");
+
+    config.key_hints =
+        std::vector<KeyHints>{KeyHints{.group_id = "g1", .session_id = "a"},
+                              KeyHints{.group_id = "g2", .session_id = ""},
+                              KeyHints{.group_id = "g3", .session_id = "b"}};
     EXPECT_TRUE(config.ValidSessionIds(3));
     EXPECT_FALSE(config.ValidSessionIds(2));
     config.dfs_replica_num = 2;
     config.soft_pin_action = SoftPinAction::ENABLE;
     config.soft_pin_ttl_ms = 60000;
-    auto key_config = config;
-    key_config.preferred_segment = "selected-segment";
     for (size_t i = 0; i < 3; ++i) {
-        key_config.SetKeyIds(config, i);
-        ASSERT_EQ(key_config.session_ids->size(), 1);
-        EXPECT_EQ(key_config.SessionId(), config.session_ids->at(i));
-        ASSERT_EQ(key_config.group_ids->size(), 1);
-        EXPECT_EQ(key_config.group_ids->front(), config.group_ids->at(i));
+        auto key_config = config.ForSingleKey(i);
+        key_config.preferred_segment = "selected-segment";
+        ASSERT_TRUE(key_config.key_hints);
+        ASSERT_EQ(key_config.key_hints->size(), 1u);
+        EXPECT_EQ(key_config.SessionId(),
+                  config.key_hints->at(i).session_id.value_or(""));
+        EXPECT_EQ(key_config.key_hints->front().group_id,
+                  config.key_hints->at(i).group_id);
         EXPECT_EQ(key_config.preferred_segment, "selected-segment");
         EXPECT_EQ(key_config.dfs_replica_num, 2);
         EXPECT_EQ(key_config.soft_pin_action, SoftPinAction::ENABLE);
         EXPECT_EQ(key_config.soft_pin_ttl_ms, 60000);
     }
-    EXPECT_EQ(config.session_ids->size(), 3);
-    EXPECT_EQ(config.group_ids->size(), 3);
+    EXPECT_EQ(config.key_hints->size(), 3u);
     EXPECT_TRUE(config.preferred_segment.empty());
     EXPECT_TRUE(Tagged(std::string(256, 'x')).ValidSessionIds(1));
     EXPECT_FALSE(Tagged(std::string(257, 'x')).ValidSessionIds(1));
@@ -140,21 +132,23 @@ TEST(SessionTagTest, BatchSessionIdSelectionAllocatesLinearly) {
     size_t previous_bytes = 0;
     for (size_t count : {1024, 4096}) {
         ReplicateConfig config;
-        config.session_ids =
-            std::vector<std::string>(count, std::string(64, 's'));
+        config.key_hints = std::vector<KeyHints>(
+            count, KeyHints{.session_id = std::string(64, 's')});
         size_t selected_bytes = 0;
         tracked_allocation_bytes = 0;
         track_allocations = true;
         {
-            auto key_config = config;
             for (size_t i = 0; i < count; ++i) {
-                key_config.SetKeyIds(config, i);
-                selected_bytes += key_config.session_ids->front().size();
+                auto key_config = config.ForSingleKey(i);
+                ASSERT_TRUE(key_config.key_hints);
+                ASSERT_EQ(key_config.key_hints->size(), 1u);
+                selected_bytes += key_config.SessionId().size();
             }
         }
         track_allocations = false;
         const size_t allocated_bytes = tracked_allocation_bytes;
         EXPECT_EQ(selected_bytes, count * 64);
+        EXPECT_GT(allocated_bytes, 0u);
         EXPECT_LT(allocated_bytes, count * 512);
         if (previous_bytes) {
             EXPECT_LE(allocated_bytes, previous_bytes * 5);
@@ -287,7 +281,8 @@ TEST_F(MasterServiceTest, SessionTagValidationAndBatchUpsert) {
     ASSERT_EQ(results.size(), 2);
     EXPECT_FALSE(results[0]);
     EXPECT_FALSE(results[1]);
-    config.session_ids = std::vector<std::string>{"a", "b"};
+    config.key_hints = std::vector<KeyHints>{KeyHints{.session_id = "a"},
+                                             KeyHints{.session_id = "b"}};
     results = service.BatchUpsertStart(client, {"a", "b"}, TenantId::Default(),
                                        {1024, 1024}, config);
     ASSERT_TRUE(results[0]);

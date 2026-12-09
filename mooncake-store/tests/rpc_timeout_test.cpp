@@ -183,7 +183,7 @@ TEST_F(RpcTimeoutEnvTest, TeardownDrainsInFlightTimeoutRequests) {
         for (int i = 0; i < 16; ++i) {
             workers.emplace_back([&] {
                 entered.fetch_add(1);
-                (void)client->ExistKey("never-there");
+                (void)client->BatchExistKey({"never-there"});
             });
         }
         while (entered.load() < 16) {
@@ -298,6 +298,21 @@ TEST(RpcTimeoutTest, FailedCandidateProbeDoesNotRetargetHeartbeat) {
     ASSERT_TRUE(heartbeat.has_value());
 }
 
+TEST_F(RpcTimeoutEnvTest, NonHaFailedReconnectDoesNotClobberHealthyChannel) {
+    testing::InProcMaster healthy_master;
+    ASSERT_TRUE(healthy_master.Start(InProcMasterConfigBuilder().build()));
+    BlackHoleServer black_hole;
+
+    ASSERT_EQ(::setenv("MC_RPC_TIMEOUT_MS", "200", /*overwrite=*/1), 0);
+    MasterClient client(generate_uuid());
+    ASSERT_EQ(ErrorCode::OK, client.Connect(healthy_master.master_address()));
+
+    // A failed non-HA Connect() must not overwrite the established channel.
+    EXPECT_EQ(ErrorCode::RPC_TIMEOUT, client.Connect(black_hole.address()));
+    auto heartbeat = client.Ping();
+    ASSERT_TRUE(heartbeat.has_value()) << toString(heartbeat.error());
+}
+
 // The offload data path (store->store) builds its own client pool, separate
 // from the master pool, and used to ignore these variables entirely: its
 // connect timeout stayed at the built-in 30s, so a read that picked a peer
@@ -316,25 +331,24 @@ TEST_F(RpcTimeoutEnvTest, TimeoutEnvOverridesAreOptIn) {
     ::unsetenv("MC_RPC_TIMEOUT_MS");
     ::unsetenv("MC_RPC_CONNECT_TIMEOUT_MS");
 
-    auto non_ha_config = detail::MakeMasterRpcClientPoolConfig();
-    EXPECT_EQ(non_ha_config.connect_retry_count, 3u);
-    EXPECT_EQ(non_ha_config.reconnect_wait_time,
-              std::chrono::milliseconds(1000));
-    EXPECT_EQ(non_ha_config.client_config.connect_timeout_duration,
-              std::chrono::seconds(30));
+    auto non_ha_config = detail::MakeMasterRpcChannelConfig();
+    EXPECT_EQ(non_ha_config.max_retry, 3);
+    EXPECT_EQ(non_ha_config.retry_backoff_ms, 1000);
+    EXPECT_EQ(non_ha_config.connect_timeout_ms, 30000);
+    EXPECT_EQ(non_ha_config.request_timeout_ms, 30000);
 
-    auto ha_config = detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true);
-    EXPECT_EQ(ha_config.connect_retry_count, 0u);
-    EXPECT_EQ(ha_config.reconnect_wait_time, std::chrono::milliseconds(0));
-    EXPECT_EQ(ha_config.client_config.connect_timeout_duration,
-              std::chrono::seconds(1));
+    auto ha_config = detail::MakeMasterRpcChannelConfig(/*ha_enabled=*/true);
+    EXPECT_EQ(ha_config.max_retry, 0);
+    EXPECT_EQ(ha_config.retry_backoff_ms, 0);
+    EXPECT_EQ(ha_config.connect_timeout_ms, 1000);
+    EXPECT_EQ(ha_config.request_timeout_ms, 30000);
 
     StubClientConfig defaults;
     detail::ApplyRpcTimeoutOverrides(defaults,
                                      RpcTimeoutConfig::FromEnvironment());
     EXPECT_EQ(defaults.request_timeout_duration, std::chrono::seconds(30));
     EXPECT_EQ(defaults.connect_timeout_duration, std::chrono::seconds(30));
-    const auto original_master_config = detail::MakeMasterRpcClientPoolConfig();
+    const auto original_master_config = detail::MakeMasterRpcChannelConfig();
 
     ASSERT_EQ(::setenv("MC_RPC_TIMEOUT_MS", "1500", /*overwrite=*/1), 0);
     ASSERT_EQ(::setenv("MC_RPC_CONNECT_TIMEOUT_MS", "1500", /*overwrite=*/1),
@@ -348,19 +362,25 @@ TEST_F(RpcTimeoutEnvTest, TimeoutEnvOverridesAreOptIn) {
     EXPECT_EQ(overridden.connect_timeout_duration,
               std::chrono::milliseconds(1500));
 
-    // The master pool is built from the same helper, so it sees them too.
+    // The master channel config honors the same env overrides.
     auto master_config =
-        detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true);
-    EXPECT_EQ(master_config.client_config.request_timeout_duration,
-              std::chrono::milliseconds(1500));
-    EXPECT_EQ(master_config.connect_retry_count, 0u);
-    EXPECT_EQ(master_config.reconnect_wait_time, std::chrono::milliseconds(0));
-    EXPECT_EQ(master_config.client_config.connect_timeout_duration,
-              std::chrono::milliseconds(1500));
-    EXPECT_EQ(original_master_config.client_config.request_timeout_duration,
-              std::chrono::seconds(30));
-    EXPECT_EQ(original_master_config.client_config.connect_timeout_duration,
-              std::chrono::seconds(30));
+        detail::MakeMasterRpcChannelConfig(/*ha_enabled=*/true);
+    EXPECT_EQ(master_config.request_timeout_ms, 1500);
+    EXPECT_EQ(master_config.max_retry, 0);
+    EXPECT_EQ(master_config.retry_backoff_ms, 0);
+    EXPECT_EQ(master_config.connect_timeout_ms, 1500);
+    EXPECT_EQ(original_master_config.request_timeout_ms, 30000);
+    EXPECT_EQ(original_master_config.connect_timeout_ms, 30000);
+
+    // Explicit MC_RPC_CONNECT_TIMEOUT_MS=0 must clamp to 1ms (bRPC treats 0 as
+    // disabled), while negative values disable connect timeout (-1).
+    ASSERT_EQ(::setenv("MC_RPC_CONNECT_TIMEOUT_MS", "0", /*overwrite=*/1), 0);
+    auto clamped_config = detail::MakeMasterRpcChannelConfig();
+    EXPECT_EQ(clamped_config.connect_timeout_ms, 1);
+
+    ASSERT_EQ(::setenv("MC_RPC_CONNECT_TIMEOUT_MS", "-1", /*overwrite=*/1), 0);
+    auto disabled_config = detail::MakeMasterRpcChannelConfig();
+    EXPECT_EQ(disabled_config.connect_timeout_ms, -1);
 }
 
 TEST_F(RpcTimeoutEnvTest, OverridesPreserveCallerPolicyAndUseResolvedValues) {

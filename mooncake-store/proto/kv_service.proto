@@ -1,0 +1,284 @@
+syntax = "proto3";
+
+package mooncake.master.rpc;
+
+import "common.proto";
+
+// ============================================================================
+// KvService: AoS, batch-only key/object metadata RPCs.
+// ============================================================================
+
+enum SoftPinAction {
+  SOFT_PIN_PRESERVE = 0;
+  SOFT_PIN_ENABLE = 1;
+  SOFT_PIN_DISABLE = 2;
+}
+
+enum ObjectDataType {
+  OBJECT_DATA_TYPE_UNKNOWN = 0;
+  OBJECT_DATA_TYPE_KVCACHE = 1;
+  OBJECT_DATA_TYPE_TENSOR = 2;
+  OBJECT_DATA_TYPE_WEIGHT = 3;
+  OBJECT_DATA_TYPE_SAMPLE = 4;
+  OBJECT_DATA_TYPE_ACTIVATION = 5;
+  OBJECT_DATA_TYPE_GRADIENT = 6;
+  OBJECT_DATA_TYPE_OPTIMIZER_STATE = 7;
+  OBJECT_DATA_TYPE_METADATA = 8;
+  OBJECT_DATA_TYPE_GENERAL = 9;
+}
+
+enum KVCacheKind {
+  KV_CACHE_KIND_UNSPECIFIED = 0;
+  KV_CACHE_KIND_FULL = 1;
+  KV_CACHE_KIND_SWA = 2;
+  KV_CACHE_KIND_DSA = 3;
+  KV_CACHE_KIND_INDEXER = 4;
+  KV_CACHE_KIND_MLA = 5;
+  KV_CACHE_KIND_MAMBA = 6;
+  KV_CACHE_KIND_LINEAR = 7;
+}
+
+enum ProbeLeaseMode {
+  PROBE_LEASE_NONE = 0;
+  PROBE_LEASE_LAST_HIT_ONLY = 1;
+  PROBE_LEASE_ALL = 2;
+}
+
+enum PutFinishAction {
+  PUT_COMMIT = 0;
+  PUT_REVOKE = 1;
+}
+
+message GrantLeasePolicy {
+  ProbeLeaseMode lease_mode = 1;
+  uint64 candidate_size = 2;
+}
+
+message BatchExistKeyRequest {
+  string tenant_id = 1;
+  GrantLeasePolicy lease_policy = 2;
+  repeated string keys = 3;
+}
+
+// Columnar-eligible AoS result per key.
+message ExistKeyResult {
+  int32 error_code = 1;
+  bool exists = 2;
+}
+
+message BatchExistKeyResponse {
+  repeated ExistKeyResult results = 1;
+}
+
+message BatchGetReplicaListRequest {
+  string tenant_id = 1;
+  bool read_only = 2;
+  repeated string keys = 3;
+}
+
+message KeyReplicaResult {
+  int32 error_code = 1;
+  uint64 lease_ttl_ms = 2;
+  optional uint64 object_checksum = 3;
+  repeated ReplicaDescriptor replicas = 4;
+}
+
+message BatchGetReplicaListResponse {
+  string resolved_tenant_id = 1;
+  repeated KeyReplicaResult results = 2;
+}
+
+message GetReplicaListByRegexRequest {
+  string tenant_id = 1;
+  string pattern = 2;
+}
+
+message KeyReplicaEntry {
+  string key = 1;
+  repeated ReplicaDescriptor replicas = 2;
+}
+
+message GetReplicaListByRegexResponse {
+  int32 error_code = 1;
+  repeated KeyReplicaEntry entries = 2;
+}
+
+// Wrapper preserving presence semantics for optional repeated HCA names
+// (absent vs explicitly empty vs non-empty).
+message HcaPreference {
+  repeated string hca_names = 1;
+}
+
+message ReplicaTargets {
+  uint64 memory = 1;
+  uint64 nof = 2;
+  uint64 dfs = 3;
+  uint64 shared_nvme_kv = 4;
+}
+
+message PinPolicy {
+  SoftPinAction soft_pin_action = 1;
+  optional uint64 soft_pin_ttl_ms = 2;
+  bool hard_pin = 3;
+}
+
+message SegmentPreference {
+  repeated string preferred_segments = 1;
+  string preferred_segment = 2;
+  repeated string preferred_nof_segments = 3;
+  bool prefer_same_node = 4;
+  optional HcaPreference preferred_hca = 5;
+}
+
+message RequesterContext {
+  string host_id = 1;
+  optional string self_id = 2;
+  optional string fabric_domain = 3;
+  optional PhysicalPlacement placement = 4;
+}
+
+// Batch-shared placement policy (never carries per-key parallel arrays).
+message PlacementPolicy {
+  ObjectDataType data_type = 1;
+  ReplicaTargets replicas = 2;
+  optional PinPolicy pin = 3;
+  optional SegmentPreference preference = 4;
+  optional RequesterContext requester = 5;
+}
+
+message KeyHints {
+  optional string group_id = 1;
+  optional string session_id = 2;
+  optional string residency_affinity_id = 3;
+  optional KVCacheKind kv_cache_kind = 4;
+  optional HcaPreference preferred_hca = 5;
+}
+
+// Per-key AoS item for BatchPutStart (put & upsert).
+message PutStartItem {
+  string key = 1;
+  uint64 size = 2;
+  optional KeyHints hints = 3;
+}
+
+message BatchPutStartRequest {
+  UUID client_id = 1;
+  string tenant_id = 2;
+  bool upsert = 3;
+  PlacementPolicy policy = 4;
+  repeated PutStartItem items = 5;
+}
+
+message PutStartResult {
+  int32 error_code = 1;
+  repeated ReplicaDescriptor replicas = 2;
+}
+
+message BatchPutStartResponse {
+  repeated PutStartResult results = 1;
+}
+
+// Per-key AoS item for BatchPutFinish (commit & revoke, put & upsert).
+message PutFinishItem {
+  string key = 1;
+  optional uint64 object_checksum = 2;
+  uint64 shared_kv_allocation_id = 3;
+}
+
+message BatchPutFinishRequest {
+  UUID client_id = 1;
+  string tenant_id = 2;
+  ReplicaType replica_type = 3;
+  bool upsert = 4;
+  PutFinishAction action = 5;
+  repeated PutFinishItem items = 6;
+}
+
+message BatchRemoveRequest {
+  string tenant_id = 1;
+  bool force = 2;
+  repeated string keys = 3;
+}
+
+// When `pattern` is omitted, removes all objects for the tenant; when present,
+// removes objects whose keys match the regular expression.
+message RemoveMatchingRequest {
+  string tenant_id = 1;
+  bool force = 2;
+  optional string pattern = 3;
+}
+
+message RemoveCountResponse {
+  int32 error_code = 1;
+  int64 removed_count = 2;
+}
+
+message BatchUpdateSoftPinRequest {
+  string tenant_id = 1;
+  uint64 ttl_ms = 2;
+  repeated string keys = 3;
+}
+
+message BatchReplicaClearRequest {
+  UUID client_id = 1;
+  string tenant_id = 2;
+  string segment_name = 3;
+  repeated string object_keys = 4;
+}
+
+message BatchReplicaClearResponse {
+  int32 error_code = 1;
+  repeated string cleared_keys = 2;
+}
+
+message EvictDiskItem {
+  string key = 1;
+  optional uint64 expected_replica_id = 2;
+}
+
+message BatchEvictDiskReplicaRequest {
+  UUID client_id = 1;
+  string tenant_id = 2;
+  ReplicaType replica_type = 3;
+  repeated EvictDiskItem items = 4;
+}
+
+// Columnar-eligible AoS result per key.
+message EvictDiskResult {
+  int32 error_code = 1;
+  bool evicted = 2;
+}
+
+message BatchEvictDiskReplicaResponse {
+  repeated EvictDiskResult results = 1;
+}
+
+message InvalidateSharedKvItem {
+  string key = 1;
+  uint64 expected_allocation_id = 2;
+}
+
+message BatchInvalidateSharedKvRequest {
+  string tenant_id = 1;
+  repeated InvalidateSharedKvItem items = 2;
+}
+
+service KvService {
+  rpc BatchExistKey(BatchExistKeyRequest) returns (BatchExistKeyResponse);
+  rpc BatchGetReplicaList(BatchGetReplicaListRequest)
+      returns (BatchGetReplicaListResponse);
+  rpc GetReplicaListByRegex(GetReplicaListByRegexRequest)
+      returns (GetReplicaListByRegexResponse);
+  rpc BatchPutStart(BatchPutStartRequest) returns (BatchPutStartResponse);
+  rpc BatchPutFinish(BatchPutFinishRequest) returns (BatchStatusResponse);
+  rpc BatchRemove(BatchRemoveRequest) returns (BatchStatusResponse);
+  rpc RemoveMatching(RemoveMatchingRequest) returns (RemoveCountResponse);
+  rpc BatchUpdateSoftPin(BatchUpdateSoftPinRequest)
+      returns (BatchStatusResponse);
+  rpc BatchReplicaClear(BatchReplicaClearRequest)
+      returns (BatchReplicaClearResponse);
+  rpc BatchEvictDiskReplica(BatchEvictDiskReplicaRequest)
+      returns (BatchEvictDiskReplicaResponse);
+  rpc BatchInvalidateSharedKv(BatchInvalidateSharedKvRequest)
+      returns (BatchStatusResponse);
+}

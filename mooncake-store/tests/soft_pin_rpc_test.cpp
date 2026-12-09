@@ -7,12 +7,11 @@
 #include <string>
 #include <vector>
 
-#include <ylt/coro_rpc/coro_rpc_server.hpp>
-
 #include "common/network.h"
 #include "master_client.h"
 #include "master_config.h"
 #include "master_metric_manager.h"
+#include "master_rpc_server.h"
 #include "rpc_service.h"
 #include "tenant/quota_policy_store.h"
 #include "types.h"
@@ -46,33 +45,45 @@ class SoftPinRpcTest : public ::testing::Test {
         config.master.lease.max_kv_soft_pin_ttl = 60000;
         service_ = std::make_unique<WrappedMasterService>(config);
 
-        const auto ports = getFreeTcpPorts(1);
-        ASSERT_EQ(ports.size(), 1u);
-        server_ = std::make_unique<coro_rpc::coro_rpc_server>(
-            2, ports.front(), "127.0.0.1", std::chrono::seconds(0), true);
-        RegisterRpcService(*server_, *service_);
-        auto started = server_->async_start();
-        ASSERT_FALSE(started.hasResult());
-        address_ = "127.0.0.1:" + std::to_string(ports.front());
+        server_ = std::make_unique<MasterRpcServer>();
+        ASSERT_TRUE(server_->RegisterService(*service_));
+        MasterRpcServer::Options rpc_opts;
+        rpc_opts.address = "127.0.0.1";
+        rpc_opts.port = 0;
+        rpc_opts.num_threads = 2;
+        ASSERT_TRUE(server_->Start(rpc_opts));
+        address_ = "127.0.0.1:" + std::to_string(server_->port());
 
         Segment segment;
         segment.id = generate_uuid();
         segment.name = "soft_pin_rpc_segment";
         segment.base = 0x300000000;
         segment.size = 16 * 1024 * 1024;
-        ASSERT_TRUE(service_->MountSegment(segment, client_id_));
+        ASSERT_TRUE(service_->MountSegments({segment}, client_id_, false));
         for (const std::string tenant : {"default", "tenant-a"}) {
-            ASSERT_TRUE(service_->PutStart(client_id_, "key", 1024,
-                                           ReplicateConfig{}, tenant));
-            ASSERT_TRUE(service_->PutEnd(client_id_, {"key", std::nullopt},
-                                         ReplicaType::MEMORY, tenant));
+            auto ps = service_->BatchPutStart(client_id_,
+                                              {PutStartItem{"key", 1024, {}}},
+                                              ReplicateConfig{}, false, tenant);
+            ASSERT_EQ(ps.size(), 1u);
+            ASSERT_TRUE(ps.front());
+            auto pe = service_->BatchPutEnd(client_id_, {{"key", std::nullopt}},
+                                            ReplicaType::MEMORY, false, tenant);
+            ASSERT_EQ(pe.size(), 1u);
+            ASSERT_TRUE(pe.front());
         }
-        ASSERT_TRUE(service_->PutStart(client_id_, "writing", 1024,
-                                       ReplicateConfig{}, "tenant-a"));
+        auto psw = service_->BatchPutStart(
+            client_id_, {PutStartItem{"writing", 1024, {}}}, ReplicateConfig{},
+            false, "tenant-a");
+        ASSERT_EQ(psw.size(), 1u);
+        ASSERT_TRUE(psw.front());
     }
 
     void TearDown() override {
-        if (server_) server_->stop();
+        if (server_) {
+            server_->RequestStop();
+            server_->Join();
+            server_.reset();
+        }
         service_.reset();
         std::error_code ignored;
         std::filesystem::remove(policy_path_, ignored);
@@ -85,7 +96,7 @@ class SoftPinRpcTest : public ::testing::Test {
     UUID client_id_ = generate_uuid();
     std::filesystem::path policy_path_;
     std::unique_ptr<WrappedMasterService> service_;
-    std::unique_ptr<coro_rpc::coro_rpc_server> server_;
+    std::unique_ptr<MasterRpcServer> server_;
     std::string address_;
 };
 
@@ -133,9 +144,11 @@ TEST_F(SoftPinRpcTest, PinRenewUnpinAndTenantIsolation) {
     ASSERT_EQ(results.size(), 1u);
     EXPECT_TRUE(results[0]);
     EXPECT_EQ(PinCount(), baseline);
-    auto exists = service_->ExistKey("key", "tenant-a");
-    ASSERT_TRUE(exists);
-    EXPECT_TRUE(*exists);
+    auto exists = service_->BatchExistKey(
+        {"key"}, GrantLeasePolicy{ProbeLeaseMode::All, 1}, "tenant-a");
+    ASSERT_EQ(exists.size(), 1u);
+    ASSERT_TRUE(exists.front());
+    EXPECT_TRUE(*exists.front());
 }
 
 TEST_F(SoftPinRpcTest,

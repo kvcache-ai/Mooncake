@@ -573,7 +573,8 @@ class Client {
         segment_.te_endpoint = name;
         // ReMountSegment registers the segment and adds the client to
         // ok_client_, avoiding a redundant NEED_REMOUNT on the first Ping().
-        const auto mounted = client_.ReMountSegment({segment_});
+        const auto mounted =
+            client_.MountSegments({segment_}, /*remount=*/true);
         if (!mounted.has_value()) {
             throw std::runtime_error(
                 "mount failed: " +
@@ -610,7 +611,8 @@ class Client {
         if (ping->client_status == mooncake::ClientStatus::NEED_REMOUNT &&
             !remount_.valid()) {
             remount_ = std::async(std::launch::async, [this]() {
-                const auto result = client_.ReMountSegment({segment_});
+                const auto result =
+                    client_.MountSegments({segment_}, /*remount=*/true);
                 if (!result.has_value()) {
                     throw std::runtime_error(
                         "remount failed: " +
@@ -627,8 +629,13 @@ class Client {
                 return;
             }
             try {
+                std::vector<mooncake::PutRevokeItem> revoke_items;
+                revoke_items.reserve(failed_keys.size());
+                for (const auto& k : failed_keys) {
+                    revoke_items.push_back(mooncake::PutRevokeItem{k, 0});
+                }
                 const auto results = client_.BatchPutRevoke(
-                    failed_keys, mooncake::ReplicaType::MEMORY);
+                    revoke_items, mooncake::ReplicaType::MEMORY);
                 if (results.size() != failed_keys.size()) {
                     LOG_FIRST_N(WARNING, 20)
                         << "BatchPutRevoke returned " << results.size()
@@ -651,10 +658,12 @@ class Client {
             }
         };
 
-        std::vector<std::vector<uint64_t>> lengths(keys.size(), {bytes});
+        std::vector<mooncake::PutStartItem> items;
+        items.reserve(keys.size());
         std::vector<mooncake::ObjectMeta> metas;
         metas.reserve(keys.size());
         for (const auto& key : keys) {
+            items.push_back(mooncake::PutStartItem{key, bytes, {}});
             metas.emplace_back(key, std::nullopt);
         }
         mooncake::ReplicateConfig config;
@@ -666,7 +675,7 @@ class Client {
                                  mooncake::ErrorCode>>
             starts;
         try {
-            starts = client_.BatchPutStart(keys, lengths, config);
+            starts = client_.BatchPutStart(items, config);
         } catch (...) {
             revoke(keys);
             throw;
