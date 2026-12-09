@@ -30,6 +30,13 @@ constexpr uint64_t kGvaWindowLimitGiB = 1ULL << 20;
 constexpr size_t kGvaCopyWorkerCount = 2;
 constexpr int64_t kGvaMaxPendingCopiesLimit = 1LL << 20;  // 1048576
 
+// MemoryEngine uses this reserved address and size through TENT's map/unmap
+// API.
+constexpr uintptr_t MEMFABRIC_PEER_CONTROL_GVA = 1;
+constexpr size_t MEMFABRIC_PEER_CONTROL_SIZE = 1;
+constexpr char MEMFABRIC_PEER_CONTROL_READY_KEY[] =
+    "transports/memfabric/gva/peer_control_ready";
+
 const std::string* findGvaDescriptor(const BufferDesc& buffer) {
     const auto attr = buffer.transport_attrs.find(MEMFABRIC);
     if (attr == buffer.transport_attrs.end() || attr->second.empty()) {
@@ -132,8 +139,28 @@ Status MemFabricTransport::freeLocalMemory(void* addr, size_t size) {
     }
     return Transport::freeLocalMemory(addr, size);
 }
+Status MemFabricTransport::preparePeer(
+    SegmentID id, const std::shared_ptr<ControlService>& metadata,
+    const std::shared_ptr<MemFabricSharedMemory>& context) {
+    return metadata->segmentManager().withCachedSegment(
+        id, [&](SegmentDesc* segment) {
+            if (segment->type != SegmentType::Memory) {
+                return Status::InvalidArgument(
+                    "MemFabric peer requires a memory segment");
+            }
+            const auto* identity =
+                segment->getMemory().getTransportAttrs(MEMFABRIC);
+            if (!identity)
+                return Status::NeedsRefreshCache(
+                    "Missing MemFabric peer identity");
+            return context->preparePeer(id, segment->name, *identity);
+        });
+}
+
 Status MemFabricTransport::mapRemoteMemory(SegmentID id, void* addr,
                                            size_t size) {
+    const bool control =
+        reinterpret_cast<uintptr_t>(addr) == MEMFABRIC_PEER_CONTROL_GVA;
     std::shared_ptr<MemFabricSharedMemory> context;
     std::shared_ptr<ControlService> metadata;
     {
@@ -141,9 +168,15 @@ Status MemFabricTransport::mapRemoteMemory(SegmentID id, void* addr,
         if (!gva_ || stopping_) {
             return Status::NotImplemented("MemFabric GVA unavailable");
         }
+        if (control &&
+            (!peer_control_ || size != MEMFABRIC_PEER_CONTROL_SIZE)) {
+            return Status::InvalidArgument(
+                "Invalid MemFabric peer control mapping");
+        }
         context = gva_;
         metadata = metadata_;
     }
+    if (control) return preparePeer(id, metadata, context);
     SegmentDescRef segment;
     CHECK_STATUS(metadata->segmentManager().getRemoteCached(segment, id));
     auto* buffer = segment->findBuffer(reinterpret_cast<uint64_t>(addr), size);
@@ -177,18 +210,35 @@ Status MemFabricTransport::mapRemoteMemory(SegmentID id, void* addr,
                             reinterpret_cast<uint64_t>(addr), size);
 }
 Status MemFabricTransport::unmapRemoteMemory(SegmentID id, void* addr) {
+    const bool control =
+        reinterpret_cast<uintptr_t>(addr) == MEMFABRIC_PEER_CONTROL_GVA;
     std::shared_ptr<MemFabricSharedMemory> context;
     std::string peer;
     {
         std::lock_guard<std::mutex> lock(inflight_mu_);
-        auto it = gva_remote_.find({id, reinterpret_cast<uint64_t>(addr)});
-        if (!gva_ || it == gva_remote_.end()) {
-            return Status::InvalidArgument("Unknown MemFabric GVA mapping");
-        }
+        if (!gva_) return Status::NotImplemented("MemFabric GVA unavailable");
         context = gva_;
-        peer = it->second;
+        if (control) {
+            if (!peer_control_)
+                return Status::InvalidArgument(
+                    "MemFabric peer control is disabled");
+        } else {
+            const auto it =
+                gva_remote_.find({id, reinterpret_cast<uint64_t>(addr)});
+            if (it == gva_remote_.end())
+                return Status::InvalidArgument("Unknown MemFabric GVA mapping");
+            peer = it->second;
+        }
     }
-    return context->unmap(peer, reinterpret_cast<uint64_t>(addr));
+    if (!control) {
+        return context->unmap(peer, reinterpret_cast<uint64_t>(addr));
+    }
+    CHECK_STATUS(context->releasePeer(id));
+    std::lock_guard<std::mutex> lock(inflight_mu_);
+    auto it = gva_remote_.lower_bound({id, 0});
+    while (it != gva_remote_.end() && it->first.first == id)
+        it = gva_remote_.erase(it);
+    return Status::OK();
 }
 
 Status MemFabricTransport::loadConfig(const std::shared_ptr<Config>& conf) {
@@ -207,6 +257,7 @@ Status MemFabricTransport::loadConfig(const std::shared_ptr<Config>& conf) {
 
     max_pending_copies_ = 256;
     gva_config_ = MemFabricGvaConfig{};
+    peer_control_ = false;
     const bool store =
         conf && conf->get("transports/memfabric/store_te_init", false);
     const auto protocol = memfabric_get_protocol(store);
@@ -216,6 +267,8 @@ Status MemFabricTransport::loadConfig(const std::shared_ptr<Config>& conf) {
                   : "MF_PROTOCOL must be set" LOC_MARK);
     }
     if (conf && conf->get("transports/memfabric/gva/enabled", false)) {
+        peer_control_ =
+            conf->get("transports/memfabric/gva/peer_control", false);
         return loadGvaConfig(*conf, protocol);
     }
     config_.data_op_type_str = protocol;
@@ -272,6 +325,8 @@ Status MemFabricTransport::loadGvaConfig(const Config& conf,
     gva_config_.dram_window = dram * kGvaWindowUnit;
     gva_config_.hbm_size = gva_config_.hbm_window;
     gva_config_.dram_size = gva_config_.dram_window;
+    gva_config_.reserve_base =
+        conf.get(MEMFABRIC_GVA_RESERVE_BASE_KEY, uint64_t{0});
     return Status::OK();
 }
 
@@ -295,7 +350,11 @@ Status MemFabricTransport::install(std::string& local_segment_name,
     if (!local_segment) {
         return Status::InvalidArgument("local segment is missing" LOC_MARK);
     }
-    if (gva_config_.enabled) return finishInstall();
+    if (gva_config_.enabled) {
+        CHECK_STATUS(finishInstall());
+        if (peer_control_) conf->set(MEMFABRIC_PEER_CONTROL_READY_KEY, true);
+        return Status::OK();
+    }
 
     const auto [host, rpc_port] =
         parseHostNameWithPort(local_segment->rpc_server_addr, 0);
@@ -354,6 +413,17 @@ Status MemFabricTransport::finishInstall() {
         auto context = std::make_shared<MemFabricSharedMemory>(
             gva_config_, local_segment_name_);
         CHECK_STATUS(context->initialize());
+        if (peer_control_) {
+            std::string descriptor;
+            CHECK_STATUS(context->exportPeerDescriptor(descriptor));
+            auto& manager = metadata_->segmentManager();
+            CHECK_STATUS(manager.updateLocal([&](SegmentDesc& segment) {
+                std::get<MemorySegmentDesc>(segment.detail)
+                    .transport_attrs[MEMFABRIC] = descriptor;
+                return Status::OK();
+            }));
+            CHECK_STATUS(manager.synchronizeLocal());
+        }
         gva_ = std::move(context);
     }
     stopping_ = false;
@@ -746,6 +816,13 @@ Status MemFabricTransport::submitGvaCopies(
         return Status::TooManyRequests("GVA sub-batch capacity exceeded");
     }
     for (const auto& request : requests) {
+        if (peer_control_ &&
+            (reinterpret_cast<uintptr_t>(request.source) ==
+                 MEMFABRIC_PEER_CONTROL_GVA ||
+             request.target_offset == MEMFABRIC_PEER_CONTROL_GVA)) {
+            return Status::InvalidArgument(
+                "MemFabric peer control address cannot be copied");
+        }
         if (request.opcode != Request::READ &&
             request.opcode != Request::WRITE) {
             return Status::InvalidArgument("Invalid GVA copy opcode");

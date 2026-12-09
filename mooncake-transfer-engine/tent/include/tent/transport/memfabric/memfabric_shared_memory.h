@@ -28,6 +28,12 @@ class MemFabricSharedMemory {
     // state and the caller's descriptors unchanged.
     Status publish(const std::vector<std::pair<void*, size_t>>& ranges,
                    std::vector<std::string>& descriptors);
+    // Called at installation, before any business slice can share the empty
+    // slice's VA.
+    Status exportPeerDescriptor(std::string& descriptor);
+    Status preparePeer(SegmentID id, const std::string& segment_name,
+                       const std::string& descriptor);
+    Status releasePeer(SegmentID id);
     Status unpublish(void*, std::optional<size_t> size = std::nullopt);
     Status map(const std::string& peer_segment_name,
                const std::string& descriptor, uint64_t address, size_t size);
@@ -54,13 +60,14 @@ class MemFabricSharedMemory {
         Json descriptor;
         bool active = false, imported = false;
     };
-    // Native imports grouped by rank, not a peer discovery/connection list.
     // segment name/generation identify the publication; slices retain
     // per-allocation import and active state that HYBM cannot query for TENT.
     struct ImportedRank {
         std::string segment_name, generation;
         Json entity_blob;
         std::map<uint64_t, RemoteSlice> slices;
+        SegmentID segment_id = LOCAL_SEGMENT_ID;
+        bool prepared = false;
         bool cleaned = false;
     };
     Status mapOrPrepare(const std::string&, const std::string&, uint64_t,
@@ -70,6 +77,10 @@ class MemFabricSharedMemory {
     // Device binding belongs to each native caller.
     void destroyEntity();
     Status bindDevice();
+    Status validateIdentity(const Json&,
+                            const std::string& peer_segment_name) const;
+    Status prepareRank(SegmentID id, const std::string& segment_name,
+                       const Json& identity);
     Status validateDescriptor(const Json&,
                               const std::string& peer_segment_name) const;
     Status validateRetainedPeers(uint32_t, const Json&, const std::string&,
