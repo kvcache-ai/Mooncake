@@ -29,6 +29,7 @@
 #include "config.h"
 #include "memory_location.h"
 #include "topology.h"
+#include "transport/barex_transport/barex_completion.h"
 #include "transport/barex_transport/barex_planning.h"
 // #include "transport/rdma_transport/rdma_context.h"
 // #include "transport/rdma_transport/rdma_endpoint.h"
@@ -519,17 +520,7 @@ Status BarexTransport::submitTransferTask(
     // one failed unit so it reports FAILED instead of a phantom success. Tasks
     // that were planned keep their own count and are skipped.
     auto fail_unplanned_tasks = [&]() {
-        for (auto *task : task_list) {
-            if (__atomic_load_n(&task->slice_count, __ATOMIC_ACQUIRE) != 0)
-                continue;
-            if (task->batch_id) {
-                toBatchDesc(task->batch_id)
-                    .has_failure.store(true, std::memory_order_release);
-            }
-            __atomic_add_fetch(&task->slice_count, 1, __ATOMIC_ACQ_REL);
-            __atomic_add_fetch(&task->failed_slice_count, 1, __ATOMIC_ACQ_REL);
-            __atomic_add_fetch(&task->completion_state, 1, __ATOMIC_ACQ_REL);
-        }
+        for (auto *task : task_list) barex::chargeUnplannedTask(task);
     };
     // fail_unplanned_tasks() skips a task that already queued slices, and
     // mark_prepared_failed() only reaches slices still in the queue. When the
@@ -538,14 +529,7 @@ Status BarexTransport::submitTransferTask(
     // bytes than requested. Charge one failed unit for the abandoned tail,
     // raising slice_count with it so the task still seals into FAILED.
     auto fail_abandoned_tail = [&](TransferTask *task) {
-        if (__atomic_load_n(&task->slice_count, __ATOMIC_ACQUIRE) == 0) return;
-        if (task->batch_id) {
-            toBatchDesc(task->batch_id)
-                .has_failure.store(true, std::memory_order_release);
-        }
-        __atomic_add_fetch(&task->slice_count, 1, __ATOMIC_ACQ_REL);
-        __atomic_add_fetch(&task->failed_slice_count, 1, __ATOMIC_ACQ_REL);
-        __atomic_add_fetch(&task->completion_state, 1, __ATOMIC_ACQ_REL);
+        barex::chargeAbandonedTail(task);
     };
     auto local_segment_desc_shared =
         metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
@@ -1244,17 +1228,11 @@ Status BarexTransport::getTransferStatus(BatchID batch_id,
         // a matching count only means "finished" once submission is sealed.
         const uint64_t completion_state =
             __atomic_load_n(&task.completion_state, __ATOMIC_ACQUIRE);
-        if ((completion_state & Slice::kCompletionSealBit) &&
-            success_slice_count + failed_slice_count == task.slice_count) {
-            if (failed_slice_count) {
-                status[task_id].s = TransferStatusEnum::FAILED;
-            } else {
-                status[task_id].s = TransferStatusEnum::COMPLETED;
-            }
+        status[task_id].s = barex::evaluateTaskCompletion(
+            task.slice_count, success_slice_count, failed_slice_count,
+            (completion_state & Slice::kCompletionSealBit) != 0);
+        if (status[task_id].s != TransferStatusEnum::WAITING)
             task.is_finished = true;
-        } else {
-            status[task_id].s = TransferStatusEnum::WAITING;
-        }
     }
     return Status::OK();
 }
@@ -1279,16 +1257,10 @@ Status BarexTransport::getTransferStatus(BatchID batch_id, size_t task_id,
     // See the batch overload: unsealed submissions are still being counted.
     const uint64_t completion_state =
         __atomic_load_n(&task.completion_state, __ATOMIC_ACQUIRE);
-    if ((completion_state & Slice::kCompletionSealBit) &&
-        success_slice_count + failed_slice_count == task.slice_count) {
-        if (failed_slice_count)
-            status.s = TransferStatusEnum::FAILED;
-        else
-            status.s = TransferStatusEnum::COMPLETED;
-        task.is_finished = true;
-    } else {
-        status.s = TransferStatusEnum::WAITING;
-    }
+    status.s = barex::evaluateTaskCompletion(
+        task.slice_count, success_slice_count, failed_slice_count,
+        (completion_state & Slice::kCompletionSealBit) != 0);
+    if (status.s != TransferStatusEnum::WAITING) task.is_finished = true;
     return Status::OK();
 }
 
