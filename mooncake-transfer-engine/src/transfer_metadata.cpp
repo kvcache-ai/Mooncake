@@ -1964,6 +1964,7 @@ int TransferMetadata::removeLocalMemoryBuffers(
 
     constexpr int kMaxSnapshotRetries = 32;
     size_t removed_count = 0;
+    bool committed = false;
     for (int attempt = 0; attempt < kMaxSnapshotRetries; ++attempt) {
         std::shared_ptr<SegmentDesc> snapshot;
         {
@@ -2040,13 +2041,18 @@ int TransferMetadata::removeLocalMemoryBuffers(
         });
         new_segment_desc->rebuildBufferRangeIndex();
         it->second = std::move(new_segment_desc);
-        const int rc = update_metadata ? updateLocalSegmentDesc() : 0;
-        return removed_count == addrs.size() ? rc : ERR_ADDRESS_NOT_REGISTERED;
+        committed = true;
+        break;
     }
 
-    LOG(ERROR) << "removeLocalMemoryBuffers exceeded retry budget due to "
-                  "concurrent segment descriptor updates";
-    return ERR_METADATA;
+    if (!committed) {
+        LOG(ERROR) << "removeLocalMemoryBuffers exceeded retry budget due to "
+                      "concurrent segment descriptor updates";
+        return ERR_METADATA;
+    }
+
+    const int rc = update_metadata ? updateLocalSegmentDesc() : 0;
+    return removed_count == addrs.size() ? rc : ERR_ADDRESS_NOT_REGISTERED;
 }
 
 int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
