@@ -374,6 +374,10 @@ class RdmaContextTestPeer {
    public:
     static IbvSymbols& verbs(RdmaContext& context) { return context.verbs_; }
 
+    static void initForkCompatibility(const IbvSymbols& verbs) {
+        RdmaContext::initForkCompatibility(verbs);
+    }
+
     // Memory regions the context currently holds, as registerMemReg() and
     // unregisterMemReg() account for them.
     static size_t mrCount(RdmaContext& context) {
@@ -1331,6 +1335,21 @@ TEST(RdmaParamsTest, DefaultsKeepLaneCountsAligned) {
     EXPECT_EQ(params.endpoint.path_mtu, IBV_MTU_4096);
 }
 
+// Slice timeouts subtract two of these timestamps. A wall-clock step between
+// them must not change the result, so they come from the monotonic clock.
+TEST(RdmaSliceClockTest, TimestampsComeFromTheMonotonicClock) {
+    auto monotonic_ns = [] {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return int64_t{ts.tv_sec} * 1000000000 + ts.tv_nsec;
+    };
+    const int64_t before = monotonic_ns();
+    const int64_t now = getCurrentTimeInNano();
+    const int64_t after = monotonic_ns();
+    EXPECT_GE(now, before);
+    EXPECT_LE(now, after);
+}
+
 TEST(RdmaSubBatchTest, ReportsTaskCount) {
     RdmaSubBatch batch;
     batch.max_size = 8;
@@ -2132,6 +2151,18 @@ TEST(RdmaContextPortSpeedTest, EffectiveSpeedVerbIsOptional) {
     // Mandatory symbols resolve regardless of the optional one.
     EXPECT_NE(sym.ibv_query_port_default, nullptr);
     EXPECT_NE(sym.ibv_open_device, nullptr);
+}
+
+// ibv_fork_init() fails with EINVAL once memory is registered, even where
+// the kernel makes fork protection unnecessary. The context must report that
+// and go on rather than abort the process.
+int forkInitFailsWithEinval() { return EINVAL; }
+
+TEST(RdmaContextForkInitTest, FailureIsLoggedNotFatal) {
+    IbvSymbols verbs = IbvLoader::Instance().sym();
+    verbs.ibv_fork_init = &forkInitFailsWithEinval;
+    RdmaContextTestPeer::initForkCompatibility(verbs);
+    SUCCEED();
 }
 
 // Verbs stand-ins wired through RdmaContextTestPeer::verbs(). Plain function

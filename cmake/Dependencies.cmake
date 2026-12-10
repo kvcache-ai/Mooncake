@@ -83,3 +83,101 @@ function(mooncake_provide_hiredis)
                  "${MOONCAKE_HIREDIS_INCLUDE_DIR}")
   endif()
 endfunction()
+
+function(mooncake_provide_boost)
+  if(TARGET Mooncake::boost)
+    return()
+  endif()
+
+  include(FetchContent)
+  cmake_policy(PUSH)
+  if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+  endif()
+
+  set(_boost_version "1.92.0")
+  set(_boost_sha256
+      "ea7b982002cc9dfbe59b0b217b206f470dc75f3de0bb2973d844118934d82411")
+  set(_boost_url
+      "https://github.com/boostorg/boost/releases/download/boost-${_boost_version}/boost-${_boost_version}-b2-nodocs.tar.xz"
+  )
+  set(_boost_urls "${_boost_url}")
+  if(GH_MIRROR)
+    string(REPLACE "," ";" _gh_mirrors "${GH_MIRROR}")
+    list(GET _gh_mirrors 0 _first_mirror)
+    string(STRIP "${_first_mirror}" _first_mirror)
+    if(_first_mirror)
+      if(NOT _first_mirror MATCHES "/$")
+        set(_first_mirror "${_first_mirror}/")
+      endif()
+      set(_boost_urls "${_first_mirror}${_boost_url}" "${_boost_url}")
+    endif()
+  endif()
+
+  # Docker uses script mode to prefetch the same pinned, verified archive.
+  if(CMAKE_SCRIPT_MODE_FILE)
+    set(_boost_downloaded FALSE)
+    foreach(_boost_download_url IN LISTS _boost_urls)
+      file(
+        DOWNLOAD "${_boost_download_url}" "${BOOST_ARCHIVE}"
+        STATUS _boost_download_status
+        TLS_VERIFY ON
+        INACTIVITY_TIMEOUT 60
+        TIMEOUT 600)
+      list(GET _boost_download_status 0 _boost_download_code)
+      if(_boost_download_code EQUAL 0)
+        file(SHA256 "${BOOST_ARCHIVE}" _boost_actual_sha256)
+        if(_boost_actual_sha256 STREQUAL _boost_sha256)
+          set(_boost_downloaded TRUE)
+          break()
+        endif()
+      endif()
+      file(REMOVE "${BOOST_ARCHIVE}")
+    endforeach()
+    if(NOT _boost_downloaded)
+      message(FATAL_ERROR "Failed to download the pinned Boost archive")
+    endif()
+    cmake_policy(POP)
+    return()
+  endif()
+
+  if(BOOST_ARCHIVE)
+    set(_boost_urls "${BOOST_ARCHIVE}")
+  endif()
+
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.18")
+    FetchContent_Declare(
+      boost_headers
+      URL ${_boost_urls}
+      URL_HASH SHA256=${_boost_sha256}
+      SOURCE_SUBDIR boost)
+    FetchContent_MakeAvailable(boost_headers)
+  else()
+    FetchContent_Declare(
+      boost_headers
+      URL ${_boost_urls}
+      URL_HASH SHA256=${_boost_sha256})
+    FetchContent_GetProperties(boost_headers)
+    if(NOT boost_headers_POPULATED)
+      FetchContent_Populate(boost_headers)
+    endif()
+  endif()
+  cmake_policy(POP)
+
+  FetchContent_GetProperties(boost_headers)
+  message(
+    STATUS
+      "Boost headers: using pinned Boost ${_boost_version} (${boost_headers_SOURCE_DIR})"
+  )
+
+  add_library(Mooncake::boost INTERFACE IMPORTED)
+  set_target_properties(
+    Mooncake::boost
+    PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${boost_headers_SOURCE_DIR}"
+               INTERFACE_SYSTEM_INCLUDE_DIRECTORIES
+               "${boost_headers_SOURCE_DIR}")
+endfunction()
+
+if(CMAKE_SCRIPT_MODE_FILE)
+  mooncake_provide_boost()
+endif()

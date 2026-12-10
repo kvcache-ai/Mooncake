@@ -20,6 +20,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <future>
+#include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -32,6 +34,9 @@
 #include "common.h"
 #include "config.h"
 #include "error.h"
+#ifdef WITH_METRICS
+#include "rail_metrics.h"
+#endif
 #include "transfer_metadata.h"
 #include "transfer_metadata_plugin.h"
 #include "topology.h"
@@ -142,6 +147,13 @@ class RdmaContextTestPeer {
         context.cq_list_.clear();
     }
 
+    static std::shared_ptr<WorkerPool> bindWorkerPool(
+        RdmaContext &context, std::shared_ptr<WorkerPool> pool) {
+        auto previous = std::move(context.worker_pool_);
+        context.worker_pool_ = std::move(pool);
+        return previous;
+    }
+
     static void clearNativeCompletionQueue(RdmaContext &context, int cq_index) {
         ASSERT_GE(cq_index, 0);
         ASSERT_LT(static_cast<size_t>(cq_index), context.cq_list_.size());
@@ -177,6 +189,10 @@ class WorkerPoolTestPeer {
     static void performPostSend(WorkerPool &pool, int thread_id) {
         pool.performPostSend(thread_id);
     }
+
+#ifdef WITH_METRICS
+    static int performPollCq(WorkerPool &pool) { return pool.performPollCq(0); }
+#endif
 
     static void waitForSetups(WorkerPool &pool) {
         for (auto &owner : pool.pending_setups_)
@@ -221,6 +237,18 @@ class WorkerPoolTestPeer {
         for (auto &queue : pool.worker_slice_queue_) queue.clear();
     }
 
+    static size_t pendingSetups(WorkerPool &pool) {
+        return pool.pending_setups_[0].size();
+    }
+
+    static std::vector<Transport::Slice *> queuedSlices(
+        WorkerPool &pool, const std::string &path) {
+        const auto &queue = pool.collective_slice_queue_[0];
+        auto entry = queue.find(path);
+        return entry == queue.end() ? std::vector<Transport::Slice *>{}
+                                    : entry->second;
+    }
+
     static uint64_t lastPollTs(const WorkerPool &pool) {
         return pool.last_poll_ts_ns_.load(std::memory_order_acquire);
     }
@@ -261,6 +289,78 @@ class WorkerPoolTestPeer {
 
 class RdmaEndPointTestPeer {
    public:
+    class FakePostSend {
+       public:
+        FakePostSend(RdmaEndPoint &endpoint, WorkerPool &pool,
+                     PeerAutoGidSelection selection = {})
+            : endpoint_(endpoint) {
+            EXPECT_TRUE(endpoint_.qp_list_.empty());
+            previous_pool_ = RdmaContextTestPeer::bindWorkerPool(
+                endpoint_.context_,
+                std::shared_ptr<WorkerPool>(&pool, [](WorkerPool *) {}));
+            verbs_.ops.post_send = postSend;
+            qp_.context = &verbs_;
+            qp_.qp_context = this;
+            delete[] endpoint_.wr_depth_list_;
+            endpoint_.wr_depth_list_ = new std::atomic<int>[1]();
+            endpoint_.qp_list_ = {&qp_};
+            endpoint_.posted_fifo_.assign(1, {});
+            endpoint_.max_wr_depth_ = 1;
+            endpoint_.status_.store(RdmaEndPoint::CONNECTED);
+            endpoint_.connected_auto_gid_ = std::move(selection);
+            token_ = endpoint_.autoGidCompletionToken();
+        }
+
+        FakePostSend(const FakePostSend &) = delete;
+        FakePostSend &operator=(const FakePostSend &) = delete;
+
+        ~FakePostSend() {
+            endpoint_.context_.untrackPostedSlices(posted, 0, posted.size());
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+            for (auto *slice : posted)
+                adaptive_congestion_control::complete(
+                    slice->rdma_congestion_control_permit,
+                    adaptive_congestion_control::OutcomeClass::kDerivedFlush,
+                    adaptive_congestion_control::FailureScope::kOperation);
+#endif
+            endpoint_.cq_outstanding_->fetch_sub(
+                endpoint_.wr_depth_list_[0].exchange(0));
+            endpoint_.posted_fifo_.clear();
+            endpoint_.qp_list_.clear();
+            RdmaContextTestPeer::bindWorkerPool(endpoint_.context_,
+                                                std::move(previous_pool_));
+        }
+
+        size_t calls = 0;
+        std::vector<Transport::Slice *> posted;
+
+       private:
+        static int postSend(ibv_qp *qp, ibv_send_wr *first, ibv_send_wr **bad) {
+            auto &probe = *static_cast<FakePostSend *>(qp->qp_context);
+            ++probe.calls;
+            for (auto *wr = first; wr; wr = wr->next) {
+                auto *slice = reinterpret_cast<Transport::Slice *>(wr->wr_id);
+                EXPECT_EQ(slice->rdma.endpoint, &probe.endpoint_);
+                EXPECT_EQ(slice->rdma.auto_gid_token.endpoint_id,
+                          probe.token_.endpoint_id);
+                EXPECT_EQ(slice->rdma.auto_gid_token.selection_epoch,
+                          probe.token_.selection_epoch);
+                EXPECT_EQ(slice->rdma.auto_gid_token.valid, probe.token_.valid);
+                EXPECT_EQ(slice->rdma.auto_gid_token.observe_success,
+                          probe.token_.observe_success);
+                probe.posted.push_back(slice);
+            }
+            *bad = nullptr;
+            return 0;
+        }
+
+        RdmaEndPoint &endpoint_;
+        std::shared_ptr<WorkerPool> previous_pool_;
+        ibv_context verbs_{};
+        ibv_qp qp_{};
+        Transport::Slice::RdmaCompletionToken token_{};
+    };
+
     static void setStatus(RdmaEndPoint &endpoint, RdmaEndPoint::Status status) {
         endpoint.status_.store(status, std::memory_order_relaxed);
     }
@@ -279,6 +379,18 @@ class RdmaEndPointTestPeer {
         RWSpinlock::WriteGuard guard(endpoint.lock_);
         return endpoint.reconstruct();
     }
+
+#ifdef WITH_METRICS
+    static void bindRailCounters(RdmaEndPoint &endpoint, RailCounters *rail) {
+        endpoint.rail_counters_.store(rail, std::memory_order_relaxed);
+    }
+
+    static void seedPostedFifo(RdmaEndPoint &endpoint,
+                               std::initializer_list<Transport::Slice *> wrs) {
+        endpoint.posted_fifo_.resize(1);
+        endpoint.posted_fifo_[0].assign(wrs);
+    }
+#endif
 };
 
 }  // namespace mooncake
@@ -429,6 +541,80 @@ class RdmaEndPointStateTest : public ::testing::Test {
     std::unique_ptr<RdmaContext> context_;
     std::unique_ptr<RdmaEndPoint> endpoint_;
 };
+
+#ifdef WITH_METRICS
+TEST(RdmaRailMetricsTest, CountsRetiredWrsOncePerCqe) {
+    struct TestVerbs : ibv_context {
+        ibv_wc cqe;
+    } verbs{};
+    RailCounters rail;
+    FakeRdmaPeer peer;
+    initFakePeer(peer, "rail-local:10000", "mlx5_0", nullptr);
+    verbs.ops.poll_cq = [](ibv_cq *cq, int, ibv_wc *wc) {
+        *wc = static_cast<TestVerbs *>(cq->context)->cqe;
+        return 1;
+    };
+    peer.cq.context = &verbs;
+    RdmaEndPoint endpoint(*peer.context);
+    RdmaEndPointTestPeer::bindRailCounters(endpoint, &rail);
+
+    Transport::TransferTask task{};
+    Transport::Slice slices[7]{};
+    for (size_t i = 0; i < std::size(slices); ++i) {
+        auto &slice = slices[i];
+        slice.task = &task;
+        slice.status = Transport::Slice::POSTED;
+        slice.peer_nic_path = "rail-peer:10000@mlx5_1";
+        slice.length = i + 1;
+        slice.rdma.endpoint = &endpoint;
+        slice.rdma.qp_index = 0;
+    }
+    const auto poll = [&](size_t index, ibv_wc_status status, int interval,
+                          int outstanding) {
+        peer.context->cqOutstandingCount(0)->store(outstanding);
+        verbs.cqe.wr_id = reinterpret_cast<uint64_t>(&slices[index]);
+        verbs.cqe.status = status;
+        auto &signal_interval = globalConfig().rdma_signal_interval;
+        const auto previous_interval = signal_interval;
+        signal_interval = interval;
+        EXPECT_EQ(WorkerPoolTestPeer::performPollCq(*peer.worker_pool), 1);
+        signal_interval = previous_interval;
+        EXPECT_EQ(peer.context->cqOutstandingCount(0)->load(), 0);
+        return WorkerPoolTestPeer::lastPollTs(*peer.worker_pool);
+    };
+
+    // Interval 1 has no FIFO and a zero timestamp is ignored.
+    slices[0].ts = 0;
+    poll(0, IBV_WC_SUCCESS, 1, 1);
+    EXPECT_EQ(rail.completions.load(), 1);
+    EXPECT_EQ(rail.latency_ns.load(), 0);
+
+    const auto post_ts = getCurrentTimeInNano();
+    slices[3].ts = post_ts;
+    RdmaEndPointTestPeer::seedPostedFifo(endpoint,
+                                         {&slices[1], &slices[2], &slices[3]});
+    const auto poll_ts = poll(3, IBV_WC_SUCCESS, 4, 3);
+    ASSERT_GT(poll_ts, static_cast<uint64_t>(post_ts));
+    const auto latency = 3 * (poll_ts - post_ts);
+    EXPECT_EQ(rail.completions.load(), 4);
+    EXPECT_EQ(rail.bytes.load(), 10);
+    EXPECT_EQ(rail.latency_ns.load(), latency);
+
+    // The FIFO suppresses a CQE for an already retired WR.
+    poll(3, IBV_WC_SUCCESS, 4, 0);
+    EXPECT_EQ(rail.completions.load(), 4);
+    EXPECT_EQ(rail.bytes.load(), 10);
+
+    slices[5].ts = std::numeric_limits<int64_t>::max();
+    RdmaEndPointTestPeer::seedPostedFifo(endpoint, {&slices[4], &slices[5]});
+    poll(5, IBV_WC_REM_ACCESS_ERR, 4, 2);
+    poll(6, IBV_WC_WR_FLUSH_ERR, 1, 1);
+    EXPECT_EQ(rail.completions.load(), 7);
+    EXPECT_EQ(rail.bytes.load(), 28);
+    EXPECT_EQ(rail.latency_ns.load(), latency);
+    EXPECT_EQ(rail.errors.load(), 1);
+}
+#endif
 
 TEST_F(RdmaEndPointStateTest, WaitingReadyAckIsConnectedButNotReadyToSend) {
     RdmaEndPointTestPeer::setStatus(*endpoint_,
@@ -896,6 +1082,72 @@ class PendingHandshakeTest : public ::testing::Test {
     int old_conn_pause_ttl_ = 0;
 };
 
+TEST_F(PendingHandshakeTest, NoCreditLeavesPendingCompletionContextUntouched) {
+    auto endpoint = peers[0].context->findEndpoint(paths[0]);
+    RdmaEndPointTestPeer::FakePostSend posting(*endpoint,
+                                               *peers[0].worker_pool);
+    queue(0);
+    slices[0].length = 64;
+    slices[0].rdma.auto_gid_token = {999, 888, true, true};
+    auto *outstanding = peers[0].context->cqOutstandingCount(0);
+    outstanding->store(globalConfig().max_cqe);
+    post(0);
+    EXPECT_EQ(posting.calls, 0u);
+    EXPECT_EQ(outstanding->load(), globalConfig().max_cqe);
+    EXPECT_EQ(WorkerPoolTestPeer::queuedSlices(*peers[0].worker_pool, paths[0]),
+              (std::vector<Transport::Slice *>{&slices[0]}));
+    outstanding->store(0);
+
+    EXPECT_EQ(slices[0].status, Transport::Slice::PENDING);
+    EXPECT_EQ(slices[0].rdma.endpoint, nullptr);
+    EXPECT_EQ(slices[0].rdma.auto_gid_token.endpoint_id, 999u);
+    EXPECT_EQ(slices[0].rdma.auto_gid_token.selection_epoch, 888u);
+    EXPECT_TRUE(slices[0].rdma.auto_gid_token.valid);
+    EXPECT_TRUE(slices[0].rdma.auto_gid_token.observe_success);
+}
+
+TEST_F(PendingHandshakeTest, ConstructedPrefixGetsCurrentCompletionContext) {
+    auto endpoint = peers[0].context->findEndpoint(paths[0]);
+    for (bool recovery_enabled : {true, false}) {
+        SCOPED_TRACE(recovery_enabled);
+        char payload[64]{};
+        Transport::Slice candidates[3]{};
+        std::vector<Transport::Slice *> pending, failed;
+        for (auto &slice : candidates) {
+            slice.source_addr = payload;
+            slice.length = sizeof(payload);
+            slice.opcode = Transport::TransferRequest::WRITE;
+            slice.status = Transport::Slice::PENDING;
+            slice.rdma.auto_gid_token = {999, 888, true, true};
+            pending.push_back(&slice);
+        }
+        PeerAutoGidSelection selection;
+        selection.recovery_enabled = recovery_enabled;
+        selection.observe_success = true;
+        selection.selection_epoch = 7;
+        RdmaEndPointTestPeer::FakePostSend posting(
+            *endpoint, *peers[0].worker_pool, selection);
+        endpoint->submitPostSend(pending, failed);
+
+        EXPECT_EQ(posting.calls, 1u);
+        EXPECT_EQ(posting.posted,
+                  (std::vector<Transport::Slice *>{&candidates[0]}));
+        EXPECT_EQ(candidates[0].status, Transport::Slice::POSTED);
+        EXPECT_EQ(pending, (std::vector<Transport::Slice *>{&candidates[1],
+                                                            &candidates[2]}));
+        EXPECT_TRUE(failed.empty());
+        EXPECT_EQ(peers[0].context->cqOutstandingCount(0)->load(), 1);
+        for (auto *slice : pending) {
+            EXPECT_EQ(slice->status, Transport::Slice::PENDING);
+            EXPECT_EQ(slice->rdma.endpoint, nullptr);
+            EXPECT_EQ(slice->rdma.auto_gid_token.endpoint_id, 999u);
+            EXPECT_EQ(slice->rdma.auto_gid_token.selection_epoch, 888u);
+            EXPECT_TRUE(slice->rdma.auto_gid_token.valid);
+            EXPECT_TRUE(slice->rdma.auto_gid_token.observe_success);
+        }
+    }
+}
+
 TEST_F(PendingHandshakeTest, ShutdownWaitsForPendingHandshake) {
     queue(0);
     post(0);
@@ -975,8 +1227,7 @@ TEST_F(PendingHandshakeTest, CompletedSetupSurvivesOtherRnicCooldown) {
     EXPECT_EQ(slices[1].status, Transport::Slice::FAILED);
     post(0);
     EXPECT_EQ(slices[0].status, Transport::Slice::PENDING);
-    EXPECT_EQ(slices[0].rdma.endpoint,
-              endpoint.get());  // Reached posting on zero QPs.
+    EXPECT_EQ(WorkerPoolTestPeer::pendingSetups(*peers[0].worker_pool), 0u);
 }
 
 TEST_F(PendingHandshakeTest, ExpiredSetupDoesNotUseReleasedAdmission) {
@@ -1005,7 +1256,7 @@ TEST_F(PendingHandshakeTest, PassiveConnectionBypassesPendingAdmission) {
     expire(1);
     post(1);
     EXPECT_EQ(slices[1].status, Transport::Slice::PENDING);
-    EXPECT_EQ(slices[1].rdma.endpoint, endpoint.get());
+    EXPECT_EQ(WorkerPoolTestPeer::pendingSetups(*peers[1].worker_pool), 0u);
     release();
     wait(0);
     EXPECT_EQ(barrier->arrivals, 1);
@@ -1028,8 +1279,9 @@ TEST_F(PendingHandshakeTest, InFlightDeadlinePreservesPassiveAndNewSlices) {
     EXPECT_EQ(fresh.status, Transport::Slice::PENDING);
     result.set_value(0);
     post(0);
-    EXPECT_EQ(slices[0].rdma.endpoint, endpoint.get());
-    EXPECT_EQ(fresh.rdma.endpoint, endpoint.get());
+    EXPECT_EQ(WorkerPoolTestPeer::pendingSetups(*peers[0].worker_pool), 0u);
+    EXPECT_EQ(slices[0].status, Transport::Slice::PENDING);
+    EXPECT_EQ(fresh.status, Transport::Slice::PENDING);
 }
 
 TEST_F(PendingHandshakeTest, NewSlicesDoNotInheritExpiredAdmission) {
@@ -1091,6 +1343,127 @@ TEST_F(PendingHandshakeTest, ZeroTtlAllowsNextHandshakeAfterRpcFailure) {
         EXPECT_EQ(slices[0].status, Transport::Slice::FAILED);
         EXPECT_EQ(barrier->arrivals, attempt + 1);
     }
+}
+
+namespace {
+using SetupBarrier = InProcessRdmaTransport::Barrier;
+
+int waitForArrivals(SetupBarrier &barrier, int count,
+                    std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(barrier.mutex);
+    barrier.cv.wait_for(lock, timeout,
+                        [&] { return barrier.arrivals >= count; });
+    return barrier.arrivals;
+}
+
+void releaseBarrier(SetupBarrier &barrier) {
+    {
+        std::lock_guard<std::mutex> lock(barrier.mutex);
+        barrier.released = true;
+    }
+    barrier.cv.notify_all();
+}
+
+// Queues one handshake slice from a fresh local peer to `server` and runs one
+// posting round, which submits the handshake to the shared setup executor.
+void startHandshake(FakeRdmaPeer &peer, const std::string &local,
+                    const std::string &server,
+                    std::shared_ptr<SetupBarrier> barrier, std::string &path,
+                    Transport::Slice &slice, Transport::TransferTask &task) {
+    initFakePeer(peer, local + ":10000", local, std::move(barrier));
+    peer.transport->fail_after_barrier_ = true;
+    path = MakeNicPath(server, "remote0");
+    installZeroQpEndpoint(peer, path);
+    queueHandshakeSlice(peer, path, slice, task);
+    WorkerPoolTestPeer::performPostSend(*peer.worker_pool, 0);
+}
+}  // namespace
+
+// The setup executor is shared by every local RNIC and engine in the process.
+// Engines on one machine share a host and differ only in their handshake port,
+// so a hung machine appears as several hung servers on one host. A burst of
+// handshakes to it must not take every setup slot: a new connection to another
+// host is still admitted.
+TEST(SetupAdmissionTest, HungHostLeavesSlotsForOtherHosts) {
+    const int old_conn_pause_ttl = globalConfig().conn_pause_ttl_ms;
+    globalConfig().conn_pause_ttl_ms = 0;
+    constexpr int kHungServers = 8;  // as many as the executor has threads
+    constexpr int kPeers = kHungServers + 1;
+    auto hung = std::make_shared<SetupBarrier>();
+    auto other = std::make_shared<SetupBarrier>();
+    hung->required_arrivals = other->required_arrivals = 1000;  // hold
+
+    FakeRdmaPeer peers[kPeers];
+    std::string paths[kPeers];
+    Transport::Slice slices[kPeers]{};
+    Transport::TransferTask tasks[kPeers];
+    for (int i = 0; i < kPeers; ++i) {
+        const bool is_other = i == kHungServers;
+        const std::string server =
+            is_other ? "admission-other:20000"
+                     : "admission-hung:" + std::to_string(20001 + i);
+        startHandshake(peers[i], "admission-local" + std::to_string(i), server,
+                       is_other ? other : hung, paths[i], slices[i], tasks[i]);
+    }
+
+    // The other host's handshake started while the hung host's are held.
+    EXPECT_EQ(waitForArrivals(*other, 1, std::chrono::seconds(2)), 1);
+    // The hung host holds half of the 8 setup threads; the rest were deferred.
+    EXPECT_EQ(waitForArrivals(*hung, kHungServers / 2, std::chrono::seconds(2)),
+              kHungServers / 2);
+
+    releaseBarrier(*hung);
+    releaseBarrier(*other);
+    for (auto &peer : peers) {
+        WorkerPoolTestPeer::waitForSetups(*peer.worker_pool);
+        WorkerPoolTestPeer::clearQueuedSlices(*peer.worker_pool);
+    }
+    globalConfig().conn_pause_ttl_ms = old_conn_pause_ttl;
+}
+
+// When part of a machine hangs, its RPCs fill that host's share of the slots.
+// Once they have all stalled, one more handshake to the host is admitted, so
+// healthy engines on the same machine are still reached one at a time; a
+// second one waits while that probe is in flight.
+TEST(SetupAdmissionTest, StalledHostAdmitsOneProbe) {
+    const int old_conn_pause_ttl = globalConfig().conn_pause_ttl_ms;
+    globalConfig().conn_pause_ttl_ms = 0;
+    constexpr int kHungServers = 4;  // the host's share of 8 setup threads
+    constexpr int kPeers = kHungServers + 2;
+    auto hung = std::make_shared<SetupBarrier>();
+    auto probe = std::make_shared<SetupBarrier>();
+    auto next = std::make_shared<SetupBarrier>();
+    hung->required_arrivals = probe->required_arrivals =
+        next->required_arrivals = 1000;  // hold
+
+    FakeRdmaPeer peers[kPeers];
+    std::string paths[kPeers];
+    Transport::Slice slices[kPeers]{};
+    Transport::TransferTask tasks[kPeers];
+    auto start = [&](int i, std::shared_ptr<SetupBarrier> barrier) {
+        startHandshake(peers[i], "probe-local" + std::to_string(i),
+                       "probe-host:" + std::to_string(21000 + i),
+                       std::move(barrier), paths[i], slices[i], tasks[i]);
+    };
+    for (int i = 0; i < kHungServers; ++i) start(i, hung);
+    EXPECT_EQ(waitForArrivals(*hung, kHungServers, std::chrono::seconds(2)),
+              kHungServers);
+
+    // Let every held RPC age past the executor's stall threshold (1 s).
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    start(kHungServers, probe);
+    EXPECT_EQ(waitForArrivals(*probe, 1, std::chrono::seconds(2)), 1);
+    start(kHungServers + 1, next);
+    EXPECT_EQ(waitForArrivals(*next, 1, std::chrono::milliseconds(300)), 0);
+
+    releaseBarrier(*hung);
+    releaseBarrier(*probe);
+    releaseBarrier(*next);
+    for (auto &peer : peers) {
+        WorkerPoolTestPeer::waitForSetups(*peer.worker_pool);
+        WorkerPoolTestPeer::clearQueuedSlices(*peer.worker_pool);
+    }
+    globalConfig().conn_pause_ttl_ms = old_conn_pause_ttl;
 }
 
 namespace {
@@ -1225,16 +1598,24 @@ class MetadataRetryTest : public PendingHandshakeTest {
         RdmaEndPointTestPeer::setStatus(*healthy_ep, RdmaEndPoint::CONNECTED);
         Transport::Slice healthy{};
         Transport::TransferTask healthy_task;
+        char payload[64]{};
+        healthy.source_addr = payload;
+        healthy.length = sizeof(payload);
+        healthy.opcode = Transport::TransferRequest::WRITE;
         queueHandshakeSlice(peers[0], healthy_path, healthy, healthy_task);
-        post(0);
-        EXPECT_EQ(healthy.rdma.endpoint, healthy_ep.get());
+        {
+            RdmaEndPointTestPeer::FakePostSend posting(*healthy_ep,
+                                                       *peers[0].worker_pool);
+            post(0);
+            EXPECT_EQ(posting.posted,
+                      (std::vector<Transport::Slice *>{&healthy}));
+            EXPECT_EQ(healthy.status, Transport::Slice::POSTED);
+        }
         EXPECT_EQ(slices[0].rdma.dest_rkey, 111u);
         EXPECT_EQ(slices[0].rdma.retry_cnt, 1);
         EXPECT_EQ(storage->reads, 1);
         finishRefresh();
         EXPECT_EQ(slices[0].rdma.dest_rkey, 222u);
-        EXPECT_EQ(slices[0].rdma.endpoint,
-                  peers[0].context->findEndpoint(paths[0]).get());
         EXPECT_EQ(slices[0].status, Transport::Slice::PENDING);
         EXPECT_EQ(slices[0].rdma.retry_cnt, 1);
         EXPECT_EQ(WorkerPoolTestPeer::pendingRetries(*peers[0].worker_pool),

@@ -115,6 +115,7 @@ struct PreservedTentConfigOverrides {
     std::optional<bool> ascend_agent_mode;
     std::optional<bool> ascend_store_te_init;
     std::optional<bool> ascend_fabric_mem;
+    std::optional<bool> ascend_standalone_single_segment;
     std::optional<bool> memfabric_store_te_init;
 };
 
@@ -253,6 +254,8 @@ PreservedTentConfigOverrides captureExplicitTransferEngineConfig(
         config, "transports/ascend_direct/store_te_init", false);
     preserved.ascend_fabric_mem = captureExplicitConfigValue(
         config, "transports/ascend_direct/fabric_mem", false);
+    preserved.ascend_standalone_single_segment = captureExplicitConfigValue(
+        config, "transports/ascend_direct/standalone_single_segment", false);
     preserved.memfabric_store_te_init = captureExplicitConfigValue(
         config, "transports/memfabric/store_te_init", false);
     return preserved;
@@ -299,6 +302,9 @@ void restoreExplicitTransferEngineConfig(
                                preserved.ascend_store_te_init);
     restoreExplicitConfigValue(config, "transports/ascend_direct/fabric_mem",
                                preserved.ascend_fabric_mem);
+    restoreExplicitConfigValue(
+        config, "transports/ascend_direct/standalone_single_segment",
+        preserved.ascend_standalone_single_segment);
     restoreExplicitConfigValue(config, "transports/memfabric/store_te_init",
                                preserved.memfabric_store_te_init);
 }
@@ -905,6 +911,17 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
 
 Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
                                                MemoryOptions& options) {
+    if (options.global_address && options.type == UNSPEC) {
+        for (auto type : getSupportedTransports(UNSPEC)) {
+            if (transport_list_[type]->supportsGlobalAddressing()) {
+                options.type = type;
+                break;
+            }
+        }
+        if (options.type == UNSPEC)
+            return Status::NotImplemented(
+                "No global-address transport" LOC_MARK);
+    }
     if (options.type == UNSPEC) {
         auto location_type = LocationParser(options.location).type();
         bool host_location =
@@ -940,12 +957,16 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
         options.type != MNNVL)
         return Status::InvalidArgument(
             "Strict MNNVL allocation cannot use another transport");
-    if (options.type < 0 || options.type >= kSupportedTransportTypes)
-        return Status::InvalidArgument("Invalid memory transport" LOC_MARK);
+    if (options.type <= UNSPEC || options.type >= kNumTransportTypes)
+        return Status::InvalidArgument(
+            "Invalid memory transport type" LOC_MARK);
     auto& transport = transport_list_[options.type];
     if (!transport)
         return Status::InvalidArgument(
             "Not supported type in memory options" LOC_MARK);
+    if (options.global_address && !transport->supportsGlobalAddressing())
+        return Status::NotImplemented(
+            "Transport has no global-address allocator" LOC_MARK);
     const bool default_shm =
         options.type == SHM && options.location == kWildcardLocation;
     if (default_shm) options.location = "cpu:0";
@@ -967,6 +988,20 @@ Status TransferEngineImpl::freeLocalMemory(void* addr) {
     for (auto it = allocated_memory_.begin(); it != allocated_memory_.end();
          ++it) {
         if (it->addr == addr) {
+            if (it->options.global_address) {
+                auto segment = metadata_->segmentManager().getLocal();
+                if (segment) {
+                    const auto base = reinterpret_cast<uint64_t>(addr);
+                    for (const auto& buffer :
+                         std::get<MemorySegmentDesc>(segment->detail).buffers) {
+                        if (buffer.addr < base + it->size &&
+                            base < buffer.addr + buffer.length)
+                            return Status::InvalidArgument(
+                                "Unregister GVA memory before freeing "
+                                "it" LOC_MARK);
+                    }
+                }
+            }
             auto status = it->transport->freeLocalMemory(addr, it->size);
             if (!status.ok()) {
                 LOG(WARNING)
@@ -979,6 +1014,54 @@ Status TransferEngineImpl::freeLocalMemory(void* addr) {
         }
     }
     return Status::InvalidArgument("Address region not registered" LOC_MARK);
+}
+
+Status TransferEngineImpl::mapRemoteMemory(SegmentID peer, void* gva,
+                                           size_t size, TransportType type) {
+    const auto address = reinterpret_cast<uint64_t>(gva);
+    if (peer == LOCAL_SEGMENT_ID || !address || !size ||
+        size > UINT64_MAX - address || type < UNSPEC ||
+        type >= kNumTransportTypes)
+        return Status::InvalidArgument(
+            "Invalid global mapping range or transport" LOC_MARK);
+    std::vector<TransportType> exported;
+    if (type == UNSPEC) {
+        SegmentDescRef pin;
+        CHECK_STATUS(metadata_->segmentManager().withCachedSegment(
+            peer, pin, [&](SegmentDesc* segment) -> Status {
+                auto* buffer = segment->findBuffer(address, size);
+                if (!buffer)
+                    return Status::NeedsRefreshCache(
+                        "Memory range is not registered" LOC_MARK);
+                exported = buffer->transports;
+                return Status::OK();
+            }));
+    }
+    for (auto candidate : getSupportedTransports(type)) {
+        if (transport_list_[candidate]->supportsGlobalAddressing() &&
+            (type != UNSPEC || std::find(exported.begin(), exported.end(),
+                                         candidate) != exported.end()))
+            return transport_list_[candidate]->mapRemoteMemory(peer, gva, size);
+    }
+    return Status::NotImplemented("No global-address transport" LOC_MARK);
+}
+
+Status TransferEngineImpl::unmapRemoteMemory(SegmentID peer, void* gva,
+                                             TransportType type) {
+    if (peer == LOCAL_SEGMENT_ID || !gva || type < UNSPEC ||
+        type >= kNumTransportTypes)
+        return Status::InvalidArgument(
+            "Invalid global mapping or transport" LOC_MARK);
+    Status status =
+        Status::NotImplemented("No global-address transport" LOC_MARK);
+    for (auto candidate : getSupportedTransports(type)) {
+        if (!transport_list_[candidate]->supportsGlobalAddressing()) continue;
+        status = transport_list_[candidate]->unmapRemoteMemory(peer, gva);
+        if (status.ok() ||
+            (!status.IsInvalidArgument() && !status.IsNotImplemented()))
+            return status;
+    }
+    return status;
 }
 
 // Forward declaration: getTypeEnum() is defined below but is needed by the
@@ -1371,6 +1454,39 @@ BatchID TransferEngineImpl::allocateBatch(size_t batch_size) {
         shard.alive_batches.insert(batch_id);
     }
     return batch_id;
+}
+
+bool TransferEngineImpl::supportsParallelBatchSubmit(SegmentID peer) const {
+    if (!available_) return false;
+    auto local = metadata_->segmentManager().getLocal();
+    SegmentDescRef remote;
+    if (peer == LOCAL_SEGMENT_ID)
+        remote = local;
+    else if (!metadata_->segmentManager().getRemoteCached(remote, peer).ok())
+        return false;
+    if (!local || !remote) return false;
+    // Equal unknown ids must remain conservative, matching the native selector.
+    const bool same_machine =
+        peer == LOCAL_SEGMENT_ID || local->machine_id == remote->machine_id;
+    bool found = false;
+    for (size_t i = 0; i < transport_list_.size(); ++i) {
+        const auto& transport = transport_list_[i];
+        if (!transport || !TransportSelector::isPeerReachable(
+                              static_cast<TransportType>(i), same_machine))
+            continue;
+        const auto caps = transport->capabilities();
+        const bool candidate = remote->type == SegmentType::File
+                                   ? caps.dram_to_file || caps.gpu_to_file
+                                   : caps.dram_to_dram || caps.dram_to_gpu ||
+                                         caps.gpu_to_dram || caps.gpu_to_gpu;
+        if (!candidate) continue;
+        // Cover possible direct submissions without planning requests. Native
+        // failover can select another candidate. Internal staging submissions
+        // remain on ProxyManager's own threads, as on the ordinary path.
+        if (!transport->supportsParallelBatchSubmit()) return false;
+        found = true;
+    }
+    return found;
 }
 
 Status TransferEngineImpl::freeBatch(BatchID batch_id) {
@@ -1979,8 +2095,7 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                     if (type == XPU && request.target_id != LOCAL_SEGMENT_ID &&
                         !xpu_ipc)
                         continue;
-                    if ((type == NVLINK || type == SHM || type == TPU) &&
-                        !same_machine)
+                    if (!TransportSelector::isPeerReachable(type, same_machine))
                         continue;
                     const bool staged = host_staging &&
                                         !(xpu_ipc && type == XPU) &&
@@ -2119,6 +2234,7 @@ struct TransferEngineImpl::PreparedSubmit {
         std::vector<size_t> derived_task_ids;
         Request request{};
         SelectionResult route{};
+        bool unreachable{false};
         bool staging{false};
         std::vector<std::string> staging_params;
     };
@@ -2263,7 +2379,8 @@ std::optional<BufferKey> toBufferKey(BufferDesc* buffer) {
 
 std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
     ControlService* metadata, const std::vector<Request>& requests,
-    const HpTcpTransportConfig& hp_tcp_config) {
+    const HpTcpTransportConfig& hp_tcp_config,
+    const std::unordered_set<SegmentID>& unreachable) {
     // Group requests by target_id so withCachedSegment fires at most once per
     // peer.
     std::vector<RequestBoundaryInfo> boundaries(requests.size());
@@ -2285,6 +2402,7 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
     }
 
     for (auto& [target_id, idxs] : by_target) {
+        if (unreachable.count(target_id)) continue;
         metadata->segmentManager().withCachedSegment(
             target_id, [&](SegmentDesc* target_desc) {
                 auto hp_tcp_limit = hp_tcp_config.params.max_transfer_bytes;
@@ -2603,7 +2721,8 @@ SelectionResult TransferEngineImpl::resolveTransport(const Request& req,
 
 Status TransferEngineImpl::prepareSubmit(
     Batch* batch, const std::vector<Request>& request_list,
-    PreparedSubmit& prepared, bool require_post_submit_cancellation) {
+    PreparedSubmit& prepared, const std::unordered_set<SegmentID>& unreachable,
+    bool require_post_submit_cancellation) {
     if (!batch) return Status::InvalidArgument("Invalid batch" LOC_MARK);
     for (size_t i = 0; i < request_list.size(); ++i) {
         auto st = validateTransportHint(request_list[i], i);
@@ -2629,7 +2748,7 @@ Status TransferEngineImpl::prepareSubmit(
     auto merge_boundaries =
         merge_requests_
             ? resolveRequestBoundaries(metadata_.get(), request_list,
-                                       hp_tcp_transport_config_)
+                                       hp_tcp_transport_config_, unreachable)
             : std::vector<RequestBoundaryInfo>{};
     auto merged =
         mergeRequests(request_list, merge_boundaries, merge_requests_);
@@ -2647,6 +2766,7 @@ Status TransferEngineImpl::prepareSubmit(
             if (request.length <= tcpMaxTransferBytes(request.opcode)) continue;
             if (request.transport_hint == TCP ||
                 (request.transport_hint == UNSPEC &&
+                 !unreachable.count(request.target_id) &&
                  getTransportType(request, 0).transport == TCP)) {
                 if (tcp_limited.empty())
                     tcp_limited.resize(merged.request_list.size(), false);
@@ -2672,7 +2792,9 @@ Status TransferEngineImpl::prepareSubmit(
     for (const auto& request : merged.request_list) {
         PreparedSubmit::Owner owner;
         owner.request = request;
-        owner.route = resolveTransport(owner.request, 0);
+        owner.unreachable = unreachable.count(owner.request.target_id) != 0;
+        owner.route = owner.unreachable ? SelectionResult{}
+                                        : resolveTransport(owner.request, 0);
         if (require_post_submit_cancellation) {
             const auto type = owner.route.transport;
             if (type == UNSPEC || type < 0 ||
@@ -3045,6 +3167,7 @@ Status TransferEngineImpl::enqueuePreparedSubmit(Batch* batch,
         queued.batch = batch;
         queued.owner_task_id = prepared.owners[i].owner_task_id;
         queued.byte_charge = prepared.owners[i].request.length;
+        queued.unreachable = prepared.owners[i].unreachable;
         queued.public_task_ids.push_back(prepared.owners[i].owner_task_id);
         queued.public_task_ids.insert(
             queued.public_task_ids.end(),
@@ -3205,6 +3328,7 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
     auto* batch = queued.batch;
     auto& task = batch->task_list[queued.owner_task_id];
     task.dispatch_time = std::chrono::steady_clock::now();
+    if (queued.unreachable) return finishQueuedOwner(owner_id, FAILED);
     auto route = resolveTransport(task.request, 0);
     task.type = route.transport;
     task.device_mask = route.device_mask;
@@ -3269,10 +3393,44 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
     return markQueuedOwnerSubmitted(owner_id);
 }
 
+void TransferEngineImpl::linkBoundedWait(BoundedWait& wait) {
+    std::lock_guard<std::recursive_mutex> lk(progress_mutex_);
+    if (wait.linked || !isBatchAlive(wait.batch_id)) return;
+    wait.next = bounded_waits_;
+    bounded_waits_ = &wait;
+    wait.linked = true;
+}
+
+void TransferEngineImpl::unlinkBoundedWait(BoundedWait& wait) {
+    // The owning thread is the only writer of `linked`. Skip the global lock
+    // when this wait never armed, which is every wait with the queue off.
+    if (!wait.linked) return;
+    std::lock_guard<std::recursive_mutex> lk(progress_mutex_);
+    if (!wait.linked) return;
+    BoundedWait** link = &bounded_waits_;
+    while (*link != nullptr) {
+        if (*link == &wait) {
+            *link = wait.next;
+            break;
+        }
+        link = &(*link)->next;
+    }
+    wait.next = nullptr;
+    wait.linked = false;
+}
+
 Status TransferEngineImpl::refillDispatchWindow() {
     // Queue is off by default; skip the global lock on the poll hot path.
     if (!runtime_queue_config_.enabled) return Status::OK();
     std::lock_guard<std::recursive_mutex> lk(progress_mutex_);
+    if (bounded_waits_ != nullptr) {
+        const auto now = std::chrono::steady_clock::now();
+        for (BoundedWait* wait = bounded_waits_; wait != nullptr;
+             wait = wait->next) {
+            if (now < wait->deadline || !isBatchAlive(wait->batch_id)) continue;
+            CHECK_STATUS(cancelQueuedOwners(wait->batch_id));
+        }
+    }
     if (dispatch_inflight_owners_ >=
             runtime_queue_config_.max_dispatch_owners ||
         dispatch_inflight_bytes_ >= runtime_queue_config_.max_dispatch_bytes) {
@@ -3368,6 +3526,22 @@ Status TransferEngineImpl::submitTransfer(
     Batch* batch = nullptr;
     CHECK_STATUS(retainBatch(batch_id, batch));
     BatchRef batch_ref(*this, batch);
+    // A descriptor cache miss is a remote fetch, which waits out its timeout
+    // when the remote hangs. Fetch before taking the batch lock, which other
+    // batches share. A target that fails here is not fetched again under the
+    // lock; its requests fail as before.
+    std::unordered_set<SegmentID> unreachable;
+    SegmentID prefetched = LOCAL_SEGMENT_ID;
+    for (const auto& request : request_list) {
+        const SegmentID target = request.target_id;
+        if (target == LOCAL_SEGMENT_ID || target == prefetched ||
+            unreachable.count(target))
+            continue;
+        prefetched = target;
+        SegmentDescRef desc;
+        if (!metadata_->segmentManager().getRemoteCached(desc, target).ok())
+            unreachable.insert(target);
+    }
     {
         // Publish the task list, sub-batch IDs and submit hook together with
         // respect to polling, cancellation and other submits on this batch.
@@ -3376,6 +3550,7 @@ Status TransferEngineImpl::submitTransfer(
         const size_t start_task_id = batch_ref.get()->task_list.size();
         PreparedSubmit prepared;
         CHECK_STATUS(prepareSubmit(batch_ref.get(), request_list, prepared,
+                                   unreachable,
                                    require_post_submit_cancellation));
 
         if (shouldQueueSubmit(prepared, owner_kind)) {
@@ -4275,6 +4450,22 @@ Status TransferEngineImpl::waitTransfer(
     const auto timed_out = [&] {
         return timeout_ms != 0 && std::chrono::steady_clock::now() >= deadline;
     };
+    // A poll can outlast this deadline and complete the in-window request
+    // before the loop below notices. Link the deadline first so the refill
+    // that follows that completion cancels owners still in the queue.
+    BoundedWait bounded_wait;
+    struct WaitDeadlineGuard {
+        TransferEngineImpl& engine;
+        BoundedWait& wait;
+        ~WaitDeadlineGuard() { engine.unlinkBoundedWait(wait); }
+    };
+    if (runtime_queue_config_.enabled && timeout_ms != 0 &&
+        deadline != std::chrono::steady_clock::time_point::max()) {
+        bounded_wait.batch_id = batch_id;
+        bounded_wait.deadline = deadline;
+        linkBoundedWait(bounded_wait);
+    }
+    [[maybe_unused]] WaitDeadlineGuard deadline_guard{*this, bounded_wait};
 
     TransferStatus overall_status{};
     for (uint64_t poll_count = 0;; ++poll_count) {
@@ -4301,10 +4492,14 @@ Status TransferEngineImpl::waitTransfer(
     }
 
     if (status_list) return getTransferStatus(batch_id, *status_list);
-    return overall_status.s == COMPLETED
-               ? Status::OK()
-               : Status::InternalError(
-                     "Transfer via stage buffer failed" LOC_MARK);
+    if (overall_status.s == COMPLETED) return Status::OK();
+    // progressBatch can finish the in-window request after the deadline and
+    // refill then cancels the last queued owner. overall_status leaves
+    // PENDING there, so the loop never reaches the timed_out() branch
+    // above. Keep TimedOut for callers that did not ask for a status list.
+    if (timeout_ms != 0 && timed_out())
+        return Status::TimedOut("waitTransfer timed out" LOC_MARK);
+    return Status::InternalError("Transfer via stage buffer failed" LOC_MARK);
 }
 
 Status TransferEngineImpl::waitTransferCompletion(BatchID batch_id) {
