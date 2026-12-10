@@ -218,9 +218,8 @@ TEST_F(CudaPointerTest, StreamCreationRestoreFailureDestroysStream) {
 
     const auto failure = pool.acquire(stream, 1);
     EXPECT_TRUE(failure.IsInternalError()) << failure;
-    EXPECT_NE(
-        failure.message().find(cudaGetErrorString(cudaErrorUnknown)),
-        std::string::npos);
+    EXPECT_NE(failure.message().find(cudaGetErrorString(cudaErrorUnknown)),
+              std::string::npos);
     EXPECT_EQ(nullptr, stream.get());
     EXPECT_EQ(1, stream_creates);
     EXPECT_EQ(1, stream_destroys);
