@@ -109,6 +109,16 @@ class GatherReadTest : public ::testing::Test {
         owner = makeEngine();
         reader = makeEngine();
         source = allocate();
+        // Direct owner-push writes go out from the source region itself, so the
+        // owner must hold a local MR over it (MountSegment does this in
+        // production) rather than relying on the staging buffer.
+        void* raw_source = source.get();
+        ASSERT_EQ(owner->registerLocalMemory(raw_source, size), 0);
+        source = std::shared_ptr<void>(
+            raw_source, [engine = owner](void* p) {
+                EXPECT_EQ(engine->unregisterLocalMemory(p), 0);
+                std::free(p);
+            });
         for (size_t i = 0; i < size; ++i)
             static_cast<uint8_t*>(source.get())[i] = (i * 17 + i / 251) % 253;
         auto memory = allocate();
