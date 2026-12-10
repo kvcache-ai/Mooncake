@@ -48,12 +48,18 @@
 #include "transport/rdma_transport/rdma_batch_cache.h"
 #include "transport/rdma_transport/rdma_context.h"
 #include "transport/rdma_transport/rdma_endpoint.h"
+#include "transport/rdma_transport/rdma_slice_pool.h"
 
 #if defined(USE_HYLINK) && defined(ENABLE_MULTI_PROTOCOL)
 #include "transport/hylink_transport/hylink_transport.h"
 #endif
 
 namespace mooncake {
+
+RdmaSlicePool &RdmaSlicePool::get() {
+    thread_local RdmaSlicePool pool;
+    return pool;
+}
 
 namespace {
 
@@ -1905,10 +1911,12 @@ Status RdmaTransport::submitTransferTask(
     // existing success + failed == slice_count terminal check can drive the
     // task to FAILED without special-casing, and ~TransferTask reclaims the
     // slice.
+    auto &slice_pool = RdmaSlicePool::get();
+    auto &fallback_slice_cache = getSliceCache();
     auto fail_unstarted_tasks = [&](size_t first_task_index) {
         for (size_t i = first_task_index; i < task_list.size(); ++i) {
             auto &task = *task_list[i];
-            Slice *slice = getSliceCache().allocate();
+            Slice *slice = slice_pool.allocate(&fallback_slice_cache);
             assert(slice);
             slice->source_addr = nullptr;
             slice->length = 0;
@@ -1918,6 +1926,7 @@ Status RdmaTransport::submitTransferTask(
             slice->rdma_congestion_control_slice_ordinal =
                 task.slice_list.size();
 #endif
+            slice_pool.acquireSliceList(task.slice_list);
             task.slice_list.push_back(slice);
             __atomic_store_n(&task.slice_count, 1, __ATOMIC_RELAXED);
             __atomic_store_n(&task.completion_state, Slice::kCompletionSealBit,
@@ -1950,7 +1959,8 @@ Status RdmaTransport::submitTransferTask(
     int last_remote_buffer_id = -1;
     int last_remote_device_id = -1;
     int last_remote_device_buffer_id = -1;
-    SegmentID last_remote_target_id = static_cast<SegmentID>(-1);
+    bool has_last_remote_target = false;
+    SegmentID last_remote_target_id = 0;
     SegmentDesc *last_target_desc = nullptr;
     const bool prefer_dest_nic = globalConfig().rdma_write_prefer_dest_nic;
     while (task_index < task_list.size()) {
@@ -1965,7 +1975,8 @@ Status RdmaTransport::submitTransferTask(
             ++task_index;
             request_index = 0;
         }
-        if (request.target_id != last_remote_target_id) {
+        if (!has_last_remote_target ||
+            request.target_id != last_remote_target_id) {
             auto target_desc_it = target_segment_descs.find(request.target_id);
             if (target_desc_it == target_segment_descs.end()) {
                 target_desc_it =
@@ -1980,6 +1991,7 @@ Status RdmaTransport::submitTransferTask(
             last_remote_device_id = -1;
             last_remote_device_buffer_id = -1;
             last_remote_target_id = request.target_id;
+            has_last_remote_target = true;
         }
         SegmentDesc *target_segment_desc_ptr = last_target_desc;
         // MC_RDMA_WRITE_PREFER_DEST_NIC: a WRITE into the peer's GPU memory
@@ -2070,7 +2082,7 @@ Status RdmaTransport::submitTransferTask(
                 current_task_unsealed = true;
             }
 
-            Slice *slice = getSliceCache().allocate();
+            Slice *slice = slice_pool.allocate(&fallback_slice_cache);
             assert(slice);
             slice->source_addr = (char *)request.source + offset;
             slice->length = slice_length;
@@ -2087,6 +2099,7 @@ Status RdmaTransport::submitTransferTask(
             slice->rdma_congestion_control_slice_ordinal =
                 task.slice_list.size();
 #endif
+            slice_pool.acquireSliceList(task.slice_list);
             task.slice_list.push_back(slice);
 
             int buffer_id = -1, device_id = -1,

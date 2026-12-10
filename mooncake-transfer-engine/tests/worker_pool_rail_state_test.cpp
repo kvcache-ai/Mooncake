@@ -1073,6 +1073,7 @@ TEST_F(WorkerPoolRailStateTest,
     initBatch(batch_b, 2, false);
     Transport::BatchDesc batch_event{};
     initBatch(batch_event, 1, true);
+    batch_event.pending.store(2, std::memory_order_relaxed);
     Transport::BatchDesc batch_multi{};
     initBatch(batch_multi, 1, false);
 

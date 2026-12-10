@@ -20,6 +20,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <typeinfo>
 #ifdef __linux__
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -30,6 +31,7 @@
 #ifdef WITH_METRICS
 #include "transfer_engine_metrics.h"
 #endif
+#include "transport/rdma_transport/rdma_slice_pool.h"
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_twosided/rdma_twosided_transport.h"
 #ifdef USE_BAREX
@@ -95,6 +97,18 @@
 #include <cassert>
 
 namespace mooncake {
+namespace {
+// RdmaTransport::submitTransferTask() seals every submitted task itself,
+// letting MultiTransport skip redundant per-task unseal/seal passes without
+// extending Transport's public vtable. Match exact types so a future subclass
+// overriding submitTransferTask() keeps the default unseal/seal bracketing.
+bool sealsTasksDuringSubmit(Transport* transport) {
+    if (transport == nullptr) return false;
+    const auto& ti = typeid(*transport);
+    return ti == typeid(RdmaTransport) || ti == typeid(RdmaTwoSidedTransport);
+}
+}  // namespace
+
 MultiTransport::MultiTransport(std::shared_ptr<TransferMetadata> metadata,
                                std::string& local_server_name)
     : metadata_(metadata), local_server_name_(local_server_name) {
@@ -257,6 +271,26 @@ Status MultiTransport::tryFreeBatchID(
     // id out of a later drain.
     if (batch_desc.event_enabled) suppressCompletion(&batch_desc);
     if (before_delete) before_delete();
+    // Recycle RDMA slices into the larger internal pool before ~TransferTask()
+    // runs, keeping Transport::ThreadLocalSliceCache in public transport.h
+    // untouched.
+    Transport* last_transport = nullptr;
+    bool last_is_rdma = false;
+    RdmaSlicePool* rdma_pool = nullptr;
+    for (auto& task : batch_desc.task_list) {
+        if (task.slice_list.empty()) continue;
+        if (task.transport_ != last_transport) {
+            last_transport = task.transport_;
+            last_is_rdma = sealsTasksDuringSubmit(last_transport);
+            if (last_is_rdma && rdma_pool == nullptr) {
+                rdma_pool = &RdmaSlicePool::get();
+            }
+        }
+        if (last_is_rdma) {
+            for (auto* slice : task.slice_list) rdma_pool->deallocate(slice);
+            rdma_pool->recycleSliceList(task.slice_list);
+        }
+    }
     delete &batch_desc;
 #ifdef CONFIG_USE_BATCH_DESC_SET
     RWSpinlock::WriteGuard guard(batch_desc_lock_);
@@ -661,7 +695,7 @@ Status MultiTransport::submitTransfer(
         Transport* transport = transports[i];
         if (transport != last_transport) {
             last_transport = transport;
-            last_seals_during_submit = transport->sealsTasksDuringSubmit();
+            last_seals_during_submit = sealsTasksDuringSubmit(transport);
             last_needs_unseal = transport->supportsBatchCompletionCounter() &&
                                 !last_seals_during_submit;
             auto& vec = submit_tasks[transport];
@@ -708,7 +742,7 @@ Status MultiTransport::submitTransfer(
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
-        if (!entry.first->sealsTasksDuringSubmit() || !status.ok()) {
+        if (!sealsTasksDuringSubmit(entry.first) || !status.ok()) {
             for (auto* task : entry.second) {
                 if ((__atomic_load_n(&task->completion_state,
                                      __ATOMIC_RELAXED) &
@@ -807,7 +841,7 @@ Status MultiTransport::mp_submitTransfer(
         task.request = &request;
 #endif
         if (transport->supportsBatchCompletionCounter() &&
-            !transport->sealsTasksDuringSubmit())
+            !sealsTasksDuringSubmit(transport))
             Transport::Slice::unsealTaskSubmission(&task);
         recordTaskStart(task, request);
         submit_tasks[transport].push_back(&task);
@@ -815,7 +849,7 @@ Status MultiTransport::mp_submitTransfer(
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
-        if (!entry.first->sealsTasksDuringSubmit() || !status.ok()) {
+        if (!sealsTasksDuringSubmit(entry.first) || !status.ok()) {
             for (auto* task : entry.second) {
                 if ((__atomic_load_n(&task->completion_state,
                                      __ATOMIC_RELAXED) &

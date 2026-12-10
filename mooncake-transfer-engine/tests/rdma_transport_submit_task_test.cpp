@@ -35,6 +35,7 @@
 #include "transfer_metadata.h"
 #include "transport/rdma_transport/endpoint_store.h"
 #include "transport/rdma_transport/rdma_context.h"
+#include "transport/rdma_transport/rdma_slice_pool.h"
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_transport/worker_pool.h"
 
@@ -777,58 +778,8 @@ TEST_F(SubmitTransferTaskTest, WriteAcrossPeerMrsSelectsEachSliceByItsGpu) {
               lkeyForDevice(local_device_id_));
 }
 
-TEST(SmallSliceListTest, InlineToOverflowAndMoveSemantics) {
-    Transport::TransferTask::SmallSliceList list;
-    EXPECT_TRUE(list.empty());
-    EXPECT_EQ(list.size(), 0u);
-    EXPECT_THROW(list.at(0), std::out_of_range);
-
-    auto *s0 = reinterpret_cast<Transport::Slice *>(0x1000);
-    auto *s1 = reinterpret_cast<Transport::Slice *>(0x2000);
-    auto *s2 = reinterpret_cast<Transport::Slice *>(0x3000);
-
-    list.push_back(s0);
-    ASSERT_EQ(list.size(), 1u);
-    EXPECT_FALSE(list.empty());
-    EXPECT_EQ(list[0], s0);
-    EXPECT_EQ(list.at(0), s0);
-    EXPECT_EQ(list.front(), s0);
-    EXPECT_EQ(list.back(), s0);
-    EXPECT_THROW(list.at(1), std::out_of_range);
-
-    // Move while inline.
-    Transport::TransferTask::SmallSliceList moved_inline(std::move(list));
-    EXPECT_TRUE(list.empty());
-    ASSERT_EQ(moved_inline.size(), 1u);
-    EXPECT_EQ(moved_inline[0], s0);
-
-    // Spill to overflow vector.
-    moved_inline.push_back(s1);
-    moved_inline.push_back(s2);
-    ASSERT_EQ(moved_inline.size(), 3u);
-    EXPECT_EQ(moved_inline.at(0), s0);
-    EXPECT_EQ(moved_inline.at(1), s1);
-    EXPECT_EQ(moved_inline.at(2), s2);
-    EXPECT_EQ(moved_inline.front(), s0);
-    EXPECT_EQ(moved_inline.back(), s2);
-
-    // Move while in overflow.
-    Transport::TransferTask::SmallSliceList moved_overflow;
-    moved_overflow = std::move(moved_inline);
-    EXPECT_TRUE(moved_inline.empty());
-    ASSERT_EQ(moved_overflow.size(), 3u);
-    EXPECT_EQ(moved_overflow[2], s2);
-
-    // Clear and reuse inline slot cleanly.
-    moved_overflow.clear();
-    EXPECT_TRUE(moved_overflow.empty());
-    moved_overflow.push_back(s1);
-    ASSERT_EQ(moved_overflow.size(), 1u);
-    EXPECT_EQ(moved_overflow[0], s1);
-}
-
-TEST(ThreadLocalSliceCacheTest, GrowsFifoBeyondInitialCapacity) {
-    Transport::ThreadLocalSliceCache cache;
+TEST(RdmaSlicePoolTest, GrowsFifoBeyondInitialCapacity) {
+    RdmaSlicePool cache;
     // Advance tail_ > 0 first so growth exercises the ring wrap-around path.
     constexpr size_t kPrime = 1000;
     std::vector<Transport::Slice *> primed;
@@ -841,8 +792,7 @@ TEST(ThreadLocalSliceCacheTest, GrowsFifoBeyondInitialCapacity) {
     }
     for (auto *s : primed) cache.deallocate(s);
 
-    constexpr size_t kExtra =
-        Transport::ThreadLocalSliceCache::kInitialSliceCapacity + 512;
+    constexpr size_t kExtra = RdmaSlicePool::kInitialCapacity + 512;
     std::vector<Transport::Slice *> extra;
     extra.reserve(kExtra);
     for (size_t i = 0; i < kExtra; ++i) extra.push_back(cache.allocate());
@@ -859,6 +809,28 @@ TEST(ThreadLocalSliceCacheTest, GrowsFifoBeyondInitialCapacity) {
         reused.push_back(s);
     }
     for (auto *s : reused) cache.deallocate(s);
+
+    // Slice-list vector buffer recycling preserves backing storage for small
+    // capacities and drops oversized vectors instead of hoarding memory.
+    std::vector<Transport::Slice *> small_vec;
+    small_vec.push_back(nullptr);
+    auto *small_buf = small_vec.data();
+    cache.recycleSliceList(small_vec);
+    EXPECT_TRUE(small_vec.empty());
+    EXPECT_EQ(small_vec.capacity(), 0u);
+
+    std::vector<Transport::Slice *> reused_vec;
+    cache.acquireSliceList(reused_vec);
+    EXPECT_TRUE(reused_vec.empty());
+    EXPECT_GE(reused_vec.capacity(), 1u);
+    EXPECT_EQ(reused_vec.data(), small_buf);
+
+    std::vector<Transport::Slice *> big_vec;
+    big_vec.reserve(RdmaSlicePool::kMaxCachedVecCapacity + 8);
+    cache.recycleSliceList(big_vec);
+    std::vector<Transport::Slice *> probe_vec;
+    cache.acquireSliceList(probe_vec);
+    EXPECT_EQ(probe_vec.capacity(), 0u);
 }
 
 TEST_F(SubmitTransferTaskTest, ZeroLengthTaskSealsAndPublishesCompletion) {

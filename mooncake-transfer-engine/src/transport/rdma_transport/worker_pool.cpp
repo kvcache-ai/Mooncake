@@ -1783,10 +1783,10 @@ void WorkerPool::processCompletions(int thread_id, const ibv_wc *wc_arr,
                 __atomic_store_n(&t->transferred_bytes, slice->length,
                                  __ATOMIC_RELAXED);
                 __atomic_store_n(&t->success_slice_count, 1, __ATOMIC_RELEASE);
+                __atomic_store_n(&t->completion_published, true,
+                                 __ATOMIC_RELEASE);
                 __atomic_store_n(&t->completion_state,
                                  Transport::Slice::kCompletionSealBit | 1,
-                                 __ATOMIC_RELEASE);
-                __atomic_store_n(&t->completion_published, true,
                                  __ATOMIC_RELEASE);
                 ++batch_completed;
                 continue;
