@@ -216,3 +216,133 @@ def test_recommended_scratch_reads_max_manifest_in_one_body_request():
             [[[1]], [[len(prefix)]]],
         ]
     assert pool == b"x"
+
+
+def target_geometry(width, n, stride=None):
+    return ObjectGeometry(
+        (4,),
+        width,
+        (n,),
+        (ByteSlice((0,), (4,), 0, (width if stride is None else stride,)),),
+    )
+
+
+@pytest.mark.parametrize(
+    "mode", ["compact", "no_numpy", "small_scratch", "address_only"]
+)
+def test_coalesced_reads_verify_each_page_before_scattering(mode, monkeypatch):
+    from mooncake.reshard.kv_cache._store import coalesced_read
+
+    if mode == "no_numpy":
+        monkeypatch.setattr(coalesced_read, "find_spec", lambda _: None)
+    import numpy as np
+
+    shape = (32, 8, 16)
+    page = np.arange(4096, dtype=np.uint16).astype(np.uint8).reshape(shape)
+    source = ObjectGeometry(
+        shape, 1, (page.nbytes,), (ByteSlice((0, 0, 0), shape, 0, page.strides),)
+    )
+    header = encode_gather_object_header(source)
+    target_strides = (16, 32 * 16, 1)
+    memory = np.full((3, 8, 32, 16), 211, dtype=np.uint8)
+    target = StoreReadTarget(
+        ObjectGeometry(
+            shape,
+            1,
+            (memory.nbytes,),
+            (ByteSlice((0, 0, 0), shape, 0, target_strides),),
+        ),
+        memory.ctypes.data,
+        host_buffer=None if mode == "address_only" else memoryview(memory),
+    )
+    keys = ["a", "b", "c"]
+    store = Store({key: header + (page + i).tobytes() for i, key in enumerate(keys)})
+    reader = GatherPageReader(
+        store, target, bytearray(4096 if mode == "small_scratch" else 64 << 10)
+    )
+    order = [2, 0, 1]
+    addresses = [memory[i].ctypes.data for i in order]
+    assert (
+        reader.batch_get_into(keys, addresses, [page.nbytes] * 3) == [page.nbytes] * 3
+    )
+    plan = next(iter(reader._plans.values()))
+    if mode != "compact":
+        assert plan.coalesced_read is None
+    else:
+        assert plan.coalesced_read is not None and len(plan.coalesced_read.src) == 1
+    for i, slot in enumerate(order):
+        np.testing.assert_array_equal(memory[slot], (page + i).transpose(1, 0, 2))
+    memory.fill(211)
+    store.objects["b"] = store.objects["b"][:-1]
+    assert reader.batch_get_into(keys, addresses, [page.nbytes] * 3) == [
+        page.nbytes,
+        -1,
+        -1,
+    ]
+    if mode == "compact":
+        assert np.all(memory[order[1:]] == 211)
+
+
+def test_host_buffer_must_match_the_registration():
+    data = bytearray(32)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(data))
+    geom = target_geometry(1, 16)
+    for view in (
+        memoryview(bytes(data)),
+        memoryview(data)[::2],
+        memoryview(data)[:8],
+        memoryview(data)[1:],
+    ):
+        with pytest.raises(ValueError, match="host_buffer"):
+            StoreReadTarget(geom, ptr, host_buffer=view)
+    source = memoryview(data)
+    target = StoreReadTarget(geom, ptr, host_buffer=source)
+    source.release()
+    assert target.host_buffer is not None
+    target.host_buffer[0] = 31
+    assert data[0] == 31
+
+
+@pytest.mark.parametrize("rank", [30, 31, 32])
+def test_high_rank_gather_into_strided_host_slots(rank):
+    np = pytest.importorskip("numpy")
+    shape = (2,) * 6 + (1,) * (rank - 6)
+    origin = (0,) * rank
+    strides = (64, 32, 16, 8, 4, 2) + (2,) * (rank - 6)
+    width, payload_size, slot_size = 2, 128, 256
+    source = ObjectGeometry(
+        shape, width, (payload_size,), (ByteSlice(origin, shape, 0, strides),)
+    )
+    header = encode_gather_object_header(source)
+    payloads = [bytes(range(payload_size)), bytes(reversed(range(payload_size)))]
+    keys = ["first", "second"]
+    store = Store(
+        {key: header + data for key, data in zip(keys, payloads, strict=True)}
+    )
+    memory = bytearray([211]) * (3 * slot_size)
+    expected = memory.copy()
+    dest_strides = tuple(2 * step for step in strides)
+    geometry = ObjectGeometry(
+        shape, width, (len(memory),), (ByteSlice(origin, shape, 0, dest_strides),)
+    )
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(memory))
+    target = StoreReadTarget(geometry, ptr, host_buffer=memoryview(memory))
+    reader = GatherPageReader(store, target, bytearray(4096))
+    offsets = [2 * slot_size, 0]
+    for base, data in zip(offsets, payloads, strict=True):
+        for i in range(0, payload_size, width):
+            expected[base + 2 * i : base + 2 * i + width] = data[i : i + width]
+
+    assert (
+        reader.batch_get_into(
+            keys, [target.address + base for base in offsets], [slot_size] * 2
+        )
+        == [payload_size] * 2
+    )
+    assert memory == expected
+    plan = next(iter(reader._plans.values()))
+    assert len(plan.src) == 64
+    if rank <= 30 or int(np.__version__.split(".")[0]) >= 2:
+        assert plan.coalesced_read is not None and len(plan.coalesced_read.src) == 1
+    else:
+        assert plan.coalesced_read is None

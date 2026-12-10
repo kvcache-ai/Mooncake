@@ -6,12 +6,13 @@ import ctypes
 import hashlib
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import pairwise
 from threading import Lock
 from typing import NamedTuple, Protocol
 
+from .coalesced_read import CoalescedReadPlan
 from .manifest import ObjectGeometry, disjoint, integer
 from .planner import plan_byte_ranges
 from .serde import (
@@ -31,6 +32,7 @@ class StoreReadTarget:
 
     geometry: ObjectGeometry
     address: int
+    host_buffer: memoryview | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         integer(self.address, "registered address", 1)
@@ -39,6 +41,16 @@ class StoreReadTarget:
                 "batch_get_into requires one registered destination extent"
             )
         integer(self.address + self.geometry.part_sizes[0], "registered end")
+        if self.host_buffer is not None:
+            view = self.host_buffer
+            if view.readonly or not view.c_contiguous or view.nbytes < self.nbytes:
+                raise ValueError(
+                    "host_buffer must be writable and cover the registered extent"
+                )
+            view = view.cast("B")[: self.nbytes]
+            if ctypes.addressof(ctypes.c_char.from_buffer(view)) != self.address:
+                raise ValueError("host_buffer does not start at the bound address")
+            object.__setattr__(self, "host_buffer", view)
 
     @cached_property
     def spans(self) -> tuple[tuple[int, int], ...]:
@@ -68,6 +80,13 @@ class _Plan(NamedTuple):
     dst: list[int]
     lengths: list[int]
     useful: int
+    coalesced_read: CoalescedReadPlan | None = None
+
+    @property
+    def cached_range_count(self) -> int:
+        return len(self.src) + (
+            len(self.coalesced_read.src) if self.coalesced_read is not None else 0
+        )
 
 
 class GatherPageReader:
@@ -150,11 +169,20 @@ class GatherPageReader:
         self, target: StoreReadTarget, manifest: ObjectGeometry, header_bytes: int
     ) -> _Plan:
         ranges = plan_byte_ranges(manifest, target.geometry)
+        coalesced_read = None
+        if (
+            target.host_buffer is not None
+            and target.geometry.useful_bytes + _PREFIX.size <= len(self._scratch)
+        ):
+            coalesced_read = CoalescedReadPlan.build(
+                manifest, target.geometry, header_bytes, ranges
+            )
         return _Plan(
             [header_bytes + r.source_offset for r in ranges],
             [r.target_offset for r in ranges],
             [r.nbytes for r in ranges],
             target.geometry.useful_bytes,
+            coalesced_read,
         )
 
     def batch_get_into(
@@ -210,7 +238,7 @@ class GatherPageReader:
                 )
                 selected = self._resolve_plans(entry, batch, snapshot)
                 completed = self._copy_pages(
-                    entry.address,
+                    entry,
                     batch,
                     offsets[start : start + len(selected)],
                     selected,
@@ -256,12 +284,12 @@ class GatherPageReader:
                 plan = self._plan(
                     entry, manifest, _payload_start(_PREFIX.unpack(prefix)[1])
                 )
-                if len(plan.src) <= 100_000:
+                if plan.cached_range_count <= 100_000:
                     self._plans[cache_key] = plan
-                    self._cached_ranges += len(plan.src)
+                    self._cached_ranges += plan.cached_range_count
                     while self._cached_ranges > 100_000 or len(self._plans) > 64:
                         _, removed = self._plans.popitem(last=False)
-                        self._cached_ranges -= len(removed.src)
+                        self._cached_ranges -= removed.cached_range_count
             else:
                 self._plans.move_to_end(cache_key)
             selected.append((prefix, plan))
@@ -269,13 +297,22 @@ class GatherPageReader:
 
     def _copy_pages(
         self,
-        address: int,
+        target: StoreReadTarget,
         keys: list[str],
         offsets: list[int],
         selected: list[tuple[bytes, _Plan]],
         snapshot: object,
     ) -> list[int]:
         """Read a whole page and its layout proof in the same snapshot call."""
+        address = target.address
+        if (
+            selected
+            and selected[0][1].coalesced_read is not None
+            and all(plan is selected[0][1] for _, plan in selected)
+        ):
+            done = self._read_coalesced_pages(target, keys, offsets, selected, snapshot)
+            if done is not None:
+                return done
         result: list[int] = []
         pos = 0
         while pos < len(selected):
@@ -320,4 +357,62 @@ class GatherPageReader:
                     return result
                 result.append(pl.useful)
             pos = stop
+        return result
+
+    def _read_coalesced_pages(
+        self,
+        target: StoreReadTarget,
+        keys: list[str],
+        offsets: list[int],
+        selected: list[tuple[bytes, _Plan]],
+        snapshot: object,
+    ) -> list[int] | None:
+        tag, plan = selected[0]
+        coalesced_read = plan.coalesced_read
+        assert coalesced_read is not None and target.host_buffer is not None
+        pitch = plan.useful
+        limit = min(
+            len(selected),
+            len(self._scratch) // (pitch + _PREFIX.size),
+            self._max_batch_ops // (len(coalesced_read.src) + 1),
+            self._max_batch_bytes // (pitch + _PREFIX.size),
+        )
+        if not limit:
+            return None
+        base = limit * _PREFIX.size
+        result: list[int] = []
+        for start in range(0, len(selected), limit):
+            names = keys[start : min(start + limit, len(selected))]
+            n = len(names)
+            dst = [[base + j * pitch + v for v in coalesced_read.dst] for j in range(n)]
+            got = self._store.get_into_ranges_from_snapshot(
+                snapshot,
+                [self._address, self._address],
+                [names, names],
+                [dst, [[j * _PREFIX.size] for j in range(n)]],
+                [[coalesced_read.src] * n, [[0]] * n],
+                [[coalesced_read.lengths] * n, [[_PREFIX.size]] * n],
+            )
+            if len(got) != 2 or any(len(v) != n for v in got):
+                raise ValueError("invalid payload result shape")
+            good = 0
+            for j in range(n):
+                if (
+                    got[0][j] != coalesced_read.lengths
+                    or got[1][j] != [_PREFIX.size]
+                    or bytes(self._scratch[j * _PREFIX.size : (j + 1) * _PREFIX.size])
+                    != tag
+                ):
+                    break
+                good += 1
+            coalesced_read.scatter(
+                self._scratch,
+                base,
+                pitch,
+                offsets[start : start + good],
+                target.host_buffer,
+            )
+            result.extend([pitch] * good)
+            if good != n:
+                break
         return result

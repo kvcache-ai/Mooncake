@@ -611,6 +611,14 @@ suffix. `GatherPageReader` understands the serialized page format. The Store
 mechanism in `mooncake-store/include/gather_read.h` operates below the range API
 and can optimize the physical transfer independently.
 
+A CPU-backed destination can opt into local copies with
+`StoreReadTarget(geometry, ptr, host_buffer=memoryview(buffer))`. This writable
+contiguous view must start at `ptr` and cover the registration. For a heavily
+fragmented mapping the reader can fetch the exact source intervals into its
+registered scratch, verify the page, and copy to the destination strides using
+NumPy. Address-only bindings, small scratch buffers, and environments without
+NumPy use the ordinary direct read path.
+
 ### Migration from PR #4762
 
 This is a breaking change for the Store-specific exports from
