@@ -11999,8 +11999,7 @@ MasterService::AppendOpLogVisibleBeforeDurable(OpType type,
     return ha_journal_.Append(std::move(entry), nullptr);
 }
 
-tl::expected<uint64_t, ErrorCode>
-MasterService::AppendOpLogWithDurableFinalize(
+tl::expected<uint64_t, ErrorCode> MasterService::AppendOpLogWithDurableFinalize(
     OpType type, const std::string& tenant_id, const std::string& key,
     const std::string& payload, DurableFinalizeCallback callback) {
     OpLogEntry entry;
