@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <stop_token>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -33,7 +34,6 @@
 #include "background_worker.h"
 #include "client_liveness.h"
 #include "client_offboarding.h"
-#include "client_session_event.h"
 #include "client_session_registry.h"
 #include "count_min_sketch.h"
 #include "deadline_scheduler.h"
@@ -1248,7 +1248,7 @@ class MasterService {
     // metadata is swept.
     tl::expected<void, ErrorCode> ClearStaleHandles(
         const std::function<bool(const Replica&)>& is_stale);
-    void OnClientSessionChanged(const ClientSessionEvent& event);
+    void ConsumeRetiredSessions(std::stop_token stop);
     bool ProcessClientOffboardingJob(ClientOffboardingJob& job);
     // We need to clean up finished tasks periodically to avoid memory leak
     // And also we can add some task ttl mechanism in the future
@@ -2641,6 +2641,9 @@ class MasterService {
     std::vector<Replica::Descriptor> BuildRemainingReplicaDescriptors(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& should_remove) const;
+
+    // Join before tearing down the members used by retirement delivery.
+    std::jthread retired_session_consumer_;
 };
 
 }  // namespace mooncake

@@ -1109,14 +1109,13 @@ MasterService::MasterService(const MasterServiceConfig& config)
         }
     }
 
-    CHECK(client_sessions_.AddListener([this](const ClientSessionEvent& event) {
-        OnClientSessionChanged(event);
-    }));
     // Start these owned lifecycles before any raw std::thread so a startup
     // failure can unwind the constructor normally instead of encountering
     // joinable thread destructors. Cleanup must be able to accept work before
     // expiry can retire a session.
     client_offboarding_worker_.Start();
+    retired_session_consumer_ = std::jthread(
+        [this](std::stop_token stop) { ConsumeRetiredSessions(stop); });
     client_sessions_.Start();
     VLOG(1) << "action=start_client_session_plane";
     if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
@@ -1305,9 +1304,8 @@ MasterService::~MasterService() {
     if (memory_eviction_) {
         memory_eviction_->coordinator.Stop();
     }
-    // Stop publishing transitions and deliver what is already queued, while
-    // the offboarding worker can still accept the resulting jobs and the
-    // members the listener touches are still alive.
+    // Close publication after the final expiry pass. The consumer can
+    // continue scheduling retirements while journal waiters are released.
     client_sessions_.Stop();
 
     task_cleanup_running_ = false;
@@ -1359,6 +1357,7 @@ MasterService::~MasterService() {
     }
     dynamic_replication_.Stop();
 
+    retired_session_consumer_.join();
     client_offboarding_worker_.Stop();
 
     // Segments still mounted here never went through CommitUnmountSegment;
@@ -2822,25 +2821,33 @@ void MasterService::CleanupExpiredSoftPins(
     }
 }
 
-void MasterService::OnClientSessionChanged(const ClientSessionEvent& event) {
-    if (event.current != ClientLivenessState::OFFLINE) {
-        return;
+void MasterService::ConsumeRetiredSessions(std::stop_token stop) {
+    using Registry = ClientSessionRegistry;
+    while (!stop.stop_requested()) {
+        const auto result = client_sessions_.WaitForExpiredUntil(
+            Registry::Clock::time_point::max(), stop);
+        if (result != Registry::WaitResult::Ready) {
+            return;
+        }
+        auto retired = client_sessions_.PopExpired();
+        if (!retired) {
+            continue;
+        }
+        LOG(INFO) << "client_id=" << retired->client_id
+                  << ", action=client_session_transition, previous="
+                  << toString(ClientLivenessState::SUSPECTED)
+                  << ", current=" << toString(ClientLivenessState::OFFLINE);
+        // Cancel deadlines before terminal cleanup prepares the same segments.
+        graceful_unmount_scheduler_.RemoveIf(
+            [&retired](const GracefulUnmountDeadlineRecord& pending) {
+                return pending.client_id == retired->client_id;
+            });
+        // Only fenced removal by the job lifts the OFFLINE barrier.
+        ClientOffboardingJob job;
+        job.client_id = retired->client_id;
+        job.retired_session = std::move(retired->incarnation);
+        client_offboarding_worker_.Schedule(std::move(job));
     }
-    const auto& client_id = event.client_id;
-    // The registry has already dropped its own state for this incarnation.
-    // Cancel graceful-unmount deadlines before terminal cleanup prepares the
-    // same segments. Everything that needs the snapshot or segment locks is
-    // the job's, so a long remount cannot stall event delivery.
-    graceful_unmount_scheduler_.RemoveIf(
-        [&client_id](const GracefulUnmountDeadlineRecord& pending) {
-            return pending.client_id == client_id;
-        });
-    // Only the job's completion removes the OFFLINE session and lifts the
-    // snapshot barrier.
-    ClientOffboardingJob job;
-    job.client_id = client_id;
-    job.retired_session = event.session;
-    client_offboarding_worker_.Schedule(std::move(job));
 }
 
 void MasterService::ClearInvalidHandles() {

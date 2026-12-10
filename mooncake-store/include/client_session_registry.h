@@ -6,10 +6,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -17,10 +19,14 @@
 #include <vector>
 
 #include "client_liveness.h"
-#include "client_session_event_dispatcher.h"
 #include "types.h"
 
 namespace mooncake {
+
+struct RetiredSession {
+    UUID client_id;
+    ClientSessionSharedPtr incarnation;
+};
 
 namespace test {
 class ClientSessionRegistryTestPeer;
@@ -32,9 +38,7 @@ class ClientSessionRegistryTestPeer;
 // that stop heartbeating. It is the only mutator of the liveness records it
 // hands out as read-only identities, so every transition is one it caused
 // itself, and it owns what follows from one: its gauges, its own state for a
-// terminal incarnation, and delivery to listeners. Listeners run on the owned
-// delivery thread, outside every registry lock, so a listener may take
-// segment, metadata or snapshot locks and may reenter the registry.
+// terminal incarnation, and retirement delivery to a pull consumer.
 class ClientSessionRegistry {
    private:
     enum class RegistrationKind { Register, Remount };
@@ -118,27 +122,23 @@ class ClientSessionRegistry {
     // cleanup has not converged. OFFLINE is itself the barrier: whoever can
     // observe it can also observe this, with no separate reservation.
     bool HasRetiredSession() const;
-    // Drops every session. Only allowed once monitoring and event delivery
-    // are stopped.
+    // Drops every session and queued retirement after expiry and delivery stop.
     void Reset();
 
-    // Register before the first Start; a listener added later is rejected.
-    // Listeners run serially, in registration order, on the delivery thread,
-    // and must not throw. Their owners must outlive Stop. OFFLINE is delivered
-    // once per incarnation, after the registry dropped its own readiness and
-    // host state for it. A recovery and a suspicion of one session come from
-    // different threads and may be delivered out of order; read
-    // event.session for the state that holds now.
-    [[nodiscard]] bool AddListener(
-        ClientSessionEventDispatcher::Listener listener);
+    enum class WaitResult { Ready, Closed, TimedOut };
 
-    // Enable expiry and delivery. Stop tears them down in the order that
-    // preserves side effects: expiry stops publishing first, then queued
-    // transitions are delivered and the delivery thread joins. Stop rejects
-    // later transitions until Start, and is idempotent. Do not call Stop from
-    // a listener. The destructor stops too, but that is too late for listeners
-    // that reach state destroyed before this registry: those owners must call
-    // Stop themselves, before that state goes away.
+    // Returns one retirement, even after Stop, or empty when drained.
+    // The popped incarnation stays registered until fenced Remove. Removing
+    // an incarnation also unlinks its entry if it is still queued.
+    [[nodiscard]] std::optional<RetiredSession> PopExpired();
+
+    // Ready takes precedence over Closed while any retirement remains.
+    // An interrupted wait also returns TimedOut if no entry is ready.
+    [[nodiscard]] WaitResult WaitForExpiredUntil(Clock::time_point deadline,
+                                                 std::stop_token stop = {});
+
+    // Stop joins expiry before closing publication and waking consumers.
+    // Start reopens publication. Lifecycle calls must be serialized.
     void Start();
     void Stop();
 
@@ -299,14 +299,8 @@ class ClientSessionRegistry {
 
     // Ping at an explicit time.
     ClientStatus Observe(const UUID& client_id, Clock::time_point now);
-    bool ObserveSlot(const UUID& client_id, const Slot& slot,
-                     Clock::time_point now);
-    // Gauges for a transition this registry just caused. The
-    // caller excludes EraseSlot, through the slot's exclusive operation or the
-    // registry lock, so a removed session is counted in exactly one state.
-    void PublishTransition(const UUID& client_id, const Slot& slot,
-                           ClientLivenessState previous,
-                           ClientLivenessState current);
+    ClientLivenessObservation ObserveSlot(const Slot& slot,
+                                          Clock::time_point now);
     // One deterministic expiry pass. Applies the TTLs to every session,
     // excluding its operations for the evaluation. A busy session is retried
     // on the next pass; a persistently busy slot closes its admission gate
@@ -322,7 +316,11 @@ class ClientSessionRegistry {
     mutable std::shared_mutex lifecycle_mutex_;
     mutable std::shared_mutex mutex_;
     Slots slots_;
-    ClientSessionEventDispatcher events_;
+    // Protects the retirement queue and its publication state.
+    std::mutex retirement_mutex_;
+    std::condition_variable_any retirement_cv_;
+    std::list<RetiredSession> retired_;
+    bool retirement_closed_{false};
 
     const Clock::duration active_ttl_;
     const Clock::duration suspicion_ttl_;
@@ -398,6 +396,7 @@ class ClientSessionRegistry::Registration {
     Slot slot_;
     ExclusiveOperation operation_;
     bool provisional_{false};
+    bool recovered_{false};
     bool committed_{false};
 };
 
