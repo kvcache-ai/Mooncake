@@ -426,6 +426,7 @@ int TransferExecutorBase::initEngines() {
     auto& endpoints = local_segment_desc->rank_info.endpoints;
     local_engine_physical_ids_.clear();
     local_segment_desc->rank_info.endpoint_physical_ids.clear();
+    const bool isolate_init_thread = endpoints.size() > 1;
     for (size_t idx = 0; idx < endpoints.size(); ++idx) {
         if (idx >= local_engine_contexts_.size() ||
             idx >= params_.local_engine_device_ids.size()) {
@@ -437,7 +438,6 @@ int TransferExecutorBase::initEngines() {
                        << params_.local_engine_device_ids.size();
             return -1;
         }
-        CHECK_ACL(aclrtSetCurrentContext(local_engine_contexts_[idx]));
         int32_t physical_id = -1;
         if (aclrtGetPhyDevIdByLogicDevId(params_.local_engine_device_ids[idx],
                                          &physical_id) != ACL_ERROR_NONE) {
@@ -448,48 +448,77 @@ int TransferExecutorBase::initEngines() {
         local_engine_physical_ids_.push_back(physical_id);
         local_segment_desc->rank_info.endpoint_physical_ids.push_back(
             physical_id);
-        std::vector<uint16_t> excluded_ports;
-        for (int attempt = 0; attempt < kMaxAdxlInitAttempts; ++attempt) {
-            if (attempt > 0) {
-                // The probe and ADXL's listener bind are separate operations.
-                // Retry with a fresh candidate if another initializer won that
-                // race after the probe released the port.
-                const auto port = FindAdxlListenPort(
-                    params_.base_port, params_.local_engine_device_ids[idx],
-                    excluded_ports);
-                if (port == 0) {
-                    LOG(ERROR) << "Find available port failed for device: "
-                               << params_.local_engine_device_ids[idx];
-                    return -1;
-                }
-                endpoints[idx] = GenAdxlEngineName(
-                    local_segment_desc->rank_info.hostIp, port);
-            }
-            const auto& adxl_engine_name = endpoints[idx];
-            auto engine = std::make_shared<hixl::Hixl>();
-            if (!engine) {
-                return ERR_MEMORY;
-            }
-            auto status = engine->Initialize(adxl_engine_name.c_str(), options);
-            if (status == hixl::SUCCESS) {
-                params_.local_adxl_engine_names.push_back(adxl_engine_name);
-                adxl_engines_.emplace_back(std::move(engine));
-                LOG(INFO) << "Success to initialize adxl engine:"
-                          << adxl_engine_name << ", pid:" << getpid();
-                break;
-            }
-            const auto parsed_name = parseHostNameWithPort(adxl_engine_name);
-            excluded_ports.push_back(static_cast<uint16_t>(parsed_name.second));
-            if (attempt + 1 == kMaxAdxlInitAttempts) {
-                LOG(ERROR) << "Failed to initialize AdxlEngine after "
-                           << kMaxAdxlInitAttempts
-                           << " attempts, status: " << status
+        // In standalone multi-device mode, initialize each device's HIXL engine
+        // on a fresh thread so HCOMM's thread-local hrtGetDevice() cache (not
+        // refreshed for ENDPOINT_LOC_TYPE_HOST) binds to this device instead of
+        // staying pinned to device 0.
+        int init_ret = 0;
+        auto init_one_engine = [&]() {
+            if (aclrtSetCurrentContext(local_engine_contexts_[idx]) !=
+                ACL_ERROR_NONE) {
+                LOG(ERROR) << "aclrtSetCurrentContext failed for engine " << idx
                            << ", errmsg: " << aclGetRecentErrMsg();
-                return -1;
+                init_ret = -1;
+                return;
             }
-            LOG(WARNING) << "ADXL initialization failed for "
-                         << adxl_engine_name << ", status: " << status
-                         << "; retrying with a different listen port";
+            std::vector<uint16_t> excluded_ports;
+            for (int attempt = 0; attempt < kMaxAdxlInitAttempts; ++attempt) {
+                if (attempt > 0) {
+                    // The probe and ADXL's listener bind are separate
+                    // operations. Retry with a fresh candidate if another
+                    // initializer won that race after the probe released the
+                    // port.
+                    const auto port = FindAdxlListenPort(
+                        params_.base_port, params_.local_engine_device_ids[idx],
+                        excluded_ports);
+                    if (port == 0) {
+                        LOG(ERROR) << "Find available port failed for device: "
+                                   << params_.local_engine_device_ids[idx];
+                        init_ret = -1;
+                        return;
+                    }
+                    endpoints[idx] = GenAdxlEngineName(
+                        local_segment_desc->rank_info.hostIp, port);
+                }
+                const auto& adxl_engine_name = endpoints[idx];
+                auto engine = std::make_shared<hixl::Hixl>();
+                if (!engine) {
+                    init_ret = ERR_MEMORY;
+                    return;
+                }
+                auto status =
+                    engine->Initialize(adxl_engine_name.c_str(), options);
+                if (status == hixl::SUCCESS) {
+                    params_.local_adxl_engine_names.push_back(adxl_engine_name);
+                    adxl_engines_.emplace_back(std::move(engine));
+                    LOG(INFO) << "Success to initialize adxl engine:"
+                              << adxl_engine_name << ", pid:" << getpid();
+                    return;
+                }
+                const auto parsed_name =
+                    parseHostNameWithPort(adxl_engine_name);
+                excluded_ports.push_back(
+                    static_cast<uint16_t>(parsed_name.second));
+                if (attempt + 1 == kMaxAdxlInitAttempts) {
+                    LOG(ERROR) << "Failed to initialize AdxlEngine after "
+                               << kMaxAdxlInitAttempts
+                               << " attempts, status: " << status
+                               << ", errmsg: " << aclGetRecentErrMsg();
+                    init_ret = -1;
+                    return;
+                }
+                LOG(WARNING) << "ADXL initialization failed for "
+                             << adxl_engine_name << ", status: " << status
+                             << "; retrying with a different listen port";
+            }
+        };
+        if (isolate_init_thread) {
+            std::thread(init_one_engine).join();
+        } else {
+            init_one_engine();
+        }
+        if (init_ret != 0) {
+            return init_ret;
         }
     }
     return 0;

@@ -334,6 +334,7 @@ Status AscendDirectTransport::initEngines() {
 
     const auto host_ip = HostIpFromSegmentName(local_segment_name_);
     const size_t local_engine_count = devices.size();
+    const bool isolate_init_thread = devices.size() > 1;
     for (const auto& [device_id, context] : devices) {
         std::vector<uint16_t> excluded_ports;
         std::unique_ptr<HixlEngine> engine;
@@ -355,7 +356,19 @@ Status AscendDirectTransport::initEngines() {
             } else {
                 LOG(INFO) << "HIXL engine " << name;
             }
-            auto status = engine->initialize(name, context, device_id, init);
+            // In standalone multi-device mode, initialize each device's HIXL
+            // engine on a fresh thread so HCOMM's thread-local hrtGetDevice()
+            // cache (not refreshed for ENDPOINT_LOC_TYPE_HOST) binds to this
+            // device instead of staying pinned to device 0.
+            Status status = Status::OK();
+            auto init_engine = [&]() {
+                status = engine->initialize(name, context, device_id, init);
+            };
+            if (isolate_init_thread) {
+                std::thread(init_engine).join();
+            } else {
+                init_engine();
+            }
             if (status.ok()) {
                 break;
             }
