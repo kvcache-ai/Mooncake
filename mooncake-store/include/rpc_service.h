@@ -18,7 +18,6 @@
 #include "segment/mounted_region.h"
 #include "segment/status.h"
 #include "segment/usage.h"
-#include "gather_read_directory.h"
 
 namespace mooncake {
 
