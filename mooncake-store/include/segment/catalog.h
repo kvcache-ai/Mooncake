@@ -68,12 +68,13 @@ class RegionCatalog final {
                          ClientSessionSharedPtr session);
     void Clear();
 
-    const MountedRegion* FindPreferredByName(std::string_view name,
-                                             bool nof = false) const;
-    std::optional<UUID> FindOwnerClientId(std::string_view name,
-                                          bool nof = false) const;
-    const MountedRegion* FindByEndpoint(std::string_view endpoint,
-                                        bool nof = false) const;
+    const MountedRegion* FindPreferredByName(
+        std::string_view name, RegionMedia media = RegionMedia::MEMORY) const;
+    std::optional<UUID> FindOwnerClientId(
+        std::string_view name, RegionMedia media = RegionMedia::MEMORY) const;
+    const MountedRegion* FindByEndpoint(
+        std::string_view endpoint,
+        RegionMedia media = RegionMedia::MEMORY) const;
 
    private:
     Records records_;

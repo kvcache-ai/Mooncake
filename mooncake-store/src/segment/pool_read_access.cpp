@@ -83,21 +83,22 @@ bool SegmentPool::ReadAccess::IsDrainSourceFenced(std::string_view name) const {
 
 bool SegmentPool::ReadAccess::CanCopyWithinFabric(
     std::string_view source, std::string_view target) const {
-    const auto* src = catalog_.FindPreferredByName(source, /*nof=*/false);
-    const auto* tgt = catalog_.FindPreferredByName(target, /*nof=*/false);
+    const auto* src = catalog_.FindPreferredByName(source, RegionMedia::MEMORY);
+    const auto* tgt = catalog_.FindPreferredByName(target, RegionMedia::MEMORY);
     return src && tgt &&
            mooncake::CanCopyWithinFabric(src->segment, tgt->segment);
 }
 
 bool SegmentPool::ReadAccess::IsFabricEligible(std::string_view name,
                                                std::string_view domain) const {
-    const auto* mounted = catalog_.FindPreferredByName(name, /*nof=*/false);
+    const auto* mounted =
+        catalog_.FindPreferredByName(name, RegionMedia::MEMORY);
     return mounted && mooncake::IsFabricEligible(mounted->segment, domain);
 }
 
 bool SegmentPool::ReadAccess::HasSegmentByEndpoint(std::string_view endpoint,
-                                                   bool nof) const {
-    return catalog_.FindByEndpoint(endpoint, nof) != nullptr;
+                                                   RegionMedia media) const {
+    return catalog_.FindByEndpoint(endpoint, media) != nullptr;
 }
 
 std::vector<MountedNoFSegmentSnapshot>

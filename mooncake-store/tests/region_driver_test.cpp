@@ -269,5 +269,26 @@ TEST(RegionDriverTest, CxlDriverProvidesSharedAllocator) {
     EXPECT_NE(cxl_driver->GetSharedAllocator(), nullptr);
 }
 
+TEST(RegionDriverTest, RestoredBuffersBindSegmentLifetime) {
+    auto driver = CreateTestDriver(RegionKind::HOST_MEMORY);
+    ASSERT_NE(driver, nullptr);
+    const auto spec = MakeSpec(0x500000000ULL);
+    auto prepared = driver->PrepareOpen(spec, {{0, 4096}, {8192, 4096}});
+    ASSERT_TRUE(prepared.has_value());
+    auto buffers = prepared->TakeImportedBuffers();
+    ASSERT_EQ(buffers.size(), 2U);
+    for (const auto& buffer : buffers) {
+        ASSERT_NE(buffer, nullptr);
+        EXPECT_TRUE(buffer->isAllocatorValid());
+        EXPECT_TRUE(buffer->isAvailable());
+    }
+
+    prepared->resource().InvalidateLifetime();
+    for (const auto& buffer : buffers) {
+        EXPECT_FALSE(buffer->isAllocatorValid());
+        EXPECT_FALSE(buffer->isAvailable());
+    }
+}
+
 }  // namespace
 }  // namespace mooncake

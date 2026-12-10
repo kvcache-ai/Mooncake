@@ -1,7 +1,7 @@
 #include "placement/index.h"
-#include "segment/catalog.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <unordered_set>
 #include <memory_resource>
 #include <functional>
@@ -194,7 +194,8 @@ void PlacementIndex::VisitHostOrderedSegmentNames(
 
     const size_t key_hash = std::hash<std::string_view>{}(key);
     // The same name can occur on multiple hosts. Batch per-visit dedup storage.
-    std::pmr::monotonic_buffer_resource scratch;
+    alignas(std::max_align_t) std::byte stack_buf[512];
+    std::pmr::monotonic_buffer_resource scratch(stack_buf, sizeof(stack_buf));
     std::pmr::unordered_set<std::string_view> visited_names(&scratch);
     auto host = start;
     do {
@@ -206,11 +207,6 @@ void PlacementIndex::VisitHostOrderedSegmentNames(
         }
         if (++host == segments_by_host_.end()) host = segments_by_host_.begin();
     } while (host != start);
-}
-
-std::optional<UUID> ScopedPlacementReadAccess::GetOwnerClientId(
-    std::string_view segment_name) const {
-    return catalog_.FindOwnerClientId(segment_name);
 }
 
 }  // namespace mooncake

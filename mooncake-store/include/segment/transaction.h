@@ -71,8 +71,9 @@ class SegmentPool::WriteAccess::RegionUnmountTxn final {
     RegionUnmountTxn& operator=(const RegionUnmountTxn&) = delete;
 
     // Requires write access to the originating Pool; it may be reacquired
-    // after metadata cleanup. Each call consumes the transaction, including
-    // on failure; the moved-from transaction cannot be used again.
+    // after metadata cleanup. Commit consumes the transaction on terminal
+    // outcomes (`OK` or `SEGMENT_NOT_FOUND`) and leaves it retryable on
+    // non-terminal failures; Rollback always consumes the transaction.
     ErrorCode Commit(SegmentPool::WriteAccess& access,
                      bool retain_name_registration = false) &&;
     ErrorCode Rollback(SegmentPool::WriteAccess& access) &&;

@@ -48,11 +48,11 @@ bool RegionCatalog::SetOwnerSession(const UUID& segment_id,
 
 void RegionCatalog::Clear() { records_.clear(); }
 
-const MountedRegion* RegionCatalog::FindPreferredByName(std::string_view name,
-                                                        bool nof) const {
+const MountedRegion* RegionCatalog::FindPreferredByName(
+    std::string_view name, RegionMedia media) const {
     const MountedRegion* fallback = nullptr;
     for (const auto& mounted : RegionsByName(name)) {
-        if ((mounted.kind == RegionKind::NOF) != nof) {
+        if (!MatchesRegionMedia(mounted.kind, media)) {
             continue;
         }
         if (mounted.status == SegmentStatus::OK) {
@@ -66,20 +66,27 @@ const MountedRegion* RegionCatalog::FindPreferredByName(std::string_view name,
 }
 
 std::optional<UUID> RegionCatalog::FindOwnerClientId(std::string_view name,
-                                                     bool nof) const {
-    const auto* mounted = FindPreferredByName(name, nof);
+                                                     RegionMedia media) const {
+    const auto* mounted = FindPreferredByName(name, media);
     return mounted ? std::optional<UUID>(mounted->client_id) : std::nullopt;
 }
 
 const MountedRegion* RegionCatalog::FindByEndpoint(std::string_view endpoint,
-                                                   bool nof) const {
+                                                   RegionMedia media) const {
+    const MountedRegion* fallback = nullptr;
     for (const auto& mounted : records_) {
-        if ((mounted.kind == RegionKind::NOF) == nof &&
-            mounted.segment.te_endpoint == endpoint) {
+        if (!MatchesRegionMedia(mounted.kind, media) ||
+            mounted.segment.te_endpoint != endpoint) {
+            continue;
+        }
+        if (mounted.status == SegmentStatus::OK) {
             return &mounted;
         }
+        if (!fallback) {
+            fallback = &mounted;
+        }
     }
-    return nullptr;
+    return fallback;
 }
 
 }  // namespace mooncake

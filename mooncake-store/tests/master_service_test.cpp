@@ -6690,16 +6690,13 @@ TEST_F(MasterServiceTest,
     ASSERT_EQ(job.prepared_segments.size(), 1u);
     EXPECT_EQ(job.prepared_segments.front().segment_id, prepared_segment.id);
     EXPECT_FALSE(job.metadata_cleanup_accepted);
-    const auto retained_capacity =
-        job.prepared_segments.front().metrics_dec_capacity;
+    const auto retained_segment_id = job.prepared_segments.front().segment_id;
 
     // Its own prepared segment is still mounted, but must not be prepared, or
     // mistaken for another unmount's, a second time.
     ASSERT_FALSE(ProcessClientOffboardingForTest(service, job));
     ASSERT_EQ(job.prepared_segments.size(), 1u);
-    EXPECT_EQ(job.prepared_segments.front().segment_id, prepared_segment.id);
-    EXPECT_EQ(job.prepared_segments.front().metrics_dec_capacity,
-              retained_capacity);
+    EXPECT_EQ(job.prepared_segments.front().segment_id, retained_segment_id);
 
     ASSERT_EQ(ErrorCode::OK, CommitUnmountSegmentForTest(
                                  service, blocked_segment.id, client_id,

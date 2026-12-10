@@ -37,7 +37,7 @@ class SegmentPool::ReadAccess final {
                              std::string_view target) const;
     bool IsFabricEligible(std::string_view name, std::string_view domain) const;
     bool HasSegmentByEndpoint(std::string_view endpoint,
-                              bool nof = false) const;
+                              RegionMedia media = RegionMedia::MEMORY) const;
 
     std::vector<MountedNoFSegmentSnapshot> SnapshotNoFRegions() const;
     std::vector<NoFRegionOwner> GetNoFRegionOwners(std::string_view name) const;

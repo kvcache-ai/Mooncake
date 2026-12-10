@@ -115,10 +115,6 @@ class ReplicaAllocator final {
         ReplicaType replica_type = ReplicaType::MEMORY,
         std::span<const std::string> preferred_hca_names = {}) const;
 
-    static constexpr bool UsesHostAffinity() noexcept {
-        return std::same_as<Policy, LocalFirstPlacementPolicy>;
-    }
-
    private:
     Policy policy_;
 };
@@ -128,20 +124,5 @@ extern template class ReplicaAllocator<FreeRatioFirstPlacementPolicy>;
 extern template class ReplicaAllocator<SsdFreeRatioFirstPlacementPolicy>;
 extern template class ReplicaAllocator<LocalFirstPlacementPolicy>;
 extern template class ReplicaAllocator<PreferredOnlyPlacementPolicy>;
-
-inline RandomPlacementPolicy MakeNoFPlacementPolicy(
-    const SsdFreeRatioFirstPlacementPolicy&) {
-    return {};
-}
-
-inline RandomPlacementPolicy MakeNoFPlacementPolicy(
-    const PreferredOnlyPlacementPolicy&) {
-    return {};
-}
-
-template <ReplicaPlacementPolicy Policy>
-Policy MakeNoFPlacementPolicy(const Policy& memory_policy) {
-    return memory_policy;
-}
 
 }  // namespace mooncake

@@ -57,7 +57,7 @@ SegmentPool::ReadAccess SegmentPool::AcquireReadAccess() const {
 }
 
 ScopedPlacementReadAccess SegmentPool::AcquirePlacementAccess() const {
-    return ScopedPlacementReadAccess(placement_index_, catalog_, pool_mutex_);
+    return ScopedPlacementReadAccess(placement_index_, pool_mutex_);
 }
 
 tl::expected<Replica, ErrorCode> SegmentPool::AllocateInSegment(
@@ -80,7 +80,8 @@ StorageUsageSnapshot SegmentPool::GetMemoryUsageSnapshot() const {
     }
 
     for (const auto& mounted : catalog_.Regions()) {
-        if (!IsMemoryRegionKind(mounted.kind)) {
+        if (!IsMemoryRegionKind(mounted.kind) ||
+            mounted.status == SegmentStatus::UNMOUNTING) {
             continue;
         }
         const auto* resource = GetResource(mounted);
@@ -96,7 +97,8 @@ StorageUsageSnapshot SegmentPool::GetNoFUsageSnapshot() const {
     StorageUsageSnapshot snapshot;
     std::unordered_set<const BufferAllocatorBase*> counted;
     for (const auto& mounted : catalog_.Regions()) {
-        if (mounted.kind != RegionKind::NOF) {
+        if (mounted.kind != RegionKind::NOF ||
+            mounted.status == SegmentStatus::UNMOUNTING) {
             continue;
         }
         const auto* resource = GetResource(mounted);

@@ -302,6 +302,11 @@ tl::expected<PreparedRegionResource, ErrorCode> MemoryRegionDriver::PrepareOpen(
         }
         auto resource =
             MakeNativeResource(spec, std::move(restored->allocator));
+        for (const auto& buffer : restored->buffers) {
+            if (buffer) {
+                resource->candidate->BindBuffer(*buffer);
+            }
+        }
         return Stage(spec.id, std::move(resource),
                      std::move(restored->buffers));
     }
@@ -314,6 +319,11 @@ tl::expected<PreparedRegionResource, ErrorCode> MemoryRegionDriver::PrepareOpen(
         }
         auto resource =
             MakeNativeResource(spec, std::move(restored->allocator));
+        for (const auto& buffer : restored->buffers) {
+            if (buffer) {
+                resource->candidate->BindBuffer(*buffer);
+            }
+        }
         return Stage(spec.id, std::move(resource),
                      std::move(restored->buffers));
     }

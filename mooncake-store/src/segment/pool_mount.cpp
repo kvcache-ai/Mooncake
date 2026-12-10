@@ -84,9 +84,8 @@ ErrorCode SegmentPool::WriteAccess::ValidateNewMemorySegment(
     if (segment_pool_.fenced_drain_sources_.contains(segment.name)) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
-    const RegionKind incoming_kind = ClassifyRegion(segment);
     for (const auto& mounted : catalog_.RegionsByName(segment.name)) {
-        if (mounted.kind != incoming_kind) {
+        if (!IsMemoryRegionKind(mounted.kind)) {
             continue;
         }
         if (mounted.status == SegmentStatus::UNMOUNTING ||
@@ -219,8 +218,6 @@ SegmentPool::WriteAccess::PrepareWithLiveAllocations(
         return tl::make_unexpected(resource.error());
     }
     resource->resource().allocator()->SetLocality(effective_segment.locality);
-    resource->resource().allocator()->AttachUsageTracker(
-        segment_pool_.memory_usage_tracker_);
     MountedRegion mounted{std::move(effective_segment),
                           client_id,
                           existed ? existing->status : SegmentStatus::OK,
@@ -291,6 +288,7 @@ ErrorCode SegmentPool::WriteAccess::PublishMount(
     PreparedRegionResource& prepared,
     const std::weak_ptr<BufferAllocatorBase>& previous_allocator) noexcept {
     const auto* current = catalog_.Find(mounted.segment.id);
+    std::shared_ptr<BufferAllocatorBase> old_allocator;
     if (existed) {
         if (!current || current->client_id != mounted.client_id ||
             current->kind != mounted.kind ||
@@ -299,8 +297,9 @@ ErrorCode SegmentPool::WriteAccess::PublishMount(
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
         const auto* current_resource = segment_pool_.GetResource(*current);
-        if (!current_resource ||
-            current_resource->allocator() != previous_allocator.lock()) {
+        old_allocator =
+            current_resource ? current_resource->allocator() : nullptr;
+        if (!old_allocator || old_allocator != previous_allocator.lock()) {
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
     } else {
@@ -346,6 +345,9 @@ ErrorCode SegmentPool::WriteAccess::PublishMount(
         DCHECK(transitioned == ErrorCode::OK);
     }
 
+    if (existed && mounted.kind != RegionKind::CXL && old_allocator) {
+        old_allocator->DetachUsageTracker();
+    }
     new_resource.allocator()->AttachUsageTracker(
         IsMemoryRegionKind(mounted.kind) ? segment_pool_.memory_usage_tracker_
                                          : segment_pool_.nof_usage_tracker_);
@@ -523,7 +525,7 @@ ErrorCode SegmentPool::WriteAccess::MountNoFSegment(const NoFSegment& segment,
     // Treat the same transport endpoint as the same remote SSD namespace even
     // if a retry arrives with a different generated UUID.
     if (const auto* by_endpoint =
-            catalog_.FindByEndpoint(segment.te_endpoint, /*nof=*/true);
+            catalog_.FindByEndpoint(segment.te_endpoint, RegionMedia::NOF);
         by_endpoint != nullptr && by_endpoint->status == SegmentStatus::OK) {
         LOG(WARNING) << "NoF segment mount: segment_name=" << segment.name
                      << ", endpoint=" << segment.te_endpoint

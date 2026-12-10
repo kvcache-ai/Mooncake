@@ -898,6 +898,55 @@ TEST_F(BufferAllocatorTest, StorageUsageTrackerCrossThreadAccounting) {
     EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
 }
 
+TEST_F(BufferAllocatorTest,
+       StorageUsageTrackerDetachAndReattachUnderConcurrentDeallocations) {
+    auto tracker = std::make_shared<StorageUsageTracker>();
+    constexpr uintptr_t kBase = 0x300000000ULL;
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    constexpr size_t kAllocSize = 4096;
+    constexpr size_t kNumBuffers = 512;
+
+    {
+        auto allocator = std::make_shared<OffsetBufferAllocator>(
+            "detach-seg", kBase, kCapacity, "127.0.0.1:50051", "tcp");
+        allocator->AttachUsageTracker(tracker);
+        ASSERT_EQ(tracker->GetUsage().capacity_bytes, kCapacity);
+
+        std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
+        buffers.reserve(kNumBuffers);
+        for (size_t i = 0; i < kNumBuffers; ++i) {
+            auto buf = allocator->allocate(kAllocSize);
+            ASSERT_NE(buf, nullptr);
+            buffers.push_back(std::move(buf));
+        }
+        EXPECT_EQ(tracker->GetUsage().used_bytes, kNumBuffers * kAllocSize);
+
+        // Detach concurrently while buffers in the first half are released on
+        // another thread; neither side may lose or double-count deltas.
+        std::thread releaser([&]() {
+            for (size_t i = 0; i < kNumBuffers / 2; ++i) {
+                buffers[i].reset();
+            }
+        });
+        allocator->DetachUsageTracker();
+        releaser.join();
+
+        EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+        EXPECT_EQ(allocator->size(), (kNumBuffers / 2) * kAllocSize);
+
+        // Release remaining buffers while detached, then re-attach cleanly
+        // (simulating unmount rollback).
+        buffers.clear();
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+        allocator->AttachUsageTracker(tracker);
+        EXPECT_EQ(tracker->GetUsage().capacity_bytes, kCapacity);
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    }
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+}
+
 }  // namespace mooncake
 
 int main(int argc, char** argv) {

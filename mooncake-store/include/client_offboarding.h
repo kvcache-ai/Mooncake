@@ -27,7 +27,6 @@ struct PreparedSegmentOffboarding {
     UUID segment_id;
     std::string segment_name;
     std::string transport_endpoint;
-    size_t metrics_dec_capacity{0};
     std::optional<RegionUnmountTxn> unmount_txn;
 };
 

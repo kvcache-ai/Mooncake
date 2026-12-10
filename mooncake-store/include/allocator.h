@@ -277,25 +277,36 @@ class BufferAllocatorBase {
     virtual size_t getLargestFreeRegion() const = 0;
 
     /**
-     * Attach this allocator to a domain usage tracker exactly once, before it
-     * is published. Registration is immutable afterward and is released by
-     * RAII when the last shared_ptr to the allocator is dropped.
+     * Attach this allocator to a domain usage tracker (before publish, or to
+     * re-attach on unmount rollback). DetachUsageTracker removes the
+     * allocator's contribution while unmounting; both are thread-safe against
+     * concurrent allocate/deallocate.
      */
     void AttachUsageTracker(
         const std::shared_ptr<StorageUsageTracker>& usage_tracker);
+    void DetachUsageTracker() noexcept;
 
    protected:
     [[nodiscard]] size_t GetUsageBytes() const noexcept {
-        return cur_size_.load(std::memory_order_relaxed);
+        return static_cast<size_t>(
+            usage_state_.load(std::memory_order_relaxed) &
+            StorageUsageRegistration::kUsedBytesMask);
     }
     void RecordAllocation(size_t bytes) noexcept;
     void RecordDeallocation(size_t bytes) noexcept;
     void SetUsageBytesForRestore(size_t bytes) noexcept {
-        cur_size_.store(bytes, std::memory_order_relaxed);
+        uint64_t expected = usage_state_.load(std::memory_order_relaxed);
+        while (!usage_state_.compare_exchange_weak(
+            expected,
+            (expected & StorageUsageRegistration::kTrackerAttachedBit) |
+                (static_cast<uint64_t>(bytes) &
+                 StorageUsageRegistration::kUsedBytesMask),
+            std::memory_order_relaxed)) {
+        }
     }
 
    private:
-    std::atomic_size_t cur_size_{0};
+    std::atomic<uint64_t> usage_state_{0};
     std::unique_ptr<StorageUsageRegistration> usage_registration_;
     std::shared_ptr<const SegmentLocality> locality_;
     std::atomic<bool> has_locality_{false};

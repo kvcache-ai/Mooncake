@@ -162,15 +162,18 @@ struct FreeRatioRanker final {
 struct SsdFreeRatioRanker final {
     static constexpr bool kRanked = true;
 
-    const ScopedPlacementReadAccess& placement;
     const LocalSSDMetricsView& metrics;
 
     double Score(const PlacementIndex::Entry* entry) const {
-        auto owner = placement.GetOwnerClientId(entry->segment_name);
-        if (!owner) {
-            return 1.0;
+        for (const auto* candidate : entry->candidates) {
+            if (!candidate->IsServing()) {
+                continue;
+            }
+            if (const auto& session = candidate->owner_session()) {
+                return metrics.GetFreeRatio(session->ClientId()).value_or(1.0);
+            }
         }
-        return metrics.GetFreeRatio(*owner).value_or(1.0);
+        return 1.0;
     }
 };
 
@@ -471,6 +474,7 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRanker(
 
     if (!request.host_affinity.writer_host_id.empty() &&
         request.placement.fabric_domain.empty()) {
+        size_t try_count = 0;
         auto visit = [&](std::string_view name) {
             const auto* entry = index.Find(name, target_kind);
             if (!entry || scratch.preferred.Contains(entry) ||
@@ -479,10 +483,12 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRanker(
                                         request.placement.fabric_domain)) {
                 return false;
             }
-            return TryAddReplica(entry, requirements,
-                                 request.placement.preferred_hca_names, scratch,
-                                 result) &&
-                   result.size() == requirements.count;
+            ++try_count;
+            const bool added = TryAddReplica(
+                entry, requirements, request.placement.preferred_hca_names,
+                scratch, result);
+            return (added && result.size() == requirements.count) ||
+                   try_count >= kMaxRetryLimit;
         };
         index.VisitHostOrderedSegmentNames(request.host_affinity.writer_host_id,
                                            request.host_affinity.object_key,
@@ -664,9 +670,8 @@ ReplicaAllocator<Policy>::Allocate(ScopedPlacementReadAccess& placement,
                                    FreeRatioRanker{});
     } else if constexpr (std::same_as<Policy,
                                       SsdFreeRatioFirstPlacementPolicy>) {
-        return AllocateUsingRanker(
-            placement, request, diagnostics,
-            SsdFreeRatioRanker{placement, policy_.metrics});
+        return AllocateUsingRanker(placement, request, diagnostics,
+                                   SsdFreeRatioRanker{policy_.metrics});
     } else {
         return AllocateUsingRanker(placement, request, diagnostics,
                                    RandomRanker{});

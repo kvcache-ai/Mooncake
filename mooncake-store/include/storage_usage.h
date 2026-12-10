@@ -100,31 +100,48 @@ class StorageUsageTracker {
 /**
  * RAII registration of one allocator into a StorageUsageTracker.
  *
- * Attach once before the allocator is published. The registration stays
- * immutable for the allocator's lifetime and detaches from the destructor,
- * after in-flight allocate/deallocate calls have dropped their local
- * shared_ptr and the allocator can be destroyed.
+ * Keeps the attached bit in the high bit of the allocator's usage_state word so
+ * concurrent allocate/deallocate updates linearize cleanly with
+ * Detach()/Reattach() without locking. The registration stays valid until
+ * ~BufferAllocatorBase().
  */
 class StorageUsageRegistration {
    public:
+    static constexpr uint64_t kTrackerAttachedBit = uint64_t{1} << 63;
+    static constexpr uint64_t kUsedBytesMask = ~kTrackerAttachedBit;
+
     StorageUsageRegistration(std::shared_ptr<StorageUsageTracker> tracker,
-                             std::atomic_size_t& used_bytes,
+                             std::atomic<uint64_t>& usage_state,
                              size_t capacity_bytes) noexcept
         : tracker_(std::move(tracker)),
-          used_bytes_(used_bytes),
+          usage_state_(usage_state),
           capacity_bytes_(capacity_bytes) {
-        tracker_->AttachAllocator(used_bytes_.load(std::memory_order_relaxed),
-                                  capacity_bytes_);
+        Reattach();
     }
 
-    ~StorageUsageRegistration() {
-        tracker_->DetachAllocator(used_bytes_.load(std::memory_order_relaxed),
-                                  capacity_bytes_);
-    }
+    ~StorageUsageRegistration() { Detach(); }
 
     StorageUsageRegistration(const StorageUsageRegistration&) = delete;
     StorageUsageRegistration& operator=(const StorageUsageRegistration&) =
         delete;
+
+    void Reattach() noexcept {
+        const uint64_t prev = usage_state_.fetch_or(kTrackerAttachedBit,
+                                                    std::memory_order_acq_rel);
+        if ((prev & kTrackerAttachedBit) == 0) {
+            tracker_->AttachAllocator(
+                static_cast<size_t>(prev & kUsedBytesMask), capacity_bytes_);
+        }
+    }
+
+    void Detach() noexcept {
+        const uint64_t prev = usage_state_.fetch_and(~kTrackerAttachedBit,
+                                                     std::memory_order_acq_rel);
+        if ((prev & kTrackerAttachedBit) != 0) {
+            tracker_->DetachAllocator(
+                static_cast<size_t>(prev & kUsedBytesMask), capacity_bytes_);
+        }
+    }
 
     void AddUsedBytes(size_t bytes) noexcept { tracker_->AddUsedBytes(bytes); }
 
@@ -134,7 +151,7 @@ class StorageUsageRegistration {
 
    private:
     std::shared_ptr<StorageUsageTracker> tracker_;
-    std::atomic_size_t& used_bytes_;
+    std::atomic<uint64_t>& usage_state_;
     size_t capacity_bytes_;
 };
 

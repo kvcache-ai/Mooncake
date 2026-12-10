@@ -97,23 +97,37 @@ void SegmentLifetime::Invalidate() noexcept {
 
 void BufferAllocatorBase::AttachUsageTracker(
     const std::shared_ptr<StorageUsageTracker>& usage_tracker) {
-    if (!usage_tracker || usage_registration_) {
+    if (!usage_tracker) {
+        return;
+    }
+    if (usage_registration_) {
+        usage_registration_->Reattach();
         return;
     }
     usage_registration_ = std::make_unique<StorageUsageRegistration>(
-        usage_tracker, cur_size_, capacity());
+        usage_tracker, usage_state_, capacity());
+}
+
+void BufferAllocatorBase::DetachUsageTracker() noexcept {
+    if (usage_registration_) {
+        usage_registration_->Detach();
+    }
 }
 
 void BufferAllocatorBase::RecordAllocation(size_t bytes) noexcept {
-    cur_size_.fetch_add(bytes, std::memory_order_relaxed);
-    if (usage_registration_) {
+    const uint64_t prev =
+        usage_state_.fetch_add(bytes, std::memory_order_relaxed);
+    if ((prev & StorageUsageRegistration::kTrackerAttachedBit) != 0 &&
+        usage_registration_) {
         usage_registration_->AddUsedBytes(bytes);
     }
 }
 
 void BufferAllocatorBase::RecordDeallocation(size_t bytes) noexcept {
-    cur_size_.fetch_sub(bytes, std::memory_order_relaxed);
-    if (usage_registration_) {
+    const uint64_t prev =
+        usage_state_.fetch_sub(bytes, std::memory_order_relaxed);
+    if ((prev & StorageUsageRegistration::kTrackerAttachedBit) != 0 &&
+        usage_registration_) {
         usage_registration_->RemoveUsedBytes(bytes);
     }
 }

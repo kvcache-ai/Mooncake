@@ -451,37 +451,37 @@ TEST(SegmentPoolTest, LocalPlacementUsesMountedHostIdentity) {
 }
 
 TEST(SegmentPoolTest, SameNameKindsRemainIndependentAcrossUnmountRollback) {
-    SegmentPool pool(Drivers(true));
+    SegmentPool pool(Drivers(/*enable_cxl=*/false, /*enable_nof=*/true));
     const UUID client = generate_uuid();
     auto native = MakeSegment(0, "shared", "tcp", "host");
-    auto cxl = MakeSegment(1, "shared", "cxl", "host");
+    auto nof = MakeNoFSegment(0, "shared");
     {
         auto access = pool.AcquireWriteAccess();
         ASSERT_EQ(access.MountSegment(native, SessionFor(client)),
                   ErrorCode::OK);
-        ASSERT_EQ(access.MountSegment(cxl, SessionFor(client)), ErrorCode::OK);
+        ASSERT_EQ(access.MountNoFSegment(nof, client), ErrorCode::OK);
     }
     {
         auto native_replica = pool.AllocateInSegment(
             "shared", AllocationCandidateKind::NATIVE, 4096);
-        auto cxl_replica = pool.AllocateInSegment(
-            "shared", AllocationCandidateKind::CXL, 4096);
+        auto nof_replica = pool.AllocateInSegment(
+            "shared", AllocationCandidateKind::NOF, 4096, ReplicaType::NOF_SSD);
         ASSERT_TRUE(native_replica.has_value());
-        ASSERT_TRUE(cxl_replica.has_value());
+        ASSERT_TRUE(nof_replica.has_value());
         EXPECT_EQ(ReplicaEndpoint(*native_replica), native.te_endpoint);
-        EXPECT_EQ(ReplicaEndpoint(*cxl_replica), cxl.name);
+        EXPECT_EQ(ReplicaEndpoint(*nof_replica), nof.te_endpoint);
     }
     auto transaction = [&] {
         auto access = pool.AcquireWriteAccess();
-        return access.PrepareUnmount(cxl.id, client);
+        return access.PrepareUnmount(nof.id, client, RegionMedia::NOF);
     }();
     ASSERT_TRUE(transaction.has_value());
     EXPECT_TRUE(
         pool.AllocateInSegment("shared", AllocationCandidateKind::NATIVE, 4096)
             .has_value());
-    EXPECT_FALSE(
-        pool.AllocateInSegment("shared", AllocationCandidateKind::CXL, 4096)
-            .has_value());
+    EXPECT_FALSE(pool.AllocateInSegment("shared", AllocationCandidateKind::NOF,
+                                        4096, ReplicaType::NOF_SSD)
+                     .has_value());
     {
         auto access = pool.AcquireReadAccess();
         size_t used = 0;
@@ -492,17 +492,25 @@ TEST(SegmentPoolTest, SameNameKindsRemainIndependentAcrossUnmountRollback) {
             ErrorCode::OK);
         EXPECT_EQ(capacity, kRegionSize);
         EXPECT_EQ(access.QueryAllocationCandidates(
-                      "shared", AllocationCandidateKind::CXL, used, capacity),
+                      "shared", AllocationCandidateKind::NOF, used, capacity),
                   ErrorCode::SEGMENT_NOT_FOUND);
     }
     {
         auto access = pool.AcquireWriteAccess();
         ASSERT_EQ(std::move(*transaction).Rollback(access), ErrorCode::OK);
     }
-    EXPECT_TRUE(
-        pool.AllocateInSegment("shared", AllocationCandidateKind::CXL, 4096)
-            .has_value());
-    CommitUnmount(pool, cxl, client);
+    EXPECT_TRUE(pool.AllocateInSegment("shared", AllocationCandidateKind::NOF,
+                                       4096, ReplicaType::NOF_SSD)
+                    .has_value());
+    auto nof_unmount = [&] {
+        auto access = pool.AcquireWriteAccess();
+        return access.PrepareUnmount(nof.id, client, RegionMedia::NOF);
+    }();
+    ASSERT_TRUE(nof_unmount.has_value());
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(std::move(*nof_unmount).Commit(access), ErrorCode::OK);
+    }
     EXPECT_TRUE(
         pool.AllocateInSegment("shared", AllocationCandidateKind::NATIVE, 4096)
             .has_value());
@@ -720,25 +728,21 @@ TEST(SegmentPoolTest, UnmountCannotEraseRegionOwnedByAnotherClient) {
 }
 
 TEST(SegmentPoolTest, GracefulUnmountCannotFinalizeUnexpectedStatus) {
-    for (auto status : {SegmentStatus::OK, SegmentStatus::DRAINING}) {
-        SegmentPool pool(Drivers());
-        const UUID client = generate_uuid();
-        auto segment = MakeSegment(0, "graceful-status-changed");
-        auto access = pool.AcquireWriteAccess();
-        ASSERT_EQ(access.MountSegment(segment, SessionFor(client)),
-                  ErrorCode::OK);
-        auto transaction = access.PrepareGracefulUnmount(segment.id, client);
-        ASSERT_TRUE(transaction.has_value());
-        ASSERT_EQ(access.SetSegmentStatusByName(segment.name, status),
-                  ErrorCode::OK);
-        EXPECT_EQ(std::move(*transaction).Finalize(access),
-                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        ASSERT_NE(access.Catalog().Find(segment.id), nullptr);
-        EXPECT_EQ(access.Catalog().Find(segment.id)->status, status);
-        auto current = access.PrepareUnmount(segment.id, client);
-        ASSERT_TRUE(current.has_value());
-        EXPECT_EQ(std::move(*current).Commit(access), ErrorCode::OK);
-    }
+    SegmentPool pool(Drivers());
+    const UUID client = generate_uuid();
+    auto segment = MakeSegment(0, "graceful-status-changed");
+    auto access = pool.AcquireWriteAccess();
+    ASSERT_EQ(access.MountSegment(segment, SessionFor(client)), ErrorCode::OK);
+    auto transaction = access.PrepareGracefulUnmount(segment.id, client);
+    ASSERT_TRUE(transaction.has_value());
+    auto current = access.PrepareUnmount(segment.id, client);
+    ASSERT_TRUE(current.has_value());
+    EXPECT_EQ(std::move(*transaction).Finalize(access),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    ASSERT_NE(access.Catalog().Find(segment.id), nullptr);
+    EXPECT_EQ(access.Catalog().Find(segment.id)->status,
+              SegmentStatus::UNMOUNTING);
+    EXPECT_EQ(std::move(*current).Commit(access), ErrorCode::OK);
 }
 
 TEST(SegmentPoolTest, StaleGracefulUnmountCannotFinalizeNewDrain) {
@@ -749,8 +753,11 @@ TEST(SegmentPoolTest, StaleGracefulUnmountCannotFinalizeNewDrain) {
     ASSERT_EQ(access.MountSegment(segment, SessionFor(client)), ErrorCode::OK);
     auto stale = access.PrepareGracefulUnmount(segment.id, client);
     ASSERT_TRUE(stale.has_value());
-    ASSERT_EQ(access.SetSegmentStatusByName(segment.name, SegmentStatus::OK),
-              ErrorCode::OK);
+    // Advancing generation through an unmount rollback invalidates the
+    // earlier graceful-unmount transaction.
+    auto unmount = access.PrepareUnmount(segment.id, client);
+    ASSERT_TRUE(unmount.has_value());
+    ASSERT_EQ(std::move(*unmount).Rollback(access), ErrorCode::OK);
     auto current = access.PrepareGracefulUnmount(segment.id, client);
     ASSERT_TRUE(current.has_value());
     EXPECT_EQ(std::move(*stale).Finalize(access),
@@ -1181,8 +1188,10 @@ TEST(SegmentPoolTest, UnifiedNoFRegionsStayIsolatedFromMemoryUsage) {
         ASSERT_EQ(owners.size(), 1U);
         EXPECT_EQ(owners.front().segment_id, nof.id);
         EXPECT_EQ(owners.front().client_id, nof_client);
-        EXPECT_TRUE(read.HasSegmentByEndpoint(nof.te_endpoint, /*nof=*/true));
-        EXPECT_FALSE(read.HasSegmentByEndpoint(nof.te_endpoint, /*nof=*/false));
+        EXPECT_TRUE(
+            read.HasSegmentByEndpoint(nof.te_endpoint, RegionMedia::NOF));
+        EXPECT_FALSE(
+            read.HasSegmentByEndpoint(nof.te_endpoint, RegionMedia::MEMORY));
     }
 
     ReplicaAllocationRequest nof_req;
@@ -1546,6 +1555,304 @@ TEST(SegmentPoolTest,
         ASSERT_EQ(std::move(*completion).Commit(access), ErrorCode::OK);
         EXPECT_EQ(access.Catalog().Find(segment.id), nullptr);
     }
+}
+
+TEST(SegmentPoolTest,
+     PrepareUnmountDetachesUsageUntilRollbackForNonCxlRegions) {
+    SegmentPool pool(Drivers(/*enable_cxl=*/true));
+    const UUID client = generate_uuid();
+    const auto mem = MakeSegment(0, "mem-usage-seg", "rdma");
+    const auto cxl = MakeSegment(1, "cxl-usage-seg", "cxl");
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountSegment(mem, SessionFor(client)), ErrorCode::OK);
+        ASSERT_EQ(access.MountSegment(cxl, SessionFor(client)), ErrorCode::OK);
+    }
+
+    ReplicaAllocationRequest req;
+    req.replicas.size = 4096;
+    req.replicas.count = 1;
+    req.replicas.type = ReplicaType::MEMORY;
+    req.placement.preferred_segment_name = mem.name;
+    auto mem_alloc = pool.AllocateReplicas(req, RandomPlacementPolicy{});
+    ASSERT_TRUE(mem_alloc.has_value());
+    ASSERT_EQ(mem_alloc->size(), 1U);
+
+    // 1 non-CXL region (kRegionSize) + 1 shared CXL global allocator
+    // (kRegionSize)
+    EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, 2 * kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 4096U);
+    EXPECT_EQ(pool.GetMemoryUsageSnapshot().capacity_bytes, 2 * kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsageSnapshot().used_bytes, 4096U);
+
+    // Unmounting the CXL region keeps the shared global allocator's usage.
+    auto cxl_txn = [&] {
+        auto access = pool.AcquireWriteAccess();
+        return access.PrepareUnmount(cxl.id, client, RegionMedia::MEMORY);
+    }();
+    ASSERT_TRUE(cxl_txn.has_value());
+    EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, 2 * kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsageSnapshot().capacity_bytes, 2 * kRegionSize);
+
+    // Unmounting the non-CXL region immediately removes its capacity and used
+    // bytes while UNMOUNTING, then Rollback restores both.
+    auto mem_txn = [&] {
+        auto access = pool.AcquireWriteAccess();
+        return access.PrepareUnmount(mem.id, client, RegionMedia::MEMORY);
+    }();
+    ASSERT_TRUE(mem_txn.has_value());
+    EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 0U);
+    EXPECT_EQ(pool.GetMemoryUsageSnapshot().capacity_bytes, kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsageSnapshot().used_bytes, 0U);
+
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(std::move(*mem_txn).Rollback(access), ErrorCode::OK);
+    }
+    EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, 2 * kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 4096U);
+    EXPECT_EQ(pool.GetMemoryUsageSnapshot().capacity_bytes, 2 * kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsageSnapshot().used_bytes, 4096U);
+
+    mem_alloc->clear();
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(std::move(*cxl_txn).Commit(access), ErrorCode::OK);
+    }
+    CommitUnmount(pool, mem, client);
+}
+
+TEST(SegmentPoolTest,
+     MountNoFRejectsDuplicateEndpointWhenUnmountingAndOkCoexist) {
+    SegmentPool pool(Drivers(/*enable_cxl=*/false, /*enable_nof=*/true));
+    const UUID c1 = generate_uuid();
+    const UUID c2 = generate_uuid();
+    const UUID c3 = generate_uuid();
+    const auto first = MakeNoFSegment(0, "nof-dup");
+    auto second = first;
+    second.id = generate_uuid();
+    auto third = first;
+    third.id = generate_uuid();
+
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountNoFSegment(first, c1), ErrorCode::OK);
+    }
+
+    // Put `first` into UNMOUNTING while mounting `second` on the same
+    // endpoint, so UNMOUNTING and OK records coexist in the catalog.
+    auto first_unmount = [&] {
+        auto access = pool.AcquireWriteAccess();
+        return access.PrepareUnmount(first.id, c1, RegionMedia::NOF);
+    }();
+    ASSERT_TRUE(first_unmount.has_value());
+
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountNoFSegment(second, c2), ErrorCode::OK);
+        const auto* preferred = access.Catalog().FindByEndpoint(
+            first.te_endpoint, RegionMedia::NOF);
+        ASSERT_NE(preferred, nullptr);
+        EXPECT_EQ(preferred->segment.id, second.id);
+        EXPECT_EQ(preferred->status, SegmentStatus::OK);
+
+        // Retry with a third UUID must always be rejected regardless of map
+        // iteration order.
+        EXPECT_EQ(access.MountNoFSegment(third, c3),
+                  ErrorCode::SEGMENT_ALREADY_EXISTS);
+    }
+
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(std::move(*first_unmount).Commit(access), ErrorCode::OK);
+    }
+    auto second_unmount = [&] {
+        auto access = pool.AcquireWriteAccess();
+        return access.PrepareUnmount(second.id, c2, RegionMedia::NOF);
+    }();
+    ASSERT_TRUE(second_unmount.has_value());
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(std::move(*second_unmount).Commit(access), ErrorCode::OK);
+    }
+}
+
+TEST(SegmentPoolTest,
+     SetSegmentStatusByNamePreservesGracefullyUnmountingSibling) {
+    SegmentPool pool(Drivers());
+    const UUID c1 = generate_uuid();
+    const UUID c2 = generate_uuid();
+    const auto first = MakeSegment(0, "shared-graceful");
+    const auto second = MakeSegment(1, "shared-graceful");
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountSegment(first, SessionFor(c1)), ErrorCode::OK);
+        ASSERT_EQ(access.MountSegment(second, SessionFor(c2)), ErrorCode::OK);
+    }
+
+    uint64_t first_gen = 0;
+    {
+        auto access = pool.AcquireWriteAccess();
+        auto g =
+            access.PrepareGracefulUnmount(first.id, c1, RegionMedia::MEMORY);
+        ASSERT_TRUE(g.has_value());
+        first_gen = g->generation();
+
+        EXPECT_EQ(access.SetSegmentStatusByName("shared-graceful",
+                                                SegmentStatus::DRAINING),
+                  ErrorCode::OK);
+        const auto* first_mounted = access.Catalog().Find(first.id);
+        const auto* second_mounted = access.Catalog().Find(second.id);
+        ASSERT_NE(first_mounted, nullptr);
+        ASSERT_NE(second_mounted, nullptr);
+        EXPECT_EQ(first_mounted->status, SegmentStatus::GRACEFULLY_UNMOUNTING);
+        EXPECT_EQ(first_mounted->generation, first_gen);
+        EXPECT_EQ(second_mounted->status, SegmentStatus::DRAINING);
+    }
+
+    CommitUnmount(pool, second, c2);
+
+    // When only GRACEFULLY_UNMOUNTING remains, SetSegmentStatusByName rejects
+    // without touching its status or generation.
+    {
+        auto access = pool.AcquireWriteAccess();
+        EXPECT_EQ(
+            access.SetSegmentStatusByName("shared-graceful", SegmentStatus::OK),
+            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        const auto* first_mounted = access.Catalog().Find(first.id);
+        ASSERT_NE(first_mounted, nullptr);
+        EXPECT_EQ(first_mounted->status, SegmentStatus::GRACEFULLY_UNMOUNTING);
+        EXPECT_EQ(first_mounted->generation, first_gen);
+
+        auto completion = access.PrepareGracefulUnmountCompletion(
+            first.id, c1, first_gen, RegionMedia::MEMORY);
+        ASSERT_TRUE(completion.has_value());
+        ASSERT_EQ(std::move(*completion).Commit(access), ErrorCode::OK);
+    }
+}
+
+TEST(SegmentPoolTest, RejectsSameNameCollisionBetweenHostMemoryAndCxl) {
+    SegmentPool pool(Drivers(/*enable_cxl=*/true));
+    const UUID c1 = generate_uuid();
+    const UUID c2 = generate_uuid();
+    const auto host = MakeSegment(0, "shared-mem-name", "rdma");
+    const auto cxl = MakeSegment(1, "shared-mem-name", "cxl");
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountSegment(host, SessionFor(c1)), ErrorCode::OK);
+        EXPECT_EQ(access.MountSegment(cxl, SessionFor(c2)),
+                  ErrorCode::INVALID_PARAMS);
+    }
+    CommitUnmount(pool, host, c1);
+}
+
+TEST(SegmentPoolTest,
+     UnmountCommitNonTerminalFailurePreservesTransactionForRetry) {
+    SegmentPool pool1(Drivers());
+    SegmentPool pool2(Drivers());
+    const UUID client = generate_uuid();
+    const auto segment = MakeSegment(0, "retry-unmount-commit");
+    {
+        auto access1 = pool1.AcquireWriteAccess();
+        ASSERT_EQ(access1.MountSegment(segment, SessionFor(client)),
+                  ErrorCode::OK);
+        auto access2 = pool2.AcquireWriteAccess();
+        ASSERT_EQ(access2.MountSegment(segment, SessionFor(client)),
+                  ErrorCode::OK);
+    }
+
+    auto txn = [&] {
+        auto access1 = pool1.AcquireWriteAccess();
+        return access1.PrepareUnmount(segment.id, client);
+    }();
+    ASSERT_TRUE(txn.has_value());
+
+    // pool2 has the same segment ID in OK (not UNMOUNTING) status, producing a
+    // non-terminal UNAVAILABLE_IN_CURRENT_STATUS failure. The transaction must
+    // remain unconsumed so retrying against pool1 still succeeds.
+    {
+        auto access2 = pool2.AcquireWriteAccess();
+        EXPECT_EQ(std::move(*txn).Commit(access2),
+                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    {
+        auto access1 = pool1.AcquireWriteAccess();
+        EXPECT_EQ(std::move(*txn).Commit(access1), ErrorCode::OK);
+        EXPECT_EQ(access1.Catalog().Find(segment.id), nullptr);
+        // Once committed, the transaction is consumed.
+        EXPECT_EQ(std::move(*txn).Commit(access1),
+                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+
+    CommitUnmount(pool2, segment, client);
+}
+
+TEST(SegmentPoolTest,
+     PrepareMountDefersUsageUntilCommitAndReplacementDetachesOldAllocator) {
+    SegmentPool pool(Drivers());
+    const UUID client = generate_uuid();
+    const auto segment = MakeSegment(0, "deferred-usage-restore");
+
+    {
+        auto access = pool.AcquireWriteAccess();
+        auto uncommitted = access.PrepareMount(segment, SessionFor(client));
+        ASSERT_TRUE(uncommitted.has_value());
+        EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, 0U);
+        EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 0U);
+    }
+    EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, 0U);
+
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountSegment(segment, SessionFor(client)),
+                  ErrorCode::OK);
+    }
+
+    ReplicaAllocationRequest req;
+    req.replicas.size = 4096;
+    req.replicas.count = 1;
+    req.replicas.type = ReplicaType::MEMORY;
+    auto allocated = pool.AllocateReplicas(req, RandomPlacementPolicy{});
+    ASSERT_TRUE(allocated.has_value());
+    ASSERT_EQ(allocated->size(), 1U);
+    const auto descriptor =
+        (*allocated)[0].get_descriptor().get_memory_descriptor();
+    EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 4096U);
+
+    std::vector<std::unique_ptr<AllocatedBuffer>> imported;
+    {
+        auto restore_txn = [&] {
+            auto access = pool.AcquireWriteAccess();
+            return access.PrepareRestore(
+                segment, SessionFor(client),
+                std::span{&descriptor.buffer_descriptor, 1});
+        }();
+        ASSERT_TRUE(restore_txn.has_value());
+        EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, kRegionSize);
+        EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 4096U);
+
+        // Release the pre-restore buffer while keeping restore_txn alive so
+        // that replaced_resource outlives Commit(); old allocator must already
+        // be detached at Commit() with zero double-counting.
+        allocated->clear();
+        {
+            auto access = pool.AcquireWriteAccess();
+            ASSERT_EQ(restore_txn->Commit(access), ErrorCode::OK);
+        }
+        EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, kRegionSize);
+        EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 4096U);
+
+        imported = restore_txn->TakeImportedBuffers();
+    }
+    EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 4096U);
+
+    imported.clear();
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 0U);
+    CommitUnmount(pool, segment, client);
+    EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, 0U);
 }
 
 }  // namespace mooncake::test

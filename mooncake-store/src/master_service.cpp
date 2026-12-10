@@ -2970,7 +2970,6 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                         {.segment_id = segment.id,
                          .segment_name = segment.name,
                          .transport_endpoint = segment.te_endpoint,
-                         .metrics_dec_capacity = segment.size,
                          .unmount_txn = std::move(*txn)});
                     prepared_segment_ids.insert(segment.id);
                     continue;
@@ -3056,13 +3055,12 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
 
         for (auto it = job.prepared_segments.begin();
              it != job.prepared_segments.end();) {
-            auto segment_access = segment_pool_.AcquireWriteAccess();
             ErrorCode commit_result = ErrorCode::OK;
             if (it->unmount_txn) {
+                auto segment_access = segment_pool_.AcquireWriteAccess();
                 commit_result = std::move(*it->unmount_txn)
                                     .Commit(segment_access,
                                             /*retain_name_registration=*/true);
-                it->unmount_txn.reset();
             }
             if (commit_result != ErrorCode::OK &&
                 commit_result != ErrorCode::SEGMENT_NOT_FOUND) {
@@ -3073,6 +3071,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                 ++it;
                 continue;
             }
+            it->unmount_txn.reset();
 
             if (enable_oplog_ && ordered_oplog_writer_ &&
                 !it->transport_endpoint.empty()) {
@@ -3094,8 +3093,11 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
             }
 
             cleanupHttpMetadata(it->segment_name);
-            segment_access.ReleaseUnmountedSegmentName(it->segment_id,
-                                                       it->segment_name);
+            {
+                auto segment_access = segment_pool_.AcquireWriteAccess();
+                segment_access.ReleaseUnmountedSegmentName(it->segment_id,
+                                                           it->segment_name);
+            }
             LOG(INFO) << "client_id=" << job.client_id
                       << ", segment_name=" << it->segment_name
                       << ", action=unmount_offline_mem_segment";
@@ -3559,8 +3561,8 @@ auto MasterService::GetSegmentsDetail()
 
         // Query segment status
         if (const auto* preferred =
-                segment_access.Catalog().FindPreferredByName(segment.name,
-                                                             /*nof=*/false)) {
+                segment_access.Catalog().FindPreferredByName(
+                    segment.name, RegionMedia::MEMORY)) {
             info.status = preferred->status;
         }
 
@@ -3592,7 +3594,7 @@ auto MasterService::QuerySegmentStatus(const std::string& segment_name)
     -> tl::expected<SegmentStatus, ErrorCode> {
     auto segment_access = segment_pool_.AcquireReadAccess();
     const auto* mounted = segment_access.Catalog().FindPreferredByName(
-        segment_name, /*nof=*/false);
+        segment_name, RegionMedia::MEMORY);
     if (!mounted) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
@@ -4043,7 +4045,7 @@ tl::expected<void, ErrorCode> MasterService::SetSegmentStatus(
     }
 
     const auto* mounted = segment_access.Catalog().FindPreferredByName(
-        segment_name, /*nof=*/false);
+        segment_name, RegionMedia::MEMORY);
     if (!mounted) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
@@ -9457,7 +9459,7 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushOffloadingQueue(
     }
     const auto client_id =
         segment_pool_.AcquireReadAccess().Catalog().FindOwnerClientId(
-            segment_name, /*nof=*/false);
+            segment_name, RegionMedia::MEMORY);
     if (!client_id) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
@@ -9469,9 +9471,8 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushOffloadingQueue(
     tl::expected<uint64_t, ErrorCode> queued;
     {
         auto read_access = segment_pool_.AcquireReadAccess();
-        if (read_access.Catalog().FindOwnerClientId(segment_name,
-                                                    /*nof=*/false) !=
-                client_id ||
+        if (read_access.Catalog().FindOwnerClientId(
+                segment_name, RegionMedia::MEMORY) != client_id ||
             !TryGetReadableReplicaDescriptor(replica, source_descriptor)) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -9838,9 +9839,8 @@ tl::expected<UUID, ErrorCode> MasterService::SubmitDynamicReplicaCopyTask(
     }
     const UUID& source_client = source_session->ClientId();
     auto segment_access = segment_pool_.AcquireReadAccess();
-    auto current_source_client =
-        segment_access.Catalog().FindOwnerClientId(plan.source_segment,
-                                                   /*nof=*/false);
+    auto current_source_client = segment_access.Catalog().FindOwnerClientId(
+        plan.source_segment, RegionMedia::MEMORY);
     if (!current_source_client) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
@@ -11509,7 +11509,7 @@ MasterService::ValidateDynamicReplicaPendingForCopyStart(
     // The pending task names this source segment; only its owner may copy.
     auto segment_access = segment_pool_.AcquireReadAccess();
     auto source_client = segment_access.Catalog().FindOwnerClientId(
-        source_segment, /*nof=*/false);
+        source_segment, RegionMedia::MEMORY);
     if (!source_client) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
@@ -11569,7 +11569,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
                         continue;
                     }
                     auto owner = segment_accessor.Catalog().FindOwnerClientId(
-                        *segment_name, /*nof=*/false);
+                        *segment_name, RegionMedia::MEMORY);
                     if (owner) {
                         const auto source_session = replica.getClientSession();
                         if (source_session) {
@@ -11603,9 +11603,8 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
     }
     const auto& metadata = submission_metadata.Get();
     auto submission_access = segment_pool_.AcquireReadAccess();
-    auto current_source_client =
-        submission_access.Catalog().FindOwnerClientId(selected_source_segment,
-                                                      /*nof=*/false);
+    auto current_source_client = submission_access.Catalog().FindOwnerClientId(
+        selected_source_segment, RegionMedia::MEMORY);
     if (!current_source_client || *current_source_client != select_client ||
         !metadata.HasReplica(
             [this, &selected_source_segment](const Replica& replica) {
@@ -11719,7 +11718,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
             select_client = source_session->ClientId();
         } else {
             const auto owner = segment_accessor.Catalog().FindOwnerClientId(
-                source, /*nof=*/false);
+                source, RegionMedia::MEMORY);
             if (!owner) {
                 LOG(ERROR) << "key=" << key << ", segment_name=" << source
                            << ", error=client_id_not_found";
@@ -11751,9 +11750,8 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
     auto submission_access = segment_pool_.AcquireReadAccess();
     std::optional<UUID> current_source_client;
     if (!retained_by_drain) {
-        current_source_client =
-            submission_access.Catalog().FindOwnerClientId(source,
-                                                          /*nof=*/false);
+        current_source_client = submission_access.Catalog().FindOwnerClientId(
+            source, RegionMedia::MEMORY);
     }
     if ((!retained_by_drain &&
          (!current_source_client || *current_source_client != select_client)) ||
@@ -11895,7 +11893,7 @@ tl::expected<void, ErrorCode> MasterService::ValidateDrainRequestLocked(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
         const auto* mounted = segment_access.Catalog().FindPreferredByName(
-            segment_name, /*nof=*/false);
+            segment_name, RegionMedia::MEMORY);
         if (!mounted) {
             return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
         }

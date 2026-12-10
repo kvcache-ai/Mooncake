@@ -1,14 +1,16 @@
-#include "segment/catalog.h"
 #include "placement/replica_allocator.h"
 
 #include <gtest/gtest.h>
+#include <ylt/struct_pack.hpp>
 
+#include <chrono>
 #include <memory>
 #include <set>
 #include <shared_mutex>
 #include <string>
 #include <vector>
 
+#include "client_liveness.h"
 #include "local_ssd/manager.h"
 #include "placement/index.h"
 #include "test_buffer_allocator.h"
@@ -74,18 +76,9 @@ class PlacementState {
         return result;
     }
 
-    ScopedPlacementReadAccess Access() { return {index, catalog, mutex}; }
+    ScopedPlacementReadAccess Access() { return {index, mutex}; }
 
     PlacementIndex index;
-    void Metadata(std::string name, UUID client) {
-        Segment segment;
-        segment.id = generate_uuid();
-        segment.name = std::move(name);
-        ASSERT_EQ(catalog.Register({segment, client, SegmentStatus::OK,
-                                    RegionKind::HOST_MEMORY}),
-                  ErrorCode::OK);
-    }
-    RegionCatalog catalog;
     LocalSsdManager local_ssd;
     std::vector<std::shared_ptr<TestBufferAllocator>> allocators;
     std::vector<std::unique_ptr<AllocationCandidate>> candidates;
@@ -271,10 +264,11 @@ TEST(ReplicaAllocatorTest, SsdPolicyUsesSegmentNameOwner) {
     PlacementState state;
     const UUID low{1, 1};
     const UUID high{2, 2};
-    state.Add("low", "low");
-    state.Add("high", "high");
-    state.Metadata("low", low);
-    state.Metadata("high", high);
+    const auto now = ClientLivenessRecord::Clock::now();
+    state.Add("low", "low", 0, false, {}, {},
+              std::make_shared<ClientLivenessRecord>(low, now));
+    state.Add("high", "high", 0, false, {}, {},
+              std::make_shared<ClientLivenessRecord>(high, now));
     ASSERT_EQ(state.local_ssd.RegisterClient(low, true), ErrorCode::OK);
     ASSERT_EQ(state.local_ssd.RegisterClient(high, true), ErrorCode::OK);
     ASSERT_TRUE(state.local_ssd.ReportCapacity(low, 1000).has_value());
@@ -696,6 +690,256 @@ TEST(ReplicaAllocatorTest, NoFCandidateKindRemainsIsolatedFromNative) {
     auto nof_res = allocator.Allocate(access, nof_req);
     ASSERT_TRUE(nof_res.has_value());
     EXPECT_EQ(Endpoints(*nof_res), (std::set<std::string>{"ep-nof"}));
+}
+
+TEST(ReplicaAllocatorTest, LocalPolicyCapsHostAffinityRetriesAtMaxRetryLimit) {
+    PlacementState state;
+    std::vector<TestBufferAllocator*> local_allocs;
+    local_allocs.reserve(120);
+    for (int i = 0; i < 120; ++i) {
+        auto* alloc =
+            state.Add("local-" + std::to_string(i), "ep-" + std::to_string(i),
+                      0, false, {}, "writer");
+        // Mark full so every candidate fails allocation.
+        alloc->SetUsed(kCapacity);
+        local_allocs.push_back(alloc);
+    }
+
+    auto request = Request(1);
+    request.host_affinity.writer_host_id = "writer";
+    request.host_affinity.object_key = "key";
+    auto access = state.Access();
+    auto result =
+        ReplicaAllocator(LocalFirstPlacementPolicy{}).Allocate(access, request);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+
+    // Host-affinity pass stops at kMaxRetryLimit (100), then fallback also caps
+    // at kMaxRetryLimit (100), so total attempts remain bounded at 200 rather
+    // than 2 * 120 = 240.
+    size_t total_calls = 0;
+    for (const auto* alloc : local_allocs) {
+        total_calls += alloc->allocation_calls();
+    }
+    EXPECT_LE(total_calls, 200U);
+}
+
+// RPC layouts before physical placement was added. Keep the upstream HCA
+// versions unchanged so older readers never interpret placement as HCA data.
+struct LegacyReplicateConfig {
+    size_t replica_num{1};
+    size_t nof_replica_num{0};
+    size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
+    SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
+    std::optional<uint64_t> soft_pin_ttl_ms{};
+    bool with_hard_pin{false};
+    std::vector<std::string> preferred_segments{};
+    std::string preferred_segment{};
+    std::vector<std::string> preferred_nof_segments{};
+    bool prefer_alloc_in_same_node{false};
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    std::string host_id{};
+    std::optional<std::vector<std::string>> group_ids{};
+    struct_pack::compatible<std::vector<std::string>, 1> session_ids;
+};
+
+struct HcaReplicateConfig {
+    size_t replica_num{1};
+    size_t nof_replica_num{0};
+    size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
+    SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
+    std::optional<uint64_t> soft_pin_ttl_ms{};
+    bool with_hard_pin{false};
+    std::vector<std::string> preferred_segments{};
+    std::string preferred_segment{};
+    std::vector<std::string> preferred_nof_segments{};
+    bool prefer_alloc_in_same_node{false};
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    std::string host_id{};
+    std::optional<std::vector<std::string>> group_ids{};
+    struct_pack::compatible<std::vector<std::string>, 1> session_ids;
+    struct_pack::compatible<std::vector<std::string>, 2> preferred_hca_names;
+    struct_pack::compatible<std::vector<std::vector<std::string>>, 3>
+        per_key_preferred_hca_names;
+};
+
+// Current upstream RPC layout, before this branch's physical placement fields.
+struct ResidencyReplicateConfig {
+    size_t replica_num{1};
+    size_t nof_replica_num{0};
+    size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
+    SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
+    std::optional<uint64_t> soft_pin_ttl_ms{};
+    bool with_hard_pin{false};
+    std::vector<std::string> preferred_segments{};
+    std::string preferred_segment{};
+    std::vector<std::string> preferred_nof_segments{};
+    bool prefer_alloc_in_same_node{false};
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    std::string host_id{};
+    std::optional<std::vector<std::string>> group_ids{};
+    struct_pack::compatible<std::vector<std::string>, 1> session_ids;
+    struct_pack::compatible<std::vector<std::string>, 2> preferred_hca_names;
+    struct_pack::compatible<std::vector<std::vector<std::string>>, 3>
+        per_key_preferred_hca_names;
+    struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
+};
+
+struct LegacySegment {
+    UUID id{0, 0};
+    std::string name{};
+    uintptr_t base{0};
+    size_t size{0};
+    std::string te_endpoint{};
+    std::string protocol;
+    std::string host_id{};
+};
+
+struct HcaSegment {
+    UUID id{0, 0};
+    std::string name{};
+    uintptr_t base{0};
+    size_t size{0};
+    std::string te_endpoint{};
+    std::string protocol;
+    std::string host_id{};
+    struct_pack::compatible<SegmentLocality, 1> locality;
+};
+
+TEST(PlacementRpcTest, LegacyLayoutsRemainCompatibleInBothDirections) {
+    LegacyReplicateConfig legacy;
+    legacy.host_id = "host1";
+    legacy.session_ids = std::vector<std::string>{"session1"};
+    auto decoded = struct_pack::deserialize<ReplicateConfig>(
+        struct_pack::serialize(legacy));
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->host_id, "host1");
+    EXPECT_EQ(decoded->SessionId(), "session1");
+    EXPECT_FALSE(decoded->requester_placement);
+    EXPECT_FALSE(decoded->fabric_domain);
+    decoded->requester_self_id = "rack1.host1#g3";
+    decoded->fabric_domain = "fabric1";
+    decoded->requester_placement =
+        PhysicalPlacement{"fabric1", "rack1", "host1", 3, 2};
+    const auto bytes = struct_pack::serialize(*decoded);
+    auto restored = struct_pack::deserialize<ReplicateConfig>(bytes);
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(restored->requester_placement);
+    EXPECT_EQ(*restored->requester_placement, *decoded->requester_placement);
+    EXPECT_EQ(*restored->requester_self_id, "rack1.host1#g3");
+    auto old_reader = struct_pack::deserialize<LegacyReplicateConfig>(bytes);
+    ASSERT_TRUE(old_reader);
+    EXPECT_EQ(old_reader->host_id, "host1");
+    ASSERT_TRUE(old_reader->session_ids);
+    EXPECT_EQ(old_reader->session_ids->front(), "session1");
+
+    LegacySegment old_segment;
+    old_segment.name = "rack1.host1#g3/numa2";
+    old_segment.te_endpoint = "10.0.0.1:18060";
+    old_segment.protocol = "mnnvl";
+    auto segment =
+        struct_pack::deserialize<Segment>(struct_pack::serialize(old_segment));
+    ASSERT_TRUE(segment);
+    EXPECT_FALSE(segment->physical_placement);
+    segment->physical_placement = *decoded->requester_placement;
+    const auto segment_bytes = struct_pack::serialize(*segment);
+    auto new_segment = struct_pack::deserialize<Segment>(segment_bytes);
+    ASSERT_TRUE(new_segment);
+    EXPECT_EQ(*new_segment, *segment);
+    auto old_segment_reader =
+        struct_pack::deserialize<LegacySegment>(segment_bytes);
+    ASSERT_TRUE(old_segment_reader);
+    EXPECT_EQ(old_segment_reader->te_endpoint, "10.0.0.1:18060");
+}
+
+TEST(PlacementRpcTest, HcaAndPlacementExtensionsRemainIndependent) {
+    HcaReplicateConfig upstream;
+    upstream.session_ids = std::vector<std::string>{"session1"};
+    upstream.preferred_hca_names = std::vector<std::string>{"mlx5_0"};
+    upstream.per_key_preferred_hca_names =
+        std::vector<std::vector<std::string>>{{"mlx5_1"}};
+    auto decoded = struct_pack::deserialize<ReplicateConfig>(
+        struct_pack::serialize(upstream));
+    ASSERT_TRUE(decoded);
+    ASSERT_TRUE(decoded->preferred_hca_names);
+    EXPECT_EQ(*decoded->preferred_hca_names, *upstream.preferred_hca_names);
+    ASSERT_TRUE(decoded->per_key_preferred_hca_names);
+    EXPECT_EQ(*decoded->per_key_preferred_hca_names,
+              *upstream.per_key_preferred_hca_names);
+    EXPECT_FALSE(decoded->requester_placement);
+    decoded->requester_self_id = "rack1.host1#g3";
+    decoded->fabric_domain = "fabric1";
+    decoded->requester_placement =
+        PhysicalPlacement{"fabric1", "rack1", "host1", 3, 2};
+    auto reader = struct_pack::deserialize<HcaReplicateConfig>(
+        struct_pack::serialize(*decoded));
+    ASSERT_TRUE(reader);
+    ASSERT_TRUE(reader->preferred_hca_names);
+    ASSERT_TRUE(reader->per_key_preferred_hca_names);
+    EXPECT_EQ(*reader->preferred_hca_names, *upstream.preferred_hca_names);
+    EXPECT_EQ(*reader->per_key_preferred_hca_names,
+              *upstream.per_key_preferred_hca_names);
+
+    HcaSegment upstream_segment;
+    upstream_segment.locality = SegmentLocality{2, {"mlx5_0"}};
+    auto segment = struct_pack::deserialize<Segment>(
+        struct_pack::serialize(upstream_segment));
+    ASSERT_TRUE(segment);
+    ASSERT_TRUE(segment->locality);
+    EXPECT_FALSE(segment->physical_placement);
+    segment->physical_placement = *decoded->requester_placement;
+    const auto bytes = struct_pack::serialize(*segment);
+    auto restored = struct_pack::deserialize<Segment>(bytes);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(*restored, *segment);
+    auto old_reader = struct_pack::deserialize<HcaSegment>(bytes);
+    ASSERT_TRUE(old_reader);
+    ASSERT_TRUE(old_reader->locality);
+    EXPECT_EQ(*old_reader->locality, *upstream_segment.locality);
+}
+
+TEST(PlacementRpcTest, ResidencyAndPlacementExtensionsRemainIndependent) {
+    ResidencyReplicateConfig upstream;
+    upstream.session_ids = std::vector<std::string>{"session1"};
+    upstream.preferred_hca_names = std::vector<std::string>{"mlx5_0"};
+    upstream.per_key_preferred_hca_names =
+        std::vector<std::vector<std::string>>{{"mlx5_1"}};
+    upstream.residency_affinity_ids = std::vector<std::string>{"affinity1"};
+    EXPECT_EQ(struct_pack::get_type_code<ReplicateConfig>(),
+              struct_pack::get_type_code<ResidencyReplicateConfig>());
+    auto decoded = struct_pack::deserialize<ReplicateConfig>(
+        struct_pack::serialize(upstream));
+    ASSERT_TRUE(decoded);
+    ASSERT_TRUE(decoded->residency_affinity_ids);
+    EXPECT_EQ(*decoded->residency_affinity_ids,
+              *upstream.residency_affinity_ids);
+    EXPECT_FALSE(decoded->requester_self_id);
+    EXPECT_FALSE(decoded->fabric_domain);
+    EXPECT_FALSE(decoded->requester_placement);
+
+    decoded->requester_self_id = "rack1.host1#g3";
+    decoded->fabric_domain = "fabric1";
+    decoded->requester_placement =
+        PhysicalPlacement{"fabric1", "rack1", "host1", 3, 2};
+    const auto bytes = struct_pack::serialize(*decoded);
+    auto reader = struct_pack::deserialize<ResidencyReplicateConfig>(bytes);
+    ASSERT_TRUE(reader);
+    EXPECT_EQ(reader->session_ids, upstream.session_ids);
+    EXPECT_EQ(reader->preferred_hca_names, upstream.preferred_hca_names);
+    EXPECT_EQ(reader->per_key_preferred_hca_names,
+              upstream.per_key_preferred_hca_names);
+    EXPECT_EQ(reader->residency_affinity_ids, upstream.residency_affinity_ids);
+
+    auto restored = struct_pack::deserialize<ReplicateConfig>(bytes);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(restored->residency_affinity_ids,
+              upstream.residency_affinity_ids);
+    EXPECT_EQ(restored->requester_self_id, decoded->requester_self_id);
+    EXPECT_EQ(restored->fabric_domain, decoded->fabric_domain);
+    EXPECT_EQ(restored->requester_placement, decoded->requester_placement);
 }
 
 }  // namespace mooncake::test
