@@ -2,12 +2,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 #include <ylt/util/tl/expected.hpp>
 
+#include "storage/external/external_store_plugin.h"
 #include "types.h"
 
 namespace mooncake {
@@ -19,7 +20,7 @@ namespace mooncake {
  * Consume each accepted handle once with Wait. Source and target memory must
  * remain valid until Wait returns. Operation outputs are supplied to Wait.
  */
-class ExternalStoreBackend {
+class ExternalStoreBackend final {
    public:
     using TaskHandle = void*;
 
@@ -27,28 +28,27 @@ class ExternalStoreBackend {
         // Values are in input key order and valid only for successful items.
         std::vector<uint8_t> exists;
         std::vector<size_t> actual_sizes;
-        // Query metadata for present keys. Empty or zero means size unavailable.
+        // Query metadata for present keys. Empty or zero means size
+        // unavailable.
         std::vector<size_t> object_sizes;
     };
 
-    virtual ~ExternalStoreBackend() = default;
+    // Opens one external store plugin and binds it to the specified tenant.
+    static tl::expected<std::shared_ptr<ExternalStoreBackend>, ErrorCode> Open(
+        const std::string& plugin_path, const std::string& config_path,
+        const TenantId& tenant);
+    ~ExternalStoreBackend();
+
+    ExternalStoreBackend(const ExternalStoreBackend&) = delete;
+    ExternalStoreBackend& operator=(const ExternalStoreBackend&) = delete;
 
     /**
-     * @brief Initializes the backend.
-     * @param options Backend-specific initialization options.
-     * @param tenant_id Tenant bound to this backend instance.
-     * @return Success or an initialization ErrorCode.
-     */
-    virtual tl::expected<void, ErrorCode> Init(
-        const std::unordered_map<std::string, std::string>& options,
-        const TenantId& tenant_id) = 0;
-
-    /**
-     * @brief Drains tasks and releases backend resources, including registered
-     * memory. Call after client operations stop; repeated shutdown is safe.
+     * @brief Releases backend resources, including registered memory.
+     * Call after client operations stop and all accepted tasks have been
+     * consumed. Repeated shutdown is safe.
      * @return Success or a shutdown ErrorCode.
      */
-    virtual tl::expected<void, ErrorCode> Shutdown() = 0;
+    tl::expected<void, ErrorCode> Shutdown();
 
     /**
      * @brief Submits complete-object writes in slice order.
@@ -57,9 +57,9 @@ class ExternalStoreBackend {
      * Source memory stays valid and unchanged until Wait returns.
      * @return Accepted task handle or a submission ErrorCode.
      */
-    virtual tl::expected<TaskHandle, ErrorCode> BatchPutAsync(
+    tl::expected<TaskHandle, ErrorCode> BatchPutAsync(
         const std::vector<ObjectKey>& keys,
-        const std::vector<std::vector<Slice>>& sources) = 0;
+        const std::vector<std::vector<Slice>>& sources);
 
     /**
      * @brief Submits writes at the specified object-byte offsets.
@@ -68,18 +68,18 @@ class ExternalStoreBackend {
      * @param target_offsets Object-byte offsets per source slice.
      * @return Accepted task handle or a submission ErrorCode.
      */
-    virtual tl::expected<TaskHandle, ErrorCode> BatchPutRangesAsync(
+    tl::expected<TaskHandle, ErrorCode> BatchPutRangesAsync(
         const std::vector<ObjectKey>& keys,
         const std::vector<std::vector<Slice>>& sources,
-        const std::vector<std::vector<size_t>>& target_offsets) = 0;
+        const std::vector<std::vector<size_t>>& target_offsets);
 
     /**
      * @brief Submits object deletion independently of native replica leases.
      * @param keys Object keys to remove.
      * @return Accepted task handle or a submission ErrorCode.
      */
-    virtual tl::expected<TaskHandle, ErrorCode> BatchRemoveAsync(
-        const std::vector<ObjectKey>& keys) = 0;
+    tl::expected<TaskHandle, ErrorCode> BatchRemoveAsync(
+        const std::vector<ObjectKey>& keys);
 
     /**
      * @brief Submits object existence queries. Wait reports 0 (missing) or 1
@@ -87,8 +87,8 @@ class ExternalStoreBackend {
      * @param keys Object keys to query.
      * @return Accepted task handle or a submission ErrorCode.
      */
-    virtual tl::expected<TaskHandle, ErrorCode> BatchExistsAsync(
-        const std::vector<ObjectKey>& keys) = 0;
+    tl::expected<TaskHandle, ErrorCode> BatchExistsAsync(
+        const std::vector<ObjectKey>& keys);
 
     /**
      * @brief Submits complete-object reads. Wait reports complete object sizes
@@ -98,9 +98,9 @@ class ExternalStoreBackend {
      * are writable capacities.
      * @return Accepted task handle or a submission ErrorCode.
      */
-    virtual tl::expected<TaskHandle, ErrorCode> BatchGetAsync(
+    tl::expected<TaskHandle, ErrorCode> BatchGetAsync(
         const std::vector<ObjectKey>& keys,
-        const std::vector<std::vector<Slice>>& targets) = 0;
+        const std::vector<std::vector<Slice>>& targets);
 
     /**
      * @brief Submits exact byte-range reads into the corresponding slices.
@@ -110,10 +110,10 @@ class ExternalStoreBackend {
      * @param source_offsets Object-byte offsets matching each target slice.
      * @return Accepted task handle or a submission ErrorCode.
      */
-    virtual tl::expected<TaskHandle, ErrorCode> BatchGetRangesAsync(
+    tl::expected<TaskHandle, ErrorCode> BatchGetRangesAsync(
         const std::vector<ObjectKey>& keys,
         const std::vector<std::vector<Slice>>& targets,
-        const std::vector<std::vector<size_t>>& source_offsets) = 0;
+        const std::vector<std::vector<size_t>>& source_offsets);
 
     /**
      * @brief Waits for completion and consumes the task handle. All task access
@@ -124,8 +124,8 @@ class ExternalStoreBackend {
      * @return One completion status per input key, in input order. Operation
      * outputs are valid only for successful items.
      */
-    virtual std::vector<tl::expected<void, ErrorCode>> Wait(
-        TaskHandle task, TaskOutput& output) = 0;
+    std::vector<tl::expected<void, ErrorCode>> Wait(TaskHandle task,
+                                                    TaskOutput& output);
 
     /**
      * @brief Registers a transfer region. Unsupported memory is skipped.
@@ -134,15 +134,28 @@ class ExternalStoreBackend {
      * @param location Memory location or topology hint.
      * @return Success if registered or skipped, otherwise an ErrorCode.
      */
-    virtual tl::expected<void, ErrorCode> RegisterMemory(
-        void* addr, size_t length, const std::string& location) = 0;
+    tl::expected<void, ErrorCode> RegisterMemory(void* addr, size_t length,
+                                                 const std::string& location);
 
     /**
      * @brief Unregisters a region. Keep it alive until this call succeeds.
      * @param addr Start address supplied to RegisterMemory.
      * @return Success or an unregistration ErrorCode.
      */
-    virtual tl::expected<void, ErrorCode> UnregisterMemory(void* addr) = 0;
+    tl::expected<void, ErrorCode> UnregisterMemory(void* addr);
+
+   private:
+    ExternalStoreBackend() = default;
+    // Table members identify operations even when a plugin shares a callback.
+    using SubmitEntry = mc_store_batch_fn mc_store_plugin::*;
+    struct Task;
+    void* library_ = nullptr;
+    const mc_store_plugin* api_ = nullptr;
+    void* instance_ = nullptr;
+    tl::expected<TaskHandle, ErrorCode> Submit(
+        SubmitEntry submit, const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>* slices = nullptr,
+        const std::vector<std::vector<size_t>>* offsets = nullptr);
 };
 
 /**
@@ -154,11 +167,11 @@ class ExternalStoreTaskGuard {
     ExternalStoreTaskGuard() = default;
 
     /**
-     * @brief Takes ownership of an accepted task without owning its backend.
-     * @param backend Backend that stays usable until the task is consumed.
+     * @brief Keeps the backend object alive until the task is consumed.
+     * @param backend Backend that accepted the task.
      * @param task Handle consumed by Wait or destruction.
      */
-    ExternalStoreTaskGuard(ExternalStoreBackend* backend,
+    ExternalStoreTaskGuard(std::shared_ptr<ExternalStoreBackend> backend,
                            ExternalStoreBackend::TaskHandle task);
     ~ExternalStoreTaskGuard();
 
@@ -179,7 +192,7 @@ class ExternalStoreTaskGuard {
         ExternalStoreBackend::TaskOutput& output);
 
    private:
-    ExternalStoreBackend* backend_ = nullptr;
+    std::shared_ptr<ExternalStoreBackend> backend_;
     std::optional<ExternalStoreBackend::TaskHandle> task_;
 };
 

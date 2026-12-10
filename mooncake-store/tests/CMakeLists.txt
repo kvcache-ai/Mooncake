@@ -769,3 +769,13 @@ if(COMMAND mooncake_set_heavy_compile_target)
     storage_backend_test master_service_ha_test master_service_test
     pybind_client_test file_storage_test)
 endif()
+
+add_library(external_store_test_library MODULE external_store_test_library.c)
+target_include_directories(external_store_test_library PRIVATE ../include)
+add_store_test(external_store_backend_test external_store_backend_test.cpp)
+foreach(test_target IN ITEMS external_store_backend_test pybind_client_test)
+  target_compile_definitions(
+    ${test_target}
+    PRIVATE EXTERNAL_TEST_LIBRARY="$<TARGET_FILE:external_store_test_library>")
+  add_dependencies(${test_target} external_store_test_library)
+endforeach()

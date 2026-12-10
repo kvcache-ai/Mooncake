@@ -1,21 +1,22 @@
 #include "client_service.h"
 
+#include <unordered_map>
 #include <utility>
 #include <glog/logging.h>
 #include <ylt/struct_json/json_reader.h>
 
 #include "environ.h"
 #include "environment_variables.h"
-#include "storage/external/external_store_backend_factory.h"
+#include "storage/external/external_store_backend.h"
 
 namespace mooncake {
 
 tl::expected<void, ErrorCode>
 Client::InitExternalStoreBackendFromEnvironment() {
     using Variables = ExternalStoreEnvironmentVariables;
-    const auto backend_type =
-        Environ::ReadOr(Variables::MC_EXTERNAL_STORE_BACKEND, std::string{});
-    if (backend_type.empty()) return {};
+    const auto plugin_path =
+        Environ::ReadOr(Variables::MC_EXTERNAL_STORE_PLUGIN, std::string{});
+    if (plugin_path.empty()) return {};
     std::unordered_map<std::string, std::string> options;
     try {
         struct_json::from_json(
@@ -25,22 +26,11 @@ Client::InitExternalStoreBackendFromEnvironment() {
         LOG(ERROR) << "Invalid MC_EXTERNAL_STORE_OPTIONS: " << error.what();
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto backend = CreateExternalStoreBackend(backend_type);
-    if (!backend) {
-        LOG(ERROR) << "Failed to create external store backend: "
-                   << toString(backend.error());
-        return tl::unexpected(backend.error());
-    }
-    auto initialized =
-        (*backend)->Init(options, TenantId(master_client_.tenant_id()));
-    if (!initialized) {
-        LOG(ERROR) << "Failed to initialize external store backend: "
-                   << toString(initialized.error());
-        return tl::unexpected(initialized.error());
-    }
+    auto backend =
+        ExternalStoreBackend::Open(plugin_path, options["config_path"],
+                                   TenantId(master_client_.tenant_id()));
+    if (!backend) return tl::unexpected(backend.error());
     external_store_backend_ = std::move(*backend);
-    LOG(INFO) << "External store backend initialized successfully: "
-              << backend_type;
     return {};
 }
 
@@ -58,7 +48,7 @@ tl::expected<ExternalStoreTaskGuard, ErrorCode> Client::BatchGetExternalAsync(
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     auto submitted = external_store_backend_->BatchGetAsync(keys, targets);
     if (!submitted) return tl::unexpected(submitted.error());
-    return ExternalStoreTaskGuard(external_store_backend_.get(), *submitted);
+    return ExternalStoreTaskGuard(external_store_backend_, *submitted);
 }
 
 tl::expected<ExternalStoreTaskGuard, ErrorCode>
@@ -72,7 +62,7 @@ Client::BatchGetExternalRangesAsync(
     auto submitted = external_store_backend_->BatchGetRangesAsync(
         keys, targets, source_offsets);
     if (!submitted) return tl::unexpected(submitted.error());
-    return ExternalStoreTaskGuard(external_store_backend_.get(), *submitted);
+    return ExternalStoreTaskGuard(external_store_backend_, *submitted);
 }
 
 tl::expected<ExternalStoreTaskGuard, ErrorCode>
@@ -82,7 +72,7 @@ Client::BatchExistsExternalAsync(const std::vector<ObjectKey>& keys) {
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     auto submitted = external_store_backend_->BatchExistsAsync(keys);
     if (!submitted) return tl::unexpected(submitted.error());
-    return ExternalStoreTaskGuard(external_store_backend_.get(), *submitted);
+    return ExternalStoreTaskGuard(external_store_backend_, *submitted);
 }
 
 std::vector<tl::expected<Client::ExternalObjectInfo, ErrorCode>>
@@ -119,7 +109,7 @@ tl::expected<ExternalStoreTaskGuard, ErrorCode> Client::BatchPutExternalAsync(
         return ExternalStoreTaskGuard{};
     auto submitted = external_store_backend_->BatchPutAsync(keys, sources);
     if (!submitted) return tl::unexpected(submitted.error());
-    return ExternalStoreTaskGuard(external_store_backend_.get(), *submitted);
+    return ExternalStoreTaskGuard(external_store_backend_, *submitted);
 }
 
 tl::expected<ExternalStoreTaskGuard, ErrorCode>
@@ -132,7 +122,7 @@ Client::BatchPutExternalRangesAsync(
     auto submitted = external_store_backend_->BatchPutRangesAsync(
         keys, sources, target_offsets);
     if (!submitted) return tl::unexpected(submitted.error());
-    return ExternalStoreTaskGuard(external_store_backend_.get(), *submitted);
+    return ExternalStoreTaskGuard(external_store_backend_, *submitted);
 }
 
 tl::expected<ExternalStoreTaskGuard, ErrorCode>
@@ -141,7 +131,7 @@ Client::BatchRemoveExternalAsync(const std::vector<ObjectKey>& keys) {
         return ExternalStoreTaskGuard{};
     auto submitted = external_store_backend_->BatchRemoveAsync(keys);
     if (!submitted) return tl::unexpected(submitted.error());
-    return ExternalStoreTaskGuard(external_store_backend_.get(), *submitted);
+    return ExternalStoreTaskGuard(external_store_backend_, *submitted);
 }
 
 }  // namespace mooncake

@@ -663,14 +663,6 @@ Client::~Client() {
     hot_cache_handler_.reset();
     UnregisterLocalHotCacheMemory();
     hot_cache_.reset();
-
-    if (external_store_backend_) {
-        auto result = external_store_backend_->Shutdown();
-        if (!result) {
-            LOG(ERROR) << "Failed to shut down external store backend: "
-                       << toString(result.error());
-        }
-    }
 }
 
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {

@@ -399,8 +399,9 @@ class Client {
 
     /**
      * @brief Submits complete-object reads to the external backend. No Master
-     * RPC. The Client and target memory must remain valid until the task is
-     * consumed. Wait reports bytes read for successful keys in actual_sizes.
+     * RPC. The guard keeps the backend alive. Keep target memory and its
+     * registration valid until Wait returns. Wait reports bytes read for
+     * successful keys in actual_sizes.
      * @param keys Object keys to read.
      * @param targets Destination slices per key; sizes are writable capacities.
      * @return Task guard on acceptance, or ErrorCode if submission fails.
@@ -411,7 +412,7 @@ class Client {
 
     /**
      * @brief Submits exact byte-range reads to the external backend. No Master
-     * RPC. Client and target lifetimes follow BatchGetExternalAsync.
+     * RPC. Target lifetimes follow BatchGetExternalAsync.
      * @param keys Object keys to read.
      * @param targets Destination slices per key; sizes are exact read lengths.
      * @param source_offsets Object-byte offsets matching each target slice.

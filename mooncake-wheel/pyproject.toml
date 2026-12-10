@@ -64,5 +64,5 @@ where = ["."]
 include = ["mooncake*", "tent*"]
 
 [tool.setuptools.package-data]
-mooncake = ["*.so", "*.pyi", "py.typed", "mooncake_master", "mooncake_client", "transfer_engine_bench", "_pg_jit/*.cpp", "_pg_jit/*.h"]
+mooncake = ["*.so", "*.pyi", "py.typed", "mooncake_master", "mooncake_client", "transfer_engine_bench", "_pg_jit/*.cpp", "_pg_jit/*.h", "include/external_store_plugin.h"]
 "mooncake._engram.remote.deepep_rdma" = ["*.cpp", "DEEP_EP_LICENSE"]

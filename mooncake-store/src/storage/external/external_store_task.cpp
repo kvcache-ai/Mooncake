@@ -8,8 +8,9 @@
 namespace mooncake {
 
 ExternalStoreTaskGuard::ExternalStoreTaskGuard(
-    ExternalStoreBackend* backend, ExternalStoreBackend::TaskHandle task)
-    : backend_(backend), task_(task) {}
+    std::shared_ptr<ExternalStoreBackend> backend,
+    ExternalStoreBackend::TaskHandle task)
+    : backend_(std::move(backend)), task_(task) {}
 
 ExternalStoreTaskGuard::~ExternalStoreTaskGuard() {
     if (!task_) return;
@@ -25,7 +26,7 @@ ExternalStoreTaskGuard::~ExternalStoreTaskGuard() {
 
 ExternalStoreTaskGuard::ExternalStoreTaskGuard(
     ExternalStoreTaskGuard&& other) noexcept
-    : backend_(std::exchange(other.backend_, nullptr)),
+    : backend_(std::move(other.backend_)),
       task_(std::exchange(other.task_, std::nullopt)) {}
 
 ExternalStoreTaskGuard& ExternalStoreTaskGuard::operator=(
@@ -35,7 +36,7 @@ ExternalStoreTaskGuard& ExternalStoreTaskGuard::operator=(
             ExternalStoreBackend::TaskOutput output;
             (void)Wait(output);
         }
-        backend_ = std::exchange(other.backend_, nullptr);
+        backend_ = std::move(other.backend_);
         task_ = std::exchange(other.task_, std::nullopt);
     }
     return *this;
@@ -48,7 +49,8 @@ std::vector<tl::expected<void, ErrorCode>> ExternalStoreTaskGuard::Wait(
         output = {};
         return {};
     }
-    return backend_->Wait(*task, output);
+    auto backend = std::move(backend_);
+    return backend->Wait(*task, output);
 }
 
 }  // namespace mooncake

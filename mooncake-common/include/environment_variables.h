@@ -94,7 +94,7 @@ struct ClientObjectChecksumEnvironmentVariables {
 };
 
 struct ExternalStoreEnvironmentVariables {
-    MC_DEFINE_ENV_VAR(std::string, MC_EXTERNAL_STORE_BACKEND);
+    MC_DEFINE_ENV_VAR(std::string, MC_EXTERNAL_STORE_PLUGIN);
     MC_DEFINE_ENV_VAR(std::string, MC_EXTERNAL_STORE_OPTIONS);
 };
 
