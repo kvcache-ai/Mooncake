@@ -295,7 +295,7 @@ class Client {
     std::optional<store::GatherReadOperation> SubmitGatherRead(
         const std::string& endpoint,
         const std::vector<store::GatherReadRange>& ranges, void* destination,
-        size_t capacity);
+        size_t capacity, bool direct = false);
 
     /**
      * @brief Transfers data using pre-queried object information

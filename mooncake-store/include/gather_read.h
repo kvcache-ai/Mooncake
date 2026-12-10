@@ -3,10 +3,13 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include "transfer_engine.h"
+#include "transfer_task.h"
 #include "types.h"
 
 namespace mooncake::store {
@@ -26,6 +29,15 @@ struct GatherReadPlan {
 std::vector<GatherReadPlan> PlanGatherReads(
     const std::vector<TransferEngine::ScatterTransferRange>& transfers,
     const std::vector<std::string>& endpoints);
+
+// Experimental GET-via-WRITE switch. When MC_STORE_READ_VIA_WRITE is enabled,
+// plain Store reads are submitted as owner-initiated RDMA WRITEs through the
+// gather service instead of reader-initiated RDMA READs.
+bool ForceReadViaWrite();
+
+// When enabled, a rejected owner-push request fails instead of falling back to
+// a reader-initiated READ. Only meaningful with MC_STORE_READ_VIA_WRITE=1.
+bool ForceReadViaWriteStrict();
 
 enum class GatherReadCompletion : uint8_t {
     Completed,
@@ -74,7 +86,7 @@ struct GatherReadOptions {
     size_t chunk_bytes = 512 * 1024;
     size_t pipeline_depth = 2;
     size_t max_ranges = 131072;
-    size_t max_bytes = 512 * 1024 * 1024;
+    size_t max_bytes = 8ULL * 1024 * 1024 * 1024;
 };
 
 // Store-owned service for mounted CPU segments. removeSource waits for active
@@ -138,12 +150,24 @@ class GatherReadClient {
     // GPU consumers must establish GPUDirect RDMA visibility before use.
     GatherReadOperation submitGatherRead(
         const std::vector<GatherReadRange>& ranges, void* destination,
-        size_t destination_capacity,
-        std::shared_ptr<void> destination_lifetime);
+        size_t destination_capacity, std::shared_ptr<void> destination_lifetime,
+        bool direct = false);
 
    private:
     class Impl;
     std::shared_ptr<Impl> impl_;
 };
+
+// Wrap an accepted gather operation in a TransferFuture. A rejected request
+// wrote no bytes and falls back to the supplied READ path; a request that
+// started writing is never replayed.
+std::optional<mooncake::TransferFuture> MakeWriteReadFuture(
+    std::optional<GatherReadOperation> operation,
+    std::function<std::optional<mooncake::TransferFuture>()> fallback);
+
+// A completed TransferFuture carrying an error. Used by strict read-via-write
+// mode when no owner-push operation can be submitted.
+std::optional<mooncake::TransferFuture> MakeFailedReadFuture(
+    mooncake::ErrorCode code);
 
 }  // namespace mooncake::store

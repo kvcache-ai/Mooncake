@@ -17,14 +17,32 @@
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include "store_rpc_client_io_context.h"
+#include "transfer_task.h"
 #include "types.h"
 namespace mooncake::store {
+bool ForceReadViaWrite() {
+    const char* value = std::getenv("MC_STORE_READ_VIA_WRITE");
+    if (!value) return false;
+    const std::string_view enabled(value);
+    return !enabled.empty() && enabled != "0" && enabled != "false" &&
+           enabled != "off";
+}
+
+bool ForceReadViaWriteStrict() {
+    const char* value = std::getenv("MC_STORE_READ_VIA_WRITE_STRICT");
+    if (!value) return false;
+    const std::string_view enabled(value);
+    return !enabled.empty() && enabled != "0" && enabled != "false" &&
+           enabled != "off";
+}
+
 std::vector<GatherReadPlan> PlanGatherReads(
     const std::vector<TransferEngine::ScatterTransferRange>& transfers,
     const std::vector<std::string>& endpoints) {
     std::vector<GatherReadPlan> plans;
+    const bool force_write_read = ForceReadViaWrite();
     const char* enabled = std::getenv("MC_STORE_GATHER_READ");
-    if ((enabled && std::string_view(enabled) == "0") ||
+    if ((!force_write_read && enabled && std::string_view(enabled) == "0") ||
         endpoints.size() != transfers.size())
         return plans;
     using Key = std::pair<std::string, uintptr_t>;
@@ -43,7 +61,8 @@ std::vector<GatherReadPlan> PlanGatherReads(
             }
             count += transfers[i].lengths.size();
         }
-        if (count < 256 || count > 131072) continue;
+        if (count > 131072) continue;
+        if (!force_write_read && count < 256) continue;
         struct Fragment {
             uint64_t target, source, bytes;
         };
@@ -62,7 +81,8 @@ std::vector<GatherReadPlan> PlanGatherReads(
             }
             for (size_t k = 0; k < t.lengths.size(); ++k) {
                 auto n = t.lengths[k];
-                if (!n || n > 1024 || t.local_offsets[k] > t.local_capacity ||
+                if (!n || (!force_write_read && n > 1024) ||
+                    t.local_offsets[k] > t.local_capacity ||
                     n > t.local_capacity - t.local_offsets[k] ||
                     t.remote_offsets[k] > t.remote_size ||
                     n > t.remote_size - t.remote_offsets[k] ||
@@ -80,7 +100,8 @@ std::vector<GatherReadPlan> PlanGatherReads(
             }
             if (!valid) break;
         }
-        if (!valid || fragments.size() < 256) continue;
+        if (!valid || fragments.empty()) continue;
+        if (!force_write_read && fragments.size() < 256) continue;
         std::sort(
             fragments.begin(), fragments.end(),
             [](const auto& a, const auto& b) { return a.target < b.target; });
@@ -94,7 +115,7 @@ std::vector<GatherReadPlan> PlanGatherReads(
         uint64_t previous_source_end = 0;
         for (const auto& fragment : fragments) {
             if (fragment.target != next ||
-                fragment.bytes > (512ULL << 20) - plan.bytes) {
+                fragment.bytes > (8ULL << 30) - plan.bytes) {
                 valid = false;
                 break;
             }
@@ -107,7 +128,11 @@ std::vector<GatherReadPlan> PlanGatherReads(
         }
         // Count source runs, not merely submitted rows: contiguous source
         // rows are already inexpensive on the existing coalescing path.
-        if (valid && source_runs >= 256 && plan.bytes >= (64 << 10))
+        // Forced read-via-write accepts a single contiguous run so ordinary
+        // large GETs use the owner-push path too.
+        if (valid && (force_write_read
+                          ? plan.bytes > 0
+                          : (source_runs >= 256 && plan.bytes >= (64 << 10))))
             plans.push_back(std::move(plan));
     }
     return plans;
@@ -121,6 +146,9 @@ struct GatherRequest {
     uint64_t destination;
     uint64_t capacity;
     std::vector<GatherReadRange> ranges;
+    // 0 = pack small fragments through staging, 1 = write directly from the
+    // owner's registered source memory.
+    uint8_t strategy = 0;
 };
 
 GatherReadResult rejected(std::string error) {
@@ -154,7 +182,7 @@ class GatherReadService::Impl {
             options.chunk_bytes > (16ULL << 20) || !options.pipeline_depth ||
             options.pipeline_depth > 8 || !options.max_ranges ||
             options.max_ranges > 131072 || !options.max_bytes ||
-            options.max_bytes > (512ULL << 20)) {
+            options.max_bytes > (8ULL << 30)) {
             throw std::invalid_argument(
                 "invalid gather service configuration (classic TE required)");
         }
@@ -252,6 +280,9 @@ class GatherReadService::Impl {
             request.destination > UINT64_MAX - bytes)
             return rejected("destination capacity or address overflow");
         if (!bytes) return {GatherReadCompletion::Completed, {}, 0};
+        LOG(INFO) << "owner-push read: ranges=" << request.ranges.size()
+                  << " bytes=" << bytes << " strategy="
+                  << (request.strategy == 1 ? "direct" : "packed");
 
         Worker* worker = nullptr;
         for (auto& candidate : workers_) {
@@ -307,55 +338,84 @@ class GatherReadService::Impl {
         } drain_on_exit{this, worker};
         // Allocate completion bookkeeping before publishing any writes. A
         // failed chunk can drain after a later chunk succeeds in another slot.
-        std::vector<bool> completed((bytes - 1) / options_.chunk_bytes + 1);
+        std::vector<bool> completed(bytes / options_.chunk_bytes +
+                                    request.ranges.size() + 2);
         auto finish = [&](Slot& slot) {
             auto status = drain(slot);
             if (slot.submitted && status.ok()) completed[slot.chunk] = true;
             slot.submitted = false;
             return status;
         };
+        int hca_count = 0;
+        if (auto topology = engine_->getLocalTopology())
+            hca_count = static_cast<int>(topology->getHcaList().size());
+        const bool direct = request.strategy == 1;
         size_t range_index = 0, within_range = 0, written = 0, chunk_index = 0;
         Status result = Status::OK();
         while (written < bytes) {
-            const size_t slot_index = chunk_index++ % worker->slots.size();
+            const size_t slot_index = chunk_index % worker->slots.size();
             auto& slot = worker->slots[slot_index];
             result = finish(slot);
             if (!result.ok()) break;
-            char* output = static_cast<char*>(worker->staging.get()) +
-                           slot_index * options_.chunk_bytes;
-            size_t packed = 0;
-            while (packed < options_.chunk_bytes &&
-                   range_index < request.ranges.size()) {
+            const size_t chunk = chunk_index;
+            void* source = nullptr;
+            size_t n = 0;
+            if (direct) {
+                if (range_index >= request.ranges.size()) break;
                 const auto& range = request.ranges[range_index];
-                const size_t n = std::min<uint64_t>(
-                    options_.chunk_bytes - packed, range.length - within_range);
-                std::memcpy(
-                    output + packed,
-                    reinterpret_cast<const char*>(range.offset) + within_range,
-                    n);
-                packed += n;
+                n = std::min<uint64_t>(options_.chunk_bytes,
+                                       range.length - within_range);
+                source = reinterpret_cast<void*>(range.offset + within_range);
                 within_range += n;
                 if (within_range == range.length) {
                     ++range_index;
                     within_range = 0;
                 }
+            } else {
+                char* output = static_cast<char*>(worker->staging.get()) +
+                               slot_index * options_.chunk_bytes;
+                size_t packed = 0;
+                while (packed < options_.chunk_bytes &&
+                       range_index < request.ranges.size()) {
+                    const auto& range = request.ranges[range_index];
+                    const size_t copy =
+                        std::min<uint64_t>(options_.chunk_bytes - packed,
+                                           range.length - within_range);
+                    std::memcpy(output + packed,
+                                reinterpret_cast<const char*>(range.offset) +
+                                    within_range,
+                                copy);
+                    packed += copy;
+                    within_range += copy;
+                    if (within_range == range.length) {
+                        ++range_index;
+                        within_range = 0;
+                    }
+                }
+                n = packed;
+                source = output;
             }
+            if (!n) break;
             slot.batch = engine_->allocateBatchID(1);
             if (slot.batch == INVALID_BATCH_ID) {
                 result = Status::Memory("cannot allocate gather write batch");
                 break;
             }
-            slot.request[0] =
-                TransferRequest{.opcode = TransferRequest::WRITE,
-                                .source = output,
-                                .target_id = segment,
-                                .target_offset = request.destination + written,
-                                .length = packed};
+            slot.request[0] = TransferRequest{
+                .opcode = TransferRequest::WRITE,
+                .source = source,
+                .target_id = segment,
+                .target_offset = request.destination + written,
+                .length = n,
+                .nic_hint = hca_count > 0
+                                ? static_cast<int>(chunk_index % hca_count)
+                                : -1};
             result = engine_->submitTransfer(slot.batch, slot.request);
             if (!result.ok()) break;
-            slot.chunk = written / options_.chunk_bytes;
+            slot.chunk = chunk;
             slot.submitted = true;
-            written += packed;
+            written += n;
+            ++chunk_index;
         }
         for (auto& slot : worker->slots) {
             auto status = finish(slot);
@@ -365,18 +425,24 @@ class GatherReadService::Impl {
         GatherReadResult failure{GatherReadCompletion::FailedDrained,
                                  result.ToString(), 0};
         // Expand status only after all writes drain, and only on failure.
-        auto& spans = failure.completed_ranges.emplace();
-        for (size_t i = 0; i < completed.size(); ++i) {
-            if (!completed[i]) continue;
-            const uint64_t offset = i * options_.chunk_bytes;
-            const uint64_t length =
-                std::min<uint64_t>(options_.chunk_bytes, bytes - offset);
-            failure.bytes += length;
-            if (!spans.empty() &&
-                spans.back().offset + spans.back().length == offset)
-                spans.back().length += length;
-            else
-                spans.push_back({offset, length});
+        // Packed mode writes chunks in destination order, so a completed
+        // chunk index maps directly to its destination span. Direct mode may
+        // split at arbitrary range boundaries; conservatively report no
+        // partial spans and let callers treat the whole request as failed.
+        if (!direct) {
+            auto& spans = failure.completed_ranges.emplace();
+            for (size_t i = 0; i < completed.size(); ++i) {
+                if (!completed[i]) continue;
+                const uint64_t offset = i * options_.chunk_bytes;
+                const uint64_t length =
+                    std::min<uint64_t>(options_.chunk_bytes, bytes - offset);
+                failure.bytes += length;
+                if (!spans.empty() &&
+                    spans.back().offset + spans.back().length == offset)
+                    spans.back().length += length;
+                else
+                    spans.push_back({offset, length});
+            }
         }
         return failure;
     }
@@ -553,7 +619,7 @@ bool GatherReadClient::retired() const {
 
 GatherReadOperation GatherReadClient::submitGatherRead(
     const std::vector<GatherReadRange>& ranges, void* destination,
-    size_t capacity, std::shared_ptr<void> lifetime) {
+    size_t capacity, std::shared_ptr<void> lifetime, bool direct) {
     auto state = std::make_shared<GatherReadOperation::State>();
     GatherReadOperation operation(state);
     uint64_t bytes = 0;
@@ -566,7 +632,7 @@ GatherReadOperation GatherReadClient::submitGatherRead(
         }
         bytes += range.length;
     }
-    if (ranges.size() > 131072 || bytes > (512ULL << 20) ||
+    if (ranges.size() > 131072 || bytes > (8ULL << 30) ||
         reinterpret_cast<uintptr_t>(destination) > UINT64_MAX - bytes ||
         (bytes && (!destination || !lifetime))) {
         state->promise.set_value(
@@ -590,9 +656,13 @@ GatherReadOperation GatherReadClient::submitGatherRead(
         return operation;
     }
     state->lifetime = std::move(lifetime);
-    state->request = {impl->session, ++impl->sequence,
-                      local->name,   reinterpret_cast<uint64_t>(destination),
-                      capacity,      ranges};
+    state->request = {impl->session,
+                      ++impl->sequence,
+                      local->name,
+                      reinterpret_cast<uint64_t>(destination),
+                      capacity,
+                      ranges,
+                      direct ? uint8_t{1} : uint8_t{0}};
     impl->client
         ->call_for<&GatherReadService::Impl::read>(impl->timeout,
                                                    state->request)
@@ -644,6 +714,99 @@ GatherReadOperation GatherReadClient::submitGatherRead(
             state->promise.set_value(std::move(result));
         });
     return operation;
+}
+
+namespace {
+
+// Adapts an owner-push gather operation to the Store's TransferFuture
+// interface. A rejected request is known to have written no bytes, so the
+// original READ path is safe to run as a fallback.
+class WriteReadOperationState : public mooncake::OperationState {
+   public:
+    WriteReadOperationState(
+        GatherReadOperation operation,
+        std::function<std::optional<mooncake::TransferFuture>()> fallback)
+        : operation_(std::move(operation)), fallback_(std::move(fallback)) {}
+
+    bool is_completed() override {
+        {
+            std::lock_guard lock(mutex_);
+            if (result_) return true;
+        }
+        auto result = operation_.waitFor(std::chrono::milliseconds(0));
+        if (result.completion == GatherReadCompletion::Pending) return false;
+        finish(result);
+        return true;
+    }
+
+    void wait_for_completion() override {
+        {
+            std::lock_guard lock(mutex_);
+            if (result_) return;
+        }
+        finish(operation_.wait());
+    }
+
+    mooncake::TransferStrategy get_strategy() const override {
+        return mooncake::TransferStrategy::TRANSFER_ENGINE;
+    }
+
+   private:
+    void finish(const GatherReadResult& result) {
+        std::optional<mooncake::TransferFuture> fallback;
+        {
+            std::lock_guard lock(mutex_);
+            if (result_) return;
+            if (result.ok()) {
+                result_ = mooncake::ErrorCode::OK;
+                return;
+            }
+            if (!result.rejected()) {
+                LOG(ERROR) << "read-via-write failed: " << result.error;
+                result_ = mooncake::ErrorCode::TRANSFER_FAIL;
+                return;
+            }
+            if (fallback_) fallback = fallback_();
+            if (!fallback) {
+                result_ = mooncake::ErrorCode::TRANSFER_FAIL;
+                return;
+            }
+        }
+        auto fallback_result = fallback->get();
+        std::lock_guard lock(mutex_);
+        if (!result_) result_ = fallback_result;
+    }
+
+    GatherReadOperation operation_;
+    std::function<std::optional<mooncake::TransferFuture>()> fallback_;
+};
+
+}  // namespace
+
+std::optional<mooncake::TransferFuture> MakeWriteReadFuture(
+    std::optional<GatherReadOperation> operation,
+    std::function<std::optional<mooncake::TransferFuture>()> fallback) {
+    if (!operation) return std::nullopt;
+    return mooncake::TransferFuture(std::make_shared<WriteReadOperationState>(
+        std::move(*operation), std::move(fallback)));
+}
+
+namespace {
+class ErrorOperationState : public mooncake::OperationState {
+   public:
+    explicit ErrorOperationState(mooncake::ErrorCode code) { result_ = code; }
+    bool is_completed() override { return true; }
+    void wait_for_completion() override {}
+    mooncake::TransferStrategy get_strategy() const override {
+        return mooncake::TransferStrategy::TRANSFER_ENGINE;
+    }
+};
+}  // namespace
+
+std::optional<mooncake::TransferFuture> MakeFailedReadFuture(
+    mooncake::ErrorCode code) {
+    return mooncake::TransferFuture(
+        std::make_shared<ErrorOperationState>(code));
 }
 
 }  // namespace mooncake::store

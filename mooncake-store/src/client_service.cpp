@@ -1221,6 +1221,26 @@ void Client::InitTransferSubmitter() {
         *transfer_engine_, storage_backend_, local_hostname_,
         metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id,
         nof_initiator_, nof_metric);
+    if (ForceReadViaWrite() && SupportsGatherRead()) {
+        const bool strict = ForceReadViaWriteStrict();
+        LOG(INFO) << "Store read-via-write enabled, strict=" << strict;
+        transfer_submitter_->setWriteReadSubmitter(
+            [this, strict](const std::string& endpoint, uint64_t source_offset,
+                           uint64_t length, void* destination, size_t capacity,
+                           const TransferSubmitter::WriteReadFallback& fallback)
+                -> std::optional<TransferFuture> {
+                auto operation = SubmitGatherRead(
+                    endpoint, {{source_offset, length}}, destination, capacity,
+                    /*direct=*/true);
+                if (!operation)
+                    return strict ? store::MakeFailedReadFuture(
+                                        ErrorCode::TRANSFER_FAIL)
+                                  : std::nullopt;
+                return store::MakeWriteReadFuture(
+                    std::move(*operation),
+                    strict ? TransferSubmitter::WriteReadFallback{} : fallback);
+            });
+    }
 }
 
 void Client::SetDefaultNofInitiatorFactoryForTesting(
@@ -4316,9 +4336,21 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                  .FindDeviceForPointer(buffer)) {
             try {
                 if (!gather_service_) {
+                    auto options = store::GatherReadOptions{};
+                    if (const char* value =
+                            std::getenv("MC_STORE_OWNER_PUSH_CHUNK")) {
+                        const auto n = static_cast<size_t>(
+                            std::strtoull(value, nullptr, 10));
+                        if (n) options.chunk_bytes = n;
+                    }
+                    if (const char* value =
+                            std::getenv("MC_STORE_OWNER_PUSH_DEPTH")) {
+                        const auto n = static_cast<size_t>(
+                            std::strtoull(value, nullptr, 10));
+                        if (n) options.pipeline_depth = n;
+                    }
                     auto service = std::make_unique<store::GatherReadService>(
-                        transfer_engine_, store::GatherReadOptions{},
-                        GetSegmentEndpoint());
+                        transfer_engine_, options, GetSegmentEndpoint());
                     service->start("0.0.0.0");
                     auto gather_endpoint = buildHostNameWithPort(
                         getHostNameWithoutPort(
@@ -6490,7 +6522,7 @@ bool Client::IsReplicaOnLocalMemory(const Replica::Descriptor& replica) {
 std::optional<store::GatherReadOperation> Client::SubmitGatherRead(
     const std::string& endpoint,
     const std::vector<store::GatherReadRange>& ranges, void* destination,
-    size_t capacity) {
+    size_t capacity, bool direct) {
     if (!SupportsGatherRead() || endpoint.empty()) return std::nullopt;
     std::shared_ptr<GatherPeer> peer_ptr;
     {
@@ -6534,7 +6566,7 @@ std::optional<store::GatherReadOperation> Client::SubmitGatherRead(
     // The synchronous get_into_ranges caller owns the destination and its
     // registration until all operations (including recovery fences) finish.
     return (*it)->submitGatherRead(ranges, destination, capacity,
-                                   transfer_engine_);
+                                   transfer_engine_, direct);
 }
 
 }  // namespace mooncake

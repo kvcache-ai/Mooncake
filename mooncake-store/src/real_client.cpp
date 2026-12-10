@@ -5834,7 +5834,8 @@ RealClient::get_into_ranges_internal(
                     continue;
                 }
                 auto operation = client_->SubmitGatherRead(
-                    plan.endpoint, plan.ranges, plan.destination, plan.bytes);
+                    plan.endpoint, plan.ranges, plan.destination, plan.bytes,
+                    /*direct=*/plan.ranges.size() <= 8);
                 if (operation) gathered.emplace_back(i, std::move(*operation));
             }
         });

@@ -136,10 +136,11 @@ class GatherReadTest : public ::testing::Test {
         owner.reset();
     }
     GatherReadOperation submit(const std::vector<GatherReadRange>& ranges,
-                               size_t capacity = size - 64) {
+                               size_t capacity = size - 64,
+                               bool direct = false) {
         return client->submitGatherRead(
             addresses(ranges), static_cast<char*>(destination.get()) + 32,
-            capacity, destination);
+            capacity, destination, direct);
     }
     std::vector<GatherReadRange> addresses(
         std::vector<GatherReadRange> ranges) {
@@ -190,6 +191,23 @@ TEST_F(GatherReadRdmaTest, ReusesConnectionWithChangingRanges) {
         // The destination after this fixed-size output remains untouched.
         verify(ranges);
     }
+}
+
+TEST_F(GatherReadRdmaTest, DirectWriteLargeContiguousRange) {
+    std::vector<GatherReadRange> ranges{{0, size - 64}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
+}
+
+TEST_F(GatherReadRdmaTest, DirectWriteMultipleRangesAcrossChunks) {
+    std::vector<GatherReadRange> ranges{
+        {91, 3}, {100000, 20000}, {size - 123, 123}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
 }
 #ifdef MOONCAKE_GATHER_TEST_WRAPPED_SUBMIT
 TEST_F(GatherReadRdmaTest, LaterSubmissionFailurePreservesCompletedPrefix) {
