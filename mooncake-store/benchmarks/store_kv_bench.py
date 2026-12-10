@@ -54,9 +54,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument(
         "--store-backend",
-        choices=["cpp", "rs"],
-        default="cpp",
-        help="Store implementation to drive: the C++ Store (cpp) or Store-RS (rs).",
+        choices=["centralized", "rs"],
+        default="centralized",
+        help="Store implementation to drive: centralized Store (centralized) or Store-RS (rs).",
     )
     parser.add_argument(
         "--rs-metadata-url",
@@ -787,7 +787,7 @@ class StoreRuntime:
                 route_control=args.rs_route_control,
             )
         LOG.info(
-            "cpp store setup: metadata_server=%s master=%s protocol=%s",
+            "centralized Store setup: metadata_server=%s master=%s protocol=%s",
             args.metadata_server,
             args.master_server,
             args.protocol,
@@ -859,7 +859,7 @@ def summarize_backend(args: argparse.Namespace) -> dict:
             **common,
         }
     return {
-        "store": "cpp",
+        "store": "centralized",
         "metadata_server": args.metadata_server,
         "master_server": args.master_server,
         "routing": "master",

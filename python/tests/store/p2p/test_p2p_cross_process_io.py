@@ -1,7 +1,8 @@
 """Cross-process P2P configuration and remote I/O in reverse and forward modes.
 
 The test process owns A; one spawned process owns B. Run through
-scripts/p2p/run_p2p_tests.sh with an otherwise empty master and an outer timeout.
+mooncake-store-p2p/scripts/tests/client/test-client-rw-cli.sh with an otherwise
+empty master and an outer timeout.
 """
 
 from contextlib import contextmanager, ExitStack

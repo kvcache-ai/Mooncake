@@ -1,13 +1,12 @@
-if(NOT TARGET transfer_engine)
-    message(FATAL_ERROR "WITH_STORE_P2P=ON requires WITH_TE=ON")
+if(NOT TARGET Mooncake::xxhash)
+    mooncake_provide_xxhash()
+endif()
+if(STORE_USE_REDIS AND NOT TARGET Mooncake::hiredis)
+    mooncake_provide_hiredis(REQUIRED)
 endif()
 
-# TODO(v6 S2-08): Migrate the P0 pybind11 binding to nanobind's Stable ABI.
-# U0 (8cd2bd5b4, #5664) supports abi3 wheels, while P still uses the
-# version-specific CPython ABI. Remove this guard after ABI auditing and
-# cross-version import and read/write validation of the same P2P wheel.
-if(SKBUILD_SABI_COMPONENT)
-    message(FATAL_ERROR "WITH_STORE_P2P=ON requires a CPython-specific wheel")
+if(NOT WITH_TE)
+    include_directories("${PROJECT_SOURCE_DIR}/mooncake-transfer-engine/include")
 endif()
 
 set(MOONCAKE_STORE_P2P_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -54,19 +53,73 @@ if(STORE_USE_ETCD)
         PROPERTIES IMPORTED_LOCATION "${ETCD_WRAPPER_INCLUDE}/libetcd_wrapper.so"
                    IMPORTED_NO_SONAME TRUE)
     set(ETCD_WRAPPER_LIB mooncake_store_p2p_etcd_wrapper)
+    # With Go-based TE etcd, mooncake-integration installs this same wrapper.
+    if(SKBUILD AND (NOT USE_ETCD OR USE_ETCD_LEGACY))
+        install(FILES "${ETCD_WRAPPER_INCLUDE}/libetcd_wrapper.so"
+                DESTINATION mooncake COMPONENT python)
+    endif()
 endif()
+
+set(P2P_CONFIG_SAMPLES
+    conf/datamanager_v2_full_example.json
+    conf/p2p_master.json
+    conf/p2p_master.yaml
+    conf/p2p_runtime_config.json
+    conf/tiered_backend.json
+    conf/tiered_backend_dram_ssd.json)
+install(FILES ${P2P_CONFIG_SAMPLES} DESTINATION share/mooncake/p2p/conf)
 
 add_subdirectory(src)
 
-pybind11_add_module(store_p2p python/p2p_store_py.cpp)
+# Match mooncake-integration, which is configured in a later sibling directory.
+set(Python_EXECUTABLE "${Python3_EXECUTABLE}")
+find_package(
+    Python
+    COMPONENTS Interpreter Development.Module
+    OPTIONAL_COMPONENTS Development.SABIModule
+    REQUIRED)
+execute_process(
+    COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+    OUTPUT_VARIABLE _nanobind_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+find_package(nanobind CONFIG QUIET HINTS "${_nanobind_dir}")
+if(NOT nanobind_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(
+        nanobind
+        GIT_REPOSITORY https://github.com/wjakob/nanobind.git
+        GIT_TAG v3.0.1
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(nanobind)
+endif()
+if(SKBUILD_SABI_COMPONENT)
+    if(SKBUILD_SABI_VERSION VERSION_LESS 3.12)
+        message(
+            FATAL_ERROR
+                "Mooncake's nanobind extensions require CPython 3.12 or newer for abi3"
+        )
+    endif()
+    if(NOT TARGET Python::SABIModule)
+        message(
+            FATAL_ERROR
+                "Building an abi3 wheel requires Python Development.SABIModule")
+    endif()
+    set(MOONCAKE_NANOBIND_ABI STABLE_ABI)
+endif()
+
+nanobind_add_module(store_p2p ${MOONCAKE_NANOBIND_ABI} python/p2p_store_py.cpp)
 set_target_properties(
     store_p2p PROPERTIES OUTPUT_NAME "_store_p2p"
                          INSTALL_RPATH "$ORIGIN")
+target_include_directories(store_p2p PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-integration")
 target_link_libraries(
     store_p2p PRIVATE mooncake_store_p2p JsonCpp::JsonCpp
                       $<$<PLATFORM_ID:Linux>:numa>)
 
 install(TARGETS store_p2p LIBRARY DESTINATION mooncake COMPONENT python)
+install(FILES ${P2P_CONFIG_SAMPLES} DESTINATION mooncake/store/p2p/conf
+        COMPONENT python EXCLUDE_FROM_ALL)
 
 add_custom_target(build_store_p2p)
 add_dependencies(build_store_p2p mooncake_store_p2p mooncake_p2p_master

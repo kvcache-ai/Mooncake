@@ -6646,7 +6646,7 @@ def _object_array_from_decoded_values(values: list[Any]) -> np.ndarray:
     return result
 
 
-def _cpp_tensor_codec_module():
+def _centralized_tensor_codec_module():
     try:
         return importlib.import_module("mooncake._store")
     except ModuleNotFoundError as exc:
@@ -6656,7 +6656,7 @@ def _cpp_tensor_codec_module():
 
 
 def _has_tensor_codec_helpers() -> bool:
-    module = _cpp_tensor_codec_module()
+    module = _centralized_tensor_codec_module()
     return module is not None and all(
         callable(getattr(module, name, None))
         for name in ("_serialize_tensor", "_deserialize_tensor")
@@ -6664,7 +6664,7 @@ def _has_tensor_codec_helpers() -> bool:
 
 
 def _tensor_metadata_size() -> int:
-    module = _cpp_tensor_codec_module()
+    module = _centralized_tensor_codec_module()
     if module is None:
         return 0
     helper = getattr(module, "_tensor_metadata_size", None)
@@ -6810,11 +6810,12 @@ def _deserialize_tensor_payload(payload: bytes) -> Any:
 
 
 def _tensor_codec_helper(name: str) -> Any:
-    module = _cpp_tensor_codec_module()
+    module = _centralized_tensor_codec_module()
     helper = None if module is None else getattr(module, name, None)
     if not callable(helper):
         raise RuntimeError(
-            "the C++ Store tensor codec is required for this structured tensor operation"
+            "the centralized Store tensor codec is required for this "
+            "structured tensor operation"
         )
     return helper
 
@@ -6987,7 +6988,7 @@ def _config_with_group_id(config: Any, group_id: str) -> Any:
     if not hasattr(grouped_config, "group_ids"):
         raise NotImplementedError(
             "structured DataProto groups require ReplicateConfig.group_ids; "
-            "select the C++ Store backend"
+            "select the centralized Store backend"
         )
     grouped_config.group_ids = [group_id]
     return grouped_config

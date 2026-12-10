@@ -10,9 +10,9 @@ requirements.
 ### Root Store-RS smoke
 
 Use the root smoke entry point for workspace unit tests and installed-package
-validation. It checks the default C++ facade and the Store-RS facade, exercises
-all three installed Store-RS commands, then runs dummy and routed TCP/classic-TE
-single and batch read/write assertions.
+validation. It selects the Store-RS Python facade explicitly, exercises all
+three installed Store-RS commands, then runs dummy and routed TCP single and batch
+read/write checks. Classic TE is the default transport for this entry point.
 
 The smoke consumes an existing root CMake build and its Python component
 install prefix. Configure the root CMake build with the options below. `SKBUILD`
@@ -37,19 +37,19 @@ cmake -S "$MOONCAKE_ROOT_DIR" -B "$MOONCAKE_BUILD_DIR" \
   -DSKBUILD=ON \
   -DPython3_EXECUTABLE="$MOONCAKE_PYTHON_BIN" \
   -Dpybind11_DIR="$PYBIND11_CMAKE_DIR" \
-  -DWITH_STORE=ON \
+  -DWITH_STORE=OFF \
   -DWITH_STORE_RUST=OFF \
   -DWITH_STORE_RS=ON \
   -DWITH_TE=ON \
   -DUSE_TENT=ON \
   -DUSE_REDIS=ON \
+  -DUSE_CUDA=OFF \
   -DBUILD_EXAMPLES=OFF \
   -DBUILD_UNIT_TESTS=OFF \
   -DBUILD_SHARED_LIBS=ON \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build "$MOONCAKE_BUILD_DIR" \
-  --target _fast_copy engine store transfer_engine mooncake_store \
-  mooncake_master mooncake_client build_store_rs \
+  --target _fast_copy engine build_store_rs \
   --parallel
 cmake --install "$MOONCAKE_BUILD_DIR" --component python \
   --prefix "$MOONCAKE_PYTHON_PREFIX"

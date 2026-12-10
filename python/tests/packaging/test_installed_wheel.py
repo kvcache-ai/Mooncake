@@ -11,6 +11,15 @@ import pytest
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+CLI_ECHO_SCRIPT = "#!/bin/sh\nprintf '%s\\n' \"$*\"\n"
+STORE_ARTIFACTS = {
+    "centralized": ("_store", ("mooncake_master", "mooncake_client")),
+    "p2p": ("_store_p2p", ("mooncake_p2p_master", "mooncake_p2p_client")),
+    "rs": (
+        "_store_rs",
+        ("mooncake-store-rs-client", "mooncake-store-rs-admin", "mooncake-store-rs-bench"),
+    ),
+}
 
 
 def _project_version(project_file: str) -> str:
@@ -41,42 +50,57 @@ def test_wheel_imports_outside_the_repository(
     wheel = Path(wheel_value).resolve()
     assert wheel.is_file(), f"wheel does not exist: {wheel}"
 
+    backends = _check_wheel_archive(wheel)
+    python, clean_environment = _install_wheel(wheel, tmp_path)
+    _prepare_cli_echo_scripts(python, tmp_path, clean_environment, backends)
+    _check_common_imports_and_cli(python, tmp_path, clean_environment, project_file)
+
+    if "centralized" in backends:
+        _check_store_centralized_imports_and_cli(python, tmp_path, clean_environment)
+    else:
+        _check_missing_store_import(python, tmp_path, clean_environment, "centralized")
+
+    if "rs" in backends:
+        _check_store_rs_imports_and_cli(python, tmp_path, clean_environment, project_file)
+    else:
+        _check_missing_store_import(python, tmp_path, clean_environment, "rs")
+
+    if "p2p" in backends:
+        _check_store_p2p_imports(python, tmp_path, clean_environment)
+    else:
+        _check_missing_store_import(python, tmp_path, clean_environment, "p2p")
+
+    _install_extras_and_verify_backend_commands(
+        python, tmp_path, clean_environment, wheel, project_file, backends
+    )
+
+
+def _check_wheel_archive(wheel: Path) -> set[str]:
     with zipfile.ZipFile(wheel) as archive:
         wheel_files = set(archive.namelist())
     assert "mooncake/store/__init__.py" in wheel_files
     assert "mooncake/_structured_ranges.py" in wheel_files
     assert {"mooncake/py.typed", "mooncake/engine.pyi"} <= wheel_files
-    assert not any(name.endswith("mooncake_store_rs.pth") for name in wheel_files)
-    assert not any(name.startswith("mooncake_store_rs/") for name in wheel_files)
     assert not any("_shim.py" in name or "meta_path" in name for name in wheel_files)
-    cpp_extensions = [
-        name
-        for name in wheel_files
-        if name.startswith("mooncake/_store.") and name.endswith(".so")
-    ]
-    assert len(cpp_extensions) == 1
-    rs_extensions = [
-        name
-        for name in wheel_files
-        if name.startswith("mooncake/_store_rs.") and name.endswith(".so")
-    ]
-    assert len(rs_extensions) <= 1
-    old_rs_binaries = {
-        "mooncake/mooncake-store-client",
-        "mooncake/mooncake-store-admin",
-        "mooncake/mooncake-store-bench",
-    }
-    new_rs_binaries = {
-        "mooncake/mooncake-store-rs-client",
-        "mooncake/mooncake-store-rs-admin",
-        "mooncake/mooncake-store-rs-bench",
-    }
-    assert old_rs_binaries.isdisjoint(wheel_files)
-    if rs_extensions:
-        assert new_rs_binaries <= wheel_files
-    else:
-        assert new_rs_binaries.isdisjoint(wheel_files)
 
+    backends = set()
+    for backend, (extension, programs) in STORE_ARTIFACTS.items():
+        extensions = [
+            name
+            for name in wheel_files
+            if name.startswith(f"mooncake/{extension}.") and name.endswith(".so")
+        ]
+        assert len(extensions) <= 1, (backend, extensions)
+        binaries = {f"mooncake/{program}" for program in programs}
+        if extensions:
+            assert binaries <= wheel_files, (backend, binaries - wheel_files)
+            backends.add(backend)
+        else:
+            assert binaries.isdisjoint(wheel_files), (backend, binaries & wheel_files)
+    return backends
+
+
+def _install_wheel(wheel: Path, tmp_path: Path) -> tuple[Path, dict[str, str]]:
     environment = tmp_path / "environment"
     subprocess.run([sys.executable, "-m", "venv", str(environment)], check=True)
     python = environment / "bin" / "python"
@@ -93,53 +117,42 @@ def test_wheel_imports_outside_the_repository(
     clean_environment.pop("PYTHONPATH", None)
     clean_environment["PYTHONNOUSERSITE"] = "1"
     clean_environment.pop("MOONCAKE_STORE_BACKEND", None)
+    return python, clean_environment
+
+
+def _check_common_imports_and_cli(
+    python: Path,
+    tmp_path: Path,
+    clean_environment: dict[str, str],
+    project_file: str,
+) -> None:
     smoke_script = f"""
-from importlib import import_module, metadata, util
+from importlib import metadata, util
 from pathlib import Path
 import sys
 import mooncake
 
 cli_modules = (
-    "mooncake.cli",
-    "mooncake.cli_client",
     "mooncake.cli_bench",
     "mooncake.transfer_engine_topology_dump",
 )
 assert all(module not in sys.modules for module in cli_modules)
 
-import mooncake.cli
 import mooncake.cli_bench
-import mooncake.cli_client
 import mooncake.transfer_engine_topology_dump
 
 assert "mooncake.engine" not in sys.modules
 
-import mooncake.async_store
 import mooncake.engine
 import mooncake.http_metadata_server
 import mooncake.mooncake_config
 import mooncake.reshard
-import mooncake.store
-import mooncake._store as private_store
 
 package_path = Path(mooncake.__file__).resolve()
 repository_path = Path({str(REPOSITORY_ROOT)!r}).resolve()
 assert not package_path.is_relative_to(repository_path), (package_path, repository_path)
 assert metadata.version("mooncake-transfer-engine") == {_project_version(project_file)!r}
 assert "administration" in metadata.metadata("mooncake-transfer-engine").get_all("Provides-Extra", [])
-assert mooncake.store._BACKEND == "cpp"
-assert mooncake.store.MooncakeDistributedStore is private_store.MooncakeDistributedStore
-assert mooncake.BufferPool is mooncake.store.BufferPool
-assert mooncake.RegisteredBufferPool is mooncake.store.RegisteredBufferPool
-from mooncake.buffer_pool import BufferPool, RegisteredBufferPool
-assert BufferPool is mooncake.store.BufferPool
-assert RegisteredBufferPool is mooncake.store.RegisteredBufferPool
-assert not hasattr(mooncake.store, "_serialize_tensor")
-assert issubclass(
-    mooncake.async_store.MooncakeDistributedStoreAsync,
-    mooncake.store.MooncakeDistributedStore,
-)
-assert Path(mooncake.async_store.__file__).resolve().parent == package_path.parent
 assert mooncake.engine.TransferEngine is not None
 assert mooncake.http_metadata_server.KVBootstrapServer is not None
 assert mooncake.mooncake_config.MooncakeConfig is not None
@@ -154,31 +167,12 @@ entry_points = {{
     for entry_point in metadata.entry_points(group="console_scripts")
 }}
 expected_entry_points = {{
-    "mooncake_master": "mooncake.cli:main",
-    "mooncake_client": "mooncake.cli_client:main",
     "transfer_engine_bench": "mooncake.cli_bench:main",
     "transfer_engine_topology_dump": "mooncake.transfer_engine_topology_dump:main",
 }}
-if {project_file == "pyproject.toml"!r}:
-    expected_entry_points.update({{
-        "mooncake-store-rs-client": "mooncake._launcher:store_rs_client",
-        "mooncake-store-rs-admin": "mooncake._launcher:store_rs_admin",
-        "mooncake-store-rs-bench": "mooncake._launcher:store_rs_bench",
-    }})
-    old_store_rs_commands = {{
-        "mooncake-store-client",
-        "mooncake-store-admin",
-        "mooncake-store-bench",
-    }}
-    assert old_store_rs_commands.isdisjoint(entry_points)
 assert {{name: entry_points[name] for name in expected_entry_points}} == expected_entry_points
 
-for module in (
-    "mooncake.mooncake_ssd_register",
-    "mooncake.mooncake_ssd_unregister",
-    "mooncake.spdk_tgt_create",
-):
-    import_module(module)
+import mooncake.spdk_tgt_create
 assert util.find_spec("paramiko") is None
 assert "paramiko" not in sys.modules
 for name, module in tuple(sys.modules.items()):
@@ -192,8 +186,6 @@ for name, module in tuple(sys.modules.items()):
 installed_files = {{str(path) for path in metadata.files("mooncake-transfer-engine") or []}}
 assert {{
     "mooncake/_administration.py",
-    "mooncake/mooncake_ssd_register.py",
-    "mooncake/mooncake_ssd_unregister.py",
     "mooncake/spdk_tgt_create.py",
 }} <= installed_files
 assert util.find_spec("numpy") is None
@@ -210,22 +202,115 @@ assert any(
 )
 
     """
-    for backend in (None, "cpp"):
+    subprocess.run(
+        [str(python), "-I", "-c", smoke_script],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+    )
+    _check_common_cli(python, tmp_path, clean_environment)
+
+
+def _check_store_centralized_imports_and_cli(
+    python: Path,
+    tmp_path: Path,
+    clean_environment: dict[str, str],
+) -> None:
+    centralized_smoke = """
+from importlib import metadata
+from pathlib import Path
+import sys
+import mooncake
+
+assert "mooncake.cli" not in sys.modules
+assert "mooncake.cli_client" not in sys.modules
+import mooncake.cli
+import mooncake.cli_client
+assert "mooncake.engine" not in sys.modules
+
+entry_points = {
+    point.name: point.value for point in metadata.entry_points(group="console_scripts")
+}
+assert entry_points["mooncake_master"] == "mooncake.cli:main"
+assert entry_points["mooncake_client"] == "mooncake.cli_client:main"
+
+import mooncake.async_store
+import mooncake.store
+import mooncake._store as private_store
+
+package = Path(mooncake.__file__).resolve().parent
+assert mooncake.store._BACKEND == "centralized"
+assert mooncake.store.MooncakeDistributedStore is private_store.MooncakeDistributedStore
+assert mooncake.BufferPool is mooncake.store.BufferPool
+assert mooncake.RegisteredBufferPool is mooncake.store.RegisteredBufferPool
+from mooncake.buffer_pool import BufferPool, RegisteredBufferPool
+assert BufferPool is mooncake.store.BufferPool
+assert RegisteredBufferPool is mooncake.store.RegisteredBufferPool
+assert not hasattr(mooncake.store, "_serialize_tensor")
+assert issubclass(
+    mooncake.async_store.MooncakeDistributedStoreAsync,
+    mooncake.store.MooncakeDistributedStore,
+)
+assert Path(mooncake.async_store.__file__).resolve().parent == package
+import mooncake.mooncake_ssd_register
+import mooncake.mooncake_ssd_unregister
+
+installed_files = {str(path) for path in metadata.files("mooncake-transfer-engine") or []}
+assert {"mooncake/mooncake_ssd_register.py", "mooncake/mooncake_ssd_unregister.py"} <= installed_files
+assert "paramiko" not in sys.modules
+assert "mooncake.structured_object_store" not in sys.modules
+assert "mooncake._structured_ranges" not in sys.modules
+for name, module in tuple(sys.modules.items()):
+    if (name == "mooncake" or name.startswith("mooncake.")) and getattr(module, "__file__", None):
+        assert Path(module.__file__).resolve().is_relative_to(package), (name, module.__file__)
+"""
+    for backend in (None, "centralized"):
         if backend is None:
             clean_environment.pop("MOONCAKE_STORE_BACKEND", None)
         else:
             clean_environment["MOONCAKE_STORE_BACKEND"] = backend
         subprocess.run(
-            [str(python), "-I", "-c", smoke_script],
+            [str(python), "-I", "-c", centralized_smoke],
             cwd=tmp_path,
             env=clean_environment,
             check=True,
         )
 
-    if rs_extensions:
-        rs_environment = clean_environment.copy()
-        rs_environment["MOONCAKE_STORE_BACKEND"] = "rs"
-        rs_smoke = """
+    for command, module in (
+        ("mooncake_master", "mooncake.cli"),
+        ("mooncake_client", "mooncake.cli_client"),
+    ):
+        _check_cli_forwarding(
+            python, tmp_path, clean_environment, command, module
+        )
+    _check_centralized_ssd_help(python, tmp_path, clean_environment)
+
+
+def _check_centralized_ssd_help(
+    python: Path, tmp_path: Path, clean_environment: dict[str, str]
+) -> None:
+    ssd_modules = ("mooncake.mooncake_ssd_register", "mooncake.mooncake_ssd_unregister")
+    for module in ssd_modules:
+        result = subprocess.run(
+            [str(python), "-I", "-m", module, "--help"],
+            cwd=tmp_path,
+            env=clean_environment,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert "usage:" in result.stdout
+
+
+def _check_store_rs_imports_and_cli(
+    python: Path,
+    tmp_path: Path,
+    clean_environment: dict[str, str],
+    project_file: str,
+) -> None:
+    rs_environment = clean_environment.copy()
+    rs_environment["MOONCAKE_STORE_BACKEND"] = "rs"
+    rs_smoke = """
 from pathlib import Path
 import sys
 import mooncake
@@ -239,46 +324,130 @@ for name, module in tuple(sys.modules.items()):
     if (name == "mooncake" or name.startswith("mooncake.")) and getattr(module, "__file__", None):
         assert Path(module.__file__).resolve().is_relative_to(package), (name, module.__file__)
 """
-        subprocess.run(
-            [str(python), "-I", "-c", rs_smoke],
+    if project_file == "pyproject.toml":
+        rs_smoke = """
+from importlib import metadata
+
+entry_points = {
+    entry_point.name: entry_point.value
+    for entry_point in metadata.entry_points(group="console_scripts")
+}
+expected_entry_points = {
+    "mooncake-store-rs-client": "mooncake._launcher:store_rs_client",
+    "mooncake-store-rs-admin": "mooncake._launcher:store_rs_admin",
+    "mooncake-store-rs-bench": "mooncake._launcher:store_rs_bench",
+}
+old_store_rs_commands = {
+    "mooncake-store-client",
+    "mooncake-store-admin",
+    "mooncake-store-bench",
+}
+assert old_store_rs_commands.isdisjoint(entry_points)
+assert {name: entry_points[name] for name in expected_entry_points} == expected_entry_points
+""" + rs_smoke
+    subprocess.run(
+        [str(python), "-I", "-c", rs_smoke],
+        cwd=tmp_path,
+        env=rs_environment,
+        check=True,
+    )
+    for name in (
+        "mooncake-store-rs-client",
+        "mooncake-store-rs-admin",
+        "mooncake-store-rs-bench",
+    ):
+        cli = python.parent / name
+        result = subprocess.run(
+            [str(cli), "--help"],
             cwd=tmp_path,
             env=rs_environment,
             check=True,
-        )
-        for name in (
-            "mooncake-store-rs-client",
-            "mooncake-store-rs-admin",
-            "mooncake-store-rs-bench",
-        ):
-            cli = environment / "bin" / name
-            result = subprocess.run(
-                [str(cli), "--help"],
-                cwd=tmp_path,
-                env=rs_environment,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            assert "Usage:" in result.stdout or "Usage:" in result.stderr
-    else:
-        missing_rs = clean_environment.copy()
-        missing_rs["MOONCAKE_STORE_BACKEND"] = "rs"
-        result = subprocess.run(
-            [str(python), "-I", "-c", "import mooncake.store"],
-            cwd=tmp_path,
-            env=missing_rs,
             capture_output=True,
             text=True,
         )
-        assert result.returncode != 0
-        assert "requires a Mooncake wheel built with WITH_STORE_RS=ON" in result.stderr
+        assert "Usage:" in result.stdout or "Usage:" in result.stderr
+
+
+def _check_store_p2p_imports(
+    python: Path, tmp_path: Path, clean_environment: dict[str, str]
+) -> None:
+    p2p_smoke = """
+from pathlib import Path
+import sys
+import mooncake
+import mooncake.store as store
+import mooncake._store_p2p as native
+from mooncake.store.p2p.store import MooncakeDistributedStore
+
+assert store._BACKEND == "p2p"
+assert store.MooncakeDistributedStore is MooncakeDistributedStore
+assert issubclass(MooncakeDistributedStore, native.MooncakeDistributedStore)
+package = Path(mooncake.__file__).resolve().parent
+for name, module in tuple(sys.modules.items()):
+    if (name == "mooncake" or name.startswith("mooncake.")) and getattr(module, "__file__", None):
+        assert Path(module.__file__).resolve().is_relative_to(package), (name, module.__file__)
+"""
     subprocess.run(
-        [str(environment / "bin" / "mooncake_http_metadata_server"), "--help"],
+        [str(python), "-I", "-c", p2p_smoke],
         cwd=tmp_path,
-        env=clean_environment,
+        env={**clean_environment, "MOONCAKE_STORE_BACKEND": "p2p"},
         check=True,
     )
 
+
+def _check_missing_store_import(
+    python: Path, tmp_path: Path, clean_environment: dict[str, str], backend: str
+) -> None:
+    result = subprocess.run(
+        [str(python), "-I", "-c", "import mooncake.store"],
+        cwd=tmp_path,
+        env={**clean_environment, "MOONCAKE_STORE_BACKEND": backend},
+        capture_output=True,
+        text=True,
+    )
+    missing_hints = {
+        "centralized": "requires a Mooncake wheel built with WITH_STORE=ON",
+        "rs": "requires a Mooncake wheel built with WITH_STORE_RS=ON",
+        "p2p": (
+            "requires mooncake._store_p2p from a Mooncake wheel built with "
+            "WITH_STORE_P2P=ON"
+        ),
+    }
+    assert result.returncode != 0, (backend, result.stdout)
+    assert missing_hints[backend] in result.stderr, result.stderr
+
+
+def _check_cli_forwarding(
+    python: Path,
+    tmp_path: Path,
+    clean_environment: dict[str, str],
+    command_name: str,
+    module_name: str,
+) -> None:
+    command_result = subprocess.run(
+        [str(python.parent / command_name), "console-script-smoke"],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert command_result.stdout.strip() == "console-script-smoke"
+
+    module_result = subprocess.run(
+        [str(python), "-I", "-m", module_name, "module-smoke"],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert module_result.stdout.strip() == "module-smoke"
+
+
+def _prepare_cli_echo_scripts(
+    python: Path, tmp_path: Path, clean_environment: dict[str, str], backends: set[str]
+) -> None:
     package_query = "from pathlib import Path; import mooncake; print(Path(mooncake.__file__).parent)"
     package_result = subprocess.run(
         [str(python), "-I", "-c", package_query],
@@ -289,40 +458,40 @@ for name, module in tuple(sys.modules.items()):
         text=True,
     )
     package_directory = Path(package_result.stdout.strip())
-    fake_binary = "#!/bin/sh\nprintf '%s\\n' \"$*\"\n"
-    for binary_name in ("mooncake_master", "mooncake_client", "transfer_engine_bench"):
-        binary = package_directory / binary_name
-        binary.write_text(fake_binary)
+    assert not package_directory.resolve().is_relative_to(REPOSITORY_ROOT), package_directory
+    binary = package_directory / "transfer_engine_bench"
+    binary.write_text(CLI_ECHO_SCRIPT)
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    if "centralized" in backends:
+        _prepare_centralized_cli_echo_scripts(package_directory)
+
+
+def _prepare_centralized_cli_echo_scripts(package_directory: Path) -> None:
+    for program in STORE_ARTIFACTS["centralized"][1]:
+        binary = package_directory / program
+        binary.write_text(CLI_ECHO_SCRIPT)
         binary.chmod(binary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-    module_commands = {
-        "mooncake_master": "mooncake.cli",
-        "mooncake_client": "mooncake.cli_client",
-        "transfer_engine_bench": "mooncake.cli_bench",
-    }
-    for command_name, module_name in module_commands.items():
-        command_result = subprocess.run(
-            [str(environment / "bin" / command_name), "console-script-smoke"],
-            cwd=tmp_path,
-            env=clean_environment,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        assert command_result.stdout.strip() == "console-script-smoke"
 
-        module_result = subprocess.run(
-            [str(python), "-I", "-m", module_name, "module-smoke"],
-            cwd=tmp_path,
-            env=clean_environment,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        assert module_result.stdout.strip() == "module-smoke"
+def _check_common_cli(
+    python: Path, tmp_path: Path, clean_environment: dict[str, str]
+) -> None:
+    subprocess.run(
+        [str(python.parent / "mooncake_http_metadata_server"), "--help"],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+    )
 
+    _check_cli_forwarding(
+        python,
+        tmp_path,
+        clean_environment,
+        "transfer_engine_bench",
+        "mooncake.cli_bench",
+    )
     topology_commands = (
-        [str(environment / "bin" / "transfer_engine_topology_dump"), "--help"],
+        [str(python.parent / "transfer_engine_topology_dump"), "--help"],
         [
             str(python),
             "-I",
@@ -342,23 +511,34 @@ for name, module in tuple(sys.modules.items()):
         )
         assert "Dump device topology" in result.stdout
 
-    def check_help():
-        for module in (
-            "mooncake.mooncake_ssd_register",
-            "mooncake.mooncake_ssd_unregister",
-            "mooncake.spdk_tgt_create",
-        ):
-            result = subprocess.run(
-                [str(python), "-I", "-m", module, "--help"],
-                cwd=tmp_path,
-                env=clean_environment,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            assert "usage:" in result.stdout
 
-    check_help()
+def _install_extras_and_verify_backend_commands(
+    python: Path,
+    tmp_path: Path,
+    clean_environment: dict[str, str],
+    wheel: Path,
+    project_file: str,
+    backends: set[str],
+) -> None:
+    _install_and_verify_administration_extra(python, tmp_path, clean_environment, wheel)
+    if "centralized" in backends:
+        _check_centralized_ssd_help(python, tmp_path, clean_environment)
+    _install_and_verify_structured_extra(python, tmp_path, clean_environment, wheel, project_file)
+
+
+def _install_and_verify_administration_extra(
+    python: Path, tmp_path: Path, clean_environment: dict[str, str], wheel: Path
+) -> None:
+    spdk_module = "mooncake.spdk_tgt_create"
+    result = subprocess.run(
+        [str(python), "-I", "-m", spdk_module, "--help"],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "usage:" in result.stdout
     subprocess.run(
         [str(python), "-m", "pip", "install", f"{wheel}[administration]"],
         check=True,
@@ -369,8 +549,24 @@ for name, module in tuple(sys.modules.items()):
         env=clean_environment,
         check=True,
     )
-    check_help()
+    result = subprocess.run(
+        [str(python), "-I", "-m", spdk_module, "--help"],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "usage:" in result.stdout
 
+
+def _install_and_verify_structured_extra(
+    python: Path,
+    tmp_path: Path,
+    clean_environment: dict[str, str],
+    wheel: Path,
+    project_file: str,
+) -> None:
     if project_file == "pyproject.toml":
         structured_requirements = [
             f"mooncake-transfer-engine[structured] @ {wheel.as_uri()}"
@@ -498,7 +694,7 @@ assert not {
         check=True,
     )
 
-    for backend in ("cpp", "rs"):
+    for backend in ("centralized", "rs", "p2p"):
         command_environment = clean_environment.copy()
         command_environment["MOONCAKE_STORE_BACKEND"] = backend
         for name in (
@@ -517,7 +713,7 @@ assert not {
             )
             assert "Usage:" in result.stdout or "Usage:" in result.stderr
 
-    for backend in ("", "other"):
+    for backend in ("", "other", "cpp"):
         invalid_environment = clean_environment.copy()
         invalid_environment["MOONCAKE_STORE_BACKEND"] = backend
         result = subprocess.run(
@@ -528,7 +724,7 @@ assert not {
             text=True,
         )
         assert result.returncode != 0
-        assert "must be exactly 'cpp', 'p2p', or 'rs'" in result.stderr
+        assert "must be exactly 'centralized', 'p2p', or 'rs'" in result.stderr
 
     engine_environment = clean_environment.copy()
     result = subprocess.run(
@@ -545,3 +741,129 @@ assert not {
         text=True,
     )
     assert result.returncode == 0
+
+
+def test_store_p2p_backend_from_installed_root_wheel(tmp_path: Path) -> None:
+    wheel_value = os.environ.get("MOONCAKE_TEST_STORE_P2P_WHEEL")
+    if not wheel_value:
+        pytest.skip("set MOONCAKE_TEST_STORE_P2P_WHEEL to a WITH_STORE_P2P=ON root wheel")
+
+    wheel = Path(wheel_value).resolve()
+    assert wheel.is_file(), f"wheel does not exist: {wheel}"
+    with zipfile.ZipFile(wheel) as archive:
+        wheel_files = set(archive.namelist())
+    p2p_extensions = [
+        name
+        for name in wheel_files
+        if name.startswith("mooncake/_store_p2p.") and name.endswith(".so")
+    ]
+    assert len(p2p_extensions) == 1
+    assert {
+        "mooncake/mooncake_p2p_master",
+        "mooncake/mooncake_p2p_client",
+        "mooncake/store/p2p/conf/p2p_master.json",
+    } <= wheel_files
+    assert not any(name.endswith("mooncake_store_rs.pth") for name in wheel_files)
+    assert not any(name.startswith("mooncake_store_rs/") for name in wheel_files)
+    assert not tmp_path.resolve().is_relative_to(REPOSITORY_ROOT), tmp_path
+
+    clean_environment = os.environ.copy()
+    for key in (
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+    ):
+        clean_environment.pop(key, None)
+    clean_environment["PYTHONNOUSERSITE"] = "1"
+    clean_environment["MOONCAKE_STORE_BACKEND"] = "p2p"
+
+    environment = tmp_path / "p2p-environment"
+    subprocess.run(
+        [sys.executable, "-I", "-m", "venv", str(environment)],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+    )
+    python = environment / "bin" / "python"
+    subprocess.run(
+        [python, "-I", "-m", "pip", "install", str(wheel)],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+    )
+
+    smoke = """
+from importlib import metadata
+from pathlib import Path
+import sys
+
+import mooncake
+from mooncake import _store_p2p, async_store, store
+from mooncake.store.p2p.store import MooncakeDistributedStore
+
+package = Path(mooncake.__file__).resolve().parent
+assert package.is_relative_to(Path(sys.prefix).resolve()), package
+assert store._BACKEND == "p2p"
+assert store.MooncakeDistributedStore is MooncakeDistributedStore
+assert issubclass(MooncakeDistributedStore, _store_p2p.MooncakeDistributedStore)
+assert issubclass(async_store.MooncakeDistributedStoreAsync, MooncakeDistributedStore)
+for name, module in tuple(sys.modules.items()):
+    path = getattr(module, "__file__", None)
+    if path and (name == "mooncake" or name.startswith("mooncake.")):
+        assert Path(path).resolve().is_relative_to(package), (name, path)
+
+entry_points = {
+    point.name: point.value
+    for point in metadata.distribution("mooncake-transfer-engine").entry_points
+    if point.group == "console_scripts"
+}
+assert entry_points["mooncake_p2p_master"] == "mooncake._launcher:store_p2p_master"
+assert entry_points["mooncake_p2p_client"] == "mooncake._launcher:store_p2p_client"
+print(f"Store-P2P loaded from {package}")
+"""
+    subprocess.run(
+        [python, "-I", "-c", smoke],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+    )
+
+    for backend in ("centralized", "rs", "p2p"):
+        for command in ("mooncake_p2p_master", "mooncake_p2p_client"):
+            subprocess.run(
+                [python.parent / command, "--version"],
+                cwd=tmp_path,
+                env={**clean_environment, "MOONCAKE_STORE_BACKEND": backend},
+                check=True,
+                timeout=15,
+            )
+
+    for backend in ("", "other", "cpp"):
+        result = subprocess.run(
+            [python, "-I", "-c", "import mooncake.store"],
+            cwd=tmp_path,
+            env={**clean_environment, "MOONCAKE_STORE_BACKEND": backend},
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        assert "must be exactly 'centralized', 'p2p', or 'rs'" in result.stderr
+
+    engine_smoke = """
+from pathlib import Path
+import sys
+
+import mooncake.engine as engine
+
+assert "mooncake.store" not in sys.modules
+assert Path(engine.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+assert engine.TransferEngine is not None and engine.TransferOpcode is not None
+"""
+    subprocess.run(
+        [python, "-I", "-c", engine_smoke],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+    )

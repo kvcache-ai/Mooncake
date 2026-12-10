@@ -584,6 +584,7 @@ jobs:
       src: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.src }}
       tent: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.tent }}
       store_rs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.store_rs }}
+      store_p2p: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.store_p2p }}
       docs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.docs }}
     steps:
       - uses: actions/checkout@v4
@@ -623,6 +624,7 @@ jobs:
               - '.github/workflows/ci.yml'
             store_rs:
               - 'mooncake-store-rs/**'
+              - 'python/mooncake/_fast_copy.c'
               - 'python/mooncake/store/__init__.py'
               - 'python/mooncake/store/rs/**'
               - 'python/tests/store/rs/**'
@@ -632,6 +634,27 @@ jobs:
               - 'mooncake-transfer-engine/tent/include/**'
               - 'scripts/ci/run_store_rs_smoke.sh'
               - 'CMakeLists.txt'
+              - 'dependencies.sh'
+              - '.github/workflows/ci.yml'
+            store_p2p:
+              - 'mooncake-store-p2p/**'
+              - 'python/mooncake/store/__init__.py'
+              - 'python/mooncake/store/p2p/**'
+              - 'python/tests/store/p2p/**'
+              - 'scripts/p2p/**'
+              - 'mooncake-common/include/**'
+              - 'mooncake-common/FindYLT.cmake'
+              - 'mooncake-transfer-engine/include/**'
+              - 'mooncake-integration/{CMakeLists.txt,integration_utils.h,python_buffer.h,transfer_engine/**}'
+              - 'python/mooncake/{__init__,http_metadata_server}.py'
+              - 'scripts/ci/run_store_p2p_smoke.sh'
+              - 'scripts/ci/services.sh'
+              - 'pyproject.toml'
+              - 'mooncake-wheel/pyproject.toml'
+              - 'python/mooncake/_fast_copy.c'
+              - 'CMakeLists.txt'
+              - 'cmake/Dependencies.cmake'
+              - 'python/CMakeLists.txt'
               - 'dependencies.sh'
               - '.github/workflows/ci.yml'
             docs:
@@ -995,7 +1018,6 @@ jobs:
       MOONCAKE_CLASSIC_SHIM_LIB_PATH: ${{ github.workspace }}/build/store-rs-ci/mooncake-store-rs/native-shims/libmooncake_classic_shim.so
       MOONCAKE_TENT_SHIM_LIB_PATH: ${{ github.workspace }}/build/store-rs-ci/mooncake-store-rs/native-shims/libmooncake_tent_shim.so
       MOONCAKE_PYTHON_BIN: python3
-      MC_STORE_RS_CHECK_CPP_FACADE: "false"
 
     steps:
     - uses: actions/checkout@v4
@@ -1103,6 +1125,116 @@ jobs:
       shell: bash
       run: ${SCCACHE_PATH} --show-stats
 
+  store-p2p-ci:
+    name: Store-P2P native and installed Classic TE smoke
+    needs: [spell-check, clang-format, check-paths]
+    if: needs.check-paths.outputs.store_p2p == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 165
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      MC_FORCE_TCP: "true"
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - uses: ./.github/actions/free-disk-space
+    - uses: ./.github/actions/setup-sccache
+
+    - name: Install build and test dependencies
+      run: |
+        sudo bash -x dependencies.sh -y
+        sudo apt-get install -y redis-server redis-tools
+        python -m pip install aiohttp nanobind numpy pybind11
+
+    - name: Build the P-only native suite
+      run: |
+        cmake -S . -B build/store-p2p-native -G Ninja \
+          -DSKBUILD=ON -DPython3_EXECUTABLE="$(command -v python)" \
+          -Dpybind11_DIR="$(python -m pybind11 --cmakedir)" \
+          -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF -DWITH_STORE_RS=OFF \
+          -DWITH_STORE_P2P=ON -DWITH_P2P_STORE=OFF -DWITH_TE=ON \
+          -DWITH_CONDUCTOR=OFF -DWITH_EP=OFF -DWITH_PG=OFF \
+          -DUSE_CUDA=OFF -DUSE_TENT=OFF -DUSE_HTTP=ON -DUSE_TCP=ON \
+          -DSTORE_USE_REDIS=ON -DBUILD_SHARED_LIBS=ON -DBUILD_UNIT_TESTS=ON \
+          -DBUILD_BENCHMARK=OFF -DBUILD_EXAMPLES=OFF \
+          -DENABLE_DEBUG_SYMBOLS=OFF -DENABLE_SCCACHE=ON -DCMAKE_BUILD_TYPE=Release
+        cmake --build build/store-p2p-native --target mooncake-store-p2p/all engine _fast_copy
+
+    - name: Run the registered P2P CTest suite with Redis
+      shell: bash
+      env:
+        MC_METADATA_SERVER: http://127.0.0.1:8080/metadata
+        DEFAULT_KV_LEASE_TTL: '500'
+      run: |
+        sudo systemctl start redis-server
+        redis-cli -h 127.0.0.1 -p 6379 ping | tee "$RUNNER_TEMP/p2p-redis-readiness.log"
+        grep -Fxq PONG "$RUNNER_TEMP/p2p-redis-readiness.log"
+
+        if [[ -n "$(ss -H -ltn 'sport = :8080')" ]]; then
+          echo "::error::Port 8080 is already in use before the native P2P test"
+          exit 1
+        fi
+        source scripts/ci/services.sh
+        # The installed runner starts its own metadata service on the same port.
+        trap 'ci_cleanup_services "$?"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        ci_start_service metadata "$RUNNER_TEMP/p2p-native-metadata.log" \
+          python -u mooncake-transfer-engine/example/http-metadata-server-python/bootstrap_server.py
+        ci_wait_service metadata 8080
+
+        junit="$RUNNER_TEMP/p2p-ctest/ctest.xml"
+        mkdir -p "$(dirname "$junit")"
+        ctest --test-dir build/store-p2p-native/mooncake-store-p2p/tests \
+          --parallel 1 --timeout 360 --no-tests=error --output-on-failure \
+          --output-junit "$junit"
+
+        python - "$junit" <<'PY'
+        import sys
+        import xml.etree.ElementTree as ET
+
+        case = ET.parse(sys.argv[1]).find(".//testcase[@name='redis_chaos_test']")
+        if case is None or case.get("status") != "run" or case.find("skipped") is not None:
+            sys.exit("Expected redis_chaos_test to run in the P2P CTest suite")
+        print("Confirmed redis_chaos_test ran and passed")
+        PY
+
+    - name: Preserve native results and Redis HA diagnostics
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: store-p2p-native-results
+        path: |
+          ${{ runner.temp }}/p2p-redis-readiness.log
+          ${{ runner.temp }}/p2p-native-metadata.log
+          ${{ runner.temp }}/p2p-ctest/
+          build/store-p2p-native/mooncake-store-p2p/tests/Testing/Temporary/
+          build/store-p2p-native/mooncake-store-p2p/tests/e2e/redis_chaos_output/
+
+    - name: Install Store-P2P Python component
+      shell: bash
+      run: |
+        prefix="$RUNNER_TEMP/store-p2p-python-prefix"
+        cmake --install build/store-p2p-native --component python --prefix "$prefix"
+        cp -a python/mooncake/. "$prefix/mooncake/"
+        printf 'MOONCAKE_PYTHON_PREFIX=%s\n' "$prefix" >> "$GITHUB_ENV"
+
+    - name: Run Store-P2P Classic TE smoke
+      shell: bash
+      env:
+        MOONCAKE_TEST_LOG_DIR: ${{ runner.temp }}/store-p2p-installed-logs
+      run: |
+        reserved_ports=$(sysctl -n net.ipv4.ip_local_reserved_ports)
+        sudo sysctl -w "net.ipv4.ip_local_reserved_ports=${reserved_ports:+$reserved_ports,}50051-50052"
+        ./scripts/ci/run_store_p2p_smoke.sh "$MOONCAKE_PYTHON_PREFIX"
+
   ci-gate:
     name: CI Gate
     # A cancelled branch push run reports no result rather than a failed gate.
@@ -1129,6 +1261,7 @@ jobs:
       - build-wheel-xpu
       - tent-ci
       - store-rs-ci
+      - store-p2p-ci
     runs-on: ubuntu-latest
     steps:
       # Each path-gated group must succeed when selected and be skipped otherwise.
@@ -1176,6 +1309,12 @@ jobs:
         env:
           EXPECTED: ${{ needs.check-paths.outputs.store_rs == 'true' && 'success' || 'skipped' }}
           RESULT: ${{ needs.store-rs-ci.result }}
+        run: test "$RESULT" = "$EXPECTED"
+
+      - name: Check Store-P2P job
+        env:
+          EXPECTED: ${{ needs.check-paths.outputs.store_p2p == 'true' && 'success' || 'skipped' }}
+          RESULT: ${{ needs.store-p2p-ci.result }}
         run: test "$RESULT" = "$EXPECTED"
 
       - name: Check documentation job

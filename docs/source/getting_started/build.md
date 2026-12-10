@@ -225,8 +225,9 @@ over RDMA from unregistered user buffers fail at runtime with
 ### Build with Store-RS
 
 Store-RS is an optional Rust-native Mooncake Store. The default CMake build
-leaves it disabled, and the Python Store facade uses the C++ backend. Enable
-it when building a root wheel that should include the Rust backend and its standalone commands.
+leaves it disabled, and the Python Store facade defaults to the centralized
+Store. Enable Store-RS when building a root wheel that should include the Rust
+backend and its standalone commands.
 
 The build needs a root checkout with submodules, CMake, a C++ toolchain, Rust
 (`cargo` on `PATH`), and Python 3.10 or newer. A multi-client runtime also
@@ -257,9 +258,9 @@ then select its Store backend before importing mooncake.store:
 
 | Setting | Backend |
 |---------|---------|
-| Unset or `cpp` | Central C++ Store |
+| Unset or `centralized` | centralized Store |
 | `p2p` | C++ P2P Store, built with `WITH_STORE_P2P=ON` and the version-specific CPython ABI |
-| rs | Store-RS, included by WITH_STORE_RS=ON |
+| `rs` | Store-RS, included by `WITH_STORE_RS=ON` |
 
 The facade reads `MOONCAKE_STORE_BACKEND` when `mooncake.store` is first
 imported. Use separate processes to select different backends from the same

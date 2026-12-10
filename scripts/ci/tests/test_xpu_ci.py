@@ -338,7 +338,7 @@ class InstalledWheelTest(unittest.TestCase):
         store_class = object()
         self.modules["mooncake._store"].MooncakeDistributedStore = store_class
         self.modules["mooncake.store"] = SimpleNamespace(
-            _BACKEND="cpp", MooncakeDistributedStore=store_class
+            _BACKEND="centralized", MooncakeDistributedStore=store_class
         )
         distribution = SimpleNamespace(
             files=self.records,

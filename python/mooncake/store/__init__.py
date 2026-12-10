@@ -6,7 +6,7 @@ import importlib
 import os
 from types import ModuleType
 
-_CPP_EXPORTS = frozenset(
+_CENTRALIZED_EXPORTS = frozenset(
     {
         "RangedReadSnapshot",
         "ObjectDataType",
@@ -64,7 +64,7 @@ _CPP_EXPORTS = frozenset(
     }
 )
 
-_CPP_INTERNAL_EXPORTS = frozenset(
+_CENTRALIZED_INTERNAL_EXPORTS = frozenset(
     {
         "_serialize_tensor",
         "_tensor_metadata_size",
@@ -112,20 +112,18 @@ _RS_EXPORTS = frozenset(
     }
 )
 
-# TODO(v6 S2-08): Prefer "centralized" for the central C++ Store and keep
-# "cpp" as a compatibility alias for existing callers.
-_BACKEND = os.environ.get("MOONCAKE_STORE_BACKEND", "cpp")
-if _BACKEND == "cpp":
+_BACKEND = os.environ.get("MOONCAKE_STORE_BACKEND", "centralized")
+if _BACKEND == "centralized":
     try:
         _IMPLEMENTATION: ModuleType = importlib.import_module("mooncake._store")
     except ModuleNotFoundError as exc:
         if exc.name != "mooncake._store":
             raise
         raise ImportError(
-            "MOONCAKE_STORE_BACKEND='cpp' requires a Mooncake wheel built with "
+            "MOONCAKE_STORE_BACKEND='centralized' requires a Mooncake wheel built with "
             "WITH_STORE=ON"
         ) from exc
-    _EXPORTS = _CPP_EXPORTS
+    _EXPORTS = _CENTRALIZED_EXPORTS
 elif _BACKEND == "p2p":
     try:
         _IMPLEMENTATION = importlib.import_module("mooncake.store.p2p.store")
@@ -150,7 +148,7 @@ elif _BACKEND == "rs":
     _EXPORTS = _RS_EXPORTS
 else:
     raise ValueError(
-        "MOONCAKE_STORE_BACKEND must be exactly 'cpp', 'p2p', or 'rs'; "
+        "MOONCAKE_STORE_BACKEND must be exactly 'centralized', 'p2p', or 'rs'; "
         f"got {_BACKEND!r}"
     )
 
@@ -158,19 +156,20 @@ __all__ = sorted(_EXPORTS)
 
 
 def __getattr__(name: str):
-    if name == "EngramStore" and _BACKEND == "cpp":
+    if name == "EngramStore" and _BACKEND == "centralized":
         from mooncake.engram import EngramStore
 
         return EngramStore
     if name in _EXPORTS:
         return getattr(_IMPLEMENTATION, name)
-    if _BACKEND == "cpp" and name in _CPP_INTERNAL_EXPORTS:
+    if _BACKEND == "centralized" and name in _CENTRALIZED_INTERNAL_EXPORTS:
         return getattr(_IMPLEMENTATION, name)
     if _BACKEND == "rs" and (
-        name in (_CPP_EXPORTS - _RS_EXPORTS) or name in _CPP_INTERNAL_EXPORTS
+        name in (_CENTRALIZED_EXPORTS - _RS_EXPORTS)
+        or name in _CENTRALIZED_INTERNAL_EXPORTS
     ):
         raise AttributeError(
-            f"{name} is a C++ Store API and is unavailable with "
+            f"{name} is a centralized Store API and is unavailable with "
             "MOONCAKE_STORE_BACKEND='rs'"
         )
     raise AttributeError(name)

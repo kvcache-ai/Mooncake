@@ -3,6 +3,7 @@
 import os
 import time
 import unittest
+from array import array
 
 from mooncake.store import MooncakeDistributedStore
 
@@ -15,10 +16,10 @@ default_kv_lease_ttl = int(os.getenv("DEFAULT_KV_LEASE_TTL", DEFAULT_DEFAULT_KV_
 
 def get_client(store, local_buffer_size_param=None):
     """Initialize and setup the distributed store client."""
-    mem_pool_size = 3200 * 1024 * 1024  # 3200 MB
+    mem_pool_size = int(os.getenv("MOONCAKE_TEST_DUMMY_POOL_BYTES", 3200 << 20))
     local_buffer_size = (
         local_buffer_size_param if local_buffer_size_param is not None
-        else 512 * 1024 * 1024  # 512 MB
+        else int(os.getenv("MOONCAKE_TEST_DUMMY_LOCAL_BYTES", 512 << 20))
     )
     real_client_address = os.getenv("MOONCAKE_REAL_CLIENT_ADDRESS", "127.0.0.1:50052")
 
@@ -39,6 +40,27 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         """Initialize the store once for all tests."""
         cls.store = MooncakeDistributedStore()
         get_client(cls.store)
+
+    @classmethod
+    def tearDownClass(cls):
+        result = cls.store.close()
+        if result != 0:
+            raise RuntimeError(f"Failed to close the P2P Dummy: {result}")
+
+    def test_typed_buffer_through_dummy_rpc(self):
+        key = "dummy_typed_buffer"
+        batch_keys = [f"{key}_0", f"{key}_1"]
+        value = array("f", [1.5] * 1024)
+        expected = value.tobytes()
+        self.assertEqual(len(expected), 4 * len(value))
+        self.assertEqual(self.store.put(key, value), 0)
+        self.assertEqual(self.store.put_batch(batch_keys, [value, bytearray(expected)]), 0)
+        for item in [key, *batch_keys]:
+            self.assertEqual(self.store.get_size(item), len(expected))
+            self.assertEqual(self.store.get(item), expected)
+        with self.assertRaises(ValueError):
+            self.store.put(key + "_strided", memoryview(expected)[::2])
+        self.assertEqual(self.store.is_exist(key + "_strided"), 0)
 
     def test_basic_put_get_exist_operations(self):
         """Test basic Put/Get/Exist operations through the Python interface."""

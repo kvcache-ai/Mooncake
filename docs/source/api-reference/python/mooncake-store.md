@@ -22,13 +22,14 @@ server, or provide an external metadata service.
 
 ## Backend Selection
 
-The Python facade in mooncake.store uses the C++ Store when
-MOONCAKE_STORE_BACKEND is unset or set to cpp. A root wheel built with Store-RS
-enabled also supports rs. The setting is read when mooncake.store is first
-imported and accepts cpp or rs.
+The Python facade reads `MOONCAKE_STORE_BACKEND` when `mooncake.store` is first
+imported. It accepts `centralized`, `rs`, and `p2p`. When the variable is unset,
+the facade selects the centralized Store. The selected backend must be included
+in the installed wheel. For Store-RS, build with `WITH_STORE_RS=ON`. For P2P,
+build with `WITH_STORE_P2P=ON`.
 
-This page describes the shared facade and the default C++ backend. See the
-[Store-RS Python API](store-rs.md) for backend-specific runtime behavior, API
+This page describes the shared facade and the default centralized backend. See
+the [Store-RS Python API](store-rs.md) for backend-specific runtime behavior, API
 coverage, and compatibility notes. The
 {ref}`Build with Store-RS <build-with-store-rs>` section shows how to
 build the root wheel with Store-RS enabled.
@@ -2329,7 +2330,7 @@ store.close()
 #### create_drain_job()
 
 Start draining mounted memory segments using an initialized
-`MooncakeDistributedStore` with the C++ backend. A positive `timeout_ms`
+`MooncakeDistributedStore` with the centralized backend. A positive `timeout_ms`
 sets a deadline in milliseconds from job creation. The default of `0`
 creates a job with no deadline.
 

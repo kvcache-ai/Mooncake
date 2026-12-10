@@ -32,7 +32,7 @@ def _run_python(
     return result
 
 
-_CPP_PUBLIC_NAMES = {
+_CENTRALIZED_PUBLIC_NAMES = {
     "RangedReadSnapshot",
     "ObjectDataType",
     "SoftPinAction",
@@ -89,8 +89,12 @@ _CPP_PUBLIC_NAMES = {
 }
 
 
-@pytest.mark.parametrize("backend", [None, "cpp"], ids=["default", "explicit-cpp"])
-def test_cpp_keeps_the_native_public_api(tmp_path: Path, backend: str | None) -> None:
+@pytest.mark.parametrize(
+    "backend", [None, "centralized"], ids=["default", "explicit-centralized"]
+)
+def test_centralized_keeps_the_native_public_api(
+    tmp_path: Path, backend: str | None
+) -> None:
     _run_python(
         tmp_path,
         f"""
@@ -99,14 +103,14 @@ import sys
 import types
 
 native = types.ModuleType("mooncake._store")
-expected = {sorted(_CPP_PUBLIC_NAMES)!r}
+expected = {sorted(_CENTRALIZED_PUBLIC_NAMES)!r}
 for name in expected:
     setattr(native, name, object())
 native.RegisteredBufferPool = native.BufferPool
 sys.modules[native.__name__] = native
 
 store = importlib.import_module("mooncake.store")
-assert store._BACKEND == "cpp"
+assert store._BACKEND == "centralized"
 assert set(expected) == set(store.__all__)
 assert all(getattr(store, name) is getattr(native, name) for name in expected if name != "EngramStore")
 from mooncake.engram import EngramStore
@@ -125,8 +129,10 @@ assert "_serialize_tensor" not in store.__all__
     )
 
 
-@pytest.mark.parametrize("backend", [None, "cpp"], ids=["default", "explicit-cpp"])
-def test_cpp_forwards_internal_helpers_without_public_exports(
+@pytest.mark.parametrize(
+    "backend", [None, "centralized"], ids=["default", "explicit-centralized"]
+)
+def test_centralized_forwards_internal_helpers_without_public_exports(
     tmp_path: Path, backend: str | None
 ) -> None:
     _run_python(
@@ -158,7 +164,7 @@ assert store._deserialize_tensor("payload") == ("deserialized", "payload")
     )
 
 
-@pytest.mark.parametrize("backend", ["", "store-rs", "CPP"])
+@pytest.mark.parametrize("backend", ["", "store-rs", "cpp", "CPP"])
 def test_invalid_backend_fails_when_facade_is_imported(
     tmp_path: Path, backend: str
 ) -> None:
@@ -173,14 +179,16 @@ def test_invalid_backend_fails_when_facade_is_imported(
         text=True,
     )
     assert result.returncode != 0
-    assert "must be exactly 'cpp', 'p2p', or 'rs'" in result.stderr
+    assert "must be exactly 'centralized', 'p2p', or 'rs'" in result.stderr
 
 
-def test_cpp_selection_requires_the_cpp_component(tmp_path: Path) -> None:
+def test_centralized_selection_requires_the_native_extension(
+    tmp_path: Path,
+) -> None:
     environment = os.environ.copy()
     environment.pop("PYTHONPATH", None)
     environment["PYTHONPATH"] = str(PYTHON_SOURCE)
-    environment["MOONCAKE_STORE_BACKEND"] = "cpp"
+    environment["MOONCAKE_STORE_BACKEND"] = "centralized"
     result = subprocess.run(
         [sys.executable, "-c", "import mooncake.store"],
         cwd=tmp_path,
@@ -235,7 +243,36 @@ assert store.received == {"local_hostname": "direct"}
     )
 
 
-def test_rs_selection_uses_private_native_and_rejects_cpp_only_apis(
+def test_p2p_selection_without_private_extension_has_a_feature_error(
+    tmp_path: Path,
+) -> None:
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(PYTHON_SOURCE)
+    environment["MOONCAKE_STORE_BACKEND"] = "p2p"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+
+sys.modules["mooncake._store_p2p"] = None
+import mooncake.store
+""",
+        ],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0, result.stdout
+    assert (
+        "MOONCAKE_STORE_BACKEND='p2p' requires mooncake._store_p2p "
+        "from a Mooncake wheel built with WITH_STORE_P2P=ON."
+    ) in result.stderr, result.stderr
+
+
+def test_rs_selection_uses_private_native_and_rejects_centralized_only_apis(
     tmp_path: Path,
 ) -> None:
     _run_python(
@@ -280,9 +317,9 @@ assert RegisteredBufferPool is store.BufferPool
 try:
     store.EngramStore
 except AttributeError as error:
-    assert "C++ Store API" in str(error)
+    assert "centralized Store API" in str(error)
 else:
-    raise AssertionError("Store-RS must mark C++-only APIs unavailable")
+    raise AssertionError("Store-RS must mark centralized-only APIs unavailable")
 for name in (
     "_serialize_tensor",
     "_tensor_metadata_size",
@@ -291,9 +328,9 @@ for name in (
     try:
         getattr(store, name)
     except AttributeError as error:
-        assert "C++ Store API" in str(error)
+        assert "centralized Store API" in str(error)
     else:
-        raise AssertionError(f"Store-RS must reject C++ internal helper {name}")
+        raise AssertionError(f"Store-RS must reject centralized Store internal helper {name}")
 """,
         backend="rs",
     )
@@ -316,7 +353,10 @@ def test_rs_selection_without_private_extension_has_a_feature_error(
     assert "requires a Mooncake wheel built with WITH_STORE_RS=ON" in result.stderr
 
 
-def test_importing_mooncake_does_not_load_a_store_backend(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend", ["rs", "p2p"])
+def test_importing_mooncake_does_not_load_a_store_backend(
+    tmp_path: Path, backend: str
+) -> None:
     _run_python(
         tmp_path,
         """
@@ -328,6 +368,7 @@ import mooncake.engine
 assert "mooncake.store" not in sys.modules
 assert "mooncake._store" not in sys.modules
 assert "mooncake._store_rs" not in sys.modules
+assert "mooncake._store_p2p" not in sys.modules
 """,
-        backend="rs",
+        backend=backend,
     )

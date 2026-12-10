@@ -494,7 +494,8 @@ What this means in practice:
 - the same metrics and tracing capabilities are available
 - the same replication controls are exposed through `ReplicateConfig`
 - the same standalone compatibility server can serve dummy clients
-- the root wheel exposes a Python Store facade with explicit C++ and Store-RS backends
+- the root wheel can expose the centralized, Store-RS, and P2P backends through
+  the Python Store facade
 
 ### Dummy and real compatibility paths
 

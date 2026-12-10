@@ -19,6 +19,7 @@ MOONCAKE_RDMA_NETDEVS=${MOONCAKE_RDMA_NETDEVS:-}
 MOONCAKE_TRANSFER_DEVICE=${MOONCAKE_TRANSFER_DEVICE:-}
 MOONCAKE_GID_INDEX=${MOONCAKE_GID_INDEX:-}
 RUN_STORE_RS_TESTS=${RUN_STORE_RS_TESTS:-false}
+RUN_STORE_P2P_TESTS=${RUN_STORE_P2P_TESTS:-false}
 USE_HUGGINGFACE_MIRROR=${USE_HUGGINGFACE_MIRROR:-true}
 MOONCAKE_RENDER_DEVICES=${MOONCAKE_RENDER_DEVICES:-}
 MOONCAKE_GPU_INDICES=${MOONCAKE_GPU_INDICES:-}
@@ -58,12 +59,17 @@ All_TEST_SCRIPTS_VLLM=(
     "test_vllm_1p1d_erdma.sh"
 )
 
-# Store-RS uses a wheel built by scripts/build_store_rs_wheel.sh. Keep it
-# opt-in for ordinary release-wheel jobs, and append it to the SGLang group so
-# the combined Nightly lane reuses the existing SGLang container lifecycle.
+# Append each optional HiCache case to the existing SGLang group.
 if [ "${RUN_STORE_RS_TESTS}" = "true" ]; then
     All_TEST_SCRIPTS_SGLANG+=("test_hicache_storage_mooncake_store_rs.sh")
 fi
+if [ "${RUN_STORE_P2P_TESTS}" = "true" ]; then
+    All_TEST_SCRIPTS_SGLANG+=("test_hicache_storage_mooncake_store_p2p.sh")
+fi
+
+store_tests_enabled() {
+    [[ "$RUN_STORE_RS_TESTS" == true || "$RUN_STORE_P2P_TESTS" == true ]]
+}
 
 list_tests() {
     case "${1:-default}" in
@@ -84,9 +90,9 @@ list_tests() {
 }
 
 if [ "${1:-}" = "list-tests" ]; then
-    if [ "${RUN_STORE_RS_TESTS}" = "true" ]; then
+    if store_tests_enabled; then
         # Ignore a legacy framework argument so the T-One parser tracks the
-        # five SGLang cases, the appended Store-RS case, and the vLLM case.
+        # complete suite, including the appended HiCache cases.
         list_tests default
     else
         list_tests "${2:-default}"
@@ -110,10 +116,9 @@ REMOTE_WORK_ROOT=/tmp/Mooncake_tone/mooncake_ci_test
 source "$E2E_DIR/scripts/controller.sh"
 
 run_requested_suite() {
-    if [ "${RUN_STORE_RS_TESTS}" = "true" ] && [ "${1:-}" = "run-all" ]; then
+    if [ "${1:-}" = "run-all" ] && store_tests_enabled; then
         # The T-One template may invoke `run-all` with a legacy framework
-        # argument. The Store-RS case is already the last SGLang entry, so one
-        # normal run-all reuses that container before switching to vLLM.
+        # argument. Use the full suite, matching list-tests.
         main run-all
     else
         main "$@"

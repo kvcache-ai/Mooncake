@@ -31,13 +31,17 @@ on:
         # unless a process opts in via MC_USE_TENT=1 (classic engine is the
         # default facade path), so callers can enable this purely to ship the
         # capability. Currently opted in by the PR CI cuda13 build and the
-        # nightly cuda13 x86 wheel that feed T-One; release callers stay
+        # nightly cuda13 x86 wheels. Release callers stay
         # false until TENT is validated on arm64.
         type: boolean
         default: false
       use-store-rs:
         # Test-only combined wheel used by the T-One Store-RS lane. Release
         # callers keep the default false and continue through build_wheel.sh.
+        type: boolean
+        default: false
+      use-store-p2p:
+        # Include the native P2P Store in this combined wheel.
         type: boolean
         default: false
 
@@ -136,6 +140,9 @@ jobs:
           # their existing CMake profile.
           if [ "${{ inputs.use-store-rs }}" = "true" ]; then
             cmake_args="$cmake_args -DUSE_TENT=ON -DTENT_METRICS_ENABLED=ON -DUSE_REDIS=ON -DWITH_STORE_RS=ON -DWITH_STORE_RUST=OFF -DBUILD_SHARED_LIBS=ON"
+          fi
+          if [ "${{ inputs.use-store-p2p }}" = "true" ]; then
+            cmake_args="$cmake_args -DWITH_STORE_P2P=ON"
           fi
 
           {
@@ -248,7 +255,9 @@ jobs:
           variant=()
           [ -n "$VARIANT_FLAG" ] && variant=("$VARIANT_FLAG=1")
           wheel_builder=./scripts/build_wheel.sh
-          if [ "${{ inputs.use-store-rs }}" = "true" ]; then
+          if [ "${{ inputs.use-store-p2p }}" = "true" ]; then
+            wheel_builder=./scripts/build_store_p2p_wheel.sh
+          elif [ "${{ inputs.use-store-rs }}" = "true" ]; then
             wheel_builder=./scripts/build_store_rs_wheel.sh
           fi
           env "${variant[@]}" \
@@ -313,6 +322,7 @@ jobs:
             fi
           fi
 
+          # The centralized Store is built in every wheel profile.
           "$smoke_venv/bin/mooncake_master" --version
 
           if [ "${{ inputs.use-store-rs }}" = "true" ]; then
@@ -335,6 +345,32 @@ jobs:
           PY
             for command in mooncake-store-rs-client mooncake-store-rs-admin mooncake-store-rs-bench; do
               test -x "$smoke_venv/bin/$command"
+            done
+          fi
+
+          if [ "${{ inputs.use-store-p2p }}" = "true" ]; then
+            MOONCAKE_STORE_BACKEND=p2p "$smoke_venv/bin/python" -I - <<'PY'
+          from importlib.machinery import ExtensionFileLoader
+          from pathlib import Path
+          import sysconfig
+
+          import mooncake._store_p2p as native
+          import mooncake.store as store
+          from mooncake.store.p2p.store import MooncakeDistributedStore
+
+          assert store._BACKEND == "p2p", store._BACKEND
+          assert store.MooncakeDistributedStore is MooncakeDistributedStore
+          assert issubclass(MooncakeDistributedStore, native.MooncakeDistributedStore)
+          package_dir = Path(sysconfig.get_path("platlib")).resolve() / "mooncake"
+          native_path = Path(native.__file__).resolve(strict=True)
+          assert native_path.parent == package_dir, (native_path, package_dir)
+          assert isinstance(native.__loader__, ExtensionFileLoader), native_path
+          PY
+            for command in mooncake_p2p_master mooncake_p2p_client; do
+              if [ ! -x "$smoke_venv/bin/$command" ]; then
+                echo "::error::Missing executable: $smoke_venv/bin/$command"
+                exit 1
+              fi
             done
           fi
 
