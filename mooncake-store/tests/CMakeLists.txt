@@ -376,6 +376,7 @@ add_store_test(real_client_uninitialized_test
 add_store_test(client_tcp_local_memcpy_test client_tcp_local_memcpy_test.cpp)
 add_store_test(pybind_client_test pybind_client_test.cpp)
 add_store_test(standalone_client_test standalone_client_test.cpp)
+add_store_test(client_rdma_notify_test client_rdma_notify_test.cpp)
 add_store_test(embedded_master_test embedded_master_test.cpp)
 if(USE_TENT)
   add_test(NAME standalone_client_tent_test
