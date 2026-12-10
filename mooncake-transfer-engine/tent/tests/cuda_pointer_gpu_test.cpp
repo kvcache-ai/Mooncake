@@ -42,6 +42,67 @@ TEST(CudaPointerGpuTest, CrossDeviceStreamCreationRestoresCallerDevice) {
     ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.get()));
 }
 
+TEST(CudaPointerGpuTest, StreamPoolRestoresCustomAndNullContexts) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2)
+        GTEST_SKIP() << "Requires two visible CUDA devices";
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+
+    const auto checkContext = [](CUcontext expected) {
+        CUcontext current = nullptr;
+        ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&current));
+        EXPECT_EQ(expected, current);
+    };
+    const auto checkPool = [&](CUcontext expected, int sameDevice) {
+        checkContext(expected);
+        {
+            CUDAStreamPool pool;
+            for (int device : {1, sameDevice}) {
+                SCOPED_TRACE(device);
+                CUDAStreamHandle stream;
+                ASSERT_TRUE(pool.acquire(stream, device).ok());
+                checkContext(expected);
+                const auto coldStream = stream.get();
+                if (expected != nullptr) {
+                    CUcontext owner = nullptr;
+                    ASSERT_EQ(CUDA_SUCCESS, cuStreamGetCtx(coldStream, &owner));
+                    if (device == 1) {
+                        EXPECT_NE(expected, owner);
+                    } else {
+                        EXPECT_EQ(expected, owner);
+                        cudaEvent_t event = nullptr;
+                        ASSERT_EQ(cudaSuccess,
+                                  cudaEventCreateWithFlags(
+                                      &event, cudaEventDisableTiming));
+                        EXPECT_EQ(cudaSuccess,
+                                  cudaEventRecord(event, coldStream));
+                        EXPECT_EQ(cudaSuccess, cudaEventSynchronize(event));
+                        EXPECT_EQ(cudaSuccess, cudaEventDestroy(event));
+                    }
+                }
+                stream = CUDAStreamHandle{};
+                ASSERT_TRUE(pool.acquire(stream, device).ok());
+                EXPECT_EQ(coldStream, stream.get());
+                checkContext(expected);
+            }
+        }
+        checkContext(expected);
+    };
+
+    CUcontext custom = nullptr;
+#if CUDA_VERSION >= 13000
+    ASSERT_EQ(CUDA_SUCCESS, cuCtxCreate(&custom, nullptr, 0, 0));
+#else
+    ASSERT_EQ(CUDA_SUCCESS, cuCtxCreate(&custom, 0, 0));
+#endif
+    checkPool(custom, 0);
+    ASSERT_EQ(CUDA_SUCCESS, cuCtxDestroy(custom));
+
+    std::thread worker(
+        [&] { checkPool(nullptr, CUDAStreamPool::kCurrentDevice); });
+    worker.join();
+}
+
 TEST(CudaPointerGpuTest, RealAllocationsCopiesAndContextRestoration) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
