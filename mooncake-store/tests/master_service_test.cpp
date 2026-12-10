@@ -216,7 +216,10 @@ TEST_F(MasterServiceTest,
     ASSERT_EQ(remaining->replicas.size(), 1u);
     EXPECT_TRUE(remaining->replicas.front().is_memory_replica());
     ASSERT_EQ(driver_state->deleted_keys.size(), 2u);
-    EXPECT_EQ(driver_state->deleted_keys.back(), EncodeKvcsKey(key));
+    // The provider holds the tenant-scoped storage key the writer used, so
+    // eviction must delete that key, not the namespace-local one.
+    EXPECT_EQ(driver_state->deleted_keys.back(),
+              EncodeKvcsKey(TenantId::Default().MakeScopedKey(key)));
 
     const auto usage = service.GetStorageUsageSnapshot().dfs;
     EXPECT_TRUE(usage.enabled);
@@ -6975,7 +6978,8 @@ TEST_F(MasterServiceTest,
     ASSERT_EQ(remaining->replicas.size(), 1u);
     EXPECT_TRUE(remaining->replicas.front().is_memory_replica());
     ASSERT_EQ(driver_state->deleted_keys.size(), 1u);
-    EXPECT_EQ(driver_state->deleted_keys.front(), EncodeKvcsKey(key));
+    EXPECT_EQ(driver_state->deleted_keys.front(),
+              EncodeKvcsKey(TenantId::Default().MakeScopedKey(key)));
 
     const auto usage = service.GetStorageUsageSnapshot().dfs;
     EXPECT_TRUE(usage.enabled);
@@ -6989,4 +6993,3 @@ int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
-

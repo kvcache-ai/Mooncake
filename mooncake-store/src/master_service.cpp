@@ -447,12 +447,18 @@ struct MasterService::KvcsDfsEviction {
             metadata::Namespace& ns, const route::WriteGuard& hold,
             const eviction::Plan& plan,
             const eviction::Report& report) override {
-            auto deleted =
-                service_.dfs_kvcs_capacity_provider_->DeleteObject(hold.key());
+            // The route keys a namespace's objects by their local key; the
+            // provider stores them under the tenant-scoped storage key the
+            // writer used. Deleting the local key alone would miss the object
+            // and still report success (missing keys delete idempotently).
+            const auto storage_key = ns.id().MakeScopedKey(hold.key());
+            auto deleted = service_.dfs_kvcs_capacity_provider_->DeleteObject(
+                storage_key);
             if (deleted) return metadata_.Apply(ns, hold, plan, report);
             ++failures_;
-            LOG(ERROR) << "KVCS DFS watermark provider delete failed, key="
-                       << hold.key() << ", error=" << toString(deleted.error());
+            LOG(ERROR) << "KVCS DFS watermark provider delete failed, tenant="
+                       << ns.id().value() << ", key=" << hold.key()
+                       << ", error=" << toString(deleted.error());
             return tl::make_unexpected(deleted.error());
         }
 
