@@ -34,6 +34,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -69,6 +71,13 @@ class TransferEngineImplTestPeer {
 };
 
 namespace tent {
+
+class ProxyManagerTestPeer {
+   public:
+    static uint64_t drainWaitCount(const ProxyManager& manager) {
+        return manager.drain_wait_count_.load(std::memory_order_acquire);
+    }
+};
 
 namespace {
 
@@ -1460,6 +1469,517 @@ TEST(ProxyManager, LateRemoteCompletionReleasesAbandonedStageBuffer) {
         engine.unregisterLocalMemory(source.data(), source.size()).ok());
     EXPECT_TRUE(
         engine.unregisterLocalMemory(remote_stage.data(), remote_stage.size())
+            .ok());
+}
+
+struct OnceEvent {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool signaled = false;
+
+    void signal() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (signaled) return;
+            signaled = true;
+        }
+        cv.notify_all();
+    }
+
+    bool waitFor(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lk(mu);
+        return cv.wait_for(lk, timeout, [&] { return signaled; });
+    }
+};
+
+template <typename Fn>
+struct ScopeExit {
+    explicit ScopeExit(Fn fn) : fn_(std::move(fn)) {}
+    ~ScopeExit() { fn_(); }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+
+   private:
+    Fn fn_;
+};
+
+bool waitForDrainWaitCount(const ProxyManager& manager, uint64_t min_count,
+                           std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (ProxyManagerTestPeer::drainWaitCount(manager) < min_count &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    return ProxyManagerTestPeer::drainWaitCount(manager) >= min_count;
+}
+
+TEST(ProxyManager, UnconfirmedRemoteFailurePublishesFailedAndUnblocksWorker) {
+    // Declare buffers, callback state, and TaskInfo objects before engine,
+    // remote_server, and manager so reverse destruction always stops and joins
+    // worker/RPC threads first even on an early ASSERT_* failure.
+    constexpr size_t kChunkLength = 64;
+    std::vector<uint8_t> source(kChunkLength * 2, 0x91);
+    std::vector<uint8_t> target(kChunkLength * 2, 0x00);
+    std::vector<uint8_t> remote_stage_0(kChunkLength, 0x00);
+    std::vector<uint8_t> remote_stage_1(kChunkLength, 0x00);
+    const uint64_t remote_addrs[2] = {
+        reinterpret_cast<uint64_t>(remote_stage_0.data()),
+        reinterpret_cast<uint64_t>(remote_stage_1.data())};
+
+    std::atomic<size_t> pin_index{0};
+    std::atomic<int> unpin_counts[2]{{0}, {0}};
+    OnceEvent chunk0_failed;
+    OnceEvent chunk1_started;
+    OnceEvent release_chunk1;
+
+    TaskInfo task1;
+    task1.request.opcode = Request::READ;
+    task1.request.source = source.data();
+    task1.request.target_id = LOCAL_SEGMENT_ID;
+    task1.request.target_offset = reinterpret_cast<uint64_t>(target.data());
+    task1.request.length = source.size();
+    task1.staging = true;
+
+    TaskInfo task2;
+    task2.request.opcode = Request::WRITE;
+    task2.request.source = source.data();
+    task2.request.target_id = LOCAL_SEGMENT_ID;
+    task2.request.target_offset = reinterpret_cast<uint64_t>(target.data());
+    task2.request.length = kChunkLength;
+    task2.staging = true;
+
+    auto cfg = makeMinimalP2PConfig();
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    auto fake_tcp = std::make_shared<FakeTransport>(TCP);
+    std::string segment_name = engine.getSegmentName();
+    ASSERT_TRUE(fake_tcp->install(segment_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(TCP, fake_tcp);
+
+    ASSERT_TRUE(engine.registerLocalMemory(source.data(), source.size()).ok());
+    ASSERT_TRUE(engine.registerLocalMemory(target.data(), target.size()).ok());
+    ASSERT_TRUE(
+        engine.registerLocalMemory(remote_stage_0.data(), remote_stage_0.size())
+            .ok());
+    ASSERT_TRUE(
+        engine.registerLocalMemory(remote_stage_1.data(), remote_stage_1.size())
+            .ok());
+
+    CoroRpcAgent remote_server;
+    ASSERT_TRUE(remote_server
+                    .registerFunction(
+                        Pin,
+                        [&](const std::string_view&, std::string& response) {
+                            const size_t idx = pin_index.fetch_add(
+                                1, std::memory_order_relaxed);
+                            response = idx < 2
+                                           ? std::to_string(remote_addrs[idx])
+                                           : "0";
+                        })
+                    .ok());
+    ASSERT_TRUE(remote_server
+                    .registerFunction(
+                        Unpin,
+                        [&](const std::string_view& request, std::string&) {
+                            const uint64_t addr =
+                                nlohmann::json::parse(request).get<uint64_t>();
+                            for (size_t i = 0; i < 2; ++i) {
+                                if (addr == remote_addrs[i]) {
+                                    unpin_counts[i].fetch_add(
+                                        1, std::memory_order_relaxed);
+                                }
+                            }
+                        })
+                    .ok());
+    ASSERT_TRUE(
+        remote_server
+            .registerFunction(
+                Delegate,
+                [&](const std::string_view& request, std::string&) {
+                    const auto j = nlohmann::json::parse(std::string(request));
+                    const uint64_t stage_addr = j.at("source").get<uint64_t>();
+                    if (stage_addr == remote_addrs[0]) {
+                        chunk0_failed.signal();
+                        throw std::runtime_error(
+                            "simulated unconfirmed delegate failure");
+                    }
+                    chunk1_started.signal();
+                    (void)release_chunk1.waitFor(std::chrono::seconds(5));
+                },
+                /*offload=*/true)
+            .ok());
+
+    uint16_t port = 0;
+    ASSERT_TRUE(remote_server.start(port).ok());
+    const std::string server_addr =
+        "127.0.0.1:" + std::to_string(static_cast<unsigned>(port));
+
+    auto manager = std::make_unique<ProxyManager>(&engine, kChunkLength, 2);
+    // Unblock any gated server handler before manager/remote_server teardown.
+    ScopeExit release_on_exit([&] { release_chunk1.signal(); });
+
+    ASSERT_TRUE(
+        manager->submit(&task1, 0, {server_addr, kWildcardLocation, "remote"})
+            .ok());
+
+    ASSERT_TRUE(chunk0_failed.waitFor(std::chrono::seconds(2)));
+    ASSERT_TRUE(chunk1_started.waitFor(std::chrono::seconds(2)));
+    // Wait until the ProxyManager worker has actually processed chunk 0's
+    // unconfirmed failure, entered runner()'s drain loop, and blocked on
+    // chunk 1's still-pending remote operation.
+    ASSERT_TRUE(waitForDrainWaitCount(*manager, 1, std::chrono::seconds(2)));
+
+    TransferStatus pending_status{};
+    ASSERT_TRUE(manager->getStatus(&task1, pending_status).ok());
+    EXPECT_EQ(pending_status.s, PENDING);
+
+    // Let chunk 1 confirm. Chunk 0 already completed unconfirmed and will never
+    // produce another callback; the worker must publish FAILED instead of
+    // spinning forever.
+    release_chunk1.signal();
+    const auto status1 = waitForStagingTerminal(*manager, task1);
+    EXPECT_EQ(status1.s, FAILED);
+
+    // The unconfirmed remote stage buffer stays pinned; the confirmed sibling
+    // remote stage buffer is released.
+    EXPECT_EQ(unpin_counts[0].load(std::memory_order_acquire), 0);
+    EXPECT_EQ(unpin_counts[1].load(std::memory_order_acquire), 1);
+
+    // Both local stage buffers must have been returned to the local pool.
+    uint64_t local_slot_0 = 0;
+    uint64_t local_slot_1 = 0;
+    EXPECT_TRUE(manager->pinStageBuffer(kWildcardLocation, local_slot_0).ok());
+    EXPECT_TRUE(manager->pinStageBuffer(kWildcardLocation, local_slot_1).ok());
+    if (local_slot_0) {
+        EXPECT_TRUE(manager->unpinStageBuffer(local_slot_0).ok());
+    }
+    if (local_slot_1) {
+        EXPECT_TRUE(manager->unpinStageBuffer(local_slot_1).ok());
+    }
+
+    // A follow-up staging task on the same thread (same worker shard) must run
+    // to completion rather than starving behind a wedged drain loop.
+    ASSERT_TRUE(manager->submit(&task2, 0, {"", kWildcardLocation, ""}).ok());
+    const auto status2 = waitForStagingTerminal(*manager, task2);
+    EXPECT_EQ(status2.s, COMPLETED);
+
+    manager.reset();
+    ASSERT_TRUE(remote_server.stop().ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(source.data(), source.size()).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(target.data(), target.size()).ok());
+    EXPECT_TRUE(
+        engine
+            .unregisterLocalMemory(remote_stage_0.data(), remote_stage_0.size())
+            .ok());
+    EXPECT_TRUE(
+        engine
+            .unregisterLocalMemory(remote_stage_1.data(), remote_stage_1.size())
+            .ok());
+}
+
+TEST(ProxyManager, UnconfirmedRemoteDisconnectDoesNotHangWorker) {
+    constexpr size_t kChunkLength = 64;
+    std::vector<uint8_t> source(kChunkLength, 0x91);
+    std::vector<uint8_t> target(kChunkLength, 0x00);
+    std::vector<uint8_t> remote_stage(kChunkLength, 0x00);
+    const uint64_t remote_stage_addr =
+        reinterpret_cast<uint64_t>(remote_stage.data());
+
+    std::atomic<int> pin_calls{0};
+    OnceEvent cross_batch_seen;
+    std::atomic<bool> release_cross{false};
+
+    TaskInfo task1;
+    task1.request.opcode = Request::WRITE;
+    task1.request.source = source.data();
+    task1.request.target_id = LOCAL_SEGMENT_ID;
+    task1.request.target_offset = reinterpret_cast<uint64_t>(target.data());
+    task1.request.length = kChunkLength;
+    task1.staging = true;
+
+    TaskInfo task2;
+    task2.request.opcode = Request::WRITE;
+    task2.request.source = source.data();
+    task2.request.target_id = LOCAL_SEGMENT_ID;
+    task2.request.target_offset = reinterpret_cast<uint64_t>(target.data());
+    task2.request.length = kChunkLength;
+    task2.staging = true;
+
+    auto cfg = makeMinimalP2PConfig();
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    // Let PRE complete, then hold CROSS (which carries the pinned remote
+    // stage address returned by Pin) until the test stops remote_server.
+    // Observing CROSS proves Pin succeeded on the client before disconnect.
+    auto poll_fn = [remote_stage_addr, &cross_batch_seen, &release_cross](
+                       const Request& req, int) {
+        if (req.target_offset == remote_stage_addr) {
+            cross_batch_seen.signal();
+            if (!release_cross.load(std::memory_order_acquire)) {
+                return TransferStatus{PENDING, 0};
+            }
+        }
+        return TransferStatus{COMPLETED, req.length};
+    };
+    auto fake_tcp = std::make_shared<FakeTransport>(
+        TCP, FakeTransport::StatusFactory{}, poll_fn);
+    std::string segment_name = engine.getSegmentName();
+    ASSERT_TRUE(fake_tcp->install(segment_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(TCP, fake_tcp);
+
+    ASSERT_TRUE(engine.registerLocalMemory(source.data(), source.size()).ok());
+    ASSERT_TRUE(engine.registerLocalMemory(target.data(), target.size()).ok());
+    ASSERT_TRUE(
+        engine.registerLocalMemory(remote_stage.data(), remote_stage.size())
+            .ok());
+
+    CoroRpcAgent remote_server;
+    ASSERT_TRUE(remote_server
+                    .registerFunction(
+                        Pin,
+                        [&](const std::string_view&, std::string& response) {
+                            pin_calls.fetch_add(1, std::memory_order_relaxed);
+                            response = std::to_string(remote_stage_addr);
+                        })
+                    .ok());
+
+    uint16_t port = 0;
+    ASSERT_TRUE(remote_server.start(port).ok());
+    const std::string server_addr =
+        "127.0.0.1:" + std::to_string(static_cast<unsigned>(port));
+
+    auto manager = std::make_unique<ProxyManager>(&engine, kChunkLength, 1);
+    ScopeExit release_on_exit(
+        [&] { release_cross.store(true, std::memory_order_release); });
+
+    ASSERT_TRUE(
+        manager->submit(&task1, 0, {server_addr, kWildcardLocation, "remote"})
+            .ok());
+
+    // CROSS carries remote_stage_addr, proving Pin completed on the client and
+    // PRE finished before we tear down the peer prior to POST (Delegate).
+    ASSERT_TRUE(cross_batch_seen.waitFor(std::chrono::seconds(2)));
+    ASSERT_EQ(pin_calls.load(std::memory_order_acquire), 1);
+
+    // Peer dies before POST sends Delegate, causing
+    // ControlClient::delegateAsync to complete with confirmed=false
+    // (RpcConnectionError).
+    ASSERT_TRUE(remote_server.stop().ok());
+    release_cross.store(true, std::memory_order_release);
+
+    const auto status1 = waitForStagingTerminal(*manager, task1);
+    EXPECT_EQ(status1.s, FAILED);
+
+    // Local stage buffer must be unpinned and immediately reusable.
+    uint64_t local_slot = 0;
+    EXPECT_TRUE(manager->pinStageBuffer(kWildcardLocation, local_slot).ok());
+    if (local_slot) {
+        EXPECT_TRUE(manager->unpinStageBuffer(local_slot).ok());
+    }
+
+    // Same worker shard must serve the next staging task without wedging.
+    ASSERT_TRUE(manager->submit(&task2, 0, {"", kWildcardLocation, ""}).ok());
+    const auto status2 = waitForStagingTerminal(*manager, task2);
+    EXPECT_EQ(status2.s, COMPLETED);
+
+    manager.reset();
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(source.data(), source.size()).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(target.data(), target.size()).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(remote_stage.data(), remote_stage.size())
+            .ok());
+}
+
+TEST(ProxyManager, PollRemoteOperationsReportsPendingVsUnconfirmed) {
+    auto unconfirmed = std::make_shared<internal::RemoteStageOperation>(
+        "127.0.0.1:1", 0x1000,
+        internal::RemoteStageOperation::DeferredCleanup{});
+    auto pending = std::make_shared<internal::RemoteStageOperation>(
+        "127.0.0.1:1", 0x2000,
+        internal::RemoteStageOperation::DeferredCleanup{});
+
+    std::vector<internal::RemoteStageOperationPtr> ops = {unconfirmed, pending};
+    bool has_pending = false;
+    EXPECT_FALSE(internal::pollRemoteOperations(ops, &has_pending));
+    EXPECT_TRUE(has_pending);
+    EXPECT_EQ(ops.size(), 2u);
+
+    // Simulate transferEventLoop consuming an unconfirmed result before
+    // cleanup_inflight() polls the remaining operations.
+    unconfirmed->complete(Status::RpcConnectionError("peer closed"), false);
+    auto taken = unconfirmed->tryTakeResult();
+    ASSERT_TRUE(taken.has_value());
+    EXPECT_FALSE(taken->confirmed);
+
+    // One operation is still pending, so has_pending remains true.
+    has_pending = false;
+    EXPECT_FALSE(internal::pollRemoteOperations(ops, &has_pending));
+    EXPECT_TRUE(has_pending);
+    EXPECT_EQ(ops.size(), 2u);
+
+    // Once the pending operation confirms, it is erased; only the unconfirmed
+    // operation stays to keep its remote buffer pinned, and has_pending drops
+    // to false across repeated polls.
+    pending->complete(Status::OK(), true);
+    has_pending = true;
+    EXPECT_FALSE(internal::pollRemoteOperations(ops, &has_pending));
+    EXPECT_FALSE(has_pending);
+    ASSERT_EQ(ops.size(), 1u);
+    EXPECT_TRUE(ops[0]->ownsRemoteBuffer("127.0.0.1:1", 0x1000));
+
+    has_pending = true;
+    EXPECT_FALSE(internal::pollRemoteOperations(ops, &has_pending));
+    EXPECT_FALSE(has_pending);
+    EXPECT_EQ(ops.size(), 1u);
+}
+
+TEST(ProxyManager, UnconfirmedRemoteFailureWaitsForInflightBatchThenFails) {
+    constexpr size_t kChunkLength = 64;
+    std::vector<uint8_t> source(kChunkLength * 2, 0x91);
+    std::vector<uint8_t> target(kChunkLength * 2, 0x00);
+    std::vector<uint8_t> remote_stage_0(kChunkLength, 0x00);
+    std::vector<uint8_t> remote_stage_1(kChunkLength, 0x00);
+    const uint64_t remote_addrs[2] = {
+        reinterpret_cast<uint64_t>(remote_stage_0.data()),
+        reinterpret_cast<uint64_t>(remote_stage_1.data())};
+
+    OnceEvent chunk1_batch_seen;
+    std::atomic<bool> release_chunk1_batch{false};
+    const void* chunk1_source = source.data() + kChunkLength;
+    std::atomic<size_t> pin_index{0};
+    std::atomic<int> unpin_counts[2]{{0}, {0}};
+    OnceEvent chunk0_delegate_failed;
+
+    TaskInfo task;
+    task.request.opcode = Request::WRITE;
+    task.request.source = source.data();
+    task.request.target_id = LOCAL_SEGMENT_ID;
+    task.request.target_offset = reinterpret_cast<uint64_t>(target.data());
+    task.request.length = source.size();
+    task.staging = true;
+
+    auto cfg = makeMinimalP2PConfig();
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    // Hold chunk 1's local-stage batch PENDING while letting chunk 0's PRE
+    // and CROSS batches complete immediately and reach POST (Delegate).
+    auto poll_fn = [chunk1_source, &chunk1_batch_seen, &release_chunk1_batch](
+                       const Request& req, int) {
+        if (req.source == chunk1_source) {
+            chunk1_batch_seen.signal();
+            if (!release_chunk1_batch.load(std::memory_order_acquire)) {
+                return TransferStatus{PENDING, 0};
+            }
+        }
+        return TransferStatus{COMPLETED, req.length};
+    };
+    auto fake_tcp = std::make_shared<FakeTransport>(
+        TCP, FakeTransport::StatusFactory{}, poll_fn);
+    std::string segment_name = engine.getSegmentName();
+    ASSERT_TRUE(fake_tcp->install(segment_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(TCP, fake_tcp);
+
+    ASSERT_TRUE(engine.registerLocalMemory(source.data(), source.size()).ok());
+    ASSERT_TRUE(engine.registerLocalMemory(target.data(), target.size()).ok());
+    ASSERT_TRUE(
+        engine.registerLocalMemory(remote_stage_0.data(), remote_stage_0.size())
+            .ok());
+    ASSERT_TRUE(
+        engine.registerLocalMemory(remote_stage_1.data(), remote_stage_1.size())
+            .ok());
+
+    CoroRpcAgent remote_server;
+    ASSERT_TRUE(remote_server
+                    .registerFunction(
+                        Pin,
+                        [&](const std::string_view&, std::string& response) {
+                            const size_t idx = pin_index.fetch_add(
+                                1, std::memory_order_relaxed);
+                            response = idx < 2
+                                           ? std::to_string(remote_addrs[idx])
+                                           : "0";
+                        })
+                    .ok());
+    ASSERT_TRUE(remote_server
+                    .registerFunction(
+                        Unpin,
+                        [&](const std::string_view& request, std::string&) {
+                            const uint64_t addr =
+                                nlohmann::json::parse(request).get<uint64_t>();
+                            for (size_t i = 0; i < 2; ++i) {
+                                if (addr == remote_addrs[i]) {
+                                    unpin_counts[i].fetch_add(
+                                        1, std::memory_order_relaxed);
+                                }
+                            }
+                        })
+                    .ok());
+    ASSERT_TRUE(remote_server
+                    .registerFunction(
+                        Delegate,
+                        [&](const std::string_view&, std::string&) {
+                            chunk0_delegate_failed.signal();
+                            throw std::runtime_error(
+                                "simulated unconfirmed POST delegate failure");
+                        },
+                        /*offload=*/true)
+                    .ok());
+
+    uint16_t port = 0;
+    ASSERT_TRUE(remote_server.start(port).ok());
+    const std::string server_addr =
+        "127.0.0.1:" + std::to_string(static_cast<unsigned>(port));
+
+    auto manager = std::make_unique<ProxyManager>(&engine, kChunkLength, 2);
+    ScopeExit release_on_exit(
+        [&] { release_chunk1_batch.store(true, std::memory_order_release); });
+
+    ASSERT_TRUE(
+        manager->submit(&task, 0, {server_addr, kWildcardLocation, "remote"})
+            .ok());
+
+    ASSERT_TRUE(chunk1_batch_seen.waitFor(std::chrono::seconds(2)));
+    ASSERT_TRUE(chunk0_delegate_failed.waitFor(std::chrono::seconds(2)));
+    // Wait until the ProxyManager worker has processed chunk 0's unconfirmed
+    // POST failure, entered runner()'s drain loop, and is waiting solely on
+    // chunk 1's in-flight local-stage batch.
+    ASSERT_TRUE(waitForDrainWaitCount(*manager, 1, std::chrono::seconds(2)));
+
+    TransferStatus pending_status{};
+    ASSERT_TRUE(manager->getStatus(&task, pending_status).ok());
+    EXPECT_EQ(pending_status.s, PENDING);
+
+    // Once chunk 1's local batch finishes, the task must promptly publish
+    // FAILED despite chunk 0's unconfirmed remote completion.
+    release_chunk1_batch.store(true, std::memory_order_release);
+    const auto final_status = waitForStagingTerminal(*manager, task);
+    EXPECT_EQ(final_status.s, FAILED);
+
+    // Chunk 0's unconfirmed remote buffer stays pinned; chunk 1's unused
+    // remote buffer is released.
+    EXPECT_EQ(unpin_counts[0].load(std::memory_order_acquire), 0);
+    EXPECT_EQ(unpin_counts[1].load(std::memory_order_acquire), 1);
+
+    manager.reset();
+    ASSERT_TRUE(remote_server.stop().ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(source.data(), source.size()).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(target.data(), target.size()).ok());
+    EXPECT_TRUE(
+        engine
+            .unregisterLocalMemory(remote_stage_0.data(), remote_stage_0.size())
+            .ok());
+    EXPECT_TRUE(
+        engine
+            .unregisterLocalMemory(remote_stage_1.data(), remote_stage_1.size())
             .ok());
 }
 

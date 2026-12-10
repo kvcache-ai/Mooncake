@@ -30,6 +30,7 @@ namespace mooncake {
 namespace tent {
 class TransferEngineImpl;
 class TaskInfo;
+class ProxyManagerTestPeer;
 struct StageBufferCache;
 namespace internal {
 class RemoteStageOperation;
@@ -68,6 +69,8 @@ class ProxyManager {
     Status unpinStageBuffer(uint64_t addr);
 
    private:
+    friend class ProxyManagerTestPeer;
+
     void runner(size_t id);
 
     Status transferEventLoop(
@@ -135,6 +138,7 @@ class ProxyManager {
     std::vector<PendingBufferCleanup> pending_cleanups_;
     std::mutex pending_cleanups_mu_;
     std::atomic<bool> has_pending_cleanups_{false};
+    std::atomic<uint64_t> drain_wait_count_{0};
     std::atomic<bool> running_;
     struct WorkerShard {
         std::thread thread;
