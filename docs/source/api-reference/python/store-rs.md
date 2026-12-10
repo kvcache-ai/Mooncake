@@ -507,6 +507,35 @@ notification. A successful retry only confirms completion of that attempt.
 The transfer deadline applies to a batch wait. Producer synchronization,
 placement and retries also contribute to the duration of a PUT.
 
+In real mode, `batch_put_from_multi_buffers(keys, ptrs, sizes, config)`
+writes each key's fragments in input order and reports a single batch outcome.
+A successful PUT replaces the previous value. Repeating a key in the same batch
+leaves the last successful row's bytes visible for that key.
+For remote DRAM, Classic TE and TENT receive the registered CUDA spans at
+their original addresses and write them into the replica at consecutive offsets.
+Each CUDA span must fit inside a registered pool with a 2 MiB-aligned base.
+The pool length and the individual span addresses may be unaligned. A remote
+CUDA row that fails this check fails the multi-buffer PUT. For a local DRAM replica,
+the client copies each fragment directly to its final location. Host-only and
+Ascend-only rows use the existing gather path. In a mixed CUDA row, an
+unregistered host span or an Ascend span uses registered host scratch for
+remote writes. The same source-lifetime and error rules apply to all spans.
+
+The bytes and raw Python entry points both use the Rust
+`batch_put_from_multi_buffers` method. Bytes inputs retain their scalar success
+result. The raw compatibility API returns a list with one entry per input key: all
+zeros on batch success or all negative on a Store error. Processing stops
+on the first failed group. Earlier writes and successful publications in
+that group can remain visible; a failed batch is not a transaction rollback.
+Rust callers can construct a `MultiBufferPutRequest` with `new` for borrowed
+slices or unsafe `from_raw_parts` for addresses and lengths. Use
+the public `buffers` field for borrowed slices, including struct literals and
+field assignment. The raw constructor returns a row with validated address
+and size lists. Both forms provide `buffer_count()`.
+
+Distinct raw CUDA keys with the same tenant and policy can share a
+reserve/transfer/publication batch. Repeated keys are processed in caller order.
+
 ## Cache Soft-Fail Semantics
 
 The Python compatibility API treats KV cache data-plane failures as best-effort misses or failed cache operations so optional HiCache traffic does not crash an inference process. Strict setup, configuration, metrics, lifecycle, and admin APIs still return normal exceptions.

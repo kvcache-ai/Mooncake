@@ -397,13 +397,54 @@ pub struct GetRequest<'a> {
     pub buffer: &'a mut [u8],
 }
 
-pub struct MultiBufferPutRequest<'a> {
+#[derive(Clone, Copy)]
+enum MultiBufferPutSource<'a> {
+    Slices(&'a [&'a [u8]]),
+    Raw {
+        addresses: &'a [usize],
+        sizes: &'a [usize],
+    },
+}
+
+/// Multi-buffer PUT request backed by borrowed host slices.
+///
+/// ```
+/// use mooncake_store_client::MultiBufferPutRequest;
+///
+/// let mut request = MultiBufferPutRequest {
+///     tenant: None, domain: None, object_set: None, qos_tier: None,
+///     key: "page", buffers: &[b"first"], policy: None,
+/// };
+/// request.buffers = &[b"second", b"third"];
+/// assert_eq!(request.buffers.len(), 2);
+/// assert_eq!(request.host_buffers(), Some(request.buffers));
+/// ```
+pub type MultiBufferPutRequest<'a> = MultiBufferPutRow<'a, &'a [&'a [u8]]>;
+
+/// Source view used by the shared host/device batch executor. Raw spans enter
+/// through the unsafe constructor so a safe caller cannot invent addresses.
+#[derive(Clone, Copy)]
+pub struct MultiBufferPutBuffers<'a>(MultiBufferPutSource<'a>);
+
+impl<'a> From<&'a [&'a [u8]]> for MultiBufferPutBuffers<'a> {
+    fn from(buffers: &'a [&'a [u8]]) -> Self {
+        Self(MultiBufferPutSource::Slices(buffers))
+    }
+}
+
+// Kept inside the private client module: only host slices and the checked raw
+// descriptor may determine how the executor reads a span.
+pub trait PutBufferStorage<'a>: Copy + Into<MultiBufferPutBuffers<'a>> {}
+impl<'a> PutBufferStorage<'a> for &'a [&'a [u8]] {}
+impl<'a> PutBufferStorage<'a> for MultiBufferPutBuffers<'a> {}
+
+pub struct MultiBufferPutRow<'a, B> {
     pub tenant: Option<&'a str>,
     pub domain: Option<&'a str>,
     pub object_set: Option<&'a str>,
     pub qos_tier: Option<&'a str>,
     pub key: &'a str,
-    pub buffers: &'a [&'a [u8]],
+    pub buffers: B,
     pub policy: Option<ReplicationPolicy>,
 }
 
@@ -418,6 +459,68 @@ impl<'a> MultiBufferPutRequest<'a> {
             buffers,
             policy: None,
         }
+    }
+
+    /// A request borrowing caller-owned host or device memory.
+    ///
+    /// # Safety
+    /// Each nonempty span must point to readable memory that remains live and
+    /// unmodified for every use, including any outstanding transport access.
+    /// After a remote submission or completion error (including timeout), keep
+    /// the backing allocation and registration until the transport is quiescent.
+    pub unsafe fn from_raw_parts(
+        key: &'a str,
+        addresses: &'a [usize],
+        sizes: &'a [usize],
+    ) -> Result<MultiBufferPutRow<'a, MultiBufferPutBuffers<'a>>> {
+        if addresses.len() != sizes.len() {
+            return Err(StoreError::InvalidState(
+                "unequal PUT fragment counts".into(),
+            ));
+        }
+        Ok(MultiBufferPutRow {
+            key,
+            buffers: MultiBufferPutBuffers(MultiBufferPutSource::Raw { addresses, sizes }),
+            tenant: None,
+            domain: None,
+            object_set: None,
+            qos_tier: None,
+            policy: None,
+        })
+    }
+}
+
+impl<'a, B: PutBufferStorage<'a>> MultiBufferPutRow<'a, B> {
+
+    /// Borrow the original slices when this request was built with `new`.
+    pub fn host_buffers(&self) -> Option<&'a [&'a [u8]]> {
+        match self.buffers.into().0 {
+            MultiBufferPutSource::Slices(buffers) => Some(buffers),
+            MultiBufferPutSource::Raw { .. } => None,
+        }
+    }
+
+    pub fn buffer_count(&self) -> usize {
+        match self.buffers.into().0 {
+            MultiBufferPutSource::Slices(buffers) => buffers.len(),
+            MultiBufferPutSource::Raw { addresses, .. } => addresses.len(),
+        }
+    }
+
+    fn spans(&self) -> impl Iterator<Item = (*mut c_void, usize)> + '_ {
+        (0..self.buffer_count()).map(|i| match self.buffers.into().0 {
+            MultiBufferPutSource::Slices(buffers) => {
+                (buffers[i].as_ptr().cast_mut().cast(), buffers[i].len())
+            }
+            MultiBufferPutSource::Raw { addresses, sizes } => {
+                (addresses[i] as *mut c_void, sizes[i])
+            }
+        })
+    }
+
+    fn input_bytes(&self) -> u64 {
+        self.spans()
+            .fold(0u64, |n, (_, size)| n.saturating_add(size as u64))
     }
 
     pub fn tenant(mut self, tenant: &'a str) -> Self {

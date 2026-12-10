@@ -801,9 +801,8 @@ impl StoreClient {
                 domain: object.domain,
                 object_set: object.object_set,
                 qos_tier: object.qos_tier,
-                value: None,
+                source: BatchPutSource::Registered(buffer),
                 value_len: size,
-                registered_source: Some(buffer),
             };
             return Self::expect_exactly_one(
                 self.batch_put_scoped_routed_with_route_conflicts(

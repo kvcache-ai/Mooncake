@@ -39,6 +39,45 @@ impl BatchPutReserveStageError {
     }
 }
 
+#[derive(Debug)]
+struct PutFragment {
+    address: *mut c_void,
+    size: usize,
+    offset: usize,
+    kind: RegisteredMemoryKind,
+    can_write_remote_directly: bool,
+}
+
+impl PutFragment {
+    // The caller owns the source and the destination covers this entire span.
+    unsafe fn copy_to_host(&self, dst: *mut u8) -> Result<()> {
+        match self.kind {
+            RegisteredMemoryKind::Cuda(ctx) => mooncake_store_rs_transport::cuda::copy_to_host(
+                ctx,
+                self.address as usize,
+                dst.cast(),
+                self.size,
+            )
+            .map_err(StoreError::Transport),
+            RegisteredMemoryKind::Ascend => {
+                mooncake_store_rs_transport::ascend_copy_d2h(dst.cast(), self.address, self.size)
+                    .map_err(StoreError::Transport)
+            }
+            RegisteredMemoryKind::Host => {
+                ptr::copy_nonoverlapping(self.address.cast::<u8>(), dst, self.size);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BatchPutSource<'a> {
+    Host(&'a [u8]),
+    Registered(*mut c_void),
+    Fragments(&'a [PutFragment]),
+}
+
 #[derive(Clone, Debug)]
 struct BatchPutItem<'a> {
     tenant: Option<&'a str>,
@@ -46,9 +85,8 @@ struct BatchPutItem<'a> {
     object_set: Option<&'a str>,
     qos_tier: Option<&'a str>,
     key: &'a str,
-    value: Option<&'a [u8]>,
+    source: BatchPutSource<'a>,
     value_len: usize,
-    registered_source: Option<*mut c_void>,
 }
 
 impl<'a> BatchPutItem<'a> {
@@ -59,14 +97,16 @@ impl<'a> BatchPutItem<'a> {
             object_set: request.object_set,
             qos_tier: request.qos_tier,
             key: request.key,
-            value: Some(request.value),
+            source: BatchPutSource::Host(request.value),
             value_len: request.value.len(),
-            registered_source: None,
         }
     }
 
     fn checksum(&self) -> Option<u64> {
-        self.value.map(payload_checksum)
+        match self.source {
+            BatchPutSource::Host(bytes) => Some(payload_checksum(bytes)),
+            _ => None,
+        }
     }
 }
 
@@ -551,10 +591,9 @@ impl StoreClient {
                 qos_tier: Option<&'a str>,
                 scoped_key: ObjectKey,
                 current: Option<ObjectRoute>,
-                value: Option<&'a [u8]>,
+                source: BatchPutSource<'a>,
                 value_len: usize,
                 checksum: Option<u64>,
-                registered_source: Option<*mut c_void>,
                 quota_reservation: Option<TenantQuotaReservationRequest>,
                 candidates: Vec<ReplicaPlacementCandidate>,
                 next_candidate: usize,
@@ -708,7 +747,8 @@ impl StoreClient {
             {
                 let tenant = request.tenant.unwrap_or(self.default_tenant());
                 if current.as_ref().is_some_and(|route| {
-                    matches!(route.state, RouteState::Active | RouteState::Deleting)
+                    route.state == RouteState::Deleting ||
+                        (route.state == RouteState::Active && conflict_policy != BatchPutRouteConflictPolicy::ReplaceExistingActiveRoute)
                 })
                 {
                     return Err(BatchPutReserveStageError::terminal(StoreError::Conflict(
@@ -776,10 +816,10 @@ impl StoreClient {
                         object_ref.key,
                     )),
                     current,
-                    value: request.value,
+                    source: request.source,
                     value_len: request.value_len,
                     checksum: request.checksum(),
-                    registered_source: request.registered_source,
+
                     quota_reservation: None,
                     candidates,
                     next_candidate: 0,
@@ -935,10 +975,10 @@ impl StoreClient {
                     object_id: entry.object_id,
                     qos_tier: entry.qos_tier,
                     scoped_key: entry.scoped_key,
-                    value: entry.value,
+                    source: entry.source,
                     value_len: entry.value_len,
                     checksum: entry.checksum,
-                    registered_source: entry.registered_source,
+
                     quota_reservation: entry.quota_reservation,
                     targets: entry.targets,
                     reservations: entry.reservations,
@@ -1028,6 +1068,12 @@ impl StoreClient {
             .attribute_u64("mooncake.local_target_count", local_target_count as u64)
             .attribute_u64("mooncake.remote_target_count", remote_target_count as u64)
             .input_bytes(write_bytes);
+        if conflict_policy == BatchPutRouteConflictPolicy::ReplaceExistingActiveRoute
+            && current_routes.iter().flatten().any(|r| r.state == RouteState::Deleting)
+        {
+            release_prepared(&prepared, "fragment_put_deletion_in_progress");
+            return Err(StoreError::Conflict("object deletion in progress during fragment PUT".into()));
+        }
         let has_remote_targets = prepared.iter().any(|entry| {
             entry
                 .targets
@@ -1040,9 +1086,8 @@ impl StoreClient {
                 let attempt_result = (|| {
                     struct RemoteBatchWrite<'a> {
                         tenant: &'a str,
-                        value: Option<&'a [u8]>,
+                        source: BatchPutSource<'a>,
                         value_len: usize,
-                        registered_source: Option<*mut c_void>,
                         requests: Vec<RemoteBatchTarget>,
                     }
 
@@ -1062,8 +1107,8 @@ impl StoreClient {
                         .iter()
                         .zip(current_routes.iter().cloned())
                     {
-                        let registration = match entry.registered_source {
-                            Some(ptr) => Some(
+                        let registration = match entry.source {
+                            BatchPutSource::Registered(ptr) => Some(
                                 self.state
                                     .lock()
                                     .registered_span(ptr, entry.value_len)
@@ -1071,12 +1116,27 @@ impl StoreClient {
                                         StoreError::Allocator("PUT source is no longer registered".into())
                                     })?,
                             ),
-                            None => None,
-                        };
-                        let cuda_source = registration.and_then(|(base, reg)| match reg.kind {
-                            RegisteredMemoryKind::Cuda(ctx) => Some((ctx, reg.can_write_remote_directly(base))),
                             _ => None,
-                        });
+                        };
+                        let flat = match (entry.source, registration) {
+                            (BatchPutSource::Registered(address), Some((base, reg)))
+                                if matches!(reg.kind, RegisteredMemoryKind::Cuda(_)) =>
+                            {
+                                Some(PutFragment {
+                                    address,
+                                    size: entry.value_len,
+                                    offset: 0,
+                                    kind: reg.kind,
+                                    can_write_remote_directly: reg.can_write_remote_directly(base),
+                                })
+                            }
+                            _ => None,
+                        };
+
+                        let cuda_row_parts = match entry.source {
+                            BatchPutSource::Fragments(parts) => Some(parts),
+                            _ => flat.as_ref().map(std::slice::from_ref),
+                        };
                         let mut route_checksum = entry.checksum;
                         let mut replicas = Vec::with_capacity(entry.targets.len());
                         let mut remote_requests = Vec::new();
@@ -1093,7 +1153,7 @@ impl StoreClient {
                                     .memory_ref()
                                     .map(|memory| memory.has_storage_segment(&target.segment_name))
                                     .unwrap_or(false);
-                            let offset = if let (Some(source), Some((context, _)), true) = (entry.registered_source, cuda_source, is_local) {
+                            let offset = if let Some(parts) = cuda_row_parts.filter(|_| is_local) {
                                 let destination = self.state.lock().memory_ref()?.storage_slice(
                                     &target.segment_name, reservation.offset_bytes as usize, entry.value_len,
                                 )?;
@@ -1106,55 +1166,35 @@ impl StoreClient {
                                 }
                                 // Copy into the checked and pinned final replica. Its checksum is
                                 // computed from initialized host bytes, never from the device address.
-                                unsafe {
-                                    mooncake_store_rs_transport::cuda::copy_to_host(
-                                        context, source as usize, addr.cast(), entry.value_len,
-                                    )
-                                }.map_err(StoreError::Transport)?;
+                                for part in parts {
+                                    unsafe { part.copy_to_host(addr.add(part.offset))? };
+                                }
                                 route_checksum.get_or_insert_with(|| payload_checksum(destination.as_slice()));
                                 addr as u64
                             } else if is_local {
                                 // NPU device sources cannot be hashed/copied on
                                 // the CPU; stage them into host memory once.
-                                let staged_source: Option<Vec<u8>> =
-                                    if entry.value.is_none() {
-                                        match entry.registered_source {
-                                            Some(source)
-                                                if mooncake_store_rs_transport::ascend_pointer_is_device(
-                                                    source,
-                                                ) == Some(true) =>
-                                            {
-                                                let mut host = vec![0u8; entry.value_len];
-                                                mooncake_store_rs_transport::ascend_copy_d2h(
-                                                    host.as_mut_ptr().cast::<c_void>(),
-                                                    source.cast::<c_void>(),
-                                                    entry.value_len,
-                                                )
-                                                .map_err(StoreError::Transport)?;
-                                                Some(host)
-                                            }
-                                            _ => None,
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                let value: &[u8] = if let Some(value) = entry.value {
-                                    value
-                                } else if let Some(host) = staged_source.as_deref() {
-                                    host
-                                } else if let Some(source) = entry.registered_source {
-                                    unsafe {
-                                        slice::from_raw_parts(
-                                            source.cast::<u8>(),
+                                let mut host;
+                                let value = match entry.source {
+                                    BatchPutSource::Host(value) => value,
+                                    BatchPutSource::Registered(ptr)
+                                        if matches!(registration.map(|(_, reg)| reg.kind), Some(RegisteredMemoryKind::Ascend)) =>
+                                    {
+                                        host = vec![0u8; entry.value_len];
+                                        mooncake_store_rs_transport::ascend_copy_d2h(
+                                            host.as_mut_ptr().cast(),
+                                            ptr,
                                             entry.value_len,
                                         )
+                                        .map_err(StoreError::Transport)?;
+                                        &host
                                     }
-                                } else {
-                                    return Err(StoreError::InvalidState(format!(
-                                        "tenant={} key={} batch write has no host value or registered source",
-                                        entry.tenant,
-                                        entry.object_id.logical_key
-                                    )));
+                                    BatchPutSource::Registered(ptr) => unsafe {
+                                        slice::from_raw_parts(ptr.cast::<u8>(), entry.value_len)
+                                    },
+                                    BatchPutSource::Fragments(_) => {
+                                        unreachable!("fragment replicas use the checked copy above")
+                                    }
                                 };
                                 if route_checksum.is_none() {
                                     route_checksum = Some(payload_checksum(value));
@@ -1223,29 +1263,28 @@ impl StoreClient {
                         }
                         // The local copy supplies a checksum for the same bytes on every
                         // replica, including remote targets visited before the local one.
-                        if cuda_source.is_some() {
+                        if cuda_row_parts.is_some() {
                             for replica in &mut replicas {
                                 replica.checksum = route_checksum;
                             }
                         }
                         if !remote_requests.is_empty() {
-                            if let Some((_, can_write_remote_directly)) = cuda_source {
-                                if !transport.supports_registered_cuda_writes() {
-                                    return Err(StoreError::Unsupported(
-                                        "transport cannot write from registered CUDA memory".into(),
-                                    ));
-                                }
-                                if !can_write_remote_directly {
-                                    return Err(StoreError::Allocator(
-                                        "remote CUDA PUT requires a 2 MiB-aligned registered pool base".into(),
-                                    ));
-                                }
+                            if cuda_row_parts.is_some() && !transport.supports_registered_cuda_writes() {
+                                return Err(StoreError::Unsupported(
+                                    "transport cannot write from registered CUDA memory".into(),
+                                ));
+                            }
+                            if cuda_row_parts.is_some_and(|parts| parts.iter().any(|part| {
+                                matches!(part.kind, RegisteredMemoryKind::Cuda(_)) && !part.can_write_remote_directly
+                            })) {
+                                return Err(StoreError::Allocator(
+                                    "remote CUDA PUT requires a 2 MiB-aligned registered pool base".into(),
+                                ));
                             }
                             remote_writes.push(RemoteBatchWrite {
                                 tenant: entry.value_tenant(),
-                                value: entry.value,
+                                source: entry.source,
                                 value_len: entry.value_len,
-                                registered_source: entry.registered_source,
                                 requests: remote_requests,
                             });
                         }
@@ -1324,8 +1363,17 @@ impl StoreClient {
                             break;
                         }
                     }
-                    if write.registered_source.is_none() {
-                        scratch_lengths.push(write.value_len);
+                    let previous = scratch_lengths.len();
+                    match write.source {
+                        BatchPutSource::Host(_) => scratch_lengths.push(write.value_len),
+                        BatchPutSource::Fragments(parts) => {
+                            for part in parts.iter().filter(|p| !p.can_write_remote_directly) {
+                                scratch_lengths.push(part.size);
+                            }
+                        }
+                        BatchPutSource::Registered(_) => {}
+                    }
+                    if scratch_lengths.len() != previous {
                         let planned = {
                             let state = self.state.lock();
                             state.memory_ref()?.plan_scratch(&scratch_lengths)
@@ -1333,7 +1381,7 @@ impl StoreClient {
                         match planned {
                             Ok(scratch) => drop(scratch),
                             Err(StoreError::Allocator(_)) if !selected.is_empty() => {
-                                scratch_lengths.pop();
+                                scratch_lengths.truncate(previous);
                                 break;
                             }
                             Err(error) => return Err(error),
@@ -1349,44 +1397,46 @@ impl StoreClient {
                     Some(state.memory_ref()?.plan_scratch(&scratch_lengths)?)
                 };
                 let mut transfer_requests = Vec::new();
-                let mut scratch_position = 0usize;
+                let mut allocations = scratch.as_ref().into_iter().flat_map(|s| s.iter());
                 for index in &selected {
                     let write = &remote_writes[*index];
-                    if let Some(source) = write.registered_source {
-                        for request in &write.requests {
+                    let mut append = |source: *mut c_void, offset: usize, size: usize| -> Result<()> {
+                        for target in &write.requests {
+                            let start = target
+                                .offset
+                                .checked_add(offset as u64)
+                                .ok_or_else(|| StoreError::Allocator("PUT target offset overflow".into()))?;
                             transfer_requests.extend(Self::target_buffer_transfer_requests(
                                 Opcode::Write,
-                                request.segment,
-                                request.offset,
+                                target.segment,
+                                start,
                                 source,
-                                request.length,
-                                &request.info,
+                                size as u64,
+                                &target.info,
                                 transport.max_registration_bytes(),
                             )?);
                         }
-                    } else {
-                        let allocation = scratch
-                            .as_ref()
-                            .expect("scratch reservation should exist for staged writes")
-                            [scratch_position];
-                        let value = write.value.ok_or_else(|| {
-                            StoreError::Unsupported(format!(
-                                "tenant={tenant} non-host-readable registered source requires direct registered transfer"
-                            ))
-                        })?;
-                        copy_into_region(allocation, value);
-                        for request in &write.requests {
-                            transfer_requests.extend(Self::target_buffer_transfer_requests(
-                                Opcode::Write,
-                                request.segment,
-                                request.offset,
-                                allocation.addr,
-                                request.length,
-                                &request.info,
-                                transport.max_registration_bytes(),
-                            )?);
+                        Ok(())
+                    };
+                    match write.source {
+                        BatchPutSource::Host(value) => {
+                            let allocation = *allocations.next().expect("reserved host payload");
+                            copy_into_region(allocation, value);
+                            append(allocation.addr, 0, value.len())?;
                         }
-                        scratch_position += 1;
+                        BatchPutSource::Registered(ptr) => append(ptr, 0, write.value_len)?,
+                        BatchPutSource::Fragments(parts) => {
+                            for part in parts {
+                                let ptr = if part.can_write_remote_directly {
+                                    part.address
+                                } else {
+                                    let allocation = allocations.next().expect("reserved host fragment");
+                                    unsafe { part.copy_to_host(allocation.addr.cast())? };
+                                    allocation.addr
+                                };
+                                append(ptr, part.offset, part.size)?;
+                            }
+                        }
                     }
                 }
                 let mut target_parts = selected
@@ -1406,9 +1456,9 @@ impl StoreClient {
                     target_parts.push(format!("+{} more", target_count - target_parts.len()));
                 }
                 let target_summary = target_parts.join(",");
-                let batch_id = transport.allocate_batch(transfer_requests.len())?;
                 let request_deadline =
                     self.request_deadline_for_transfer(remote_bytes, transfer_requests.len());
+                let batch_id = transport.allocate_batch(transfer_requests.len())?;
                 let hints = self.remote_batch_hints(
                     tenant,
                     remote_bytes,

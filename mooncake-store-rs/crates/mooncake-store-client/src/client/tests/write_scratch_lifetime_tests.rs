@@ -87,6 +87,7 @@ struct DelayedTransport {
     delay_calls_to_skip: AtomicUsize,
     gate: Arc<Gate>,
     failure: Mutex<Option<FailurePoint>>,
+    accepts_cuda: AtomicBool,
 }
 
 impl DelayedTransport {
@@ -140,6 +141,10 @@ impl StoreTransport for DelayedTransport {
 
     fn unregister_memory(&self, addr: *mut c_void, size: usize) -> Result<()> {
         self.inner.unregister_memory(addr, size)
+    }
+
+    fn supports_registered_cuda_writes(&self) -> bool {
+        self.accepts_cuda.load(Ordering::SeqCst)
     }
 
     fn allocate_batch(&self, size: usize) -> Result<u64> {
@@ -203,6 +208,7 @@ fn clients(point: DelayPoint) -> (StoreClient, StoreClient, Arc<DelayedTransport
         delay_calls_to_skip: AtomicUsize::new(0),
         gate: gate.clone(),
         failure: Mutex::new(None),
+        accepts_cuda: AtomicBool::new(false),
     });
     let owner = StoreClientBuilder::new(metadata.clone(), "scratch-owner")
         .state(ClientLifecycleState::Active)
@@ -381,4 +387,59 @@ fn registered_remote_put_does_not_reserve_scratch() {
     result.expect("registered sources should work with no available scratch space");
     assert_eq!(owner.get("registered").unwrap(), payload);
     drop(scratch);
+}
+
+#[test]
+fn cuda_remote_batch_checks_capability_and_frees_failed_submissions() {
+    use crate::client::{
+        BatchPutItem, BatchPutRouteConflictPolicy, BatchPutSource, PutFragment,
+        RegisteredMemoryKind,
+    };
+
+    for (supported, failure, expected) in [
+        (
+            false,
+            None,
+            "transport cannot write from registered CUDA memory",
+        ),
+        (true, Some(FailurePoint::Submit), "injected submit failure"),
+        (true, Some(FailurePoint::Poll), "injected poll failure"),
+        (true, Some(FailurePoint::Timeout), "stalled"),
+    ] {
+        let (owner, mut writer, transport) = clients(DelayPoint::Free);
+        transport.armed.store(false, Ordering::SeqCst);
+        transport.accepts_cuda.store(supported, Ordering::SeqCst);
+        *transport.failure.lock() = failure;
+        writer.transfer_stall_timeout = Duration::from_millis(5);
+        // Exercise the post-registration remote write path. This transport
+        // consumes host bytes synchronously and never starts actual device DMA.
+        let mut bytes = [23u8; 4];
+        let parts = [PutFragment {
+            address: bytes.as_mut_ptr().cast(),
+            size: bytes.len(),
+            offset: 0,
+            kind: RegisteredMemoryKind::Cuda(0),
+            can_write_remote_directly: true,
+        }];
+        let item = BatchPutItem {
+            key: "failed-cuda",
+            tenant: None,
+            domain: None,
+            object_set: None,
+            qos_tier: None,
+            source: BatchPutSource::Fragments(&parts),
+            value_len: bytes.len(),
+        };
+        let error = writer
+            .batch_put_scoped_routed_with_route_conflicts(
+                &[item],
+                Some(&crate::ReplicationPolicy::new().preferred_segment("scratch-owner-segment")),
+                BatchPutRouteConflictPolicy::ReplaceExistingActiveRoute,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(transport.delay_calls.load(Ordering::SeqCst) > 0, supported);
+        assert!(transport.inner.state.lock().live_batches.is_empty());
+        assert!(!owner.is_exist("failed-cuda").unwrap());
+    }
 }

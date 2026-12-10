@@ -9,6 +9,7 @@ mod placement;
 mod route_directory;
 mod transport;
 
+pub use client::batch_put_from_multi_buffers;
 pub use client::cold_tier::nof::{
     derive_physical_key, NofBackend, NofBacking, NofHealth, NofManagedAllocationRequest,
     NofManagedAllocator, NofManagedLimits, NofManagedLocator, NofManagedRead,
@@ -32,9 +33,9 @@ pub use client::{
     ColdTierOffloadMode, ColdTierRateLimitConfig, ColdTierShutdownMode, ColdTierSsdEngine,
     ColdTierTarget, ColdTierTargetConfig, ColdTierTargetSpec, ColdTierWatermarkConfig,
     DebugEvictAllResult, ExecutionFairness, GetRequest, HealthChannel, HealthUpdate,
-    HeartbeatLease, MooncakeCompatibilityFacade, MultiBufferGetRequest, MultiBufferPutRequest,
-    NamespaceQuota, ObjectRef, PutFromRequest, PutRequest, ReadQueryResultCache, ReplicationPolicy,
-    StoreClient, StoreClientBuilder,
+    HeartbeatLease, MooncakeCompatibilityFacade, MultiBufferGetRequest, MultiBufferPutBuffers,
+    MultiBufferPutRequest, MultiBufferPutRow, NamespaceQuota, ObjectRef, PutFromRequest,
+    PutRequest, ReadQueryResultCache, ReplicationPolicy, StoreClient, StoreClientBuilder,
 };
 pub use control_plane::{pb as control_plane_pb, MigrationControlClient};
 pub use memory::{LocalMemoryConfig, ScratchReservation};

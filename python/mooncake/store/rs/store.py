@@ -552,12 +552,23 @@ class MooncakeDistributedStore:
 
     def batch_put_from_multi_buffers(
         self,
-        *args,
-        tenant: str | None = None,
+        keys,
+        all_buffer_ptrs=_UNSET,
+        all_sizes=_UNSET,
         config=None,
+        *,
+        tenant: str | None = None,
     ):
-        if len(args) == 1:
-            items = list(args[0])
+        """Put one complete object per key from its ordered source fragments.
+
+        The raw form accepts (keys, all_buffer_ptrs, all_sizes, config). Keep
+        sources live and unchanged, and keep their required registrations in place.
+        After a remote submission error or timeout, reuse requires transport
+        quiescence. In real mode, the raw form returns all zeros on success or
+        all negative codes on a Store error. Earlier writes may already be visible.
+        """
+        if all_buffer_ptrs is _UNSET and all_sizes is _UNSET:
+            items = list(keys)
             if _items_use_bytes_payloads(items):
                 return self._invoke_cache(
                     "batch_put_from_multi_buffers",
@@ -576,8 +587,10 @@ class MooncakeDistributedStore:
                 tenant=tenant,
                 **_replication_kwargs(config),
             )
-        if len(args) == 3:
-            keys, all_buffer_ptrs, all_sizes = _normalize_raw_multi_buffer_args(*args)
+        if all_buffer_ptrs is not _UNSET and all_sizes is not _UNSET:
+            keys, all_buffer_ptrs, all_sizes = _normalize_raw_multi_buffer_args(
+                keys, all_buffer_ptrs, all_sizes
+            )
             return self._invoke_cache(
                 "batch_put_from_multi_buffers_raw",
                 keys,
