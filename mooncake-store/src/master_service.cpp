@@ -802,9 +802,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
       nof_eviction_high_watermark_ratio_(
           config.nof_eviction_high_watermark_ratio),
       view_version_(config.view_version),
-      client_offboarding_worker_([this](ClientOffboardingJob& job) {
-          return ProcessClientOffboardingJob(job);
-      }),
       client_sessions_(std::chrono::seconds(config.client_active_ttl_sec),
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
                        [this] { return AdmitsBusinessWorkers(); }),
@@ -849,7 +846,11 @@ MasterService::MasterService(const MasterServiceConfig& config)
              OrderedOpLogWriter::WriteBatchFn write_batch) {
               return std::make_unique<OrderedOpLogWriter>(
                   std::move(writer_config), std::move(write_batch));
-          }) {
+          }),
+      client_offboarding_worker_(client_sessions_,
+                                 [this](ClientOffboardingJob& job) {
+                                     return ProcessClientOffboardingJob(job);
+                                 }) {
     if (default_kv_soft_pin_ttl_ > max_kv_soft_pin_ttl_) {
         LOG(ERROR) << "Invalid soft-pin TTL configuration: default="
                    << default_kv_soft_pin_ttl_
@@ -1114,8 +1115,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // joinable thread destructors. Cleanup must be able to accept work before
     // expiry can retire a session.
     client_offboarding_worker_.Start();
-    retired_session_consumer_ = std::jthread(
-        [this](std::stop_token stop) { ConsumeRetiredSessions(stop); });
     client_sessions_.Start();
     VLOG(1) << "action=start_client_session_plane";
     if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
@@ -1304,8 +1303,8 @@ MasterService::~MasterService() {
     if (memory_eviction_) {
         memory_eviction_->coordinator.Stop();
     }
-    // Close publication after the final expiry pass. The consumer can
-    // continue scheduling retirements while journal waiters are released.
+    // Close publication after the final expiry pass. Offboarding can
+    // continue processing retirements while journal waiters are released.
     client_sessions_.Stop();
 
     task_cleanup_running_ = false;
@@ -1357,7 +1356,6 @@ MasterService::~MasterService() {
     }
     dynamic_replication_.Stop();
 
-    retired_session_consumer_.join();
     client_offboarding_worker_.Stop();
 
     // Segments still mounted here never went through CommitUnmountSegment;
@@ -2821,35 +2819,6 @@ void MasterService::CleanupExpiredSoftPins(
     }
 }
 
-void MasterService::ConsumeRetiredSessions(std::stop_token stop) {
-    using Registry = ClientSessionRegistry;
-    while (!stop.stop_requested()) {
-        const auto result = client_sessions_.WaitForExpiredUntil(
-            Registry::Clock::time_point::max(), stop);
-        if (result != Registry::WaitResult::Ready) {
-            return;
-        }
-        auto retired = client_sessions_.PopExpired();
-        if (!retired) {
-            continue;
-        }
-        LOG(INFO) << "client_id=" << retired->client_id
-                  << ", action=client_session_transition, previous="
-                  << toString(ClientLivenessState::SUSPECTED)
-                  << ", current=" << toString(ClientLivenessState::OFFLINE);
-        // Cancel deadlines before terminal cleanup prepares the same segments.
-        graceful_unmount_scheduler_.RemoveIf(
-            [&retired](const GracefulUnmountDeadlineRecord& pending) {
-                return pending.client_id == retired->client_id;
-            });
-        // Only fenced removal by the job lifts the OFFLINE barrier.
-        ClientOffboardingJob job;
-        job.client_id = retired->client_id;
-        job.retired_session = std::move(retired->incarnation);
-        client_offboarding_worker_.Schedule(std::move(job));
-    }
-}
-
 void MasterService::ClearInvalidHandles() {
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     ClearInvalidHandlesLocked();
@@ -2945,6 +2914,14 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
 }
 
 bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
+    if (job.retry_count == 0) {
+        // Cancel deadlines before terminal cleanup prepares the same segments.
+        graceful_unmount_scheduler_.RemoveIf(
+            [&job](const GracefulUnmountDeadlineRecord& pending) {
+                return pending.client_id == job.client_id;
+            });
+    }
+
     std::unordered_set<UUID, boost::hash<UUID>> prepared_segment_ids;
     prepared_segment_ids.reserve(job.prepared_segments.size());
     for (const auto& prepared : job.prepared_segments) {

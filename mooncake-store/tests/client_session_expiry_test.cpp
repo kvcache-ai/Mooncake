@@ -3,13 +3,16 @@
 #include <chrono>
 #include <future>
 #include <optional>
+#include <stop_token>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "client_offboarding.h"
 #include "client_session/client_session_registry_test_peer.h"
+#include "master_metric_manager.h"
 #include "replica.h"
 
 namespace mooncake::test {
@@ -129,6 +132,7 @@ TEST(ClientSessionExpiryTest, StopDrainsAllRetirementsFromFinalPass) {
               std::future_status::ready);
     registry.Stop();
 
+    EXPECT_EQ(registry.WaitForExpired(), WaitResult::Ready);
     for (size_t i = 0; i < kSessions; ++i) {
         EXPECT_EQ(registry.WaitForExpiredUntil(Clock::now()),
                   WaitResult::Ready);
@@ -151,8 +155,19 @@ TEST(ClientSessionExpiryTest, StopWakesEmptyRetirementWaiter) {
     auto waiter = std::async(std::launch::async, [&] {
         return registry.WaitForExpiredUntil(Clock::now() + 5s);
     });
+    std::stop_source stop;
+    auto interrupted = std::async(std::launch::async, [&] {
+        return registry.WaitForExpired(stop.get_token());
+    });
+    stop.request_stop();
+    const auto status = interrupted.wait_for(5s);
+    EXPECT_EQ(status, std::future_status::ready);
     registry.Stop();
     EXPECT_EQ(waiter.get(), WaitResult::Closed);
+    if (status == std::future_status::ready) {
+        EXPECT_EQ(interrupted.get(), WaitResult::TimedOut);
+    }
+    EXPECT_EQ(registry.WaitForExpired(), WaitResult::Closed);
 }
 
 TEST(ClientSessionExpiryTest, StartEnablesExpiryAndWaitReportsReady) {
@@ -192,6 +207,30 @@ TEST(ClientSessionExpiryTest, RetirementsAreDeliveredInPublicationOrder) {
     ASSERT_TRUE(retired);
     EXPECT_EQ(retired->incarnation, second);
     EXPECT_FALSE(registry.PopExpired());
+}
+
+TEST(ClientSessionExpiryTest, WorkerStopDropsRetirementsAwaitingDelivery) {
+    ClientSessionRegistry registry(10s, 20s);
+    ClientOffboardingWorker worker(registry, [](ClientOffboardingJob&) {
+        ADD_FAILURE() << "Shutdown must be able to abandon pending cleanup";
+        return true;
+    });
+    auto queue_depth_is = [](int depth) {
+        return MasterMetricManager::instance().serialize_metrics().find(
+                   "\nmaster_client_offboarding_queue_depth " +
+                   std::to_string(depth) + "\n") != std::string::npos;
+    };
+
+    Register(registry);
+    Poll(registry, kInitial + 10s);
+    Poll(registry, kInitial + 30s);
+    EXPECT_TRUE(queue_depth_is(1));
+
+    registry.Stop();
+    worker.Stop();
+    EXPECT_FALSE(registry.PopExpired());
+    EXPECT_TRUE(queue_depth_is(0));
+    EXPECT_TRUE(registry.HasRetiredSession());
 }
 
 TEST(ClientSessionExpiryTest, ResetClearsUndeliveredRetirement) {

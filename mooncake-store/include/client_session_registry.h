@@ -23,9 +23,21 @@
 
 namespace mooncake {
 
+// Owns the pending-work accounting until handed to the offboarding worker.
 struct RetiredSession {
+    RetiredSession(UUID client_id, ClientSessionSharedPtr incarnation,
+                   std::chrono::steady_clock::time_point published_at);
+    ~RetiredSession();
+    RetiredSession(RetiredSession&&) noexcept = default;
+    RetiredSession& operator=(RetiredSession&& other) noexcept;
+
+    void Drop(const char* reason);
+    // The worker takes over pending-work accounting with the incarnation.
+    ClientSessionSharedPtr TakeIncarnation() { return std::move(incarnation); }
+
     UUID client_id;
     ClientSessionSharedPtr incarnation;
+    std::chrono::steady_clock::time_point published_at;
 };
 
 namespace test {
@@ -128,12 +140,13 @@ class ClientSessionRegistry {
     enum class WaitResult { Ready, Closed, TimedOut };
 
     // Returns one retirement, even after Stop, or empty when drained.
-    // The popped incarnation stays registered until fenced Remove. Removing
-    // an incarnation also unlinks its entry if it is still queued.
+    // The result owns the pending-work accounting. The incarnation stays
+    // registered until fenced Remove, which also unlinks any queued entry.
     [[nodiscard]] std::optional<RetiredSession> PopExpired();
 
     // Ready takes precedence over Closed while any retirement remains.
     // An interrupted wait also returns TimedOut if no entry is ready.
+    [[nodiscard]] WaitResult WaitForExpired(std::stop_token stop = {});
     [[nodiscard]] WaitResult WaitForExpiredUntil(Clock::time_point deadline,
                                                  std::stop_token stop = {});
 
@@ -243,6 +256,10 @@ class ClientSessionRegistry {
     using SharedOperation = std::shared_lock<TurnstileSharedMutex>;
     using ExclusiveOperation = std::unique_lock<TurnstileSharedMutex>;
 
+    struct ClientSlot;
+    using Slot = std::shared_ptr<ClientSlot>;
+    using RetiredQueue = std::list<Slot>;
+
     // A replaceable registry entry, not a permanent per-UUID allocation.
     // Scopes retain the slot so its mutex and liveness outlive their guards.
     struct ClientSlot {
@@ -270,14 +287,16 @@ class ClientSessionRegistry {
         // hints must not wait for long registration/resource work.
         bool remount_completed{false};
         std::string host_id;
+        // Set only while queued, under retirement_mutex_.
+        std::optional<RetiredQueue::iterator> retired_it;
+        Clock::time_point retirement_published_at;
     };
-    using Slot = std::shared_ptr<ClientSlot>;
     using Slots = std::unordered_map<UUID, Slot, boost::hash<UUID>>;
     using SlotSnapshot = std::vector<std::pair<UUID, Slot>>;
 
-    // Lock order: lifecycle -> slot operation -> registry -> transition.
-    // Never acquire an operation under the registry lock. A record's
-    // transition lock is a leaf.
+    // Lock order: lifecycle -> slot operation -> registry.
+    // The transition and retirement mutexes are leaf locks below registry.
+    // Never acquire an operation under the registry lock.
     std::optional<SessionGuard> TryAcquireSession(const UUID& client_id,
                                                   bool require_serving) const;
     Slot FindSlot(const UUID& client_id) const;
@@ -294,8 +313,9 @@ class ClientSessionRegistry {
     // Requires exclusive lifecycle access.
     void AdoptRecords(const Records& records);
     // Requires a validated current slot operation and lifecycle access.
-    void EraseSlot(const UUID& client_id, const Slot& slot,
-                   const ExclusiveOperation& operation);
+    std::optional<RetiredSession> EraseSlot(
+        const UUID& client_id, const Slot& slot,
+        const ExclusiveOperation& operation);
 
     // Ping at an explicit time.
     ClientStatus Observe(const UUID& client_id, Clock::time_point now);
@@ -319,7 +339,7 @@ class ClientSessionRegistry {
     // Protects the retirement queue and its publication state.
     std::mutex retirement_mutex_;
     std::condition_variable_any retirement_cv_;
-    std::list<RetiredSession> retired_;
+    RetiredQueue retired_;
     bool retirement_closed_{false};
 
     const Clock::duration active_ttl_;

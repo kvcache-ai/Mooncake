@@ -1248,7 +1248,6 @@ class MasterService {
     // metadata is swept.
     tl::expected<void, ErrorCode> ClearStaleHandles(
         const std::function<bool(const Replica&)>& is_stale);
-    void ConsumeRetiredSessions(std::stop_token stop);
     bool ProcessClientOffboardingJob(ClientOffboardingJob& job);
     // We need to clean up finished tasks periodically to avoid memory leak
     // And also we can add some task ttl mechanism in the future
@@ -2097,10 +2096,6 @@ class MasterService {
 
     ViewVersionId view_version_;
 
-    // Client session plane, declared in dependency order so the registry is
-    // destroyed before the offboarding worker its listener feeds. Resource
-    // coordination is a session listener, not a session responsibility.
-    ClientOffboardingWorker client_offboarding_worker_;
     ClientSessionRegistry client_sessions_;
     const std::chrono::seconds nof_heartbeat_interval_sec_;
     const std::chrono::milliseconds nof_heartbeat_probe_timeout_ms_;
@@ -2642,8 +2637,8 @@ class MasterService {
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& should_remove) const;
 
-    // Join before tearing down the members used by retirement delivery.
-    std::jthread retired_session_consumer_;
+    // Join before destroying the registry or the resources offboarding uses.
+    ClientOffboardingWorker client_offboarding_worker_;
 };
 
 }  // namespace mooncake

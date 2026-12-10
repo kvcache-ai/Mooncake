@@ -1151,8 +1151,9 @@ class MasterServiceHATest : public ::testing::Test {
     }
 
     static void StopClientSessionsForTesting(MasterService& service) {
-        // These tests drive residual jobs manually, without live listeners.
+        // These tests drive expiry and offboarding manually.
         MasterServiceTestPeer::ClientSessions(service).Stop();
+        MasterServiceTestPeer::ClientOffboarding(service).Stop();
     }
 
     static ClientSessionRegistry::RestoreBatch RestoreClientsForTesting(
