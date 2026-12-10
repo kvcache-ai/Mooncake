@@ -626,6 +626,13 @@ registered scratch, verify the page, and copy to the destination strides using
 NumPy. Address-only bindings, small scratch buffers, and environments without
 NumPy use the ordinary direct read path.
 
+When the Store extension exposes range templates, the reader caches a native
+handle containing source offsets, destination offsets and lengths. Each
+submission supplies fresh keys, a snapshot and the current buffer addresses
+and translations. The extension expands ranges and checks completion in C++;
+the reader still checks each page's observed prefix. The ordinary snapshot
+API provides the same reader interface on other Store bindings.
+
 ### Migration from PR #4762
 
 This is a breaking change for the Store-specific exports from

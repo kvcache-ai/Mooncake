@@ -20,6 +20,7 @@
 #include <string_view>
 #include <unordered_set>
 
+#include "kv_cache/_store/range_template_bindings.h"
 #include "pyclient.h"
 #include "master_client.h"
 #include "dummy_client.h"
@@ -2960,8 +2961,18 @@ NB_MODULE(_store, m) {
 
     // Create a wrapper that exposes DistributedObjectStore with Python-specific
     // methods
-    py::class_<MooncakeStorePyWrapper>(m, "MooncakeDistributedStore")
-        .def(py::init<>())
+    py::class_<MooncakeStorePyWrapper> store(m, "MooncakeDistributedStore");
+    reshard::kv_cache::bind_range_templates<RangedReadSnapshotPy>(
+        m, store,
+        [](MooncakeStorePyWrapper &owner,
+           const std::shared_ptr<RangedReadSnapshotPy> &snapshot) {
+            if (!owner.is_client_initialized())
+                throw std::runtime_error("Client is not initialized");
+            if (!snapshot || !snapshot->belongs_to(owner.store_))
+                throw std::invalid_argument(
+                    "Ranged-read snapshot belongs to another Store");
+        });
+    store.def(py::init<>())
         .def(
             "begin_weight_snapshot",
             [](MooncakeStorePyWrapper &self, py::object snapshot,

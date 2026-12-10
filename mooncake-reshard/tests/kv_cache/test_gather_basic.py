@@ -412,7 +412,7 @@ def test_high_rank_gather_into_strided_host_slots(rank):
     )
     assert memory == expected
     plan = next(iter(reader._plans.values()))
-    assert len(plan.src) == 64
+    assert plan.range_count == 64
     if rank <= 30 or int(np.__version__.split(".")[0]) >= 2:
         assert plan.coalesced_read is not None and len(plan.coalesced_read.src) == 1
     else:

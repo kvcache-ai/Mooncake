@@ -10,11 +10,12 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import pairwise
 from threading import Lock
-from typing import NamedTuple, Protocol
+from typing import NamedTuple
 
 from .coalesced_read import CoalescedReadPlan
 from .manifest import ObjectGeometry, disjoint, integer
 from .planner import plan_byte_ranges
+from .range_template import SnapshotStore, select_range_executor
 from .serde import (
     _MAX_BODY,
     _PREFIX,
@@ -61,30 +62,15 @@ class StoreReadTarget:
         return self.geometry.part_sizes[0]
 
 
-class _Store(Protocol):
-    def prepare_get_into_ranges_snapshot(self, keys: list[str], /) -> object: ...
-    def get_into_ranges_from_snapshot(
-        self,
-        snapshot: object,
-        pointers: list[int],
-        keys: list[list[str]],
-        destinations: list[list[list[int]]],
-        sources: list[list[list[int]]],
-        sizes: list[list[list[int]]],
-        /,
-    ) -> list[list[list[int]]]: ...
-
-
 class _Plan(NamedTuple):
-    src: list[int]
-    dst: list[int]
-    lengths: list[int]
+    template: object
+    range_count: int
     useful: int
     coalesced_read: CoalescedReadPlan | None = None
 
     @property
     def cached_range_count(self) -> int:
-        return len(self.src) + (
+        return self.range_count + (
             len(self.coalesced_read.src) if self.coalesced_read is not None else 0
         )
 
@@ -106,7 +92,7 @@ class GatherPageReader:
 
     def __init__(
         self,
-        store: _Store,
+        store: SnapshotStore,
         target: StoreReadTarget,
         scratch: bytearray,
         *,
@@ -117,6 +103,12 @@ class GatherPageReader:
         self._store = store
         self._max_batch_ops = integer(max_batch_operations, "batch operations", 1)
         self._max_batch_bytes = integer(max_batch_bytes, "batch bytes", 1)
+        self._range_executor = select_range_executor(
+            store, max_ops=self._max_batch_ops, max_bytes=self._max_batch_bytes
+        )
+        self._prefix_template = self._range_executor.prepare_get_into_ranges_template(
+            [0], [0], [_PREFIX.size]
+        )
         self._scratch = memoryview(scratch)
         if len(scratch) < GATHER_HEADER_BYTES:
             raise ValueError("insufficient Gather scratch")
@@ -180,13 +172,12 @@ class GatherPageReader:
             coalesced_read = CoalescedReadPlan.build(
                 manifest, target.geometry, header_bytes, ranges
             )
-        return _Plan(
-            [header_bytes + r.source_offset for r in ranges],
+        handle = self._range_executor.prepare_get_into_ranges_template(
             [r.target_offset for r in ranges],
+            [header_bytes + r.source_offset for r in ranges],
             [r.nbytes for r in ranges],
-            target.geometry.useful_bytes,
-            coalesced_read,
         )
+        return _Plan(handle, len(ranges), target.geometry.useful_bytes, coalesced_read)
 
     def batch_get_into(
         self,
@@ -384,36 +375,21 @@ class GatherPageReader:
                 if not ready:
                     return result
                 if (
-                    sum(1 + len(pl.src) for _, pl in ready) <= self._max_batch_ops
+                    sum(1 + pl.range_count for _, pl in ready) <= self._max_batch_ops
                     and sum(_PREFIX.size + pl.useful for _, pl in ready)
                     <= self._max_batch_bytes
                 ):
-                    names = [keys[i] for i, _ in ready]
-                    proof = [[_PREFIX.size] for _ in ready]
-                    got = self._store.get_into_ranges_from_snapshot(
+                    valid = self._transfer_batch(
                         snap,
-                        [targets[i].address for i, _ in ready] + [self._address],
-                        [[k] for k in names] + [names],
-                        [[[offsets[i] + v for v in pl.dst]] for i, pl in ready]
-                        + [[[j * _PREFIX.size] for j in range(len(ready))]],
-                        [[pl.src] for _, pl in ready] + [[[0] for _ in ready]],
-                        [[pl.lengths] for _, pl in ready] + [proof],
+                        [keys[i] for i, _ in ready],
+                        [pl for _, pl in ready],
+                        [targets[i].address for i, _ in ready],
+                        list(range(len(ready))),
+                        [offsets[i] for i, _ in ready],
+                        [tags[i] for i, _ in ready],
                     )
-                    if (
-                        len(got) != len(ready) + 1
-                        or len(got[-1]) != len(ready)
-                        or any(len(row) != 1 for row in got[:-1])
-                    ):
-                        raise ValueError("invalid payload result shape")
-                    for j, (i, pl) in enumerate(ready):
-                        if (
-                            got[j][0] == pl.lengths
-                            and got[-1][j] == proof[j]
-                            and bytes(
-                                self._scratch[j * _PREFIX.size : (j + 1) * _PREFIX.size]
-                            )
-                            == tags[i]
-                        ):
+                    for (i, pl), ok in zip(ready, valid, strict=True):
+                        if ok:
                             result[i] = pl.useful
                     return result
                 for i, pl in ready:
@@ -461,7 +437,7 @@ class GatherPageReader:
             ops = byte_count = 0
             while stop < len(selected):
                 plan = selected[stop][1]
-                next_ops = ops + len(plan.src) + 1
+                next_ops = ops + plan.range_count + 1
                 next_bytes = byte_count + plan.useful + _PREFIX.size
                 if next_ops > self._max_batch_ops or next_bytes > self._max_batch_bytes:
                     break
@@ -471,34 +447,51 @@ class GatherPageReader:
                 raise ValueError("one Gather page exceeds the transfer budget")
             group = selected[pos:stop]
             names = keys[pos:stop]
-            lengths = [plan.lengths for _, plan in group]
-            got = self._store.get_into_ranges_from_snapshot(
+            valid = self._transfer_batch(
                 snapshot,
-                [address, self._address],
-                [names, names],
-                [
-                    [
-                        [offsets[pos + j] + v for v in plan.dst]
-                        for j, (_, plan) in enumerate(group)
-                    ],
-                    [[j * _PREFIX.size] for j in range(len(group))],
-                ],
-                [[plan.src for _, plan in group], [[0] for _ in group]],
-                [lengths, [[_PREFIX.size] for _ in group]],
+                names,
+                [pl for _, pl in group],
+                [address],
+                [0] * len(group),
+                offsets[pos:stop],
+                [tag for tag, _ in group],
             )
-            if len(got) != 2 or any(len(row) != len(group) for row in got):
-                raise ValueError("invalid payload result shape")
-            for j, (tag, pl) in enumerate(group):
-                if (
-                    got[0][j] != pl.lengths
-                    or got[1][j] != [_PREFIX.size]
-                    or bytes(self._scratch[j * _PREFIX.size : (j + 1) * _PREFIX.size])
-                    != tag
-                ):
+            for (_, pl), ok in zip(group, valid, strict=True):
+                if not ok:
                     return result
                 result.append(pl.useful)
             pos = stop
         return result
+
+    def _transfer_batch(
+        self,
+        snapshot: object,
+        names: list[str],
+        plans: list[_Plan],
+        addresses: list[int],
+        regions: list[int],
+        offsets: list[int],
+        tags: Sequence[bytes | None],
+    ) -> list[bool]:
+        """Submit payloads and proofs together, then check the observed fingerprints."""
+        n = len(names)
+        complete = self._range_executor.get_into_ranges_from_template(
+            snapshot,
+            [p.template for p in plans] + [self._prefix_template] * n,
+            addresses + [self._address],
+            regions + [len(addresses)] * n,
+            names + names,
+            offsets + [i * _PREFIX.size for i in range(n)],
+        )
+        if len(complete) != 2 * n:
+            raise ValueError("invalid range completion count")
+        return [
+            complete[i]
+            and complete[n + i]
+            and bytes(self._scratch[i * _PREFIX.size : (i + 1) * _PREFIX.size])
+            == tags[i]
+            for i in range(n)
+        ]
 
     def _read_coalesced_pages(
         self,
