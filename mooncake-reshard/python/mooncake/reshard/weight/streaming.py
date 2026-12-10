@@ -269,13 +269,15 @@ class WeightStreamCoordinator:
         entry = self.chunks.get((generation, writer, ordinal))
         if entry is None:
             return None
-        result = copy.deepcopy(entry["value"])
+        result = entry["value"]
         if (
             known_digest is not None
             and result["metadata"].get("static_digest") == known_digest
         ):
+            result = dict(result)
+            result["metadata"] = dict(result["metadata"])
             result["metadata"].pop("record_table", None)
-        return result
+        return copy.deepcopy(result)
 
     def ack_chunk(
         self, generation: int, writer: int, ordinal: int, token: str, consumer: str
@@ -295,6 +297,49 @@ class WeightStreamCoordinator:
             event = self.reuse_events.get((generation, writer, ordinal))
             if event is not None:
                 event.set()
+        return True
+
+    @staticmethod
+    def _validate_batch(batch: Any) -> None:
+        if not isinstance(batch, (list, tuple)) or not batch:
+            raise ValueError("Expected a nonempty chunk batch")
+        writers = set()
+        ordinal = None
+        for item in batch:
+            if not isinstance(item, (list, tuple)) or len(item) != 3:
+                raise ValueError("Expected writer, ordinal and digest/token triples")
+            writer, current, _ = item
+            if (
+                type(writer) is not int
+                or type(current) is not int
+                or writer < 0
+                or current < 0
+            ):
+                raise ValueError("Expected nonnegative integer writer and ordinal")
+            if writer in writers or (ordinal is not None and current != ordinal):
+                raise ValueError("Batch requires independent writers at one ordinal")
+            writers.add(writer)
+            ordinal = current
+
+    def get_chunks(
+        self, generation: int, requests: list[tuple[int, int, str | None]]
+    ) -> list[dict[str, Any] | None]:
+        self._validate_batch(requests)
+        return [
+            self.get_chunk(generation, writer, ordinal, digest)
+            for writer, ordinal, digest in requests
+        ]
+
+    def ack_chunks(
+        self,
+        generation: int,
+        completions: list[tuple[int, int, str]],
+        consumer: str,
+    ) -> bool:
+        """Apply sequentially; failures may leave a valid ACK prefix applied."""
+        self._validate_batch(completions)
+        for writer, ordinal, token in completions:
+            self.ack_chunk(generation, writer, ordinal, token, consumer)
         return True
 
     def acknowledge(self, generation: int, consumer: str) -> int:
