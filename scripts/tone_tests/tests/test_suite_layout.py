@@ -158,16 +158,19 @@ class TestSuiteLayout(unittest.TestCase):
                 self.assertIn("source_run_id: ${{ github.run_id }}", jobs[name])
                 self.assertIn("artifact_name: store-combined-wheel-py312", jobs[name])
                 self.assertIn("run-store-rs: true", jobs[name])
+                self.assertIn("run-store-p2p: true", jobs[name])
                 self.assertEqual("use-tent: true" in jobs[name], name.endswith("-tent"))
         for name in (producer, *consumers, "nightly-store-rs", "nightly-store-p2p"):
             self.assertIn(f"      - {name}", jobs["nightly-gate"].splitlines())
         self.assertNotIn("tone-store-rs-integration:", nightly_workflow)
         self.assertNotIn("tone-store-rs-integration-tent:", nightly_workflow)
         self.assertEqual(nightly_workflow.count("run-store-rs: true"), 2)
+        self.assertEqual(nightly_workflow.count("run-store-p2p: true"), 2)
         self.assertNotIn("store-rs-transport-backend:", nightly_workflow)
         self.assertNotIn("store-rs-transport-backend:", integration_workflow)
         self.assertNotIn("artifact-prefix: nightly-store-rs", nightly_workflow)
         self.assertIn("RUN_STORE_RS_TESTS=true", integration_workflow)
+        self.assertIn("RUN_STORE_P2P_TESTS=true", integration_workflow)
         self.assertIn("BRANCH=${{ github.ref_name }}", integration_workflow)
         self.assertIn("use-store-rs:", wheel_workflow)
         self.assertIn("default: false", wheel_workflow)
@@ -180,6 +183,42 @@ class TestSuiteLayout(unittest.TestCase):
         self.assertIn(
             "for command in mooncake_p2p_master mooncake_p2p_client", wheel_workflow
         )
+
+    def test_store_p2p_case_is_appended_to_the_existing_tone_lane(self):
+        runner = SCRIPTS / "tone_tests" / "scripts" / "run_test.sh"
+        regular = self.shell(f'"{runner}" list-tests')
+        store_p2p_job = self.shell(
+            f'RUN_STORE_P2P_TESTS=true "{runner}" list-tests SGLANG'
+        )
+
+        regular_cases = regular.splitlines()
+        self.assertEqual(
+            store_p2p_job.splitlines(),
+            regular_cases[:5]
+            + ["test_hicache_storage_mooncake_store_p2p.sh"]
+            + regular_cases[5:],
+        )
+        self.assertNotIn("mooncake_store_p2p", regular)
+
+    def test_store_p2p_controller_uses_the_matching_framework(self):
+        controller = SCRIPTS / "e2e" / "scripts" / "controller.sh"
+        output = self.shell(
+            f"""All_TEST_SCRIPTS_VLLM=(regular-vllm.sh)
+            source "{controller}"
+            get_framework_from_test_name test_hicache_storage_mooncake_store_p2p.sh
+            """
+        )
+        self.assertEqual(output.strip(), "SGLANG")
+
+    def test_store_p2p_tone_job_reuses_the_sglang_run_all_lifecycle(self):
+        runner = SCRIPTS / "tone_tests" / "scripts" / "run_test.sh"
+        output = self.shell(
+            f"""RUN_STORE_P2P_TESTS=true LOCAL_IP=192.0.2.1 REMOTE_IP=192.0.2.2
+            source "{runner}"
+            main() {{ printf '%s\\n' "$@"; }}
+            run_requested_suite run-all SGLANG"""
+        )
+        self.assertEqual(output.splitlines(), ["run-all"])
 
 
 if __name__ == "__main__":

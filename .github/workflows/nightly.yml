@@ -117,10 +117,11 @@ jobs:
       source_run_id: ${{ github.run_id }}
       artifact_name: store-combined-wheel-py312
       run-store-rs: true
+      run-store-p2p: true
     secrets: inherit
 
-  # Same combined wheel and seven cases as tone-sglang-integration, with both
-  # the established tests and Store-RS selecting TENT.
+  # Same combined wheel and eight cases as tone-sglang-integration, with
+  # TENT selected for the suite.
   tone-sglang-integration-tent:
     needs: build-wheel-store-combined
     uses: ./.github/workflows/integration-test.yml
@@ -130,6 +131,7 @@ jobs:
       artifact_name: store-combined-wheel-py312
       use-tent: true
       run-store-rs: true
+      run-store-p2p: true
     secrets: inherit
 
   # Validate the centralized, RS, and P2P Stores outside the TestPyPI patterns.
