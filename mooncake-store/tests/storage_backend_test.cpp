@@ -1884,6 +1884,7 @@ TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_OutOfSpace) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
     config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.use_uring = false;
     config.total_size_limit = 50 * 1024;  // Small: 50KB
     config.total_keys_limit = 10000;
 
@@ -2024,6 +2025,7 @@ TEST_F(StorageBackendTest,
     FileStorageConfig config;
     config.storage_filepath = data_path;
     config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.use_uring = false;
     config.total_size_limit = 50 * 1024;  // 50KB
     config.total_keys_limit = 5;          // Small limit
 
@@ -2179,6 +2181,7 @@ TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_PartialSuccess) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
     config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.use_uring = false;
     config.total_size_limit = 50 * 1024;  // Very small: 50KB
     config.total_keys_limit = 1000;
 
@@ -3081,6 +3084,50 @@ TEST_F(StorageBackendTest, BucketStorageBackend_BatchLoadWithMixedBuckets) {
     EXPECT_EQ(std::string(readA2.get(), valueA2.size()), valueA2);
     EXPECT_EQ(std::string(readB1.get(), valueB1.size()), valueB1);
     EXPECT_EQ(std::string(readB2.get(), valueB2.size()), valueB2);
+}
+
+TEST_F(StorageBackendTest, ReadSubBatchesAcrossBuckets) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.read_io_workers = 3;
+    bucket_config.read_sub_batch_max_iovecs = 4;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    constexpr size_t kPagesPerBucket = 7;
+    std::vector<std::string> values(2 * kPagesPerBucket);
+    std::vector<std::string> full_values(values.size());
+    std::vector<std::string> ranges(values.size(), std::string(9, '\0'));
+    std::unordered_map<std::string, Slice> full;
+    std::unordered_map<std::string, StorageValueSpan> spans;
+    for (size_t bucket = 0; bucket < 2; ++bucket) {
+        BucketStorageBackend::OffloadObjects objects;
+        for (size_t i = 0; i < kPagesPerBucket; ++i) {
+            const size_t index = bucket * kPagesPerBucket + i;
+            auto key = "read_" + std::to_string(index);
+            values[index] = "offset_" + std::to_string(index) + "_payload";
+            full_values[index].resize(values[index].size());
+            objects.emplace(key, std::vector<Slice>{{values[index].data(),
+                                                     values[index].size()}});
+            full.emplace(key, Slice{full_values[index].data(),
+                                    full_values[index].size()});
+            spans.emplace(
+                key, StorageValueSpan{
+                         4, values[index].size(), {ranges[index].data(), 9}});
+        }
+        ASSERT_TRUE(backend.BatchOffload(
+            objects, [](const auto&, auto&) { return ErrorCode::OK; }));
+    }
+
+    auto full_read =
+        std::async(std::launch::async, [&] { return backend.BatchLoad(full); });
+    ASSERT_TRUE(backend.BatchLoadSpans(spans));
+    ASSERT_TRUE(full_read.get());
+    EXPECT_EQ(full_values, values);
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_EQ(ranges[i], values[i].substr(4, 9));
+    }
 }
 
 TEST_F(StorageBackendTest, BucketStorageBackend_BatchLoadSpanReadsWindow) {
@@ -5163,6 +5210,7 @@ FileStorageConfig MakeOffsetPersistConfig(const std::string& data_path,
     FileStorageConfig config;
     config.storage_filepath = data_path;
     config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.use_uring = false;
     config.total_size_limit = size_limit;
     config.total_keys_limit = 100;
     return config;
@@ -5916,7 +5964,10 @@ TEST_F(StorageBackendTest, BucketBackendReportsUringReadErrno) {
         reported.emplace_back(err, op);
     });
 
-    const std::string key = "uring_errno_key";
+    // A 4096-byte key makes the direct read exactly aligned. The inaccessible
+    // destination therefore fails in the kernel with EFAULT rather than in a
+    // user-space copy used by the partial-block fallback.
+    const std::string key(kValueSize, 'k');
     std::string value(kValueSize, 'u');
     std::unordered_map<std::string, std::vector<Slice>> offload_batch{
         {key, std::vector<Slice>{Slice{value.data(), value.size()}}}};
@@ -6864,6 +6915,7 @@ TEST_F(StorageBackendTest, UringPackedBucketWriteFailureRemovesPartialFile) {
 TEST_F(StorageBackendTest, BucketBackendReportsFailedSyscallErrno) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
+    config.use_uring = false;
     BucketBackendConfig bucket_config;
     BucketStorageBackend storage_backend(config, bucket_config);
     std::vector<std::pair<int, std::string>> reported;
@@ -7690,19 +7742,25 @@ void ExpectAlignedLayout(BucketStorageBackend& backend,
            "with zeros elsewhere";
 }
 
+// Loads every object back and compares it with its value. Each destination
+// is 4 KiB-aligned with a spare block on each side, like the store's read
+// buffers: the io_uring read path reads whole 4 KiB blocks around the value
+// and moves the slice pointer to where the value landed.
 void ExpectLoadsBack(BucketStorageBackend& backend,
                      const std::vector<AlignedTestObject>& objects) {
-    std::vector<std::string> loaded(objects.size());
+    std::vector<AlignedTestBuffer> buffers;
     std::unordered_map<std::string, Slice> load_batch;
-    for (size_t i = 0; i < objects.size(); ++i) {
-        loaded[i].resize(objects[i].value.size());
-        load_batch.emplace(objects[i].key,
-                           Slice{loaded[i].data(), loaded[i].size()});
+    for (const auto& object : objects) {
+        buffers.push_back(AllocateAligned(object.value.size() + 2 * 4096));
+        load_batch.emplace(object.key,
+                           Slice{buffers.back().get(), object.value.size()});
     }
     ASSERT_TRUE(backend.BatchLoad(load_batch).has_value());
-    for (size_t i = 0; i < objects.size(); ++i) {
-        EXPECT_TRUE(loaded[i] == objects[i].value)
-            << objects[i].key.substr(0, 16);
+    for (const auto& object : objects) {
+        const auto& loaded = load_batch.at(object.key);
+        EXPECT_TRUE(std::string_view(static_cast<char*>(loaded.ptr),
+                                     loaded.size) == object.value)
+            << object.key.substr(0, 16);
     }
 }
 
@@ -7942,7 +8000,480 @@ TEST_F(StorageBackendTest, AlignedDirectBucketBatchLoadWithUring) {
             << object.key.substr(0, 16);
     }
 }
+
+TEST_F(StorageBackendTest, HybridOffloadSmallBucketRoundTrip) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.use_uring = true;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_uring_write = true;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    std::vector<AlignedTestObject> objects;
+    objects.push_back(MakeAlignedTestObject("tiny", {{13, 1000}}, 1));
+    ASSERT_TRUE(backend.BatchOffload(BatchOf(objects), AcceptAll));
+    ExpectLoadsBack(backend, objects);
+}
+
+TEST_F(StorageBackendTest, HybridReadPreservesDestinationBounds) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.use_uring = true;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_uring_write = true;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    constexpr size_t kValueSize = 1001;
+    const std::string key = "bounded_read";
+    const std::string value(kValueSize, 'v');
+    ASSERT_TRUE(backend.BatchOffload(
+        {{key, {{const_cast<char*>(value.data()), value.size()}}}}, AcceptAll));
+
+    std::vector<unsigned char> storage(16 * 1024, 0x5a);
+    constexpr size_t kAlignment = 4096;
+    const auto address = reinterpret_cast<uintptr_t>(storage.data());
+    auto* destination =
+        reinterpret_cast<char*>((address + kAlignment - 1) & ~(kAlignment - 1));
+    std::unordered_map<std::string, Slice> load{
+        {key, {destination, kValueSize}}};
+    ASSERT_TRUE(backend.BatchLoad(load));
+    EXPECT_EQ(std::memcmp(load.at(key).ptr, value.data(), kValueSize), 0);
+    const auto destination_address = reinterpret_cast<uintptr_t>(destination);
+    for (size_t i = 0; i < storage.size(); ++i) {
+        const auto current = reinterpret_cast<uintptr_t>(storage.data() + i);
+        if (current >= destination_address &&
+            current < destination_address + kValueSize) {
+            continue;
+        }
+        ASSERT_EQ(storage[i], 0x5a) << "destination overwritten at " << i;
+    }
+}
+
+TEST_F(StorageBackendTest, ParallelHybridOffloadRoundTrip) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.use_uring = true;
+    BucketBackendConfig bucket_config;
+    bucket_config.write_io_workers = 4;
+    bucket_config.aligned_uring_write = true;
+    bucket_config.write_sub_batch_bytes = 4096;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    std::vector<std::pair<size_t, size_t>> pieces;
+    for (size_t i = 0; i < 40; ++i) {
+        pieces.push_back({i % 3 == 0 ? 0 : 17, 1024 + i});
+    }
+    std::vector<AlignedTestObject> objects;
+    objects.push_back(MakeAlignedTestObject("hybrid_first", pieces, 2));
+    objects.push_back(MakeAlignedTestObject(
+        "hybrid_second", {{0, 12288}, {31, 5000}, {0, 4096}}, 3));
+    std::vector<std::pair<size_t, size_t>> small_pieces;
+    for (size_t i = 0; i < 80; ++i) small_pieces.push_back({i % 2, 64});
+    objects.push_back(
+        MakeAlignedTestObject("hybrid_many_iovs", small_pieces, 4));
+    BucketStorageBackend::PendingOffloads pending;
+    ASSERT_TRUE(backend.PrepareOffload(
+        pending, {{objects[0].key, objects[0].slices}}, AcceptAll));
+    ASSERT_TRUE(backend.PrepareOffload(
+        pending, {{objects[1].key, objects[1].slices}}, AcceptAll));
+    ASSERT_TRUE(backend.PrepareOffload(
+        pending, {{objects[2].key, objects[2].slices}}, AcceptAll));
+    ASSERT_TRUE(backend.SubmitOffloadsAndWait(pending));
+    ExpectLoadsBack(backend, objects);
+}
+
+TEST_F(StorageBackendTest, ParallelHybridOffloadKeepsSourceLoadingLazy) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.use_uring = true;
+    BucketBackendConfig bucket_config;
+    bucket_config.write_io_workers = 2;
+    bucket_config.aligned_uring_write = true;
+    bucket_config.write_sub_batch_bytes = 4096;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    std::vector<AlignedTestObject> objects;
+    objects.push_back(MakeAlignedTestObject(
+        "hybrid_lazy", {{0, 8192}, {19, 9000}, {0, 4096}}, 4));
+    BucketStorageBackend::OffloadObjects unloaded{
+        {objects[0].key, objects[0].slices}};
+    for (auto& [key, slices] : unloaded) {
+        for (auto& slice : slices) slice.ptr = nullptr;
+    }
+    const BucketStorageBackend::OffloadObjects loaded_objects{
+        {objects[0].key, objects[0].slices}};
+    size_t loads = 0;
+    BucketStorageBackend::PendingOffloads pending;
+    ASSERT_TRUE(backend.PrepareOffload(
+        pending, unloaded, AcceptAll, nullptr, [loaded_objects, &loads]() {
+            ++loads;
+            return tl::expected<BucketStorageBackend::OffloadObjects,
+                                ErrorCode>(loaded_objects);
+        }));
+    EXPECT_EQ(loads, 0);
+    ASSERT_TRUE(backend.SubmitOffloadsAndWait(pending));
+    EXPECT_EQ(loads, 1);
+    ExpectLoadsBack(backend, objects);
+}
+
+// A single SQE gathers the range from many iovecs with different offsets.
+TEST_F(StorageBackendTest, ParallelHybridOffloadGathersManyIovecs) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.use_uring = true;
+    BucketBackendConfig bucket_config;
+    bucket_config.write_io_workers = 2;
+    bucket_config.aligned_uring_write = true;
+    bucket_config.write_sub_batch_bytes = 1 << 20;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    const std::string key = "hybrid_descriptors";
+    std::vector<std::pair<size_t, size_t>> pieces;
+    size_t offset = key.size() % 4096;
+    for (size_t i = 0; i < 31; ++i) {
+        pieces.push_back({offset, 8192 + 100});
+        offset = (offset + 100) % 4096;
+    }
+    std::vector<AlignedTestObject> objects;
+    objects.push_back(MakeAlignedTestObject(key, pieces, 5));
+    BucketStorageBackend::PendingOffloads pending;
+    ASSERT_TRUE(backend.PrepareOffload(
+        pending, {{objects[0].key, objects[0].slices}}, AcceptAll));
+    ASSERT_TRUE(backend.SubmitOffloadsAndWait(pending));
+    ExpectLoadsBack(backend, objects);
+}
+
+TEST_F(StorageBackendTest, ParallelHybridOffloadAcrossFourMiBBoundaries) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.use_uring = true;
+    BucketBackendConfig bucket_config;
+    bucket_config.write_io_workers = 4;
+    bucket_config.aligned_uring_write = true;
+    bucket_config.write_sub_batch_bytes = 128 << 20;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    constexpr size_t kChunk = 4 << 20;
+    const std::string key = "hybrid_sqe_boundaries";
+    std::vector<AlignedTestObject> objects;
+    // The first two chunks fit in one aligned source. The following chunks
+    // either straddle two sources or have a misaligned source address.
+    objects.push_back(MakeAlignedTestObject(
+        key, {{key.size(), 2 * kChunk + 4096}, {17, kChunk}, {0, kChunk + 17}},
+        7));
+    BucketStorageBackend::PendingOffloads pending;
+    ASSERT_TRUE(backend.PrepareOffload(
+        pending, {{objects[0].key, objects[0].slices}}, AcceptAll));
+    ASSERT_TRUE(backend.SubmitOffloadsAndWait(pending));
+    ExpectLoadsBack(backend, objects);
+}
+
+// A direct range is cut on a block edge, inside a slice when the target lands
+// there. Each slice here is on the block grid but ends 12 bytes into a block,
+// so it takes one zero-copy descriptor and one copy descriptor.
+TEST_F(StorageBackendTest, ParallelHybridOffloadKeepsRangesOnBlockEdges) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.use_uring = true;
+    BucketBackendConfig bucket_config;
+    bucket_config.write_io_workers = 2;
+    bucket_config.aligned_uring_write = true;
+    bucket_config.write_sub_batch_bytes = 3 * 4096;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    const std::string key = "hybrid_edges";
+    std::vector<std::pair<size_t, size_t>> pieces;
+    for (size_t i = 0; i < 80; ++i) pieces.push_back({key.size(), 8192});
+    std::vector<AlignedTestObject> objects;
+    objects.push_back(MakeAlignedTestObject(key, pieces, 6));
+    BucketStorageBackend::PendingOffloads pending;
+    ASSERT_TRUE(backend.PrepareOffload(
+        pending, {{objects[0].key, objects[0].slices}}, AcceptAll));
+    ASSERT_TRUE(backend.SubmitOffloadsAndWait(pending));
+    ExpectLoadsBack(backend, objects);
+}
 #endif
+
+TEST_F(StorageBackendTest, ParallelWriteRangesStayWithinTheirBucketFile) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.write_io_workers = 4;
+    bucket_config.write_sub_batch_bytes = 2100;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    BucketStorageBackend::PendingOffloads pending;
+    // Under a 2100-byte target the five slices of about 1 KiB form three
+    // ranges and the six form four; the single slice stands alone.
+    const std::vector<size_t> counts{5, 1, 6};
+    std::vector<std::vector<std::string>> payloads(counts.size());
+    std::vector<std::string> expected(counts.size());
+    std::vector<int64_t> ids(counts.size(), -1);
+    for (size_t b = 0; b < counts.size(); ++b) {
+        const auto key = "range_file_" + std::to_string(b);
+        expected[b] = key;
+        payloads[b].reserve(counts[b]);
+        std::vector<Slice> slices;
+        for (size_t i = 0; i < counts[b]; ++i) {
+            auto& value = payloads[b].emplace_back(
+                1003 + i * 17, static_cast<char>('a' + b * 6 + i));
+            expected[b] += value;
+            slices.push_back({value.data(), value.size()});
+        }
+        ASSERT_TRUE(backend.PrepareOffload(
+            pending, {{key, slices}}, [&, b](const auto&, auto& metadata) {
+                if (metadata.size() != 1) return ErrorCode::INTERNAL_ERROR;
+                ids[b] = metadata.front().bucket_id;
+                return ErrorCode::OK;
+            }));
+    }
+    ASSERT_TRUE(backend.SubmitOffloadsAndWait(pending));
+    for (size_t b = 0; b < counts.size(); ++b) {
+        ASSERT_NE(ids[b], -1);
+        for (size_t other = 0; other < b; ++other)
+            EXPECT_NE(ids[b], ids[other]);
+        const auto path =
+            fs::path(data_path) / (std::to_string(ids[b]) + ".bucket");
+        ASSERT_EQ(fs::file_size(path), expected[b].size());
+        std::ifstream file(path, std::ios::binary);
+        ASSERT_TRUE(file);
+        const std::string actual((std::istreambuf_iterator<char>(file)),
+                                 std::istreambuf_iterator<char>());
+        EXPECT_EQ(actual, expected[b]);
+    }
+}
+
+TEST_F(StorageBackendTest, ParallelOffloadPlansAreLazyAndRoundTripAllSlices) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.write_io_workers = 4;
+    bucket_config.write_sub_batch_bytes = 2100;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    BucketStorageBackend::PendingOffloads pending;
+    std::atomic<size_t> loaded{0}, committed{0};
+    std::vector<std::string> payloads(2, std::string(11003, 'a'));
+    payloads[1].assign(11003, 'b');
+    for (size_t b = 0; b < 2; ++b) {
+        BucketStorageBackend::OffloadObjects objects;
+        // Eleven source Slices per bucket: several sub batches share the file.
+        std::vector<Slice> slices;
+        for (size_t i = 0; i < 11; ++i)
+            slices.push_back(
+                {payloads[b].data() + i * 1000, i == 10 ? 1003UL : 1000UL});
+        const auto key = "parallel_" + std::to_string(b);
+        objects.emplace(key, slices);
+        ASSERT_TRUE(backend.PrepareOffload(
+            pending, objects,
+            [&](const auto&, auto&) {
+                ++committed;
+                return ErrorCode::OK;
+            },
+            nullptr,
+            [&, objects]() -> tl::expected<BucketStorageBackend::OffloadObjects,
+                                           ErrorCode> {
+                ++loaded;
+                return objects;
+            }));
+    }
+    EXPECT_EQ(loaded.load(), 0);
+    EXPECT_EQ(committed.load(), 0);
+    EXPECT_EQ(CountDataFiles(data_path), 0);
+    ASSERT_TRUE(backend.SubmitOffloadsAndWait(pending));
+    EXPECT_EQ(loaded.load(), 2);
+    EXPECT_EQ(committed.load(), 2);
+    std::vector<std::string> output(2, std::string(11003, '\0'));
+    std::unordered_map<std::string, Slice> reads;
+    for (size_t b = 0; b < 2; ++b)
+        reads.emplace("parallel_" + std::to_string(b),
+                      Slice{output[b].data(), output[b].size()});
+    ASSERT_TRUE(backend.BatchLoad(reads));
+    EXPECT_EQ(output, payloads);
+}
+
+TEST_F(StorageBackendTest,
+       ParallelOffloadFailureIsIsolatedAndPreparationIsAtomic) {
+    for (bool hybrid : {false, true}) {
+        SCOPED_TRACE(hybrid);
+        FileStorageConfig config;
+        config.storage_filepath =
+            data_path + (hybrid ? "/hybrid" : "/buffered");
+        config.use_uring = hybrid;
+        BucketBackendConfig bucket_config;
+        bucket_config.aligned_uring_write = hybrid;
+        bucket_config.write_io_workers = 2;
+        BucketStorageBackend backend(config, bucket_config);
+        ASSERT_TRUE(backend.Init());
+        std::string data(4097, 'x');
+        BucketStorageBackend::PendingOffloads pending;
+        std::atomic<size_t> successes{0};
+        auto complete = [&](const auto&, auto&) {
+            ++successes;
+            return ErrorCode::OK;
+        };
+        ASSERT_TRUE(backend.PrepareOffload(
+            pending, {{"bad", {{nullptr, data.size()}}}}, complete, nullptr,
+            []() -> tl::expected<BucketStorageBackend::OffloadObjects,
+                                 ErrorCode> {
+                return tl::make_unexpected(ErrorCode::INVALID_READ);
+            }));
+        ASSERT_TRUE(backend.PrepareOffload(
+            pending, {{"good", {{data.data(), data.size()}}}}, complete));
+        auto result = backend.SubmitOffloadsAndWait(pending);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_READ);
+        EXPECT_EQ(successes.load(), 1);
+        ASSERT_TRUE(backend.IsExist("good"));
+        EXPECT_TRUE(*backend.IsExist("good"));
+        EXPECT_FALSE(*backend.IsExist("bad"));
+        // A later preparation failure prevents the earlier valid plan from
+        // running.
+        ASSERT_TRUE(backend.PrepareOffload(
+            pending, {{"unpublished", {{data.data(), data.size()}}}},
+            complete));
+        EXPECT_FALSE(backend.PrepareOffload(pending, {}, complete));
+        EXPECT_FALSE(backend.SubmitOffloadsAndWait(pending));
+        EXPECT_EQ(successes.load(), 1);
+        EXPECT_FALSE(*backend.IsExist("unpublished"));
+    }
+}
+
+TEST_F(StorageBackendTest, ParallelOffloadCommitsBeforeAnotherBucketLoads) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_uring_write = false;
+    bucket_config.write_io_workers = 2;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    BucketStorageBackend::PendingOffloads pending;
+    std::string value(1001, 'q');
+    BucketStorageBackend::OffloadObjects slow{
+        {"slow", {{value.data(), value.size()}}}};
+    std::promise<void> release, committed;
+    auto released = release.get_future().share();
+    ASSERT_TRUE(backend.PrepareOffload(
+        pending, slow, nullptr, nullptr,
+        [slow, released]()
+            -> tl::expected<BucketStorageBackend::OffloadObjects, ErrorCode> {
+            released.wait();
+            return slow;
+        }));
+    ASSERT_TRUE(backend.PrepareOffload(
+        pending, {{"fast", {{value.data(), value.size()}}}},
+        [&](const auto&, auto&) {
+            committed.set_value();
+            return ErrorCode::OK;
+        }));
+    auto submitted = std::async(std::launch::async, [&] {
+        return backend.SubmitOffloadsAndWait(pending);
+    });
+    const auto ready = committed.get_future().wait_for(std::chrono::seconds(2));
+    EXPECT_EQ(ready, std::future_status::ready);
+    EXPECT_EQ(submitted.wait_for(std::chrono::milliseconds(10)),
+              std::future_status::timeout);
+    release.set_value();
+    EXPECT_TRUE(submitted.get());
+}
+
+TEST_F(StorageBackendTest, ParallelOffloadSyncFailureRollsBackAndCanRetry) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.write_io_workers = 2;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    BucketStorageBackend::PendingOffloads pending;
+    std::string value(2001, 'r');
+    size_t completed = 0;
+    auto complete = [&](const auto&, auto&) {
+        ++completed;
+        return ErrorCode::OK;
+    };
+    backend.SetDatasyncFailureForTest(true);
+    ASSERT_TRUE(backend.PrepareOffload(
+        pending, {{"retry", {{value.data(), value.size()}}}}, complete));
+    EXPECT_FALSE(backend.SubmitOffloadsAndWait(pending));
+    EXPECT_EQ(completed, 0);
+    EXPECT_FALSE(*backend.IsExist("retry"));
+    EXPECT_EQ(CountDataFiles(data_path), 0);
+    backend.SetDatasyncFailureForTest(false);
+    ASSERT_TRUE(backend.PrepareOffload(
+        pending, {{"retry", {{value.data(), value.size()}}}}, complete));
+    EXPECT_TRUE(backend.SubmitOffloadsAndWait(pending));
+    EXPECT_EQ(completed, 1);
+}
+
+TEST_F(StorageBackendTest, ParallelOffloadReservationsRespectKeyCapacity) {
+    for (bool hybrid : {false, true}) {
+        SCOPED_TRACE(hybrid);
+        FileStorageConfig config;
+        config.storage_filepath =
+            data_path + (hybrid ? "/hybrid" : "/buffered");
+        config.use_uring = hybrid;
+        config.total_keys_limit = 1;
+        BucketBackendConfig bucket_config;
+        bucket_config.aligned_uring_write = hybrid;
+        bucket_config.bucket_keys_limit = 1;
+        bucket_config.write_io_workers = 2;
+        // The hard key limit applies when eviction is disabled. Keep the
+        // assertion independent of the default eviction policy.
+        bucket_config.eviction_policy = BucketEvictionPolicy::NONE;
+        BucketStorageBackend backend(config, bucket_config);
+        ASSERT_TRUE(backend.Init());
+        std::string value(1000, 'c');
+        std::atomic<size_t> committed{0};
+        BucketStorageBackend::PendingOffloads pending;
+        for (const auto* key : {"capacity_a", "capacity_b"}) {
+            ASSERT_TRUE(backend.PrepareOffload(
+                pending, {{key, {{value.data(), value.size()}}}},
+                [&](const auto&, auto&) {
+                    ++committed;
+                    return ErrorCode::OK;
+                }));
+        }
+        auto result = backend.SubmitOffloadsAndWait(pending);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::KEYS_ULTRA_LIMIT);
+        EXPECT_EQ(committed.load(), 1);
+        EXPECT_EQ(static_cast<int>(*backend.IsExist("capacity_a")) +
+                      static_cast<int>(*backend.IsExist("capacity_b")),
+                  1);
+    }
+}
+
+TEST_F(StorageBackendTest, ParallelOffloadSplitsPhysicalIovLimit) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.write_io_workers = 2;
+    // One 1-byte Slice per byte: a 2048-byte target puts more Slices in a
+    // sub batch than one pwritev takes.
+    bucket_config.write_sub_batch_bytes = 2048;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    BucketStorageBackend::PendingOffloads pending;
+    const auto limit = ::sysconf(_SC_IOV_MAX);
+    ASSERT_GT(limit, 0);
+    std::string value(static_cast<size_t>(limit) + 17, 'v');
+    std::vector<Slice> slices;
+    for (auto& byte : value) slices.push_back({&byte, 1});
+    ASSERT_TRUE(
+        backend.PrepareOffload(pending, {{"many_iovs", slices}}, nullptr));
+    ASSERT_TRUE(backend.SubmitOffloadsAndWait(pending));
+    std::string output(value.size(), '\0');
+    std::unordered_map<std::string, Slice> read{
+        {"many_iovs", {output.data(), output.size()}}};
+    ASSERT_TRUE(backend.BatchLoad(read));
+    EXPECT_EQ(output, value);
+}
 
 TEST_F(StorageBackendTest, BucketIndexGrowthPreservesRollbackAndRecovery) {
     FileStorageConfig config;

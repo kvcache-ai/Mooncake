@@ -3,6 +3,7 @@
 #include <glog/logging.h>
 
 #include <charconv>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -15,6 +16,22 @@
 namespace mooncake {
 
 bool BucketBackendConfig::Validate() const {
+    if (read_io_workers < 0 ||
+        (read_io_workers > 0 && read_sub_batch_max_iovecs < 4) ||
+        write_io_workers < 0 || write_io_backoff_ms <= 0 ||
+        (write_io_workers > 0 && write_sub_batch_bytes <= 0)) {
+        LOG(ERROR)
+            << "BucketBackendConfig: invalid I/O workers or sub batch size";
+        return false;
+    }
+    if (write_back_buffer_bytes < 0 ||
+        (write_back_buffer_bytes > 0 &&
+         (write_back_buffer_bytes < 4096 ||
+          write_back_buffer_bytes % 4096 != 0))) {
+        LOG(ERROR) << "BucketBackendConfig: write_back_buffer_bytes must be 0 "
+                      "or a positive multiple of 4096";
+        return false;
+    }
     if (bucket_keys_limit <= 0) {
         LOG(ERROR) << "BucketBackendConfig: bucket_keys_limit must > 0";
         return false;
@@ -42,14 +59,42 @@ BucketBackendConfig::FromEnvironment() {
     BucketBackendConfig config;
     using Variables = BucketBackendEnvironmentVariables;
 
+    // Unlike legacy limits, invalid explicitly configured I/O controls must
+    // fail validation rather than silently falling back to defaults.
+    const auto read_io = [](const auto& variable, int64_t fallback) {
+        if (!std::getenv(variable.name)) return fallback;
+        return Environ::Read(variable).value_or(-1);
+    };
+    config.read_io_workers = read_io(
+        Variables::MOONCAKE_OFFLOAD_READ_IO_WORKERS, config.read_io_workers);
+    config.read_sub_batch_max_iovecs =
+        read_io(Variables::MOONCAKE_OFFLOAD_READ_SUB_BATCH_MAX_IOVECS,
+                config.read_sub_batch_max_iovecs);
+    config.write_io_workers = read_io(
+        Variables::MOONCAKE_OFFLOAD_WRITE_IO_WORKERS, config.write_io_workers);
+    config.write_sub_batch_bytes =
+        read_io(Variables::MOONCAKE_OFFLOAD_WRITE_SUB_BATCH_BYTES,
+                config.write_sub_batch_bytes);
+    config.write_io_backoff_ms =
+        read_io(Variables::MOONCAKE_OFFLOAD_WRITE_IO_BACKOFF_MS,
+                config.write_io_backoff_ms);
+
     config.flush_partial_buckets =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS,
                         config.flush_partial_buckets);
 
+    config.write_back_buffer_bytes =
+        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_WRITE_BACK_BUFFER_BYTES,
+                        config.write_back_buffer_bytes);
+
     // The other values of this variable are read by BucketStorageBackend.
-    config.aligned_direct_write =
-        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE,
-                        std::string{}) == "aligned";
+    {
+        const std::string direct =
+            Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE,
+                            std::string{"uring"});
+        config.aligned_direct_write = direct == "aligned";
+        config.aligned_uring_write = direct == "uring";
+    }
 
     config.bucket_keys_limit =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT,

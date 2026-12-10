@@ -147,7 +147,7 @@ Start with `--enable_offload=true` for eager SSD persistence. Add `--offload_on_
 | `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` | `10` | Interval for offload heartbeat to master (seconds) |
 | `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS` | `1` | Interval in seconds for reclaiming expired offload buffers |
 | `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS` | `5000` | Lease time for buffers returned by `batch_get_offload_object` before GC reclaims them |
-| `MOONCAKE_OFFLOAD_USE_URING` | `false` | Enable io_uring for async file I/O |
+| `MOONCAKE_OFFLOAD_USE_URING` | `true` | Enable io_uring for async file I/O; set `false` to use POSIX file I/O |
 | `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION` | `true` | Enable proactive local-disk eviction from the FileStorage heartbeat |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_HIGH_WATERMARK_RATIO` | `0.90` | Trigger proactive disk eviction when backend usage exceeds this ratio of its quota |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO` | `0.80` | Target backend usage ratio for proactive disk eviction |
@@ -170,16 +170,21 @@ Applies when `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend
 
 | Environment Variable | Default | Description |
 |---|---|---|
+| `MOONCAKE_OFFLOAD_READ_IO_WORKERS` | `8` | Shared reader count for full-object and range reads across bucket files when io_uring is enabled. `0` retains the caller-driven read path. |
+| `MOONCAKE_OFFLOAD_READ_SUB_BATCH_MAX_IOVECS` | `32` | Maximum read plans (one per object or range) per read sub batch; minimum `4` when readers are enabled. Each sub batch stays within one bucket file. |
+| `MOONCAKE_OFFLOAD_WRITE_IO_WORKERS` | `32` | Shared writer count across buckets and their sub batches. `0` retains sequential offload. |
+| `MOONCAKE_OFFLOAD_WRITE_SUB_BATCH_BYTES` | `4194304` (4 MiB) | Target size of a write sub batch in bytes. A sub batch takes whole Slices up to this size; a hybrid direct range ends on the 4 KiB block edge below it and is capped at 4 MiB per SQE. A final group of at most a quarter of it joins the previous group within the same bucket. Must be positive when writers are enabled. |
+| `MOONCAKE_OFFLOAD_WRITE_IO_BACKOFF_MS` | `300` | Positive delay in milliseconds before writers recheck pending or in-flight reads. |
 | `MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES` | `268435456` (256 MB) | Max size per bucket |
 | `MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT` | `500` | Max keys per bucket |
 | `MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS` | `false` | Flush trailing partial buckets in the same offload cycle instead of retaining them across heartbeats |
-| `MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE` | `0` | Write mode: `0`/`false` keeps buffered writes; `packed` enables packed O_DIRECT/io_uring writes (`true`/`1` are aliases). Packed writes require a build with io_uring support and `MOONCAKE_OFFLOAD_USE_URING=true`; otherwise writes remain buffered. `aligned` enables aligned O_DIRECT writes, which do not need io_uring (see below). Unknown values fail backend initialization. `.meta` writes stay buffered with their exact protobuf length. |
+| `MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE` | `uring` | Write mode: the default `uring` enables min-copy hybrid io_uring writes on the plain bucket layout; `0`/`false` keeps buffered writes; `packed` enables packed O_DIRECT/io_uring writes (`true`/`1` are aliases). Packed and hybrid writes require io_uring support and `MOONCAKE_OFFLOAD_USE_URING=true` (the default); `aligned` enables aligned O_DIRECT writes without io_uring. Unknown values fail backend initialization. `.meta` writes stay buffered with their exact protobuf length. |
 | `MOONCAKE_OFFLOAD_BUCKET_COPY_THREADS` | `1` | Threads used only by `packed` direct writes, clamped to 1–8; invalid values use 1. Buckets smaller than 16 MiB always use one thread. |
 | `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` | `0` | Eviction threshold in bytes, applied **per disk** when `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST` is empty. When set to `0` and an eviction policy (`lru` or `fifo`) is active, each disk defaults to **90% of its physical disk capacity**; with `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=none`, no 90% default quota is synthesized. |
 | `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST` | empty | Per-disk eviction thresholds as a comma-separated list, positionally aligned with the paths in `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH`; when set, it needs exactly one positive entry per path. Empty applies `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` to every disk. See {ref}`Multiple disks <ssd-offload-multiple-disks>` |
 | `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY` | `lru` | Eviction policy: `lru` (default) / `fifo` / `none` |
 | `MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES` | `0` (disabled) | Best-effort eviction threshold on **real on-disk** bytes (`du`-equivalent) under each configured offload root (`0` disables). Leave headroom below hard volume limits such as Kubernetes `emptyDir.sizeLimit` — see [Eviction](#eviction) below. |
-| `MOONCAKE_OFFLOAD_BUCKET_DISK_SCAN_CACHE_MS` | `500` | How long the directory-scan result is cached before re-scanning, to bound the cost of the physical-usage check. `<= 0` scans on every check. |
+| `MOONCAKE_OFFLOAD_BUCKET_DISK_SCAN_CACHE_MS` | `500` | Delay between background directory scans. I/O workers use the published estimates, including writes admitted since the scan began. `<= 0` selects a 1 ms interval. |
 | `MOONCAKE_OFFLOAD_RECLAIM_INTERVAL_SECONDS` | `10` | Interval between passes that reclaim buckets of objects the master removed; `0` disables reclaim. See {ref}`Reclaim of removed objects <ssd-offload-reclaim>` |
 | `MOONCAKE_OFFLOAD_RECLAIM_CYCLE_SECONDS` | `120` | Target time for the passes to check every stored key against the master once. A lap takes longer when passes hit their time limit. |
 
@@ -200,6 +205,35 @@ Per-drive host-write counters can reveal uneven writes and help assess each
 SSD's endurance budget; this client counter does not measure physical NAND
 writes or device-internal garbage collection.
 
+### Parallel Bucket offload writes
+
+Set the write controls in the **Real Client** environment before starting the embedded Real Client:
+
+```bash
+export MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend
+export MOONCAKE_OFFLOAD_WRITE_IO_WORKERS=32
+export MOONCAKE_OFFLOAD_WRITE_SUB_BATCH_BYTES=4194304
+export MOONCAKE_OFFLOAD_WRITE_IO_BACKOFF_MS=300
+```
+
+The performance-oriented defaults use 32 workers and 4 MiB sub batches. Set the worker count to `0` to retain sequential offload. Benchmark throughput, tail latency, and CPU usage on the target volume to select a worker count. Parallel offload prepares all bucket plans in memory, publishes their sub batches together, and commits each bucket independently after its data writes and sync complete. Buffered writes distribute different ranges of a file across workers while keeping one completion group per bucket. Hybrid `uring` writes assign every sub batch of a file to the worker queue selected by XXH3(inode), with up to 32 asynchronous SQEs per worker. Writers defer new sub batches while reads are active; this setting does not change master-side DRAM eviction policy. Parallel reads are configured independently as described below. `MOONCAKE_OFFLOAD_USE_URING` selects the file I/O implementation separately.
+
+Write sub batches are formed within each bucket file and take whole Slices up to `MOONCAKE_OFFLOAD_WRITE_SUB_BATCH_BYTES`; a Slice larger than that stands alone or ends its group. A final group of at most a quarter of the target joins the previous group. Different bucket files' tails are never merged. Invalid write controls fail backend initialization.
+
+### Parallel Bucket offload reads
+
+Set the read controls in the **Real Client** environment before starting the embedded Real Client:
+
+```bash
+export MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend
+export MOONCAKE_OFFLOAD_READ_IO_WORKERS=8
+export MOONCAKE_OFFLOAD_READ_SUB_BATCH_MAX_IOVECS=32
+```
+
+The default uses eight shared read workers. Set the reader count to `0` to retain the caller-driven read path. All read sub batches in a request are published together, allowing full-object and range reads from multiple bucket files to have I/O in flight together. Bucket guards and destination buffers remain valid until the request finishes. With io_uring enabled, read workers use independent thread-local rings.
+
+Read sub batches never span bucket files, and the configured maximum is a strict per-sub-batch limit; small tails form their own sub batches rather than joining a full preceding group. Invalid read controls fail backend initialization. Foreground reads retain priority over new offload-write admission, independently of the read worker count.
+
 For `packed` direct bucket writes, each writing thread retains a 4096-byte-aligned buffer
 that grows to fit its largest bucket and is released when the thread exits.
 Only the end of the data file is zero-padded to a 4096-byte boundary; key order,
@@ -215,10 +249,10 @@ export MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=packed
 export MOONCAKE_OFFLOAD_BUCKET_COPY_THREADS=8
 ```
 
-Unset `MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE` or set it to `0`/`false` and restart the
-owner to return to buffered writes. Set `MOONCAKE_OFFLOAD_BUCKET_COPY_THREADS=1`
-to retain direct writes with serial packing. Previously written buckets remain
-readable with either configuration.
+Set `MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=0`/`false` and restart the owner to
+return to buffered writes; the default is `uring`. Set
+`MOONCAKE_OFFLOAD_BUCKET_COPY_THREADS=1` to use packed direct writes with serial
+packing. Previously written buckets remain readable with either configuration.
 
 Parallel packing competes for CPU and memory bandwidth and creates up to seven
 helper threads per bucket. All copies finish before I/O submission. If a helper

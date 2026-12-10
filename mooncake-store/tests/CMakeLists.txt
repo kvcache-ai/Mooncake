@@ -485,6 +485,9 @@ add_store_test(nvme_kv_storage_backend_test nvme_kv/storage_backend_test.cpp)
 add_store_test(nvme_kv_object_store_test nvme_kv/object_store_test.cpp)
 add_store_test(shared_nvme_kv_key_test shared_nvme_kv_key_test.cpp)
 add_store_test(storage_backend_test storage_backend_test.cpp)
+add_store_test(io_worker_pool_test io_worker_pool_test.cpp)
+add_store_test(batch_io_scheduler_test batch_io_scheduler_test.cpp)
+add_store_test(uring_io_scheduler_test uring_io_scheduler_test.cpp)
 add_store_test(sharded_map_test sharded_map_test.cpp)
 add_store_test(bucket_direct_write_test bucket_direct_write_test.cpp)
 if(TARGET Mooncake::liburing)
@@ -707,3 +710,5 @@ target_include_directories(hf3fs_resource_manager_test BEFORE
 target_link_libraries(hf3fs_resource_manager_test PRIVATE gtest gtest_main
                                                           pthread)
 add_test(NAME hf3fs_resource_manager_test COMMAND hf3fs_resource_manager_test)
+add_store_test(bucket_disk_usage_scanner_test
+               bucket_disk_usage_scanner_test.cpp)

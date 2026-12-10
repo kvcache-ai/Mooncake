@@ -8,6 +8,8 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     types.cpp
     common/network.cpp
     thread_pool.cpp
+    io_worker_pool.cpp
+    batch_io_scheduler.cpp
     etcd_helper.cpp
     uds_transport.cpp
     config/distributed_storage_config.cpp
@@ -122,6 +124,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     client_metric.cpp
     master_client.cpp
     storage_backend.cpp
+    uring_io_scheduler.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
     nvme_kv/backend.cpp
     nvme_kv/connector.cpp

@@ -31,6 +31,15 @@ inline std::ostream& operator<<(std::ostream& os,
 }
 
 struct BucketBackendConfig {
+    int64_t read_io_workers = 8;
+    int64_t read_sub_batch_max_iovecs = 32;
+    int64_t write_io_workers = 32;
+    // Target size of a write sub batch in bytes. A sub batch takes whole
+    // Slices up to this size. Hybrid direct ranges use the smaller of this
+    // target and the 4 MiB SQE size, cut on a 4 KiB block edge.
+    // Set by MOONCAKE_OFFLOAD_WRITE_SUB_BATCH_BYTES.
+    int64_t write_sub_batch_bytes = 4LL << 20;
+    int64_t write_io_backoff_ms = 300;
     int64_t bucket_size_limit =
         256LL * 1024 * 1024;  // Max total size of a single bucket (256 MB)
 
@@ -59,12 +68,10 @@ struct BucketBackendConfig {
     // actually triggers pod eviction. Set it to the real quota minus headroom.
     int64_t max_physical_bytes = 0;
 
-    // How long ActualDiskBytesUsedLocked() caches its directory-scan result
-    // (milliseconds). Bounds scan cost under a high offload rate; larger =
-    // cheaper but a staler physical bound (disk may momentarily exceed the cap
-    // by roughly one interval's worth of writes), smaller = tighter but scans
-    // more often. <=0 disables caching (scan every check). Only relevant when
-    // max_physical_bytes > 0.
+    // Delay between completed background disk-usage scans (milliseconds).
+    // Directory traversal never runs on an I/O worker or under metadata locks.
+    // Writes admitted during a scan are included in its published estimate.
+    // <=0 selects a 1 ms delay. Only used when max_physical_bytes > 0.
     int64_t disk_scan_cache_ms = 500;
 
     // Write the final partial bucket in the current offload cycle instead of
@@ -85,6 +92,27 @@ struct BucketBackendConfig {
     // Files written this way stay readable when the option is off.
     // Set by MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=aligned.
     bool aligned_direct_write = false;
+
+    // Hybrid bucket writes: the plain bucket layout is written as one
+    // contiguous byte stream whose interior 4 KiB blocks are all
+    // file-aligned by construction. The interior goes out as direct
+    // io_uring writes — zero-copy runs where a slice's buffer sits on the
+    // block grid, whole-block fragments around them copied into the SQE's
+    // 4 MiB aligned scratch buffer. Only the first and the last 4 KiB block
+    // of the stream (at most two pwritev calls) are buffered. One trailing
+    // fdatasync makes both durable, so the per-bucket flush no longer waits for
+    // a full bucket writeback. Set by
+    // MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=uring; without
+    // MOONCAKE_OFFLOAD_USE_URING this degrades to buffered bucket writes.
+    bool aligned_uring_write = true;
+
+    // Bound of the sub batches of a sequential hybrid write, the one made
+    // without write workers: no sub batch copies more bytes than this into
+    // the thread's write-back buffer. Positive values must be multiples of
+    // 4096. 0 selects a buffer large enough for the largest bucket seen
+    // (bounded by bucket_size_limit).
+    // Set by MOONCAKE_OFFLOAD_WRITE_BACK_BUFFER_BYTES.
+    int64_t write_back_buffer_bytes = 64LL * 1024 * 1024;
 
     bool Validate() const;
 
