@@ -1963,15 +1963,22 @@ int TransferMetadata::removeLocalMemoryBuffers(
     }
 
     size_t removed_count = 0;
-    {
-        RWSpinlock::WriteGuard guard(segment_lock_);
-        auto it = segment_id_to_desc_map_.find(LOCAL_SEGMENT_ID);
-        if (it == segment_id_to_desc_map_.end() || !it->second) {
-            LOG(ERROR) << "Local segment descriptor not found";
-            return ERR_METADATA;
+    for (;;) {
+        std::shared_ptr<SegmentDesc> snapshot;
+        {
+            RWSpinlock::ReadGuard guard(segment_lock_);
+            auto it = segment_id_to_desc_map_.find(LOCAL_SEGMENT_ID);
+            if (it == segment_id_to_desc_map_.end() || !it->second) {
+                LOG(ERROR) << "Local segment descriptor not found";
+                return ERR_METADATA;
+            }
+            snapshot = it->second;
         }
-        auto &segment_desc = it->second;
-        const auto &buffers = segment_desc->buffers;
+
+        for (auto& [_, indices] : candidates) {
+            indices.clear();
+        }
+        const auto& buffers = snapshot->buffers;
         // Collect indices in reverse order so each request can pop the
         // earliest matching entry, including repeated addresses.
         for (size_t i = buffers.size(); i > 0; --i) {
@@ -1979,9 +1986,9 @@ int TransferMetadata::removeLocalMemoryBuffers(
             auto match = candidates.find(buffer.addr);
 #ifdef USE_CXL
             auto alias = candidates.end();
-            if (isCxlBuffer(*segment_desc, buffer)) {
-                alias = candidates.find(buffer.offset +
-                                        segment_desc->cxl_base_addr);
+            if (isCxlBuffer(*snapshot, buffer)) {
+                alias =
+                    candidates.find(buffer.offset + snapshot->cxl_base_addr);
             }
             if (match == candidates.end() && alias == candidates.end())
                 continue;
@@ -1997,6 +2004,11 @@ int TransferMetadata::removeLocalMemoryBuffers(
         }
 
         std::vector<bool> erase(buffers.size(), false);
+        std::vector<int> pending_results;
+        if (results) {
+            pending_results.assign(addrs.size(), ERR_ADDRESS_NOT_REGISTERED);
+        }
+        removed_count = 0;
         for (size_t i = 0; i < addrs.size(); ++i) {
             auto &indices = candidates.at(reinterpret_cast<uint64_t>(addrs[i]));
             // A CXL entry may already have been consumed via its other key.
@@ -2006,17 +2018,28 @@ int TransferMetadata::removeLocalMemoryBuffers(
             erase[indices.back()] = true;
             indices.pop_back();
             ++removed_count;
-            if (results) (*results)[i] = 0;
+            if (results) pending_results[i] = 0;
         }
 
+        RWSpinlock::WriteGuard guard(segment_lock_);
+        auto it = segment_id_to_desc_map_.find(LOCAL_SEGMENT_ID);
+        if (it == segment_id_to_desc_map_.end() || !it->second) {
+            LOG(ERROR) << "Local segment descriptor not found";
+            return ERR_METADATA;
+        }
+        if (it->second != snapshot) {
+            continue;
+        }
+        if (results) *results = std::move(pending_results);
         if (!removed_count) return ERR_ADDRESS_NOT_REGISTERED;
-        auto new_segment_desc = std::make_shared<SegmentDesc>(*segment_desc);
-        const auto *first = new_segment_desc->buffers.data();
-        std::erase_if(new_segment_desc->buffers, [&](const BufferDesc &buffer) {
+        auto new_segment_desc = std::make_shared<SegmentDesc>(*snapshot);
+        const auto* first = new_segment_desc->buffers.data();
+        std::erase_if(new_segment_desc->buffers, [&](const BufferDesc& buffer) {
             return erase[&buffer - first];
         });
         new_segment_desc->rebuildBufferRangeIndex();
-        segment_desc = std::move(new_segment_desc);
+        it->second = std::move(new_segment_desc);
+        break;
     }
 
     const int rc = update_metadata ? updateLocalSegmentDesc() : 0;
