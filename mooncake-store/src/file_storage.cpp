@@ -88,7 +88,8 @@ std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
             i < metadatas.size() ? metadatas[i].data_size : int64_t{0};
         tasks.push_back(OffloadTaskItem{.tenant_id = tenant_id.value(),
                                         .key = std::move(key),
-                                        .size = size});
+                                        .size = size,
+                                        .token = {}});
     }
     return tasks;
 }
@@ -932,6 +933,12 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             abort_error = ErrorCode::FILE_WRITE_FAIL;
             break;
         }
+        if (draining_.load()) {
+            // A drain is waiting for this pass to end before it deregisters
+            // the disk tier. The sweep below NACKs the rest, as above; the
+            // master ends the carried ones with the deregistration.
+            break;
+        }
         for (const auto& k : keys) all_bucket_keys.insert(k);
         std::unordered_map<std::string, std::vector<Slice>> batch_object;
         std::unordered_map<std::string, std::vector<std::string>>
@@ -1405,6 +1412,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat(bool run_maintenance,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    // Released once the offload pass below is over (see offload_pass_mutex_).
+    MutexLocker offload_pass(&offload_pass_mutex_);
+
     ApplyDiskFence();
 
     // A drain deregistered the disk tier on purpose. Skipping the whole tick
@@ -1551,6 +1561,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat(bool run_maintenance,
 
     VLOG(1) << "Completed heartbeat with offloaded objects count: "
             << offloading_objects.size();
+    offload_pass.unlock();
 
     if (run_maintenance) {
         // Reclaim, promotion, and watermark maintenance retain the regular
@@ -1593,6 +1604,14 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    // Deregistering ends this store's copies on the master, which may then
+    // free their sources (async offload-on-evict), while an offload pass
+    // may still be reading them: it holds no lease on them. So latch first,
+    // which stops a pass at its next bucket (it NACKs the rest), and wait
+    // for the pass to end before deregistering.
+    draining_.store(true);
+    MutexLocker offload_pass(&offload_pass_mutex_);
+
     // Latch and deregister under offloading_mutex_, the lock Heartbeat holds
     // across its master RPCs and the SEGMENT_NOT_FOUND re-mount. The latch
     // alone is not enough: a heartbeat that read draining_ == false before
@@ -1617,6 +1636,7 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
         }
         local_disk_unmounted_ = true;
     }
+    offload_pass.unlock();
 
     LOG(INFO) << "action=drain_local_disk_segment, grace_period_ms="
               << grace_period_ms;
