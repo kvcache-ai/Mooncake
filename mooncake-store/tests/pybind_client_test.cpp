@@ -25,6 +25,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #ifdef MOONCAKE_TEST_CUDA_H2D
@@ -1233,6 +1234,530 @@ TEST_F(RealClientTest, ChunkedLocalDiskReadStopsAtAnExpiredMasterLease) {
     }
     EXPECT_EQ(py_client_->get_offload_rpc_read_count(), before + 1);
     EXPECT_EQ(py_client_->unregister_buffer(dst.bytes.data()), 0);
+}
+
+namespace {
+
+// A batch of 16-byte LOCAL_DISK keys for batch_get_into_internal with a fake
+// reader: pool_a_0..5 on owner-a, then pool_b_0..3 on owner-b.
+struct TwoOwnerFakeBatch {
+    static constexpr size_t kObjectSize = 16;
+    std::vector<std::string> keys;
+    std::vector<tl::expected<QueryResult, ErrorCode>> query_results;
+    std::vector<std::vector<char>> destinations;
+    std::vector<void*> buffers;
+
+    explicit TwoOwnerFakeBatch(const std::string& expired_key = "") {
+        const auto live =
+            std::chrono::steady_clock::now() + std::chrono::minutes(1);
+        const auto expired =
+            std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        for (const auto& [owner, count] :
+             {std::pair<std::string, size_t>{"a", 6},
+              std::pair<std::string, size_t>{"b", 4}}) {
+            for (size_t i = 0; i < count; ++i) {
+                keys.push_back("pool_" + owner + "_" + std::to_string(i));
+                query_results.emplace_back(MakeLocalDiskQueryResult(
+                    "owner-" + owner, kObjectSize,
+                    keys.back() == expired_key ? expired : live));
+            }
+        }
+        Reset();
+    }
+
+    void Reset() {
+        destinations.assign(keys.size(), std::vector<char>(kObjectSize, '\0'));
+        buffers.clear();
+        for (auto& destination : destinations) {
+            buffers.push_back(destination.data());
+        }
+    }
+
+    std::vector<tl::expected<int64_t, ErrorCode>> Read(
+        RealClient& client, const RealClient::LocalDiskOffloadReader& reader) {
+        GLogMuter muter;
+        return client.batch_get_into_internal(
+            keys, buffers, std::vector<size_t>(keys.size(), kObjectSize),
+            query_results, reader);
+    }
+
+    // Whether key i was read into its destination (FillWithKeyTag).
+    bool WasRead(size_t i) const {
+        return destinations[i] ==
+               std::vector<char>(kObjectSize, keys[i].back());
+    }
+};
+
+// Calls of a fake LOCAL_DISK reader: each call's endpoint and keys.
+struct OwnerReadCalls {
+    std::mutex mu;
+    std::vector<std::string> endpoints;
+    std::vector<std::set<std::string>> chunks;
+    std::vector<std::thread::id> threads;
+
+    // The number of this call, from 1.
+    size_t Record(const std::string& endpoint,
+                  const RealClient::LocalDiskOffloadObjects& objects) {
+        std::set<std::string> keys;
+        for (const auto& object : objects) keys.insert(object.first);
+        std::lock_guard<std::mutex> lock(mu);
+        endpoints.push_back(endpoint);
+        chunks.push_back(std::move(keys));
+        threads.push_back(std::this_thread::get_id());
+        return chunks.size();
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lock(mu);
+        endpoints.clear();
+        chunks.clear();
+        threads.clear();
+    }
+};
+
+}  // namespace
+
+// With MOONCAKE_OFFLOAD_READ_POOL, the chunks of every owner of a call go
+// through one pool and the owners take turns; without it, one owner's chunks
+// are read after the other's.
+TEST_F(RealClientTest, BatchGetIntoPoolReadsTheOwnersInTurn) {
+    StartMasterAndSetupClient();
+    TwoOwnerFakeBatch batch;
+    OwnerReadCalls calls;
+    const auto reader = [&calls](const std::string& endpoint,
+                                 RealClient::LocalDiskOffloadObjects& objects)
+        -> tl::expected<void, ErrorCode> {
+        for (const auto& object : objects) {
+            EXPECT_EQ(endpoint, "owner-" + object.first.substr(5, 1))
+                << object.first;
+        }
+        calls.Record(endpoint, objects);
+        FillWithKeyTag(objects);
+        return {};
+    };
+    const auto expect_all_read = [&batch](const auto& results) {
+        ASSERT_EQ(results.size(), batch.keys.size());
+        for (size_t i = 0; i < batch.keys.size(); ++i) {
+            ASSERT_TRUE(results[i].has_value()) << batch.keys[i];
+            EXPECT_TRUE(batch.WasRead(i)) << batch.keys[i];
+        }
+    };
+    constexpr size_t kChunkBytes = 2 * TwoOwnerFakeBatch::kObjectSize;
+
+    // Off: one owner after the other, one chunk at a time.
+    py_client_->offload_read_chunk_config_ = OffloadReadChunkConfig{
+        .chunk_bytes = kChunkBytes, .chunk_concurrency = 1};
+    expect_all_read(batch.Read(*py_client_, reader));
+    ASSERT_EQ(calls.endpoints.size(), 5u);
+    size_t switches = 0;
+    for (size_t i = 1; i < calls.endpoints.size(); ++i) {
+        switches += calls.endpoints[i] != calls.endpoints[i - 1];
+    }
+    EXPECT_EQ(switches, 1u);
+
+    // Pool, one slot: owner-a (3 chunks) and owner-b (2 chunks) take turns.
+    calls.Clear();
+    batch.Reset();
+    py_client_->offload_read_chunk_config_ = OffloadReadChunkConfig{
+        .chunk_bytes = kChunkBytes, .chunk_concurrency = 1, .pool = true};
+    expect_all_read(batch.Read(*py_client_, reader));
+    EXPECT_EQ(calls.endpoints,
+              (std::vector<std::string>{"owner-a", "owner-b", "owner-a",
+                                        "owner-b", "owner-a"}));
+    EXPECT_EQ(calls.chunks,
+              (std::vector<std::set<std::string>>{{"pool_a_0", "pool_a_1"},
+                                                  {"pool_b_0", "pool_b_1"},
+                                                  {"pool_a_2", "pool_a_3"},
+                                                  {"pool_b_2", "pool_b_3"},
+                                                  {"pool_a_4", "pool_a_5"}}));
+    for (const auto& thread : calls.threads) {
+        EXPECT_EQ(thread, std::this_thread::get_id());
+    }
+
+    // Pool, three slots: the same chunks, each read once.
+    calls.Clear();
+    batch.Reset();
+    py_client_->offload_read_chunk_config_ = OffloadReadChunkConfig{
+        .chunk_bytes = kChunkBytes, .chunk_concurrency = 3, .pool = true};
+    expect_all_read(batch.Read(*py_client_, reader));
+    EXPECT_EQ(std::multiset<std::set<std::string>>(calls.chunks.begin(),
+                                                   calls.chunks.end()),
+              (std::multiset<std::set<std::string>>{{"pool_a_0", "pool_a_1"},
+                                                    {"pool_b_0", "pool_b_1"},
+                                                    {"pool_a_2", "pool_a_3"},
+                                                    {"pool_b_2", "pool_b_3"},
+                                                    {"pool_a_4", "pool_a_5"}}));
+}
+
+// With the pool, a failed chunk fails only its own keys; TRANSFER_FAIL is
+// read once more within the call's budget; an owner that is overloaded or
+// out of reach (RPC_FAIL) gets no further chunk and no retry, and the other
+// owner is still read.
+TEST_F(RealClientTest, BatchGetIntoPoolFailsOnlyTheFailedChunksKeys) {
+    StartMasterAndSetupClient();
+    TwoOwnerFakeBatch batch;
+    OwnerReadCalls calls;
+    // The chunk {pool_a_2, pool_a_3} fails with `error` on its first
+    // `failures` reads.
+    ErrorCode error = ErrorCode::OK;
+    int failures = 0;
+    std::atomic<int> failed_reads{0};
+    const auto reader = [&](const std::string& endpoint,
+                            RealClient::LocalDiskOffloadObjects& objects)
+        -> tl::expected<void, ErrorCode> {
+        calls.Record(endpoint, objects);
+        if (objects.count("pool_a_2") && failed_reads++ < failures) {
+            return tl::make_unexpected(error);
+        }
+        FillWithKeyTag(objects);
+        return {};
+    };
+    const auto run = [&](ErrorCode chunk_error, int chunk_failures,
+                         size_t retries, bool pool) {
+        error = chunk_error;
+        failures = chunk_failures;
+        failed_reads = 0;
+        calls.Clear();
+        batch.Reset();
+        py_client_->offload_read_chunk_config_ = OffloadReadChunkConfig{
+            .chunk_bytes = 2 * TwoOwnerFakeBatch::kObjectSize,
+            .chunk_concurrency = 1,
+            .pool = pool,
+            .chunk_retries = retries};
+        return batch.Read(*py_client_, reader);
+    };
+    // key index -> expected error; every other key is read.
+    const auto expect = [&batch](const auto& results,
+                                 const std::map<size_t, ErrorCode>& failed) {
+        ASSERT_EQ(results.size(), batch.keys.size());
+        for (size_t i = 0; i < batch.keys.size(); ++i) {
+            SCOPED_TRACE(batch.keys[i]);
+            if (auto it = failed.find(i); it != failed.end()) {
+                ASSERT_FALSE(results[i].has_value());
+                EXPECT_EQ(results[i].error(), it->second);
+                EXPECT_FALSE(batch.WasRead(i));
+            } else {
+                ASSERT_TRUE(results[i].has_value());
+                EXPECT_TRUE(batch.WasRead(i));
+            }
+        }
+    };
+    const auto transfer = ErrorCode::TRANSFER_FAIL;
+    const auto overflow = ErrorCode::BUFFER_OVERFLOW;
+
+    {
+        SCOPED_TRACE("TRANSFER_FAIL without the pool stops owner-a's read");
+        const auto results = run(transfer, 1, 0, false);
+        expect(results,
+               {{2, transfer}, {3, transfer}, {4, transfer}, {5, transfer}});
+        EXPECT_EQ(calls.chunks.size(), 4u);
+    }
+    {
+        SCOPED_TRACE("TRANSFER_FAIL with the pool fails only its chunk");
+        const auto results = run(transfer, 1, 0, true);
+        expect(results, {{2, transfer}, {3, transfer}});
+        EXPECT_EQ(calls.chunks.size(), 5u);
+    }
+    {
+        SCOPED_TRACE("a retry reads the chunk once more");
+        const auto results = run(transfer, 1, 1, true);
+        expect(results, {});
+        ASSERT_EQ(calls.chunks.size(), 6u);
+        EXPECT_EQ(calls.chunks[2], calls.chunks[3]);
+    }
+    {
+        SCOPED_TRACE("RPC_FAIL is not retried and trips owner-a");
+        const auto rpc_fail = ErrorCode::RPC_FAIL;
+        const auto results = run(rpc_fail, 1, 1, true);
+        expect(results,
+               {{2, rpc_fail}, {3, rpc_fail}, {4, rpc_fail}, {5, rpc_fail}});
+        EXPECT_EQ(calls.endpoints,
+                  (std::vector<std::string>{"owner-a", "owner-b", "owner-a",
+                                            "owner-b"}));
+    }
+    {
+        SCOPED_TRACE("BUFFER_OVERFLOW trips owner-a, owner-b is still read");
+        const auto results = run(overflow, 1, 1, true);
+        expect(results,
+               {{2, overflow}, {3, overflow}, {4, overflow}, {5, overflow}});
+        EXPECT_EQ(calls.endpoints,
+                  (std::vector<std::string>{"owner-a", "owner-b", "owner-a",
+                                            "owner-b"}));
+    }
+}
+
+// With the pool, the master lease of each key is rechecked right after its
+// chunk was read, and a lease that ran out stops the whole call: no further
+// chunk is sent to either owner.
+TEST_F(RealClientTest, BatchGetIntoPoolStopsAtAnExpiredMasterLease) {
+    StartMasterAndSetupClient();
+    TwoOwnerFakeBatch batch("pool_b_1");
+    OwnerReadCalls calls;
+    const auto reader = [&calls](const std::string& endpoint,
+                                 RealClient::LocalDiskOffloadObjects& objects)
+        -> tl::expected<void, ErrorCode> {
+        calls.Record(endpoint, objects);
+        FillWithKeyTag(objects);
+        return {};
+    };
+    py_client_->offload_read_chunk_config_ = OffloadReadChunkConfig{
+        .chunk_bytes = 2 * TwoOwnerFakeBatch::kObjectSize,
+        .chunk_concurrency = 1,
+        .pool = true};
+    const auto results = batch.Read(*py_client_, reader);
+    EXPECT_EQ(calls.chunks,
+              (std::vector<std::set<std::string>>{{"pool_a_0", "pool_a_1"},
+                                                  {"pool_b_0", "pool_b_1"}}));
+    ASSERT_EQ(results.size(), batch.keys.size());
+    for (size_t i = 0; i < batch.keys.size(); ++i) {
+        SCOPED_TRACE(batch.keys[i]);
+        const bool read = batch.keys[i] == "pool_a_0" ||
+                          batch.keys[i] == "pool_a_1" ||
+                          batch.keys[i] == "pool_b_0";
+        if (read) {
+            ASSERT_TRUE(results[i].has_value());
+            EXPECT_TRUE(batch.WasRead(i));
+        } else {
+            ASSERT_FALSE(results[i].has_value());
+            EXPECT_EQ(results[i].error(), ErrorCode::LEASE_EXPIRED);
+        }
+    }
+}
+
+// Two real owners and DRAM keys in one batch, with the pool: every batch path
+// gets every byte with each owner's chunks bounded as before, and
+// batch_get_into_multi_buffers reads the SSD chunks on a thread of its own
+// while it gets the DRAM keys (MOONCAKE_OFFLOAD_READ_OVERLAP_DRAM).
+TEST_F(RealClientTest, LocalDiskPoolAcrossTwoOwnersOverlapsTheDramBatchGet) {
+    ScopedEnvVar heartbeat("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "bucket_storage_backend");
+    ScopedEnvVar bucket_keys("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "1");
+    ScopedEnvVar staging("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                         std::to_string(1 << 20).c_str());
+    char path_a[] = "/tmp/mooncake_ssd_pool_a_XXXXXX";
+    char path_b[] = "/tmp/mooncake_ssd_pool_b_XXXXXX";
+    ASSERT_NE(mkdtemp(path_a), nullptr);
+    ssd_path_ = path_a;
+    ASSERT_NE(mkdtemp(path_b), nullptr);
+    struct RemoveDir {
+        std::string path;
+        ~RemoveDir() { std::filesystem::remove_all(path); }
+    } remove_b{path_b};
+    constexpr int kLeaseMs = 1000;
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_enable_offload(true)
+                                  .set_default_kv_lease_ttl(kLeaseMs)
+                                  .build()));
+    master_address_ = master_.master_address();
+    const std::string owner_a = "localhost:17834";
+    const std::string owner_b = "localhost:17836";
+    ASSERT_EQ(py_client_->setup_real(
+                  owner_a, "P2PHANDSHAKE", 64 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", master_address_, nullptr, "", true, ssd_path_),
+              0);
+    auto second_owner = RealClient::create();
+    ASSERT_EQ(second_owner->setup_real(
+                  owner_b, "P2PHANDSHAKE", 64 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", master_address_, nullptr, "", true, path_b),
+              0);
+    auto reader = RealClient::create();
+    ASSERT_EQ(reader->setup_real("localhost:17835", "P2PHANDSHAKE", 0,
+                                 16 * 1024 * 1024, "tcp", "", master_address_),
+              0);
+
+    // Owner A: 16 SSD keys of 128 KiB (2 MiB, twice its staging buffer);
+    // owner B: 6; and 4 DRAM keys on A's memory segment.
+    constexpr size_t kObjectSize = 128 * 1024;
+    std::vector<std::string> keys_a, values_a, keys_b, values_b, keys_dram,
+        values_dram;
+    for (size_t i = 0; i < 16; ++i) {
+        keys_a.push_back("pool_owner_a_" + std::to_string(i));
+        values_a.push_back(MakeValue(i, kObjectSize));
+    }
+    for (size_t i = 0; i < 6; ++i) {
+        keys_b.push_back("pool_owner_b_" + std::to_string(i));
+        values_b.push_back(MakeValue(100 + i, kObjectSize));
+    }
+    ASSERT_TRUE(PutDiskOnly(*py_client_, owner_a, keys_a, values_a, kLeaseMs));
+    ASSERT_TRUE(
+        PutDiskOnly(*second_owner, owner_b, keys_b, values_b, kLeaseMs));
+    ReplicateConfig dram_config;
+    dram_config.preferred_segment = owner_a;
+    for (size_t i = 0; i < 4; ++i) {
+        keys_dram.push_back("pool_dram_" + std::to_string(i));
+        values_dram.push_back(MakeValue(200 + i, kObjectSize));
+        ASSERT_EQ(py_client_->put(keys_dram.back(),
+                                  std::span<const char>(values_dram.back()),
+                                  dram_config),
+                  0);
+    }
+    std::string endpoint_a, endpoint_b;
+    for (const auto& [key, endpoint] :
+         {std::pair<std::string, std::string*>{keys_a[0], &endpoint_a},
+          std::pair<std::string, std::string*>{keys_b[0], &endpoint_b}}) {
+        for (const auto& replica : reader->get_replica_desc(key)) {
+            if (replica.is_local_disk_replica()) {
+                *endpoint =
+                    replica.get_local_disk_descriptor().transport_endpoint;
+            }
+        }
+    }
+    ASSERT_FALSE(endpoint_a.empty());
+    ASSERT_FALSE(endpoint_b.empty());
+    ASSERT_NE(endpoint_a, endpoint_b);
+
+    // The batch interleaves DRAM keys and both owners' SSD keys.
+    std::vector<std::string> keys, values;
+    std::set<std::string> dram(keys_dram.begin(), keys_dram.end());
+    for (size_t i = 0; i < keys_a.size(); ++i) {
+        keys.push_back(keys_a[i]);
+        values.push_back(values_a[i]);
+        if (i < keys_b.size()) {
+            keys.push_back(keys_b[i]);
+            values.push_back(values_b[i]);
+        }
+        if (i < keys_dram.size()) {
+            keys.push_back(keys_dram[i]);
+            values.push_back(values_dram[i]);
+        }
+    }
+    BatchDestinations dst(values);
+    ASSERT_EQ(reader->register_buffer(dst.bytes.data(), dst.bytes.size()), 0);
+    const auto expect_all_bytes = [&]() {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            EXPECT_EQ(dst.Of(i), values[i]) << keys[i];
+        }
+    };
+
+    // Chunks of two objects, two in flight across both owners: 8 owner RPCs
+    // to A and 3 to B on every path; the DRAM keys take none.
+    reader->offload_read_chunk_config_ = OffloadReadChunkConfig{
+        .chunk_bytes = 2 * kObjectSize, .chunk_concurrency = 2, .pool = true};
+    // Warm up the reader's connections to both owners first (keys[0..2] are
+    // one key of A, one of B and one DRAM key): a cold first read can take
+    // a good part of the 1 s master lease on a slow (e.g. sanitizer) build.
+    {
+        GLogMuter muter;
+        reader->batch_get_into(
+            std::vector<std::string>(keys.begin(), keys.begin() + 3),
+            std::vector<void*>(dst.buffers.begin(), dst.buffers.begin() + 3),
+            std::vector<size_t>(dst.sizes.begin(), dst.sizes.begin() + 3));
+    }
+    dst.Reset();
+    auto before = reader->get_offload_rpc_read_count();
+    EXPECT_EQ(reader->batch_get_into(keys, dst.buffers, dst.sizes),
+              std::vector<int64_t>(keys.size(), kObjectSize));
+    EXPECT_EQ(reader->get_offload_rpc_read_count(), before + 8 + 3);
+    expect_all_bytes();
+
+    dst.Reset();
+    before = reader->get_offload_rpc_read_count();
+    EXPECT_EQ(reader->batch_get_into_multi_buffers(keys, dst.split_buffers,
+                                                   dst.split_sizes, false),
+              std::vector<int>(keys.size(), kObjectSize));
+    EXPECT_EQ(reader->get_offload_rpc_read_count(), before + 8 + 3);
+    expect_all_bytes();
+
+    before = reader->get_offload_rpc_read_count();
+    const auto handles = reader->batch_get_buffer(keys);
+    EXPECT_EQ(reader->get_offload_rpc_read_count(), before + 8 + 3);
+    ASSERT_EQ(handles.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_NE(handles[i], nullptr) << keys[i];
+        EXPECT_EQ(std::string(static_cast<const char*>(handles[i]->ptr()),
+                              handles[i]->size()),
+                  values[i])
+            << keys[i];
+    }
+
+    // One slot, through the owners' real reads: with the overlap, every SSD
+    // chunk is read on a thread other than the caller's, which meanwhile
+    // gets the DRAM keys; the owners take turns. The chunk
+    // {pool_owner_a_12, pool_owner_a_13} fails with TRANSFER_FAIL and no
+    // retry: only its two keys fail.
+    OwnerReadCalls calls;
+    std::string failing_key;
+    const RealClient::LocalDiskOffloadReader seam =
+        [&](const std::string& endpoint,
+            RealClient::LocalDiskOffloadObjects& objects)
+        -> tl::expected<void, ErrorCode> {
+        calls.Record(endpoint, objects);
+        if (!failing_key.empty() && objects.count(failing_key)) {
+            return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
+        }
+        return reader->batch_get_into_offload_object_internal(endpoint,
+                                                              objects);
+    };
+    const auto read_through_seam = [&]() {
+        GLogMuter muter;
+        return reader->batch_get_into_multi_buffers_internal(
+            keys, dst.split_buffers, dst.split_sizes, false, &seam);
+    };
+    const auto caller = std::this_thread::get_id();
+    reader->offload_read_chunk_config_ =
+        OffloadReadChunkConfig{.chunk_bytes = 2 * kObjectSize,
+                               .chunk_concurrency = 1,
+                               .pool = true,
+                               .chunk_retries = 0};
+    dst.Reset();
+    failing_key = "pool_owner_a_12";
+    auto results = read_through_seam();
+    ASSERT_EQ(calls.endpoints.size(), 8u + 3u);
+    for (const auto& thread : calls.threads) EXPECT_NE(thread, caller);
+    EXPECT_EQ(std::vector<std::string>(calls.endpoints.begin(),
+                                       calls.endpoints.begin() + 6),
+              (std::vector<std::string>{endpoint_a, endpoint_b, endpoint_a,
+                                        endpoint_b, endpoint_a, endpoint_b}));
+    ASSERT_EQ(results.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        SCOPED_TRACE(keys[i]);
+        if (keys[i] == "pool_owner_a_12" || keys[i] == "pool_owner_a_13") {
+            ASSERT_FALSE(results[i].has_value());
+            EXPECT_EQ(results[i].error(), ErrorCode::TRANSFER_FAIL);
+            EXPECT_EQ(dst.Of(i), std::string(kObjectSize, 'Z'));
+        } else {
+            ASSERT_TRUE(results[i].has_value());
+            EXPECT_EQ(dst.Of(i), values[i]);
+        }
+    }
+
+    // Without the overlap, the one slot is the calling thread, after the
+    // DRAM keys.
+    calls.Clear();
+    dst.Reset();
+    failing_key.clear();
+    reader->offload_read_chunk_config_.overlap_dram = false;
+    results = read_through_seam();
+    ASSERT_EQ(calls.threads.size(), 8u + 3u);
+    for (const auto& thread : calls.threads) EXPECT_EQ(thread, caller);
+    for (const auto& result : results) EXPECT_TRUE(result.has_value());
+    expect_all_bytes();
+
+    // Nothing to overlap without DRAM keys: the calling thread reads.
+    calls.Clear();
+    reader->offload_read_chunk_config_.overlap_dram = true;
+    std::vector<std::string> ssd_keys;
+    std::vector<std::vector<void*>> ssd_buffers;
+    std::vector<std::vector<size_t>> ssd_sizes;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (dram.count(keys[i])) continue;
+        ssd_keys.push_back(keys[i]);
+        ssd_buffers.push_back(dst.split_buffers[i]);
+        ssd_sizes.push_back(dst.split_sizes[i]);
+    }
+    {
+        GLogMuter muter;
+        results = reader->batch_get_into_multi_buffers_internal(
+            ssd_keys, ssd_buffers, ssd_sizes, false, &seam);
+    }
+    ASSERT_EQ(calls.threads.size(), 8u + 3u);
+    for (const auto& thread : calls.threads) EXPECT_EQ(thread, caller);
+    for (const auto& result : results) EXPECT_TRUE(result.has_value());
+
+    ASSERT_EQ(reader->unregister_buffer(dst.bytes.data()), 0);
+    EXPECT_EQ(reader->tearDownAll(), 0);
+    EXPECT_EQ(second_owner->tearDownAll(), 0);
 }
 
 TEST_F(RealClientTest, SessionRangesReadDfsAndPropagateShortRead) {
@@ -6505,7 +7030,28 @@ TEST_F(RealClientTest,
 
 }  // namespace mooncake
 
+// Grows the fd table once, before any test runs. The clients' RPC pools and
+// io contexts stay open until the process exits, so the suite ends with about
+// 500 fds open. Each time an fd lands past the end of the table (fd 64, 128,
+// 256, 512, ...), the kernel grows the table, and in a multi-threaded process
+// the thread opening that fd waits for an RCU grace period: 15-60 ms on a
+// busy many-core host. When that fd is opened on a client's RPC path during
+// a read, the read outlives a 10 ms master lease and fails. The kernel never
+// shrinks the table, so opening its last slot once and closing it is enough.
+static void ReserveFdTable() {
+    rlim_t slots = 4096;
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < slots) {
+        slots = limit.rlim_cur;
+    }
+    if (slots == 0) return;
+    const int fd =
+        ::fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, static_cast<int>(slots - 1));
+    if (fd >= 0) ::close(fd);
+}
+
 int main(int argc, char** argv) {
+    ReserveFdTable();
     ::testing::InitGoogleTest(&argc, argv);
     gflags::ParseCommandLineFlags(&argc, &argv, false);
     return RUN_ALL_TESTS();

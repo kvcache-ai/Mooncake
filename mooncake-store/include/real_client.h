@@ -793,12 +793,16 @@ class RealClient : public PyClient {
         const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results,
         const LocalDiskOffloadReader &local_disk_reader);
 
+    // local_disk_reader, if set, reads the LOCAL_DISK chunks instead of the
+    // owners (batch_get_into_offload_object_internal), as in
+    // batch_get_into_internal.
     std::vector<tl::expected<int64_t, ErrorCode>>
     batch_get_into_multi_buffers_internal(
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
-        bool prefer_alloc_in_same_node);
+        bool prefer_alloc_in_same_node,
+        const LocalDiskOffloadReader *local_disk_reader = nullptr);
 
     // Demand-side kick, shared by all get paths: a get headed for LOCAL_DISK
     // fires one promotion attempt for those keys (best-effort, non-blocking,
@@ -1068,8 +1072,24 @@ class RealClient : public PyClient {
         const LocalDiskLeaseCheck &lease_expired,
         const LocalDiskOffloadReader *read_chunk = nullptr);
 
+    // With offload_read_chunk_config_.pool (MOONCAKE_OFFLOAD_READ_POOL): reads
+    // the LOCAL_DISK objects of every owner of one batch get (endpoint ->
+    // objects) through one pool of chunk_concurrency chunk slots, with
+    // failures per chunk, at most chunk_retries re-reads of chunks that
+    // failed with TRANSFER_FAIL, and lease_expired checked for each key right
+    // after its chunk is read; see ReadOffloadObjectsPooled. Returns each
+    // owner's result by endpoint, with lease_checked set. read_chunk defaults
+    // to batch_get_into_offload_object_internal.
+    std::unordered_map<std::string, LocalDiskReadResult>
+    read_local_disk_objects_pooled(
+        const std::unordered_map<std::string, LocalDiskOffloadObjects>
+            &offload_objects,
+        const LocalDiskLeaseCheck &lease_expired,
+        const LocalDiskOffloadReader *read_chunk = nullptr);
+
     // Read when the client is created (MOONCAKE_OFFLOAD_READ_CHUNK_BYTES,
-    // MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY).
+    // MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY, MOONCAKE_OFFLOAD_READ_POOL,
+    // MOONCAKE_OFFLOAD_READ_OVERLAP_DRAM, MOONCAKE_OFFLOAD_READ_CHUNK_RETRIES).
     OffloadReadChunkConfig offload_read_chunk_config_ =
         OffloadReadChunkConfig::FromEnvironment();
 

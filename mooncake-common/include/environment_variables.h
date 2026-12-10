@@ -48,6 +48,9 @@ struct OffloadReadChunkEnvironmentVariables {
     // Keep the raw strings so an invalid value can be warned about.
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_READ_CHUNK_BYTES);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY);
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_READ_POOL);
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_READ_OVERLAP_DRAM);
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_READ_CHUNK_RETRIES);
 };
 
 struct FilePerKeyEnvironmentVariables {
