@@ -13,6 +13,7 @@
 #include "mutex.h"
 #include "gather_read_directory.h"
 #include "master_rpc_contract.h"
+#include "rpc_helper.h"
 #include "types.h"
 #include "common/scoped_vlog_timer.h"
 #include "master_metric_manager.h"
@@ -488,12 +489,13 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
-                if (result.error().code == coro_rpc::errc::timed_out) {
-                    LOG(ERROR) << "RPC call timed out: " << result.error().msg;
-                    co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
-                }
-                LOG(ERROR) << "RPC call failed: " << result.error().msg;
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                const ErrorCode err_code =
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "RPC call failed: method="
+                           << RpcNameTraits<ServiceMethod>::value
+                           << ", error=" << toString(err_code)
+                           << ", detail=" << result.error().msg;
+                co_return tl::make_unexpected(err_code);
             }
             if (metrics_) {
                 auto end_time = std::chrono::steady_clock::now();
@@ -553,10 +555,11 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
             auto result = co_await std::move(ret.value());
             if (!result) {
                 const ErrorCode err_code =
-                    (result.error().code == coro_rpc::errc::timed_out)
-                        ? ErrorCode::RPC_TIMEOUT
-                        : ErrorCode::RPC_FAIL;
-                LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "Batch RPC call failed: method="
+                           << RpcNameTraits<ServiceMethod>::value
+                           << ", error=" << toString(err_code)
+                           << ", detail=" << result.error().msg;
                 std::vector<tl::expected<ResultType, ErrorCode>> error_results;
                 error_results.reserve(input_size);
                 for (size_t i = 0; i < input_size; ++i) {

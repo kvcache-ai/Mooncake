@@ -160,12 +160,12 @@ TEST(MasterRpcContractAndSiblingsTest,
     // Sibling services are no longer bundled inside RegisterRpcService.
     auto engram = client.EngramControl(MakeEngramJoin("node-0", "inc-1"));
     ASSERT_FALSE(engram.has_value());
-    EXPECT_EQ(engram.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(engram.error(), ErrorCode::RPC_NOT_SUPPORTED);
 
     auto publish =
         client.PublishGatherEndpoint("owner-a", "127.0.0.1:9102", false);
     ASSERT_FALSE(publish.has_value());
-    EXPECT_EQ(publish.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(publish.error(), ErrorCode::RPC_NOT_SUPPORTED);
 
     server.stop();
 }
