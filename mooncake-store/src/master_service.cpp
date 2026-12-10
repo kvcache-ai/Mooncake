@@ -11736,8 +11736,8 @@ void MasterService::JobDispatchThreadFunc() {
         std::chrono::milliseconds(kMinJobDispatchIntervalMs));
     const auto sweep_interval = std::chrono::duration_cast<SteadyDuration>(
         std::chrono::milliseconds(kJobDispatchThreadSleepMs));
-    // Rounds for woken jobs never postpone the full sweep, which jobs waiting
-    // for lease expiry or buffer reclamation rely on.
+    // Rounds for woken jobs neither move the full sweep nor wait past it,
+    // which jobs waiting for lease expiry or buffer reclamation rely on.
     auto next_sweep = std::chrono::steady_clock::now();
     while (job_dispatch_running_.load()) {
         // RFC #4700 slice 1: drain jobs mutate business metadata.
@@ -11766,9 +11766,9 @@ void MasterService::JobDispatchThreadFunc() {
             std::clamp(round_end - round_start, min_sleep, sweep_interval);
 
         std::unique_lock<std::mutex> lock(job_dispatch_mutex_);
-        if (job_dispatch_cv_.wait_until(lock, round_end + cooldown, [&] {
-                return !job_dispatch_running_.load();
-            })) {
+        if (job_dispatch_cv_.wait_until(
+                lock, std::min(round_end + cooldown, next_sweep),
+                [&] { return !job_dispatch_running_.load(); })) {
             break;
         }
         job_dispatch_cv_.wait_until(lock, next_sweep, [&] {

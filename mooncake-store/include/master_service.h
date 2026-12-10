@@ -2327,7 +2327,8 @@ class MasterService {
     std::thread job_dispatch_thread_;
     DeadlineScheduler<std::weak_ptr<DrainJob>> drain_job_deadline_scheduler_;
     static constexpr uint64_t kJobDispatchThreadSleepMs = 500;
-    // Floor for post-round cooldown; slow scans back off by their own duration.
+    // Floor for post-round cooldown; a slow round backs off by its own
+    // duration unless the full sweep is due first.
     static constexpr uint64_t kMinJobDispatchIntervalMs = 10;
     std::mutex job_mutex_;
     std::map<UUID, std::shared_ptr<DrainJob>> drain_jobs_

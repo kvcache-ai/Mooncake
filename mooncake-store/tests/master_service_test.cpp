@@ -5959,22 +5959,29 @@ TEST_F(MasterServiceTest, DrainJobRetriesTimedOutMovesAfterAcknowledgment) {
     ASSERT_TRUE(job_id);
 
     for (int attempt = 0; attempt < 3; ++attempt) {
-        MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
-        auto tasks = service_->FetchTasks(source.client_id, 1);
-        ASSERT_TRUE(tasks);
-        ASSERT_EQ(tasks->size(), 1u);
+        std::vector<TaskAssignment> tasks;
+        WaitUntil([&] {
+            MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+            auto fetched = service_->FetchTasks(source.client_id, 1);
+            if (!fetched || fetched->empty()) {
+                return false;
+            }
+            tasks = std::move(*fetched);
+            return true;
+        });
+        ASSERT_EQ(tasks.size(), 1u);
         MasterServiceTestPeer::TaskManager(*service_)
             .get_write_access()
             .prune_expired_tasks(std::chrono::system_clock::now() +
                                  std::chrono::seconds(2));
         auto cancellation = service_->IsTaskCancellationRequested(
-            source.client_id, tasks->front().id);
+            source.client_id, tasks.front().id);
         ASSERT_TRUE(cancellation);
         EXPECT_TRUE(*cancellation);
-        EXPECT_EQ(service_->QueryTask(tasks->front().id)->status,
+        EXPECT_EQ(service_->QueryTask(tasks.front().id)->status,
                   TaskStatus::PROCESSING);
         TaskCompleteRequest completion;
-        completion.id = tasks->front().id;
+        completion.id = tasks.front().id;
         completion.status = TaskStatus::CANCELED;
         ASSERT_TRUE(service_->MarkTaskToComplete(source.client_id, completion));
     }
@@ -6410,6 +6417,59 @@ TEST_F(MasterServiceTest, DrainJobSweepRunsWhileAnotherJobKeepsCompleting) {
         },
         std::chrono::milliseconds(8000), std::chrono::milliseconds(1));
     EXPECT_TRUE(other_job_started);
+}
+
+TEST_F(MasterServiceTest, DrainJobSweepIsNotDelayedBySlowCompletionRound) {
+    auto service_config =
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
+    auto service_ = std::make_unique<MasterService>(service_config);
+
+    const auto source = PrepareSimpleSegment(*service_, "segment_0",
+                                             0x300000000, kDefaultSegmentSize);
+    [[maybe_unused]] const auto other_source = PrepareSimpleSegment(
+        *service_, "segment_1", 0x400000000, kDefaultSegmentSize);
+    [[maybe_unused]] const auto target = PrepareSimpleSegment(
+        *service_, "segment_2", 0x500000000, kDefaultSegmentSize);
+    for (int i = 0; i < 2; ++i) {
+        PutObjectOnSegment(*service_, generate_uuid(), "segment_0");
+    }
+    PutObjectOnSegment(*service_, generate_uuid(), "segment_1");
+
+    CreateDrainJobRequest request;
+    request.segments = {"segment_0"};
+    request.target_segments = {"segment_2"};
+    request.max_concurrency = 1;
+    auto job_id = service_->CreateDrainJob(request);
+    ASSERT_TRUE(job_id.has_value());
+    WaitUntil(
+        [&] {
+            auto query = service_->QueryDrainJob(*job_id);
+            return query.has_value() && query->active_units == 1;
+        },
+        std::chrono::milliseconds(4000), std::chrono::milliseconds(1));
+    // A sweep just scheduled the first move; the next one is due 500 ms on.
+    const auto swept_at = std::chrono::steady_clock::now();
+
+    request.segments = {"segment_1"};
+    auto other_job_id = service_->CreateDrainJob(request);
+    ASSERT_TRUE(other_job_id.has_value());
+    {
+        auto job_lock =
+            MasterServiceTestPeer::LockDrainJobForTesting(*service_, *job_id);
+        ASSERT_TRUE(job_lock.owns_lock());
+        ASSERT_TRUE(ExecutePendingMoveTasks(*service_, source.client_id));
+        // The completion round waits on the job until just before the sweep.
+        std::this_thread::sleep_until(swept_at +
+                                      std::chrono::milliseconds(450));
+    }
+    WaitUntil(
+        [&] {
+            return service_->QueryDrainJob(*other_job_id)->status !=
+                   JobStatus::CREATED;
+        },
+        std::chrono::milliseconds(4000), std::chrono::milliseconds(1));
+    EXPECT_LT(std::chrono::steady_clock::now() - swept_at,
+              std::chrono::milliseconds(700));
 }
 
 TEST_F(MasterServiceTest, DrainJobWaitsBeforeRetryingFailedMove) {
