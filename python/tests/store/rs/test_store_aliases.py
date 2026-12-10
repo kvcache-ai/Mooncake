@@ -69,6 +69,22 @@ def test_host_allocator_passes_thp_option(
     ]
 
 
+@pytest.mark.parametrize("hugepage_size", ["512MB", " 512m ", "536870912", 536870912])
+def test_host_allocator_passes_512_mib_hugetlb_size(
+    store_module, monkeypatch: pytest.MonkeyPatch, hugepage_size
+) -> None:
+    calls = []
+    monkeypatch.setattr(
+        store_module._native,
+        "MooncakeHostMemAllocator",
+        lambda **kwargs: calls.append(kwargs),
+    )
+
+    store_module.MooncakeHostMemAllocator(True, hugepage_size)
+
+    assert calls[0]["hugepage_size"] == 512 * 1024 * 1024
+
+
 def test_setup_preserves_explicit_thp_disable(store_module, monkeypatch) -> None:
     monkeypatch.setenv("MC_STORE_MADV_HUGEPAGE", "1")
     store = store_module.MooncakeDistributedStore()

@@ -94,6 +94,9 @@ def _normalize_hugepage_size(value) -> int | None:
             "2m": 2 * 1024 * 1024,
             "2mb": 2 * 1024 * 1024,
             "2097152": 2 * 1024 * 1024,
+            "512m": 512 * 1024 * 1024,
+            "512mb": 512 * 1024 * 1024,
+            "536870912": 512 * 1024 * 1024,
             "1g": 1024 * 1024 * 1024,
             "1gb": 1024 * 1024 * 1024,
             "1073741824": 1024 * 1024 * 1024,
@@ -101,7 +104,7 @@ def _normalize_hugepage_size(value) -> int | None:
         if normalized in mapping:
             return mapping[normalized]
     raise ValueError(
-        f"unsupported hugepage size {value!r}; supported values are 2MB and 1GB"
+        f"unsupported hugepage size {value!r}; supported values are 2MB, 512MB and 1GB"
     )
 
 

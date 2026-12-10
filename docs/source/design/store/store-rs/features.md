@@ -255,7 +255,7 @@ Startup behavior for large local storage is explicit:
 - when a transport enables startup fanout, the runtime registers extra initial storage segments in parallel and publishes them only after the local registration phase completes
 - `classic_te` + RDMA pre-touches startup storage pages once total startup storage registration reaches `4 GiB`, reducing cold-page MR registration stalls on very large hosts
 
-Explicit HugeTLB allocations use the selected 2 MiB or 1 GiB pool.
+Explicit HugeTLB allocations use the selected 2 MiB, 512 MiB, or 1 GiB pool.
 `MC_STORE_MADV_HUGEPAGE=1` requests THP when HugeTLB is disabled. This
 applies `MADV_HUGEPAGE` to ordinary anonymous or memfd-backed mappings.
 Linux decides whether to promote them.

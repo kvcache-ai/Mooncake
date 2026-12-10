@@ -232,7 +232,7 @@ System-managed behavior:
 | `eviction_low_watermark_percent` | `80` | stop background eviction after usage falls to this percentage |
 | `eviction_poll_interval` | `100ms` | background storage-owner eviction polling interval; `0` disables the worker |
 | `hugepage_enabled` | `None` | override explicit HugeTLB allocation for local storage and scratch |
-| `hugepage_size_bytes` | `None` | HugeTLB page size, either 2 MiB or 1 GiB |
+| `hugepage_size_bytes` | `None` | HugeTLB page size, 2 MiB, 512 MiB, or 1 GiB |
 | `madv_hugepage` | `None` | override THP advice for ordinary local mappings |
 
 Validation rules:
@@ -241,7 +241,7 @@ Validation rules:
 - `location` must not be empty
 - `eviction_high_watermark_percent` must be in `1..=100`
 - `eviction_low_watermark_percent` must be lower than `eviction_high_watermark_percent`
-- HugeTLB page size must be 2 MiB or 1 GiB
+- HugeTLB page size must be 2 MiB, 512 MiB, or 1 GiB
 
 `storage_bytes` may be `0`. This is how scratch-only rw clients are configured when storage and inference are deployed as separate roles.
 
@@ -514,7 +514,7 @@ no arguments still renders help.
 | `--metrics-addr` | `MC_STORE_RS_METRICS_ADDR` | disabled | in-process metrics bind address |
 | `--client-server-address` | `MC_STORE_RS_CLIENT_SERVER_ADDRESS` | disabled | dummy compatibility gRPC server address |
 | `--use-hugepage` | `MC_STORE_USE_HUGEPAGE` | disabled | use reserved HugeTLB pages for local memory. The standalone client accepts `0`, `false`, `no`, or `off` to disable HugeTLB |
-| `--hugepage-size` | `MC_STORE_HUGEPAGE_SIZE` | `2MB` | select a HugeTLB page size of `2MB` or `1GB` |
+| `--hugepage-size` | `MC_STORE_HUGEPAGE_SIZE` | `2MB` | select a HugeTLB page size of `2MB`, `512MB`, or `1GB` |
 | `--madv-hugepage` | `MC_STORE_MADV_HUGEPAGE` | disabled | request THP advice for ordinary local storage and scratch mappings |
 | `--trace-filter` | `MC_STORE_RS_TRACE_FILTER` | tracing default | standalone tracing filter |
 | `--route-control` | `MC_STORE_RS_ROUTE_CONTROL` | `embedded_wrh` | route-control fallback; accepts `embedded_wrh` / `embedded-wrh` or `metadata_only` / `metadata-only` |
@@ -546,7 +546,7 @@ Important Python-only compatibility knobs:
 | `transport_backend` | choose `tent` or `classic_te` for the real transport runtime |
 | `transport_rpc_port` | fixed real data-plane TCP port for real-mode peers |
 | `use_hugepage` | request reserved HugeTLB pages for local store memory |
-| `hugepage_size` | select the HugeTLB pool size class, either `2MB` or `1GB` |
+| `hugepage_size` | select the HugeTLB pool size class, `2MB`, `512MB`, or `1GB` |
 | `madv_hugepage` | request THP advice for local storage and scratch; an explicit boolean overrides `MC_STORE_MADV_HUGEPAGE` |
 
 The config-dict path accepts the same compatibility knobs. For port pinning, both `transport_rpc_port` and `rpc_server_port` map to the real-mode backend data-plane port.
@@ -656,7 +656,7 @@ The client keeps membership refresh out of the steady-state request path.
 | Parameter | Meaning |
 |-----------|---------|
 | `use_hugepage` | request HugeTLB-backed shared memory |
-| `hugepage_size` | select the HugeTLB page size, either `2MB` or `1GB` |
+| `hugepage_size` | select the HugeTLB page size, `2MB`, `512MB`, or `1GB` |
 | `madv_hugepage` | request THP advice for ordinary shared memory; an explicit boolean overrides `MC_STORE_MADV_HUGEPAGE` |
 
 Set `MC_STORE_MADV_HUGEPAGE=1` in the allocating process to request THP for
@@ -741,7 +741,7 @@ The current repository uses these environment variables.
 | `MC_STORE_RS_BENCH_ITERS` | Rust e2e and local scripts | benchmark iteration count; default `64` |
 | `MC_STORE_RS_PRINT_METRICS` | Rust e2e | print the Prometheus text snapshot at the end of the run |
 | `MC_STORE_USE_HUGEPAGE` | local memory, standalone client, and Python shm allocator | request explicit HugeTLB. Leave unset for THP-only deployments |
-| `MC_STORE_HUGEPAGE_SIZE` | local memory and Python shm allocator | HugeTLB page size, either `2MB` or `1GB` |
+| `MC_STORE_HUGEPAGE_SIZE` | local memory and Python shm allocator | HugeTLB page size, `2MB`, `512MB`, or `1GB` |
 | `MC_STORE_MADV_HUGEPAGE` | local storage, scratch, and native Python shm allocator | request THP advice. Use `1`, `true`, `yes`, or `on` to enable, and `0`, `false`, `no`, or `off` to disable |
 | `MOONCAKE_STORE_RS_DIR` | local scripts and Python source runtime | explicit Store-RS source tree |
 | `MOONCAKE_ROOT_DIR` | local scripts and native shim builds | explicit Mooncake source tree |
