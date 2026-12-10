@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -443,6 +444,21 @@ class TransferEngineImpl {
         auto_discover_config_ = config;
     }
 
+    // See TransferEngine::setRdmaNotifyEnabled().
+    void setRdmaNotifyEnabled(bool enabled) {
+        if (multi_transports_) {
+            LOG(ERROR) << "setRdmaNotifyEnabled() must be called before "
+                          "init(); ignoring it";
+            return;
+        }
+        rdma_notify_enabled_ = enabled;
+    }
+
+    bool rdmaNotifyEnabled() const {
+        return rdma_notify_enabled_.value_or(
+            globalConfig().rdma_notify_enabled);
+    }
+
     // Optional transport hint carried by the protocol argument of init(). An
     // empty value keeps the config written by setAutoDiscover(), which Store
     // uses to pass the protocol of the client before calling init(). A hint
@@ -525,7 +541,6 @@ class TransferEngineImpl {
 
     std::shared_ptr<TransferMetadata> metadata_;
     std::string local_server_name_;
-    std::shared_ptr<MultiTransport> multi_transports_;
     std::shared_mutex mutex_;
     MemoryRegionMap local_memory_regions_;
     MemoryRegionMap registering_memory_regions_;
@@ -562,6 +577,8 @@ class TransferEngineImpl {
 
     // Discover topology and install transports automatically when enabled.
     AutoDiscoverConfig auto_discover_config_;
+    // Set by setRdmaNotifyEnabled(); unset follows MC_RDMA_NOTIFY_ENABLED.
+    std::optional<bool> rdma_notify_enabled_;
     std::vector<std::string> filter_;
     bool use_barex_ = false;
 
@@ -602,6 +619,9 @@ class TransferEngineImpl {
     void StartMetricsReportingThread();
     void StopMetricsReportingThread();
 #endif
+
+    // Join deferred cleanup before destroying state used by its callbacks.
+    std::unique_ptr<MultiTransport> multi_transports_;
 };
 }  // namespace mooncake
 

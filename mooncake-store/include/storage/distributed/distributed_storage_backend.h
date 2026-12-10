@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -118,7 +119,10 @@ class DistributedStorageBackend : public StorageBackendInterface {
     struct ShardFile {
         std::string path;
         int fd = -1;
-        std::mutex mutex;
+        // Acquire admission before the fd lock, then release it. A waiting
+        // writer/reopen stops new readers while existing readers drain.
+        std::mutex admission_mutex;
+        std::shared_mutex mutex;
     };
     struct DfsIoOp;
     struct ReadIdentity {
@@ -143,7 +147,8 @@ class DistributedStorageBackend : public StorageBackendInterface {
         std::function<void(size_t, const tl::expected<void, ErrorCode>&)>;
     std::vector<tl::expected<void, ErrorCode>> BatchReadOnce(
         const std::vector<DfsReadRequest>& requests,
-        const ReadCompletion& completed, bool allow_early_completion);
+        const ReadCompletion& completed, bool allow_early_completion,
+        std::span<const size_t> request_indices);
 
     tl::expected<ShardFile*, ErrorCode> GetOrOpenShard(
         const DistributedFSDescriptor& descriptor);
@@ -152,20 +157,21 @@ class DistributedStorageBackend : public StorageBackendInterface {
     tl::expected<int, ErrorCode> ValidateAndOpenShardFile(
         const std::string& file_path);
     // Reopens a shard's descriptor after an I/O failure. The caller must hold
-    // shard.mutex, which serializes all I/O on the shard, so no other thread
-    // can be using the old descriptor concurrently. On failure the descriptor
-    // is reset to -1 so a later GetOrOpenShard reinitializes it.
+    // shard.mutex exclusively, so no other thread can be using the old
+    // descriptor concurrently. On failure the descriptor is reset to -1 so a
+    // later GetOrOpenShard reinitializes it.
     tl::expected<void, ErrorCode> ReopenShardLocked(ShardFile& shard);
     tl::expected<int, ErrorCode> OpenBucket(
         const DistributedFSDescriptor& descriptor);
     bool UsesBucketAllocator() const;
-    // Preserve per-request bucket handles and shard I/O locking for adapters
-    // that do not opt in to batching.
+    // Scalar writes retain per-request bucket handles; non-batched shard I/O
+    // retains its locking and reopen behavior. Shard reads may share the fd
+    // lock only when the adapter explicitly supports concurrent ReadAt.
     tl::expected<void, ErrorCode> ExecuteSingleIo(DfsIoOp& op, bool write);
-    // Resolve fds for validated ops and submit them through SubmitBatchIo.
-    // Both write failures into results[op.index]. Shard fds come from the
-    // shard cache; bucket fds are opened per batch, at most
-    // kMaxOpenBucketsPerBatch at a time, and closed after their submission.
+    // Execute validated ops, writing failures into results[op.index]. Shard
+    // fds come from the cache. Native bucket batches open at most
+    // kMaxOpenBucketsPerBatch fds; scalar bucket reads share one fd per
+    // consecutive same-bucket run and finish each op before the next.
     void ExecuteShardBatchIo(
         std::vector<DfsIoOp>& ops,
         std::vector<tl::expected<void, ErrorCode>>& results, bool write);
@@ -187,10 +193,10 @@ class DistributedStorageBackend : public StorageBackendInterface {
     std::string root_dir_;
     // Create shard entries only from descriptors published by the master.
     // The cache lock protects lookup/insertion; each shard's mutex protects
-    // initialization (fd stays -1 until opening succeeds) and, for adapters
-    // without batching, positional I/O and reopen-on-failure. fd changes only
-    // under the shard mutex (open or ReopenShardLocked), so adapters that opt
-    // in to batching never reopen and can use the fd concurrently. Entries are
+    // initialization (fd stays -1 until opening succeeds), non-batched I/O,
+    // and reopen-on-failure. For non-batched I/O capable readers share the
+    // lock; writes and all fd changes are exclusive. Batch adapters never
+    // reopen and can use the fd concurrently. Entries are
     // never erased while the backend is running, so callers can retain a
     // ShardFile pointer after releasing the cache lock.
     std::mutex shard_files_mutex_;

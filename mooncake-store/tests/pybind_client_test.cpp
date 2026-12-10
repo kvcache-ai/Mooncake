@@ -7,6 +7,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fcntl.h>
@@ -144,6 +145,46 @@ TEST(ClientConfigTest, PrefetchDurationsStayWithinMillisecondRange) {
             EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
         }
         config.*field = 0;
+    }
+}
+
+TEST(ClientConfigTest, DictionaryPrefetchDurationsUseExactIntegerSeconds) {
+    constexpr int64_t max_seconds = std::numeric_limits<int64_t>::max() / 1000;
+    const std::pair<const char*, int64_t ClientConfig::*> fields[] = {
+        {CONFIG_KEY_SSD_PREFETCH_COOLDOWN_SEC,
+         &ClientConfig::ssd_prefetch_cooldown_sec},
+        {CONFIG_KEY_SSD_PREFETCH_DEDUP_TTL_SEC,
+         &ClientConfig::ssd_prefetch_dedup_ttl_sec},
+    };
+    for (const auto& [key, field] : fields) {
+        SCOPED_TRACE(key);
+        ConfigDict input = {{CONFIG_KEY_LOCAL_HOSTNAME, "localhost"},
+                            {CONFIG_KEY_METADATA_SERVER, "P2PHANDSHAKE"}};
+        for (const int64_t valid : {int64_t{0}, max_seconds - 1, max_seconds}) {
+            input[key] = " \t" + std::to_string(valid) + "\n";
+            const auto parsed = ParseClientConfig(input);
+            ASSERT_TRUE(parsed.has_value()) << valid;
+            EXPECT_EQ((*parsed).*field, valid);
+            EXPECT_TRUE(parsed->Validate().has_value()) << valid;
+        }
+        for (const int64_t invalid : {int64_t{-1}, max_seconds + 1,
+                                      std::numeric_limits<int64_t>::max()}) {
+            input[key] = std::to_string(invalid);
+            const auto parsed = ParseClientConfig(input);
+            ASSERT_TRUE(parsed.has_value()) << invalid;
+            EXPECT_EQ((*parsed).*field, invalid);
+            const auto result = parsed->Validate();
+            ASSERT_FALSE(result.has_value()) << invalid;
+            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+        }
+        for (const char* invalid :
+             {"", "10MB", "1.5", "1e20", "12oops", "9223372036854775808",
+              "-9223372036854775809", "18446744073709551616"}) {
+            input[key] = invalid;
+            const auto parsed = ParseClientConfig(input);
+            ASSERT_FALSE(parsed.has_value()) << invalid;
+            EXPECT_EQ(parsed.error(), ErrorCode::INVALID_PARAMS);
+        }
     }
 }
 
@@ -1183,6 +1224,39 @@ TEST_F(RealClientTest, AllocateAndMountSegmentAlignsAndUnmounts) {
     EXPECT_EQ(py_client_->unmountAndFreeSegment(segment_ids), 0);
 }
 
+TEST_F(RealClientTest, MountBufferSegmentLeavesTheBufferToItsOwner) {
+    StartMasterAndSetupClient();
+
+    const size_t size = 2 * facebook::cachelib::Slab::kSize;
+    void* buffer = std::aligned_alloc(facebook::cachelib::Slab::kSize, size);
+    ASSERT_NE(buffer, nullptr);
+    std::memset(buffer, 0x5a, size);
+
+    std::vector<std::string> segment_ids;
+    ASSERT_EQ(
+        py_client_->mountSegment(buffer, size, FLAGS_protocol, "", segment_ids),
+        0);
+    ASSERT_EQ(segment_ids.size(), 1u);
+
+    {
+        // The buffer belongs to the caller, so the freeing unmount rejects it,
+        // and so does a graceful unmount the caller could not wait for.
+        GLogMuter muter;
+        EXPECT_NE(py_client_->unmountAndFreeSegment(segment_ids), 0);
+        EXPECT_NE(py_client_->unmountSegment(segment_ids, 1), 0);
+    }
+    EXPECT_EQ(py_client_->unmountSegment(segment_ids), 0);
+    {
+        GLogMuter muter;
+        EXPECT_NE(py_client_->unmountSegment(segment_ids), 0);
+    }
+
+    // Still mapped and owned by the caller after the unmount.
+    EXPECT_EQ(static_cast<unsigned char*>(buffer)[size - 1], 0x5a);
+    std::memset(buffer, 0, size);
+    std::free(buffer);
+}
+
 TEST_F(RealClientTest, TcpSetupDoesNotSplitAtMaxMrSize) {
     const size_t slab_size = facebook::cachelib::Slab::kSize;
     ScopedMaxMrSize limit(2 * slab_size);
@@ -1224,15 +1298,25 @@ TEST_F(RealClientTest, DynamicMountApisBalanceLimitedSegments) {
               0);
     ASSERT_EQ(mounted_ids.size(), 2u);
 
+    void* buffer = std::aligned_alloc(slab_size, 6 * slab_size);
+    ASSERT_NE(buffer, nullptr);
+    std::vector<std::string> buffer_ids;
+    ASSERT_EQ(
+        py_client_->mountSegment(buffer, 6 * slab_size, "efa", "", buffer_ids),
+        0);
+    ASSERT_EQ(buffer_ids.size(), 2u);
+
     auto details = master_.service()->GetSegmentsDetailForAdmin();
     ASSERT_TRUE(details.has_value());
-    ASSERT_EQ(details->size(), 4u);
+    ASSERT_EQ(details->size(), 6u);
     for (const auto& detail : *details) {
         EXPECT_EQ(detail.size_bytes, 3 * slab_size);
     }
 
     EXPECT_EQ(py_client_->unmountAndFreeSegment(allocated_ids), 0);
     EXPECT_EQ(py_client_->unmountSegment(mounted_ids), 0);
+    EXPECT_EQ(py_client_->unmountSegment(buffer_ids), 0);
+    std::free(buffer);
     EXPECT_EQ(std::remove(path.c_str()), 0);
 }
 
@@ -1260,15 +1344,25 @@ TEST_F(RealClientTest, DynamicMountApisDoNotSplitRdma) {
               0);
     ASSERT_EQ(mounted_ids.size(), 1u);
 
+    void* buffer = std::aligned_alloc(slab_size, 6 * slab_size);
+    ASSERT_NE(buffer, nullptr);
+    std::vector<std::string> buffer_ids;
+    ASSERT_EQ(
+        py_client_->mountSegment(buffer, 6 * slab_size, "rdma", "", buffer_ids),
+        0);
+    ASSERT_EQ(buffer_ids.size(), 1u);
+
     auto details = master_.service()->GetSegmentsDetailForAdmin();
     ASSERT_TRUE(details.has_value());
-    ASSERT_EQ(details->size(), 2u);
+    ASSERT_EQ(details->size(), 3u);
     for (const auto& detail : *details) {
         EXPECT_EQ(detail.size_bytes, 6 * slab_size);
     }
 
     EXPECT_EQ(py_client_->unmountAndFreeSegment(allocated_ids), 0);
     EXPECT_EQ(py_client_->unmountSegment(mounted_ids), 0);
+    EXPECT_EQ(py_client_->unmountSegment(buffer_ids), 0);
+    std::free(buffer);
     EXPECT_EQ(std::remove(path.c_str()), 0);
 }
 
@@ -3443,23 +3537,6 @@ TEST_F(RealClientTest, EgmConfigCannotFallbackWithoutMnnvl) {
 }
 #endif
 
-TEST_F(RealClientTest,
-       ConfigDictGlobalSegmentSizeAboveMaxPassesSizeValidation) {
-    ConfigDict config = MakeConfigDict(
-        "localhost:17816", std::to_string(MAX_SEGMENT_SIZE + 1), "0");
-    config[CONFIG_KEY_PROTOCOL] = "tcp";
-    config[CONFIG_KEY_MASTER_SERVER_ADDR] = "127.0.0.1:1";
-
-    ::testing::internal::CaptureStderr();
-    auto result = py_client_->setup_internal(config);
-    const std::string logs = ::testing::internal::GetCapturedStderr();
-
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(logs.find("Invalid global_segment_size"), std::string::npos)
-        << "global_segment_size above MAX_SEGMENT_SIZE should be accepted as "
-           "total capacity by ConfigDict validation";
-}
-
 TEST_F(RealClientTest, ErrSetupWithInvalidConfigDictSize) {
     GLogMuter muter;
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
@@ -4393,6 +4470,27 @@ struct TeUnregisterHookGuard {
 };
 
 }  // namespace
+
+TEST_F(RealClientTest,
+       ConfigDictGlobalSegmentSizeAboveMaxPassesSizeValidation) {
+    ScopedEnvVar embedded_master("MOONCAKE_ENABLE_EMBEDDED_MASTER");
+    ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "hf3fs");
+    ScopedEnvVar offload_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "bucket_storage_backend");
+    NofFactoryGuard guard;
+    bool runtime_created = false;
+    RealClient::SetNofRuntimeFactoryForTesting([&]() -> NofRuntime {
+        runtime_created = true;
+        throw std::runtime_error("stop after config validation");
+    });
+    ConfigDict config = MakeConfigDict(
+        "localhost:17816", std::to_string(MAX_SEGMENT_SIZE + 1), "0");
+    config[CONFIG_KEY_PROTOCOL] = "tcp";
+    config[CONFIG_KEY_MASTER_SERVER_ADDR] = "127.0.0.1:1";
+
+    EXPECT_THROW(py_client_->setup_internal(config), std::runtime_error);
+    EXPECT_TRUE(runtime_created);
+}
 
 TEST_F(RealClientTest, InvalidSetupInputsRejectBeforeRuntimeCreation) {
     ScopedEnvVar embedded_master("MOONCAKE_ENABLE_EMBEDDED_MASTER");

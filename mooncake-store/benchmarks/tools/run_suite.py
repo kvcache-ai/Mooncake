@@ -38,7 +38,8 @@ def read_gate(path, returncode):
         return {}
     if not isinstance(gate, dict):
         return {}
-    if VERDICT_EXIT.get(gate.get("verdict")) != returncode:
+    verdict = gate.get("verdict")
+    if not isinstance(verdict, str) or VERDICT_EXIT.get(verdict) != returncode:
         return {}
     return gate
 

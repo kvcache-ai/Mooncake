@@ -10,7 +10,9 @@ and target boxes and execute the returned plan.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping, Sequence, cast
+from array import array
+from collections.abc import Sequence as SequenceABC
+from typing import Callable, Iterable, Mapping, Sequence, TypeVar, cast, overload
 
 from ..geometry import box_intersection
 from .types import PlacementFragment
@@ -282,7 +284,7 @@ class BoundTiledCOOReadPlan:
     allocate a record/target wrapper for every active run or retain old values.
     """
 
-    read_plan: TiledCOOReadPlan
+    read_plan: TiledCOOReadPlan | CompactTiledCOOReadPlan
     counts: tuple[int, ...]
     compact_entries: tuple[int, ...]
     payload_ranges: tuple[TiledCOOPayloadRange, ...]
@@ -310,6 +312,59 @@ class TiledCOOReadPlan:
     @property
     def empty(self) -> bool:
         return not self.tile_runs
+
+    def compact(self) -> CompactTiledCOOReadPlan:
+        """Retain only immutable execution geometry after building framework columns.
+
+        The result deliberately omits tile_runs and source/target objects. Build
+        any framework-specific columns from those runs before discarding this
+        plan. Binding still validates fresh inputs and retains no GPU addresses.
+        """
+        target_ids = tuple(
+            dict.fromkeys(
+                g.target_fragment_id for rows in self._dense_geometry for g in rows
+            )
+        )
+        target_indices = {value: index for index, value in enumerate(target_ids)}
+        dense_values: list[int] = []
+        starts = [0]
+        for rows in self._dense_geometry:
+            for g in rows:
+                dense_values.extend(
+                    (
+                        g.source_row_offset,
+                        g.row_count,
+                        g.source_row_elements,
+                        target_indices[g.target_fragment_id],
+                        g.target_row_offset,
+                        g.target_column_offset,
+                        g.source_column_offset,
+                        g.column_count,
+                    )
+                )
+            starts.append(len(dense_values) // 8)
+        return CompactTiledCOOReadPlan(
+            self.empty,
+            _PackedRows.build(self.offset_indices),
+            _PackedRows[TiledCOOIndexRange].build(
+                (
+                    v
+                    for r in self.offset_ranges
+                    for v in (r.source_index, r.count, r.destination_index)
+                ),
+                3,
+                TiledCOOIndexRange,
+            ),
+            _PackedRows.build(self.offset_gather_indices),
+            self.offset_buffer_elements,
+            _PackedRows.build(self.record_numels),
+            _CompactDenseGeometry(
+                _PackedRows.build(starts),
+                _PackedRows.build(dense_values, 8),
+                target_ids,
+            ),
+            _PackedRows.build((v for row in self._offset_positions for v in row), 2),
+        )
 
     def bind_dense(
         self, records: Sequence[int] | None, itemsize: int
@@ -430,6 +485,139 @@ class TiledCOOReadPlan:
             tuple(payload_ranges),
             compact_entry,
         )
+
+
+_Row = TypeVar("_Row")
+
+
+@dataclass(frozen=True)
+class _PackedRows(SequenceABC[_Row]):
+    """Read-only signed integer rows, with lossless arbitrary-int fallback."""
+
+    values: bytes | tuple[int, ...]
+    width: int = 1
+    factory: Callable[..., _Row] | None = None
+
+    @overload
+    @staticmethod
+    def build(values: Iterable[int]) -> _PackedRows[int]: ...
+
+    @overload
+    @staticmethod
+    def build(values: Iterable[int], width: int) -> _PackedRows[tuple[int, ...]]: ...
+
+    @overload
+    @staticmethod
+    def build(
+        values: Iterable[int], width: int, factory: Callable[..., _Row]
+    ) -> _PackedRows[_Row]: ...
+
+    @staticmethod
+    def build(
+        values: Iterable[int],
+        width: int = 1,
+        factory: Callable[..., _Row] | None = None,
+    ) -> _PackedRows[_Row] | _PackedRows[int] | _PackedRows[tuple[int, ...]]:
+        values = tuple(values)
+        try:
+            storage = array("q", values).tobytes()
+        except OverflowError:
+            storage = values
+        return _PackedRows(storage, width, factory)
+
+    def __len__(self) -> int:
+        count = (
+            len(self.values) // 8
+            if isinstance(self.values, bytes)
+            else len(self.values)
+        )
+        return count // self.width
+
+    @overload
+    def __getitem__(self, index: int) -> _Row: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[_Row, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> _Row | tuple[_Row, ...]:
+        if isinstance(index, slice):
+            return tuple(self[i] for i in range(*index.indices(len(self))))
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        values = (
+            memoryview(self.values).cast("q")
+            if isinstance(self.values, bytes)
+            else self.values
+        )
+        start = index * self.width
+        row = tuple(values[start : start + self.width])
+        return cast(
+            _Row,
+            (
+                self.factory(*row)
+                if self.factory
+                else row[0]
+                if self.width == 1
+                else row
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class _CompactDenseGeometry:
+    starts: _PackedRows[int]
+    rows: _PackedRows[tuple[int, ...]]
+    target_ids: tuple[str, ...]
+
+    def __len__(self) -> int:
+        return len(self.starts) - 1
+
+    def __getitem__(self, index: int) -> Iterable[_TiledCOODenseGeometry]:
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        return (
+            _TiledCOODenseGeometry(
+                row[0],
+                row[1],
+                row[2],
+                self.target_ids[row[3]],
+                row[4],
+                row[5],
+                row[6],
+                row[7],
+            )
+            for row in (
+                self.rows[i] for i in range(self.starts[index], self.starts[index + 1])
+            )
+        )
+
+
+@dataclass(frozen=True)
+class CompactTiledCOOReadPlan:
+    """Immutable execution-only geometry returned by TiledCOOReadPlan.compact.
+
+    Signed 64-bit tables use packed bytes. Tables containing larger Python
+    integers use tuples instead, preserving the original planner's precision.
+    """
+
+    empty: bool
+    offset_indices: _PackedRows[int]
+    offset_ranges: _PackedRows[TiledCOOIndexRange]
+    offset_gather_indices: _PackedRows[int]
+    offset_buffer_elements: int
+    record_numels: _PackedRows[int]
+    _dense_geometry: _CompactDenseGeometry
+    _offset_positions: _PackedRows[tuple[int, ...]]
+
+    def compact(self) -> CompactTiledCOOReadPlan:
+        return self
+
+    bind_dense = TiledCOOReadPlan.bind_dense
+    bind_offsets = TiledCOOReadPlan.bind_offsets
 
 
 def _dense_fragments_are_adjacent(

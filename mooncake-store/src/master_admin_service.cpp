@@ -639,7 +639,8 @@ void MasterAdminServer::HandleQueryKey(coro_http::coro_http_request& req,
                                        coro_http::coro_http_response& resp) {
     WithActiveService(resp, [&](auto service) {
         auto key = req.get_query_value("key");
-        auto get_result = service->GetReplicaList(std::string(key), "default");
+        auto get_result =
+            service->GetReplicaListForAdmin(std::string(key), "default");
         resp.add_header("Content-Type", "application/json; charset=utf-8");
         if (get_result) {
             std::string ss = "{\"success\":true,\"data\":[";
@@ -1411,6 +1412,67 @@ void MasterAdminServer::HandleSoftPin(coro_http::coro_http_request& req,
     });
 }
 
+struct HttpBatchRemoveRequest {
+    std::string tenant_id{"default"};
+    std::vector<std::string> keys;
+};
+YLT_REFL(HttpBatchRemoveRequest, tenant_id, keys);
+
+struct HttpBatchRemoveResult {
+    std::string key;
+    int32_t error_code{0};
+};
+YLT_REFL(HttpBatchRemoveResult, key, error_code);
+
+struct HttpBatchRemoveResponse {
+    std::vector<HttpBatchRemoveResult> results;
+};
+YLT_REFL(HttpBatchRemoveResponse, results);
+
+void MasterAdminServer::HandleBatchRemove(coro_http::coro_http_request& req,
+                                          coro_http::coro_http_response& resp) {
+    HttpBatchRemoveRequest request;
+    try {
+        const auto body = req.get_body();
+        auto cursor = body.begin();
+        auto end = body.end();
+        struct_json::from_json(request, cursor, end);
+        if (!std::all_of(cursor, end, [](char ch) {
+                return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+            })) {
+            WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                               ErrorCode::INVALID_PARAMS,
+                               "Unexpected content after JSON body");
+            return;
+        }
+    } catch (const std::exception& e) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           std::string("Invalid JSON body: ") + e.what());
+        return;
+    }
+    if (request.keys.empty() || request.keys.size() > 4096 ||
+        !TenantId(request.tenant_id).IsValid()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "Expected 1..4096 keys and a valid tenant_id");
+        return;
+    }
+    WithActiveService(resp, [&](auto service) {
+        const auto results = service->BatchRemove(request.keys, /*force=*/false,
+                                                  request.tenant_id);
+        HttpBatchRemoveResponse payload;
+        payload.results.reserve(results.size());
+        for (size_t i = 0; i < results.size(); ++i) {
+            payload.results.push_back(
+                {request.keys[i],
+                 static_cast<int32_t>(results[i] ? ErrorCode::OK
+                                                 : results[i].error())});
+        }
+        WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+    });
+}
+
 struct HttpRemoveAllResponse {
     bool success{true};
     long removed_count{0};
@@ -1565,6 +1627,11 @@ void MasterAdminServer::RegisterHandler() {
         "/batch_query_keys",
         [this](coro_http_request& req, coro_http_response& resp) {
             HandleBatchQueryKeys(req, resp);
+        });
+    http_server_.set_http_handler<POST>(
+        "/api/v1/batch_remove",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleBatchRemove(req, resp);
         });
     http_server_.set_http_handler<POST>(
         "/api/v1/remove_all",

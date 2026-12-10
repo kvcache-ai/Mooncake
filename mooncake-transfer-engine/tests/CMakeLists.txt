@@ -413,6 +413,19 @@ if(USE_CUDA AND NOT USE_HIP)
                                                      "WITH_NVIDIA_PEERMEM=0")
 endif()
 
+if(USE_CUDA
+   AND USE_INTRA_NVLINK
+   AND NOT USE_HIP)
+  add_executable(intranode_nvlink_local_registration_test
+                 ${WORKSPACE}/intranode_nvlink_local_registration_test.cpp)
+  target_compile_options(intranode_nvlink_local_registration_test
+                         PRIVATE -UNDEBUG)
+  target_link_libraries(intranode_nvlink_local_registration_test
+                        PRIVATE transfer_engine CUDA::cuda_driver CUDA::cudart)
+  add_test(NAME intranode_nvlink_local_registration_test
+           COMMAND intranode_nvlink_local_registration_test)
+endif()
+
 if(USE_MNNVL)
   add_executable(nvlink_transport_test ${WORKSPACE}/nvlink_transport_test.cpp)
   target_link_libraries(nvlink_transport_test PUBLIC transfer_engine gtest
@@ -456,6 +469,7 @@ if(USE_MNNVL)
         cuda_symbol
         cudaGetDevice
         cudaSetDevice
+        cudaPointerGetAttributes
         cudaEventCreateWithFlags
         cudaEventRecord
         cudaEventSynchronize
@@ -470,6 +484,27 @@ if(USE_MNNVL)
                COMMAND nvlink_submit_atomicity_test)
     endif()
   endif()
+endif()
+
+# IntraNode NVLink has its own build switch; do not tie this GPU-free regression
+# to classic NvlinkTransport's USE_MNNVL setting.
+if(USE_INTRA_NVLINK
+   AND USE_CUDA
+   AND NOT USE_HIP
+   AND UNIX
+   AND NOT APPLE
+   AND NOT BUILD_SHARED_LIBS)
+  add_executable(intranode_nvlink_remap_test
+                 ${WORKSPACE}/intranode_nvlink_remap_test.cpp)
+  target_link_libraries(intranode_nvlink_remap_test
+                        PUBLIC transfer_engine gtest gtest_main)
+  foreach(cuda_symbol cudaGetDevice cudaSetDevice cudaIpcOpenMemHandle
+                     cudaIpcCloseMemHandle)
+    target_link_options(intranode_nvlink_remap_test PRIVATE
+                        "-Wl,--wrap=${cuda_symbol}")
+  endforeach()
+  add_test(NAME intranode_nvlink_remap_test
+           COMMAND intranode_nvlink_remap_test)
 endif()
 
 if(USE_HIP)

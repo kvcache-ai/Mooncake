@@ -67,5 +67,5 @@ jobs:
           close-issue-message: >
             Closing due to 3 months of inactivity. If this is still relevant,
             please comment and we can reopen.
-          exempt-issue-labels: pinned,keep-open,security
+          exempt-issue-labels: pinned,keep-open,security,e2e-status
           operations-per-run: 100

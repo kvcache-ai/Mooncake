@@ -45,6 +45,17 @@
 namespace mooncake {
 
 namespace {
+struct RpcSocketGuard {
+    explicit RpcSocketGuard(int& fd) : fd(fd) {}
+    RpcSocketGuard(const RpcSocketGuard&) = delete;
+    RpcSocketGuard& operator=(const RpcSocketGuard&) = delete;
+
+    int& fd;
+    ~RpcSocketGuard() {
+        if (fd >= 0) close(fd);
+    }
+};
+
 bool overlapWithRegion(uintptr_t addr, uint64_t length, void* region_addr,
                        uint64_t region_length) {
     return overlap(reinterpret_cast<void*>(addr), length, region_addr,
@@ -116,6 +127,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                              const std::string& ip_or_host_name,
                              uint64_t rpc_port) {
     TransferMetadata::RpcMetaDesc desc;
+    RpcSocketGuard rpc_socket_guard{desc.sockfd};
     std::string rpc_binding_method;
 
     if (!setFilesLimit()) {
@@ -159,19 +171,6 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         desc.ip_or_host_name = host_name;
         desc.rpc_port = port;
         desc.sockfd = -1;
-#ifdef USE_BAREX
-        if (use_barex_) {
-            int tmp_fd = -1;
-            desc.barex_port = findAvailableTcpPort(tmp_fd, true);
-            if (desc.barex_port == 0) {
-                LOG(ERROR)
-                    << "Barex: No valid port found for local barex service.";
-                return -1;
-            }
-            close(tmp_fd);
-            tmp_fd = -1;
-        }
-#endif
         if (metadata_conn_string == P2PHANDSHAKE) {
             rpc_binding_method = "P2P handshake";
             desc.rpc_port = findAvailableTcpPort(desc.sockfd);
@@ -208,6 +207,23 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         }
     }
 
+#ifdef USE_BAREX
+    if (use_barex_) {
+        // Allocate Barex listener port across both legacy/P2P and default
+        // new RPC mapping paths. Running after desc.rpc_port reservation
+        // avoids colliding with desc.rpc_port whenever desc.sockfd is held.
+        int tmp_fd = -1;
+        desc.barex_port = findAvailableTcpPort(tmp_fd, true);
+        if (desc.barex_port == 0) {
+            if (tmp_fd >= 0) close(tmp_fd);
+            LOG(ERROR) << "Barex: No valid port found for local barex service.";
+            return -1;
+        }
+        if (tmp_fd >= 0) close(tmp_fd);
+        tmp_fd = -1;
+    }
+#endif
+
     LOG(INFO) << "Transfer Engine RPC using " << rpc_binding_method
               << ", listening on " << desc.ip_or_host_name << ":"
               << desc.rpc_port
@@ -220,7 +236,8 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 
     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
     multi_transports_ =
-        std::make_shared<MultiTransport>(metadata_, local_server_name_);
+        std::make_unique<MultiTransport>(metadata_, local_server_name_);
+    multi_transports_->setRdmaNotifyEnabled(rdma_notify_enabled_);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) return ret;
 
@@ -370,7 +387,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         }
 #elif defined(USE_MACA)
 
-        if (getenv("MC_MACA_HOST_TRANSPORT")) {
+        if (globalConfig().maca_host_transport) {
             if ((local_topology_->getHcaList().size() > 0 &&
                  !getenv("MC_FORCE_TCP")) ||
                 getenv("MC_FORCE_HCA")) {
@@ -561,8 +578,9 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 int TransferEngineImpl::freeEngine() {
     if (metadata_) {
         metadata_->removeRpcMetaEntry(local_server_name_);
-        metadata_.reset();
     }
+    multi_transports_.reset();
+    metadata_.reset();
     return 0;
 }
 
@@ -706,7 +724,7 @@ int TransferEngineImpl::sendNotifyByID(
 
 int TransferEngineImpl::sendNotifyByName(
     std::string remote_agent, TransferMetadata::NotifyDesc notify_msg) {
-    if (globalConfig().rdma_notify_enabled) {
+    if (rdmaNotifyEnabled()) {
         Transport* transport = getTransport("rdma_twosided");
         if (!transport) transport = getTransport("rdma");
         auto* rdma_twosided = dynamic_cast<RdmaTwoSidedTransport*>(transport);

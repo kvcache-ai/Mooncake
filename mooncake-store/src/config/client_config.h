@@ -148,12 +148,13 @@ inline bool GetBool(const ConfigDict& config, const std::string& key,
     return fallback;
 }
 
-inline std::optional<int> GetInt(const ConfigDict& config,
-                                 const std::string& key, int fallback) {
+template <typename Integer>
+inline std::optional<Integer> GetInt(const ConfigDict& config,
+                                     const std::string& key, Integer fallback) {
     const auto it = config.find(key);
     if (it == config.end()) return fallback;
     const auto parsed =
-        TryParseInteger<int>(it->second, {.trim_ascii_whitespace = true});
+        TryParseInteger<Integer>(it->second, {.trim_ascii_whitespace = true});
     if (!parsed) {
         LOG(ERROR) << "Invalid integer value for config key '" << key
                    << "': " << it->second;
@@ -190,18 +191,20 @@ inline tl::expected<ClientConfig, ErrorCode> ParseClientConfig(
         GetSize(input, CONFIG_KEY_LOCAL_BUFFER_SIZE, DEFAULT_LOCAL_BUFFER_SIZE);
     const auto http_port =
         GetInt(input, CONFIG_KEY_CLIENT_HTTP_PORT, DEFAULT_CLIENT_HTTP_PORT);
-    const auto cooldown = GetSize(input, CONFIG_KEY_SSD_PREFETCH_COOLDOWN_SEC,
-                                  DEFAULT_SSD_PREFETCH_COOLDOWN_SEC);
-    const auto dedup_ttl = GetSize(input, CONFIG_KEY_SSD_PREFETCH_DEDUP_TTL_SEC,
-                                   DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC);
+    const auto cooldown =
+        GetInt<int64_t>(input, CONFIG_KEY_SSD_PREFETCH_COOLDOWN_SEC,
+                        DEFAULT_SSD_PREFETCH_COOLDOWN_SEC);
+    const auto dedup_ttl =
+        GetInt<int64_t>(input, CONFIG_KEY_SSD_PREFETCH_DEDUP_TTL_SEC,
+                        DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC);
     if (!global_size || !local_size || !http_port || !cooldown || !dedup_ttl) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     config.global_segment_size = *global_size;
     config.local_buffer_size = *local_size;
     config.client_http_port = *http_port;
-    config.ssd_prefetch_cooldown_sec = static_cast<int64_t>(*cooldown);
-    config.ssd_prefetch_dedup_ttl_sec = static_cast<int64_t>(*dedup_ttl);
+    config.ssd_prefetch_cooldown_sec = *cooldown;
+    config.ssd_prefetch_dedup_ttl_sec = *dedup_ttl;
     const auto egm = ParseEgmStorePoolConfig(input, config.protocol,
                                              config.global_segment_size);
     if (!egm) return tl::unexpected(egm.error());
