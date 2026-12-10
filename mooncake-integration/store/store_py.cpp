@@ -26,6 +26,8 @@
 #include "real_client.h"
 #include "common.h"
 #include "types.h"
+#include "kv_cache_kind.h"
+#include "replica.h"
 #include "memory_alloc.h"
 #include "ssd_register_client.h"
 #include "device/accelerator_registry.h"
@@ -682,6 +684,28 @@ class MooncakeStorePyWrapper {
     py::dict mount_segment(const std::string &path, size_t size, size_t offset,
                            const std::string &protocol,
                            const std::string &location) {
+        return mount_with_real_client(
+            [&](RealClient &client, std::vector<std::string> &segment_ids) {
+                return client.mountSegment(path, offset, size, protocol,
+                                           location, segment_ids);
+            });
+    }
+
+    py::dict mount_buffer_segment(uintptr_t buffer_ptr, size_t size,
+                                  const std::string &protocol,
+                                  const std::string &location) {
+        return mount_with_real_client(
+            [&](RealClient &client, std::vector<std::string> &segment_ids) {
+                return client.mountSegment(reinterpret_cast<void *>(buffer_ptr),
+                                           size, protocol, location,
+                                           segment_ids);
+            });
+    }
+
+    // Runs a RealClient mount without the GIL and returns its
+    // {"ret", "segment_ids"} result.
+    template <typename Mount>
+    py::dict mount_with_real_client(Mount &&mount) {
         py::dict result;
         result["ret"] = -1;
         result["segment_ids"] = py::list();
@@ -695,15 +719,10 @@ class MooncakeStorePyWrapper {
         int ret;
         {
             py::gil_scoped_release release;
-            ret = real_client->mountSegment(path, offset, size, protocol,
-                                            location, segment_ids);
+            ret = mount(*real_client, segment_ids);
         }
         result["ret"] = ret;
-        py::list ids;
-        for (const auto &id : segment_ids) {
-            ids.append(id);
-        }
-        result["segment_ids"] = ids;
+        result["segment_ids"] = py::cast(segment_ids);
         return result;
     }
 
@@ -1289,25 +1308,6 @@ class MooncakeStorePyWrapper {
         return config.ForKeySubset(original_indices);
     }
 
-    ReplicateConfig MakeRepeatedIndexedConfig(
-        const ReplicateConfig &config,
-        const std::vector<size_t> &original_indices, int repeat_count) const {
-        if (!config.group_ids && !config.session_ids &&
-            !config.residency_affinity_ids &&
-            !config.per_key_preferred_hca_names) {
-            return config;
-        }
-        std::vector<size_t> shard_indices;
-        shard_indices.reserve(original_indices.size() *
-                              static_cast<size_t>(repeat_count));
-        for (size_t index : original_indices) {
-            for (int i = 0; i < repeat_count; ++i) {
-                shard_indices.push_back(index);
-            }
-        }
-        return config.ForKeySubset(shard_indices);
-    }
-
     std::vector<int> ValidateBatchKeyHints(const ReplicateConfig &config,
                                            size_t key_count,
                                            const char *operation_name) const {
@@ -1317,10 +1317,9 @@ class MooncakeStorePyWrapper {
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
         }
         if (!config.HasValidKeyHints(key_count)) {
-            LOG(ERROR)
-                << operation_name
-                << ": group, affinity and per-key HCA hint counts must match "
-                   "keys size";
+            LOG(ERROR) << operation_name
+                       << ": invalid per-key group, affinity, HCA or KV cache "
+                          "kind hints";
             return std::vector<int>(key_count,
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
         }
@@ -1331,14 +1330,18 @@ class MooncakeStorePyWrapper {
         const std::string &key, py::object tensor,
         const ReplicateConfig &config = ReplicateConfig{}, int tp_rank = 0,
         int tp_size = 1, int split_dim = 0) {
-        // Single-tensor TP keeps per-shard group/HCA hints. Session and
-        // residency affinity IDs describe the source tensor, not each shard.
-        if (!config.ValidSessionIds(1) ||
+        // Group and HCA hints are per shard. Session, residency affinity and
+        // KV cache kind describe the source tensor.
+        if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1) ||
             (config.residency_affinity_ids &&
              config.residency_affinity_ids->size() != 1))
             return to_py_ret(ErrorCode::INVALID_PARAMS);
         try {
             ReplicateConfig tp_config = config;
+            if (config.kv_cache_kinds) {
+                tp_config.kv_cache_kinds = std::vector<KVCacheKind>(
+                    tp_size, config.kv_cache_kinds->front());
+            }
             if (config.residency_affinity_ids) {
                 tp_config.residency_affinity_ids = std::vector<std::string>(
                     tp_size, config.residency_affinity_ids->front());
@@ -1517,7 +1520,7 @@ class MooncakeStorePyWrapper {
             if (all_chunk_keys.empty()) return final_results;
 
             ReplicateConfig chunk_config =
-                MakeRepeatedIndexedConfig(config, processed_indices, tp_size);
+                config.ForRepeatedKeySubset(processed_indices, tp_size);
             std::vector<int> chunk_results = batch_put_tensor_infos_impl(
                 all_chunk_keys, all_chunk_infos, chunk_config);
             if (chunk_results.size() != all_chunk_keys.size()) {
@@ -2558,6 +2561,17 @@ NB_MODULE(_store, m) {
         .value("GENERAL", ObjectDataType::GENERAL)
         .export_values();
 
+    py::enum_<KVCacheKind>(m, "KVCacheKind")
+        .value("UNSPECIFIED", KVCacheKind::UNSPECIFIED)
+        .value("FULL", KVCacheKind::FULL)
+        .value("SWA", KVCacheKind::SWA)
+        .value("DSA", KVCacheKind::DSA)
+        .value("INDEXER", KVCacheKind::INDEXER)
+        .value("MLA", KVCacheKind::MLA)
+        .value("MAMBA", KVCacheKind::MAMBA)
+        .value("LINEAR", KVCacheKind::LINEAR)
+        .export_values();
+
     py::enum_<SoftPinAction>(m, "SoftPinAction")
         .value("PRESERVE", SoftPinAction::PRESERVE)
         .value("ENABLE", SoftPinAction::ENABLE)
@@ -2577,6 +2591,8 @@ NB_MODULE(_store, m) {
         .def_rw("replica_num", &ReplicateConfig::replica_num)
         .def_rw("nof_replica_num", &ReplicateConfig::nof_replica_num)
         .def_rw("dfs_replica_num", &ReplicateConfig::dfs_replica_num)
+        .def_rw("shared_nvme_kv_replica_num",
+                &ReplicateConfig::shared_nvme_kv_replica_num)
         .def_rw("soft_pin_action", &ReplicateConfig::soft_pin_action)
         .def_rw("soft_pin_ttl_ms", &ReplicateConfig::soft_pin_ttl_ms)
         .def_rw("with_hard_pin", &ReplicateConfig::with_hard_pin)
@@ -2587,6 +2603,18 @@ NB_MODULE(_store, m) {
         .def_rw("prefer_alloc_in_same_node",
                 &ReplicateConfig::prefer_alloc_in_same_node)
         .def_rw("data_type", &ReplicateConfig::data_type)
+        .def_prop_rw(
+            "kv_cache_kinds",
+            [](const ReplicateConfig &config)
+                -> std::optional<std::vector<KVCacheKind>> {
+                if (!config.kv_cache_kinds) return std::nullopt;
+                return *config.kv_cache_kinds;
+            },
+            [](ReplicateConfig &config,
+               std::optional<std::vector<KVCacheKind>> kinds) {
+                config.kv_cache_kinds.reset();
+                if (kinds) config.kv_cache_kinds = std::move(*kinds);
+            })
         .def_rw("group_ids", &ReplicateConfig::group_ids)
         .def_prop_rw(
             "requester_self_id",
@@ -3093,6 +3121,11 @@ NB_MODULE(_store, m) {
         .def("mount_segment", &MooncakeStorePyWrapper::mount_segment,
              py::arg("path"), py::arg("size"), py::arg("offset") = 0,
              py::arg("protocol") = "tcp", py::arg("location") = "")
+        .def("mount_segment", &MooncakeStorePyWrapper::mount_buffer_segment,
+             py::arg("buffer_ptr"), py::arg("size"), py::arg("protocol"),
+             py::arg("location") = "",
+             "Mount a caller-owned buffer, such as device memory. Release it "
+             "with unmount_segment() before freeing it.")
         .def("unmount_segment", &MooncakeStorePyWrapper::unmount_segment,
              py::arg("segment_ids"), py::arg("grace_period_seconds") = 0)
         .def("allocate_and_mount_segment",

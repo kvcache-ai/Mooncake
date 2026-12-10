@@ -1,110 +1,203 @@
 name: E2E CI
 
 on:
-  workflow_dispatch: {}
+  schedule:
+    # 10:00, 14:00, and 19:00 Beijing Time (UTC+8); 00:00 is covered by nightly.yml.
+    - cron: '0 2 * * *'
+    - cron: '0 6 * * *'
+    - cron: '0 11 * * *'
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Targets: all (cuda,rocm,ascend,xpu), or subset of cuda, cuda-classic, cuda-tent, store-rs, rocm, ascend, xpu, xpu-model, hygon'
+        required: false
+        type: string
+        default: 'all'
+      pr_number:
+        description: 'Optional open PR number to test (leave empty to test main or pr_sha)'
+        required: false
+        type: string
+        default: ''
+      pr_sha:
+        description: 'Optional full 40-char commit SHA (verifies PR head when pr_number is set)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
+# Let an active scheduled hardware E2E run finish instead of letting the next
+# schedule tick kill it mid-run; at most one follow-up waits and skips in
+# prepare if the active run passed E2E Gate for the same SHA. Manual dispatches
+# use a unique workflow-level group so targeted/PR runs do not block behind a
+# scheduled run and enforce per-PR/target concurrency on the e2e job below.
 concurrency:
-  group: e2e-ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: >-
+    ${{ github.event_name == 'schedule' &&
+        format('e2e-ci-{0}', github.ref) ||
+        format('e2e-ci-dispatch-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
-  build-wheel-xpu:
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.label.name == 'run-e2e-ci'
+  prepare:
+    name: Prepare E2E run
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
     permissions:
+      checks: read
       contents: read
-    uses: ./.github/workflows/ci_xpu.yml
-    with:
-      checkout_ref: ${{ inputs.pr_sha || github.event.pull_request.head.sha || github.sha }}
+      pull-requests: read
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      is_full_main: ${{ steps.plan.outputs.is_full_main }}
+      checkout_sha: ${{ steps.plan.outputs.checkout_sha }}
+      pr_number: ${{ steps.plan.outputs.pr_number }}
+      targets: ${{ steps.plan.outputs.targets }}
+      cuda_classic: ${{ steps.plan.outputs.cuda_classic }}
+      cuda_tent: ${{ steps.plan.outputs.cuda_tent }}
+      store_rs: ${{ steps.plan.outputs.store_rs }}
+      rocm: ${{ steps.plan.outputs.rocm }}
+      ascend: ${{ steps.plan.outputs.ascend }}
+      xpu: ${{ steps.plan.outputs.xpu }}
+      xpu_model: ${{ steps.plan.outputs.xpu_model }}
+      hygon: ${{ steps.plan.outputs.hygon }}
+      concurrency_group: ${{ steps.plan.outputs.concurrency_group }}
+    steps:
+      - name: Checkout workflow control helper
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/workflow_control.js
+          sparse-checkout-cone-mode: false
 
-  xpu-integration-test:
-    needs: build-wheel-xpu
+      - name: Resolve E2E run plan
+        id: plan
+        uses: actions/github-script@v8
+        env:
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_PR_SHA: ${{ inputs.pr_sha }}
+        with:
+          script: |
+            await require('./scripts/ci/workflow_control.js').planDispatch(
+              { github, context, core },
+              {
+                targets: [
+                  'cuda_classic',
+                  'cuda_tent',
+                  'store_rs',
+                  'rocm',
+                  'ascend',
+                  'xpu',
+                  'xpu_model',
+                  'hygon',
+                ],
+                defaultTargets: ['cuda_classic', 'cuda_tent', 'rocm', 'ascend', 'xpu'],
+                aliases: {
+                  cuda: ['cuda_classic', 'cuda_tent'],
+                  classic: ['cuda_classic'],
+                  tent: ['cuda_tent'],
+                  hcu: ['hygon'],
+                },
+                labelGroups: {
+                  cuda: ['cuda_classic', 'cuda_tent'],
+                },
+                scheduleCheckName: 'E2E Gate',
+                scheduleGroup: 'e2e-ci-schedule',
+                dispatchPrefix: 'e2e-ci',
+                summaryHeading: 'E2E CI Dispatch',
+              }
+            );
+
+  e2e:
+    needs: prepare
+    if: needs.prepare.outputs.run == 'true'
     permissions:
       contents: read
       actions: read
-    uses: ./.github/workflows/integration-test-xpu.yml
+    concurrency:
+      group: ${{ needs.prepare.outputs.concurrency_group || format('e2e-ci-noop-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name != 'schedule' }}
+    uses: ./.github/workflows/_e2e.yml
     with:
-      checkout_sha: ${{ inputs.pr_sha || github.event.pull_request.head.sha || github.sha }}
-      source_sha: ${{ needs.build-wheel-xpu.outputs.source_sha }}
-      artifact_id: ${{ needs.build-wheel-xpu.outputs.artifact_id }}
-      artifact_digest: ${{ needs.build-wheel-xpu.outputs.artifact_digest }}
-      artifact_attempt: ${{ needs.build-wheel-xpu.outputs.artifact_attempt }}
+      checkout_sha: ${{ needs.prepare.outputs.checkout_sha }}
+      pr_number: ${{ needs.prepare.outputs.pr_number }}
+      cuda_classic: ${{ needs.prepare.outputs.cuda_classic == 'true' }}
+      cuda_tent: ${{ needs.prepare.outputs.cuda_tent == 'true' }}
+      store_rs: ${{ needs.prepare.outputs.store_rs == 'true' }}
+      rocm: ${{ needs.prepare.outputs.rocm == 'true' }}
+      ascend: ${{ needs.prepare.outputs.ascend == 'true' }}
+      xpu: ${{ needs.prepare.outputs.xpu == 'true' }}
+      xpu_model: ${{ needs.prepare.outputs.xpu_model == 'true' }}
+      hygon: ${{ needs.prepare.outputs.hygon == 'true' }}
+    secrets:
+      TONE_USER_NAME: ${{ secrets.TONE_USER_NAME }}
+      TONE_USER_TOKEN: ${{ secrets.TONE_USER_TOKEN }}
 
-  ascend-test:
-    if: &upstream-main >-
-      github.repository == 'kvcache-ai/Mooncake' &&
-      github.ref == 'refs/heads/main'
-    uses: ./.github/workflows/ci_ascend.yml
-    with:
-      checkout_ref: ${{ github.sha }}
-    secrets: inherit
-
-  build-wheel-rocm:
-    if: *upstream-main
-    uses: ./.github/workflows/ci_rocm.yml
-    with:
-      checkout_ref: ${{ github.sha }}
-
-  integration-test:
-    if: *upstream-main
-    uses: ./.github/workflows/integration-test.yml
-    with:
-      pr_sha: ${{ github.sha }}
-    secrets: inherit
-
-  rocm-integration-test:
-    if: *upstream-main
-    needs:
-      - build-wheel-rocm
-    uses: ./.github/workflows/integration-test-rocm.yml
-    with:
-      checkout_ref: ${{ github.sha }}
-    secrets: inherit
-
-  # Same wheel and test cases as integration-test, but the T-One containers
-  # activate the TENT runtime (MC_USE_TENT=1) instead of the classic engine.
-  # Runs in parallel so classic regression coverage is preserved while TENT
-  # is validated on its way to becoming the default runtime.
-  integration-test-tent:
-    if: *upstream-main
-    uses: ./.github/workflows/integration-test.yml
-    with:
-      pr_sha: ${{ github.sha }}
-      use-tent: true
-    secrets: inherit
-
+  # Top-level E2E Gate check run published only for full main E2E runs
+  # (scheduled runs and full-main manual dispatches) so scheduled deduplication
+  # is never satisfied by PR or partial-target runs.
   e2e-gate:
     name: E2E Gate
-    if: >
-      always() &&
+    if: >-
+      always() && !cancelled() &&
+      needs.prepare.outputs.is_full_main == 'true' &&
       github.repository == 'kvcache-ai/Mooncake' &&
       github.ref == 'refs/heads/main'
     needs:
-      - ascend-test
-      - build-wheel-rocm
-      - integration-test
-      - rocm-integration-test
-      - integration-test-tent
-      - build-wheel-xpu
-      - xpu-integration-test
+      - prepare
+      - e2e
     runs-on: ubuntu-latest
     steps:
       - name: Check E2E results
+        env:
+          CHECKOUT_SHA: ${{ needs.prepare.outputs.checkout_sha }}
+          E2E_RESULT: ${{ needs.e2e.result }}
         run: |
-          echo "SHA: ${{ github.sha }}"
-          failing=$(echo "$NEEDS_JSON" | jq -r '
-            to_entries[] |
-            select(.value.result != "success") |
-            "\(.key): \(.value.result)"')
-          if [ -n "$failing" ]; then
-            echo "::error::The following E2E jobs failed:"
-            echo "$failing"
+          set -euo pipefail
+          echo "SHA: ${CHECKOUT_SHA}"
+          echo "E2E result: ${E2E_RESULT}"
+          if [ "${E2E_RESULT}" != "success" ]; then
+            echo "::error::Reusable E2E workflow ended with '${E2E_RESULT}'."
             exit 1
           fi
           echo "All E2E checks passed."
+
+  report-status:
+    name: Report E2E status
+    if: >-
+      always() && !cancelled() &&
+      needs.prepare.outputs.is_full_main == 'true' &&
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main'
+    needs:
+      - prepare
+      - e2e
+      - e2e-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      # Check out only the trusted reporter script from the workflow revision.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/e2e_ci.py
+          sparse-checkout-cone-mode: false
+      - name: Update E2E status issue
         env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+          GATE_RESULT: ${{ needs.e2e-gate.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          TESTED_SHA: ${{ needs.prepare.outputs.checkout_sha }}
+          GIT_REF_NAME: ${{ github.ref_name }}
+        run: python3 scripts/ci/e2e_ci.py

@@ -4,6 +4,7 @@
 #include "conductor/kvevent/conductor_service.h"
 #include "conductor/kvevent/rpc_service.h"
 #include "http_body_limit.h"
+#include "integer_parser.h"
 
 #include <glog/logging.h>
 #include <msgpack.hpp>
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <limits>
 #include <optional>
+#include <regex>
 #include <set>
 #include <utility>
 
@@ -711,6 +713,41 @@ void PackServiceConfig(MsgpackPacker& packer,
     PackHashProfile(packer, svc.hash_profile);
 }
 
+// vLLM hashes tagged extra keys from 0.31.0rc3; rc1 and rc2 still hash the
+// bare salt. Orders the versions ParseVersion accepts as PEP 440 does.
+bool HashesTaggedExtraKeys(const EngineVersionInfo& version) {
+    constexpr std::array<uint32_t, 3> kRelease{0, 31, 0};
+    constexpr uint32_t kFirstRc = 3;
+    if (version.release != kRelease) return version.release > kRelease;
+    static const std::regex kSuffix(
+        R"(v?[0-9]+\.[0-9]+\.[0-9]+(?:(a|b|rc)([0-9]+))?(\.post[0-9]+)?)"
+        R"((\.dev[0-9]+)?(?:\+.*)?)");
+    std::smatch match;
+    if (!std::regex_match(version.effective_version, match, kSuffix)) {
+        return false;
+    }
+    const bool post = match[3].matched;
+    const bool dev = match[4].matched;
+    if (!match[1].matched) return post || !dev;  // 0.31.0.devN precedes rc1
+    if (match[1] != "rc") return false;
+    const auto rc = TryParseInteger<uint32_t>(match[2].str());
+    // A post release follows its rc; a dev release precedes it.
+    return !rc || *rc > kFirstRc || (*rc == kFirstRc && (post || !dev));
+}
+
+// A fallback version is not evidence of the engine's format, so the
+// context's format applies instead.
+std::optional<prefixindex::VllmExtraKeyFormat> ExtraKeyFormatFor(
+    const common::ServiceConfig& svc, const EngineVersionInfo* version) {
+    if (svc.publisher_kind != common::PublisherKind::kVllm || !version ||
+        version->source != EngineVersionSource::kDetected) {
+        return std::nullopt;
+    }
+    return HashesTaggedExtraKeys(*version)
+               ? prefixindex::VllmExtraKeyFormat::kTagged
+               : prefixindex::VllmExtraKeyFormat::kUntagged;
+}
+
 }  // namespace
 
 std::string MakeServiceKey(const std::string& instance_id,
@@ -734,7 +771,24 @@ bool EventManager::IsStopped() {
     return stopped_;
 }
 
-void EventManager::Start() {
+std::optional<EngineVersionInfo> EventManager::GetEngineVersion(
+    const std::string& instance_id, const std::string& tenant_id, int dp_rank) {
+    const auto key = MakeServiceKey(
+        instance_id, tenant_id.empty() ? "default" : tenant_id, dp_rank);
+    std::shared_lock lock(mu_);
+    const auto service = active_configs_.find(key);
+    if (stopped_ || service == active_configs_.end() ||
+        unregistering_.contains(key) || cleanup_quarantined_.contains(key)) {
+        return std::nullopt;
+    }
+    if (const auto version = engine_versions_.find(key);
+        version != engine_versions_.end()) {
+        return version->second;
+    }
+    return DefaultEngineVersion(service->second.publisher_kind);
+}
+
+void EventManager::Start(const EngineVersionSnapshot& versions) {
     LOG(INFO) << "Starting KV Event Manager...";
 
     std::vector<common::ServiceConfig> services_snapshot;
@@ -747,10 +801,17 @@ void EventManager::Start() {
     // Release the lock between services so HTTP work can make progress.
     size_t failure_count = 0;
     for (const auto& svc : services_snapshot) {
+        const auto version =
+            versions.empty()
+                ? versions.end()
+                : versions.find({MakeServiceKey(svc.instance_id, svc.tenant_id,
+                                                svc.dp_rank),
+                                 svc.endpoint, svc.publisher_kind});
         std::pair<bool, std::string> result;
         {
             std::unique_lock lock(mu_);
-            result = SubscribeToService(svc);
+            result = SubscribeToService(
+                svc, version == versions.end() ? nullptr : &version->second);
         }
         if (!result.second.empty()) {
             LOG(ERROR) << "Failed to initiate subscription service_type="
@@ -866,7 +927,7 @@ void EventManager::RefreshMooncakeDeployments(
 }
 
 std::pair<bool, std::string> EventManager::SubscribeToService(
-    const common::ServiceConfig& svc) {
+    const common::ServiceConfig& svc, const EngineVersionInfo* version) {
     // The caller holds mu_ exclusively, so read stopped_ directly rather
     // than recursively acquiring the non-recursive shared mutex via
     // IsStopped().
@@ -889,6 +950,7 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     if (auto existing = active_configs_.find(svc_key);
         existing != active_configs_.end()) {
         if (existing->second == svc) {
+            if (version) engine_versions_.try_emplace(svc_key, *version);
             return {false, ""};
         }
         return {false, "conflicting registration for service key: " + svc_key};
@@ -946,6 +1008,7 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     if (svc.publisher_kind == common::PublisherKind::kVllm ||
         svc.publisher_kind == common::PublisherKind::kSglang) {
         auto registration = RegistrationFromService(svc);
+        registration.extra_key_format = ExtraKeyFormatFor(svc, version);
         registration.layout = layout.layout;
         registration.readable_domains = layout.readable_domains;
         const auto registration_result = indexer_.Register(registration);
@@ -988,6 +1051,7 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     subscribers_[svc_key] = client;
     handlers_[svc_key] = handler;
     active_configs_[svc_key] = svc;
+    if (version) engine_versions_.try_emplace(svc_key, *version);
     active_endpoints_[svc.endpoint] = svc_key;
 
     LOG(INFO) << "Successfully subscribed to service publisher_kind="
@@ -1061,6 +1125,7 @@ std::pair<bool, std::string> EventManager::UnsubscribeFromService(
         subscribers_.erase(svc_key);
         handlers_.erase(svc_key);
         active_configs_.erase(svc_key);
+        engine_versions_.erase(svc_key);
         if (auto endpoint = active_endpoints_.find(service.endpoint);
             endpoint != active_endpoints_.end() &&
             endpoint->second == svc_key) {

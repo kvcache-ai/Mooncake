@@ -19,6 +19,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -51,6 +52,7 @@
 #include "config/hugepage_config.h"
 #include "integer_parser.h"
 #include "mutex.h"
+#include "rpc_helper.h"
 #include "types.h"
 #include "common/network.h"
 #include "common/result.h"
@@ -1496,8 +1498,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 return tl::unexpected(ErrorCode::INVALID_PARAMS);
             }
             const size_t mount_size =
-                egm_config.enabled || !split_limit.has_value() ? mapped_size
-                                                               : segment_size;
+                egm_config.enabled || !split_limit.has_value()
+                    ? mapped_size
+                    : std::min(mapped_size, segment_size);
             current_glbseg_size += mount_size;
             LOG(INFO) << "Mounting segment: " << mount_size << " bytes, "
                       << current_glbseg_size << " of " << total_glbseg_size;
@@ -1605,11 +1608,20 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
         LOG(INFO) << "Starting IPC server at " << ipc_socket_path_;
     }
+    InitColdWrites();
     if (enable_ssd_offload && start_offload_rpc_server) {
         // Start RPC server for offload operations (batch_get / release_buffer).
         // Use port 0 to let the OS auto-allocate an available port.
         offload_rpc_server_ =
             std::make_unique<coro_rpc::coro_rpc_server>(1, 0, "0.0.0.0");
+        offload_rpc_server_->register_handler<&RealClient::cold_write_begin>(
+            this);
+        offload_rpc_server_->register_handler<&RealClient::cold_write_chunk>(
+            this);
+        offload_rpc_server_->register_handler<&RealClient::cold_write_finish>(
+            this);
+        offload_rpc_server_->register_handler<&RealClient::cold_write_cancel>(
+            this);
         offload_rpc_server_
             ->register_handler<&RealClient::batch_get_offload_object>(this);
         offload_rpc_server_
@@ -1681,6 +1693,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             });
     }
     client_requester_ = std::make_shared<ClientRequester>();
+    client_->SetColdWriteHandler([this](const auto &key, const auto &replica,
+                                        const auto &slices, auto checksum) {
+        return WriteColdObject(key, replica, slices, checksum);
+    });
     if (enable_ssd_prefetch_) {
         // Prefetch needs the master-facing client for metadata and task
         // registration; local promotion additionally needs file_storage_.
@@ -1966,14 +1982,16 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         prefetcher_->Shutdown();
     }
 
-    stop_ipc_server();
-    stop_dummy_client_monitor();
-    stop_http_server();
-
+    if (client_) client_->SetColdWriteHandler({});
+    StopColdWrites();
     if (offload_rpc_server_) {
         offload_rpc_server_->stop();
         offload_rpc_server_.reset();
     }
+    stop_ipc_server();
+    stop_dummy_client_monitor();
+    stop_http_server();
+
     std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     {
         std::lock_guard<std::mutex> heartbeat_lock(dummy_heartbeat_mutex_);
@@ -2416,6 +2434,13 @@ int RealClient::unmountSegment(const std::vector<std::string> &segment_ids,
                 if (first_error == 0) first_error = -1;
                 continue;
             }
+            if (grace_period_ms != 0 && it->second.caller_owned) {
+                LOG(ERROR) << "caller-owned segment " << segment_id
+                           << " cannot be unmounted with a grace period: its "
+                              "owner may free it while it is still read";
+                if (first_error == 0) first_error = -1;
+                continue;
+            }
 
             to_unmount.push_back({segment_id, id});
         }
@@ -2458,6 +2483,58 @@ int RealClient::unmountSegment(const std::vector<std::string> &segment_ids,
     }
 
     return first_error;
+}
+
+int RealClient::mountSegment(void *buffer, size_t size,
+                             const std::string &protocol,
+                             const std::string &location,
+                             std::vector<std::string> &out_segment_ids) {
+    if (!client_) {
+        LOG(ERROR) << "Client not initialized";
+        return -1;
+    }
+    if (!buffer || size == 0) {
+        LOG(ERROR) << "invalid buffer " << buffer << " of size " << size;
+        return -1;
+    }
+
+    const auto split_limit = GetTransportRegistrationLimit(protocol);
+    std::vector<std::string> mounted_ids;
+    size_t offset = 0;
+    while (offset < size) {
+        const size_t chunk_size = GetNextSegmentSize(
+            size - offset, split_limit, facebook::cachelib::Slab::kSize);
+        if (chunk_size == 0) break;
+        auto result =
+            client_->MountSegmentAndGetId(static_cast<char *>(buffer) + offset,
+                                          chunk_size, protocol, location);
+        if (!result.has_value()) {
+            LOG(ERROR) << "MountSegmentAndGetId failed for buffer " << buffer
+                       << " at offset " << offset << ": "
+                       << toString(result.error());
+            break;
+        }
+        mounted_ids.push_back(UuidToString(result.value()));
+        offset += chunk_size;
+    }
+
+    if (offset < size) {
+        for (const auto &segment_id : mounted_ids) {
+            UUID id;
+            if (StringToUuid(segment_id, id)) client_->UnmountSegmentById(id);
+        }
+        out_segment_ids.clear();
+        return -1;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mounted_segment_records_mutex_);
+        for (const auto &segment_id : mounted_ids) {
+            mounted_segment_records_[segment_id].caller_owned = true;
+        }
+    }
+    out_segment_ids = std::move(mounted_ids);
+    return 0;
 }
 
 int RealClient::allocateAndMountSegment(
@@ -2759,6 +2836,15 @@ tl::expected<void, ErrorCode> RealClient::put_internal(
         LOG(ERROR) << "Client buffer allocator is not provided";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+    if (config.data_type == ObjectDataType::WEIGHT) {
+        auto slices = split_into_slices(const_cast<char *>(value.data()),
+                                        value.size_bytes());
+        std::vector<BufferHandle> staging_handles;
+        return client_->Put(key, slices, config, [&](const auto &raw_slices) {
+            return StageWriteSlices(client_buffer_allocator, raw_slices,
+                                    staging_handles);
+        });
+    }
     auto alloc_result = client_buffer_allocator->allocate(value.size_bytes());
     if (!alloc_result) {
         LOG(ERROR) << "Failed to allocate buffer for put operation, key: "
@@ -2838,6 +2924,21 @@ tl::expected<void, ErrorCode> RealClient::put_batch_internal(
     if (!client_buffer_allocator) {
         LOG(ERROR) << "Client buffer allocator is not provided";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (config.data_type == ObjectDataType::WEIGHT) {
+        std::vector<std::vector<Slice>> raw_slices;
+        for (const auto &value : values)
+            raw_slices.push_back(split_into_slices(
+                const_cast<char *>(value.data()), value.size_bytes()));
+        std::vector<BufferHandle> staging_handles;
+        auto results = client_->BatchPut(
+            keys, raw_slices, config, [&](const auto &slices) {
+                return StageWriteSlices(client_buffer_allocator, slices,
+                                        staging_handles);
+            });
+        for (const auto &result : results)
+            if (!result) return tl::make_unexpected(result.error());
+        return {};
     }
     std::vector<BufferHandle> buffer_handles;
     std::unordered_map<std::string, std::vector<Slice>> batched_slices;
@@ -4537,6 +4638,7 @@ RealClient::batch_get_buffer_internal(
                 << "file I/O cannot write to GPU memory — read will fail. "
                 << "Ensure client_buffer_allocator_ returns host memory.";
         }
+
         valid_ops.emplace_back(KeyOp{
             .original_index = i,
             .key = key,
@@ -5159,7 +5261,8 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         auto runtime_accelerator =
             device::GetAcceleratorRegistry().RuntimeAccelerators();
         void *dst = static_cast<char *>(buffer) + dst_offset;
-        if (runtime_accelerator.FindDeviceForPointer(dst) &&
+        if (!replica.is_shared_kv_replica() &&
+            runtime_accelerator.FindDeviceForPointer(dst) &&
             ((!client_->CanUseLocalMemcpy(replica) &&
               !can_use_direct_memory_read(replica, dst, total_size)) ||
              client_->IsHotCacheEnabled())) {
@@ -8340,9 +8443,8 @@ std::vector<int> RealClient::batch_put_session_start(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     }
 
-    // Ranged session writes never reach DFS and session end finalizes MEMORY
-    // only, so a DFS reservation would stay PROCESSING until the put-start
-    // discard timeout while the object looks complete.
+    // DFS has no ranged-session write/finalize path. A DFS reservation would
+    // stay PROCESSING until put-start discard while the object looks complete.
     if (config.dfs_replica_num > 0) {
         LOG(ERROR) << "batch_put_session_start rejects DFS configs: "
                    << "session path never writes DFS "
@@ -8350,6 +8452,12 @@ std::vector<int> RealClient::batch_put_session_start(
                    << ", replica_num=" << config.replica_num << ")";
         return std::vector<int>(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
+    }
+
+    // Session writes do not yet assemble and store shared KV values.
+    if (config.shared_nvme_kv_replica_num > 0) {
+        return std::vector<int>(
+            keys.size(), static_cast<int>(toInt(ErrorCode::NOT_SUPPORTED)));
     }
 
     const auto write_mode = DetermineReplicaWriteMode(config);
@@ -8392,7 +8500,6 @@ std::vector<int> RealClient::batch_put_session_start(
         client_->StartBatchPutForSizes(start_keys, start_sizes, start_config);
     std::vector<std::string> keys_to_revoke;
     {
-        std::lock_guard<std::mutex> lock(session_mutex_);
         for (size_t j = 0; j < start_keys.size(); ++j) {
             const size_t i = start_indices[j];
             if (!start_responses[j]) {
@@ -8408,18 +8515,59 @@ std::vector<int> RealClient::batch_put_session_start(
                     break;
                 }
             }
+            std::optional<ColdWriteRequest> cold_request;
+            if (!has_memory_replica) {
+                if (replicas.size() == 1 &&
+                    replicas.front().is_local_disk_replica()) {
+                    const auto &replica = replicas.front();
+                    const auto &disk = replica.get_local_disk_descriptor();
+                    const auto now =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+                    cold_request = ColdWriteRequest{client_->getClientId(),
+                                                    disk.client_id,
+                                                    replica.id,
+                                                    client_->tenant_id(),
+                                                    keys[i],
+                                                    disk.object_size,
+                                                    now + 300000,
+                                                    std::nullopt,
+                                                    true};
+                    auto begin = client_requester_->cold_write_begin(
+                        disk.transport_endpoint, *cold_request);
+                    if (!begin) {
+                        results[i] = toInt(begin.error());
+                        keys_to_revoke.push_back(keys[i]);
+                        std::lock_guard lock(session_mutex_);
+                        put_sessions_[keys[i]] = PutSessionEntry{
+                            .replicas = std::move(replicas),
+                            .object_size = static_cast<uint64_t>(sizes[i]),
+                            .write_mode = write_mode,
+                            .writable = false,
+                        };
+                        continue;
+                    }
+                } else {
+                    keys_to_revoke.push_back(keys[i]);
+                    results[i] = toInt(ErrorCode::INVALID_REPLICA);
+                    std::lock_guard lock(session_mutex_);
+                    put_sessions_[keys[i]] = PutSessionEntry{
+                        .replicas = std::move(replicas),
+                        .object_size = static_cast<uint64_t>(sizes[i]),
+                        .write_mode = write_mode,
+                        .writable = false,
+                    };
+                    continue;
+                }
+            }
+            std::lock_guard<std::mutex> lock(session_mutex_);
             put_sessions_[keys[i]] = PutSessionEntry{
                 .replicas = std::move(replicas),
                 .object_size = static_cast<uint64_t>(sizes[i]),
                 .write_mode = write_mode,
-                .writable = has_memory_replica,
+                .cold_request = std::move(cold_request),
             };
-            if (!has_memory_replica) {
-                keys_to_revoke.push_back(keys[i]);
-                results[i] =
-                    static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
-                continue;
-            }
         }
     }
     if (!keys_to_revoke.empty()) {
@@ -8454,6 +8602,7 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
     }
 
     std::vector<std::vector<Replica::Descriptor>> replicas_per_entry;
+    std::vector<std::optional<ColdWriteRequest>> cold_requests;
     std::vector<std::vector<Slice>> slices;
     std::vector<std::vector<uint64_t>> dst_offsets;
     std::vector<size_t> idx_map;
@@ -8494,6 +8643,7 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
             ++it->second.inflight_transfers;
             inflight_keys.push_back(keys[i]);
             replicas_per_entry.push_back(it->second.replicas);
+            cold_requests.push_back(it->second.cold_request);
             slices.push_back(std::move(entry_slices));
             dst_offsets.push_back(std::move(entry_offsets));
             idx_map.push_back(i);
@@ -8525,11 +8675,51 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
         }
     } inflight_guard{this, std::move(inflight_keys)};
 
-    auto transfer = client_->BatchTransferWriteRanges(replicas_per_entry,
-                                                      slices, dst_offsets);
-    for (size_t k = 0; k < transfer.size(); ++k) {
-        results[idx_map[k]] = std::move(transfer[k]);
+    std::vector<std::vector<Replica::Descriptor>> hot_replicas;
+    std::vector<std::vector<Slice>> hot_slices;
+    std::vector<std::vector<uint64_t>> hot_offsets;
+    std::vector<size_t> hot_indices;
+    std::vector<size_t> cold_indices;
+    for (size_t i = 0; i < cold_requests.size(); ++i) {
+        if (cold_requests[i]) {
+            cold_indices.push_back(i);
+        } else {
+            hot_replicas.push_back(std::move(replicas_per_entry[i]));
+            hot_slices.push_back(std::move(slices[i]));
+            hot_offsets.push_back(std::move(dst_offsets[i]));
+            hot_indices.push_back(idx_map[i]);
+        }
     }
+    auto transfer_cold = [&] {
+        for (const auto i : cold_indices) {
+            const auto &disk =
+                replicas_per_entry[i].front().get_local_disk_descriptor();
+            auto result =
+                TransferColdRanges(*cold_requests[i], disk.transport_endpoint,
+                                   slices[i], dst_offsets[i]);
+            if (!result)
+                results[idx_map[i]] = tl::unexpected(result.error());
+            else {
+                int64_t bytes = 0;
+                for (const auto &slice : slices[i]) bytes += slice.size;
+                results[idx_map[i]] = bytes;
+            }
+        }
+    };
+    // Only MIXED batches need another task. Its future drains before the
+    // session inflight guard can release either arm's buffers or reservation.
+    std::future<void> cold_transfer;
+    if (!cold_indices.empty() && !hot_indices.empty())
+        cold_transfer = std::async(std::launch::async, transfer_cold);
+    else
+        transfer_cold();
+    if (!hot_indices.empty()) {
+        auto transfer = client_->BatchTransferWriteRanges(
+            hot_replicas, hot_slices, hot_offsets);
+        for (size_t i = 0; i < transfer.size(); ++i)
+            results[hot_indices[i]] = std::move(transfer[i]);
+    }
+    if (cold_transfer.valid()) cold_transfer.get();
     return ToPyResults(results);
 }
 
@@ -8625,6 +8815,13 @@ std::vector<int> RealClient::batch_put_session_end(
     std::vector<std::string> end_keys;
     std::vector<size_t> end_indices;
     std::vector<char> has_nof;
+    struct ColdEnd {
+        std::string key;
+        std::string endpoint;
+        ColdWriteRequest request;
+        size_t index;
+    };
+    std::vector<ColdEnd> cold_ends;
     {
         std::unique_lock<std::mutex> lock(session_mutex_);
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -8632,6 +8829,14 @@ std::vector<int> RealClient::batch_put_session_end(
                 continue;
             }
             const auto &session = put_sessions_.at(keys[i]);
+            if (session.cold_request) {
+                cold_ends.push_back({keys[i],
+                                     session.replicas.front()
+                                         .get_local_disk_descriptor()
+                                         .transport_endpoint,
+                                     *session.cold_request, i});
+                continue;
+            }
             bool nof = false;
             for (const auto &replica : session.replicas) {
                 if (replica.is_nof_replica()) {
@@ -8651,6 +8856,21 @@ std::vector<int> RealClient::batch_put_session_end(
             end_keys.push_back(keys[i]);
             end_indices.push_back(i);
             has_nof.push_back(static_cast<char>(nof));
+        }
+    }
+    for (const auto &cold : cold_ends) {
+        auto result =
+            client_requester_->cold_write_finish(cold.endpoint, cold.request);
+        std::lock_guard lock(session_mutex_);
+        if (result) {
+            put_sessions_.erase(cold.key);
+            results[cold.index] = {};
+        } else {
+            results[cold.index] = tl::unexpected(result.error());
+            if (result.error() == ErrorCode::INVALID_WRITE) {
+                auto found = put_sessions_.find(cold.key);
+                if (found != put_sessions_.end()) found->second.writable = true;
+            }
         }
     }
     if (end_keys.empty()) {
@@ -8753,18 +8973,59 @@ void RealClient::revoke_put_sessions(
         return;
     }
 
-    if (client_->GetHotCache()) {
+    std::vector<std::string> safe_keys;
+    std::vector<size_t> safe_indices;
+    std::vector<size_t> cold_indices;
+    for (size_t j = 0; j < revoke_keys.size(); ++j) {
+        std::optional<ColdWriteRequest> request;
+        std::string endpoint;
+        {
+            std::lock_guard lock(session_mutex_);
+            auto found = put_sessions_.find(revoke_keys[j]);
+            if (found != put_sessions_.end() && found->second.cold_request) {
+                request = found->second.cold_request;
+                endpoint = found->second.replicas.front()
+                               .get_local_disk_descriptor()
+                               .transport_endpoint;
+            }
+        }
+        if (request) {
+            auto cancelled =
+                client_requester_->cold_write_cancel(endpoint, *request);
+            if (!cancelled) {
+                results[revoke_indices[j]] = tl::unexpected(cancelled.error());
+                continue;
+            }
+        }
+        if (request) cold_indices.push_back(safe_keys.size());
+        safe_keys.push_back(revoke_keys[j]);
+        safe_indices.push_back(revoke_indices[j]);
+    }
+    revoke_keys = std::move(safe_keys);
+    revoke_indices = std::move(safe_indices);
+    if (revoke_keys.empty()) return;
+    if (client_->GetHotCache() && !revoke_keys.empty()) {
         client_->GetHotCache()->RemoveHotKeys(revoke_keys);
     }
-    auto revoke_responses =
-        client_->BatchPutRevoke(revoke_keys, ReplicaType::ALL);
-    std::lock_guard<std::mutex> lock(session_mutex_);
-    if (revoke_responses.size() != revoke_keys.size()) {
+    std::vector<tl::expected<void, ErrorCode>> revoke_responses(
+        revoke_keys.size(), tl::unexpected(ErrorCode::RPC_FAIL));
+    for (const auto type : {ReplicaType::ALL, ReplicaType::LOCAL_DISK}) {
+        std::vector<std::string> typed_keys;
+        std::vector<size_t> typed_indices;
         for (size_t j = 0; j < revoke_keys.size(); ++j) {
-            results[revoke_indices[j]] = tl::unexpected(ErrorCode::RPC_FAIL);
+            const bool cold =
+                std::binary_search(cold_indices.begin(), cold_indices.end(), j);
+            if (cold != (type == ReplicaType::LOCAL_DISK)) continue;
+            typed_keys.push_back(revoke_keys[j]);
+            typed_indices.push_back(j);
         }
-        return;
+        if (typed_keys.empty()) continue;
+        auto responses = client_->BatchPutRevoke(typed_keys, type);
+        if (responses.size() != typed_keys.size()) continue;
+        for (size_t j = 0; j < responses.size(); ++j)
+            revoke_responses[typed_indices[j]] = std::move(responses[j]);
     }
+    std::lock_guard<std::mutex> lock(session_mutex_);
     for (size_t j = 0; j < revoke_keys.size(); ++j) {
         const size_t i = revoke_indices[j];
         if (!revoke_responses[j]) {
@@ -9011,10 +9272,10 @@ RealClient::batch_get_into_multi_buffers_internal(
         std::vector<Slice> key_slices;
         key_slices.reserve(buffers.size());
         if (replica.is_memory_replica() || replica.is_nof_replica() ||
+            replica.is_shared_kv_replica() ||
             (replica.is_dfs_replica() &&
              can_use_direct_dfs_read(replica, buffers))) {
-            // MEMORY / NOF: RDMA directly to the user buffers. DFS into host
-            // memory: the fs adapter reads directly to the user buffers.
+            // Pass caller buffers directly to Client::BatchGet.
             for (size_t j = 0; j < buffers.size(); ++j) {
                 key_slices.emplace_back(Slice{buffers[j], sizes[j]});
             }
@@ -9764,6 +10025,745 @@ tl::expected<QueryTaskResponse, ErrorCode> RealClient::query_task(
     }
     return client_->QueryTask(task_id);
 }
+namespace {
+struct ColdArenaSlot {
+    std::shared_ptr<void> buffer;
+    std::function<tl::expected<void, ErrorCode>()> release_registration;
+    UUID client_id{};
+    bool busy{false};
+    bool quarantined{false};
+};
+struct ColdArenaPool {
+    std::mutex mutex;
+    std::array<ColdArenaSlot, kColdWriteSlots> slots;
+};
+ColdArenaPool &ColdPool(bool source) {
+    // Quarantined registrations remain counted in these process-wide budgets.
+    static auto *source_pool = new ColdArenaPool;
+    static auto *destination_pool = new ColdArenaPool;
+    return source ? *source_pool : *destination_pool;
+}
+bool ReleaseColdSlotBuffer(ColdArenaSlot &slot) {
+    if (!slot.buffer) return true;
+    auto result = slot.release_registration();
+    if (!result) {
+        // Cleanup failure does not authorize freeing a registered allocation.
+        slot.quarantined = true;
+        LOG(ERROR) << "Cold staging unregister failed; retaining bounded slot: "
+                   << result.error();
+        return false;
+    }
+    slot.buffer.reset();
+    slot.release_registration = {};
+    return true;
+}
+void ReleaseIdleColdSlots(const UUID &client_id) {
+    for (bool source : {false, true}) {
+        auto &pool = ColdPool(source);
+        std::lock_guard lock(pool.mutex);
+        for (auto &slot : pool.slots) {
+            if (!slot.busy && !slot.quarantined && slot.client_id == client_id)
+                (void)ReleaseColdSlotBuffer(slot);
+        }
+    }
+}
+
+int64_t ColdWriteNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+tl::expected<void, ErrorCode> ColdPwrite(int fd, const void *data, size_t size,
+                                         uint64_t offset) {
+    auto *bytes = static_cast<const char *>(data);
+    while (size != 0) {
+        auto written = pwrite(fd, bytes, size, offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0)
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        bytes += written;
+        size -= written;
+        offset += written;
+    }
+    return {};
+}
+}  // namespace
+
+tl::expected<void, ErrorCode> WriteColdLocalSlices(
+    const std::shared_ptr<Client> &client, int fd, uint64_t base_offset,
+    const std::vector<Slice> &slices, int64_t deadline_ms) {
+    auto &pool = ColdPool(true);
+    size_t index = kColdWriteSlots;
+    {
+        std::lock_guard lock(pool.mutex);
+        for (size_t i = 0; i < pool.slots.size(); ++i) {
+            auto &slot = pool.slots[i];
+            if (slot.busy || slot.quarantined) continue;
+            if (slot.client_id != client->getClientId() &&
+                !ReleaseColdSlotBuffer(slot))
+                continue;
+            if (!slot.buffer) {
+                void *buffer = nullptr;
+                if (posix_memalign(&buffer, 4096, kColdWriteChunkBytes) != 0)
+                    return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                auto registered = client->RegisterLocalMemory(
+                    buffer, kColdWriteChunkBytes, "cpu:0");
+                if (!registered) {
+                    free(buffer);
+                    return registered;
+                }
+                slot.buffer =
+                    std::shared_ptr<void>(buffer, [](void *ptr) { free(ptr); });
+                slot.release_registration = client->WeightMemoryRelease(buffer);
+                slot.client_id = client->getClientId();
+            }
+            slot.busy = true;
+            index = i;
+            break;
+        }
+    }
+    if (index == kColdWriteSlots)
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    auto write = [&]() -> tl::expected<void, ErrorCode> {
+        uint64_t offset = 0;
+        auto accelerator =
+            device::GetAcceleratorRegistry().RuntimeAccelerators();
+        for (const auto &slice : slices) {
+            uint64_t consumed = 0;
+            while (consumed < slice.size) {
+                if (ColdWriteNowMs() >= deadline_ms)
+                    return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+                auto size = std::min<uint64_t>(kColdWriteChunkBytes,
+                                               slice.size - consumed);
+                const void *source =
+                    static_cast<const char *>(slice.ptr) + consumed;
+                device::PointerInfo info{};
+                auto *dev = accelerator.FindDeviceForPointer(source, &info);
+                if (dev) {
+                    dev->SetContext(info.device_id);
+                    if (!dev->Copy(pool.slots[index].buffer.get(), source, size,
+                                   device::CopyDirection::kDeviceToHost))
+                        return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
+                    source = pool.slots[index].buffer.get();
+                }
+                auto result =
+                    ColdPwrite(fd, source, size, base_offset + offset);
+                if (!result) return result;
+                consumed += size;
+                offset += size;
+            }
+        }
+        return {};
+    };
+    auto result = write();
+    {
+        std::lock_guard lock(pool.mutex);
+        pool.slots[index].busy = false;
+    }
+    return result;
+}
+
+struct RealClient::ColdWriteSession {
+    ColdWriteRequest request;
+    std::mutex mutex;
+    std::condition_variable cv;
+    int fd{-1};
+    uint64_t file_offset{0};
+    uint64_t written{0};
+    std::shared_ptr<ColdWriteBuffer> spool;
+    std::map<uint64_t, uint64_t> ranges;
+    void RecordRange(uint64_t begin, uint64_t size) {
+        uint64_t end = begin + size;
+        auto next = ranges.lower_bound(begin);
+        if (next != ranges.begin()) {
+            auto previous = std::prev(next);
+            if (previous->second >= begin) next = previous;
+        }
+        while (next != ranges.end() && next->first <= end) {
+            begin = std::min(begin, next->first);
+            end = std::max(end, next->second);
+            written -= next->second - next->first;
+            next = ranges.erase(next);
+        }
+        ranges.emplace(begin, end);
+        written += end - begin;
+    }
+    bool ready{false};
+    bool finish{false};
+    bool completed{false};
+    ErrorCode error{ErrorCode::OK};
+    std::shared_ptr<void> staging;
+    bool transfer_unknown{false};
+    size_t staging_slot{kColdWriteSlots};
+    std::thread worker;
+    void ReleaseStaging() {
+        if (staging_slot == kColdWriteSlots || transfer_unknown) return;
+        auto &pool = ColdPool(false);
+        std::lock_guard lock(pool.mutex);
+        pool.slots[staging_slot].busy = false;
+        staging.reset();
+        staging_slot = kColdWriteSlots;
+    }
+    ~ColdWriteSession() {
+        if (request.ranged) ReleaseStaging();
+        if (worker.joinable()) {
+            if (worker.get_id() == std::this_thread::get_id())
+                worker.detach();
+            else
+                worker.join();
+        }
+    }
+};
+
+struct RealClient::ColdWriteRuntime {
+    std::mutex mutex;
+    bool closing{false};
+    std::unordered_map<ReplicaID, std::shared_ptr<ColdWriteSession>> sessions;
+};
+
+void RealClient::InitColdWrites() {
+    cold_write_runtime_ = std::make_shared<ColdWriteRuntime>();
+}
+
+void RealClient::StopColdWrites() {
+    auto state = cold_write_runtime_;
+    if (!state) return;
+    std::vector<std::shared_ptr<ColdWriteSession>> sessions;
+    {
+        std::lock_guard lock(state->mutex);
+        state->closing = true;
+        for (const auto &entry : state->sessions)
+            sessions.push_back(entry.second);
+    }
+    for (const auto &session : sessions) {
+        std::lock_guard lock(session->mutex);
+        session->error = ErrorCode::INVALID_WRITE;
+        session->finish = true;
+        session->cv.notify_all();
+    }
+    for (const auto &session : sessions) {
+        if (session->worker.joinable()) session->worker.join();
+    }
+    std::lock_guard lock(state->mutex);
+    state->sessions.clear();
+    if (client_) ReleaseIdleColdSlots(client_->getClientId());
+}
+
+async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
+RealClient::cold_write_begin(const ColdWriteRequest &request) {
+    auto job = [state = cold_write_runtime_, storage = file_storage_,
+                client = client_,
+                request = ColdWriteRequest(
+                    request)]() mutable -> tl::expected<void, ErrorCode> {
+        if (!state || !client || !storage ||
+            request.owner != client->getClientId() || request.size == 0 ||
+            request.deadline_ms <= ColdWriteNowMs())
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        auto valid = client->ValidateColdWrite(request);
+        if (!valid) return tl::make_unexpected(valid.error());
+        request.group_id = *valid;
+        auto journaled = storage->PrepareColdWrite(request);
+        if (!journaled) return journaled;
+        auto session = std::make_shared<ColdWriteSession>();
+        session->request = request;
+        {
+            std::unique_lock registry_lock(state->mutex);
+            if (state->closing)
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            std::erase_if(state->sessions, [](const auto &entry) {
+                bool completed = false;
+                {
+                    std::lock_guard lock(entry.second->mutex);
+                    auto &session = *entry.second;
+                    if (session.request.ranged && !session.transfer_unknown &&
+                        session.request.deadline_ms <= ColdWriteNowMs()) {
+                        session.error = ErrorCode::INVALID_WRITE;
+                        session.finish = true;
+                        session.completed = true;
+                        session.fd = -1;
+                        session.spool.reset();
+                    }
+                    completed = session.completed && !session.transfer_unknown;
+                }
+                if (completed && entry.second->worker.joinable())
+                    entry.second->worker.join();
+                return completed;
+            });
+            const bool active_stream =
+                std::any_of(state->sessions.begin(), state->sessions.end(),
+                            [](const auto &entry) {
+                                std::lock_guard lock(entry.second->mutex);
+                                return !entry.second->request.ranged &&
+                                       !entry.second->completed;
+                            });
+            if ((!request.ranged && active_stream) ||
+                state->sessions.size() >= kColdWriteSlots ||
+                state->sessions.contains(request.reservation))
+                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            if (request.ranged) {
+                auto spool = storage->CreateColdWriteBuffer(request.size);
+                if (!spool) return tl::make_unexpected(spool.error());
+                session->spool = std::move(*spool);
+                session->fd = session->spool->fd;
+                session->ready = true;
+            }
+            state->sessions.emplace(request.reservation, session);
+            if (request.ranged) return {};
+            session->worker = std::thread([session, storage, client, request] {
+                auto result = storage->OffloadStream(
+                    TenantId(request.tenant).MakeScopedKey(request.key),
+                    request.size,
+                    [session](int fd, uint64_t offset,
+                              uint64_t) -> tl::expected<void, ErrorCode> {
+                        std::unique_lock lock(session->mutex);
+                        session->fd = fd;
+                        session->file_offset = offset;
+                        session->ready = true;
+                        session->cv.notify_all();
+                        auto deadline = std::chrono::system_clock::time_point(
+                            std::chrono::milliseconds(
+                                session->request.deadline_ms));
+                        if (!session->cv.wait_until(lock, deadline, [&] {
+                                return session->finish;
+                            }))
+                            session->error = ErrorCode::INVALID_WRITE;
+                        session->fd = -1;
+                        if (session->error != ErrorCode::OK)
+                            return tl::make_unexpected(session->error);
+                        if (session->written != session->request.size)
+                            return tl::make_unexpected(
+                                ErrorCode::INVALID_WRITE);
+                        return {};
+                    },
+                    [client, request](const auto &, auto &) {
+                        auto result = client->FinishColdWrite(request);
+                        return result ? ErrorCode::OK : result.error();
+                    });
+                std::lock_guard lock(session->mutex);
+                if (!result) session->error = result.error();
+                session->completed = true;
+                session->ReleaseStaging();
+                session->cv.notify_all();
+            });
+        }
+        std::unique_lock lock(session->mutex);
+        auto deadline = std::chrono::system_clock::time_point(
+            std::chrono::milliseconds(request.deadline_ms));
+        session->cv.wait_until(lock, deadline, [&] {
+            return session->ready || session->completed;
+        });
+        if (!session->ready || session->completed)
+            return tl::make_unexpected(session->error == ErrorCode::OK
+                                           ? ErrorCode::INVALID_WRITE
+                                           : session->error);
+        return {};
+    };
+    auto result = co_await coro_io::post(std::move(job));
+    co_return result.value();
+}
+
+async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
+RealClient::cold_write_chunk(const ColdWriteChunk &chunk) {
+    auto job = [state = cold_write_runtime_, client = client_,
+                chunk]() -> tl::expected<void, ErrorCode> {
+        if (!state || !client)
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        std::shared_ptr<ColdWriteSession> session;
+        {
+            std::lock_guard lock(state->mutex);
+            if (state->closing)
+                return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+            auto found = state->sessions.find(chunk.request.reservation);
+            if (found == state->sessions.end())
+                return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+            session = found->second;
+        }
+        std::unique_lock lock(session->mutex);
+        if (session->finish || session->completed || !session->ready ||
+            session->fd < 0 ||
+            chunk.request.writer != session->request.writer ||
+            chunk.request.owner != session->request.owner ||
+            chunk.request.key != session->request.key ||
+            chunk.request.tenant != session->request.tenant ||
+            chunk.request.ranged != session->request.ranged ||
+            (!session->request.ranged && chunk.offset != session->written) ||
+            chunk.offset > session->request.size || chunk.size == 0 ||
+            chunk.size > kColdWriteChunkBytes ||
+            chunk.size > session->request.size - chunk.offset ||
+            ColdWriteNowMs() >= session->request.deadline_ms)
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        auto valid = client->ValidateColdWrite(session->request);
+        if (!valid) return tl::make_unexpected(valid.error());
+        if (!session->staging) {
+            auto &pool = ColdPool(false);
+            std::lock_guard pool_lock(pool.mutex);
+            for (size_t i = 0; i < pool.slots.size(); ++i) {
+                auto &slot = pool.slots[i];
+                if (slot.busy || slot.quarantined) continue;
+                if (slot.client_id != client->getClientId() &&
+                    !ReleaseColdSlotBuffer(slot))
+                    continue;
+                if (!slot.buffer) {
+                    void *buffer = nullptr;
+                    if (posix_memalign(&buffer, 4096, kColdWriteChunkBytes) !=
+                        0)
+                        return tl::make_unexpected(
+                            ErrorCode::NO_AVAILABLE_HANDLE);
+                    auto registered = client->RegisterLocalMemory(
+                        buffer, kColdWriteChunkBytes, "cpu:0");
+                    if (!registered) {
+                        free(buffer);
+                        return registered;
+                    }
+                    slot.buffer = std::shared_ptr<void>(
+                        buffer, [](void *ptr) { free(ptr); });
+                    slot.release_registration =
+                        client->WeightMemoryRelease(buffer);
+                    slot.client_id = client->getClientId();
+                }
+                slot.busy = true;
+                session->staging_slot = i;
+                session->staging = slot.buffer;
+                break;
+            }
+            if (!session->staging)
+                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
+        auto read = client->ReadColdStagingChunk(
+            chunk.source_endpoint, chunk.source_address, session->staging.get(),
+            chunk.size);
+        if (read != ErrorCode::OK) {
+            // TE timeout does not prove DMA completion. Preserve both
+            // destination registration and its engine until process exit;
+            // Cancel cannot ACK it.
+            auto &pool = ColdPool(false);
+            {
+                std::lock_guard lock(pool.mutex);
+                pool.slots[session->staging_slot].quarantined = true;
+            }
+            session->transfer_unknown = true;
+            session->error = read;
+            session->finish = true;
+            session->cv.notify_all();
+            return tl::make_unexpected(read);
+        }
+        auto written =
+            ColdPwrite(session->fd, session->staging.get(), chunk.size,
+                       session->file_offset + chunk.offset);
+        if (!written) {
+            session->error = written.error();
+            session->finish = true;
+            if (session->request.ranged) {
+                session->fd = -1;
+                session->spool.reset();
+                session->completed = true;
+                session->ReleaseStaging();
+            }
+            session->cv.notify_all();
+            return written;
+        }
+        if (session->request.ranged)
+            session->RecordRange(chunk.offset, chunk.size);
+        else
+            session->written += chunk.size;
+        return {};
+    };
+    auto result = co_await coro_io::post(std::move(job));
+    co_return result.value();
+}
+
+async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
+RealClient::cold_write_cancel(const ColdWriteRequest &request) {
+    auto job = [state = cold_write_runtime_, storage = file_storage_,
+                client = client_, request]() -> tl::expected<void, ErrorCode> {
+        if (!state || !client)
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        std::shared_ptr<ColdWriteSession> session;
+        {
+            std::lock_guard lock(state->mutex);
+            if (state->closing)
+                return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+            auto found = state->sessions.find(request.reservation);
+            // Admission collects only completed sessions with drained I/O.
+            if (found == state->sessions.end()) return {};
+            session = found->second;
+        }
+        // The TE read and pwrite hold this lock. Acquiring it fences every
+        // prior chunk; queued chunks observe finish before touching the source.
+        std::lock_guard lock(session->mutex);
+        if (request.writer != session->request.writer ||
+            request.key != session->request.key ||
+            request.tenant != session->request.tenant ||
+            request.owner != session->request.owner ||
+            request.ranged != session->request.ranged)
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        if (session->completed && session->error == ErrorCode::OK) return {};
+        session->error = ErrorCode::INVALID_WRITE;
+        session->finish = true;
+        session->cv.notify_all();
+        if (session->transfer_unknown)
+            return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
+        if (session->request.ranged) {
+            session->fd = -1;
+            session->spool.reset();
+            session->ReleaseStaging();
+            auto cleaned =
+                storage->CancelUnpublishedColdWrite(session->request);
+            if (!cleaned) return cleaned;
+            session->completed = true;
+        }
+        return {};
+    };
+    auto result = co_await coro_io::post(std::move(job));
+    co_return result.value();
+}
+
+async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
+RealClient::cold_write_finish(const ColdWriteRequest &request) {
+    auto job = [state = cold_write_runtime_, storage = file_storage_,
+                client = client_, request]() -> tl::expected<void, ErrorCode> {
+        if (!state || !client)
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        std::shared_ptr<ColdWriteSession> session;
+        {
+            std::lock_guard lock(state->mutex);
+            if (state->closing)
+                return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+            auto found = state->sessions.find(request.reservation);
+            if (found == state->sessions.end())
+                return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+            session = found->second;
+        }
+        std::unique_lock lock(session->mutex);
+        if (request.writer != session->request.writer ||
+            request.key != session->request.key ||
+            request.tenant != session->request.tenant ||
+            request.owner != session->request.owner ||
+            request.ranged != session->request.ranged ||
+            session->written != session->request.size)
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        if (session->error != ErrorCode::OK || session->transfer_unknown)
+            return tl::make_unexpected(session->error == ErrorCode::OK
+                                           ? ErrorCode::TRANSFER_FAIL
+                                           : session->error);
+        if (session->request.ranged && !session->completed) {
+            // Arbitrary ranges are committed only once the entire object is
+            // present. The anonymous spool remains unpublished until
+            // native-format durability.
+            auto result = storage->OffloadStream(
+                TenantId(request.tenant).MakeScopedKey(request.key),
+                request.size,
+                [session](int fd, uint64_t offset,
+                          uint64_t size) -> tl::expected<void, ErrorCode> {
+                    uint64_t done = 0;
+                    while (done < size) {
+                        if (ColdWriteNowMs() >= session->request.deadline_ms)
+                            return tl::make_unexpected(
+                                ErrorCode::INVALID_WRITE);
+                        const auto count = std::min<uint64_t>(
+                            kColdWriteChunkBytes, size - done);
+                        size_t read = 0;
+                        while (read < count) {
+                            const auto n = pread(
+                                session->fd,
+                                static_cast<char *>(session->staging.get()) +
+                                    read,
+                                count - read, done + read);
+                            if (n < 0 && errno == EINTR) continue;
+                            if (n <= 0)
+                                return tl::make_unexpected(
+                                    ErrorCode::FILE_READ_FAIL);
+                            read += n;
+                        }
+                        auto write = ColdPwrite(fd, session->staging.get(),
+                                                count, offset + done);
+                        if (!write) return write;
+                        done += count;
+                    }
+                    return {};
+                },
+                [client, request](const auto &, auto &) {
+                    auto result = client->FinishColdWrite(request);
+                    return result ? ErrorCode::OK : result.error();
+                });
+            if (!result) return tl::make_unexpected(result.error());
+            session->completed = true;
+            session->fd = -1;
+            session->spool.reset();
+            session->ReleaseStaging();
+        }
+        session->finish = true;
+        session->cv.notify_all();
+        auto deadline = std::chrono::system_clock::time_point(
+            std::chrono::milliseconds(session->request.deadline_ms));
+        if (!session->cv.wait_until(lock, deadline,
+                                    [&] { return session->completed; }))
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        if (session->error != ErrorCode::OK)
+            return tl::make_unexpected(session->error);
+        return {};
+    };
+    auto result = co_await coro_io::post(std::move(job));
+    co_return result.value();
+}
+
+tl::expected<void, ErrorCode> RealClient::WriteColdObject(
+    const std::string &key, const Replica::Descriptor &replica,
+    const std::vector<Slice> &slices, std::optional<uint64_t> checksum) {
+    if (closed_.load(std::memory_order_acquire))
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    const auto &disk = replica.get_local_disk_descriptor();
+    ColdWriteRequest request{client_->getClientId(),
+                             disk.client_id,
+                             replica.id,
+                             client_->tenant_id(),
+                             key,
+                             disk.object_size,
+                             ColdWriteNowMs() + 300000,
+                             checksum};
+    if (disk.client_id == client_->getClientId() && file_storage_) {
+        auto valid = client_->ValidateColdWrite(request);
+        if (!valid) return tl::make_unexpected(valid.error());
+        request.group_id = *valid;
+        auto journaled = file_storage_->PrepareColdWrite(request);
+        if (!journaled) return journaled;
+        auto result = file_storage_->OffloadStream(
+            TenantId(request.tenant).MakeScopedKey(key), request.size,
+            [&](int fd, uint64_t offset, uint64_t) {
+                return WriteColdLocalSlices(client_, fd, offset, slices,
+                                            request.deadline_ms);
+            },
+            [this, request](const auto &, auto &) {
+                auto finish = client_->FinishColdWrite(request);
+                return finish ? ErrorCode::OK : finish.error();
+            });
+        if (!result) return tl::make_unexpected(result.error());
+        return {};
+    }
+    auto begin =
+        client_requester_->cold_write_begin(disk.transport_endpoint, request);
+    if (!begin) return begin;
+    std::vector<uint64_t> offsets;
+    uint64_t offset = 0;
+    for (const auto &slice : slices) {
+        offsets.push_back(offset);
+        offset += slice.size;
+    }
+    auto result =
+        TransferColdRanges(request, disk.transport_endpoint, slices, offsets);
+    if (!result) {
+        (void)client_requester_->cold_write_cancel(disk.transport_endpoint,
+                                                   request);
+        return result;
+    }
+    return client_requester_->cold_write_finish(disk.transport_endpoint,
+                                                request);
+}
+
+tl::expected<void, ErrorCode> RealClient::TransferColdRanges(
+    const ColdWriteRequest &request, const std::string &endpoint,
+    const std::vector<Slice> &slices, const std::vector<uint64_t> &offsets) {
+    auto &source_pool = ColdPool(true);
+    auto &cold_source_mutex_ = source_pool.mutex;
+    auto &cold_source_slots_ = source_pool.slots;
+    size_t slot_index = kColdWriteSlots;
+    {
+        std::lock_guard lock(cold_source_mutex_);
+        for (size_t i = 0; i < cold_source_slots_.size(); ++i) {
+            if (!cold_source_slots_[i].busy &&
+                !cold_source_slots_[i].quarantined) {
+                slot_index = i;
+                cold_source_slots_[i].busy = true;
+                break;
+            }
+        }
+    }
+    if (slot_index == kColdWriteSlots)
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    auto &slot = cold_source_slots_[slot_index];
+    if (slot.client_id != client_->getClientId() &&
+        !ReleaseColdSlotBuffer(slot)) {
+        std::lock_guard lock(cold_source_mutex_);
+        slot.busy = false;
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+    if (!slot.buffer) {
+        void *buffer = nullptr;
+        if (posix_memalign(&buffer, 4096, kColdWriteChunkBytes) != 0) {
+            std::lock_guard lock(cold_source_mutex_);
+            slot.busy = false;
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
+        auto registered =
+            client_->RegisterLocalMemory(buffer, kColdWriteChunkBytes, "cpu:0");
+        if (!registered) {
+            free(buffer);
+            std::lock_guard lock(cold_source_mutex_);
+            slot.busy = false;
+            return registered;
+        }
+        slot.buffer =
+            std::shared_ptr<void>(buffer, [](void *ptr) { free(ptr); });
+        slot.release_registration = client_->WeightMemoryRelease(buffer);
+        slot.client_id = client_->getClientId();
+    }
+    for (size_t i = 0; i < slices.size(); ++i) {
+        const auto &slice = slices[i];
+        uint64_t offset = offsets[i];
+        uint64_t consumed = 0;
+        while (consumed < slice.size) {
+            auto size =
+                std::min<uint64_t>(kColdWriteChunkBytes, slice.size - consumed);
+            auto *source = static_cast<const char *>(slice.ptr) + consumed;
+            device::PointerInfo info{};
+            auto accelerator =
+                device::GetAcceleratorRegistry().RuntimeAccelerators();
+            auto *dev = accelerator.FindDeviceForPointer(source, &info);
+            if (dev) {
+                dev->SetContext(info.device_id);
+                if (!dev->Copy(slot.buffer.get(), source, size,
+                               device::CopyDirection::kDeviceToHost)) {
+                    (void)client_requester_->cold_write_cancel(endpoint,
+                                                               request);
+                    std::lock_guard lock(cold_source_mutex_);
+                    slot.busy = false;
+                    return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
+                }
+            } else {
+                memcpy(slot.buffer.get(), source, size);
+            }
+            ColdWriteChunk chunk{request, client_->GetSegmentEndpoint(),
+                                 reinterpret_cast<uint64_t>(slot.buffer.get()),
+                                 offset, size};
+            auto result = client_requester_->cold_write_chunk(endpoint, chunk);
+            if (!result) {
+                auto cancelled =
+                    client_requester_->cold_write_cancel(endpoint, request);
+                if (cancelled) {
+                    std::lock_guard lock(cold_source_mutex_);
+                    slot.busy = false;
+                    return result;
+                }
+                // A failed RPC may still own a remote TE read. Retain this
+                // registered allocation for the process lifetime instead of
+                // reusing its bytes.
+                std::lock_guard lock(cold_source_mutex_);
+                slot.quarantined = true;
+                slot.busy = false;
+                return result;
+            }
+            consumed += size;
+            offset += size;
+        }
+    }
+    {
+        std::lock_guard lock(cold_source_mutex_);
+        slot.busy = false;
+    }
+    return {};
+}
+
 async_simple::coro::Lazy<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
 RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
                                      const std::vector<int64_t> &sizes) {
@@ -10244,6 +11244,23 @@ ClientRequester::~ClientRequester() {
     detail::KeepClientPoolsAlive(std::move(client_pools_));
 }
 
+tl::expected<void, ErrorCode> ClientRequester::cold_write_begin(
+    const std::string &endpoint, const ColdWriteRequest &request) {
+    return invoke_rpc<&RealClient::cold_write_begin, void>(endpoint, request);
+}
+tl::expected<void, ErrorCode> ClientRequester::cold_write_chunk(
+    const std::string &endpoint, const ColdWriteChunk &chunk) {
+    return invoke_rpc<&RealClient::cold_write_chunk, void>(endpoint, chunk);
+}
+tl::expected<void, ErrorCode> ClientRequester::cold_write_cancel(
+    const std::string &endpoint, const ColdWriteRequest &request) {
+    return invoke_rpc<&RealClient::cold_write_cancel, void>(endpoint, request);
+}
+tl::expected<void, ErrorCode> ClientRequester::cold_write_finish(
+    const std::string &endpoint, const ColdWriteRequest &request) {
+    return invoke_rpc<&RealClient::cold_write_finish, void>(endpoint, request);
+}
+
 tl::expected<BatchGetOffloadObjectResponse, ErrorCode>
 ClientRequester::batch_get_offload_object(const std::string &client_addr,
                                           const std::vector<std::string> &keys,
@@ -10340,12 +11357,11 @@ tl::expected<ReturnType, ErrorCode> ClientRequester::invoke_rpc(
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
-                if (result.error().code == coro_rpc::errc::timed_out) {
-                    LOG(ERROR) << "RPC call timed out: " << result.error().msg;
-                    co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
-                }
-                LOG(ERROR) << "RPC call failed: " << result.error().msg;
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                const ErrorCode err_code =
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "RPC call failed: error=" << toString(err_code)
+                           << ", detail=" << result.error().msg;
+                co_return tl::make_unexpected(err_code);
             }
             co_return result->result();
         }());

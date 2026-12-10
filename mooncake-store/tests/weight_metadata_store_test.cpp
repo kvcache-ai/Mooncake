@@ -80,6 +80,112 @@ WeightRevisionMetadata PublishReady(WeightMetadataStore& metadata_store) {
     return *published;
 }
 
+TEST(WeightMetadataStoreTest, ColdReattachPersistsOwnerAndRejectsStaleCas) {
+    WeightMetadataStore store;
+    PublishReady(store);
+    auto snapshot = store.ExportSnapshot();
+    auto& metadata = snapshot.metadata.front();
+    metadata.committed_cold_replicas.push_back(WeightColdReplicaToken{
+        .key = "tensor-0",
+        .size = 1024,
+        .writer = {1, 2},
+        .original_owner = {3, 4},
+        .reservation = 9,
+        .checksum = 17,
+        .affinity_id = "tensor-0",
+        .current_owner = {3, 4},
+    });
+    ASSERT_TRUE(store.RestoreSnapshot(snapshot));
+    auto recovery =
+        store.GetColdReplica(metadata.manifest.payload_group_id, "tensor-0", 9);
+    ASSERT_TRUE(recovery);
+    EXPECT_EQ(metadata.identity, recovery->identity);
+    EXPECT_EQ(metadata.committed_cold_replicas.front(), recovery->token);
+    EXPECT_FALSE(recovery->has_operation);
+    EXPECT_FALSE(store.GetColdReplica("other-group", "tensor-0", 9));
+    EXPECT_FALSE(store.GetColdReplica(metadata.manifest.payload_group_id,
+                                      "other-key", 9));
+    EXPECT_FALSE(store.GetColdReplica(metadata.manifest.payload_group_id,
+                                      "tensor-0", 10));
+    auto mutation = store.PrepareReattachColdReplica(metadata.identity, 9,
+                                                     {3, 4}, {5, 6}, 300);
+    ASSERT_TRUE(mutation);
+    auto published = store.Publish(*mutation);
+    ASSERT_TRUE(published);
+    EXPECT_EQ((std::pair<uint64_t, uint64_t>{3, 4}),
+              published->committed_cold_replicas.front().original_owner);
+    EXPECT_EQ((std::pair<uint64_t, uint64_t>{5, 6}),
+              published->committed_cold_replicas.front().current_owner);
+    EXPECT_FALSE(store.PrepareReattachColdReplica(metadata.identity, 9, {3, 4},
+                                                  {7, 8}, 301));
+    auto retry = store.PrepareReattachColdReplica(metadata.identity, 9, {5, 6},
+                                                  {5, 6}, 301);
+    ASSERT_TRUE(retry);
+    EXPECT_TRUE(retry->no_op);
+    WeightMetadataStore restored;
+    ASSERT_TRUE(restored.RestoreSnapshot(store.ExportSnapshot()));
+    EXPECT_EQ(*published, restored.Get(metadata.identity, 301)->metadata);
+    auto operation = restored.PrepareStartOperation(
+        {.identity = metadata.identity,
+         .expected_metadata_generation = published->metadata_generation,
+         .target_residency = WeightResidencyState::COLD},
+        302);
+    ASSERT_TRUE(operation);
+    ASSERT_TRUE(restored.Publish(*operation));
+    EXPECT_TRUE(
+        restored
+            .GetColdReplica(metadata.manifest.payload_group_id, "tensor-0", 9)
+            ->has_operation);
+    EXPECT_FALSE(restored.PrepareReattachColdReplica(metadata.identity, 9,
+                                                     {5, 6}, {7, 8}, 303));
+
+    auto deleting = store.PrepareDelete(
+        {.identity = metadata.identity,
+         .expected_metadata_generation = published->metadata_generation},
+        302);
+    ASSERT_TRUE(deleting);
+    ASSERT_TRUE(store.Publish(*deleting));
+    EXPECT_FALSE(store.PrepareReattachColdReplica(metadata.identity, 9, {5, 6},
+                                                  {7, 8}, 303));
+    auto deleted = store.PrepareFinishDelete(
+        metadata.identity, deleting->next->metadata_generation, 304);
+    ASSERT_TRUE(deleted);
+    auto finished = store.Publish(*deleted);
+    ASSERT_TRUE(finished);
+    EXPECT_TRUE(finished->committed_cold_replicas.empty());
+    EXPECT_FALSE(store.GetColdReplica(metadata.manifest.payload_group_id,
+                                      "tensor-0", 9));
+    EXPECT_FALSE(store.PrepareReattachColdReplica(metadata.identity, 9, {5, 6},
+                                                  {7, 8}, 305));
+}
+
+TEST(WeightMetadataStoreTest, RejectsInvalidColdRecoveryProofInSnapshot) {
+    WeightMetadataStore store;
+    PublishReady(store);
+    const auto ready = store.ExportSnapshot();
+    auto snapshot = ready;
+    auto& tokens = snapshot.metadata.front().committed_cold_replicas;
+    tokens.push_back(WeightColdReplicaToken{.key = "tensor-0",
+                                            .size = 1024,
+                                            .writer = {1, 2},
+                                            .original_owner = {3, 4},
+                                            .reservation = 9,
+                                            .affinity_id = "tensor-0",
+                                            .current_owner = {3, 4}});
+    EXPECT_TRUE(ValidateWeightMetadataSnapshot(snapshot));
+    const auto valid = snapshot;
+    tokens.front().reservation = 0;
+    EXPECT_FALSE(ValidateWeightMetadataSnapshot(snapshot));
+    snapshot = valid;
+    snapshot.metadata.front().committed_cold_replicas.front().size = 4097;
+    EXPECT_FALSE(ValidateWeightMetadataSnapshot(snapshot));
+    snapshot = valid;
+    snapshot.metadata.front().committed_cold_replicas.push_back(
+        snapshot.metadata.front().committed_cold_replicas.front());
+    EXPECT_FALSE(ValidateWeightMetadataSnapshot(snapshot));
+    EXPECT_EQ(ready, store.ExportSnapshot());
+}
+
 TEST(WeightMetadataStoreTest, BeginIsIdempotent) {
     WeightMetadataStore metadata_store;
     auto first = PublishBegin(metadata_store, BeginRequest());
@@ -1449,6 +1555,78 @@ TEST(WeightPolicyStateTest, UpdatePinnedPolicyPublishesConvergenceAtomically) {
         EXPECT_FALSE(converged->metadata.operation_id.has_value());
         EXPECT_EQ(target, converged->metadata.residency);
     }
+}
+
+TEST(WeightPolicyStateTest, UpdatePolicyPreservesMonotonicTimeOnClockRollback) {
+    for (const auto mode :
+         {WeightMigrationMode::MANUAL, WeightMigrationMode::PINNED}) {
+        WeightMetadataStore metadata_store;
+        const auto ready = PublishPolicyCommit(
+            metadata_store,
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+            });
+        auto update = metadata_store.PrepareUpdatePolicy(
+            UpdateWeightPolicyRequest{
+                .identity = ready.identity,
+                .expected_metadata_generation = ready.metadata_generation,
+                .policy = {.preferred_residency = WeightResidencyState::COLD,
+                           .migration_mode = mode},
+            },
+            50);
+        ASSERT_TRUE(update.has_value());
+        auto published = metadata_store.Publish(*update);
+        ASSERT_TRUE(published.has_value());
+        EXPECT_EQ(ready.updated_at_ms, published->updated_at_ms);
+        if (update->operation.has_value()) {
+            EXPECT_EQ(ready.updated_at_ms, update->operation->started_at_ms);
+            EXPECT_EQ(ready.updated_at_ms, update->operation->updated_at_ms);
+        }
+        WeightMetadataStore restored;
+        ASSERT_TRUE(restored.RestoreSnapshot(metadata_store.ExportSnapshot())
+                        .has_value());
+        EXPECT_EQ(metadata_store.ExportSnapshot(), restored.ExportSnapshot());
+    }
+}
+
+TEST(WeightPolicyStateTest, UpdatePinnedPolicyRetryKeepsPendingConvergence) {
+    WeightMetadataStore metadata_store;
+    const auto ready = PublishPolicyCommit(
+        metadata_store, WeightStoragePolicy{
+                            .preferred_residency = WeightResidencyState::HOT,
+                        });
+    const UpdateWeightPolicyRequest request{
+        .identity = ready.identity,
+        .expected_metadata_generation = ready.metadata_generation,
+        .policy = {.preferred_residency = WeightResidencyState::MIXED,
+                   .mixed_hot_ratio = 0.3,
+                   .migration_mode = WeightMigrationMode::PINNED},
+    };
+    auto update = metadata_store.PrepareUpdatePolicy(request, 300);
+    ASSERT_TRUE(update.has_value());
+    auto published = metadata_store.Publish(*update);
+    ASSERT_TRUE(published.has_value());
+    const auto pending = metadata_store.ExportSnapshot();
+    for (const auto generation :
+         {ready.metadata_generation, published->metadata_generation}) {
+        auto retry_request = request;
+        retry_request.expected_metadata_generation = generation;
+        auto retry = metadata_store.PrepareUpdatePolicy(retry_request, 301);
+        ASSERT_TRUE(retry.has_value());
+        EXPECT_TRUE(retry->no_op);
+        ASSERT_TRUE(metadata_store.Publish(*retry).has_value());
+        EXPECT_EQ(pending, metadata_store.ExportSnapshot());
+    }
+    auto stale = request;
+    stale.expected_metadata_generation = 99;
+    auto stale_retry = metadata_store.PrepareUpdatePolicy(stale, 302);
+    ASSERT_FALSE(stale_retry.has_value());
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, stale_retry.error());
+    auto different = request;
+    different.policy.mixed_hot_ratio = 0.4;
+    auto blocked = metadata_store.PrepareUpdatePolicy(different, 302);
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(WeightManagementError::BUSY, blocked.error());
 }
 
 TEST(WeightPolicyStateTest, UpdateAcceptsPinnedPolicyWithSatisfiedTarget) {

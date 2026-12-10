@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cold_write.h"
+
 #include <csignal>
 
 #include <string>
@@ -9,13 +11,11 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "master_service.h"
-#include "engram_coordinator.h"
 #include "types.h"
 #include "rpc_types.h"
 #include "master_config.h"
 #include "kv_event/kv_event_publisher.h"
 #include "segment.h"
-#include "gather_read_directory.h"
 
 namespace mooncake {
 
@@ -23,8 +23,6 @@ namespace mooncake {
 class HttpMetadataServer;
 class WrappedMasterService {
    public:
-    EngramControlResponse EngramControl(const EngramControlRequest& request);
-    store::GatherReadDirectory gather_directory;
     void SetBatchOpLogTerminalCallback(
         OrderedOpLogWriter::TerminalCallback callback);
     ErrorCode StartBatchOpLogPruningWorker(uint64_t chunk_batch_count,
@@ -112,6 +110,13 @@ class WrappedMasterService {
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
         const std::string& tenant_id = "default");
+
+    tl::expected<std::string, ErrorCode> ValidateColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> FinishColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> ReattachColdWrite(
+        const UUID& owner, const ColdWriteRequest& request);
 
     tl::expected<void, ErrorCode> PutEnd(
         const UUID& client_id, const ObjectMeta& object_meta,
@@ -246,8 +251,9 @@ class WrappedMasterService {
     tl::expected<std::pair<uint64_t, uint64_t>, ErrorCode> QuerySegmentForAdmin(
         const std::string& segment);
 
-    tl::expected<void, ErrorCode> MountLocalDiskSegment(const UUID& client_id,
-                                                        bool enable_offloading);
+    tl::expected<void, ErrorCode> MountLocalDiskSegment(
+        const UUID& client_id, bool enable_offloading,
+        const std::string& write_endpoint);
 
     tl::expected<void, ErrorCode> UnmountLocalDiskSegment(
         const UUID& client_id);
@@ -329,6 +335,9 @@ class WrappedMasterService {
     WeightMetadataStore::Result<ListWeightRevisionsResponse>
     ListWeightRevisions(const ListWeightRevisionsRequest& request,
                         const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionMetadata> UpdateWeightPolicy(
+        const UpdateWeightPolicyRequest& request,
+        const std::string& tenant_id = "default");
     WeightMetadataStore::Result<WeightRevisionLease> AcquireWeightRevisionLease(
         const AcquireWeightRevisionLeaseRequest& request,
         const std::string& tenant_id = "default");
@@ -432,6 +441,14 @@ class WrappedMasterService {
                                              const std::string& key,
                                              const std::string& tenant_id);
 
+    std::vector<tl::expected<void, ErrorCode>> BatchRevokeSharedKv(
+        const UUID& client_id, const std::vector<SharedKvObjectRef>& objects,
+        ReplicaType replica_type, const std::string& tenant_id);
+
+    tl::expected<void, ErrorCode> InvalidateSharedKv(
+        const std::string& key, const std::string& tenant_id,
+        uint64_t expected_allocation_id);
+
     tl::expected<void, ErrorCode> EvictDiskReplica(const UUID& client_id,
                                                    const std::string& key,
                                                    const std::string& tenant_id,
@@ -454,7 +471,6 @@ class WrappedMasterService {
 
    private:
     MasterService master_service_;
-    EngramCoordinator engram_coordinator_;
 };
 
 class RpcWorkerPool;
