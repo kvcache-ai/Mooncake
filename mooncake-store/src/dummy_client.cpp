@@ -19,6 +19,7 @@
 #include "uds_transport.h"
 #include "common/result.h"
 #include "common/scoped_vlog_timer.h"
+#include "piece_put_validation.h"
 #include "rpc_types.h"
 #include "types.h"
 #include "default_config.h"
@@ -1956,6 +1957,17 @@ std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
     if (items.empty()) {
         return {};
     }
+    if (const auto validation = detail::ValidatePiecePutConfig(config);
+        !validation.ok()) {
+        VLOG(1) << "DummyClient::batch_put rejected: "
+                << toString(validation.error)
+                << ", reason=" << validation.reason;
+        return std::vector<int>(items.size(), toInt(validation.error));
+    }
+    if (config.HasPerKeyHints() &&
+        !config.HasValidBatchPerKeyHints(items.size())) {
+        return std::vector<int>(items.size(), toInt(ErrorCode::INVALID_PARAMS));
+    }
 
     std::vector<int> results(items.size(), toInt(ErrorCode::INVALID_PARAMS));
     std::vector<size_t> active_indices;
@@ -1973,7 +1985,9 @@ std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
 
     for (size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
-        if (!item.buffer.ValidatedTotalBytes()) {
+        const auto length = item.buffer.ValidatedTotalBytes();
+        if (!length || detail::ValidatePiecePutStartItem(
+                           item.key, *length, item.target) != ErrorCode::OK) {
             continue;
         }
 
@@ -2017,10 +2031,6 @@ std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
 
     std::optional<ReplicateConfig> subset_config;
     if (active_indices.size() != items.size() && config.HasPerKeyHints()) {
-        if (!config.HasValidBatchPerKeyHints(items.size())) {
-            return std::vector<int>(items.size(),
-                                    toInt(ErrorCode::INVALID_PARAMS));
-        }
         subset_config = config.ForKeySubset(active_indices);
     }
     const ReplicateConfig& rpc_config = subset_config ? *subset_config : config;

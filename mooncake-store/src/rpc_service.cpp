@@ -93,6 +93,46 @@ auto WithWriteTenantBatch(std::string_view raw, bool enable_multi_tenants,
     return std::invoke(std::forward<Fn>(fn), tenant_id.value());
 }
 
+class BatchErrorLogSampler {
+   public:
+    static constexpr size_t kMaxPerItemLogs = 4;
+
+    explicit BatchErrorLogSampler(const char* rpc_name) : rpc_name_(rpc_name) {}
+
+    void Record(size_t index, std::string_view key, ErrorCode error,
+                const char* detail = nullptr) {
+        if (logged_ < kMaxPerItemLogs) {
+            ++logged_;
+            if (detail != nullptr) {
+                LOG(ERROR) << rpc_name_ << "(" << detail << ") failed for key["
+                           << index << "] '" << key << "': " << toString(error);
+            } else {
+                LOG(ERROR) << rpc_name_ << " failed for key[" << index << "] '"
+                           << key << "': " << toString(error);
+            }
+            return;
+        }
+        if (suppressed_ == 0) {
+            first_suppressed_ = error;
+        }
+        ++suppressed_;
+    }
+
+    void FlushSummary() const {
+        if (suppressed_ > 0) {
+            LOG(ERROR) << rpc_name_ << " failed for " << suppressed_
+                       << " additional keys (first_error="
+                       << toString(first_suppressed_) << ")";
+        }
+    }
+
+   private:
+    const char* rpc_name_;
+    size_t logged_{0};
+    size_t suppressed_{0};
+    ErrorCode first_suppressed_{ErrorCode::OK};
+};
+
 template <typename Request>
 void BindWeightRequestTenant(Request& request, const TenantId& tenant_id) {
     if constexpr (requires { request.identity.tenant_id; }) {
@@ -513,29 +553,43 @@ WrappedMasterService::BatchPiecePutStart(
                 client_id, resolved_tenant_id, items, config);
         });
 
-    MasterMetricManager::BatchPutStartOutcome outcome{
-        .total_items = total_items,
-    };
+    size_t failure_count = 0;
+    size_t already_exists_count = 0;
     int no_available_handle_count = 0;
     int unavailable_status_count = 0;
+    BatchErrorLogSampler error_logs("BatchPiecePutStart");
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i].has_value()) {
-            ++outcome.failed_items;
+            ++failure_count;
             const auto error = results[i].error();
             if (error == ErrorCode::OBJECT_ALREADY_EXISTS) {
-                ++outcome.already_exists_items;
+                ++already_exists_count;
             } else if (error == ErrorCode::NO_AVAILABLE_HANDLE) {
                 ++no_available_handle_count;
             } else if (error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
                 ++unavailable_status_count;
             } else {
-                LOG(ERROR) << "BatchPiecePutStart failed for key[" << i << "] '"
-                           << items[i].key << "': " << toString(error);
+                error_logs.Record(i, items[i].key, error);
             }
         }
     }
 
-    MasterMetricManager::instance().record_batch_put_start(outcome);
+    if (total_items > 0) {
+        auto& metrics = MasterMetricManager::instance();
+        metrics.inc_batch_put_start_requests(static_cast<int64_t>(total_items));
+        if (already_exists_count > 0) {
+            metrics.inc_batch_put_start_object_already_exists(
+                static_cast<int64_t>(already_exists_count));
+        }
+        if (failure_count == total_items) {
+            metrics.inc_batch_put_start_failures(
+                static_cast<int64_t>(failure_count));
+        } else if (failure_count != 0) {
+            metrics.inc_batch_put_start_partial_success(
+                static_cast<int64_t>(failure_count));
+        }
+    }
+    error_logs.FlushSummary();
     if (no_available_handle_count > 0) {
         LOG(WARNING) << "BatchPiecePutStart failed for "
                      << no_available_handle_count << " keys"
@@ -548,8 +602,8 @@ WrappedMasterService::BatchPiecePutStart(
     }
 
     timer.LogResponse("total=", results.size(),
-                      ", success=", results.size() - outcome.failed_items,
-                      ", failures=", outcome.failed_items);
+                      ", success=", results.size() - failure_count,
+                      ", failures=", failure_count);
     return results;
 }
 
@@ -568,30 +622,52 @@ WrappedMasterService::BatchPiecePutFinish(
                 client_id, resolved_tenant_id, items);
         });
 
-    MasterMetricManager::BatchPutFinishOutcome outcome{};
+    size_t commit_items = 0;
+    size_t commit_failed = 0;
+    size_t abort_items = 0;
+    size_t abort_failed = 0;
+    BatchErrorLogSampler error_logs("BatchPiecePutFinish");
     for (size_t i = 0; i < results.size(); ++i) {
         if (items[i].commit) {
-            ++outcome.commit_items;
+            ++commit_items;
         } else {
-            ++outcome.abort_items;
+            ++abort_items;
         }
         if (!results[i].has_value()) {
             if (items[i].commit) {
-                ++outcome.commit_failed_items;
+                ++commit_failed;
             } else {
-                ++outcome.abort_failed_items;
+                ++abort_failed;
             }
-            LOG(ERROR) << "BatchPiecePutFinish("
-                       << (items[i].commit ? "commit" : "abort")
-                       << ") failed for key[" << i << "] '"
-                       << items[i].token.key
-                       << "': " << toString(results[i].error());
+            error_logs.Record(i, items[i].token.key, results[i].error(),
+                              items[i].commit ? "commit" : "abort");
         }
     }
-    MasterMetricManager::instance().record_batch_put_finish(outcome);
+    auto& metrics = MasterMetricManager::instance();
+    if (commit_items > 0) {
+        metrics.inc_batch_put_end_requests(static_cast<int64_t>(commit_items));
+        if (commit_failed == commit_items) {
+            metrics.inc_batch_put_end_failures(
+                static_cast<int64_t>(commit_failed));
+        } else if (commit_failed != 0) {
+            metrics.inc_batch_put_end_partial_success(
+                static_cast<int64_t>(commit_failed));
+        }
+    }
+    if (abort_items > 0) {
+        metrics.inc_batch_put_revoke_requests(
+            static_cast<int64_t>(abort_items));
+        if (abort_failed == abort_items) {
+            metrics.inc_batch_put_revoke_failures(
+                static_cast<int64_t>(abort_failed));
+        } else if (abort_failed != 0) {
+            metrics.inc_batch_put_revoke_partial_success(
+                static_cast<int64_t>(abort_failed));
+        }
+    }
+    error_logs.FlushSummary();
 
-    const size_t failure_count =
-        outcome.commit_failed_items + outcome.abort_failed_items;
+    const size_t failure_count = commit_failed + abort_failed;
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);

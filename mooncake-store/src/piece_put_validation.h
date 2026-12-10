@@ -10,19 +10,23 @@
 #include "rpc_types.h"
 #include "types.h"
 
-// Pure RPC-boundary (config/item/finish) and client-local (capability/replica)
+// Pure MasterService (config/item/finish) and Client (capability/replica)
 // validation helpers for PiecePut. Kept in an internal header so these rules
 // stay decoupled from MasterService and transfer orchestration and can be unit
 // tested directly.
 namespace mooncake::detail {
 
-inline ErrorCode ValidatePiecePutStartItem(
-    const PiecePutStartItem& item) noexcept {
-    if (item.key.empty() ||
-        item.target.ValidateBounds(item.size) != ErrorCode::OK) {
+inline ErrorCode ValidatePiecePutStartItem(std::string_view key, uint64_t size,
+                                           const PieceTarget& target) noexcept {
+    if (key.empty() || target.ValidateBounds(size) != ErrorCode::OK) {
         return ErrorCode::INVALID_PARAMS;
     }
     return ErrorCode::OK;
+}
+
+inline ErrorCode ValidatePiecePutStartItem(
+    const PiecePutStartItem& item) noexcept {
+    return ValidatePiecePutStartItem(item.key, item.size, item.target);
 }
 
 inline ErrorCode ValidatePiecePutFinishRequest(
@@ -74,6 +78,7 @@ struct PiecePutClientCaps {
     bool has_transfer_engine{false};
     std::string_view protocol;
     bool is_using_tent{false};
+    bool uses_kvcs{false};
     bool object_checksum_enabled{false};
     bool legacy_tcp_proto_forced{false};
 };
@@ -85,6 +90,9 @@ inline std::optional<std::string_view> CheckClientPiecePutSupport(
     }
     if (caps.protocol == "cxl") {
         return "cxl protocol is not supported";
+    }
+    if (caps.uses_kvcs) {
+        return "KVCS DFS backend is not supported";
     }
     if (caps.object_checksum_enabled) {
         return "object checksum validation is enabled";
@@ -117,7 +125,8 @@ inline ErrorCode ValidateAllocatedWriteReplicas(
             return ErrorCode::INVALID_REPLICA;
         }
         const auto& buffer = replica.get_memory_descriptor().buffer_descriptor;
-        if (buffer.size_ != expected_length) {
+        if (buffer.size_ != expected_length ||
+            buffer.transport_endpoint_.empty()) {
             return ErrorCode::INVALID_REPLICA;
         }
         if (buffer.protocol_ == "tcp") {

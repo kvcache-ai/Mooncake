@@ -76,6 +76,18 @@ class TestPiecePutDescriptors(unittest.TestCase):
                 [2048, 2048, 2048],
             ),
             (
+                "u64_bcast_kw",
+                lambda: PutItem("k1", ptrs=ptrs_u64, size=2048, target=pt),
+                [0x10000, 0x20000, 0x30000],
+                [2048, 2048, 2048],
+            ),
+            (
+                "list_bcast_kw",
+                lambda: PutItem("k1", [0x1000, 0x2000], size=1024, target=pt),
+                [0x1000, 0x2000],
+                [1024, 1024],
+            ),
+            (
                 "i64_pair_kw",
                 lambda: PutItem("k1", ptrs=ptrs_i64, sizes=sizes_i64, target=pt),
                 [0x40000, 0x50000],
@@ -176,6 +188,21 @@ class TestPiecePutDescriptors(unittest.TestCase):
                 "mix_ptr_and_ptrs",
                 TypeError,
                 lambda: PutItem("k", [0x1000], [64], ptr=0x2000, size=64, target=pt),
+            ),
+            (
+                "mix_sizes_and_size",
+                TypeError,
+                lambda: PutItem("k", ptrs=[0x1000], sizes=[64], size=64, target=pt),
+            ),
+            (
+                "non_scalar_kw_size",
+                TypeError,
+                lambda: PutItem("k", ptrs=[0x1000, 0x2000], size=[64, 64], target=pt),
+            ),
+            (
+                "scalar_ptrs_with_kw_size",
+                TypeError,
+                lambda: PutItem("k", ptrs=0x1000, size=64, target=pt),
             ),
             (
                 "partial_ptr_only",

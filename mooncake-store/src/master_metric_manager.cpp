@@ -1496,50 +1496,6 @@ void MasterMetricManager::inc_batch_put_revoke_partial_success(
     batch_put_revoke_failed_items_.inc(failed_items);
 }
 
-void MasterMetricManager::record_batch_put_start(
-    const BatchPutStartOutcome& outcome) {
-    if (outcome.total_items == 0) {
-        return;
-    }
-    inc_batch_put_start_requests(static_cast<int64_t>(outcome.total_items));
-    if (outcome.already_exists_items > 0) {
-        inc_batch_put_start_object_already_exists(
-            static_cast<int64_t>(outcome.already_exists_items));
-    }
-    if (outcome.failed_items == outcome.total_items) {
-        inc_batch_put_start_failures(
-            static_cast<int64_t>(outcome.failed_items));
-    } else if (outcome.failed_items != 0) {
-        inc_batch_put_start_partial_success(
-            static_cast<int64_t>(outcome.failed_items));
-    }
-}
-
-void MasterMetricManager::record_batch_put_finish(
-    const BatchPutFinishOutcome& outcome) {
-    if (outcome.commit_items > 0) {
-        inc_batch_put_end_requests(static_cast<int64_t>(outcome.commit_items));
-        if (outcome.commit_failed_items == outcome.commit_items) {
-            inc_batch_put_end_failures(
-                static_cast<int64_t>(outcome.commit_failed_items));
-        } else if (outcome.commit_failed_items != 0) {
-            inc_batch_put_end_partial_success(
-                static_cast<int64_t>(outcome.commit_failed_items));
-        }
-    }
-    if (outcome.abort_items > 0) {
-        inc_batch_put_revoke_requests(
-            static_cast<int64_t>(outcome.abort_items));
-        if (outcome.abort_failed_items == outcome.abort_items) {
-            inc_batch_put_revoke_failures(
-                static_cast<int64_t>(outcome.abort_failed_items));
-        } else if (outcome.abort_failed_items != 0) {
-            inc_batch_put_revoke_partial_success(
-                static_cast<int64_t>(outcome.abort_failed_items));
-        }
-    }
-}
-
 // PutStart Discard Metrics
 void MasterMetricManager::inc_put_start_discard_cnt(int64_t count,
                                                     int64_t size) {

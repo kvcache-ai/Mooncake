@@ -49,19 +49,26 @@ class PiecePutMasterTest : public MasterServiceTest {
             MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
     }
 
-    void BackdatePieceWrite(MasterService& svc, const std::string& key,
-                            std::chrono::seconds delta) {
+    template <typename Fn>
+    void MutatePieceWrite(MasterService& svc, const std::string& key, Fn&& fn) {
         auto hold = MasterServiceTestPeer::WriteObject(
             svc,
             MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
         ASSERT_TRUE(hold.has_value());
-        hold->metadata().put_start_time -= delta;
-        if (auto* pw = hold->state().piece_write()) {
-            pw->last_progress -= delta;
-            for (auto& span : pw->spans) {
-                span.start_time -= delta;
-            }
-        }
+        ASSERT_NE(hold->state().piece_write(), nullptr);
+        fn(hold->metadata(), *hold->state().piece_write());
+    }
+
+    void BackdatePieceWrite(MasterService& svc, const std::string& key,
+                            std::chrono::seconds delta) {
+        MutatePieceWrite(svc, key,
+                         [delta](ObjectMetadata& meta, PieceWriteState& pw) {
+                             meta.put_start_time -= delta;
+                             pw.last_progress -= delta;
+                             for (auto& span : pw.spans) {
+                                 span.start_time -= delta;
+                             }
+                         });
     }
 
     void ExpectProbe(MasterService& svc, const std::string& key, bool expect) {
@@ -290,7 +297,7 @@ TEST_F(PiecePutMasterTest,
     ASSERT_TRUE(p1);
     ASSERT_NO_FATAL_FAILURE(upsert_full("kv1"));
     ExpectErr(FinishOne(service, target.client_id, {p1->token, true}),
-              ErrorCode::INVALID_WRITE);
+              ErrorCode::INVALID_VERSION);
 
     auto p2 = StartOne(service, target.client_id,
                        MakePieceItem("kv2", 0, 8192, 8192));
@@ -298,6 +305,29 @@ TEST_F(PiecePutMasterTest,
     ASSERT_NO_FATAL_FAILURE(upsert_full("kv2"));
     ExpectErr(FinishOne(service, target.client_id, {p2->token, true}),
               ErrorCode::INVALID_WRITE);
+
+    // Preempting an active PiecePut with UpsertStart fences the aborted
+    // write_id both while the preempting upsert is in flight and after it is
+    // revoked, so late finishes report INVALID_VERSION and late peers cannot
+    // silently open a fresh incomplete round.
+    auto p3 = StartOne(service, target.client_id,
+                       MakePieceItem("kv3", 0, 4096, 8192, "preempt-w1"));
+    ASSERT_TRUE(p3);
+    ASSERT_TRUE(service.UpsertStart(target.client_id, "kv3",
+                                    TenantId::Default(), 8192, {}));
+    ExpectErr(FinishOne(service, target.client_id, {p3->token, true}),
+              ErrorCode::INVALID_VERSION);
+    ASSERT_TRUE(service.PutRevoke(target.client_id, "kv3", TenantId::Default(),
+                                  ReplicaType::MEMORY));
+    ExpectErr(StartOne(service, generate_uuid(),
+                       MakePieceItem("kv3", 4096, 4096, 8192, "preempt-w1")),
+              ErrorCode::INVALID_VERSION);
+    EXPECT_FALSE(ReadObj(service, "kv3").has_value());
+
+    auto fresh = StartOne(service, target.client_id,
+                          MakePieceItem("kv3", 0, 8192, 8192, "preempt-w2"));
+    ASSERT_TRUE(fresh &&
+                FinishOne(service, target.client_id, {fresh->token, true}));
 }
 
 TEST_F(PiecePutMasterTest, TargetUnmountAbortsOnFinishAndJoinWithoutRestart) {
@@ -313,11 +343,25 @@ TEST_F(PiecePutMasterTest, TargetUnmountAbortsOnFinishAndJoinWithoutRestart) {
     auto p_join =
         StartOne(service, seg0.client_id,
                  MakePieceItem("kv-join", 0, 4096, 8192, "r-join"), cfg);
-    ASSERT_TRUE(p_fin && p_join);
+    auto p_orphan =
+        StartOne(service, seg0.client_id,
+                 MakePieceItem("kv-orphan", 0, 4096, 8192, "r-orphan"), cfg);
+    ASSERT_TRUE(p_fin && p_join && p_orphan);
     ASSERT_EQ(p_fin->replicas.size(), 2u);
     ASSERT_EQ(p_join->replicas.size(), 2u);
+    ASSERT_EQ(p_orphan->replicas.size(), 2u);
 
     ASSERT_TRUE(service.UnmountSegment(seg1.segment_id, seg1.client_id));
+
+    // ClearStaleHandles proactively aborts and fences invalidated
+    // multi-replica PiecePut rounds even when no peer touches the key again.
+    WaitUntil([&] { return !ReadObj(service, "kv-orphan").has_value(); },
+              std::chrono::seconds(5), std::chrono::milliseconds(50));
+    ASSERT_FALSE(ReadObj(service, "kv-orphan").has_value());
+    ExpectErr(
+        StartOne(service, joiner,
+                 MakePieceItem("kv-orphan", 4096, 4096, 8192, "r-orphan")),
+        ErrorCode::INVALID_VERSION);
 
     ExpectErr(FinishOne(service, seg0.client_id, {p_fin->token, true}),
               ErrorCode::INVALID_VERSION);
@@ -462,15 +506,11 @@ TEST_F(PiecePutMasterTest,
                       MakePieceItem("kv-prog", 4096, 4096, 12288, "prog-1"));
     ASSERT_TRUE(b && FinishOne(service, p1_id, {b->token, true}));
     // Shift original put_start_time past 2s while keeping B's progress at 1s.
-    {
-        auto hold = MasterServiceTestPeer::WriteObject(
-            service, MasterServiceTestPeer::ObjectIdentity{TenantId::Default(),
-                                                           "kv-prog"});
-        ASSERT_TRUE(hold.has_value());
-        hold->metadata().put_start_time -= std::chrono::seconds(2);
-        ASSERT_NE(hold->state().piece_write(), nullptr);
-        hold->state().piece_write()->last_progress -= std::chrono::seconds(1);
-    }
+    ASSERT_NO_FATAL_FAILURE(MutatePieceWrite(
+        service, "kv-prog", [](ObjectMetadata& meta, PieceWriteState& pw) {
+            meta.put_start_time -= std::chrono::seconds(2);
+            pw.last_progress -= std::chrono::seconds(1);
+        }));
 
     auto c = StartOne(service, p2_id,
                       MakePieceItem("kv-prog", 8192, 4096, 12288, "prog-1"));
@@ -486,17 +526,12 @@ TEST_F(PiecePutMasterTest,
     auto peer = StartOne(service, p1_id,
                          MakePieceItem("kv-stall", 4096, 4096, 12288, "st-1"));
     ASSERT_TRUE(peer && FinishOne(service, p1_id, {peer->token, true}));
-    {
-        auto hold = MasterServiceTestPeer::WriteObject(
-            service, MasterServiceTestPeer::ObjectIdentity{TenantId::Default(),
-                                                           "kv-stall"});
-        ASSERT_TRUE(hold.has_value());
-        // Age only the uncompleted span A past discard_timeout; last_progress
-        // remains fresh from peer B.
-        ASSERT_NE(hold->state().piece_write(), nullptr);
-        hold->state().piece_write()->spans[0].start_time -=
-            std::chrono::seconds(3);
-    }
+    // Age only the uncompleted span A past discard_timeout; last_progress
+    // remains fresh from peer B.
+    ASSERT_NO_FATAL_FAILURE(MutatePieceWrite(
+        service, "kv-stall", [](ObjectMetadata&, PieceWriteState& pw) {
+            pw.spans[0].start_time -= std::chrono::seconds(3);
+        }));
     ExpectErr(StartOne(service, p2_id,
                        MakePieceItem("kv-stall", 8192, 4096, 12288, "st-1")),
               ErrorCode::LEASE_EXPIRED);
@@ -504,7 +539,7 @@ TEST_F(PiecePutMasterTest,
 }
 
 TEST_F(PiecePutMasterTest,
-       RpcServiceBoundaryRejectsMalformedRequestsWithoutAbortingMaster) {
+       MalformedRequestsAndUnsupportedConfigsAreRejectedWithoutLeaks) {
     WrappedMasterServiceConfig cfg;
     cfg.default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
     cfg.enable_metric_reporting = false;
@@ -519,18 +554,6 @@ TEST_F(PiecePutMasterTest,
     seg.protocol = "tcp";
     ASSERT_TRUE(wrapped.MountSegment(seg, cid).has_value());
 
-    // Out-of-bounds size and offset rejected cleanly without crashing master.
-    auto oob_res = wrapped.BatchPiecePutStart(
-        cid, "default",
-        {
-            MakePieceItem("bad-size", 0, 100000, 4096, "w1"),
-            MakePieceItem("bad-off", 8192, 4096, 4096, "w1"),
-        },
-        {});
-    ASSERT_EQ(oob_res.size(), 2u);
-    ExpectErr(oob_res[0], ErrorCode::INVALID_PARAMS);
-    ExpectErr(oob_res[1], ErrorCode::INVALID_PARAMS);
-
     // Mismatched per-key hints rejected upfront without leaking item 0.
     ReplicateConfig bad_hints;
     bad_hints.group_ids = std::vector<std::string>{"only-one"};
@@ -544,7 +567,6 @@ TEST_F(PiecePutMasterTest,
     ASSERT_EQ(hint_res.size(), 2u);
     ExpectErr(hint_res[0], ErrorCode::INVALID_PARAMS);
     ExpectErr(hint_res[1], ErrorCode::INVALID_PARAMS);
-    // Item 0 was not leaked, so a subsequent valid request opens cleanly.
     auto retry_res = wrapped.BatchPiecePutStart(
         cid, "default", {MakePieceItem("leak-check-0", 0, 4096, 4096, "w2")},
         {});
@@ -556,40 +578,18 @@ TEST_F(PiecePutMasterTest,
             .front()
             .has_value());
 
-    // Unsupported config options rejected cleanly without aborting master.
-    ReplicateConfig same_node, zero_rep, dfs_rep, shared_kv_rep;
-    same_node.prefer_alloc_in_same_node = true;
-    zero_rep.replica_num = 0;
-    dfs_rep.dfs_replica_num = 1;
+    // Unsupported configs and malformed requests are rejected cleanly on both
+    // WrappedMasterService and direct MasterService calls (no DCHECK abort).
+    ReplicateConfig shared_kv_rep;
     shared_kv_rep.shared_nvme_kv_replica_num = 1;
-    ExpectErr(wrapped
-                  .BatchPiecePutStart(
-                      cid, "default",
-                      {MakePieceItem("cfg-1", 0, 4096, 4096, "w1")}, same_node)
-                  .front(),
-              ErrorCode::NOT_SUPPORTED);
-    ExpectErr(wrapped
-                  .BatchPiecePutStart(
-                      cid, "default",
-                      {MakePieceItem("cfg-2", 0, 4096, 4096, "w1")}, zero_rep)
-                  .front(),
-              ErrorCode::INVALID_PARAMS);
-    ExpectErr(wrapped
-                  .BatchPiecePutStart(
-                      cid, "default",
-                      {MakePieceItem("cfg-3", 0, 4096, 4096, "w1")}, dfs_rep)
-                  .front(),
-              ErrorCode::NOT_SUPPORTED);
     ExpectErr(
         wrapped
             .BatchPiecePutStart(cid, "default",
-                                {MakePieceItem("cfg-4", 0, 4096, 4096, "w1")},
+                                {MakePieceItem("cfg-skv", 0, 4096, 4096, "w1")},
                                 shared_kv_rep)
             .front(),
         ErrorCode::NOT_SUPPORTED);
 
-    // Direct MasterService calls also reject malformed requests and
-    // shared_nvme_kv_replica_num=1 without segments (must not hit DCHECK).
     MasterService direct_empty;
     ExpectErr(direct_empty
                   .BatchPiecePutStart(
@@ -611,7 +611,7 @@ TEST_F(PiecePutMasterTest,
                   .front(),
               ErrorCode::INVALID_PARAMS);
 
-    // Mixed valid + invalid batch isolates the bad item.
+    // Mixed valid + invalid batch isolates bad start/finish items cleanly.
     auto mixed = wrapped.BatchPiecePutStart(
         cid, "default",
         {
@@ -623,7 +623,6 @@ TEST_F(PiecePutMasterTest,
     ASSERT_TRUE(mixed[0].has_value());
     ExpectErr(mixed[1], ErrorCode::INVALID_PARAMS);
 
-    // Malformed finish token is rejected cleanly while valid peer finishes.
     auto fin = wrapped.BatchPiecePutFinish(
         cid, "default",
         {

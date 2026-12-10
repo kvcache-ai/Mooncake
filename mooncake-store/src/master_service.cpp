@@ -2558,7 +2558,16 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
     auto& state = hold.state();
     const std::string& key = hold.key();
     const TenantId& tenant_id = ns.id();
-    DiscardPieceWriteReplicasLocked(metadata, state);
+    if (state.piece_write()) {
+        auto replicas = PopReplicasWithCacheTotalAccounting(metadata);
+        if (!replicas.empty()) {
+            std::lock_guard lock(discarded_replicas_mutex_);
+            discarded_replicas_.emplace_back(
+                std::move(replicas), std::chrono::system_clock::now() +
+                                         put_start_release_timeout_sec_);
+        }
+        state.ClearPieceWrite();
+    }
     if (erase_mode == EraseMode::kFull) {
         ns.BeforeTearDown(hold);
     }
@@ -2887,7 +2896,10 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
         std::vector<route::ObjectRef> to_sweep;
         for (auto object : ns.objects.ReadCursor()) {
             const auto& metadata = object.metadata();
-            if (metadata.HasReplica(is_stale) || !metadata.IsValid()) {
+            const auto* piece_write = object.state().piece_write();
+            if (metadata.HasReplica(is_stale) || !metadata.IsValid() ||
+                (piece_write != nullptr &&
+                 !piece_write->AreTargetsValid(metadata.GetAllReplicas()))) {
                 to_sweep.push_back(object.ref());
             }
         }
@@ -2916,13 +2928,16 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
                 if (!CleanupStaleHandles(accessor, is_stale)) {
                     continue;
                 }
-            } else if (metadata.IsValid()) {
-                continue;
-            } else if (accessor.GetPieceWrite() != nullptr) {
+            } else if (const auto* piece_write = accessor.GetPieceWrite();
+                       piece_write != nullptr &&
+                       !piece_write->AreTargetsValid(
+                           metadata.GetAllReplicas())) {
                 AbortPieceWriteLocked(accessor,
                                       std::chrono::system_clock::now() +
                                           put_start_release_timeout_sec_,
                                       ErrorCode::INVALID_VERSION);
+                continue;
+            } else if (metadata.IsValid()) {
                 continue;
             } else if (enable_ha_) {
                 if (enable_oplog_) {
@@ -5942,21 +5957,6 @@ void MasterService::PublishPieceWriteLocked(
     FinishWritePublicationLocked(accessor, ReplicaType::MEMORY);
 }
 
-void MasterService::DiscardPieceWriteReplicasLocked(ObjectMetadata& metadata,
-                                                    route::ObjectState& state) {
-    if (!state.piece_write()) {
-        return;
-    }
-    auto replicas = PopReplicasWithCacheTotalAccounting(metadata);
-    if (!replicas.empty()) {
-        std::lock_guard lock(discarded_replicas_mutex_);
-        discarded_replicas_.emplace_back(
-            std::move(replicas),
-            std::chrono::system_clock::now() + put_start_release_timeout_sec_);
-    }
-    state.ClearPieceWrite();
-}
-
 void MasterService::DiscardExpiredProcessingObjectLocked(
     MetadataAccessorRW& accessor) {
     const auto* piece_write = accessor.GetPieceWrite();
@@ -5982,32 +5982,11 @@ auto MasterService::BeginPieceWriteLocked(
     const auto& target = item.target;
     if (accessor.IsPublished()) {
         auto& metadata = accessor.Get();
-        if (metadata.HasReplica(&Replica::fn_is_completed)) {
-            if (HasReadableReplica(metadata)) {
-                metadata.GrantReadLease(
-                    std::chrono::milliseconds(default_kv_lease_ttl_));
-            }
-            return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
-        }
         if (!IsProcessingWriteExpired(metadata.put_start_time, now)) {
-            if (auto aborted = aborted_piece_writes_.Find(
-                    accessor.GetTenantId().value(), accessor.GetKey(),
-                    target.write_id, now)) {
-                return tl::make_unexpected(*aborted);
-            }
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
         DiscardExpiredProcessingObjectLocked(accessor);
-    }
-
-    if (auto aborted = aborted_piece_writes_.Find(
-            accessor.GetTenantId().value(), accessor.GetKey(), target.write_id,
-            now)) {
-        VLOG(1) << "PiecePut start rejected: write_id was previously aborted"
-                << ", key=" << item.key << ", write_id=" << target.write_id
-                << ", reason=" << toString(*aborted);
-        return tl::make_unexpected(*aborted);
     }
 
     auto grown = accessor.Grow(
@@ -6099,41 +6078,58 @@ auto MasterService::StartPiecePut(const UUID& client_id,
 
     const auto now = std::chrono::system_clock::now();
     auto* piece_write = accessor.GetPieceWrite();
-    if (piece_write != nullptr &&
-        piece_write->IsExpired(now, put_start_discard_timeout_sec_)) {
-        const bool same_write_id = (piece_write->write_id == target.write_id);
-        AbortPieceWriteLocked(
-            accessor,
-            piece_write->ReleaseAnchor() + put_start_release_timeout_sec_,
-            ErrorCode::LEASE_EXPIRED);
-        piece_write = nullptr;
-        if (same_write_id) {
-            VLOG(1) << "PiecePut round expired, key=" << item.key
-                    << ", write_id=" << target.write_id;
-            return tl::make_unexpected(ErrorCode::LEASE_EXPIRED);
+    if (piece_write != nullptr) {
+        std::optional<ErrorCode> abort_reason;
+        auto release_deadline = now + put_start_release_timeout_sec_;
+        if (piece_write->IsExpired(now, put_start_discard_timeout_sec_)) {
+            abort_reason = ErrorCode::LEASE_EXPIRED;
+            release_deadline =
+                piece_write->ReleaseAnchor() + put_start_release_timeout_sec_;
+        } else if (!piece_write->AreTargetsValid(
+                       accessor.Get().GetAllReplicas())) {
+            abort_reason = ErrorCode::INVALID_VERSION;
+        }
+        if (abort_reason.has_value()) {
+            const bool same_write_id =
+                (piece_write->write_id == target.write_id);
+            AbortPieceWriteLocked(accessor, release_deadline, *abort_reason);
+            piece_write = nullptr;
+            if (same_write_id) {
+                VLOG(1) << "PiecePut round aborted, key=" << item.key
+                        << ", write_id=" << target.write_id
+                        << ", reason=" << toString(*abort_reason);
+                return tl::make_unexpected(*abort_reason);
+            }
         }
     }
-    if (piece_write != nullptr &&
-        !piece_write->AreTargetsValid(accessor.Get().GetAllReplicas())) {
-        const bool same_write_id = (piece_write->write_id == target.write_id);
-        AbortPieceWriteLocked(accessor, now + put_start_release_timeout_sec_,
-                              ErrorCode::INVALID_VERSION);
-        piece_write = nullptr;
-        if (same_write_id) {
-            VLOG(1) << "PiecePut round invalidated: target replica lost"
-                    << ", key=" << item.key << ", write_id=" << target.write_id;
-            return tl::make_unexpected(ErrorCode::INVALID_VERSION);
+
+    // Already-published COMPLETE objects return OBJECT_ALREADY_EXISTS and grant
+    // a read lease regardless of write_id.
+    if (piece_write == nullptr && accessor.IsPublished()) {
+        auto& metadata = accessor.Get();
+        if (metadata.HasReplica(&Replica::fn_is_completed)) {
+            if (HasReadableReplica(metadata)) {
+                metadata.GrantReadLease(
+                    std::chrono::milliseconds(default_kv_lease_ttl_));
+            }
+            return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        }
+    }
+
+    // Reject any previously aborted write_id that is not joining a matching
+    // live PiecePut round.
+    if (piece_write == nullptr || piece_write->write_id != target.write_id) {
+        if (auto aborted = aborted_piece_writes_.Find(
+                object_id.tenant_id.value(), item.key, target.write_id, now)) {
+            VLOG(1) << "PiecePut start rejected: write_id was previously "
+                       "aborted, key="
+                    << item.key << ", write_id=" << target.write_id
+                    << ", reason=" << toString(*aborted);
+            return tl::make_unexpected(*aborted);
         }
     }
 
     if (piece_write != nullptr) {
-        if (piece_write->write_id != target.write_id) {
-            if (auto aborted = aborted_piece_writes_.Find(
-                    object_id.tenant_id.value(), item.key, target.write_id,
-                    now)) {
-                return tl::make_unexpected(*aborted);
-            }
-        }
         if (const auto err =
                 piece_write->Join(client_id, target.write_id, target.offset,
                                   item.size, spec, now, item.key);
@@ -6149,9 +6145,17 @@ auto MasterService::StartPiecePut(const UUID& client_id,
         piece_write = *started;
     }
 
+    auto sliced = piece_write->SliceReplicas(accessor.Get().GetAllReplicas(),
+                                             target.offset, item.size);
+    // Re-check after building descriptors: UnmountSegment can destroy a target
+    // allocator concurrently without taking the per-key WriteGuard.
+    if (!piece_write->AreTargetsValid(accessor.Get().GetAllReplicas())) {
+        AbortPieceWriteLocked(accessor, now + put_start_release_timeout_sec_,
+                              ErrorCode::INVALID_VERSION);
+        return tl::make_unexpected(ErrorCode::INVALID_VERSION);
+    }
     return PiecePutStartResponse{
-        .replicas = piece_write->SliceReplicas(accessor.Get().GetAllReplicas(),
-                                               target.offset, item.size),
+        .replicas = std::move(sliced),
         .token =
             WriteToken{
                 .key = item.key,
@@ -6182,17 +6186,22 @@ auto MasterService::FinishPiecePut(const UUID& client_id,
     // than silently erased in the accessor ctor (which would yield
     // OBJECT_NOT_FOUND).
     MetadataAccessorRW accessor(this, object_id, MetadataAccessorRW::AsIs{});
-    if (!accessor.IsPublished()) {
+    const auto now = std::chrono::system_clock::now();
+    auto* piece_write =
+        accessor.IsPublished() ? accessor.GetPieceWrite() : nullptr;
+    if (piece_write == nullptr) {
+        // An abnormally aborted write_id always reports its abort reason
+        // regardless of whether the key is currently absent, preempted by an
+        // ordinary Put/Upsert, or published by another writer. Published rounds
+        // are not fenced, so duplicate Finish after publication still returns
+        // INVALID_WRITE.
         if (auto aborted = aborted_piece_writes_.Find(
-                object_id.tenant_id.value(), token.key, target.write_id,
-                std::chrono::system_clock::now())) {
+                object_id.tenant_id.value(), token.key, target.write_id, now)) {
             return tl::make_unexpected(*aborted);
         }
-        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-    }
-
-    auto* piece_write = accessor.GetPieceWrite();
-    if (piece_write == nullptr) {
+        if (!accessor.IsPublished()) {
+            return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+        }
         CleanupInvalidMemoryReplicas(accessor);
         if (!accessor.Exists()) {
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
@@ -6204,7 +6213,6 @@ auto MasterService::FinishPiecePut(const UUID& client_id,
     DCHECK_EQ(metadata.TotalLength(), piece_write->spec.total_size);
     const bool same_incarnation = piece_write->MatchesIncarnation(
         target.write_id, target.total_size, token.replica_ids);
-    const auto now = std::chrono::system_clock::now();
     if (piece_write->IsExpired(now, put_start_discard_timeout_sec_)) {
         VLOG(1) << "PiecePut finish rejected: round expired"
                 << ", key=" << token.key
@@ -7084,6 +7092,10 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // PutStart (which only preempts after a timeout), UpsertStart
                 // preempts immediately.
                 if (state.is_processing) {
+                    if (accessor.GetPieceWrite() != nullptr) {
+                        RecordAbortedPieceWriteLocked(
+                            accessor, ErrorCode::INVALID_VERSION, now);
+                    }
                     DiscardProcessingReplicasLocked(
                         accessor, now + put_start_release_timeout_sec_);
                     metadata.ClearPendingSoftPinAction();
@@ -10830,25 +10842,26 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         }
 
         auto& metadata = accessor.Get();
+        const auto* piece_write = accessor.GetPieceWrite();
+        if (piece_write != nullptr &&
+            !piece_write->AreTargetsValid(metadata.GetAllReplicas())) {
+            AbortPieceWriteLocked(accessor,
+                                  now + put_start_release_timeout_sec_,
+                                  ErrorCode::INVALID_VERSION);
+            continue;
+        }
         if (!metadata.IsValid() ||
             metadata.AllReplicas(&Replica::fn_is_completed)) {
             metadata.ClearPendingSoftPinIfNoViableReplica();
             metadata.ClearSessionTagIfNoViableReplica();
             if (!metadata.IsValid()) {
-                if (accessor.GetPieceWrite() != nullptr) {
-                    AbortPieceWriteLocked(accessor,
-                                          now + put_start_release_timeout_sec_,
-                                          ErrorCode::INVALID_VERSION);
-                } else {
-                    accessor.Erase();
-                }
+                accessor.Erase();
             } else {
                 accessor.EraseFromProcessing();
             }
             continue;
         }
 
-        const auto* piece_write = accessor.GetPieceWrite();
         const auto ttl = (piece_write != nullptr ? piece_write->ReleaseAnchor()
                                                  : metadata.put_start_time) +
                          put_start_release_timeout_sec_;
@@ -11165,6 +11178,7 @@ void MasterService::DiscardExpired(std::chrono::system_clock::time_point now) {
             DiscardExpiredProcessingReplicas(ns, now);
         });
     ReleaseExpiredDiscardedReplicas(now);
+    aborted_piece_writes_.Prune(now);
     EndExpiredOffloads(now);
 }
 
@@ -11277,6 +11291,7 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
             freed_expired_bytes += DiscardExpiredProcessingReplicas(ns, now);
         });
     const uint64_t released_discarded = ReleaseExpiredDiscardedReplicas(now);
+    aborted_piece_writes_.Prune(now);
     const size_t expired_offloads = EndExpiredOffloads(now);
     eviction::ObjectGoal goal{.target_ratio = evict_ratio_target,
                               .min_ratio = evict_ratio_lowerbound};

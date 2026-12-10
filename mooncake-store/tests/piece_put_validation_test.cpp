@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "aborted_piece_write_fence.h"
 #include "client_service.h"
 #include "rpc_types.h"
 #include "../src/piece_put_validation.h"
@@ -51,6 +53,9 @@ TEST(PiecePutValidationTest, CheckClientPiecePutSupport) {
              Caps{.has_transfer_engine = true,
                   .protocol = "tcp",
                   .is_using_tent = true},
+             Caps{.has_transfer_engine = true,
+                  .protocol = "tcp",
+                  .uses_kvcs = true},
              Caps{.has_transfer_engine = true,
                   .protocol = "tcp",
                   .object_checksum_enabled = true},
@@ -111,6 +116,10 @@ TEST(PiecePutValidationTest, ItemAndReplicaValidation) {
     tcp_rep.descriptor_variant = mem;
     disk_rep.descriptor_variant = DiskDescriptor{};
 
+    Replica::Descriptor empty_ep_rep = tcp_rep;
+    empty_ep_rep.get_memory_descriptor()
+        .buffer_descriptor.transport_endpoint_.clear();
+
     auto check_rep = [](const std::vector<Replica::Descriptor>& reps,
                         uint64_t len, std::optional<int> proto,
                         bool legacy_forced = false) {
@@ -121,10 +130,65 @@ TEST(PiecePutValidationTest, ItemAndReplicaValidation) {
     EXPECT_EQ(check_rep({}, 16, 2), ErrorCode::INVALID_REPLICA);
     EXPECT_EQ(check_rep({disk_rep}, 16, 2), ErrorCode::INVALID_REPLICA);
     EXPECT_EQ(check_rep({tcp_rep}, 32, 2), ErrorCode::INVALID_REPLICA);
+    EXPECT_EQ(check_rep({empty_ep_rep}, 16, 2), ErrorCode::INVALID_REPLICA);
     EXPECT_EQ(check_rep({tcp_rep}, 16, 1), ErrorCode::NOT_SUPPORTED);
     EXPECT_EQ(check_rep({tcp_rep}, 16, std::nullopt), ErrorCode::NOT_SUPPORTED);
     EXPECT_EQ(check_rep({tcp_rep}, 16, 2, true), ErrorCode::NOT_SUPPORTED);
     EXPECT_EQ(check_rep({tcp_rep}, 16, 2), ErrorCode::OK);
+}
+
+TEST(PiecePutValidationTest, AbortedPieceWriteFenceExpiresAndBoundsEntries) {
+    AbortedPieceWriteFence fence;
+    const auto t0 = std::chrono::system_clock::now();
+
+    // Already-expired records are ignored.
+    fence.Record("default", "k-stale", "w-stale", ErrorCode::LEASE_EXPIRED, t0,
+                 t0);
+    EXPECT_EQ(fence.Find("default", "k-stale", "w-stale", t0), std::nullopt);
+
+    fence.Record("default", "k0", "w0", ErrorCode::INVALID_VERSION,
+                 t0 + std::chrono::seconds(5), t0);
+    EXPECT_EQ(fence.Find("default", "k0", "w0", t0 + std::chrono::seconds(4)),
+              std::optional<ErrorCode>(ErrorCode::INVALID_VERSION));
+    EXPECT_EQ(fence.Find("default", "k0", "w0", t0 + std::chrono::seconds(6)),
+              std::nullopt);
+
+    // A longer-lived entry ahead in the same shard does not block Prune() from
+    // expiring shorter-lived entries behind it.
+    fence.Record("default", "k-mix", "w-live", ErrorCode::INVALID_VERSION,
+                 t0 + std::chrono::seconds(20), t0);
+    constexpr size_t kExpiredCount = 24;
+    for (size_t i = 0; i < kExpiredCount; ++i) {
+        fence.Record("default", "k-mix", "w-exp-" + std::to_string(i),
+                     ErrorCode::LEASE_EXPIRED, t0 + std::chrono::seconds(5),
+                     t0);
+    }
+    fence.Prune(t0 + std::chrono::seconds(6));
+    EXPECT_EQ(
+        fence.Find("default", "k-mix", "w-exp-0", t0 + std::chrono::seconds(6)),
+        std::nullopt);
+    EXPECT_EQ(
+        fence.Find("default", "k-mix", "w-live", t0 + std::chrono::seconds(6)),
+        std::optional<ErrorCode>(ErrorCode::INVALID_VERSION));
+    fence.Prune(t0 + std::chrono::seconds(21));
+    EXPECT_EQ(
+        fence.Find("default", "k-mix", "w-live", t0 + std::chrono::seconds(21)),
+        std::nullopt);
+
+    // Filling a single shard past capacity evicts older entries and accepts
+    // fresh ones.
+    for (size_t i = 0; i <= AbortedPieceWriteFence::kMaxEntriesPerShard; ++i) {
+        fence.Record("default", "k-cap", "w-cap-" + std::to_string(i),
+                     ErrorCode::INVALID_VERSION, t0 + std::chrono::seconds(60),
+                     t0);
+    }
+    EXPECT_EQ(fence.Find("default", "k-cap", "w-cap-0", t0), std::nullopt);
+    EXPECT_EQ(
+        fence.Find("default", "k-cap",
+                   "w-cap-" + std::to_string(
+                                  AbortedPieceWriteFence::kMaxEntriesPerShard),
+                   t0),
+        std::optional<ErrorCode>(ErrorCode::INVALID_VERSION));
 }
 
 }  // namespace

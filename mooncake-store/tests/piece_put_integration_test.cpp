@@ -320,8 +320,8 @@ TEST_F(PiecePutIntegrationTest,
 }
 
 TEST_F(PiecePutIntegrationTest,
-       MultiWindowBatchStaysHiddenUntilCompleteAndIsolatesInvalidItems) {
-    // 70 keys > 64 internal window size, mixing single/two-piece writes + OOB.
+       MixedBatchStaysHiddenUntilCompleteAndIsolatesInvalidItems) {
+    // Large mixed batch of single-piece, two-piece, and out-of-bounds items.
     constexpr size_t kCount = 70, kSize = 4096;
     std::vector<Client::PutItem> p0_items, p1_items;
     std::vector<std::string> all_keys;
@@ -410,6 +410,60 @@ TEST_F(PiecePutIntegrationTest,
     const int invalid = static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
     EXPECT_EQ(stack.dummy()->batch_put(batch),
               (std::vector<int>{0, invalid, invalid, invalid, 0}));
+
+    // Mismatched per-key hints fail upfront even when all items are valid.
+    ReplicateConfig bad_hints;
+    bad_hints.group_ids = std::vector<std::string>{"only-one"};
+    const std::array<Client::PutItem, 2> valid_pair{
+        Client::PutItem{"piece/hint_bad_0",
+                        {Slice{dummy_buf.data(), kHalf}},
+                        {0, kHalf, "h1"}},
+        Client::PutItem{"piece/hint_bad_1",
+                        {Slice{dummy_buf.data() + kHalf, kHalf}},
+                        {0, kHalf, "h2"}},
+    };
+    EXPECT_EQ(stack.dummy()->batch_put(valid_pair, bad_hints),
+              (std::vector<int>{invalid, invalid}));
+    auto direct_hint_res = sources_[0].client->BatchPut(
+        std::array{
+            Client::PutItem{"piece/hint_bad_0",
+                            {Slice{sources_[0].bytes.data(), kHalf}},
+                            {0, kHalf, "h3"}},
+            Client::PutItem{"piece/hint_bad_1",
+                            {Slice{sources_[0].bytes.data() + kHalf, kHalf}},
+                            {0, kHalf, "h4"}},
+        },
+        bad_hints);
+    ASSERT_EQ(direct_hint_res.size(), 2u);
+    EXPECT_EQ(direct_hint_res[0].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(direct_hint_res[1].error(), ErrorCode::INVALID_PARAMS);
+
+    // Unsupported ReplicateConfig fails uniformly with NOT_SUPPORTED even when
+    // paired with an invalid-slice item, without copying into DummyClient SHM.
+    ReplicateConfig unsupported_cfg;
+    unsupported_cfg.prefer_alloc_in_same_node = true;
+    const int not_supported = static_cast<int>(toInt(ErrorCode::NOT_SUPPORTED));
+    const std::array<Client::PutItem, 2> mixed_bad_cfg{
+        Client::PutItem{
+            "piece/cfg_bad_0", {Slice{nullptr, 0}}, {0, kHalf, "c1"}},
+        Client::PutItem{"piece/cfg_bad_1",
+                        {Slice{dummy_buf.data(), kHalf}},
+                        {0, kHalf, "c2"}},
+    };
+    EXPECT_EQ(stack.dummy()->batch_put(mixed_bad_cfg, unsupported_cfg),
+              (std::vector<int>{not_supported, not_supported}));
+    auto direct_cfg_res = sources_[0].client->BatchPut(
+        std::array{
+            Client::PutItem{
+                "piece/cfg_bad_0", {Slice{nullptr, 0}}, {0, kHalf, "c3"}},
+            Client::PutItem{"piece/cfg_bad_1",
+                            {Slice{sources_[0].bytes.data(), kHalf}},
+                            {0, kHalf, "c4"}},
+        },
+        unsupported_cfg);
+    ASSERT_EQ(direct_cfg_res.size(), 2u);
+    EXPECT_EQ(direct_cfg_res[0].error(), ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(direct_cfg_res[1].error(), ErrorCode::NOT_SUPPORTED);
 
     auto mid = reader_->BatchIsExist(keys);
     ASSERT_EQ(mid.size(), keys.size());

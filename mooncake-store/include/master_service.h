@@ -28,6 +28,7 @@
 #include <ylt/util/expected.hpp>
 #include <ylt/util/tl/expected.hpp>
 
+#include "aborted_piece_write_fence.h"
 #include "allocation_strategy.h"
 #include "background_worker.h"
 #include "client_liveness.h"
@@ -1612,8 +1613,6 @@ class MasterService {
                         const PiecePutFinishRequest& request,
                         const TenantId& tenant_id)
         -> tl::expected<void, ErrorCode>;
-    void DiscardPieceWriteReplicasLocked(ObjectMetadata& metadata,
-                                         route::ObjectState& state);
     void DiscardExpiredProcessingObjectLocked(MetadataAccessorRW& accessor);
     void FinishWritePublicationLocked(MetadataAccessorRW& accessor,
                                       ReplicaType replica_type);

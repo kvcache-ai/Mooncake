@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <variant>
@@ -183,7 +184,7 @@ struct ReplicateConfig {
                ValidKVCacheKinds(key_count);
     }
 
-    ReplicateConfig ForKeySubset(const std::vector<size_t>& indices) const {
+    ReplicateConfig ForKeySubset(std::span<const size_t> indices) const {
         ReplicateConfig result = *this;
         if (residency_affinity_ids) {
             result.residency_affinity_ids = std::vector<std::string>{};

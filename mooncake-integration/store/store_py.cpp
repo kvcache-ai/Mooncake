@@ -2600,9 +2600,10 @@ std::vector<uint64_t> parse_u64_column(py::handle obj, const char *field_name) {
     }
 
     // Fast path for list/tuple; fallback accepts non-Sequence indexables such
-    // as torch.Tensor while excluding Mapping subclasses.
+    // as torch.Tensor while excluding dicts and Mapping subclasses.
     if (PyList_Check(obj.ptr()) || PyTuple_Check(obj.ptr()) ||
-        (PySequence_Check(obj.ptr()) && py::hasattr(obj, "__len__") &&
+        (!PyDict_Check(obj.ptr()) && PySequence_Check(obj.ptr()) &&
+         py::hasattr(obj, "__len__") &&
          !py::isinstance(
              obj, py::module_::import_("collections.abc").attr("Mapping")))) {
         const Py_ssize_t len = PyObject_Length(obj.ptr());
@@ -2623,10 +2624,45 @@ std::vector<uint64_t> parse_u64_column(py::handle obj, const char *field_name) {
             .c_str());
 }
 
+SliceBuffer make_slice_buffer(std::span<const uint64_t> ptrs,
+                              uint64_t scalar_size) {
+    SliceBuffer buffer;
+    buffer.slices.reserve(ptrs.size());
+    for (const uint64_t p : ptrs) {
+        buffer.slices.push_back(
+            Slice{reinterpret_cast<void *>(p), scalar_size});
+    }
+    return buffer;
+}
+
+SliceBuffer make_slice_buffer(std::span<const uint64_t> ptrs,
+                              std::span<const uint64_t> sizes) {
+    if (ptrs.size() != sizes.size()) {
+        throw py::value_error(("ptrs and sizes must have the same length (" +
+                               std::to_string(ptrs.size()) +
+                               " != " + std::to_string(sizes.size()) + ")")
+                                  .c_str());
+    }
+    SliceBuffer buffer;
+    buffer.slices.reserve(ptrs.size());
+    for (size_t i = 0; i < ptrs.size(); ++i) {
+        buffer.slices.push_back(
+            Slice{reinterpret_cast<void *>(ptrs[i]), sizes[i]});
+    }
+    return buffer;
+}
+
 SliceBuffer normalize_piece_put_slices(py::handle ptrs, py::handle sizes,
                                        py::handle ptr, py::handle size) {
     static_assert(sizeof(uintptr_t) == sizeof(uint64_t) &&
                   sizeof(size_t) == sizeof(uint64_t));
+    // Keyword broadcast form: PutItem(key, ptrs, *, size=..., target=...).
+    if (ptr.is_none() && !size.is_none() && !ptrs.is_none() &&
+        sizes.is_none()) {
+        return make_slice_buffer(parse_u64_column(ptrs, "ptrs"),
+                                 parse_u64_scalar(size, "size"));
+    }
+
     if (!ptr.is_none() || !size.is_none()) {
         if (!ptrs.is_none() || !sizes.is_none()) {
             throw py::type_error("cannot mix ptr/size with ptrs/sizes");
@@ -2634,9 +2670,9 @@ SliceBuffer normalize_piece_put_slices(py::handle ptrs, py::handle sizes,
         if (ptr.is_none() || size.is_none()) {
             throw py::type_error("both ptr and size must be provided");
         }
-        const uint64_t p = parse_u64_scalar(ptr, "ptr");
-        const uint64_t s = parse_u64_scalar(size, "size");
-        return SliceBuffer{{Slice{reinterpret_cast<void *>(p), s}}};
+        return SliceBuffer{
+            {Slice{reinterpret_cast<void *>(parse_u64_scalar(ptr, "ptr")),
+                   parse_u64_scalar(size, "size")}}};
     }
 
     if (ptrs.is_none() || sizes.is_none()) {
@@ -2656,29 +2692,9 @@ SliceBuffer normalize_piece_put_slices(py::handle ptrs, py::handle sizes,
 
     const auto ptr_list = parse_u64_column(ptrs, "ptrs");
     if (const auto scalar_size = try_parse_u64_scalar(sizes, "sizes")) {
-        SliceBuffer buffer;
-        buffer.slices.reserve(ptr_list.size());
-        for (const uint64_t p : ptr_list) {
-            buffer.slices.push_back(
-                Slice{reinterpret_cast<void *>(p), *scalar_size});
-        }
-        return buffer;
+        return make_slice_buffer(ptr_list, *scalar_size);
     }
-
-    const auto size_list = parse_u64_column(sizes, "sizes");
-    if (ptr_list.size() != size_list.size()) {
-        throw py::value_error(("ptrs and sizes must have the same length (" +
-                               std::to_string(ptr_list.size()) +
-                               " != " + std::to_string(size_list.size()) + ")")
-                                  .c_str());
-    }
-    SliceBuffer buffer;
-    buffer.slices.reserve(ptr_list.size());
-    for (size_t i = 0; i < ptr_list.size(); ++i) {
-        buffer.slices.push_back(
-            Slice{reinterpret_cast<void *>(ptr_list[i]), size_list[i]});
-    }
-    return buffer;
+    return make_slice_buffer(ptr_list, parse_u64_column(sizes, "sizes"));
 }
 
 void bind_piece_put_store_api(py::module_ &m,
@@ -2710,7 +2726,9 @@ void bind_piece_put_store_api(py::module_ &m,
         "  - PutItem(key, *, ptr=..., size=..., target=PieceTarget(...))\n"
         "  - PutItem(key, ptrs, sizes, *, target=PieceTarget(...))\n"
         "  - PutItem(key, ptrs, size, *, target=PieceTarget(...))  "
-        "(broadcast scalar size)\n\n"
+        "(broadcast scalar size)\n"
+        "  - PutItem(key, ptrs, *, size=..., target=PieceTarget(...))  "
+        "(keyword broadcast scalar size)\n\n"
         "``ptrs`` and ``sizes`` accept 1D C-contiguous native-endian "
         "uint64/int64 buffers or non-mapping integer sequences.\n\n"
         "Properties:\n"
@@ -2795,6 +2813,9 @@ void bind_piece_put_store_api(py::module_ &m,
         "(0 on success, negative ErrorCode on failure); a 0 return confirms "
         "only that producer's piece, and the object remains hidden from "
         "exist/probe/get until committed pieces cover [0, total_size). "
+        "At most 128 disjoint spans are allowed per write_id. Unsupported "
+        "modes (HA OpLog, CXL, rpc_only, TENT, KVCS, TCP v1, object checksum, "
+        "or non-MEMORY/same-node replicas) fail with NOT_SUPPORTED. "
         "Semantic validation failures are isolated per item.");
 }
 

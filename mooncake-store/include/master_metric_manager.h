@@ -246,22 +246,6 @@ class MasterMetricManager {
     void inc_batch_put_revoke_failures(int64_t failed_items);
     void inc_batch_put_revoke_partial_success(int64_t failed_items);
 
-    struct BatchPutStartOutcome {
-        size_t total_items{0};
-        size_t failed_items{0};
-        size_t already_exists_items{0};
-    };
-
-    struct BatchPutFinishOutcome {
-        size_t commit_items{0};
-        size_t commit_failed_items{0};
-        size_t abort_items{0};
-        size_t abort_failed_items{0};
-    };
-
-    void record_batch_put_start(const BatchPutStartOutcome& outcome);
-    void record_batch_put_finish(const BatchPutFinishOutcome& outcome);
-
     // Operation Statistics Getters
     int64_t get_put_start_requests();
     int64_t get_put_start_failures();
