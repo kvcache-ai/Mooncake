@@ -189,6 +189,11 @@ if(BUILD_UNIT_TESTS)
                                                        gflags::gflags
                                                        glog::glog)
   target_include_directories(store_owner_push_bench PRIVATE ../tests)
+  add_executable(store_ranges_bench ../tests/store_ranges_bench.cpp)
+  target_link_libraries(store_ranges_bench PRIVATE mooncake_store
+                                                    gflags::gflags
+                                                    glog::glog)
+  target_include_directories(store_ranges_bench PRIVATE ../tests)
   add_executable(store_cluster_bench ../tests/store_cluster_bench.cpp)
   target_link_libraries(store_cluster_bench PRIVATE mooncake_store
                                                       gflags::gflags

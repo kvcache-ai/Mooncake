@@ -6,6 +6,7 @@
 #include "http_metadata_server.h"
 #include "test_server_helpers.h"
 #include <gtest/gtest.h>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <atomic>
@@ -210,12 +211,52 @@ TEST_F(GatherReadRdmaTest, ReusesConnectionWithChangingRanges) {
     }
 }
 
+TEST_F(GatherReadRdmaTest, OpensWithOwnerNameNotGatherAddress) {
+    // Regression: the production client used to pass the resolved gather RPC
+    // address as expected_owner. That address has a different port than the
+    // owner's store endpoint, so open() always returned an empty session and
+    // every read degraded to the READ fallback after the queue timeout.
+    auto local = owner->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_TRUE(local);
+    auto named = std::make_unique<GatherReadClient>(
+        reader, "127.0.0.1:" + std::to_string(service->port()),
+        std::chrono::seconds(5), local->name);
+    memset(destination.get(), 0xa5, size);
+    auto result = named
+                      ->submitGatherRead(addresses({{0, 64}}),
+                                         destination.get(), size, destination)
+                      .wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_EQ(memcmp(destination.get(), source.get(), 64), 0);
+    EXPECT_EQ(static_cast<uint8_t*>(destination.get())[64], 0xa5);
+}
+
 TEST_F(GatherReadRdmaTest, DirectWriteLargeContiguousRange) {
     std::vector<GatherReadRange> ranges{{0, size - 64}};
     auto result = submit(ranges, size - 64, /*direct=*/true).wait();
     ASSERT_TRUE(result.ok()) << result.error;
     EXPECT_TRUE(result.drained());
     verify(ranges);
+}
+
+TEST_F(GatherReadRdmaTest, BatchWritesMultipleTargetsInOneRpc) {
+    std::vector<GatherReadTarget> targets{
+        {reinterpret_cast<uint64_t>(static_cast<char*>(destination.get()) + 32),
+         size - 64, addresses({{0, 4096}}), 1},
+        {reinterpret_cast<uint64_t>(static_cast<char*>(destination.get()) +
+                                    100000),
+         size - 100000, addresses({{5000, 8192}}), 1}};
+    auto result = client->submitGatherReadBatch(targets, destination).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    ASSERT_EQ(result.targets.size(), 2);
+    EXPECT_TRUE(result.targets[0].ok());
+    EXPECT_TRUE(result.targets[1].ok());
+    EXPECT_EQ(memcmp(static_cast<char*>(destination.get()) + 32,
+                     static_cast<char*>(source.get()) + 0, 4096),
+              0);
+    EXPECT_EQ(memcmp(static_cast<char*>(destination.get()) + 100000,
+                     static_cast<char*>(source.get()) + 5000, 8192),
+              0);
 }
 
 TEST_F(GatherReadRdmaTest, DirectWriteMultipleRangesAcrossChunks) {
@@ -447,9 +488,21 @@ TEST_F(GatherReadTest, TcpIsRejectedBeforeWriting) {
     auto result = submit({{0, 64}}).wait();
     EXPECT_EQ(result.completion, GatherReadCompletion::Rejected);
     EXPECT_EQ(result.error,
-              "gather requires an RDMA destination and transport");
+              "gather requires an owner-push destination and transport");
     for (size_t i = 0; i < size; ++i)
         EXPECT_EQ(static_cast<uint8_t*>(destination.get())[i], 0xa5);
+}
+
+TEST_F(GatherReadTest, BatchRejectsBeforeWritingAnyTarget) {
+    std::vector<GatherReadTarget> targets{
+        {reinterpret_cast<uint64_t>(static_cast<char*>(destination.get()) + 32),
+         size - 64, addresses({{0, 64}}), 0}};
+    auto result = client->submitGatherReadBatch(targets, destination).wait();
+    EXPECT_EQ(result.completion, GatherReadCompletion::Rejected);
+    ASSERT_EQ(result.targets.size(), 1);
+    EXPECT_EQ(result.targets[0].error,
+              "gather requires an owner-push destination and transport");
+    EXPECT_EQ(static_cast<uint8_t*>(destination.get())[32], 0xa5);
 }
 #ifdef USE_HTTP
 TEST_F(GatherReadTest, NonP2PUsesRegisteredSegmentName) {
@@ -473,7 +526,7 @@ TEST_F(GatherReadTest, NonP2PUsesRegisteredSegmentName) {
             .wait();
     // Reaching the transport gate proves the registered destination was found.
     EXPECT_EQ(result.error,
-              "gather requires an RDMA destination and transport");
+              "gather requires an owner-push destination and transport");
     EXPECT_TRUE(result.rejected());
     EXPECT_EQ(http_reader->unregisterLocalMemory(output.get()), 0);
 }
@@ -501,6 +554,58 @@ struct LegacyGatherReadResult {
     std::string error;
     uint64_t bytes;
 };
+namespace {
+class ScopedGatherEnv {
+   public:
+    ScopedGatherEnv(const char* name, const char* value) : name_(name) {
+        if (const char* old = std::getenv(name_)) {
+            had_ = true;
+            old_ = old;
+        }
+        if (value)
+            setenv(name_, value, 1);
+        else
+            unsetenv(name_);
+    }
+    ~ScopedGatherEnv() {
+        if (had_)
+            setenv(name_, old_.c_str(), 1);
+        else
+            unsetenv(name_);
+    }
+    ScopedGatherEnv(const ScopedGatherEnv&) = delete;
+    ScopedGatherEnv& operator=(const ScopedGatherEnv&) = delete;
+
+   private:
+    const char* name_;
+    bool had_ = false;
+    std::string old_;
+};
+}  // namespace
+
+// No-fallback (strict) semantics require BOTH switches: otherwise a rejected
+// owner-push request would still be allowed to use the reader-initiated READ.
+TEST(GatherReadPolicyTest, NoFallbackRequiresBothSwitches) {
+    ScopedGatherEnv write("MC_STORE_READ_VIA_WRITE", nullptr);
+    ScopedGatherEnv strict("MC_STORE_READ_VIA_WRITE_STRICT", nullptr);
+    EXPECT_FALSE(ForceReadViaWriteNoFallback());
+    setenv("MC_STORE_READ_VIA_WRITE", "1", 1);
+    EXPECT_TRUE(ForceReadViaWrite());
+    EXPECT_FALSE(ForceReadViaWriteNoFallback());
+    setenv("MC_STORE_READ_VIA_WRITE_STRICT", "1", 1);
+    EXPECT_TRUE(ForceReadViaWriteNoFallback());
+    setenv("MC_STORE_READ_VIA_WRITE", "0", 1);
+    EXPECT_FALSE(ForceReadViaWriteNoFallback());
+}
+
+// A failed owner-push submission must surface as a terminal error future, not
+// as an empty optional that callers could mistake for "nothing to do".
+TEST(GatherReadPolicyTest, FailedFutureCarriesError) {
+    auto future = MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+    ASSERT_TRUE(future.has_value());
+    EXPECT_EQ(future->get(), ErrorCode::TRANSFER_FAIL);
+}
+
 TEST(GatherReadResultTest,
      PartialCompletionIsWireCompatibleAndRequiresWholeSpan) {
     LegacyGatherReadResult legacy{GatherReadCompletion::FailedDrained, "failed",

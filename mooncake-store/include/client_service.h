@@ -289,13 +289,18 @@ class Client {
         TransferIntent intent = TransferIntent::kUnspecified);
 
     bool SupportsGatherRead() const {
-        return !transfer_engine_->isUsingTent() && protocol_ == "rdma" &&
-               transfer_engine_->getTransport("rdma");
+        return !transfer_engine_->isUsingTent() &&
+               store::IsOwnerPushProtocol(protocol_) &&
+               transfer_engine_->getTransport(protocol_);
     }
     std::optional<store::GatherReadOperation> SubmitGatherRead(
         const std::string& endpoint,
         const std::vector<store::GatherReadRange>& ranges, void* destination,
         size_t capacity, bool direct = false);
+
+    std::optional<store::GatherReadBatchOperation> SubmitGatherReadBatch(
+        const std::string& endpoint,
+        const std::vector<store::GatherReadTarget>& targets);
 
     /**
      * @brief Transfers data using pre-queried object information
@@ -1218,10 +1223,22 @@ class Client {
     std::string gather_endpoint_;
     std::mutex gather_clients_mutex_;
     struct GatherPeer {
+        ~GatherPeer() {
+            {
+                std::lock_guard lock(mutex);
+                stopping = true;
+            }
+            cv.notify_all();
+        }
         std::mutex mutex;
+        std::condition_variable cv;
         std::string endpoint;
         std::chrono::steady_clock::time_point refresh_at{};
-        std::vector<std::unique_ptr<store::GatherReadClient>> clients;
+        std::chrono::steady_clock::time_point prewarm_retry_at{};
+        std::vector<std::shared_ptr<store::GatherReadClient>> clients;
+        size_t target_clients = 8;
+        bool prewarming = false;
+        bool stopping = false;
     };
     std::unordered_map<std::string, std::shared_ptr<GatherPeer>>
         gather_clients_;

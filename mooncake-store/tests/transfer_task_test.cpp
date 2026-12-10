@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "gather_read.h"
 #include "types.h"
 #include "pinned_buffer_pool.h"
 #if defined(USE_CUDA) || defined(MOONCAKE_TEST_CUDA_H2D)
@@ -675,6 +676,48 @@ TEST_F(TransferTaskTest, BatchWriteHonorsLocalMemcpySetting) {
         EXPECT_EQ(future->get(), ErrorCode::OK);
     }
     EXPECT_EQ(destination, source);
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, NoFallbackReadNeverSubmitsReaderInitiatedRead) {
+    ScopedEnvVar read_via_write("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar no_fallback("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+
+    TransferEngine engine(false);
+    ASSERT_EQ(
+        engine.init("P2PHANDSHAKE", "127.0.0.1:30997", "127.0.0.1", 30997), 0);
+    ASSERT_NE(engine.installTransport("tcp", nullptr), nullptr);
+
+    std::vector<char> destination(512, 0);
+    MemoryDescriptor memory;
+    memory.buffer_descriptor.buffer_address_ =
+        reinterpret_cast<uintptr_t>(destination.data());
+    memory.buffer_descriptor.size_ = destination.size();
+    memory.buffer_descriptor.transport_endpoint_ = "127.0.0.1:30998";
+    memory.buffer_descriptor.protocol_ = "tcp";
+    Replica::Descriptor replica;
+    replica.descriptor_variant = memory;
+    replica.status = ReplicaStatus::COMPLETE;
+
+    std::shared_ptr<StorageBackend> storage_backend;
+    {
+        TransferSubmitter submitter(engine, storage_backend,
+                                    "127.0.0.1:30997");
+        std::vector<Slice> slices{{destination.data(), destination.size()}};
+
+        auto single = submitter.submit(replica, slices, TransferRequest::READ,
+                                       TransferIntent::kForegroundGet);
+        ASSERT_TRUE(single);
+        EXPECT_EQ(single->get(), ErrorCode::TRANSFER_FAIL);
+
+        std::vector<std::vector<Slice>> batch_slices{slices};
+        auto batch = submitter.submit_batch({replica}, batch_slices,
+                                            TransferRequest::READ,
+                                            TransferIntent::kForegroundGet);
+        ASSERT_TRUE(batch);
+        EXPECT_EQ(batch->get(), ErrorCode::TRANSFER_FAIL);
+    }
     EXPECT_EQ(engine.freeEngine(), 0);
 }
 

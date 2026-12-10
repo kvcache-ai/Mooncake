@@ -5809,7 +5809,12 @@ RealClient::get_into_ranges_internal(
         client_->SupportsGatherRead()
             ? store::PlanGatherReads(memory_transfers, gather_endpoints)
             : std::vector<store::GatherReadPlan>{};
-    std::vector<std::pair<size_t, store::GatherReadOperation>> gathered;
+    struct SubmittedBatch {
+        std::vector<size_t> plans;
+        store::GatherReadBatchOperation operation;
+    };
+    std::vector<SubmittedBatch> gathered;
+    std::vector<bool> submitted(plans.size(), false);
     if (!plans.empty()) {
         // The worker only uses the leases already valid at launch. If one
         // expires while an earlier plan is submitted, leave it for scatter
@@ -5825,6 +5830,7 @@ RealClient::get_into_ranges_internal(
         // Keep renewing every source lease, including earlier submissions,
         // while one worker prepares and submits the plans.
         auto submitting = std::async(std::launch::async, [&] {
+            std::unordered_map<std::string, std::vector<size_t>> groups;
             for (size_t i = 0; i < plans.size(); ++i) {
                 const auto &plan = plans[i];
                 const auto now = std::chrono::steady_clock::now();
@@ -5833,10 +5839,49 @@ RealClient::get_into_ranges_internal(
                     })) {
                     continue;
                 }
-                auto operation = client_->SubmitGatherRead(
-                    plan.endpoint, plan.ranges, plan.destination, plan.bytes,
-                    /*direct=*/plan.ranges.size() <= 8);
-                if (operation) gathered.emplace_back(i, std::move(*operation));
+                groups[plan.endpoint].push_back(i);
+            }
+            static const bool batch_ranges = [] {
+                const char *value = std::getenv("MC_STORE_RANGES_BATCH");
+                return !value || std::strtol(value, nullptr, 10) != 0;
+            }();
+            for (auto &[endpoint, indices] : groups) {
+                std::vector<std::vector<size_t>> chunks;
+                if (batch_ranges) {
+                    chunks.push_back(indices);
+                } else {
+                    for (size_t index : indices) chunks.push_back({index});
+                }
+                // Split large owner groups so one RPC never carries an
+                // unbounded target list; each part keeps request order.
+                constexpr size_t kTargetsPerRpc = 1024;
+                for (auto &chunk : chunks) {
+                    for (size_t begin = 0; begin < chunk.size();
+                         begin += kTargetsPerRpc) {
+                        const size_t stop =
+                            std::min(chunk.size(), begin + kTargetsPerRpc);
+                        std::vector<size_t> part(
+                            chunk.begin() + static_cast<long>(begin),
+                            chunk.begin() + static_cast<long>(stop));
+                        std::vector<store::GatherReadTarget> targets;
+                        targets.reserve(part.size());
+                        for (size_t index : part) {
+                            const auto &plan = plans[index];
+                            targets.push_back(
+                                {reinterpret_cast<uint64_t>(plan.destination),
+                                 plan.bytes, plan.ranges,
+                                 plan.ranges.size() <= 8 ? uint8_t{1}
+                                                         : uint8_t{0}});
+                        }
+                        auto operation =
+                            client_->SubmitGatherReadBatch(endpoint, targets);
+                        if (operation) {
+                            for (size_t index : part) submitted[index] = true;
+                            gathered.push_back(
+                                {std::move(part), std::move(*operation)});
+                        }
+                    }
+                }
             }
         });
         if (allow_query_refresh) {
@@ -5851,37 +5896,95 @@ RealClient::get_into_ranges_internal(
         submitting.get();
     }
     std::vector<bool> handled(memory_transfers.size(), false);
-    for (auto &[index, operation] : gathered) {
-        store::GatherReadResult result;
-        do {
-            auto delay = allow_query_refresh ? next_refresh_delay()
-                                             : std::chrono::nanoseconds::max();
-            result =
-                delay == std::chrono::nanoseconds::max()
-                    ? operation.wait()
-                    : operation.waitFor(
-                          std::chrono::duration_cast<std::chrono::milliseconds>(
-                              delay));
-            if (result.completion == store::GatherReadCompletion::Pending)
-                refresh_leases();
-        } while (result.completion == store::GatherReadCompletion::Pending);
-        // Rejection guarantees no writes: unsupported/busy owners safely use
-        // scatter. A submitted, drained failure must not silently retry.
-        if (result.rejected()) continue;
+    const auto mark_plan_failed = [&](size_t index, const std::string &error) {
         for (size_t i : plans[index].transfers) {
             handled[i] = true;
             const auto &transfer = memory_transfers[i];
-            const auto failure = Status::Socket(result.error);
-            for (size_t k = 0; k < transfer.lengths.size(); ++k) {
-                const auto offset =
-                    reinterpret_cast<uintptr_t>(transfer.local_buffer) +
-                    transfer.local_offsets[k] -
-                    reinterpret_cast<uintptr_t>(plans[index].destination);
-                transfer.on_fragment_complete(
-                    k, result.completedRange(offset, transfer.lengths[k])
-                           ? Status::OK()
-                           : failure);
+            const auto failure = Status::Socket(error);
+            for (size_t k = 0; k < transfer.lengths.size(); ++k)
+                transfer.on_fragment_complete(k, failure);
+        }
+    };
+    if (store::ForceReadViaWriteNoFallback()) {
+        for (size_t index = 0; index < plans.size(); ++index) {
+            if (!submitted[index])
+                mark_plan_failed(index, "owner-push batch unavailable");
+        }
+    }
+    const auto exec_deadline =
+        std::chrono::steady_clock::now() + store::OwnerPushExecTimeout();
+    for (auto &batch : gathered) {
+        store::GatherReadBatchResult result;
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= exec_deadline) {
+                // Owner writes may still be in flight: report failure without
+                // the caller-visible READ fallback racing the destination.
+                result.completion = store::GatherReadCompletion::Unknown;
+                result.error =
+                    "owner-push batch timed out; destinations retained until "
+                    "the owner is quiescent";
+                break;
             }
+            auto wait = std::min(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    exec_deadline - now),
+                std::chrono::milliseconds(100));
+            result = batch.operation.waitFor(wait);
+            if (result.completion != store::GatherReadCompletion::Pending)
+                break;
+            if (allow_query_refresh) refresh_leases();
+        }
+        // Rejection guarantees no writes: unsupported/busy owners safely use
+        // scatter. A submitted, drained failure must not silently retry.
+        if (result.rejected()) {
+            if (store::ForceReadViaWriteNoFallback()) {
+                for (size_t index : batch.plans)
+                    mark_plan_failed(index, result.error);
+            }
+            continue;
+        }
+        for (size_t i = 0; i < batch.plans.size(); ++i) {
+            const size_t index = batch.plans[i];
+            store::GatherReadResult target_result;
+            if (i < result.targets.size())
+                target_result = result.targets[i];
+            else {
+                target_result.completion = store::GatherReadCompletion::Unknown;
+                target_result.error = "missing gather batch target result";
+            }
+            if (target_result.rejected()) {
+                if (store::ForceReadViaWriteNoFallback())
+                    mark_plan_failed(index, target_result.error);
+                continue;
+            }
+            for (size_t transfer_index : plans[index].transfers) {
+                handled[transfer_index] = true;
+                const auto &transfer = memory_transfers[transfer_index];
+                const auto failure = Status::Socket(target_result.error);
+                for (size_t k = 0; k < transfer.lengths.size(); ++k) {
+                    const auto offset =
+                        reinterpret_cast<uintptr_t>(transfer.local_buffer) +
+                        transfer.local_offsets[k] -
+                        reinterpret_cast<uintptr_t>(plans[index].destination);
+                    transfer.on_fragment_complete(
+                        k, target_result.completedRange(offset,
+                                                        transfer.lengths[k])
+                               ? Status::OK()
+                               : failure);
+                }
+            }
+        }
+    }
+    if (store::ForceReadViaWriteNoFallback()) {
+        for (size_t i = 0; i < memory_transfers.size(); ++i) {
+            if (handled[i]) continue;
+            handled[i] = true;
+            const auto &transfer = memory_transfers[i];
+            const auto failure =
+                Status::Socket("owner-push unavailable without READ fallback");
+            for (size_t k = 0; k < transfer.lengths.size(); ++k)
+                transfer.on_fragment_complete(k, failure);
         }
     }
     size_t retained = 0;
