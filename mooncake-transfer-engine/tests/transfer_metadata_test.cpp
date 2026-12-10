@@ -278,12 +278,12 @@ TEST(TransferMetadataBatchTest, EvaluatesPredicateOutsideSegmentLock) {
     };
     ASSERT_EQ(metadata.addLocalMemoryBuffers(buffers, false), 0);
 
-    auto pred = [&](const TransferMetadata::BufferDesc& buffer) {
+    auto pred = [&](const TransferMetadata::BufferDesc &buffer) {
         auto current = metadata.getCachedSegmentDescByID(LOCAL_SEGMENT_ID);
         return current && current->buffers.size() == 2U &&
                buffer.name == "drop";
     };
-    const std::vector<void*> addrs{reinterpret_cast<void*>(0x2000)};
+    const std::vector<void *> addrs{reinterpret_cast<void *>(0x2000)};
     std::vector<int> results;
     EXPECT_EQ(metadata.removeLocalMemoryBuffers(addrs, pred, false, &results),
               0);
@@ -306,7 +306,7 @@ TEST(TransferMetadataBatchTest, BoundsSnapshotConflictRetries) {
               0);
 
     uint64_t churn_addr = 0x10000;
-    auto pred = [&](const TransferMetadata::BufferDesc& buffer) {
+    auto pred = [&](const TransferMetadata::BufferDesc &buffer) {
         if (buffer.addr == 0x2000) {
             metadata.addLocalMemoryBuffer(
                 makeTestBuffer("churn", churn_addr, 0x100), false);
@@ -314,7 +314,7 @@ TEST(TransferMetadataBatchTest, BoundsSnapshotConflictRetries) {
         }
         return true;
     };
-    const std::vector<void*> addrs{reinterpret_cast<void*>(0x2000)};
+    const std::vector<void *> addrs{reinterpret_cast<void *>(0x2000)};
     std::vector<int> results;
     EXPECT_EQ(metadata.removeLocalMemoryBuffers(addrs, pred, false, &results),
               ERR_METADATA);
