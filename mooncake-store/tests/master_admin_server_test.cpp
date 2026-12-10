@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1078,6 +1079,50 @@ TEST_F(MasterAdminServerWithServiceTest,
               baseline);
 }
 
+TEST_F(MasterAdminServerWithServiceTest, BatchRemoveHttpReturnsPerKeyResults) {
+    const auto client_id = generate_uuid();
+    ReplicateConfig config;
+    for (const std::string key :
+         {"batch-remove-deletable", "batch-remove-leased"}) {
+        ASSERT_TRUE(
+            service_->PutStart(client_id, key, 1024, config).has_value());
+        ASSERT_TRUE(service_
+                        ->PutEnd(client_id, ObjectMeta{key, std::nullopt},
+                                 ReplicaType::MEMORY)
+                        .has_value());
+    }
+    ASSERT_TRUE(service_->GetReplicaList("batch-remove-leased").has_value());
+
+    const auto response = HttpPostJson(
+        "/api/v1/batch_remove?force=true",
+        R"({"keys":["batch-remove-missing","batch-remove-deletable","batch-remove-leased"]})");
+    ASSERT_EQ(response.http_status, 200);
+    EXPECT_EQ(
+        response.body,
+        R"({"results":[{"key":"batch-remove-missing","error_code":-704},{"key":"batch-remove-deletable","error_code":0},{"key":"batch-remove-leased","error_code":-706}]})");
+    EXPECT_FALSE(service_->ExistKey("batch-remove-deletable").value());
+    EXPECT_TRUE(service_->ExistKey("batch-remove-leased").value());
+}
+
+TEST_F(MasterAdminServerWithServiceTest,
+       BatchRemoveHttpRejectsInvalidRequests) {
+    for (const auto* body :
+         {"not-json", "{}", R"({"keys":[]})",
+          R"({"tenant_id":"_reserved","keys":["admin_test_key"]})",
+          R"({"keys":["admin_test_key"]} {})"}) {
+        EXPECT_EQ(HttpPostJson("/api/v1/batch_remove", body).http_status, 400)
+            << body;
+    }
+
+    std::string oversized = R"({"keys":["admin_test_key")";
+    for (size_t i = 0; i < 4096; ++i) {
+        oversized += R"(,"extra")";
+    }
+    oversized += "]}";
+    EXPECT_EQ(HttpPostJson("/api/v1/batch_remove", oversized).http_status, 400);
+    EXPECT_TRUE(service_->ExistKey(kDefaultKey).value());
+}
+
 TEST_F(MasterAdminServerWithServiceTest, GetAllKeysReturnsKeys) {
     auto resp = HttpGet("/get_all_keys");
     EXPECT_EQ(resp.http_status, 200);
@@ -1112,6 +1157,29 @@ TEST_F(MasterAdminServerWithServiceTest, QueryKeyReturnsDataForExistingKey) {
     auto resp = HttpGet("/query_key?key=" + std::string(kDefaultKey));
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_NE(resp.body.find("\"buffer_address_\""), std::string::npos);
+}
+
+TEST_F(MasterAdminServerWithServiceTest, QueryKeyDoesNotIncrementReadMetrics) {
+    auto read_counter = [](const std::string& name) -> int64_t {
+        std::istringstream metrics(
+            MasterMetricManager::instance().serialize_metrics());
+        std::string line;
+        while (std::getline(metrics, line)) {
+            if (line.starts_with(name + " ")) {
+                return std::stoll(line.substr(name.size() + 1));
+            }
+        }
+        ADD_FAILURE() << "Missing metric: " << name;
+        return -1;
+    };
+    const int64_t total_before = read_counter("total_get_nums_");
+    const int64_t valid_before = read_counter("valid_get_nums_");
+
+    auto resp = HttpGet("/query_key?key=" + std::string(kDefaultKey));
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_NE(resp.body.find("\"buffer_address_\""), std::string::npos);
+    EXPECT_EQ(read_counter("total_get_nums_"), total_before);
+    EXPECT_EQ(read_counter("valid_get_nums_"), valid_before);
 }
 
 TEST_F(MasterAdminServerWithServiceTest, QueryKeyReturns404ForNonexistentKey) {

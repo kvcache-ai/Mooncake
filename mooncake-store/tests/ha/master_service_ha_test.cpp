@@ -860,12 +860,12 @@ class MasterServiceHATest : public ::testing::Test {
         auto hold = MasterServiceTestPeer::WriteObject(
             *service, MasterServiceTestPeer::ObjectIdentity{tenant, key});
         ASSERT_TRUE(hold.has_value());
-        hold->state().promotion_task = MasterServiceTestPeer::PromotionTask{
-            .source_id = 0,
-            .alloc_id = alloc_id,
-            .object_size = object_size,
-            .start_time = std::chrono::system_clock::now(),
-            .holder_id = holder_id};
+        hold->state().EmplacePromotionTask(
+            {.source_id = 0,
+             .alloc_id = alloc_id,
+             .object_size = object_size,
+             .start_time = std::chrono::system_clock::now(),
+             .holder_id = holder_id});
     }
 
     static bool NeedMemoryEvictionForTesting(const MasterService& service) {
@@ -1273,12 +1273,14 @@ TEST_F(MasterServiceHATest,
                               .build());
     const auto mounted =
         PrepareSimpleSegment(service, "insufficient_segment_count");
+    PutObjectOnSegment(service, mounted.client_id, "fill",
+                       "insufficient_segment_count", kDefaultSegmentSize);
     ReplicateConfig config;
     config.replica_num = 2;
 
     auto result =
         service.PutStart(mounted.client_id, "insufficient_segment_count",
-                         kDefaultTenant, 2 * kDefaultSegmentSize, config);
+                         kDefaultTenant, 1024, config);
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
@@ -1295,12 +1297,15 @@ TEST_F(MasterServiceHATest,
     const auto first = PrepareSimpleSegment(service, "full_segment_1");
     PrepareSimpleSegment(service, "full_segment_2",
                          kDefaultSegmentBase + kDefaultSegmentSize);
+    PutObjectOnSegment(service, first.client_id, "fill_1", "full_segment_1",
+                       kDefaultSegmentSize);
+    PutObjectOnSegment(service, first.client_id, "fill_2", "full_segment_2",
+                       kDefaultSegmentSize);
     ReplicateConfig config;
     config.replica_num = 2;
 
-    auto result =
-        service.PutStart(first.client_id, "enough_full_segments",
-                         kDefaultTenant, 2 * kDefaultSegmentSize, config);
+    auto result = service.PutStart(first.client_id, "enough_full_segments",
+                                   kDefaultTenant, 1024, config);
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
@@ -1318,12 +1323,15 @@ TEST_F(MasterServiceHATest,
     const auto second =
         PrepareSimpleSegment(service, "preserve_flag_segment_2",
                              kDefaultSegmentBase + kDefaultSegmentSize);
+    PutObjectOnSegment(service, first.client_id, "fill_1",
+                       "preserve_flag_segment_1", kDefaultSegmentSize);
+    PutObjectOnSegment(service, first.client_id, "fill_2",
+                       "preserve_flag_segment_2", kDefaultSegmentSize);
     ReplicateConfig config;
     config.replica_num = 2;
 
-    auto first_result =
-        service.PutStart(first.client_id, "arm_eviction", kDefaultTenant,
-                         2 * kDefaultSegmentSize, config);
+    auto first_result = service.PutStart(first.client_id, "arm_eviction",
+                                         kDefaultTenant, 1024, config);
     ASSERT_FALSE(first_result.has_value());
     ASSERT_TRUE(NeedMemoryEvictionForTesting(service));
     ASSERT_TRUE(service.UnmountSegment(second.segment_id, second.client_id)
@@ -1331,7 +1339,7 @@ TEST_F(MasterServiceHATest,
 
     auto second_result =
         service.PutStart(first.client_id, "preserve_armed_eviction",
-                         kDefaultTenant, 2 * kDefaultSegmentSize, config);
+                         kDefaultTenant, 1024, config);
 
     ASSERT_FALSE(second_result.has_value());
     EXPECT_EQ(second_result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
@@ -7835,13 +7843,15 @@ TEST_F(MasterServiceHATest, NoFBatchEvictReleasesNoFSpaceAfterDurable) {
         "test_batch_record_nof_evict_finalize_cluster";
     auto backend = std::make_shared<BlockingBatchHaKvBackend>();
     auto service_config = MasterServiceConfig::builder()
-                              .set_default_kv_lease_ttl(50)
                               .set_enable_ha(true)
                               .set_enable_oplog(true)
                               .set_cluster_id(cluster_id)
                               .set_oplog_batch_max_entries(1)
                               .build();
     MasterService service(service_config);
+    // Filling the segment would let the background worker evict the key
+    // before the test blocks the REMOVE transaction.
+    MasterServiceTestPeer::StopEvictionForTesting(service);
     auto* writer = InstallGatedWriter(service, backend);
 
     NoFSegment nof_segment = MakeNoFSegment("batch_nof_evict_finalize_segment",
@@ -7864,7 +7874,8 @@ TEST_F(MasterServiceHATest, NoFBatchEvictReleasesNoFSpaceAfterDurable) {
     ReadBatchEventually(storage, 1, batch);
     ASSERT_TRUE(writer->PauseCallbacksAfter(batch.last_seq));
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    SetLeaseDeadlineForTesting(service, kDefaultTenant, key,
+                               std::chrono::system_clock::time_point{});
     backend->BlockTxn();
     MasterServiceTestPeer(service).RunNoFBatchEvictForTesting(
         /*evict_ratio_target=*/1.0,
