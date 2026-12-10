@@ -31,6 +31,9 @@ enum class ReplicaType {
     NOF_SSD = 3,     // Nvme-oF SSD replica
     // Foreground Put finalization: MEMORY, NOF_SSD, DFS and SHARED_NVME_KV.
     ALL = 4,
+    // Same as ALL but without DFS: used when the DFS replica is materialized
+    // asynchronously through the offload queue and must stay PROCESSING.
+    HOT = 5,
     DFS = 100,             // Distributed filesystem page-offset replica
     SHARED_NVME_KV = 101,  // Shared NVMe KV replica
 };

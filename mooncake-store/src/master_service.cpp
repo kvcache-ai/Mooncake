@@ -95,7 +95,7 @@ uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
 bool IsForegroundWrite(ReplicaType type) {
     return type == ReplicaType::MEMORY || type == ReplicaType::NOF_SSD ||
            type == ReplicaType::DFS || type == ReplicaType::SHARED_NVME_KV ||
-           type == ReplicaType::ALL;
+           type == ReplicaType::ALL || type == ReplicaType::HOT;
 }
 
 // Decides whether PutStart may proceed with the replicas that were
@@ -5577,6 +5577,16 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                     !replica.has_invalid_nof_handle()) ||
                    replica.is_dfs_replica() || replica.is_shared_kv_replica();
         }
+        // Async DFS finalization: every hot replica completes in the
+        // foreground, while the DFS replica stays PROCESSING until its
+        // background offload lands.
+        if (replica_type == ReplicaType::HOT) {
+            return (replica.is_memory_replica() &&
+                    !replica.has_invalid_mem_handle()) ||
+                   (replica.is_nof_replica() &&
+                    !replica.has_invalid_nof_handle()) ||
+                   replica.is_shared_kv_replica();
+        }
         if (replica_type == ReplicaType::MEMORY) {
             return replica.is_memory_replica() &&
                    !replica.has_invalid_mem_handle();
@@ -5672,39 +5682,42 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     }
 
     if (object_meta.object_checksum.has_value() ||
-        replica_type == ReplicaType::ALL ||
+        replica_type == ReplicaType::ALL || replica_type == ReplicaType::HOT ||
         replica_type == ReplicaType::MEMORY ||
         replica_type == ReplicaType::NOF_SSD) {
         metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
     }
 
-    if (replica_type != ReplicaType::DFS &&
-        offload_config_.ShouldOffloadOnPutEnd() &&
-        !accessor.GetState().offloading_task() &&
-        !metadata.HasReplica([](const Replica& replica) {
-            return replica.is_dfs_replica() && replica.is_processing();
-        })) {
-        auto& state = accessor.GetState();
-        // One marker covers every mirror pushed below, so the mirrors are
-        // collected before the marker is recorded.
-        ReplicaPin source_pin;
-        std::vector<UUID> mirror_clients;
+    if (replica_type != ReplicaType::DFS) {
+        // A DFS replica left PROCESSING by a HOT end is materialized by the
+        // offload queue instead of the caller. Find it before the local-disk
+        // branch: the two targets are mutually exclusive for one object.
+        std::optional<DistributedFSDescriptor> pending_dfs;
+        ReplicaID pending_dfs_id = 0;
         metadata.VisitReplicas(
             [](const Replica& replica) {
-                return replica.is_completed() && replica.is_memory_replica();
+                return replica.is_dfs_replica() && replica.is_processing();
             },
-            [this, &object_id, &source_pin, &mirror_clients](Replica& replica) {
-                auto result =
-                    PushOffloadingQueue(object_id, replica, &mirror_clients);
-                if (result && !source_pin.Active()) {
-                    source_pin = replica.Pin();
-                }
+            [&pending_dfs, &pending_dfs_id](Replica& replica) {
+                pending_dfs = replica.get_dfs_descriptor();
+                pending_dfs_id = replica.id();
             });
-        if (source_pin.Active()) {
-            const ReplicaID source_id = source_pin.replica_id();
-            state.EmplaceOffloadingTask(
-                {source_id, std::chrono::system_clock::now(),
-                 std::move(mirror_clients), std::move(source_pin)});
+        if (pending_dfs.has_value()) {
+            // One MEMORY owner writes the shared object. A second writer
+            // would race the same key, and a retry must not enqueue again.
+            auto queued = QueueOffloadFromMemory(
+                accessor, object_id, metadata, OffloadTargetKind::kDfs,
+                pending_dfs_id, &*pending_dfs, true, true);
+            if (!queued) {
+                LOG(ERROR) << "key=" << key
+                           << ", error=dfs_async_offload_unavailable";
+                return tl::make_unexpected(queued.error());
+            }
+        } else if (offload_config_.ShouldOffloadOnPutEnd() &&
+                   !accessor.GetState().offloading_task()) {
+            (void)QueueOffloadFromMemory(accessor, object_id, metadata,
+                                         OffloadTargetKind::kLocalDisk, 0,
+                                         nullptr, false, false);
         }
     }
 
@@ -8550,6 +8563,26 @@ auto MasterService::NotifyOffloadSuccess(
                 master_state_mutex_);
             MetadataAccessorRW accessor(this, request_object_id);
             if (accessor.Exists()) {
+                // A deferred DFS replica has no fallback copy. Dropping the
+                // task without dropping the replica would leave the object
+                // stuck in PROCESSING forever, so release the allocation and
+                // keep the hot replicas that already serve reads.
+                if (task.IsDfsTask()) {
+                    auto dropped = PopReplicasWithCacheTotalAccounting(
+                        accessor.Get(), [&task](const Replica& replica) {
+                            return replica.is_dfs_replica() &&
+                                   replica.is_processing() &&
+                                   replica.id() == task.DfsReplicaId();
+                        });
+                    if (!dropped.empty()) {
+                        FreeDfsReplicas(request_object_id.user_key, dropped);
+                    }
+                    if (!accessor.Get().HasReplica(
+                            &Replica::fn_is_processing) &&
+                        accessor.InProcessing()) {
+                        accessor.EraseFromProcessing();
+                    }
+                }
                 if (auto* offloading_task =
                         accessor.GetState().offloading_task()) {
                     if (offloading_task->weight_operation_id.has_value()) {
@@ -8558,6 +8591,82 @@ auto MasterService::NotifyOffloadSuccess(
                     }
                     accessor.GetState().ClearOffloadingTask();
                     MasterMetricManager::instance().inc_offload_failed(
+                        UuidToString(client_id));
+                }
+            }
+            continue;
+        }
+
+        // Deferred DFS completion: finalize the replica PutStart allocated
+        // and PutEnd deliberately left PROCESSING. The replica stays shared
+        // and directly readable, so this path never adds a LOCAL_DISK copy
+        // and never charges the writer's local SSD accounting.
+        if (task.IsDfsTask()) {
+            std::shared_lock<std::shared_mutex> shared_lock(
+                master_state_mutex_);
+            MetadataAccessorRW accessor(this, request_object_id);
+            if (accessor.Exists()) {
+                auto& obj_metadata = accessor.Get();
+                bool completed = false;
+                bool commit_failed = false;
+                obj_metadata.VisitReplicas(
+                    [&task](const Replica& replica) {
+                        return replica.is_dfs_replica() &&
+                               replica.id() == task.DfsReplicaId();
+                    },
+                    [this, &obj_metadata, &request_object_id, &completed,
+                     &commit_failed](Replica& replica) {
+                        if (replica.is_processing()) {
+                            if (bucket_allocator_ != nullptr &&
+                                !bucket_allocator_->MarkCommitted(
+                                    request_object_id.user_key,
+                                    replica.get_dfs_descriptor())) {
+                                LOG(ERROR)
+                                    << "key=" << request_object_id.user_key
+                                    << ", error=dfs_async_commit_failed";
+                                commit_failed = true;
+                                return;
+                            }
+                            obj_metadata.CommitSessionTag(replica.id());
+                            replica.mark_complete();
+                            if (dfs_allocator_ != nullptr) {
+                                dfs_allocator_->UpdateAccess(
+                                    request_object_id.user_key,
+                                    replica.get_dfs_descriptor());
+                            }
+                        }
+                        completed = true;
+                    });
+                if (commit_failed) {
+                    // The inline path fails the write when the bucket entry
+                    // cannot be committed; publishing the replica anyway
+                    // would advertise space the allocator can recycle.
+                    auto dropped = PopReplicasWithCacheTotalAccounting(
+                        obj_metadata, [&task](const Replica& replica) {
+                            return replica.is_dfs_replica() &&
+                                   replica.id() == task.DfsReplicaId();
+                        });
+                    FreeDfsReplicas(request_object_id.user_key, dropped);
+                    accessor.GetState().ClearOffloadingTask();
+                    if (accessor.InProcessing()) {
+                        accessor.EraseFromProcessing();
+                    }
+                    SyncCacheTotalAccounting(obj_metadata);
+                    MasterMetricManager::instance().inc_offload_failed(
+                        UuidToString(client_id));
+                    continue;
+                }
+                // The task pins the source replica. Release it even when
+                // the replica is gone (the object was removed or replaced
+                // while the write was in flight), or the pin leaks.
+                accessor.GetState().ClearOffloadingTask();
+                if (completed) {
+                    if (obj_metadata.AllReplicas(&Replica::fn_is_completed) &&
+                        accessor.InProcessing()) {
+                        accessor.EraseFromProcessing();
+                    }
+                    SyncCacheTotalAccounting(obj_metadata);
+                    MasterMetricManager::instance().inc_offload_completed(
                         UuidToString(client_id));
                 }
             }
@@ -8708,9 +8817,60 @@ auto MasterService::NotifyOffloadSuccess(
     return {};
 }
 
+tl::expected<void, ErrorCode> MasterService::QueueOffloadFromMemory(
+    MetadataAccessorRW& accessor, const ObjectIdentity& object_id,
+    ObjectMetadata& metadata, OffloadTargetKind target,
+    ReplicaID dfs_replica_id, const DistributedFSDescriptor* dfs_descriptor,
+    bool single_writer, bool required) {
+    auto& state = accessor.GetState();
+    // A retried end already has a marker. Pushing again makes the queue
+    // reject the duplicate key, which is not a failure for one writer.
+    if (single_writer && state.offloading_task()) {
+        return {};
+    }
+    ReplicaPin source_pin;
+    std::vector<UUID> mirror_clients;
+    bool enqueued = false;
+    metadata.VisitReplicas(
+        [](const Replica& replica) {
+            return replica.is_completed() && replica.is_memory_replica();
+        },
+        [this, &object_id, &mirror_clients, &source_pin, &enqueued,
+         single_writer, target, dfs_replica_id,
+         dfs_descriptor](Replica& replica) {
+            if (single_writer && enqueued) {
+                return;
+            }
+            auto result =
+                PushOffloadingQueue(object_id, replica, &mirror_clients, target,
+                                    dfs_replica_id, dfs_descriptor);
+            if (!result) {
+                return;
+            }
+            enqueued = true;
+            if (!source_pin.Active()) {
+                source_pin = replica.Pin();
+            }
+        });
+    if (required && !enqueued) {
+        return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
+    }
+    if (source_pin.Active() && state.offloading_task() == nullptr) {
+        const ReplicaID source_id = source_pin.replica_id();
+        state.EmplaceOffloadingTask(
+            OffloadingTask{source_id, std::chrono::system_clock::now(),
+                           std::move(mirror_clients), std::move(source_pin)});
+    }
+    return {};
+}
+
 tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
     const ObjectIdentity& object_id, Replica& replica,
-    std::vector<UUID>* mirror_clients) {
+    std::vector<UUID>* mirror_clients, OffloadTargetKind target,
+    ReplicaID dfs_replica_id, const DistributedFSDescriptor* dfs_descriptor) {
+    if (target == OffloadTargetKind::kDfs && dfs_descriptor == nullptr) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     // A memory replica has one backing segment. PutEnd calls once per mirror.
     const auto segment_names = replica.get_segment_names();
     if (segment_names.size() != 1 || !segment_names.front()) {
@@ -8746,11 +8906,19 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
         }
         const int64_t size =
             source_descriptor.get_memory_descriptor().buffer_descriptor.size_;
+        OffloadTaskItem task{.tenant_id = object_id.tenant_id.value(),
+                             .key = object_id.user_key,
+                             .size = size};
+        if (target == OffloadTargetKind::kDfs) {
+            task.target = static_cast<uint8_t>(OffloadTargetKind::kDfs);
+            task.replica_id = dfs_replica_id;
+            task.dfs = DfsOffloadTarget{
+                dfs_descriptor->file_path, dfs_descriptor->offset,
+                dfs_descriptor->object_size, dfs_descriptor->aligned_size,
+                dfs_descriptor->shard_idx};
+        }
         err = local_ssd_manager_.EnqueueOffload(
-            *client_id,
-            OffloadTaskItem{.tenant_id = object_id.tenant_id.value(),
-                            .key = object_id.user_key,
-                            .size = size},
+            *client_id, std::move(task),
             offload_config_.offloading_queue_limit);
     }
     if (err == ErrorCode::SEGMENT_NOT_FOUND) {

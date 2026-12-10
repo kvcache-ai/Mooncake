@@ -507,6 +507,9 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<void, ErrorCode> MountLocalDiskSegment(
         const UUID& client_id, bool enable_offloading);
+    // Reports whether this master can materialize deferred DFS replicas.
+    // An older master answers "unknown RPC", which callers read as no.
+    [[nodiscard]] tl::expected<void, ErrorCode> SupportsDfsAsyncOffload();
 
     /**
      * @brief Deregisters this client's local disk segment from the master,
