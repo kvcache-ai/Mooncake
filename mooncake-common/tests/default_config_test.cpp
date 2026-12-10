@@ -14,7 +14,7 @@ namespace mooncake {
 
 TEST(YltLoggingDeathTest, AcceptedLogRecordIsConsumed) {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    // Isolate the process-global logger and wait for actual consumer output.
+    // Isolate the process-global logger and require the record to reach stdout.
     ASSERT_EXIT(
         {
             std::fflush(stdout);

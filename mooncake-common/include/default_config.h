@@ -157,12 +157,15 @@ class DefaultConfig {
 
 // usage: export MC_YLT_LOG_LEVEL=info or export MC_YLT_LOG_LEVEL=debug etc.
 inline void init_ylt_log_level() {
-    // This process-startup helper owns the default YLT console logger. Its
-    // default async appender queues records but has no consumer until init_log.
-    // Initialize once so later level changes do not replace a live appender.
+    // The default YLT logger queues records on an async appender that does not
+    // start a consumer until init_log. That consumer notifies outside its mutex
+    // and waits on an approximate queue size, so one record can sit unwritten
+    // until a later log wakes it. This console logger has no file to batch, so
+    // install a synchronous appender instead. Initialize once: another
+    // init_log would replace the appender.
     static std::once_flag logger_initialized;
     std::call_once(logger_initialized, [] {
-        easylog::init_log(easylog::Severity::WARN, "", true, true);
+        easylog::init_log(easylog::Severity::WARN, "", false, true);
     });
 
     const char* env_level = std::getenv("MC_YLT_LOG_LEVEL");
