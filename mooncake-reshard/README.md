@@ -587,16 +587,15 @@ with ExitStack() as registrations:
         if store.register_buffer(address, len(buf)) != 0:
             raise RuntimeError("buffer registration failed")
         registrations.callback(store.unregister_buffer, address)
-    ptr = ctypes.addressof(ctypes.c_char.from_buffer(slot))
-    binding = StoreReadTarget(target, ptr)
+    binding = StoreReadTarget.from_host_buffer(target, memoryview(slot))
     reader = GatherPageReader(store, binding, scratch)
-    assert reader.batch_get_into([key], [ptr], [len(slot)]) == [4]
+    assert reader.batch_get_into([key], [binding.address], [len(slot)]) == [4]
     assert slot == b"bfcg"
 ```
 
-Each `StoreReadTarget` covers exactly one registered extent. Each
-`batch_get_into` call selects one binding; use separate calls for a target
-spread across several registrations. Keep the target and writable scratch
+Each `StoreReadTarget` describes a logical selection within one registered
+extent. Construct the reader with the bindings it will use. Keep each
+registration, its backing allocation, and the writable scratch
 registered through the synchronous call. `scratch_bytes(batch_pages)`
 reserves room for the batch prefixes or a maximum-size manifest (1 MiB),
 whichever is larger. A smaller caller-provided buffer is supported down to
@@ -605,26 +604,44 @@ may require multiple reads for a cold manifest.
 
 The reader looks up the page prefix in a snapshot, caches verified manifests
 by fingerprint and range plans by fingerprint plus binding. It confirms each
-page against its prefix and actual completed lengths, returning useful bytes
-for each complete page and `-1` for the first incomplete page and the remaining
-suffix. `GatherPageReader` understands the serialized page format. The Store
+page against its prefix and actual completed lengths. `GatherPageReader`
+understands the serialized page format. The Store
 mechanism in `mooncake-store/include/gather_read.h` operates below the range API
 and can optimize the physical transfer independently.
 
-For objects with separate target bindings, call
-`reader.batch_get_into_targets(keys, pointers, capacities, targets=bindings)`.
-Supply one previously bound target per key. Disjoint destination bytes can
-share a single snapshot and transfer submission. The result contains a byte
-count or `-1` independently for each object, in input order. The caller decides
-which components must all succeed before using a composite object.
+#### Framework adapters
 
-A CPU-backed destination can opt into local copies with
-`StoreReadTarget(geometry, ptr, host_buffer=memoryview(buffer))`. This writable
-contiguous view must start at `ptr` and cover the registration. For a heavily
-fragmented mapping the reader can fetch the exact source intervals into its
-registered scratch, verify the page, and copy to the destination strides using
-NumPy. Address-only bindings, small scratch buffers, and environments without
-NumPy use the ordinary direct read path.
+A reader consumes Gather object keys, their stored byte geometry, and the
+adapter's previously bound destinations. The Store must support snapshot
+creation and reads into registered ranges. For each key the adapter supplies
+the current destination slot pointer and capacity in bytes. The geometry
+identifies the logical selection even when two bindings share an address.
+
+* **One target, ordered pages.** Use
+  `reader.batch_get_into(keys, ptrs, sizes, target_manifest=target)`. A reader
+  with one binding can omit the keyword. A short read returns `-1` for that
+  page and the remaining suffix.
+* **Independent objects.** Give the same reader the bindings at construction
+  (`additional_targets=(b,)` for a second binding), then call
+  `reader.batch_get_into(keys, ptrs, sizes, targets=[a, b])` for two keys.
+  Supply one binding per key in the same order, repeating a binding as needed.
+  Within budget, disjoint destination bytes can share one snapshot and data
+  submission. Overlapping destinations execute in input order. Each object
+  returns its useful byte count or `-1` independently, including objects
+  after a missing key. The adapter decides which objects form a usable page.
+  The existing `batch_get_into_targets(..., targets=...)` supports the same
+  independent-object contract.
+* **CPU destinations.** At attach, pass a writable, C-contiguous
+  `memoryview` of the registered host region to
+  `StoreReadTarget.from_host_buffer(geometry, view)`. The factory derives the
+  address and retains the view. For a CPU-contiguous PyTorch tensor a zero-copy
+  byte view is `memoryview(tensor.detach().view(torch.uint8).numpy())`.
+  Contiguity applies to the backing view; the destination page may have
+  strides and gaps within it. On the one-target path, pages sharing a plan
+  may use exact source coalescing when a page and its proof fit in scratch,
+  the source ranges coalesce sufficiently, and NumPy is available for the
+  local copy. The independent-target fast path submits direct ranges.
+  For an address-only registration, use `StoreReadTarget(geometry, ptr)`.
 
 When the Store extension exposes range templates, the reader caches a native
 handle containing source offsets, destination offsets and lengths. Each

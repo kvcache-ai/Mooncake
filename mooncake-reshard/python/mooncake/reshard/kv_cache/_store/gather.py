@@ -53,6 +53,19 @@ class StoreReadTarget:
                 raise ValueError("host_buffer does not start at the bound address")
             object.__setattr__(self, "host_buffer", view)
 
+    @classmethod
+    def from_host_buffer(
+        cls, geometry: ObjectGeometry, host_buffer: memoryview
+    ) -> StoreReadTarget:
+        """Bind a caller-registered, writable CPU view, retaining its owner."""
+        try:
+            address = ctypes.addressof(ctypes.c_char.from_buffer(host_buffer))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "host_buffer must be nonempty, writable and C-contiguous"
+            ) from exc
+        return cls(geometry, address, host_buffer=host_buffer)
+
     @cached_property
     def spans(self) -> tuple[tuple[int, int], ...]:
         return self.geometry.physical_spans()[0]
@@ -79,7 +92,7 @@ class GatherPageReader:
     """Synchronously restore opaque physical keys. Keep the scratch and targets registered.
 
     Each call confirms the source prefix. Parsed manifests are cached by fingerprint;
-    plans also bind to the particular immutable target registration. Return local useful bytes per page and -1 for an incomplete suffix.
+    plans also bind to the particular immutable target registration.
     """
 
     @staticmethod
@@ -186,18 +199,29 @@ class GatherPageReader:
         buffer_sizes: Sequence[int],
         *,
         target_manifest: StoreReadTarget | None = None,
+        targets: Sequence[StoreReadTarget] | None = None,
     ) -> list[int]:
+        """Read ordered pages into one binding or independent objects into per-key bindings.
+
+        Return useful bytes per successful key and -1 for an incomplete read.
+        """
+        if targets is not None:
+            if target_manifest is not None:
+                raise ValueError("supply either target_manifest or targets")
+            return self.batch_get_into_targets(
+                keys, buffer_ptrs, buffer_sizes, targets=targets
+            )
         if len(keys) != len(buffer_ptrs) or len(keys) != len(buffer_sizes):
             raise ValueError("keys and slot vectors differ in length")
         if target_manifest is None:
             if len(self._targets) != 1:
                 raise ValueError("select a bound target")
-            entry = self._targets[0]
+            binding = self._targets[0]
         elif target_manifest in self._targets:
-            entry = target_manifest
+            binding = target_manifest
         else:
             raise ValueError("unknown target binding")
-        offsets = self._offsets(entry, keys, buffer_ptrs, buffer_sizes)
+        offsets = self._offsets(binding, keys, buffer_ptrs, buffer_sizes)
         result: list[int] = []
         with self._lock:
             n = min(
@@ -212,9 +236,9 @@ class GatherPageReader:
                 snapshot = self._store.prepare_get_into_ranges_snapshot(
                     list(dict.fromkeys(batch))
                 )
-                selected = self._resolve_plans(entry, batch, snapshot)
+                selected = self._resolve_plans(binding, batch, snapshot)
                 completed = self._copy_pages(
-                    entry,
+                    binding,
                     batch,
                     offsets[start : start + len(selected)],
                     selected,

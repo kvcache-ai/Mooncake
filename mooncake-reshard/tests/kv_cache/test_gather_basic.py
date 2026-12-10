@@ -265,7 +265,7 @@ def test_mixed_targets_report_independent_completions(damage):
     r = GatherPageReader(st, a, bytearray(4096), additional_targets=(b,))
 
     def read(x):
-        return r.batch_get_into_targets(
+        return r.batch_get_into(
             ["x", "y"], [ptr + x, ptr + x + 1], [12, 11], targets=[a, b]
         )
 
@@ -277,7 +277,28 @@ def test_mixed_targets_report_independent_completions(damage):
     assert read(12) == ([4, 8] if damage is None else [4, -1])
     assert (st.snapshots, st.payloads) == (1, 1)
     with pytest.raises(ValueError):
-        r.batch_get_into_targets(["x", "y"], [ptr, ptr + 80], [12, 11], targets=[a, b])
+        r.batch_get_into(["x", "y"], [ptr, ptr + 80], [12, 11], targets=[a, b])
+
+
+def test_ordered_pages_and_independent_objects_report_short_reads():
+    buf = bytearray(20)
+    target = StoreReadTarget.from_host_buffer(
+        target_geometry(1, 16), memoryview(buf)[4:]
+    )
+    ptr = target.address
+    assert ptr == ctypes.addressof(ctypes.c_char.from_buffer(buf)) + 4
+    header = encode_gather_object_header(target_geometry(1, 4))
+    store = CountingStore({"a": header + b"abcd", "b": header + b"WXYZ"})
+    reader = GatherPageReader(store, target, bytearray(4096))
+    args = (["a", "missing", "b"], [ptr, ptr + 4, ptr + 8], [4, 4, 4])
+    assert reader.batch_get_into(*args, target_manifest=target) == [4, -1, -1]
+    assert reader.batch_get_into(*args, targets=[target] * 3) == [4, -1, 4]
+    assert buf[12:16] == b"WXYZ" and buf[:4] == bytes(4)
+    assert reader.batch_get_into([], [], [], targets=[]) == []
+    with pytest.raises(ValueError, match="either target_manifest or targets"):
+        reader.batch_get_into(*args, target_manifest=target, targets=[target] * 3)
+    with pytest.raises(ValueError, match="length"):
+        reader.batch_get_into(*args, targets=[target])
 
 
 def test_overlapping_targets_are_ordered_and_combined_budget_is_bounded():
@@ -316,15 +337,13 @@ def test_coalesced_reads_verify_each_page_before_scattering(mode, monkeypatch):
     header = encode_gather_object_header(source)
     target_strides = (16, 32 * 16, 1)
     memory = np.full((3, 8, 32, 16), 211, dtype=np.uint8)
-    target = StoreReadTarget(
-        ObjectGeometry(
-            shape,
-            1,
-            (memory.nbytes,),
-            (ByteSlice((0, 0, 0), shape, 0, target_strides),),
-        ),
-        memory.ctypes.data,
-        host_buffer=None if mode == "address_only" else memoryview(memory),
+    geometry = ObjectGeometry(
+        shape, 1, (memory.nbytes,), (ByteSlice((0, 0, 0), shape, 0, target_strides),)
+    )
+    target = (
+        StoreReadTarget(geometry, memory.ctypes.data)
+        if mode == "address_only"
+        else StoreReadTarget.from_host_buffer(geometry, memoryview(memory))
     )
     keys = ["a", "b", "c"]
     store = Store({key: header + (page + i).tobytes() for i, key in enumerate(keys)})
@@ -366,6 +385,9 @@ def test_host_buffer_must_match_the_registration():
     ):
         with pytest.raises(ValueError, match="host_buffer"):
             StoreReadTarget(geom, ptr, host_buffer=view)
+    for view in (memoryview(bytes(data)), memoryview(data)[::2], memoryview(data)[:8]):
+        with pytest.raises(ValueError, match="host_buffer"):
+            StoreReadTarget.from_host_buffer(geom, view)
     source = memoryview(data)
     target = StoreReadTarget(geom, ptr, host_buffer=source)
     source.release()
@@ -396,8 +418,7 @@ def test_high_rank_gather_into_strided_host_slots(rank):
     geometry = ObjectGeometry(
         shape, width, (len(memory),), (ByteSlice(origin, shape, 0, dest_strides),)
     )
-    ptr = ctypes.addressof(ctypes.c_char.from_buffer(memory))
-    target = StoreReadTarget(geometry, ptr, host_buffer=memoryview(memory))
+    target = StoreReadTarget.from_host_buffer(geometry, memoryview(memory))
     reader = GatherPageReader(store, target, bytearray(4096))
     offsets = [2 * slot_size, 0]
     for base, data in zip(offsets, payloads, strict=True):
