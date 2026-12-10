@@ -293,6 +293,37 @@ TEST(TransferMetadataBatchTest, EvaluatesPredicateOutsideSegmentLock) {
     EXPECT_EQ(remaining->buffers.front().name, "keep");
 }
 
+TEST(TransferMetadataBatchTest, BoundsSnapshotConflictRetries) {
+    TransferMetadata metadata(P2PHANDSHAKE);
+    auto segment = std::make_shared<TransferMetadata::SegmentDesc>();
+    segment->name = "local";
+    ASSERT_EQ(
+        metadata.addLocalSegment(LOCAL_SEGMENT_ID, "local", std::move(segment)),
+        0);
+
+    ASSERT_EQ(metadata.addLocalMemoryBuffers(
+                  {makeTestBuffer("target", 0x2000, 0x100)}, false),
+              0);
+
+    uint64_t churn_addr = 0x10000;
+    auto pred = [&](const TransferMetadata::BufferDesc& buffer) {
+        if (buffer.addr == 0x2000) {
+            metadata.addLocalMemoryBuffer(
+                makeTestBuffer("churn", churn_addr, 0x100), false);
+            churn_addr += 0x1000;
+        }
+        return true;
+    };
+    const std::vector<void*> addrs{reinterpret_cast<void*>(0x2000)};
+    std::vector<int> results;
+    EXPECT_EQ(metadata.removeLocalMemoryBuffers(addrs, pred, false, &results),
+              ERR_METADATA);
+    EXPECT_EQ(results, std::vector<int>({ERR_ADDRESS_NOT_REGISTERED}));
+    auto current = metadata.getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_FALSE(current->buffers.empty());
+    EXPECT_EQ(current->buffers.front().addr, 0x2000U);
+}
+
 TEST_F(TransferMetadataTest, NcclMetadataAndHandshakePayloadRoundTrip) {
     TransferMetadata server(P2PHANDSHAKE);
     int sockfd = -1;

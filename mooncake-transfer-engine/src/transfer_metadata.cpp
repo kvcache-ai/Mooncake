@@ -1962,8 +1962,9 @@ int TransferMetadata::removeLocalMemoryBuffers(
         candidates.try_emplace(reinterpret_cast<uint64_t>(addr));
     }
 
+    constexpr int kMaxSnapshotRetries = 32;
     size_t removed_count = 0;
-    for (;;) {
+    for (int attempt = 0; attempt < kMaxSnapshotRetries; ++attempt) {
         std::shared_ptr<SegmentDesc> snapshot;
         {
             RWSpinlock::ReadGuard guard(segment_lock_);
@@ -1975,10 +1976,10 @@ int TransferMetadata::removeLocalMemoryBuffers(
             snapshot = it->second;
         }
 
-        for (auto& [_, indices] : candidates) {
+        for (auto &[_, indices] : candidates) {
             indices.clear();
         }
-        const auto& buffers = snapshot->buffers;
+        const auto &buffers = snapshot->buffers;
         // Collect indices in reverse order so each request can pop the
         // earliest matching entry, including repeated addresses.
         for (size_t i = buffers.size(); i > 0; --i) {
@@ -2033,17 +2034,19 @@ int TransferMetadata::removeLocalMemoryBuffers(
         if (results) *results = std::move(pending_results);
         if (!removed_count) return ERR_ADDRESS_NOT_REGISTERED;
         auto new_segment_desc = std::make_shared<SegmentDesc>(*snapshot);
-        const auto* first = new_segment_desc->buffers.data();
-        std::erase_if(new_segment_desc->buffers, [&](const BufferDesc& buffer) {
+        const auto *first = new_segment_desc->buffers.data();
+        std::erase_if(new_segment_desc->buffers, [&](const BufferDesc &buffer) {
             return erase[&buffer - first];
         });
         new_segment_desc->rebuildBufferRangeIndex();
         it->second = std::move(new_segment_desc);
-        break;
+        const int rc = update_metadata ? updateLocalSegmentDesc() : 0;
+        return removed_count == addrs.size() ? rc : ERR_ADDRESS_NOT_REGISTERED;
     }
 
-    const int rc = update_metadata ? updateLocalSegmentDesc() : 0;
-    return removed_count == addrs.size() ? rc : ERR_ADDRESS_NOT_REGISTERED;
+    LOG(ERROR) << "removeLocalMemoryBuffers exceeded retry budget due to "
+                  "concurrent segment descriptor updates";
+    return ERR_METADATA;
 }
 
 int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
