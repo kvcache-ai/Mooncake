@@ -424,6 +424,8 @@ int TransferExecutorBase::initEngines() {
     }
 
     auto& endpoints = local_segment_desc->rank_info.endpoints;
+    local_boot_id_ = local_segment_desc->rank_info.boot_id;
+    local_host_ip_ = local_segment_desc->rank_info.hostIp;
     local_engine_physical_ids_.clear();
     local_segment_desc->rank_info.endpoint_physical_ids.clear();
     const bool isolate_init_thread = endpoints.size() > 1;
@@ -1066,8 +1068,8 @@ std::optional<size_t> TransferExecutorBase::resolveTargetEndpointIndex(
     if (endpoints.empty()) return std::nullopt;
     // A single-engine peer's logical device id need not be endpoint index 0.
     if (endpoints.size() == 1) return size_t{0};
-    const auto candidates = EngineIndicesForDestAddr(
-        segment_desc->buffers, endpoints, dest_addr, length);
+    auto candidates = EngineIndicesForDestAddr(segment_desc->buffers, endpoints,
+                                               dest_addr, length);
     if (candidates.size() == 1) return candidates.front();
     if (local_engine_idx >= local_engine_physical_ids_.size()) {
         return std::nullopt;
@@ -1081,6 +1083,12 @@ std::optional<size_t> TransferExecutorBase::resolveTargetEndpointIndex(
     const bool have_remote_phy_ids = remote_phy_ids.size() == endpoints.size();
     const bool prefer_primary =
         candidates.size() == 2 && candidates.size() < endpoints.size();
+    if (!prefer_primary) {
+        std::sort(candidates.begin(), candidates.end());
+    }
+    const bool same_host =
+        IsSamePhysicalHost(local_boot_id_, segment_desc->rank_info.boot_id,
+                           local_host_ip_, segment_desc->rank_info.hostIp);
     const auto selected = SelectRemoteCandidateIndex(
         candidates, static_cast<uint32_t>(physical_id),
         [&](size_t endpoint_idx) -> int32_t {
@@ -1089,10 +1097,11 @@ std::optional<size_t> TransferExecutorBase::resolveTargetEndpointIndex(
             }
             return -1;
         },
-        prefer_primary);
+        prefer_primary, same_host);
     if (!selected) return std::nullopt;
     VLOG(1) << "ACL multi-engine route physical=" << physical_id
-            << " S=" << candidates.size() << " selected_idx=" << *selected
+            << " same_host=" << same_host << " S=" << candidates.size()
+            << " selected_idx=" << *selected
             << " endpoint=" << endpoints[*selected];
     return selected;
 }

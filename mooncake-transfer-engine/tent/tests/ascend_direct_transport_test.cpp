@@ -35,6 +35,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "ascend_device_index.h"
 #include "shared_segment/host_memfd.h"
 #ifdef TENT_HAS_ASCEND_ALLOCATOR
 #include "ascend_allocator.h"
@@ -462,8 +463,9 @@ class AscendDirectTransportTest : public ::testing::Test {
         ResetAcl();
     }
 
-    Status Install(std::shared_ptr<Config> conf = nullptr) {
-        name_ = "127.0.0.1:23456";
+    Status Install(std::shared_ptr<Config> conf = nullptr,
+                   const std::string& segment_name = "127.0.0.1:23456") {
+        name_ = segment_name;
         return transport_->install(name_, metadata_, nullptr, conf);
     }
 
@@ -2243,6 +2245,145 @@ TEST_F(AscendDirectTransportTest, A5DualEngineClientNeverSelectsSameCard) {
     for (int ep = 0; ep < 8; ++ep) {
         EXPECT_EQ(total_hits["ep-" + std::to_string(ep)], 8);
     }
+}
+
+TEST_F(AscendDirectTransportTest, A5DualEngineCrossHostPrefersSameCard) {
+    const uint64_t dest = 0x86000;
+    const std::string local_boot_id =
+        !mooncake::LocalHostBootId().empty()
+            ? mooncake::LocalHostBootId()
+            : "22222222-3333-4444-5555-666666666666";
+    const std::string remote_boot_id =
+        (local_boot_id == "11111111-2222-3333-4444-555555555555")
+            ? "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            : "11111111-2222-3333-4444-555555555555";
+    std::map<std::string, int> total_hits;
+    for (int k = 0; k < 8; ++k) {
+        const int partner = k ^ 1;
+        std::map<std::string, int> hits;
+        for (uint32_t phy = 0; phy < 8; ++phy) {
+            if (transport_) {
+                (void)transport_->uninstall();
+            }
+            transport_ = std::make_unique<AscendDirectTransport>();
+            g_device_count = 1;
+            g_device_id = 0;
+            g_physical_by_logic = {{0, static_cast<int32_t>(phy)}};
+            ASSERT_TRUE(metadata_->segmentManager()
+                            .updateLocal([&](SegmentDesc& segment) {
+                                segment.machine_id =
+                                    local_boot_id + ":local-container";
+                                return Status::OK();
+                            })
+                            .ok());
+            ASSERT_TRUE(Install(nullptr, "10.244.1.10:23456").ok());
+            ASSERT_TRUE(
+                metadata_->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        auto& mem = std::get<MemorySegmentDesc>(segment.detail);
+                        mem.device_attrs[kHixlNamesAttr] =
+                            R"(["ep-0","ep-1","ep-2","ep-3","ep-4","ep-5","ep-6","ep-7"])";
+                        mem.device_attrs[kHixlPhysicalIdsAttr] =
+                            "[0,1,2,3,4,5,6,7]";
+                        mem.device_attrs[kHixlBootIdAttr] = remote_boot_id;
+                        mem.buffers.clear();
+                        for (int idx : {k, partner}) {
+                            BufferDesc buffer{};
+                            buffer.addr = dest;
+                            buffer.length = 8192;
+                            buffer.location = "*";
+                            buffer.transport_attrs[AscendDirect] =
+                                std::to_string(idx);
+                            mem.buffers.push_back(buffer);
+                        }
+                        return Status::OK();
+                    })
+                    .ok());
+            ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
+            char src[16]{};
+            ASSERT_TRUE(transport_
+                            ->submitTransferTasks(
+                                batch_, {MakeRemoteWrite(src, 16, dest)})
+                            .ok());
+            WaitUntilTerminal(*transport_, batch_, 0);
+            TransferStatus status{};
+            ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+            ASSERT_EQ(status.s, TransferStatusEnum::COMPLETED);
+            if (static_cast<int>(phy) == k) {
+                EXPECT_EQ(state_->last_remote, "ep-" + std::to_string(k));
+            } else if (static_cast<int>(phy) == partner) {
+                EXPECT_EQ(state_->last_remote, "ep-" + std::to_string(partner));
+            } else {
+                EXPECT_EQ(state_->last_remote, "ep-" + std::to_string(k));
+            }
+            ++hits[state_->last_remote];
+            ++total_hits[state_->last_remote];
+            ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
+            batch_ = nullptr;
+        }
+        EXPECT_EQ(hits["ep-" + std::to_string(k)], 7);
+        EXPECT_EQ(hits["ep-" + std::to_string(partner)], 1);
+    }
+    for (int ep = 0; ep < 8; ++ep) {
+        EXPECT_EQ(total_hits["ep-" + std::to_string(ep)], 8);
+    }
+}
+
+TEST_F(AscendDirectTransportTest,
+       A5DualEngineCrossContainerSameHostAvoidsSameCard) {
+    const uint64_t dest = 0x86000;
+    const std::string local_boot_id =
+        !mooncake::LocalHostBootId().empty()
+            ? mooncake::LocalHostBootId()
+            : "22222222-3333-4444-5555-666666666666";
+    transport_ = std::make_unique<AscendDirectTransport>();
+    g_device_count = 1;
+    g_device_id = 0;
+    g_physical_by_logic = {{0, 2}};
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        segment.machine_id = local_boot_id + ":vllm-container";
+                        return Status::OK();
+                    })
+                    .ok());
+    ASSERT_TRUE(Install(nullptr, "10.244.1.10:23456").ok());
+    ASSERT_TRUE(
+        metadata_->segmentManager()
+            .updateLocal([&](SegmentDesc& segment) {
+                // Simulate a separate container on the same physical host:
+                // different container /etc/machine-id suffix and different Pod
+                // IP, but identical host kernel boot_id.
+                segment.machine_id = local_boot_id + ":other-container-id";
+                auto& mem = std::get<MemorySegmentDesc>(segment.detail);
+                mem.device_attrs.erase(kHixlBootIdAttr);
+                mem.device_attrs[kHixlNamesAttr] =
+                    R"(["10.244.2.99:20000","10.244.2.99:20001","10.244.2.99:20002","10.244.2.99:20003"])";
+                mem.device_attrs[kHixlPhysicalIdsAttr] = "[0,1,2,3]";
+                mem.buffers.clear();
+                for (int idx : {2, 3}) {
+                    BufferDesc buffer{};
+                    buffer.addr = dest;
+                    buffer.length = 8192;
+                    buffer.location = "*";
+                    buffer.transport_attrs[AscendDirect] = std::to_string(idx);
+                    mem.buffers.push_back(buffer);
+                }
+                return Status::OK();
+            })
+            .ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
+    char src[16]{};
+    ASSERT_TRUE(
+        transport_
+            ->submitTransferTasks(batch_, {MakeRemoteWrite(src, 16, dest)})
+            .ok());
+    WaitUntilTerminal(*transport_, batch_, 0);
+    TransferStatus status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    ASSERT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(state_->last_remote, "10.244.2.99:20003");
+    ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
+    batch_ = nullptr;
 }
 
 }  // namespace

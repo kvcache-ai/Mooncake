@@ -165,15 +165,20 @@ class AscendDirectTransport : public Transport {
     Status publishLocalEngines();
     size_t currentEngineIndex() const;
     bool isLocalRoute(size_t engine_idx, const std::string& remote_hixl) const;
+    bool isSameHostSegment(const SegmentDesc& desc,
+                           const HixlNameResolver& resolver) const;
     Status resolveRequestWithSegment(const Request& request,
                                      PreparedRequest& prepared,
                                      SegmentDesc* desc, size_t local_engine_idx,
                                      const HixlNameResolver* resolver,
                                      std::vector<size_t>& candidate_scratch,
-                                     size_t& last_remote_buf_idx) const;
-    const std::string& selectRemoteHixl(
-        const HixlNameResolver& resolver, uint64_t dest_addr, size_t length,
-        size_t local_engine_idx, std::vector<size_t>& candidate_scratch) const;
+                                     size_t& last_remote_buf_idx,
+                                     bool same_host = true) const;
+    const std::string& selectRemoteHixl(const HixlNameResolver& resolver,
+                                        uint64_t dest_addr, size_t length,
+                                        size_t local_engine_idx,
+                                        std::vector<size_t>& candidate_scratch,
+                                        bool same_host = true) const;
     void startGroup(HixlSubBatch* batch, const std::string& remote_hixl,
                     size_t local_engine_idx, bool write,
                     std::vector<HixlTask*> tasks);
@@ -207,6 +212,9 @@ class AscendDirectTransport : public Transport {
 
     bool installed_{false};
     std::string local_segment_name_;
+    std::string local_boot_id_;
+    std::string local_machine_id_;
+    std::string local_host_ip_;
     std::shared_ptr<Topology> local_topology_;
     std::shared_ptr<ControlService> metadata_;
     std::shared_ptr<Config> conf_;

@@ -113,6 +113,7 @@ class TransferMetadata {
         uint64_t pid;
         std::vector<std::string> endpoints;
         std::vector<int32_t> endpoint_physical_ids;
+        std::string boot_id;
 
         bool operator==(const RankInfoDesc &other) const = default;
     };

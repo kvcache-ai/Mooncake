@@ -588,6 +588,10 @@ std::vector<int32_t> ParseHixlPhysicalIds(const MemorySegmentDesc& detail) {
 const std::string HixlNameResolver::empty_{};
 
 HixlNameResolver::HixlNameResolver(const MemorySegmentDesc& detail) {
+    auto boot_it = detail.device_attrs.find(kHixlBootIdAttr);
+    if (boot_it != detail.device_attrs.end()) {
+        boot_id_ = boot_it->second;
+    }
     names_ = ParseHixlNames(detail);
     if (names_.size() <= 1) {
         return;

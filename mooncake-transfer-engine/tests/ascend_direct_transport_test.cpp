@@ -1207,14 +1207,15 @@ class AscendDirectTransportTest : public ::testing::Test {
     }
 
     std::unique_ptr<AscendDirectTransport> createTransport(
-        bool use_async = false) {
+        bool use_async = false,
+        const std::string& server_name = "127.0.0.1:20000") {
         if (use_async) {
             setenv("ASCEND_USE_ASYNC_TRANSFER", "1", 1);
         } else {
             unsetenv("ASCEND_USE_ASYNC_TRANSFER");
         }
         auto transport = std::make_unique<AscendDirectTransport>();
-        std::string local_server_name = "127.0.0.1:20000";
+        std::string local_server_name = server_name;
         auto metadata = std::make_shared<TransferMetadata>("P2PHANDSHAKE");
         auto topology = std::make_shared<Topology>();
 
@@ -3162,6 +3163,91 @@ TEST(AscendDeviceMappingTest, DualEngineIndicesAndDistinctCardSelection) {
               1u);
 }
 
+TEST(AscendDeviceMappingTest, SameHostDetectionAndCrossHostSameCardSelection) {
+    const std::string boot_a = "11111111-2222-3333-4444-555555555555";
+    const std::string boot_b = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+    // Same kernel boot_id across different containers (different Pod IPs)
+    // must be classified as same-host.
+    EXPECT_TRUE(
+        IsSamePhysicalHost(boot_a, boot_a, "10.244.1.10", "10.244.1.20"));
+    // Different kernel boot_id must be classified as cross-host even if IPs
+    // happen to match (e.g., identical private/NAT addresses).
+    EXPECT_FALSE(IsSamePhysicalHost(boot_a, boot_b, "10.0.0.1", "10.0.0.1"));
+    // Fallback when boot_id is absent on either peer.
+    EXPECT_TRUE(IsSamePhysicalHost("", "", "127.0.0.1", "10.0.0.2"));
+    EXPECT_TRUE(IsSamePhysicalHost("", "", "10.0.0.1", "10.0.0.1"));
+    EXPECT_FALSE(IsSamePhysicalHost("", "", "10.0.0.1", "10.0.0.2"));
+    EXPECT_TRUE(IsSamePhysicalHost("", "", "", ""));
+
+    // TENT machine_id prefix extraction ("<boot_id>:<etc_machine_id>").
+    EXPECT_EQ(ExtractBootIdFromMachineId(boot_a + ":container-machine-id-1"),
+              boot_a);
+    EXPECT_EQ(ExtractBootIdFromMachineId(boot_b), boot_b);
+    EXPECT_TRUE(ExtractBootIdFromMachineId("synthetic-host-id").empty());
+
+    // Cross-host dual-engine (prefer_primary=true, same_host=false):
+    // deliberately prefer the same physical card when present in [primary,
+    // partner], otherwise stay on the NUMA-local primary engine. Across 8
+    // clients x 8 segments every server engine still gets exactly 8 hits.
+    std::map<size_t, int> total_hits;
+    for (size_t k = 0; k < 8; ++k) {
+        const auto candidates = DualEngineIndices(k, 8);
+        const size_t partner = k ^ 1;
+        std::map<size_t, int> seg_hits;
+        for (uint32_t phy = 0; phy < 8; ++phy) {
+            const auto selected = SelectRemoteCandidateIndex(
+                candidates, phy, [](size_t) { return -1; },
+                /*prefer_primary=*/true, /*same_host=*/false);
+            ASSERT_TRUE(selected.has_value());
+            if (phy == k) {
+                EXPECT_EQ(*selected, k);
+            } else if (phy == partner) {
+                EXPECT_EQ(*selected, partner);
+            } else {
+                EXPECT_EQ(*selected, k);
+            }
+            ++seg_hits[*selected];
+            ++total_hits[*selected];
+        }
+        EXPECT_EQ(seg_hits[k], 7);
+        EXPECT_EQ(seg_hits[partner], 1);
+    }
+    for (size_t ep = 0; ep < 8; ++ep) {
+        EXPECT_EQ(total_hits[ep], 8);
+    }
+
+    // Cross-host pairwise all-engine (prefer_primary=false, same_host=false):
+    // every client card always selects the matching physical card on the peer.
+    const std::vector<size_t> all_eight = {0, 1, 2, 3, 4, 5, 6, 7};
+    for (uint32_t phy = 0; phy < 8; ++phy) {
+        EXPECT_EQ(SelectRemoteCandidateIndex(
+                      all_eight, phy, [](size_t) { return -1; },
+                      /*prefer_primary=*/false, /*same_host=*/false),
+                  static_cast<size_t>(phy));
+    }
+
+    // Cross-host with masked remote physical IDs: prefers exact physical match
+    // and falls back to primary / reverse index when absent.
+    const std::vector<size_t> masked_candidates = {1, 2};
+    const std::vector<int32_t> remote_phy = {4, 5, 6, 7};
+    EXPECT_EQ(
+        SelectRemoteCandidateIndex(
+            masked_candidates, 5, [&](size_t idx) { return remote_phy[idx]; },
+            /*prefer_primary=*/true, /*same_host=*/false),
+        1u);
+    EXPECT_EQ(
+        SelectRemoteCandidateIndex(
+            masked_candidates, 6, [&](size_t idx) { return remote_phy[idx]; },
+            /*prefer_primary=*/true, /*same_host=*/false),
+        2u);
+    EXPECT_EQ(
+        SelectRemoteCandidateIndex(
+            masked_candidates, 0, [&](size_t idx) { return remote_phy[idx]; },
+            /*prefer_primary=*/true, /*same_host=*/false),
+        1u);
+}
+
 TEST_F(AscendDirectTransportTest, A5DualEngine_RegistersTwoEnginesPerSegment) {
     globalConfig().ascend_agent_mode = true;
     mock_acl::set_soc_name("Ascend950PR_9579");
@@ -3339,6 +3425,139 @@ TEST_F(AscendDirectTransportTest, A5DualEngine_ClientRoutesToDistinctCard) {
     }
 }
 
+TEST_F(AscendDirectTransportTest, A5DualEngine_CrossHostClientPrefersSameCard) {
+    const uint64_t dest = reinterpret_cast<uint64_t>(test_buffer_dst_);
+    const std::string remote_boot_id =
+        (LocalHostBootId() == "11111111-2222-3333-4444-555555555555")
+            ? "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            : "11111111-2222-3333-4444-555555555555";
+    mock_acl::set_device_count(1);
+    std::map<std::string, int> total_counts;
+    for (int k = 0; k < 8; ++k) {
+        const int partner = k ^ 1;
+        std::map<std::string, int> counts;
+        for (int client_phy = 0; client_phy < 8; ++client_phy) {
+            g_physical_device_ids = {{0, client_phy}};
+            auto transport = createTransport(false, "10.244.1.10:20000");
+            ASSERT_NE(transport, nullptr);
+            auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+            desc->name = "standalone-a5-remote";
+            desc->protocol = "ascend";
+            desc->rank_info.hostIp = "10.244.2.20";
+            desc->rank_info.boot_id = remote_boot_id;
+            for (int ep = 0; ep < 8; ++ep) {
+                desc->rank_info.endpoints.push_back("10.244.2.20:" +
+                                                    std::to_string(20000 + ep));
+                desc->rank_info.endpoint_physical_ids.push_back(ep);
+            }
+            for (int engine_idx : {k, partner}) {
+                TransferMetadata::BufferDesc buffer;
+                buffer.addr = dest;
+                buffer.length = kRegisterMemSize;
+                buffer.device_id = engine_idx;
+                desc->buffers.push_back(buffer);
+            }
+            transport->meta()->addLocalSegment(1, desc->name, std::move(desc));
+            const auto result = runRemoteTransfer(
+                transport.get(), test_buffer_src_, 1, dest, kTransferBufSize);
+            ASSERT_TRUE(result.finished);
+            ASSERT_FALSE(result.failed);
+            const std::string chosen = adxl_mock::get_last_connect_target();
+            const std::string ep_k = "10.244.2.20:" + std::to_string(20000 + k);
+            const std::string ep_p =
+                "10.244.2.20:" + std::to_string(20000 + partner);
+            if (client_phy == k) {
+                EXPECT_EQ(chosen, ep_k);
+            } else if (client_phy == partner) {
+                EXPECT_EQ(chosen, ep_p);
+            } else {
+                EXPECT_EQ(chosen, ep_k);
+            }
+            ++counts[chosen];
+            ++total_counts[chosen];
+        }
+        const std::string ep_k = "10.244.2.20:" + std::to_string(20000 + k);
+        const std::string ep_p =
+            "10.244.2.20:" + std::to_string(20000 + partner);
+        EXPECT_EQ(counts[ep_k], 7);
+        EXPECT_EQ(counts[ep_p], 1);
+    }
+    for (int ep = 0; ep < 8; ++ep) {
+        EXPECT_EQ(total_counts["10.244.2.20:" + std::to_string(20000 + ep)], 8);
+    }
+}
+
+TEST_F(AscendDirectTransportTest,
+       A5DualEngine_CrossContainerSameHostAvoidsSameCard) {
+    const std::string local_boot_id = LocalHostBootId();
+    if (local_boot_id.empty()) {
+        GTEST_SKIP() << "Host kernel boot_id unavailable";
+    }
+    const uint64_t dest = reinterpret_cast<uint64_t>(test_buffer_dst_);
+    mock_acl::set_device_count(1);
+    g_physical_device_ids = {{0, 2}};
+    auto transport = createTransport(false, "10.244.1.10:20000");
+    ASSERT_NE(transport, nullptr);
+
+    // Different Pod IP on the same physical host (matching kernel boot_id):
+    // must classify as same-host and avoid card 2 -> select partner card 3.
+    auto same_host_desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    same_host_desc->name = "standalone-a5-other-container";
+    same_host_desc->protocol = "ascend";
+    same_host_desc->rank_info.hostIp = "10.244.2.99";
+    same_host_desc->rank_info.boot_id = local_boot_id;
+    for (int ep = 0; ep < 4; ++ep) {
+        same_host_desc->rank_info.endpoints.push_back(
+            "10.244.2.99:" + std::to_string(20000 + ep));
+        same_host_desc->rank_info.endpoint_physical_ids.push_back(ep);
+    }
+    for (int engine_idx : {2, 3}) {
+        TransferMetadata::BufferDesc buffer;
+        buffer.addr = dest;
+        buffer.length = kRegisterMemSize;
+        buffer.device_id = engine_idx;
+        same_host_desc->buffers.push_back(buffer);
+    }
+    transport->meta()->addLocalSegment(1, same_host_desc->name,
+                                       std::move(same_host_desc));
+    auto res = runRemoteTransfer(transport.get(), test_buffer_src_, 1, dest,
+                                 kTransferBufSize);
+    ASSERT_TRUE(res.finished);
+    ASSERT_FALSE(res.failed);
+    EXPECT_EQ(adxl_mock::get_last_connect_target(), "10.244.2.99:20003");
+
+    // Different kernel boot_id even with an identical IP (e.g. NAT/overlay):
+    // must classify as cross-host and prefer same card 2.
+    const std::string remote_boot_id =
+        (local_boot_id == "11111111-2222-3333-4444-555555555555")
+            ? "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            : "11111111-2222-3333-4444-555555555555";
+    auto cross_host_desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    cross_host_desc->name = "standalone-a5-other-host";
+    cross_host_desc->protocol = "ascend";
+    cross_host_desc->rank_info.hostIp = "10.244.1.10";
+    cross_host_desc->rank_info.boot_id = remote_boot_id;
+    for (int ep = 0; ep < 4; ++ep) {
+        cross_host_desc->rank_info.endpoints.push_back(
+            "10.244.1.10:" + std::to_string(21000 + ep));
+        cross_host_desc->rank_info.endpoint_physical_ids.push_back(ep);
+    }
+    for (int engine_idx : {2, 3}) {
+        TransferMetadata::BufferDesc buffer;
+        buffer.addr = dest;
+        buffer.length = kRegisterMemSize;
+        buffer.device_id = engine_idx;
+        cross_host_desc->buffers.push_back(buffer);
+    }
+    transport->meta()->addLocalSegment(2, cross_host_desc->name,
+                                       std::move(cross_host_desc));
+    res = runRemoteTransfer(transport.get(), test_buffer_src_, 2, dest,
+                            kTransferBufSize);
+    ASSERT_TRUE(res.finished);
+    ASSERT_FALSE(res.failed);
+    EXPECT_EQ(adxl_mock::get_last_connect_target(), "10.244.1.10:21002");
+}
+
 TEST_F(AscendDirectTransportTest, CoalescesAdjacentAdxlTransferOps) {
     for (bool use_async : {false, true}) {
         SCOPED_TRACE(use_async ? "async" : "sync");
@@ -3423,6 +3642,7 @@ TEST_F(AscendDirectTransportTest,
     desc->rank_info.hostIp = "127.0.0.1";
     desc->rank_info.endpoints = {"127.0.0.1:20000", "127.0.0.1:20001"};
     desc->rank_info.endpoint_physical_ids = {4, 5};
+    desc->rank_info.boot_id = "11111111-2222-3333-4444-555555555555";
     TransferMetadata::BufferDesc buf;
     buf.name = "*";
     buf.addr = 0x100000;
@@ -3452,6 +3672,8 @@ TEST_F(AscendDirectTransportTest,
     ASSERT_NE(decoded, nullptr);
     EXPECT_EQ(decoded->rank_info.endpoint_physical_ids,
               (std::vector<int32_t>{4, 5}));
+    EXPECT_EQ(decoded->rank_info.boot_id,
+              "11111111-2222-3333-4444-555555555555");
 }
 
 TEST_F(AscendDirectTransportTest, MultiEngine_ClientRoutesByPhysicalDevice) {

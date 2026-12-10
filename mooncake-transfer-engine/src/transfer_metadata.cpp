@@ -746,6 +746,9 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
             }
             rankInfoJSON["endpointPhyIds"] = endpointPhyIdsJSON;
         }
+        if (!desc.rank_info.boot_id.empty()) {
+            rankInfoJSON["bootId"] = desc.rank_info.boot_id;
+        }
 
         segmentJSON["rank_info"] = rankInfoJSON;
     } else if (segmentJSON["protocol"] == "nvlink" ||
@@ -1328,6 +1331,10 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                         phyIdJSON.asInt());
                 }
             }
+        }
+        if (rankInfoJSON.isMember("bootId") &&
+            rankInfoJSON["bootId"].isString()) {
+            desc->rank_info.boot_id = rankInfoJSON["bootId"].asString();
         }
     } else if (desc->protocol == "cxl") {
         desc->cxl_name = segmentJSON["cxl_name"].asString();

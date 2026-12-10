@@ -261,6 +261,7 @@ int AscendDirectTransport::allocateLocalSegmentID() {
     const auto [host_ip, port] = parseHostNameWithPort(local_server_name_);
     (void)port;
     desc->rank_info.hostIp = host_ip;
+    desc->rank_info.boot_id = LocalHostBootId();
     uint32_t device_count = 0;
     CHECK_ACL(aclrtGetDeviceCount(&device_count));
     if (agent_mode_) {

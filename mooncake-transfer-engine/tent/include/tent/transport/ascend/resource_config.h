@@ -40,6 +40,7 @@ constexpr const char* kDefaultLocalCommRes = R"({"version":"1.3"})";
 constexpr const char* kHixlNameAttr = "hixl_name";
 constexpr const char* kHixlNamesAttr = "hixl_names";
 constexpr const char* kHixlPhysicalIdsAttr = "hixl_physical_ids";
+constexpr const char* kHixlBootIdAttr = "hixl_boot_id";
 
 struct AscendDirectOptions {
     int32_t transfer_timeout_ms = kAscendDefaultTransferTimeoutMs;
@@ -127,6 +128,7 @@ class HixlNameResolver {
     size_t NameCount() const { return names_.size(); }
     const std::string& NameAt(size_t index) const;
     int32_t PhysicalIdAt(size_t index) const;
+    const std::string& BootId() const { return boot_id_; }
 
    private:
     struct BufferRange {
@@ -137,6 +139,7 @@ class HixlNameResolver {
 
     std::vector<std::string> names_;
     std::vector<int32_t> physical_ids_;
+    std::string boot_id_;
     std::vector<BufferRange> ranges_;
 
     static const std::string empty_;

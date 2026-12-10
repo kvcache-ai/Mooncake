@@ -172,6 +172,8 @@ class TransferExecutorBase {
     std::vector<aclrtContext> local_engine_contexts_;
     // Captured during initialization; dispatch threads need no ACL context.
     std::vector<int32_t> local_engine_physical_ids_;
+    std::string local_boot_id_;
+    std::string local_host_ip_;
     mutable std::mutex mem_handle_mutex_;
 
     std::unordered_map<size_t, std::set<std::string>> connected_segments_;

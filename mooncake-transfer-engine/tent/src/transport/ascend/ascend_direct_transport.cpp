@@ -239,6 +239,15 @@ Status AscendDirectTransport::install(std::string& local_segment_name,
     }
     metadata_ = metadata;
     local_segment_name_ = local_segment_name;
+    local_boot_id_ = mooncake::LocalHostBootId();
+    local_host_ip_ = HostIpFromSegmentName(local_segment_name_);
+    local_machine_id_.clear();
+    if (metadata_) {
+        auto local_desc = metadata_->segmentManager().getLocal();
+        if (local_desc) {
+            local_machine_id_ = local_desc->machine_id;
+        }
+    }
     local_topology_ = local_topology;
     conf_ = conf;
     options_ = LoadAscendDirectOptions(conf_);
@@ -509,6 +518,9 @@ Status AscendDirectTransport::publishLocalEngines() {
             if (!physical_ids.empty()) {
                 detail.device_attrs[kHixlPhysicalIdsAttr] = physical_ids.dump();
             }
+            if (!local_boot_id_.empty()) {
+                detail.device_attrs[kHixlBootIdAttr] = local_boot_id_;
+            }
             return Status::OK();
         });
 }
@@ -539,6 +551,9 @@ Status AscendDirectTransport::uninstall() {
     inflight_.store(0, std::memory_order_release);
     inflight_cv_.notify_all();
     installed_ = false;
+    local_boot_id_.clear();
+    local_machine_id_.clear();
+    local_host_ip_.clear();
     metadata_.reset();
     return Status::OK();
 }
@@ -604,9 +619,27 @@ Status AscendDirectTransport::freeSubBatch(SubBatchRef& batch) {
     return Status::OK();
 }
 
+bool AscendDirectTransport::isSameHostSegment(
+    const SegmentDesc& desc, const HixlNameResolver& resolver) const {
+    const std::string remote_boot_id =
+        !resolver.BootId().empty()
+            ? resolver.BootId()
+            : mooncake::ExtractBootIdFromMachineId(desc.machine_id);
+    const std::string local_boot_id =
+        !local_boot_id_.empty()
+            ? local_boot_id_
+            : mooncake::ExtractBootIdFromMachineId(local_machine_id_);
+    const std::string remote_host_ip =
+        resolver.NameCount() > 0 ? HostIpFromSegmentName(resolver.NameAt(0))
+                                 : HostIpFromSegmentName(desc.name);
+    return mooncake::IsSamePhysicalHost(local_boot_id, remote_boot_id,
+                                        local_host_ip_, remote_host_ip);
+}
+
 const std::string& AscendDirectTransport::selectRemoteHixl(
     const HixlNameResolver& resolver, uint64_t dest_addr, size_t length,
-    size_t local_engine_idx, std::vector<size_t>& candidate_scratch) const {
+    size_t local_engine_idx, std::vector<size_t>& candidate_scratch,
+    bool same_host) const {
     static const std::string kEmpty;
     resolver.CoveringNameIndices(dest_addr, length, candidate_scratch);
     if (candidate_scratch.empty()) {
@@ -626,18 +659,21 @@ const std::string& AscendDirectTransport::selectRemoteHixl(
     }
     const bool prefer_primary = candidate_scratch.size() == 2 &&
                                 candidate_scratch.size() < resolver.NameCount();
+    if (!prefer_primary) {
+        std::sort(candidate_scratch.begin(), candidate_scratch.end());
+    }
     const auto selected = mooncake::SelectRemoteCandidateIndex(
         candidate_scratch, static_cast<uint32_t>(physical_id),
         [&](size_t endpoint_idx) {
             return resolver.PhysicalIdAt(endpoint_idx);
         },
-        prefer_primary);
+        prefer_primary, same_host);
     if (!selected) {
         return kEmpty;
     }
     const std::string& remote = resolver.NameAt(*selected);
     VLOG(1) << "ACL multi-engine route physical=" << physical_id
-            << " S=" << candidate_scratch.size()
+            << " same_host=" << same_host << " S=" << candidate_scratch.size()
             << " selected_idx=" << *selected << " endpoint=" << remote;
     return remote;
 }
@@ -645,7 +681,8 @@ const std::string& AscendDirectTransport::selectRemoteHixl(
 Status AscendDirectTransport::resolveRequestWithSegment(
     const Request& request, PreparedRequest& prepared, SegmentDesc* desc,
     size_t local_engine_idx, const HixlNameResolver* resolver,
-    std::vector<size_t>& candidate_scratch, size_t& last_remote_buf_idx) const {
+    std::vector<size_t>& candidate_scratch, size_t& last_remote_buf_idx,
+    bool same_host) const {
     if (desc == nullptr) {
         return Status::InvalidArgument("Cannot find target segment" LOC_MARK);
     }
@@ -688,9 +725,9 @@ Status AscendDirectTransport::resolveRequestWithSegment(
         if (resolver == nullptr) {
             return Status::InvalidArgument("Missing remote hixl_name" LOC_MARK);
         }
-        const std::string& remote =
-            selectRemoteHixl(*resolver, request.target_offset, request.length,
-                             prepared.local_engine_idx, candidate_scratch);
+        const std::string& remote = selectRemoteHixl(
+            *resolver, request.target_offset, request.length,
+            prepared.local_engine_idx, candidate_scratch, same_host);
         if (remote.empty()) {
             return Status::InvalidArgument("Missing remote hixl_name" LOC_MARK);
         }
@@ -749,6 +786,7 @@ Status AscendDirectTransport::submitTransferTasks(
     struct SegmentPin {
         SegmentDescRef desc;
         HixlNameResolver hixl_names;
+        bool same_host = true;
         size_t last_remote_buf_idx = 0;
     };
     std::unordered_map<SegmentID, SegmentPin> segment_pins;
@@ -780,6 +818,7 @@ Status AscendDirectTransport::submitTransferTasks(
                     entry.hixl_names = HixlNameResolver(
                         std::get<MemorySegmentDesc>(desc->detail));
                 }
+                entry.same_host = isSameHostSegment(*desc, entry.hixl_names);
                 pin_it =
                     segment_pins.emplace(request.target_id, std::move(entry))
                         .first;
@@ -792,7 +831,7 @@ Status AscendDirectTransport::submitTransferTasks(
         CHECK_STATUS(resolveRequestWithSegment(
             request, item, pin_ptr->desc.get(), local_engine_idx,
             &pin_ptr->hixl_names, candidate_scratch,
-            pin_ptr->last_remote_buf_idx));
+            pin_ptr->last_remote_buf_idx, pin_ptr->same_host));
         prepared.push_back(item);
     }
 
