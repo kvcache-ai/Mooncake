@@ -655,7 +655,10 @@ ErrorCode ScopedSegmentAccess::PrepareUnmountSegment(
 }
 
 ErrorCode ScopedSegmentAccess::PrepareGracefulUnmountSegment(
-    const UUID& segment_id) {
+    const UUID& segment_id, bool* newly_prepared) {
+    if (newly_prepared != nullptr) {
+        *newly_prepared = false;
+    }
     auto it = segment_manager_->mounted_segments_.find(segment_id);
     if (it == segment_manager_->mounted_segments_.end()) {
         LOG(WARNING) << "segment_id=" << segment_id
@@ -672,7 +675,8 @@ ErrorCode ScopedSegmentAccess::PrepareGracefulUnmountSegment(
         // Idempotent: already in graceful unmount state
         return ErrorCode::OK;
     }
-    if (status != SegmentStatus::OK && status != SegmentStatus::DRAINING) {
+    if (status != SegmentStatus::OK && status != SegmentStatus::DRAINING &&
+        status != SegmentStatus::DRAINED) {
         LOG(ERROR) << "segment_id=" << segment_id
                    << ", error=unavailable_in_current_status, status="
                    << status;
@@ -693,6 +697,9 @@ ErrorCode ScopedSegmentAccess::PrepareGracefulUnmountSegment(
     RemoveHostSegment(segment_manager_->segments_by_host_, segment);
     // Set the segment status to GRACEFULLY_UNMOUNTING
     mounted_segment.status = SegmentStatus::GRACEFULLY_UNMOUNTING;
+    if (newly_prepared != nullptr) {
+        *newly_prepared = true;
+    }
     return ErrorCode::OK;
 }
 
@@ -812,6 +819,19 @@ ErrorCode ScopedSegmentAccess::GetClientSegments(
         if (segment_it != segment_manager_->mounted_segments_.end()) {
             segments.emplace_back(segment_it->second.segment);
         }
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode ScopedSegmentAccess::VerifyClientSegmentOwnership(
+    const UUID& client_id, const UUID& segment_id) const {
+    auto it = segment_manager_->client_segments_.find(client_id);
+    if (it == segment_manager_->client_segments_.end()) {
+        return ErrorCode::SEGMENT_NOT_FOUND;
+    }
+    if (std::find(it->second.begin(), it->second.end(), segment_id) ==
+        it->second.end()) {
+        return ErrorCode::INVALID_PARAMS;
     }
     return ErrorCode::OK;
 }

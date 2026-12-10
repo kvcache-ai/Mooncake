@@ -4359,11 +4359,71 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
 tl::expected<void, ErrorCode> Client::UnmountSegmentById(
     const UUID& segment_id, uint64_t grace_period_ms,
     std::function<void(const UUID&)> cleanup_callback) {
-    std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+    std::unique_lock<std::mutex> lock(mounted_segments_mutex_);
     auto segment = mounted_segments_.find(segment_id);
     if (segment == mounted_segments_.end()) {
-        LOG(ERROR) << "segment_not_found id=" << UuidToString(segment_id);
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        auto graceful_it = gracefully_unmounting_segments_.find(segment_id);
+        if (graceful_it == gracefully_unmounting_segments_.end()) {
+            LOG(ERROR) << "segment_not_found id=" << UuidToString(segment_id);
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        if (grace_period_ms > 0) {
+            if (cleanup_callback) {
+                auto callback_it =
+                    graceful_unmount_cleanup_callbacks_.find(segment_id);
+                if (callback_it == graceful_unmount_cleanup_callbacks_.end()) {
+                    graceful_unmount_cleanup_callbacks_[segment_id] =
+                        std::move(cleanup_callback);
+                } else {
+                    auto prev_cb = std::move(callback_it->second);
+                    callback_it->second =
+                        [prev = std::move(prev_cb),
+                         next = std::move(cleanup_callback)](const UUID& id) {
+                            if (prev) prev(id);
+                            next(id);
+                        };
+                }
+            }
+            return {};
+        }
+
+        // Upgrade an in-flight graceful unmount to an immediate unmount.
+        auto unmount_result = master_client_.UnmountSegment(segment_id);
+        if (!unmount_result) {
+            ErrorCode err = unmount_result.error();
+            LOG(ERROR) << "Failed to unmount segment from master: "
+                       << toString(err);
+            return tl::unexpected(err);
+        }
+        int rc = transfer_engine_->unregisterLocalMemory(
+            reinterpret_cast<void*>(graceful_it->second.base));
+        if (rc != 0) {
+            LOG(ERROR) << "Failed to unregister transfer buffer with transfer "
+                          "engine ret is "
+                       << rc;
+            if (rc != ERR_ADDRESS_NOT_REGISTERED) {
+                return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+        }
+        if (gather_service_) {
+            gather_service_->removeSource(
+                reinterpret_cast<void*>(graceful_it->second.base));
+        }
+        gracefully_unmounting_segments_.erase(graceful_it);
+        std::function<void(const UUID&)> saved_callback;
+        auto callback_it = graceful_unmount_cleanup_callbacks_.find(segment_id);
+        if (callback_it != graceful_unmount_cleanup_callbacks_.end()) {
+            saved_callback = std::move(callback_it->second);
+            graceful_unmount_cleanup_callbacks_.erase(callback_it);
+        }
+        lock.unlock();
+        if (saved_callback) {
+            saved_callback(segment_id);
+        }
+        if (cleanup_callback) {
+            cleanup_callback(segment_id);
+        }
+        return {};
     }
 
     if (grace_period_ms == 0) {
@@ -4433,33 +4493,40 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
 
     if (removed) {
         std::function<void(const UUID&)> cleanup_callback;
+        bool unregister_failed = false;
         {
             std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
             auto it = gracefully_unmounting_segments_.find(segment_id);
             if (it != gracefully_unmounting_segments_.end()) {
-                if (gather_service_)
-                    gather_service_->removeSource(
-                        reinterpret_cast<void*>(it->second.base));
                 int rc = transfer_engine_->unregisterLocalMemory(
                     reinterpret_cast<void*>(it->second.base));
                 if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
                     LOG(ERROR)
                         << "Failed to unregister TE MR for graceful unmount: "
                         << rc;
+                    unregister_failed = true;
+                } else {
+                    if (gather_service_)
+                        gather_service_->removeSource(
+                            reinterpret_cast<void*>(it->second.base));
+                    gracefully_unmounting_segments_.erase(it);
                 }
-                gracefully_unmounting_segments_.erase(it);
             }
-            auto callback_it =
-                graceful_unmount_cleanup_callbacks_.find(segment_id);
-            if (callback_it != graceful_unmount_cleanup_callbacks_.end()) {
-                cleanup_callback = std::move(callback_it->second);
-                graceful_unmount_cleanup_callbacks_.erase(callback_it);
+            if (!unregister_failed) {
+                auto callback_it =
+                    graceful_unmount_cleanup_callbacks_.find(segment_id);
+                if (callback_it != graceful_unmount_cleanup_callbacks_.end()) {
+                    cleanup_callback = std::move(callback_it->second);
+                    graceful_unmount_cleanup_callbacks_.erase(callback_it);
+                }
             }
         }
-        if (cleanup_callback) {
-            cleanup_callback(segment_id);
+        if (!unregister_failed) {
+            if (cleanup_callback) {
+                cleanup_callback(segment_id);
+            }
+            return;
         }
-        return;
     }
 
     if (retry_left > 0) {

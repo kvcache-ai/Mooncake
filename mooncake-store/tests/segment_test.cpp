@@ -1282,6 +1282,8 @@ TEST_F(SegmentTest,
         ASSERT_EQ(segment_access.PrepareUnmountSegment(segment.id,
                                                        metrics_dec_capacity),
                   ErrorCode::OK);
+        EXPECT_EQ(segment_access.PrepareGracefulUnmountSegment(segment.id),
+                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         EXPECT_FALSE(existing_buffer->isAvailable());
         ASSERT_EQ(segment_access.CommitUnmountSegment(segment.id, client_id,
                                                       metrics_dec_capacity),
@@ -1289,6 +1291,32 @@ TEST_F(SegmentTest,
     }
     EXPECT_FALSE(existing_buffer->isAvailable());
     EXPECT_FALSE(snapshot.hasEnoughServingNames(1));
+}
+
+TEST_F(SegmentTest, GracefulUnmountAdmitsDrainedSegment) {
+    SegmentManager segment_manager;
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "drained_graceful_segment";
+    segment.base = DEFAULT_CXL_BASE;
+    segment.size = 64 * 1024 * 1024;
+    segment.te_endpoint = "drained_graceful_endpoint";
+    const UUID client_id = generate_uuid();
+
+    auto access = segment_manager.getSegmentAccess();
+    ASSERT_EQ(access.MountSegment(segment, SessionFor(client_id)),
+              ErrorCode::OK);
+    access.SetDrainSourceStatus(segment.name, SegmentStatus::DRAINED);
+    SegmentStatus status = SegmentStatus::UNDEFINED;
+    ASSERT_EQ(access.GetSegmentStatusById(segment.id, status), ErrorCode::OK);
+    ASSERT_EQ(status, SegmentStatus::DRAINED);
+
+    bool newly_prepared = false;
+    ASSERT_EQ(access.PrepareGracefulUnmountSegment(segment.id, &newly_prepared),
+              ErrorCode::OK);
+    EXPECT_TRUE(newly_prepared);
+    ASSERT_EQ(access.GetSegmentStatusById(segment.id, status), ErrorCode::OK);
+    EXPECT_EQ(status, SegmentStatus::GRACEFULLY_UNMOUNTING);
 }
 
 TEST_F(SegmentTest, BufferLifetimeRetainsClientSessionWithoutRegistration) {
