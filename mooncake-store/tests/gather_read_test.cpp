@@ -105,6 +105,12 @@ class GatherReadTest : public ::testing::Test {
         if (posix_memalign(&p, 4096, size)) throw std::bad_alloc();
         return std::shared_ptr<void>(p, std::free);
     }
+    virtual GatherReadOptions Configure() {
+        GatherReadOptions options;
+        options.chunk_bytes = 4096;
+        options.workers = 2;
+        return options;
+    }
     void SetUp() override {
         owner = makeEngine();
         reader = makeEngine();
@@ -131,9 +137,7 @@ class GatherReadTest : public ::testing::Test {
                 EXPECT_EQ(engine->unregisterLocalMemory(p), 0);
             });
         std::memset(destination.get(), 0xa5, size);
-        GatherReadOptions options;
-        options.chunk_bytes = 4096;
-        options.workers = 2;
+        GatherReadOptions options = Configure();
         service = std::make_unique<GatherReadService>(owner, options);
         service->addSource(source.get(), size);
         service->start("127.0.0.1");
@@ -217,6 +221,67 @@ TEST_F(GatherReadRdmaTest, DirectWriteLargeContiguousRange) {
 TEST_F(GatherReadRdmaTest, DirectWriteMultipleRangesAcrossChunks) {
     std::vector<GatherReadRange> ranges{
         {91, 3}, {100000, 20000}, {size - 123, 123}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
+}
+
+// Direct writes with an odd chunk size do not divide the payload and run with
+// a deeper pipeline than the default, which exercises slot recycling and the
+// chunk index bookkeeping that maps completions back to destinations.
+class GatherReadDirectOddChunkTest : public GatherReadRdmaTest {
+   protected:
+    GatherReadOptions Configure() override {
+        GatherReadOptions options;
+        options.chunk_bytes = 3000;
+        options.pipeline_depth = 4;
+        options.workers = 3;
+        return options;
+    }
+};
+
+TEST_F(GatherReadDirectOddChunkTest, DirectWriteWholePayload) {
+    std::vector<GatherReadRange> ranges{{0, size - 64}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
+}
+
+TEST_F(GatherReadDirectOddChunkTest, DirectWriteManyRunsAcrossOddChunks) {
+    std::vector<GatherReadRange> ranges{
+        {91, 3}, {100000, 20000}, {size - 123, 123}, {17, 99991}};
+    auto result = submit(ranges, size - 64, /*direct=*/true).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_TRUE(result.drained());
+    verify(ranges);
+}
+
+TEST_F(GatherReadDirectOddChunkTest, DirectWriteRepeatedPoisonedDestinations) {
+    for (size_t i = 0; i < 5; ++i) {
+        std::memset(destination.get(), 0xa5, size);
+        std::vector<GatherReadRange> ranges{{i * 7919, size / 2 - 64}};
+        auto result = submit(ranges, size / 2 - 64, /*direct=*/true).wait();
+        ASSERT_TRUE(result.ok()) << result.error;
+        verify(ranges);
+    }
+}
+
+// A chunk larger than the payload must turn into a single direct write.
+class GatherReadDirectLargeChunkTest : public GatherReadRdmaTest {
+   protected:
+    GatherReadOptions Configure() override {
+        GatherReadOptions options;
+        options.chunk_bytes = 8 << 20;
+        options.pipeline_depth = 2;
+        options.workers = 2;
+        return options;
+    }
+};
+
+TEST_F(GatherReadDirectLargeChunkTest, SingleWriteWhenChunkExceedsPayload) {
+    std::vector<GatherReadRange> ranges{{0, size - 64}};
     auto result = submit(ranges, size - 64, /*direct=*/true).wait();
     ASSERT_TRUE(result.ok()) << result.error;
     EXPECT_TRUE(result.drained());
