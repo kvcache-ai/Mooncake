@@ -1094,16 +1094,17 @@ TEST_F(ParallelEvictorNativeTest, HeldAndSoftPinnedKeysAreLeftOutOfTheRange) {
                                    .ttl = std::chrono::hours(1)},
             Clock::now());
     };
-    std::map<std::string, ReplicaPin> pins;
+    std::map<std::string, ReplicaBusyGuard> busy_guards;
     const auto refcount = [&](const std::string& key, bool hold) {
         auto guard = ns.objects.Write(key);
         ASSERT_TRUE(guard);
         Replica* replica = guard->metadata().GetReplicaByID(
             guard->metadata().GetAllReplicas()[0].id());
         if (hold) {
-            pins[key] = replica->Pin();
+            busy_guards[key] = replica->AcquireBusy();
         } else {
-            pins.erase(key);  // under the guard, whose release refiles the key
+            busy_guards.erase(key);  // under the guard, whose release refiles
+                                     // the key
         }
     };
     const auto publish = [&](const std::string& key) {

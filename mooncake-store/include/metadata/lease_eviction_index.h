@@ -5,14 +5,15 @@
 // buckets first without scanning the entire keyspace.
 //
 // A key is filed while it holds an object that is not hard pinned and has a
-// completed memory replica that nothing holds (Replica::is_busy). The tasks
-// that hold a replica (an offload, a replication or a move copying it) keep
-// its ReplicaPin in the key's state, so they take and let go of it under the
-// key's write lock, and the release of that lock takes the key out once its
-// last such replica is held, and files it again once one is let go. A pin
-// dropped without that lock would leave the key out until its next write. A
-// group member whose memory is held leaves its group's entry, and the other
-// members stay; it joins again once let go.
+// completed memory replica. If all of a key's completed memory replicas are
+// transiently busy (`Replica::is_busy()`, held by a `ReplicaBusyGuard`), the
+// key stays filed but is parked with read-only `ReplicaBusyWatch` handles
+// (excluded from `Cursor::Total()` and active bucket walks) until `OnWrite`
+// sees an idle memory replica or `Scan`/`ScanRanges` sweeps idle watches back
+// into active buckets. Lock-free busy releases outside the key's write lock
+// therefore never strand a key. A parked group member leaves its group's
+// active entry while other members stay, and rejoins at the group's latest
+// rank once idle.
 //
 // A key is filed at the bucket its lease runs out in. With
 // `Options::defer_until_soft_pin_expiry` (soft-pinned objects may not be
@@ -46,6 +47,9 @@
 //   (ScanRanges), for a run whose callbacks all support concurrency (on one
 //   worker or several), schedules them before the workers start, taking only
 //   the oldest age band needed for small targets and widening on demand.
+// - Both cursors sweep idle `ReplicaBusyWatch` entries before recording their
+//   snapshot cutoffs so lock-free external busy releases are recovered
+//   automatically.
 
 #include <atomic>
 #include <bit>
@@ -65,6 +69,8 @@ class LeaseEvictionIndex final : public EvictionIndex {
    public:
     static constexpr Clock::duration kBucketWidth =
         std::chrono::milliseconds(100);
+    static constexpr std::chrono::steady_clock::duration
+        kDefaultUnparkSweepInterval = std::chrono::seconds(1);
     static constexpr size_t kShardBits = 9;
     static constexpr size_t kShards = size_t{1} << kShardBits;
     static_assert(std::has_single_bit(kShards));
@@ -74,15 +80,21 @@ class LeaseEvictionIndex final : public EvictionIndex {
         // than the soft pin runs out, rather than when its lease does: for an
         // evictor that may not evict soft-pinned objects.
         bool defer_until_soft_pin_expiry = false;
+        // Minimum interval between per-shard busy-watch unpark sweeps while
+        // the shard still has due active buckets.
+        std::chrono::steady_clock::duration unpark_sweep_interval =
+            kDefaultUnparkSweepInterval;
     };
 
     LeaseEvictionIndex();
     explicit LeaseEvictionIndex(Options options);
     ~LeaseEvictionIndex() override;
 
-    // Whether eviction may take memory from `metadata` now or once its lease
-    // and soft pin run out: it is not hard pinned and has a completed memory
-    // replica nothing holds.
+    // Whether eviction may ever take memory from `metadata`.
+    //
+    // CONTRACT: Must ONLY inspect conditions that change strictly under the
+    // key's WriteGuard. Transient lock-free predicates (`Replica::is_busy()`,
+    // `Replica::is_available()`) are strictly forbidden here.
     [[nodiscard]] static bool Qualifies(const ObjectMetadata& metadata);
 
     [[nodiscard]] std::unique_ptr<Cursor> Scan(

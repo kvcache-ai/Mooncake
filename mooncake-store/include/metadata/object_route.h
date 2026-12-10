@@ -93,6 +93,9 @@ struct ObjectRef {
 // on KeySlot so filing a key allocates no node of its own.
 struct SlotEvictionState {
     bool filed{false};
+    // Accessed atomically via std::atomic_ref<uint8_t> when concurrent with
+    // lock-free unpark sweeps; fits in existing padding (0 extra bytes).
+    mutable uint8_t parked{0};
     uint16_t shard{0};
     int64_t rank{0};
     uint64_t identity{0};
@@ -102,10 +105,22 @@ struct SlotEvictionState {
 
     bool operator==(const SlotEvictionState&) const noexcept = default;
 
+    [[nodiscard]] bool IsParked() const noexcept {
+        return std::atomic_ref<uint8_t>(parked).load(
+                   std::memory_order_acquire) != 0;
+    }
+
+    void SetParked(bool value) const noexcept {
+        std::atomic_ref<uint8_t>(parked).store(value ? uint8_t{1} : uint8_t{0},
+                                               std::memory_order_release);
+    }
+
     void FileStandalone(uint16_t chosen_shard, int64_t at_rank,
-                        uint64_t entry_identity, uint64_t born) noexcept {
+                        uint64_t entry_identity, uint64_t born,
+                        bool is_parked = false) noexcept {
         *this = SlotEvictionState{
             .filed = true,
+            .parked = is_parked ? uint8_t{1} : uint8_t{0},
             .shard = chosen_shard,
             .rank = at_rank,
             .identity = entry_identity,
@@ -114,9 +129,11 @@ struct SlotEvictionState {
     }
 
     void FileGroup(uint16_t group_shard, int64_t at_rank,
-                   uint64_t entry_identity, void* group_ptr) noexcept {
+                   uint64_t entry_identity, void* group_ptr,
+                   bool is_parked = false) noexcept {
         *this = SlotEvictionState{
             .filed = true,
+            .parked = is_parked ? uint8_t{1} : uint8_t{0},
             .shard = group_shard,
             .rank = at_rank,
             .identity = entry_identity,
@@ -126,6 +143,9 @@ struct SlotEvictionState {
 
     void Clear() noexcept { *this = SlotEvictionState{}; }
 };
+static_assert(sizeof(SlotEvictionState) == 48,
+              "SlotEvictionState::parked must fit in existing padding");
+static_assert(std::atomic_ref<uint8_t>::is_always_lock_free);
 
 // What the route's owner keeps on every slot, guarded by the slot lock. The
 // route stores it and never reads it; it survives the objects published in the

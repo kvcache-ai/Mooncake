@@ -489,71 +489,116 @@ struct LocalDiskDescriptor {
 
 namespace detail {
 
-// Refcounted pin control block shared between a Replica and all active
-// ReplicaPin handles. Allocated lazily on first Replica::Pin() so unpinned
-// replicas incur zero heap allocations.
+// Refcounted transient-busy control block shared between a Replica, active
+// ReplicaBusyGuard handles, and read-only ReplicaBusyWatch observers.
+// Allocated lazily on first Replica::AcquireBusy() so replicas that never
+// enter a transient busy state incur zero heap allocations.
 //
 // Packed atomic uint64_t layout:
-//   - Upper 32 bits: handle_count (1 for the owning Replica + 1 per active
-//     ReplicaPin). Deletes itself when handle_count reaches 0.
-//   - Lower 32 bits: pin_count (number of active ReplicaPin handles; equals
-//     Replica::get_refcnt()).
-struct ReplicaPinState {
+//   - Bit 63: watched flag (set once any ReplicaBusyWatch attaches, so
+//     unwatched replicas never touch global_idle_epoch_ on release).
+//   - Bits 62..32: handle_count (1 for the owning Replica + 1 per active
+//     ReplicaBusyGuard + 1 per valid ReplicaBusyWatch). Deletes itself when
+//     handle_count reaches 0.
+//   - Bits 31..0: busy_count (number of active ReplicaBusyGuard handles;
+//     equals Replica::get_refcnt()).
+struct ReplicaBusyState {
+    static constexpr uint64_t kWatchedBit = uint64_t{1} << 63;
     static constexpr uint64_t kHandleOne = uint64_t{1} << 32;
-    static constexpr uint64_t kPinOne = uint64_t{1};
-    static constexpr uint64_t kPinMask = 0xFFFFFFFFULL;
+    static constexpr uint64_t kHandleCountMask = 0x7FFFFFFFULL;
+    static constexpr uint64_t kBusyOne = uint64_t{1};
+    static constexpr uint64_t kBusyMask = 0xFFFFFFFFULL;
 
-    // Initialized with handle_count = 1 (the owning Replica), pin_count = 0.
+    // Initialized with handle_count = 1 (the owning Replica), busy_count = 0.
     std::atomic<uint64_t> state{kHandleOne};
 
-    void AcquirePin() noexcept {
-        state.fetch_add(kHandleOne + kPinOne, std::memory_order_relaxed);
+    // Monotonic counter incremented whenever a watched Replica's busy_count
+    // drops from 1 to 0, letting lock-free watch observers skip polling when
+    // no watched replica has become idle.
+    alignas(64) inline static std::atomic<uint64_t> global_idle_epoch_{0};
+
+    [[nodiscard]] static uint64_t IdleEpoch() noexcept {
+        return global_idle_epoch_.load(std::memory_order_acquire);
     }
 
-    void ReleasePin() noexcept {
+    void AcquireBusy() noexcept {
+        state.fetch_add(kHandleOne + kBusyOne, std::memory_order_acq_rel);
+    }
+
+    void ReleaseBusy() noexcept {
         const uint64_t prev =
-            state.fetch_sub(kHandleOne + kPinOne, std::memory_order_acq_rel);
-        if (static_cast<uint32_t>(prev >> 32) == 1) {
+            state.fetch_sub(kHandleOne + kBusyOne, std::memory_order_acq_rel);
+        if ((prev & kBusyMask) == 1 && (prev & kWatchedBit) != 0) {
+            global_idle_epoch_.fetch_add(1, std::memory_order_release);
+        }
+        if (((prev >> 32) & kHandleCountMask) == 1) {
             delete this;
         }
     }
 
-    void ReleaseReplicaOwner() noexcept {
+    // Called while the owning Replica is alive (handle_count >= 1), so `this`
+    // cannot be freed during the call. Atomically checks busy_count > 0,
+    // increments handle_count, and sets kWatchedBit in one linearization point
+    // so a concurrent ReleaseBusy() dropping busy_count 1->0 always advances
+    // global_idle_epoch_.
+    [[nodiscard]] bool TryAcquireWatch() noexcept {
+        uint64_t cur = state.load(std::memory_order_acquire);
+        while ((cur & kBusyMask) != 0) {
+            const uint64_t next = (cur + kHandleOne) | kWatchedBit;
+            if (state.compare_exchange_weak(cur, next,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void ReleaseWatch() noexcept {
         const uint64_t prev =
             state.fetch_sub(kHandleOne, std::memory_order_acq_rel);
-        if (static_cast<uint32_t>(prev >> 32) == 1) {
+        if (((prev >> 32) & kHandleCountMask) == 1) {
             delete this;
         }
     }
 
-    [[nodiscard]] uint32_t PinCount() const noexcept {
+    void ReleaseReplicaOwner() noexcept { ReleaseWatch(); }
+
+    [[nodiscard]] uint32_t BusyCount() const noexcept {
         return static_cast<uint32_t>(state.load(std::memory_order_acquire) &
-                                     kPinMask);
+                                     kBusyMask);
     }
 };
 
 }  // namespace detail
 
-// Move-only RAII handle keeping a Replica busy (protected from eviction,
-// in-place overwrite, and move removal) for the lifetime of an async task
-// (Copy/Move, Offload, Promotion, etc.).
+// Single-replica transient I/O busy guard (non-persistent; supports lock-free
+// release outside key locks).
 //
-// Destroying or resetting a ReplicaPin atomically unpins the replica from any
-// thread without acquiring the key lock or accessing ObjectMetadata, and
-// remains safe even if the Replica has already been moved or destroyed.
-class ReplicaPin {
+// Unlike object-level persistent retention policies (hard_pin / soft_pin on
+// ObjectMetadata), a ReplicaBusyGuard marks one specific Replica as
+// transiently busy (the same state observed by Replica::is_busy() /
+// Replica::get_refcnt()) while an async operation (Copy/Move, Offload,
+// Promotion, etc.) is reading or transferring it, protecting that replica from
+// eviction, in-place overwrite, and move removal.
+//
+// Move-only RAII handle: destroying or resetting a ReplicaBusyGuard atomically
+// decrements the replica's busy count from any thread without acquiring the
+// key lock or accessing ObjectMetadata, and remains safe even if the owning
+// Replica has already been moved or destroyed.
+class ReplicaBusyGuard {
    public:
-    ReplicaPin() noexcept = default;
-    ~ReplicaPin() { Reset(); }
+    ReplicaBusyGuard() noexcept = default;
+    ~ReplicaBusyGuard() { Reset(); }
 
-    ReplicaPin(const ReplicaPin&) = delete;
-    ReplicaPin& operator=(const ReplicaPin&) = delete;
+    ReplicaBusyGuard(const ReplicaBusyGuard&) = delete;
+    ReplicaBusyGuard& operator=(const ReplicaBusyGuard&) = delete;
 
-    ReplicaPin(ReplicaPin&& other) noexcept
+    ReplicaBusyGuard(ReplicaBusyGuard&& other) noexcept
         : state_(std::exchange(other.state_, nullptr)),
           replica_id_(std::exchange(other.replica_id_, 0)) {}
 
-    ReplicaPin& operator=(ReplicaPin&& other) noexcept {
+    ReplicaBusyGuard& operator=(ReplicaBusyGuard&& other) noexcept {
         if (this != &other) {
             Reset();
             state_ = std::exchange(other.state_, nullptr);
@@ -564,7 +609,7 @@ class ReplicaPin {
 
     void Reset() noexcept {
         if (state_ != nullptr) {
-            state_->ReleasePin();
+            state_->ReleaseBusy();
             state_ = nullptr;
             replica_id_ = 0;
         }
@@ -576,11 +621,68 @@ class ReplicaPin {
 
    private:
     friend class Replica;
-    ReplicaPin(detail::ReplicaPinState* state, ReplicaID replica_id) noexcept
+    ReplicaBusyGuard(detail::ReplicaBusyState* state,
+                     ReplicaID replica_id) noexcept
         : state_(state), replica_id_(replica_id) {}
 
-    detail::ReplicaPinState* state_{nullptr};
+    detail::ReplicaBusyState* state_{nullptr};
     ReplicaID replica_id_{0};
+};
+
+// Read-only observer handle for a single Replica's transient busy state.
+//
+// Reuses the Replica's lazy ReplicaBusyState control block by adjusting only
+// handle_count (never busy_count), incurring zero heap allocations and never
+// keeping the replica busy. Obtained via Replica::WatchBusy() only when the
+// replica is already busy; IsBusy() lock-freely observes when all
+// ReplicaBusyGuard handles have been released, even after the owning Replica
+// has been moved or destroyed.
+class ReplicaBusyWatch {
+   public:
+    ReplicaBusyWatch() noexcept = default;
+    ~ReplicaBusyWatch() { Reset(); }
+
+    ReplicaBusyWatch(const ReplicaBusyWatch&) = delete;
+    ReplicaBusyWatch& operator=(const ReplicaBusyWatch&) = delete;
+
+    ReplicaBusyWatch(ReplicaBusyWatch&& other) noexcept
+        : state_(std::exchange(other.state_, nullptr)) {}
+
+    ReplicaBusyWatch& operator=(ReplicaBusyWatch&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            state_ = std::exchange(other.state_, nullptr);
+        }
+        return *this;
+    }
+
+    void Reset() noexcept {
+        if (state_ != nullptr) {
+            state_->ReleaseWatch();
+            state_ = nullptr;
+        }
+    }
+
+    [[nodiscard]] bool Valid() const noexcept { return state_ != nullptr; }
+    explicit operator bool() const noexcept { return Valid(); }
+
+    [[nodiscard]] bool IsBusy() const noexcept {
+        return state_ != nullptr && state_->BusyCount() > 0;
+    }
+
+    // Monotonic counter incremented whenever any Replica's busy_count drops
+    // from 1 to 0. Watch holders can compare snapshots to avoid polling when
+    // no busy guard has released to idle.
+    [[nodiscard]] static uint64_t IdleEpoch() noexcept {
+        return detail::ReplicaBusyState::IdleEpoch();
+    }
+
+   private:
+    friend class Replica;
+    explicit ReplicaBusyWatch(detail::ReplicaBusyState* state) noexcept
+        : state_(state) {}
+
+    detail::ReplicaBusyState* state_{nullptr};
 };
 
 class Replica {
@@ -623,7 +725,7 @@ class Replica {
 
     ~Replica() {
         if (auto* state =
-                pin_state_.exchange(nullptr, std::memory_order_acq_rel);
+                busy_state_.exchange(nullptr, std::memory_order_acq_rel);
             state != nullptr) {
             state->ReleaseReplicaOwner();
         }
@@ -646,8 +748,8 @@ class Replica {
         : id_(src.id_),
           data_(std::move(src.data_)),
           status_(src.status_),
-          pin_state_(
-              src.pin_state_.exchange(nullptr, std::memory_order_acq_rel)) {
+          busy_state_(
+              src.busy_state_.exchange(nullptr, std::memory_order_acq_rel)) {
         // Mark the source as moved-from so its destructor doesn't
         // double-decrement metrics.
         src.status_ = ReplicaStatus::UNDEFINED;
@@ -673,8 +775,8 @@ class Replica {
         id_ = src.id_;
         data_ = std::move(src.data_);
         status_ = src.status_;
-        if (auto* old = pin_state_.exchange(
-                src.pin_state_.exchange(nullptr, std::memory_order_acq_rel),
+        if (auto* old = busy_state_.exchange(
+                src.busy_state_.exchange(nullptr, std::memory_order_acq_rel),
                 std::memory_order_acq_rel);
             old != nullptr) {
             old->ReleaseReplicaOwner();
@@ -945,15 +1047,28 @@ class Replica {
         }
     }
 
-    [[nodiscard]] ReplicaPin Pin() {
-        auto* state = GetOrCreatePinState();
-        state->AcquirePin();
-        return ReplicaPin(state, id_);
+    [[nodiscard]] ReplicaBusyGuard AcquireBusy() {
+        auto* state = GetOrCreateBusyState();
+        state->AcquireBusy();
+        return ReplicaBusyGuard(state, id_);
+    }
+
+    // Returns a read-only watch handle iff this replica is currently busy.
+    // Zero heap allocations and zero atomic RMWs when idle.
+    [[nodiscard]] ReplicaBusyWatch WatchBusy() const noexcept {
+        auto* state = busy_state_.load(std::memory_order_acquire);
+        if (state == nullptr || state->BusyCount() == 0) {
+            return {};
+        }
+        if (!state->TryAcquireWatch()) {
+            return {};
+        }
+        return ReplicaBusyWatch(state);
     }
 
     [[nodiscard]] uint32_t get_refcnt() const noexcept {
-        const auto* state = pin_state_.load(std::memory_order_acquire);
-        return state != nullptr ? state->PinCount() : 0;
+        const auto* state = busy_state_.load(std::memory_order_acquire);
+        return state != nullptr ? state->BusyCount() : 0;
     }
 
     friend std::ostream& operator<<(std::ostream& os, const Replica& replica);
@@ -1208,16 +1323,16 @@ class Replica {
               DfsReplicaData{std::move(descriptor)})),
           status_(status) {}
 
-    detail::ReplicaPinState* GetOrCreatePinState() const {
-        if (auto* state = pin_state_.load(std::memory_order_acquire);
+    detail::ReplicaBusyState* GetOrCreateBusyState() const {
+        if (auto* state = busy_state_.load(std::memory_order_acquire);
             state != nullptr) {
             return state;
         }
-        auto* fresh = new detail::ReplicaPinState();
-        detail::ReplicaPinState* expected = nullptr;
-        if (pin_state_.compare_exchange_strong(expected, fresh,
-                                               std::memory_order_acq_rel,
-                                               std::memory_order_acquire)) {
+        auto* fresh = new detail::ReplicaBusyState();
+        detail::ReplicaBusyState* expected = nullptr;
+        if (busy_state_.compare_exchange_strong(expected, fresh,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
             return fresh;
         }
         delete fresh;
@@ -1234,7 +1349,7 @@ class Replica {
     ReplicaStatus status_{ReplicaStatus::UNDEFINED};
 
     friend class MasterService;  // Standby restore advances next_id_
-    mutable std::atomic<detail::ReplicaPinState*> pin_state_{nullptr};
+    mutable std::atomic<detail::ReplicaBusyState*> busy_state_{nullptr};
 };
 
 inline Replica::Descriptor Replica::get_descriptor() const {

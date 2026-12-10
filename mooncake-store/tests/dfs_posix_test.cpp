@@ -1126,13 +1126,13 @@ TEST(ReplicaDfsTest, HelpersAndDescriptor) {
 
     EXPECT_EQ(replica.get_refcnt(), 0u);
     {
-        auto pin = replica.Pin();
-        EXPECT_TRUE(pin.Active());
-        EXPECT_EQ(pin.replica_id(), replica.id());
+        auto guard = replica.AcquireBusy();
+        EXPECT_TRUE(guard.Active());
+        EXPECT_EQ(guard.replica_id(), replica.id());
         EXPECT_EQ(replica.get_refcnt(), 1u);
         EXPECT_TRUE(replica.is_busy());
-        pin.Reset();
-        EXPECT_FALSE(pin.Active());
+        guard.Reset();
+        EXPECT_FALSE(guard.Active());
         EXPECT_EQ(replica.get_refcnt(), 0u);
         EXPECT_FALSE(replica.is_busy());
     }

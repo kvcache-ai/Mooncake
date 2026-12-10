@@ -34,8 +34,9 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
             !queue_.Push(ns.id(), hold.key(), *source, &mirror_clients)) {
             continue;
         }
-        hold.state().EmplaceOffloadingTask(
-            {id, Clock::now(), std::move(mirror_clients), source->Pin()});
+        hold.state().EmplaceOffloadingTask({id, Clock::now(),
+                                            std::move(mirror_clients),
+                                            source->AcquireBusy()});
 
         Plan rest;
         for (const ReplicaID other : plan.release) {
