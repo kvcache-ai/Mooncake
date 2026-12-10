@@ -7,11 +7,13 @@
 #include <future>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "client_service.h"
 #include "common/read_singleflight.h"
+#include "cold_write_journal.h"
 #include "client_buffer.h"
 #include "storage_backend.h"
 #include "pinned_buffer_pool.h"
@@ -34,6 +36,22 @@ class FileStorage {
     tl::expected<void, ErrorCode> Init();
 
     void RemoveAll();
+    tl::expected<std::shared_ptr<ColdWriteBuffer>, ErrorCode>
+    CreateColdWriteBuffer(uint64_t size);
+    tl::expected<void, ErrorCode> PrepareColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> CancelUnpublishedColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> RecoverOffloadedObjects(
+        const std::vector<std::string>& keys,
+        std::vector<StorageObjectMetadata>& metadatas);
+
+    tl::expected<int64_t, ErrorCode> OffloadStream(
+        const std::string& key, uint64_t size,
+        const StorageBackendInterface::StreamWriter& writer,
+        std::function<ErrorCode(const std::vector<std::string>&,
+                                std::vector<StorageObjectMetadata>&)>
+            complete);
 
     /**
      * @brief Deregisters this store's disk tier from the master, then waits out
@@ -526,6 +544,12 @@ class FileStorage {
     // fast read is never delayed.
     std::atomic<int> cold_read_waiters_required_for_test_{0};
 
+    std::unique_ptr<ColdWriteJournal> cold_write_journal_;
+    std::shared_ptr<std::atomic<uint64_t>> cold_staging_bytes_{
+        std::make_shared<std::atomic<uint64_t>>(0)};
+    // Bucket writers share this lock. Stream writes and RemoveAll need it
+    // exclusively. Acquire after offload_cycle_mutex_ when both are needed.
+    std::shared_mutex disk_write_mutex_;
     mutable Mutex offloading_mutex_;
     bool GUARDED_BY(offloading_mutex_) enable_offloading_;
     // Held by Heartbeat from before it takes offload tasks until its offload
@@ -539,6 +563,8 @@ class FileStorage {
     std::thread heartbeat_thread_;
     std::atomic<bool> client_buffer_gc_running_{false};
     std::thread client_buffer_gc_thread_;
+    std::mutex worker_wait_mutex_;
+    std::condition_variable worker_wait_cv_;
     std::future<void> rescan_future_;
     std::atomic<bool> metadata_resync_pending_{false};
     // Set by DrainLocalDiskSegment (again under offloading_mutex_). Stops

@@ -349,6 +349,23 @@ class FileStorageTest : public ::testing::Test {
             return BucketStorageBackend::BatchOffload(
                 batch, std::move(complete), std::move(eviction));
         }
+        tl::expected<int64_t, ErrorCode> OffloadStream(
+            const std::string& key, uint64_t size, const StreamWriter& writer,
+            CompleteHandler complete,
+            EvictionHandler eviction = nullptr) override {
+            return BucketStorageBackend::OffloadStream(
+                key, size,
+                [&](int fd, uint64_t offset, uint64_t length) {
+                    {
+                        std::unique_lock lock(mutex_);
+                        ++entered_;
+                        cv_.notify_all();
+                        cv_.wait(lock, [this] { return released_; });
+                    }
+                    return writer(fd, offset, length);
+                },
+                std::move(complete), std::move(eviction));
+        }
         bool WaitUntilEntered(std::chrono::milliseconds timeout) {
             std::unique_lock lock(mutex_);
             return cv_.wait_for(lock, timeout, [this] { return entered_ > 0; });
@@ -374,7 +391,7 @@ class FileStorageTest : public ::testing::Test {
     // the drain must not deregister the disk tier (which lets the master
     // free the copies' sources) until the pass is over, and the pass must
     // stop at that bucket and hand the other two back.
-    void RunDrainDuringOffloadPass() {
+    void RunDrainDuringOffloadPass(bool managed_weight = false) {
         testing::InProcMaster master;
         ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
                                      .set_enable_offload(true)
@@ -409,9 +426,41 @@ class FileStorageTest : public ::testing::Test {
         ReplicateConfig replicate;
         replicate.replica_num = 1;
         std::vector<std::string> keys;
+        std::vector<WeightAffinityMappingEntry> layout;
         for (int i = 0; i < kKeys; ++i) {
             keys.push_back("drain_pass_key_" + std::to_string(i));
-            ASSERT_TRUE(client->Put(keys.back(), slices, replicate));
+            layout.push_back({keys.back(), value.size(), keys.back()});
+        }
+        if (managed_weight) {
+            const WeightRevisionIdentity identity{.tenant_id = "default",
+                                                  .name_space = "production",
+                                                  .resource_id = "drain-pass",
+                                                  .revision = "v1",
+                                                  .weight_generation = 1};
+            auto begin = client->BeginWeightImport({
+                .identity = identity,
+                .payload_group_id = {},
+                .expected_payload_count = kKeys,
+                .expected_logical_bytes = kKeys * value.size(),
+                .policy =
+                    WeightStoragePolicy{
+                        .preferred_residency = WeightResidencyState::HOT,
+                        .migration_mode = WeightMigrationMode::MANUAL},
+                .affinity_summary = {.affinity_count = kKeys,
+                                     .affinity_digest =
+                                         ComputeWeightAffinityMappingSha256(
+                                             layout)},
+            });
+            ASSERT_TRUE(begin && *begin);
+            replicate.group_ids = {(*begin)->manifest.payload_group_id};
+            replicate.data_type = ObjectDataType::WEIGHT;
+        }
+        for (const auto& key : keys) {
+            if (managed_weight) {
+                replicate.residency_affinity_ids =
+                    std::vector<std::string>{key};
+            }
+            ASSERT_TRUE(client->Put(key, slices, replicate));
         }
 
         FileStorageConfig config = FileStorageConfig::FromEnvironment();
@@ -467,9 +516,11 @@ class FileStorageTest : public ::testing::Test {
         // drain deregistered the disk tier, so no task is left holding a
         // memory replica.
         EXPECT_EQ(1, backend->entered());
-        for (const auto& key : keys) {
-            EXPECT_TRUE(client->Upsert(key, slices, replicate).has_value())
-                << key;
+        if (!managed_weight) {
+            for (const auto& key : keys) {
+                EXPECT_TRUE(client->Upsert(key, slices, replicate).has_value())
+                    << key;
+            }
         }
         auto after = client->OffloadObjectHeartbeat(true, none);
         ASSERT_FALSE(after.has_value());
@@ -534,6 +585,9 @@ class FileStorageTest : public ::testing::Test {
             std::make_shared<FailingWriteBackend>(config, bucket_config);
         storage.storage_backend_ = backend;
         ASSERT_TRUE(backend->Init());
+        storage.cold_write_journal_ =
+            std::make_unique<ColdWriteJournal>(config.storage_filepath);
+        ASSERT_TRUE(storage.cold_write_journal_->Init());
         const auto baseline = StoredFileBytes(config.storage_filepath);
 
         auto bucket_of = [&]() -> std::optional<int64_t> {
@@ -652,6 +706,7 @@ class FileStorageTest : public ::testing::Test {
                 return;
             case ReclaimCase::kExistingData: {
                 storage.storage_backend_.reset();
+                storage.cold_write_journal_.reset();
                 backend.reset();
                 FileStorage restarted(config, client, endpoint);
                 ASSERT_TRUE(restarted.Init());
@@ -1002,6 +1057,7 @@ class FileStorageTest : public ::testing::Test {
         FileStorage storage(config, client, endpoint);
         BucketBackendConfig bucket_config;
         bucket_config.bucket_keys_limit = keys.size();
+        bucket_config.flush_partial_buckets = true;
         bucket_config.max_total_size = 1024 * 1024;
         bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
         if (!file_per_key) {
@@ -1034,15 +1090,24 @@ class FileStorageTest : public ::testing::Test {
                      ComputeWeightPayloadKeysSha256({keys[1]}),
                  .payload_count = 1,
                  .logical_bytes = 128}});
-        ASSERT_TRUE(ready && *ready);
+        ASSERT_TRUE(ready) << "CommitWeightImport RPC error="
+                           << static_cast<int>(ready.error());
+        ASSERT_TRUE(*ready) << "CommitWeightImport management error="
+                            << static_cast<int>(ready->error());
 
         auto check_payload = [&] {
-            std::string actual(values[1].size(), '\0');
-            std::unordered_map<std::string, Slice> read{
-                {TenantId::Default().MakeScopedKey(keys[1]),
-                 {actual.data(), actual.size()}}};
-            ASSERT_TRUE(storage.storage_backend_->BatchLoad(read));
-            EXPECT_EQ(values[1], actual);
+            for (size_t index : {1, 2}) {
+                const auto storage_key =
+                    TenantId::Default().MakeScopedKey(keys[index]);
+                auto exists = storage.storage_backend_->IsExist(storage_key);
+                ASSERT_TRUE(exists);
+                EXPECT_TRUE(*exists);
+                std::string actual(values[index].size(), '\0');
+                std::unordered_map<std::string, Slice> read{
+                    {storage_key, {actual.data(), actual.size()}}};
+                ASSERT_TRUE(storage.storage_backend_->BatchLoad(read));
+                EXPECT_EQ(values[index], actual);
+            }
         };
         ASSERT_NO_FATAL_FAILURE(check_payload());
         auto removed = client->RemoveAll(true);
@@ -1079,7 +1144,13 @@ class FileStorageTest : public ::testing::Test {
             ASSERT_TRUE(ordinary_exists);
             EXPECT_FALSE(*ordinary_exists);
         } else {
-            EXPECT_EQ(populated, StoredFileBytes(config.storage_filepath));
+            // Checkpoint metadata may grow while the protected bucket stays.
+            for (const auto& key : keys) {
+                auto exists = storage.storage_backend_->IsExist(
+                    TenantId::Default().MakeScopedKey(key));
+                ASSERT_TRUE(exists);
+                EXPECT_TRUE(*exists);
+            }
         }
         ASSERT_NO_FATAL_FAILURE(check_payload());
 
@@ -1095,6 +1166,12 @@ class FileStorageTest : public ::testing::Test {
         storage.config_.disk_eviction_low_watermark_ratio = 0.5e-12;
         ASSERT_TRUE(storage.Heartbeat());
         EXPECT_EQ(baseline, StoredFileBytes(config.storage_filepath));
+        for (const auto& key : keys) {
+            auto exists = storage.storage_backend_->IsExist(
+                TenantId::Default().MakeScopedKey(key));
+            ASSERT_TRUE(exists);
+            EXPECT_FALSE(*exists);
+        }
         EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
@@ -1452,6 +1529,67 @@ class FileStorageTest : public ::testing::Test {
         backend->RemoveAll();
         EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
+    void RunColdJournalRestartScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = *created;
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/cold-journal-restart";
+        config.local_buffer_size = 1024 * 1024;
+        config.reclaim_interval_seconds = 0;
+        fs::create_directories(config.storage_filepath);
+        ColdWriteRequest pending;
+        pending.writer = client->getClientId();
+        pending.owner = client->getClientId();
+        pending.key = "unpublished";
+        pending.size = 128;
+        auto committed = pending;
+        committed.key = "published";
+        const auto committed_key =
+            TenantId(committed.tenant).MakeScopedKey(committed.key);
+        {
+            FileStorage storage(config, client, endpoint);
+            ASSERT_TRUE(storage.Init());
+            ASSERT_TRUE(storage.PrepareColdWrite(pending));
+            ASSERT_TRUE(storage.PrepareColdWrite(committed));
+            ASSERT_TRUE(storage.OffloadStream(
+                committed_key, committed.size,
+                [](int fd, uint64_t offset,
+                   uint64_t size) -> tl::expected<void, ErrorCode> {
+                    std::string data(size, 'c');
+                    if (::pwrite(fd, data.data(), data.size(), offset) !=
+                        static_cast<ssize_t>(size))
+                        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                    return {};
+                },
+                nullptr));
+            ASSERT_TRUE(storage.Shutdown());
+        }
+        for (int restart = 0; restart < 2; ++restart) {
+            FileStorage restarted(config, client, endpoint);
+            ASSERT_TRUE(restarted.Init());
+            auto entries = restarted.cold_write_journal_->List();
+            ASSERT_TRUE(entries);
+            EXPECT_EQ(entries->size(), 1);
+            EXPECT_TRUE(entries->contains(committed_key));
+            // A later metadata rescan must not remove an active, unpublished
+            // session.
+            ASSERT_TRUE(restarted.PrepareColdWrite(pending));
+            ASSERT_TRUE(restarted.ReRegisterOffloadedObjects());
+            entries = restarted.cold_write_journal_->List();
+            ASSERT_TRUE(entries);
+            EXPECT_EQ(entries->size(), 2);
+            ASSERT_TRUE(restarted.Shutdown());
+        }
     }
 
     void SetUp() override {
@@ -2438,6 +2576,10 @@ TEST_F(FileStorageTest, OffloadDoesNotLeaseTheObject) {
 // comes back with its landing; the landing frees the memory at once.
 TEST_F(FileStorageTest, AnAsyncCopyCarriesItsTokenAndLandsFreed) {
     RunAsyncSourceScenario();
+}
+
+TEST_F(FileStorageTest, RestartRemovesOnlyUnpublishedColdWriteTokens) {
+    RunColdJournalRestartScenario();
 }
 
 TEST_F(FileStorageTest, IsEnableOffloading) {
@@ -3429,6 +3571,10 @@ TEST_F(FileStorageTest, DrainSurvivesParkedHeartbeatTick) {
 
 TEST_F(FileStorageTest, DrainWaitsForOffloadPassInProgress) {
     RunDrainDuringOffloadPass();
+}
+
+TEST_F(FileStorageTest, DrainStopsManagedOffloadPassAfterCurrentObject) {
+    RunDrainDuringOffloadPass(true);
 }
 
 TEST_F(FileStorageTest, NotifyEvictedDiskReplicasUsesTenantScopedKeys) {
