@@ -1,0 +1,148 @@
+name: PR Comment E2E
+run-name: "E2E request for PR #${{ github.event.issue.number }} by @${{ github.event.comment.user.login }}"
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  request:
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.event.issue.pull_request &&
+      github.event.comment.user.type == 'User' &&
+      !endsWith(github.event.comment.user.login, '[bot]') &&
+      startsWith(github.event.comment.body, '/e2e')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    outputs:
+      accepted: ${{ steps.request.outputs.accepted }}
+      number: ${{ steps.request.outputs.number }}
+      sha: ${{ steps.request.outputs.sha }}
+      targets: ${{ steps.request.outputs.targets }}
+      cuda_classic: ${{ steps.request.outputs.cuda_classic }}
+      cuda_tent: ${{ steps.request.outputs.cuda_tent }}
+      store_rs: ${{ steps.request.outputs.store_rs }}
+      rocm: ${{ steps.request.outputs.rocm }}
+      ascend: ${{ steps.request.outputs.ascend }}
+      xpu: ${{ steps.request.outputs.xpu }}
+      xpu_model: ${{ steps.request.outputs.xpu_model }}
+      hygon: ${{ steps.request.outputs.hygon }}
+    steps:
+      # Never load the command handler from the PR checkout.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/workflow_control.js
+          sparse-checkout-cone-mode: false
+      - name: Authorize command and pin source revision
+        id: request
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./scripts/ci/workflow_control.js').handleCommentRequest(
+              { github, context, core },
+              {
+                command: '/e2e',
+                label: 'E2E CI',
+                runLinkLabel: 'E2E run',
+                targets: [
+                  'cuda_classic',
+                  'cuda_tent',
+                  'store_rs',
+                  'rocm',
+                  'ascend',
+                  'xpu',
+                  'xpu_model',
+                  'hygon',
+                ],
+                defaultTargets: ['cuda_classic', 'cuda_tent', 'rocm', 'ascend', 'xpu'],
+                aliases: {
+                  cuda: ['cuda_classic', 'cuda_tent'],
+                  classic: ['cuda_classic'],
+                  tent: ['cuda_tent'],
+                  hcu: ['hygon'],
+                },
+                labelGroups: {
+                  cuda: ['cuda_classic', 'cuda_tent'],
+                },
+                defaultMode: 'all',
+                allowSubset: true,
+                usageExample: '`/e2e cuda`, `/e2e cuda-tent rocm`, `/e2e store-rs`, `/e2e xpu-model`, `/e2e hygon`, or `/e2e all`.',
+                helpText: [
+                  '#### E2E CI commands (single-line, repository writers only)',
+                  '- **Default (`all` / `/e2e`)**: `cuda` (classic + TENT), `rocm`, `ascend`, `xpu`',
+                  '- **Fine-grained / opt-in**: `cuda-classic` (`classic`), `cuda-tent` (`tent`), `store-rs`, `xpu-model`, `hygon` (`hcu`)',
+                  '- **Examples**: `/e2e`, `/e2e cuda`, `/e2e cuda-tent rocm`, `/e2e store-rs`, `/e2e xpu-model`, `/e2e hygon`',
+                ].join('\n'),
+              }
+            );
+
+  e2e:
+    needs: request
+    if: needs.request.outputs.accepted == 'true'
+    permissions:
+      contents: read
+      actions: read
+    # Cancel superseded E2E runs for the same PR and target set without killing
+    # orthogonal platform runs requested on the same PR.
+    concurrency:
+      group: e2e-comment-${{ needs.request.outputs.number }}-${{ needs.request.outputs.targets }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/_e2e.yml
+    with:
+      checkout_sha: ${{ needs.request.outputs.sha }}
+      pr_number: ${{ needs.request.outputs.number }}
+      cuda_classic: ${{ needs.request.outputs.cuda_classic == 'true' }}
+      cuda_tent: ${{ needs.request.outputs.cuda_tent == 'true' }}
+      store_rs: ${{ needs.request.outputs.store_rs == 'true' }}
+      rocm: ${{ needs.request.outputs.rocm == 'true' }}
+      ascend: ${{ needs.request.outputs.ascend == 'true' }}
+      xpu: ${{ needs.request.outputs.xpu == 'true' }}
+      xpu_model: ${{ needs.request.outputs.xpu_model == 'true' }}
+      hygon: ${{ needs.request.outputs.hygon == 'true' }}
+    secrets:
+      TONE_USER_NAME: ${{ secrets.TONE_USER_NAME }}
+      TONE_USER_TOKEN: ${{ secrets.TONE_USER_TOKEN }}
+
+  report:
+    needs: [request, e2e]
+    if: always() && needs.request.outputs.accepted == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      # A fresh runner, with trusted code only. Do not download build artifacts.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/workflow_control.js
+          sparse-checkout-cone-mode: false
+      - name: Report E2E result on the PR
+        uses: actions/github-script@v8
+        env:
+          HEAD_SHA: ${{ needs.request.outputs.sha }}
+          PR_NUMBER: ${{ needs.request.outputs.number }}
+          TARGETS: ${{ needs.request.outputs.targets }}
+          RESULT: ${{ needs.e2e.result }}
+        with:
+          script: |
+            await require('./scripts/ci/workflow_control.js').handleCommentReport(
+              { github, context },
+              {
+                label: 'E2E CI',
+                runLinkLabel: 'E2E run',
+              }
+            );

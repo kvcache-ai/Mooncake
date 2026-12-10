@@ -1078,6 +1078,50 @@ TEST_F(MasterAdminServerWithServiceTest,
               baseline);
 }
 
+TEST_F(MasterAdminServerWithServiceTest, BatchRemoveHttpReturnsPerKeyResults) {
+    const auto client_id = generate_uuid();
+    ReplicateConfig config;
+    for (const std::string key :
+         {"batch-remove-deletable", "batch-remove-leased"}) {
+        ASSERT_TRUE(
+            service_->PutStart(client_id, key, 1024, config).has_value());
+        ASSERT_TRUE(service_
+                        ->PutEnd(client_id, ObjectMeta{key, std::nullopt},
+                                 ReplicaType::MEMORY)
+                        .has_value());
+    }
+    ASSERT_TRUE(service_->GetReplicaList("batch-remove-leased").has_value());
+
+    const auto response = HttpPostJson(
+        "/api/v1/batch_remove?force=true",
+        R"({"keys":["batch-remove-missing","batch-remove-deletable","batch-remove-leased"]})");
+    ASSERT_EQ(response.http_status, 200);
+    EXPECT_EQ(
+        response.body,
+        R"({"results":[{"key":"batch-remove-missing","error_code":-704},{"key":"batch-remove-deletable","error_code":0},{"key":"batch-remove-leased","error_code":-706}]})");
+    EXPECT_FALSE(service_->ExistKey("batch-remove-deletable").value());
+    EXPECT_TRUE(service_->ExistKey("batch-remove-leased").value());
+}
+
+TEST_F(MasterAdminServerWithServiceTest,
+       BatchRemoveHttpRejectsInvalidRequests) {
+    for (const auto* body :
+         {"not-json", "{}", R"({"keys":[]})",
+          R"({"tenant_id":"_reserved","keys":["admin_test_key"]})",
+          R"({"keys":["admin_test_key"]} {})"}) {
+        EXPECT_EQ(HttpPostJson("/api/v1/batch_remove", body).http_status, 400)
+            << body;
+    }
+
+    std::string oversized = R"({"keys":["admin_test_key")";
+    for (size_t i = 0; i < 4096; ++i) {
+        oversized += R"(,"extra")";
+    }
+    oversized += "]}";
+    EXPECT_EQ(HttpPostJson("/api/v1/batch_remove", oversized).http_status, 400);
+    EXPECT_TRUE(service_->ExistKey(kDefaultKey).value());
+}
+
 TEST_F(MasterAdminServerWithServiceTest, GetAllKeysReturnsKeys) {
     auto resp = HttpGet("/get_all_keys");
     EXPECT_EQ(resp.http_status, 200);

@@ -11,6 +11,7 @@
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include "rpc_service.h"
+#include "sibling_rpc_services.h"
 #include "traffic/ylt_adapter.h"
 
 namespace mooncake {
@@ -69,6 +70,15 @@ class MasterRpcServer {
             RegisterRpcService(*plain_, service, worker_pool,
                                static_cast<std::size_t>(rpc_thread_num_),
                                /*enable_recording=*/false);
+        }
+    }
+
+    void RegisterSiblings(SiblingRpcServices& siblings,
+                          RpcWorkerPool* worker_pool = nullptr) {
+        if (recording_ != nullptr) {
+            RegisterSiblingRpcServices(*recording_, siblings, worker_pool);
+        } else {
+            RegisterSiblingRpcServices(*plain_, siblings, worker_pool);
         }
     }
 

@@ -971,6 +971,13 @@ ErrorCode Client::InitTransferEngine(
         globalConfig().ascend_store_te_init = true;
     }
 
+    // The Store never sends or reads Transfer Engine notifications, so the
+    // engine it creates keeps RDMA notifications off; on ordinary rdma their
+    // channel registers 32 MiB per endpoint. MC_RDMA_NOTIFY_ENABLED does not
+    // turn them back on here. It still applies to an engine passed to
+    // Client::Create and to other engines in the process.
+    transfer_engine_->setRdmaNotifyEnabled(false);
+
     // Check if using TENT mode - TENT handles transport configuration
     // internally. Use the engine's own check rather than the raw env var:
     // if Mooncake was built without USE_TENT, the env var has no effect on

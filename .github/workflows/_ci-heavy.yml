@@ -1,6 +1,6 @@
 name: 'Heavy CI (Linux)'
 
-# Reusable heavy execution workflow shared by ci.yml (merge_group / release push /
+# Reusable heavy execution workflow shared by ci.yml (branch push /
 # workflow_dispatch) and ci-comment.yml (/ci and /ci all).
 on:
   workflow_call:
