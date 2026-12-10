@@ -186,7 +186,11 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
         if (metadata_conn_string == P2PHANDSHAKE) {
             rpc_binding_method = "P2P handshake";
-            desc.rpc_port = findAvailableTcpPort(desc.sockfd);
+            // Listen only where peers are told to connect: a loopback or
+            // single-NIC local_hostname must not expose the handshake on
+            // every interface.
+            desc.rpc_port =
+                findAvailableTcpPort(desc.sockfd, false, desc.ip_or_host_name);
             if (desc.rpc_port == 0) {
                 LOG(ERROR) << "P2P: No valid port found for local TCP service.";
                 return -1;
