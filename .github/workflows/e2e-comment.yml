@@ -45,8 +45,14 @@ jobs:
       - name: Authorize command and pin source revision
         id: request
         uses: actions/github-script@v8
+        env:
+          ENABLE_ROCM_DEFAULT: ${{ vars.NIGHTLY_ROCM_INTEGRATION == 'true' }}
         with:
           script: |
+            const rocmDefault = process.env.ENABLE_ROCM_DEFAULT === 'true';
+            const defaultTargets = rocmDefault
+              ? ['cuda_classic', 'cuda_tent', 'store_rs', 'rocm', 'ascend', 'xpu']
+              : ['cuda_classic', 'cuda_tent', 'store_rs', 'ascend', 'xpu'];
             await require('./scripts/ci/workflow_control.js').handleCommentRequest(
               { github, context, core },
               {
@@ -63,7 +69,7 @@ jobs:
                   'xpu_model',
                   'hygon',
                 ],
-                defaultTargets: ['cuda_classic', 'cuda_tent', 'rocm', 'ascend', 'xpu'],
+                defaultTargets,
                 aliases: {
                   cuda: ['cuda_classic', 'cuda_tent'],
                   classic: ['cuda_classic'],
@@ -78,8 +84,12 @@ jobs:
                 usageExample: '`/e2e cuda`, `/e2e cuda-tent rocm`, `/e2e store-rs`, `/e2e xpu-model`, `/e2e hygon`, or `/e2e all`.',
                 helpText: [
                   '#### E2E CI commands (single-line, repository writers only)',
-                  '- **Default (`all` / `/e2e`)**: `cuda` (classic + TENT), `rocm`, `ascend`, `xpu`',
-                  '- **Fine-grained / opt-in**: `cuda-classic` (`classic`), `cuda-tent` (`tent`), `store-rs`, `xpu-model`, `hygon` (`hcu`)',
+                  rocmDefault
+                    ? '- **Default (`all` / `/e2e`)**: `cuda` (classic + TENT), `store-rs`, `rocm`, `ascend`, `xpu`'
+                    : '- **Default (`all` / `/e2e`)**: `cuda` (classic + TENT), `store-rs`, `ascend`, `xpu`',
+                  rocmDefault
+                    ? '- **Fine-grained / opt-in**: `cuda-classic` (`classic`), `cuda-tent` (`tent`), `xpu-model`, `hygon` (`hcu`)'
+                    : '- **Fine-grained / opt-in**: `cuda-classic` (`classic`), `cuda-tent` (`tent`), `rocm`, `xpu-model`, `hygon` (`hcu`)',
                   '- **Examples**: `/e2e`, `/e2e cuda`, `/e2e cuda-tent rocm`, `/e2e store-rs`, `/e2e xpu-model`, `/e2e hygon`',
                 ].join('\n'),
               }
