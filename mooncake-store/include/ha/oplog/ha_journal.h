@@ -83,9 +83,9 @@ class HaJournal {
     tl::expected<Reservation, ErrorCode> Reserve();
     tl::expected<Reservation, ErrorCode> ReserveBatch(size_t entry_count);
 
-    tl::expected<OpLogEntry, ErrorCode> Append(
+    tl::expected<uint64_t, ErrorCode> Append(
         OpLogEntry entry, DurableCallback on_durable = nullptr);
-    tl::expected<OpLogEntry, ErrorCode> AppendReserved(
+    tl::expected<uint64_t, ErrorCode> AppendReserved(
         Reservation&& reservation, OpLogEntry entry,
         DurableCallback on_durable = nullptr);
 

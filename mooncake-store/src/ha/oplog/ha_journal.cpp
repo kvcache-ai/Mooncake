@@ -219,7 +219,7 @@ tl::expected<HaJournal::Reservation, ErrorCode> HaJournal::ReserveBatch(
     return ordered_oplog_writer_->ReserveBatch(entry_count);
 }
 
-tl::expected<OpLogEntry, ErrorCode> HaJournal::Append(
+tl::expected<uint64_t, ErrorCode> HaJournal::Append(
     OpLogEntry entry, DurableCallback on_durable) {
     if (!config_.enabled) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -232,7 +232,7 @@ tl::expected<OpLogEntry, ErrorCode> HaJournal::Append(
                           std::move(on_durable));
 }
 
-tl::expected<OpLogEntry, ErrorCode> HaJournal::AppendReserved(
+tl::expected<uint64_t, ErrorCode> HaJournal::AppendReserved(
     Reservation&& reservation, OpLogEntry entry, DurableCallback on_durable) {
     if (!config_.enabled) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -245,13 +245,12 @@ tl::expected<OpLogEntry, ErrorCode> HaJournal::AppendReserved(
         return tl::unexpected(resolved_tenant.error());
     }
     entry.tenant_id = std::move(resolved_tenant.value());
-    auto pending = ordered_oplog_writer_->Commit(std::move(reservation), entry,
-                                                 std::move(on_durable));
+    auto pending = ordered_oplog_writer_->Commit(
+        std::move(reservation), std::move(entry), std::move(on_durable));
     if (!pending) {
         return tl::unexpected(pending.error());
     }
-    entry.sequence_id = pending.value().sequence_id();
-    return entry;
+    return pending.value().sequence_id();
 }
 
 tl::expected<uint64_t, ErrorCode> HaJournal::AppendBatch(

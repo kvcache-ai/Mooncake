@@ -4502,7 +4502,7 @@ auto MasterService::BatchReplicaClear(
                             replica.mark_removed();
                         });
 
-                    tl::expected<OpLogEntry, ErrorCode> persist_result;
+                    tl::expected<uint64_t, ErrorCode> persist_result;
                     if (remaining.empty()) {
                         persist_result = AppendReservedOpLogWithDurableFinalize(
                             std::move(reservation.value()), OpType::REMOVE,
@@ -6571,7 +6571,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
             replica.mark_removed();
         });
 
-        tl::expected<OpLogEntry, ErrorCode> persist_result;
+        tl::expected<uint64_t, ErrorCode> persist_result;
         if (remaining.empty()) {
             persist_result = AppendReservedOpLogWithDurableFinalize(
                 std::move(reservation.value()), OpType::REMOVE,
@@ -7322,7 +7322,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
             }
         }
 
-        tl::expected<OpLogEntry, ErrorCode> persist_result;
+        tl::expected<uint64_t, ErrorCode> persist_result;
         auto reservation = ReserveBatchOpLogSlot();
         if (!reservation) {
             return tl::make_unexpected(reservation.error());
@@ -10161,7 +10161,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                                        replica.mark_removed();
                                    });
             const size_t removed_count = removed_ids.size();
-            tl::expected<OpLogEntry, ErrorCode> persist_result;
+            tl::expected<uint64_t, ErrorCode> persist_result;
             if (remaining.empty()) {
                 persist_result = AppendReservedOpLogWithDurableFinalize(
                     std::move(reservation.value()), OpType::REMOVE,
@@ -11945,11 +11945,7 @@ MasterService::AppendOpLogVisibleBeforeDurable(OpType type,
     entry.tenant_id = tenant_id;
     entry.object_key = key;
     entry.payload = payload;
-    auto appended = ha_journal_.Append(std::move(entry), nullptr);
-    if (!appended) {
-        return tl::unexpected(appended.error());
-    }
-    return appended.value().sequence_id;
+    return ha_journal_.Append(std::move(entry), nullptr);
 }
 
 tl::expected<OpLogEntry, ErrorCode>
@@ -11958,10 +11954,17 @@ MasterService::AppendOpLogWithDurableFinalize(
     const std::string& payload, DurableFinalizeCallback callback) {
     OpLogEntry entry;
     entry.op_type = type;
-    entry.tenant_id = tenant_id;
+    entry.tenant_id = enable_multi_tenants_
+                          ? tenant_id
+                          : std::string(TenantId::kDefaultValue);
     entry.object_key = key;
     entry.payload = payload;
-    return ha_journal_.Append(std::move(entry), std::move(callback));
+    auto seq = ha_journal_.Append(entry, std::move(callback));
+    if (!seq) {
+        return tl::unexpected(seq.error());
+    }
+    entry.sequence_id = seq.value();
+    return entry;
 }
 
 tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
@@ -11975,7 +11978,7 @@ MasterService::AppendOpLogBatchWithDurableFinalize(
     return ha_journal_.AppendBatch(std::move(entries), std::move(callback));
 }
 
-tl::expected<OpLogEntry, ErrorCode>
+tl::expected<uint64_t, ErrorCode>
 MasterService::AppendReservedOpLogWithDurableFinalize(
     OrderedOpLogWriter::Reservation&& reservation, OpType type,
     const std::string& tenant_id, const std::string& key,

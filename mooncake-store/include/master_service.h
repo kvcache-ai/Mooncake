@@ -2418,7 +2418,7 @@ class MasterService {
         std::vector<OpLogEntry> entries, DurableFinalizeCallback callback);
     tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
     ReserveBatchOpLogSlot();
-    tl::expected<OpLogEntry, ErrorCode> AppendReservedOpLogWithDurableFinalize(
+    tl::expected<uint64_t, ErrorCode> AppendReservedOpLogWithDurableFinalize(
         OrderedOpLogWriter::Reservation&& reservation, OpType type,
         const std::string& tenant_id, const std::string& key,
         const std::string& payload, DurableFinalizeCallback callback);
