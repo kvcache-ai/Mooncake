@@ -11,12 +11,17 @@
 
 #include <gtest/gtest.h>
 #include <infiniband/verbs.h>
+#include <sys/resource.h>
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <optional>
 #include <future>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "config.h"
@@ -85,11 +90,38 @@ class RdmaNotificationTestPeer {
     static void pauseNotifications(TransferEngine &engine) {
         auto *rdma = transport(engine);
         ASSERT_NE(rdma, nullptr);
-        rdma->notify_running_.store(false, std::memory_order_release);
-        if (rdma->notify_worker_.joinable()) rdma->notify_worker_.join();
+        rdma->stopNotifyWorker();
     }
 };
 }  // namespace mooncake
+
+// While set, every completion channel a context asks for after its data
+// channels fails: that is the notification channel.
+std::mutex channel_mutex;
+bool fail_notify_channel = false;
+std::unordered_map<ibv_context *, size_t> channels_created;
+std::atomic<int> failed_notify_channels{0};
+
+void failNotifyChannel(bool on) {
+    std::lock_guard<std::mutex> lock(channel_mutex);
+    fail_notify_channel = on;
+    channels_created.clear();  // a later context can reuse an address
+}
+
+extern "C" ibv_comp_channel *__real_ibv_create_comp_channel(ibv_context *ctx);
+extern "C" ibv_comp_channel *__wrap_ibv_create_comp_channel(ibv_context *ctx) {
+    {
+        std::lock_guard<std::mutex> lock(channel_mutex);
+        if (fail_notify_channel &&
+            channels_created[ctx]++ >=
+                globalConfig().num_comp_channels_per_ctx) {
+            ++failed_notify_channels;
+            errno = EMFILE;
+            return nullptr;
+        }
+    }
+    return __real_ibv_create_comp_channel(ctx);
+}
 
 namespace {
 constexpr size_t kSlots = RdmaNotificationTestPeer::kSlots;
@@ -193,6 +225,22 @@ bool waitForNotifies(TransferEngine &engine, size_t expect,
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return out.size() >= expect;
+}
+
+// Fewest voluntary context switches of this process in a 100 ms window,
+// sampling windows until one has fewer than `quiet` or 3 s pass.
+long fewestSwitchesPer100Ms(long quiet) {
+    long fewest = 0;
+    for (int i = 0; i < 30; ++i) {
+        rusage before{}, after{};
+        getrusage(RUSAGE_SELF, &before);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        getrusage(RUSAGE_SELF, &after);
+        const long switches = after.ru_nvcsw - before.ru_nvcsw;
+        if (i == 0 || switches < fewest) fewest = switches;
+        if (fewest < quiet) break;
+    }
+    return fewest;
 }
 
 }  // namespace
@@ -485,6 +533,29 @@ TEST_F(NativeNotifyTest, TwosidedKeepsItsOwnNotificationService) {
     EXPECT_EQ(got[0].notify_msg, "ctrl");
 }
 
+TEST_F(NativeNotifyTest, WorkersPollWithoutNotificationChannel) {
+    for (const char *twosided : {"0", "1"}) {
+        sender_.reset();
+        receiver_.reset();
+        setenv("MC_USE_RDMA_TWOSIDED", twosided, 1);
+        loadGlobalConfig(globalConfig());
+        failNotifyChannel(true);
+        sender_ = makeEngine("127.0.0.1:0");
+        receiver_ = makeEngine("127.0.0.1:0");
+        failNotifyChannel(false);
+        if (failed_notify_channels == 0)
+            GTEST_SKIP() << "ibv_create_comp_channel is not wrapped here";
+        ASSERT_NE(sender_, nullptr);
+        ASSERT_NE(receiver_, nullptr);
+        ASSERT_EQ(sender_->sendNotifyByName(receiver_->getLocalIpAndPort(),
+                                            {"poll", twosided}),
+                  0);
+        std::vector<Notify> got;
+        ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+        EXPECT_EQ(got[0].notify_msg, twosided);
+    }
+}
+
 TEST_F(NativeNotifyTest, FullSlotRoundTrip) {
     Notify message{"binary",
                    std::string(kSlotBytes - kHeaderBytes - 6, '\xff')};
@@ -494,6 +565,53 @@ TEST_F(NativeNotifyTest, FullSlotRoundTrip) {
     ASSERT_EQ(got.size(), 1u);
     EXPECT_EQ(got[0].name, message.name);
     EXPECT_EQ(got[0].notify_msg, message.notify_msg);
+}
+
+TEST_F(NativeNotifyTest, IdleWorkerSleeps) {
+    ASSERT_EQ(sender_->sendNotifyByName(receiver_name_, {"setup", "x"}), 0);
+    std::vector<Notify> got;
+    ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+    // Two workers polling every 10 us switch over 2,000 times in a window.
+    EXPECT_LT(fewestSwitchesPer100Ms(50), 50);
+}
+
+TEST_F(NativeNotifyTest, CompletionWakesSleepingWorker) {
+    // The worker sleeps 100 ms after a completion, and its wait times out
+    // every 100 ms. A worker woken only by that timeout delivers after 50 ms
+    // on average.
+    std::vector<std::chrono::steady_clock::duration> delays;
+    std::vector<Notify> got;
+    for (int i = 0; i < 9; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const auto start = std::chrono::steady_clock::now();
+        ASSERT_EQ(sender_->sendNotifyByName(receiver_name_, {"wake", "x"}), 0);
+        ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+        delays.push_back(std::chrono::steady_clock::now() - start);
+    }
+    std::sort(delays.begin(), delays.end());
+    EXPECT_LT(delays[delays.size() / 2], std::chrono::milliseconds(20));
+}
+
+TEST_F(NativeNotifyTest, SleepingWorkerStopsBeforeItsWaitTimesOut) {
+    std::vector<Notify> got;
+    ASSERT_EQ(sender_->sendNotifyByName(receiver_name_, {"setup", "x"}), 0);
+    ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+    // Both workers handle a completion of the next notification, poll for
+    // 100 ms and then wait up to 100 ms, so a wait that times out ends over
+    // 200 ms after `sent`.
+    const auto sent = std::chrono::steady_clock::now();
+    ASSERT_EQ(sender_->sendNotifyByName(receiver_name_, {"stop", "x"}), 0);
+    ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+    // Both go to sleep 100 ms after that completion.
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    if (std::chrono::steady_clock::now() - sent >
+        std::chrono::milliseconds(170))
+        GTEST_SKIP() << "test thread ran too late to tell a wakeup from the "
+                        "wait timing out";
+    RdmaNotificationTestPeer::pauseNotifications(*sender_);
+    RdmaNotificationTestPeer::pauseNotifications(*receiver_);
+    EXPECT_LT(std::chrono::steady_clock::now() - sent,
+              std::chrono::milliseconds(200));
 }
 
 TEST_F(NativeNotifyTest, ConcurrentBurstReusesSlotsWithoutDuplicates) {

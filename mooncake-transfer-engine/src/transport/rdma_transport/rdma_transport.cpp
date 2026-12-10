@@ -15,6 +15,8 @@
 #include "transport/rdma_transport/rdma_transport.h"
 
 #include <glog/logging.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -344,8 +346,8 @@ void RdmaTransport::recordClassicCongestionControlMode(
 #endif
 
 RdmaTransport::~RdmaTransport() {
-    notify_running_.store(false, std::memory_order_release);
-    if (notify_worker_.joinable()) notify_worker_.join();
+    stopNotifyWorker();
+    if (notify_wakeup_fd_ >= 0) close(notify_wakeup_fd_);
 #ifdef CONFIG_USE_BATCH_DESC_SET
     for (auto &entry : batch_desc_set_) delete entry.second;
     batch_desc_set_.clear();
@@ -414,19 +416,66 @@ int RdmaTransport::install(std::string &local_server_name,
                     [](const auto &context) {
                         return context->nativeNotifyEnabled();
                     })) {
+        // Without it the worker stops when its wait times out.
+        notify_wakeup_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         notify_running_.store(true, std::memory_order_release);
         notify_worker_ = std::thread(&RdmaTransport::notifyWorkerThread, this);
     }
     return 0;
 }
 
+void RdmaTransport::stopNotifyWorker() {
+    notify_running_.store(false, std::memory_order_release);
+    const uint64_t one = 1;
+    if (notify_wakeup_fd_ >= 0 &&
+        write(notify_wakeup_fd_, &one, sizeof(one)) < 0)
+        PLOG(WARNING) << "Failed to wake the notification worker";
+    if (notify_worker_.joinable()) notify_worker_.join();
+}
+
 void RdmaTransport::notifyWorkerThread() {
+    std::vector<RdmaContext *> contexts;
+    std::vector<pollfd> fds{{notify_wakeup_fd_, POLLIN, 0}};
+    bool event_wait = true;
+    for (const auto &context : context_list_) {
+        if (!context->nativeNotifyEnabled()) continue;
+        contexts.push_back(context.get());
+        // Without a channel on every context the worker polls, as before.
+        auto *channel = context->notifyChannel();
+        event_wait = event_wait && channel;
+        if (channel) fds.push_back({channel->fd, POLLIN, 0});
+    }
+    bool armed = false;
+    // Starts asleep: the window opens with the first completion.
+    auto last_completion = std::chrono::steady_clock::now() - kNotifyPollWindow;
     while (notify_running_.load(std::memory_order_acquire)) {
         int completed = 0;
-        for (const auto &context : context_list_)
+        for (auto *context : contexts)
             completed += std::max(0, context->pollNotificationCq());
-        if (!completed)
+        const auto now = std::chrono::steady_clock::now();
+        if (completed) {
+            last_completion = now;
+            armed = false;
+        } else if (!event_wait || now - last_completion < kNotifyPollWindow) {
             std::this_thread::sleep_for(std::chrono::microseconds(10));
+        } else {
+            bool ok = true;
+            if (!armed) {
+                // The loop polls once more before it sleeps: a completion
+                // queued before its CQ was armed raises no event.
+                for (auto *context : contexts)
+                    ok &= context->armNotificationCq();
+            } else if (poll(fds.data(), fds.size(), kNotifyWaitTimeoutMs) > 0) {
+                for (const auto &fd : fds) ok &= !(fd.revents & ~POLLIN);
+            }
+            armed = !armed;
+            if (!ok) {
+                // A CQ that cannot be armed, or POLLERR on a channel.
+                LOG(WARNING) << "RDMA notification worker cannot wait for CQ "
+                                "events and polls";
+                event_wait = false;
+            }
+        }
     }
 }
 

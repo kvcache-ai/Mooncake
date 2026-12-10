@@ -15,6 +15,8 @@
 #include "transport/rdma_twosided/rdma_twosided_transport.h"
 
 #include <glog/logging.h>
+#include <poll.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <memory>
@@ -26,6 +28,7 @@
 #include "common.h"
 #include "config.h"
 #include "error.h"
+#include "transport/rdma_transport/rdma_context.h"
 #include "transport/rdma_twosided/ctrl_channel.h"
 #include "transport/rdma_twosided/ctrl_frame.h"
 
@@ -252,10 +255,24 @@ void RdmaTwoSidedTransport::stopCtrlWorker() {
         ctrl_cv_.notify_all();
     }
     if (!ctrl_worker_running_.exchange(false)) return;
+    const uint64_t one = 1;
+    if (ctrl_wakeup_fd_ >= 0 && write(ctrl_wakeup_fd_, &one, sizeof(one)) < 0)
+        PLOG(WARNING) << "CtrlChannel: failed to wake the worker";
     if (ctrl_worker_.joinable()) ctrl_worker_.join();
 }
 
 void RdmaTwoSidedTransport::ctrlWorkerLoop() {
+    // Every CtrlChannel CQ is created on the first context. Without its
+    // completion channel the worker polls every 100 us, as before.
+    RdmaContext &context = *getContextList().front();
+    pollfd fds[2] = {
+        {ctrl_wakeup_fd_, POLLIN, 0},
+        {context.notifyChannel() ? context.notifyChannel()->fd : -1, POLLIN,
+         0}};
+    bool event_wait = fds[1].fd >= 0;
+    bool armed = false;
+    // Starts asleep: the window opens with the first completion.
+    auto last_completion = std::chrono::steady_clock::now() - kNotifyPollWindow;
     while (ctrl_worker_running_.load(std::memory_order_acquire)) {
         std::vector<std::shared_ptr<CtrlChannel>> channels;
         {
@@ -270,8 +287,29 @@ void RdmaTwoSidedTransport::ctrlWorkerLoop() {
             int ret = channel->pollCompletions(16);
             if (ret > 0) processed += ret;
         }
-        if (processed == 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (processed) {
+            last_completion = now;
+            armed = false;
+        } else if (!event_wait || now - last_completion < kNotifyPollWindow) {
             std::this_thread::sleep_for(std::chrono::microseconds(100));
+        } else {
+            bool ok = true;
+            if (!armed) {
+                // The loop polls once more before it sleeps: a completion
+                // queued before its CQ was armed raises no event.
+                context.ackNotifyEvents();
+                for (auto &channel : channels) ok &= channel->armCq();
+            } else if (poll(fds, 2, kNotifyWaitTimeoutMs) > 0) {
+                for (const auto &fd : fds) ok &= !(fd.revents & ~POLLIN);
+            }
+            armed = !armed;
+            if (!ok) {
+                // A CQ that cannot be armed, or POLLERR on the channel.
+                LOG(WARNING) << "CtrlChannel: worker cannot wait for CQ "
+                                "events and polls";
+                event_wait = false;
+            }
         }
     }
 }
