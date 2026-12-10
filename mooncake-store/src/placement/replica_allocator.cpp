@@ -52,10 +52,22 @@ struct PlacementScratch final {
     std::unordered_set<const PlacementIndex::Entry*> excluded;
     std::vector<const PlacementIndex::Entry*> used;
     std::vector<ScoredPlacementEntry> candidates;
-    std::vector<const PlacementIndex::Entry*> tier_entries;
+    std::array<std::vector<const PlacementIndex::Entry*>, 4> tier_entries;
+    std::vector<std::string_view> used_racks;
 
     bool HasUsed(const PlacementIndex::Entry* entry) const {
         return std::find(used.begin(), used.end(), entry) != used.end();
+    }
+
+    bool HasUsedRack(std::string_view rack) const {
+        return std::find(used_racks.begin(), used_racks.end(), rack) !=
+               used_racks.end();
+    }
+
+    void AddUsedRack(std::string_view rack) {
+        if (!HasUsedRack(rack)) {
+            used_racks.push_back(rack);
+        }
     }
 
     void Clear() {
@@ -63,7 +75,10 @@ struct PlacementScratch final {
         excluded.clear();
         used.clear();
         candidates.clear();
-        tier_entries.clear();
+        for (auto& tier : tier_entries) {
+            tier.clear();
+        }
+        used_racks.clear();
     }
 };
 
@@ -307,55 +322,62 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRequester(
 
     std::vector<Replica> result;
     result.reserve(std::min(requirements.count, active_entries.size()));
-    std::unordered_set<std::string_view> used_racks;
 
-    auto pick = [&](const PlacementIndex::Entry* entry, bool dedup_rack) {
-        if (result.size() >= requirements.count ||
-            scratch.excluded.contains(entry) || scratch.HasUsed(entry) ||
+    for (const auto* entry : scratch.preferred) {
+        if (scratch.excluded.contains(entry) || scratch.HasUsed(entry) ||
             !IsEntryEligibleServing(*entry, placement.fabric_domain) ||
             !entry->fabric.physical_placement) {
-            return;
-        }
-        const auto& physical = *entry->fabric.physical_placement;
-        if (dedup_rack && used_racks.contains(physical.rack)) {
-            return;
+            continue;
         }
         if (TryAddReplica(entry, requirements, placement.preferred_hca_names,
                           scratch, result)) {
-            used_racks.insert(physical.rack);
+            scratch.AddUsedRack(entry->fabric.physical_placement->rack);
+            if (result.size() >= requirements.count) {
+                return result;
+            }
         }
-    };
-
-    for (const auto* entry : scratch.preferred) {
-        pick(entry, false);
     }
 
-    for (int tier = 0; tier < 4 && result.size() < requirements.count; ++tier) {
-        if (tier == 2) {
-            used_racks.insert(requester.rack);
+    for (const auto* entry : active_entries) {
+        if (scratch.excluded.contains(entry) || scratch.HasUsed(entry) ||
+            !IsEntryEligibleServing(*entry, placement.fabric_domain) ||
+            !entry->fabric.physical_placement) {
+            continue;
         }
-        scratch.tier_entries.clear();
-        for (const auto* entry : active_entries) {
-            if (!IsEntryEligibleServing(*entry, placement.fabric_domain) ||
-                !entry->fabric.physical_placement) {
+        const auto& physical = *entry->fabric.physical_placement;
+        const bool same_rack = physical.rack == requester.rack;
+        const bool same_gpu = physical.physical_gpu == requester.physical_gpu;
+        size_t tier = 3;
+        if (same_rack && same_gpu) {
+            tier = physical.tray == requester.tray ? 0 : 1;
+        } else if (!same_rack && same_gpu) {
+            tier = 2;
+        }
+        scratch.tier_entries[tier].push_back(entry);
+    }
+
+    for (size_t tier = 0; tier < 4 && result.size() < requirements.count;
+         ++tier) {
+        if (tier == 2) {
+            scratch.AddUsedRack(requester.rack);
+        }
+        auto& bucket = scratch.tier_entries[tier];
+        if (bucket.empty()) {
+            continue;
+        }
+        std::shuffle(bucket.begin(), bucket.end(), threadLocalRandomEngine());
+        for (const auto* entry : bucket) {
+            const auto& physical = *entry->fabric.physical_placement;
+            if (tier >= 2 && scratch.HasUsedRack(physical.rack)) {
                 continue;
             }
-            const auto& physical = *entry->fabric.physical_placement;
-            const bool same_rack = physical.rack == requester.rack;
-            const bool same_gpu =
-                physical.physical_gpu == requester.physical_gpu;
-            const bool same_tray = physical.tray == requester.tray;
-            if ((tier == 0 && same_rack && same_gpu && same_tray) ||
-                (tier == 1 && same_rack && same_gpu && !same_tray) ||
-                (tier == 2 && !same_rack && same_gpu) ||
-                (tier == 3 && !same_rack)) {
-                scratch.tier_entries.push_back(entry);
+            if (TryAddReplica(entry, requirements, placement.preferred_hca_names,
+                              scratch, result)) {
+                scratch.AddUsedRack(physical.rack);
+                if (result.size() >= requirements.count) {
+                    break;
+                }
             }
-        }
-        std::shuffle(scratch.tier_entries.begin(), scratch.tier_entries.end(),
-                     threadLocalRandomEngine());
-        for (const auto* entry : scratch.tier_entries) {
-            pick(entry, tier >= 2);
         }
     }
 
@@ -699,7 +721,6 @@ tl::expected<Replica, ErrorCode> ReplicaAllocator<Policy>::AllocateFrom(
 template class ReplicaAllocator<RandomPlacementPolicy>;
 template class ReplicaAllocator<FreeRatioFirstPlacementPolicy>;
 template class ReplicaAllocator<SsdFreeRatioFirstPlacementPolicy>;
-template class ReplicaAllocator<LocalFirstPlacementPolicy>;
 template class ReplicaAllocator<PreferredOnlyPlacementPolicy>;
 
 }  // namespace mooncake

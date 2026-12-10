@@ -73,7 +73,6 @@ tl::expected<ResolvedPlacement, ErrorCode> ResolvePlacementRequest(
 
 struct RandomPlacementPolicy final {};
 struct FreeRatioFirstPlacementPolicy final {};
-struct LocalFirstPlacementPolicy final {};
 
 struct PreferredOnlyPlacementPolicy final {
     explicit PreferredOnlyPlacementPolicy(AllocationCandidateKind required_kind)
@@ -94,7 +93,6 @@ concept ReplicaPlacementPolicy =
     std::same_as<Policy, RandomPlacementPolicy> ||
     std::same_as<Policy, FreeRatioFirstPlacementPolicy> ||
     std::same_as<Policy, SsdFreeRatioFirstPlacementPolicy> ||
-    std::same_as<Policy, LocalFirstPlacementPolicy> ||
     std::same_as<Policy, PreferredOnlyPlacementPolicy>;
 
 template <ReplicaPlacementPolicy Policy>
@@ -122,7 +120,6 @@ class ReplicaAllocator final {
 extern template class ReplicaAllocator<RandomPlacementPolicy>;
 extern template class ReplicaAllocator<FreeRatioFirstPlacementPolicy>;
 extern template class ReplicaAllocator<SsdFreeRatioFirstPlacementPolicy>;
-extern template class ReplicaAllocator<LocalFirstPlacementPolicy>;
 extern template class ReplicaAllocator<PreferredOnlyPlacementPolicy>;
 
 }  // namespace mooncake

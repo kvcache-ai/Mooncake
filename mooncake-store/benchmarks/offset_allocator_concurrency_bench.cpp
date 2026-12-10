@@ -327,8 +327,8 @@ class PutAllocationFixture {
         mounted.kind = mooncake::RegionKind::HOST_MEMORY;
         mounted.owner_session = std::move(session);
         auto access = pool_.AcquireWriteAccess();
-        auto txn = access.PrepareAdopt(std::move(mounted), allocator_, false);
-        if (!txn || std::move(*txn).Commit(access) != mooncake::ErrorCode::OK) {
+        if (access.AdoptSegment(std::move(mounted), allocator_, false) !=
+            mooncake::ErrorCode::OK) {
             std::abort();
         }
     }

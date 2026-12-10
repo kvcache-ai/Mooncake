@@ -61,9 +61,7 @@ RegionUnmountTxn::RegionUnmountTxn(TransactionKey,
                                    SegmentPool::WriteAccess& access,
                                    const MountedRegion& mounted,
                                    RegionResource& resource)
-    : segment_(mounted.segment),
-      client_id_(mounted.client_id),
-      previous_status_(mounted.status) {
+    : segment_(mounted.segment), client_id_(mounted.client_id) {
     resource.InvalidateLifetime();
     if (mounted.kind != RegionKind::CXL && resource.allocator()) {
         resource.allocator()->DetachUsageTracker();
@@ -77,7 +75,6 @@ RegionUnmountTxn::RegionUnmountTxn(TransactionKey,
 RegionUnmountTxn::RegionUnmountTxn(RegionUnmountTxn&& other) noexcept
     : segment_(std::move(other.segment_)),
       client_id_(other.client_id_),
-      previous_status_(other.previous_status_),
       generation_(other.generation_),
       finished_(std::exchange(other.finished_, true)) {}
 
@@ -86,7 +83,6 @@ RegionUnmountTxn& RegionUnmountTxn::operator=(
     if (this != &other) {
         segment_ = std::move(other.segment_);
         client_id_ = other.client_id_;
-        previous_status_ = other.previous_status_;
         generation_ = other.generation_;
         finished_ = std::exchange(other.finished_, true);
     }
@@ -94,65 +90,22 @@ RegionUnmountTxn& RegionUnmountTxn::operator=(
 }
 
 ErrorCode RegionUnmountTxn::Commit(SegmentPool::WriteAccess& access,
-                                   bool retain_name_registration) && {
+                                   bool retain_name_registration) {
     if (finished_) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
     const auto result = access.EraseUnmountedRegion(
-        segment_.id, client_id_, SegmentStatus::UNMOUNTING, generation_,
-        retain_name_registration);
+        segment_.id, client_id_, generation_, retain_name_registration);
     if (result == ErrorCode::OK || result == ErrorCode::SEGMENT_NOT_FOUND) {
         finished_ = true;
     }
     return result;
 }
 
-ErrorCode RegionUnmountTxn::Rollback(SegmentPool::WriteAccess& access) && {
-    auto transaction = std::move(*this);
-    if (transaction.finished_) {
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-    }
-    return access.RestoreUnmountedRegion(
-        transaction.segment_.id, transaction.client_id_,
-        transaction.previous_status_, transaction.generation_);
-}
-
-ErrorCode SegmentPool::WriteAccess::RestoreUnmountedRegion(
-    const UUID& segment_id, const UUID& client_id,
-    SegmentStatus previous_status, uint64_t generation) {
-    auto mounted = catalog_.Find(segment_id);
-    if (mounted == nullptr) {
-        return ErrorCode::SEGMENT_NOT_FOUND;
-    }
-    if (mounted->client_id != client_id ||
-        mounted->status != SegmentStatus::UNMOUNTING ||
-        mounted->generation != generation) {
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-    }
-    RegionResource* resource = segment_pool_.GetResource(*mounted);
-    RegionDriver* driver = segment_pool_.GetDriver(mounted->kind);
-    if (!resource || !driver) {
-        LOG(ERROR) << "Unmount rollback missing resource or driver: segment="
-                   << mounted->segment.name << ", id=" << segment_id
-                   << ", kind=" << static_cast<int>(mounted->kind)
-                   << ", resource_present=" << (resource != nullptr)
-                   << ", driver_present=" << (driver != nullptr);
-        return ErrorCode::INTERNAL_ERROR;
-    }
-    resource->ReArmLifetime(mounted->owner_session);
-    if (mounted->kind != RegionKind::CXL && resource->allocator()) {
-        resource->allocator()->AttachUsageTracker(
-            IsMemoryRegionKind(mounted->kind)
-                ? segment_pool_.memory_usage_tracker_
-                : segment_pool_.nof_usage_tracker_);
-    }
-    return TransitionRegion(*mounted, *resource, previous_status);
-}
-
-tl::expected<RegionGracefulUnmountTxn, ErrorCode>
-SegmentPool::WriteAccess::PrepareGracefulUnmount(const UUID& segment_id,
-                                                 const UUID& client_id,
-                                                 RegionMedia expected_media) {
+tl::expected<uint64_t, ErrorCode>
+SegmentPool::WriteAccess::BeginGracefulUnmount(const UUID& segment_id,
+                                               const UUID& client_id,
+                                               RegionMedia expected_media) {
     auto mounted = catalog_.Find(segment_id);
     if (mounted == nullptr ||
         !MatchesRegionMedia(mounted->kind, expected_media)) {
@@ -170,41 +123,14 @@ SegmentPool::WriteAccess::PrepareGracefulUnmount(const UUID& segment_id,
     if (!resource) {
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    return RegionGracefulUnmountTxn(TransactionKey{}, *this, *mounted,
-                                    *resource);
-}
-
-RegionGracefulUnmountTxn::RegionGracefulUnmountTxn(
-    TransactionKey, SegmentPool::WriteAccess& access,
-    const MountedRegion& mounted, RegionResource& resource)
-    : segment_id_(mounted.segment.id), client_id_(mounted.client_id) {
-    const auto result = access.TransitionRegion(
-        mounted, resource, SegmentStatus::GRACEFULLY_UNMOUNTING);
+    const auto result = TransitionRegion(
+        *mounted, *resource, SegmentStatus::GRACEFULLY_UNMOUNTING);
     DCHECK(result == ErrorCode::OK);
-    generation_ = mounted.generation;
-}
-
-RegionGracefulUnmountTxn::RegionGracefulUnmountTxn(
-    RegionGracefulUnmountTxn&& other) noexcept
-    : segment_id_(other.segment_id_),
-      client_id_(other.client_id_),
-      generation_(other.generation_),
-      finished_(std::exchange(other.finished_, true)) {}
-
-ErrorCode RegionGracefulUnmountTxn::Finalize(
-    SegmentPool::WriteAccess& access) && {
-    auto transaction = std::move(*this);
-    if (transaction.finished_) {
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-    }
-    return access.EraseUnmountedRegion(
-        transaction.segment_id_, transaction.client_id_,
-        SegmentStatus::GRACEFULLY_UNMOUNTING, transaction.generation_, false);
+    return mounted->generation;
 }
 
 ErrorCode SegmentPool::WriteAccess::EraseUnmountedRegion(
-    const UUID& segment_id, const UUID& client_id,
-    SegmentStatus expected_status, uint64_t generation,
+    const UUID& segment_id, const UUID& client_id, uint64_t generation,
     bool retain_name_registration) {
     auto mounted = catalog_.Find(segment_id);
     if (mounted == nullptr) {
@@ -213,7 +139,7 @@ ErrorCode SegmentPool::WriteAccess::EraseUnmountedRegion(
     if (mounted->client_id != client_id) {
         return ErrorCode::INVALID_PARAMS;
     }
-    if (mounted->status != expected_status ||
+    if (mounted->status != SegmentStatus::UNMOUNTING ||
         mounted->generation != generation) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
@@ -410,13 +336,7 @@ void SegmentPool::WriteAccess::SetDrainSourceStatus(
 ErrorCode SegmentPool::WriteAccess::TransitionRegion(
     const MountedRegion& mounted, RegionResource& resource,
     SegmentStatus status) {
-    auto& driver = *segment_pool_.GetDriver(mounted.kind);
     if (status == SegmentStatus::OK) {
-        if (!resource.active && !driver.Reactivate(mounted.segment.id)) {
-            LOG(ERROR) << "Failed to reactivate region: segment="
-                       << mounted.segment.name << ", id=" << mounted.segment.id;
-            return ErrorCode::INTERNAL_ERROR;
-        }
         (void)segment_pool_.placement_index_.AddCandidate(
             mounted.segment.name, *resource.candidate, mounted.segment.host_id,
             PlacementFabricMetadata{mounted.segment.protocol == "mnnvl",
@@ -424,10 +344,6 @@ ErrorCode SegmentPool::WriteAccess::TransitionRegion(
     } else {
         (void)segment_pool_.placement_index_.RemoveCandidate(
             mounted.segment.name, *resource.candidate, mounted.segment.host_id);
-        if (resource.active) {
-            const bool deactivated = driver.Deactivate(mounted.segment.id);
-            DCHECK(deactivated);
-        }
     }
     const bool updated = catalog_.SetStatus(mounted.segment.id, status);
     DCHECK(updated);

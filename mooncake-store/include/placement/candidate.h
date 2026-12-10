@@ -17,8 +17,6 @@ enum class AllocationCandidateKind {
 inline constexpr size_t kAllocationCandidateKindCount =
     static_cast<size_t>(AllocationCandidateKind::NOF) + 1;
 
-struct RegionResource;
-
 // A stable allocation endpoint published to PlacementIndex. RegionResource
 // owns the candidate and must outlive every placement reference to it.
 class AllocationCandidate {
@@ -40,12 +38,20 @@ class AllocationCandidate {
     virtual AllocationCandidateKind Kind() const noexcept = 0;
 
     bool IsServing() const noexcept { return lifetime_.isServing(); }
-    bool IsLifetimeValid() const noexcept { return lifetime_.isValid(); }
     const ClientSessionSharedPtr& owner_session() const noexcept {
         return lifetime_.getClientSession();
     }
     void BindBuffer(AllocatedBuffer& buffer) const {
         buffer.bindSegmentLifetime(lifetime_);
+    }
+    void InvalidateLifetime() noexcept { lifetime_.Invalidate(); }
+    void ReplaceClientSession(ClientSessionSharedPtr session) {
+        const bool was_valid = lifetime_.isValid();
+        lifetime_.Invalidate();
+        lifetime_ = SegmentLifetime(std::move(session));
+        if (!was_valid) {
+            lifetime_.Invalidate();
+        }
     }
 
     size_t Capacity() const { return allocator_->capacity(); }
@@ -67,23 +73,6 @@ class AllocationCandidate {
     BufferAllocatorBase& allocator() const noexcept { return *allocator_; }
 
    private:
-    friend struct RegionResource;
-
-    void InvalidateLifetime() noexcept { lifetime_.Invalidate(); }
-
-    void ReArmLifetime(ClientSessionSharedPtr session) {
-        lifetime_ = SegmentLifetime(std::move(session));
-    }
-
-    void ReplaceClientSession(ClientSessionSharedPtr session) {
-        const bool was_valid = lifetime_.isValid();
-        lifetime_.Invalidate();
-        lifetime_ = SegmentLifetime(std::move(session));
-        if (!was_valid) {
-            lifetime_.Invalidate();
-        }
-    }
-
     std::shared_ptr<BufferAllocatorBase> allocator_;
     SegmentLifetime lifetime_;
 };

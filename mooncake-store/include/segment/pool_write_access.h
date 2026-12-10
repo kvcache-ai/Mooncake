@@ -2,7 +2,6 @@
 
 #include <memory>
 #include <shared_mutex>
-#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -20,9 +19,7 @@ class SegmentPool::WriteAccess final {
     };
 
    public:
-    class RegionMountTxn;
     class RegionUnmountTxn;
-    class RegionGracefulUnmountTxn;
 
     struct RemountSegmentSpec {
         const Segment* segment = nullptr;
@@ -34,23 +31,15 @@ class SegmentPool::WriteAccess final {
 
     ErrorCode MountSegment(const Segment& segment,
                            ClientSessionSharedPtr owner_session);
-    tl::expected<RegionMountTxn, ErrorCode> PrepareMount(
-        const Segment& segment, ClientSessionSharedPtr owner_session);
-    // Descriptors must use the canonical transport endpoint. The recovery
-    // caller resolves segment-name aliases before entering the Pool.
-    tl::expected<RegionMountTxn, ErrorCode> PrepareRestore(
-        const Segment& segment, ClientSessionSharedPtr owner_session,
-        std::span<const AllocatedBuffer::Descriptor> descriptors);
-    tl::expected<RegionMountTxn, ErrorCode> PrepareAdopt(
-        MountedRegion mounted, std::shared_ptr<BufferAllocatorBase> allocator,
-        bool account_capacity_metrics);
+    ErrorCode AdoptSegment(MountedRegion mounted,
+                           std::shared_ptr<BufferAllocatorBase> allocator,
+                           bool account_capacity_metrics);
 
     ErrorCode ValidateRemountSegment(const Segment& segment,
                                      const UUID& client_id) const;
     ErrorCode ApplyRemountSegments(const std::vector<RemountSegmentSpec>& specs,
                                    const ClientSessionSharedPtr& owner_session);
     void BindClientSession(const ClientSessionSharedPtr& owner_session);
-    void BindBufferToSegment(const UUID& segment_id, AllocatedBuffer& buffer);
 
     ErrorCode MountNoFSegment(const NoFSegment& segment, const UUID& client_id);
     ErrorCode ReMountNoFSegments(const std::vector<NoFSegment>& segments,
@@ -64,7 +53,7 @@ class SegmentPool::WriteAccess final {
     tl::expected<RegionUnmountTxn, ErrorCode> PrepareGracefulUnmountCompletion(
         const UUID& segment_id, const UUID& client_id, uint64_t generation,
         RegionMedia expected_media = RegionMedia::MEMORY);
-    tl::expected<RegionGracefulUnmountTxn, ErrorCode> PrepareGracefulUnmount(
+    tl::expected<uint64_t, ErrorCode> BeginGracefulUnmount(
         const UUID& segment_id, const UUID& client_id,
         RegionMedia expected_media = RegionMedia::ANY);
     void ReleaseUnmountedSegmentName(const UUID& segment_id,
@@ -96,23 +85,13 @@ class SegmentPool::WriteAccess final {
                                             bool allow_non_ok_status) const;
     void EnrichLocalityIfMissing(const MountedRegion& existing,
                                  const Segment& incoming);
+    void BindBufferToSegment(const UUID& segment_id, AllocatedBuffer& buffer);
 
-    ErrorCode PublishMount(
-        const MountedRegion& mounted, bool existed,
-        bool account_capacity_metrics, PreparedRegionResource& prepared,
-        const std::weak_ptr<BufferAllocatorBase>& previous_allocator) noexcept;
-    ErrorCode RestoreUnmountedRegion(const UUID& segment_id,
-                                     const UUID& client_id,
-                                     SegmentStatus previous_status,
-                                     uint64_t generation);
-    tl::expected<RegionMountTxn, ErrorCode> PrepareWithLiveAllocations(
-        const Segment& segment, ClientSessionSharedPtr owner_session,
-        const std::vector<LiveAllocation>& live_allocations,
-        uint64_t imported_requested_bytes);
+    ErrorCode PublishNewRegion(const MountedRegion& mounted,
+                               RegionResource& resource,
+                               bool account_capacity_metrics) noexcept;
     ErrorCode EraseUnmountedRegion(const UUID& segment_id,
-                                   const UUID& client_id,
-                                   SegmentStatus expected_status,
-                                   uint64_t generation,
+                                   const UUID& client_id, uint64_t generation,
                                    bool retain_name_registration);
 
     ErrorCode TransitionRegion(const MountedRegion& mounted,
@@ -123,10 +102,7 @@ class SegmentPool::WriteAccess final {
     RegionCatalog& catalog_;
 };
 
-using RegionMountTxn = SegmentPool::WriteAccess::RegionMountTxn;
 using RegionUnmountTxn = SegmentPool::WriteAccess::RegionUnmountTxn;
-using RegionGracefulUnmountTxn =
-    SegmentPool::WriteAccess::RegionGracefulUnmountTxn;
 
 }  // namespace mooncake
 

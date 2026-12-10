@@ -42,9 +42,6 @@ class SegmentPool::ReadAccess final {
     std::vector<MountedNoFSegmentSnapshot> SnapshotNoFRegions() const;
     std::vector<NoFRegionOwner> GetNoFRegionOwners(std::string_view name) const;
 
-    bool IsInactive(const std::shared_ptr<BufferAllocatorBase>& allocator,
-                    std::string_view allocation_binding) const;
-
     ReadAccess(AccessKey, const SegmentPool& segment_pool);
 
    private:

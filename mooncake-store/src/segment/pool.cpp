@@ -62,9 +62,13 @@ ScopedPlacementReadAccess SegmentPool::AcquirePlacementAccess() const {
 
 tl::expected<Replica, ErrorCode> SegmentPool::AllocateInSegment(
     std::string_view segment_name, AllocationCandidateKind kind, size_t size,
-    ReplicaType replica_type) const {
-    return AllocateInSegment(segment_name, size, replica_type,
-                             PreferredOnlyPlacementPolicy(kind));
+    ReplicaType replica_type,
+    std::span<const std::string> preferred_hca_names) const {
+    auto access = AcquirePlacementAccess();
+    return ReplicaAllocator<PreferredOnlyPlacementPolicy>(
+               PreferredOnlyPlacementPolicy(kind))
+        .AllocateFrom(access, size, segment_name, replica_type,
+                      preferred_hca_names);
 }
 
 StorageUsageSnapshot SegmentPool::GetMemoryUsageSnapshot() const {

@@ -1543,7 +1543,8 @@ ErrorCode MasterService::ImportRemountAllocator(
                                   plan.segment.size,
                                   plan.segment.te_endpoint,
                                   plan.segment.protocol,
-                                  nullptr};
+                                  nullptr,
+                                  std::nullopt};
     auto allocations = BuildRegionLiveAllocations(spec, plan.descriptors);
     if (!allocations) {
         return allocations.error();
@@ -3058,9 +3059,8 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
             ErrorCode commit_result = ErrorCode::OK;
             if (it->unmount_txn) {
                 auto segment_access = segment_pool_.AcquireWriteAccess();
-                commit_result = std::move(*it->unmount_txn)
-                                    .Commit(segment_access,
-                                            /*retain_name_registration=*/true);
+                commit_result = it->unmount_txn->Commit(
+                    segment_access, /*retain_name_registration=*/true);
             }
             if (commit_result != ErrorCode::OK &&
                 commit_result != ErrorCode::SEGMENT_NOT_FOUND) {
@@ -3267,7 +3267,7 @@ auto MasterService::UnmountSegmentImpl(
     // 3. Commit the unmount operation
     {
         auto segment_access = segment_pool_.AcquireWriteAccess();
-        auto err = std::move(*unmount_txn).Commit(segment_access);
+        auto err = unmount_txn->Commit(segment_access);
         if (err != ErrorCode::OK) {
             return tl::make_unexpected(err);
         }
@@ -3290,19 +3290,31 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
     std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
     auto segment_access = segment_pool_.AcquireWriteAccess();
 
-    auto txn = segment_access.PrepareGracefulUnmount(segment_id, client_id,
-                                                     RegionMedia::MEMORY);
-    if (!txn) {
-        if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND) {
+    auto generation = segment_access.BeginGracefulUnmount(
+        segment_id, client_id, RegionMedia::MEMORY);
+    if (!generation) {
+        if (generation.error() == ErrorCode::SEGMENT_NOT_FOUND) {
             return {};
         }
-        return tl::make_unexpected(txn.error());
+        if (generation.error() == ErrorCode::INVALID_PARAMS) {
+            const auto regions =
+                segment_access.Catalog().ClientRegions(client_id);
+            const bool has_memory_region =
+                std::any_of(regions.begin(), regions.end(),
+                            [](const MountedRegion& mounted) {
+                                return IsMemoryRegionKind(mounted.kind);
+                            });
+            if (!has_memory_region) {
+                return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+            }
+        }
+        return tl::make_unexpected(generation.error());
     }
 
     auto expire_time = std::chrono::steady_clock::now() +
                        std::chrono::milliseconds(grace_period_ms);
-    graceful_unmount_scheduler_.Schedule(
-        {segment_id, client_id, txn->generation()}, expire_time);
+    graceful_unmount_scheduler_.Schedule({segment_id, client_id, *generation},
+                                         expire_time);
     return {};
 }
 
@@ -3337,7 +3349,7 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
 
     // 3. Commit the unmount operation
     auto segment_access = segment_pool_.AcquireWriteAccess();
-    auto err = std::move(*unmount_txn).Commit(segment_access);
+    auto err = unmount_txn->Commit(segment_access);
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
@@ -5323,8 +5335,6 @@ MasterService::AllocateMemoryReplicas(const ReplicaAllocationRequest& request,
                     LocalSSDMetricsView(local_ssd_manager_)},
                 diagnostics);
         case AllocationStrategyType::LOCAL_FIRST:
-            return segment_pool_.AllocateReplicas(
-                request, LocalFirstPlacementPolicy{}, diagnostics);
         case AllocationStrategyType::RANDOM:
         default:
             return segment_pool_.AllocateReplicas(
@@ -5339,8 +5349,8 @@ tl::expected<Replica, ErrorCode> MasterService::AllocateInMemorySegment(
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
     return segment_pool_.AllocateInSegment(
-        segment_name, size, ReplicaType::MEMORY, RandomPlacementPolicy{},
-        preferred_hca_names);
+        segment_name, AllocationCandidateKind::NATIVE, size,
+        ReplicaType::MEMORY, preferred_hca_names);
 }
 
 #ifdef USE_NOF
@@ -5352,8 +5362,6 @@ MasterService::AllocateNoFReplicas(
             return segment_pool_.AllocateReplicas(
                 request, FreeRatioFirstPlacementPolicy{});
         case AllocationStrategyType::LOCAL_FIRST:
-            return segment_pool_.AllocateReplicas(request,
-                                                  LocalFirstPlacementPolicy{});
         case AllocationStrategyType::CXL:
         case AllocationStrategyType::SSD_FREE_RATIO_FIRST:
         case AllocationStrategyType::RANDOM:
@@ -11311,7 +11319,7 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
 
     {
         auto nof_segment_access = segment_pool_.AcquireWriteAccess();
-        ErrorCode err = std::move(*unmount_txn).Commit(nof_segment_access);
+        ErrorCode err = unmount_txn->Commit(nof_segment_access);
         if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_NOT_FOUND) {
             LOG(ERROR) << "segment_id=" << snapshot.segment_id
                        << ", segment_name=" << snapshot.segment.name

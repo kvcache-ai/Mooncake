@@ -899,7 +899,7 @@ TEST_F(BufferAllocatorTest, StorageUsageTrackerCrossThreadAccounting) {
 }
 
 TEST_F(BufferAllocatorTest,
-       StorageUsageTrackerDetachAndReattachUnderConcurrentDeallocations) {
+       StorageUsageTrackerDetachUnderConcurrentDeallocations) {
     auto tracker = std::make_shared<StorageUsageTracker>();
     constexpr uintptr_t kBase = 0x300000000ULL;
     constexpr size_t kCapacity = 16 * 1024 * 1024;
@@ -935,13 +935,9 @@ TEST_F(BufferAllocatorTest,
         EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
         EXPECT_EQ(allocator->size(), (kNumBuffers / 2) * kAllocSize);
 
-        // Release remaining buffers while detached, then re-attach cleanly
-        // (simulating unmount rollback).
         buffers.clear();
         EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
-        allocator->AttachUsageTracker(tracker);
-        EXPECT_EQ(tracker->GetUsage().capacity_bytes, kCapacity);
-        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+        EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
     }
     EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
     EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);

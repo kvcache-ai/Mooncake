@@ -37,29 +37,6 @@ inline bool IsFabricEligible(const PlacementFabricMetadata& fabric,
                      fabric.physical_placement->fabric_domain == domain;
 }
 
-inline bool IsFabricEligible(const Segment& segment,
-                             std::string_view domain) noexcept {
-    const bool mnnvl = segment.protocol == "mnnvl";
-    return domain.empty()
-               ? !mnnvl
-               : mnnvl && segment.physical_placement &&
-                     segment.physical_placement->Valid() &&
-                     segment.physical_placement->fabric_domain == domain;
-}
-
-inline bool CanCopyWithinFabric(const Segment& source,
-                                const Segment& target) noexcept {
-    const bool source_mnnvl = source.protocol == "mnnvl";
-    const bool target_mnnvl = target.protocol == "mnnvl";
-    if (!source_mnnvl || !target_mnnvl) {
-        return !source_mnnvl && !target_mnnvl;
-    }
-    return source.physical_placement && source.physical_placement->Valid() &&
-           target.physical_placement && target.physical_placement->Valid() &&
-           source.physical_placement->fabric_domain ==
-               target.physical_placement->fabric_domain;
-}
-
 class PlacementIndex final {
    public:
     // One (segment_name, kind) entry. Candidates are interchangeable for one
@@ -85,10 +62,6 @@ class PlacementIndex final {
     bool RemoveCandidate(std::string_view segment_name,
                          const AllocationCandidate& candidate,
                          std::string_view host_id);
-    bool ReplaceCandidate(std::string_view segment_name,
-                          const AllocationCandidate& expected,
-                          const AllocationCandidate& replacement,
-                          std::string_view host_id);
     void Clear();
 
     // Visit unique names in host/key order under the read lock. Returning
@@ -102,8 +75,6 @@ class PlacementIndex final {
                   AllocationCandidateKind kind) const {
         return Find(segment_name, kind) != nullptr;
     }
-    void GetActiveSegmentNames(AllocationCandidateKind kind,
-                               std::vector<std::string>& names) const;
     std::span<const Entry* const> active_entries(
         AllocationCandidateKind kind) const {
         return entries_by_kind_[KindIndex(kind)].ActiveEntries();

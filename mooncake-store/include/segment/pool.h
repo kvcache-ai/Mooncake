@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -42,21 +43,11 @@ class SegmentPool final {
             .Allocate(access, request, diagnostics);
     }
 
-    template <ReplicaPlacementPolicy Policy = RandomPlacementPolicy>
-    tl::expected<Replica, ErrorCode> AllocateInSegment(
-        std::string_view segment_name, size_t size,
-        ReplicaType replica_type = ReplicaType::MEMORY, Policy policy = {},
-        std::span<const std::string> preferred_hca_names = {}) const {
-        auto access = AcquirePlacementAccess();
-        return ReplicaAllocator<Policy>(std::move(policy))
-            .AllocateFrom(access, size, segment_name, replica_type,
-                          preferred_hca_names);
-    }
-
     // Allocates one replica under the read lock, with no segment/kind fallback.
     tl::expected<Replica, ErrorCode> AllocateInSegment(
         std::string_view segment_name, AllocationCandidateKind kind,
-        size_t size, ReplicaType replica_type = ReplicaType::MEMORY) const;
+        size_t size, ReplicaType replica_type = ReplicaType::MEMORY,
+        std::span<const std::string> preferred_hca_names = {}) const;
 
     [[nodiscard]] StorageUsageSnapshot GetMemoryUsageSnapshot() const;
     [[nodiscard]] StorageUsage GetMemoryUsage() const noexcept {

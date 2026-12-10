@@ -132,29 +132,6 @@ std::vector<NoFRegionOwner> SegmentPool::ReadAccess::GetNoFRegionOwners(
     return result;
 }
 
-bool SegmentPool::ReadAccess::IsInactive(
-    const std::shared_ptr<BufferAllocatorBase>& allocator,
-    std::string_view allocation_binding) const {
-    if (!allocator) {
-        return false;
-    }
-    for (const auto& mounted : catalog_.Regions()) {
-        const auto* resource = GetResource(mounted);
-        if (!resource || resource->allocator() != allocator ||
-            (mounted.kind == RegionKind::CXL &&
-             mounted.segment.name != allocation_binding)) {
-            continue;
-        }
-
-        // Draining and graceful states stop new placement while existing
-        // replicas remain readable. Only final/immediate unmount is stale.
-        if (mounted.status != SegmentStatus::UNMOUNTING) {
-            return false;
-        }
-    }
-    return true;
-}
-
 SegmentPool::ReadAccess::ReadAccess(AccessKey, const SegmentPool& segment_pool)
     : lock_(segment_pool.pool_mutex_),
       segment_pool_(segment_pool),

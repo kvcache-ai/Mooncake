@@ -2,7 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 
 #include "client_liveness.h"
 #include "types.h"
@@ -45,7 +47,31 @@ struct RegionResourceSpec {
     std::string transport_endpoint;
     std::string transport_protocol;
     ClientSessionSharedPtr owner_session;
+    std::optional<SegmentLocality> locality;
 };
+
+inline bool IsFabricEligible(const Segment& segment,
+                             std::string_view domain) noexcept {
+    const bool mnnvl = segment.protocol == "mnnvl";
+    return domain.empty()
+               ? !mnnvl
+               : mnnvl && segment.physical_placement &&
+                     segment.physical_placement->Valid() &&
+                     segment.physical_placement->fabric_domain == domain;
+}
+
+inline bool CanCopyWithinFabric(const Segment& source,
+                                const Segment& target) noexcept {
+    const bool source_mnnvl = source.protocol == "mnnvl";
+    const bool target_mnnvl = target.protocol == "mnnvl";
+    if (!source_mnnvl || !target_mnnvl) {
+        return !source_mnnvl && !target_mnnvl;
+    }
+    return source.physical_placement && source.physical_placement->Valid() &&
+           target.physical_placement && target.physical_placement->Valid() &&
+           source.physical_placement->fabric_domain ==
+               target.physical_placement->fabric_domain;
+}
 
 inline Segment MakeNoFRegionSegment(const NoFSegment& nof) {
     Segment segment;

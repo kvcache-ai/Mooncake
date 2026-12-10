@@ -221,7 +221,6 @@ class AllocatedBuffer {
         std::nullopt};
 
     friend class Replica;
-    friend class AllocationCandidate;
     friend struct test::AllocatedBufferTestPeer;
 };
 
@@ -277,12 +276,10 @@ class BufferAllocatorBase {
     virtual size_t getLargestFreeRegion() const = 0;
 
     /**
-     * Attach this allocator to a domain usage tracker (before publish, or to
-     * re-attach on unmount rollback). Callers must serialize AttachUsageTracker
-     * and DetachUsageTracker calls (e.g. under the pool write lock); a single
-     * allocator binds to at most one domain tracker for its lifetime and does
-     * not support switching trackers. Both first attach/re-attach and detach
-     * are thread-safe against concurrent allocate/deallocate.
+     * Attach this allocator once to a domain usage tracker before publication.
+     * DetachUsageTracker removes the allocator's contribution while unmounting;
+     * both AttachUsageTracker and DetachUsageTracker are thread-safe against
+     * concurrent allocate/deallocate.
      */
     void AttachUsageTracker(
         const std::shared_ptr<StorageUsageTracker>& usage_tracker);
@@ -296,16 +293,6 @@ class BufferAllocatorBase {
     }
     void RecordAllocation(size_t bytes) noexcept;
     void RecordDeallocation(size_t bytes) noexcept;
-    void SetUsageBytesForRestore(size_t bytes) noexcept {
-        uint64_t expected = usage_state_.load(std::memory_order_relaxed);
-        while (!usage_state_.compare_exchange_weak(
-            expected,
-            (expected & StorageUsageRegistration::kTrackerAttachedBit) |
-                (static_cast<uint64_t>(bytes) &
-                 StorageUsageRegistration::kUsedBytesMask),
-            std::memory_order_relaxed)) {
-        }
-    }
 
    private:
     std::atomic<uint64_t> usage_state_{0};

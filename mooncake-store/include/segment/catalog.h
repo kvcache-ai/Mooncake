@@ -48,12 +48,6 @@ class RegionCatalog final {
         auto [first, last] = records_.get<1>().equal_range(name);
         return std::ranges::subrange(first, last, std::distance(first, last));
     }
-    auto RegionIds(std::string_view name) const {
-        return RegionsByName(name) |
-               std::views::transform([](const MountedRegion& r) -> const UUID& {
-                   return r.segment.id;
-               });
-    }
     auto ClientRegions(const UUID& client_id) const {
         auto [first, last] = records_.get<2>().equal_range(client_id);
         return std::ranges::subrange(first, last, std::distance(first, last));

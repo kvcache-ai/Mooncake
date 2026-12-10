@@ -105,10 +105,9 @@ class MemoryRegionDriver final : public RegionDriver {
     explicit MemoryRegionDriver(BufferAllocatorType allocator_type)
         : RegionDriver(allocator_type) {}
 
-    tl::expected<PreparedRegionResource, ErrorCode> PrepareOpen(
-        const RegionResourceSpec& spec,
-        const std::vector<LiveAllocation>& live_allocations) override;
-    tl::expected<PreparedRegionResource, ErrorCode> PrepareAdopt(
+    tl::expected<RegionResource*, ErrorCode> Open(
+        const RegionResourceSpec& spec) override;
+    tl::expected<RegionResource*, ErrorCode> Adopt(
         const RegionResourceSpec& spec,
         std::shared_ptr<BufferAllocatorBase> allocator) override;
 };
@@ -119,10 +118,9 @@ class CxlRegionDriver final : public RegionDriver {
         std::shared_ptr<BufferAllocatorBase> global_allocator);
     ~CxlRegionDriver() override;
 
-    tl::expected<PreparedRegionResource, ErrorCode> PrepareOpen(
-        const RegionResourceSpec& spec,
-        const std::vector<LiveAllocation>& live_allocations) override;
-    tl::expected<PreparedRegionResource, ErrorCode> PrepareAdopt(
+    tl::expected<RegionResource*, ErrorCode> Open(
+        const RegionResourceSpec& spec) override;
+    tl::expected<RegionResource*, ErrorCode> Adopt(
         const RegionResourceSpec& spec,
         std::shared_ptr<BufferAllocatorBase> allocator) override;
     std::shared_ptr<BufferAllocatorBase> GetSharedAllocator() const override {
@@ -138,10 +136,9 @@ class NoFRegionDriver final : public RegionDriver {
     explicit NoFRegionDriver(BufferAllocatorType allocator_type)
         : RegionDriver(allocator_type) {}
 
-    tl::expected<PreparedRegionResource, ErrorCode> PrepareOpen(
-        const RegionResourceSpec& spec,
-        const std::vector<LiveAllocation>& live_allocations) override;
-    tl::expected<PreparedRegionResource, ErrorCode> PrepareAdopt(
+    tl::expected<RegionResource*, ErrorCode> Open(
+        const RegionResourceSpec& spec) override;
+    tl::expected<RegionResource*, ErrorCode> Adopt(
         const RegionResourceSpec& spec,
         std::shared_ptr<BufferAllocatorBase> allocator) override;
 };
@@ -160,81 +157,10 @@ void RegionResource::InvalidateLifetime() noexcept {
     }
 }
 
-void RegionResource::ReArmLifetime(ClientSessionSharedPtr session) {
-    if (candidate) {
-        candidate->ReArmLifetime(std::move(session));
-    }
-}
-
 void RegionResource::ReplaceClientSession(ClientSessionSharedPtr session) {
     if (candidate) {
         candidate->ReplaceClientSession(std::move(session));
     }
-}
-
-struct PreparedRegionResource::State {
-    State(RegionDriver& resource_driver, const UUID& id,
-          std::unique_ptr<RegionResource> staged_resource,
-          std::vector<std::unique_ptr<AllocatedBuffer>> buffers)
-        : driver(resource_driver), imported_buffers(std::move(buffers)) {
-        ResourceMap staged;
-        auto inserted = staged.emplace(id, std::move(staged_resource));
-        resource = staged.extract(inserted.first);
-    }
-
-    RegionDriver& driver;
-    ResourceMap::node_type resource;
-    std::vector<std::unique_ptr<AllocatedBuffer>> imported_buffers;
-    std::unique_ptr<RegionResource> replaced_resource;
-};
-
-PreparedRegionResource::PreparedRegionResource(
-    StageKey, RegionDriver& driver, const UUID& id,
-    std::unique_ptr<RegionResource> resource,
-    std::vector<std::unique_ptr<AllocatedBuffer>> imported_buffers)
-    : state_(std::make_unique<State>(driver, id, std::move(resource),
-                                     std::move(imported_buffers))) {}
-
-PreparedRegionResource::~PreparedRegionResource() = default;
-PreparedRegionResource::PreparedRegionResource(
-    PreparedRegionResource&& other) noexcept = default;
-PreparedRegionResource& PreparedRegionResource::operator=(
-    PreparedRegionResource&& other) noexcept = default;
-
-RegionResource& PreparedRegionResource::resource() const noexcept {
-    return *state_->resource.mapped();
-}
-
-const std::vector<std::unique_ptr<AllocatedBuffer>>&
-PreparedRegionResource::imported_buffers() const noexcept {
-    static const std::vector<std::unique_ptr<AllocatedBuffer>> empty;
-    return state_ ? state_->imported_buffers : empty;
-}
-
-std::vector<std::unique_ptr<AllocatedBuffer>>
-PreparedRegionResource::TakeImportedBuffers() {
-    return state_ ? std::move(state_->imported_buffers)
-                  : std::vector<std::unique_ptr<AllocatedBuffer>>{};
-}
-
-void PreparedRegionResource::Commit() noexcept {
-    if (!state_ || state_->resource.empty()) {
-        return;
-    }
-    state_->replaced_resource = state_->driver.CommitPrepared(state_->resource);
-}
-
-std::unique_ptr<RegionResource> RegionDriver::CommitPrepared(
-    ResourceMap::node_type& resource) noexcept {
-    auto existing = resources_.extract(resource.key());
-    std::unique_ptr<RegionResource> replaced;
-    if (!existing.empty()) {
-        replaced = std::move(existing.mapped());
-        replaced->InvalidateLifetime();
-    }
-    resource.mapped()->active = true;
-    resources_.insert(std::move(resource));
-    return replaced;
 }
 
 RegionResource* RegionDriver::GetResource(const UUID& id) {
@@ -247,91 +173,35 @@ const RegionResource* RegionDriver::GetResource(const UUID& id) const {
     return it == resources_.end() ? nullptr : it->second.get();
 }
 
-bool RegionDriver::Deactivate(const UUID& id) {
-    auto* resource = GetResource(id);
-    if (!resource || !resource->active) {
-        return false;
-    }
-    resource->active = false;
-    return true;
-}
-
-bool RegionDriver::Reactivate(const UUID& id) {
-    auto* resource = GetResource(id);
-    if (!resource || resource->active) {
-        return false;
-    }
-    resource->active = true;
-    return true;
-}
-
 bool RegionDriver::Erase(const UUID& id) { return resources_.erase(id) != 0; }
 
-PreparedRegionResource RegionDriver::Stage(
-    const UUID& id, std::unique_ptr<RegionResource> resource,
-    std::vector<std::unique_ptr<AllocatedBuffer>> imported_buffers) {
-    return PreparedRegionResource(StageKey{}, *this, id, std::move(resource),
-                                  std::move(imported_buffers));
+tl::expected<RegionResource*, ErrorCode> RegionDriver::Insert(
+    const UUID& id, std::unique_ptr<RegionResource> resource) {
+    auto [it, inserted] = resources_.emplace(id, std::move(resource));
+    if (!inserted) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_ALREADY_EXISTS);
+    }
+    return it->second.get();
 }
 
 namespace {
 
-tl::expected<PreparedRegionResource, ErrorCode> MemoryRegionDriver::PrepareOpen(
-    const RegionResourceSpec& spec,
-    const std::vector<LiveAllocation>& live_allocations) {
+tl::expected<RegionResource*, ErrorCode> MemoryRegionDriver::Open(
+    const RegionResourceSpec& spec) {
     if (!IsValidSpec(spec)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-
-    if (live_allocations.empty()) {
-        auto allocator = CreateBufferAllocator(
-            *allocator_type(), spec.name, spec.base, spec.size,
-            spec.transport_endpoint, spec.transport_protocol);
-        if (!allocator) {
-            return tl::make_unexpected(allocator.error());
-        }
-        return Stage(spec.id, MakeNativeResource(spec, std::move(*allocator)));
+    auto allocator = CreateBufferAllocator(
+        *allocator_type(), spec.name, spec.base, spec.size,
+        spec.transport_endpoint, spec.transport_protocol);
+    if (!allocator) {
+        return tl::make_unexpected(allocator.error());
     }
-
-    if (*allocator_type() == BufferAllocatorType::CACHELIB) {
-        auto restored = ImportCachelibBufferAllocator(
-            spec.name, spec.base, spec.size, spec.transport_endpoint,
-            spec.transport_protocol, live_allocations);
-        if (!restored) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        auto resource =
-            MakeNativeResource(spec, std::move(restored->allocator));
-        for (const auto& buffer : restored->buffers) {
-            if (buffer) {
-                resource->candidate->BindBuffer(*buffer);
-            }
-        }
-        return Stage(spec.id, std::move(resource),
-                     std::move(restored->buffers));
-    }
-    if (*allocator_type() == BufferAllocatorType::OFFSET) {
-        auto restored = ImportOffsetBufferAllocator(
-            spec.name, spec.base, spec.size, spec.transport_endpoint,
-            spec.transport_protocol, live_allocations);
-        if (!restored) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        auto resource =
-            MakeNativeResource(spec, std::move(restored->allocator));
-        for (const auto& buffer : restored->buffers) {
-            if (buffer) {
-                resource->candidate->BindBuffer(*buffer);
-            }
-        }
-        return Stage(spec.id, std::move(resource),
-                     std::move(restored->buffers));
-    }
-    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    (*allocator)->SetLocality(spec.locality);
+    return Insert(spec.id, MakeNativeResource(spec, std::move(*allocator)));
 }
 
-tl::expected<PreparedRegionResource, ErrorCode>
-MemoryRegionDriver::PrepareAdopt(
+tl::expected<RegionResource*, ErrorCode> MemoryRegionDriver::Adopt(
     const RegionResourceSpec& spec,
     std::shared_ptr<BufferAllocatorBase> allocator) {
     if (!IsValidSpec(spec) || !allocator ||
@@ -341,7 +211,8 @@ MemoryRegionDriver::PrepareAdopt(
         allocator->base() != spec.base || allocator->capacity() != spec.size) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return Stage(spec.id, MakeNativeResource(spec, std::move(allocator)));
+    allocator->SetLocality(spec.locality);
+    return Insert(spec.id, MakeNativeResource(spec, std::move(allocator)));
 }
 
 CxlRegionDriver::CxlRegionDriver(
@@ -360,19 +231,15 @@ CxlRegionDriver::~CxlRegionDriver() {
     }
 }
 
-tl::expected<PreparedRegionResource, ErrorCode> CxlRegionDriver::PrepareOpen(
-    const RegionResourceSpec& spec,
-    const std::vector<LiveAllocation>& live_allocations) {
-    if (!live_allocations.empty()) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
+tl::expected<RegionResource*, ErrorCode> CxlRegionDriver::Open(
+    const RegionResourceSpec& spec) {
     if (spec.id == UUID{0, 0} || spec.name.empty() || spec.size == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return Stage(spec.id, MakeCxlResource(spec, global_allocator_));
+    return Insert(spec.id, MakeCxlResource(spec, global_allocator_));
 }
 
-tl::expected<PreparedRegionResource, ErrorCode> CxlRegionDriver::PrepareAdopt(
+tl::expected<RegionResource*, ErrorCode> CxlRegionDriver::Adopt(
     const RegionResourceSpec& spec,
     std::shared_ptr<BufferAllocatorBase> allocator) {
     (void)spec;
@@ -380,12 +247,8 @@ tl::expected<PreparedRegionResource, ErrorCode> CxlRegionDriver::PrepareAdopt(
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 }
 
-tl::expected<PreparedRegionResource, ErrorCode> NoFRegionDriver::PrepareOpen(
-    const RegionResourceSpec& spec,
-    const std::vector<LiveAllocation>& live_allocations) {
-    if (!live_allocations.empty()) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
+tl::expected<RegionResource*, ErrorCode> NoFRegionDriver::Open(
+    const RegionResourceSpec& spec) {
     if (!IsValidNoFSpec(spec)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -395,10 +258,10 @@ tl::expected<PreparedRegionResource, ErrorCode> NoFRegionDriver::PrepareOpen(
     if (!allocator) {
         return tl::make_unexpected(allocator.error());
     }
-    return Stage(spec.id, MakeNoFResource(std::move(*allocator)));
+    return Insert(spec.id, MakeNoFResource(std::move(*allocator)));
 }
 
-tl::expected<PreparedRegionResource, ErrorCode> NoFRegionDriver::PrepareAdopt(
+tl::expected<RegionResource*, ErrorCode> NoFRegionDriver::Adopt(
     const RegionResourceSpec& spec,
     std::shared_ptr<BufferAllocatorBase> allocator) {
     if (!IsValidNoFSpec(spec) || !allocator ||
@@ -408,7 +271,7 @@ tl::expected<PreparedRegionResource, ErrorCode> NoFRegionDriver::PrepareAdopt(
         allocator->base() != spec.base || allocator->capacity() != spec.size) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return Stage(spec.id, MakeNoFResource(std::move(allocator)));
+    return Insert(spec.id, MakeNoFResource(std::move(allocator)));
 }
 
 }  // namespace

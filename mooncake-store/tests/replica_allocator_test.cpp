@@ -134,35 +134,14 @@ TEST(PlacementIndexTest, UpdatesCandidatesWithoutReplacingEntry) {
     EXPECT_FALSE(state.index.AddCandidate("shared", *state.candidates[0], {}));
     EXPECT_EQ(entry->candidates.size(), 2U);
 
-    EXPECT_TRUE(state.index.ReplaceCandidate("shared", *state.candidates[0],
-                                             *state.candidates[0], {}));
-    EXPECT_FALSE(state.index.ReplaceCandidate("shared", *state.candidates[0],
-                                              *state.candidates[1], {}));
-    EXPECT_NE(entry->candidates.find(state.candidates[0].get()),
-              entry->candidates.end());
-    EXPECT_EQ(entry->candidates.size(), 2U);
-
-    auto allocator = std::make_shared<TestBufferAllocator>(
-        "shared", "replacement", kCapacity);
-    TestAllocationCandidate replacement(allocator, false, "");
-    ASSERT_TRUE(state.index.ReplaceCandidate("shared", *state.candidates[0],
-                                             replacement, {}));
+    ASSERT_TRUE(
+        state.index.RemoveCandidate("shared", *state.candidates[0], {}));
     EXPECT_EQ(state.index.Find("shared", AllocationCandidateKind::NATIVE),
               entry);
     EXPECT_FALSE(
         state.index.RemoveCandidate("shared", *state.candidates[0], {}));
     ASSERT_TRUE(
         state.index.RemoveCandidate("shared", *state.candidates[1], {}));
-    ASSERT_EQ(entry->candidates.size(), 1U);
-    {
-        auto access = state.Access();
-        auto result = ReplicaAllocator(PreferredOnlyPlacementPolicy(
-                                           AllocationCandidateKind::NATIVE))
-                          .AllocateFrom(access, 4096, "shared");
-        ASSERT_TRUE(result.has_value());
-        EXPECT_EQ(ReplicaEndpoint(*result), "replacement");
-    }
-    ASSERT_TRUE(state.index.RemoveCandidate("shared", replacement, {}));
     EXPECT_EQ(state.index.Find("shared", AllocationCandidateKind::NATIVE),
               nullptr);
     EXPECT_TRUE(
@@ -238,7 +217,7 @@ TEST(ReplicaAllocatorTest, MembershipIsResetBetweenOrderedRequests) {
     request.placement.preferred_segment_names = preferred;
     request.host_affinity = {"writer", "key"};
     auto local =
-        ReplicaAllocator(LocalFirstPlacementPolicy{}).Allocate(access, request);
+        ReplicaAllocator(RandomPlacementPolicy{}).Allocate(access, request);
     ASSERT_TRUE(local.has_value());
     ASSERT_EQ(local->size(), 2U);
     EXPECT_EQ(ReplicaEndpoint((*local)[0]), "b");
@@ -301,7 +280,7 @@ TEST(ReplicaAllocatorTest, LocalPolicyConsumesHostOrdering) {
                                                       return false;
                                                   });
     auto result =
-        ReplicaAllocator(LocalFirstPlacementPolicy{}).Allocate(access, request);
+        ReplicaAllocator(RandomPlacementPolicy{}).Allocate(access, request);
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(result->size(), 2U);
     EXPECT_EQ(ReplicaEndpoint((*result)[0]), expected[0]);
@@ -319,7 +298,7 @@ TEST(ReplicaAllocatorTest, LocalPlacementSkipsUnavailableKindsAndFallsBack) {
     auto request = Request(2);
     request.host_affinity = {"writer", "key"};
     auto result =
-        ReplicaAllocator(LocalFirstPlacementPolicy{}).Allocate(access, request);
+        ReplicaAllocator(RandomPlacementPolicy{}).Allocate(access, request);
     ASSERT_TRUE(result.has_value());
     ASSERT_EQ(result->size(), 2U);
     EXPECT_EQ(Endpoints(*result), (std::set<std::string>{"local", "remote"}));
@@ -456,13 +435,8 @@ TEST(PlacementIndexTest, HostNamesCountAcrossKindsAndIgnoreFailedMutations) {
     EXPECT_FALSE(
         state.index.AddCandidate("shared", *state.candidates[0], "host"));
     EXPECT_EQ(names(), (std::vector<std::string>{"shared"}));
-    TestAllocationCandidate missing(state.allocators[0], false, "");
-    TestAllocationCandidate replacement(state.allocators[1], true, "");
-    EXPECT_FALSE(
-        state.index.ReplaceCandidate("shared", missing, replacement, "host"));
-    ASSERT_TRUE(state.index.ReplaceCandidate("shared", *state.candidates[0],
-                                             replacement, "host"));
-    ASSERT_TRUE(state.index.RemoveCandidate("shared", replacement, "host"));
+    ASSERT_TRUE(
+        state.index.RemoveCandidate("shared", *state.candidates[0], "host"));
     EXPECT_EQ(names(), (std::vector<std::string>{"shared"}));
     ASSERT_TRUE(
         state.index.RemoveCandidate("shared", *state.candidates[1], "host"));
@@ -710,7 +684,7 @@ TEST(ReplicaAllocatorTest, LocalPolicyCapsHostAffinityRetriesAtMaxRetryLimit) {
     request.host_affinity.object_key = "key";
     auto access = state.Access();
     auto result =
-        ReplicaAllocator(LocalFirstPlacementPolicy{}).Allocate(access, request);
+        ReplicaAllocator(RandomPlacementPolicy{}).Allocate(access, request);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 

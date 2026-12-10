@@ -106,14 +106,12 @@ void BufferAllocatorBase::AttachUsageTracker(
                        << getSegmentName()
                        << ") to a different StorageUsageTracker";
             DCHECK_EQ(usage_registration_->tracker(), usage_tracker.get());
-            return;
         }
-        usage_registration_->Reattach();
         return;
     }
     usage_registration_ = std::make_unique<StorageUsageRegistration>(
         usage_tracker, usage_state_, capacity());
-    usage_registration_->Reattach();
+    usage_registration_->Attach();
 }
 
 void BufferAllocatorBase::DetachUsageTracker() noexcept {

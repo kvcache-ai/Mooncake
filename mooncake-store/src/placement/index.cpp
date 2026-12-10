@@ -93,46 +93,6 @@ bool PlacementIndex::RemoveCandidate(std::string_view segment_name,
     return true;
 }
 
-bool PlacementIndex::ReplaceCandidate(std::string_view segment_name,
-                                      const AllocationCandidate& expected,
-                                      const AllocationCandidate& replacement,
-                                      std::string_view host_id) {
-    if (expected.Kind() != replacement.Kind()) {
-        if (!AddCandidate(segment_name, replacement, host_id)) {
-            return false;
-        }
-        if (RemoveCandidate(segment_name, expected, host_id)) {
-            return true;
-        }
-        (void)RemoveCandidate(segment_name, replacement, host_id);
-        return false;
-    }
-
-    const size_t kind_index = KindIndex(expected.Kind());
-    if (kind_index >= kAllocationCandidateKindCount) {
-        return false;
-    }
-    auto& entries = entries_by_kind_[kind_index];
-    auto* entry = entries.Find(segment_name);
-    if (!entry) {
-        return false;
-    }
-    auto& candidates = entry->candidates;
-    auto candidate_it = candidates.find(&expected);
-    if (candidate_it == candidates.end()) {
-        return false;
-    }
-    if (&expected == &replacement) {
-        return true;
-    }
-    if (candidates.find(&replacement) != candidates.end()) {
-        return false;
-    }
-    candidates.erase(candidate_it);
-    candidates.insert(&replacement);
-    return true;
-}
-
 void PlacementIndex::Clear() {
     segments_by_host_.clear();
     for (auto& entries : entries_by_kind_) {
@@ -148,20 +108,6 @@ const PlacementIndex::Entry* PlacementIndex::Find(
     }
     const auto& entries = entries_by_kind_[kind_index];
     return entries.Find(segment_name);
-}
-
-void PlacementIndex::GetActiveSegmentNames(
-    AllocationCandidateKind kind, std::vector<std::string>& names) const {
-    names.clear();
-    const size_t kind_index = KindIndex(kind);
-    if (kind_index >= kAllocationCandidateKindCount) {
-        return;
-    }
-    const auto active_entries = entries_by_kind_[kind_index].ActiveEntries();
-    names.reserve(active_entries.size());
-    for (const auto* entry : active_entries) {
-        names.push_back(entry->segment_name);
-    }
 }
 
 void PlacementIndex::AddHostMember(std::string_view host_id,

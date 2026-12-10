@@ -334,8 +334,8 @@ static std::shared_ptr<BufferAllocatorBase> adoptOffsetSegment(
     mounted.kind = RegionKind::HOST_MEMORY;
     mounted.owner_session = std::move(session);
     auto access = pool.AcquireWriteAccess();
-    auto txn = access.PrepareAdopt(std::move(mounted), allocator, false);
-    if (!txn || std::move(*txn).Commit(access) != ErrorCode::OK) {
+    if (access.AdoptSegment(std::move(mounted), allocator, false) !=
+        ErrorCode::OK) {
         std::abort();
     }
     return allocator;

@@ -1057,9 +1057,8 @@ TEST_F(MasterServiceTenantQuotaTest,
     {
         auto access =
             MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
-        auto txn = access.PrepareAdopt(std::move(mounted), allocator, true);
-        ASSERT_TRUE(txn.has_value());
-        ASSERT_EQ(std::move(*txn).Commit(access), ErrorCode::OK);
+        ASSERT_EQ(access.AdoptSegment(std::move(mounted), allocator, true),
+                  ErrorCode::OK);
     }
 
     allocator->BlockNext();

@@ -50,7 +50,8 @@ void RegionCatalog::Clear() { records_.clear(); }
 
 const MountedRegion* RegionCatalog::FindPreferredByName(
     std::string_view name, RegionMedia media) const {
-    const MountedRegion* fallback = nullptr;
+    const MountedRegion* best = nullptr;
+    int best_rank = 0;
     for (const auto& mounted : RegionsByName(name)) {
         if (!MatchesRegionMedia(mounted.kind, media)) {
             continue;
@@ -58,11 +59,13 @@ const MountedRegion* RegionCatalog::FindPreferredByName(
         if (mounted.status == SegmentStatus::OK) {
             return &mounted;
         }
-        if (!fallback) {
-            fallback = &mounted;
+        const int rank = SegmentStatusAvailabilityRank(mounted.status);
+        if (!best || rank < best_rank) {
+            best = &mounted;
+            best_rank = rank;
         }
     }
-    return fallback;
+    return best;
 }
 
 std::optional<UUID> RegionCatalog::FindOwnerClientId(std::string_view name,
@@ -73,7 +76,8 @@ std::optional<UUID> RegionCatalog::FindOwnerClientId(std::string_view name,
 
 const MountedRegion* RegionCatalog::FindByEndpoint(std::string_view endpoint,
                                                    RegionMedia media) const {
-    const MountedRegion* fallback = nullptr;
+    const MountedRegion* best = nullptr;
+    int best_rank = 0;
     for (const auto& mounted : records_) {
         if (!MatchesRegionMedia(mounted.kind, media) ||
             mounted.segment.te_endpoint != endpoint) {
@@ -82,11 +86,13 @@ const MountedRegion* RegionCatalog::FindByEndpoint(std::string_view endpoint,
         if (mounted.status == SegmentStatus::OK) {
             return &mounted;
         }
-        if (!fallback) {
-            fallback = &mounted;
+        const int rank = SegmentStatusAvailabilityRank(mounted.status);
+        if (!best || rank < best_rank) {
+            best = &mounted;
+            best_rank = rank;
         }
     }
-    return fallback;
+    return best;
 }
 
 }  // namespace mooncake
