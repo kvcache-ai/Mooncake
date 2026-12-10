@@ -20,13 +20,20 @@ constexpr size_t kCapacity = 1U << 20;
 
 class TestAllocationCandidate final : public AllocationCandidate {
    public:
-    TestAllocationCandidate(std::shared_ptr<TestBufferAllocator> allocator,
-                            bool is_cxl, std::string cxl_binding)
-        : AllocationCandidate(std::move(allocator)),
+    TestAllocationCandidate(
+        std::shared_ptr<TestBufferAllocator> allocator, bool is_cxl,
+        std::string cxl_binding, ClientSessionSharedPtr owner_session = nullptr,
+        AllocationCandidateKind kind = AllocationCandidateKind::NATIVE)
+        : AllocationCandidate(std::move(allocator),
+                              SegmentLifetime(std::move(owner_session))),
           is_cxl_(is_cxl),
-          cxl_binding_(std::move(cxl_binding)) {}
+          cxl_binding_(std::move(cxl_binding)),
+          kind_(is_cxl_ ? AllocationCandidateKind::CXL : kind) {}
 
-    std::unique_ptr<AllocatedBuffer> Allocate(size_t size) const override {
+    AllocationCandidateKind Kind() const noexcept override { return kind_; }
+
+   protected:
+    std::unique_ptr<AllocatedBuffer> DoAllocate(size_t size) const override {
         auto buffer = allocator().allocate(size);
         if (buffer && is_cxl_) {
             buffer->change_to_cxl(cxl_binding_);
@@ -34,30 +41,33 @@ class TestAllocationCandidate final : public AllocationCandidate {
         return buffer;
     }
 
-    AllocationCandidateKind Kind() const noexcept override {
-        return is_cxl_ ? AllocationCandidateKind::CXL
-                       : AllocationCandidateKind::NATIVE;
-    }
-
    private:
     bool is_cxl_;
     std::string cxl_binding_;
+    AllocationCandidateKind kind_;
 };
 
 class PlacementState {
    public:
-    TestBufferAllocator* Add(std::string name, std::string endpoint,
-                             size_t used = 0, bool is_cxl = false,
-                             std::string cxl_binding = {},
-                             std::string host = {}) {
+    TestBufferAllocator* Add(
+        std::string name, std::string endpoint, size_t used = 0,
+        bool is_cxl = false, std::string cxl_binding = {},
+        std::string host = {}, ClientSessionSharedPtr owner_session = nullptr,
+        AllocationCandidateKind kind = AllocationCandidateKind::NATIVE,
+        PlacementFabricMetadata fabric = {},
+        std::optional<SegmentLocality> locality = std::nullopt) {
         auto allocator = std::make_shared<TestBufferAllocator>(
             name, std::move(endpoint), kCapacity,
-            is_cxl ? DEFAULT_CXL_BASE : next_base_);
+            is_cxl ? DEFAULT_CXL_BASE : next_base_,
+            kind == AllocationCandidateKind::NOF ? "nvmeof" : "tcp");
         next_base_ += kCapacity + 4096;
         allocator->SetUsed(used);
+        allocator->SetLocality(std::move(locality));
         auto candidate = std::make_unique<TestAllocationCandidate>(
-            allocator, is_cxl, std::move(cxl_binding));
-        EXPECT_TRUE(index.AddCandidate(name, *candidate, host));
+            allocator, is_cxl, std::move(cxl_binding), std::move(owner_session),
+            kind);
+        EXPECT_TRUE(
+            index.AddCandidate(name, *candidate, host, std::move(fabric)));
         auto* result = allocator.get();
         allocators.push_back(std::move(allocator));
         candidates.push_back(std::move(candidate));
@@ -510,6 +520,182 @@ TEST(ReplicaAllocatorTest, HostOrderingWrapsAndDeduplicatesCatalogRecords) {
     ASSERT_TRUE(
         state.index.RemoveCandidate("a", *state.candidates[4], "host-d"));
     EXPECT_EQ(names("host-c"), (std::vector<std::string>{"c", "b"}));
+}
+
+TEST(ReplicaAllocatorTest,
+     SuspectedSessionGatingRecoversAndExcludesNonServingInDiagnostics) {
+    PlacementState state;
+    const auto t0 = ClientLivenessRecord::Clock::now();
+    auto s1 = std::make_shared<ClientLivenessRecord>(generate_uuid(), t0);
+    auto s2 = std::make_shared<ClientLivenessRecord>(generate_uuid(), t0);
+    state.Add("seg-1", "ep-1", 0, false, {}, "h1", s1);
+    state.Add("seg-2", "ep-2", 0, false, {}, "h2", s2);
+
+    // Transition s1 -> SUSPECTED: s1 must not receive new allocations.
+    ASSERT_EQ(s1->Evaluate(t0 + std::chrono::seconds(2),
+                           std::chrono::seconds(1), std::chrono::seconds(5)),
+              ClientLivenessTransition::BECAME_SUSPECTED);
+    EXPECT_FALSE(s1->IsServing());
+
+    auto access = state.Access();
+    ReplicaAllocator<RandomPlacementPolicy> allocator({});
+    PlacementDiagnostics diag;
+    auto two = allocator.Allocate(access, Request(2), &diag);
+    ASSERT_TRUE(two.has_value());
+    EXPECT_EQ(Endpoints(*two), (std::set<std::string>{"ep-2"}));
+    EXPECT_FALSE(diag.has_sufficient_active_entry_count);
+    EXPECT_TRUE(diag.has_serving_capacity_for_size);
+
+    // Transition s2 -> SUSPECTED too: no serving candidate exists.
+    ASSERT_EQ(s2->Evaluate(t0 + std::chrono::seconds(2),
+                           std::chrono::seconds(1), std::chrono::seconds(5)),
+              ClientLivenessTransition::BECAME_SUSPECTED);
+    auto none = allocator.Allocate(access, Request(1), &diag);
+    ASSERT_FALSE(none.has_value());
+    EXPECT_EQ(none.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_FALSE(diag.has_sufficient_active_entry_count);
+    EXPECT_FALSE(diag.has_serving_capacity_for_size);
+
+    // Recover s1 -> ACTIVE: s1 serves again immediately.
+    ASSERT_EQ(s1->Observe(t0 + std::chrono::seconds(3)),
+              ClientLivenessObservation::RECOVERED_ACTIVE);
+    auto recovered = allocator.Allocate(access, Request(1), &diag);
+    ASSERT_TRUE(recovered.has_value());
+    EXPECT_EQ(Endpoints(*recovered), (std::set<std::string>{"ep-1"}));
+    EXPECT_TRUE(diag.has_sufficient_active_entry_count);
+    EXPECT_TRUE(diag.has_serving_capacity_for_size);
+}
+
+TEST(ReplicaAllocatorTest, ThreeTierHcaAffinityOrdersLocalCandidates) {
+    PlacementState state;
+    state.Add("shared", "ep-miss", 0, false, {}, "h", nullptr,
+              AllocationCandidateKind::NATIVE, {},
+              SegmentLocality{0, {"mlx5_9"}});
+    state.Add("shared", "ep-unknown", 0, false, {}, "h", nullptr,
+              AllocationCandidateKind::NATIVE, {}, std::nullopt);
+    state.Add("shared", "ep-exact", 0, false, {}, "h", nullptr,
+              AllocationCandidateKind::NATIVE, {},
+              SegmentLocality{0, {"mlx5_0", "mlx5_1"}});
+
+    auto access = state.Access();
+    ReplicaAllocator<RandomPlacementPolicy> allocator({});
+    std::vector<std::string> exact_prefs{"mlx5_0", "mlx5_1"};
+    auto req = Request(1);
+    req.placement.preferred_segment_name = "shared";
+    req.placement.preferred_hca_names = exact_prefs;
+    auto exact = allocator.Allocate(access, req);
+    ASSERT_TRUE(exact.has_value());
+    EXPECT_EQ(ReplicaEndpoint(exact->front()), "ep-exact");
+
+    // Exhaust ep-exact to verify tier-1 unknown locality beats tier-2 mismatch.
+    state.allocators[2]->SetUsed(kCapacity);
+    auto unknown = allocator.Allocate(access, req);
+    ASSERT_TRUE(unknown.has_value());
+    EXPECT_EQ(ReplicaEndpoint(unknown->front()), "ep-unknown");
+
+    state.allocators[1]->SetUsed(kCapacity);
+    auto miss = allocator.Allocate(access, req);
+    ASSERT_TRUE(miss.has_value());
+    EXPECT_EQ(ReplicaEndpoint(miss->front()), "ep-miss");
+}
+
+TEST(ReplicaAllocatorTest, MnnvlPlacementOrdersFourTiersAndIsolatesDomains) {
+    PlacementState state;
+    auto add_mnnvl = [&](std::string name, std::string domain, std::string rack,
+                         std::string tray, int gpu) {
+        state.Add(
+            name, name, 0, false, {}, name, nullptr,
+            AllocationCandidateKind::NATIVE,
+            PlacementFabricMetadata{
+                true, PhysicalPlacement{std::move(domain), std::move(rack),
+                                        std::move(tray), gpu}});
+    };
+    add_mnnvl("tier0", "dom-a", "r1", "t1", 1);
+    add_mnnvl("tier1", "dom-a", "r1", "t2", 1);
+    add_mnnvl("tier2", "dom-a", "r2", "t9", 1);
+    add_mnnvl("tier3", "dom-a", "r3", "t9", 9);
+    add_mnnvl("other-dom", "dom-b", "r1", "t1", 1);
+
+    auto access = state.Access();
+    ReplicaAllocator<RandomPlacementPolicy> allocator({});
+    ReplicaAllocationRequest req = Request(4);
+    req.placement.fabric_domain = "dom-a";
+    req.placement.requester = PhysicalPlacement{"dom-a", "r1", "t1", 1};
+
+    auto res = allocator.Allocate(access, req);
+    ASSERT_TRUE(res.has_value());
+    ASSERT_EQ(res->size(), 4U);
+    EXPECT_EQ(ReplicaEndpoint((*res)[0]), "tier0");
+    EXPECT_EQ(ReplicaEndpoint((*res)[1]), "tier1");
+    EXPECT_EQ(ReplicaEndpoint((*res)[2]), "tier2");
+    EXPECT_EQ(ReplicaEndpoint((*res)[3]), "tier3");
+    EXPECT_FALSE(Endpoints(*res).contains("other-dom"));
+
+    // Cross-domain explicit preference is rejected with INVALID_PARAMS.
+    ReplicaAllocationRequest cross_domain = Request(1);
+    cross_domain.placement.fabric_domain = "dom-a";
+    cross_domain.placement.preferred_segment_name = "other-dom";
+    auto rejected = allocator.Allocate(access, cross_domain);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST(ReplicaAllocatorTest, ResolvePlacementRequestValidatesMnnvlConfig) {
+    ReplicateConfig empty;
+    auto empty_res = ResolvePlacementRequest(empty);
+    ASSERT_TRUE(empty_res.has_value());
+    EXPECT_TRUE(empty_res->fabric_domain.empty());
+    EXPECT_FALSE(empty_res->requester.has_value());
+
+    ReplicateConfig domain_only;
+    domain_only.fabric_domain = "dom-1";
+    auto dom_res = ResolvePlacementRequest(domain_only);
+    ASSERT_TRUE(dom_res.has_value());
+    EXPECT_EQ(dom_res->fabric_domain, "dom-1");
+    EXPECT_FALSE(dom_res->requester.has_value());
+
+    ReplicateConfig invalid_requester;
+    invalid_requester.requester_placement =
+        PhysicalPlacement{"dom-1", "r1", "t1", -1};
+    auto err = ResolvePlacementRequest(invalid_requester);
+    ASSERT_FALSE(err.has_value());
+    EXPECT_EQ(err.error(), ErrorCode::INVALID_PARAMS);
+
+    ReplicateConfig conflict;
+    conflict.fabric_domain = "dom-1";
+    conflict.requester_placement = PhysicalPlacement{"dom-2", "r1", "t1", 1};
+    auto mismatch = ResolvePlacementRequest(conflict);
+    ASSERT_FALSE(mismatch.has_value());
+    EXPECT_EQ(mismatch.error(), ErrorCode::INVALID_PARAMS);
+
+    ReplicateConfig derived;
+    derived.requester_placement = PhysicalPlacement{"dom-1", "r1", "t1", 1};
+    auto ok = ResolvePlacementRequest(derived);
+    ASSERT_TRUE(ok.has_value());
+    EXPECT_EQ(ok->fabric_domain, "dom-1");
+    ASSERT_TRUE(ok->requester.has_value());
+}
+
+TEST(ReplicaAllocatorTest, NoFCandidateKindRemainsIsolatedFromNative) {
+    PlacementState state;
+    state.Add("native-seg", "ep-native", 0, false, {}, "h");
+    state.Add("nof-seg", "ep-nof", 0, false, {}, "h", nullptr,
+              AllocationCandidateKind::NOF);
+
+    auto access = state.Access();
+    ReplicaAllocator<RandomPlacementPolicy> allocator({});
+
+    ReplicaAllocationRequest native_req = Request(2);
+    auto native_res = allocator.Allocate(access, native_req);
+    ASSERT_TRUE(native_res.has_value());
+    EXPECT_EQ(Endpoints(*native_res), (std::set<std::string>{"ep-native"}));
+
+    ReplicaAllocationRequest nof_req = Request(2);
+    nof_req.replicas.type = ReplicaType::NOF_SSD;
+    nof_req.replicas.candidate_kind = AllocationCandidateKind::NOF;
+    auto nof_res = allocator.Allocate(access, nof_req);
+    ASSERT_TRUE(nof_res.has_value());
+    EXPECT_EQ(Endpoints(*nof_res), (std::set<std::string>{"ep-nof"}));
 }
 
 }  // namespace mooncake::test

@@ -1,5 +1,7 @@
 #include "segment/pool_read_access.h"
 
+#include <algorithm>
+
 namespace mooncake {
 
 const RegionDriver* SegmentPool::ReadAccess::GetDriver(RegionKind kind) const {
@@ -39,6 +41,96 @@ ErrorCode SegmentPool::ReadAccess::QueryAllocationCandidates(
     return capacity == 0 ? ErrorCode::SEGMENT_NOT_FOUND : ErrorCode::OK;
 }
 
+ErrorCode SegmentPool::ReadAccess::QueryMemorySegmentUsage(
+    std::string_view name, size_t& used, size_t& capacity) const {
+    size_t total_used = 0;
+    size_t total_capacity = 0;
+    for (auto kind :
+         {AllocationCandidateKind::NATIVE, AllocationCandidateKind::CXL}) {
+        size_t kind_used = 0;
+        size_t kind_capacity = 0;
+        if (QueryAllocationCandidates(name, kind, kind_used, kind_capacity) ==
+            ErrorCode::OK) {
+            total_used += kind_used;
+            total_capacity += kind_capacity;
+        }
+    }
+    if (total_capacity == 0) {
+        return ErrorCode::SEGMENT_NOT_FOUND;
+    }
+    used = total_used;
+    capacity = total_capacity;
+    return ErrorCode::OK;
+}
+
+bool SegmentPool::ReadAccess::IsMemorySegmentAllocatable(
+    std::string_view name) const {
+    return segment_pool_.IsMemorySegmentAllocatableLocked(name);
+}
+
+bool SegmentPool::ReadAccess::ExistsMemorySegmentName(
+    std::string_view name) const {
+    return segment_pool_.ExistsMemorySegmentNameLocked(name);
+}
+
+bool SegmentPool::ReadAccess::HasAllocatedMemory(std::string_view name) const {
+    return segment_pool_.HasAllocatedMemoryLocked(name);
+}
+
+bool SegmentPool::ReadAccess::IsDrainSourceFenced(std::string_view name) const {
+    return segment_pool_.fenced_drain_sources_.contains(name);
+}
+
+bool SegmentPool::ReadAccess::CanCopyWithinFabric(
+    std::string_view source, std::string_view target) const {
+    const auto* src = catalog_.FindPreferredByName(source, /*nof=*/false);
+    const auto* tgt = catalog_.FindPreferredByName(target, /*nof=*/false);
+    return src && tgt &&
+           mooncake::CanCopyWithinFabric(src->segment, tgt->segment);
+}
+
+bool SegmentPool::ReadAccess::IsFabricEligible(std::string_view name,
+                                               std::string_view domain) const {
+    const auto* mounted = catalog_.FindPreferredByName(name, /*nof=*/false);
+    return mounted && mooncake::IsFabricEligible(mounted->segment, domain);
+}
+
+bool SegmentPool::ReadAccess::HasSegmentByEndpoint(std::string_view endpoint,
+                                                   bool nof) const {
+    return catalog_.FindByEndpoint(endpoint, nof) != nullptr;
+}
+
+std::vector<MountedNoFSegmentSnapshot>
+SegmentPool::ReadAccess::SnapshotNoFRegions() const {
+    std::vector<MountedNoFSegmentSnapshot> snapshots;
+    for (const auto& mounted : catalog_.Regions()) {
+        if (mounted.kind != RegionKind::NOF) {
+            continue;
+        }
+        snapshots.push_back(MountedNoFSegmentSnapshot{
+            .segment_id = mounted.segment.id,
+            .client_id = mounted.client_id,
+            .segment = ToNoFSegment(mounted.segment),
+            .status = mounted.status,
+        });
+    }
+    return snapshots;
+}
+
+tl::expected<std::vector<NoFSegmentOwnerInfo>, ErrorCode>
+SegmentPool::ReadAccess::GetNoFSegmentsByName(std::string_view name) const {
+    std::vector<NoFSegmentOwnerInfo> result;
+    for (const auto& mounted : catalog_.RegionsByName(name)) {
+        if (mounted.kind == RegionKind::NOF) {
+            result.emplace_back(mounted.segment.id, mounted.client_id);
+        }
+    }
+    if (result.empty()) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    }
+    return result;
+}
+
 bool SegmentPool::ReadAccess::IsInactive(
     const std::shared_ptr<BufferAllocatorBase>& allocator,
     std::string_view allocation_binding) const {
@@ -64,6 +156,7 @@ bool SegmentPool::ReadAccess::IsInactive(
 
 SegmentPool::ReadAccess::ReadAccess(AccessKey, const SegmentPool& segment_pool)
     : lock_(segment_pool.pool_mutex_),
+      segment_pool_(segment_pool),
       catalog_(segment_pool.catalog_),
       drivers_(segment_pool.region_drivers_),
       placement_(segment_pool.placement_index_) {}

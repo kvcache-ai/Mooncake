@@ -23,6 +23,9 @@ std::unique_ptr<RegionDriver> CreateTestDriver(RegionKind kind) {
     if (kind == RegionKind::CXL) {
         config.cxl = CxlRegionDriverConfig{"cxl-test", kRegionSize};
     }
+    if (kind == RegionKind::NOF) {
+        config.enable_nof = true;
+    }
     auto drivers = CreateRegionDrivers(config);
     if (!drivers) {
         return nullptr;
@@ -216,6 +219,54 @@ TEST(RegionDriverTest, InvalidCxlConfigIsReturnedExplicitly) {
     auto drivers = CreateRegionDrivers(config);
     ASSERT_FALSE(drivers.has_value());
     EXPECT_EQ(drivers.error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST(RegionDriverTest, NoFDriverSupportsZeroBaseAndProducesNoFDescriptors) {
+    auto driver = CreateTestDriver(RegionKind::NOF);
+    ASSERT_NE(driver, nullptr);
+    EXPECT_EQ(driver->GetSharedAllocator(), nullptr);
+
+    RegionResourceSpec spec{generate_uuid(), "nof-region",   0,
+                            kRegionSize,     "nvmeof://ns0", "nvmeof"};
+    auto prepared = driver->PrepareOpen(spec, {});
+    ASSERT_TRUE(prepared.has_value());
+    EXPECT_EQ(prepared->resource().candidate->Kind(),
+              AllocationCandidateKind::NOF);
+    prepared->Commit();
+
+    auto* resource = driver->GetResource(spec.id);
+    ASSERT_NE(resource, nullptr);
+    EXPECT_TRUE(resource->active);
+    auto buffer = resource->candidate->Allocate(4096);
+    ASSERT_NE(buffer, nullptr);
+    EXPECT_TRUE(buffer->isAllocatorValid());
+    EXPECT_TRUE(buffer->isAvailable());
+    const auto descriptor = buffer->get_descriptor();
+    EXPECT_EQ(descriptor.protocol_, "nvmeof");
+    EXPECT_EQ(descriptor.transport_endpoint_, spec.transport_endpoint);
+
+    RegionResourceSpec invalid_spec{generate_uuid(), "",      0, kRegionSize,
+                                    "nvmeof://ns1",  "nvmeof"};
+    auto invalid = driver->PrepareOpen(invalid_spec, {});
+    EXPECT_FALSE(invalid.has_value());
+    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+
+    auto restore = driver->PrepareOpen(spec, {{{0, 4096}}});
+    EXPECT_FALSE(restore.has_value());
+    EXPECT_EQ(restore.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+
+    ASSERT_TRUE(driver->Erase(spec.id));
+    EXPECT_FALSE(buffer->isAllocatorValid());
+    EXPECT_FALSE(buffer->isAvailable());
+}
+
+TEST(RegionDriverTest, CxlDriverProvidesSharedAllocator) {
+    auto host_driver = CreateTestDriver(RegionKind::HOST_MEMORY);
+    auto cxl_driver = CreateTestDriver(RegionKind::CXL);
+    ASSERT_NE(host_driver, nullptr);
+    ASSERT_NE(cxl_driver, nullptr);
+    EXPECT_EQ(host_driver->GetSharedAllocator(), nullptr);
+    EXPECT_NE(cxl_driver->GetSharedAllocator(), nullptr);
 }
 
 }  // namespace

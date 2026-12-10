@@ -60,9 +60,9 @@ static constexpr size_t kAllocatorUnknownFreeSpace =
     std::numeric_limits<size_t>::max();
 
 // Forward declarations
+class AllocationCandidate;
 class BufferAllocatorBase;
 class Replica;
-class SegmentAllocatorRegistration;
 namespace test {
 struct AllocatedBufferTestPeer;
 }  // namespace test
@@ -71,7 +71,7 @@ struct AllocatedBufferTestPeer;
 // Copies retain the current generation, not future session replacements.
 // This is the state a buffer carries: which incarnation it belongs to and
 // whether that incarnation is still alive. Whether the segment currently
-// accepts new allocations belongs to SegmentAllocatorRegistration instead.
+// accepts new allocations belongs to AllocationCandidate / PlacementIndex.
 // Default construction yields an unbound lifetime with no heap allocation for
 // standalone buffers whose validity follows their allocator alone.
 class SegmentLifetime {
@@ -92,7 +92,7 @@ class SegmentLifetime {
 
    private:
     friend class AllocatedBuffer;
-    friend class SegmentAllocatorRegistration;
+    friend class AllocationCandidate;
     struct State;
     [[nodiscard]] const ClientSessionSharedPtr& getClientSession()
         const noexcept;
@@ -221,7 +221,7 @@ class AllocatedBuffer {
         std::nullopt};
 
     friend class Replica;
-    friend class SegmentAllocatorRegistration;
+    friend class AllocationCandidate;
     friend struct test::AllocatedBufferTestPeer;
 };
 

@@ -66,14 +66,15 @@ class SegmentPool::WriteAccess::RegionMountTxn final {
 class SegmentPool::WriteAccess::RegionUnmountTxn final {
    public:
     RegionUnmountTxn(RegionUnmountTxn&& other) noexcept;
-    RegionUnmountTxn& operator=(RegionUnmountTxn&&) = delete;
+    RegionUnmountTxn& operator=(RegionUnmountTxn&& other) noexcept;
     RegionUnmountTxn(const RegionUnmountTxn&) = delete;
     RegionUnmountTxn& operator=(const RegionUnmountTxn&) = delete;
 
     // Requires write access to the originating Pool; it may be reacquired
     // after metadata cleanup. Each call consumes the transaction, including
     // on failure; the moved-from transaction cannot be used again.
-    ErrorCode Commit(SegmentPool::WriteAccess& access) &&;
+    ErrorCode Commit(SegmentPool::WriteAccess& access,
+                     bool retain_name_registration = false) &&;
     ErrorCode Rollback(SegmentPool::WriteAccess& access) &&;
 
     const Segment& segment() const noexcept { return segment_; }

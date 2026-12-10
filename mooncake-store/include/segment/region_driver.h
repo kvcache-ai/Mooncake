@@ -19,11 +19,19 @@ namespace mooncake {
 struct RegionResource final {
     explicit RegionResource(
         std::unique_ptr<AllocationCandidate> allocation_candidate);
+    ~RegionResource();
+
+    RegionResource(const RegionResource&) = delete;
+    RegionResource& operator=(const RegionResource&) = delete;
 
     // Resource inspection is separate from the placement-only candidate API.
     const std::shared_ptr<BufferAllocatorBase>& allocator() const noexcept {
         return candidate->allocator_handle();
     }
+
+    void InvalidateLifetime() noexcept;
+    void ReArmLifetime(ClientSessionSharedPtr session);
+    void ReplaceClientSession(ClientSessionSharedPtr session);
 
     std::unique_ptr<AllocationCandidate> candidate;
     bool active{false};
@@ -44,6 +52,10 @@ class RegionDriver {
     virtual tl::expected<PreparedRegionResource, ErrorCode> PrepareAdopt(
         const RegionResourceSpec& spec,
         std::shared_ptr<BufferAllocatorBase> allocator) = 0;
+
+    virtual std::shared_ptr<BufferAllocatorBase> GetSharedAllocator() const {
+        return nullptr;
+    }
 
     RegionResource* GetResource(const UUID& id);
     const RegionResource* GetResource(const UUID& id) const;
@@ -116,6 +128,7 @@ struct CxlRegionDriverConfig {
 struct RegionDriverConfig {
     BufferAllocatorType memory_allocator{BufferAllocatorType::CACHELIB};
     std::optional<CxlRegionDriverConfig> cxl;
+    bool enable_nof{false};
 };
 
 tl::expected<RegionDriverRegistry, ErrorCode> CreateRegionDrivers(

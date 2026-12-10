@@ -9,8 +9,6 @@ const MountedRegion* RegionCatalog::Find(const UUID& segment_id) const {
 
 ErrorCode RegionCatalog::Register(const MountedRegion& mounted) {
     if (Find(mounted.segment.id)) return ErrorCode::SEGMENT_ALREADY_EXISTS;
-    auto owner = FindOwnerClientId(mounted.segment.name);
-    if (owner && *owner != mounted.client_id) return ErrorCode::INVALID_PARAMS;
     auto record = mounted;
     record.generation = ++next_generation_;
     records_.insert(std::move(record));
@@ -31,14 +29,57 @@ bool RegionCatalog::SetStatus(const UUID& segment_id, SegmentStatus status) {
     });
 }
 
+bool RegionCatalog::SetLocality(
+    const UUID& segment_id, const std::optional<SegmentLocality>& locality) {
+    auto it = records_.find(segment_id);
+    if (it == records_.end()) return false;
+    return records_.modify(
+        it, [&locality](MountedRegion& r) { r.segment.locality = locality; });
+}
+
+bool RegionCatalog::SetOwnerSession(const UUID& segment_id,
+                                    ClientSessionSharedPtr session) {
+    auto it = records_.find(segment_id);
+    if (it == records_.end()) return false;
+    return records_.modify(it, [&session](MountedRegion& r) noexcept {
+        r.owner_session = std::move(session);
+    });
+}
+
 void RegionCatalog::Clear() { records_.clear(); }
 
-std::optional<UUID> RegionCatalog::FindOwnerClientId(
-    std::string_view name) const {
-    const auto& names = records_.get<1>();
-    auto it = names.find(name);
-    return it == names.end() ? std::nullopt
-                             : std::optional<UUID>(it->client_id);
+const MountedRegion* RegionCatalog::FindPreferredByName(std::string_view name,
+                                                        bool nof) const {
+    const MountedRegion* fallback = nullptr;
+    for (const auto& mounted : RegionsByName(name)) {
+        if ((mounted.kind == RegionKind::NOF) != nof) {
+            continue;
+        }
+        if (mounted.status == SegmentStatus::OK) {
+            return &mounted;
+        }
+        if (!fallback) {
+            fallback = &mounted;
+        }
+    }
+    return fallback;
+}
+
+std::optional<UUID> RegionCatalog::FindOwnerClientId(std::string_view name,
+                                                     bool nof) const {
+    const auto* mounted = FindPreferredByName(name, nof);
+    return mounted ? std::optional<UUID>(mounted->client_id) : std::nullopt;
+}
+
+const MountedRegion* RegionCatalog::FindByEndpoint(std::string_view endpoint,
+                                                   bool nof) const {
+    for (const auto& mounted : records_) {
+        if ((mounted.kind == RegionKind::NOF) == nof &&
+            mounted.segment.te_endpoint == endpoint) {
+            return &mounted;
+        }
+    }
+    return nullptr;
 }
 
 }  // namespace mooncake

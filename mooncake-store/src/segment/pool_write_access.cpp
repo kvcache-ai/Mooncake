@@ -1,10 +1,14 @@
 #include "segment/pool_write_access.h"
 
 #include <algorithm>
+#include <utility>
+#include <vector>
+
 #include "master_metric_manager.h"
 #include "segment/pool.h"
 
 namespace mooncake {
+
 SegmentPool::WriteAccess::WriteAccess(AccessKey, SegmentPool& segment_pool)
     : segment_pool_(segment_pool),
       lock_(segment_pool.pool_mutex_),
@@ -37,6 +41,7 @@ RegionUnmountTxn::RegionUnmountTxn(TransactionKey,
     : segment_(mounted.segment),
       client_id_(mounted.client_id),
       previous_status_(mounted.status) {
+    resource.InvalidateLifetime();
     const auto result =
         access.TransitionRegion(mounted, resource, SegmentStatus::UNMOUNTING);
     DCHECK(result == ErrorCode::OK);
@@ -50,14 +55,28 @@ RegionUnmountTxn::RegionUnmountTxn(RegionUnmountTxn&& other) noexcept
       generation_(other.generation_),
       finished_(std::exchange(other.finished_, true)) {}
 
-ErrorCode RegionUnmountTxn::Commit(SegmentPool::WriteAccess& access) && {
+RegionUnmountTxn& RegionUnmountTxn::operator=(
+    RegionUnmountTxn&& other) noexcept {
+    if (this != &other) {
+        segment_ = std::move(other.segment_);
+        client_id_ = other.client_id_;
+        previous_status_ = other.previous_status_;
+        generation_ = other.generation_;
+        finished_ = std::exchange(other.finished_, true);
+    }
+    return *this;
+}
+
+ErrorCode RegionUnmountTxn::Commit(SegmentPool::WriteAccess& access,
+                                   bool retain_name_registration) && {
     auto transaction = std::move(*this);
     if (transaction.finished_) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
     auto result = access.EraseUnmountedRegion(
         transaction.segment_.id, transaction.client_id_,
-        SegmentStatus::UNMOUNTING, transaction.generation_);
+        SegmentStatus::UNMOUNTING, transaction.generation_,
+        retain_name_registration);
     if (result == ErrorCode::OK) {
         transaction.finished_ = true;
     }
@@ -96,6 +115,7 @@ ErrorCode SegmentPool::WriteAccess::RestoreUnmountedRegion(
                    << ", driver_present=" << (driver != nullptr);
         return ErrorCode::INTERNAL_ERROR;
     }
+    resource->ReArmLifetime(mounted->owner_session);
     return TransitionRegion(*mounted, *resource, previous_status);
 }
 
@@ -147,12 +167,13 @@ ErrorCode RegionGracefulUnmountTxn::Finalize(
     }
     return access.EraseUnmountedRegion(
         transaction.segment_id_, transaction.client_id_,
-        SegmentStatus::GRACEFULLY_UNMOUNTING, transaction.generation_);
+        SegmentStatus::GRACEFULLY_UNMOUNTING, transaction.generation_, false);
 }
 
 ErrorCode SegmentPool::WriteAccess::EraseUnmountedRegion(
     const UUID& segment_id, const UUID& client_id,
-    SegmentStatus expected_status, uint64_t generation) {
+    SegmentStatus expected_status, uint64_t generation,
+    bool retain_name_registration) {
     auto mounted = catalog_.Find(segment_id);
     if (mounted == nullptr) {
         return ErrorCode::SEGMENT_NOT_FOUND;
@@ -178,28 +199,118 @@ ErrorCode SegmentPool::WriteAccess::EraseUnmountedRegion(
         segment_pool_.capacity_accounted_region_ids_.erase(segment_id) != 0;
     const bool removed = catalog_.Erase(segment_id);
     DCHECK(removed);
+    if (record.kind == RegionKind::NOF) {
+        segment_pool_.nof_region_count_.fetch_sub(1, std::memory_order_release);
+    }
+    if (retain_name_registration && IsMemoryRegionKind(record.kind)) {
+        segment_pool_.retained_unmounted_names_[record.segment.name].insert(
+            segment_id);
+    }
     if (capacity_accounted) {
-        MasterMetricManager::instance().dec_total_mem_capacity(
-            record.segment.name, record.segment.size);
-        if (catalog_.RegionIds(record.segment.name).empty()) {
-            MasterMetricManager::instance().remove_segment_metrics(
-                record.segment.name);
+        auto& metrics = MasterMetricManager::instance();
+        if (record.kind == RegionKind::NOF) {
+            metrics.dec_total_nof_capacity(record.segment.name,
+                                           record.segment.size);
+            if (catalog_.FindPreferredByName(record.segment.name,
+                                             /*nof=*/true) == nullptr) {
+                metrics.remove_nof_segment_metrics(record.segment.name);
+            }
+        } else if (record.kind == RegionKind::HOST_MEMORY) {
+            metrics.dec_total_mem_capacity(record.segment.name,
+                                           record.segment.size);
+            if (catalog_.FindPreferredByName(record.segment.name,
+                                             /*nof=*/false) == nullptr) {
+                metrics.remove_segment_metrics(record.segment.name);
+            }
         }
     }
     return ErrorCode::OK;
+}
+
+void SegmentPool::WriteAccess::ReleaseUnmountedSegmentName(
+    const UUID& segment_id, std::string_view segment_name) {
+    auto it = segment_pool_.retained_unmounted_names_.find(segment_name);
+    if (it == segment_pool_.retained_unmounted_names_.end()) {
+        return;
+    }
+    it->second.erase(segment_id);
+    if (it->second.empty()) {
+        segment_pool_.retained_unmounted_names_.erase(it);
+    }
+}
+
+void SegmentPool::WriteAccess::BindClientSession(
+    const ClientSessionSharedPtr& owner_session) {
+    CHECK(owner_session);
+    std::vector<UUID> region_ids;
+    for (const auto& mounted :
+         catalog_.ClientRegions(owner_session->ClientId())) {
+        if (IsMemoryRegionKind(mounted.kind) &&
+            mounted.owner_session != owner_session) {
+            region_ids.push_back(mounted.segment.id);
+        }
+    }
+    for (const auto& id : region_ids) {
+        const auto* mounted = catalog_.Find(id);
+        if (!mounted) {
+            continue;
+        }
+        if (auto* resource = segment_pool_.GetResource(*mounted)) {
+            resource->ReplaceClientSession(owner_session);
+        }
+        (void)catalog_.SetOwnerSession(id, owner_session);
+    }
+}
+
+void SegmentPool::WriteAccess::BindBufferToSegment(const UUID& segment_id,
+                                                   AllocatedBuffer& buffer) {
+    const auto* mounted = catalog_.Find(segment_id);
+    CHECK(mounted != nullptr);
+    auto* resource = segment_pool_.GetResource(*mounted);
+    CHECK(resource != nullptr && resource->candidate != nullptr);
+    resource->candidate->BindBuffer(buffer);
 }
 
 const RegionCatalog& SegmentPool::WriteAccess::Catalog() const {
     return catalog_;
 }
 
+std::shared_ptr<BufferAllocatorBase> SegmentPool::WriteAccess::GetAllocator(
+    const UUID& region_id) const {
+    const auto* mounted = catalog_.Find(region_id);
+    if (!mounted) {
+        return nullptr;
+    }
+    const auto* resource = segment_pool_.GetResource(*mounted);
+    return resource ? resource->allocator() : nullptr;
+}
+
+bool SegmentPool::WriteAccess::ExistsMemorySegmentName(
+    std::string_view name) const {
+    return segment_pool_.ExistsMemorySegmentNameLocked(name);
+}
+
+bool SegmentPool::WriteAccess::IsMemorySegmentAllocatable(
+    std::string_view name) const {
+    return segment_pool_.IsMemorySegmentAllocatableLocked(name);
+}
+
+bool SegmentPool::WriteAccess::HasAllocatedMemory(std::string_view name) const {
+    return segment_pool_.HasAllocatedMemoryLocked(name);
+}
+
 ErrorCode SegmentPool::WriteAccess::SetSegmentStatusByName(
     std::string_view segment_name, SegmentStatus status) {
-    const auto regions = catalog_.RegionIds(segment_name);
-    if (regions.empty()) {
+    std::vector<UUID> region_ids;
+    for (const auto& mounted : catalog_.RegionsByName(segment_name)) {
+        if (IsMemoryRegionKind(mounted.kind)) {
+            region_ids.push_back(mounted.segment.id);
+        }
+    }
+    if (region_ids.empty()) {
         return ErrorCode::SEGMENT_NOT_FOUND;
     }
-    for (const auto& id : regions) {
+    for (const auto& id : region_ids) {
         auto mounted = catalog_.Find(id);
         if (mounted == nullptr || !segment_pool_.GetDriver(mounted->kind) ||
             !segment_pool_.GetResource(*mounted)) {
@@ -210,13 +321,53 @@ ErrorCode SegmentPool::WriteAccess::SetSegmentStatusByName(
         }
     }
 
-    for (const auto& id : regions) {
+    for (const auto& id : region_ids) {
         const auto& mounted = *catalog_.Find(id);
         auto& resource = *segment_pool_.GetResource(mounted);
         const auto result = TransitionRegion(mounted, resource, status);
         if (result != ErrorCode::OK) return result;
     }
     return ErrorCode::OK;
+}
+
+bool SegmentPool::WriteAccess::IsDrainSourceFenced(
+    std::string_view segment_name) const {
+    return segment_pool_.fenced_drain_sources_.contains(segment_name);
+}
+
+void SegmentPool::WriteAccess::FenceDrainSource(std::string_view segment_name) {
+    segment_pool_.fenced_drain_sources_.emplace(segment_name);
+    SetDrainSourceStatus(segment_name, SegmentStatus::DRAINING);
+}
+
+void SegmentPool::WriteAccess::ReleaseDrainSourceFence(
+    std::string_view segment_name) {
+    auto it = segment_pool_.fenced_drain_sources_.find(segment_name);
+    if (it != segment_pool_.fenced_drain_sources_.end()) {
+        segment_pool_.fenced_drain_sources_.erase(it);
+    }
+}
+
+void SegmentPool::WriteAccess::SetDrainSourceStatus(
+    std::string_view segment_name, SegmentStatus status) {
+    std::vector<UUID> region_ids;
+    for (const auto& mounted : catalog_.RegionsByName(segment_name)) {
+        if (IsMemoryRegionKind(mounted.kind)) {
+            region_ids.push_back(mounted.segment.id);
+        }
+    }
+    for (const auto& id : region_ids) {
+        const auto* mounted = catalog_.Find(id);
+        if (!mounted || mounted->status == SegmentStatus::UNMOUNTING ||
+            mounted->status == SegmentStatus::GRACEFULLY_UNMOUNTING ||
+            (status == SegmentStatus::DRAINING &&
+             mounted->status == SegmentStatus::DRAINED)) {
+            continue;
+        }
+        if (auto* resource = segment_pool_.GetResource(*mounted)) {
+            (void)TransitionRegion(*mounted, *resource, status);
+        }
+    }
 }
 
 ErrorCode SegmentPool::WriteAccess::TransitionRegion(
@@ -230,7 +381,9 @@ ErrorCode SegmentPool::WriteAccess::TransitionRegion(
             return ErrorCode::INTERNAL_ERROR;
         }
         (void)segment_pool_.placement_index_.AddCandidate(
-            mounted.segment.name, *resource.candidate, mounted.segment.host_id);
+            mounted.segment.name, *resource.candidate, mounted.segment.host_id,
+            PlacementFabricMetadata{mounted.segment.protocol == "mnnvl",
+                                    mounted.segment.physical_placement});
     } else {
         (void)segment_pool_.placement_index_.RemoveCandidate(
             mounted.segment.name, *resource.candidate, mounted.segment.host_id);
@@ -250,9 +403,12 @@ void SegmentPool::WriteAccess::Clear() noexcept {
             (void)driver->Erase(mounted.segment.id);
         }
     }
-    segment_pool_.ReleaseCapacityMetrics();
+    segment_pool_.ReleaseCapacityMetricsLocked();
     segment_pool_.placement_index_.Clear();
     catalog_.Clear();
+    segment_pool_.fenced_drain_sources_.clear();
+    segment_pool_.retained_unmounted_names_.clear();
+    segment_pool_.nof_region_count_.store(0, std::memory_order_release);
 }
 
 }  // namespace mooncake

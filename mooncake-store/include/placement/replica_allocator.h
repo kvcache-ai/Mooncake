@@ -35,12 +35,16 @@ struct ReplicaRequirements final {
     size_t size{0};
     size_t count{1};
     ReplicaType type{ReplicaType::MEMORY};
+    AllocationCandidateKind candidate_kind{AllocationCandidateKind::NATIVE};
 };
 
 struct PlacementConstraints final {
     std::string_view preferred_segment_name;
     std::span<const std::string> preferred_segment_names;
     std::span<const std::string> excluded_segment_names;
+    std::span<const std::string> preferred_hca_names;
+    std::string_view fabric_domain;
+    std::optional<PhysicalPlacement> requester;
 };
 
 struct HostAffinity final {
@@ -56,7 +60,16 @@ struct ReplicaAllocationRequest final {
 
 struct PlacementDiagnostics final {
     bool has_sufficient_active_entry_count{false};
+    bool has_serving_capacity_for_size{false};
 };
+
+struct ResolvedPlacement final {
+    std::string fabric_domain;
+    std::optional<PhysicalPlacement> requester;
+};
+
+tl::expected<ResolvedPlacement, ErrorCode> ResolvePlacementRequest(
+    const ReplicateConfig& config);
 
 struct RandomPlacementPolicy final {};
 struct FreeRatioFirstPlacementPolicy final {};
@@ -99,7 +112,8 @@ class ReplicaAllocator final {
     tl::expected<Replica, ErrorCode> AllocateFrom(
         ScopedPlacementReadAccess& placement, size_t size,
         std::string_view segment_name,
-        ReplicaType replica_type = ReplicaType::MEMORY) const;
+        ReplicaType replica_type = ReplicaType::MEMORY,
+        std::span<const std::string> preferred_hca_names = {}) const;
 
     static constexpr bool UsesHostAffinity() noexcept {
         return std::same_as<Policy, LocalFirstPlacementPolicy>;
@@ -117,6 +131,11 @@ extern template class ReplicaAllocator<PreferredOnlyPlacementPolicy>;
 
 inline RandomPlacementPolicy MakeNoFPlacementPolicy(
     const SsdFreeRatioFirstPlacementPolicy&) {
+    return {};
+}
+
+inline RandomPlacementPolicy MakeNoFPlacementPolicy(
+    const PreferredOnlyPlacementPolicy&) {
     return {};
 }
 

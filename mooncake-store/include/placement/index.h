@@ -23,6 +23,43 @@
 
 namespace mooncake {
 
+struct PlacementFabricMetadata final {
+    bool is_mnnvl{false};
+    std::optional<PhysicalPlacement> physical_placement;
+};
+
+inline bool IsFabricEligible(const PlacementFabricMetadata& fabric,
+                             std::string_view domain) noexcept {
+    return domain.empty()
+               ? !fabric.is_mnnvl
+               : fabric.is_mnnvl && fabric.physical_placement &&
+                     fabric.physical_placement->Valid() &&
+                     fabric.physical_placement->fabric_domain == domain;
+}
+
+inline bool IsFabricEligible(const Segment& segment,
+                             std::string_view domain) noexcept {
+    const bool mnnvl = segment.protocol == "mnnvl";
+    return domain.empty()
+               ? !mnnvl
+               : mnnvl && segment.physical_placement &&
+                     segment.physical_placement->Valid() &&
+                     segment.physical_placement->fabric_domain == domain;
+}
+
+inline bool CanCopyWithinFabric(const Segment& source,
+                                const Segment& target) noexcept {
+    const bool source_mnnvl = source.protocol == "mnnvl";
+    const bool target_mnnvl = target.protocol == "mnnvl";
+    if (!source_mnnvl || !target_mnnvl) {
+        return !source_mnnvl && !target_mnnvl;
+    }
+    return source.physical_placement && source.physical_placement->Valid() &&
+           target.physical_placement && target.physical_placement->Valid() &&
+           source.physical_placement->fabric_domain ==
+               target.physical_placement->fabric_domain;
+}
+
 class PlacementIndex final {
    public:
     // One (segment_name, kind) entry. Candidates are interchangeable for one
@@ -31,6 +68,7 @@ class PlacementIndex final {
         std::string segment_name;
         const AllocationCandidateKind kind;
         boost::container::flat_set<const AllocationCandidate*> candidates;
+        PlacementFabricMetadata fabric;
     };
 
     PlacementIndex() = default;
@@ -42,7 +80,8 @@ class PlacementIndex final {
     // A candidate keeps the same segment name and host identity until removed.
     bool AddCandidate(std::string_view segment_name,
                       const AllocationCandidate& candidate,
-                      std::string_view host_id);
+                      std::string_view host_id,
+                      PlacementFabricMetadata fabric = {});
     bool RemoveCandidate(std::string_view segment_name,
                          const AllocationCandidate& candidate,
                          std::string_view host_id);

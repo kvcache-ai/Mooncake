@@ -1,5 +1,5 @@
-#include "segment/catalog.h"
 #include "placement/index.h"
+#include "segment/catalog.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -41,7 +41,8 @@ void PlacementIndex::EntryMap::Clear() {
 
 bool PlacementIndex::AddCandidate(std::string_view segment_name,
                                   const AllocationCandidate& candidate,
-                                  std::string_view host_id) {
+                                  std::string_view host_id,
+                                  PlacementFabricMetadata fabric) {
     if (segment_name.empty()) {
         return false;
     }
@@ -58,8 +59,10 @@ bool PlacementIndex::AddCandidate(std::string_view segment_name,
         return true;
     }
 
-    auto entry = std::make_unique<Entry>(
-        Entry{std::string(segment_name), candidate.Kind(), {&candidate}});
+    auto entry = std::make_unique<Entry>(Entry{std::string(segment_name),
+                                               candidate.Kind(),
+                                               {&candidate},
+                                               std::move(fabric)});
     entries.Insert(std::move(entry));
     AddHostMember(host_id, segment_name);
     return true;

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 
+#include "client_liveness.h"
 #include "types.h"
 
 namespace mooncake {
@@ -11,7 +12,12 @@ namespace mooncake {
 enum class RegionKind {
     HOST_MEMORY = 0,
     CXL,
+    NOF,
 };
+
+constexpr bool IsMemoryRegionKind(RegionKind kind) noexcept {
+    return kind != RegionKind::NOF;
+}
 
 struct RegionResourceSpec {
     UUID id{0, 0};
@@ -20,6 +26,28 @@ struct RegionResourceSpec {
     size_t size{0};
     std::string transport_endpoint;
     std::string transport_protocol;
+    ClientSessionSharedPtr owner_session;
 };
+
+inline Segment MakeNoFRegionSegment(const NoFSegment& nof) {
+    Segment segment;
+    segment.id = nof.id;
+    segment.name = nof.name;
+    segment.base = nof.base;
+    segment.size = nof.size;
+    segment.te_endpoint = nof.te_endpoint;
+    segment.protocol = "nvmeof";
+    return segment;
+}
+
+inline NoFSegment ToNoFSegment(const Segment& segment) {
+    NoFSegment nof;
+    nof.id = segment.id;
+    nof.name = segment.name;
+    nof.base = segment.base;
+    nof.size = segment.size;
+    nof.te_endpoint = segment.te_endpoint;
+    return nof;
+}
 
 }  // namespace mooncake

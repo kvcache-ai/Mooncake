@@ -2,7 +2,11 @@
 #include "common/shrink_buckets.h"
 #include "config/replica_selection_config.h"
 #include "master_service/master_service_test_peer.h"
+#include "placement/replica_allocator.h"
 #include "rpc_service.h"
+#include "segment/pool.h"
+#include "segment/pool_read_access.h"
+#include "segment/pool_write_access.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
 #include "weight_store_backend.h"
@@ -874,10 +878,10 @@ TEST(MasterFabricPlacementTest, PutUpsertCopyMoveRespectFabricBoundary) {
                                   ReplicaType::MEMORY));
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
         ASSERT_EQ(access.SetSegmentStatusByName("a", SegmentStatus::DRAINING),
                   ErrorCode::OK);
-        EXPECT_FALSE(access.IsSegmentAllocatable("a"));
+        EXPECT_FALSE(access.IsMemorySegmentAllocatable("a"));
     }
     auto copy = service.CopyStart(client_id, "fabric-key", TenantId::Default(),
                                   "a", {"b"});
@@ -2537,19 +2541,27 @@ TEST_F(MasterServiceTest, MasterConfigParsesLocalFirstStrategy) {
 }
 
 namespace {
-class PreferredSequenceRecorder final : public RandomAllocationStrategy {
-   public:
-    tl::expected<std::vector<Replica>, ErrorCode> Allocate(
-        const AllocatorManager& manager, size_t length, size_t replicas,
-        const std::vector<std::string>& preferred,
-        const std::set<std::string>& excluded, ReplicaType type) override {
-        names = preferred;
-        return RandomAllocationStrategy::Allocate(manager, length, replicas,
-                                                  preferred, excluded, type);
-    }
+std::vector<std::string> CollectHostOrderedNames(
+    const MasterService& service, std::string_view writer_host_id,
+    std::string_view key) {
+    std::vector<std::string> visited;
+    auto access =
+        MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
+    access.Placement().VisitHostOrderedSegmentNames(
+        writer_host_id, key, [&](std::string_view name) {
+            visited.emplace_back(name);
+            return false;
+        });
+    return visited;
+}
 
-    std::vector<std::string> names;
-};
+std::string AllocatedEndpoint(
+    const std::vector<Replica::Descriptor>& replicas) {
+    if (replicas.empty()) return {};
+    return replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.transport_endpoint_;
+}
 }  // namespace
 
 TEST_F(MasterServiceTest,
@@ -2562,8 +2574,6 @@ TEST_F(MasterServiceTest,
             use_hint ? AllocationStrategyType::RANDOM
                      : AllocationStrategyType::LOCAL_FIRST;
         MasterService service(config);
-        auto recorder = std::make_shared<PreferredSequenceRecorder>();
-        MasterServiceTestPeer::AllocationStrategy(service) = recorder;
         const UUID owner{1, 1};
         size_t index = 0;
         for (const auto& [name, host] :
@@ -2577,36 +2587,64 @@ TEST_F(MasterServiceTest,
             segment.host_id = host;
             ASSERT_TRUE(service.MountSegment(segment, owner));
         }
+
+        // Explicit preferences are honored before host affinity: C beats A
+        // and B even though host-b owns B locally.
         ReplicateConfig incoming;
         incoming.host_id = "host-b";
         incoming.prefer_alloc_in_same_node = use_hint;
         incoming.preferred_segments = {"", "C", "C", "A", ""};
-        ASSERT_TRUE(service.PutStart(owner, "array", TenantId::Default(), 4096,
-                                     incoming));
-        EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "A", "B"}));
-        ASSERT_TRUE(service.PutRevoke(owner, "array", TenantId::Default(),
+        auto put_c = service.PutStart(owner, "array-c", TenantId::Default(),
+                                      4096, incoming);
+        ASSERT_TRUE(put_c);
+        EXPECT_EQ(AllocatedEndpoint(*put_c), "C");
+        ASSERT_TRUE(service.PutRevoke(owner, "array-c", TenantId::Default(),
                                       ReplicaType::MEMORY));
 
-        // The singular preference takes precedence over the array, and its
-        // remote host stays ahead of the automatically preferred local host.
+        // Draining C falls through to the second explicit preference A.
+        {
+            auto access = MasterServiceTestPeer::GetSegmentPool(service)
+                              .AcquireWriteAccess();
+            ASSERT_EQ(
+                access.SetSegmentStatusByName("C", SegmentStatus::DRAINING),
+                ErrorCode::OK);
+        }
+        auto put_a = service.PutStart(owner, "array-a", TenantId::Default(),
+                                      4096, incoming);
+        ASSERT_TRUE(put_a);
+        EXPECT_EQ(AllocatedEndpoint(*put_a), "A");
+        ASSERT_TRUE(service.PutRevoke(owner, "array-a", TenantId::Default(),
+                                      ReplicaType::MEMORY));
+        {
+            auto access = MasterServiceTestPeer::GetSegmentPool(service)
+                              .AcquireWriteAccess();
+            ASSERT_EQ(access.SetSegmentStatusByName("C", SegmentStatus::OK),
+                      ErrorCode::OK);
+        }
+
+        // The singular preference takes precedence and falls back to local B
+        // before C when C is full/draining.
         incoming.preferred_segment = "C";
-        ASSERT_TRUE(service.PutStart(owner, "single", TenantId::Default(), 4096,
-                                     incoming));
-        EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "B", "A"}));
+        auto single = service.PutStart(owner, "single", TenantId::Default(),
+                                       4096, incoming);
+        ASSERT_TRUE(single);
+        EXPECT_EQ(AllocatedEndpoint(*single), "C");
         ASSERT_TRUE(service.PutRevoke(owner, "single", TenantId::Default(),
                                       ReplicaType::MEMORY));
 
         incoming.preferred_segment.clear();
         incoming.preferred_segments.clear();
         const std::string key = "cross-host-duplicate";
-        ASSERT_TRUE(
-            service.PutStart(owner, key, TenantId::Default(), 4096, incoming));
         // host-b comes first, then host-c's rotated A/C, then host-a's A.
-        // The final A must not be appended again.
+        // The final A must not be visited again.
         const bool c_first = std::hash<std::string>{}(key) % 2 != 0;
-        EXPECT_EQ(recorder->names,
+        EXPECT_EQ(CollectHostOrderedNames(service, "host-b", key),
                   (c_first ? std::vector<std::string>{"B", "C", "A"}
                            : std::vector<std::string>{"B", "A", "C"}));
+        auto local =
+            service.PutStart(owner, key, TenantId::Default(), 4096, incoming);
+        ASSERT_TRUE(local);
+        EXPECT_EQ(AllocatedEndpoint(*local), "B");
         ASSERT_TRUE(service.PutRevoke(owner, key, TenantId::Default(),
                                       ReplicaType::MEMORY));
     }
@@ -2624,12 +2662,10 @@ TEST_F(MasterServiceTest,
                 use_hint ? AllocationStrategyType::RANDOM
                          : AllocationStrategyType::LOCAL_FIRST;
             MasterService service(config);
-            auto recorder = std::make_shared<PreferredSequenceRecorder>();
-            MasterServiceTestPeer::AllocationStrategy(service) = recorder;
             const UUID owner{1, 1};
             const std::string prefix(prefix_length, 'x');
             const std::string explicit_name = prefix + "preferred";
-            std::vector<std::string> expected{explicit_name};
+            std::vector<std::string> expected;
             size_t index = 0;
             auto mount = [&](const std::string& name, const std::string& host) {
                 auto segment = MakeSegment(
@@ -2642,11 +2678,12 @@ TEST_F(MasterServiceTest,
                 ASSERT_TRUE(mount(name, "host-" + std::to_string(100 + i)));
                 expected.push_back(name);
             }
-            // These duplicates arrive after enough appends to relocate an
-            // unreserved vector. Short explicit names exercise SSO storage;
-            // the automatic duplicate has equal content in another string.
+            // These duplicates arrive on later hosts. Short names exercise SSO;
+            // duplicate content across hosts must still deduplicate cleanly.
             ASSERT_TRUE(mount(explicit_name, "host-z"));
-            ASSERT_TRUE(mount(expected[1], "host-zz"));
+            ASSERT_TRUE(mount(expected[0], "host-zz"));
+            expected.push_back(explicit_name);
+
             ReplicateConfig incoming;
             incoming.host_id = "host-100";
             incoming.prefer_alloc_in_same_node = use_hint;
@@ -2654,9 +2691,12 @@ TEST_F(MasterServiceTest,
                                            ""};
             for (size_t request = 0; request < 2; ++request) {
                 const auto key = "many-appends-" + std::to_string(request);
-                ASSERT_TRUE(service.PutStart(owner, key, TenantId::Default(),
-                                             4096, incoming));
-                EXPECT_EQ(recorder->names, expected);
+                EXPECT_EQ(CollectHostOrderedNames(service, "host-100", key),
+                          expected);
+                auto allocated = service.PutStart(
+                    owner, key, TenantId::Default(), 4096, incoming);
+                ASSERT_TRUE(allocated);
+                EXPECT_EQ(AllocatedEndpoint(*allocated), explicit_name);
                 ASSERT_TRUE(service.PutRevoke(owner, key, TenantId::Default(),
                                               ReplicaType::MEMORY));
             }
@@ -2670,8 +2710,6 @@ TEST_F(MasterServiceTest,
     config.memory_allocator = BufferAllocatorType::OFFSET;
     config.allocation_strategy_type = AllocationStrategyType::LOCAL_FIRST;
     MasterService service(config);
-    auto recorder = std::make_shared<PreferredSequenceRecorder>();
-    MasterServiceTestPeer::AllocationStrategy(service) = recorder;
     const UUID owner{1, 1};
     std::vector<Segment> segments;
     for (size_t i = 0; i < 3; ++i) {
@@ -2683,36 +2721,46 @@ TEST_F(MasterServiceTest,
     }
     ReplicateConfig incoming;
     incoming.host_id = "host-bb";
-    ASSERT_TRUE(service.PutStart(owner, "unknown", TenantId::Default(), 4096,
-                                 incoming));
-    EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "A", "B"}));
+    EXPECT_EQ(CollectHostOrderedNames(service, incoming.host_id, "unknown"),
+              (std::vector<std::string>{"C", "A", "B"}));
+    auto unknown =
+        service.PutStart(owner, "unknown", TenantId::Default(), 4096, incoming);
+    ASSERT_TRUE(unknown);
+    EXPECT_EQ(AllocatedEndpoint(*unknown), "C");
     ASSERT_TRUE(service.PutRevoke(owner, "unknown", TenantId::Default(),
                                   ReplicaType::MEMORY));
 
     incoming.host_id = "host-z";
-    ASSERT_TRUE(
-        service.PutStart(owner, "wrap", TenantId::Default(), 4096, incoming));
-    EXPECT_EQ(recorder->names, (std::vector<std::string>{"A", "B", "C"}));
+    EXPECT_EQ(CollectHostOrderedNames(service, incoming.host_id, "wrap"),
+              (std::vector<std::string>{"A", "B", "C"}));
+    auto wrap =
+        service.PutStart(owner, "wrap", TenantId::Default(), 4096, incoming);
+    ASSERT_TRUE(wrap);
+    EXPECT_EQ(AllocatedEndpoint(*wrap), "A");
     ASSERT_TRUE(service.PutRevoke(owner, "wrap", TenantId::Default(),
                                   ReplicaType::MEMORY));
 
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
         ASSERT_EQ(access.SetSegmentStatusByName("B", SegmentStatus::DRAINING),
                   ErrorCode::OK);
     }
     incoming.host_id = "host-b";
-    ASSERT_TRUE(service.PutStart(owner, "draining", TenantId::Default(), 4096,
-                                 incoming));
-    EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "A"}));
+    auto draining = service.PutStart(owner, "draining", TenantId::Default(),
+                                     4096, incoming);
+    ASSERT_TRUE(draining);
+    EXPECT_EQ(AllocatedEndpoint(*draining), "C");
     ASSERT_TRUE(service.PutRevoke(owner, "draining", TenantId::Default(),
                                   ReplicaType::MEMORY));
 
     ASSERT_TRUE(service.UnmountSegment(segments[2].id, owner));
-    ASSERT_TRUE(service.PutStart(owner, "unmounted", TenantId::Default(), 4096,
-                                 incoming));
-    EXPECT_EQ(recorder->names, (std::vector<std::string>{"A"}));
+    EXPECT_EQ(CollectHostOrderedNames(service, incoming.host_id, "unmounted"),
+              (std::vector<std::string>{"A"}));
+    auto unmounted = service.PutStart(owner, "unmounted", TenantId::Default(),
+                                      4096, incoming);
+    ASSERT_TRUE(unmounted);
+    EXPECT_EQ(AllocatedEndpoint(*unmounted), "A");
 }
 
 TEST_F(MasterServiceTest,
@@ -2725,18 +2773,19 @@ TEST_F(MasterServiceTest,
             local_first ? AllocationStrategyType::LOCAL_FIRST
                         : AllocationStrategyType::RANDOM;
         MasterService service(config);
-        auto recorder = std::make_shared<PreferredSequenceRecorder>();
-        MasterServiceTestPeer::AllocationStrategy(service) = recorder;
         const UUID owner{1, 1};
         // No host identity is registered, so local-first has no automatic
         // candidates; ordinary placement must not add any either.
         ASSERT_TRUE(service.MountSegment(MakeSegment("A"), owner));
+        EXPECT_TRUE(
+            CollectHostOrderedNames(service, "unknown", "no-host").empty());
         ReplicateConfig incoming;
         incoming.host_id = "unknown";
         incoming.preferred_segments = {"", "A", "A", ""};
-        ASSERT_TRUE(service.PutStart(owner, "no-host", TenantId::Default(),
-                                     4096, incoming));
-        EXPECT_EQ(recorder->names, (std::vector<std::string>{"A"}));
+        auto put = service.PutStart(owner, "no-host", TenantId::Default(), 4096,
+                                    incoming);
+        ASSERT_TRUE(put);
+        EXPECT_EQ(AllocatedEndpoint(*put), "A");
     }
 }
 
@@ -3379,8 +3428,11 @@ TEST_F(MasterServiceTest, PutStartPartialMemoryAllocationDoesNotArmEviction) {
     ASSERT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
-        EXPECT_TRUE(access.getAllocatorManager().hasEnoughServingNames(2));
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
+        EXPECT_GE(access.Placement()
+                      .active_entries(AllocationCandidateKind::NATIVE)
+                      .size(),
+                  2u);
     }
 
     ReplicateConfig config;
@@ -4970,14 +5022,14 @@ TEST_F(MasterServiceTest, DrainJobRechecksCandidatesAndDiscoversLateReplica) {
     // Model a source replica published after the discovery walk.
     {
         auto segments =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
         ASSERT_EQ(segments.SetSegmentStatusByName("source", SegmentStatus::OK),
                   ErrorCode::OK);
     }
     const auto late = PutObjectOnSegment(service, source.client_id, "source");
     {
         auto segments =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
         ASSERT_EQ(
             segments.SetSegmentStatusByName("source", SegmentStatus::DRAINING),
             ErrorCode::OK);
@@ -5151,12 +5203,14 @@ TEST_F(MasterServiceTest,
     ASSERT_TRUE(job);
     EXPECT_EQ(job->status, JobStatus::SUCCEEDED);
     EXPECT_EQ(job->succeeded_units, 2u);
-    auto segments =
-        MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-    for (const auto& id : {first.segment_id, second.segment_id}) {
-        SegmentStatus status = SegmentStatus::UNDEFINED;
-        ASSERT_EQ(segments.GetSegmentStatusById(id, status), ErrorCode::OK);
-        EXPECT_EQ(status, SegmentStatus::DRAINED);
+    {
+        auto segments =
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
+        for (const auto& id : {first.segment_id, second.segment_id}) {
+            const auto* mounted = segments.Catalog().Find(id);
+            ASSERT_NE(mounted, nullptr);
+            EXPECT_EQ(mounted->status, SegmentStatus::DRAINED);
+        }
     }
 }
 
@@ -5171,7 +5225,7 @@ TEST_F(MasterServiceTest, DrainJobWaitsForReclamationOnEarlierRegistration) {
     std::unique_ptr<AllocatedBuffer> buffer;
     {
         auto segments =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
         auto allocator = segments.GetAllocator(first.segment_id);
         ASSERT_TRUE(allocator);
         buffer = allocator->allocate(1024);
@@ -5490,9 +5544,9 @@ TEST_F(MasterServiceTest, MnnvlDrainSelectsOnlySameFabricAndConverges) {
         auto job_id = service.CreateDrainJob(request);
         ASSERT_TRUE(job_id);
         {
-            auto access = MasterServiceTestPeer::SegmentManager(service)
-                              .getSegmentAccess();
-            EXPECT_FALSE(access.IsSegmentAllocatable("source"));
+            auto access = MasterServiceTestPeer::GetSegmentPool(service)
+                              .AcquireReadAccess();
+            EXPECT_FALSE(access.IsMemorySegmentAllocatable("source"));
         }
 
         auto fetched = service.FetchTasks(client_id, 16);
@@ -6424,51 +6478,57 @@ TEST_F(MasterServiceTest,
     ASSERT_TRUE(service.MountSegment(survivor, owner));
     PauseReplicaCleanup(service);
 
-    std::shared_ptr<BufferAllocatorBase> retired_allocator;
+    std::unique_ptr<AllocatedBuffer> old_buffer;
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-        retired_allocator = access.GetAllocator(retired.id);
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
+        auto retired_allocator = access.GetAllocator(retired.id);
+        ASSERT_NE(retired_allocator, nullptr);
+        const auto* entry = access.Placement().Find(
+            retired.name, AllocationCandidateKind::NATIVE);
+        ASSERT_NE(entry, nullptr);
+        EXPECT_EQ(entry->candidates.size(), 2u);
+        const auto found = std::find_if(
+            entry->candidates.begin(), entry->candidates.end(),
+            [&](const AllocationCandidate* candidate) {
+                return candidate->allocator_handle() == retired_allocator;
+            });
+        ASSERT_NE(found, entry->candidates.end());
+        old_buffer = (*found)->Allocate(1024);
     }
-    AllocatorManager retained;
-    {
-        auto access =
-            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
-        retained = access.SnapshotAllocatorManager();
-    }
-    const auto* registrations = retained.getAllocators(retired.name);
-    ASSERT_NE(registrations, nullptr);
-    ASSERT_EQ(registrations->size(), 2u);
-    const auto found = std::find_if(
-        registrations->begin(), registrations->end(),
-        [&](const auto& registration) {
-            return registration->GetAllocator() == retired_allocator;
-        });
-    ASSERT_NE(found, registrations->end());
-    const auto retired_registration = *found;
-    auto old_buffer = retired_registration->Allocate(1024);
     ASSERT_NE(old_buffer, nullptr);
     ASSERT_TRUE(old_buffer->isAvailable());
     ASSERT_TRUE(service.UnmountSegment(retired.id, owner));
-    // Retirement invalidates old snapshots before metadata cleanup.
+    // Retirement invalidates allocated buffers immediately before metadata
+    // cleanup.
     EXPECT_EQ(service.GetKeyCount(), keys.size());
-    EXPECT_FALSE(retired_registration->IsAllocatable());
-    EXPECT_EQ(retired_registration->Allocate(1024), nullptr);
     EXPECT_FALSE(old_buffer->isAvailable());
+    EXPECT_FALSE(old_buffer->isAllocatorValid());
     for (const auto& key : keys) {
         const auto read = service.GetReplicaList(key, TenantId::Default());
         ASSERT_FALSE(read);
         EXPECT_EQ(read.error(), ErrorCode::OBJECT_NOT_FOUND);
     }
-    RandomAllocationStrategy strategy;
-    const auto allocated = strategy.AllocateFrom(retained, 1024, retired.name);
+    auto& pool = MasterServiceTestPeer::GetSegmentPool(service);
+    const auto allocated = pool.AllocateInSegment(
+        retired.name, AllocationCandidateKind::NATIVE, 1024);
     ASSERT_TRUE(allocated);
     const auto descriptor = allocated->get_descriptor();
     const auto& buffer = descriptor.get_memory_descriptor().buffer_descriptor;
     EXPECT_GE(buffer.buffer_address_, survivor.base);
     EXPECT_LE(buffer.buffer_address_ + buffer.size_,
               survivor.base + survivor.size);
-    EXPECT_EQ(retained.getServingNames().size(), 1u);
+    {
+        auto access = pool.AcquireReadAccess();
+        const auto* entry = access.Placement().Find(
+            retired.name, AllocationCandidateKind::NATIVE);
+        ASSERT_NE(entry, nullptr);
+        EXPECT_EQ(entry->candidates.size(), 1u);
+        EXPECT_EQ(access.Placement()
+                      .active_entries(AllocationCandidateKind::NATIVE)
+                      .size(),
+                  1u);
+    }
     const auto new_key = PutObjectOnSegment(service, owner, survivor.name);
     const auto read = service.GetReplicaList(new_key, TenantId::Default());
     ASSERT_TRUE(read);
@@ -6480,7 +6540,15 @@ TEST_F(MasterServiceTest,
               survivor.base + survivor.size);
 
     ASSERT_TRUE(service.UnmountSegment(survivor.id, owner));
-    EXPECT_TRUE(retained.getServingNames().empty());
+    {
+        auto access = pool.AcquireReadAccess();
+        EXPECT_EQ(access.Placement().Find(retired.name,
+                                          AllocationCandidateKind::NATIVE),
+                  nullptr);
+        EXPECT_TRUE(access.Placement()
+                        .active_entries(AllocationCandidateKind::NATIVE)
+                        .empty());
+    }
 }
 
 TEST_F(MasterServiceTest, ReMountDoesNotRecoverSuspectedClient) {
