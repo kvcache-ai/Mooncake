@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <barrier>
 #include <chrono>
+#include <condition_variable>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -187,6 +188,104 @@ class RealClientTest : public ::testing::Test {
         return path;
     }
 };
+
+class LocalDiskRangeOwnerTest : public RealClientTest {
+   protected:
+    void SetUp() override {
+        RealClientTest::SetUp();
+        ASSERT_NO_FATAL_FAILURE(StartMasterAndSetupClient());
+        for (auto* owner : {&first_owner_, &second_owner_}) {
+            owner->register_handler<&LocalDiskRangeOwnerTest::Read>(
+                this, coro_rpc::func_id<
+                          &RealClient::batch_get_offload_object_ranges>());
+            auto serving = owner->async_start();
+            ASSERT_FALSE(serving.hasResult());
+        }
+    }
+
+    void TearDown() override {
+        first_owner_.stop();
+        second_owner_.stop();
+        RealClientTest::TearDown();
+    }
+
+    tl::expected<BatchGetOffloadObjectResponse, ErrorCode> Read(
+        const std::vector<std::string>&, const std::vector<int64_t>&,
+        const std::vector<int64_t>&, const std::vector<int64_t>&) {
+        std::unique_lock lock(mutex_);
+        ++active_;
+        if (active_ == 2) {
+            overlapped_ = true;
+            owner_arrived_.notify_all();
+        }
+        const bool concurrent = owner_arrived_.wait_for(
+            lock, std::chrono::seconds(2), [this] { return overlapped_; });
+        --active_;
+        return tl::unexpected(concurrent ? ErrorCode::FILE_READ_FAIL
+                                         : ErrorCode::INTERNAL_ERROR);
+    }
+
+    PyClient::QueryResultCache Queries() {
+        PyClient::QueryResultCache queries;
+        auto add = [&](const std::string& key, auto& owner) {
+            Replica::Descriptor replica;
+            replica.descriptor_variant = LocalDiskDescriptor{
+                generate_uuid(), 16,
+                "127.0.0.1:" + std::to_string(owner.port())};
+            replica.status = ReplicaStatus::COMPLETE;
+            queries.emplace(key, QueryResult({std::move(replica)},
+                                             std::chrono::steady_clock::now() +
+                                                 std::chrono::minutes(1)));
+        };
+        add("first", first_owner_);
+        add("second", second_owner_);
+        return queries;
+    }
+
+   private:
+    coro_rpc::coro_rpc_server first_owner_{1, 0, "127.0.0.1"};
+    coro_rpc::coro_rpc_server second_owner_{1, 0, "127.0.0.1"};
+    std::mutex mutex_;
+    std::condition_variable owner_arrived_;
+    int active_ = 0;
+    bool overlapped_ = false;
+};
+
+TEST_F(LocalDiskRangeOwnerTest, SnapshotRangeReadsOverlapAcrossOwners) {
+    auto destination = py_client_->allocate_client_buffer(8);
+    ASSERT_TRUE(destination.has_value());
+    const auto results = py_client_->get_into_ranges_from_snapshot(
+        {destination->ptr()}, {{"first", "second"}}, {{{0}, {4}}}, {{{2}, {3}}},
+        {{{4}, {4}}}, Queries());
+    const auto read_error = toInt(ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(results, (std::vector<std::vector<std::vector<int64_t>>>{
+                           {{read_error}, {read_error}}}));
+}
+
+TEST_F(LocalDiskRangeOwnerTest, OrdinaryRangeReadsOverlapAcrossOwners) {
+    auto destination = py_client_->allocate_client_buffer(8);
+    ASSERT_TRUE(destination.has_value());
+    auto queries = Queries();
+    const auto results = py_client_->get_into_ranges(
+        {destination->ptr()}, {{"first", "second"}}, {{{0}, {4}}}, {{{2}, {3}}},
+        {{{4}, {4}}}, &queries);
+    const auto read_error = toInt(ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(results, (std::vector<std::vector<std::vector<int64_t>>>{
+                           {{read_error}, {read_error}}}));
+}
+
+TEST_F(LocalDiskRangeOwnerTest, SessionRangeReadsOverlapAcrossOwners) {
+    for (auto& [key, query] : Queries()) {
+        ASSERT_TRUE(query.has_value());
+        py_client_->get_sessions_.emplace(key, std::move(*query));
+    }
+    char first[4]{};
+    char second[4]{};
+    const auto results = py_client_->batch_get_into_multi_buffer_ranges(
+        {"first", "second"}, {{first}, {second}}, {{4}, {4}}, {{2}, {3}});
+    const int read_error = toInt(ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(results, (std::vector<int>{read_error, read_error}));
+}
 
 TEST_F(RealClientTest, BatchGetIntoUsesSelectedLocalDiskEndpoint) {
     StartMasterAndSetupClient();
