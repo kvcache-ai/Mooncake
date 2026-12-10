@@ -13,9 +13,74 @@
 // limitations under the License.
 
 #include "tent/platform/cuda.h"
+#include "tent/platform/cuda_utils.h"
 
 namespace mooncake {
 namespace tent {
+namespace {
+
+class StreamPoolContext {
+   public:
+    Status save() {
+        driverReady_ = ensureCudaDriverInit();
+        if (driverReady_) {
+            CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&callerContext_));
+        }
+        // cudaGetDevice can create a primary context on a context-free thread.
+        if (!driverReady_ || callerContext_ != nullptr) {
+            CHECK_CUDA(cudaGetDevice(&callerDevice_));
+        }
+        return Status::OK();
+    }
+
+    Status switchTo(int deviceId) {
+        // Keep same-device streams in the caller's context so they can record
+        // events created there.
+        if (callerDevice_ != deviceId) {
+            switched_ = true;
+            CHECK_CUDA(cudaSetDevice(deviceId));
+        }
+        return Status::OK();
+    }
+
+    Status restore() const {
+        const auto deviceStatus = restoreDevice();
+        const auto contextStatus = restoreContext();
+        return deviceStatus.ok() ? contextStatus : deviceStatus;
+    }
+
+   private:
+    Status restoreDevice() const {
+        if (!switched_) return Status::OK();
+        if (callerDevice_ != -1) {
+            CHECK_CUDA(cudaSetDevice(callerDevice_));
+        }
+        return Status::OK();
+    }
+
+    Status restoreContext() const {
+        if (!switched_) return Status::OK();
+        if (driverReady_) {
+            CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(callerContext_));
+        }
+        return Status::OK();
+    }
+
+    bool driverReady_ = false;
+    bool switched_ = false;
+    CUcontext callerContext_ = nullptr;
+    int callerDevice_ = -1;
+};
+
+void destroyStream(cudaStream_t stream) {
+    const auto error = cudaStreamDestroy(stream);
+    if (error != cudaSuccess) {
+        LOG(ERROR) << "CUDA error: cudaStreamDestroy: "
+                   << cudaGetErrorString(error) << LOC_MARK;
+    }
+}
+
+}  // namespace
 
 CUDAStreamHandle& CUDAStreamHandle::operator=(
     CUDAStreamHandle&& other) noexcept {
@@ -45,14 +110,17 @@ void CUDAStreamHandle::releaseToPool() {
 CUDAStreamPool::DevicePool::DevicePool(int deviceId) : deviceId_(deviceId) {}
 
 CUDAStreamPool::DevicePool::~DevicePool() {
-    int currentDevice;
-    if (cudaGetDevice(&currentDevice) == cudaSuccess) {
-        cudaSetDevice(deviceId_);
+    if (availableStreams_.empty()) return;
+
+    StreamPoolContext caller;
+    if (!caller.save().ok()) return;
+
+    if (caller.switchTo(deviceId_).ok()) {
         for (cudaStream_t stream : availableStreams_) {
-            cudaStreamDestroy(stream);
+            destroyStream(stream);
         }
-        cudaSetDevice(currentDevice);
     }
+    (void)caller.restore();
 }
 
 Status CUDAStreamPool::DevicePool::acquire(cudaStream_t& outStream) {
@@ -67,45 +135,28 @@ Status CUDAStreamPool::DevicePool::acquire(cudaStream_t& outStream) {
 
     // Lazy creation: avoid holding the lock so we don't block other threads
     // checking out streams.
-    int currentDevice;
-    CHECK_CUDA(cudaGetDevice(&currentDevice));
-
-    if (currentDevice != deviceId_) {
-        CHECK_CUDA(cudaSetDevice(deviceId_));
+    StreamPoolContext caller;
+    CHECK_STATUS(caller.save());
+    const auto switchStatus = caller.switchTo(deviceId_);
+    if (!switchStatus.ok()) {
+        (void)caller.restore();
+        return switchStatus;
     }
 
     cudaStream_t stream = nullptr;
     const auto createError =
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-
-    cudaError_t restoreError = cudaSuccess;
-    if (currentDevice != deviceId_) {
-        restoreError = cudaSetDevice(currentDevice);
-    }
+    const auto restoreStatus = caller.restore();
 
     if (createError != cudaSuccess) {
-        if (restoreError != cudaSuccess) {
-            LOG(ERROR) << "CUDA error: cudaSetDevice(currentDevice): "
-                       << cudaGetErrorString(restoreError) << LOC_MARK;
-        }
         auto message = std::string("cudaStreamCreateWithFlags: ") +
                        cudaGetErrorString(createError) + LOC_MARK;
         LOG(ERROR) << "CUDA error: " << message;
-        return Status::InternalError(std::move(message));
+        return Status::InternalError(message);
     }
-
-    if (restoreError != cudaSuccess) {
-        if (stream != nullptr) {
-            const auto destroyError = cudaStreamDestroy(stream);
-            if (destroyError != cudaSuccess) {
-                LOG(ERROR) << "CUDA error: cudaStreamDestroy(stream): "
-                           << cudaGetErrorString(destroyError) << LOC_MARK;
-            }
-        }
-        auto message = std::string("cudaSetDevice(currentDevice): ") +
-                       cudaGetErrorString(restoreError) + LOC_MARK;
-        LOG(ERROR) << "CUDA error: " << message;
-        return Status::InternalError(std::move(message));
+    if (!restoreStatus.ok()) {
+        destroyStream(stream);
+        return restoreStatus;
     }
 
     outStream = stream;
@@ -119,7 +170,15 @@ void CUDAStreamPool::DevicePool::release(cudaStream_t stream) {
 
 Status CUDAStreamPool::acquire(CUDAStreamHandle& outHandle, int deviceId) {
     if (deviceId == kCurrentDevice) {
-        if (cudaGetDevice(&deviceId) != cudaSuccess) {
+        if (ensureCudaDriverInit()) {
+            CUcontext callerContext = nullptr;
+            CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&callerContext));
+            if (callerContext == nullptr) {
+                deviceId = 0;
+            } else if (cudaGetDevice(&deviceId) != cudaSuccess) {
+                return Status::InternalError("Failed to get current device ID");
+            }
+        } else if (cudaGetDevice(&deviceId) != cudaSuccess) {
             return Status::InternalError("Failed to get current device ID");
         }
     } else if (deviceId < 0) {
