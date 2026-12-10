@@ -4117,8 +4117,18 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
 
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
         !removed_keys.empty()) {
+        // The provider stores every object under the tenant-scoped storage
+        // key the writer/offload used. Deleting the user key alone misses the
+        // object, and the provider reports a missing key as success, so the
+        // bytes would stay on the pool while the remove reports OK.
+        const TenantId storage_tenant(master_client_.tenant_id());
+        std::vector<std::string> storage_keys;
+        storage_keys.reserve(removed_keys.size());
+        for (const auto& key : removed_keys) {
+            storage_keys.emplace_back(storage_tenant.MakeScopedKey(key));
+        }
         const auto deleted =
-            dfs_storage_backend_->BatchDeleteObjects(removed_keys);
+            dfs_storage_backend_->BatchDeleteObjects(storage_keys);
         if (deleted.size() != removed_keys.size()) {
             for (size_t index : removed_indices) {
                 results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);

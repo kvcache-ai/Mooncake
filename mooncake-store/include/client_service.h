@@ -160,6 +160,15 @@ class Client {
     // ended up with (nullptr = NoF unavailable in this process).
     std::shared_ptr<NVMeoFInitiator> GetNofInitiatorForTesting() const;
 
+    // Test-only seam: attaches a pre-built distributed storage backend so the
+    // KVCS object-storage paths can be exercised with a fake driver. Not
+    // thread-safe; set before the client is shared and reset (pass nullptr)
+    // after the test.
+    void SetDfsStorageBackendForTesting(
+        std::shared_ptr<DistributedStorageBackend> backend) {
+        dfs_storage_backend_ = std::move(backend);
+    }
+
     /**
      * @brief Retrieves data for a given key
      * @param object_key Key to retrieve
