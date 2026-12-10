@@ -12261,7 +12261,8 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
             (status == TaskStatus::FAILED && !target_allocation_failed) ||
             (status == TaskStatus::CANCELED && !DrainJobStopRequested(job));
         if (failed && RecordDrainFailure(job, candidate)) {
-            RequeueDrainCandidate(*job.plan, std::move(candidate));
+            // Give the failure time to clear before the move is retried.
+            DelayDrainCandidate(*job.plan, std::move(candidate), false);
         } else if (job.plan) {
             --job.plan->sources[candidate.source_index].outstanding;
         }
@@ -12389,6 +12390,8 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
             (plan.delayed.empty() || plan.delayed.front().retry_at > now)) {
             break;
         }
+        // Due retries run only once ready is empty, whatever their priority,
+        // so candidates waiting to retry do not take slots from the rest.
         auto& queue = plan.ready.empty() ? plan.delayed : plan.ready;
         auto candidate = std::move(queue.front());
         queue.pop_front();
