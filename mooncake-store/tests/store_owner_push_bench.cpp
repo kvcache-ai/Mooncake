@@ -74,6 +74,10 @@ int main(int argc, char** argv) {
 
     void* owner_buf = MapSegment(segment);
     void* reader_buf = MapSegment(segment);
+    // Keep the Put source outside the mounted segments: a replica allocated
+    // next to the source inside one segment would make the local memcpy
+    // overlap and corrupt the payload.
+    void* src_buf = MapSegment(1ULL << 30);
     auto mounted = owner->MountSegment(owner_buf, segment, "rdma");
     CHECK(mounted.has_value()) << "owner mount failed: " << Label(mounted.error());
     mounted = reader->MountSegment(reader_buf, segment, "rdma");
@@ -94,8 +98,8 @@ int main(int argc, char** argv) {
 
     for (size_t size = kKiB; size <= (1ULL << 30); size <<= 1) {
         const std::string key = "owner_push_bench_" + std::to_string(size);
-        Fill(owner_buf, size, static_cast<uint8_t>(size & 0xff));
-        std::vector<Slice> put_slices{{owner_buf, size}};
+        Fill(src_buf, size, static_cast<uint8_t>(size & 0xff));
+        std::vector<Slice> put_slices{{src_buf, size}};
         auto put = owner->Put(key, put_slices, config);
         if (!put.has_value()) {
             printf("%12zu %14s %14s\n", size, "PUT_FAILED",
@@ -124,11 +128,11 @@ int main(int argc, char** argv) {
 
         if (FLAGS_verify) {
             const size_t head = std::min<size_t>(size, 1 << 20);
-            CHECK(memcmp(reader_buf, owner_buf, head) == 0)
+            CHECK(memcmp(reader_buf, src_buf, head) == 0)
                 << "head verify failed at " << size;
             if (size > 64)
                 CHECK(memcmp(static_cast<char*>(reader_buf) + size - 64,
-                             static_cast<char*>(owner_buf) + size - 64, 64) == 0)
+                             static_cast<char*>(src_buf) + size - 64, 64) == 0)
                     << "tail verify failed at " << size;
         }
         const double gbps = static_cast<double>(size) / (best_us * 1e3);
