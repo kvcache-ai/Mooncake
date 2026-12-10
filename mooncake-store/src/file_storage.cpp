@@ -809,7 +809,8 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             BatchQuerySegmentSlices({task.key}, task.tenant_id, sources);
         bool success = false;
         auto found = sources.find(task.key);
-        if (queried && found != sources.end()) {
+        if (!disk_fenced_.load() && !draining_.load() && queried &&
+            found != sources.end()) {
             auto result = OffloadStream(
                 TenantId(task.tenant_id).MakeScopedKey(task.key), task.size,
                 [&](int fd, uint64_t offset, uint64_t) {

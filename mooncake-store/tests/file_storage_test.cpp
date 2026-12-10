@@ -319,6 +319,23 @@ class FileStorageTest : public ::testing::Test {
             return BucketStorageBackend::BatchOffload(
                 batch, std::move(complete), std::move(eviction));
         }
+        tl::expected<int64_t, ErrorCode> OffloadStream(
+            const std::string& key, uint64_t size, const StreamWriter& writer,
+            CompleteHandler complete,
+            EvictionHandler eviction = nullptr) override {
+            return BucketStorageBackend::OffloadStream(
+                key, size,
+                [&](int fd, uint64_t offset, uint64_t length) {
+                    {
+                        std::unique_lock lock(mutex_);
+                        ++entered_;
+                        cv_.notify_all();
+                        cv_.wait(lock, [this] { return released_; });
+                    }
+                    return writer(fd, offset, length);
+                },
+                std::move(complete), std::move(eviction));
+        }
         bool WaitUntilEntered(std::chrono::milliseconds timeout) {
             std::unique_lock lock(mutex_);
             return cv_.wait_for(lock, timeout, [this] { return entered_ > 0; });
@@ -344,7 +361,7 @@ class FileStorageTest : public ::testing::Test {
     // the drain must not deregister the disk tier (which lets the master
     // free the copies' sources) until the pass is over, and the pass must
     // stop at that bucket and hand the other two back.
-    void RunDrainDuringOffloadPass() {
+    void RunDrainDuringOffloadPass(bool managed_weight = false) {
         testing::InProcMaster master;
         ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
                                      .set_enable_offload(true)
@@ -379,9 +396,41 @@ class FileStorageTest : public ::testing::Test {
         ReplicateConfig replicate;
         replicate.replica_num = 1;
         std::vector<std::string> keys;
+        std::vector<WeightAffinityMappingEntry> layout;
         for (int i = 0; i < kKeys; ++i) {
             keys.push_back("drain_pass_key_" + std::to_string(i));
-            ASSERT_TRUE(client->Put(keys.back(), slices, replicate));
+            layout.push_back({keys.back(), value.size(), keys.back()});
+        }
+        if (managed_weight) {
+            const WeightRevisionIdentity identity{.tenant_id = "default",
+                                                  .name_space = "production",
+                                                  .resource_id = "drain-pass",
+                                                  .revision = "v1",
+                                                  .weight_generation = 1};
+            auto begin = client->BeginWeightImport({
+                .identity = identity,
+                .payload_group_id = {},
+                .expected_payload_count = kKeys,
+                .expected_logical_bytes = kKeys * value.size(),
+                .policy =
+                    WeightStoragePolicy{
+                        .preferred_residency = WeightResidencyState::HOT,
+                        .migration_mode = WeightMigrationMode::MANUAL},
+                .affinity_summary = {.affinity_count = kKeys,
+                                     .affinity_digest =
+                                         ComputeWeightAffinityMappingSha256(
+                                             layout)},
+            });
+            ASSERT_TRUE(begin && *begin);
+            replicate.group_ids = {(*begin)->manifest.payload_group_id};
+            replicate.data_type = ObjectDataType::WEIGHT;
+        }
+        for (const auto& key : keys) {
+            if (managed_weight) {
+                replicate.residency_affinity_ids =
+                    std::vector<std::string>{key};
+            }
+            ASSERT_TRUE(client->Put(key, slices, replicate));
         }
 
         FileStorageConfig config = FileStorageConfig::FromEnvironment();
@@ -437,9 +486,11 @@ class FileStorageTest : public ::testing::Test {
         // drain deregistered the disk tier, so no task is left holding a
         // memory replica.
         EXPECT_EQ(1, backend->entered());
-        for (const auto& key : keys) {
-            EXPECT_TRUE(client->Upsert(key, slices, replicate).has_value())
-                << key;
+        if (!managed_weight) {
+            for (const auto& key : keys) {
+                EXPECT_TRUE(client->Upsert(key, slices, replicate).has_value())
+                    << key;
+            }
         }
         auto after = client->OffloadObjectHeartbeat(true, none);
         ASSERT_FALSE(after.has_value());
@@ -3382,6 +3433,10 @@ TEST_F(FileStorageTest, DrainSurvivesParkedHeartbeatTick) {
 
 TEST_F(FileStorageTest, DrainWaitsForOffloadPassInProgress) {
     RunDrainDuringOffloadPass();
+}
+
+TEST_F(FileStorageTest, DrainStopsManagedOffloadPassAfterCurrentObject) {
+    RunDrainDuringOffloadPass(true);
 }
 
 TEST_F(FileStorageTest, NotifyEvictedDiskReplicasUsesTenantScopedKeys) {
