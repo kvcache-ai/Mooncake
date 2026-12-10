@@ -197,8 +197,7 @@ mooncake-store-rs-admin \
   --metadata-url redis://127.0.0.1:6380/0 \
   policy set \
   --tenant tenant-a \
-  --route-topk 3 \
-  --route-control embedded-wrh
+  --route-topk 3
 
 mooncake-store-rs-admin \
   --metadata-url redis://127.0.0.1:6380/0 \
@@ -221,6 +220,7 @@ mooncake-store-rs-admin \
 Useful options:
 
 - `--keyspace <prefix>` to target a non-default metadata namespace for either policy management or stale cleanup
+- `policy set` patches tenant-scoped policy only; `route_control` is a client startup setting (`--route-control` / `MC_STORE_RS_ROUTE_CONTROL`), not an admin flag
 - `policy list --tenant <tenant>` narrows Redis / etcd metadata reads to that tenant's root policy and nested policy subtree
 - `MC_REDIS_USERNAME` / `MC_REDIS_PASSWORD` for Redis ACL authentication
 - terminal tenant-quota reservations (`Finalized` / `Aborted`) expire automatically after `24h` by default; if a deployment needs a different retention window, configure `RedisMetadataConfig::tenant_quota_terminal_ttl(...)`
