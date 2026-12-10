@@ -184,6 +184,11 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
 
 if(BUILD_UNIT_TESTS)
   list(APPEND MOONCAKE_STORE_CLIENT_SOURCES nvme_kv/executor_stub.cpp)
+  add_executable(store_owner_push_bench ../tests/store_owner_push_bench.cpp)
+  target_link_libraries(store_owner_push_bench PRIVATE mooncake_store
+                                                       gflags::gflags
+                                                       glog::glog)
+  target_include_directories(store_owner_push_bench PRIVATE ../tests)
   add_executable(store_gather_read_test ../tests/gather_read_test.cpp)
   target_link_libraries(store_gather_read_test PRIVATE mooncake_store gtest
                                                        gtest_main)

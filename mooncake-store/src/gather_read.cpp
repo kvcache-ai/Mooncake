@@ -761,11 +761,10 @@ class WriteReadOperationState : public mooncake::OperationState {
                 result_ = mooncake::ErrorCode::OK;
                 return;
             }
-            if (!result.rejected()) {
-                LOG(ERROR) << "read-via-write failed: " << result.error;
-                result_ = mooncake::ErrorCode::TRANSFER_FAIL;
-                return;
-            }
+            if (!result.rejected())
+                LOG(WARNING) << "read-via-write failed, falling back to RDMA "
+                                "READ when available: "
+                             << result.error;
             if (fallback_) fallback = fallback_();
             if (!fallback) {
                 result_ = mooncake::ErrorCode::TRANSFER_FAIL;
