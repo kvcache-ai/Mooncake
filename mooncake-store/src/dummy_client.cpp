@@ -603,18 +603,21 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
         last_ping_healthy_.store(true);
     }
 
-    ping_running_ = true;
-    ping_thread_ = std::thread([this]() mutable { this->ping_thread_main(); });
+    ping_scheduler_.Stop();
+    ping_fail_count_ = 0;
+    ping_reconnecting_ = false;
+    ping_timer_ = ping_scheduler_.CreateTimer(
+        [this](TimerScheduler::Timer& self) { self.Enable(run_ping_tick()); });
+    ping_timer_->Enable();
+    ping_scheduler_.Start();
     return 0;
 }
 
 int DummyClient::tearDownAll() {
     // Reconnection iterates the SHM registry. Join it before free() erases
     // segments or releases their mappings and FDs.
-    ping_running_ = false;
-    if (ping_thread_.joinable()) {
-        ping_thread_.join();
-    }
+    ping_scheduler_.Stop();
+    ping_timer_.reset();
 
     void* local_buffer_base = local_buffer_base_;
     unregister_shm();
@@ -2180,112 +2183,105 @@ tl::expected<QueryTaskResponse, ErrorCode> DummyClient::query_task(
     return invoke_rpc<&RealClient::query_task, QueryTaskResponse>(task_id);
 }
 
-void DummyClient::ping_thread_main() {
-    const int max_ping_fail_count = 1;
-    const int success_ping_interval_ms = 1000;
-    const int fail_ping_interval_ms = 1000;
-    const int retry_connect_interval_ms = 2000;
+TimerScheduler::Duration DummyClient::run_ping_tick() {
+    constexpr int max_ping_fail_count = 1;
+    constexpr auto success_ping_interval = std::chrono::milliseconds(1000);
+    constexpr auto fail_ping_interval = std::chrono::milliseconds(1000);
+    constexpr auto retry_connect_interval = std::chrono::milliseconds(2000);
 
-    int ping_fail_count = 0;
-
-    while (ping_running_) {
+    if (!ping_reconnecting_) {
         auto ping_result =
             invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
 
         if (ping_result.has_value() &&
             ping_result.value().client_status == ClientStatus::OK) {
-            ping_fail_count = 0;
+            ping_fail_count_ = 0;
             last_ping_healthy_.store(true);
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(success_ping_interval_ms));
-            continue;
+            return success_ping_interval;
         }
 
         // Ping failed
-        ping_fail_count++;
+        ping_fail_count_++;
         last_ping_healthy_.store(false);
-        LOG(WARNING) << "Ping failed " << ping_fail_count << "/"
+        LOG(WARNING) << "Ping failed " << ping_fail_count_ << "/"
                      << max_ping_fail_count;
 
-        if (ping_fail_count >= max_ping_fail_count) {
-            connected_.store(false);
-            LOG(ERROR) << "RealClient lost, entering reconnection loop...";
+        if (ping_fail_count_ < max_ping_fail_count) {
+            return fail_ping_interval;
+        }
+        connected_.store(false);
+        LOG(ERROR) << "RealClient lost, entering reconnection loop...";
+        ping_reconnecting_ = true;
+    }
 
-            // Reconnection Loop
-            while (ping_running_) {
-                // Re-register ALL shms
-                bool all_registered = true;
-                const auto& shms = shm_helper_->get_shms();
-                for (const auto& shm_ptr : shms) {
-                    if (shm_ptr->registered) {
-                        if (globalConfig().ascend_agent_mode) {
-                            if (register_ascend_shm(shm_ptr.get(),
-                                                    shm_ptr->is_local) != 0) {
-                                LOG(WARNING)
-                                    << "Failed to re-register Ascend shared "
-                                       "memory during reconnection";
-                                all_registered = false;
-                                break;
-                            }
-                        } else if (register_shm_via_ipc(
-                                       shm_ptr.get(), shm_ptr->is_local) != 0) {
-                            LOG(WARNING)
-                                << "Failed to re-register shared memory "
-                                   "during reconnection";
-                            all_registered = false;
-                            break;
-                        }
-                    }
+    if (!ping_scheduler_.IsRunning()) {
+        return TimerScheduler::Duration::zero();
+    }
+
+    // Re-register ALL shms
+    bool all_registered = true;
+    const auto& shms = shm_helper_->get_shms();
+    for (const auto& shm_ptr : shms) {
+        if (shm_ptr->registered) {
+            if (globalConfig().ascend_agent_mode) {
+                if (register_ascend_shm(shm_ptr.get(), shm_ptr->is_local) !=
+                    0) {
+                    LOG(WARNING) << "Failed to re-register Ascend shared "
+                                    "memory during reconnection";
+                    all_registered = false;
+                    break;
                 }
-
-#if defined(USE_ASCEND_DIRECT)
-                if (all_registered && globalConfig().ascend_agent_mode) {
-                    if (globalConfig().ascend_use_fabric_mem &&
-                        reregister_fabric_buffers() != 0) {
-                        LOG(WARNING) << "Failed to re-register Fabric buffers "
-                                        "during reconnection";
-                        all_registered = false;
-                    }
-                    if (all_registered && reregister_device_buffers() != 0) {
-                        LOG(WARNING) << "Failed to re-register device buffers "
-                                        "during reconnection";
-                        all_registered = false;
-                    }
-                }
-#endif
-
-                if (all_registered) {
-                    LOG(INFO)
-                        << "Re-registered all shared memorys successfully";
-
-                    // Try to validate RPC connection
-                    // Even if register_shm_via_ipc succeeded, we should check
-                    // if RPC is responsive
-                    auto check_rpc =
-                        invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
-                    if (check_rpc.has_value() &&
-                        check_rpc.value().client_status == ClientStatus::OK) {
-                        LOG(INFO) << "RPC connection restored";
-                        ping_fail_count = 0;
-                        connected_.store(true);
-                        break;  // Exit reconnection loop
-                    }
-                }
-
-                LOG(WARNING) << "Reconnection attempt failed, retrying in "
-                             << retry_connect_interval_ms << "ms";
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(retry_connect_interval_ms));
+            } else if (register_shm_via_ipc(shm_ptr.get(), shm_ptr->is_local) !=
+                       0) {
+                LOG(WARNING) << "Failed to re-register shared memory "
+                                "during reconnection";
+                all_registered = false;
+                break;
             }
-        } else {
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(fail_ping_interval_ms));
         }
     }
+
+#if defined(USE_ASCEND_DIRECT)
+    if (all_registered && globalConfig().ascend_agent_mode) {
+        if (globalConfig().ascend_use_fabric_mem &&
+            reregister_fabric_buffers() != 0) {
+            LOG(WARNING) << "Failed to re-register Fabric buffers "
+                            "during reconnection";
+            all_registered = false;
+        }
+        if (all_registered && reregister_device_buffers() != 0) {
+            LOG(WARNING) << "Failed to re-register device buffers "
+                            "during reconnection";
+            all_registered = false;
+        }
+    }
+#endif
+
+    if (all_registered) {
+        LOG(INFO) << "Re-registered all shared memorys successfully";
+
+        // Try to validate RPC connection
+        // Even if register_shm_via_ipc succeeded, we should check
+        // if RPC is responsive
+        auto check_rpc =
+            invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
+        if (check_rpc.has_value() &&
+            check_rpc.value().client_status == ClientStatus::OK) {
+            LOG(INFO) << "RPC connection restored";
+            ping_fail_count_ = 0;
+            connected_.store(true);
+            ping_reconnecting_ = false;
+            return TimerScheduler::Duration::zero();
+        }
+    }
+
+    LOG(WARNING) << "Reconnection attempt failed, retrying in "
+                 << retry_connect_interval.count() << "ms";
+    return retry_connect_interval;
 }
 
 int DummyClient::health_check() {
-    if (!ping_running_.load()) return HC_NOT_INITIALIZED;
+    if (!ping_scheduler_.IsRunning()) return HC_NOT_INITIALIZED;
     if (!connected_.load()) return HC_MASTER_UNREACHABLE;
     if (!last_ping_healthy_.load()) return HC_MASTER_UNREACHABLE;
     return HC_HEALTHY;

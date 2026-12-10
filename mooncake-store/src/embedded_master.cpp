@@ -4,7 +4,6 @@
 #include <cstdlib>
 #include <exception>
 #include <string_view>
-#include <thread>
 
 #include <glog/logging.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
@@ -167,7 +166,6 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             return false;
         }
         rpc_port_ = server_->port();
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         LOG(INFO) << "Embedded master started on " << master_address()
                   << ", metrics_port=" << http_metrics_port_
                   << ", metadata_port=" << http_metadata_port_;

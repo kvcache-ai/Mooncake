@@ -319,15 +319,12 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     std::lock_guard lock(shutdown_mutex_);
     LOG(INFO) << "Shutdown FileStorage...";
     draining_.store(true);
-    heartbeat_running_ = false;
-    WakeHeartbeat();
-    client_buffer_gc_running_ = false;
-    worker_wait_cv_.notify_all();
-    if (heartbeat_thread_.joinable()) {
-        heartbeat_thread_.join();
-    }
-    if (client_buffer_gc_thread_.joinable()) {
-        client_buffer_gc_thread_.join();
+    if (background_scheduler_) {
+        // Stop() drains in-flight callbacks and makes subsequent Enable()
+        // calls no-ops; keep timer handles intact until ~FileStorage() so
+        // concurrent I/O threads calling WakeHeartbeat() cannot race with
+        // reset().
+        background_scheduler_->Stop();
     }
     // A metadata rescan can still be reading through the storage backend.
     if (rescan_future_.valid()) rescan_future_.wait();
@@ -365,9 +362,15 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         return init_storage_backend_result;
     }
     if (config_.enable_dfs) {
-        client_buffer_gc_running_.store(true);
-        client_buffer_gc_thread_ =
-            std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
+        background_scheduler_.emplace(1);
+        client_buffer_gc_timer_ = background_scheduler_->CreateTimer(
+            [this](TimerScheduler::Timer& self) {
+                RunClientBufferGC();
+                self.Enable(std::chrono::seconds(
+                    config_.client_buffer_gc_interval_seconds));
+            });
+        client_buffer_gc_timer_->Enable();
+        background_scheduler_->Start();
         return {};
     }
     auto enable_offloading_result = IsEnableOffloading();
@@ -465,25 +468,32 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         }
     }
 
-    heartbeat_running_.store(true);
-    heartbeat_thread_ = std::thread([this]() {
-        LOG(INFO) << "Starting periodic task with interval: "
-                  << config_.heartbeat_interval_seconds
-                  << "s, running is: " << heartbeat_running_.load();
-        while (heartbeat_running_.load()) {
-            Heartbeat();
-            // Wake early for a fence the heartbeat has not applied yet.
-            std::unique_lock<std::mutex> lock(heartbeat_wake_mutex_);
-            heartbeat_wake_cv_.wait_for(
-                lock, std::chrono::seconds(config_.heartbeat_interval_seconds),
-                [this] {
-                    return !heartbeat_running_ || (disk_fenced_ && !draining_);
-                });
-        }
-    });
-    client_buffer_gc_running_.store(true);
-    client_buffer_gc_thread_ =
-        std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
+    LOG(INFO) << "Starting periodic task with interval: "
+              << config_.heartbeat_interval_seconds << "s";
+    background_scheduler_.emplace(2);
+    {
+        std::lock_guard<std::mutex> lock(heartbeat_wake_mutex_);
+        heartbeat_timer_ = background_scheduler_->CreateTimer(
+            [this](TimerScheduler::Timer& self) {
+                Heartbeat();
+                std::lock_guard<std::mutex> wake_lock(heartbeat_wake_mutex_);
+                const auto next_delay =
+                    (disk_fenced_.load() && !draining_.load())
+                        ? TimerScheduler::Duration::zero()
+                        : std::chrono::seconds(
+                              config_.heartbeat_interval_seconds);
+                self.Enable(next_delay);
+            });
+        heartbeat_timer_->Enable();
+    }
+    client_buffer_gc_timer_ =
+        background_scheduler_->CreateTimer([this](TimerScheduler::Timer& self) {
+            RunClientBufferGC();
+            self.Enable(std::chrono::seconds(
+                config_.client_buffer_gc_interval_seconds));
+        });
+    client_buffer_gc_timer_->Enable();
+    background_scheduler_->Start();
     return {};
 }
 
@@ -1785,12 +1795,10 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
 }
 
 void FileStorage::WakeHeartbeat() {
-    // Locking orders the state change before the waiter's predicate check,
-    // so the wakeup cannot be lost.
-    {
-        std::lock_guard<std::mutex> lock(heartbeat_wake_mutex_);
+    std::lock_guard<std::mutex> lock(heartbeat_wake_mutex_);
+    if (heartbeat_timer_) {
+        heartbeat_timer_->Enable();
     }
-    heartbeat_wake_cv_.notify_all();
 }
 
 int FileStorage::CheckFilesystem(bool sync_first) const {
@@ -2375,32 +2383,20 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
     return result;
 }
 
-void FileStorage::ClientBufferGCThreadFunc() {
-    LOG(INFO) << "action=client_buffer_gc_thread_started";
-    while (client_buffer_gc_running_) {
-        {
-            auto now = std::chrono::steady_clock::now();
-            for (auto& shard : client_buffer_shards_) {
-                MutexLocker locker(&shard.mutex);
-                for (auto it = shard.batches.begin();
-                     it != shard.batches.end();) {
-                    if (now >= it->second.lease_timeout) {
-                        VLOG(1) << "GC releasing batch_id: " << it->first
-                                << " (lease expired)";
-                        it = shard.batches.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
+void FileStorage::RunClientBufferGC() {
+    auto now = std::chrono::steady_clock::now();
+    for (auto& shard : client_buffer_shards_) {
+        MutexLocker locker(&shard.mutex);
+        for (auto it = shard.batches.begin(); it != shard.batches.end();) {
+            if (now >= it->second.lease_timeout) {
+                VLOG(1) << "GC releasing batch_id: " << it->first
+                        << " (lease expired)";
+                it = shard.batches.erase(it);
+            } else {
+                ++it;
             }
         }
-        std::unique_lock wait_lock(worker_wait_mutex_);
-        worker_wait_cv_.wait_for(
-            wait_lock,
-            std::chrono::seconds(config_.client_buffer_gc_interval_seconds),
-            [this] { return !client_buffer_gc_running_.load(); });
     }
-    LOG(INFO) << "action=client_buffer_gc_thread_stopped";
 }
 
 tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {

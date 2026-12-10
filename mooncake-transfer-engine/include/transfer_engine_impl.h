@@ -43,6 +43,7 @@
 #include "transport/device/nccl_device_transport.h"
 #endif
 #ifdef WITH_METRICS
+#include "timer_scheduler.h"
 #include "ylt/metric/counter.hpp"
 #include "ylt/metric/histogram.hpp"
 #endif
@@ -609,8 +610,8 @@ class TransferEngineImpl {
     std::vector<int64_t> prev_bucket_counts_;
     std::mutex metrics_snapshot_mutex_;
 
-    std::thread metrics_reporting_thread_;
-    std::atomic<bool> should_stop_metrics_thread_{false};
+    TimerScheduler metrics_reporting_scheduler_{1};
+    TimerScheduler::TimerPtr metrics_reporting_timer_;
     bool metrics_enabled_{false};
     uint64_t metrics_interval_seconds_{5};
 

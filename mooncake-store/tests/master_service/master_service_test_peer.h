@@ -439,11 +439,12 @@ class MasterServiceTestPeer {
         return service.promotion_in_flight_;
     }
 
-    static auto& ReplicaCleanupWorker(MasterService& service) {
-        return service.replica_cleanup_worker_;
+    static void PauseReplicaCleanup(MasterService& service) {
+        service.StopReplicaCleanupWorker();
     }
-    static const auto& ReplicaCleanupWorker(const MasterService& service) {
-        return service.replica_cleanup_worker_;
+    static void ResumeReplicaCleanup(MasterService& service) {
+        service.StartReplicaCleanupWorker();
+        service.ScheduleReplicaCleanup();
     }
 
     static auto& RootFsDir(MasterService& service) {
@@ -492,8 +493,8 @@ class MasterServiceTestPeer {
     }
 
     static void StopDrainDispatchForTesting(MasterService& service) {
-        service.job_dispatch_running_ = false;
-        service.job_dispatch_thread_.join();
+        service.job_dispatch_active_.store(false, std::memory_order_release);
+        service.job_dispatch_timer_.reset();
     }
 
     static void RunDrainRoundForTesting(MasterService& service) {

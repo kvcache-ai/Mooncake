@@ -14,6 +14,8 @@
 
 #include "transfer_metadata.h"
 
+#include "timer_scheduler.h"
+
 #include <json/value.h>
 
 #include <cassert>
@@ -33,6 +35,11 @@
 #include "transfer_metadata_plugin.h"
 
 namespace mooncake {
+
+struct TransferMetadata::MetadataRefreshPoller {
+    TimerScheduler scheduler{1};
+    TimerScheduler::TimerPtr timer;
+};
 // Process-lifetime intern pool for RDMA NIC paths. Entries are never erased
 // so Slice can hold a non-owning pointer without tracking SegmentDesc.
 // Keys include the NIC-path server name (host:port, often an ephemeral RPC
@@ -382,46 +389,42 @@ void TransferMetadata::startMetadataRefreshPollingIfNeeded() {
 
     const auto refresh_interval_seconds =
         config.te_metadata_refresh_interval_seconds;
-    should_stop_metadata_refresh_thread_ = false;
-    metadata_refresh_thread_ = std::thread([this, refresh_interval_seconds]() {
-        metadataRefreshPollingLoop(refresh_interval_seconds);
-    });
+    const auto interval =
+        TimerScheduler::ClampSeconds(refresh_interval_seconds);
+    if (!metadata_refresh_poller_) {
+        metadata_refresh_poller_ = std::make_unique<MetadataRefreshPoller>();
+    } else {
+        metadata_refresh_poller_->scheduler.Stop();
+    }
+    metadata_refresh_poller_->timer =
+        metadata_refresh_poller_->scheduler.CreateTimer(
+            [this, interval](TimerScheduler::Timer &self) {
+                try {
+                    int ret = syncSegmentCache("");
+                    if (ret) {
+                        LOG(WARNING)
+                            << "TE metadata refresh polling failed, ret="
+                            << ret;
+                    }
+                } catch (const std::exception &e) {
+                    LOG(ERROR) << "Exception in TE metadata refresh polling: "
+                               << e.what();
+                } catch (...) {
+                    LOG(ERROR)
+                        << "Unknown exception in TE metadata refresh polling";
+                }
+                self.Enable(interval);
+            });
+    metadata_refresh_poller_->timer->Enable(interval);
+    metadata_refresh_poller_->scheduler.Start();
     LOG(INFO) << "TE metadata refresh polling enabled, interval_seconds="
               << refresh_interval_seconds;
 }
 
 void TransferMetadata::stopMetadataRefreshPollingThread() {
-    should_stop_metadata_refresh_thread_ = true;
-    metadata_refresh_cv_.notify_all();
-    if (metadata_refresh_thread_.joinable()) {
-        metadata_refresh_thread_.join();
-    }
-}
-
-void TransferMetadata::metadataRefreshPollingLoop(
-    uint64_t refresh_interval_seconds) {
-    std::unique_lock<std::mutex> lock(metadata_refresh_mutex_);
-    while (!should_stop_metadata_refresh_thread_) {
-        if (metadata_refresh_cv_.wait_for(
-                lock, std::chrono::seconds(refresh_interval_seconds), [this]() {
-                    return should_stop_metadata_refresh_thread_.load();
-                })) {
-            break;
-        }
-        lock.unlock();
-        try {
-            int ret = syncSegmentCache("");
-            if (ret) {
-                LOG(WARNING)
-                    << "TE metadata refresh polling failed, ret=" << ret;
-            }
-        } catch (const std::exception &e) {
-            LOG(ERROR) << "Exception in TE metadata refresh polling: "
-                       << e.what();
-        } catch (...) {
-            LOG(ERROR) << "Unknown exception in TE metadata refresh polling";
-        }
-        lock.lock();
+    if (metadata_refresh_poller_) {
+        metadata_refresh_poller_->scheduler.Stop();
+        metadata_refresh_poller_->timer.reset();
     }
 }
 

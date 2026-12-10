@@ -769,8 +769,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
     : weight_manager_(weight_backend_,
                       config.weight_migration_max_members_per_round,
                       config.weight_migration_max_bytes_per_round),
-      graceful_unmount_scheduler_(
-          [this](const GracefulUnmountDeadlineRecord& record) {
+      graceful_unmount_deadlines_(
+          graceful_unmount_scheduler_,
+          [this](const GracefulUnmountRecord& record) {
               auto result = this->CompleteGracefulUnmount(
                   record.segment_id, record.client_id, record.generation);
               if (!result.has_value()) {
@@ -781,14 +782,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
                       << ", error=" << toString(result.error());
               }
           }),
-      replica_cleanup_worker_([this] {
-          // RFC #4700 slice 1: no metadata sweep while a promotion restore
-          // is in flight; the restore itself owns the metadata transition.
-          if (AdmitsBusinessWorkers()) {
-              ClearInvalidHandles();
-          }
-      }),
-      kvcs_capacity_refresh_worker_([this] { RefreshKvcsDfsUsage(); }),
       enable_async_segment_cleanup_(!config.enable_ha && !config.enable_cxl),
       default_kv_lease_ttl_(config.default_kv_lease_ttl),
       default_kv_soft_pin_ttl_(config.default_kv_soft_pin_ttl),
@@ -841,9 +834,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
       put_start_discard_timeout_sec_(config.put_start_discard_timeout_sec),
       put_start_release_timeout_sec_(config.put_start_release_timeout_sec),
       task_manager_(config.task_manager_config),
-      drain_job_deadline_scheduler_([this](const std::weak_ptr<DrainJob>& job) {
-          HandleDrainJobTimeout(job);
-      }),
+      drain_job_deadlines_(periodic_scheduler_,
+                           [this](const std::weak_ptr<DrainJob>& job) {
+                               HandleDrainJobTimeout(job);
+                           }),
       batch_oplog_writer_factory_(
           [](OrderedOpLogWriterConfig writer_config,
              OrderedOpLogWriter::WriteBatchFn write_batch) {
@@ -1109,6 +1103,15 @@ MasterService::MasterService(const MasterServiceConfig& config)
         }
     }
 
+    replica_cleanup_timer_ = replica_cleanup_scheduler_.CreateTimer([this]() {
+        // RFC #4700 slice 1: no metadata sweep while a promotion restore
+        // is in flight; the restore itself owns the metadata transition.
+        if (AdmitsBusinessWorkers()) {
+            ClearInvalidHandles();
+        }
+    });
+    StartReplicaCleanupWorker();
+
     CHECK(client_sessions_.AddListener([this](const ClientSessionEvent& event) {
         OnClientSessionChanged(event);
     }));
@@ -1119,40 +1122,60 @@ MasterService::MasterService(const MasterServiceConfig& config)
     client_offboarding_worker_.Start();
     client_sessions_.Start();
     VLOG(1) << "action=start_client_session_plane";
-    if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
+    if (dfs_kvcs_capacity_provider_) {
+        kvcs_capacity_refresh_timer_ =
+            kvcs_capacity_refresh_scheduler_.CreateTimer(
+                [this]() { RefreshKvcsDfsUsage(); });
+        kvcs_capacity_refresh_scheduler_.Start();
+    }
 
     eviction_running_ = true;
     eviction_thread_ = std::thread(&MasterService::EvictionThreadFunc, this);
     VLOG(1) << "action=start_eviction_thread";
 
 #ifdef USE_NOF
-    nof_heartbeat_running_ = true;
-    nof_heartbeat_thread_ =
-        std::thread(&MasterService::NofHeartbeatThreadFunc, this);
+    nof_heartbeat_timer_ = nof_heartbeat_scheduler_.CreateTimer(
+        [this](TimerScheduler::Timer& self) {
+            self.Enable(RunNofHeartbeatTick());
+        });
+    nof_heartbeat_timer_->Enable();
+    nof_heartbeat_scheduler_.Start();
     VLOG(1) << "action=start_nof_heartbeat_thread";
 #endif
 
-    // Start task cleanup thread
-    task_cleanup_running_ = true;
-    task_cleanup_thread_ =
-        std::thread(&MasterService::TaskCleanupThreadFunc, this);
+    // Start shared lightweight periodic timers (drain dispatch + task cleanup)
+    job_dispatch_active_.store(true, std::memory_order_release);
+    job_dispatch_timer_ =
+        periodic_scheduler_.CreateTimer([this](TimerScheduler::Timer& self) {
+            RunJobDispatchTick();
+            self.Enable(std::chrono::milliseconds(kJobDispatchThreadSleepMs));
+        });
+    job_dispatch_timer_->Enable();
+
+    task_cleanup_timer_ =
+        periodic_scheduler_.CreateTimer([this](TimerScheduler::Timer& self) {
+            RunTaskCleanupTick();
+            self.Enable(std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
+        });
+    task_cleanup_timer_->Enable(
+        std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
+    periodic_scheduler_.Start();
     VLOG(1) << "action=start_task_cleanup_thread";
+    VLOG(1) << "action=start_job_dispatch_thread";
 
-    weight_reconciliation_running_ = true;
-    weight_reconciliation_thread_ =
-        std::thread(&MasterService::WeightReconciliationThreadFunc, this);
-
-    replica_cleanup_worker_.Start();
+    weight_reconciliation_timer_ = weight_reconciliation_scheduler_.CreateTimer(
+        [this](TimerScheduler::Timer& self) {
+            RunWeightReconciliationTick();
+            self.Enable(std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
+        });
+    weight_reconciliation_timer_->Enable(
+        std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
+    weight_reconciliation_scheduler_.Start();
 
     // NOTE: The async HTTP metadata cleanup worker is started lazily in
     // setHttpMetadataRemoteUrl() once http_metadata_remote_url_ is set,
     // since that happens after this constructor returns (in
     // WrappedMasterService).
-
-    job_dispatch_running_ = true;
-    job_dispatch_thread_ =
-        std::thread(&MasterService::JobDispatchThreadFunc, this);
-    VLOG(1) << "action=start_job_dispatch_thread";
 
     dynamic_replication_.Start([this](const TenantId& tenant_id,
                                       const std::string& key) {
@@ -1310,12 +1333,6 @@ MasterService::~MasterService() {
     // members the listener touches are still alive.
     client_sessions_.Stop();
 
-    task_cleanup_running_ = false;
-    {
-        std::lock_guard lock(weight_reconciliation_mutex_);
-        weight_reconciliation_running_ = false;
-    }
-    job_dispatch_running_ = false;
     http_metadata_cleanup_running_ = false;
     // Resolve durability waits while every callback target is still alive,
     // before joining workers that may be waiting for an OpLog publication.
@@ -1324,38 +1341,29 @@ MasterService::~MasterService() {
     if (ordered_oplog_writer_) {
         ordered_oplog_writer_->Stop();
     }
-    drain_job_deadline_scheduler_.Stop();
+    job_dispatch_active_.store(false, std::memory_order_release);
+    periodic_scheduler_.Stop();
     graceful_unmount_scheduler_.Stop();
-    replica_cleanup_worker_.Stop();
-    kvcs_capacity_refresh_worker_.Stop();
-#ifdef USE_NOF
-    nof_heartbeat_running_ = false;
-#endif
+    StopReplicaCleanupWorker();
+    kvcs_capacity_refresh_scheduler_.Stop();
 
     // Wake sleepers so join() doesn't block for long sleep intervals.
-    task_cleanup_cv_.notify_all();
-    weight_reconciliation_cv_.notify_all();
     http_metadata_cleanup_cv_.notify_all();
 
     if (eviction_thread_.joinable()) {
         eviction_thread_.join();
     }
+    kvcs_capacity_refresh_timer_.reset();
 #ifdef USE_NOF
-    if (nof_heartbeat_thread_.joinable()) {
-        nof_heartbeat_thread_.join();
-    }
+    nof_heartbeat_scheduler_.Stop();
+    nof_heartbeat_timer_.reset();
 #endif
-    if (task_cleanup_thread_.joinable()) {
-        task_cleanup_thread_.join();
-    }
-    if (weight_reconciliation_thread_.joinable()) {
-        weight_reconciliation_thread_.join();
-    }
+    job_dispatch_timer_.reset();
+    task_cleanup_timer_.reset();
+    weight_reconciliation_scheduler_.Stop();
+    weight_reconciliation_timer_.reset();
     if (http_metadata_cleanup_thread_.joinable()) {
         http_metadata_cleanup_thread_.join();
-    }
-    if (job_dispatch_thread_.joinable()) {
-        job_dispatch_thread_.join();
     }
     dynamic_replication_.Stop();
 
@@ -2831,8 +2839,8 @@ void MasterService::OnClientSessionChanged(const ClientSessionEvent& event) {
     // Cancel graceful-unmount deadlines before terminal cleanup prepares the
     // same segments. Everything that needs the snapshot or segment locks is
     // the job's, so a long remount cannot stall event delivery.
-    graceful_unmount_scheduler_.RemoveIf(
-        [&client_id](const GracefulUnmountDeadlineRecord& pending) {
+    graceful_unmount_deadlines_.RemoveIf(
+        [&client_id](const GracefulUnmountRecord& pending) {
             return pending.client_id == client_id;
         });
     // Only the job's completion removes the OFFLINE session and lifts the
@@ -2841,6 +2849,20 @@ void MasterService::OnClientSessionChanged(const ClientSessionEvent& event) {
     job.client_id = client_id;
     job.retired_session = event.session;
     client_offboarding_worker_.Schedule(std::move(job));
+}
+
+void MasterService::StartReplicaCleanupWorker() {
+    replica_cleanup_scheduler_.Start();
+}
+
+void MasterService::StopReplicaCleanupWorker() {
+    replica_cleanup_scheduler_.Stop();
+}
+
+void MasterService::ScheduleReplicaCleanup() {
+    if (replica_cleanup_timer_) {
+        replica_cleanup_timer_->Enable();
+    }
 }
 
 void MasterService::ClearInvalidHandles() {
@@ -3117,64 +3139,35 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
     return true;
 }
 
-void MasterService::TaskCleanupThreadFunc() {
-    LOG(INFO) << "Task cleanup thread started";
-    while (task_cleanup_running_) {
-        // Wait for the next cleanup interval, but allow fast shutdown.
-        {
-            std::unique_lock<std::mutex> lk(task_cleanup_mutex_);
-            task_cleanup_cv_.wait_for(
-                lk, std::chrono::milliseconds(kTaskCleanupThreadSleepMs),
-                [&] { return !task_cleanup_running_.load(); });
-        }
-
-        if (!task_cleanup_running_) {
-            break;
-        }
-
-        // RFC #4700 slice 1: task pruning, soft-pin expiry and dynamic
-        // replication cleanup all mutate business metadata.
-        if (!AdmitsBusinessWorkers()) {
-            continue;
-        }
-
-        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        {
-            auto write_access = task_manager_.get_write_access();
-            write_access.prune_expired_tasks();
-            write_access.prune_finished_tasks();
-        }
-        CleanupExpiredSoftPins(std::chrono::system_clock::now());
-        CleanupExpiredDynamicReplicationState();
+void MasterService::RunTaskCleanupTick() {
+    // RFC #4700 slice 1: task pruning, soft-pin expiry and dynamic
+    // replication cleanup all mutate business metadata.
+    if (!AdmitsBusinessWorkers()) {
+        return;
     }
-    LOG(INFO) << "Task cleanup thread stopped";
+
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    {
+        auto write_access = task_manager_.get_write_access();
+        write_access.prune_expired_tasks();
+        write_access.prune_finished_tasks();
+    }
+    CleanupExpiredSoftPins(std::chrono::system_clock::now());
+    CleanupExpiredDynamicReplicationState();
 }
 
-void MasterService::WeightReconciliationThreadFunc() {
-    LOG(INFO) << "Weight reconciliation thread started";
-    while (weight_reconciliation_running_) {
-        {
-            std::unique_lock lock(weight_reconciliation_mutex_);
-            weight_reconciliation_cv_.wait_for(
-                lock, std::chrono::milliseconds(kTaskCleanupThreadSleepMs),
-                [&] { return !weight_reconciliation_running_.load(); });
-        }
-        if (!weight_reconciliation_running_) {
-            break;
-        }
-        if (!AdmitsBusinessWorkers()) {
-            continue;
-        }
-        const auto now_ms = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch())
-                .count());
-        // This shared tick budget bounds all revisions together, independently
-        // of the per-revision member/byte caps. Explicit reconciliation rounds
-        // use the configured per-revision caps without this background bound.
-        weight_manager_.ReconcileWeightMetadataStoreOnce(now_ms, 32);
+void MasterService::RunWeightReconciliationTick() {
+    if (!AdmitsBusinessWorkers()) {
+        return;
     }
-    LOG(INFO) << "Weight reconciliation thread stopped";
+    const auto now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    // This shared tick budget bounds all revisions together, independently
+    // of the per-revision member/byte caps. Explicit reconciliation rounds
+    // use the configured per-revision caps without this background bound.
+    weight_manager_.ReconcileWeightMetadataStoreOnce(now_ms, 32);
 }
 
 auto MasterService::UnmountSegment(const UUID& segment_id,
@@ -3258,7 +3251,7 @@ auto MasterService::UnmountSegmentImpl(
     // Invalidating the allocator already makes these replicas unreadable.
     if (!entry) {
         if (enable_async_segment_cleanup_) {
-            replica_cleanup_worker_.Schedule();
+            ScheduleReplicaCleanup();
         } else {
             ClearInvalidHandlesLocked();
         }
@@ -3276,7 +3269,7 @@ auto MasterService::UnmountSegmentImpl(
     if (entry) {
         auto persisted = PersistSegmentOpForHA(
             "UnmountSegment", std::move(*reservation), *entry,
-            [this](const OpLogEntry&) { replica_cleanup_worker_.Schedule(); });
+            [this](const OpLogEntry&) { ScheduleReplicaCleanup(); });
         if (!persisted) return persisted;
     }
     NotifyPolicyCapacityChanged();
@@ -3287,34 +3280,37 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
                                            const UUID& client_id,
                                            uint64_t grace_period_ms)
     -> tl::expected<void, ErrorCode> {
-    std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
-    auto segment_access = segment_pool_.AcquireWriteAccess();
+    {
+        std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
+        auto segment_access = segment_pool_.AcquireWriteAccess();
 
-    auto generation = segment_access.BeginGracefulUnmount(segment_id, client_id,
-                                                          RegionMedia::MEMORY);
-    if (!generation) {
-        if (generation.error() == ErrorCode::SEGMENT_NOT_FOUND) {
-            return {};
-        }
-        if (generation.error() == ErrorCode::INVALID_PARAMS) {
-            const auto regions =
-                segment_access.Catalog().ClientRegions(client_id);
-            const bool has_memory_region =
-                std::any_of(regions.begin(), regions.end(),
-                            [](const MountedRegion& mounted) {
-                                return IsMemoryRegionKind(mounted.kind);
-                            });
-            if (!has_memory_region) {
-                return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+        auto generation = segment_access.BeginGracefulUnmount(
+            segment_id, client_id, RegionMedia::MEMORY);
+        if (!generation) {
+            if (generation.error() == ErrorCode::SEGMENT_NOT_FOUND) {
+                return {};
             }
+            if (generation.error() == ErrorCode::INVALID_PARAMS) {
+                const auto regions =
+                    segment_access.Catalog().ClientRegions(client_id);
+                const bool has_memory_region =
+                    std::any_of(regions.begin(), regions.end(),
+                                [](const MountedRegion& mounted) {
+                                    return IsMemoryRegionKind(mounted.kind);
+                                });
+                if (!has_memory_region) {
+                    return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+                }
+            }
+            return tl::make_unexpected(generation.error());
         }
-        return tl::make_unexpected(generation.error());
-    }
 
-    auto expire_time = std::chrono::steady_clock::now() +
-                       std::chrono::milliseconds(grace_period_ms);
-    graceful_unmount_scheduler_.Schedule({segment_id, client_id, *generation},
-                                         expire_time);
+        const auto expire_time = TimerScheduler::Clock::now() +
+                                 std::chrono::milliseconds(grace_period_ms);
+        graceful_unmount_deadlines_.Schedule(
+            {segment_id, client_id, *generation}, expire_time);
+    }
+    graceful_unmount_scheduler_.Start();
     return {};
 }
 
@@ -10566,7 +10562,9 @@ void MasterService::EvictionThreadFunc() {
                         ? dfs_kvcs_capacity_check_interval_
                         : dfs_allocator_->GetEvictionCheckInterval();
                 if (dfs_kvcs_capacity_provider_) {
-                    kvcs_capacity_refresh_worker_.Schedule();
+                    if (kvcs_capacity_refresh_timer_) {
+                        kvcs_capacity_refresh_timer_->Enable();
+                    }
                 } else {
                     RunDfsEviction();
                 }
@@ -11345,159 +11343,154 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
     return true;
 }
 
-void MasterService::NofHeartbeatThreadFunc() {
-    size_t next_probe_index = 0;
-    while (nof_heartbeat_running_) {
-        // RFC #4700 slice 1: heartbeat-driven NoF unmounts mutate segment
-        // and replica state.
-        if (!AdmitsBusinessWorkers()) {
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(kNoFHeartbeatThreadSleepMs));
-            continue;
+TimerScheduler::Duration MasterService::RunNofHeartbeatTick() {
+    // RFC #4700 slice 1: heartbeat-driven NoF unmounts mutate segment
+    // and replica state.
+    if (!AdmitsBusinessWorkers()) {
+        return std::chrono::milliseconds(kNoFHeartbeatThreadSleepMs);
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    auto mounted_segments =
+        segment_pool_.AcquireReadAccess().SnapshotNoFRegions();
+
+    std::vector<MountedNoFSegmentSnapshot> ok_segments;
+    ok_segments.reserve(mounted_segments.size());
+    for (const auto& snapshot : mounted_segments) {
+        if (snapshot.status == SegmentStatus::OK) {
+            ok_segments.push_back(snapshot);
+        }
+    }
+
+    std::optional<MountedNoFSegmentSnapshot> probe_target;
+    {
+        std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
+        std::unordered_set<UUID, boost::hash<UUID>> live_segment_ids;
+        live_segment_ids.reserve(ok_segments.size());
+
+        const auto interval_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                nof_heartbeat_interval_sec_);
+        for (size_t i = 0; i < ok_segments.size(); ++i) {
+            const auto& snapshot = ok_segments[i];
+            live_segment_ids.insert(snapshot.segment_id);
+            auto [it, inserted] =
+                nof_heartbeat_states_.try_emplace(snapshot.segment_id);
+            auto& state = it->second;
+            if (inserted) {
+                int64_t spread_ms = 0;
+                if (!ok_segments.empty()) {
+                    spread_ms = static_cast<int64_t>((interval_ms.count() * i) /
+                                                     ok_segments.size());
+                }
+                state.last_success_at = now;
+                state.next_probe_at = now + nof_heartbeat_interval_sec_ +
+                                      std::chrono::milliseconds(spread_ms);
+            }
         }
 
-        auto now = std::chrono::steady_clock::now();
-        auto mounted_segments =
-            segment_pool_.AcquireReadAccess().SnapshotNoFRegions();
-
-        std::vector<MountedNoFSegmentSnapshot> ok_segments;
-        ok_segments.reserve(mounted_segments.size());
-        for (const auto& snapshot : mounted_segments) {
-            if (snapshot.status == SegmentStatus::OK) {
-                ok_segments.push_back(snapshot);
+        for (auto it = nof_heartbeat_states_.begin();
+             it != nof_heartbeat_states_.end();) {
+            if (!live_segment_ids.contains(it->first)) {
+                it = nof_heartbeat_states_.erase(it);
+            } else {
+                ++it;
             }
         }
 
-        std::optional<MountedNoFSegmentSnapshot> probe_target;
-        {
-            std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
-            std::unordered_set<UUID, boost::hash<UUID>> live_segment_ids;
-            live_segment_ids.reserve(ok_segments.size());
-
-            const auto interval_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    nof_heartbeat_interval_sec_);
-            for (size_t i = 0; i < ok_segments.size(); ++i) {
-                const auto& snapshot = ok_segments[i];
-                live_segment_ids.insert(snapshot.segment_id);
-                auto [it, inserted] =
-                    nof_heartbeat_states_.try_emplace(snapshot.segment_id);
-                auto& state = it->second;
-                if (inserted) {
-                    int64_t spread_ms = 0;
-                    if (!ok_segments.empty()) {
-                        spread_ms = static_cast<int64_t>(
-                            (interval_ms.count() * i) / ok_segments.size());
-                    }
-                    state.last_success_at = now;
-                    state.next_probe_at = now + nof_heartbeat_interval_sec_ +
-                                          std::chrono::milliseconds(spread_ms);
+        if (!ok_segments.empty()) {
+            nof_next_probe_index_ %= ok_segments.size();
+            for (size_t offset = 0; offset < ok_segments.size(); ++offset) {
+                const auto& candidate =
+                    ok_segments[(nof_next_probe_index_ + offset) %
+                                ok_segments.size()];
+                auto state_it =
+                    nof_heartbeat_states_.find(candidate.segment_id);
+                if (state_it == nof_heartbeat_states_.end()) {
+                    continue;
                 }
-            }
-
-            for (auto it = nof_heartbeat_states_.begin();
-                 it != nof_heartbeat_states_.end();) {
-                if (!live_segment_ids.contains(it->first)) {
-                    it = nof_heartbeat_states_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-
-            if (!ok_segments.empty()) {
-                next_probe_index %= ok_segments.size();
-                for (size_t offset = 0; offset < ok_segments.size(); ++offset) {
-                    const auto& candidate =
-                        ok_segments[(next_probe_index + offset) %
-                                    ok_segments.size()];
-                    auto state_it =
-                        nof_heartbeat_states_.find(candidate.segment_id);
-                    if (state_it == nof_heartbeat_states_.end()) {
-                        continue;
-                    }
-                    if (state_it->second.next_probe_at <= now) {
-                        probe_target = candidate;
-                        next_probe_index = (next_probe_index + offset + 1) %
-                                           ok_segments.size();
-                        break;
-                    }
+                if (state_it->second.next_probe_at <= now) {
+                    probe_target = candidate;
+                    nof_next_probe_index_ =
+                        (nof_next_probe_index_ + offset + 1) %
+                        ok_segments.size();
+                    break;
                 }
             }
         }
+    }
 
-        if (!probe_target.has_value()) {
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(kNoFHeartbeatThreadSleepMs));
-            continue;
-        }
+    if (!probe_target.has_value()) {
+        return std::chrono::milliseconds(kNoFHeartbeatThreadSleepMs);
+    }
 
-        auto probe_start = std::chrono::steady_clock::now();
-        std::string error_reason;
-        bool probe_success =
-            ProbeNoFSegment(probe_target->segment.te_endpoint, &error_reason);
-        auto latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now() - probe_start)
-                              .count();
-        MasterMetricManager::instance().observe_nof_heartbeat_probe_latency_ms(
-            latency_ms);
+    auto probe_start = std::chrono::steady_clock::now();
+    std::string error_reason;
+    bool probe_success =
+        ProbeNoFSegment(probe_target->segment.te_endpoint, &error_reason);
+    auto latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - probe_start)
+                          .count();
+    MasterMetricManager::instance().observe_nof_heartbeat_probe_latency_ms(
+        latency_ms);
 
-        if (probe_success) {
-            MasterMetricManager::instance().inc_nof_heartbeat_success_total();
-            auto success_time = std::chrono::steady_clock::now();
-            {
-                std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
-                auto it = nof_heartbeat_states_.find(probe_target->segment_id);
-                if (it != nof_heartbeat_states_.end()) {
-                    it->second.consecutive_failures = 0;
-                    it->second.last_success_at = success_time;
-                    it->second.next_probe_at =
-                        success_time + nof_heartbeat_interval_sec_;
-                }
-            }
-            VLOG(1) << "segment_id=" << probe_target->segment_id
-                    << ", segment_name=" << probe_target->segment.name
-                    << ", endpoint=" << probe_target->segment.te_endpoint
-                    << ", action=nof_heartbeat_success"
-                    << ", latency_ms=" << latency_ms;
-            continue;
-        }
-
-        MasterMetricManager::instance().inc_nof_heartbeat_failure_total();
-        if (error_reason == "completion_timeout") {
-            MasterMetricManager::instance().inc_nof_heartbeat_timeout_total();
-        }
-
-        bool should_unmount = false;
-        uint32_t failure_count = 0;
-        auto failure_time = std::chrono::steady_clock::now();
-        auto alive_timeout =
-            nof_heartbeat_interval_sec_ *
-            static_cast<int64_t>(nof_heartbeat_failures_threshold_);
+    if (probe_success) {
+        MasterMetricManager::instance().inc_nof_heartbeat_success_total();
+        auto success_time = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
             auto it = nof_heartbeat_states_.find(probe_target->segment_id);
             if (it != nof_heartbeat_states_.end()) {
-                it->second.consecutive_failures++;
-                failure_count = it->second.consecutive_failures;
+                it->second.consecutive_failures = 0;
+                it->second.last_success_at = success_time;
                 it->second.next_probe_at =
-                    failure_time + nof_heartbeat_interval_sec_;
-                should_unmount =
-                    failure_time - it->second.last_success_at >= alive_timeout;
+                    success_time + nof_heartbeat_interval_sec_;
             }
         }
+        VLOG(1) << "segment_id=" << probe_target->segment_id
+                << ", segment_name=" << probe_target->segment.name
+                << ", endpoint=" << probe_target->segment.te_endpoint
+                << ", action=nof_heartbeat_success"
+                << ", latency_ms=" << latency_ms;
+        return TimerScheduler::Duration::zero();
+    }
 
-        LOG(WARNING) << "segment_id=" << probe_target->segment_id
-                     << ", segment_name=" << probe_target->segment.name
-                     << ", endpoint=" << probe_target->segment.te_endpoint
-                     << ", action=nof_heartbeat_failure"
-                     << ", failure_count=" << failure_count
-                     << ", latency_ms=" << latency_ms
-                     << ", reason=" << error_reason;
+    MasterMetricManager::instance().inc_nof_heartbeat_failure_total();
+    if (error_reason == "completion_timeout") {
+        MasterMetricManager::instance().inc_nof_heartbeat_timeout_total();
+    }
 
-        if (should_unmount) {
-            TryUnmountNoFSegmentByHeartbeat(*probe_target, error_reason);
+    bool should_unmount = false;
+    uint32_t failure_count = 0;
+    auto failure_time = std::chrono::steady_clock::now();
+    auto alive_timeout =
+        nof_heartbeat_interval_sec_ *
+        static_cast<int64_t>(nof_heartbeat_failures_threshold_);
+    {
+        std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
+        auto it = nof_heartbeat_states_.find(probe_target->segment_id);
+        if (it != nof_heartbeat_states_.end()) {
+            it->second.consecutive_failures++;
+            failure_count = it->second.consecutive_failures;
+            it->second.next_probe_at =
+                failure_time + nof_heartbeat_interval_sec_;
+            should_unmount =
+                failure_time - it->second.last_success_at >= alive_timeout;
         }
     }
+
+    LOG(WARNING) << "segment_id=" << probe_target->segment_id
+                 << ", segment_name=" << probe_target->segment.name
+                 << ", endpoint=" << probe_target->segment.te_endpoint
+                 << ", action=nof_heartbeat_failure"
+                 << ", failure_count=" << failure_count
+                 << ", latency_ms=" << latency_ms
+                 << ", reason=" << error_reason;
+
+    if (should_unmount) {
+        TryUnmountNoFSegmentByHeartbeat(*probe_target, error_reason);
+    }
+    return TimerScheduler::Duration::zero();
 }
 
 tl::expected<void, ErrorCode>
@@ -11974,7 +11967,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateTimedDrainJob(
     job->message = "Drain job created";
     drain_jobs_.emplace(job->id, job);
     if (deadline) {
-        drain_job_deadline_scheduler_.Schedule(job, *deadline);
+        drain_job_deadlines_.Schedule(job, *deadline);
     }
     return job->id;
 }
@@ -12140,11 +12133,12 @@ bool MasterService::ApplyDrainJobTimeout(DrainJob& job) {
 void MasterService::HandleDrainJobTimeout(
     const std::weak_ptr<DrainJob>& weak_job) {
     auto job = weak_job.lock();
-    if (!job || !job_dispatch_running_.load()) {
+    if (!job || !job_dispatch_active_.load(std::memory_order_acquire)) {
         return;
     }
-    if (ApplyDrainJobTimeout(*job) && job_dispatch_running_.load()) {
-        drain_job_deadline_scheduler_.Schedule(
+    if (ApplyDrainJobTimeout(*job) &&
+        job_dispatch_active_.load(std::memory_order_acquire)) {
+        drain_job_deadlines_.Schedule(
             weak_job, std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(kJobDispatchThreadSleepMs));
     }
@@ -12645,19 +12639,13 @@ void MasterService::ProcessDrainJobs() {
     }
 }
 
-void MasterService::JobDispatchThreadFunc() {
-    while (job_dispatch_running_) {
-        // RFC #4700 slice 1: drain jobs mutate business metadata.
-        if (!AdmitsBusinessWorkers()) {
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(kJobDispatchThreadSleepMs));
-            continue;
-        }
-
-        ProcessDrainJobs();
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(kJobDispatchThreadSleepMs));
+void MasterService::RunJobDispatchTick() {
+    // RFC #4700 slice 1: drain jobs mutate business metadata.
+    if (!AdmitsBusinessWorkers()) {
+        return;
     }
+
+    ProcessDrainJobs();
 }
 
 KvEventConfig MasterService::BuildKvEventConfig(

@@ -1406,8 +1406,6 @@ void TransferEngineImpl::StartMetricsReportingThread() {
         return;
     }
 
-    should_stop_metrics_thread_ = false;
-
     // Initialize previous bucket counts
     {
         std::lock_guard<std::mutex> lock(metrics_snapshot_mutex_);
@@ -1415,23 +1413,14 @@ void TransferEngineImpl::StartMetricsReportingThread() {
         prev_bucket_counts_.resize(bucket_counts.size(), 0);
     }
 
-    metrics_reporting_thread_ = std::thread([this]() {
-        LOG(INFO) << "Metrics reporting thread started (interval: "
-                  << metrics_interval_seconds_ << "s)";
-        constexpr double kBytesPerMegabyte = 1024.0 * 1024.0;
-
-        while (!should_stop_metrics_thread_) {
-            // Sleep for the interval, checking periodically for stop signal
-            for (uint64_t i = 0;
-                 i < metrics_interval_seconds_ && !should_stop_metrics_thread_;
-                 ++i) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
-            }
-
-            if (should_stop_metrics_thread_) {
-                break;  // Exit if stopped during sleep
-            }
-
+    LOG(INFO) << "Metrics reporting thread started (interval: "
+              << metrics_interval_seconds_ << "s)";
+    const auto interval =
+        TimerScheduler::ClampSeconds(metrics_interval_seconds_);
+    metrics_reporting_scheduler_.Stop();
+    metrics_reporting_timer_ = metrics_reporting_scheduler_.CreateTimer(
+        [this, interval](TimerScheduler::Timer& self) {
+            constexpr double kBytesPerMegabyte = 1024.0 * 1024.0;
             auto bytes_transferred_in_interval =
                 transferred_bytes_counter_.value();
             transferred_bytes_counter_
@@ -1469,7 +1458,8 @@ void TransferEngineImpl::StartMetricsReportingThread() {
 
             // Skip if no data to report
             if (!has_throughput && !has_latency) {
-                continue;
+                self.Enable(interval);
+                return;
             }
 
             // Build metrics log message
@@ -1484,7 +1474,8 @@ void TransferEngineImpl::StartMetricsReportingThread() {
 
             if (!has_latency) {
                 LOG(INFO) << log_msg.str();
-                continue;
+                self.Enable(interval);
+                return;
             }
 
             // Append latency distribution
@@ -1526,16 +1517,17 @@ void TransferEngineImpl::StartMetricsReportingThread() {
             }
 
             LOG(INFO) << log_msg.str();
-        }
-        LOG(INFO) << "Metrics reporting thread stopped";
-    });
+            self.Enable(interval);
+        });
+    metrics_reporting_timer_->Enable(interval);
+    metrics_reporting_scheduler_.Start();
 }
 
 void TransferEngineImpl::StopMetricsReportingThread() {
-    should_stop_metrics_thread_ = true;  // Signal the thread to stop
-    if (metrics_reporting_thread_.joinable()) {
+    if (metrics_reporting_scheduler_.IsRunning()) {
         LOG(INFO) << "Waiting for metrics reporting thread to join...";
-        metrics_reporting_thread_.join();  // Wait for the thread to finish
+        metrics_reporting_scheduler_.Stop();
+        metrics_reporting_timer_.reset();
         LOG(INFO) << "Metrics reporting thread joined";
     }
 }

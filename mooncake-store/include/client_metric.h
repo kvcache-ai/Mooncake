@@ -18,6 +18,7 @@
 #include "hybrid_metric.h"
 #include "master_heartbeat_metric.h"
 #include "common/byte_size.h"
+#include "timer_scheduler.h"
 
 namespace mooncake {
 
@@ -1027,9 +1028,9 @@ struct ClientMetric {
         std::chrono::steady_clock::time_point timestamp;
     };
 
-    // Metrics reporting thread management
-    std::jthread metrics_reporting_thread_;
-    std::atomic<bool> should_stop_metrics_thread_{false};
+    // Metrics reporting timer management
+    TimerScheduler metrics_reporting_scheduler_{1};
+    TimerScheduler::TimerPtr metrics_reporting_timer_;
     uint64_t metrics_interval_seconds_{0};
     bool bandwidth_reporting_enabled_{true};
     bool master_rpc_metrics_enabled_{true};

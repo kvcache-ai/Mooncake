@@ -893,11 +893,26 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         }
     }
 
+    void closeWakePipe() {
+        for (int &fd : wake_pipe_) {
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+    }
+
     virtual ~SocketHandShakePlugin() {
         if (listener_running_) {
             listener_running_ = false;
+            if (wake_pipe_[1] >= 0) {
+                char byte = 1;
+                ssize_t ignored = write(wake_pipe_[1], &byte, 1);
+                (void)ignored;
+            }
             listener_.join();
         }
+        closeWakePipe();
         closeListen();
     }
 
@@ -992,9 +1007,54 @@ struct SocketHandShakePlugin : public HandShakePlugin {
             return ERR_SOCKET;
         }
 
+        closeWakePipe();
+        if (pipe(wake_pipe_) == 0) {
+            for (int fd : wake_pipe_) {
+                int fd_flags = fcntl(fd, F_GETFD);
+                if (fd_flags >= 0) {
+                    (void)fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+                }
+                int fl_flags = fcntl(fd, F_GETFL);
+                if (fl_flags >= 0) {
+                    (void)fcntl(fd, F_SETFL, fl_flags | O_NONBLOCK);
+                }
+            }
+        } else {
+            PLOG(WARNING) << "SocketHandShakePlugin: pipe() failed, falling "
+                             "back to accept() timeout";
+            wake_pipe_[0] = -1;
+            wake_pipe_[1] = -1;
+        }
+
         listener_running_ = true;
         listener_ = std::thread([this]() {
             while (listener_running_) {
+                if (wake_pipe_[0] >= 0) {
+                    struct pollfd fds[2];
+                    fds[0] = {listen_fd_, POLLIN, 0};
+                    fds[1] = {wake_pipe_[0], POLLIN, 0};
+                    int rc = poll(fds, 2, -1);
+                    if (rc < 0) {
+                        if (errno != EINTR) {
+                            PLOG(ERROR) << "SocketHandShakePlugin: poll()";
+                        }
+                        continue;
+                    }
+                    if (!listener_running_ ||
+                        (fds[1].revents &
+                         (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+                        break;
+                    }
+                    if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                        LOG(ERROR) << "SocketHandShakePlugin: listen_fd poll "
+                                      "error, revents="
+                                   << fds[0].revents;
+                        break;
+                    }
+                    if (!(fds[0].revents & POLLIN)) {
+                        continue;
+                    }
+                }
                 sockaddr_in addr;
                 socklen_t addr_len = sizeof(sockaddr_in);
                 int conn_fd = accept(listen_fd_, (sockaddr *)&addr, &addr_len);
@@ -1520,6 +1580,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     std::atomic<bool> listener_running_;
     std::thread listener_;
     int listen_fd_;
+    int wake_pipe_[2]{-1, -1};
     int listen_backlog_;
 
     OnReceiveCallBack on_connection_callback_;

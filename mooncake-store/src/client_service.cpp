@@ -441,6 +441,24 @@ FinalizeDecision DetermineFinalizeDecision(
     return slice_size;
 }
 
+struct Client::StorageHeartbeatState {
+    int ping_fail_count{0};
+    // Remounts and metadata retries share one slot.
+    std::future<void> remount_segment_future;
+    std::atomic<bool> gather_refresh_done{true};
+    std::thread gather_refresh_thread;
+
+    void Drain() {
+        if (gather_refresh_thread.joinable()) {
+            gather_refresh_thread.join();
+        }
+        // Finish remounts and metadata retries before destroying the client.
+        if (remount_segment_future.valid()) {
+            remount_segment_future.wait();
+        }
+    }
+};
+
 Client::Client(const std::string& local_hostname,
                const std::string& metadata_connstring,
                const std::string& protocol,
@@ -487,14 +505,12 @@ Client::Client(const std::string& local_hostname,
 }
 
 Client::~Client() {
-    task_poll_running_ = false;
-    if (task_poll_thread_.joinable()) {
-        task_poll_thread_.join();
-    }
-
-    storage_heartbeat_running_ = false;
-    if (storage_heartbeat_thread_.joinable()) {
-        storage_heartbeat_thread_.join();
+    control_plane_scheduler_.Stop();
+    storage_heartbeat_timer_.reset();
+    task_poll_timer_.reset();
+    if (storage_heartbeat_state_) {
+        storage_heartbeat_state_->Drain();
+        storage_heartbeat_state_.reset();
     }
     // The heartbeat thread has drained any in-flight gather refresh.
     if (!gather_endpoint_.empty()) {
@@ -944,15 +960,23 @@ void Client::LeaderMonitorThreadMain() {
 }
 
 void Client::EnsureStorageControlPlaneStarted() {
-    if (!storage_heartbeat_running_.exchange(true)) {
-        storage_heartbeat_thread_ =
-            std::thread([this]() { this->StorageHeartbeatThreadMain(); });
-    }
+    std::call_once(storage_control_plane_once_, [this]() {
+        storage_heartbeat_state_ = std::make_unique<StorageHeartbeatState>();
+        storage_heartbeat_timer_ = control_plane_scheduler_.CreateTimer(
+            [this](TimerScheduler::Timer& self) {
+                self.Enable(RunStorageHeartbeatTick());
+            });
+        storage_heartbeat_timer_->Enable();
 
-    if (!task_poll_running_.exchange(true)) {
-        task_poll_thread_ =
-            std::thread([this]() { this->TaskPollThreadMain(); });
-    }
+        task_poll_timer_ = control_plane_scheduler_.CreateTimer(
+            [this](TimerScheduler::Timer& self) {
+                PollAndDispatchTasks();
+                self.Enable(std::chrono::milliseconds(1000));
+            });
+        task_poll_timer_->Enable();
+
+        control_plane_scheduler_.Start();
+    });
 }
 
 ErrorCode Client::InitTransferEngine(
@@ -5990,15 +6014,6 @@ void Client::PollAndDispatchTasks() {
     }
 }
 
-void Client::TaskPollThreadMain() {
-    const auto poll_interval = std::chrono::milliseconds(1000);
-
-    while (task_poll_running_.load()) {
-        PollAndDispatchTasks();
-        std::this_thread::sleep_for(poll_interval);
-    }
-}
-
 void Client::SubmitTask(const TaskAssignment& assignment) {
     if (!task_running_.load()) {
         LOG(WARNING) << "action=task_rejected" << ", task_id=" << assignment.id
@@ -6150,15 +6165,15 @@ void Client::ExecuteTask(const ClientTask& client_task) {
     }
 }
 
-void Client::StorageHeartbeatThreadMain() {
+TimerScheduler::Duration Client::RunStorageHeartbeatTick() {
     // How many failed pings before reconnecting via the HA coordinator
-    const int max_ping_fail_count = 3;
+    constexpr int max_ping_fail_count = 3;
     // How long to wait for next ping after success
-    const int success_ping_interval_ms = 1000;
+    constexpr auto success_ping_interval = std::chrono::milliseconds(1000);
     // How long to wait for next ping after failure
-    const int fail_ping_interval_ms = 1000;
-    // Increment after a ping failure, reset after a ping success
-    int ping_fail_count = 0;
+    constexpr auto fail_ping_interval = std::chrono::milliseconds(1000);
+
+    auto& state = *storage_heartbeat_state_;
 
     auto remount_segment = [this]() {
         // This lock must be held until the remount rpc is finished,
@@ -6214,10 +6229,6 @@ void Client::StorageHeartbeatThreadMain() {
         // SEGMENT_NOT_FOUND, which also triggers ScanMeta to
         // re-register offloaded object metadata.
     };
-    // Remounts and metadata retries share one slot.
-    std::future<void> remount_segment_future;
-    std::atomic<bool> gather_refresh_done{true};
-    std::thread gather_refresh_thread;
 
     auto retry_metadata = [this]() {
         auto metadata = transfer_engine_->getMetadata();
@@ -6247,134 +6258,112 @@ void Client::StorageHeartbeatThreadMain() {
         }
     };
 
-    while (storage_heartbeat_running_.load()) {
-        // Join the remount segment thread if it is ready
-        if (remount_segment_future.valid() &&
-            remount_segment_future.wait_for(std::chrono::seconds(0)) ==
-                std::future_status::ready) {
-            remount_segment_future = std::future<void>();
-        }
-        auto ping_result = metrics_
-                               ? metrics_->master_heartbeat_metric.ObservePing(
-                                     [this] { return master_client_.Ping(); })
-                               : master_client_.Ping();
-        if (ping_result) {
-            // Skip refreshes while a publication is still in flight.
-            if (gather_refresh_done.load()) {
-                if (gather_refresh_thread.joinable()) {
-                    gather_refresh_thread.join();
-                }
-                std::string endpoint;
-                {
-                    std::lock_guard<std::mutex> lock(gather_endpoint_mutex_);
-                    endpoint = gather_endpoint_;
-                }
-                if (!endpoint.empty()) {
-                    gather_refresh_done.store(false);
-                    gather_refresh_thread =
-                        std::thread([this, endpoint = std::move(endpoint),
-                                     &gather_refresh_done] {
-                            try {
-                                (void)master_client_.PublishGatherEndpoint(
-                                    GetSegmentEndpoint(), endpoint);
-                            } catch (const std::exception& e) {
-                                LOG(WARNING)
-                                    << "Failed to refresh gather endpoint: "
-                                    << e.what();
-                            }
-                            gather_refresh_done.store(true);
-                        });
-                }
-            }
-            // Reset ping failure count
-            ping_fail_count = 0;
-            last_ping_success_.store(true);
-            auto& ping_response = ping_result.value();
-            if (ping_response.client_status == ClientStatus::NEED_REMOUNT &&
-                !remount_segment_future.valid()) {
-                // Ensure at most one remount segment thread is running
-                remount_segment_future =
-                    std::async(std::launch::async, remount_segment);
-            } else if ((segment_desc_publish_pending_.load() ||
-                        rpc_meta_publish_pending_.load()) &&
-                       !remount_segment_future.valid()) {
-                // Serialize retries with remount so an older attempt cannot
-                // clear the pending status of a newer publication.
-                remount_segment_future =
-                    std::async(std::launch::async, retry_metadata);
-            }
-
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(success_ping_interval_ms));
-            continue;
-        }
-
-        ping_fail_count++;
-        last_ping_success_.store(false);
-        if (ping_fail_count < max_ping_fail_count) {
-            LOG(ERROR) << "Failed to ping master";
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(fail_ping_interval_ms));
-            continue;
-        }
-
-        // Exceeded ping failure threshold. Reconnect based on mode.
-        if (leader_coordinator_) {
-            LOG(ERROR)
-                << "Failed to ping master for " << ping_fail_count
-                << " times; fetching latest master view and reconnecting";
-            auto current_view = leader_coordinator_->ReadCurrentView();
-            if (!current_view) {
-                LOG(ERROR) << "Failed to get new master view: "
-                           << toString(current_view.error());
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(fail_ping_interval_ms));
-                continue;
-            }
-            if (!current_view.value().has_value()) {
-                LOG(WARNING) << "No active master view is published yet";
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(fail_ping_interval_ms));
-                continue;
-            }
-
-            const auto& next_view = current_view.value().value();
-            auto err = SwitchLeader(next_view);
-            if (err != ErrorCode::OK) {
-                LOG(ERROR) << "Failed to connect to master "
-                           << next_view.leader_address << ": " << toString(err);
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(fail_ping_interval_ms));
-                continue;
-            }
-
-            LOG(INFO) << "Reconnected to master " << next_view.leader_address;
-            ping_fail_count = 0;
-        } else {
-            const std::string current_master_address = direct_master_address_;
-            LOG(ERROR) << "Failed to ping master for " << ping_fail_count
-                       << " times (non-HA); reconnecting to "
-                       << current_master_address;
-            auto err = ConnectMasterEndpoint(current_master_address);
-            if (err != ErrorCode::OK) {
-                LOG(ERROR) << "Reconnect failed to " << current_master_address
-                           << ": " << toString(err);
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(fail_ping_interval_ms));
-                continue;
-            }
-            LOG(INFO) << "Reconnected to master " << current_master_address;
-            last_ping_success_.store(true);
-            ping_fail_count = 0;
-        }
+    // Join the remount segment thread if it is ready
+    if (state.remount_segment_future.valid() &&
+        state.remount_segment_future.wait_for(std::chrono::seconds(0)) ==
+            std::future_status::ready) {
+        state.remount_segment_future = std::future<void>();
     }
-    if (gather_refresh_thread.joinable()) {
-        gather_refresh_thread.join();
+    auto ping_result = metrics_ ? metrics_->master_heartbeat_metric.ObservePing(
+                                      [this] { return master_client_.Ping(); })
+                                : master_client_.Ping();
+    if (ping_result) {
+        // Skip refreshes while a publication is still in flight.
+        if (state.gather_refresh_done.load()) {
+            if (state.gather_refresh_thread.joinable()) {
+                state.gather_refresh_thread.join();
+            }
+            std::string endpoint;
+            {
+                std::lock_guard<std::mutex> lock(gather_endpoint_mutex_);
+                endpoint = gather_endpoint_;
+            }
+            if (!endpoint.empty()) {
+                state.gather_refresh_done.store(false);
+                state.gather_refresh_thread =
+                    std::thread([this, endpoint = std::move(endpoint),
+                                 &done = state.gather_refresh_done] {
+                        try {
+                            (void)master_client_.PublishGatherEndpoint(
+                                GetSegmentEndpoint(), endpoint);
+                        } catch (const std::exception& e) {
+                            LOG(WARNING)
+                                << "Failed to refresh gather endpoint: "
+                                << e.what();
+                        }
+                        done.store(true);
+                    });
+            }
+        }
+        // Reset ping failure count
+        state.ping_fail_count = 0;
+        last_ping_success_.store(true);
+        auto& ping_response = ping_result.value();
+        if (ping_response.client_status == ClientStatus::NEED_REMOUNT &&
+            !state.remount_segment_future.valid()) {
+            // Ensure at most one remount segment thread is running
+            state.remount_segment_future =
+                std::async(std::launch::async, remount_segment);
+        } else if ((segment_desc_publish_pending_.load() ||
+                    rpc_meta_publish_pending_.load()) &&
+                   !state.remount_segment_future.valid()) {
+            // Serialize retries with remount so an older attempt cannot
+            // clear the pending status of a newer publication.
+            state.remount_segment_future =
+                std::async(std::launch::async, retry_metadata);
+        }
+
+        return success_ping_interval;
     }
-    // Finish remounts and metadata retries before destroying the client.
-    if (remount_segment_future.valid()) {
-        remount_segment_future.wait();
+
+    state.ping_fail_count++;
+    last_ping_success_.store(false);
+    if (state.ping_fail_count < max_ping_fail_count) {
+        LOG(ERROR) << "Failed to ping master";
+        return fail_ping_interval;
     }
+
+    // Exceeded ping failure threshold. Reconnect based on mode.
+    if (leader_coordinator_) {
+        LOG(ERROR) << "Failed to ping master for " << state.ping_fail_count
+                   << " times; fetching latest master view and reconnecting";
+        auto current_view = leader_coordinator_->ReadCurrentView();
+        if (!current_view) {
+            LOG(ERROR) << "Failed to get new master view: "
+                       << toString(current_view.error());
+            return fail_ping_interval;
+        }
+        if (!current_view.value().has_value()) {
+            LOG(WARNING) << "No active master view is published yet";
+            return fail_ping_interval;
+        }
+
+        const auto& next_view = current_view.value().value();
+        auto err = SwitchLeader(next_view);
+        if (err != ErrorCode::OK) {
+            LOG(ERROR) << "Failed to connect to master "
+                       << next_view.leader_address << ": " << toString(err);
+            return fail_ping_interval;
+        }
+
+        LOG(INFO) << "Reconnected to master " << next_view.leader_address;
+        state.ping_fail_count = 0;
+    } else {
+        const std::string current_master_address = direct_master_address_;
+        LOG(ERROR) << "Failed to ping master for " << state.ping_fail_count
+                   << " times (non-HA); reconnecting to "
+                   << current_master_address;
+        auto err = ConnectMasterEndpoint(current_master_address);
+        if (err != ErrorCode::OK) {
+            LOG(ERROR) << "Reconnect failed to " << current_master_address
+                       << ": " << toString(err);
+            return fail_ping_interval;
+        }
+        LOG(INFO) << "Reconnected to master " << current_master_address;
+        last_ping_success_.store(true);
+        state.ping_fail_count = 0;
+    }
+    return TimerScheduler::Duration::zero();
 }
 
 ErrorCode Client::FindFirstCompleteReplica(

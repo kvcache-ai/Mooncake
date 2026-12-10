@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/result.h"
+#include "timer_scheduler.h"
 
 #include <atomic>
 #include <csignal>
@@ -377,10 +378,12 @@ class DummyClient : public PyClient {
     int request_hot_cache_fd();
 
     // For high availability
-    std::thread ping_thread_;
-    std::atomic<bool> ping_running_{false};
+    TimerScheduler ping_scheduler_{1};
+    TimerScheduler::TimerPtr ping_timer_;
+    int ping_fail_count_{0};
+    bool ping_reconnecting_{false};
     std::atomic<bool> last_ping_healthy_{false};
-    void ping_thread_main();
+    TimerScheduler::Duration run_ping_tick();
     std::atomic<bool> connected_{false};
 
 #if defined(USE_ASCEND_DIRECT)
