@@ -1032,7 +1032,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 };
 
 struct TcpContext {
-    TcpContext(TcpIoPool& pool, short port, ValidateAddrFn validate_addr)
+    TcpContext(TcpIoPool& pool, uint16_t port, ValidateAddrFn validate_addr)
         : pool_(pool),
           io_context(pool.context(0)),
           acceptor(io_context),
@@ -1055,6 +1055,12 @@ struct TcpContext {
             acceptor.close(close_ec);
         }
         const std::error_code ipv6_error = ec;
+        // The IPv4 listener is for hosts without IPv6. A port that another
+        // socket holds over IPv6 is busy even when its IPv4 side is free.
+        if (ipv6_error == asio::error::address_in_use) {
+            listen_error_ = ipv6_error;
+            return;
+        }
         asio::ip::tcp::endpoint endpoint_v4(asio::ip::tcp::v4(), port);
         acceptor.open(endpoint_v4.protocol(), ec);
         if (!ec) acceptor.bind(endpoint_v4, ec);

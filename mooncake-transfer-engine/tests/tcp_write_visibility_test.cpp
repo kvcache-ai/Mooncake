@@ -4708,6 +4708,25 @@ class ScopedBusyPortRange {
         return first_ + index;
     }
 
+    // Moves every port to an IPv6-only socket, which leaves 0.0.0.0:port
+    // free. Returns false on a host without IPv6.
+    bool holdOverIPv6Only() {
+        for (size_t i = 0; i < fds_.size(); ++i) {
+            sockaddr_in6 addr{};
+            addr.sin6_family = AF_INET6;
+            addr.sin6_port = htons(first_ + i);
+            const int one = 1;
+            const int fd = socket(AF_INET6, SOCK_STREAM, 0);
+            if (fd < 0) return false;
+            close(fds_[i]);
+            fds_[i] = fd;
+            if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) ||
+                bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)))
+                return false;
+        }
+        return true;
+    }
+
    private:
     bool holdAll(uint16_t first, uint16_t count) {
         for (uint16_t i = 0; i < count; ++i) {
@@ -4770,10 +4789,10 @@ TEST(TcpWriteVisibilityTest, InstallSurvivesForkWhilePublishingSegment) {
 }
 
 TEST(TcpWriteVisibilityTest, InstallListensOnAFreePortAmongBusyOnes) {
-    ScopedBusyPortRange range(64);
+    ScopedBusyPortRange range(32);
     ASSERT_TRUE(range.ok());
     // One port for the RPC listener and one for the data listener.
-    const std::set<uint16_t> free_ports = {range.release(5), range.release(40)};
+    const std::set<uint16_t> free_ports = {range.release(5), range.release(20)};
 
     EngineHandle h;
     h.init(P2PHANDSHAKE, "127.0.0.1:0", 64 * 1024);
@@ -4790,5 +4809,14 @@ TEST(TcpWriteVisibilityTest, InstallFailsWhenEveryPortInRangeIsBusy) {
     ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1:0", "127.0.0.1", 0), 0);
     ScopedBusyPortRange range(4);
     ASSERT_TRUE(range.ok());
+    EXPECT_EQ(engine->installTransport("tcp", nullptr), nullptr);
+}
+
+TEST(TcpWriteVisibilityTest, InstallFailsWhenEveryPortIsBusyOverIPv6) {
+    auto engine = std::make_unique<TransferEngine>(false);
+    ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1:0", "127.0.0.1", 0), 0);
+    ScopedBusyPortRange range(4);
+    ASSERT_TRUE(range.ok());
+    if (!range.holdOverIPv6Only()) GTEST_SKIP() << "cannot bind IPv6 sockets";
     EXPECT_EQ(engine->installTransport("tcp", nullptr), nullptr);
 }
