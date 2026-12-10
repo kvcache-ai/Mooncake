@@ -6908,9 +6908,85 @@ TEST_F(MasterServiceTest,
     EXPECT_EQ(unique_popped, expected_ids);
 }
 
+// Async offload writes KVCS data through the heartbeat pipeline, and the
+// master records it as a LOCAL_DISK replica (client_id + transport_endpoint),
+// not as a DFS replica. The watermark evictor must accept both replica kinds:
+// the sync path (dfs_replica_num > 0) creates a DfsReplicaData placeholder,
+// while the async path (NotifyOffloadSuccess) creates a LocalDiskReplicaData.
+// Reusing LeaseEvictionIndex misses both after the memory replica is
+// reclaimed; DfsEvictionIndex tracks them by last access instead.
+TEST_F(MasterServiceTest,
+       KvcsWatermarkEvictsLocalDiskReplicaFromAsyncOffload) {
+    ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
+    ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
+    ScopedEnvVar clear_adapter("MOONCAKE_DFS_FS_ADAPTER");
+
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.default_kv_soft_pin_ttl = 0;
+    config.offload_config.enable_offload = true;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    MasterServiceTestPeer peer(service);
+    MasterServiceTestPeer::StopEvictionForTesting(service);
+
+    auto driver_state = std::make_shared<KvcsWatermarkDriverState>();
+    peer.ConfigureKvcsCapacityForTesting(
+        std::make_unique<KvcsCapacityProvider>(
+            1, "target-mp",
+            std::make_unique<KvcsWatermarkDriver>(driver_state)),
+        true, 0.9, 0.7);
+
+    // Mount a LOCAL_DISK segment so NotifyOffloadSuccess admits the replica.
+    ASSERT_TRUE(service.MountLocalDiskSegment(context.client_id, true));
+
+    // Async write: memory replica only, DFS replica requested through the
+    // offload pipeline (dfs_replica_num = 0).
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    replicate.dfs_replica_num = 0;
+    constexpr std::string_view key = "kvcs-watermark-async";
+    ASSERT_TRUE(service.PutStart(context.client_id, std::string(key),
+                                 TenantId::Default(), 64, replicate));
+    ASSERT_TRUE(service.PutEnd(context.client_id, std::string(key),
+                               TenantId::Default(), ReplicaType::ALL));
+
+    // The offload heartbeat completed the KVCS write.
+    std::vector<OffloadTaskItem> tasks = {
+        {.tenant_id = TenantId::Default().value(),
+         .key = std::string(key),
+         .size = 64}};
+    std::vector<StorageObjectMetadata> metadatas = {
+        {.bucket_id = 0,
+         .offset = 0,
+         .key_size = static_cast<int64_t>(std::string(key).size()),
+         .data_size = 64,
+         .transport_endpoint = "test-endpoint"}};
+    ASSERT_TRUE(
+        service.NotifyOffloadSuccess(context.client_id, tasks, metadatas));
+
+    // The watermark evictor must find the LocalDiskReplicaData that
+    // NotifyOffloadSuccess created and evict it.
+    peer.RefreshKvcsDfsUsageForTesting();
+
+    auto remaining = service.GetReplicaList(std::string(key),
+                                            TenantId::Default());
+    ASSERT_TRUE(remaining);
+    ASSERT_EQ(remaining->replicas.size(), 1u);
+    EXPECT_TRUE(remaining->replicas.front().is_memory_replica());
+    ASSERT_EQ(driver_state->deleted_keys.size(), 1u);
+    EXPECT_EQ(driver_state->deleted_keys.front(), EncodeKvcsKey(key));
+
+    const auto usage = service.GetStorageUsageSnapshot().dfs;
+    EXPECT_TRUE(usage.enabled);
+    EXPECT_EQ(usage.used_bytes, 95u);
+    EXPECT_EQ(usage.capacity_bytes, 100u);
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
+

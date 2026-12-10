@@ -5677,9 +5677,15 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             }
             metadata.CommitSessionTag(replica.id());
             replica.mark_complete();
-            if (replica.is_dfs_replica() && dfs_allocator_) {
-                const auto& desc = replica.get_dfs_descriptor();
-                dfs_allocator_->UpdateAccess(key, desc);
+            if (replica.is_dfs_replica() || replica.is_local_disk_replica()) {
+                if (dfs_allocator_ && replica.is_dfs_replica()) {
+                    const auto& desc = replica.get_dfs_descriptor();
+                    dfs_allocator_->UpdateAccess(key, desc);
+                }
+                // A DFS replica that completed at PutEnd (sync write path)
+                // also enters the KVCS DFS eviction index.
+                dfs_eviction_index_.File(
+                    key, std::chrono::system_clock::now());
             }
         });
 
