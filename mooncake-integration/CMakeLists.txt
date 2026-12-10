@@ -184,10 +184,8 @@ if(USE_UBSHMEM)
 endif()
 
 if(WITH_STORE)
-  if(USE_CUDA)
-    add_subdirectory(../mooncake-store/src/engram
-                     ${CMAKE_BINARY_DIR}/mooncake-store/src/engram)
-  endif()
+  add_subdirectory(../mooncake-store/src/engram
+                   ${CMAKE_BINARY_DIR}/mooncake-store/src/engram)
   nanobind_add_module(
     store
     ${MOONCAKE_NANOBIND_ABI}
@@ -208,6 +206,28 @@ if(WITH_STORE)
     target_link_libraries(
       store PUBLIC transfer_engine glog::glog gflags::gflags mooncake_store
                    cachelib_memory_allocator)
+  endif()
+
+  if(BUILD_UNIT_TESTS)
+    find_package(
+      Python3
+      COMPONENTS Development.Embed
+      REQUIRED)
+    add_executable(store_key_py_test tests/store_key_py_test.cpp)
+    target_include_directories(store_key_py_test
+                               PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    # nanobind has no pybind11-style embed target; build a static helper and
+    # initialize the interpreter with the CPython C API in the test.
+    # Target name must end in "-static": nanobind_build_library keys off the
+    # name (a STATIC keyword is ignored) to choose static vs shared. Static
+    # avoids a runtime dependency on libstore_key_py_nanobind.so (CTest
+    # otherwise fails to link/start when that .so is missing or dropped by lld).
+    # The test also registers an empty NB_MODULE and imports it after
+    # Py_Initialize so nanobind internals are set up (otherwise SEGFAULT).
+    nanobind_build_library(store_key_py_nanobind-static)
+    target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
+                                                     Python3::Python)
+    add_test(NAME store_key_py_test COMMAND store_key_py_test)
   endif()
 endif()
 
@@ -271,6 +291,12 @@ if(WITH_TE)
     DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
     COMPONENT python)
 endif()
+
+# Keep Engram available in both direct CMake installs and PEP 517 wheels.
+install(
+  FILES "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/engram.py"
+  DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
+  COMPONENT python)
 
 # scikit-build-core consumes these legacy modules through python/CMakeLists.txt.
 # Retain the direct CMake install surface only outside PEP 517 builds.
@@ -348,15 +374,15 @@ endif()
 if(WITH_EP)
   install(TARGETS _ep LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
                               COMPONENT python)
-  if(USE_CUDA)
-    install(
-      FILES "${EP_PG_STAGING_DIR}/libmooncake_ep_device.so"
-      DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}"
-      COMPONENT python)
+  if(USE_CUDA OR USE_MUSA)
+    if(USE_CUDA)
+      install(
+        FILES "${EP_PG_STAGING_DIR}/libmooncake_ep_device.so"
+        DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}"
+        COMPONENT python)
+    endif()
 
-    # The CUDA EP JIT runs nvcc on the user's machine, so nvcc needs the kernel
-    # headers there too. Put them in the wheel, in a mooncake_ep_jit/ directory
-    # next to libmooncake_ep_device.so.
+    # Runtime EP JIT compilers need the kernel headers after installation.
     install(
       DIRECTORY "${CMAKE_BINARY_DIR}/mooncake_ep_jit/"
       DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}/mooncake_ep_jit"

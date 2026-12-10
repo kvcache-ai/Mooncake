@@ -413,6 +413,19 @@ if(USE_CUDA AND NOT USE_HIP)
                                                      "WITH_NVIDIA_PEERMEM=0")
 endif()
 
+if(USE_CUDA
+   AND USE_INTRA_NVLINK
+   AND NOT USE_HIP)
+  add_executable(intranode_nvlink_local_registration_test
+                 ${WORKSPACE}/intranode_nvlink_local_registration_test.cpp)
+  target_compile_options(intranode_nvlink_local_registration_test
+                         PRIVATE -UNDEBUG)
+  target_link_libraries(intranode_nvlink_local_registration_test
+                        PRIVATE transfer_engine CUDA::cuda_driver CUDA::cudart)
+  add_test(NAME intranode_nvlink_local_registration_test
+           COMMAND intranode_nvlink_local_registration_test)
+endif()
+
 if(USE_MNNVL)
   add_executable(nvlink_transport_test ${WORKSPACE}/nvlink_transport_test.cpp)
   target_link_libraries(nvlink_transport_test PUBLIC transfer_engine gtest
@@ -440,7 +453,58 @@ if(USE_MNNVL)
              COMMAND nvlink_host_numa_allocation_test)
     set_tests_properties(nvlink_host_numa_allocation_test
                          PROPERTIES LABELS "nvlink_vmm_unit")
+
+    # --wrap only rewrites references linked into the executable, so the test
+    # needs a static transfer_engine.
+    if(UNIX
+       AND NOT APPLE
+       AND NOT BUILD_SHARED_LIBS)
+      # GPU-free: the CUDA calls on the submit path are wrapped at link time
+      # and IPC opens and batch copies go through a fake policy.
+      add_executable(nvlink_submit_atomicity_test
+                     ${WORKSPACE}/nvlink_submit_atomicity_test.cpp)
+      target_link_libraries(nvlink_submit_atomicity_test
+                            PUBLIC transfer_engine gtest gtest_main)
+      foreach(
+        cuda_symbol
+        cudaGetDevice
+        cudaSetDevice
+        cudaPointerGetAttributes
+        cudaEventCreateWithFlags
+        cudaEventRecord
+        cudaEventSynchronize
+        cudaEventDestroy
+        cudaStreamCreateWithFlags
+        cudaStreamDestroy
+        cudaStreamQuery)
+        target_link_options(nvlink_submit_atomicity_test PRIVATE
+                            "-Wl,--wrap=${cuda_symbol}")
+      endforeach()
+      add_test(NAME nvlink_submit_atomicity_test
+               COMMAND nvlink_submit_atomicity_test)
+    endif()
   endif()
+endif()
+
+# IntraNode NVLink has its own build switch; do not tie this GPU-free regression
+# to classic NvlinkTransport's USE_MNNVL setting.
+if(USE_INTRA_NVLINK
+   AND USE_CUDA
+   AND NOT USE_HIP
+   AND UNIX
+   AND NOT APPLE
+   AND NOT BUILD_SHARED_LIBS)
+  add_executable(intranode_nvlink_remap_test
+                 ${WORKSPACE}/intranode_nvlink_remap_test.cpp)
+  target_link_libraries(intranode_nvlink_remap_test
+                        PUBLIC transfer_engine gtest gtest_main)
+  foreach(cuda_symbol cudaGetDevice cudaSetDevice cudaIpcOpenMemHandle
+                     cudaIpcCloseMemHandle)
+    target_link_options(intranode_nvlink_remap_test PRIVATE
+                        "-Wl,--wrap=${cuda_symbol}")
+  endforeach()
+  add_test(NAME intranode_nvlink_remap_test
+           COMMAND intranode_nvlink_remap_test)
 endif()
 
 if(USE_HIP)
@@ -591,6 +655,15 @@ if(USE_UB)
   # conditions and other stability issues, so keep it out of CI for now. Run
   # manually with ./ub_transport_test. add_test(NAME ub_transport_test COMMAND
   # ub_transport_test)
+
+  # Hardware-free unit tests for #3503 (auto-chunking registrations larger than
+  # max_seg_size and splitting cross-BufferDesc transfers).
+  add_executable(ub_large_seg_unit_test ${WORKSPACE}/ub_large_seg_unit_test.cpp)
+  target_link_libraries(
+    ub_large_seg_unit_test PUBLIC transfer_engine gtest gtest_main glog::glog
+                                  pthread)
+  target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
+  add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
 endif()
 
 if(USE_SUNRISE)

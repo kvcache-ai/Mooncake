@@ -6,11 +6,15 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -19,6 +23,7 @@
 #include "storage/distributed/distributed_storage_backend.h"
 #include "client_metric.h"
 #include "common/client_buffer_allocation.h"
+#include "config/hugepage_config.h"
 #include "device/accelerator_registry.h"
 #include "random.h"
 #ifdef USE_URING
@@ -84,9 +89,85 @@ std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
             i < metadatas.size() ? metadatas[i].data_size : int64_t{0};
         tasks.push_back(OffloadTaskItem{.tenant_id = tenant_id.value(),
                                         .key = std::move(key),
-                                        .size = size});
+                                        .size = size,
+                                        .token = {}});
     }
     return tasks;
+}
+
+// Allocates the staging buffer. MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE moves it
+// onto the MC_STORE_USE_HUGEPAGE HugeTLB path (MC_STORE_HUGEPAGE_SIZE pages):
+// the buffer is registered with the NIC, and NICs that budget
+// memory-registration translations per 4 KiB page (e.g. ionic) cannot
+// register a multi-GiB base-page buffer. As for the HugeTLB global segment,
+// an explicit request never falls back to base pages. When the switch is
+// ignored, the allocation is the same as without it.
+std::shared_ptr<AlignedClientBufferAllocator> CreateStagingBufferAllocator(
+    const FileStorageConfig& config, const std::string& protocol) {
+    bool use_hugepage = config.staging_use_hugepage;
+    if (use_hugepage && !HugepageConfig::IsEnabledFromEnvironment()) {
+        LOG(WARNING) << "Ignoring MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE: "
+                        "MC_STORE_USE_HUGEPAGE is not set, so the SSD offload "
+                        "staging buffer keeps base pages";
+        use_hugepage = false;
+    }
+    if (use_hugepage &&
+        AlignedClientBufferAllocator::uses_protocol_allocator(protocol)) {
+        LOG(WARNING) << "Ignoring MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE: "
+                        "protocol "
+                     << protocol << " allocates the staging buffer itself";
+        use_hugepage = false;
+    }
+    if (!use_hugepage) {
+        return AlignedClientBufferAllocator::create(config.local_buffer_size,
+                                                    protocol);
+    }
+    if (config.local_buffer_size <= 0) {
+        const std::string message =
+            "Invalid MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=" +
+            std::to_string(config.local_buffer_size) +
+            ": the HugeTLB staging buffer "
+            "(MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE) needs a positive size";
+        LOG(ERROR) << message;
+        throw std::invalid_argument(message);
+    }
+
+    const size_t usable = static_cast<size_t>(config.local_buffer_size);
+    const size_t page_size = get_hugepage_size_from_env();
+    const size_t mapped = align_up(usable, page_size);
+    const size_t pages = mapped / page_size;
+    auto allocator = AlignedClientBufferAllocator::create(
+        usable, protocol, /*use_hugepage=*/true);
+    if (!allocator) {
+        const std::string message =
+            "Failed to allocate the " + std::to_string(usable) +
+            "-byte SSD offload staging buffer from HugeTLB pages "
+            "(MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE): it needs " +
+            std::to_string(pages) +
+            " free pages in /sys/kernel/mm/hugepages/hugepages-" +
+            std::to_string(page_size / 1024) +
+            "kB. Reserve them or unset MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE";
+        LOG(ERROR) << message;
+        throw std::runtime_error(message);
+    }
+    if (is_mmap_arena_allocation(allocator->getBase())) {
+        // The arena pool is a HugeTLB mapping of the same page size, and the
+        // buffer takes only its own bytes from it.
+        LOG(INFO) << "SSD offload staging buffer: " << usable
+                  << " bytes from the mmap arena's " << page_size / 1024
+                  << " kB HugeTLB pool";
+        return allocator;
+    }
+    LOG(INFO) << "SSD offload staging buffer: " << mapped << " bytes mapped in "
+              << pages << " HugeTLB pages of " << page_size / 1024 << " kB";
+    if (mapped != usable) {
+        LOG(WARNING) << "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=" << usable
+                     << " is not a multiple of the " << page_size / 1024
+                     << " kB hugepage size: the staging buffer maps " << mapped
+                     << " bytes, " << usable << " of them usable and "
+                     << mapped - usable << " wasted";
+    }
+    return allocator;
 }
 
 }  // namespace
@@ -121,8 +202,8 @@ FileStorage::FileStorage(const FileStorageConfig& config,
       ssd_metric_(ssd_metric),
       local_rpc_addr_(local_rpc_addr),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
-      client_buffer_allocator_(AlignedClientBufferAllocator::create(
-          config.local_buffer_size, client ? client->GetProtocol() : "")) {
+      client_buffer_allocator_(CreateStagingBufferAllocator(
+          config, client ? client->GetProtocol() : "")) {
     if (!config_.Validate()) {
         throw std::invalid_argument("Invalid FileStorage configuration");
     }
@@ -221,12 +302,14 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     std::lock_guard lock(shutdown_mutex_);
     LOG(INFO) << "Shutdown FileStorage...";
     recovery_stopping_.store(true);
+    draining_.store(true);
     heartbeat_running_ = false;
     WakeHeartbeat();
+    client_buffer_gc_running_ = false;
+    worker_wait_cv_.notify_all();
     if (heartbeat_thread_.joinable()) {
         heartbeat_thread_.join();
     }
-    client_buffer_gc_running_ = false;
     if (client_buffer_gc_thread_.joinable()) {
         client_buffer_gc_thread_.join();
     }
@@ -288,7 +371,7 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         MutexLocker locker(&offloading_mutex_);
         enable_offloading_ = enable_offloading_result.value();
         auto mount_file_storage_result =
-            client_->MountLocalDiskSegment(enable_offloading_);
+            client_->MountLocalDiskSegment(enable_offloading_, local_rpc_addr_);
         if (!mount_file_storage_result) {
             LOG(ERROR) << "Failed to mount file storage: "
                        << mount_file_storage_result.error();
@@ -307,6 +390,19 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         }
     }
 
+    cold_write_journal_ =
+        std::make_unique<ColdWriteJournal>(config_.storage_filepath);
+    auto journal_initialized = cold_write_journal_->Init();
+    if (!journal_initialized) return journal_initialized;
+    // Backend Init has restored the object index, and no new writes are active.
+    // Keep published recovery tokens; discard tokens with no committed file.
+    auto entries = cold_write_journal_->List();
+    if (!entries) return tl::make_unexpected(entries.error());
+    for (const auto& [key, request] : *entries) {
+        auto canceled = CancelUnpublishedColdWrite(request);
+        if (!canceled) return canceled;
+    }
+
     auto scan_meta_result = storage_backend_->ScanMeta(
         [this, generation = RecoveryGeneration()](
             const std::vector<std::string>& keys,
@@ -314,9 +410,8 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
             for (auto& metadata : metadatas) {
                 metadata.transport_endpoint = local_rpc_addr_;
             }
-            auto tasks = BuildOffloadTasksFromStorageKeys(keys, metadatas);
             auto add_object_result =
-                NotifyRecoveredObjects(tasks, metadatas, generation);
+                RecoverOffloadedObjects(keys, metadatas, generation);
             if (!add_object_result) {
                 LOG(ERROR) << "Failed to add object to master: "
                            << add_object_result.error();
@@ -326,8 +421,15 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         });
 
     if (!scan_meta_result) {
-        if (config_.enable_dfs &&
-            scan_meta_result.error() == ErrorCode::NOT_SUPPORTED) {
+        if (scan_meta_result.error() ==
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
+            scan_meta_result.error() == ErrorCode::RPC_FAIL ||
+            scan_meta_result.error() == ErrorCode::INTERNAL_ERROR) {
+            // A restarted owner may mount before the old incarnation expires.
+            // Reuse the existing heartbeat rescan retry after that fence opens.
+            metadata_resync_pending_.store(true);
+        } else if (config_.enable_dfs &&
+                   scan_meta_result.error() == ErrorCode::NOT_SUPPORTED) {
             LOG(INFO) << "Currently, DFS backend does not support ScanMeta; "
                          "skip re-registering offloaded objects";
         } else {
@@ -568,6 +670,22 @@ FileStorage::LoadBatchShared(const std::vector<std::string>& keys,
             return LoadBatch(keys, sizes, prefer_pinned);
         }
     }
+    const int required_waiters =
+        cold_read_waiters_required_for_test_.load(std::memory_order_acquire);
+    if (required_waiters > 0) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (flight.WaiterCount() < required_waiters) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                LOG(ERROR) << "Cold-read leader timed out waiting for "
+                           << required_waiters << " coalesced waiters";
+                auto failure = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                flight.Publish(failure);
+                return failure;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
     auto result = LoadBatch(keys, sizes, prefer_pinned);
     flight.Publish(result);
     return result;
@@ -688,11 +806,47 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     if (offloading_objects.empty() && deferred_task_by_storage_key_.empty()) {
         return {};
     }
+    for (const auto& task : offloading_objects) {
+        if (!task.managed_weight) continue;
+        std::unordered_map<std::string, std::vector<Slice>> sources;
+        auto queried =
+            BatchQuerySegmentSlices({task.key}, task.tenant_id, sources);
+        bool success = false;
+        auto found = sources.find(task.key);
+        if (!disk_fenced_.load() && !draining_.load() && queried &&
+            found != sources.end()) {
+            auto result = OffloadStream(
+                TenantId(task.tenant_id).MakeScopedKey(task.key), task.size,
+                [&](int fd, uint64_t offset, uint64_t) {
+                    auto deadline =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count() +
+                        300000;
+                    return WriteColdLocalSlices(client_, fd, offset,
+                                                found->second, deadline);
+                },
+                [this, &task](const auto&, auto& metadatas) {
+                    for (auto& metadata : metadatas)
+                        metadata.transport_endpoint = local_rpc_addr_;
+                    auto notified =
+                        client_->NotifyOffloadSuccess({task}, metadatas);
+                    return notified ? ErrorCode::OK : notified.error();
+                });
+            success = result.has_value();
+        }
+        if (!success) {
+            StorageObjectMetadata metadata;
+            metadata.data_size = -1;
+            auto ignored = client_->NotifyOffloadSuccess({task}, {metadata});
+        }
+    }
     std::unordered_map<std::string, int64_t> storage_object_sizes;
     std::unordered_map<std::string, OffloadTaskItem> task_by_storage_key;
     storage_object_sizes.reserve(offloading_objects.size());
     task_by_storage_key.reserve(offloading_objects.size());
     for (const auto& task : offloading_objects) {
+        if (task.managed_weight) continue;
         const auto storage_key =
             TenantId(task.tenant_id).MakeScopedKey(task.key);
         storage_object_sizes.emplace(storage_key, task.size);
@@ -794,6 +948,12 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             // carryover in the first bucket): those stay carried, and
             // ApplyDiskFence NACKs every carried task on the next tick.
             abort_error = ErrorCode::FILE_WRITE_FAIL;
+            break;
+        }
+        if (draining_.load()) {
+            // A drain is waiting for this pass to end before it deregisters
+            // the disk tier. The sweep below NACKs the rest, as above; the
+            // master ends the carried ones with the deregistration.
             break;
         }
         for (const auto& k : keys) all_bucket_keys.insert(k);
@@ -917,6 +1077,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             }
             return res;
         };
+        std::unique_lock disk_write_lock(disk_write_mutex_);
         auto offload_res = [&] {
             std::shared_lock lock(recovery_mutex_);
             ColdReadInvalidation invalidate(*this);
@@ -1267,6 +1428,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    // Released once the offload pass below is over (see offload_pass_mutex_).
+    MutexLocker offload_pass(&offload_pass_mutex_);
+
     ApplyDiskFence();
 
     // A drain deregistered the disk tier on purpose. Skipping the whole tick
@@ -1319,8 +1483,8 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                 // or the retried heartbeat below is lost.
                 segment_lost_epoch_.fetch_add(1);
                 reclaim_dead_keys_.clear();
-                auto remount_result =
-                    client_->MountLocalDiskSegment(enable_offloading_);
+                auto remount_result = client_->MountLocalDiskSegment(
+                    enable_offloading_, local_rpc_addr_);
                 if (remount_result) {
                     // Report configured SSD capacity so the Master can
                     // restore file_total_capacity_ (the denominator in
@@ -1408,6 +1572,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
 
     VLOG(1) << "Completed heartbeat with offloaded objects count: "
             << offloading_objects.size();
+    offload_pass.unlock();
 
     ReclaimRemovedObjects();
 
@@ -1427,7 +1592,136 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     return {};
 }
 
+ColdWriteBuffer::~ColdWriteBuffer() {
+    if (fd >= 0) close(fd);
+    if (reserved_bytes) reserved_bytes->fetch_sub(size);
+}
+
+tl::expected<std::shared_ptr<ColdWriteBuffer>, ErrorCode>
+FileStorage::CreateColdWriteBuffer(uint64_t size) {
+    const auto limit =
+        static_cast<uint64_t>(std::max<int64_t>(0, config_.total_size_limit));
+    auto reserved = cold_staging_bytes_->load();
+    do {
+        if (size == 0 || size > limit || reserved > limit - size)
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    } while (
+        !cold_staging_bytes_->compare_exchange_weak(reserved, reserved + size));
+    auto buffer = std::make_shared<ColdWriteBuffer>();
+    buffer->size = size;
+    buffer->reserved_bytes = cold_staging_bytes_;
+    for (const auto& root : ResolveOffloadDiskPaths(config_.storage_filepath)) {
+        std::error_code ec;
+        const auto space = std::filesystem::space(root, ec);
+        // Reserve the spool now and leave room for its native-format commit.
+        if (ec || size > space.available / 2) continue;
+        auto pattern =
+            (std::filesystem::path(root) / ".cold-ranges-XXXXXX").string();
+        const int fd = mkstemp(pattern.data());
+        if (fd < 0) continue;
+        if (unlink(pattern.c_str()) != 0) {
+            close(fd);
+            continue;
+        }
+        const int error = posix_fallocate(fd, 0, size);
+        if (error != 0) {
+            close(fd);
+            continue;
+        }
+        buffer->fd = fd;
+        return buffer;
+    }
+    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+}
+
+tl::expected<void, ErrorCode> FileStorage::PrepareColdWrite(
+    const ColdWriteRequest& request) {
+    if (!cold_write_journal_)
+        return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
+    if (request.reservation != 0 && request.group_id.empty())
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    return cold_write_journal_->Put(
+        TenantId(request.tenant).MakeScopedKey(request.key), request);
+}
+
+tl::expected<void, ErrorCode> FileStorage::CancelUnpublishedColdWrite(
+    const ColdWriteRequest& request) {
+    if (!cold_write_journal_)
+        return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
+    // Called before serving writes, or with the ranged session locked and
+    // drained. Published data retains its recovery token even when cancel is
+    // retried.
+    const auto key = TenantId(request.tenant).MakeScopedKey(request.key);
+    auto exists = Exists(key);
+    if (!exists) return tl::make_unexpected(exists.error());
+    if (*exists) return {};
+    return cold_write_journal_->Remove(key, request);
+}
+
+tl::expected<void, ErrorCode> FileStorage::RecoverOffloadedObjects(
+    const std::vector<std::string>& keys,
+    std::vector<StorageObjectMetadata>& metadatas) {
+    return RecoverOffloadedObjects(keys, metadatas, RecoveryGeneration());
+}
+
+tl::expected<void, ErrorCode> FileStorage::RecoverOffloadedObjects(
+    const std::vector<std::string>& keys,
+    std::vector<StorageObjectMetadata>& metadatas, uint64_t generation) {
+    auto entries = cold_write_journal_->List();
+    if (!entries) return tl::make_unexpected(entries.error());
+    std::optional<ErrorCode> retry_error;
+    std::vector<std::string> ordinary_keys;
+    std::vector<StorageObjectMetadata> ordinary_metadata;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto found = entries->find(keys[i]);
+        if (found != entries->end()) {
+            // The journal identifies a committed reservation; only the master
+            // may transfer that authority to a new owner incarnation.
+            auto recovered = found->second.owner == client_->getClientId()
+                                 ? client_->FinishColdWrite(found->second)
+                                 : client_->ReattachColdWrite(found->second);
+            if (!recovered && (recovered.error() ==
+                                   ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
+                               recovered.error() == ErrorCode::RPC_FAIL ||
+                               recovered.error() == ErrorCode::INTERNAL_ERROR))
+                retry_error = recovered.error();
+            if (!recovered)
+                LOG(WARNING) << "Cold recovery deferred for key=" << keys[i]
+                             << ", error=" << recovered.error();
+            continue;
+        }
+        ordinary_keys.push_back(keys[i]);
+        ordinary_metadata.push_back(metadatas[i]);
+    }
+    if (ordinary_keys.empty()) {
+        if (retry_error) return tl::make_unexpected(*retry_error);
+        return {};
+    }
+    auto tasks =
+        BuildOffloadTasksFromStorageKeys(ordinary_keys, ordinary_metadata);
+    auto result = NotifyRecoveredObjects(tasks, ordinary_metadata, generation);
+    if (!result) return result;
+    if (retry_error) return tl::make_unexpected(*retry_error);
+    return {};
+}
+
+tl::expected<int64_t, ErrorCode> FileStorage::OffloadStream(
+    const std::string& key, uint64_t size,
+    const StorageBackendInterface::StreamWriter& writer,
+    std::function<ErrorCode(const std::vector<std::string>&,
+                            std::vector<StorageObjectMetadata>&)>
+        complete) {
+    std::unique_lock lock(disk_write_mutex_);
+    std::shared_lock recovery_lock(recovery_mutex_);
+    return storage_backend_->OffloadStream(
+        key, size, writer, std::move(complete),
+        [this](const std::vector<std::string>& keys) {
+            return NotifyEvictedDiskReplicas(keys);
+        });
+}
+
 void FileStorage::RemoveAll() {
+    std::unique_lock disk_write_lock(disk_write_mutex_);
     // Explicit physical reset: this bypasses per-object metadata protection
     // and clears every tenant sharing the backend. Generic Client::RemoveAll
     // must not request it; callers must ensure no live object depends on the
@@ -1448,6 +1742,14 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
         LOG(ERROR) << "client is nullptr";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+
+    // Deregistering ends this store's copies on the master, which may then
+    // free their sources (async offload-on-evict), while an offload pass
+    // may still be reading them: it holds no lease on them. So latch first,
+    // which stops a pass at its next bucket (it NACKs the rest), and wait
+    // for the pass to end before deregistering.
+    draining_.store(true);
+    MutexLocker offload_pass(&offload_pass_mutex_);
 
     // Latch and deregister under offloading_mutex_, the lock Heartbeat holds
     // across its master RPCs and the SEGMENT_NOT_FOUND re-mount. The latch
@@ -1474,6 +1776,7 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
         }
         local_disk_unmounted_ = true;
     }
+    offload_pass.unlock();
 
     LOG(INFO) << "action=drain_local_disk_segment, grace_period_ms="
               << grace_period_ms;
@@ -1955,7 +2258,9 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoadSpans(
 tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
     const std::vector<std::string>& keys, const std::string& tenant_id,
     std::unordered_map<std::string, std::vector<Slice>>& batched_slices) {
-    auto batched_query_results = client_->BatchQuery(keys, tenant_id);
+    // The offload task's refcount already pins the source replica; a read
+    // lease would keep the object unevictable for a full TTL after offload.
+    auto batched_query_results = client_->BatchQueryReadOnly(keys, tenant_id);
     if (batched_query_results.empty()) {
         return {};
     }
@@ -2091,8 +2396,11 @@ void FileStorage::ClientBufferGCThreadFunc() {
                 }
             }
         }
-        std::this_thread::sleep_for(
-            std::chrono::seconds(config_.client_buffer_gc_interval_seconds));
+        std::unique_lock wait_lock(worker_wait_mutex_);
+        worker_wait_cv_.wait_for(
+            wait_lock,
+            std::chrono::seconds(config_.client_buffer_gc_interval_seconds),
+            [this] { return !client_buffer_gc_running_.load(); });
     }
     LOG(INFO) << "action=client_buffer_gc_thread_stopped";
 }
@@ -2220,9 +2528,8 @@ tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
                 for (auto& metadata : metadatas) {
                     metadata.transport_endpoint = local_rpc_addr_;
                 }
-                auto tasks = BuildOffloadTasksFromStorageKeys(keys, metadatas);
                 auto add_object_result =
-                    NotifyRecoveredObjects(tasks, metadatas, generation);
+                    RecoverOffloadedObjects(keys, metadatas, generation);
                 if (!add_object_result) {
                     total_failures++;
                     LOG(ERROR)
