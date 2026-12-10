@@ -14,7 +14,8 @@ namespace mooncake {
 
 TEST(YltLoggingDeathTest, AcceptedLogRecordIsConsumed) {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    // Isolate the process-global logger and require the record to reach stdout.
+    // Isolate the process-global logger. The synchronous console appender
+    // flushes before ELOG returns, so the record is already in the pipe.
     ASSERT_EXIT(
         {
             std::fflush(stdout);
@@ -31,7 +32,7 @@ TEST(YltLoggingDeathTest, AcceptedLogRecordIsConsumed) {
             reader.fd = output[0];
             reader.events = POLLIN;
             char buffer[1024];
-            const auto bytes = ::poll(&reader, 1, 5000) > 0
+            const auto bytes = ::poll(&reader, 1, 0) > 0
                                    ? ::read(output[0], buffer, sizeof(buffer))
                                    : 0;
             const bool consumed =
@@ -39,7 +40,6 @@ TEST(YltLoggingDeathTest, AcceptedLogRecordIsConsumed) {
                 std::string_view(buffer, static_cast<size_t>(bytes))
                         .find("ylt-consumer-regression") !=
                     std::string_view::npos;
-            easylog::stop_async_log();
             std::_Exit(consumed ? 0 : 2);
         },
         ::testing::ExitedWithCode(0), "");
