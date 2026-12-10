@@ -257,6 +257,11 @@ struct RpcNameTraits<&WrappedMasterService::UnmountLocalDiskSegment> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::SupportsDfsAsyncOffload> {
+    static constexpr const char* value = "SupportsDfsAsyncOffload";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::OffloadObjectHeartbeat> {
     static constexpr const char* value = "OffloadObjectHeartbeat";
 };
@@ -1277,6 +1282,15 @@ tl::expected<void, ErrorCode> MasterClient::MountLocalDiskSegment(
     auto result =
         invoke_rpc<&WrappedMasterService::MountLocalDiskSegment, void>(
             client_id, enable_offloading);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<void, ErrorCode> MasterClient::SupportsDfsAsyncOffload() {
+    ScopedVLogTimer timer(1, "MasterClient::SupportsDfsAsyncOffload");
+    timer.LogRequest("action=probe_dfs_async_offload");
+    auto result =
+        invoke_rpc<&WrappedMasterService::SupportsDfsAsyncOffload, void>();
     timer.LogResponseExpected(result);
     return result;
 }

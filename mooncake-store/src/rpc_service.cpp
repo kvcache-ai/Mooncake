@@ -1818,6 +1818,14 @@ tl::expected<void, ErrorCode> WrappedMasterService::MountLocalDiskSegment(
     return result;
 }
 
+tl::expected<void, ErrorCode> WrappedMasterService::SupportsDfsAsyncOffload() {
+    ScopedVLogTimer timer(1, "SupportsDfsAsyncOffload");
+    timer.LogRequest("action=probe_dfs_async_offload");
+    tl::expected<void, ErrorCode> result;
+    timer.LogResponseExpected(result);
+    return result;
+}
+
 tl::expected<void, ErrorCode> WrappedMasterService::UnmountLocalDiskSegment(
     const UUID& client_id) {
     ScopedVLogTimer timer(1, "UnmountLocalDiskSegment");
@@ -2219,6 +2227,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::BatchExistKey,
         &WrappedMasterService::BatchProbeKey,
         &WrappedMasterService::MountLocalDiskSegment,
+        &WrappedMasterService::SupportsDfsAsyncOffload,
         &WrappedMasterService::UnmountLocalDiskSegment,
         &WrappedMasterService::OffloadObjectHeartbeat,
         &WrappedMasterService::ReportSsdCapacity,

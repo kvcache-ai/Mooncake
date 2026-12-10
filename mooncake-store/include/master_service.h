@@ -1608,7 +1608,18 @@ class MasterService {
     // appended to it on success.
     tl::expected<void, ErrorCode> PushOffloadingQueue(
         const ObjectIdentity& object_id, Replica& replica,
-        std::vector<UUID>* mirror_clients = nullptr);
+        std::vector<UUID>* mirror_clients = nullptr,
+        OffloadTargetKind target = OffloadTargetKind::kLocalDisk,
+        ReplicaID dfs_replica_id = 0,
+        const DistributedFSDescriptor* dfs_descriptor = nullptr);
+    // Queues offload work sourced from completed MEMORY replicas and records
+    // one task marker. single_writer stops after the first enqueue;
+    // required fails when nothing could be queued and no marker exists yet.
+    tl::expected<void, ErrorCode> QueueOffloadFromMemory(
+        MetadataAccessorRW& accessor, const ObjectIdentity& object_id,
+        ObjectMetadata& metadata, OffloadTargetKind target,
+        ReplicaID dfs_replica_id, const DistributedFSDescriptor* dfs_descriptor,
+        bool single_writer, bool required);
 
     // Cancels the offload task on `object_id`, dropping the task marker
     // (releasing its source ReplicaPin) along with its mirrors. Returns false

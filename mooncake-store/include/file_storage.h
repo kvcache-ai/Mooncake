@@ -257,6 +257,13 @@ class FileStorage {
     tl::expected<void, ErrorCode> OffloadObjects(
         const std::vector<OffloadTaskItem>& offloading_objects);
 
+    // Materializes deferred DFS replicas: read the source bytes from this
+    // client's local memory and write them through the DFS adapter using the
+    // descriptor carried by the task. Completion flips the replica that
+    // PutStart allocated and PutEnd left PROCESSING.
+    tl::expected<void, ErrorCode> OffloadDfsObjects(
+        const std::vector<OffloadTaskItem>& tasks);
+
     /**
      * @brief Classifies a BatchOffload error as affecting only the current
      * bucket rather than the whole offload cycle.
@@ -405,6 +412,7 @@ class FileStorage {
     // (the master treats an already-unmounted segment as success).
     void UnmountLocalDiskIfPending();
     void WakeHeartbeat();
+    void StartHeartbeatThread();
 
     std::shared_ptr<Client> client_;
     SsdMetric* ssd_metric_{nullptr};
@@ -521,6 +529,10 @@ class FileStorage {
 
     mutable Mutex offloading_mutex_;
     bool GUARDED_BY(offloading_mutex_) enable_offloading_;
+    // True when this store registered for the offload mailbox only to
+    // drain deferred DFS replicas. Local-disk capacity reporting, metadata
+    // rescan and disk watermark eviction do not apply to that mode.
+    bool dfs_only_offload_{false};
     std::atomic<bool> heartbeat_running_;
     std::thread heartbeat_thread_;
     std::atomic<bool> client_buffer_gc_running_;

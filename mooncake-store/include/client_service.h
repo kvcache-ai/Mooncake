@@ -801,6 +801,19 @@ class Client {
         const std::vector<StorageObjectMetadata>& metadatas);
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
+    tl::expected<void, ErrorCode> SupportsDfsAsyncOffload();
+    void SetDfsAsyncOffload(bool enabled) { dfs_async_offload_ = enabled; }
+
+    [[nodiscard]] bool ShouldDeferDfsOffload(size_t allocated_dfs,
+                                             size_t allocated_memory) const {
+        return dfs_async_offload_ && allocated_dfs > 0 && allocated_memory > 0;
+    }
+
+    [[nodiscard]] ReplicaType FinalEndType(ReplicaType requested,
+                                           bool dfs_deferred) const {
+        return requested == ReplicaType::ALL && dfs_deferred ? ReplicaType::HOT
+                                                             : requested;
+    }
 
     /**
      * @brief Fetch tasks assigned to a client
@@ -1172,7 +1185,9 @@ class Client {
                                             const WriteBufferStager& stager);
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
-    void SubmitDfsWrites(std::vector<PutOperation>& ops);
+    // allow_defer: write DFS through the offload queue instead of inline.
+    // Only the Put/BatchPut finalizers can end with ReplicaType::HOT today.
+    void SubmitDfsWrites(std::vector<PutOperation>& ops, bool allow_defer);
     void FinalizeBatchPut(std::vector<PutOperation>& ops);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
                           const ReplicateConfig& config);
@@ -1272,6 +1287,7 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    bool dfs_async_offload_{false};
     std::shared_ptr<SharedNvmeKvBackend> shared_kv_backend_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed

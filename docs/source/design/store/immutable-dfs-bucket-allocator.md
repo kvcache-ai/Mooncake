@@ -38,7 +38,9 @@ reserved by that batch become tombstones and no descriptor is returned.
 
 ## Lifecycle and eviction
 
-New entries are `PENDING` until `PutEnd` commits them. A bucket containing a
+New entries are `PENDING` until `PutEnd` commits them; when the DFS replica is
+deferred to the offload queue, the commit happens when the worker reports the
+write instead, and the entry stays pending until then. A bucket containing a
 pending entry cannot be selected for eviction. Full buckets are sealed and the
 allocator creates a new bucket, up to the configured maximum.
 

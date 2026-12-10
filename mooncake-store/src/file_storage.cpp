@@ -243,6 +243,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                              distributed_backend->UsesKvcs();
         if (config_.enable_dfs && client_) {
             client_->SetDfsStorageBackend(distributed_backend);
+            client_->SetDfsAsyncOffload(config_.dfs_async_offload);
         }
     }
 
@@ -344,6 +345,37 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         return init_storage_backend_result;
     }
     if (config_.enable_dfs) {
+        if (config_.dfs_async_offload && client_) {
+            // Deferred DFS writes drain through the same per-client mailbox
+            // as local-disk offload. Register for it without mounting a
+            // local segment, reporting SSD capacity, or rescanning the
+            // provider: DFS addresses shared storage, not this host's disk.
+            MutexLocker locker(&offloading_mutex_);
+            // Ask first: a master from before this feature has no idea what
+            // a deferred DFS end means and would acknowledge it without
+            // completing anything.
+            const auto probe_result = client_->SupportsDfsAsyncOffload();
+            auto register_result =
+                probe_result ? client_->MountLocalDiskSegment(true)
+                             : tl::make_unexpected(probe_result.error());
+            if (!register_result) {
+                // The master runs without an offload queue, or has no
+                // session for us right now. Deferring anyway would leave
+                // DFS replicas PROCESSING forever, so keep the inline
+                // DFS write path and start normally.
+                LOG(WARNING) << "DFS async offload unavailable, keeping "
+                                "inline DFS writes: "
+                             << register_result.error();
+                // Without the mailbox the master can never hand this
+                // client a deferred DFS task. Fall back to writing DFS
+                // inline instead of leaving replicas PROCESSING forever.
+                client_->SetDfsAsyncOffload(false);
+            } else {
+                enable_offloading_ = true;
+                dfs_only_offload_ = true;
+                StartHeartbeatThread();
+            }
+        }
         client_buffer_gc_running_.store(true);
         client_buffer_gc_thread_ =
             std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
@@ -426,22 +458,7 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         }
     }
 
-    heartbeat_running_.store(true);
-    heartbeat_thread_ = std::thread([this]() {
-        LOG(INFO) << "Starting periodic task with interval: "
-                  << config_.heartbeat_interval_seconds
-                  << "s, running is: " << heartbeat_running_.load();
-        while (heartbeat_running_.load()) {
-            Heartbeat();
-            // Wake early for a fence the heartbeat has not applied yet.
-            std::unique_lock<std::mutex> lock(heartbeat_wake_mutex_);
-            heartbeat_wake_cv_.wait_for(
-                lock, std::chrono::seconds(config_.heartbeat_interval_seconds),
-                [this] {
-                    return !heartbeat_running_ || (disk_fenced_ && !draining_);
-                });
-        }
-    });
+    StartHeartbeatThread();
     client_buffer_gc_running_.store(true);
     client_buffer_gc_thread_ =
         std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
@@ -776,16 +793,167 @@ bool FileStorage::IsPerBucketSoftOffloadError(ErrorCode error) {
            error == ErrorCode::OBJECT_ALREADY_EXISTS;
 }
 
+tl::expected<void, ErrorCode> FileStorage::OffloadDfsObjects(
+    const std::vector<OffloadTaskItem>& tasks) {
+    auto backend =
+        std::dynamic_pointer_cast<DistributedStorageBackend>(storage_backend_);
+    if (!backend) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
+    // Tenant scoping matches the local-disk path: the same key may exist in
+    // several tenants and the source bytes are looked up per tenant.
+    std::unordered_map<std::string, std::vector<const OffloadTaskItem*>>
+        by_tenant;
+    for (const auto& task : tasks) {
+        by_tenant[task.tenant_id].push_back(&task);
+    }
+
+    std::vector<OffloadTaskItem> completed_tasks;
+    std::vector<StorageObjectMetadata> completed_metas;
+    std::vector<OffloadTaskItem> failed_tasks;
+
+    for (auto& [tenant_id, tenant_tasks] : by_tenant) {
+        std::vector<std::string> keys;
+        keys.reserve(tenant_tasks.size());
+        for (const auto* task : tenant_tasks) keys.push_back(task->key);
+
+        std::unordered_map<std::string, std::vector<Slice>> user_batch_object;
+        (void)BatchQuerySegmentSlices(keys, tenant_id, user_batch_object);
+
+        // D2H staging: the DFS adapter always receives host pointers.
+        std::vector<PinnedBufferPool::Buffer> staging_bufs;
+        auto runtime_accelerator =
+            device::GetAcceleratorRegistry().RuntimeAccelerators();
+        std::vector<DfsWriteRequest> requests;
+        std::vector<const OffloadTaskItem*> request_tasks;
+        for (const auto* task : tenant_tasks) {
+            auto it = user_batch_object.find(task->key);
+            if (it == user_batch_object.end()) {
+                failed_tasks.push_back(*task);
+                continue;
+            }
+            std::vector<Slice> host_slices;
+            host_slices.reserve(it->second.size());
+            bool staged = true;
+            for (const auto& slice : it->second) {
+                device::PointerInfo info{};
+                auto* device = slice.ptr == nullptr
+                                   ? nullptr
+                                   : runtime_accelerator.FindDeviceForPointer(
+                                         slice.ptr, &info);
+                if (device == nullptr) {
+                    host_slices.push_back(slice);
+                    continue;
+                }
+                device->SetContext(info.device_id);
+                auto buffer = pinned_buffer_pool_->Acquire(slice.size);
+                if (!device->Copy(buffer.data, slice.ptr, slice.size,
+                                  device::CopyDirection::kDeviceToHost)) {
+                    LOG(ERROR)
+                        << "DFS D2H staging failed for key=" << task->key;
+                    pinned_buffer_pool_->Release(std::move(buffer));
+                    staged = false;
+                    break;
+                }
+                host_slices.emplace_back(Slice{buffer.data, slice.size});
+                staging_bufs.push_back(std::move(buffer));
+            }
+            if (!staged) {
+                failed_tasks.push_back(*task);
+                continue;
+            }
+            DistributedFSDescriptor descriptor;
+            const auto& dfs_target = task->DfsTarget();
+            descriptor.file_path = dfs_target.file_path;
+            descriptor.offset = dfs_target.offset;
+            descriptor.object_size = dfs_target.object_size;
+            descriptor.aligned_size = dfs_target.aligned_size;
+            descriptor.shard_idx = dfs_target.shard_idx;
+            requests.push_back(DfsWriteRequest{task->key, std::move(descriptor),
+                                               std::move(host_slices)});
+            request_tasks.push_back(task);
+        }
+
+        auto results = requests.empty()
+                           ? std::vector<tl::expected<void, ErrorCode>>{}
+                           : backend->BatchWrite(requests);
+        for (auto& buf : staging_bufs) {
+            pinned_buffer_pool_->Release(std::move(buf));
+        }
+        if (results.size() != requests.size()) {
+            for (const auto* task : request_tasks) {
+                failed_tasks.push_back(*task);
+            }
+            continue;
+        }
+        for (size_t i = 0; i < results.size(); ++i) {
+            if (!results[i]) {
+                failed_tasks.push_back(*request_tasks[i]);
+                continue;
+            }
+            completed_tasks.push_back(*request_tasks[i]);
+            completed_metas.emplace_back(
+                -1, 0, static_cast<int64_t>(request_tasks[i]->key.size()),
+                request_tasks[i]->size, "");
+        }
+    }
+
+    if (!completed_tasks.empty()) {
+        auto result =
+            client_->NotifyOffloadSuccess(completed_tasks, completed_metas);
+        if (!result) {
+            LOG(WARNING) << "[OFFLOAD] DFS completion notify failed: "
+                         << result.error()
+                         << " count: " << completed_tasks.size();
+        }
+    }
+    if (!failed_tasks.empty()) {
+        std::vector<StorageObjectMetadata> failed_metas(
+            failed_tasks.size(), StorageObjectMetadata{-1, 0, 0, -1, ""});
+        auto result = client_->NotifyOffloadSuccess(failed_tasks, failed_metas);
+        if (!result) {
+            LOG(WARNING) << "[OFFLOAD] DFS NACK notify failed: "
+                         << result.error() << " count: " << failed_tasks.size();
+        }
+    }
+    return {};
+}
+
 tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     const std::vector<OffloadTaskItem>& offloading_objects) {
     if (offloading_objects.empty() && deferred_task_by_storage_key_.empty()) {
         return {};
     }
+    // DFS tasks materialize a shared replica through the DFS adapter; they
+    // have no bucket grouping, no local SSD capacity and no eviction handler.
+    // Handle them first, then let the existing local-disk path see the rest.
+    std::vector<OffloadTaskItem> work;
+    work.reserve(offloading_objects.size());
+    std::vector<OffloadTaskItem> dfs_tasks;
+    for (const auto& task : offloading_objects) {
+        if (task.IsDfsTask()) {
+            dfs_tasks.push_back(task);
+        } else {
+            work.push_back(task);
+        }
+    }
+    if (!dfs_tasks.empty()) {
+        auto dfs_result = OffloadDfsObjects(dfs_tasks);
+        if (!dfs_result) {
+            return dfs_result;
+        }
+    }
+    // Deferred local-disk tasks still need the bucket path below even when
+    // this heartbeat handed us no new work.
+    if (work.empty() && deferred_task_by_storage_key_.empty()) {
+        return {};
+    }
     std::unordered_map<std::string, int64_t> storage_object_sizes;
     std::unordered_map<std::string, OffloadTaskItem> task_by_storage_key;
-    storage_object_sizes.reserve(offloading_objects.size());
-    task_by_storage_key.reserve(offloading_objects.size());
-    for (const auto& task : offloading_objects) {
+    storage_object_sizes.reserve(work.size());
+    task_by_storage_key.reserve(work.size());
+    for (const auto& task : work) {
         const auto storage_key =
             TenantId(task.tenant_id).MakeScopedKey(task.key);
         storage_object_sizes.emplace(storage_key, task.size);
@@ -1414,7 +1582,10 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                     // restore file_total_capacity_ (the denominator in
                     // "SSD Storage: X / Y").  This was lost on restart;
                     // re-reporting it here avoids the 0 B display.
-                    if (config_.total_size_limit > 0) {
+                    // A DFS-only registration owns no local segment, so
+                    // there is no capacity to restore and no LOCAL_DISK
+                    // metadata to rescan; the DFS provider keeps its own.
+                    if (!dfs_only_offload_ && config_.total_size_limit > 0) {
                         auto cap_result = client_->ReportSsdCapacity(
                             config_.total_size_limit);
                         if (!cap_result) {
@@ -1432,7 +1603,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                     // Master lost all object metadata on restart.
                     // Trigger async ScanMeta to re-register them,
                     // same as what Init() does on startup.
-                    if (!rescan_future_.valid()) {
+                    if (!dfs_only_offload_ && !rescan_future_.valid()) {
                         LOG(INFO) << "Triggering background metadata rescan "
                                   << "after LOCAL_DISK segment re-registration";
                         metadata_resync_pending_.store(true);
@@ -1497,20 +1668,26 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     VLOG(1) << "Completed heartbeat with offloaded objects count: "
             << offloading_objects.size();
 
-    ReclaimRemovedObjects();
+    // Reclaim, promotion and disk watermarks all describe this host's local
+    // disk tier. A DFS-only registration drains deferred DFS replicas and
+    // owns no files of its own, so those passes have nothing to act on and
+    // must not probe the shared provider on every heartbeat.
+    if (!dfs_only_offload_) {
+        ReclaimRemovedObjects();
 
-    // Drive any pending L2->L1 promotion work for this client. Failures
-    // inside ProcessPromotionTasks are logged per-key and do not propagate;
-    // promotion is best-effort and must never break offload.
-    (void)ProcessPromotionTasks();
+        // Drive any pending L2->L1 promotion work for this client. Failures
+        // inside ProcessPromotionTasks are logged per-key and do not
+        // propagate; promotion is best-effort and must never break offload.
+        (void)ProcessPromotionTasks();
 
-    // Proactive disk watermarks keep LOCAL_DISK usage below the configured
-    // low watermark even when no new write arrives to trigger reactive
-    // eviction.
-    auto disk_eviction_result = RunDiskWatermarkEviction();
-    if (!disk_eviction_result) {
-        LOG(WARNING) << "Disk watermark eviction failed: "
-                     << disk_eviction_result.error();
+        // Proactive disk watermarks keep LOCAL_DISK usage below the
+        // configured low watermark even when no new write arrives to
+        // trigger reactive eviction.
+        auto disk_eviction_result = RunDiskWatermarkEviction();
+        if (!disk_eviction_result) {
+            LOG(WARNING) << "Disk watermark eviction failed: "
+                         << disk_eviction_result.error();
+        }
     }
     return {};
 }
@@ -1574,6 +1751,25 @@ void FileStorage::WakeHeartbeat() {
         std::lock_guard<std::mutex> lock(heartbeat_wake_mutex_);
     }
     heartbeat_wake_cv_.notify_all();
+}
+
+void FileStorage::StartHeartbeatThread() {
+    heartbeat_running_.store(true);
+    heartbeat_thread_ = std::thread([this]() {
+        LOG(INFO) << "Starting periodic task with interval: "
+                  << config_.heartbeat_interval_seconds
+                  << "s, running is: " << heartbeat_running_.load();
+        while (heartbeat_running_.load()) {
+            Heartbeat();
+            // Wake early for a fence the heartbeat has not applied yet.
+            std::unique_lock<std::mutex> lock(heartbeat_wake_mutex_);
+            heartbeat_wake_cv_.wait_for(
+                lock, std::chrono::seconds(config_.heartbeat_interval_seconds),
+                [this] {
+                    return !heartbeat_running_ || (disk_fenced_ && !draining_);
+                });
+        }
+    });
 }
 
 int FileStorage::CheckFilesystem(bool sync_first) const {
