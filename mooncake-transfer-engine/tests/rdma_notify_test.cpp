@@ -27,7 +27,9 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <infiniband/verbs.h>
+#include <sys/resource.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -101,6 +103,22 @@ bool waitForNotifies(TransferEngine &engine, size_t expect,
     return out.size() >= expect;
 }
 
+// Fewest voluntary context switches of this process in a 100 ms window,
+// sampling windows until one has fewer than `quiet` or 3 s pass.
+long fewestSwitchesPer100Ms(long quiet) {
+    long fewest = 0;
+    for (int i = 0; i < 30; ++i) {
+        rusage before{}, after{};
+        getrusage(RUSAGE_SELF, &before);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        getrusage(RUSAGE_SELF, &after);
+        const long switches = after.ru_nvcsw - before.ru_nvcsw;
+        if (i == 0 || switches < fewest) fewest = switches;
+        if (fewest < quiet) break;
+    }
+    return fewest;
+}
+
 }  // namespace
 
 class RdmaNotifyTest : public ::testing::Test {
@@ -164,6 +182,33 @@ TEST_F(RdmaNotifyTest, SingleNotifyCorrectness) {
     ASSERT_EQ(got.size(), 1u);
     EXPECT_EQ(got[0].name, msg.name);
     EXPECT_EQ(got[0].notify_msg, msg.notify_msg);
+}
+
+TEST_F(RdmaNotifyTest, CtrlWorkerSleepsWithoutTraffic) {
+    // Two workers polling every 100 us switch about 1,000 times in a window,
+    // before the first CtrlChannel and after.
+    EXPECT_LT(fewestSwitchesPer100Ms(50), 50);
+    ASSERT_EQ(sender_->sendNotifyByName(receiver_name_, {"setup", "x"}), 0);
+    std::vector<TransferMetadata::NotifyDesc> got;
+    ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+    EXPECT_LT(fewestSwitchesPer100Ms(50), 50);
+}
+
+TEST_F(RdmaNotifyTest, CompletionWakesSleepingCtrlWorker) {
+    // The worker sleeps 100 ms after a completion, and its wait times out
+    // every 100 ms. A worker woken only by that timeout delivers after 50 ms
+    // on average.
+    std::vector<std::chrono::steady_clock::duration> delays;
+    std::vector<TransferMetadata::NotifyDesc> got;
+    for (int i = 0; i < 9; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const auto start = std::chrono::steady_clock::now();
+        ASSERT_EQ(sender_->sendNotifyByName(receiver_name_, {"wake", "x"}), 0);
+        ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+        delays.push_back(std::chrono::steady_clock::now() - start);
+    }
+    std::sort(delays.begin(), delays.end());
+    EXPECT_LT(delays[delays.size() / 2], std::chrono::milliseconds(20));
 }
 
 TEST_F(RdmaNotifyTest, BidirectionalNotify) {

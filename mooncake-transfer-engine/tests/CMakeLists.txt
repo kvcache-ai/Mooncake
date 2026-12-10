@@ -256,6 +256,10 @@ add_test(NAME sender_credit_test COMMAND sender_credit_test)
 add_executable(rdma_native_notify_test ${WORKSPACE}/rdma_native_notify_test.cpp)
 target_link_libraries(rdma_native_notify_test PUBLIC transfer_engine gtest
                                                      gtest_main)
+if(UNIX AND NOT APPLE)
+  target_link_options(rdma_native_notify_test PRIVATE
+                      "-Wl,--wrap=ibv_create_comp_channel")
+endif()
 add_test(NAME rdma_native_notify_test COMMAND rdma_native_notify_test)
 set_tests_properties(rdma_native_notify_test PROPERTIES LABELS "rdma" TIMEOUT
                                                         120)
