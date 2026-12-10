@@ -102,8 +102,9 @@ class StorageUsageTracker {
  *
  * Keeps the attached bit in the high bit of the allocator's usage_state word so
  * concurrent allocate/deallocate updates linearize cleanly with
- * Detach()/Reattach() without locking. The registration stays valid until
- * ~BufferAllocatorBase().
+ * Detach()/Reattach() without locking. Constructed in the detached state so
+ * the caller can publish the registration handle before calling Reattach().
+ * The registration stays valid until ~BufferAllocatorBase().
  */
 class StorageUsageRegistration {
    public:
@@ -115,15 +116,17 @@ class StorageUsageRegistration {
                              size_t capacity_bytes) noexcept
         : tracker_(std::move(tracker)),
           usage_state_(usage_state),
-          capacity_bytes_(capacity_bytes) {
-        Reattach();
-    }
+          capacity_bytes_(capacity_bytes) {}
 
     ~StorageUsageRegistration() { Detach(); }
 
     StorageUsageRegistration(const StorageUsageRegistration&) = delete;
     StorageUsageRegistration& operator=(const StorageUsageRegistration&) =
         delete;
+
+    [[nodiscard]] const StorageUsageTracker* tracker() const noexcept {
+        return tracker_.get();
+    }
 
     void Reattach() noexcept {
         const uint64_t prev = usage_state_.fetch_or(kTrackerAttachedBit,

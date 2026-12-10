@@ -101,11 +101,19 @@ void BufferAllocatorBase::AttachUsageTracker(
         return;
     }
     if (usage_registration_) {
+        if (usage_registration_->tracker() != usage_tracker.get()) {
+            LOG(ERROR) << "Attempted to attach BufferAllocatorBase ("
+                       << getSegmentName()
+                       << ") to a different StorageUsageTracker";
+            DCHECK_EQ(usage_registration_->tracker(), usage_tracker.get());
+            return;
+        }
         usage_registration_->Reattach();
         return;
     }
     usage_registration_ = std::make_unique<StorageUsageRegistration>(
         usage_tracker, usage_state_, capacity());
+    usage_registration_->Reattach();
 }
 
 void BufferAllocatorBase::DetachUsageTracker() noexcept {
@@ -116,19 +124,36 @@ void BufferAllocatorBase::DetachUsageTracker() noexcept {
 
 void BufferAllocatorBase::RecordAllocation(size_t bytes) noexcept {
     const uint64_t prev =
-        usage_state_.fetch_add(bytes, std::memory_order_relaxed);
-    if ((prev & StorageUsageRegistration::kTrackerAttachedBit) != 0 &&
-        usage_registration_) {
+        usage_state_.fetch_add(bytes, std::memory_order_acquire);
+    if ((prev & StorageUsageRegistration::kTrackerAttachedBit) != 0) {
         usage_registration_->AddUsedBytes(bytes);
     }
 }
 
 void BufferAllocatorBase::RecordDeallocation(size_t bytes) noexcept {
-    const uint64_t prev =
-        usage_state_.fetch_sub(bytes, std::memory_order_relaxed);
-    if ((prev & StorageUsageRegistration::kTrackerAttachedBit) != 0 &&
-        usage_registration_) {
-        usage_registration_->RemoveUsedBytes(bytes);
+    // Clamp to current used bytes so an unmatched deallocation (such as a
+    // standalone descriptor-constructed buffer) cannot borrow into bit 63
+    // (kTrackerAttachedBit).
+    uint64_t prev = usage_state_.load(std::memory_order_acquire);
+    uint64_t subtracted = 0;
+    while (true) {
+        const uint64_t cur_used =
+            prev & StorageUsageRegistration::kUsedBytesMask;
+        subtracted = std::min<uint64_t>(cur_used, bytes);
+        if (subtracted == 0) {
+            return;
+        }
+        const uint64_t desired =
+            (prev & StorageUsageRegistration::kTrackerAttachedBit) |
+            (cur_used - subtracted);
+        if (usage_state_.compare_exchange_weak(prev, desired,
+                                               std::memory_order_acquire,
+                                               std::memory_order_acquire)) {
+            break;
+        }
+    }
+    if ((prev & StorageUsageRegistration::kTrackerAttachedBit) != 0) {
+        usage_registration_->RemoveUsedBytes(static_cast<size_t>(subtracted));
     }
 }
 

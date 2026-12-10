@@ -1,8 +1,9 @@
 #pragma once
 
 #include <algorithm>
-#include <cstdint>
 #include <charconv>
+#include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -528,6 +529,17 @@ inline int HcaAffinityTier(const SegmentLocality* locality,
 
 inline int HcaAffinityTier(const std::optional<SegmentLocality>& locality,
                            std::span<const std::string> hcas) {
+    return HcaAffinityTier(locality ? &*locality : nullptr, hcas);
+}
+
+inline int HcaAffinityTier(const SegmentLocality* locality,
+                           std::initializer_list<std::string> hcas) {
+    return HcaAffinityTier(
+        locality, std::span<const std::string>(hcas.begin(), hcas.size()));
+}
+
+inline int HcaAffinityTier(const std::optional<SegmentLocality>& locality,
+                           std::initializer_list<std::string> hcas) {
     return HcaAffinityTier(locality ? &*locality : nullptr, hcas);
 }
 // Placement identity is never a routable TE address. The fabric domain is

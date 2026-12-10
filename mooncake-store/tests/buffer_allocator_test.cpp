@@ -947,6 +947,57 @@ TEST_F(BufferAllocatorTest,
     EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
 }
 
+TEST_F(BufferAllocatorTest,
+       StorageUsageTrackerFirstAttachUnderConcurrentAllocations) {
+    auto tracker = std::make_shared<StorageUsageTracker>();
+    constexpr uintptr_t kBase = 0x400000000ULL;
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    constexpr size_t kAllocSize = 4096;
+    constexpr size_t kIterations = 1024;
+
+    {
+        auto allocator = std::make_shared<OffsetBufferAllocator>(
+            "first-attach-seg", kBase, kCapacity, "127.0.0.1:50051", "tcp");
+
+        std::atomic<bool> worker_started{false};
+        std::atomic<bool> attach_done{false};
+        std::vector<std::unique_ptr<AllocatedBuffer>> retained;
+        retained.reserve(kIterations / 2);
+
+        std::thread worker([&]() {
+            worker_started.store(true, std::memory_order_release);
+            for (size_t i = 0; i < kIterations; ++i) {
+                auto buf = allocator->allocate(kAllocSize);
+                ASSERT_NE(buf, nullptr);
+                if (i % 2 == 0) {
+                    retained.push_back(std::move(buf));
+                }
+            }
+            while (!attach_done.load(std::memory_order_acquire)) {
+                auto buf = allocator->allocate(kAllocSize);
+                ASSERT_NE(buf, nullptr);
+            }
+        });
+
+        while (!worker_started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        allocator->AttachUsageTracker(tracker);
+        attach_done.store(true, std::memory_order_release);
+        worker.join();
+
+        const auto usage = tracker->GetUsage();
+        EXPECT_EQ(usage.capacity_bytes, kCapacity);
+        EXPECT_EQ(usage.used_bytes, allocator->size());
+        EXPECT_EQ(usage.used_bytes, (kIterations / 2) * kAllocSize);
+
+        retained.clear();
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    }
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+}
+
 }  // namespace mooncake
 
 int main(int argc, char** argv) {

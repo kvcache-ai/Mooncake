@@ -278,9 +278,11 @@ class BufferAllocatorBase {
 
     /**
      * Attach this allocator to a domain usage tracker (before publish, or to
-     * re-attach on unmount rollback). DetachUsageTracker removes the
-     * allocator's contribution while unmounting; both are thread-safe against
-     * concurrent allocate/deallocate.
+     * re-attach on unmount rollback). Callers must serialize AttachUsageTracker
+     * and DetachUsageTracker calls (e.g. under the pool write lock); a single
+     * allocator binds to at most one domain tracker for its lifetime and does
+     * not support switching trackers. Both first attach/re-attach and detach
+     * are thread-safe against concurrent allocate/deallocate.
      */
     void AttachUsageTracker(
         const std::shared_ptr<StorageUsageTracker>& usage_tracker);

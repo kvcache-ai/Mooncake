@@ -110,6 +110,9 @@ class PrefetchTaskMasterTest;
  * The recompute lock serializes the capacity snapshot and the corresponding
  * quota-table update. SegmentPool::pool_mutex_ is released before entering the
  * quota table, so these two locks are never nested.
+ * Under SSD_FREE_RATIO_FIRST placement, SsdFreeRatioRanker::Score may read
+ * LocalSsdManager while holding SegmentPool::pool_mutex_ (shared);
+ * LocalSsdManager never acquires SegmentPool::pool_mutex_.
  */
 
 class MasterService {
