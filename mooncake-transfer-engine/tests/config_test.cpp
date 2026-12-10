@@ -138,6 +138,14 @@ TEST_F(PkeyIndexEnvTest, OutOfRangeIsIgnored) {
     EXPECT_EQ(config.pkey_index, 3);
 }
 
+TEST_F(PkeyIndexEnvTest, NegativeIsIgnored) {
+    ASSERT_EQ(::setenv("MC_PKEY_INDEX", "-1", 1), 0);
+    GlobalConfig config;
+    config.pkey_index = 5;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.pkey_index, 5);
+}
+
 TEST_F(PkeyIndexEnvTest, NonNumericKeepsDefault) {
     ASSERT_EQ(::setenv("MC_PKEY_INDEX", "abc", 1), 0);
     GlobalConfig config;
@@ -195,6 +203,14 @@ TEST_F(PkeyIndexEnvTest, IbSlOutOfRangeIsIgnored) {
     config.ib_service_level = 7;  // sentinel preserved when env var is rejected
     loadGlobalConfig(config);
     EXPECT_EQ(config.ib_service_level, 7);
+}
+
+TEST_F(PkeyIndexEnvTest, IbSlNegativeIsIgnored) {
+    ASSERT_EQ(::setenv("MC_IB_SL", "-1", 1), 0);
+    GlobalConfig config;
+    config.ib_service_level = 5;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.ib_service_level, 5);
 }
 
 TEST_F(PkeyIndexEnvTest, IbSlNonNumericKeepsDefault) {
@@ -291,6 +307,14 @@ TEST_F(ConnPauseTtlEnvTest, OutOfRangeIsIgnored) {
     EXPECT_EQ(config.conn_pause_ttl_ms, 7);
 }
 
+TEST_F(ConnPauseTtlEnvTest, NegativeIsIgnored) {
+    ASSERT_EQ(::setenv("MC_CONN_PAUSE_TTL_MS", "-1", 1), 0);
+    GlobalConfig config;
+    config.conn_pause_ttl_ms = 11;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.conn_pause_ttl_ms, 11);
+}
+
 TEST_F(ConnPauseTtlEnvTest, NonNumericKeepsDefault) {
     ASSERT_EQ(::setenv("MC_CONN_PAUSE_TTL_MS", "abc", 1), 0);
     GlobalConfig config;
@@ -331,6 +355,13 @@ TEST_F(IbPortEnvTest, ValidOverrideIsApplied) {
 
 TEST_F(IbPortEnvTest, ZeroIsRejected) {
     ASSERT_EQ(::setenv("MC_IB_PORT", "0", 1), 0);
+    GlobalConfig config;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.port, 1);
+}
+
+TEST_F(IbPortEnvTest, OutOfRangeIsRejected) {
+    ASSERT_EQ(::setenv("MC_IB_PORT", "256", 1), 0);
     GlobalConfig config;
     loadGlobalConfig(config);
     EXPECT_EQ(config.port, 1);
@@ -381,6 +412,14 @@ TEST_F(MaxConcurrentRegMrEnvTest, NonNumericKeepsDefault) {
     config.max_concurrent_reg_mr = 13;
     loadGlobalConfig(config);
     EXPECT_EQ(config.max_concurrent_reg_mr, 13u);
+}
+
+TEST_F(MaxConcurrentRegMrEnvTest, NumericSuffixKeepsDefault) {
+    ASSERT_EQ(::setenv("MC_MAX_CONCURRENT_REG_MR", "8x", 1), 0);
+    GlobalConfig config;
+    config.max_concurrent_reg_mr = 15;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.max_concurrent_reg_mr, 15u);
 }
 
 class MaxConcurrentRegMrScope {
