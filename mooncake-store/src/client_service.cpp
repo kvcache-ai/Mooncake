@@ -973,6 +973,13 @@ ErrorCode Client::InitTransferEngine(
         globalConfig().ascend_store_te_init = true;
     }
 
+    // The Store never sends or reads Transfer Engine notifications, so the
+    // engine it creates keeps RDMA notifications off; on ordinary rdma their
+    // channel registers 32 MiB per endpoint. MC_RDMA_NOTIFY_ENABLED does not
+    // turn them back on here. It still applies to an engine passed to
+    // Client::Create and to other engines in the process.
+    transfer_engine_->setRdmaNotifyEnabled(false);
+
     // Check if using TENT mode - TENT handles transport configuration
     // internally. Use the engine's own check rather than the raw env var:
     // if Mooncake was built without USE_TENT, the env var has no effect on
@@ -2740,11 +2747,6 @@ void Client::ComputeBatchObjectChecksums(std::vector<PutOperation>& ops) {
 
 namespace {
 
-bool HasPerKeyConfigHints(const ReplicateConfig& config) noexcept {
-    return config.group_ids || config.session_ids ||
-           config.residency_affinity_ids || config.per_key_preferred_hca_names;
-}
-
 bool IsLegacyTcpProtoForced() noexcept {
     const char* tcp_proto = std::getenv("MC_TCP_PROTO");
     return tcp_proto != nullptr && std::strcmp(tcp_proto, "1") == 0;
@@ -2842,9 +2844,7 @@ void Client::healDanglingLocalDiskBatchStarts(
         return;
     }
     const auto retry_config =
-        config.group_ids || config.session_ids ||
-                config.residency_affinity_ids ||
-                config.per_key_preferred_hca_names
+        config.HasPerKeyHints()
             ? std::make_optional(config.ForKeySubset(retry_config_indices))
             : std::nullopt;
     auto retry_responses = master_client_.BatchPutStart(
@@ -2914,8 +2914,8 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
     }
 
     std::optional<ReplicateConfig> active_config;
-    const bool need_subset = active_indices.size() != ops.size() &&
-                             HasPerKeyConfigHints(base_config);
+    const bool need_subset =
+        active_indices.size() != ops.size() && base_config.HasPerKeyHints();
     const bool need_hca = StoreHcaAffinityEnabled() &&
                           !base_config.preferred_hca_names &&
                           !base_config.per_key_preferred_hca_names;
@@ -3028,8 +3028,8 @@ void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
     }
 
     std::optional<ReplicateConfig> active_config;
-    const bool need_subset = active_indices.size() != ops.size() &&
-                             HasPerKeyConfigHints(base_config);
+    const bool need_subset =
+        active_indices.size() != ops.size() && base_config.HasPerKeyHints();
     const bool need_hca = StoreHcaAffinityEnabled() &&
                           !base_config.preferred_hca_names &&
                           !base_config.per_key_preferred_hca_names;
@@ -5610,7 +5610,7 @@ struct Client::PiecePutPipeline {
 
         batch.request_config = client_config;
         if (batch.pending.size() != items.size() &&
-            HasPerKeyConfigHints(client_config)) {
+            client_config.HasPerKeyHints()) {
             if (!client_config.HasValidKeyHints(items.size()) ||
                 (client_config.session_ids &&
                  client_config.session_ids->size() != items.size())) {

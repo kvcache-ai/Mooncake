@@ -553,9 +553,7 @@ WrappedMasterService::BatchPiecePutStart(
                 return out;
             }
             std::optional<ReplicateConfig> subset_config;
-            if (config.group_ids || config.session_ids ||
-                config.residency_affinity_ids ||
-                config.per_key_preferred_hca_names) {
+            if (config.HasPerKeyHints()) {
                 subset_config = config.ForKeySubset(valid_indices);
             }
             auto active_results = master_service_.BatchPiecePutStart(

@@ -56,10 +56,9 @@ class PiecePutMasterTest : public MasterServiceTest {
             MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
         ASSERT_TRUE(hold.has_value());
         hold->metadata().put_start_time -= delta;
-        if (hold->state().piece_write) {
-            auto& pw = *hold->state().piece_write;
-            pw.last_progress -= delta;
-            for (auto& span : pw.spans) {
+        if (auto* pw = hold->state().piece_write()) {
+            pw->last_progress -= delta;
+            for (auto& span : pw->spans) {
                 span.start_time -= delta;
             }
         }
@@ -102,7 +101,7 @@ TEST_F(PiecePutMasterTest,
     ExpectProbe(service, "kv", false);
     if (auto hold = ReadObj(service, "kv"); true) {
         ASSERT_TRUE(hold);
-        EXPECT_TRUE(hold->state().piece_write && hold->state().is_processing);
+        EXPECT_TRUE(hold->state().piece_write() && hold->state().is_processing);
     }
 
     ASSERT_TRUE(FinishOne(service, other, {last->token, true}));
@@ -113,8 +112,9 @@ TEST_F(PiecePutMasterTest,
 
     if (auto hold = ReadObj(service, "kv"); true) {
         ASSERT_TRUE(hold);
-        EXPECT_FALSE(hold->state().piece_write ||
+        EXPECT_FALSE(hold->state().piece_write() ||
                      hold->state().HasWorkInFlight());
+        EXPECT_FALSE(hold->state().HasTaskFields());
     }
     auto got = service.GetReplicaList("kv", TenantId::Default());
     ASSERT_TRUE(got && got->replicas.size() == 1u);
@@ -424,7 +424,8 @@ TEST_F(PiecePutMasterTest,
                                                            "kv-prog"});
         ASSERT_TRUE(hold.has_value());
         hold->metadata().put_start_time -= std::chrono::seconds(2);
-        hold->state().piece_write->last_progress -= std::chrono::seconds(1);
+        ASSERT_NE(hold->state().piece_write(), nullptr);
+        hold->state().piece_write()->last_progress -= std::chrono::seconds(1);
     }
 
     auto c = StartOne(service, p2_id,
@@ -448,7 +449,8 @@ TEST_F(PiecePutMasterTest,
         ASSERT_TRUE(hold.has_value());
         // Age only the uncompleted span A past discard_timeout; last_progress
         // remains fresh from peer B.
-        hold->state().piece_write->spans[0].start_time -=
+        ASSERT_NE(hold->state().piece_write(), nullptr);
+        hold->state().piece_write()->spans[0].start_time -=
             std::chrono::seconds(3);
     }
     ExpectErr(StartOne(service, p2_id,

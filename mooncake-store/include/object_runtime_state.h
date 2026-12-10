@@ -40,6 +40,7 @@ struct PieceWriteSpec {
     uint64_t total_size{0};
     size_t replica_num{0};
     ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    KVCacheKind kv_cache_kind{KVCacheKind::UNSPECIFIED};
     bool hard_pinned{false};
     std::string fabric_domain;
     std::string group_id;
@@ -288,6 +289,10 @@ struct OffloadingTask {
     // RAII pin on the source MEMORY replica; auto-unpins when erased.
     ReplicaPin source_pin{};
     std::optional<uint64_t> weight_operation_id;
+    // A copy LocalSsdManager tracks in flight (async offload-on-evict): the
+    // id it was queued with (OffloadTaskItem::token); a report with another
+    // one is not this copy's. 0 for an untracked copy.
+    uint64_t token{0};
 };
 
 // Tracks an in-flight LOCAL_DISK -> MEMORY copy. The source
