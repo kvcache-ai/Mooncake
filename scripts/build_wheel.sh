@@ -389,6 +389,9 @@ cleanup_migrated_python_staging() {
     rm -rf "${RESHARD_STAGING_DIR}"
     rm -rf "${MIGRATED_PYTHON_STAGING_DIR}/_engram"
     rm -f "${MIGRATED_PYTHON_STAGING_DIR}"/_engram_cuda.*.so
+    if [ "${INCLUDE_WHEEL_TESTS:-0}" = "1" ]; then
+        rm -rf "${MIGRATED_PYTHON_STAGING_DIR}/tests"
+    fi
 }
 trap 'cleanup_migrated_python_staging; cleanup_conductor_smoke' EXIT
 cleanup_migrated_python_staging
@@ -405,6 +408,16 @@ done
 cp -R "${STORE_FACADE_SOURCE_DIR}" "${STORE_FACADE_STAGING_DIR}"
 cp -R "${RESHARD_SOURCE_DIR}" "${RESHARD_STAGING_DIR}"
 stage_engram_backend "$BUILD_ROOT" "$BUILD_DIR_ABS" "$MIGRATED_PYTHON_STAGING_DIR"
+
+# Opt-in Python test payload. The wheel's normal runtime surface stays lean;
+# setting INCLUDE_WHEEL_TESTS=1 exposes the repository Python tests as
+# mooncake.tests for post-install validation.
+if [ "${INCLUDE_WHEEL_TESTS:-0}" = "1" ]; then
+    echo "Staging Python wheel tests into mooncake.tests..."
+    rm -rf "${MIGRATED_PYTHON_STAGING_DIR}/tests"
+    cp -R "${BUILD_ROOT}/mooncake-wheel/tests" "${MIGRATED_PYTHON_STAGING_DIR}/tests"
+    : > "${MIGRATED_PYTHON_STAGING_DIR}/tests/__init__.py"
+fi
 
 # CI only: remove build/ to free disk before python -m build.
 # FREE_BUILD_DIR=1 enables local cleanup; 0 preserves build dependencies and tests.
