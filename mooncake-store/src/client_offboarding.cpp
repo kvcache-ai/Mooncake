@@ -27,7 +27,9 @@ void ClientOffboardingWorker::Stop() {
         thread_.join();
     }
     while (auto retired = sessions_.PopExpired()) {
-        retired->Drop("master_stopping");
+        LOG(ERROR) << "client_id=" << retired->client_id
+                   << ", action=client_offboarding_dropped"
+                   << ", reason=master_stopping, retry_count=0";
     }
 }
 
@@ -69,8 +71,10 @@ void ClientOffboardingWorker::ThreadFunc(std::stop_token stop) {
         while (auto retired = sessions_.PopExpired()) {
             auto& job = jobs.emplace_back();
             job.client_id = retired->client_id;
-            job.retired_session = retired->TakeIncarnation();
+            job.retired_session = std::move(retired->incarnation);
             job.enqueued_at = retired->published_at;
+            MasterMetricManager::instance()
+                .inc_client_offboarding_queue_depth();
             if (stop.stop_requested()) {
                 break;
             }

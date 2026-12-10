@@ -224,7 +224,7 @@ TEST(ClientSessionExpiryTest, WorkerStopDropsRetirementsAwaitingDelivery) {
     Register(registry);
     Poll(registry, kInitial + 10s);
     Poll(registry, kInitial + 30s);
-    EXPECT_TRUE(queue_depth_is(1));
+    EXPECT_TRUE(queue_depth_is(0));
 
     registry.Stop();
     worker.Stop();

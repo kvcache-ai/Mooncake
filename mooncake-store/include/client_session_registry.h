@@ -23,18 +23,7 @@
 
 namespace mooncake {
 
-// Owns the pending-work accounting until handed to the offboarding worker.
 struct RetiredSession {
-    RetiredSession(UUID client_id, ClientSessionSharedPtr incarnation,
-                   std::chrono::steady_clock::time_point published_at);
-    ~RetiredSession();
-    RetiredSession(RetiredSession&&) noexcept = default;
-    RetiredSession& operator=(RetiredSession&& other) noexcept;
-
-    void Drop(const char* reason);
-    // The worker takes over pending-work accounting with the incarnation.
-    ClientSessionSharedPtr TakeIncarnation() { return std::move(incarnation); }
-
     UUID client_id;
     ClientSessionSharedPtr incarnation;
     std::chrono::steady_clock::time_point published_at;
@@ -313,9 +302,8 @@ class ClientSessionRegistry {
     // Requires exclusive lifecycle access.
     void AdoptRecords(const Records& records);
     // Requires a validated current slot operation and lifecycle access.
-    std::optional<RetiredSession> EraseSlot(
-        const UUID& client_id, const Slot& slot,
-        const ExclusiveOperation& operation);
+    void EraseSlot(const UUID& client_id, const Slot& slot,
+                   const ExclusiveOperation& operation);
 
     // Ping at an explicit time.
     ClientStatus Observe(const UUID& client_id, Clock::time_point now);

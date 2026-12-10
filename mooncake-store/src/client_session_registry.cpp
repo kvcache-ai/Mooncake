@@ -22,35 +22,6 @@ void LogSessionTransition(const UUID& client_id, ClientLivenessState previous,
 
 }  // namespace
 
-RetiredSession::RetiredSession(
-    UUID client_id, ClientSessionSharedPtr incarnation,
-    std::chrono::steady_clock::time_point published_at)
-    : client_id(client_id),
-      incarnation(std::move(incarnation)),
-      published_at(published_at) {}
-
-RetiredSession::~RetiredSession() { Drop("retirement_discarded"); }
-
-RetiredSession& RetiredSession::operator=(RetiredSession&& other) noexcept {
-    if (this != &other) {
-        Drop("retirement_discarded");
-        client_id = other.client_id;
-        incarnation = std::move(other.incarnation);
-        published_at = other.published_at;
-    }
-    return *this;
-}
-
-void RetiredSession::Drop(const char* reason) {
-    if (incarnation) {
-        MasterMetricManager::instance().dec_client_offboarding_queue_depth();
-        LOG(ERROR) << "client_id=" << client_id
-                   << ", action=client_offboarding_dropped"
-                   << ", reason=" << reason << ", retry_count=0";
-        incarnation.reset();
-    }
-}
-
 ClientSessionRegistry::ClientSessionRegistry(
     Clock::duration active_ttl, Clock::duration suspicion_ttl,
     std::function<bool()> admits_expiry)
@@ -254,12 +225,7 @@ bool ClientSessionRegistry::Remove(const UUID& client_id,
     if (!slot || slot->liveness != expected) return false;
     auto operation = slot->AcquireExclusive();
     if (!operation) return false;
-    auto discarded = EraseSlot(client_id, slot, *operation);
-    operation->unlock();
-    lifecycle_lock.unlock();
-    if (discarded) {
-        discarded->Drop("session_removed");
-    }
+    EraseSlot(client_id, slot, *operation);
     return true;
 }
 
@@ -509,16 +475,14 @@ void ClientSessionRegistry::AdoptRecords(const Records& records) {
     }
 }
 
-std::optional<RetiredSession> ClientSessionRegistry::EraseSlot(
-    const UUID& client_id, const Slot& slot,
-    const ExclusiveOperation& operation) {
+void ClientSessionRegistry::EraseSlot(const UUID& client_id, const Slot& slot,
+                                      const ExclusiveOperation& operation) {
     CHECK(operation.owns_lock() && operation.mutex() == &slot->operation_mutex);
     slot->erased = true;
     slot->operation_mutex.close_permanently();
     // The operation excludes other removers, expiry and registration, and the
     // registry lock excludes Ping, so the state read here is the one the
     // gauges last counted. Waiters cannot enter this slot once erased is set.
-    std::optional<RetiredSession> discarded;
     std::unique_lock lock(mutex_);
     CHECK(FindSlotLocked(client_id) == slot);
     const auto state = slot->liveness->state();
@@ -527,37 +491,26 @@ std::optional<RetiredSession> ClientSessionRegistry::EraseSlot(
     if (state == ClientLivenessState::OFFLINE) {
         std::lock_guard retirement_lock(retirement_mutex_);
         if (slot->retired_it) {
-            discarded.emplace(client_id, slot->liveness,
-                              slot->retirement_published_at);
             retired_.erase(*slot->retired_it);
             slot->retired_it.reset();
         }
     }
     slots_.erase(client_id);
-    return discarded;
 }
 
 void ClientSessionRegistry::Reset() {
-    RetiredQueue discarded;
+    std::unique_lock lifecycle_lock(lifecycle_mutex_);
     {
-        std::unique_lock lifecycle_lock(lifecycle_mutex_);
-        {
-            std::lock_guard retirement_lock(retirement_mutex_);
-            discarded.splice(discarded.end(), retired_);
-            for (const auto& slot : discarded) {
-                slot->retired_it.reset();
-            }
+        std::lock_guard retirement_lock(retirement_mutex_);
+        for (const auto& slot : retired_) {
+            slot->retired_it.reset();
         }
-        for (const auto& [client_id, slot] : SnapshotSlots()) {
-            if (auto operation = slot->AcquireExclusive()) {
-                EraseSlot(client_id, slot, *operation);
-            }
-        }
+        retired_.clear();
     }
-    for (const auto& slot : discarded) {
-        RetiredSession retirement{slot->liveness->ClientId(), slot->liveness,
-                                  slot->retirement_published_at};
-        retirement.Drop("registry_reset");
+    for (const auto& [client_id, slot] : SnapshotSlots()) {
+        if (auto operation = slot->AcquireExclusive()) {
+            EraseSlot(client_id, slot, *operation);
+        }
     }
 }
 
@@ -629,8 +582,6 @@ void ClientSessionRegistry::ExpireSessions(Clock::time_point now) {
                     std::lock_guard lock(retirement_mutex_);
                     slot->retired_it = retired_.insert(retired_.end(), slot);
                     slot->retirement_published_at = Clock::now();
-                    MasterMetricManager::instance()
-                        .inc_client_offboarding_queue_depth();
                 } catch (const std::bad_alloc&) {
                     LOG(FATAL)
                         << "Out of memory queuing retirement for client_id="
