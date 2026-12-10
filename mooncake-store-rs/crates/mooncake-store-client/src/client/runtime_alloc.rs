@@ -148,6 +148,19 @@ impl StoreClient {
         self.release_reservations_or_enqueue(&legacy, reason);
     }
 
+    fn release_reservations_after_failed_route_publish(
+        &self,
+        reservations: &[mooncake_store_core::SegmentReservation],
+        not_dispatched: bool,
+        reason: &str,
+    ) {
+        if not_dispatched {
+            self.release_reservations_or_enqueue(reservations, "route_cas_not_dispatched");
+        } else {
+            self.release_only_legacy_reservations_after_unknown_route_publish(reservations, reason);
+        }
+    }
+
     fn release_reservation_or_enqueue(
         &self,
         reservation: &mooncake_store_core::SegmentReservation,

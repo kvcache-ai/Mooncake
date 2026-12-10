@@ -391,6 +391,16 @@ Single-item calls are intentionally folded into the batch path so that the imple
 
 For route control, that batch substrate serves both the CAS primary and the mirrored remainder of the `route_topk` authority set.
 
+The client splits batched existence and presence queries by encoded size so that
+each RPC fits the gRPC message limit. Results follow the original key order,
+including errors for individual keys.
+
+When route selection finds no authority and the CAS stays local, the writer
+can release the reservation immediately. A lost reply leaves the outcome
+uncertain. The client can recognize its own create on retry when the authority
+returns the same active route with matching nonzero allocation IDs for every
+replica. Otherwise an ambiguous publication still needs owner reconciliation.
+
 ## Metadata Model
 
 Metadata backends store four persistent categories of data:

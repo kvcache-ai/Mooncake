@@ -1486,7 +1486,11 @@ impl StoreClient {
             .collect::<Vec<_>>();
         let cas_tracker = OperationTracker::new("batch_put_stage_route_cas");
         let publish_started = Instant::now();
-        let cas_results_result = self.route_ops().publish_routes(&cas_requests);
+        let mut not_dispatched = vec![false; cas_requests.len()];
+        let cas_results_result = self.route_ops().publish_routes_with_dispatch(
+            &cas_requests,
+            &mut |index| not_dispatched[index] = true,
+        );
         registry::record_replication_publish(
             match &cas_results_result {
                 Ok(results) if results.iter().any(|result| result.is_err()) => "error",
@@ -1554,7 +1558,10 @@ impl StoreClient {
             );
             let retry_tracker =
                 OperationTracker::new("batch_put_stage_route_cas_floor_retry");
-            let retry_result = self.route_ops().publish_routes(&floor_retry_requests);
+            let retry_result = self.route_ops().publish_routes_with_dispatch(
+                &floor_retry_requests,
+                &mut |index| not_dispatched[floor_retry_indices[index]] = true,
+            );
             retry_tracker.finish(&retry_result, 0);
             let retry_results = match retry_result {
                 Ok(results) => results,
@@ -1611,7 +1618,10 @@ impl StoreClient {
             }
             let retry_tracker =
                 OperationTracker::new("batch_put_stage_route_cas_stale_overwrite");
-            let retry_result = self.route_ops().publish_routes(&retry_requests);
+            let retry_result = self.route_ops().publish_routes_with_dispatch(
+                &retry_requests,
+                &mut |index| not_dispatched[retry_indices[index]] = true,
+            );
             retry_tracker.finish(&retry_result, 0);
             match retry_result {
                 Ok(results) => {
@@ -1652,8 +1662,10 @@ impl StoreClient {
                         let fallback_tracker = OperationTracker::new(
                             "batch_put_stage_route_cas_stale_overwrite_fallback",
                         );
-                        let fallback_result =
-                            self.route_ops().publish_routes(&fallback_requests);
+                        let fallback_result = self.route_ops().publish_routes_with_dispatch(
+                            &fallback_requests,
+                            &mut |index| not_dispatched[fallback_indices[index]] = true,
+                        );
                         fallback_tracker.finish(&fallback_result, 0);
                         match fallback_result {
                             Ok(fallback_results) => {
@@ -1681,6 +1693,7 @@ impl StoreClient {
 
         let mut published = Vec::with_capacity(routes.len());
         let mut statuses = Vec::with_capacity(routes.len());
+        let mut undispatched_reservations = Vec::new();
         for ((index, pending), cas_result) in
             routes.into_iter().enumerate().zip(cas_results)
         {
@@ -1773,18 +1786,26 @@ impl StoreClient {
                     }
                 }
                 Err(error) => {
-                    self.release_only_legacy_reservations_after_unknown_route_publish(
-                        &prepared[index].reservations,
-                        "batch_put_route_compare_and_swap_outcome_unknown",
-                    );
+                    let reason = if not_dispatched[index] {
+                        undispatched_reservations.extend_from_slice(&prepared[index].reservations);
+                        "route_cas_not_dispatched"
+                    } else {
+                        let reason = "batch_put_route_compare_and_swap_outcome_unknown";
+                        self.release_only_legacy_reservations_after_unknown_route_publish(
+                            &prepared[index].reservations,
+                            reason,
+                        );
+                        reason
+                    };
                     let _ = self.abort_tenant_quota_reservation(
                         prepared[index].quota_reservation.as_ref(),
-                        "batch_put_route_compare_and_swap_outcome_unknown",
+                        reason,
                     );
                     statuses.push(Err(error));
                 }
             }
         }
+        self.release_reservations_or_enqueue(&undispatched_reservations, "route_cas_not_dispatched");
         self.track_remote_storage_owners_best_effort(&published);
         Ok(statuses)
     }

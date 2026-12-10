@@ -1,6 +1,91 @@
 use super::*;
 
 #[test]
+fn batch_put_without_dispatched_cas_does_not_fill_publication_ledger() {
+    let _metrics_guard = metrics_test_lock().lock();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let owner_transport = Arc::new(TestTransport::new("undispatched-owner-segment"));
+    let writer_transport = Arc::new(owner_transport.peer("undispatched-writer-segment"));
+    let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
+    let mut compatibility = CompatibilityDescriptor::default();
+    compatibility
+        .capabilities
+        .insert(mooncake_store_core::ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY.to_string());
+    let owner = StoreClientBuilder::new(metadata.clone(), "undispatched-owner")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(RouteControlMode::EmbeddedWrh)
+        .compatibility(compatibility.clone())
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(owner_transport)
+        .local_memory(storage_config_with_bytes(8192 * 8192 * 2))
+        .build(test_future_expiry_ms())
+        .expect("owner should build");
+    let mut writer = StoreClientBuilder::new(metadata, "undispatched-writer")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "false")
+        .label("route", "false")
+        .route_control(RouteControlMode::EmbeddedWrh)
+        .compatibility(compatibility)
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(writer_transport)
+        .local_memory(storage_config_with_bytes(0))
+        .routed_writes(planner, 1)
+        .build(test_future_expiry_ms())
+        .expect("writer should build");
+    owner
+        .register_local_memory()
+        .expect("owner memory should register");
+    writer
+        .register_local_memory()
+        .expect("writer memory should register");
+    wait_for_membership_convergence(&[&owner, &writer]);
+    let directory = writer.route_directory.clone();
+    writer.route_directory = Arc::new(AppliedReplyFaultRouteDirectory {
+        inner: directory.clone(),
+        fail_key: None,
+    });
+    let payload = vec![5; 8192];
+    writer
+        .register_buffer(payload.as_ptr() as *mut c_void, payload.len())
+        .expect("source buffer should register");
+    let keys = (0..256)
+        .map(|index| format!("unsent-{index}"))
+        .collect::<Vec<_>>();
+    let requests = keys
+        .iter()
+        .map(|key| PutFromRequest::new(key, payload.as_ptr().cast(), payload.len()))
+        .collect::<Vec<_>>();
+    let mut undispatched = 0;
+    for _ in 0..33 {
+        let statuses = writer.batch_put_from_statuses(&requests);
+        assert!(statuses.iter().all(Result::is_err));
+        undispatched += statuses
+            .iter()
+            .filter(|status| matches!(status, Err(StoreError::NotFound(_))))
+            .count();
+    }
+    let pending = owner.allocator.lock().pending_publication_count;
+    println!("undispatched={undispatched}, pending={pending}");
+    assert_eq!(
+        pending, 0,
+        "unsent CAS requests must not leave any pending publications"
+    );
+    assert_eq!(undispatched, 33 * 256);
+    writer.route_directory = directory;
+    writer
+        .batch_put_from_statuses(&requests[..1])
+        .remove(0)
+        .expect("a fresh write should have capacity after the failed batches");
+    assert_eq!(
+        writer
+            .get(&keys[0])
+            .expect("the fresh write should be readable"),
+        payload
+    );
+}
+
+#[test]
 #[ignore = "known late-publication race: expired absence does not fence a delayed CAS"]
 fn expired_pending_publication_cannot_publish_after_owner_reuses_span() {
     struct BeforePublishGate {
@@ -383,16 +468,14 @@ fn forced_stale_candidate_confirms_live_allocation_without_unbounded_route_reads
 
 struct AppliedReplyFaultRouteDirectory {
     inner: Arc<dyn RouteDirectory>,
-    fail_key: ObjectKey,
-    apply_before_error: bool,
+    fail_key: Option<ObjectKey>,
 }
 
 impl AppliedReplyFaultRouteDirectory {
     fn after_apply(inner: Arc<dyn RouteDirectory>, fail_key: ObjectKey) -> Self {
         Self {
             inner,
-            fail_key,
-            apply_before_error: true,
+            fail_key: Some(fail_key),
         }
     }
 }
@@ -413,11 +496,12 @@ impl RouteDirectory for AppliedReplyFaultRouteDirectory {
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
     ) -> mooncake_store_core::Result<CasResult> {
-        if *key == self.fail_key {
-            if self.apply_before_error {
-                self.inner
-                    .compare_and_swap_object_route(observer, key, expected, next)?;
-            }
+        let Some(fail_key) = self.fail_key.as_ref() else {
+            return Err(StoreError::NotFound(key.0.clone()));
+        };
+        if key == fail_key {
+            self.inner
+                .compare_and_swap_object_route(observer, key, expected, next)?;
             return Err(StoreError::Transport(
                 "injected route cas failure".to_string(),
             ));
@@ -442,6 +526,20 @@ impl RouteDirectory for AppliedReplyFaultRouteDirectory {
                 )
             })
             .collect::<Vec<_>>())
+    }
+
+    fn compare_and_swap_object_routes_with_dispatch(
+        &self,
+        observer: &ClientLease,
+        requests: &[RouteCasRequest],
+        not_dispatched: &mut dyn FnMut(usize),
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
+        if self.fail_key.is_none() {
+            for index in 0..requests.len() {
+                not_dispatched(index);
+            }
+        }
+        self.compare_and_swap_object_routes(observer, requests)
     }
 
     fn list_routes_by_replica_owner(

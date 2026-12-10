@@ -220,6 +220,20 @@ struct RouteCasAttempt {
     resolved: Vec<Option<Result<CasResult>>>,
     resolved_authorities: Vec<Option<ClientLease>>,
     last_errors: Vec<Option<StoreError>>,
+    dispatched: Vec<bool>,
+}
+
+fn cas_outcome_is_determinate(result: &CasResult, previous_error: Option<&StoreError>) -> bool {
+    // An authority can reject this write after another authority has committed it
+    // and failed to return an acknowledgement.
+    result.applied || !matches!(previous_error, Some(StoreError::Transport(_)))
+}
+
+fn record_cas_attempt_error(previous: &mut Option<StoreError>, error: StoreError) {
+    // A later error cannot resolve the outcome of a possibly committed CAS.
+    if !matches!(previous, Some(StoreError::Transport(_))) {
+        *previous = Some(error);
+    }
 }
 
 struct OwnerRoutePageScan {
@@ -1361,6 +1375,7 @@ impl EmbeddedWrhRouteDirectory {
         &self,
         selections: &[RouteAuthoritySelection],
         requests: &[RouteCasRequest],
+        previous_errors: Option<Vec<Option<StoreError>>>,
     ) -> RouteCasAttempt {
         let mut resolved = std::iter::repeat_with(|| None)
             .take(requests.len())
@@ -1368,9 +1383,8 @@ impl EmbeddedWrhRouteDirectory {
         let mut resolved_authorities = std::iter::repeat_with(|| None)
             .take(requests.len())
             .collect::<Vec<Option<ClientLease>>>();
-        let mut last_errors = std::iter::repeat_with(|| None)
-            .take(requests.len())
-            .collect::<Vec<Option<StoreError>>>();
+        let mut last_errors = previous_errors.unwrap_or_else(|| vec![None; requests.len()]);
+        let mut dispatched = vec![false; requests.len()];
 
         for rank in 0..self.route_topk {
             let mut groups = BTreeMap::<String, (ClientLease, Vec<usize>)>::new();
@@ -1389,6 +1403,9 @@ impl EmbeddedWrhRouteDirectory {
             }
 
             for (_, (authority, indices)) in groups {
+                for &index in &indices {
+                    dispatched[index] = true;
+                }
                 let batch_requests = indices
                     .iter()
                     .map(|index| requests[*index].clone())
@@ -1402,14 +1419,31 @@ impl EmbeddedWrhRouteDirectory {
                             &authority.runtime.stable_id,
                             &batch_requests,
                         );
+                        if results.len() != indices.len() {
+                            let error = StoreError::Transport(format!(
+                                "local route batch CAS returned {} results for {} requests",
+                                results.len(),
+                                indices.len()
+                            ));
+                            for index in indices {
+                                record_cas_attempt_error(&mut last_errors[index], error.clone());
+                            }
+                            continue;
+                        }
                         for ((index, request), result) in
                             indices.into_iter().zip(batch_requests).zip(results)
                         {
                             match result {
-                                Ok(result) => {
+                                Ok(result)
+                                    if cas_outcome_is_determinate(
+                                        &result,
+                                        last_errors[index].as_ref(),
+                                    ) =>
+                                {
                                     resolved[index] = Some(Ok(result));
                                     resolved_authorities[index] = Some(authority.clone());
                                 }
+                                Ok(_) => {}
                                 Err(error) => {
                                     self.maybe_mark_authority_suspect(
                                         &authority,
@@ -1422,7 +1456,7 @@ impl EmbeddedWrhRouteDirectory {
                                         error = %error,
                                         "authority route cas failed; trying next mirrored authority"
                                     );
-                                    last_errors[index] = Some(error);
+                                    record_cas_attempt_error(&mut last_errors[index], error);
                                 }
                             }
                         }
@@ -1430,8 +1464,13 @@ impl EmbeddedWrhRouteDirectory {
                         match self.cas_local_batch(&authority.runtime.stable_id, &batch_requests) {
                             Ok(results) => {
                                 for (index, result) in indices.into_iter().zip(results) {
-                                    resolved[index] = Some(Ok(result));
-                                    resolved_authorities[index] = Some(authority.clone());
+                                    if cas_outcome_is_determinate(
+                                        &result,
+                                        last_errors[index].as_ref(),
+                                    ) {
+                                        resolved[index] = Some(Ok(result));
+                                        resolved_authorities[index] = Some(authority.clone());
+                                    }
                                 }
                             }
                             Err(error) => {
@@ -1447,7 +1486,10 @@ impl EmbeddedWrhRouteDirectory {
                                     "authority route batch cas failed; trying next mirrored authority"
                                 );
                                 for index in indices {
-                                    last_errors[index] = Some(error.clone());
+                                    record_cas_attempt_error(
+                                        &mut last_errors[index],
+                                        error.clone(),
+                                    );
                                 }
                             }
                         }
@@ -1461,15 +1503,31 @@ impl EmbeddedWrhRouteDirectory {
                     &authority.runtime.stable_id,
                     &batch_requests,
                 ) {
+                    Ok(results) if results.len() != indices.len() => {
+                        let error = StoreError::Transport(format!(
+                            "remote route batch CAS returned {} results for {} requests",
+                            results.len(),
+                            indices.len()
+                        ));
+                        for index in indices {
+                            record_cas_attempt_error(&mut last_errors[index], error.clone());
+                        }
+                    }
                     Ok(results) => {
                         for ((index, request), result) in
                             indices.into_iter().zip(batch_requests).zip(results)
                         {
                             match result {
-                                Ok(result) => {
+                                Ok(result)
+                                    if cas_outcome_is_determinate(
+                                        &result,
+                                        last_errors[index].as_ref(),
+                                    ) =>
+                                {
                                     resolved[index] = Some(Ok(result));
                                     resolved_authorities[index] = Some(authority.clone());
                                 }
+                                Ok(_) => {}
                                 Err(error) => {
                                     self.maybe_mark_authority_suspect(
                                         &authority,
@@ -1482,7 +1540,7 @@ impl EmbeddedWrhRouteDirectory {
                                         error = %error,
                                         "authority route cas failed; trying next mirrored authority"
                                     );
-                                    last_errors[index] = Some(error);
+                                    record_cas_attempt_error(&mut last_errors[index], error);
                                 }
                             }
                         }
@@ -1500,7 +1558,7 @@ impl EmbeddedWrhRouteDirectory {
                             "authority route batch cas failed; trying next mirrored authority"
                         );
                         for index in indices {
-                            last_errors[index] = Some(error.clone());
+                            record_cas_attempt_error(&mut last_errors[index], error.clone());
                         }
                     }
                 }
@@ -1511,6 +1569,7 @@ impl EmbeddedWrhRouteDirectory {
             resolved,
             resolved_authorities,
             last_errors,
+            dispatched,
         }
     }
 
@@ -2309,13 +2368,28 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
     ) -> Result<CasResult> {
+        self.compare_and_swap_object_route_with_dispatch(observer, key, expected, next, &mut false)
+    }
+
+    fn compare_and_swap_object_route_with_dispatch(
+        &self,
+        observer: &ClientLease,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: Option<&ObjectRoute>,
+        not_dispatched: &mut bool,
+    ) -> Result<CasResult> {
+        *not_dispatched = false;
         let request = RouteCasRequest {
             key: key.clone(),
             expected,
             next: next.cloned(),
         };
-        let mut results =
-            self.compare_and_swap_object_routes(observer, std::slice::from_ref(&request))?;
+        let mut results = self.compare_and_swap_object_routes_with_dispatch(
+            observer,
+            std::slice::from_ref(&request),
+            &mut |_| *not_dispatched = true,
+        )?;
         results.pop().ok_or_else(|| {
             StoreError::InvalidState("missing route cas result from batch path".to_string())
         })?
@@ -2336,6 +2410,15 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
         observer: &ClientLease,
         requests: &[RouteCasRequest],
     ) -> Result<Vec<Result<CasResult>>> {
+        self.compare_and_swap_object_routes_with_dispatch(observer, requests, &mut |_| {})
+    }
+
+    fn compare_and_swap_object_routes_with_dispatch(
+        &self,
+        observer: &ClientLease,
+        requests: &[RouteCasRequest],
+        not_dispatched: &mut dyn FnMut(usize),
+    ) -> Result<Vec<Result<CasResult>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -2346,7 +2429,7 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
             requests,
             self.route_topk,
         );
-        let mut attempt = self.compare_and_swap_route_selections(&selections, requests);
+        let mut attempt = self.compare_and_swap_route_selections(&selections, requests, None);
 
         if Self::should_refresh_route_cas_attempt(&attempt) {
             let retry_indices = attempt
@@ -2372,14 +2455,22 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                     &retry_requests,
                     self.route_topk,
                 );
-                let retry_attempt =
-                    self.compare_and_swap_route_selections(&retry_selections, &retry_requests);
+                let previous_errors = retry_indices
+                    .iter()
+                    .map(|index| attempt.last_errors[*index].take())
+                    .collect();
+                let mut retry_attempt = self.compare_and_swap_route_selections(
+                    &retry_selections,
+                    &retry_requests,
+                    Some(previous_errors),
+                );
                 for (retry_pos, index) in retry_indices.into_iter().enumerate() {
                     selections[index] = retry_selections[retry_pos].clone();
                     attempt.resolved[index] = retry_attempt.resolved[retry_pos].clone();
                     attempt.resolved_authorities[index] =
                         retry_attempt.resolved_authorities[retry_pos].clone();
-                    attempt.last_errors[index] = retry_attempt.last_errors[retry_pos].clone();
+                    attempt.last_errors[index] = retry_attempt.last_errors[retry_pos].take();
+                    attempt.dispatched[index] |= retry_attempt.dispatched[retry_pos];
                 }
             }
         }
@@ -2390,6 +2481,9 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
             let result = match attempt.resolved[index].take() {
                 Some(result) => result,
                 None => Err(attempt.last_errors[index].take().unwrap_or_else(|| {
+                    if !attempt.dispatched[index] {
+                        not_dispatched(index);
+                    }
                     StoreError::NotFound(format!(
                         "no reachable mirrored route authority for {}",
                         request.key.0
@@ -5220,6 +5314,148 @@ mod owner_page_contract_tests {
         );
 
         unregister_local_authority(&directory.namespace, &peer.runtime.stable_id);
+    }
+
+    #[test]
+    fn empty_membership_refresh_preserves_failed_cas_attempt() {
+        let observer = test_lease("cas-refresh-observer");
+        let membership = Arc::new(SnapshotChangingMembership {
+            first: vec![test_lease("cas-refresh-peer")],
+            refreshed: Vec::new(),
+            snapshot_calls: AtomicUsize::new(0),
+        });
+        let directory = EmbeddedWrhRouteDirectory::new(
+            2,
+            Arc::new(InMemoryMetadataBackend::new()),
+            &observer,
+            Arc::new(ConfirmationClient {
+                routes: BTreeMap::new(),
+                allocation_references: BTreeMap::new(),
+            }),
+            membership.clone(),
+        );
+        let route = test_route("cas-refresh-key", &observer.runtime);
+        let mut not_dispatched = true;
+        let result = directory.compare_and_swap_object_route_with_dispatch(
+            &observer,
+            &route.key,
+            None,
+            Some(&route),
+            &mut not_dispatched,
+        );
+        assert_eq!(membership.snapshot_calls.load(Ordering::SeqCst), 3);
+        assert!(!not_dispatched);
+        assert!(matches!(&result, Err(StoreError::Unsupported(message))
+            if message == "unused test operation"));
+    }
+
+    #[test]
+    fn mirrored_cas_rejection_preserves_uncertain_publication() {
+        use crate::control::{
+            RouteControlAuthorityClient, RouteControlRequest, RouteControlResponse,
+            RouteControlTransport,
+        };
+
+        struct CasResponses {
+            committed: Mutex<Option<ObjectRoute>>,
+            followup_applied: bool,
+            omit_primary_result: bool,
+        }
+
+        impl RouteControlTransport for CasResponses {
+            fn send_route_control(
+                &self,
+                lease: &ClientLease,
+                request: RouteControlRequest,
+            ) -> Result<RouteControlResponse> {
+                match request {
+                    RouteControlRequest::BatchCompareAndSwap { requests, .. } => {
+                        let [request] = requests.as_slice() else {
+                            panic!("expected one create request");
+                        };
+                        if lease.runtime.stable_id.0 == "uncertain-create-primary" {
+                            *self.committed.lock() = request.next.clone();
+                            if self.omit_primary_result {
+                                return Ok(RouteControlResponse::BatchCompareAndSwap(Vec::new()));
+                            }
+                            return Err(StoreError::Transport("lost CAS response".into()));
+                        }
+                        let mut current = request.next.clone();
+                        if !self.followup_applied {
+                            current.as_mut().unwrap().replicas[0].allocation_id = Some(2);
+                        }
+                        Ok(RouteControlResponse::BatchCompareAndSwap(vec![Ok(
+                            CasResult {
+                                applied: self.followup_applied,
+                                current,
+                                delete_version: None,
+                                version_floor: None,
+                            },
+                        )]))
+                    }
+                    RouteControlRequest::BatchReplace { requests, .. } => {
+                        Ok(RouteControlResponse::BatchReplace(
+                            requests.iter().map(|_| Ok(())).collect(),
+                        ))
+                    }
+                    _ => panic!("unexpected control RPC"),
+                }
+            }
+        }
+
+        for (start_with_primary, followup_applied, omit_primary_result) in [
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+            (true, false, true),
+        ] {
+            let observer = test_lease("uncertain-create-observer");
+            let primary = test_lease("uncertain-create-primary");
+            let secondary = test_lease("uncertain-create-secondary");
+            let transport = Arc::new(CasResponses {
+                committed: Mutex::new(None),
+                followup_applied,
+                omit_primary_result,
+            });
+            let first = if start_with_primary {
+                primary
+            } else {
+                secondary.clone()
+            };
+            let directory = EmbeddedWrhRouteDirectory::new(
+                2,
+                Arc::new(InMemoryMetadataBackend::new()),
+                &observer,
+                Arc::new(RouteControlAuthorityClient::new(transport.clone())),
+                Arc::new(SnapshotChangingMembership {
+                    first: vec![first],
+                    refreshed: vec![secondary],
+                    snapshot_calls: AtomicUsize::new(0),
+                }),
+            );
+            let mut route = test_route("uncertain-create-key", &observer.runtime);
+            route.replicas[0].allocation_id = Some(1);
+            let mut not_dispatched = Vec::new();
+            let results = directory
+                .compare_and_swap_object_routes_with_dispatch(
+                    &observer,
+                    &[RouteCasRequest {
+                        key: route.key.clone(),
+                        expected: None,
+                        next: Some(route.clone()),
+                    }],
+                    &mut |index| not_dispatched.push(index),
+                )
+                .expect("CAS returns a per-key outcome");
+            assert!(not_dispatched.is_empty());
+            if start_with_primary {
+                assert_eq!(transport.committed.lock().as_ref(), Some(&route));
+            }
+            match (start_with_primary, followup_applied) {
+                (true, false) => assert!(matches!(&results[0], Err(StoreError::Transport(_)))),
+                _ => assert_eq!(results[0].as_ref().unwrap().applied, followup_applied),
+            }
+        }
     }
 
     #[test]
