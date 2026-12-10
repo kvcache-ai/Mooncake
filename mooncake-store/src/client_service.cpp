@@ -1221,8 +1221,8 @@ void Client::InitTransferSubmitter() {
         *transfer_engine_, storage_backend_, local_hostname_,
         metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id,
         nof_initiator_, nof_metric);
-    if (ForceReadViaWrite() && SupportsGatherRead()) {
-        const bool strict = ForceReadViaWriteStrict();
+    if (store::ForceReadViaWrite() && SupportsGatherRead()) {
+        const bool strict = store::ForceReadViaWriteStrict();
         LOG(INFO) << "Store read-via-write enabled, strict=" << strict;
         transfer_submitter_->setWriteReadSubmitter(
             [this, strict](const std::string& endpoint, uint64_t source_offset,
