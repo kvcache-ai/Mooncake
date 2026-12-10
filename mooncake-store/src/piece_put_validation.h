@@ -63,6 +63,10 @@ struct PiecePutConfigValidation {
         return {ErrorCode::NOT_SUPPORTED,
                 "dfs_replica_num > 0 is not supported"};
     }
+    if (config.shared_nvme_kv_replica_num != 0) {
+        return {ErrorCode::NOT_SUPPORTED,
+                "shared_nvme_kv_replica_num > 0 is not supported"};
+    }
     return {};
 }
 
@@ -103,7 +107,8 @@ inline std::optional<std::string_view> CheckClientPiecePutSupport(
 template <typename LookupTcpProtoVersion>
 inline ErrorCode ValidateAllocatedWriteReplicas(
     const std::vector<Replica::Descriptor>& replicas, uint64_t expected_length,
-    LookupTcpProtoVersion&& lookup_tcp_proto_version) {
+    LookupTcpProtoVersion&& lookup_tcp_proto_version,
+    bool legacy_tcp_proto_forced = false) {
     if (replicas.empty()) {
         return ErrorCode::INVALID_REPLICA;
     }
@@ -116,6 +121,9 @@ inline ErrorCode ValidateAllocatedWriteReplicas(
             return ErrorCode::INVALID_REPLICA;
         }
         if (buffer.protocol_ == "tcp") {
+            if (legacy_tcp_proto_forced) {
+                return ErrorCode::NOT_SUPPORTED;
+            }
             const std::optional<int> proto_version =
                 lookup_tcp_proto_version(buffer.transport_endpoint_);
             if (!proto_version || *proto_version < 2) {

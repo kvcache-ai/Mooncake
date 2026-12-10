@@ -29,6 +29,8 @@ TEST(PiecePutValidationTest, ValidatePiecePutConfig) {
                ErrorCode::NOT_SUPPORTED);
     expect_err([](auto& c) { c.dfs_replica_num = 1; },
                ErrorCode::NOT_SUPPORTED);
+    expect_err([](auto& c) { c.shared_nvme_kv_replica_num = 1; },
+               ErrorCode::NOT_SUPPORTED);
 }
 
 TEST(PiecePutValidationTest, CheckClientPiecePutSupport) {
@@ -110,15 +112,18 @@ TEST(PiecePutValidationTest, ItemAndReplicaValidation) {
     disk_rep.descriptor_variant = DiskDescriptor{};
 
     auto check_rep = [](const std::vector<Replica::Descriptor>& reps,
-                        uint64_t len, std::optional<int> proto) {
+                        uint64_t len, std::optional<int> proto,
+                        bool legacy_forced = false) {
         return detail::ValidateAllocatedWriteReplicas(
-            reps, len, [proto](const std::string&) { return proto; });
+            reps, len, [proto](const std::string&) { return proto; },
+            legacy_forced);
     };
     EXPECT_EQ(check_rep({}, 16, 2), ErrorCode::INVALID_REPLICA);
     EXPECT_EQ(check_rep({disk_rep}, 16, 2), ErrorCode::INVALID_REPLICA);
     EXPECT_EQ(check_rep({tcp_rep}, 32, 2), ErrorCode::INVALID_REPLICA);
     EXPECT_EQ(check_rep({tcp_rep}, 16, 1), ErrorCode::NOT_SUPPORTED);
     EXPECT_EQ(check_rep({tcp_rep}, 16, std::nullopt), ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(check_rep({tcp_rep}, 16, 2, true), ErrorCode::NOT_SUPPORTED);
     EXPECT_EQ(check_rep({tcp_rep}, 16, 2), ErrorCode::OK);
 }
 

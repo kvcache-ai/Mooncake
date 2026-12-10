@@ -326,13 +326,13 @@ class Client {
      *
      * Callers must keep all slice buffers registered and alive until this call
      * returns. Per-item validation failures (local slice checks on the client
-     * or piece/key checks at the master RPC boundary) fail only their own
-     * slot, while a replica-validation or transfer failure rolls back only
-     * that item's uncompleted span on the master (discarding the whole round
-     * only if no other spans remain). Unsupported client modes (`rpc_only`,
-     * `cxl`, TENT, TCP v1, object checksum) fail locally before RPC; config
-     * rules (`replica_num == 0`, `prefer_alloc_in_same_node`, NoF/DFS,
-     * per-key hint mismatches) are validated at the master RPC boundary.
+     * or piece/key checks on the master) fail only their own slot, while a
+     * replica-validation or transfer failure rolls back only that item's
+     * uncompleted span on the master (discarding the whole round only if no
+     * other spans remain). Unsupported client modes (`rpc_only`, `cxl`, TENT,
+     * TCP v1, object checksum) fail locally before RPC; config rules
+     * (`replica_num == 0`, `prefer_alloc_in_same_node`, NoF/DFS/SharedKV,
+     * per-key hint mismatches) are validated by MasterService.
      */
     std::vector<tl::expected<void, ErrorCode>> BatchPut(
         std::span<const PutItem> items, const ReplicateConfig& config = {});

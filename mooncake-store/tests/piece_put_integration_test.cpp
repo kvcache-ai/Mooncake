@@ -432,5 +432,42 @@ TEST_F(PiecePutIntegrationTest,
     ASSERT_NO_FATAL_FAILURE(ExpectKeyBytes(keys[0], expected));
 }
 
+TEST_F(PiecePutIntegrationTest,
+       BatchTransferWriteRangesIsolatesPerEntryFailureFromHealthyPeers) {
+    constexpr size_t kLen = 4096;
+    const std::string healthy_key = "piece/scatter_isolation_healthy";
+    ASSERT_NO_FATAL_FAILURE(ExpectAllOk(
+        sources_[0].client->BatchPut(
+            std::array{Client::PutItem{healthy_key,
+                                       {Slice{sources_[0].bytes.data(), kLen}},
+                                       {0, kLen, "seed"}}}),
+        1u));
+
+    auto qr = reader_->Query(healthy_key);
+    ASSERT_TRUE(qr && !qr->replicas.empty());
+    Replica::Descriptor good_rep = qr->replicas.front();
+    Replica::Descriptor bad_rep = good_rep;
+    bad_rep.get_memory_descriptor().buffer_descriptor.transport_endpoint_ =
+        "127.0.0.1:1";
+
+    std::vector<char> payload(kLen);
+    for (size_t i = 0; i < kLen; ++i) {
+        payload[i] = static_cast<char>((i * 31 + 7) & 0xFF);
+    }
+    std::memcpy(sources_[0].bytes.data(), payload.data(), kLen);
+
+    auto res = sources_[0].client->BatchTransferWriteRanges(
+        {{good_rep}, {bad_rep}},
+        {{{sources_[0].bytes.data(), kLen}},
+         {{sources_[0].bytes.data(), kLen}}},
+        {{0}, {0}});
+    ASSERT_EQ(res.size(), 2u);
+    ASSERT_TRUE(res[0].has_value())
+        << "Healthy entry was clobbered: " << toString(res[0].error());
+    EXPECT_EQ(*res[0], static_cast<int64_t>(kLen));
+    EXPECT_FALSE(res[1].has_value());
+    ASSERT_NO_FATAL_FAILURE(ExpectKeyBytes(healthy_key, payload));
+}
+
 }  // namespace
 }  // namespace mooncake::test

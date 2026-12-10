@@ -2017,9 +2017,7 @@ std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
 
     std::optional<ReplicateConfig> subset_config;
     if (active_indices.size() != items.size() && config.HasPerKeyHints()) {
-        if (!config.HasValidKeyHints(items.size()) ||
-            (config.session_ids &&
-             config.session_ids->size() != items.size())) {
+        if (!config.HasValidBatchPerKeyHints(items.size())) {
             return std::vector<int>(items.size(),
                                     toInt(ErrorCode::INVALID_PARAMS));
         }

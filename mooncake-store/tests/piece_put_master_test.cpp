@@ -323,14 +323,51 @@ TEST_F(PiecePutMasterTest, TargetUnmountAbortsOnFinishAndJoinWithoutRestart) {
               ErrorCode::INVALID_VERSION);
     EXPECT_FALSE(ReadObj(service, "kv-fin").has_value());
 
-    // Joining producer gets INVALID_VERSION without restarting the round.
+    // Joining producers get INVALID_VERSION without restarting the round,
+    // even across multiple late peers after the object has been erased.
     ExpectErr(
         StartOne(service, joiner,
                  MakePieceItem("kv-join", 4096, 4096, 8192, "r-join"), cfg),
         ErrorCode::INVALID_VERSION);
     EXPECT_FALSE(ReadObj(service, "kv-join").has_value());
+    ExpectErr(StartOne(service, generate_uuid(),
+                       MakePieceItem("kv-join", 4096, 4096, 8192, "r-join")),
+              ErrorCode::INVALID_VERSION);
+    EXPECT_FALSE(ReadObj(service, "kv-join").has_value());
     ExpectErr(FinishOne(service, seg0.client_id, {p_join->token, true}),
-              ErrorCode::OBJECT_NOT_FOUND);
+              ErrorCode::INVALID_VERSION);
+
+    // Default replica_num=1 unmount: ClearStaleHandles aborts and fences the
+    // write_id so a joining peer on a surviving segment gets INVALID_VERSION
+    // rather than silently opening a fresh incomplete round.
+    const auto seg2 = PrepareSimpleSegment(service, "seg2", 0x500000000ULL);
+    ReplicateConfig pin_seg0;
+    pin_seg0.preferred_segment = "seg0";
+    auto solo_committed =
+        StartOne(service, seg0.client_id,
+                 MakePieceItem("kv-r1-c", 0, 4096, 8192, "r1-lost"), pin_seg0);
+    auto solo_inflight =
+        StartOne(service, seg0.client_id,
+                 MakePieceItem("kv-r1-f", 0, 4096, 8192, "r1-fly"), pin_seg0);
+    ASSERT_TRUE(solo_committed && solo_inflight);
+    ASSERT_TRUE(
+        FinishOne(service, seg0.client_id, {solo_committed->token, true}));
+
+    ASSERT_TRUE(service.UnmountSegment(seg0.segment_id, seg0.client_id));
+
+    ExpectErr(StartOne(service, joiner,
+                       MakePieceItem("kv-r1-c", 4096, 4096, 8192, "r1-lost")),
+              ErrorCode::INVALID_VERSION);
+    EXPECT_FALSE(ReadObj(service, "kv-r1-c").has_value());
+    ExpectErr(FinishOne(service, seg0.client_id, {solo_inflight->token, true}),
+              ErrorCode::INVALID_VERSION);
+    // A fresh write_id can immediately use the surviving segment seg2.
+    auto fresh = StartOne(service, seg2.client_id,
+                          MakePieceItem("kv-r1-c", 0, 8192, 8192, "r1-fresh"));
+    ASSERT_TRUE(fresh &&
+                FinishOne(service, seg2.client_id, {fresh->token, true}));
+    EXPECT_TRUE(
+        service.GetReplicaList("kv-r1-c", TenantId::Default()).has_value());
 }
 
 TEST_F(PiecePutMasterTest, MissingProducerExpiresViaInFlightSweep) {
@@ -341,10 +378,17 @@ TEST_F(PiecePutMasterTest, MissingProducerExpiresViaInFlightSweep) {
     const auto target = PrepareSimpleSegment(service);
 
     ASSERT_TRUE(StartOne(service, target.client_id,
-                         MakePieceItem("kv-expire", 0, 4096, 8192)));
+                         MakePieceItem("kv-expire", 0, 4096, 8192, "exp-1")));
     WaitUntil([&] { return !ReadObj(service, "kv-expire").has_value(); },
               std::chrono::seconds(6), std::chrono::milliseconds(100));
     ASSERT_FALSE(ReadObj(service, "kv-expire").has_value());
+
+    // Late peer with the expired write_id is rejected instead of opening a
+    // partial round, while a fresh write_id succeeds.
+    ExpectErr(StartOne(service, target.client_id,
+                       MakePieceItem("kv-expire", 4096, 4096, 8192, "exp-1")),
+              ErrorCode::LEASE_EXPIRED);
+    EXPECT_FALSE(ReadObj(service, "kv-expire").has_value());
 
     auto retry = StartOne(service, target.client_id,
                           MakePieceItem("kv-expire", 0, 8192, 8192, "fresh"));
@@ -512,11 +556,12 @@ TEST_F(PiecePutMasterTest,
             .front()
             .has_value());
 
-    // Unsupported config options rejected cleanly at RPC boundary.
-    ReplicateConfig same_node, zero_rep, dfs_rep;
+    // Unsupported config options rejected cleanly without aborting master.
+    ReplicateConfig same_node, zero_rep, dfs_rep, shared_kv_rep;
     same_node.prefer_alloc_in_same_node = true;
     zero_rep.replica_num = 0;
     dfs_rep.dfs_replica_num = 1;
+    shared_kv_rep.shared_nvme_kv_replica_num = 1;
     ExpectErr(wrapped
                   .BatchPiecePutStart(
                       cid, "default",
@@ -535,6 +580,36 @@ TEST_F(PiecePutMasterTest,
                       {MakePieceItem("cfg-3", 0, 4096, 4096, "w1")}, dfs_rep)
                   .front(),
               ErrorCode::NOT_SUPPORTED);
+    ExpectErr(
+        wrapped
+            .BatchPiecePutStart(cid, "default",
+                                {MakePieceItem("cfg-4", 0, 4096, 4096, "w1")},
+                                shared_kv_rep)
+            .front(),
+        ErrorCode::NOT_SUPPORTED);
+
+    // Direct MasterService calls also reject malformed requests and
+    // shared_nvme_kv_replica_num=1 without segments (must not hit DCHECK).
+    MasterService direct_empty;
+    ExpectErr(direct_empty
+                  .BatchPiecePutStart(
+                      cid, TenantId::Default(),
+                      {MakePieceItem("direct-skv", 0, 4096, 4096, "w1")},
+                      shared_kv_rep)
+                  .front(),
+              ErrorCode::NOT_SUPPORTED);
+    ExpectErr(direct_empty
+                  .BatchPiecePutStart(
+                      cid, TenantId::Default(),
+                      {MakePieceItem("direct-oob", 8192, 4096, 4096, "w1")}, {})
+                  .front(),
+              ErrorCode::INVALID_PARAMS);
+    ExpectErr(direct_empty
+                  .BatchPiecePutFinish(
+                      cid, TenantId::Default(),
+                      {{WriteToken{"", {0, 4096, "w1"}, {1}, 0}, true}})
+                  .front(),
+              ErrorCode::INVALID_PARAMS);
 
     // Mixed valid + invalid batch isolates the bad item.
     auto mixed = wrapped.BatchPiecePutStart(
@@ -614,12 +689,17 @@ TEST_F(PiecePutMasterTest, ColdHaViewEpochOplogRejectionAndOffboarding) {
     auto ha_exists = service.ExistKey("kv-ha", TenantId::Default());
     ASSERT_TRUE(ha_exists && *ha_exists);
 
-    // Client offboarding aborts affiliated active piece writes.
+    // Client offboarding aborts affiliated active piece writes and fences
+    // the write_id so late peers on surviving segments cannot silently restart.
+    const auto surviving_seg =
+        PrepareSimpleSegment(service, "ha_seg_surviving", 0x600000000ULL);
     ReplicateConfig seg_cfg;
     seg_cfg.preferred_segment = "ha_seg_offboard";
-    ASSERT_TRUE(StartOne(service, seg.client_id,
-                         MakePieceItem("kv-offboard", 0, 4096, 8192, "off-1"),
-                         seg_cfg));
+    auto off_p0 =
+        StartOne(service, seg.client_id,
+                 MakePieceItem("kv-offboard", 0, 4096, 8192, "off-1"), seg_cfg);
+    ASSERT_TRUE(off_p0);
+    ASSERT_TRUE(FinishOne(service, seg.client_id, {off_p0->token, true}));
     const auto liveness = FindClientLivenessForTest(service, seg.client_id);
     ASSERT_TRUE(liveness);
     StopClientSessionsForTest(service);
@@ -637,6 +717,18 @@ TEST_F(PiecePutMasterTest, ColdHaViewEpochOplogRejectionAndOffboarding) {
     EXPECT_TRUE(job.metadata_cleanup_accepted && job.prepared_segments.empty());
     EXPECT_FALSE(ReadObj(service, "kv-offboard").has_value());
     EXPECT_FALSE(service.QuerySegmentStatusById(seg.segment_id).has_value());
+
+    ExpectErr(StartOne(service, producer2,
+                       MakePieceItem("kv-offboard", 4096, 4096, 8192, "off-1")),
+              ErrorCode::INVALID_VERSION);
+    EXPECT_FALSE(ReadObj(service, "kv-offboard").has_value());
+    auto off_retry =
+        StartOne(service, surviving_seg.client_id,
+                 MakePieceItem("kv-offboard", 0, 8192, 8192, "off-2"));
+    ASSERT_TRUE(off_retry && FinishOne(service, surviving_seg.client_id,
+                                       {off_retry->token, true}));
+    EXPECT_TRUE(
+        service.GetReplicaList("kv-offboard", TenantId::Default()).has_value());
 
     MasterServiceConfig oplog_cfg;
     oplog_cfg.enable_ha = true;
@@ -691,6 +783,34 @@ TEST_F(PiecePutMasterTest, FabricDomainMismatchOnJoinReturnsInvalidParams) {
                        MakePieceItem("kv-f", 4096, 4096, 8192, "f-run"), cfg_a);
     ASSERT_TRUE(p1 && FinishOne(service, opener, {p0->token, true}) &&
                 FinishOne(service, joiner, {p1->token, true}));
+}
+
+TEST_F(PiecePutMasterTest, MultiReplicaShortAllocationArmsMemoryEviction) {
+    MasterServiceConfig sc;
+    sc.memory_allocator = BufferAllocatorType::OFFSET;
+    sc.eviction_ratio = 0;
+    sc.eviction_high_watermark_ratio = 1;
+    MasterService service(sc);
+    constexpr size_t kSegSize = 64 * 1024 * 1024;
+    const auto full =
+        PrepareSimpleSegment(service, "full_seg", 0x300000000ULL, kSegSize);
+    PrepareSimpleSegment(service, "avail_seg", 0x400000000ULL, kSegSize);
+
+    ReplicateConfig fill;
+    fill.preferred_segment = "full_seg";
+    ASSERT_TRUE(service.PutStart(full.client_id, "fill", TenantId::Default(),
+                                 kSegSize, fill));
+    ASSERT_TRUE(service.PutEnd(full.client_id, "fill", TenantId::Default(),
+                               ReplicaType::MEMORY));
+    ASSERT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
+
+    ReplicateConfig two_replicas;
+    two_replicas.replica_num = 2;
+    ExpectErr(StartOne(service, full.client_id,
+                       MakePieceItem("kv-2rep", 0, 4096, 8192, "evict-1"),
+                       two_replicas),
+              ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_TRUE(MasterServiceTestPeer::NeedMemEviction(service));
 }
 
 }  // namespace

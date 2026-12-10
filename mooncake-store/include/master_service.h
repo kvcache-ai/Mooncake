@@ -1537,7 +1537,8 @@ class MasterService {
     auto AllocateReplicas(const std::string& key, uint64_t value_length,
                           const ReplicateConfig& config,
                           const std::string& writer_host_id,
-                          bool* dfs_allocation_failed = nullptr)
+                          bool* dfs_allocation_failed = nullptr,
+                          bool require_exact_memory_replicas = false)
         -> tl::expected<std::vector<Replica>, ErrorCode>;
 
     // Publishes a new object under the key `accessor` holds, which must hold
@@ -1586,9 +1587,13 @@ class MasterService {
     void DiscardProcessingReplicasLocked(
         MetadataAccessorRW& accessor,
         std::chrono::system_clock::time_point release_deadline);
+    void RecordAbortedPieceWriteLocked(
+        MetadataAccessorRW& accessor, ErrorCode reason,
+        std::chrono::system_clock::time_point now);
     void AbortPieceWriteLocked(
         MetadataAccessorRW& accessor,
-        std::chrono::system_clock::time_point release_deadline);
+        std::chrono::system_clock::time_point release_deadline,
+        std::optional<ErrorCode> abort_reason = std::nullopt);
     void PublishPieceWriteLocked(
         MetadataAccessorRW& accessor,
         const std::chrono::system_clock::time_point& now);
@@ -1607,8 +1612,7 @@ class MasterService {
                         const PiecePutFinishRequest& request,
                         const TenantId& tenant_id)
         -> tl::expected<void, ErrorCode>;
-    void DiscardPieceWriteReplicasLocked(const std::string& key,
-                                         ObjectMetadata& metadata,
+    void DiscardPieceWriteReplicasLocked(ObjectMetadata& metadata,
                                          route::ObjectState& state);
     void DiscardExpiredProcessingObjectLocked(MetadataAccessorRW& accessor);
     void FinishWritePublicationLocked(MetadataAccessorRW& accessor,
@@ -2301,6 +2305,7 @@ class MasterService {
     // Non-empty when the master's immutable runtime mode (OpLog, disk replica,
     // or CXL) does not support BatchPiecePutStart.
     std::optional<std::string> piece_put_unsupported_reason_;
+    AbortedPieceWriteFence aborted_piece_writes_;
 
     mutable std::shared_mutex master_state_mutex_;
 

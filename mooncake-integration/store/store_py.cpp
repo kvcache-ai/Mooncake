@@ -2792,8 +2792,10 @@ void bind_piece_put_store_api(py::module_ &m,
         py::arg("items"), py::arg("config") = ReplicateConfig{},
         "Zero-copy batch PiecePut for a sequence of PutItem descriptors "
         "referencing registered memory buffers. Returns per-item status codes "
-        "(0 on success, negative ErrorCode on failure); semantic validation "
-        "failures are isolated per item.");
+        "(0 on success, negative ErrorCode on failure); a 0 return confirms "
+        "only that producer's piece, and the object remains hidden from "
+        "exist/probe/get until committed pieces cover [0, total_size). "
+        "Semantic validation failures are isolated per item.");
 }
 
 class EngramMasterClient {

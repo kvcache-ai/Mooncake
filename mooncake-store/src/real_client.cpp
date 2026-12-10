@@ -6698,13 +6698,13 @@ RealClient::WithMappedDummyMultiBuffers(
 #else
     (void)device_id;
 #endif
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<ResultT, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
 
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
@@ -7591,6 +7591,7 @@ std::vector<int> RealClient::batch_put(std::span<const Client::PutItem> items,
     if (items.empty()) {
         return {};
     }
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<int>(
@@ -7599,7 +7600,7 @@ std::vector<int> RealClient::batch_put(std::span<const Client::PutItem> items,
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() { return client_->BatchPut(items, config); },
-            [](const auto &) { return true; },
+            [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
                 client_->ObserveTransferOperation(
                     TransferOperationKind::kWrite, "batch_put",

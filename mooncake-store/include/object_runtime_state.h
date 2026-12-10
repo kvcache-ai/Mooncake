@@ -7,12 +7,17 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <list>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -249,6 +254,124 @@ struct PieceWriteState {
             spans.begin(), spans.end(),
             [offset](const PieceSpan& span) { return span.offset == offset; });
     }
+};
+
+// Bounded short-lived fence recording abnormally aborted PiecePut rounds
+// (target unmount, client offboarding, or timeout expiry) so late peers
+// sharing the same (tenant_id, key, write_id) receive a deterministic error
+// instead of silently opening a fresh incomplete round. Lock-free when empty.
+class AbortedPieceWriteFence {
+   public:
+    static constexpr size_t kMaxEntries = 65536;
+
+    void Record(std::string_view tenant_id, std::string_view key,
+                std::string_view write_id, ErrorCode reason,
+                std::chrono::system_clock::time_point expires_at,
+                std::chrono::system_clock::time_point now) {
+        if (write_id.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        PruneExpiredLocked(now);
+        const EntryKeyView lookup{tenant_id, key, write_id};
+        if (const auto it = entries_.find(lookup); it != entries_.end()) {
+            it->second->reason = reason;
+            it->second->expires_at =
+                std::max(it->second->expires_at, expires_at);
+            order_.splice(order_.end(), order_, it->second);
+            return;
+        }
+        if (order_.size() >= kMaxEntries) {
+            entries_.erase(ViewOf(order_.front()));
+            order_.pop_front();
+        }
+        order_.push_back(Node{
+            .tenant_id = std::string(tenant_id),
+            .key = std::string(key),
+            .write_id = std::string(write_id),
+            .reason = reason,
+            .expires_at = expires_at,
+        });
+        const auto node_it = std::prev(order_.end());
+        entries_.emplace(ViewOf(*node_it), node_it);
+        has_entries_.store(true, std::memory_order_release);
+    }
+
+    std::optional<ErrorCode> Find(
+        std::string_view tenant_id, std::string_view key,
+        std::string_view write_id,
+        std::chrono::system_clock::time_point now) const {
+        if (!has_entries_.load(std::memory_order_acquire) || write_id.empty()) {
+            return std::nullopt;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        const EntryKeyView lookup{tenant_id, key, write_id};
+        const auto it = entries_.find(lookup);
+        if (it == entries_.end()) {
+            return std::nullopt;
+        }
+        if (it->second->expires_at <= now) {
+            const auto node_it = it->second;
+            entries_.erase(it);
+            order_.erase(node_it);
+            if (order_.empty()) {
+                has_entries_.store(false, std::memory_order_release);
+            }
+            return std::nullopt;
+        }
+        return it->second->reason;
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entries_.clear();
+        order_.clear();
+        has_entries_.store(false, std::memory_order_release);
+    }
+
+   private:
+    struct Node {
+        std::string tenant_id;
+        std::string key;
+        std::string write_id;
+        ErrorCode reason{ErrorCode::INVALID_VERSION};
+        std::chrono::system_clock::time_point expires_at{};
+    };
+
+    struct EntryKeyView {
+        std::string_view tenant_id;
+        std::string_view key;
+        std::string_view write_id;
+
+        bool operator<(const EntryKeyView& other) const noexcept {
+            return std::tie(tenant_id, key, write_id) <
+                   std::tie(other.tenant_id, other.key, other.write_id);
+        }
+    };
+
+    using ListIter = std::list<Node>::iterator;
+
+    static EntryKeyView ViewOf(const Node& node) noexcept {
+        return {node.tenant_id, node.key, node.write_id};
+    }
+
+    void PruneExpiredLocked(
+        std::chrono::system_clock::time_point now) const noexcept {
+        while (!order_.empty() && order_.front().expires_at <= now) {
+            entries_.erase(ViewOf(order_.front()));
+            order_.pop_front();
+        }
+        if (order_.empty()) {
+            has_entries_.store(false, std::memory_order_release);
+        }
+    }
+
+    mutable std::atomic<bool> has_entries_{false};
+    mutable std::mutex mutex_;
+    // Declared before `entries_` so string_view keys are destroyed before the
+    // owning `Node` storage.
+    mutable std::list<Node> order_;
+    mutable std::map<EntryKeyView, ListIter> entries_;
 };
 
 struct DynamicReplicaPending {

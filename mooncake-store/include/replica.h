@@ -260,6 +260,10 @@ struct ReplicateConfig {
                             }));
     }
 
+    bool HasValidBatchPerKeyHints(size_t key_count) const {
+        return HasValidKeyHints(key_count) && ValidSessionIds(key_count);
+    }
+
     std::string SessionId() const {
         return session_ids && !session_ids->empty() ? session_ids->front() : "";
     }

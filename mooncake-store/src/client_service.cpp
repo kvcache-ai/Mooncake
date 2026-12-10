@@ -128,13 +128,20 @@ ErrorCode ScatterFragmentError(const Status& status) {
                                       : ErrorCode::TRANSFER_FAIL;
 }
 
+struct ScatterEntryState {
+    size_t expected_fragments{0};
+    size_t completed_ok_fragments{0};
+    std::optional<ErrorCode> error;
+};
+
 void MarkScatterOperationFailure(
     std::vector<tl::expected<int64_t, ErrorCode>>& results,
-    const std::vector<std::optional<ErrorCode>>& entry_errors,
-    const Status& status) {
+    const std::vector<ScatterEntryState>& entry_states, const Status& status) {
     const auto error = ScatterFragmentError(status);
     for (size_t i = 0; i < results.size(); ++i) {
-        if (results[i].has_value() && !entry_errors[i].has_value()) {
+        const auto& state = entry_states[i];
+        if (results[i].has_value() && !state.error.has_value() &&
+            state.completed_ok_fragments < state.expected_fragments) {
             results[i] = tl::unexpected(error);
         }
     }
@@ -159,14 +166,16 @@ class ScatterRangeBuilder {
         ranges_.reserve(fragment_count);
     }
 
-    // `error_slot` is shared by every fragment of one entry and keeps the first
-    // failure. Callbacks run on the waiting thread, so no locking is needed.
+    // `entry_state` is shared by every fragment of one entry, tracking how
+    // many fragments succeeded and keeping the first failure. Callbacks run on
+    // the waiting thread, so no locking is needed.
     void Add(TransferRequest::OpCode opcode, const std::string& remote_segment,
              uint64_t remote_base, size_t remote_size, const Slice& slice,
-             uint64_t remote_offset, std::optional<ErrorCode>* error_slot) {
+             uint64_t remote_offset, ScatterEntryState* entry_state) {
         const size_t index = remote_offsets_.size();
         remote_offsets_.push_back(static_cast<size_t>(remote_offset));
         lengths_.push_back(slice.size);
+        ++entry_state->expected_fragments;
         ranges_.push_back(TransferEngine::ScatterTransferRange{
             .opcode = opcode,
             .remote_segment = remote_segment,
@@ -179,9 +188,11 @@ class ScatterRangeBuilder {
                 std::span<const size_t>(&remote_offsets_[index], 1),
             .lengths = std::span<const size_t>(&lengths_[index], 1),
             .on_fragment_complete =
-                [error_slot](size_t, const Status& status) {
-                    if (!status.ok() && !error_slot->has_value()) {
-                        *error_slot = ScatterFragmentError(status);
+                [entry_state](size_t, const Status& status) {
+                    if (status.ok()) {
+                        ++entry_state->completed_ok_fragments;
+                    } else if (!entry_state->error.has_value()) {
+                        entry_state->error = ScatterFragmentError(status);
                     }
                 },
         });
@@ -189,10 +200,10 @@ class ScatterRangeBuilder {
 
     void Add(TransferRequest::OpCode opcode,
              const AllocatedBuffer::Descriptor& handle, const Slice& slice,
-             uint64_t remote_offset, std::optional<ErrorCode>* error_slot) {
+             uint64_t remote_offset, ScatterEntryState* entry_state) {
         Add(opcode, handle.transport_endpoint_, handle.buffer_address_,
             static_cast<size_t>(handle.size_), slice, remote_offset,
-            error_slot);
+            entry_state);
     }
 
     bool empty() const { return ranges_.empty(); }
@@ -211,7 +222,7 @@ class ScatterRangeBuilder {
 void CompleteScatterRanges(
     Client& client, ScatterRangeBuilder& builder,
     std::vector<tl::expected<int64_t, ErrorCode>>& results,
-    const std::vector<std::optional<ErrorCode>>& entry_errors,
+    const std::vector<ScatterEntryState>& entry_states,
     const char* submit_fail_msg, const char* entry_fail_prefix) {
     if (builder.empty()) {
         return;
@@ -226,14 +237,17 @@ void CompleteScatterRanges(
         }
         return;
     }
-    (void)operation->wait();
+    const auto status = operation->wait();
+    if (!status.ok()) {
+        MarkScatterOperationFailure(results, entry_states, status);
+    }
     for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i].has_value() || !entry_errors[i].has_value()) {
+        if (!results[i].has_value() || !entry_states[i].error.has_value()) {
             continue;
         }
-        LOG(ERROR) << entry_fail_prefix << ", entry=" << i
-                   << ", error=" << static_cast<int>(entry_errors[i].value());
-        results[i] = tl::unexpected(entry_errors[i].value());
+        LOG(ERROR) << entry_fail_prefix << ", entry=" << i << ", error="
+                   << static_cast<int>(entry_states[i].error.value());
+        results[i] = tl::unexpected(entry_states[i].error.value());
     }
 }
 
@@ -5327,7 +5341,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
     // Every fragment of every entry goes into one scatter submit so the
     // transport sees the whole layer at once instead of one transfer per key.
     ScatterRangeBuilder builder(fragment_count);
-    std::vector<std::optional<ErrorCode>> entry_errors(replicas.size());
+    std::vector<ScatterEntryState> entry_states(replicas.size());
     for (size_t i = 0; i < replicas.size(); ++i) {
         if (slices[i].size() != src_offsets[i].size()) {
             LOG(ERROR) << "BatchTransferReadRanges fragment count mismatch, "
@@ -5349,7 +5363,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
                                    std::span<const Slice>(&slices[i][j], 1),
                                    selected) != ErrorCode::OK ||
                     !selected.is_memory_replica()) {
-                    entry_errors[i] = ErrorCode::INVALID_REPLICA;
+                    entry_states[i].error = ErrorCode::INVALID_REPLICA;
                     break;
                 }
                 selected_replica = &selected;
@@ -5357,16 +5371,16 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
             const auto& handle =
                 selected_replica->get_memory_descriptor().buffer_descriptor;
             builder.Add(TransferRequest::READ, handle, slices[i][j],
-                        src_offsets[i][j], &entry_errors[i]);
+                        src_offsets[i][j], &entry_states[i]);
             transferred += static_cast<int64_t>(slices[i][j].size);
         }
-        results[i] = entry_errors[i]
+        results[i] = entry_states[i].error
                          ? tl::expected<int64_t, ErrorCode>(
-                               tl::unexpected(*entry_errors[i]))
+                               tl::unexpected(*entry_states[i].error))
                          : tl::expected<int64_t, ErrorCode>(transferred);
     }
 
-    CompleteScatterRanges(*this, builder, results, entry_errors,
+    CompleteScatterRanges(*this, builder, results, entry_states,
                           "Failed to submit batch range read",
                           "Range read failed");
     return results;
@@ -5397,7 +5411,7 @@ Client::BatchTransferReadOffloadRanges(
     }
 
     ScatterRangeBuilder builder(fragment_count);
-    std::vector<std::optional<ErrorCode>> entry_errors(remote_bases.size());
+    std::vector<ScatterEntryState> entry_states(remote_bases.size());
     for (size_t i = 0; i < remote_bases.size(); ++i) {
         if (slices[i].size() != src_offsets[i].size()) {
             LOG(ERROR)
@@ -5410,7 +5424,7 @@ Client::BatchTransferReadOffloadRanges(
         for (size_t j = 0; j < slices[i].size(); ++j) {
             builder.Add(TransferRequest::READ, transfer_engine_addr,
                         remote_bases[i], remote_sizes[i], slices[i][j],
-                        src_offsets[i][j], &entry_errors[i]);
+                        src_offsets[i][j], &entry_states[i]);
             transferred += static_cast<int64_t>(slices[i][j].size);
         }
         results[i] = transferred;  // optimistic; corrected on await
@@ -5434,16 +5448,16 @@ Client::BatchTransferReadOffloadRanges(
     if (!status.ok()) {
         LOG(ERROR) << "Batch offload range read scatter operation failed: "
                    << status.ToString();
-        MarkScatterOperationFailure(results, entry_errors, status);
+        MarkScatterOperationFailure(results, entry_states, status);
     }
 
     for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i].has_value() || !entry_errors[i].has_value()) {
+        if (!results[i].has_value() || !entry_states[i].error.has_value()) {
             continue;
         }
-        LOG(ERROR) << "Offload range read failed, entry=" << i
-                   << ", error=" << static_cast<int>(entry_errors[i].value());
-        results[i] = tl::unexpected(entry_errors[i].value());
+        LOG(ERROR) << "Offload range read failed, entry=" << i << ", error="
+                   << static_cast<int>(entry_states[i].error.value());
+        results[i] = tl::unexpected(entry_states[i].error.value());
     }
     return results;
 }
@@ -5475,8 +5489,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
     // One scatter submit covers every replica of every entry, so replication
     // fans out inside a single transfer instead of one submit per fragment.
     ScatterRangeBuilder builder(fragment_count);
-    std::vector<std::optional<ErrorCode>> entry_errors(
-        replicas_per_entry.size());
+    std::vector<ScatterEntryState> entry_states(replicas_per_entry.size());
     for (size_t i = 0; i < replicas_per_entry.size(); ++i) {
         if (slices[i].size() != dst_offsets[i].size()) {
             LOG(ERROR) << "BatchTransferWriteRanges fragment count mismatch, "
@@ -5499,7 +5512,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                 replica.get_memory_descriptor().buffer_descriptor;
             for (size_t j = 0; j < slices[i].size(); ++j) {
                 builder.Add(TransferRequest::WRITE, handle, slices[i][j],
-                            dst_offsets[i][j], &entry_errors[i]);
+                            dst_offsets[i][j], &entry_states[i]);
                 submitted = true;
             }
         }
@@ -5528,16 +5541,16 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
     if (!status.ok()) {
         LOG(ERROR) << "Batch range write scatter operation failed: "
                    << status.ToString();
-        MarkScatterOperationFailure(results, entry_errors, status);
+        MarkScatterOperationFailure(results, entry_states, status);
     }
 
     for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i].has_value() || !entry_errors[i].has_value()) {
+        if (!results[i].has_value() || !entry_states[i].error.has_value()) {
             continue;
         }
-        LOG(ERROR) << "Range write failed, entry=" << i
-                   << ", error=" << static_cast<int>(entry_errors[i].value());
-        results[i] = tl::unexpected(entry_errors[i].value());
+        LOG(ERROR) << "Range write failed, entry=" << i << ", error="
+                   << static_cast<int>(entry_states[i].error.value());
+        results[i] = tl::unexpected(entry_states[i].error.value());
     }
     return results;
 }
@@ -5611,9 +5624,7 @@ struct Client::PiecePutPipeline {
         batch.request_config = client_config;
         if (batch.pending.size() != items.size() &&
             client_config.HasPerKeyHints()) {
-            if (!client_config.HasValidKeyHints(items.size()) ||
-                (client_config.session_ids &&
-                 client_config.session_ids->size() != items.size())) {
+            if (!client_config.HasValidBatchPerKeyHints(items.size())) {
                 batch.pending.clear();
                 batch.start_items.clear();
                 return batch;
@@ -5649,17 +5660,27 @@ struct Client::PiecePutPipeline {
     PieceTransferPlan Start(
         std::span<const PutItem> items, PiecePutBatch& batch,
         std::vector<tl::expected<void, ErrorCode>>& results) {
+        const bool legacy_tcp_proto_forced = IsLegacyTcpProtoForced();
+        std::unordered_map<std::string, std::optional<int>> tcp_proto_cache;
         auto lookup_tcp_proto_version =
             [metadata = client.transfer_engine_
                             ? client.transfer_engine_->getMetadata()
-                            : nullptr](
+                            : nullptr,
+             &tcp_proto_cache](
                 const std::string& endpoint) -> std::optional<int> {
             if (!metadata) {
                 return std::nullopt;
             }
+            if (const auto it = tcp_proto_cache.find(endpoint);
+                it != tcp_proto_cache.end()) {
+                return it->second;
+            }
             const auto target = metadata->getSegmentDescByName(endpoint);
-            return target ? std::optional<int>(target->tcp_proto_version)
-                          : std::nullopt;
+            const std::optional<int> version =
+                target ? std::optional<int>(target->tcp_proto_version)
+                       : std::nullopt;
+            tcp_proto_cache.emplace(endpoint, version);
+            return version;
         };
 
         auto starts = client.master_client_.BatchPiecePutStart(
@@ -5682,7 +5703,8 @@ struct Client::PiecePutPipeline {
             auto& start = *starts[i];
             p.token = std::move(start.token);
             p.error = detail::ValidateAllocatedWriteReplicas(
-                start.replicas, p.length, lookup_tcp_proto_version);
+                start.replicas, p.length, lookup_tcp_proto_version,
+                legacy_tcp_proto_forced);
             if (p.error != ErrorCode::OK) {
                 continue;
             }
