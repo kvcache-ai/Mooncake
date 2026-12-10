@@ -177,8 +177,13 @@ class PutEndAppendGate final : public OrderedOpLogWriter {
 
 class FakeObjectStore final : public SnapshotObjectStore {
    public:
+    std::function<void(const std::string&)> on_upload;
+
     tl::expected<void, std::string> UploadBuffer(
         const std::string& key, const std::vector<uint8_t>& buffer) override {
+        if (on_upload) {
+            on_upload(key);
+        }
         ++upload_attempts;
         if (fail_upload_at && upload_attempts == *fail_upload_at) {
             return tl::make_unexpected("injected upload failure");
@@ -376,7 +381,41 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         google::ShutdownGoogleLogging();
     }
 
-    std::optional<BatchOpLogSnapshotCapture> StartCapture(
+    struct CapturedSource {
+        BatchOpLogPromotionHandoff handoff;
+        uint64_t last_included_batch_id{0};
+        uint64_t last_included_seq{0};
+        WeightMetadataSnapshot weight_metadata;
+        ObjectReplicaSnapshot object_storage;
+
+        BatchOpLogSnapshotSource AsSource() const {
+            return BatchOpLogSnapshotSource{
+                .cursor = handoff.applied_cursor,
+                .producer_view_version = handoff.producer_view_version,
+                .metadata_store = *handoff.metadata_store,
+                .segments = handoff.segments,
+            };
+        }
+    };
+
+    static std::optional<CapturedSource> DetachAsSource(
+        HotStandbyService& standby) {
+        auto handoff = standby.PromoteAndDetachBatchOpLogStore();
+        if (!handoff || !handoff->metadata_store) {
+            return std::nullopt;
+        }
+        CapturedSource captured;
+        captured.last_included_batch_id = handoff->applied_cursor.batch_id;
+        captured.last_included_seq = handoff->applied_cursor.last_seq;
+        captured.weight_metadata =
+            handoff->metadata_store->SnapshotWeightMetadata();
+        captured.object_storage =
+            handoff->metadata_store->SnapshotObjectReplicas();
+        captured.handoff = std::move(*handoff);
+        return captured;
+    }
+
+    std::optional<CapturedSource> StartCapture(
         size_t object_count,
         const WeightMetadataSnapshot* weight_metadata = nullptr,
         const std::vector<std::pair<std::string, ObjectReplicaMutation>>&
@@ -456,14 +495,18 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
                   backend_->Put(BuildProducerViewKey(kClusterId), "7"));
 
         HotStandbyConfig config;
+        config.enable_snapshot_bootstrap = false;
         config.enable_oplog_following = true;
         config.enable_verification = false;
         config.oplog_poll_interval_ms = 1;
         standby_ = std::make_unique<HotStandbyService>(config);
         standby_->SetCatchUpBatchKvBackendForTesting(backend_);
+        standby_->SetBatchOpLogSnapshotProvider(
+            std::make_unique<BatchOpLogSnapshotProvider>(
+                kClusterId, *backend_, capture_object_store_, "snapshots"));
         EXPECT_EQ(ErrorCode::OK, standby_->Start("", "", kClusterId));
         HAMetricManager::instance().reset_snapshot_runtime(true);
-        return standby_->BeginBatchOpLogSnapshotCapture();
+        return DetachAsSource(*standby_);
     }
 
     static constexpr char kClusterId[] = "n03-test";
@@ -522,7 +565,7 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         FakeObjectStore object_store;
         BatchOpLogSnapshotWriter writer(object_store);
         const auto descriptor =
-            writer.Write(*standby_, *capture, "snapshots", "1-43", 2, 1234);
+            writer.Write(capture->AsSource(), "snapshots", "1-43", 2, 1234);
         ASSERT_TRUE(descriptor) << descriptor.error();
         standby_->Stop();
 
@@ -599,7 +642,7 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         FakeObjectStore object_store;
         BatchOpLogSnapshotWriter writer(object_store);
         const auto descriptor =
-            writer.Write(*standby_, *capture, "snapshots", "1-45", 2, 1234);
+            writer.Write(capture->AsSource(), "snapshots", "1-45", 2, 1234);
         ASSERT_TRUE(descriptor) << descriptor.error();
         standby_->Stop();
         ASSERT_EQ(
@@ -719,6 +762,7 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
     }
 
     std::shared_ptr<FakeHaKvBackend> backend_;
+    FakeObjectStore capture_object_store_;
     std::unique_ptr<HotStandbyService> standby_;
 };
 
@@ -764,19 +808,23 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     ASSERT_EQ(2u, cursor.last_seq);
 
     HotStandbyConfig config;
+    config.enable_snapshot_bootstrap = false;
     config.enable_oplog_following = true;
     config.enable_verification = false;
     config.oplog_poll_interval_ms = 1;
     standby_ = std::make_unique<HotStandbyService>(config);
     standby_->SetCatchUpBatchKvBackendForTesting(backend_);
+    standby_->SetBatchOpLogSnapshotProvider(
+        std::make_unique<BatchOpLogSnapshotProvider>(
+            kClusterId, *backend_, capture_object_store_, "snapshots"));
     ASSERT_EQ(ErrorCode::OK, standby_->Start("", "", kClusterId));
-    auto capture = standby_->BeginBatchOpLogSnapshotCapture();
+    auto capture = DetachAsSource(*standby_);
     ASSERT_TRUE(capture);
     ASSERT_EQ(cursor.last_seq, capture->last_included_seq);
     FakeObjectStore object_store;
     BatchOpLogSnapshotWriter writer(object_store);
     auto descriptor = writer.Write(
-        *standby_, *capture, "snapshots",
+        capture->AsSource(), "snapshots",
         std::to_string(capture->last_included_batch_id) + "-43", 2, 1234);
     ASSERT_TRUE(descriptor) << descriptor.error();
     standby_->Stop();
@@ -827,7 +875,7 @@ TEST_F(BatchOpLogSnapshotWriterTest, WritesAndVerifiesMultipleChunks) {
     BatchOpLogSnapshotWriter writer(object_store);
 
     auto descriptor_json =
-        writer.Write(*standby_, *capture, "snapshots", "1-42", 2, 1234);
+        writer.Write(capture->AsSource(), "snapshots", "1-42", 2, 1234);
 
     ASSERT_TRUE(descriptor_json) << descriptor_json.error();
     auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(*descriptor_json);
@@ -870,11 +918,7 @@ TEST_F(BatchOpLogSnapshotWriterTest, WritesAndVerifiesMultipleChunks) {
     EXPECT_FALSE(manifest->weight_metadata);
     EXPECT_EQ(2u, object_store.string_upload_attempts);
     EXPECT_GT(object_store.download_attempts, 0u);
-    standby_
-        ->Stop();  // Join the apply loop before inspecting its pause sample.
-    EXPECT_GT(
-        HAMetricManager::instance().get_snapshot_runtime().capture_pause_us,
-        0u);
+    standby_->Stop();
 }
 
 TEST_F(BatchOpLogSnapshotWriterTest, WritesEmptyClusterWithoutObjectChunks) {
@@ -885,7 +929,7 @@ TEST_F(BatchOpLogSnapshotWriterTest, WritesEmptyClusterWithoutObjectChunks) {
     BatchOpLogSnapshotWriter writer(object_store);
 
     auto descriptor_json =
-        writer.Write(*standby_, *capture, "snapshots", "0-42", 2, 1234);
+        writer.Write(capture->AsSource(), "snapshots", "0-42", 2, 1234);
 
     ASSERT_TRUE(descriptor_json) << descriptor_json.error();
     auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(*descriptor_json);
@@ -1108,11 +1152,15 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     const auto before =
         MasterServiceTestPeer::WeightMetadata(primary).ExportSnapshot();
     HotStandbyConfig config;
+    config.enable_snapshot_bootstrap = false;
     config.enable_oplog_following = true;
     config.enable_verification = false;
     config.oplog_poll_interval_ms = 1;
     standby_ = std::make_unique<HotStandbyService>(config);
     standby_->SetCatchUpBatchKvBackendForTesting(backend_);
+    standby_->SetBatchOpLogSnapshotProvider(
+        std::make_unique<BatchOpLogSnapshotProvider>(
+            kClusterId, *backend_, capture_object_store_, "snapshots"));
     ASSERT_EQ(ErrorCode::OK, standby_->Start("", "", kClusterId));
 
     std::future<WeightMetadataStore::Result<WeightResidencyOperation>>
@@ -1136,7 +1184,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     DurablePrefix durable;
     ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(durable));
     ASSERT_EQ(5u, durable.last_seq);
-    auto capture = standby_->BeginBatchOpLogSnapshotCapture();
+    auto capture = DetachAsSource(*standby_);
     ASSERT_TRUE(capture);
     EXPECT_EQ(durable.last_seq, capture->last_included_seq);
     EXPECT_EQ(durable.batch_id, capture->last_included_batch_id);
@@ -1147,7 +1195,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     FakeObjectStore object_store;
     BatchOpLogSnapshotWriter writer(object_store);
     const auto descriptor =
-        writer.Write(*standby_, *capture, "snapshots", "5-44", 2, 1234);
+        writer.Write(capture->AsSource(), "snapshots", "5-44", 2, 1234);
     ASSERT_TRUE(descriptor) << descriptor.error();
     const auto decoded = ha::DecodeBatchOpLogSnapshotDescriptor(*descriptor);
     ASSERT_TRUE(decoded);
@@ -1232,7 +1280,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     FakeObjectStore object_store;
     BatchOpLogSnapshotWriter writer(object_store);
     auto descriptor =
-        writer.Write(*standby_, *capture, "snapshots", "1-42", 2, 1234);
+        writer.Write(capture->AsSource(), "snapshots", "1-42", 2, 1234);
     ASSERT_TRUE(descriptor) << descriptor.error();
     const auto decoded_descriptor =
         ha::DecodeBatchOpLogSnapshotDescriptor(*descriptor);
@@ -1336,7 +1384,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     FakeObjectStore objects;
     BatchOpLogSnapshotWriter writer(objects);
     auto descriptor =
-        writer.Write(*standby_, *capture, "snapshots", "1-45", 2, 1234);
+        writer.Write(capture->AsSource(), "snapshots", "1-45", 2, 1234);
     ASSERT_TRUE(descriptor) << descriptor.error();
     const auto decoded = ha::DecodeBatchOpLogSnapshotDescriptor(*descriptor);
     ASSERT_TRUE(decoded);
@@ -1385,7 +1433,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     BatchOpLogSnapshotWriter writer(object_store);
 
     auto result =
-        writer.Write(*standby_, *capture, "snapshots", "1-42", 2, 1234);
+        writer.Write(capture->AsSource(), "snapshots", "1-42", 2, 1234);
 
     EXPECT_FALSE(result);
     EXPECT_TRUE(object_store.Contains(existing_key));
@@ -1400,7 +1448,7 @@ TEST_F(BatchOpLogSnapshotWriterTest, CleansCandidateOnUploadFailure) {
     BatchOpLogSnapshotWriter writer(object_store);
 
     auto result =
-        writer.Write(*standby_, *capture, "snapshots", "1-42", 2, 1234);
+        writer.Write(capture->AsSource(), "snapshots", "1-42", 2, 1234);
 
     EXPECT_FALSE(result);
     EXPECT_EQ(0u, object_store.size());
@@ -1416,7 +1464,7 @@ TEST_F(BatchOpLogSnapshotWriterTest, CleansCandidateOnChecksumMismatch) {
     BatchOpLogSnapshotWriter writer(object_store);
 
     auto result =
-        writer.Write(*standby_, *capture, "snapshots", "1-42", 2, 1234);
+        writer.Write(capture->AsSource(), "snapshots", "1-42", 2, 1234);
 
     EXPECT_FALSE(result);
     EXPECT_EQ(0u, object_store.size());
@@ -1431,11 +1479,85 @@ TEST_F(BatchOpLogSnapshotWriterTest, CleansCandidateOnReadbackFailure) {
     BatchOpLogSnapshotWriter writer(object_store);
 
     auto result =
-        writer.Write(*standby_, *capture, "snapshots", "1-42", 2, 1234);
+        writer.Write(capture->AsSource(), "snapshots", "1-42", 2, 1234);
 
     EXPECT_FALSE(result);
     EXPECT_EQ(0u, object_store.size());
     EXPECT_EQ(1u, object_store.cleanup_attempts);
+}
+
+TEST_F(BatchOpLogSnapshotWriterTest, StageAndCommitMatchesWrite) {
+    auto capture = StartCapture(3);
+    ASSERT_TRUE(capture);
+    FakeObjectStore object_store;
+    BatchOpLogSnapshotWriter writer(object_store);
+
+    auto staged =
+        writer.Stage(capture->AsSource(), "snapshots", "1-50", 2, 1234);
+    ASSERT_TRUE(staged) << staged.error().message;
+    // Manifest and descriptor are not uploaded until Commit().
+    std::string manifest_json;
+    EXPECT_FALSE(object_store.DownloadString(
+        ha::BuildBatchOpLogSnapshotManifestKey("snapshots", "1-50"),
+        manifest_json));
+
+    auto descriptor_json = writer.Commit(*staged);
+    ASSERT_TRUE(descriptor_json) << descriptor_json.error();
+    auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(*descriptor_json);
+    ASSERT_TRUE(descriptor);
+    EXPECT_EQ("1-50", descriptor->snapshot_id);
+    EXPECT_EQ(3u, descriptor->last_included_seq);
+    ASSERT_TRUE(
+        object_store.DownloadString(descriptor->manifest_key, manifest_json));
+    auto manifest = ha::DecodeBatchOpLogSnapshotManifest(manifest_json);
+    ASSERT_TRUE(manifest);
+    EXPECT_EQ(2u, manifest->object_chunks.size());
+}
+
+TEST_F(BatchOpLogSnapshotWriterTest, StageHonorsCancellationBetweenChunks) {
+    auto run_cancel = [&](bool cleanup_on_failure) {
+        auto capture = StartCapture(3);
+        ASSERT_TRUE(capture);
+        FakeObjectStore object_store;
+        std::atomic<bool> cancelled{false};
+        size_t chunk_uploads = 0;
+        const auto prev_errors =
+            HAMetricManager::instance()
+                .get_snapshot_operation(
+                    HAMetricManager::SnapshotOperation::Upload)
+                .errors;
+        object_store.on_upload = [&](const std::string& key) {
+            if (key.find("/objects/") != std::string::npos) {
+                ++chunk_uploads;
+                cancelled.store(true, std::memory_order_release);
+            }
+        };
+        BatchOpLogSnapshotWriter writer(object_store);
+        auto staged = writer.Stage(
+            capture->AsSource(), "snapshots", "1-51", 1, 1234,
+            BatchOpLogStageOptions{
+                .is_cancelled =
+                    [&] { return cancelled.load(std::memory_order_acquire); },
+                .cleanup_on_failure = cleanup_on_failure,
+            });
+        ASSERT_FALSE(staged.has_value());
+        EXPECT_TRUE(staged.error().candidate_touched);
+        EXPECT_TRUE(staged.error().cancelled);
+        // Cancelled after the first chunk; remaining chunks must not upload.
+        EXPECT_EQ(1u, chunk_uploads);
+        EXPECT_EQ(prev_errors,
+                  HAMetricManager::instance()
+                      .get_snapshot_operation(
+                          HAMetricManager::SnapshotOperation::Upload)
+                      .errors);
+        if (cleanup_on_failure) {
+            EXPECT_EQ(0u, object_store.size());
+        } else {
+            EXPECT_GT(object_store.size(), 0u);
+        }
+    };
+    run_cancel(/*cleanup_on_failure=*/true);
+    run_cancel(/*cleanup_on_failure=*/false);
 }
 
 }  // namespace mooncake::test
