@@ -31,6 +31,21 @@ ci_start_service master "$RUNNER_TEMP/mooncake-master.log" \
     --enable_http_metadata_server=true
 ci_wait_service master 50051 18080
 
+# The standalone (dummy) client tests need a RealClient service in front of the
+# same master. It shares the cluster id so the master accepts its
+# registrations, and keeps port 50052, from which the dummy client derives its
+# default IPC socket name (@mooncake_client_50052.sock).
+MC_STORE_CLUSTER_ID="$MOONCAKE_STORE_CLUSTER_ID" \
+    ci_start_service real-client "$RUNNER_TEMP/mooncake-real-client.log" \
+    "$GITHUB_WORKSPACE/build/mooncake-store/src/mooncake_client" \
+    --host=127.0.0.1 \
+    --port=50052 \
+    --master_server_address=127.0.0.1:50051 \
+    --metadata_server=http://127.0.0.1:18080/metadata \
+    --global_segment_size=512MB \
+    --protocol=tcp
+ci_wait_service real-client 50052
+
 cd "$GITHUB_WORKSPACE/mooncake-store/go"
 export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build/mooncake-common:$GITHUB_WORKSPACE/build/mooncake-store/src:$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src:$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src/common/base:$GITHUB_WORKSPACE/build/mooncake-common/etcd:${LD_LIBRARY_PATH:-}"
 export CGO_ENABLED=1
@@ -96,7 +111,10 @@ if ldconfig -p 2>/dev/null | grep -q libzmq; then
     export CGO_LDFLAGS="$CGO_LDFLAGS -lzmq"
 fi
 
-test_env=(MC_METADATA_SERVER=http://127.0.0.1:18080/metadata)
+test_env=(
+    MC_METADATA_SERVER=http://127.0.0.1:18080/metadata
+    MC_REAL_CLIENT_ADDR=127.0.0.1:50052
+)
 if $sanitized; then
     test_env=(ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 "${test_env[@]}")
 fi
