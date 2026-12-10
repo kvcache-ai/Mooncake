@@ -18,6 +18,7 @@
 #include "config.h"
 #include "multi_transport.h"
 #include "transfer_metadata.h"
+#include "transfer_metadata_plugin.h"
 
 namespace mooncake {
 class MultiTransportBatchTestPeer {
@@ -169,6 +170,50 @@ TEST_F(BatchRouting, MixedProtocolSameTargetStillRoutesByAddress) {
     ASSERT_TRUE(submit({{1, 100}, {1, 300}, {1, 116}, {1, 316}}).ok());
     EXPECT_EQ(rdma->addresses, (std::vector<uint64_t>{100, 116}));
     EXPECT_EQ(tcp->addresses, (std::vector<uint64_t>{300, 316}));
+}
+
+struct MemoryStoragePlugin : MetadataStoragePlugin {
+    std::map<std::string, Json::Value> store;
+    bool get(const std::string &key, Json::Value &value) override {
+        auto it = store.find(key);
+        if (it == store.end()) return false;
+        value = it->second;
+        return true;
+    }
+    bool set(const std::string &key, const Json::Value &value) override {
+        store[key] = value;
+        return true;
+    }
+    bool remove(const std::string &key) override { return store.erase(key); }
+};
+struct StorageBackedMetadata : TransferMetadata {
+    StorageBackedMetadata()
+        : TransferMetadata(std::make_shared<MemoryStoragePlugin>()) {}
+};
+TEST_F(BatchRouting, BufferPublishedAfterDescriptorWasCachedIsReached) {
+    auto storage_md = std::make_shared<StorageBackedMetadata>();
+    MultiTransport second(storage_md, local);
+    MultiTransportBatchTestPeer::install(second, "tcp", tcp);
+    TransferMetadata::SegmentDesc peer;
+    peer.name = "peer";
+    peer.protocol = "rdma,tcp";
+    ASSERT_EQ(storage_md->updateSegmentDesc("peer", peer), 0);
+    Transport::TransferRequest request{};
+    request.target_id = storage_md->getSegmentID("peer");
+    request.target_offset = 300;
+    request.length = 16;
+
+    TransferMetadata::BufferDesc buffer;
+    buffer.name = "cpu:0";
+    buffer.addr = 300;
+    buffer.length = 100;
+    buffer.protocol = "tcp";
+    peer.buffers = {buffer};
+    ASSERT_EQ(storage_md->updateSegmentDesc("peer", peer), 0);
+    auto batch = second.allocateBatchID(1);
+    EXPECT_TRUE(second.submitTransfer(batch, {request}).ok());
+    EXPECT_EQ(tcp->addresses, (std::vector<uint64_t>{300}));
+    EXPECT_TRUE(second.freeBatchID(batch).ok());
 }
 #endif
 }  // namespace
