@@ -155,7 +155,9 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         wrapped_->MarkReadyForServing();
         wrapped_->ActivateServing();
 
+        sibling_services_ = std::make_unique<SiblingRpcServices>();
         RegisterRpcService(*server_, *wrapped_);
+        RegisterSiblingRpcServices(*server_, *sibling_services_);
 
         auto ec = server_->async_start();
         if (ec.hasResult()) {
@@ -191,6 +193,7 @@ void EmbeddedMaster::Stop() {
         server_.reset();
     }
     wrapped_.reset();
+    sibling_services_.reset();
     if (meta_server_) {
         meta_server_->stop();
         meta_server_.reset();

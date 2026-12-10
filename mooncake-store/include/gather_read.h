@@ -120,7 +120,9 @@ class GatherReadOperation {
 // Independent clients may run concurrently, sharing the same TransferEngine.
 // No automatic retry or fallback after submission. Unknown means the control
 // connection failed. The implementation reconnects and fences the session
-// before reporting a terminal result; it never retries a data write.
+// before reporting a terminal result; it never retries a data write. Fencing
+// waits at least one second per attempt, so a data timeout shorter than a
+// control round trip can still observe the drained result.
 class GatherReadClient {
    public:
     GatherReadClient(
@@ -145,5 +147,9 @@ class GatherReadClient {
     class Impl;
     std::shared_ptr<Impl> impl_;
 };
+
+// Runs on the service RPC thread at the start of session open, before the
+// session lock. Production leaves this empty.
+void SetGatherSessionOpenHookForTest(void (*hook)());
 
 }  // namespace mooncake::store
