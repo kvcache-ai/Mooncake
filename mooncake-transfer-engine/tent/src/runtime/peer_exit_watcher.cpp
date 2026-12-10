@@ -219,8 +219,8 @@ bool PeerExitWatcher::watch(pid_t pid, ExitCallback on_exit,
 
     const SubscriptionId id = state.next_sub_id_++;
     peer->second.callbacks.emplace(
-        id, State::Subscription{std::move(on_exit),
-                                std::move(on_monitor_lost)});
+        id,
+        State::Subscription{std::move(on_exit), std::move(on_monitor_lost)});
     state.subscriptions_.emplace(id, pid);
     if (out_sub_id) *out_sub_id = id;
     return true;

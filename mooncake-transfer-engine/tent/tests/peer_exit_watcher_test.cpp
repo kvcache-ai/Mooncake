@@ -370,8 +370,8 @@ TEST(PeerExitWatcherTest,
     PeerExitWatcher watcher;
     SubscriptionId id;
     const auto unexpected_exit = [](pid_t) { ADD_FAILURE(); };
-    ASSERT_TRUE(watcher.watch(child.pid(), unexpected_exit, &id,
-                              unexpected_exit));
+    ASSERT_TRUE(
+        watcher.watch(child.pid(), unexpected_exit, &id, unexpected_exit));
     if (id == kInvalid) GTEST_SKIP() << "pidfd is unavailable";
 
     const auto started = std::chrono::steady_clock::now();
