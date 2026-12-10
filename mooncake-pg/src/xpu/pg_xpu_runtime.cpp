@@ -92,13 +92,15 @@ struct XpuRuntime {
 
 // Copies and fills run as kernels on the compute engine wherever this device
 // can address both sides. The Level Zero adapter otherwise moves an in-order
-// queue's copies (and large fills) to a copy engine ("copy offload"), and on
-// Battlemage with compute runtime 26.27 and oneAPI 2026.1 a copy offloaded
-// right after its queue waited on another queue's event intermittently never
-// completes, which stalls every later copy on the device: the first PG
-// collective of a process then hangs. UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD=1
-// also avoids it, but only for a whole process. For the chunk sizes PG copies
-// (up to kBufferSize), the kernels are at least as fast as the copy engine.
+// queue's copies from or to host memory (and large fills) to a copy engine
+// ("copy offload"); a copy between two of the device's buffers stays on the
+// compute engine. On Battlemage with compute runtime 26.27 and oneAPI 2026.1
+// a copy offloaded right after its queue waited on another queue's event
+// intermittently never completes, which stalls every later copy on the
+// device: the first PG collective of a process then hangs.
+// UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD=1 also avoids it, but only for a whole
+// process. For the chunk sizes PG copies (up to kBufferSize), the kernels are
+// as fast as the copy engine at 16 MiB and faster below.
 template <typename T>
 class CopyKernel;
 template <typename T>

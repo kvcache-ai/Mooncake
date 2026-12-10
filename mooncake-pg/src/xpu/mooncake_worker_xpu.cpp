@@ -3,9 +3,12 @@
 //
 // The CUDA enqueue kernel publishes the task to the host worker, then holds
 // its stream by spinning until the worker has moved the chunk. On Intel GPUs
-// that does not work: work from every queue of a device shares the device's
-// compute engine, so a spinning kernel stalls every queue of the device,
-// including the copies that would move the chunk. On XPU the launch instead
+// that would stall the process: the kernels of all of a process's queues on a
+// device share the device's compute engine, so while one of them spins, no
+// other kernel of the process runs on that device, neither another
+// collective's nor the application's. Copies that the driver runs on the copy
+// engine, such as the transport's copies to a peer GPU, are not stalled, and
+// neither are other processes' kernels. On XPU the launch instead
 // waits for the work queued before the gate and publishes the task itself,
 // which costs the caller no more than on CUDA, where putTaskCuda waits for the
 // gate to publish. A SYCL host task then holds the stream: the SYCL runtime
@@ -21,7 +24,8 @@
 // would deadlock. This library therefore raises the pool size when it loads
 // (see kPgXpuMinHostTaskThreads). The device cannot hold the stream instead:
 // it has one compute engine, and a wait there on a host-signalled Level Zero
-// event stalls every queue, as a spinning kernel does.
+// event stalls the kernels of the process's other queues, as a spinning kernel
+// does.
 
 #include <mooncake_worker_kernels.cuh>
 
