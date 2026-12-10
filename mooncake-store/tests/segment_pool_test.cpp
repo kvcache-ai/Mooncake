@@ -1177,11 +1177,10 @@ TEST(SegmentPoolTest, UnifiedNoFRegionsStayIsolatedFromMemoryUsage) {
         EXPECT_EQ(snapshots.front().client_id, nof_client);
         EXPECT_EQ(snapshots.front().segment.te_endpoint, nof.te_endpoint);
         EXPECT_EQ(snapshots.front().status, SegmentStatus::OK);
-        auto owners = read.GetNoFSegmentsByName(nof.name);
-        ASSERT_TRUE(owners.has_value());
-        ASSERT_EQ(owners->size(), 1U);
-        EXPECT_EQ(owners->front().segment_id, nof.id);
-        EXPECT_EQ(owners->front().client_id, nof_client);
+        const auto owners = read.GetNoFRegionOwners(nof.name);
+        ASSERT_EQ(owners.size(), 1U);
+        EXPECT_EQ(owners.front().segment_id, nof.id);
+        EXPECT_EQ(owners.front().client_id, nof_client);
         EXPECT_TRUE(read.HasSegmentByEndpoint(nof.te_endpoint, /*nof=*/true));
         EXPECT_FALSE(read.HasSegmentByEndpoint(nof.te_endpoint, /*nof=*/false));
     }
@@ -1397,6 +1396,156 @@ TEST(SegmentPoolTest, ConcurrentAllocationsRaceWithLifecycleAndLiveness) {
     EXPECT_GT(successful_allocs.load(std::memory_order_relaxed), 0U);
     CommitUnmount(pool, seg1, c1);
     CommitUnmount(pool, seg2, c2);
+}
+
+TEST(SegmentPoolTest, PrepareUnmountAndGracefulUnmountRejectCrossMediaRegions) {
+    SegmentPool pool(Drivers(/*enable_cxl=*/false, /*enable_nof=*/true));
+    const UUID client = generate_uuid();
+    const auto mem = MakeSegment(0, "mem-seg", "rdma");
+    const auto nof = MakeNoFSegment(0, "nof-seg");
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountSegment(mem, SessionFor(client)), ErrorCode::OK);
+        ASSERT_EQ(access.MountNoFSegment(nof, client), ErrorCode::OK);
+    }
+
+    ReplicaAllocationRequest mem_req;
+    mem_req.replicas.size = 4096;
+    mem_req.replicas.count = 1;
+    mem_req.replicas.type = ReplicaType::MEMORY;
+    auto mem_alloc = pool.AllocateReplicas(mem_req, RandomPlacementPolicy{});
+    ASSERT_TRUE(mem_alloc.has_value());
+    ASSERT_EQ(mem_alloc->size(), 1U);
+    EXPECT_FALSE((*mem_alloc)[0].has_invalid_mem_handle());
+
+    {
+        auto access = pool.AcquireWriteAccess();
+        auto wrong_nof_unmount =
+            access.PrepareUnmount(mem.id, client, RegionMedia::NOF);
+        EXPECT_FALSE(wrong_nof_unmount.has_value());
+        EXPECT_EQ(wrong_nof_unmount.error(), ErrorCode::SEGMENT_NOT_FOUND);
+
+        auto wrong_nof_graceful =
+            access.PrepareGracefulUnmount(mem.id, client, RegionMedia::NOF);
+        EXPECT_FALSE(wrong_nof_graceful.has_value());
+        EXPECT_EQ(wrong_nof_graceful.error(), ErrorCode::SEGMENT_NOT_FOUND);
+
+        auto wrong_mem_unmount =
+            access.PrepareUnmount(nof.id, client, RegionMedia::MEMORY);
+        EXPECT_FALSE(wrong_mem_unmount.has_value());
+        EXPECT_EQ(wrong_mem_unmount.error(), ErrorCode::SEGMENT_NOT_FOUND);
+
+        auto wrong_mem_graceful =
+            access.PrepareGracefulUnmount(nof.id, client, RegionMedia::MEMORY);
+        EXPECT_FALSE(wrong_mem_graceful.has_value());
+        EXPECT_EQ(wrong_mem_graceful.error(), ErrorCode::SEGMENT_NOT_FOUND);
+    }
+
+    EXPECT_FALSE((*mem_alloc)[0].has_invalid_mem_handle());
+    mem_alloc->clear();
+
+    {
+        auto view = pool.AcquireReadAccess();
+        ASSERT_NE(view.Catalog().Find(mem.id), nullptr);
+        EXPECT_EQ(view.Catalog().Find(mem.id)->status, SegmentStatus::OK);
+        ASSERT_NE(view.Catalog().Find(nof.id), nullptr);
+        EXPECT_EQ(view.Catalog().Find(nof.id)->status, SegmentStatus::OK);
+    }
+
+    ReplicaAllocationRequest nof_req;
+    nof_req.replicas.size = 4096;
+    nof_req.replicas.count = 1;
+    nof_req.replicas.type = ReplicaType::NOF_SSD;
+    nof_req.replicas.candidate_kind = AllocationCandidateKind::NOF;
+    auto nof_alloc = pool.AllocateReplicas(nof_req, RandomPlacementPolicy{});
+    ASSERT_TRUE(nof_alloc.has_value());
+    ASSERT_EQ(nof_alloc->size(), 1U);
+    nof_alloc->clear();
+
+    CommitUnmount(pool, mem, client);
+    auto nof_txn = [&] {
+        auto access = pool.AcquireWriteAccess();
+        return access.PrepareUnmount(nof.id, client, RegionMedia::NOF);
+    }();
+    ASSERT_TRUE(nof_txn.has_value());
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(std::move(*nof_txn).Commit(access), ErrorCode::OK);
+    }
+}
+
+TEST(SegmentPoolTest,
+     PrepareGracefulUnmountCompletionChecksStateAndGeneration) {
+    SegmentPool pool(Drivers());
+    const UUID client = generate_uuid();
+    const auto segment = MakeSegment(0, "graceful-completion-seg");
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountSegment(segment, SessionFor(client)),
+                  ErrorCode::OK);
+
+        const uint64_t ok_gen = access.Catalog().Find(segment.id)->generation;
+        auto not_graceful = access.PrepareGracefulUnmountCompletion(
+            segment.id, client, ok_gen, RegionMedia::MEMORY);
+        ASSERT_FALSE(not_graceful.has_value());
+        EXPECT_EQ(not_graceful.error(),
+                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+
+        auto wrong_media = access.PrepareGracefulUnmountCompletion(
+            segment.id, client, ok_gen, RegionMedia::NOF);
+        ASSERT_FALSE(wrong_media.has_value());
+        EXPECT_EQ(wrong_media.error(), ErrorCode::SEGMENT_NOT_FOUND);
+    }
+
+    uint64_t gen1 = 0;
+    {
+        auto access = pool.AcquireWriteAccess();
+        auto g1 = access.PrepareGracefulUnmount(segment.id, client,
+                                                RegionMedia::MEMORY);
+        ASSERT_TRUE(g1.has_value());
+        gen1 = g1->generation();
+    }
+
+    // Immediate unmount then remount with the same segment ID.
+    CommitUnmount(pool, segment, client);
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountSegment(segment, SessionFor(client)),
+                  ErrorCode::OK);
+
+        auto stale_on_ok = access.PrepareGracefulUnmountCompletion(
+            segment.id, client, gen1, RegionMedia::MEMORY);
+        ASSERT_FALSE(stale_on_ok.has_value());
+        EXPECT_EQ(stale_on_ok.error(),
+                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+
+    uint64_t gen2 = 0;
+    {
+        auto access = pool.AcquireWriteAccess();
+        auto g2 = access.PrepareGracefulUnmount(segment.id, client,
+                                                RegionMedia::MEMORY);
+        ASSERT_TRUE(g2.has_value());
+        gen2 = g2->generation();
+        EXPECT_NE(gen2, gen1);
+
+        auto stale_gen = access.PrepareGracefulUnmountCompletion(
+            segment.id, client, gen1, RegionMedia::MEMORY);
+        ASSERT_FALSE(stale_gen.has_value());
+        EXPECT_EQ(stale_gen.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+
+    auto completion = [&] {
+        auto access = pool.AcquireWriteAccess();
+        return access.PrepareGracefulUnmountCompletion(segment.id, client, gen2,
+                                                       RegionMedia::MEMORY);
+    }();
+    ASSERT_TRUE(completion.has_value());
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(std::move(*completion).Commit(access), ErrorCode::OK);
+        EXPECT_EQ(access.Catalog().Find(segment.id), nullptr);
+    }
 }
 
 }  // namespace mooncake::test

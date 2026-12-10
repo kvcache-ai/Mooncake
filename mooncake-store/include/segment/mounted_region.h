@@ -26,6 +26,11 @@ struct MountedNoFSegmentSnapshot {
     SegmentStatus status;
 };
 
+struct NoFRegionOwner {
+    UUID segment_id;
+    UUID client_id;
+};
+
 inline std::ostream& operator<<(
     std::ostream& os, const MountedNoFSegmentSnapshot& snapshot) noexcept {
     os << "{segment_id=" << snapshot.segment_id

@@ -104,6 +104,8 @@ class SegmentPool::WriteAccess::RegionGracefulUnmountTxn final {
     // Finalize consumes the transaction, including on failure.
     [[nodiscard]] ErrorCode Finalize(SegmentPool::WriteAccess& access) &&;
 
+    uint64_t generation() const noexcept { return generation_; }
+
     RegionGracefulUnmountTxn(TransactionKey, SegmentPool::WriteAccess& access,
                              const MountedRegion& mounted,
                              RegionResource& resource);

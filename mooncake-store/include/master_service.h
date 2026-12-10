@@ -101,14 +101,14 @@ class PrefetchTaskMasterTest;
  * 3. master_state_mutex_
  * 4. one key of a namespace (see metadata::Namespace)
  * 5. the tenant quota policy's recompute lock
- * 6. the quota table's shard locks or segment_mutex_
+ * 6. the quota table's shard locks or SegmentPool::pool_mutex_
  * 7. soft_pin_deadline_index_ mutex
  *
  * Strict tenant admission and policy mutation paths that need both the
  * quota policy lock and master_state_mutex_ must acquire the policy lock
  * first, then master_state_mutex_.
  * The recompute lock serializes the capacity snapshot and the corresponding
- * quota-table update. The segment mutex is released before entering the
+ * quota-table update. SegmentPool::pool_mutex_ is released before entering the
  * quota table, so these two locks are never nested.
  */
 
@@ -1712,7 +1712,16 @@ class MasterService {
     struct GracefulUnmountDeadlineRecord {
         UUID segment_id;
         UUID client_id;
+        uint64_t generation{0};
     };
+
+    auto UnmountSegmentImpl(
+        const UUID& segment_id, const UUID& client_id,
+        std::optional<uint64_t> expected_graceful_generation)
+        -> tl::expected<void, ErrorCode>;
+    auto CompleteGracefulUnmount(const UUID& segment_id, const UUID& client_id,
+                                 uint64_t generation)
+        -> tl::expected<void, ErrorCode>;
 
     DeadlineScheduler<GracefulUnmountDeadlineRecord>
         graceful_unmount_scheduler_;

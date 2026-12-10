@@ -4,10 +4,7 @@
 #include <string_view>
 #include <vector>
 
-#include <ylt/util/tl/expected.hpp>
-
 #include "placement/index.h"
-#include "rpc_types.h"
 #include "segment/catalog.h"
 #include "segment/pool.h"
 #include "segment/region_driver.h"
@@ -43,8 +40,7 @@ class SegmentPool::ReadAccess final {
                               bool nof = false) const;
 
     std::vector<MountedNoFSegmentSnapshot> SnapshotNoFRegions() const;
-    tl::expected<std::vector<NoFSegmentOwnerInfo>, ErrorCode>
-    GetNoFSegmentsByName(std::string_view name) const;
+    std::vector<NoFRegionOwner> GetNoFRegionOwners(std::string_view name) const;
 
     bool IsInactive(const std::shared_ptr<BufferAllocatorBase>& allocator,
                     std::string_view allocation_binding) const;

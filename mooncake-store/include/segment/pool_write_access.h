@@ -59,9 +59,14 @@ class SegmentPool::WriteAccess final {
     void Clear() noexcept;
 
     tl::expected<RegionUnmountTxn, ErrorCode> PrepareUnmount(
-        const UUID& segment_id, const UUID& client_id);
+        const UUID& segment_id, const UUID& client_id,
+        RegionMedia expected_media = RegionMedia::ANY);
+    tl::expected<RegionUnmountTxn, ErrorCode> PrepareGracefulUnmountCompletion(
+        const UUID& segment_id, const UUID& client_id, uint64_t generation,
+        RegionMedia expected_media = RegionMedia::MEMORY);
     tl::expected<RegionGracefulUnmountTxn, ErrorCode> PrepareGracefulUnmount(
-        const UUID& segment_id, const UUID& client_id);
+        const UUID& segment_id, const UUID& client_id,
+        RegionMedia expected_media = RegionMedia::ANY);
     void ReleaseUnmountedSegmentName(const UUID& segment_id,
                                      std::string_view segment_name);
 

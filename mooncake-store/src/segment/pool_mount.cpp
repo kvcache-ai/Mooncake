@@ -438,7 +438,8 @@ ErrorCode SegmentPool::WriteAccess::ApplyRemountSegments(
     std::vector<UUID> mounted_new;
     auto rollback_new = [&] {
         for (const UUID& segment_id : mounted_new) {
-            auto txn = PrepareUnmount(segment_id, client_id);
+            auto txn =
+                PrepareUnmount(segment_id, client_id, RegionMedia::MEMORY);
             if (!txn || std::move(*txn).Commit(*this) != ErrorCode::OK) {
                 LOG(ERROR) << "segment_id=" << segment_id
                            << ", error=remount_rollback_unmount_failed";

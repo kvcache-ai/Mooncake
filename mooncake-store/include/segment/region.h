@@ -19,6 +19,24 @@ constexpr bool IsMemoryRegionKind(RegionKind kind) noexcept {
     return kind != RegionKind::NOF;
 }
 
+enum class RegionMedia {
+    ANY = 0,
+    MEMORY,  // HOST_MEMORY or CXL
+    NOF,
+};
+
+constexpr bool MatchesRegionMedia(RegionKind kind, RegionMedia media) noexcept {
+    switch (media) {
+        case RegionMedia::ANY:
+            return true;
+        case RegionMedia::MEMORY:
+            return IsMemoryRegionKind(kind);
+        case RegionMedia::NOF:
+            return kind == RegionKind::NOF;
+    }
+    return false;
+}
+
 struct RegionResourceSpec {
     UUID id{0, 0};
     std::string name;

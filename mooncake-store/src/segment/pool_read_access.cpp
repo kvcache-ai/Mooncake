@@ -117,16 +117,16 @@ SegmentPool::ReadAccess::SnapshotNoFRegions() const {
     return snapshots;
 }
 
-tl::expected<std::vector<NoFSegmentOwnerInfo>, ErrorCode>
-SegmentPool::ReadAccess::GetNoFSegmentsByName(std::string_view name) const {
-    std::vector<NoFSegmentOwnerInfo> result;
+std::vector<NoFRegionOwner> SegmentPool::ReadAccess::GetNoFRegionOwners(
+    std::string_view name) const {
+    std::vector<NoFRegionOwner> result;
     for (const auto& mounted : catalog_.RegionsByName(name)) {
         if (mounted.kind == RegionKind::NOF) {
-            result.emplace_back(mounted.segment.id, mounted.client_id);
+            result.push_back(NoFRegionOwner{
+                .segment_id = mounted.segment.id,
+                .client_id = mounted.client_id,
+            });
         }
-    }
-    if (result.empty()) {
-        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
     return result;
 }

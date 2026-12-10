@@ -7099,6 +7099,161 @@ TEST_F(MasterServiceTest,
     EXPECT_EQ(unique_popped, expected_ids);
 }
 
+TEST_F(MasterServiceTest,
+       GracefulUnmountStaleTimerDoesNotUnmountRemountedSegment) {
+    auto service_config =
+        MasterServiceConfig::builder().set_client_live_ttl_sec(600).build();
+    auto service = std::make_unique<MasterService>(service_config);
+    const UUID client_id = generate_uuid();
+
+    const Segment seg_a =
+        MakeSegment("graceful_remount_a", kDefaultSegmentBase);
+    const Segment seg_sentinel1 = MakeSegment(
+        "graceful_sentinel_1", kDefaultSegmentBase + kDefaultSegmentSize);
+    const Segment seg_sentinel2 = MakeSegment(
+        "graceful_sentinel_2", kDefaultSegmentBase + 2 * kDefaultSegmentSize);
+
+    ASSERT_TRUE(service->MountSegment(seg_a, client_id).has_value());
+    ASSERT_TRUE(service->MountSegment(seg_sentinel1, client_id).has_value());
+    ASSERT_TRUE(service->MountSegment(seg_sentinel2, client_id).has_value());
+
+    auto wait_until_unmounted = [&](const UUID& target_id) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                auto read = MasterServiceTestPeer::GetSegmentPool(*service)
+                                .AcquireReadAccess();
+                if (read.Catalog().Find(target_id) == nullptr) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    };
+
+    // Case 1: Graceful unmount scheduled -> explicitly unmounted -> remounted
+    // with the same segment ID. The stale deadline must not unmount the new
+    // mount.
+    ASSERT_TRUE(
+        service->GracefulUnmountSegment(seg_a.id, client_id, 150).has_value());
+    ASSERT_TRUE(service->UnmountSegment(seg_a.id, client_id).has_value());
+    ASSERT_TRUE(service->MountSegment(seg_a, client_id).has_value());
+
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.preferred_segment = seg_a.name;
+    PutCompletedObject(*service, client_id, "key_after_remount_1", config);
+
+    ASSERT_TRUE(
+        service->GracefulUnmountSegment(seg_sentinel1.id, client_id, 250)
+            .has_value());
+    ASSERT_TRUE(wait_until_unmounted(seg_sentinel1.id));
+
+    {
+        auto read =
+            MasterServiceTestPeer::GetSegmentPool(*service).AcquireReadAccess();
+        const auto* mounted = read.Catalog().Find(seg_a.id);
+        ASSERT_NE(mounted, nullptr);
+        EXPECT_EQ(mounted->status, SegmentStatus::OK);
+    }
+    EXPECT_TRUE(
+        service->GetReplicaList("key_after_remount_1", TenantId::Default())
+            .has_value());
+    PutCompletedObject(*service, client_id, "key_after_stale_timer", config);
+
+    // Case 2: Graceful unmount scheduled -> explicitly unmounted -> remounted
+    // with the same segment ID -> new graceful unmount scheduled with a long
+    // deadline. The stale timer must not unmount the new graceful generation.
+    ASSERT_TRUE(
+        service->GracefulUnmountSegment(seg_a.id, client_id, 150).has_value());
+    ASSERT_TRUE(service->UnmountSegment(seg_a.id, client_id).has_value());
+    ASSERT_TRUE(service->MountSegment(seg_a, client_id).has_value());
+    PutCompletedObject(*service, client_id, "key_before_second_graceful",
+                       config);
+
+    ASSERT_TRUE(service->GracefulUnmountSegment(seg_a.id, client_id, 30000)
+                    .has_value());
+    ASSERT_TRUE(
+        service->GracefulUnmountSegment(seg_sentinel2.id, client_id, 250)
+            .has_value());
+    ASSERT_TRUE(wait_until_unmounted(seg_sentinel2.id));
+
+    {
+        auto read =
+            MasterServiceTestPeer::GetSegmentPool(*service).AcquireReadAccess();
+        const auto* mounted = read.Catalog().Find(seg_a.id);
+        ASSERT_NE(mounted, nullptr);
+        EXPECT_EQ(mounted->status, SegmentStatus::GRACEFULLY_UNMOUNTING);
+    }
+    EXPECT_TRUE(
+        service
+            ->GetReplicaList("key_before_second_graceful", TenantId::Default())
+            .has_value());
+
+    ASSERT_TRUE(service->UnmountSegment(seg_a.id, client_id).has_value());
+}
+
+#ifdef USE_NOF
+TEST_F(MasterServiceTest, CrossMediaUnmountLeavesOtherTierIntact) {
+    auto service_config =
+        MasterServiceConfig::builder().set_client_live_ttl_sec(600).build();
+    auto service = std::make_unique<MasterService>(service_config);
+    const UUID client_id = generate_uuid();
+
+    const Segment mem_seg = MakeSegment("cross_media_mem", kDefaultSegmentBase);
+    const NoFSegment nof_seg =
+        MakeNoFSegment("cross_media_nof", "cross_media_nof_endpoint");
+    ASSERT_TRUE(service->MountSegment(mem_seg, client_id).has_value());
+    ASSERT_TRUE(service->MountNoFSegment(nof_seg, client_id).has_value());
+
+    ReplicateConfig mem_cfg;
+    mem_cfg.replica_num = 1;
+    mem_cfg.preferred_segment = mem_seg.name;
+    PutCompletedObject(*service, client_id, "cross_media_mem_key", mem_cfg);
+
+    // Passing a memory segment ID to UnmountNoFSegment must be a no-op.
+    ASSERT_TRUE(service->UnmountNoFSegment(mem_seg.id, client_id).has_value());
+    {
+        auto read =
+            MasterServiceTestPeer::GetSegmentPool(*service).AcquireReadAccess();
+        const auto* mounted_mem = read.Catalog().Find(mem_seg.id);
+        ASSERT_NE(mounted_mem, nullptr);
+        EXPECT_EQ(mounted_mem->status, SegmentStatus::OK);
+    }
+    EXPECT_TRUE(
+        service->GetReplicaList("cross_media_mem_key", TenantId::Default())
+            .has_value());
+
+    // Passing an NoF segment ID to memory unmount RPCs must be a no-op.
+    ASSERT_TRUE(service->UnmountSegment(nof_seg.id, client_id).has_value());
+    ASSERT_TRUE(
+        service->GracefulUnmountSegment(nof_seg.id, client_id, 50).has_value());
+    {
+        auto read =
+            MasterServiceTestPeer::GetSegmentPool(*service).AcquireReadAccess();
+        const auto* mounted_nof = read.Catalog().Find(nof_seg.id);
+        ASSERT_NE(mounted_nof, nullptr);
+        EXPECT_EQ(mounted_nof->status, SegmentStatus::OK);
+    }
+
+    ReplicateConfig nof_cfg;
+    nof_cfg.replica_num = 0;
+    nof_cfg.nof_replica_num = 1;
+    auto put_start = service->PutStart(client_id, "cross_media_nof_key",
+                                       TenantId::Default(), 1024, nof_cfg);
+    ASSERT_TRUE(put_start.has_value());
+    ASSERT_TRUE(service
+                    ->PutEnd(client_id, "cross_media_nof_key",
+                             TenantId::Default(), ReplicaType::NOF_SSD)
+                    .has_value());
+
+    ASSERT_TRUE(service->UnmountSegment(mem_seg.id, client_id).has_value());
+    ASSERT_TRUE(service->UnmountNoFSegment(nof_seg.id, client_id).has_value());
+}
+#endif
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

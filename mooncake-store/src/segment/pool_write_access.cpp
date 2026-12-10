@@ -16,15 +16,38 @@ SegmentPool::WriteAccess::WriteAccess(AccessKey, SegmentPool& segment_pool)
 
 tl::expected<RegionUnmountTxn, ErrorCode>
 SegmentPool::WriteAccess::PrepareUnmount(const UUID& segment_id,
-                                         const UUID& client_id) {
+                                         const UUID& client_id,
+                                         RegionMedia expected_media) {
     auto mounted = catalog_.Find(segment_id);
-    if (mounted == nullptr) {
+    if (mounted == nullptr ||
+        !MatchesRegionMedia(mounted->kind, expected_media)) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
     if (mounted->client_id != client_id) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (mounted->status == SegmentStatus::UNMOUNTING) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    RegionResource* resource = segment_pool_.GetResource(*mounted);
+    if (!resource) {
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    return RegionUnmountTxn(TransactionKey{}, *this, *mounted, *resource);
+}
+
+tl::expected<RegionUnmountTxn, ErrorCode>
+SegmentPool::WriteAccess::PrepareGracefulUnmountCompletion(
+    const UUID& segment_id, const UUID& client_id, uint64_t generation,
+    RegionMedia expected_media) {
+    auto mounted = catalog_.Find(segment_id);
+    if (mounted == nullptr ||
+        !MatchesRegionMedia(mounted->kind, expected_media)) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    }
+    if (mounted->client_id != client_id ||
+        mounted->status != SegmentStatus::GRACEFULLY_UNMOUNTING ||
+        mounted->generation != generation) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     RegionResource* resource = segment_pool_.GetResource(*mounted);
@@ -121,9 +144,11 @@ ErrorCode SegmentPool::WriteAccess::RestoreUnmountedRegion(
 
 tl::expected<RegionGracefulUnmountTxn, ErrorCode>
 SegmentPool::WriteAccess::PrepareGracefulUnmount(const UUID& segment_id,
-                                                 const UUID& client_id) {
+                                                 const UUID& client_id,
+                                                 RegionMedia expected_media) {
     auto mounted = catalog_.Find(segment_id);
-    if (mounted == nullptr) {
+    if (mounted == nullptr ||
+        !MatchesRegionMedia(mounted->kind, expected_media)) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
     if (mounted->client_id != client_id) {

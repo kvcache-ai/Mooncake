@@ -771,12 +771,13 @@ MasterService::MasterService(const MasterServiceConfig& config)
                       config.weight_migration_max_bytes_per_round),
       graceful_unmount_scheduler_(
           [this](const GracefulUnmountDeadlineRecord& record) {
-              auto result =
-                  this->UnmountSegment(record.segment_id, record.client_id);
+              auto result = this->CompleteGracefulUnmount(
+                  record.segment_id, record.client_id, record.generation);
               if (!result.has_value()) {
                   LOG(WARNING)
                       << "Failed to complete graceful unmount, segment_id="
                       << record.segment_id << ", client_id=" << record.client_id
+                      << ", generation=" << record.generation
                       << ", error=" << toString(result.error());
               }
           }),
@@ -2962,8 +2963,8 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                 if (prepared_segment_ids.contains(segment.id)) {
                     continue;
                 }
-                auto txn =
-                    segment_access.PrepareUnmount(segment.id, job.client_id);
+                auto txn = segment_access.PrepareUnmount(
+                    segment.id, job.client_id, RegionMedia::MEMORY);
                 if (txn.has_value()) {
                     job.prepared_segments.push_back(
                         {.segment_id = segment.id,
@@ -3177,9 +3178,23 @@ void MasterService::WeightReconciliationThreadFunc() {
 auto MasterService::UnmountSegment(const UUID& segment_id,
                                    const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
-    // Capacity must be available before PrepareUnmountSegment releases the
-    // allocator. Returning an error afterwards would make retries unable to
-    // recover the missing retirement event from an already-deleted segment.
+    return UnmountSegmentImpl(segment_id, client_id, std::nullopt);
+}
+
+auto MasterService::CompleteGracefulUnmount(const UUID& segment_id,
+                                            const UUID& client_id,
+                                            uint64_t generation)
+    -> tl::expected<void, ErrorCode> {
+    return UnmountSegmentImpl(segment_id, client_id, generation);
+}
+
+auto MasterService::UnmountSegmentImpl(
+    const UUID& segment_id, const UUID& client_id,
+    std::optional<uint64_t> expected_graceful_generation)
+    -> tl::expected<void, ErrorCode> {
+    // Capacity must be available before PrepareUnmount releases the allocator.
+    // Returning an error afterwards would make retries unable to recover the
+    // missing retirement event from an already-deleted segment.
     std::optional<OrderedOpLogWriter::Reservation> reservation;
     std::optional<OpLogEntry> entry;
     if (enable_oplog_ && ordered_oplog_writer_) {
@@ -3193,8 +3208,15 @@ auto MasterService::UnmountSegment(const UUID& segment_id,
     {
         auto segment_access = segment_pool_.AcquireWriteAccess();
         const auto* mounted = segment_access.Catalog().Find(segment_id);
-        if (mounted == nullptr) {
+        if (mounted == nullptr ||
+            !MatchesRegionMedia(mounted->kind, RegionMedia::MEMORY)) {
             return {};  // Unmount is idempotent for a missing segment.
+        }
+        if (expected_graceful_generation.has_value() &&
+            (mounted->client_id != client_id ||
+             mounted->status != SegmentStatus::GRACEFULLY_UNMOUNTING ||
+             mounted->generation != *expected_graceful_generation)) {
+            return {};  // Stale graceful-unmount timer.
         }
         if (reservation && !mounted->segment.te_endpoint.empty()) {
             SegmentUnmountOp op{mounted->segment.te_endpoint};
@@ -3210,10 +3232,18 @@ auto MasterService::UnmountSegment(const UUID& segment_id,
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
         }
-        auto txn = segment_access.PrepareUnmount(segment_id, client_id);
+        auto txn = expected_graceful_generation.has_value()
+                       ? segment_access.PrepareGracefulUnmountCompletion(
+                             segment_id, client_id,
+                             *expected_graceful_generation, RegionMedia::MEMORY)
+                       : segment_access.PrepareUnmount(segment_id, client_id,
+                                                       RegionMedia::MEMORY);
         if (!txn) {
-            if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND) {
-                // Return OK because this is an idempotent operation
+            if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND ||
+                (expected_graceful_generation.has_value() &&
+                 txn.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS)) {
+                // Return OK because unmount is idempotent or the timer is
+                // stale.
                 return {};
             }
             return tl::make_unexpected(txn.error());
@@ -3258,7 +3288,8 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
     std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
     auto segment_access = segment_pool_.AcquireWriteAccess();
 
-    auto txn = segment_access.PrepareGracefulUnmount(segment_id, client_id);
+    auto txn = segment_access.PrepareGracefulUnmount(segment_id, client_id,
+                                                     RegionMedia::MEMORY);
     if (!txn) {
         if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND) {
             return {};
@@ -3268,7 +3299,8 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
 
     auto expire_time = std::chrono::steady_clock::now() +
                        std::chrono::milliseconds(grace_period_ms);
-    graceful_unmount_scheduler_.Schedule({segment_id, client_id}, expire_time);
+    graceful_unmount_scheduler_.Schedule(
+        {segment_id, client_id, txn->generation()}, expire_time);
     return {};
 }
 
@@ -3286,7 +3318,8 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
     // 1. Prepare to unmount the segment by invalidating its lifetime
     {
         auto segment_access = segment_pool_.AcquireWriteAccess();
-        auto txn = segment_access.PrepareUnmount(segment_id, client_id);
+        auto txn = segment_access.PrepareUnmount(segment_id, client_id,
+                                                 RegionMedia::NOF);
         if (!txn) {
             if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND) {
                 // Return OK because this is an idempotent operation
@@ -3492,7 +3525,17 @@ auto MasterService::GetAllNoFSegments()
 
 auto MasterService::GetNoFSegmentsByName(const std::string& segment_name)
     -> tl::expected<std::vector<NoFSegmentOwnerInfo>, ErrorCode> {
-    return segment_pool_.AcquireReadAccess().GetNoFSegmentsByName(segment_name);
+    const auto owners =
+        segment_pool_.AcquireReadAccess().GetNoFRegionOwners(segment_name);
+    if (owners.empty()) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    }
+    std::vector<NoFSegmentOwnerInfo> result;
+    result.reserve(owners.size());
+    for (const auto& owner : owners) {
+        result.emplace_back(owner.segment_id, owner.client_id);
+    }
+    return result;
 }
 
 auto MasterService::GetSegmentsDetail()
@@ -11242,8 +11285,8 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
     std::optional<RegionUnmountTxn> unmount_txn;
     {
         auto nof_segment_access = segment_pool_.AcquireWriteAccess();
-        auto txn = nof_segment_access.PrepareUnmount(snapshot.segment_id,
-                                                     snapshot.client_id);
+        auto txn = nof_segment_access.PrepareUnmount(
+            snapshot.segment_id, snapshot.client_id, RegionMedia::NOF);
         if (!txn) {
             if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND ||
                 txn.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
