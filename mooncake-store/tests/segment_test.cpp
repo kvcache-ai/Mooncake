@@ -29,6 +29,7 @@ struct LegacyReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms{};
     bool with_hard_pin{false};
@@ -46,6 +47,7 @@ struct HcaReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms{};
     bool with_hard_pin{false};
@@ -67,6 +69,7 @@ struct ResidencyReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms{};
     bool with_hard_pin{false};
@@ -443,6 +446,10 @@ TEST_F(SegmentTest, ServingNameThresholdCountsNamesRatherThanFreeSpace) {
     ASSERT_FALSE(first->Allocate(1));
     EXPECT_TRUE(manager.hasEnoughServingNames(1));
     EXPECT_FALSE(manager.hasEnoughServingNames(2));
+    // Capacity, not free space: both registrations are kSize large and one
+    // of them is full.
+    EXPECT_TRUE(manager.hasServingCapacityFor(kSize));
+    EXPECT_FALSE(manager.hasServingCapacityFor(kSize + 1));
 
     const auto now = ClientLivenessRecord::Clock::now();
     const auto suspect = [&](const auto& session) {
@@ -454,6 +461,7 @@ TEST_F(SegmentTest, ServingNameThresholdCountsNamesRatherThanFreeSpace) {
     EXPECT_TRUE(manager.hasEnoughServingNames(1));
     suspect(second_session);
     EXPECT_FALSE(manager.hasEnoughServingNames(1));
+    EXPECT_FALSE(manager.hasServingCapacityFor(1));
     ASSERT_EQ(first_session->Observe(now),
               ClientLivenessObservation::RECOVERED_ACTIVE);
     // A full registration still serves when its same-name peer is suspected.
@@ -973,9 +981,9 @@ TEST_F(SegmentTest, NoFUsageSnapshotSurvivesMetricsReset) {
     EXPECT_EQ(usage.capacity_bytes, kSegmentSize);
     EXPECT_DOUBLE_EQ(usage.used_ratio(), 0.25);
 
-    // Restore global gauges before teardown because allocator and segment
-    // cleanup still emit their matching decrements.
-    metrics.inc_allocated_nof_size("", kAllocationSize);
+    // NOF capacity is still written on mount/unmount, so restore that gauge
+    // before teardown. Allocated bytes need no compensation because allocation
+    // no longer writes that gauge.
     metrics.inc_total_nof_capacity("", kSegmentSize);
     buffer.reset();
     {

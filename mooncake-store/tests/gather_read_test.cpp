@@ -10,10 +10,6 @@
 #include <numeric>
 #include <atomic>
 #include <thread>
-#include <poll.h>
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #ifdef MOONCAKE_GATHER_TEST_WRAPPED_SUBMIT
 namespace {
@@ -333,7 +329,12 @@ TEST_F(GatherReadRdmaTest, ControlTimeoutFencesBeforeReturning) {
         reader, "127.0.0.1:" + std::to_string(service->port()),
         std::chrono::milliseconds(1));
     std::vector<GatherReadRange> ranges{{0, 3 << 20}};
-    auto result = submit(ranges).wait();
+    auto operation = submit(ranges);
+    // Bound the wait: a data timeout shorter than one control round trip used
+    // to retry fencing forever.
+    auto result = operation.waitFor(std::chrono::seconds(10));
+    ASSERT_NE(result.completion, GatherReadCompletion::Pending)
+        << "recovery fence did not finish";
     ASSERT_TRUE(result.drained());
     if (result.ok()) verify(ranges);
 }
@@ -616,57 +617,31 @@ TEST_P(StoreGatherReadTest, InterleavedKeysSnapshotAndScatterFallback) {
     master.Stop();
 }
 
-// Accept the open request, hold the connection beyond the Store lease TTL,
-// then abandon the reply. No data write is ever accepted on this endpoint.
-class DelayedGatherEndpoint {
-   public:
-    DelayedGatherEndpoint() {
-        listener_ = socket(AF_INET, SOCK_STREAM, 0);
-        if (listener_ < 0) throw std::runtime_error("test socket");
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (bind(listener_, reinterpret_cast<sockaddr*>(&address),
-                 sizeof(address)) ||
-            listen(listener_, 1))
-            throw std::runtime_error("test listen");
-        socklen_t length = sizeof(address);
-        if (getsockname(listener_, reinterpret_cast<sockaddr*>(&address),
-                        &length))
-            throw std::runtime_error("test port");
-        endpoint = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
-        worker_ = std::jthread([this](std::stop_token stop) {
-            pollfd pending{listener_, POLLIN, 0};
-            while (!stop.stop_requested()) {
-                if (poll(&pending, 1, 20) <= 0) continue;
-                const int peer = accept(listener_, nullptr, nullptr);
-                if (peer < 0) return;
-                pollfd request{peer, POLLIN, 0};
-                while (!stop.stop_requested()) {
-                    if (poll(&request, 1, 20) <= 0) continue;
-                    char buffer[4096];
-                    received = recv(peer, buffer, sizeof(buffer), 0) > 0;
-                    if (received)
-                        std::this_thread::sleep_for(
-                            std::chrono::milliseconds(500));
-                    break;
-                }
-                close(peer);
-                return;
-            }
-        });
+// Hold the first session open that this read has already admitted. The
+// stall lasts one full lease TTL, so a successful read cannot be explained by
+// the lease granted before submission. The owner's heartbeat keeps publishing
+// the real endpoint; the stall does not depend on replacing it.
+struct SessionOpenStall {
+    static inline SessionOpenStall* active = nullptr;
+    std::atomic<bool> arm{true};
+    std::atomic<bool> stalled{false};
+    std::chrono::milliseconds delay;
+    static void Hook() {
+        auto* self = active;
+        if (!self || !self->arm.exchange(false)) return;
+        self->stalled.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(self->delay);
     }
-    ~DelayedGatherEndpoint() {
-        worker_.request_stop();
-        worker_.join();
-        close(listener_);
+    explicit SessionOpenStall(std::chrono::milliseconds delay) : delay(delay) {
+        active = this;
+        SetGatherSessionOpenHookForTest(&SessionOpenStall::Hook);
     }
-    std::string endpoint;
-    std::atomic<bool> received{false};
-
-   private:
-    int listener_;
-    std::jthread worker_;
+    ~SessionOpenStall() {
+        SetGatherSessionOpenHookForTest(nullptr);
+        active = nullptr;
+    }
+    SessionOpenStall(const SessionOpenStall&) = delete;
+    SessionOpenStall& operator=(const SessionOpenStall&) = delete;
 };
 
 TEST(StoreGatherLeaseTest, RenewsAllOwnersDuringDelayedSessionOpen) {
@@ -674,9 +649,13 @@ TEST(StoreGatherLeaseTest, RenewsAllOwnersDuringDelayedSessionOpen) {
     if (!device) GTEST_SKIP() << "Set MC_GATHER_TEST_DEVICE for RDMA";
     setenv("MC_STORE_MEMCPY", "0", 1);
     setenv("MC_STORE_GATHER_READ", "1", 1);
+    // Long enough that one missed scheduler slice does not expire the lease,
+    // and short enough that the stall is the thing the renewal has to cover.
+    constexpr uint64_t lease_ttl_ms = 1000;
     mooncake::testing::InProcMaster master;
-    ASSERT_TRUE(master.Start(
-        InProcMasterConfigBuilder().set_default_kv_lease_ttl(100).build()));
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_default_kv_lease_ttl(lease_ttl_ms)
+                                 .build()));
     auto a = RealClient::create(), b = RealClient::create(),
          reader = RealClient::create();
     std::vector<char> value(1 << 20);
@@ -703,13 +682,6 @@ TEST(StoreGatherLeaseTest, RenewsAllOwnersDuringDelayedSessionOpen) {
     ASSERT_EQ(reader->setup_real("127.0.0.3:0", P2PHANDSHAKE, 0, 8 << 20,
                                  "rdma", device, master.master_address()),
               0);
-    MasterClient discovery(generate_uuid());
-    ASSERT_EQ(discovery.Connect(master.master_address()), ErrorCode::OK);
-    DelayedGatherEndpoint delayed;
-    // Plans are ordered by owner: stall the second after the first is
-    // submitted.
-    ASSERT_TRUE(discovery.PublishGatherEndpoint(
-        std::max(first_owner, second_owner), delayed.endpoint, false));
     std::vector<char> out_a(256 * 264), out_b(out_a.size());
     ASSERT_EQ(reader->register_buffer(out_a.data(), out_a.size()), 0);
     ASSERT_EQ(reader->register_buffer(out_b.data(), out_b.size()), 0);
@@ -721,10 +693,14 @@ TEST(StoreGatherLeaseTest, RenewsAllOwnersDuringDelayedSessionOpen) {
             src[owner][0].push_back(i * 997);
             sizes[owner][0].push_back(264);
         }
-    auto results =
-        reader->get_into_ranges({out_a.data(), out_b.data()},
-                                {{"lease-a"}, {"lease-b"}}, dst, src, sizes);
-    ASSERT_TRUE(delayed.received);
+    std::vector<std::vector<std::vector<int64_t>>> results;
+    {
+        SessionOpenStall stall{std::chrono::milliseconds(lease_ttl_ms)};
+        results = reader->get_into_ranges({out_a.data(), out_b.data()},
+                                          {{"lease-a"}, {"lease-b"}}, dst, src,
+                                          sizes);
+        ASSERT_TRUE(stall.stalled.load(std::memory_order_acquire));
+    }
     for (size_t owner = 0; owner < 2; ++owner)
         for (size_t i = 0; i < 256; ++i) {
             EXPECT_EQ(results[owner][0][i], 264) << owner << ":" << i;

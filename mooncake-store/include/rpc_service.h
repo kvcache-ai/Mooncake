@@ -14,7 +14,6 @@
 #include "master_config.h"
 #include "kv_event/kv_event_publisher.h"
 #include "segment.h"
-#include "gather_read_directory.h"
 
 namespace mooncake {
 
@@ -22,7 +21,6 @@ namespace mooncake {
 class HttpMetadataServer;
 class WrappedMasterService {
    public:
-    store::GatherReadDirectory gather_directory;
     void SetBatchOpLogTerminalCallback(
         OrderedOpLogWriter::TerminalCallback callback);
     ErrorCode StartBatchOpLogPruningWorker(uint64_t chunk_batch_count,
@@ -327,6 +325,9 @@ class WrappedMasterService {
     WeightMetadataStore::Result<ListWeightRevisionsResponse>
     ListWeightRevisions(const ListWeightRevisionsRequest& request,
                         const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionMetadata> UpdateWeightPolicy(
+        const UpdateWeightPolicyRequest& request,
+        const std::string& tenant_id = "default");
     WeightMetadataStore::Result<WeightRevisionLease> AcquireWeightRevisionLease(
         const AcquireWeightRevisionLeaseRequest& request,
         const std::string& tenant_id = "default");
@@ -429,6 +430,14 @@ class WrappedMasterService {
     tl::expected<void, ErrorCode> MoveRevoke(const UUID& client_id,
                                              const std::string& key,
                                              const std::string& tenant_id);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchRevokeSharedKv(
+        const UUID& client_id, const std::vector<SharedKvObjectRef>& objects,
+        ReplicaType replica_type, const std::string& tenant_id);
+
+    tl::expected<void, ErrorCode> InvalidateSharedKv(
+        const std::string& key, const std::string& tenant_id,
+        uint64_t expected_allocation_id);
 
     tl::expected<void, ErrorCode> EvictDiskReplica(const UUID& client_id,
                                                    const std::string& key,

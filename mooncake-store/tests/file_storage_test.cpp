@@ -8,13 +8,19 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <sstream>
+#include <stdexcept>
 #include <unordered_set>
 #include <variant>
 #include <string>
@@ -32,6 +38,18 @@
 #include "utils/common.h"
 
 namespace mooncake {
+
+int64_t SerializedCounterValue(const std::string& name) {
+    std::istringstream metrics(
+        MasterMetricManager::instance().serialize_metrics());
+    std::string line;
+    while (std::getline(metrics, line)) {
+        if (line.starts_with(name + " ")) {
+            return std::stoll(line.substr(name.size() + 1));
+        }
+    }
+    return 0;
+}
 
 void SetEnv(const std::string& key, const std::string& value) {
     setenv(key.c_str(), value.c_str(), 1);
@@ -152,6 +170,101 @@ enum class ReclaimCase {
     kOffloadFails
 };
 
+// Sets (or unsets, for nullptr) one environment variable for a scope.
+class ScopedEnv {
+   public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        if (const char* old = std::getenv(name)) old_ = old;
+        if (value) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+    ~ScopedEnv() {
+        if (old_) {
+            setenv(name_.c_str(), old_->c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+   private:
+    std::string name_;
+    std::optional<std::string> old_;
+};
+
+// Captures stderr until Take(). gtest allows one capture at a time, so the
+// destructor ends the capture if the test leaves the scope before Take(),
+// e.g. because a constructor threw.
+class ScopedStderrCapture {
+   public:
+    ScopedStderrCapture() { ::testing::internal::CaptureStderr(); }
+    ~ScopedStderrCapture() {
+        if (!taken_) (void)::testing::internal::GetCapturedStderr();
+    }
+    std::string Take() {
+        taken_ = true;
+        return ::testing::internal::GetCapturedStderr();
+    }
+    ScopedStderrCapture(const ScopedStderrCapture&) = delete;
+    ScopedStderrCapture& operator=(const ScopedStderrCapture&) = delete;
+
+   private:
+    bool taken_ = false;
+};
+
+// The VMA containing an address, from /proc/self/smaps.
+struct VmaInfo {
+    bool mapped = false;
+    bool hugetlb = false;  // VmFlags "ht"
+    unsigned long kernel_page_kib = 0;
+};
+
+static VmaInfo FindVma(const void* addr) {
+    std::ifstream smaps("/proc/self/smaps");
+    const auto target = reinterpret_cast<uintptr_t>(addr);
+    VmaInfo vma;
+    for (std::string line; std::getline(smaps, line);) {
+        unsigned long start = 0, end = 0;
+        if (std::sscanf(line.c_str(), "%lx-%lx ", &start, &end) == 2) {
+            if (vma.mapped) break;
+            vma.mapped = start <= target && target < end;
+        } else if (vma.mapped && line.rfind("KernelPageSize:", 0) == 0) {
+            vma.kernel_page_kib = std::stoul(line.substr(15));
+        } else if (vma.mapped && line.rfind("VmFlags:", 0) == 0) {
+            vma.hugetlb = (line + " ").find(" ht ") != std::string::npos;
+        }
+    }
+    return vma;
+}
+
+// A HugeTLB pool counter for one page size; -1 if the kernel has no pool of
+// that size.
+static long HugepagePoolCount(size_t page_size, const char* counter) {
+    std::ifstream file("/sys/kernel/mm/hugepages/hugepages-" +
+                       std::to_string(page_size / 1024) + "kB/" + counter);
+    long count = -1;
+    if (file) file >> count;
+    return count;
+}
+
+// Pages of a HugeTLB pool that a new mapping can take: free pages not
+// already reserved by other mappings. -1 if there is no pool of that size.
+static long AvailableHugepages(size_t page_size) {
+    const long free_pages = HugepagePoolCount(page_size, "free_hugepages");
+    if (free_pages < 0) return -1;
+    return free_pages -
+           std::max(0L, HugepagePoolCount(page_size, "resv_hugepages"));
+}
+
+static bool GlibcMayUseHugetlb() {
+    const char* tunables = std::getenv("GLIBC_TUNABLES");
+    return tunables && std::strstr(tunables, "hugetlb");
+}
+
 class FileStorageTest : public ::testing::Test {
    protected:
     std::string data_path;
@@ -185,6 +298,157 @@ class FileStorageTest : public ::testing::Test {
         }
         std::atomic<bool> fail{false};
     };
+
+    // Holds every write until Release(), like a store worker still reading
+    // the sources of the bucket it writes.
+    class BlockingOffloadBackend : public BucketStorageBackend {
+       public:
+        using BucketStorageBackend::BucketStorageBackend;
+        tl::expected<int64_t, ErrorCode> BatchOffload(
+            const std::unordered_map<std::string, std::vector<Slice>>& batch,
+            std::function<ErrorCode(const std::vector<std::string>&,
+                                    std::vector<StorageObjectMetadata>&)>
+                complete,
+            EvictionHandler eviction = nullptr) override {
+            {
+                std::unique_lock lock(mutex_);
+                ++entered_;
+                cv_.notify_all();
+                cv_.wait(lock, [this] { return released_; });
+            }
+            return BucketStorageBackend::BatchOffload(
+                batch, std::move(complete), std::move(eviction));
+        }
+        bool WaitUntilEntered(std::chrono::milliseconds timeout) {
+            std::unique_lock lock(mutex_);
+            return cv_.wait_for(lock, timeout, [this] { return entered_ > 0; });
+        }
+        void Release() {
+            std::lock_guard lock(mutex_);
+            released_ = true;
+            cv_.notify_all();
+        }
+        int entered() {
+            std::lock_guard lock(mutex_);
+            return entered_;
+        }
+
+       private:
+        std::mutex mutex_;
+        std::condition_variable cv_;
+        int entered_ = 0;
+        bool released_ = false;
+    };
+
+    // A drain while an offload pass is writing its first of three buckets:
+    // the drain must not deregister the disk tier (which lets the master
+    // free the copies' sources) until the pass is over, and the pass must
+    // stop at that bucket and hand the other two back.
+    void RunDrainDuringOffloadPass() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const std::string local_rpc_addr =
+            "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created =
+            Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                           std::nullopt, master.master_address());
+        ASSERT_TRUE(created.has_value());
+        auto client = created.value();
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true).has_value());
+
+        // Each put queues an offload task for this store, holding its
+        // memory replica: Upsert is refused until the master releases it.
+        constexpr int kKeys = 3;
+        const std::string value(64, 'v');
+        void* buffer = allocator.allocate(value.size());
+        ASSERT_NE(buffer, nullptr);
+        std::memcpy(buffer, value.data(), value.size());
+        std::vector<Slice> slices{{buffer, value.size()}};
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        std::vector<std::string> keys;
+        for (int i = 0; i < kKeys; ++i) {
+            keys.push_back("drain_pass_key_" + std::to_string(i));
+            ASSERT_TRUE(client->Put(keys.back(), slices, replicate));
+        }
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/drain_pass";
+        config.local_buffer_size = 4 * 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage file_storage(config, client, local_rpc_addr);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 1;
+        auto backend =
+            std::make_shared<BlockingOffloadBackend>(config, bucket_config);
+        file_storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+        {
+            MutexLocker locker(&file_storage.offloading_mutex_);
+            file_storage.enable_offloading_ = true;
+        }
+
+        std::future<tl::expected<void, ErrorCode>> heartbeat;
+        std::future<tl::expected<void, ErrorCode>> drain;
+        // Let the pass go before the futures wait for it, even when an
+        // assertion below returns early.
+        struct ReleaseOnExit {
+            BlockingOffloadBackend& backend;
+            ~ReleaseOnExit() { backend.Release(); }
+        } release_on_exit{*backend};
+
+        heartbeat = std::async(std::launch::async,
+                               [&] { return file_storage.Heartbeat(); });
+        ASSERT_TRUE(backend->WaitUntilEntered(std::chrono::seconds(30)));
+        drain = std::async(std::launch::async, [&] {
+            return file_storage.DrainLocalDiskSegment(0);
+        });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!IsDraining(file_storage) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(IsDraining(file_storage));
+        // Latched but waiting for the pass: the disk tier is still there.
+        // (A drain that did not wait would be done well within this.)
+        EXPECT_EQ(std::future_status::timeout,
+                  drain.wait_for(std::chrono::milliseconds(200)));
+        std::vector<OffloadTaskItem> none;
+        EXPECT_TRUE(client->OffloadObjectHeartbeat(true, none).has_value());
+
+        backend->Release();
+        EXPECT_TRUE(heartbeat.get().has_value());
+        EXPECT_TRUE(drain.get().has_value());
+
+        // The pass wrote its bucket and NACKed the other two before the
+        // drain deregistered the disk tier, so no task is left holding a
+        // memory replica.
+        EXPECT_EQ(1, backend->entered());
+        for (const auto& key : keys) {
+            EXPECT_TRUE(client->Upsert(key, slices, replicate).has_value())
+                << key;
+        }
+        auto after = client->OffloadObjectHeartbeat(true, none);
+        ASSERT_FALSE(after.has_value());
+        EXPECT_EQ(ErrorCode::SEGMENT_NOT_FOUND, after.error());
+
+        allocator.deallocate(buffer, value.size());
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
 
     void RunReclaimScenario(ReclaimCase reclaim_case) {
         testing::InProcMaster master;
@@ -387,6 +651,68 @@ class FileStorageTest : public ::testing::Test {
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
 
+    // Offloading an object must not lease it: a leased object cannot be
+    // evicted, so with SSD offload on, DRAM fills with leased objects and
+    // puts fail.
+    void RunOffloadLeaseScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(60 * 1000)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        constexpr size_t kSize = 128;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = *created;
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+        const std::string key = "offload-lease-key";
+        auto* buffer = allocator.allocate(kSize);
+        ASSERT_NE(buffer, nullptr);
+        std::memset(buffer, 'o', kSize);
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        std::vector<Slice> slices{{buffer, kSize}};
+        ASSERT_TRUE(client->Put(key, slices, replicate));
+        allocator.deallocate(buffer, kSize);
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/offload_lease";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 1;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+
+        std::vector<OffloadTaskItem> tasks;
+        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, tasks));
+        ASSERT_EQ(1, tasks.size());
+        ASSERT_TRUE(storage.OffloadObjects(tasks));
+        ASSERT_TRUE(
+            backend->GetObjectDataSize(TenantId::Default().MakeScopedKey(key)));
+
+        // A non-forced remove is refused while the object holds a lease.
+        EXPECT_TRUE(client->Remove(key));
+
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
     void RunOrdinaryRemoveAllReclaimScenario(StorageBackendType backend_type) {
         testing::InProcMaster master;
         ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
@@ -457,6 +783,113 @@ class FileStorageTest : public ::testing::Test {
         EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
+
+    // An async offload-on-evict master queues the object's copy with a
+    // token, which the store reports the copy with; the store reads the
+    // source without a lease, as it reads every source, so the landing finds
+    // the lease run out and frees the memory.
+    void RunAsyncSourceScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_offload_on_evict(true)
+                                     .set_offload_on_evict_async(true)
+                                     .set_eviction_high_watermark_ratio(0.0)
+                                     .set_default_kv_lease_ttl(60'000)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        SourceLeaseFixture fixture(master);
+        ASSERT_TRUE(fixture.Put("async-source"));
+        // The master's eviction thread queues it (watermark 0).
+        std::vector<OffloadTaskItem> tasks;
+        for (int i = 0; i < 300 && tasks.empty(); ++i) {
+            ASSERT_TRUE(fixture.client->OffloadObjectHeartbeat(true, tasks));
+            if (tasks.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        ASSERT_EQ(1, tasks.size());
+        EXPECT_TRUE(tasks[0].token.has_value());
+
+        FileStorage storage(fixture.StorageConfig(data_path, "async"),
+                            fixture.client, fixture.endpoint);
+        ASSERT_TRUE(storage.storage_backend_->Init());
+        ASSERT_TRUE(storage.OffloadObjects(tasks));
+        // Freed as the copy landed.
+        EXPECT_EQ(fixture.Media("async-source"),
+                  (std::pair<size_t, size_t>{0, 1}));
+    }
+
+    // A client with a 16 MiB segment and a local disk on `master`.
+    struct SourceLeaseFixture {
+        static constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+
+        explicit SourceLeaseFixture(testing::InProcMaster& master)
+            : segment(allocate_buffer_allocator_memory(kSegmentSize),
+                      &std::free),
+              allocator(kSegmentSize),
+              endpoint("127.0.0.1:" + std::to_string(getFreeTcpPort())) {
+            auto created =
+                Client::Create(endpoint, master.metadata_url(), "tcp",
+                               std::nullopt, master.master_address());
+            EXPECT_TRUE(created);
+            client = *created;
+            EXPECT_TRUE(
+                client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+            EXPECT_TRUE(client->RegisterLocalMemory(
+                allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+            EXPECT_TRUE(client->MountLocalDiskSegment(true));
+        }
+
+        ~SourceLeaseFixture() {
+            EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+            EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+        }
+
+        bool Put(const std::string& key) {
+            auto* buffer = allocator.allocate(128);
+            if (buffer == nullptr) {
+                return false;
+            }
+            std::memset(buffer, 's', 128);
+            ReplicateConfig replicate;
+            replicate.replica_num = 1;
+            std::vector<Slice> slices{{buffer, 128}};
+            const bool put = client->Put(key, slices, replicate).has_value();
+            allocator.deallocate(buffer, 128);
+            return put;
+        }
+
+        FileStorageConfig StorageConfig(const std::string& root,
+                                        const std::string& name) const {
+            FileStorageConfig config = FileStorageConfig::FromEnvironment();
+            config.storage_filepath = root + "/source_lease_" + name;
+            config.local_buffer_size = 1024 * 1024;
+            config.storage_backend_type = StorageBackendType::kFilePerKey;
+            fs::create_directories(config.storage_filepath);
+            return config;
+        }
+
+        // (memory, local disk) replicas of `key`, read without a lease.
+        std::pair<size_t, size_t> Media(const std::string& key) {
+            auto queried = client->BatchQueryReadOnly({key});
+            EXPECT_EQ(1, queried.size());
+            if (queried.empty() || !queried[0]) {
+                return {0, 0};
+            }
+            std::pair<size_t, size_t> media{0, 0};
+            for (const auto& replica : queried[0]->replicas) {
+                media.first += replica.is_memory_replica();
+                media.second += replica.is_local_disk_replica();
+            }
+            return media;
+        }
+
+        std::unique_ptr<void, decltype(&std::free)> segment;
+        SimpleAllocator allocator;
+        std::string endpoint;
+        std::shared_ptr<Client> client;
+    };
 
     void RunManagedRemoveAllScenario(bool file_per_key = false,
                                      bool protected_prefix = false) {
@@ -753,6 +1186,7 @@ class FileStorageTest : public ::testing::Test {
         BucketBackendConfig bucket_config;
         bucket_config.bucket_keys_limit = 2;
         bucket_config.flush_partial_buckets = false;
+        bucket_config.eviction_policy = BucketEvictionPolicy::NONE;
         std::shared_ptr<BucketStorageBackend> backend;
         if (capacity_limit) {
             backend =
@@ -936,6 +1370,7 @@ class FileStorageTest : public ::testing::Test {
         UnsetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR");
         UnsetEnv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH");
         UnsetEnv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES");
+        UnsetEnv("MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE");
         UnsetEnv("MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES");
         UnsetEnv("MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT");
         UnsetEnv("MOONCAKE_SCANMETA_ITERATOR_KEYS_LIMIT");
@@ -1213,6 +1648,10 @@ class FileStorageTest : public ::testing::Test {
         return fileStorage.draining_.load();
     }
 
+    static void* StagingBufferBase(FileStorage& fileStorage) {
+        return fileStorage.client_buffer_allocator_->getBase();
+    }
+
     static void InjectDiskError(FileStorage& fileStorage, int err,
                                 const char* op) {
         fileStorage.OnDiskError(err, op);
@@ -1241,16 +1680,37 @@ class FileStorageTest : public ::testing::Test {
 
     // Reads values of several sizes back from the offset allocator backend
     // through FileStorage, whole and in windows, into the staging buffers
-    // FileStorage allocates for them.
-    void RunOffsetBackendLocalReadScenario(bool use_uring) {
+    // FileStorage allocates for them. With a client, FileStorage::Init()
+    // first registers the staging buffer with it and mounts the local disk
+    // segment, as client setup does. staging_vma, if given, receives the
+    // staging buffer's VMA.
+    void RunOffsetBackendLocalReadScenario(
+        bool use_uring, const std::shared_ptr<Client>& client = nullptr,
+        const std::string& local_rpc_addr = "localhost:9003",
+        int64_t local_buffer_size = 128 * 1024 * 1024,
+        VmaInfo* staging_vma = nullptr) {
         auto config = FileStorageConfig::FromEnvironment();
         config.storage_backend_type = StorageBackendType::kOffsetAllocator;
         config.storage_filepath = data_path;
         config.total_size_limit = 64 * 1024 * 1024;
-        config.local_buffer_size = 128 * 1024 * 1024;
+        config.local_buffer_size = local_buffer_size;
         config.use_uring = use_uring;
-        FileStorage fileStorage(config, nullptr, "localhost:9003");
-        ASSERT_TRUE(InitStorageBackend(fileStorage));
+        FileStorage fileStorage(config, client, local_rpc_addr);
+        if (client) {
+            auto init = fileStorage.Init();
+            ASSERT_TRUE(init) << init.error();
+        } else {
+            ASSERT_TRUE(InitStorageBackend(fileStorage));
+        }
+        const auto staging_begin =
+            reinterpret_cast<uintptr_t>(StagingBufferBase(fileStorage));
+        const auto staging_end = staging_begin + local_buffer_size;
+        auto in_staging = [&](uintptr_t pointer, size_t size) {
+            return staging_begin <= pointer && pointer + size <= staging_end;
+        };
+        if (staging_vma) {
+            *staging_vma = FindVma(StagingBufferBase(fileStorage));
+        }
 
         // 200 bytes is about what BatchOffloadUtil writes per key, 56960 is
         // the KV page size reported in issue #5272 and 131072 the default of
@@ -1294,6 +1754,8 @@ class FileStorageTest : public ::testing::Test {
             ASSERT_TRUE(result) << result.error();
             ASSERT_EQ(result->pointers.size(), keys.size());
             for (size_t i = 0; i < keys.size(); ++i) {
+                EXPECT_TRUE(in_staging(result->pointers[i], values[i].size()))
+                    << "pass " << pass << " key " << keys[i];
                 EXPECT_EQ(std::memcmp(reinterpret_cast<const char*>(
                                           result->pointers[i]),
                                       values[i].data(), values[i].size()),
@@ -1314,6 +1776,9 @@ class FileStorageTest : public ::testing::Test {
         ASSERT_TRUE(ranges) << ranges.error();
         ASSERT_EQ(ranges->pointers.size(), keys.size());
         for (size_t i = 0; i < keys.size(); ++i) {
+            EXPECT_TRUE(in_staging(ranges->pointers[i],
+                                   static_cast<size_t>(lengths[i])))
+                << "range of key " << keys[i];
             EXPECT_EQ(
                 std::memcmp(reinterpret_cast<const char*>(ranges->pointers[i]),
                             values[i].data() + offsets[i],
@@ -1657,6 +2122,14 @@ class FileStorageTest : public ::testing::Test {
 
         // Put the same key again: the dangling replica must be evicted and the
         // Put must really store new data.
+        const auto valid_get_before_put =
+            SerializedCounterValue("valid_get_nums_");
+        const auto total_get_before_put =
+            SerializedCounterValue("total_get_nums_");
+        const auto mem_hit_before_put =
+            SerializedCounterValue("mem_cache_hit_nums_");
+        const auto file_hit_before_put =
+            SerializedCounterValue("file_cache_hit_nums_");
         void* buf = allocator.allocate(512);
         ASSERT_NE(buf, nullptr);
         std::string updated(512, 'y');
@@ -1668,6 +2141,14 @@ class FileStorageTest : public ::testing::Test {
         ASSERT_TRUE(put.has_value())
             << "Put over a dangling replica failed: " << toString(put.error());
         allocator.deallocate(buf, 512);
+        EXPECT_EQ(SerializedCounterValue("valid_get_nums_"),
+                  valid_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("total_get_nums_"),
+                  total_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("mem_cache_hit_nums_"),
+                  mem_hit_before_put);
+        EXPECT_EQ(SerializedCounterValue("file_cache_hit_nums_"),
+                  file_hit_before_put);
 
         // The new data is readable through the normal Get path.
         void* read_buf = allocator.allocate(512);
@@ -1684,8 +2165,7 @@ class FileStorageTest : public ::testing::Test {
         std::free(seg_ptr);
     }
     void RunBatchPutHealWipeScenario(const std::string& data_path,
-                                     bool with_key_metadata = false,
-                                     bool with_affinity_only = false) {
+                                     const ReplicateConfig& cfg = {}) {
         std::filesystem::path master_root =
             std::filesystem::path(data_path) / "heal_master_batch";
         std::filesystem::create_directories(master_root);
@@ -1779,21 +2259,14 @@ class FileStorageTest : public ::testing::Test {
             buffers.push_back(buf);
             batched_slices.push_back({Slice{buf, 512}});
         }
-        ReplicateConfig cfg;
-        cfg.replica_num = 1;
-        if (with_affinity_only) {
-            cfg.residency_affinity_ids =
-                std::vector<std::string>{"fresh-unit", "unit-a", "unit-b"};
-        }
-        if (with_key_metadata) {
-            cfg.session_ids =
-                std::vector<std::string>{"fresh", "wiped-a", "wiped-b"};
-            cfg.group_ids =
-                std::vector<std::string>{"fresh-group", "a-group", "b-group"};
-            cfg.per_key_preferred_hca_names =
-                std::vector<std::vector<std::string>>{
-                    {"mlx5_0"}, {}, {"mlx5_1"}};
-        }
+        const auto valid_get_before_put =
+            SerializedCounterValue("valid_get_nums_");
+        const auto total_get_before_put =
+            SerializedCounterValue("total_get_nums_");
+        const auto mem_hit_before_put =
+            SerializedCounterValue("mem_cache_hit_nums_");
+        const auto file_hit_before_put =
+            SerializedCounterValue("file_cache_hit_nums_");
         auto results = client.value()->BatchPut(keys, batched_slices, cfg);
         ASSERT_EQ(results.size(), keys.size());
         for (size_t i = 0; i < results.size(); ++i) {
@@ -1801,6 +2274,14 @@ class FileStorageTest : public ::testing::Test {
                 << "BatchPut over a dangling replica failed for " << keys[i]
                 << ": " << toString(results[i].error());
         }
+        EXPECT_EQ(SerializedCounterValue("valid_get_nums_"),
+                  valid_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("total_get_nums_"),
+                  total_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("mem_cache_hit_nums_"),
+                  mem_hit_before_put);
+        EXPECT_EQ(SerializedCounterValue("file_cache_hit_nums_"),
+                  file_hit_before_put);
 
         // Every key, healed or fresh, reads the new data back.
         for (const auto& key : keys) {
@@ -1848,6 +2329,16 @@ TEST_F(FileStorageTest, SkippedOffloadWriteFailureReleasesAllSourceTasks) {
     RunSkippedOffloadScenario(1, true);
 }
 
+TEST_F(FileStorageTest, OffloadDoesNotLeaseTheObject) {
+    RunOffloadLeaseScenario();
+}
+
+// A copy an async offload-on-evict master queued carries a token, which
+// comes back with its landing; the landing frees the memory at once.
+TEST_F(FileStorageTest, AnAsyncCopyCarriesItsTokenAndLandsFreed) {
+    RunAsyncSourceScenario();
+}
+
 TEST_F(FileStorageTest, IsEnableOffloading) {
     std::unordered_map<std::string, std::string> all_object;
     std::vector<std::string> keys;
@@ -1884,6 +2375,244 @@ TEST_F(FileStorageTest, IsEnableOffloading) {
         FileStorageIsEnableOffloading(fileStorage3);
     ASSERT_TRUE(enable_offloading_result3 &&
                 !enable_offloading_result3.value());
+}
+
+// Without MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE (unset, off, or invalid), the
+// staging buffer keeps its base-page allocation, even when
+// MC_STORE_USE_HUGEPAGE puts the rest of the store on HugeTLB pages.
+TEST_F(FileStorageTest, StagingBufferKeepsBasePagesByDefault) {
+    if (GlibcMayUseHugetlb()) {
+        GTEST_SKIP() << "glibc may back malloc'd memory with hugepages";
+    }
+    ScopedEnv page_size("MC_STORE_HUGEPAGE_SIZE", "2MB");
+    for (const char* store : {static_cast<const char*>(nullptr), "1"}) {
+        ScopedEnv store_hugepage("MC_STORE_USE_HUGEPAGE", store);
+        for (const char* staging :
+             {static_cast<const char*>(nullptr), "0", "off", "not-a-bool"}) {
+            ScopedEnv staging_hugepage("MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE",
+                                       staging);
+            auto config = FileStorageConfig::FromEnvironment();
+            config.storage_filepath = data_path;
+            config.local_buffer_size = 4 * 1024 * 1024;
+            FileStorage storage(config, nullptr, "localhost:9003");
+            const VmaInfo vma = FindVma(StagingBufferBase(storage));
+            EXPECT_TRUE(vma.mapped);
+            EXPECT_FALSE(vma.hugetlb)
+                << "MC_STORE_USE_HUGEPAGE=" << (store ? store : "<unset>")
+                << " MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE="
+                << (staging ? staging : "<unset>");
+        }
+    }
+}
+
+// With the opt-in, the whole staging buffer, rounded up to whole hugepages,
+// is one HugeTLB mapping of MC_STORE_HUGEPAGE_SIZE pages, and a size that is
+// not a multiple of the page size is logged with the bytes it wastes. The
+// pages go back to the pool when FileStorage is destroyed.
+TEST_F(FileStorageTest, StagingBufferUsesHugetlbWhenRequested) {
+    constexpr size_t kPageSize = SZ_2MB;
+    constexpr long kPages = 4;
+    const long available = AvailableHugepages(kPageSize);
+    if (available < kPages) {
+        GTEST_SKIP() << "Needs " << kPages << " free 2MB hugepages, have "
+                     << available
+                     << " (/sys/kernel/mm/hugepages/hugepages-2048kB)";
+    }
+    ScopedEnv arena("MC_MMAP_ARENA_POOL_SIZE", nullptr);
+    ScopedEnv store_hugepage("MC_STORE_USE_HUGEPAGE", "1");
+    ScopedEnv page_size("MC_STORE_HUGEPAGE_SIZE", "2MB");
+    ScopedEnv staging_hugepage("MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE", "true");
+    auto config = FileStorageConfig::FromEnvironment();
+    ASSERT_TRUE(config.staging_use_hugepage);
+    config.storage_filepath = data_path;
+    config.local_buffer_size = (kPages - 1) * kPageSize + 4096;
+    const size_t usable = config.local_buffer_size;
+    const size_t mapped = kPages * kPageSize;
+    const long free_before = HugepagePoolCount(kPageSize, "free_hugepages");
+
+    unsigned char* base = nullptr;
+    {
+        ScopedStderrCapture capture;
+        FileStorage storage(config, nullptr, "localhost:9003");
+        const std::string logs = capture.Take();
+        base = static_cast<unsigned char*>(StagingBufferBase(storage));
+        ASSERT_NE(base, nullptr);
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(base) % kPageSize, 0u);
+        for (const unsigned char* addr : {base, base + mapped - 1}) {
+            const VmaInfo vma = FindVma(addr);
+            EXPECT_TRUE(vma.hugetlb) << static_cast<const void*>(addr);
+            EXPECT_EQ(vma.kernel_page_kib, kPageSize / 1024);
+        }
+        EXPECT_EQ(HugepagePoolCount(kPageSize, "free_hugepages"),
+                  free_before - kPages);
+        std::memset(base, 0x5a, usable);
+        EXPECT_NE(logs.find(std::to_string(mapped) +
+                            " bytes mapped in 4 HugeTLB pages of 2048 kB"),
+                  std::string::npos)
+            << logs;
+        EXPECT_NE(logs.find("maps " + std::to_string(mapped) + " bytes, " +
+                            std::to_string(usable) + " of them usable and " +
+                            std::to_string(mapped - usable) + " wasted"),
+                  std::string::npos)
+            << logs;
+    }
+    EXPECT_FALSE(FindVma(base).hugetlb);
+    EXPECT_EQ(HugepagePoolCount(kPageSize, "free_hugepages"), free_before);
+}
+
+// With a client, FileStorage::Init() registers the HugeTLB staging buffer
+// (remote-accessible, as in client setup), and values read back from disk
+// land in it.
+TEST_F(FileStorageTest, StagingHugepageRegistersAndServesDiskReads) {
+    constexpr size_t kPageSize = SZ_2MB;
+    constexpr long kPages = 4;
+    const long available = AvailableHugepages(kPageSize);
+    if (available < kPages) {
+        GTEST_SKIP() << "Needs " << kPages << " free 2MB hugepages, have "
+                     << available
+                     << " (/sys/kernel/mm/hugepages/hugepages-2048kB)";
+    }
+    ScopedEnv arena("MC_MMAP_ARENA_POOL_SIZE", nullptr);
+    ScopedEnv store_hugepage("MC_STORE_USE_HUGEPAGE", "1");
+    ScopedEnv page_size("MC_STORE_HUGEPAGE_SIZE", "2MB");
+    ScopedEnv staging_hugepage("MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE", "1");
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_default_kv_lease_ttl(0)
+                                 .set_root_fs_dir("")
+                                 .build()));
+    const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client);
+
+    VmaInfo staging;
+    RunOffsetBackendLocalReadScenario(/*use_uring=*/false, *client, endpoint,
+                                      kPages * kPageSize, &staging);
+    EXPECT_TRUE(staging.hugetlb);
+    EXPECT_EQ(staging.kernel_page_kib, kPageSize / 1024);
+}
+
+// With the mmap arena enabled, the HugeTLB staging buffer is taken from the
+// arena pool, which MC_STORE_USE_HUGEPAGE maps from HugeTLB pages too. The
+// arena is set up once per process, so this runs in a new process.
+TEST_F(FileStorageTest, StagingHugepageComesFromMmapArena) {
+    constexpr size_t kPageSize = SZ_2MB;
+    constexpr long kPages = 4;
+    const long available = AvailableHugepages(kPageSize);
+    if (available < kPages) {
+        GTEST_SKIP() << "Needs " << kPages << " free 2MB hugepages, have "
+                     << available
+                     << " (/sys/kernel/mm/hugepages/hugepages-2048kB)";
+    }
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ScopedEnv disable_arena("MC_DISABLE_MMAP_ARENA", nullptr);
+    ScopedEnv arena("MC_MMAP_ARENA_POOL_SIZE", "8MB");
+    ScopedEnv store_hugepage("MC_STORE_USE_HUGEPAGE", "1");
+    ScopedEnv page_size("MC_STORE_HUGEPAGE_SIZE", "2MB");
+    ScopedEnv staging_hugepage("MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE", "1");
+    EXPECT_EXIT(
+        {
+            auto config = FileStorageConfig::FromEnvironment();
+            config.storage_filepath = data_path;
+            config.local_buffer_size = 2 * kPageSize;
+            FileStorage storage(config, nullptr, "localhost:9003");
+            const void* base = StagingBufferBase(storage);
+            const VmaInfo vma = FindVma(base);
+            std::fprintf(stderr, "staging arena=%d hugetlb=%d page_kib=%lu\n",
+                         is_mmap_arena_allocation(base) ? 1 : 0,
+                         vma.hugetlb ? 1 : 0, vma.kernel_page_kib);
+            std::fflush(stderr);
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0),
+        "staging arena=1 hugetlb=1 page_kib=2048");
+}
+
+// A HugeTLB request the pool cannot satisfy fails construction with an error
+// naming the page size and count; it does not fall back to base pages.
+TEST_F(FileStorageTest, StagingHugepageShortageFailsConstruction) {
+    constexpr size_t kPageSize = SZ_2MB;
+    const long available = AvailableHugepages(kPageSize);
+    if (available < 0 ||
+        HugepagePoolCount(kPageSize, "nr_overcommit_hugepages") != 0) {
+        GTEST_SKIP() << "No fixed-size 2MB HugeTLB pool on this host";
+    }
+    ScopedEnv arena("MC_MMAP_ARENA_POOL_SIZE", nullptr);
+    ScopedEnv store_hugepage("MC_STORE_USE_HUGEPAGE", "1");
+    ScopedEnv page_size("MC_STORE_HUGEPAGE_SIZE", "2MB");
+    ScopedEnv staging_hugepage("MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE", "1");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = (available + 1) * kPageSize;
+
+    try {
+        FileStorage storage(config, nullptr, "localhost:9003");
+        FAIL() << "FileStorage started without its HugeTLB staging buffer";
+    } catch (const std::runtime_error& e) {
+        const std::string message = e.what();
+        EXPECT_NE(message.find("MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE"),
+                  std::string::npos)
+            << message;
+        EXPECT_NE(message.find("needs " + std::to_string(available + 1) +
+                               " free pages in "
+                               "/sys/kernel/mm/hugepages/hugepages-2048kB"),
+                  std::string::npos)
+            << message;
+    }
+}
+
+// A non-positive staging size is reported as such, not as a hugepage
+// shortage.
+TEST_F(FileStorageTest, StagingHugepageRejectsNonPositiveSize) {
+    ScopedEnv store_hugepage("MC_STORE_USE_HUGEPAGE", "1");
+    ScopedEnv page_size("MC_STORE_HUGEPAGE_SIZE", "2MB");
+    ScopedEnv staging_hugepage("MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE", "1");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    for (const int64_t size : {int64_t{0}, int64_t{-1}}) {
+        config.local_buffer_size = size;
+        try {
+            FileStorage storage(config, nullptr, "localhost:9003");
+            ADD_FAILURE() << "FileStorage started with local_buffer_size="
+                          << size;
+        } catch (const std::invalid_argument& e) {
+            const std::string message = e.what();
+            EXPECT_NE(message.find("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=" +
+                                   std::to_string(size)),
+                      std::string::npos)
+                << message;
+            EXPECT_EQ(message.find("free pages"), std::string::npos) << message;
+        }
+    }
+}
+
+// The opt-in reuses the MC_STORE_USE_HUGEPAGE configuration; without it the
+// staging buffer keeps base pages and a warning says why.
+TEST_F(FileStorageTest, StagingHugepageNeedsStoreHugepage) {
+    if (GlibcMayUseHugetlb()) {
+        GTEST_SKIP() << "glibc may back malloc'd memory with hugepages";
+    }
+    ScopedEnv store_hugepage("MC_STORE_USE_HUGEPAGE", nullptr);
+    ScopedEnv staging_hugepage("MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE", "1");
+    auto config = FileStorageConfig::FromEnvironment();
+    ASSERT_TRUE(config.staging_use_hugepage);
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 4 * 1024 * 1024;
+
+    VmaInfo vma;
+    std::string logs;
+    {
+        ScopedStderrCapture capture;
+        FileStorage storage(config, nullptr, "localhost:9003");
+        logs = capture.Take();
+        vma = FindVma(StagingBufferBase(storage));
+    }
+    EXPECT_TRUE(vma.mapped);
+    EXPECT_FALSE(vma.hugetlb);
+    EXPECT_NE(logs.find("MC_STORE_USE_HUGEPAGE is not set"), std::string::npos)
+        << logs;
 }
 
 #ifdef USE_URING
@@ -2605,6 +3334,10 @@ TEST_F(FileStorageTest, DrainSurvivesParkedHeartbeatTick) {
     EXPECT_EQ(ErrorCode::SEGMENT_NOT_FOUND, heartbeat_rpc.error());
 }
 
+TEST_F(FileStorageTest, DrainWaitsForOffloadPassInProgress) {
+    RunDrainDuringOffloadPass();
+}
+
 TEST_F(FileStorageTest, NotifyEvictedDiskReplicasUsesTenantScopedKeys) {
     std::filesystem::path master_root =
         std::filesystem::path(data_path) / "tenant_notify_master";
@@ -2899,12 +3632,31 @@ TEST_F(FileStorageTest,
 
 TEST_F(FileStorageTest,
        SessionAndHcaBatchPutAfterPhysicalWipeHealsDanglingLocalDiskReplica) {
-    RunBatchPutHealWipeScenario(data_path, true);
+    ReplicateConfig config;
+    config.session_ids =
+        std::vector<std::string>{"fresh", "wiped-a", "wiped-b"};
+    config.group_ids =
+        std::vector<std::string>{"fresh-group", "a-group", "b-group"};
+    config.per_key_preferred_hca_names =
+        std::vector<std::vector<std::string>>{{"mlx5_0"}, {}, {"mlx5_1"}};
+    RunBatchPutHealWipeScenario(data_path, config);
 }
 
 TEST_F(FileStorageTest,
        AffinityOnlyBatchPutAfterPhysicalWipeHealsDanglingLocalDiskReplica) {
-    RunBatchPutHealWipeScenario(data_path, false, true);
+    ReplicateConfig config;
+    config.residency_affinity_ids =
+        std::vector<std::string>{"fresh-unit", "unit-a", "unit-b"};
+    RunBatchPutHealWipeScenario(data_path, config);
+}
+
+TEST_F(FileStorageTest,
+       KindOnlyBatchPutAfterPhysicalWipeHealsDanglingLocalDiskReplica) {
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::KVCACHE;
+    config.kv_cache_kinds = std::vector<KVCacheKind>{
+        KVCacheKind::FULL, KVCacheKind::SWA, KVCacheKind::MAMBA};
+    RunBatchPutHealWipeScenario(data_path, config);
 }
 
 TEST_F(FileStorageTest, ClassifyDiskErrno) {
