@@ -1,6 +1,7 @@
 #include "weight_store_backend.h"
 
 #include <algorithm>
+#include <shared_mutex>
 
 #include "master_service.h"
 
@@ -12,6 +13,8 @@ bool MasterStoreBackend::CanPublishWeightMutations() const {
 
 PromotionQueueResult MasterStoreBackend::PromoteWeightObject(
     const TenantId& tenant_id, const std::string& key) {
+    std::shared_lock<std::shared_mutex> shared_lock(
+        master_.master_state_mutex_);
     // An explicit HOT operation bypasses promotion-on-hit and frequency gates.
     // Watermark, replica, and in-flight checks still apply.
     return master_.TryPushPromotionQueue(
@@ -77,7 +80,15 @@ MasterStoreBackend::SnapshotWeightGroup(
     const WeightRevisionIdentity& identity,
     const std::string& payload_group_id) const {
     const TenantId tenant_id(identity.tenant_id);
-    auto member_keys = master_.GetGroupMemberKeys(tenant_id, payload_group_id);
+    std::shared_lock<std::shared_mutex> shared_lock(
+        master_.master_state_mutex_);
+    // Read namespaces directly instead of MasterService::GetGroupMemberKeys to
+    // avoid re-entering non-reentrant std::shared_mutex.
+    const metadata::Namespace* ns = master_.namespaces_.Lookup(tenant_id);
+    if (ns == nullptr) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    auto member_keys = ns->objects.GroupMembers(payload_group_id);
     if (member_keys.empty()) {
         return tl::make_unexpected(WeightManagementError::NOT_FOUND);
     }

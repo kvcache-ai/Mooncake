@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1156,6 +1157,29 @@ TEST_F(MasterAdminServerWithServiceTest, QueryKeyReturnsDataForExistingKey) {
     auto resp = HttpGet("/query_key?key=" + std::string(kDefaultKey));
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_NE(resp.body.find("\"buffer_address_\""), std::string::npos);
+}
+
+TEST_F(MasterAdminServerWithServiceTest, QueryKeyDoesNotIncrementReadMetrics) {
+    auto read_counter = [](const std::string& name) -> int64_t {
+        std::istringstream metrics(
+            MasterMetricManager::instance().serialize_metrics());
+        std::string line;
+        while (std::getline(metrics, line)) {
+            if (line.starts_with(name + " ")) {
+                return std::stoll(line.substr(name.size() + 1));
+            }
+        }
+        ADD_FAILURE() << "Missing metric: " << name;
+        return -1;
+    };
+    const int64_t total_before = read_counter("total_get_nums_");
+    const int64_t valid_before = read_counter("valid_get_nums_");
+
+    auto resp = HttpGet("/query_key?key=" + std::string(kDefaultKey));
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_NE(resp.body.find("\"buffer_address_\""), std::string::npos);
+    EXPECT_EQ(read_counter("total_get_nums_"), total_before);
+    EXPECT_EQ(read_counter("valid_get_nums_"), valid_before);
 }
 
 TEST_F(MasterAdminServerWithServiceTest, QueryKeyReturns404ForNonexistentKey) {

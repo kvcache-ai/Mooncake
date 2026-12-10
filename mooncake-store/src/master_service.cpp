@@ -1997,6 +1997,7 @@ MasterService::UpdateWeightPolicy(const UpdateWeightPolicyRequest& request) {
 }
 std::vector<std::string> MasterService::GetGroupMemberKeys(
     const TenantId& tenant_id, const std::string& group_id) const {
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
     if (ns == nullptr) {
         return {};
@@ -2089,16 +2090,19 @@ void MasterService::EvictManagedWeightMembersToCold(
                                        revision.metadata_generation, now_ms)) {
         return;
     }
-    const TenantId tenant_id(revision.identity.tenant_id);
-    metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
-    if (ns == nullptr || member_keys.empty()) {
+    if (member_keys.empty()) {
         return;
     }
+    const TenantId tenant_id(revision.identity.tenant_id);
     const std::unordered_set<std::string> selected_members(member_keys.begin(),
                                                            member_keys.end());
     // Not const: ObjectMetadata::IsLeaseExpired takes it by reference.
     auto now = std::chrono::system_clock::now();
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
+    if (ns == nullptr) {
+        return;
+    }
     // Memory eviction's own reclaimer, without the offload: a member goes cold
     // only when it holds a readable cold replica already.
     eviction::Reclaimer& reclaimer =
@@ -3137,6 +3141,9 @@ void MasterService::WeightReconciliationThreadFunc() {
         }
         if (!weight_reconciliation_running_) {
             break;
+        }
+        if (!AdmitsBusinessWorkers()) {
+            continue;
         }
         const auto now_ms = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -8458,7 +8465,7 @@ void MasterService::RunDfsEviction() {
 }
 
 void MasterService::RefreshKvcsDfsUsage() {
-    if (!dfs_kvcs_capacity_provider_) return;
+    if (!AdmitsBusinessWorkers() || !dfs_kvcs_capacity_provider_) return;
 
     auto capacity = dfs_kvcs_capacity_provider_->GetCapacity();
     if (capacity) {
@@ -8506,6 +8513,7 @@ void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
     eviction::Report report;
     {
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        if (!AdmitsBusinessWorkers()) return;
         report = kvcs_dfs_eviction_->evictor.Run(
             TenantId::Default(),
             eviction::ByteGoal{.target_bytes = target_bytes});
