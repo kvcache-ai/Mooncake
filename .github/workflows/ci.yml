@@ -1018,7 +1018,6 @@ jobs:
       MOONCAKE_CLASSIC_SHIM_LIB_PATH: ${{ github.workspace }}/build/store-rs-ci/mooncake-store-rs/native-shims/libmooncake_classic_shim.so
       MOONCAKE_TENT_SHIM_LIB_PATH: ${{ github.workspace }}/build/store-rs-ci/mooncake-store-rs/native-shims/libmooncake_tent_shim.so
       MOONCAKE_PYTHON_BIN: python3
-      MC_STORE_RS_CHECK_CENTRALIZED_FACADE: "false"
 
     steps:
     - uses: actions/checkout@v4

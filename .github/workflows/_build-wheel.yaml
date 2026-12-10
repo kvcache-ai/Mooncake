@@ -31,7 +31,7 @@ on:
         # unless a process opts in via MC_USE_TENT=1 (classic engine is the
         # default facade path), so callers can enable this purely to ship the
         # capability. Currently opted in by the PR CI cuda13 build and the
-        # nightly cuda13 x86 wheel that feed T-One; release callers stay
+        # nightly cuda13 x86 wheels. Release callers stay
         # false until TENT is validated on arm64.
         type: boolean
         default: false
@@ -322,6 +322,7 @@ jobs:
             fi
           fi
 
+          # The centralized Store is built in every wheel profile.
           "$smoke_venv/bin/mooncake_master" --version
 
           if [ "${{ inputs.use-store-rs }}" = "true" ]; then
@@ -344,6 +345,32 @@ jobs:
           PY
             for command in mooncake-store-rs-client mooncake-store-rs-admin mooncake-store-rs-bench; do
               test -x "$smoke_venv/bin/$command"
+            done
+          fi
+
+          if [ "${{ inputs.use-store-p2p }}" = "true" ]; then
+            MOONCAKE_STORE_BACKEND=p2p "$smoke_venv/bin/python" -I - <<'PY'
+          from importlib.machinery import ExtensionFileLoader
+          from pathlib import Path
+          import sysconfig
+
+          import mooncake._store_p2p as native
+          import mooncake.store as store
+          from mooncake.store.p2p.store import MooncakeDistributedStore
+
+          assert store._BACKEND == "p2p", store._BACKEND
+          assert store.MooncakeDistributedStore is MooncakeDistributedStore
+          assert issubclass(MooncakeDistributedStore, native.MooncakeDistributedStore)
+          package_dir = Path(sysconfig.get_path("platlib")).resolve() / "mooncake"
+          native_path = Path(native.__file__).resolve(strict=True)
+          assert native_path.parent == package_dir, (native_path, package_dir)
+          assert isinstance(native.__loader__, ExtensionFileLoader), native_path
+          PY
+            for command in mooncake_p2p_master mooncake_p2p_client; do
+              if [ ! -x "$smoke_venv/bin/$command" ]; then
+                echo "::error::Missing executable: $smoke_venv/bin/$command"
+                exit 1
+              fi
             done
           fi
 

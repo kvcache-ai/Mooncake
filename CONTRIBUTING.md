@@ -204,11 +204,11 @@ the Rust workspace and installing the `python` CMake component to a prefix:
 scripts/ci/run_store_rs_smoke.sh
 ```
 
-It runs Store-RS library and binary unit tests, checks both installed Python
-backends and all three commands, then validates dummy and routed TCP/classic-TE
-read/write paths against the installed package. See the [Store-RS validation
-guide](docs/source/deployment/store-rs/testing.md) for its required paths and
-the scenario-specific commands for heavier coverage.
+It runs Store-RS library and binary unit tests, checks the installed Store-RS
+Python facade and all three Store-RS commands, then validates dummy and routed
+TCP/classic-TE read/write paths against the installed package. See the
+[Store-RS validation guide](docs/source/deployment/store-rs/testing.md) for its
+required paths and the scenario-specific commands for heavier coverage.
 
 ## Code Quality
 

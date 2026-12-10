@@ -9,22 +9,7 @@ CLASSIC_SHIM=${MOONCAKE_CLASSIC_SHIM_LIB_PATH:?MOONCAKE_CLASSIC_SHIM_LIB_PATH mu
 TENT_SHIM=${MOONCAKE_TENT_SHIM_LIB_PATH:?MOONCAKE_TENT_SHIM_LIB_PATH must name the CMake-built TENT shim}
 BUILD_PYTHON_BIN=${MOONCAKE_PYTHON_BIN:-python3}
 TRANSPORT_BACKEND_LIST=${MC_STORE_RS_TRANSPORT_BACKENDS:-${MC_STORE_RS_TRANSPORT_BACKEND:-classic-te}}
-
-# TODO: Stage 4 follow-up (Store-RS-only nightly). Once the Stage 4 CUDA
-# combined-wheel smoke verifies default selection and native extension
-# origins before upload, switch nightly-store-rs to an RS-only build.
-# Remove MC_STORE_RS_CHECK_CENTRALIZED_FACADE, its PR CI override, the local
-# CHECK_CENTRALIZED_FACADE variable, and both centralized checks below.
-CHECK_CENTRALIZED_FACADE=${MC_STORE_RS_CHECK_CENTRALIZED_FACADE:-true}
 read -r -a TRANSPORT_BACKENDS <<< "${TRANSPORT_BACKEND_LIST}"
-
-case "${CHECK_CENTRALIZED_FACADE}" in
-  true | false) ;;
-  *)
-    echo "MC_STORE_RS_CHECK_CENTRALIZED_FACADE must be true or false" >&2
-    exit 1
-    ;;
-esac
 
 [[ "${#TRANSPORT_BACKENDS[@]}" -gt 0 ]] || {
   echo "at least one Store-RS transport backend is required" >&2
@@ -84,13 +69,6 @@ RS_EXTENSIONS=("${PACKAGE_DIR}"/_store_rs.*.so)
   echo "expected one installed Store-RS extension, found ${#RS_EXTENSIONS[@]}" >&2
   exit 1
 }
-if [[ "${CHECK_CENTRALIZED_FACADE}" == "true" ]]; then
-  CENTRALIZED_EXTENSIONS=("${PACKAGE_DIR}"/_store.cpython-*.so)
-  [[ "${#CENTRALIZED_EXTENSIONS[@]}" -eq 1 ]] || {
-    echo "expected one installed centralized Store extension, found ${#CENTRALIZED_EXTENSIONS[@]}" >&2
-    exit 1
-  }
-fi
 
 echo "==> Store-RS Rust unit tests"
 (
@@ -131,27 +109,6 @@ unset MOONCAKE_CLASSIC_TE_LIB_PATH MOONCAKE_TENT_LIB_PATH MOONCAKE_SKIP_NATIVE_B
 unset MOONCAKE_ROOT_DIR MOONCAKE_STORE_RS_DIR
 export PYTHONNOUSERSITE=1
 export PATH="${VENV_DIR}/bin:${PATH}"
-
-# TODO: In Stage 4 (CUDA combined wheel), install the repaired three-backend
-# wheel before upload. Verify default and explicit centralized, rs, and p2p
-# selection on that same wheel and check each installed native extension's origin.
-if [[ "${CHECK_CENTRALIZED_FACADE}" == "true" ]]; then
-  env -u MOONCAKE_STORE_BACKEND "${PYTHON_BIN}" -I - <<'PY'
-from pathlib import Path
-import sys
-
-import mooncake
-import mooncake.store as store
-import mooncake._store as native
-
-assert Path(mooncake.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-assert store._BACKEND == "centralized"
-assert store.MooncakeDistributedStore is native.MooncakeDistributedStore
-print("default facade selects the installed centralized Store extension")
-PY
-else
-  echo "==> Skipping centralized Store facade check (MC_STORE_RS_CHECK_CENTRALIZED_FACADE=false)"
-fi
 
 MOONCAKE_STORE_BACKEND=rs "${PYTHON_BIN}" -I - <<'PY'
 import mooncake.store as store

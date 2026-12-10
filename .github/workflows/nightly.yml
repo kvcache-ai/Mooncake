@@ -30,8 +30,8 @@ concurrency:
 # 4. publish-testpypi uploads standard and ROCm nightly artifacts to TestPyPI.
 # 5. MI350X hardware tests require NIGHTLY_ROCM_INTEGRATION=true or a manual opt-in.
 #    ROCm wheel builds and their smoke tests always run.
-# 6. T-One SGLang integration runs classic and TENT in parallel from the nightly
-#    cuda13 x86 wheel (use-tent). Runtime stays classic unless MC_USE_TENT=1.
+# 6. T-One SGLang integration runs classic and TENT in parallel using one
+#    CUDA 13 x86 wheel with the centralized, RS, and P2P Stores.
 # 7. nightly-gate aggregates required results; notify-failure files an issue.
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -106,59 +106,44 @@ jobs:
       architecture: ${{ matrix.architecture }}
       artifact-prefix: ${{ matrix.artifact-prefix }}
       version-override: ${{ needs.version-stamp.outputs.nightly_version }}
-      # Same dual-engine wheel as PR CI cu13: T-One classic stays the default
-      # facade; the TENT job below activates via MC_USE_TENT=1.
+      # Keep both transfer engine modes in the standard CUDA 13 x86 wheel.
       use-tent: ${{ matrix.variant == 'cuda13' && matrix.architecture == 'x86_64' }}
 
   tone-sglang-integration:
-    needs: build-wheel-store-rs-tone
+    needs: build-wheel-store-combined
     uses: ./.github/workflows/integration-test.yml
     with:
       pr_sha: ${{ github.sha }}
       source_run_id: ${{ github.run_id }}
-      artifact_name: tone-store-rs-wheel-py312
+      artifact_name: store-combined-wheel-py312
       run-store-rs: true
     secrets: inherit
 
   # Same combined wheel and seven cases as tone-sglang-integration, with both
   # the established tests and Store-RS selecting TENT.
   tone-sglang-integration-tent:
-    needs: build-wheel-store-rs-tone
+    needs: build-wheel-store-combined
     uses: ./.github/workflows/integration-test.yml
     with:
       pr_sha: ${{ github.sha }}
       source_run_id: ${{ github.run_id }}
-      artifact_name: tone-store-rs-wheel-py312
+      artifact_name: store-combined-wheel-py312
       use-tent: true
       run-store-rs: true
     secrets: inherit
 
-  # Test-only wheel containing both the centralized Store and Store-RS.
-  # Its artifact prefix intentionally does not match `nightly-*`, so the
-  # TestPyPI publishing job cannot publish this validation-only package.
-  build-wheel-store-rs-tone:
+  # Validate the centralized, RS, and P2P Stores outside the TestPyPI patterns.
+  build-wheel-store-combined:
     needs: version-stamp
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       variant: cuda13
       architecture: x86_64
       python-versions: '["3.12"]'
-      artifact-prefix: tone-store-rs-wheel
+      artifact-prefix: store-combined-wheel
       version-override: ${{ needs.version-stamp.outputs.nightly_version }}
       use-tent: true
       use-store-rs: true
-
-  # Keep this combined wheel outside the standard TestPyPI artifact pattern.
-  build-wheel-store-p2p:
-    needs: version-stamp
-    uses: ./.github/workflows/_build-wheel.yaml
-    with:
-      variant: cuda13
-      architecture: x86_64
-      python-versions: '["3.12"]'
-      artifact-prefix: store-p2p-wheel
-      version-override: ${{ needs.version-stamp.outputs.nightly_version }}
-      use-tent: true
       use-store-p2p: true
 
   build-wheel-rocm:
@@ -540,7 +525,7 @@ jobs:
             -DSKBUILD=ON \
             -DPython3_EXECUTABLE="$(command -v python3)" \
             -Dpybind11_DIR="$(python -m pybind11 --cmakedir)" \
-            -DWITH_STORE=ON \
+            -DWITH_STORE=OFF \
             -DWITH_STORE_RUST=OFF \
             -DWITH_STORE_RS=ON \
             -DWITH_TE=ON \
@@ -560,8 +545,7 @@ jobs:
           build_jobs=$(( (cpu_count + 1) / 2 ))
           echo "Building Store-RS with ${build_jobs} parallel jobs (${cpu_count} CPUs available)"
           cmake --build "$MOONCAKE_BUILD_DIR" \
-            --target _fast_copy engine store transfer_engine mooncake_store \
-              mooncake_master mooncake_client build_store_rs \
+            --target _fast_copy engine build_store_rs \
             --parallel "$build_jobs"
         shell: bash
 
@@ -800,7 +784,7 @@ jobs:
       - build-wheels
       - tone-sglang-integration
       - tone-sglang-integration-tent
-      - build-wheel-store-rs-tone
+      - build-wheel-store-combined
       - build-wheel-rocm
       - build-wheel-xpu
       - rocm-integration-test

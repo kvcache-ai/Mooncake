@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 import tempfile
@@ -121,7 +122,7 @@ class TestSuiteLayout(unittest.TestCase):
         )
         self.assertEqual(output.splitlines(), ["run-all"])
 
-    def test_store_rs_e2e_job_selects_the_exact_combined_wheel(self):
+    def test_nightly_tone_jobs_select_the_exact_combined_wheel(self):
         repository_root = SCRIPTS.parent
         nightly_workflow = (
             repository_root / ".github/workflows/nightly.yml"
@@ -133,10 +134,33 @@ class TestSuiteLayout(unittest.TestCase):
             repository_root / ".github/workflows/_build-wheel.yaml"
         ).read_text()
 
-        self.assertIn("build-wheel-store-rs-tone:", nightly_workflow)
-        self.assertIn("artifact-prefix: tone-store-rs-wheel", nightly_workflow)
-        self.assertIn("artifact_name: tone-store-rs-wheel-py312", nightly_workflow)
-        self.assertIn("run-store-rs: true", nightly_workflow)
+        body = nightly_workflow.split("\njobs:\n", 1)[1]
+        parts = re.split(r"(?m)^  ([a-z0-9-]+):\n", body)
+        jobs = dict(zip(parts[1::2], parts[2::2]))
+        producer = "build-wheel-store-combined"
+        self.assertNotIn("build-wheel-store-rs-tone", jobs)
+        self.assertNotIn("build-wheel-store-p2p", jobs)
+        for setting in (
+            "variant: cuda13",
+            "architecture: x86_64",
+            """python-versions: '["3.12"]'""",
+            "artifact-prefix: store-combined-wheel",
+            "use-store-rs: true",
+            "use-store-p2p: true",
+            "use-tent: true",
+        ):
+            self.assertIn(setting, jobs[producer])
+
+        consumers = ("tone-sglang-integration", "tone-sglang-integration-tent")
+        for name in consumers:
+            with self.subTest(job=name):
+                self.assertIn(f"needs: {producer}", jobs[name])
+                self.assertIn("source_run_id: ${{ github.run_id }}", jobs[name])
+                self.assertIn("artifact_name: store-combined-wheel-py312", jobs[name])
+                self.assertIn("run-store-rs: true", jobs[name])
+                self.assertEqual("use-tent: true" in jobs[name], name.endswith("-tent"))
+        for name in (producer, *consumers, "nightly-store-rs", "nightly-store-p2p"):
+            self.assertIn(f"      - {name}", jobs["nightly-gate"].splitlines())
         self.assertNotIn("tone-store-rs-integration:", nightly_workflow)
         self.assertNotIn("tone-store-rs-integration-tent:", nightly_workflow)
         self.assertEqual(nightly_workflow.count("run-store-rs: true"), 2)
@@ -150,6 +174,12 @@ class TestSuiteLayout(unittest.TestCase):
         self.assertIn("-DBUILD_SHARED_LIBS=ON", wheel_workflow)
         self.assertIn("-DUSE_REDIS=ON", wheel_workflow)
         self.assertIn('package_dir / "libtransfer_engine.so"', wheel_workflow)
+        self.assertIn(
+            'MOONCAKE_STORE_BACKEND=p2p "$smoke_venv/bin/python" -I', wheel_workflow
+        )
+        self.assertIn(
+            "for command in mooncake_p2p_master mooncake_p2p_client", wheel_workflow
+        )
 
 
 if __name__ == "__main__":
