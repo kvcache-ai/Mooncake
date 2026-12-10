@@ -78,6 +78,9 @@ int main(int argc, char** argv) {
     // next to the source inside one segment would make the local memcpy
     // overlap and corrupt the payload.
     void* src_buf = MapSegment(1ULL << 30);
+    auto registered = owner->RegisterLocalMemory(src_buf, 1ULL << 30, "rdma");
+    CHECK(registered.has_value())
+        << "failed to register the Put source: " << Label(registered.error());
     auto mounted = owner->MountSegment(owner_buf, segment, "rdma");
     CHECK(mounted.has_value()) << "owner mount failed: " << Label(mounted.error());
     mounted = reader->MountSegment(reader_buf, segment, "rdma");
