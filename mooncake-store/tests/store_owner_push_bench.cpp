@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
     FLAGS_logtostderr = true;
 
     const size_t segment = FLAGS_segment_gb * (1ULL << 30);
-    InProcMaster master;
+    mooncake::testing::InProcMaster master;
     std::string master_address = FLAGS_master;
     if (master_address.empty()) {
         CHECK(master.Start(InProcMasterConfigBuilder().build()))
