@@ -505,9 +505,13 @@ TEST_F(ObjectDataTypeTest, NoFLastReplicaHonorsKindAndFallbackQuota) {
         replicas.emplace_back(std::move(buffer), ReplicaStatus::COMPLETE,
                               ReplicaType::NOF_SSD);
         auto guard = objects.WriteKey(key);
-        guard.Publish(generate_uuid(), std::chrono::system_clock::now(), 4096,
-                      std::move(replicas), std::nullopt, false,
-                      ObjectDataType::KVCACHE, "", "", kind);
+        (void)guard.Publish(/*part_count=*/1, "", ObjectDataType::KVCACHE,
+                            false, std::nullopt, "", kind);
+        ASSERT_TRUE(guard.metadata()
+                        .BeginWrite(/*index=*/0, 4096, std::move(replicas),
+                                    generate_uuid(), "",
+                                    std::chrono::system_clock::now())
+                        .has_value());
     }
     peer.RunNoFBatchEvictForTesting(1.0, 0.0);
     EXPECT_FALSE(objects.Contains("FULL"));

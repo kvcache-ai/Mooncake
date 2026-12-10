@@ -1145,6 +1145,18 @@ void MasterMetricManager::dec_key_group(uint8_t group, int64_t value_bytes) {
     value_bytes_by_group_.dec({key_group_names_[group]}, value_bytes);
 }
 
+void MasterMetricManager::adjust_key_group_bytes(uint8_t group,
+                                                 int64_t delta_bytes) {
+    if (group >= key_group_names_.size() || delta_bytes == 0) {
+        return;
+    }
+    if (delta_bytes > 0) {
+        value_bytes_by_group_.inc({key_group_names_[group]}, delta_bytes);
+    } else {
+        value_bytes_by_group_.dec({key_group_names_[group]}, -delta_bytes);
+    }
+}
+
 int64_t MasterMetricManager::get_soft_pin_key_count() {
     return soft_pin_key_count_.value();
 }

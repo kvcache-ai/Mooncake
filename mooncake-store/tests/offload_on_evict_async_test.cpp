@@ -1073,10 +1073,11 @@ TEST_F(OffloadOnEvictAsyncTest, ASourceDetachedFromAKeptObjectIsForgotten) {
             MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), "k"});
         ASSERT_TRUE(accessor.Exists());
         ObjectMetadata& metadata = accessor.Get();
-        ASSERT_EQ(metadata.GetAllReplicas().size(), 2u);
+        ASSERT_NE(metadata.GetPart(0), nullptr);
+        ASSERT_EQ(metadata.GetPart(0)->replicas().size(), 2u);
         for (size_t i = 0; i < 2; ++i) {
-            Replica* replica =
-                metadata.GetReplicaByID(metadata.GetAllReplicas()[i].id());
+            Replica* replica = metadata.GetReplicaByID(
+                metadata.GetPart(0)->replicas()[i].id());
             ASSERT_NE(replica, nullptr);
             if (replica->get_segment_names().at(0) == b.segment) {
                 held = replica->Pin();

@@ -47,8 +47,8 @@ TEST_F(SharedNvmeKvMasterTest, LateEndRevokeAndMissCannotAffectNewAllocation) {
     auto old = master_->PutStart(client_, "key", tenant_, 1024, shared_);
     ASSERT_TRUE(old);
     const auto old_id = old->front().get_shared_kv_descriptor().allocation_id;
-    ASSERT_TRUE(
-        master_->PutRevoke(client_, "key", tenant_, ReplicaType::ALL, old_id));
+    ASSERT_TRUE(master_->PutRevoke(client_, "key", tenant_, ReplicaType::ALL, 0,
+                                   std::nullopt, old_id));
     auto current = master_->PutStart(client_, "key", tenant_, 1024, shared_);
     ASSERT_TRUE(current);
     const auto id = current->front().get_shared_kv_descriptor().allocation_id;
@@ -62,8 +62,8 @@ TEST_F(SharedNvmeKvMasterTest, LateEndRevokeAndMissCannotAffectNewAllocation) {
                 client_, ObjectMeta{"key", std::nullopt, stale}, tenant_, type);
             ASSERT_FALSE(end);
             EXPECT_EQ(end.error(), ErrorCode::INVALID_WRITE);
-            auto revoke =
-                master_->PutRevoke(client_, "key", tenant_, type, stale);
+            auto revoke = master_->PutRevoke(client_, "key", tenant_, type, 0,
+                                             std::nullopt, stale);
             ASSERT_FALSE(revoke);
             EXPECT_EQ(revoke.error(), ErrorCode::INVALID_WRITE);
         }
@@ -135,7 +135,8 @@ TEST_F(SharedNvmeKvMasterTest, KvEventsTrackPublicationAndInvalidation) {
     EXPECT_EQ(media(), std::optional<uint8_t>{0});
     const auto next_id = next->front().get_shared_kv_descriptor().allocation_id;
     ASSERT_TRUE(master_->PutRevoke(client_, key, tenant_,
-                                   ReplicaType::SHARED_NVME_KV, next_id));
+                                   ReplicaType::SHARED_NVME_KV, 0, std::nullopt,
+                                   next_id));
     EXPECT_FALSE(media().has_value());
 }
 

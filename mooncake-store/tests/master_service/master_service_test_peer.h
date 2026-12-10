@@ -10,6 +10,7 @@
 #include "eviction/coordinator.h"
 #include "eviction/evictor.h"
 #include "master_service.h"
+#include "rpc_service.h"
 
 namespace mooncake::test {
 
@@ -64,6 +65,22 @@ class MasterServiceTestPeer {
     SerializeMetadataForOpLogFromReplicaDescriptorsForTesting(
         MasterService& service, const ObjectMetadata& metadata,
         const std::vector<Replica::Descriptor>& replicas);
+
+    // The writer recorded for part `part_index` of the object under `key`, how
+    // many parts that object has, and whether a reader can see it. An object
+    // that is not published has no writer and no parts: the writer comes back
+    // empty and the part count is 0.
+    static UUID GetLastWriter(MasterService& service, const TenantId& tenant_id,
+                              const std::string& key, size_t part_index);
+    static size_t GetPartCount(MasterService& service,
+                               const TenantId& tenant_id,
+                               const std::string& key);
+    static bool GetReadable(MasterService& service, const TenantId& tenant_id,
+                            const std::string& key);
+
+    // The service inside the RPC wrapper, for a suite that drives the calls
+    // over a real connection and still has to look at what they left behind.
+    static MasterService& ServiceOf(WrappedMasterService& service);
 
     // Drive one eviction cycle synchronously, without the periodic worker.
     void RunBatchEvictForTesting(double evict_ratio_target,
@@ -217,6 +234,12 @@ class MasterServiceTestPeer {
         const std::function<void(const TenantId&, metadata::Namespace&)>& visit)
         const {
         service_.VisitNamespaces(visit);
+    }
+
+    // The keys of `ns` the discard sweep may act on.
+    static std::vector<std::string> DiscardSweepKeys(
+        const metadata::Namespace& ns) {
+        return MasterService::DiscardSweepKeys(ns);
     }
 
     // Enable epoch bookkeeping without starting a live KV event publisher.

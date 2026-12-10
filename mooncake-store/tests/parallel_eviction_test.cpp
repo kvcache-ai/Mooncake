@@ -54,9 +54,12 @@ class ShardedLeaseIndexTest : public ::testing::Test {
         std::vector<Replica> replicas;
         replicas.emplace_back(allocator_->allocate(128),
                               ReplicaStatus::COMPLETE);
-        (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                            std::move(replicas), std::nullopt, hard_pin,
-                            ObjectDataType::UNKNOWN, group);
+        (void)guard.Publish(/*part_count=*/1, group, ObjectDataType::UNKNOWN,
+                            hard_pin, std::nullopt);
+        ASSERT_TRUE(guard.metadata()
+                        .BeginWrite(/*index=*/0, 128, std::move(replicas),
+                                    UUID{1, 2}, "", Clock::time_point{})
+                        .has_value());
         SpinLocker locker(&guard.metadata().lock);
         guard.metadata().lease_->SetDeadline(deadline);
     }
@@ -107,9 +110,12 @@ TEST_F(ShardedLeaseIndexTest,
         std::vector<Replica> replicas;
         replicas.emplace_back(allocator_->allocate(128),
                               ReplicaStatus::COMPLETE);
-        (void)guard->Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                             std::move(replicas), std::nullopt, false,
-                             ObjectDataType::UNKNOWN, "");
+        (void)guard->Publish(/*part_count=*/1, "", ObjectDataType::UNKNOWN,
+                             false, std::nullopt);
+        ASSERT_TRUE(guard->metadata()
+                        .BeginWrite(/*index=*/0, 128, std::move(replicas),
+                                    UUID{1, 2}, "", Clock::time_point{})
+                        .has_value());
         SpinLocker locker(&guard->metadata().lock);
         guard->metadata().lease_->SetDeadline(now_ - std::chrono::seconds(10));
     }
@@ -725,9 +731,9 @@ class ParallelPolicy final : public eviction::EvictionPolicy {
             return tl::make_unexpected(eviction::SkipReason::kExternalEvict);
         }
         eviction::Plan plan;
-        for (const auto& replica : c.metadata().GetAllReplicas()) {
+        c.metadata().VisitReplicas([&plan](const Replica& replica) {
             plan.release.push_back(replica.id());
-        }
+        });
         return plan;
     }
 };
@@ -746,10 +752,10 @@ class ParallelReclaimer final : public eviction::Reclaimer {
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         }
         eviction::Effect effect;
+        const size_t length = hold.metadata().TotalLength();
         effect.detached =
             hold.metadata().PopReplicas([](const Replica&) { return true; });
-        effect.released_bytes =
-            effect.detached.size() * hold.metadata().TotalLength();
+        effect.released_bytes = effect.detached.size() * length;
         effect.needs_teardown = true;
         effect.outcome = eviction::Outcome::kDropped;
         return effect;
@@ -811,9 +817,12 @@ class ParallelEvictorNativeTest : public ::testing::Test {
         std::vector<Replica> replicas;
         replicas.emplace_back(allocator_->allocate(128),
                               ReplicaStatus::COMPLETE);
-        (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                            std::move(replicas), std::nullopt, false,
-                            ObjectDataType::UNKNOWN, group);
+        (void)guard.Publish(/*part_count=*/1, group, ObjectDataType::UNKNOWN,
+                            false, std::nullopt);
+        ASSERT_TRUE(guard.metadata()
+                        .BeginWrite(/*index=*/0, 128, std::move(replicas),
+                                    UUID{1, 2}, "", Clock::time_point{})
+                        .has_value());
         SpinLocker locker(&guard.metadata().lock);
         guard.metadata().lease_->SetDeadline(
             live ? Clock::now() + std::chrono::hours(1) : Clock::time_point{});
@@ -930,9 +939,12 @@ TEST_F(ParallelEvictorNativeTest, GroupIsNotSplitByGoal) {
         std::vector<Replica> replicas;
         replicas.emplace_back(allocator_->allocate(128),
                               ReplicaStatus::COMPLETE);
-        (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                            std::move(replicas), std::nullopt, false,
-                            ObjectDataType::UNKNOWN, "");
+        (void)guard.Publish(/*part_count=*/1, "", ObjectDataType::UNKNOWN,
+                            false, std::nullopt);
+        ASSERT_TRUE(guard.metadata()
+                        .BeginWrite(/*index=*/0, 128, std::move(replicas),
+                                    UUID{1, 2}, "", Clock::time_point{})
+                        .has_value());
         SpinLocker locker(&guard.metadata().lock);
         guard.metadata().lease_->SetDeadline(
             Clock::time_point{metadata::LeaseEvictionIndex::kBucketWidth});
@@ -956,9 +968,12 @@ TEST_F(ParallelEvictorNativeTest,
         std::vector<Replica> replicas;
         replicas.emplace_back(allocator_->allocate(128),
                               ReplicaStatus::COMPLETE);
-        (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                            std::move(replicas), std::nullopt, false,
-                            ObjectDataType::UNKNOWN, "");
+        (void)guard.Publish(/*part_count=*/1, "", ObjectDataType::UNKNOWN,
+                            false, std::nullopt);
+        ASSERT_TRUE(guard.metadata()
+                        .BeginWrite(/*index=*/0, 128, std::move(replicas),
+                                    UUID{1, 2}, "", Clock::time_point{})
+                        .has_value());
         SpinLocker locker(&guard.metadata().lock);
         guard.metadata().lease_->SetDeadline(deadline);
     };
@@ -1099,7 +1114,7 @@ TEST_F(ParallelEvictorNativeTest, HeldAndSoftPinnedKeysAreLeftOutOfTheRange) {
         auto guard = ns.objects.Write(key);
         ASSERT_TRUE(guard);
         Replica* replica = guard->metadata().GetReplicaByID(
-            guard->metadata().GetAllReplicas()[0].id());
+            guard->metadata().GetPart(0)->replicas()[0].id());
         if (hold) {
             pins[key] = replica->Pin();
         } else {
@@ -1111,9 +1126,12 @@ TEST_F(ParallelEvictorNativeTest, HeldAndSoftPinnedKeysAreLeftOutOfTheRange) {
         std::vector<Replica> replicas;
         replicas.emplace_back(allocator_->allocate(128),
                               ReplicaStatus::COMPLETE);
-        (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                            std::move(replicas), std::nullopt, false,
-                            ObjectDataType::UNKNOWN, "");
+        (void)guard.Publish(/*part_count=*/1, "", ObjectDataType::UNKNOWN,
+                            false, std::nullopt);
+        ASSERT_TRUE(guard.metadata()
+                        .BeginWrite(/*index=*/0, 128, std::move(replicas),
+                                    UUID{1, 2}, "", Clock::time_point{})
+                        .has_value());
         SpinLocker locker(&guard.metadata().lock);
         guard.metadata().lease_->SetDeadline(Clock::time_point{});
     };
@@ -1247,9 +1265,12 @@ TEST_F(ParallelEvictorNativeTest,
             std::vector<Replica> replicas;
             replicas.emplace_back(allocator_->allocate(128),
                                   ReplicaStatus::COMPLETE);
-            (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                                std::move(replicas), std::nullopt, false,
-                                ObjectDataType::UNKNOWN, "");
+            (void)guard.Publish(/*part_count=*/1, "", ObjectDataType::UNKNOWN,
+                                false, std::nullopt);
+            ASSERT_TRUE(guard.metadata()
+                            .BeginWrite(/*index=*/0, 128, std::move(replicas),
+                                        UUID{1, 2}, "", Clock::time_point{})
+                            .has_value());
             SpinLocker locker(&guard.metadata().lock);
             guard.metadata().lease_->SetDeadline(Clock::time_point{});
         }
@@ -1343,9 +1364,12 @@ TEST_F(ParallelEvictorNativeTest, WritesThatRefileDueKeysDoNotHoldTheWalk) {
             std::vector<Replica> replicas;
             replicas.emplace_back(allocator_->allocate(128),
                                   ReplicaStatus::COMPLETE);
-            (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                                std::move(replicas), std::nullopt, false,
-                                ObjectDataType::UNKNOWN, "");
+            (void)guard.Publish(/*part_count=*/1, "", ObjectDataType::UNKNOWN,
+                                false, std::nullopt);
+            ASSERT_TRUE(guard.metadata()
+                            .BeginWrite(/*index=*/0, 128, std::move(replicas),
+                                        UUID{1, 2}, "", Clock::time_point{})
+                            .has_value());
             SpinLocker locker(&guard.metadata().lock);
             guard.metadata().lease_->SetDeadline(
                 Clock::now() - std::chrono::milliseconds(100 * (i % 50)));

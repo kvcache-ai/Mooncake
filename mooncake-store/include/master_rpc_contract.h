@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <boost/functional/hash.hpp>
+#include <ylt/struct_pack/compatible.hpp>
 #include <ylt/util/magic_names.hpp>
 #include <ylt/util/tl/expected.hpp>
 
@@ -63,11 +64,14 @@ class MasterRpcContract {
                           const std::string& tenant_id = "default");
 
     tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaList(
-        const std::string& key, const std::string& tenant_id = "default");
+        const std::string& key, const std::string& tenant_id = "default",
+        struct_pack::compatible<uint32_t> part_index = {});
 
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-    BatchGetReplicaList(const std::vector<std::string>& keys,
-                        const std::string& tenant_id = "default");
+    BatchGetReplicaList(
+        const std::vector<std::string>& keys,
+        const std::string& tenant_id = "default",
+        struct_pack::compatible<std::vector<uint32_t>> part_indices = {});
 
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
@@ -79,7 +83,9 @@ class MasterRpcContract {
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default",
+        struct_pack::compatible<uint32_t> part_index = {},
+        struct_pack::compatible<uint32_t> part_count = {});
 
     tl::expected<std::string, ErrorCode> ValidateColdWrite(
         const ColdWriteRequest& request);
@@ -91,28 +97,40 @@ class MasterRpcContract {
     tl::expected<void, ErrorCode> PutEnd(
         const UUID& client_id, const ObjectMeta& object_meta,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default",
+        struct_pack::compatible<uint32_t> part_index = {},
+        struct_pack::compatible<std::vector<uint64_t>> replica_ids = {});
 
     tl::expected<void, ErrorCode> PutRevoke(
         const UUID& client_id, const std::string& key,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default",
+        struct_pack::compatible<uint32_t> part_index = {},
+        struct_pack::compatible<std::vector<uint64_t>> replica_ids = {});
 
     std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
-    BatchPutStart(const UUID& client_id, const std::vector<std::string>& keys,
-                  const std::vector<uint64_t>& slice_lengths,
-                  const ReplicateConfig& config,
-                  const std::string& tenant_id = "default");
+    BatchPutStart(
+        const UUID& client_id, const std::vector<std::string>& keys,
+        const std::vector<uint64_t>& slice_lengths,
+        const ReplicateConfig& config, const std::string& tenant_id = "default",
+        struct_pack::compatible<std::vector<uint32_t>> part_indices = {},
+        struct_pack::compatible<uint32_t> part_count = {});
 
     std::vector<tl::expected<void, ErrorCode>> BatchPutEnd(
         const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default",
+        struct_pack::compatible<std::vector<uint32_t>> part_indices = {},
+        struct_pack::compatible<std::vector<std::vector<uint64_t>>>
+            replica_ids = {});
 
     std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const UUID& client_id, const std::vector<std::string>& keys,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default",
+        struct_pack::compatible<std::vector<uint32_t>> part_indices = {},
+        struct_pack::compatible<std::vector<std::vector<uint64_t>>>
+            replica_ids = {});
 
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> UpsertStart(
         const UUID& client_id, const std::string& key,

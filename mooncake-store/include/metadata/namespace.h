@@ -211,7 +211,8 @@ class Namespace final : private route::RouteObserver {
     void SyncInFlight(const route::WriteGuard& guard) {
         route::SlotOwnerState& owner = guard.owner_state();
         const bool listed =
-            guard.has_object() && guard.state().HasWorkInFlight();
+            guard.has_object() && (guard.state().HasWorkInFlight() ||
+                                   guard.metadata().HasWriteInFlight());
         if (listed == owner.in_flight_listed) {
             return;
         }

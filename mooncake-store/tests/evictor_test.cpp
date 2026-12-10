@@ -50,12 +50,12 @@ class FakePolicy final : public eviction::EvictionPolicy {
                                            : SkipReason::kSoftPinned);
         }
         eviction::Plan plan;
-        for (const Replica& replica : candidate.metadata().GetAllReplicas()) {
+        candidate.metadata().VisitReplicas([&plan](const Replica& replica) {
             if (replica.is_memory_replica() && replica.is_completed() &&
                 replica.get_refcnt() == 0) {
                 plan.release.push_back(replica.id());
             }
-        }
+        });
         if (plan.release.empty()) {
             return tl::make_unexpected(SkipReason::kNothingToRelease);
         }
@@ -96,9 +96,10 @@ class FakeReclaimer final : public eviction::Reclaimer {
             effect.outcome = Outcome::kKept;
             return effect;
         }
+        const size_t length = metadata.TotalLength();
         effect.detached = metadata.PopReplicas(
             [&plan](const Replica& replica) { return InPlan(plan, replica); });
-        effect.released_bytes = metadata.TotalLength() * effect.detached.size();
+        effect.released_bytes = length * effect.detached.size();
         effect.needs_teardown = !metadata.IsValid();
         effect.outcome =
             effect.needs_teardown ? Outcome::kDropped : Outcome::kDemoted;
@@ -163,9 +164,12 @@ class EvictorTest : public ::testing::Test {
             list.emplace_back(allocator_->allocate(128),
                               ReplicaStatus::COMPLETE);
         }
-        (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                            std::move(list), std::nullopt, false,
-                            ObjectDataType::UNKNOWN, group_id);
+        (void)guard.Publish(/*part_count=*/1, group_id, ObjectDataType::UNKNOWN,
+                            /*hard_pinned=*/false, std::nullopt);
+        auto begin_write = guard.metadata().BeginWrite(
+            /*index=*/0, /*length=*/128, std::move(list), UUID{1, 2},
+            /*session_id=*/"", Clock::time_point{});
+        ASSERT_TRUE(begin_write.has_value());
         SetDeadline(guard.metadata(), Clock::now() - age);
     }
 
@@ -480,9 +484,14 @@ TEST_F(EvictorTest, AReplacedDeferredObjectIsLeftAlone) {
         hold->TearDown();
         std::vector<Replica> list;
         list.emplace_back(allocator_->allocate(128), ReplicaStatus::COMPLETE);
-        (void)hold->Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                            std::move(list), std::nullopt, false,
-                            ObjectDataType::UNKNOWN, std::string());
+        (void)hold->Publish(/*part_count=*/1, std::string(),
+                            ObjectDataType::UNKNOWN, /*hard_pinned=*/false,
+                            std::nullopt);
+        ASSERT_TRUE(hold->metadata()
+                        .BeginWrite(/*index=*/0, /*length=*/128,
+                                    std::move(list), UUID{1, 2},
+                                    /*session_id=*/"", Clock::time_point{})
+                        .has_value());
     };
 
     Run(ObjectGoal{.target_ratio = 1.0, .min_ratio = 1.0});
@@ -540,9 +549,14 @@ TEST_F(EvictorTest, AMemberReplacedBeforeItsTurnIsLeftAlone) {
         hold->TearDown();
         std::vector<Replica> list;
         list.emplace_back(allocator_->allocate(128), ReplicaStatus::COMPLETE);
-        (void)hold->Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                            std::move(list), std::nullopt, false,
-                            ObjectDataType::UNKNOWN, std::string());
+        (void)hold->Publish(/*part_count=*/1, std::string(),
+                            ObjectDataType::UNKNOWN, /*hard_pinned=*/false,
+                            std::nullopt);
+        ASSERT_TRUE(hold->metadata()
+                        .BeginWrite(/*index=*/0, /*length=*/128,
+                                    std::move(list), UUID{1, 2},
+                                    /*session_id=*/"", Clock::time_point{})
+                        .has_value());
         SetDeadline(hold->metadata(), Clock::now() + std::chrono::hours(1));
     };
 
@@ -635,7 +649,7 @@ TEST_F(EvictorTest, AKeyWhoseMemoryIsHeldIsLeftOutUntilLetGo) {
         auto guard = ns.objects.Write("held");
         ASSERT_TRUE(guard.has_value());
         Replica* replica = guard->metadata().GetReplicaByID(
-            guard->metadata().GetAllReplicas()[0].id());
+            guard->metadata().GetPart(0)->replicas()[0].id());
         if (hold) {
             pin = replica->Pin();
         } else {
@@ -755,7 +769,7 @@ TEST_F(OffloadingReclaimerTest, PinsOneReplicaAndReleasesTheRest) {
     ReplicaID expected_source;
     {
         auto hold = objects.Read("k");
-        const auto replicas = hold->metadata().GetAllReplicas();
+        const auto replicas = hold->metadata().GetPart(0)->replicas();
         queue_.rejected_source = replicas[0].id();
         expected_source = replicas[1].id();
     }
@@ -770,7 +784,7 @@ TEST_F(OffloadingReclaimerTest, PinsOneReplicaAndReleasesTheRest) {
     EXPECT_EQ(queue_.pushed, std::vector<std::string>{"k"});
     EXPECT_EQ(offloading_source_, expected_source);
     auto hold = objects.Read("k");
-    const auto remaining = hold->metadata().GetAllReplicas();
+    const auto remaining = hold->metadata().GetPart(0)->replicas();
     ASSERT_EQ(remaining.size(), 1u);
     EXPECT_EQ(remaining.front().id(), expected_source);
     EXPECT_EQ(remaining.front().get_refcnt(), 1u);
