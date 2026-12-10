@@ -114,10 +114,13 @@ class GatherReadTest : public ::testing::Test {
         // production) rather than relying on the staging buffer.
         void* raw_source = source.get();
         ASSERT_EQ(owner->registerLocalMemory(raw_source, size), 0);
+        // Keep the original allocation alive inside the deleter: assigning the
+        // wrapper releases the previous shared_ptr, which must not free the
+        // buffer before unregistering it.
+        auto allocation = source;
         source = std::shared_ptr<void>(
-            raw_source, [engine = owner](void* p) {
-                EXPECT_EQ(engine->unregisterLocalMemory(p), 0);
-                std::free(p);
+            raw_source, [engine = owner, allocation](void*) {
+                EXPECT_EQ(engine->unregisterLocalMemory(allocation.get()), 0);
             });
         for (size_t i = 0; i < size; ++i)
             static_cast<uint8_t*>(source.get())[i] = (i * 17 + i / 251) % 253;
