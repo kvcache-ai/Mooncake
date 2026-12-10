@@ -227,6 +227,7 @@ class LocalSsdManager {
         const UUID& client_id, int64_t bytes);
 
     std::optional<Usage> GetUsage(const UUID& client_id) const;
+    bool TryReserveBytes(const UUID& client_id, uint64_t bytes);
     bool AdjustUsedBytes(const UUID& client_id, int64_t delta);
 
     // Queues `task` to each of `client_ids`, all or none: every client must

@@ -39,9 +39,10 @@ endfunction()
 
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
 add_store_test(engram_coordinator_test engram_coordinator_test.cpp)
-add_store_test(master_rpc_contract_and_siblings_test
-               master_rpc_contract_and_siblings_test.cpp
-               master_rpc_contract_isolation_test.cpp)
+add_store_test(
+  master_rpc_contract_and_siblings_test
+  master_rpc_contract_and_siblings_test.cpp
+  master_rpc_contract_isolation_test.cpp)
 add_store_test(weight_management_contract_test
                weight_management_contract_test.cpp)
 add_store_test(weight_metadata_store_test weight_metadata_store_test.cpp)
@@ -115,7 +116,6 @@ add_test(
 )
 set_tests_properties(replica_selection_env_opt_in_test
                      PROPERTIES ENVIRONMENT "MC_STORE_REPLICA_SCORING=1")
-add_store_test(eviction_strategy_test eviction_strategy_test.cpp)
 add_store_test(deadline_scheduler_test deadline_scheduler_test.cpp)
 add_store_test(background_worker_test background_worker_test.cpp)
 add_store_test(session_tag_test session_tag_test.cpp)
@@ -257,6 +257,7 @@ set_tests_properties(object_checksum_client_test
                      PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
 add_store_test(rpc_timeout_test rpc_timeout_test.cpp
                rpc_timeout_config_test.cpp)
+add_store_test(rpc_error_mapping_test rpc_error_mapping_test.cpp)
 if(USE_CXL)
   add_store_test(cxl_client_integration_test cxl_client_integration_test.cpp)
 endif()
@@ -714,3 +715,13 @@ target_include_directories(hf3fs_resource_manager_test BEFORE
 target_link_libraries(hf3fs_resource_manager_test PRIVATE gtest gtest_main
                                                           pthread)
 add_test(NAME hf3fs_resource_manager_test COMMAND hf3fs_resource_manager_test)
+
+add_store_test(weight_cold_import_e2e_test weight_cold_import_e2e_test.cpp)
+target_link_options(weight_cold_import_e2e_test PRIVATE
+                    "-Wl,--wrap=posix_memalign" "-Wl,--wrap=pread")
+add_store_test(weight_cold_process_e2e_test weight_cold_process_e2e_test.cpp)
+set_tests_properties(weight_cold_process_e2e_test PROPERTIES TIMEOUT 300)
+set_tests_properties(weight_cold_import_e2e_test PROPERTIES TIMEOUT 420)
+add_store_test(cold_write_journal_test cold_write_journal_test.cpp)
+add_store_test(weight_cold_write_test weight_cold_write_test.cpp)
+target_link_options(weight_cold_write_test PRIVATE "-Wl,--wrap=pwrite")

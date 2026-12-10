@@ -13,6 +13,7 @@
 #include "mutex.h"
 #include "gather_read_directory.h"
 #include "master_rpc_contract.h"
+#include "rpc_helper.h"
 #include "types.h"
 #include "common/scoped_vlog_timer.h"
 #include "master_metric_manager.h"
@@ -258,6 +259,19 @@ struct RpcNameTraits<&MasterRpcContract::ServiceReady> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::ValidateColdWrite> {
+    static constexpr const char* value = "ValidateColdWrite";
+};
+template <>
+struct RpcNameTraits<&MasterRpcContract::ReattachColdWrite> {
+    static constexpr const char* value = "ReattachColdWrite";
+};
+template <>
+struct RpcNameTraits<&MasterRpcContract::FinishColdWrite> {
+    static constexpr const char* value = "FinishColdWrite";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::MountLocalDiskSegment> {
     static constexpr const char* value = "MountLocalDiskSegment";
 };
@@ -498,12 +512,13 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
-                if (result.error().code == coro_rpc::errc::timed_out) {
-                    LOG(ERROR) << "RPC call timed out: " << result.error().msg;
-                    co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
-                }
-                LOG(ERROR) << "RPC call failed: " << result.error().msg;
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                const ErrorCode err_code =
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "RPC call failed: method="
+                           << RpcNameTraits<ServiceMethod>::value
+                           << ", error=" << toString(err_code)
+                           << ", detail=" << result.error().msg;
+                co_return tl::make_unexpected(err_code);
             }
             if (metrics_) {
                 auto end_time = std::chrono::steady_clock::now();
@@ -563,10 +578,11 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
             auto result = co_await std::move(ret.value());
             if (!result) {
                 const ErrorCode err_code =
-                    (result.error().code == coro_rpc::errc::timed_out)
-                        ? ErrorCode::RPC_TIMEOUT
-                        : ErrorCode::RPC_FAIL;
-                LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "Batch RPC call failed: method="
+                           << RpcNameTraits<ServiceMethod>::value
+                           << ", error=" << toString(err_code)
+                           << ", detail=" << result.error().msg;
                 std::vector<tl::expected<ResultType, ErrorCode>> error_results;
                 error_results.reserve(input_size);
                 for (size_t i = 0; i < input_size; ++i) {
@@ -929,6 +945,21 @@ MasterClient::BatchPutStart(
         tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
+}
+
+tl::expected<std::string, ErrorCode> MasterClient::ValidateColdWrite(
+    const ColdWriteRequest& request) {
+    return invoke_rpc<&MasterRpcContract::ValidateColdWrite, std::string>(
+        request);
+}
+tl::expected<void, ErrorCode> MasterClient::ReattachColdWrite(
+    const UUID& owner, const ColdWriteRequest& request) {
+    return invoke_rpc<&MasterRpcContract::ReattachColdWrite, void>(owner,
+                                                                   request);
+}
+tl::expected<void, ErrorCode> MasterClient::FinishColdWrite(
+    const ColdWriteRequest& request) {
+    return invoke_rpc<&MasterRpcContract::FinishColdWrite, void>(request);
 }
 
 tl::expected<void, ErrorCode> MasterClient::PutEnd(
@@ -1305,13 +1336,14 @@ MasterClient::GetStorageConfig() {
 }
 
 tl::expected<void, ErrorCode> MasterClient::MountLocalDiskSegment(
-    const UUID& client_id, bool enable_offloading) {
+    const UUID& client_id, bool enable_offloading,
+    const std::string& write_endpoint) {
     ScopedVLogTimer timer(1, "MasterClient::MountLocalDiskSegment");
     timer.LogRequest("client_id=", client_id,
                      ", enable_offloading=", enable_offloading);
 
     auto result = invoke_rpc<&MasterRpcContract::MountLocalDiskSegment, void>(
-        client_id, enable_offloading);
+        client_id, enable_offloading, write_endpoint);
     timer.LogResponseExpected(result);
     return result;
 }

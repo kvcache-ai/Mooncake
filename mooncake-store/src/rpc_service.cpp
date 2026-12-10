@@ -702,6 +702,21 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
     return result;
 }
 
+tl::expected<std::string, ErrorCode> WrappedMasterService::ValidateColdWrite(
+    const ColdWriteRequest& request) {
+    return master_service_.ValidateColdWrite(request);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::ReattachColdWrite(
+    const UUID& owner, const ColdWriteRequest& request) {
+    return master_service_.ReattachColdWrite(owner, request);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::FinishColdWrite(
+    const ColdWriteRequest& request) {
+    return master_service_.FinishColdWrite(request);
+}
+
 tl::expected<void, ErrorCode> WrappedMasterService::PutEnd(
     const UUID& client_id, const ObjectMeta& object_meta,
     ReplicaType replica_type, const std::string& tenant_id) {
@@ -2000,13 +2015,14 @@ WrappedMasterService::QuerySegmentForAdmin(const std::string& segment) {
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::MountLocalDiskSegment(
-    const UUID& client_id, bool enable_offloading) {
+    const UUID& client_id, bool enable_offloading,
+    const std::string& write_endpoint) {
     ScopedVLogTimer timer(1, "MountLocalDiskSegment");
     timer.LogRequest("action=mount_local_disk_segment");
     LOG(INFO) << "Mount local disk segment with client id is : " << client_id
               << ", enable offloading is: " << enable_offloading;
-    auto result =
-        master_service_.MountLocalDiskSegment(client_id, enable_offloading);
+    auto result = master_service_.MountLocalDiskSegment(
+        client_id, enable_offloading, write_endpoint);
 
     timer.LogResponseExpected(result);
     return result;
@@ -2426,6 +2442,9 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(BatchPiecePutStart);
     MOONCAKE_REGISTER_POOLED_RPC(BatchPiecePutFinish);
     MOONCAKE_REGISTER_POOLED_RPC(PutStart);
+    MOONCAKE_REGISTER_POOLED_RPC(ValidateColdWrite);
+    MOONCAKE_REGISTER_POOLED_RPC(FinishColdWrite);
+    MOONCAKE_REGISTER_POOLED_RPC(ReattachColdWrite);
     MOONCAKE_REGISTER_POOLED_RPC(PutEnd);
     MOONCAKE_REGISTER_POOLED_RPC(PutRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(BatchPutStart);

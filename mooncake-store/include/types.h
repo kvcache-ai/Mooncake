@@ -292,13 +292,14 @@ struct OffloadTaskItem {
     // registers only the copy it is still waiting for. A compatible field,
     // so peers on either side of the change still talk.
     struct_pack::compatible<uint64_t, 1> token;
+    bool managed_weight{false};
 
     bool operator==(const OffloadTaskItem& other) const {
         return tenant_id == other.tenant_id && key == other.key &&
                size == other.size;
     }
 };
-YLT_REFL(OffloadTaskItem, tenant_id, key, size, token);
+YLT_REFL(OffloadTaskItem, tenant_id, key, size, token, managed_weight);
 
 struct PromotionTaskItem {
     std::string tenant_id;
@@ -412,6 +413,11 @@ enum class ErrorCode : int32_t {
     // RPC errors (Range: -900 to -999)
     RPC_FAIL = -900,     ///< RPC operation failed.
     RPC_TIMEOUT = -901,  ///< RPC call timed out (client-side deadline hit).
+    RPC_NOT_SUPPORTED = -902,  ///< RPC method is not registered on the peer
+                               ///< (e.g. older server).
+    RPC_INCOMPATIBLE =
+        -903,  ///< RPC argument or result layout is incompatible with the peer
+               ///< (e.g. client/server schema mismatch).
 
     // High availability errors (Range: -1000 to -1099)
     ETCD_OPERATION_ERROR = -1000,   ///< etcd operation failed.
