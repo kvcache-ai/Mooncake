@@ -282,7 +282,9 @@ class MooncakeDistributedStore:
         self._default_object_set: str | None = None
 
     def __getattr__(self, name: str):
-        if name.startswith("_"):
+        if name.startswith("_") or not callable(
+            getattr(_native.MooncakeDistributedStore, name, None)
+        ):
             raise AttributeError(name)
         return lambda *args, **kwargs: self._invoke(name, *args, **kwargs)
 
