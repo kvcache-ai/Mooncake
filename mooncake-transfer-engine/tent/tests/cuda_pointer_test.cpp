@@ -38,8 +38,8 @@ struct Attributes {
     CUresult error = CUDA_SUCCESS;
 };
 std::map<CUdeviceptr, Attributes> pointers;
-int copies, frees, host_frees, numa_probes, stream_creates;
-bool fail_copy, fail_next_stream_create;
+int copies, frees, host_frees, numa_probes, stream_creates, stream_destroys;
+bool fail_copy, fail_next_stream_create, fail_next_restore_device;
 bool fail_set_device, fail_free;
 bool fail_restore_context;
 CUcontext current_context;
@@ -50,8 +50,9 @@ class CudaPointerTest : public testing::Test {
    protected:
     void SetUp() override {
         pointers.clear();
-        copies = frees = host_frees = numa_probes = stream_creates = 0;
-        fail_copy = fail_next_stream_create = false;
+        copies = frees = host_frees = numa_probes = stream_creates =
+            stream_destroys = 0;
+        fail_copy = fail_next_stream_create = fail_next_restore_device = false;
         fail_set_device = fail_free = false;
         fail_restore_context = false;
         current_context = reinterpret_cast<CUcontext>(0x1234);
@@ -127,6 +128,8 @@ cudaError_t __wrap_cudaGetDevice(int* device) {
     return cudaSuccess;
 }
 cudaError_t __wrap_cudaSetDevice(int device) {
+    if (device == 0 && std::exchange(fail_next_restore_device, false))
+        return cudaErrorUnknown;
     current_device = device;
     current_context = reinterpret_cast<CUcontext>(0x2000 + device);
     return fail_set_device ? cudaErrorUnknown : cudaSuccess;
@@ -139,7 +142,10 @@ cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t* stream,
     *stream = reinterpret_cast<cudaStream_t>(0x3000);
     return cudaSuccess;
 }
-cudaError_t __wrap_cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }
+cudaError_t __wrap_cudaStreamDestroy(cudaStream_t) {
+    ++stream_destroys;
+    return cudaSuccess;
+}
 cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t size,
                                    cudaMemcpyKind, cudaStream_t) {
@@ -202,6 +208,22 @@ TEST_F(CudaPointerTest, StreamCreationFailureRestoresCallerDevice) {
     EXPECT_EQ(2, stream_creates);
     ASSERT_EQ(cudaSuccess, cudaGetDevice(&device));
     EXPECT_EQ(0, device);
+}
+
+TEST_F(CudaPointerTest, StreamCreationRestoreFailureDestroysStream) {
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+    CUDAStreamPool pool;
+    CUDAStreamHandle stream;
+    fail_next_restore_device = true;
+
+    const auto failure = pool.acquire(stream, 1);
+    EXPECT_TRUE(failure.IsInternalError()) << failure;
+    EXPECT_NE(
+        failure.message().find(cudaGetErrorString(cudaErrorUnknown)),
+        std::string::npos);
+    EXPECT_EQ(nullptr, stream.get());
+    EXPECT_EQ(1, stream_creates);
+    EXPECT_EQ(1, stream_destroys);
 }
 
 #ifdef TENT_TEST_SEGMENT_TRACKER
