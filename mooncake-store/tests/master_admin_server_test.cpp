@@ -1804,10 +1804,11 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     segment.base = 0x600000000;
     segment.size = 8 * 1024 * 1024;
     ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
-    ASSERT_TRUE(service->MountLocalDiskSegment(client_id, true).has_value());
+    const std::string endpoint = "127.0.0.1:9999";
+    ASSERT_TRUE(
+        service->MountLocalDiskSegment(client_id, true, endpoint).has_value());
 
     const std::string key = "ld_only_key";
-    const std::string endpoint = "127.0.0.1:9999";
     StorageObjectMetadata sm;
     sm.bucket_id = 0;
     sm.offset = 0;

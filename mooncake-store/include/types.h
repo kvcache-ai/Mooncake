@@ -291,13 +291,14 @@ struct OffloadTaskItem {
     // registers only the copy it is still waiting for. A compatible field,
     // so peers on either side of the change still talk.
     struct_pack::compatible<uint64_t, 1> token;
+    bool managed_weight{false};
 
     bool operator==(const OffloadTaskItem& other) const {
         return tenant_id == other.tenant_id && key == other.key &&
                size == other.size;
     }
 };
-YLT_REFL(OffloadTaskItem, tenant_id, key, size, token);
+YLT_REFL(OffloadTaskItem, tenant_id, key, size, token, managed_weight);
 
 struct PromotionTaskItem {
     std::string tenant_id;
