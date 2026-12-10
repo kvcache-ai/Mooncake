@@ -227,9 +227,10 @@ if those checks fail.
 Redis-backed HA is experimental. It still needs further verification and hardening. It is not a Primary-Standby deployment and it is not a strict-durability failover path.
 ```
 
-Redis is an ephemeral coordination store. A successful Redis write means Redis accepted the record. It does not mean the record is durably committed, and failover does not recover cluster metadata from Redis. `appendfsync everysec` can remain the default operational setting because correctness does not depend on replaying acknowledged Redis records after a restart. If the Redis namespace is missing, empty, or fails validation, treat that state as lost and rebuild by starting a new empty cluster so applications can repopulate metadata from the authoritative source. See **Recovery from Unusable HA State**. Batch OpLog snapshots require `ha_backend_type=etcd`. Redis OpLog remains experimental and uses the replica acknowledgment policy below.
+Redis HA offers explicit `memory` and `persistent` durability profiles. Neither is a consensus guarantee across arbitrary hardware failures or Redis Cluster failover. If the namespace is missing, empty, or fails validation, treat that state as lost and rebuild an empty cluster so applications can repopulate metadata from the authoritative source. See **Recovery from Unusable HA State**. Batch OpLog snapshots require `ha_backend_type=etcd`; Redis OpLog remains experimental.
 
 ```bash
+export MC_REDIS_DURABILITY_PROFILE=memory
 mooncake_master \
   --enable_ha=true \
   --ha_backend_type=redis \
@@ -246,13 +247,65 @@ replica count must match on every shard.
 **Client addressing:** clients reach a Redis-backed HA cluster with the `redis://connstring` master-address form (e.g. `redis://127.0.0.1:6379`) for `master_server_addr` / `MOONCAKE_MASTER` / `--master_server_address`, instead of a single `IP:Port`. The build must include `STORE_USE_REDIS`.
 
 **Redis replica acknowledgments:** configure
-`--ha_redis_expected_replicas_per_shard=N` explicitly (must be positive;
+`--ha_redis_expected_replicas_per_shard=N` explicitly (range **1..INT_MAX**;
 the default 0 means unconfigured and is rejected for Redis HA writes).
 This applies to KV writes and leader acquire, renew, and release operations.
-Confirmation uses `WAIT N` on the same connection as the write. Missing or
-excess acknowledgments return an unknown outcome; the backend never replays an
-uncertain write. Unconfirmed leadership writes cannot acquire or renew service,
-even if reading back the owner token shows that the write took effect.
+Confirmation follows the configured durability profile: `memory` uses `WAIT N`
+on the same connection as the write, and `persistent` adds `WAITAOF 1 N` (see
+**Durability profiles** below). Missing or excess acknowledgments return an
+unknown outcome; the backend never replays an uncertain write. Unconfirmed
+leadership writes cannot acquire or renew service, even if reading back the
+owner token shows that the write took effect.
+
+**Durability profiles:** `MC_REDIS_DURABILITY_PROFILE` accepts exactly `memory`
+or `persistent`. An unset variable explicitly defaults to `memory` for backward
+compatibility, including standalone deployments. Set it explicitly in production
+HA. Empty and unknown values are configuration errors; the profile is never
+inferred from the server's AOF setting.
+
+- `memory`: AOF may be disabled. A write is confirmed only when `WAIT N` returns
+  exactly N acknowledgments from its owner shard. Total Redis data loss is an
+  accepted deployment risk; recovery may start from an empty namespace.
+- `persistent`: run Redis **7.2 or newer** and enable AOF on **every primary and
+  replica**, including replacement nodes. Grant the connection user the required
+  `INFO`, `WAITAOF`, replication/topology, and application-command permissions.
+  Mooncake probes capabilities and AOF configuration without modifying server
+  configuration. Unsupported commands, old/unknown versions, disabled AOF or ACL
+  denial fail closed; there is **no downgrade to memory**. Topology changes
+  require validation of new nodes, not reuse of another shard's capability.
+  Cluster deployments probe every shard member. Standalone deployments
+  discover replicas from the primary's `INFO replication` and probe each
+  listed replica at startup, so a replica without AOF or `WAITAOF` is rejected
+  before the first business write.
+
+For persistent writes the sequence on the physical write connection is Lua/write,
+`WAIT N timeout`, then `WAITAOF 1 N timeout`. Success requires exactly N memory
+acknowledgments, exactly one local AOF fsync and exactly N replica AOF fsyncs.
+For three primaries with two replicas each, N is **2**, not 6. Insufficient or
+excess counts, lost replies, or elapsed deadlines mean **unknown**, not committed
+or rolled back: the write may already have happened. Reconcile using the
+operation identity/owner token instead of blindly replaying it. An owner-token
+read alone never substitutes for leadership write acknowledgments. This policy
+also covers namespace/baseline, snapshot/control state, maintenance leases,
+index-affecting deletes, and leader acquire/renew/release writes; reads do not
+wait. The guarantee is the fsync status reported by Redis, not arbitrary
+hardware-failure durability.
+
+`MC_REDIS_REPLICATION_ACK_TIMEOUT_MS` and `MC_REDIS_AOF_ACK_TIMEOUT_MS` each
+default to **1000 ms** and accept decimal integers in **[1, 60000]**. Empty,
+zero, negative, malformed and overflowing values fail configuration parsing;
+zero never means an infinite wait. These are individual wait budgets, not an
+extension of the operation deadline. The leader's effective acknowledgment
+budget (replication timeout, plus AOF timeout for persistent) must be **strictly
+less than half** `--ha_leader_lease_ttl_sec` (default **5 seconds**). The default
+persistent budget is 2000 ms and fits this bound. Leader operations also retain
+a 2-second deadline capped by half the lease TTL, so shared-deadline exhaustion
+can cut a wait short. Increase the independent lease TTL when configuring larger
+acknowledgment budgets; unconfirmed renewals stop leader service.
+
+The `ha_redis_replica_acks`, `ha_redis_local_aof_acks`, and
+`ha_redis_replica_aof_acks` histograms report observed WAIT and WAITAOF counts,
+including insufficient acknowledgments. They contain no payload labels.
 
 **Redis Cluster routing:** use
 `--ha_backend_connstring="redis+cluster://host1:6379,host2:6379"`.
@@ -332,7 +385,7 @@ tests instead of starting Redis or Master processes.
 
 ### Snapshot & Restore
 
-The legacy Master-generated snapshot and restore path has been removed. HA recovery uses the standby-generated batch OpLog snapshot path. For its capture, verification, fallback, suffix replay, and pruning design, see [Mooncake Store High Availability Design](../design/store/high-availability.md#snapshot-and-restore).
+The legacy Master-generated snapshot and restore path has been removed. HA recovery uses the standby-generated batch OpLog snapshot path. For its capture, verification, fallback, suffix replay, and pruning design, see [High Availability Design](../design/store/high-availability.md#snapshot-and-restore).
 
 ---
 
@@ -526,7 +579,7 @@ With `ha_backend_type=etcd`, Mooncake Store supports a Primary-Standby HA model.
 HA leadership and metadata replication are configured separately:
 
 - The HA coordinator elects the active master. Configure it with `--enable_ha`, `--ha_backend_type`, `--ha_backend_connstring`, and `--cluster_id`. For `ha_backend_type=etcd`, legacy `--etcd_endpoints` is used only when `--ha_backend_connstring` is empty.
-- The optional batch-record OpLog records metadata mutations so standby masters can catch up and later be promoted. It is the etcd Primary-Standby path. Enable it explicitly with `--enable_oplog=true`; it is disabled by default. `ha_backend_type=etcd` requires a build with `STORE_USE_ETCD`. On etcd, acknowledged batches form the durable prefix used for promotion. `ha_backend_type=redis` requires a build with `STORE_USE_REDIS` and is an experimental HA log storage method. A successful Redis write only means Redis accepted the record. Do not treat Redis persistence, including AOF `appendfsync everysec`, as a strict durability guarantee.
+- The optional batch-record OpLog records metadata mutations so standby masters can catch up and later be promoted. It is the etcd Primary-Standby path. Enable it explicitly with `--enable_oplog=true`; it is disabled by default. `ha_backend_type=etcd` requires a build with `STORE_USE_ETCD`. On etcd, acknowledged batches form the durable prefix used for promotion. `ha_backend_type=redis` requires a build with `STORE_USE_REDIS` and is an experimental HA log storage method. Write success follows the configured Redis durability profile: `memory` requires only replica memory acknowledgments, and `persistent` additionally requires local and replica AOF fsync acknowledgments. Neither is a strict hardware-failure durability guarantee, including with AOF `appendfsync everysec`.
 - The optional standby-generated batch OpLog snapshot path is enabled with `--enable_oplog_snapshot=true` together with `--enable_oplog=true`. It uses the batch snapshot provider/coordinator and does not use the legacy catalog snapshot manager. Startup fails when the required etcd, cluster ID, object-store, or chunk configuration is invalid; a temporary upload failure leaves OpLog apply running for a later attempt.
 
 For metadata-preserving failover, enable OpLog on every master that can be elected, with a matching cluster ID and backend. A master with OpLog disabled can be elected with an empty promotion context. Once logs have been pruned, every candidate also needs batch snapshot bootstrap enabled and access to the retained snapshot artifacts.
@@ -558,9 +611,19 @@ snapshot_interval_seconds: 600
 snapshot_object_store_type: "local"
 ```
 
-The snapshot configuration above enables a Standby-produced baseline and OpLog suffix replay. The bootstrap and promotion sequences are covered in [Mooncake Store High Availability Design](../design/store/high-availability.md#role-and-serving-lifecycle).
+The snapshot configuration above enables a Standby-produced baseline and OpLog suffix replay. The bootstrap and promotion sequences are covered in [High Availability Design](../design/store/high-availability.md#role-and-serving-lifecycle).
 
 For multi-host deployments using `local`, every recovery candidate must access the **same persistent snapshot data** through `MOONCAKE_SNAPSHOT_LOCAL_PATH`. Identically named directories on separate local disks do not satisfy this requirement; use shared durable storage or a shared snapshot object store.
+
+### Verify a Kubernetes Lease-enabled wheel
+
+Run the **K8s Lease wheel smoke test** workflow with the published wheel's HTTPS
+URL and SHA256. Use a Linux x86_64 wheel compatible with Python 3.12 and built
+with `STORE_USE_K8S_LEASE=ON`. The workflow installs it into a fresh environment
+and starts a private Kubernetes API server. It checks that the packaged master
+renews its Lease, a standby takes over after the leader is killed, and fresh
+clients discover the leader and exchange a new object on both sides of the
+switch. The test runs over TCP with OpLog disabled.
 
 ### Graceful Shutdown
 
@@ -885,7 +948,7 @@ mooncake_master \
 | `--allow_evict_soft_pinned_objects` | `true` | Allow evicting soft-pinned objects |
 | `--eviction_ratio` | `0.05` | Fraction evicted at high watermark |
 | `--eviction_high_watermark_ratio` | `0.90` | Usage ratio triggering eviction |
-| `--eviction_worker_threads` | `0` | Threads per memory eviction pass; `0` picks one per 16M keys (1–64), `1`–`64` sets the count |
+| `--eviction_worker_threads` | `0` | Threads per memory eviction pass; `0` picks one per 16M keys (1–64), `1`–`64` sets the count. No effect with `--offload_on_evict` (async or not) or `--enable_oplog`: those passes stay serial |
 | `--client_ttl` | `10` s | Seconds before a silent client is considered disconnected |
 
 ### Tenant Quota
@@ -908,8 +971,8 @@ mooncake_master \
 | `--etcd_endpoints` | empty | Backward-compatible etcd HA endpoints, used only for `ha_backend_type=etcd` when `--ha_backend_connstring` is empty |
 | `--etcd_max_send_message_bytes` | `2097152` | Positive outgoing gRPC message limit in bytes for the HA store etcd client; configure before connection and keep requests within the etcd server byte limit |
 | `--cluster_id` | `mooncake_cluster` | Cluster ID for HA persistence |
-| `--ha_leader_lease_ttl_sec` | `5` | Leadership lease TTL in seconds for `ha_backend_type=etcd` (range `2`-`60`; the JSON config key `ha_leader_lease_ttl_sec` is also accepted). Raise it to ride out etcd apply stalls longer than the default. A longer TTL delays failover: a new leader waits one full TTL before serving, and a standby waits for a crashed leader's lease to expire. Ignored by the Redis and k8s backends |
-| `--enable_oplog` | `false` | Enable the batch OpLog writer and reader; requires `enable_ha=true` and `ha_backend_type=etcd` or `redis`. etcd uses it for Primary-Standby promotion. Redis uses it as an experimental HA log store: a successful write only means Redis accepted the record |
+| `--ha_leader_lease_ttl_sec` | `5` | Leadership lease TTL in seconds for `ha_backend_type=etcd` and `redis` (range `2`-`60`; the JSON config key `ha_leader_lease_ttl_sec` is also accepted). With etcd, raise it to ride out apply stalls longer than the default. With Redis, the leader lease uses this TTL, and the effective replication (plus AOF under the `persistent` profile) acknowledgment budget must be strictly less than half of it. A longer TTL delays failover: a new leader waits one full TTL before serving, and a standby waits for a crashed leader's lease to expire. Ignored by the k8s backend |
+| `--enable_oplog` | `false` | Enable the batch OpLog writer and reader; requires `enable_ha=true` and `ha_backend_type=etcd` or `redis`. etcd uses it for Primary-Standby promotion. Redis uses it as an experimental HA log store; write success follows the configured Redis durability profile |
 | `--enable_oplog_snapshot` | `false` | Enable standby-generated batch OpLog snapshots; requires batch OpLog, HA/etcd, valid object-store configuration, and persistent local snapshot storage when applicable |
 | `--snapshot_chunk_object_count` | `1000000` | Maximum objects per batch OpLog snapshot chunk; must be positive when the new snapshot path is enabled |
 | `--oplog_prune_chunk_batch_count` | `10` | Maximum batch ID positions per delete request; must be positive when batch snapshots are enabled |
@@ -958,6 +1021,9 @@ Flags for controlling data movement between DRAM and SSD.
 | `--offload_force_evict` | `false` | Force-evict objects exceeding capacity without offload |
 | `--offloading_queue_limit` | `50000` | Max number of objects allowed in the offloading queue per local disk segment. Increase to allow more objects to be offloaded to SSD before force-eviction kicks in |
 | `--offload_cap_ratio` | `0.5` | Per-cycle offload cap as a fraction of `offloading_queue_limit` (range `[0.0, 1.0]`). Controls how many objects can be queued for offload in a single eviction cycle before falling back to force-evict |
+| `--offload_on_evict_async` | `false` | Asynchronous offload-on-evict (needs `--offload_on_evict=true`, no OpLog): queued offloads count toward each eviction cycle, each store has at most `offloading_queue_limit * offload_cap_ratio` copies in flight, and memory is freed as its copy lands. See the SSD offload guide |
+| `--offload_on_evict_stall_ms` | `30000` | Async offload-on-evict: a store that has reported none of its copies in flight (landed or failed) for this long is stalled and gets no new copies. Keep it at least 3x the stores' heartbeat interval |
+| `--offload_on_evict_backoff_ms` | `200` | Async offload-on-evict: how long a cycle that queued and freed nothing holds back the next one, unless a copy ends sooner |
 | `--promotion_on_hit` | `false` | Promote SSD-resident keys to DRAM on read hit |
 | `--promotion_admission_threshold` | `2` | Min CountMinSketch count to allow promotion (`1` = disable gating) |
 | `--promotion_max_per_heartbeat` | `1` | Max promotion tasks handed to a single client per heartbeat. Each task is a synchronous SSD-read + RDMA-write on the client; serializing them avoids blocking past the client-liveness window |
@@ -1404,6 +1470,18 @@ python -m mooncake.mooncake_store_service --config=<config_path> -Dtenant_id=ten
 
 Run the `mooncake_client` binary as a standalone RPC process that owns storage resources; application processes (vLLM / SGLang) use lightweight **dummy clients** to forward requests to it. It connects to the master and listens on port `50052` by default.
 
+The heartbeat handler does not wait for the shared-memory lock. A registration
+protects its own client while it is in progress, and a newly installed mapping
+renews that client's expiration deadline. After expiration, the next heartbeat
+requests a full remount using the existing `NEED_REMOUNT` status, and the dummy
+client resends its registered shared-memory descriptors automatically.
+
+Use `--threads=2` or more when running concurrent dummy requests during
+registration. With the default single RPC worker, an RPC waiting for the
+shared-memory lock can occupy the only worker and delay heartbeats. Ascend
+registration also runs on an RPC worker. Configure enough workers for the
+concurrent blocking RPCs because heartbeats share the worker pool.
+
 ```bash
 mooncake_client \
   --global_segment_size="4GB" \
@@ -1562,6 +1640,7 @@ Do not run binaries from before and after checksum support was introduced in the
 | `MC_DISABLE_MMAP_ARENA` | unset | Disable arena, fall back to per-call `mmap()`. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`) |
 | `MC_STORE_REGISTER_SPDK` | unset | Set `1` to register `ShmHelper`-allocated shared memory (host pool, dummy local buffer) with SPDK for NoF zero-copy transfers. Forces HugeTLB backing for those allocations, defaulting to 2MB hugepages when `MC_STORE_USE_HUGEPAGE` is unset. Must be set on BOTH the dummy and the real process (SPDK registration is per-process) |
 | `MC_STORE_MADV_HUGEPAGE` | unset (off) | Set `1` to back the RDMA client (local) buffer with transparent huge pages (`madvise(MADV_HUGEPAGE)`), like the RDMA global segment. Ignored when `MC_STORE_USE_HUGEPAGE` is set. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`) |
+| `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` | unset (off) | Set `1` to also allocate the SSD offload staging buffer (`MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES`) from HugeTLB pages of `MC_STORE_HUGEPAGE_SIZE`, in addition to the global segment and the client buffer. Requires `MC_STORE_USE_HUGEPAGE` and is ignored with a warning without it. When the hugepage pool is too small, client setup fails instead of falling back to base pages. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`). See the [SSD Offload guide](ssd/ssd-offload) for sizing and the mmap arena |
 
 Without `MC_STORE_USE_HUGEPAGE`, the RDMA global segment is an anonymous
 mapping advised with `madvise(MADV_HUGEPAGE)`, so it is backed by transparent

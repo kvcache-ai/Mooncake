@@ -1,8 +1,10 @@
 {
   "include": [
+    "python/mooncake/reshard/weight/dense_bindings.py",
     "python/mooncake/reshard/weight/tiled_coo.py",
     "python/mooncake/reshard/contracts",
     "python/mooncake/reshard/weight/types.py",
+    "python/mooncake/reshard/weight/flat.py",
     "python/mooncake/reshard/weight/topology.py",
     "python/mooncake/reshard/weight/part.py",
     "python/mooncake/reshard/weight/placement.py",
@@ -10,6 +12,8 @@
     "python/mooncake/reshard/weight/validation.py",
     "python/mooncake/reshard/weight/binding.py",
     "python/mooncake/reshard/weight/serde.py",
+    "python/mooncake/reshard/weight/plan_cache.py",
+    "python/mooncake/reshard/weight/inplace.py",
     "python/mooncake/reshard/kv_cache/resolved.py",
     "python/mooncake/reshard/kv_cache/transfer.py",
     "python/mooncake/reshard/kv_cache/completion.py",

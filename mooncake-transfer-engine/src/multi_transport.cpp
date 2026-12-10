@@ -127,7 +127,7 @@ MultiTransport::~MultiTransport() {
     }
     // pop leaves the newest node as the tail. It is not inside a batch.
     if (completion_tail_ != nullptr && completion_tail_ != completion_stub_) {
-        releaseCompletionRecord(completion_tail_);
+        CompletionRecord::release(completion_tail_);
     }
     delete completion_stub_;
     completion_stub_ = nullptr;
@@ -290,19 +290,10 @@ void MultiTransport::suppressCompletion(BatchDesc* batch) {
     // Open means drain has not copied the id. Suppressed makes that copy
     // lose the claim. Delivered means the id is already out; deleting the
     // descriptor does not change the record the queue still owns.
-    uint32_t expected_claim = CompletionRecord::kOpen;
-    record->claim.compare_exchange_strong(
-        expected_claim, CompletionRecord::kSuppressed,
-        std::memory_order_acq_rel, std::memory_order_acquire);
+    record->suppress();
     batch->completion_queue_state.store(BatchDesc::kCompletionSuppressed,
                                         std::memory_order_release);
-    releaseCompletionRecord(record);
-}
-
-void MultiTransport::releaseCompletionRecord(CompletionRecord* record) {
-    if (record->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        delete record;
-    }
+    CompletionRecord::release(record);
 }
 
 void MultiTransport::pushCompletion(CompletionRecord* node) {
@@ -332,7 +323,7 @@ bool MultiTransport::popCompletion(BatchCompletion& out) {
     }
     CompletionRecord* old = completion_tail_;
     completion_tail_ = next;
-    if (old != completion_stub_) releaseCompletionRecord(old);
+    if (old != completion_stub_) CompletionRecord::release(old);
     return true;
 }
 
@@ -577,6 +568,35 @@ void MultiTransport::recordFinishedTask(Transport::TransferTask&) {}
 bool MultiTransport::metricsEnabled() { return false; }
 
 #endif  // WITH_METRICS
+
+bool MultiTransport::supportsParallelBatchSubmit(Transport::SegmentID peer) {
+    auto segment = metadata_->getSegmentDescByID(peer);
+    if (!segment) return false;
+#ifdef ENABLE_MULTI_PROTOCOL
+    if (segment->protocol.find(',') != std::string::npos) {
+        // Addresses can choose different protocols. Cover this peer's whole
+        // advertised set, not unrelated installed transports or only address 0.
+        std::istringstream protocols(segment->protocol);
+        std::string protocol;
+        bool found = false;
+        while (std::getline(protocols, protocol, ',')) {
+            auto it = transport_map_.find(protocol);
+            if (it == transport_map_.end() || !it->second ||
+                !it->second->supportsParallelBatchSubmit())
+                return false;
+            found = true;
+        }
+        return found;
+    }
+#endif
+    // Homogeneous routing is address independent. Reuse the native resolver,
+    // including its aliases and platform mappings, for this single peer.
+    TransferRequest route{};
+    route.target_id = peer;
+    Transport* transport = nullptr;
+    return selectTransport(route, transport).ok() && transport &&
+           transport->supportsParallelBatchSubmit();
+}
 
 Status MultiTransport::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
@@ -1100,6 +1120,8 @@ Transport* MultiTransport::installTransport(const std::string& proto,
         } else {
             transport = new RdmaTwoSidedTransport();
         }
+        static_cast<RdmaTransport*>(transport)->setNotifyEnabled(
+            rdma_notify_enabled_);
     }
 #ifdef USE_UB
     else if (std::string(proto) == "ub") {

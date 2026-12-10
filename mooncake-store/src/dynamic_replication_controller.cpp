@@ -285,11 +285,12 @@ DynamicReplicationController::FindReusableLease(
 
 std::optional<DynamicReplicationController::Plan>
 DynamicReplicationController::SelectPlan(
-    ScopedSegmentAccess& segment_access, const ObjectMetadata& metadata,
+    ScopedSegmentAccess& segment_access, const metadata::ObjectView& object,
     const std::function<bool(const Replica&)>& is_readable,
     const std::optional<std::string>& preferred_target_segment,
     std::string target_domain) const {
-    const std::string& object_key = metadata.user_key;
+    const std::string& object_key = object.key();
+    const ObjectMetadata& metadata = object.metadata();
     std::unordered_set<std::string> existing_segments;
     std::unordered_set<std::string> existing_hosts;
     std::vector<std::string> source_segments;
@@ -490,15 +491,15 @@ void DynamicReplicationController::UnindexPendingLocked(
 
 tl::expected<void, ErrorCode> DynamicReplicationController::CheckCooldownLocked(
     route::ObjectState& state) const {
-    if (state.dynamic_replication_cooldown ==
+    if (state.dynamic_replication_cooldown() ==
         std::chrono::steady_clock::time_point{}) {
         return {};
     }
-    if (state.dynamic_replication_cooldown > std::chrono::steady_clock::now()) {
+    if (state.dynamic_replication_cooldown() >
+        std::chrono::steady_clock::now()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    state.dynamic_replication_cooldown =
-        std::chrono::steady_clock::time_point{};
+    state.SetDynamicReplicationCooldown({});
     return {};
 }
 
@@ -523,15 +524,15 @@ ReplicaActionLease DynamicReplicationController::IssueLeaseLocked(
             ? std::min(proposal.expire_at_ms_epoch, server_deadline_ms)
             : server_deadline_ms;
 
-    state.dynamic_replication_pending =
-        DynamicReplicaPending{.proposal_id = lease.proposal_id,
-                              .lease_id = lease.lease_id,
-                              .source_segment = lease.source_segment,
-                              .target_segment = lease.target_segment,
-                              .target_domain = lease.target_domain,
-                              .version_epoch = lease.version_epoch,
-                              .expire_at_ms_epoch = lease.expire_at_ms_epoch,
-                              .task_id = UUID{}};
+    state.EmplaceDynamicReplicaPending(
+        {.proposal_id = lease.proposal_id,
+         .lease_id = lease.lease_id,
+         .source_segment = lease.source_segment,
+         .target_segment = lease.target_segment,
+         .target_domain = lease.target_domain,
+         .version_epoch = lease.version_epoch,
+         .expire_at_ms_epoch = lease.expire_at_ms_epoch,
+         .task_id = UUID{}});
     std::lock_guard<std::mutex> lock(pending_mutex_);
     pending_keys_[tenant_id].insert(key);
     return lease;
@@ -540,26 +541,26 @@ ReplicaActionLease DynamicReplicationController::IssueLeaseLocked(
 void DynamicReplicationController::CommitLeaseLocked(
     route::ObjectState& state, const TenantId& tenant_id,
     const std::string& key, const ReplicaActionLease& lease) {
-    assert(state.dynamic_replication_pending.has_value());
+    assert(state.dynamic_replication_pending());
     // A lease is filed under the key of the object it was issued for.
     assert(lease.key == key);
-    state.dynamic_replication_pending->task_id = lease.task_id;
-    state.dynamic_replication_cooldown =
-        std::chrono::steady_clock::now() + kActionCooldown;
+    state.dynamic_replication_pending()->task_id = lease.task_id;
+    state.SetDynamicReplicationCooldown(std::chrono::steady_clock::now() +
+                                        kActionCooldown);
     std::lock_guard<std::mutex> lock(lease_mutex_);
     leases_[tenant_id].Put(lease.proposal_id, lease);
 }
 
 bool DynamicReplicationController::PendingExpiredLocked(
     const route::ObjectState& state, int64_t now_ms) const {
-    return state.dynamic_replication_pending.has_value() &&
-           state.dynamic_replication_pending->expire_at_ms_epoch < now_ms;
+    return state.dynamic_replication_pending() &&
+           state.dynamic_replication_pending()->expire_at_ms_epoch < now_ms;
 }
 
 bool DynamicReplicationController::HasPendingLocked(const TenantId& tenant_id,
                                                     const std::string& key,
                                                     route::ObjectState& state) {
-    if (!state.dynamic_replication_pending.has_value()) {
+    if (!state.dynamic_replication_pending()) {
         return false;
     }
     if (!PendingExpiredLocked(state, NowMs())) {
@@ -572,9 +573,8 @@ bool DynamicReplicationController::HasPendingLocked(const TenantId& tenant_id,
 void DynamicReplicationController::ClearPendingLocked(
     const TenantId& tenant_id, const std::string& key,
     route::ObjectState& state) {
-    state.dynamic_replication_pending.reset();
-    state.dynamic_replication_cooldown =
-        std::chrono::steady_clock::time_point{};
+    state.SetDynamicReplicationCooldown({});
+    state.ClearDynamicReplicaPending();
     EraseLeasesForObject(tenant_id, key);
     UnindexPendingLocked(tenant_id, key);
 }
@@ -590,7 +590,7 @@ DynamicReplicationController::ValidateCopyStartLocked(
     // Dropping a pending task clears its cooldown and its leases with it, so
     // the next proposal is not held back by the abandoned one.
     auto drop_pending = [&] { ClearPendingLocked(tenant_id, key, state); };
-    if (!state.dynamic_replication_pending.has_value()) {
+    if (!state.dynamic_replication_pending()) {
         if (dynamic_copy) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -599,7 +599,7 @@ DynamicReplicationController::ValidateCopyStartLocked(
     }
     // Taken by value: the branches below reset the pending state this reference
     // would otherwise point into.
-    const auto pending = *state.dynamic_replication_pending;
+    const auto pending = *state.dynamic_replication_pending();
     if (pending.expire_at_ms_epoch < NowMs()) {
         drop_pending();
         if (dynamic_copy) {
@@ -632,11 +632,11 @@ void DynamicReplicationController::RegisterCopyStartLocked(
     const std::string& source_segment, uint64_t version_epoch,
     const std::vector<std::string>& target_segments,
     const std::vector<ReplicaID>& replica_ids) const {
-    if (!state.dynamic_replication_pending.has_value()) {
+    if (!state.dynamic_replication_pending()) {
         return;
     }
-    const auto pending = *state.dynamic_replication_pending;
-    state.dynamic_replication_pending.reset();
+    const auto pending = *state.dynamic_replication_pending();
+    state.ClearDynamicReplicaPending();
     if (pending.source_segment != source_segment ||
         pending.expire_at_ms_epoch < NowMs() ||
         pending.version_epoch != version_epoch) {
