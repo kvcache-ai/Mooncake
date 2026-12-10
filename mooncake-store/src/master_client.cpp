@@ -11,7 +11,8 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "mutex.h"
-#include "rpc_service.h"
+#include "gather_read_directory.h"
+#include "master_rpc_contract.h"
 #include "types.h"
 #include "common/scoped_vlog_timer.h"
 #include "master_metric_manager.h"
@@ -32,411 +33,411 @@ struct RpcNameTraits<&store::GatherReadDirectory::Resolve> {
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::ExistKey> {
+struct RpcNameTraits<&MasterRpcContract::ExistKey> {
     static constexpr const char* value = "ExistKey";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::ProbeKey> {
+struct RpcNameTraits<&MasterRpcContract::ProbeKey> {
     static constexpr const char* value = "ProbeKey";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchExistKey> {
+struct RpcNameTraits<&MasterRpcContract::BatchExistKey> {
     static constexpr const char* value = "BatchExistKey";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchProbeKey> {
+struct RpcNameTraits<&MasterRpcContract::BatchProbeKey> {
     static constexpr const char* value = "BatchProbeKey";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::GetReplicaList> {
+struct RpcNameTraits<&MasterRpcContract::GetReplicaList> {
     static constexpr const char* value = "GetReplicaList";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::GetReplicaListForAdmin> {
+struct RpcNameTraits<&MasterRpcContract::GetReplicaListForAdmin> {
     static constexpr const char* value = "GetReplicaListForAdmin";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaListForAdmin> {
+struct RpcNameTraits<&MasterRpcContract::BatchGetReplicaListForAdmin> {
     static constexpr const char* value = "BatchGetReplicaListForAdmin";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::CalcCacheStats> {
+struct RpcNameTraits<&MasterRpcContract::CalcCacheStats> {
     static constexpr const char* value = "CalcCacheStats";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchQueryIp> {
+struct RpcNameTraits<&MasterRpcContract::BatchQueryIp> {
     static constexpr const char* value = "BatchQueryIp";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchReplicaClear> {
+struct RpcNameTraits<&MasterRpcContract::BatchReplicaClear> {
     static constexpr const char* value = "BatchReplicaClear";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::GetReplicaListByRegex> {
+struct RpcNameTraits<&MasterRpcContract::GetReplicaListByRegex> {
     static constexpr const char* value = "GetReplicaListByRegex";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaList> {
+struct RpcNameTraits<&MasterRpcContract::BatchGetReplicaList> {
     static constexpr const char* value = "BatchGetReplicaList";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::PutStart> {
+struct RpcNameTraits<&MasterRpcContract::PutStart> {
     static constexpr const char* value = "PutStart";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchPutStart> {
+struct RpcNameTraits<&MasterRpcContract::BatchPutStart> {
     static constexpr const char* value = "BatchPutStart";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::PutEnd> {
+struct RpcNameTraits<&MasterRpcContract::PutEnd> {
     static constexpr const char* value = "PutEnd";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchPutEnd> {
+struct RpcNameTraits<&MasterRpcContract::BatchPutEnd> {
     static constexpr const char* value = "BatchPutEnd";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::PutRevoke> {
+struct RpcNameTraits<&MasterRpcContract::PutRevoke> {
     static constexpr const char* value = "PutRevoke";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchPutRevoke> {
+struct RpcNameTraits<&MasterRpcContract::BatchPutRevoke> {
     static constexpr const char* value = "BatchPutRevoke";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::UpsertStart> {
+struct RpcNameTraits<&MasterRpcContract::UpsertStart> {
     static constexpr const char* value = "UpsertStart";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchUpsertStart> {
+struct RpcNameTraits<&MasterRpcContract::BatchUpsertStart> {
     static constexpr const char* value = "BatchUpsertStart";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::UpsertEnd> {
+struct RpcNameTraits<&MasterRpcContract::UpsertEnd> {
     static constexpr const char* value = "UpsertEnd";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchUpsertEnd> {
+struct RpcNameTraits<&MasterRpcContract::BatchUpsertEnd> {
     static constexpr const char* value = "BatchUpsertEnd";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::UpsertRevoke> {
+struct RpcNameTraits<&MasterRpcContract::UpsertRevoke> {
     static constexpr const char* value = "UpsertRevoke";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchUpsertRevoke> {
+struct RpcNameTraits<&MasterRpcContract::BatchUpsertRevoke> {
     static constexpr const char* value = "BatchUpsertRevoke";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::Remove> {
+struct RpcNameTraits<&MasterRpcContract::Remove> {
     static constexpr const char* value = "Remove";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::RemoveByRegex> {
+struct RpcNameTraits<&MasterRpcContract::RemoveByRegex> {
     static constexpr const char* value = "RemoveByRegex";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::RemoveAll> {
+struct RpcNameTraits<&MasterRpcContract::RemoveAll> {
     static constexpr const char* value = "RemoveAll";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchUpdateSoftPin> {
+struct RpcNameTraits<&MasterRpcContract::BatchUpdateSoftPin> {
     static constexpr const char* value = "BatchUpdateSoftPin";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchRemove> {
+struct RpcNameTraits<&MasterRpcContract::BatchRemove> {
     static constexpr const char* value = "BatchRemove";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::MountSegment> {
+struct RpcNameTraits<&MasterRpcContract::MountSegment> {
     static constexpr const char* value = "MountSegment";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::MountNoFSegment> {
+struct RpcNameTraits<&MasterRpcContract::MountNoFSegment> {
     static constexpr const char* value = "MountNoFSegment";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::ReMountSegment> {
+struct RpcNameTraits<&MasterRpcContract::ReMountSegment> {
     static constexpr const char* value = "ReMountSegment";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::ReMountNoFSegment> {
+struct RpcNameTraits<&MasterRpcContract::ReMountNoFSegment> {
     static constexpr const char* value = "ReMountNoFSegment";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::UnmountSegment> {
+struct RpcNameTraits<&MasterRpcContract::UnmountSegment> {
     static constexpr const char* value = "UnmountSegment";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::GracefulUnmountSegment> {
+struct RpcNameTraits<&MasterRpcContract::GracefulUnmountSegment> {
     static constexpr const char* value = "GracefulUnmountSegment";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::UnmountNoFSegment> {
+struct RpcNameTraits<&MasterRpcContract::UnmountNoFSegment> {
     static constexpr const char* value = "UnmountNoFSegment";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::GetAllNoFSegments> {
+struct RpcNameTraits<&MasterRpcContract::GetAllNoFSegments> {
     static constexpr const char* value = "GetAllNoFSegments";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::GetNoFSegmentsByName> {
+struct RpcNameTraits<&MasterRpcContract::GetNoFSegmentsByName> {
     static constexpr const char* value = "GetNoFSegmentsByName";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::Ping> {
+struct RpcNameTraits<&MasterRpcContract::Ping> {
     static constexpr const char* value = "Ping";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::GetFsdir> {
+struct RpcNameTraits<&MasterRpcContract::GetFsdir> {
     static constexpr const char* value = "GetFsdir";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::QuerySegmentStatusById> {
+struct RpcNameTraits<&MasterRpcContract::QuerySegmentStatusById> {
     static constexpr const char* value = "QuerySegmentStatusById";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::GetStorageConfig> {
+struct RpcNameTraits<&MasterRpcContract::GetStorageConfig> {
     static constexpr const char* value = "GetStorageConfig";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::ServiceReady> {
+struct RpcNameTraits<&MasterRpcContract::ServiceReady> {
     static constexpr const char* value = "ServiceReady";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::MountLocalDiskSegment> {
+struct RpcNameTraits<&MasterRpcContract::MountLocalDiskSegment> {
     static constexpr const char* value = "MountLocalDiskSegment";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::UnmountLocalDiskSegment> {
+struct RpcNameTraits<&MasterRpcContract::UnmountLocalDiskSegment> {
     static constexpr const char* value = "UnmountLocalDiskSegment";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::OffloadObjectHeartbeat> {
+struct RpcNameTraits<&MasterRpcContract::OffloadObjectHeartbeat> {
     static constexpr const char* value = "OffloadObjectHeartbeat";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::ReportSsdCapacity> {
+struct RpcNameTraits<&MasterRpcContract::ReportSsdCapacity> {
     static constexpr const char* value = "ReportSsdCapacity";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::NotifyOffloadSuccess> {
+struct RpcNameTraits<&MasterRpcContract::NotifyOffloadSuccess> {
     static constexpr const char* value = "NotifyOffloadSuccess";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::PromotionObjectHeartbeat> {
+struct RpcNameTraits<&MasterRpcContract::PromotionObjectHeartbeat> {
     static constexpr const char* value = "PromotionObjectHeartbeat";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::PromotionAllocStart> {
+struct RpcNameTraits<&MasterRpcContract::PromotionAllocStart> {
     static constexpr const char* value = "PromotionAllocStart";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::RegisterPrefetchTask> {
+struct RpcNameTraits<&MasterRpcContract::RegisterPrefetchTask> {
     static constexpr const char* value = "RegisterPrefetchTask";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::NotifyPromotionSuccess> {
+struct RpcNameTraits<&MasterRpcContract::NotifyPromotionSuccess> {
     static constexpr const char* value = "NotifyPromotionSuccess";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::NotifyPromotionFailure> {
+struct RpcNameTraits<&MasterRpcContract::NotifyPromotionFailure> {
     static constexpr const char* value = "NotifyPromotionFailure";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::CopyStart> {
+struct RpcNameTraits<&MasterRpcContract::CopyStart> {
     static constexpr const char* value = "CopyStart";
 };
 template <>
-struct RpcNameTraits<&WrappedMasterService::DynamicReplicaCopyStart> {
+struct RpcNameTraits<&MasterRpcContract::DynamicReplicaCopyStart> {
     static constexpr const char* value = "DynamicReplicaCopyStart";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::CopyEnd> {
+struct RpcNameTraits<&MasterRpcContract::CopyEnd> {
     static constexpr const char* value = "CopyEnd";
 };
 template <>
-struct RpcNameTraits<&WrappedMasterService::DynamicReplicaCopyEnd> {
+struct RpcNameTraits<&MasterRpcContract::DynamicReplicaCopyEnd> {
     static constexpr const char* value = "DynamicReplicaCopyEnd";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::CopyRevoke> {
+struct RpcNameTraits<&MasterRpcContract::CopyRevoke> {
     static constexpr const char* value = "CopyRevoke";
 };
 template <>
-struct RpcNameTraits<&WrappedMasterService::DynamicReplicaCopyRevoke> {
+struct RpcNameTraits<&MasterRpcContract::DynamicReplicaCopyRevoke> {
     static constexpr const char* value = "DynamicReplicaCopyRevoke";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::MoveStart> {
+struct RpcNameTraits<&MasterRpcContract::MoveStart> {
     static constexpr const char* value = "MoveStart";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::MoveEnd> {
+struct RpcNameTraits<&MasterRpcContract::MoveEnd> {
     static constexpr const char* value = "MoveEnd";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::MoveRevoke> {
+struct RpcNameTraits<&MasterRpcContract::MoveRevoke> {
     static constexpr const char* value = "MoveRevoke";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::CreateCopyTask> {
+struct RpcNameTraits<&MasterRpcContract::CreateCopyTask> {
     static constexpr const char* value = "CreateCopyTask";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::CreateMoveTask> {
+struct RpcNameTraits<&MasterRpcContract::CreateMoveTask> {
     static constexpr const char* value = "CreateMoveTask";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::QueryTask> {
+struct RpcNameTraits<&MasterRpcContract::QueryTask> {
     static constexpr const char* value = "QueryTask";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::ListTasks> {
+struct RpcNameTraits<&MasterRpcContract::ListTasks> {
     static constexpr const char* value = "ListTasks";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::CreateDrainJob> {
+struct RpcNameTraits<&MasterRpcContract::CreateDrainJob> {
     static constexpr const char* value = "CreateDrainJob";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::CreateTimedDrainJob> {
+struct RpcNameTraits<&MasterRpcContract::CreateTimedDrainJob> {
     static constexpr const char* value = "CreateTimedDrainJob";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::QueryDrainJob> {
+struct RpcNameTraits<&MasterRpcContract::QueryDrainJob> {
     static constexpr const char* value = "QueryDrainJob";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::CancelDrainJob> {
+struct RpcNameTraits<&MasterRpcContract::CancelDrainJob> {
     static constexpr const char* value = "CancelDrainJob";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::ListDrainJobs> {
+struct RpcNameTraits<&MasterRpcContract::ListDrainJobs> {
     static constexpr const char* value = "ListDrainJobs";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::CancelTask> {
+struct RpcNameTraits<&MasterRpcContract::CancelTask> {
     static constexpr const char* value = "CancelTask";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::IsTaskCancellationRequested> {
+struct RpcNameTraits<&MasterRpcContract::IsTaskCancellationRequested> {
     static constexpr const char* value = "IsTaskCancellationRequested";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::FetchTasks> {
+struct RpcNameTraits<&MasterRpcContract::FetchTasks> {
     static constexpr const char* value = "FetchTasks";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::MarkTaskToComplete> {
+struct RpcNameTraits<&MasterRpcContract::MarkTaskToComplete> {
     static constexpr const char* value = "MarkTaskToComplete";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchRevokeSharedKv> {
+struct RpcNameTraits<&MasterRpcContract::BatchRevokeSharedKv> {
     static constexpr const char* value = "BatchRevokeSharedKv";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::InvalidateSharedKv> {
+struct RpcNameTraits<&MasterRpcContract::InvalidateSharedKv> {
     static constexpr const char* value = "InvalidateSharedKv";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::EvictDiskReplica> {
+struct RpcNameTraits<&MasterRpcContract::EvictDiskReplica> {
     static constexpr const char* value = "EvictDiskReplica";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::EvictDiskReplicaIfCurrent> {
+struct RpcNameTraits<&MasterRpcContract::EvictDiskReplicaIfCurrent> {
     static constexpr const char* value = "EvictDiskReplicaIfCurrent";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchEvictDiskReplica> {
+struct RpcNameTraits<&MasterRpcContract::BatchEvictDiskReplica> {
     static constexpr const char* value = "BatchEvictDiskReplica";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::PollRemoveAll> {
+struct RpcNameTraits<&MasterRpcContract::PollRemoveAll> {
     static constexpr const char* value = "PollRemoveAll";
 };
 
-#define DEFINE_WEIGHT_RPC_NAME(method)                    \
-    template <>                                           \
-    struct RpcNameTraits<&WrappedMasterService::method> { \
-        static constexpr const char* value = #method;     \
+#define DEFINE_WEIGHT_RPC_NAME(method)                 \
+    template <>                                        \
+    struct RpcNameTraits<&MasterRpcContract::method> { \
+        static constexpr const char* value = #method;  \
     }
 
 DEFINE_WEIGHT_RPC_NAME(BeginWeightImport);
@@ -455,7 +456,7 @@ DEFINE_WEIGHT_RPC_NAME(DeleteWeightRevision);
 #undef DEFINE_WEIGHT_RPC_NAME
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::EngramControl> {
+struct RpcNameTraits<&EngramCoordinator::EngramControl> {
     static constexpr const char* value = "EngramControl";
 };
 
@@ -595,7 +596,7 @@ void MasterClient::EnableHaConnectionPolicy() {
 #define DEFINE_WEIGHT_CLIENT_METHOD(method, request_type, result_type)       \
     WeightRpcResult<result_type> MasterClient::method(                       \
         const request_type& request) {                                       \
-        return invoke_rpc<&WrappedMasterService::method,                     \
+        return invoke_rpc<&MasterRpcContract::method,                        \
                           tl::expected<result_type, WeightManagementError>>( \
             request, tenant_id_.value());                                    \
     }
@@ -630,7 +631,7 @@ DEFINE_WEIGHT_CLIENT_METHOD(DeleteWeightRevision, DeleteWeightRevisionRequest,
 
 WeightRpcResult<void> MasterClient::ReleaseWeightRevisionLease(
     const ReleaseWeightRevisionLeaseRequest& request) {
-    return invoke_rpc<&WrappedMasterService::ReleaseWeightRevisionLease,
+    return invoke_rpc<&MasterRpcContract::ReleaseWeightRevisionLease,
                       tl::expected<void, WeightManagementError>>(
         request, tenant_id_.value());
 }
@@ -651,9 +652,9 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
     // to use custom ServiceReady API.
     auto result =
         use_ha_control_pool
-            ? invoke_rpc_with_pool<&WrappedMasterService::ServiceReady,
+            ? invoke_rpc_with_pool<&MasterRpcContract::ServiceReady,
                                    std::string>(ha_probe_client_accessor_)
-            : invoke_rpc_with_pool<&WrappedMasterService::ServiceReady,
+            : invoke_rpc_with_pool<&MasterRpcContract::ServiceReady,
                                    std::string>(client_accessor_);
     if (!result.has_value()) {
         timer.LogResponse("error_code=", result.error());
@@ -684,7 +685,7 @@ tl::expected<bool, ErrorCode> MasterClient::ExistKey(
     ScopedVLogTimer timer(1, "MasterClient::ExistKey");
     timer.LogRequest("object_key=", object_key);
 
-    auto result = invoke_rpc<&WrappedMasterService::ExistKey, bool>(
+    auto result = invoke_rpc<&MasterRpcContract::ExistKey, bool>(
         object_key, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
@@ -695,7 +696,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
     ScopedVLogTimer timer(1, "MasterClient::BatchExistKey");
     timer.LogRequest("keys_count=", object_keys.size());
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchExistKey, bool>(
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchExistKey, bool>(
         object_keys.size(), object_keys, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " keys");
     return result;
@@ -706,7 +707,7 @@ tl::expected<bool, ErrorCode> MasterClient::ProbeKey(
     ScopedVLogTimer timer(1, "MasterClient::ProbeKey");
     timer.LogRequest("object_key=", object_key);
 
-    auto result = invoke_rpc<&WrappedMasterService::ProbeKey, bool>(
+    auto result = invoke_rpc<&MasterRpcContract::ProbeKey, bool>(
         object_key, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
@@ -718,7 +719,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchProbeKey(
     ScopedVLogTimer timer(1, "MasterClient::BatchProbeKey");
     timer.LogRequest("keys_count=", object_keys.size());
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchProbeKey, bool>(
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchProbeKey, bool>(
         object_keys.size(), policy, object_keys, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " keys");
     return result;
@@ -726,7 +727,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchProbeKey(
 
 tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
 MasterClient::CalcCacheStats() {
-    return invoke_rpc<&WrappedMasterService::CalcCacheStats,
+    return invoke_rpc<&MasterRpcContract::CalcCacheStats,
                       MasterMetricManager::CacheHitStatDict>();
 }
 
@@ -738,7 +739,7 @@ MasterClient::BatchQueryIp(const std::vector<UUID>& client_ids) {
     timer.LogRequest("client_ids_count=", client_ids.size());
 
     auto result = invoke_rpc<
-        &WrappedMasterService::BatchQueryIp,
+        &MasterRpcContract::BatchQueryIp,
         std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>>(
         client_ids);
 
@@ -754,7 +755,7 @@ MasterClient::BatchReplicaClear(const std::vector<std::string>& object_keys,
     timer.LogRequest("object_keys_count=", object_keys.size(),
                      ", client_id=", client_id,
                      ", segment_name=", segment_name);
-    auto result = invoke_rpc<&WrappedMasterService::BatchReplicaClear,
+    auto result = invoke_rpc<&MasterRpcContract::BatchReplicaClear,
                              std::vector<std::string>>(
         object_keys, client_id, segment_name, tenant_id_.value());
     timer.LogResponseExpected(result);
@@ -768,7 +769,7 @@ MasterClient::GetReplicaListByRegex(const std::string& str) {
     timer.LogRequest("Regex=", str);
 
     auto result = invoke_rpc<
-        &WrappedMasterService::GetReplicaListByRegex,
+        &MasterRpcContract::GetReplicaListByRegex,
         std::unordered_map<std::string, std::vector<Replica::Descriptor>>>(
         str, tenant_id_.value());
 
@@ -786,8 +787,9 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
     ScopedVLogTimer timer(1, "MasterClient::GetReplicaList");
     timer.LogRequest("object_key=", object_key, ", tenant_id=", tenant_id);
 
-    auto result = invoke_rpc<&WrappedMasterService::GetReplicaList,
-                             GetReplicaListResponse>(object_key, tenant_id);
+    auto result =
+        invoke_rpc<&MasterRpcContract::GetReplicaList, GetReplicaListResponse>(
+            object_key, tenant_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -804,7 +806,7 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
     timer.LogRequest("keys_count=", object_keys.size(),
                      ", tenant_id=", tenant_id);
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchGetReplicaList,
                                    GetReplicaListResponse>(
         object_keys.size(), object_keys, tenant_id);
     timer.LogResponse("result=", result.size(), " operations");
@@ -822,7 +824,7 @@ MasterClient::GetReplicaListReadOnly(const std::string& object_key,
     ScopedVLogTimer timer(1, "MasterClient::GetReplicaListReadOnly");
     timer.LogRequest("object_key=", object_key, ", tenant_id=", tenant_id);
 
-    auto result = invoke_rpc<&WrappedMasterService::GetReplicaListForAdmin,
+    auto result = invoke_rpc<&MasterRpcContract::GetReplicaListForAdmin,
                              GetReplicaListResponse>(object_key, tenant_id);
     timer.LogResponseExpected(result);
     return result;
@@ -842,7 +844,7 @@ MasterClient::BatchGetReplicaListReadOnly(
                      ", tenant_id=", tenant_id);
 
     auto result =
-        invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaListForAdmin,
+        invoke_batch_rpc<&MasterRpcContract::BatchGetReplicaListForAdmin,
                          GetReplicaListResponse>(object_keys.size(),
                                                  object_keys, tenant_id);
     timer.LogResponse("result=", result.size(), " operations");
@@ -861,7 +863,7 @@ MasterClient::PutStart(const std::string& key,
         total_slice_length += slice_length;
     }
 
-    auto result = invoke_rpc<&WrappedMasterService::PutStart,
+    auto result = invoke_rpc<&MasterRpcContract::PutStart,
                              std::vector<Replica::Descriptor>>(
         client_id_, key, total_slice_length, config, tenant_id_.value());
     timer.LogResponseExpected(result);
@@ -886,7 +888,7 @@ MasterClient::BatchPutStart(
         total_slice_lengths.emplace_back(total_slice_length);
     }
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutStart,
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchPutStart,
                                    std::vector<Replica::Descriptor>>(
         keys.size(), client_id_, keys, total_slice_lengths, config,
         tenant_id_.value());
@@ -899,7 +901,7 @@ tl::expected<void, ErrorCode> MasterClient::PutEnd(
     ScopedVLogTimer timer(1, "MasterClient::PutEnd");
     timer.LogRequest("key=", object_meta.key);
 
-    auto result = invoke_rpc<&WrappedMasterService::PutEnd, void>(
+    auto result = invoke_rpc<&MasterRpcContract::PutEnd, void>(
         client_id_, object_meta, replica_type, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
@@ -910,7 +912,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEnd(
     ScopedVLogTimer timer(1, "MasterClient::BatchPutEnd");
     timer.LogRequest("keys_count=", object_metas.size());
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutEnd, void>(
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchPutEnd, void>(
         object_metas.size(), client_id_, object_metas, replica_type,
         tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
@@ -932,7 +934,7 @@ tl::expected<void, ErrorCode> MasterClient::PutRevoke(
     ScopedVLogTimer timer(1, "MasterClient::PutRevoke");
     timer.LogRequest("key=", key);
 
-    auto result = invoke_rpc<&WrappedMasterService::PutRevoke, void>(
+    auto result = invoke_rpc<&MasterRpcContract::PutRevoke, void>(
         client_id_, key, replica_type, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
@@ -953,14 +955,14 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
         for (size_t i = 0; i < keys.size(); ++i)
             objects.push_back({keys[i], shared_allocation_ids[i]});
         auto result =
-            invoke_batch_rpc<&WrappedMasterService::BatchRevokeSharedKv, void>(
+            invoke_batch_rpc<&MasterRpcContract::BatchRevokeSharedKv, void>(
                 keys.size(), client_id_, objects, replica_type,
                 tenant_id_.value());
         timer.LogResponse("result=", result.size(), " operations");
         return result;
     }
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutRevoke, void>(
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchPutRevoke, void>(
         keys.size(), client_id_, keys, replica_type, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
@@ -978,7 +980,7 @@ MasterClient::UpsertStart(const std::string& key,
         total_slice_length += slice_length;
     }
 
-    auto result = invoke_rpc<&WrappedMasterService::UpsertStart,
+    auto result = invoke_rpc<&MasterRpcContract::UpsertStart,
                              std::vector<Replica::Descriptor>>(
         client_id_, key, total_slice_length, config, tenant_id_.value());
     timer.LogResponseExpected(result);
@@ -1003,7 +1005,7 @@ MasterClient::BatchUpsertStart(
         total_slice_lengths.emplace_back(total);
     }
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchUpsertStart,
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchUpsertStart,
                                    std::vector<Replica::Descriptor>>(
         keys.size(), client_id_, keys, total_slice_lengths, config,
         tenant_id_.value());
@@ -1016,7 +1018,7 @@ tl::expected<void, ErrorCode> MasterClient::UpsertEnd(
     ScopedVLogTimer timer(1, "MasterClient::UpsertEnd");
     timer.LogRequest("key=", object_meta.key);
 
-    auto result = invoke_rpc<&WrappedMasterService::UpsertEnd, void>(
+    auto result = invoke_rpc<&MasterRpcContract::UpsertEnd, void>(
         client_id_, object_meta, replica_type, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
@@ -1027,7 +1029,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertEnd(
     ScopedVLogTimer timer(1, "MasterClient::BatchUpsertEnd");
     timer.LogRequest("keys_count=", object_metas.size());
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchUpsertEnd, void>(
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchUpsertEnd, void>(
         object_metas.size(), client_id_, object_metas, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
@@ -1038,7 +1040,7 @@ tl::expected<void, ErrorCode> MasterClient::UpsertRevoke(
     ScopedVLogTimer timer(1, "MasterClient::UpsertRevoke");
     timer.LogRequest("key=", key);
 
-    auto result = invoke_rpc<&WrappedMasterService::UpsertRevoke, void>(
+    auto result = invoke_rpc<&MasterRpcContract::UpsertRevoke, void>(
         client_id_, key, replica_type, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
@@ -1049,9 +1051,8 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertRevoke(
     ScopedVLogTimer timer(1, "MasterClient::BatchUpsertRevoke");
     timer.LogRequest("keys_count=", keys.size());
 
-    auto result =
-        invoke_batch_rpc<&WrappedMasterService::BatchUpsertRevoke, void>(
-            keys.size(), client_id_, keys, tenant_id_.value());
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchUpsertRevoke, void>(
+        keys.size(), client_id_, keys, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
@@ -1061,7 +1062,7 @@ tl::expected<void, ErrorCode> MasterClient::Remove(const std::string& key,
     ScopedVLogTimer timer(1, "MasterClient::Remove");
     timer.LogRequest("key=", key, ", force=", force);
 
-    auto result = invoke_rpc<&WrappedMasterService::Remove, void>(
+    auto result = invoke_rpc<&MasterRpcContract::Remove, void>(
         key, force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
@@ -1072,7 +1073,7 @@ tl::expected<long, ErrorCode> MasterClient::RemoveByRegex(
     ScopedVLogTimer timer(1, "MasterClient::RemoveByRegex");
     timer.LogRequest("key=", str, ", force=", force);
 
-    auto result = invoke_rpc<&WrappedMasterService::RemoveByRegex, long>(
+    auto result = invoke_rpc<&MasterRpcContract::RemoveByRegex, long>(
         str, force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
@@ -1082,7 +1083,7 @@ tl::expected<long, ErrorCode> MasterClient::RemoveAll(bool force) {
     ScopedVLogTimer timer(1, "MasterClient::RemoveAll");
     timer.LogRequest("action=remove_all_objects, force=", force);
 
-    auto result = invoke_rpc<&WrappedMasterService::RemoveAll, long>(
+    auto result = invoke_rpc<&MasterRpcContract::RemoveAll, long>(
         force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
@@ -1093,7 +1094,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpdateSoftPin(
     ScopedVLogTimer timer(1, "MasterClient::BatchUpdateSoftPin");
     timer.LogRequest("keys_count=", keys.size(), ", ttl_ms=", ttl_ms);
     auto result =
-        invoke_batch_rpc<&WrappedMasterService::BatchUpdateSoftPin, void>(
+        invoke_batch_rpc<&MasterRpcContract::BatchUpdateSoftPin, void>(
             keys.size(), keys, ttl_ms, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
@@ -1104,7 +1105,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRemove(
     ScopedVLogTimer timer(1, "MasterClient::BatchRemove");
     timer.LogRequest("keys_count=", keys.size(), ", force=", force);
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchRemove, void>(
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchRemove, void>(
         keys.size(), keys, force, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
@@ -1117,8 +1118,8 @@ tl::expected<void, ErrorCode> MasterClient::MountSegment(
                      ", name=", segment.name, ", id=", segment.id,
                      ", client_id=", client_id_);
 
-    auto result = invoke_rpc<&WrappedMasterService::MountSegment, void>(
-        segment, client_id_);
+    auto result =
+        invoke_rpc<&MasterRpcContract::MountSegment, void>(segment, client_id_);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1130,7 +1131,7 @@ tl::expected<void, ErrorCode> MasterClient::MountNoFSegment(
                      ", size=", segment.size, ", name=", segment.name,
                      ", id=", segment.id, ", client_id=", client_id_);
 
-    auto result = invoke_rpc<&WrappedMasterService::MountNoFSegment, void>(
+    auto result = invoke_rpc<&MasterRpcContract::MountNoFSegment, void>(
         segment, client_id_);
     timer.LogResponseExpected(result);
     return result;
@@ -1142,7 +1143,7 @@ tl::expected<void, ErrorCode> MasterClient::ReMountSegment(
     timer.LogRequest("segments_num=", segments.size(),
                      ", client_id=", client_id_);
 
-    auto result = invoke_rpc<&WrappedMasterService::ReMountSegment, void>(
+    auto result = invoke_rpc<&MasterRpcContract::ReMountSegment, void>(
         segments, client_id_);
     timer.LogResponseExpected(result);
     return result;
@@ -1154,7 +1155,7 @@ tl::expected<void, ErrorCode> MasterClient::ReMountNoFSegment(
     timer.LogRequest("NoF segment remount: ", "segments_num=", segments.size(),
                      ", client_id=", client_id_);
 
-    auto result = invoke_rpc<&WrappedMasterService::ReMountNoFSegment, void>(
+    auto result = invoke_rpc<&MasterRpcContract::ReMountNoFSegment, void>(
         segments, client_id_);
     timer.LogResponseExpected(result);
     return result;
@@ -1165,7 +1166,7 @@ tl::expected<void, ErrorCode> MasterClient::UnmountSegment(
     ScopedVLogTimer timer(1, "MasterClient::UnmountSegment");
     timer.LogRequest("segment_id=", segment_id, ", client_id=", client_id_);
 
-    auto result = invoke_rpc<&WrappedMasterService::UnmountSegment, void>(
+    auto result = invoke_rpc<&MasterRpcContract::UnmountSegment, void>(
         segment_id, client_id_);
     timer.LogResponseExpected(result);
     return result;
@@ -1177,9 +1178,8 @@ tl::expected<void, ErrorCode> MasterClient::GracefulUnmountSegment(
     timer.LogRequest("segment_id=", segment_id, ", client_id=", client_id_,
                      ", grace_period_ms=", grace_period_ms);
 
-    auto result =
-        invoke_rpc<&WrappedMasterService::GracefulUnmountSegment, void>(
-            segment_id, client_id_, grace_period_ms);
+    auto result = invoke_rpc<&MasterRpcContract::GracefulUnmountSegment, void>(
+        segment_id, client_id_, grace_period_ms);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1190,7 +1190,7 @@ tl::expected<void, ErrorCode> MasterClient::UnmountNoFSegment(
     timer.LogRequest("NoF segment unmount: ", "segment_id=", segment_id,
                      ", client_id=", client_id_);
 
-    auto result = invoke_rpc<&WrappedMasterService::UnmountNoFSegment, void>(
+    auto result = invoke_rpc<&MasterRpcContract::UnmountNoFSegment, void>(
         segment_id, client_id_);
     timer.LogResponseExpected(result);
     return result;
@@ -1201,7 +1201,7 @@ MasterClient::GetAllNoFSegments() {
     ScopedVLogTimer timer(1, "MasterClient::GetAllNoFSegments");
     timer.LogRequest("Get all NoF segments, client_id=", client_id_);
 
-    auto result = invoke_rpc<&WrappedMasterService::GetAllNoFSegments,
+    auto result = invoke_rpc<&MasterRpcContract::GetAllNoFSegments,
                              std::vector<NoFSegment>>();
     timer.LogResponseExpected(result);
     return result;
@@ -1212,7 +1212,7 @@ MasterClient::GetNoFSegmentsByName(const std::string& segment_name) {
     ScopedVLogTimer timer(1, "MasterClient::GetNoFSegmentsByName");
     timer.LogRequest("segment_name=", segment_name, ", client_id=", client_id_);
 
-    auto result = invoke_rpc<&WrappedMasterService::GetNoFSegmentsByName,
+    auto result = invoke_rpc<&MasterRpcContract::GetNoFSegmentsByName,
                              std::vector<NoFSegmentOwnerInfo>>(segment_name);
     timer.LogResponseExpected(result);
     return result;
@@ -1231,7 +1231,7 @@ tl::expected<PingResponse, ErrorCode> MasterClient::Ping() {
                 : client_accessor_.GetClientPool();
     }
     auto result =
-        invoke_rpc_with_client_pool<&WrappedMasterService::Ping, PingResponse>(
+        invoke_rpc_with_client_pool<&MasterRpcContract::Ping, PingResponse>(
             ping_pool, client_id_);
     timer.LogResponseExpected(result);
     return result;
@@ -1241,7 +1241,7 @@ tl::expected<std::string, ErrorCode> MasterClient::GetFsdir() {
     ScopedVLogTimer timer(1, "MasterClient::GetFsdir");
     timer.LogRequest("action=get_fsdir");
 
-    auto result = invoke_rpc<&WrappedMasterService::GetFsdir, std::string>();
+    auto result = invoke_rpc<&MasterRpcContract::GetFsdir, std::string>();
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1251,8 +1251,9 @@ tl::expected<SegmentStatus, ErrorCode> MasterClient::QuerySegmentStatusById(
     ScopedVLogTimer timer(1, "MasterClient::QuerySegmentStatusById");
     timer.LogRequest("segment_id=", segment_id);
 
-    auto result = invoke_rpc<&WrappedMasterService::QuerySegmentStatusById,
-                             SegmentStatus>(segment_id);
+    auto result =
+        invoke_rpc<&MasterRpcContract::QuerySegmentStatusById, SegmentStatus>(
+            segment_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1262,7 +1263,7 @@ MasterClient::GetStorageConfig() {
     ScopedVLogTimer timer(1, "MasterClient::GetStorageConfig");
     timer.LogRequest("action=get_storage_config");
 
-    auto result = invoke_rpc<&WrappedMasterService::GetStorageConfig,
+    auto result = invoke_rpc<&MasterRpcContract::GetStorageConfig,
                              GetStorageConfigResponse>();
     timer.LogResponseExpected(result);
     return result;
@@ -1274,9 +1275,8 @@ tl::expected<void, ErrorCode> MasterClient::MountLocalDiskSegment(
     timer.LogRequest("client_id=", client_id,
                      ", enable_offloading=", enable_offloading);
 
-    auto result =
-        invoke_rpc<&WrappedMasterService::MountLocalDiskSegment, void>(
-            client_id, enable_offloading);
+    auto result = invoke_rpc<&MasterRpcContract::MountLocalDiskSegment, void>(
+        client_id, enable_offloading);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1286,9 +1286,8 @@ tl::expected<void, ErrorCode> MasterClient::UnmountLocalDiskSegment(
     ScopedVLogTimer timer(1, "MasterClient::UnmountLocalDiskSegment");
     timer.LogRequest("client_id=", client_id);
 
-    auto result =
-        invoke_rpc<&WrappedMasterService::UnmountLocalDiskSegment, void>(
-            client_id);
+    auto result = invoke_rpc<&MasterRpcContract::UnmountLocalDiskSegment, void>(
+        client_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1305,7 +1304,7 @@ tl::expected<UUID, ErrorCode> MasterClient::CreateCopyTask(
     timer.LogRequest("key=", key, ", tenant_id=", tenant_id,
                      ", targets_size=", targets.size());
 
-    auto result = invoke_rpc<&WrappedMasterService::CreateCopyTask, UUID>(
+    auto result = invoke_rpc<&MasterRpcContract::CreateCopyTask, UUID>(
         key, tenant_id, targets);
     timer.LogResponseExpected(result);
     return result;
@@ -1324,7 +1323,7 @@ tl::expected<UUID, ErrorCode> MasterClient::CreateMoveTask(
     timer.LogRequest("key=", key, ", tenant_id=", tenant_id,
                      ", source=", source, ", target=", target);
 
-    auto result = invoke_rpc<&WrappedMasterService::CreateMoveTask, UUID>(
+    auto result = invoke_rpc<&MasterRpcContract::CreateMoveTask, UUID>(
         key, tenant_id, source, target);
     timer.LogResponseExpected(result);
     return result;
@@ -1338,7 +1337,7 @@ MasterClient::OffloadObjectHeartbeat(const UUID& client_id,
                      ", enable_offloading=", enable_offloading);
 
     auto result =
-        invoke_rpc<&WrappedMasterService::OffloadObjectHeartbeat,
+        invoke_rpc<&MasterRpcContract::OffloadObjectHeartbeat,
                    std::vector<OffloadTaskItem>>(client_id, enable_offloading);
     return result;
 }
@@ -1348,7 +1347,7 @@ tl::expected<bool, ErrorCode> MasterClient::PollRemoveAll() {
     timer.LogRequest("client_id=", client_id_);
 
     auto result =
-        invoke_rpc<&WrappedMasterService::PollRemoveAll, bool>(client_id_);
+        invoke_rpc<&MasterRpcContract::PollRemoveAll, bool>(client_id_);
     timer.LogResponse("should_remove_all=",
                       result.has_value() ? result.value() : false);
     return result;
@@ -1359,7 +1358,7 @@ tl::expected<void, ErrorCode> MasterClient::ReportSsdCapacity(
     ScopedVLogTimer timer(1, "MasterClient::ReportSsdCapacity");
     timer.LogRequest("client_id=", client_id,
                      ", ssd_total_capacity_bytes=", ssd_total_capacity_bytes);
-    return invoke_rpc<&WrappedMasterService::ReportSsdCapacity, void>(
+    return invoke_rpc<&MasterRpcContract::ReportSsdCapacity, void>(
         client_id, ssd_total_capacity_bytes);
 }
 
@@ -1369,8 +1368,10 @@ tl::expected<void, ErrorCode> MasterClient::NotifyOffloadSuccess(
     std::vector<OffloadTaskItem> tasks;
     tasks.reserve(keys.size());
     for (const auto& key : keys) {
-        tasks.push_back(OffloadTaskItem{
-            .tenant_id = tenant_id_.value(), .key = key, .size = 0});
+        tasks.push_back(OffloadTaskItem{.tenant_id = tenant_id_.value(),
+                                        .key = key,
+                                        .size = 0,
+                                        .token = {}});
     }
     return NotifyOffloadSuccess(client_id, tasks, metadatas);
 }
@@ -1382,7 +1383,7 @@ tl::expected<void, ErrorCode> MasterClient::NotifyOffloadSuccess(
     timer.LogRequest("client_id=", client_id, ", tasks_count=", tasks.size(),
                      ", metadatas_count=", metadatas.size());
 
-    auto result = invoke_rpc<&WrappedMasterService::NotifyOffloadSuccess, void>(
+    auto result = invoke_rpc<&MasterRpcContract::NotifyOffloadSuccess, void>(
         client_id, tasks, metadatas);
     timer.LogResponseExpected(result);
     return result;
@@ -1392,7 +1393,7 @@ tl::expected<std::vector<PromotionTaskItem>, ErrorCode>
 MasterClient::PromotionObjectHeartbeat(const UUID& client_id) {
     ScopedVLogTimer timer(1, "MasterClient::PromotionObjectHeartbeat");
     timer.LogRequest("client_id=", client_id);
-    return invoke_rpc<&WrappedMasterService::PromotionObjectHeartbeat,
+    return invoke_rpc<&MasterRpcContract::PromotionObjectHeartbeat,
                       std::vector<PromotionTaskItem>>(client_id);
 }
 
@@ -1412,7 +1413,7 @@ MasterClient::PromotionAllocStart(
     timer.LogRequest("client_id=", client_id, ", key=", key,
                      ", tenant_id=", tenant_id, ", size=", size,
                      ", preferred_count=", preferred_segments.size());
-    auto result = invoke_rpc<&WrappedMasterService::PromotionAllocStart,
+    auto result = invoke_rpc<&MasterRpcContract::PromotionAllocStart,
                              PromotionAllocStartResponse>(
         client_id, key, tenant_id, size, preferred_segments);
     timer.LogResponseExpected(result);
@@ -1429,7 +1430,7 @@ tl::expected<void, ErrorCode> MasterClient::RegisterPrefetchTask(
     const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "MasterClient::RegisterPrefetchTask");
     timer.LogRequest("client_id=", client_id, ", key=", key);
-    auto result = invoke_rpc<&WrappedMasterService::RegisterPrefetchTask, void>(
+    auto result = invoke_rpc<&MasterRpcContract::RegisterPrefetchTask, void>(
         client_id, key, tenant_id);
     timer.LogResponseExpected(result);
     return result;
@@ -1441,9 +1442,8 @@ tl::expected<void, ErrorCode> MasterClient::NotifyPromotionSuccess(
     ScopedVLogTimer timer(1, "MasterClient::NotifyPromotionSuccess");
     timer.LogRequest("client_id=", client_id, ", key=", key,
                      ", tenant_id=", tenant_id);
-    auto result =
-        invoke_rpc<&WrappedMasterService::NotifyPromotionSuccess, void>(
-            client_id, key, tenant_id);
+    auto result = invoke_rpc<&MasterRpcContract::NotifyPromotionSuccess, void>(
+        client_id, key, tenant_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1459,9 +1459,8 @@ tl::expected<void, ErrorCode> MasterClient::NotifyPromotionFailure(
     ScopedVLogTimer timer(1, "MasterClient::NotifyPromotionFailure");
     timer.LogRequest("client_id=", client_id, ", key=", key,
                      ", tenant_id=", tenant_id);
-    auto result =
-        invoke_rpc<&WrappedMasterService::NotifyPromotionFailure, void>(
-            client_id, key, tenant_id);
+    auto result = invoke_rpc<&MasterRpcContract::NotifyPromotionFailure, void>(
+        client_id, key, tenant_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1481,9 +1480,8 @@ tl::expected<CopyStartResponse, ErrorCode> MasterClient::CopyStart(
                      ", src_segment=", src_segment,
                      ", tgt_segments_count=", tgt_segments.size());
 
-    auto result =
-        invoke_rpc<&WrappedMasterService::CopyStart, CopyStartResponse>(
-            client_id_, key, tenant_id, src_segment, tgt_segments);
+    auto result = invoke_rpc<&MasterRpcContract::CopyStart, CopyStartResponse>(
+        client_id_, key, tenant_id, src_segment, tgt_segments);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1500,7 +1498,7 @@ MasterClient::DynamicReplicaCopyStart(
                      ", src_segment=", src_segment,
                      ", tgt_segments_count=", tgt_segments.size());
 
-    auto result = invoke_rpc<&WrappedMasterService::DynamicReplicaCopyStart,
+    auto result = invoke_rpc<&MasterRpcContract::DynamicReplicaCopyStart,
                              CopyStartResponse>(
         client_id_, key, tenant_id, src_segment, tgt_segments,
         dynamic_replication_lease_id, dynamic_replication_version_epoch);
@@ -1514,8 +1512,7 @@ tl::expected<QueryTaskResponse, ErrorCode> MasterClient::QueryTask(
     timer.LogRequest("task_id=", task_id);
 
     auto result =
-        invoke_rpc<&WrappedMasterService::QueryTask, QueryTaskResponse>(
-            task_id);
+        invoke_rpc<&MasterRpcContract::QueryTask, QueryTaskResponse>(task_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1527,8 +1524,7 @@ tl::expected<ListTasksResponse, ErrorCode> MasterClient::ListTasks(
     timer.LogRequest("tenant_id=", request.tenant_id,
                      ", limit=", request.limit);
     auto result =
-        invoke_rpc<&WrappedMasterService::ListTasks, ListTasksResponse>(
-            request);
+        invoke_rpc<&MasterRpcContract::ListTasks, ListTasksResponse>(request);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1539,8 +1535,7 @@ tl::expected<UUID, ErrorCode> MasterClient::CreateDrainJob(
     timer.LogRequest("segments_count=", request.segments.size(),
                      ", target_segments_count=", request.target_segments.size(),
                      ", max_concurrency=", request.max_concurrency);
-    auto result =
-        invoke_rpc<&WrappedMasterService::CreateDrainJob, UUID>(request);
+    auto result = invoke_rpc<&MasterRpcContract::CreateDrainJob, UUID>(request);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1550,7 +1545,7 @@ tl::expected<UUID, ErrorCode> MasterClient::CreateTimedDrainJob(
     if (timeout_ms == 0) {
         return CreateDrainJob(request);
     }
-    return invoke_rpc<&WrappedMasterService::CreateTimedDrainJob, UUID>(
+    return invoke_rpc<&MasterRpcContract::CreateTimedDrainJob, UUID>(
         request, timeout_ms);
 }
 
@@ -1559,8 +1554,7 @@ tl::expected<QueryJobResponse, ErrorCode> MasterClient::QueryDrainJob(
     ScopedVLogTimer timer(1, "MasterClient::QueryDrainJob");
     timer.LogRequest("job_id=", job_id);
     auto result =
-        invoke_rpc<&WrappedMasterService::QueryDrainJob, QueryJobResponse>(
-            job_id);
+        invoke_rpc<&MasterRpcContract::QueryDrainJob, QueryJobResponse>(job_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1568,26 +1562,25 @@ tl::expected<QueryJobResponse, ErrorCode> MasterClient::QueryDrainJob(
 tl::expected<void, ErrorCode> MasterClient::CancelDrainJob(const UUID& job_id) {
     ScopedVLogTimer timer(1, "MasterClient::CancelDrainJob");
     timer.LogRequest("job_id=", job_id);
-    auto result =
-        invoke_rpc<&WrappedMasterService::CancelDrainJob, void>(job_id);
+    auto result = invoke_rpc<&MasterRpcContract::CancelDrainJob, void>(job_id);
     timer.LogResponseExpected(result);
     return result;
 }
 
 tl::expected<ListDrainJobsResponse, ErrorCode> MasterClient::ListDrainJobs(
     const DrainJobListRequest& request) {
-    return invoke_rpc<&WrappedMasterService::ListDrainJobs,
-                      ListDrainJobsResponse>(request);
+    return invoke_rpc<&MasterRpcContract::ListDrainJobs, ListDrainJobsResponse>(
+        request);
 }
 
 tl::expected<void, ErrorCode> MasterClient::CancelTask(const UUID& task_id) {
-    return invoke_rpc<&WrappedMasterService::CancelTask, void>(
-        task_id, tenant_id_.value());
+    return invoke_rpc<&MasterRpcContract::CancelTask, void>(task_id,
+                                                            tenant_id_.value());
 }
 
 tl::expected<bool, ErrorCode> MasterClient::IsTaskCancellationRequested(
     const UUID& task_id) {
-    return invoke_rpc<&WrappedMasterService::IsTaskCancellationRequested, bool>(
+    return invoke_rpc<&MasterRpcContract::IsTaskCancellationRequested, bool>(
         client_id_, task_id);
 }
 
@@ -1600,8 +1593,8 @@ tl::expected<void, ErrorCode> MasterClient::CopyEnd(
     ScopedVLogTimer timer(1, "MasterClient::CopyEnd");
     timer.LogRequest("key=", key, ", tenant_id=", tenant_id);
 
-    auto result = invoke_rpc<&WrappedMasterService::CopyEnd, void>(
-        client_id_, key, tenant_id);
+    auto result = invoke_rpc<&MasterRpcContract::CopyEnd, void>(client_id_, key,
+                                                                tenant_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1613,10 +1606,9 @@ tl::expected<void, ErrorCode> MasterClient::DynamicReplicaCopyEnd(
     ScopedVLogTimer timer(1, "MasterClient::DynamicReplicaCopyEnd");
     timer.LogRequest("key=", key, ", tenant_id=", tenant_id);
 
-    auto result =
-        invoke_rpc<&WrappedMasterService::DynamicReplicaCopyEnd, void>(
-            client_id_, key, tenant_id, dynamic_replication_lease_id,
-            dynamic_replication_version_epoch);
+    auto result = invoke_rpc<&MasterRpcContract::DynamicReplicaCopyEnd, void>(
+        client_id_, key, tenant_id, dynamic_replication_lease_id,
+        dynamic_replication_version_epoch);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1626,8 +1618,8 @@ tl::expected<std::vector<TaskAssignment>, ErrorCode> MasterClient::FetchTasks(
     ScopedVLogTimer timer(1, "MasterClient::FetchTasks");
     timer.LogRequest("client_id=", client_id_, ", batch_size=", batch_size);
     auto result =
-        invoke_rpc<&WrappedMasterService::FetchTasks,
-                   std::vector<TaskAssignment>>(client_id_, batch_size);
+        invoke_rpc<&MasterRpcContract::FetchTasks, std::vector<TaskAssignment>>(
+            client_id_, batch_size);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1641,7 +1633,7 @@ tl::expected<void, ErrorCode> MasterClient::CopyRevoke(
     ScopedVLogTimer timer(1, "MasterClient::CopyRevoke");
     timer.LogRequest("key=", key, ", tenant_id=", tenant_id);
 
-    auto result = invoke_rpc<&WrappedMasterService::CopyRevoke, void>(
+    auto result = invoke_rpc<&MasterRpcContract::CopyRevoke, void>(
         client_id_, key, tenant_id);
     timer.LogResponseExpected(result);
     return result;
@@ -1655,7 +1647,7 @@ tl::expected<void, ErrorCode> MasterClient::DynamicReplicaCopyRevoke(
     timer.LogRequest("key=", key, ", tenant_id=", tenant_id);
 
     auto result =
-        invoke_rpc<&WrappedMasterService::DynamicReplicaCopyRevoke, void>(
+        invoke_rpc<&MasterRpcContract::DynamicReplicaCopyRevoke, void>(
             client_id_, key, tenant_id, dynamic_replication_lease_id,
             dynamic_replication_version_epoch);
     timer.LogResponseExpected(result);
@@ -1676,9 +1668,8 @@ tl::expected<MoveStartResponse, ErrorCode> MasterClient::MoveStart(
                      ", src_segment=", src_segment,
                      ", tgt_segment=", tgt_segment);
 
-    auto result =
-        invoke_rpc<&WrappedMasterService::MoveStart, MoveStartResponse>(
-            client_id_, key, tenant_id, src_segment, tgt_segment);
+    auto result = invoke_rpc<&MasterRpcContract::MoveStart, MoveStartResponse>(
+        client_id_, key, tenant_id, src_segment, tgt_segment);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1692,8 +1683,8 @@ tl::expected<void, ErrorCode> MasterClient::MoveEnd(
     ScopedVLogTimer timer(1, "MasterClient::MoveEnd");
     timer.LogRequest("key=", key, ", tenant_id=", tenant_id);
 
-    auto result = invoke_rpc<&WrappedMasterService::MoveEnd, void>(
-        client_id_, key, tenant_id);
+    auto result = invoke_rpc<&MasterRpcContract::MoveEnd, void>(client_id_, key,
+                                                                tenant_id);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1707,7 +1698,7 @@ tl::expected<void, ErrorCode> MasterClient::MoveRevoke(
     ScopedVLogTimer timer(1, "MasterClient::MoveRevoke");
     timer.LogRequest("key=", key, ", tenant_id=", tenant_id);
 
-    auto result = invoke_rpc<&WrappedMasterService::MoveRevoke, void>(
+    auto result = invoke_rpc<&MasterRpcContract::MoveRevoke, void>(
         client_id_, key, tenant_id);
     timer.LogResponseExpected(result);
     return result;
@@ -1717,7 +1708,7 @@ tl::expected<void, ErrorCode> MasterClient::MarkTaskToComplete(
     const TaskCompleteRequest& task_update) {
     ScopedVLogTimer timer(1, "MasterClient::MarkTaskToComplete");
     timer.LogRequest("client_id=", client_id_, ", task_id=", task_update.id);
-    auto result = invoke_rpc<&WrappedMasterService::MarkTaskToComplete, void>(
+    auto result = invoke_rpc<&MasterRpcContract::MarkTaskToComplete, void>(
         client_id_, task_update);
     timer.LogResponseExpected(result);
     return result;
@@ -1729,7 +1720,7 @@ tl::expected<void, ErrorCode> MasterClient::InvalidateSharedKv(
     timer.LogRequest("key=", key, ", tenant_id=", tenant_id_.value(),
                      ", allocation_id=", expected_allocation_id);
 
-    auto result = invoke_rpc<&WrappedMasterService::InvalidateSharedKv, void>(
+    auto result = invoke_rpc<&MasterRpcContract::InvalidateSharedKv, void>(
         key, tenant_id_.value(), expected_allocation_id);
     timer.LogResponseExpected(result);
     return result;
@@ -1747,7 +1738,7 @@ tl::expected<void, ErrorCode> MasterClient::EvictDiskReplica(
     timer.LogRequest("key=", key, ", tenant_id=", tenant_id,
                      ", replica_type=", replica_type);
 
-    auto result = invoke_rpc<&WrappedMasterService::EvictDiskReplica, void>(
+    auto result = invoke_rpc<&MasterRpcContract::EvictDiskReplica, void>(
         client_id_, key, tenant_id, replica_type);
     timer.LogResponseExpected(result);
     return result;
@@ -1762,7 +1753,7 @@ tl::expected<bool, ErrorCode> MasterClient::EvictDiskReplicaIfCurrent(
                      ", expected_replica_id=", expected_replica_id);
 
     auto result =
-        invoke_rpc<&WrappedMasterService::EvictDiskReplicaIfCurrent, bool>(
+        invoke_rpc<&MasterRpcContract::EvictDiskReplicaIfCurrent, bool>(
             client_id_, key, tenant_id, replica_type, expected_replica_id);
     timer.LogResponseExpected(result);
     return result;
@@ -1781,7 +1772,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
                      ", replica_type=", replica_type);
 
     auto result =
-        invoke_batch_rpc<&WrappedMasterService::BatchEvictDiskReplica, void>(
+        invoke_batch_rpc<&MasterRpcContract::BatchEvictDiskReplica, void>(
             keys.size(), client_id_, keys, tenant_id, replica_type);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
@@ -1798,8 +1789,8 @@ tl::expected<std::string, ErrorCode> MasterClient::ResolveGatherEndpoint(
 }
 tl::expected<EngramControlResponse, ErrorCode> MasterClient::EngramControl(
     const EngramControlRequest& request) {
-    return invoke_rpc<&WrappedMasterService::EngramControl,
-                      EngramControlResponse>(request);
+    return invoke_rpc<&EngramCoordinator::EngramControl, EngramControlResponse>(
+        request);
 }
 
 }  // namespace mooncake

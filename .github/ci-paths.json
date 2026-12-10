@@ -39,8 +39,7 @@
     ".github/workflows/ci_rocm.yml",
     ".github/workflows/ci_xpu.yml",
     ".github/workflows/ci-comment.yml",
-    ".github/ci-paths.json",
-    "scripts/ci/comment_ci.py"
+    ".github/ci-paths.json"
   ],
   "tent": [
     "mooncake-transfer-engine/**",
@@ -60,8 +59,7 @@
     ".github/workflows/ci.yml",
     ".github/workflows/_ci-heavy.yml",
     ".github/workflows/ci-comment.yml",
-    ".github/ci-paths.json",
-    "scripts/ci/comment_ci.py"
+    ".github/ci-paths.json"
   ],
   "store_rs": [
     "mooncake-store-rs/**",
@@ -79,8 +77,7 @@
     ".github/workflows/ci.yml",
     ".github/workflows/_ci-heavy.yml",
     ".github/workflows/ci-comment.yml",
-    ".github/ci-paths.json",
-    "scripts/ci/comment_ci.py"
+    ".github/ci-paths.json"
   ],
   "docs": [
     "docs/**",
