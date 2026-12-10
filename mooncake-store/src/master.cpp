@@ -33,6 +33,7 @@
 #include "master_admin_service.h"
 #include "rpc_worker_pool.h"
 #include "rpc_service.h"
+#include "sibling_rpc_services.h"
 #include "shutdown_request.h"
 #include "types.h"
 #include "common/network.h"
@@ -2001,12 +2002,19 @@ int main(int argc, char* argv[]) {
         wrapped_master_service->MarkReadyForServing();
         wrapped_master_service->ActivateServing();
 
-        // Declared after the service so that it drains before the service
-        // is destroyed.
+        // Sibling services hold ephemeral runtime-only state with zero
+        // MasterService dependency; declared before worker_pool so queued
+        // handlers drain before either service is destroyed.
+        mooncake::SiblingRpcServices sibling_services;
+
+        // Declared after the services so that it drains before they are
+        // destroyed.
         mooncake::RpcWorkerPool worker_pool(
             master_config.handler_worker_thread_num);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
                                      &worker_pool);
+        mooncake::RegisterSiblingRpcServices(server, sibling_services,
+                                             &worker_pool);
 
         static std::atomic<bool> shutdown_requested{false};
         auto signal_handler = [](int /* signum */) {
