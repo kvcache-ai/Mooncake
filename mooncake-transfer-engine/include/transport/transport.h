@@ -261,6 +261,7 @@ class Transport {
                 void *cuda_stream;  // cudaStream_t, used by async NVLink
                                     // transport
                 int cuda_device;    // device that owns cuda_stream
+                void *mapping;      // NVLink peer mapping pinned by the copy
                 void *hip_event;    // completion event of the async HIP
                                     // transport (see hip_transport.cpp)
             } local;

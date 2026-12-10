@@ -242,6 +242,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                const std::function<Status()>& publish_fn) {
             return withSubmitAdmission(entries, publish_fn);
         });
+    multi_transports_->setRdmaNotifyEnabled(rdma_notify_enabled_);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) return ret;
 
@@ -391,7 +392,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         }
 #elif defined(USE_MACA)
 
-        if (getenv("MC_MACA_HOST_TRANSPORT")) {
+        if (globalConfig().maca_host_transport) {
             if ((local_topology_->getHcaList().size() > 0 &&
                  !getenv("MC_FORCE_TCP")) ||
                 getenv("MC_FORCE_HCA")) {
@@ -728,7 +729,7 @@ int TransferEngineImpl::sendNotifyByID(
 
 int TransferEngineImpl::sendNotifyByName(
     std::string remote_agent, TransferMetadata::NotifyDesc notify_msg) {
-    if (globalConfig().rdma_notify_enabled) {
+    if (rdmaNotifyEnabled()) {
         Transport* transport = getTransport("rdma_twosided");
         if (!transport) transport = getTransport("rdma");
         auto* rdma_twosided = dynamic_cast<RdmaTwoSidedTransport*>(transport);

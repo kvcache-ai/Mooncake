@@ -374,6 +374,10 @@ class RdmaContextTestPeer {
    public:
     static IbvSymbols& verbs(RdmaContext& context) { return context.verbs_; }
 
+    static void initForkCompatibility(const IbvSymbols& verbs) {
+        RdmaContext::initForkCompatibility(verbs);
+    }
+
     // Memory regions the context currently holds, as registerMemReg() and
     // unregisterMemReg() account for them.
     static size_t mrCount(RdmaContext& context) {
@@ -2147,6 +2151,18 @@ TEST(RdmaContextPortSpeedTest, EffectiveSpeedVerbIsOptional) {
     // Mandatory symbols resolve regardless of the optional one.
     EXPECT_NE(sym.ibv_query_port_default, nullptr);
     EXPECT_NE(sym.ibv_open_device, nullptr);
+}
+
+// ibv_fork_init() fails with EINVAL once memory is registered, even where
+// the kernel makes fork protection unnecessary. The context must report that
+// and go on rather than abort the process.
+int forkInitFailsWithEinval() { return EINVAL; }
+
+TEST(RdmaContextForkInitTest, FailureIsLoggedNotFatal) {
+    IbvSymbols verbs = IbvLoader::Instance().sym();
+    verbs.ibv_fork_init = &forkInitFailsWithEinval;
+    RdmaContextTestPeer::initForkCompatibility(verbs);
+    SUCCEED();
 }
 
 // Verbs stand-ins wired through RdmaContextTestPeer::verbs(). Plain function
