@@ -125,7 +125,8 @@ static std::string loadTopologyJsonFile(const std::string& path) {
 int TransferEngineImpl::init(const std::string& metadata_conn_string,
                              const std::string& local_server_name,
                              const std::string& ip_or_host_name,
-                             uint64_t rpc_port) {
+                             uint64_t rpc_port,
+                             const std::string& metadata_cluster_id) {
     TransferMetadata::RpcMetaDesc desc;
     RpcSocketGuard rpc_socket_guard{desc.sockfd};
     std::string rpc_binding_method;
@@ -230,7 +231,8 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
               << "";
 
-    metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
+    metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string,
+                                                   metadata_cluster_id);
     multi_transports_ =
         std::make_unique<MultiTransport>(metadata_, local_server_name_);
     multi_transports_->setRdmaNotifyEnabled(rdma_notify_enabled_);
