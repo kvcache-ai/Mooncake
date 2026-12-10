@@ -42,6 +42,12 @@ class MemoryBackend final : public HaKvBackend {
         values_[std::string(key)] = std::string(value);
         return ErrorCode::OK;
     }
+    void PutBatchAtomically(const std::vector<KvPair>& pairs) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& pair : pairs) {
+            values_[pair.key] = pair.value;
+        }
+    }
     ErrorCode Range(std::string_view begin, std::string_view end, size_t limit,
                     std::vector<KvPair>& output) override {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -223,9 +229,6 @@ class RebootstrapTest : public ::testing::Test {
                       encoded);
     }
     void Compact() {
-        // Freeze at a complete batch so the reader observes one new history.
-        auto capture = service_->BeginBatchOpLogSnapshotCapture();
-        ASSERT_TRUE(capture);
         OpLogEntry entry;
         entry.sequence_id = 4;
         entry.op_type = OpType::REMOVE;
@@ -234,12 +237,12 @@ class RebootstrapTest : public ::testing::Test {
         OpLogBatchRecord batch;
         batch.batch_id = batch.first_seq = batch.last_seq = 4;
         batch.entries = {entry};
-        backend_->Put(BuildBatchRecordKey("n09", 4),
-                      EncodeOpLogBatchRecord(batch));
-        backend_->Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey("n09"),
-                      "3");
-        Prefix(4);
-        service_->EndBatchOpLogSnapshotCapture(*capture);
+        backend_->PutBatchAtomically({
+            {BuildBatchRecordKey("n09", 4), EncodeOpLogBatchRecord(batch)},
+            {ha::BuildBatchOpLogSnapshotCompactionFloorKey("n09"), "3"},
+            {BuildDurablePrefixKey("n09"),
+             EncodeDurablePrefix({.batch_id = 4, .last_seq = 4})},
+        });
     }
     void ExpectOldState() {
         StandbySnapshot snapshot;
@@ -249,7 +252,6 @@ class RebootstrapTest : public ::testing::Test {
         ASSERT_EQ(1u, snapshot.segments.size());
         EXPECT_EQ("old", snapshot.segments[0].segment_name);
         EXPECT_FALSE(service_->IsReadyForPromotion());
-        EXPECT_FALSE(service_->BeginBatchOpLogSnapshotCapture());
         EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
                   service_->Promote());
     }
@@ -502,6 +504,40 @@ TEST_F(RebootstrapTest, RestartResumesPreservedPromotionCursor) {
     EXPECT_EQ(50, HAMetricManager::instance().get_oplog_applied_sequence_id());
     EXPECT_EQ(1u, service_->GetMetadataCount());
     EXPECT_EQ(50u, service_->GetSyncStatus().applied_seq_id);
+}
+
+TEST_F(RebootstrapTest,
+       MarkAppliedCursorForRestartSkipsStaleCursorWhileRecovering) {
+    // Trigger compaction without publishing a replacement snapshot yet so the
+    // standby stays in recovering_ with stale pre-compaction state at seq 1.
+    Compact();
+    ASSERT_TRUE(
+        WaitUntil([&] { return service_->GetSyncStatus().is_recovering; }));
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service_->Promote());
+
+    // Stop() joins ReplicationLoop while recovering_ remains true; calling
+    // MarkAppliedCursorForRestart() must NOT preserve the stale seq-1 cursor.
+    service_->Stop();
+    service_->MarkAppliedCursorForRestart();
+
+    // Publish a snapshot covering seq 3 and restart: Start() must synchronously
+    // load the snapshot baseline and replay suffix batch 4 without relying on
+    // background Rebootstrap.
+    Publish(3, "new", false);
+    const auto rebootstrap_before =
+        HAMetricManager::instance()
+            .get_snapshot_operation(
+                HAMetricManager::SnapshotOperation::Rebootstrap)
+            .total;
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", "n09"));
+    EXPECT_EQ(4u, service_->GetLatestAppliedSequenceId());
+    EXPECT_FALSE(service_->GetSyncStatus().is_recovering);
+    ExpectRecovered();
+    EXPECT_EQ(rebootstrap_before,
+              HAMetricManager::instance()
+                  .get_snapshot_operation(
+                      HAMetricManager::SnapshotOperation::Rebootstrap)
+                  .total);
 }
 
 }  // namespace

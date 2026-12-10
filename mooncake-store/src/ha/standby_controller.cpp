@@ -10,11 +10,12 @@
 
 #include <glog/logging.h>
 
-#include "ha/kv/etcd_ha_kv_backend.h"
+#include "ha/kv/ha_kv_backend_factory.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_coordinator.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
+#include "ha/snapshot/snapshot_maintenance_lease.h"
 #include "hot_standby_service.h"
 
 namespace mooncake {
@@ -102,31 +103,33 @@ class NoopStandbyController final : public StandbyController {
     MasterRuntimeState GetStandbyRuntimeState() const override {
         return MasterRuntimeState::kStandby;
     }
-
-    void SetStandbyRuntimeStateCallback(
-        RuntimeStateCallback callback) override {
-        callback_ = std::move(callback);
-        if (callback_) {
-            callback_(MasterRuntimeState::kStandby);
-        }
-    }
-
-   private:
-    RuntimeStateCallback callback_;
 };
 
 class CapabilityDrivenStandbyController final : public StandbyController {
    public:
     CapabilityDrivenStandbyController(
         const HABackendSpec& spec, const MasterServiceSupervisorConfig& config,
-        StartErrorInjector start_error_injector,
-        std::function<bool()> startup_cancelled)
+        std::function<bool()> startup_cancelled,
+        StandbyControllerDependencies dependencies)
         : spec_(spec),
           config_(config),
           capabilities_(BuildStandbyRuntimeCapabilities(spec, config)),
-          standby_service_(CreateStandbyService(config, capabilities_)),
-          start_error_injector_(std::move(start_error_injector)),
-          startup_cancelled_(std::move(startup_cancelled)) {
+          startup_cancelled_(std::move(startup_cancelled)),
+          snapshot_lease_factory_(
+              std::move(dependencies.snapshot_lease_factory)),
+          batch_backend_(std::move(dependencies.kv_backend)),
+          snapshot_object_store_(std::move(dependencies.snapshot_object_store)),
+          standby_service_(CreateStandbyService(config, capabilities_)) {
+        if (capabilities_.has_oplog_following) {
+            standby_service_->SetOpLogBackendType(spec_.type);
+            oplog_connstring_ = config_.ha_backend_connstring.empty()
+                                    ? config_.etcd_endpoints
+                                    : config_.ha_backend_connstring;
+        }
+        if (batch_backend_) {
+            standby_service_->SetBatchKvBackend(batch_backend_);
+        }
+
         if (config_.enable_oplog_snapshot) {
             try {
                 if (spec_.type != HABackendType::ETCD ||
@@ -136,213 +139,149 @@ class CapabilityDrivenStandbyController final : public StandbyController {
                         "batch snapshot requires etcd OpLog and positive chunk "
                         "count");
                 }
-                batch_backend_ = std::make_unique<EtcdHaKvBackend>();
-                auto type = ParseSnapshotObjectStoreType(
-                    config_.snapshot_object_store_type);
-                snapshot_object_store_ = SnapshotObjectStore::Create(type);
-                const std::string snapshot_root =
+                if (!snapshot_object_store_) {
+                    auto type = ParseSnapshotObjectStoreType(
+                        config_.snapshot_object_store_type);
+                    snapshot_object_store_ = SnapshotObjectStore::Create(type);
+                }
+                snapshot_root_ =
                     BuildBatchOpLogSnapshotRoot(config_.cluster_id);
-                if (snapshot_root.empty()) {
+                if (snapshot_root_.empty()) {
                     throw std::invalid_argument(
                         "batch OpLog snapshot requires a valid cluster_id");
                 }
-                standby_service_->SetBatchOpLogSnapshotProvider(
-                    std::make_unique<BatchOpLogSnapshotProvider>(
-                        config_.cluster_id, *batch_backend_,
-                        *snapshot_object_store_, snapshot_root,
-                        config_.oplog_standby_max_batches_per_poll,
-                        std::chrono::milliseconds(
-                            std::max(config_.oplog_poll_interval_ms, 1)),
-                        std::chrono::seconds(
-                            config_.batch_oplog_retry_timeout_sec)));
-                batch_oplog_snapshot_coordinator_ =
-                    std::make_unique<BatchOpLogSnapshotCoordinator>(
-                        *standby_service_, *batch_backend_,
-                        *snapshot_object_store_, config_.cluster_id,
-                        BatchOpLogSnapshotCoordinatorConfig{
-                            .snapshot_interval_seconds =
-                                config_.snapshot_interval_seconds,
-                            .chunk_object_count =
-                                config_.snapshot_chunk_object_count,
-                            .snapshot_root = snapshot_root,
-                            .clock = {},
-                        });
+                if (batch_backend_) {
+                    WireBatchSnapshotPipeline();
+                }
             } catch (const std::exception& e) {
                 throw std::runtime_error(
                     std::string("Failed to initialize batch OpLog snapshot: ") +
                     e.what());
             }
         }
-
-        if (capabilities_.has_oplog_following) {
-            standby_service_->SetOpLogBackendType(spec_.type);
-            oplog_connstring_ = config_.ha_backend_connstring.empty()
-                                    ? config_.etcd_endpoints
-                                    : config_.ha_backend_connstring;
-        }
-
-        standby_service_->SetSyncStatusCallback(
-            [this](const StandbySyncStatus& status) {
-                if (status.state == StandbyState::FAILED ||
-                    status.state == StandbyState::STOPPED) {
-                    std::lock_guard<std::mutex> lock(state_mutex_);
-                    standby_running_ = false;
-                    last_standby_error_ = status.last_error;
-                }
-                NotifyRuntimeStateIfChanged();
-            });
     }
 
     ~CapabilityDrivenStandbyController() override {
-        standby_service_->SetSyncStatusCallback({});
+        // Stop producer before consumer so ReplicationLoop cannot invoke
+        // coordinator_->MaybeTakeSnapshot() during teardown.
         standby_service_->Stop();
-        batch_oplog_snapshot_coordinator_.reset();
-        standby_service_.reset();
+        StopSnapshotCoordinator();
     }
 
     ErrorCode StartStandby(
         const std::optional<MasterView>& observed_leader) override {
-        bool standby_running = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             observed_leader_ = observed_leader;
-            standby_running = standby_running_;
-        }
-        if (standby_running) {
-            NotifyRuntimeStateIfChanged();
-            return ErrorCode::OK;
-        }
-
-        if (start_error_injector_) {
-            const auto injected_error = start_error_injector_();
-            if (injected_error != ErrorCode::OK) {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                last_standby_error_ = injected_error;
-                return injected_error;
+            if (IsStandbyRunningLocked()) {
+                return ErrorCode::OK;
             }
         }
 
-        if (dependency_init_error_ != ErrorCode::OK) {
+        if (startup_cancelled_ && startup_cancelled_()) {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            last_standby_error_ = dependency_init_error_;
-            return dependency_init_error_;
+            standby_started_ = false;
+            last_standby_error_ = ErrorCode::ETCD_CTX_CANCELLED;
+            return ErrorCode::ETCD_CTX_CANCELLED;
+        }
+
+        if (config_.enable_oplog_snapshot &&
+            !batch_oplog_snapshot_coordinator_) {
+            const ErrorCode init_err = EnsureBatchSnapshotPipelineInitialized();
+            if (init_err != ErrorCode::OK) {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                standby_started_ = false;
+                last_standby_error_ = init_err;
+                return init_err;
+            }
+        }
+
+        // Start consumer (Phase 3 worker) before producer (ReplicationLoop).
+        if (batch_oplog_snapshot_coordinator_) {
+            try {
+                batch_oplog_snapshot_coordinator_->Start();
+            } catch (const std::exception& error) {
+                LOG(ERROR) << "Snapshot worker start failed: " << error.what();
+                StopStandby();
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    last_standby_error_ = ErrorCode::INTERNAL_ERROR;
+                }
+                return ErrorCode::INTERNAL_ERROR;
+            }
         }
 
         ErrorCode err = standby_service_->Start(
             observed_leader.has_value() ? observed_leader->leader_address : "",
             oplog_connstring_, config_.cluster_id, startup_cancelled_);
 
+        const StandbySyncStatus status = standby_service_->GetSyncStatus();
+        const bool started = err == ErrorCode::OK &&
+                             status.state != StandbyState::FAILED &&
+                             status.state != StandbyState::STOPPED;
+        ErrorCode result_error = ErrorCode::OK;
+        if (!started) {
+            if (err != ErrorCode::OK) {
+                result_error = err;
+            } else if (status.last_error != ErrorCode::OK) {
+                result_error = status.last_error;
+            } else {
+                result_error = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            }
+            standby_service_->Stop();
+            StopSnapshotCoordinator();
+        }
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            const StandbySyncStatus status = standby_service_->GetSyncStatus();
-            standby_running_ = err == ErrorCode::OK &&
-                               status.state != StandbyState::FAILED &&
-                               status.state != StandbyState::STOPPED;
-            if (standby_running_) {
-                last_standby_error_ = ErrorCode::OK;
-            } else if (status.last_error != ErrorCode::OK) {
-                last_standby_error_ = status.last_error;
-            } else {
-                last_standby_error_ = err;
-            }
+            standby_started_ = started;
+            last_standby_error_ = result_error;
         }
-        if (err == ErrorCode::OK) {
-            if (batch_oplog_snapshot_coordinator_) {
-                try {
-                    batch_oplog_snapshot_coordinator_->Start();
-                } catch (const std::exception& error) {
-                    LOG(ERROR)
-                        << "Snapshot worker start failed: " << error.what();
-                    StopStandby();
-                    return ErrorCode::INTERNAL_ERROR;
-                }
-            }
-            NotifyRuntimeStateIfChanged();
-        }
-        return err;
+        return result_error;
     }
 
     void StopStandby() override {
-        if (batch_oplog_snapshot_coordinator_) {
-            batch_oplog_snapshot_coordinator_->Stop();
-        }
+        // Stop producer before consumer so no further MaybeTakeSnapshot() calls
+        // can start while the Phase 3 worker drains.
         standby_service_->Stop();
+        StopSnapshotCoordinator();
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            standby_running_ = false;
+            standby_started_ = false;
             last_standby_error_ = ErrorCode::OK;
         }
-        NotifyRuntimeStateIfChanged();
     }
 
     ErrorCode PromoteStandby() override {
-        ErrorCode promote_error = ErrorCode::OK;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            if (!standby_running_) {
-                promote_error = last_standby_error_ != ErrorCode::OK
-                                    ? last_standby_error_
-                                    : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-            }
-        }
-        if (promote_error != ErrorCode::OK) {
-            return promote_error;
+        const ErrorCode gate_error = CheckReadyToPromote();
+        if (gate_error != ErrorCode::OK) {
+            return gate_error;
         }
 
+        if (batch_oplog_snapshot_coordinator_) {
+            batch_oplog_snapshot_coordinator_->NotifyPromotion();
+        }
         ErrorCode err = standby_service_->Promote();
-        if (err != ErrorCode::OK) {
-            standby_service_->MarkAppliedCursorForRestart();
-            standby_service_->Stop();
-        }
-        if (err == ErrorCode::OK && batch_oplog_snapshot_coordinator_) {
-            batch_oplog_snapshot_coordinator_->Stop();
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            standby_running_ = false;
-            last_standby_error_ = err;
-        }
-        NotifyRuntimeStateIfChanged();
+        FinishPromotion(err);
         return err;
     }
 
     tl::expected<PromotionContext, ErrorCode> PromoteStandbyAndExport()
         override {
-        // Verify standby is running first (same check as PromoteStandby)
-        ErrorCode promote_error = ErrorCode::OK;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            if (!standby_running_) {
-                promote_error = last_standby_error_ != ErrorCode::OK
-                                    ? last_standby_error_
-                                    : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-            }
+        const ErrorCode gate_error = CheckReadyToPromote();
+        if (gate_error != ErrorCode::OK) {
+            return tl::unexpected(gate_error);
         }
-        if (promote_error != ErrorCode::OK) {
-            return tl::unexpected(promote_error);
+
+        if (batch_oplog_snapshot_coordinator_) {
+            batch_oplog_snapshot_coordinator_->NotifyPromotion();
         }
 
         if (standby_service_->IsBatchOpLogSnapshotMode()) {
             auto handoff = standby_service_->PromoteAndDetachBatchOpLogStore();
+            FinishPromotion(handoff ? ErrorCode::OK : handoff.error());
             if (!handoff) {
-                standby_service_->MarkAppliedCursorForRestart();
-                standby_service_->Stop();
-                {
-                    std::lock_guard<std::mutex> lock(state_mutex_);
-                    standby_running_ = false;
-                    last_standby_error_ = handoff.error();
-                }
-                NotifyRuntimeStateIfChanged();
                 return tl::unexpected(handoff.error());
             }
-
-            {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                standby_running_ = false;
-                last_standby_error_ = ErrorCode::OK;
-            }
-            NotifyRuntimeStateIfChanged();
 
             PromotionContext ctx;
             ctx.applied_seq_id = handoff->applied_cursor.last_seq;
@@ -351,9 +290,6 @@ class CapabilityDrivenStandbyController final : public StandbyController {
             ctx.applied_cursor = handoff->applied_cursor;
             ctx.producer_view_version = handoff->producer_view_version;
             ctx.max_replica_id = handoff->max_replica_id;
-            if (batch_oplog_snapshot_coordinator_) {
-                batch_oplog_snapshot_coordinator_->Stop();
-            }
             return ctx;
         }
 
@@ -361,23 +297,10 @@ class CapabilityDrivenStandbyController final : public StandbyController {
         // disabled.
         StandbySnapshot snapshot;
         ErrorCode err = standby_service_->PromoteAndExportSnapshot(snapshot);
+        FinishPromotion(err);
         if (err != ErrorCode::OK) {
-            standby_service_->MarkAppliedCursorForRestart();
-            {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                standby_running_ = false;
-                last_standby_error_ = err;
-            }
-            NotifyRuntimeStateIfChanged();
             return tl::unexpected(err);
         }
-
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            standby_running_ = false;
-            last_standby_error_ = ErrorCode::OK;
-        }
-        NotifyRuntimeStateIfChanged();
 
         PromotionContext ctx;
         ctx.applied_seq_id = snapshot.oplog_sequence_id;
@@ -387,28 +310,24 @@ class CapabilityDrivenStandbyController final : public StandbyController {
             snapshot.weight_metadata.value_or(WeightMetadataSnapshot{});
         ctx.object_storage =
             snapshot.object_storage.value_or(ObjectReplicaSnapshot{});
-
         return ctx;
     }
 
     void UpdateObservedLeader(
         const std::optional<MasterView>& observed_leader) override {
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            observed_leader_ = observed_leader;
-        }
-        NotifyRuntimeStateIfChanged();
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        observed_leader_ = observed_leader;
     }
 
     MasterRuntimeState GetStandbyRuntimeState() const override {
         std::optional<MasterView> observed_leader;
-        bool standby_running = false;
+        bool standby_started = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             observed_leader = observed_leader_;
-            standby_running = standby_running_;
+            standby_started = standby_started_;
         }
-        if (!standby_running) {
+        if (!standby_started) {
             return MasterRuntimeState::kStandby;
         }
         return MapStandbyRuntimeState(standby_service_->GetSyncStatus(),
@@ -424,73 +343,137 @@ class CapabilityDrivenStandbyController final : public StandbyController {
             context.producer_view_version, std::move(context.segments));
     }
 
-    void SetStandbyRuntimeStateCallback(
-        RuntimeStateCallback callback) override {
-        {
-            std::lock_guard<std::mutex> lock(callback_mutex_);
-            runtime_state_callback_ = std::move(callback);
-            last_reported_runtime_state_.reset();
-        }
-        NotifyRuntimeStateIfChanged();
-    }
-
    private:
-    void NotifyRuntimeStateIfChanged() {
-        NotifyRuntimeStateIfChanged(GetStandbyRuntimeState());
+    bool IsStandbyRunningLocked() const {
+        if (!standby_started_) {
+            return false;
+        }
+        const StandbyState state = standby_service_->GetState();
+        return state != StandbyState::FAILED && state != StandbyState::STOPPED;
     }
 
-    void NotifyRuntimeStateIfChanged(MasterRuntimeState runtime_state) {
-        RuntimeStateCallback callback;
-        {
-            std::lock_guard<std::mutex> lock(callback_mutex_);
-            if (!runtime_state_callback_.has_value()) {
-                return;
-            }
-            if (last_reported_runtime_state_.has_value() &&
-                last_reported_runtime_state_.value() == runtime_state) {
-                return;
-            }
-            last_reported_runtime_state_ = runtime_state;
-            callback = runtime_state_callback_.value();
+    ErrorCode CheckReadyToPromote() {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!standby_started_) {
+            return last_standby_error_ != ErrorCode::OK
+                       ? last_standby_error_
+                       : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
-        callback(runtime_state);
+        const StandbySyncStatus status = standby_service_->GetSyncStatus();
+        if (status.state == StandbyState::FAILED ||
+            status.state == StandbyState::STOPPED) {
+            standby_started_ = false;
+            last_standby_error_ = status.last_error;
+            return last_standby_error_ != ErrorCode::OK
+                       ? last_standby_error_
+                       : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+        return ErrorCode::OK;
+    }
+
+    void StopSnapshotCoordinator() {
+        if (batch_oplog_snapshot_coordinator_) {
+            batch_oplog_snapshot_coordinator_->Stop();
+        }
+    }
+
+    void FinishPromotion(ErrorCode err) {
+        if (err != ErrorCode::OK) {
+            standby_service_->Stop();
+            standby_service_->MarkAppliedCursorForRestart();
+        }
+        // Always drain Phase 3 worker after standby_service_ has stopped its
+        // replay thread (on both success and failure).
+        StopSnapshotCoordinator();
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            standby_started_ = false;
+            last_standby_error_ = err;
+        }
+    }
+
+    ErrorCode EnsureBatchSnapshotPipelineInitialized() {
+        if (!batch_backend_) {
+            HABackendSpec kv_spec = spec_;
+            if (kv_spec.connstring.empty()) {
+                kv_spec.connstring = oplog_connstring_;
+            }
+            if (kv_spec.cluster_namespace.empty()) {
+                kv_spec.cluster_namespace = config_.cluster_id;
+            }
+            kv_spec.ha_redis_expected_replicas_per_shard =
+                config_.ha_redis_expected_replicas_per_shard;
+            auto backend = CreateHaKvBackend(kv_spec);
+            if (!backend) {
+                LOG(ERROR) << "Failed to open batch OpLog KV backend: "
+                           << toString(backend.error());
+                return backend.error();
+            }
+            batch_backend_ = std::move(*backend);
+            standby_service_->SetBatchKvBackend(batch_backend_);
+        }
+        WireBatchSnapshotPipeline();
+        return ErrorCode::OK;
+    }
+
+    void WireBatchSnapshotPipeline() {
+        standby_service_->SetBatchOpLogSnapshotProvider(
+            std::make_unique<BatchOpLogSnapshotProvider>(
+                config_.cluster_id, *batch_backend_, *snapshot_object_store_,
+                snapshot_root_, config_.oplog_standby_max_batches_per_poll,
+                std::chrono::milliseconds(
+                    std::max(config_.oplog_poll_interval_ms, 1)),
+                std::chrono::seconds(config_.batch_oplog_retry_timeout_sec)));
+        batch_oplog_snapshot_coordinator_ =
+            std::make_unique<BatchOpLogSnapshotCoordinator>(
+                *batch_backend_, *snapshot_object_store_, config_.cluster_id,
+                BatchOpLogSnapshotCoordinatorConfig{
+                    .snapshot_interval_seconds =
+                        config_.snapshot_interval_seconds,
+                    .chunk_object_count = config_.snapshot_chunk_object_count,
+                    .snapshot_root = snapshot_root_,
+                    .clock = {},
+                },
+                snapshot_lease_factory_);
+        standby_service_->SetBatchOpLogSnapshotCoordinator(
+            batch_oplog_snapshot_coordinator_.get());
     }
 
     HABackendSpec spec_;
     MasterServiceSupervisorConfig config_;
     StandbyRuntimeCapabilities capabilities_;
-    std::unique_ptr<HotStandbyService> standby_service_;
-    std::unique_ptr<HaKvBackend> batch_backend_;
-    std::unique_ptr<SnapshotObjectStore> snapshot_object_store_;
-    std::unique_ptr<BatchOpLogSnapshotCoordinator>
-        batch_oplog_snapshot_coordinator_;
-    ErrorCode dependency_init_error_{ErrorCode::OK};
-    StartErrorInjector start_error_injector_;
     std::function<bool()> startup_cancelled_;
     std::string oplog_connstring_;
+    std::string snapshot_root_;
+    std::function<std::unique_ptr<SnapshotMaintenanceLease>()>
+        snapshot_lease_factory_;
+    // Owned leaves-first: reverse destruction tears down standby_service_
+    // (producer) before batch_oplog_snapshot_coordinator_ (consumer) before
+    // shared storage/KV backends.
+    std::shared_ptr<HaKvBackend> batch_backend_;
+    std::shared_ptr<SnapshotObjectStore> snapshot_object_store_;
+    std::unique_ptr<BatchOpLogSnapshotCoordinator>
+        batch_oplog_snapshot_coordinator_;
+    std::unique_ptr<HotStandbyService> standby_service_;
 
     mutable std::mutex state_mutex_;
     std::optional<MasterView> observed_leader_;
-    bool standby_running_ = false;
+    bool standby_started_ = false;
     ErrorCode last_standby_error_{ErrorCode::OK};
-
-    std::mutex callback_mutex_;
-    std::optional<RuntimeStateCallback> runtime_state_callback_;
-    std::optional<MasterRuntimeState> last_reported_runtime_state_;
 };
 
 }  // namespace
 
 std::unique_ptr<StandbyController> CreateStandbyController(
     const HABackendSpec& spec, const MasterServiceSupervisorConfig& config,
-    StandbyController::StartErrorInjector start_error_injector,
-    std::function<bool()> startup_cancelled) {
+    std::function<bool()> startup_cancelled,
+    StandbyControllerDependencies dependencies) {
     const auto capabilities = BuildStandbyRuntimeCapabilities(spec, config);
     if (capabilities.has_snapshot_bootstrap ||
         capabilities.has_oplog_following) {
         return std::make_unique<CapabilityDrivenStandbyController>(
-            spec, config, std::move(start_error_injector),
-            std::move(startup_cancelled));
+            spec, config, std::move(startup_cancelled),
+            std::move(dependencies));
     }
 
     LOG(INFO) << "HA standby controller falls back to noop, backend_type="
