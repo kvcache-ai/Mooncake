@@ -455,7 +455,18 @@ void DynamicReplicationController::EraseLeasesForObject(
 
 void DynamicReplicationController::EraseExpiredLeases(
     std::chrono::system_clock::time_point now) {
-    std::lock_guard<std::mutex> lock(lease_mutex_);
+    {
+        std::lock_guard lock(pending_mutex_);
+        const auto steady_now = std::chrono::steady_clock::now();
+        for (auto it = admissions_.begin(); it != admissions_.end();) {
+            std::erase_if(it->second, [steady_now](const auto& entry) {
+                return !entry.second.pending &&
+                       entry.second.cooldown <= steady_now;
+            });
+            it = it->second.empty() ? admissions_.erase(it) : std::next(it);
+        }
+    }
+    std::lock_guard lock(lease_mutex_);
     for (auto it = leases_.begin(); it != leases_.end();) {
         it->second.EraseExpired(now);
         it = it->second.Empty() ? leases_.erase(it) : std::next(it);
@@ -466,47 +477,60 @@ std::vector<std::pair<TenantId, std::string>>
 DynamicReplicationController::PendingKeys() const {
     std::vector<std::pair<TenantId, std::string>> keys;
     std::lock_guard<std::mutex> lock(pending_mutex_);
-    for (const auto& [tenant_id, tenant_keys] : pending_keys_) {
-        for (const auto& key : tenant_keys) {
-            keys.emplace_back(tenant_id, key);
+    for (const auto& [tenant_id, tenant_keys] : admissions_) {
+        for (const auto& [key, admission] : tenant_keys) {
+            if (admission.pending) keys.emplace_back(tenant_id, key);
         }
     }
     return keys;
 }
 
-void DynamicReplicationController::UnindexPendingLocked(
-    const TenantId& tenant_id, const std::string& key) {
-    std::lock_guard<std::mutex> lock(pending_mutex_);
-    const auto it = pending_keys_.find(tenant_id);
-    if (it == pending_keys_.end()) {
-        return;
-    }
-    it->second.erase(key);
-    if (it->second.empty()) {
-        pending_keys_.erase(it);
-    }
+const DynamicReplicationController::Admission*
+DynamicReplicationController::FindAdmission(const TenantId& tenant_id,
+                                            const std::string& key) const {
+    const auto tenant = admissions_.find(tenant_id);
+    if (tenant == admissions_.end()) return nullptr;
+    const auto it = tenant->second.find(key);
+    return it == tenant->second.end() ? nullptr : &it->second;
 }
 
-// --- Per-object pending state ------------------------------------------------
+DynamicReplicationController::Admission*
+DynamicReplicationController::FindAdmission(const TenantId& tenant_id,
+                                            const std::string& key) {
+    return const_cast<Admission*>(
+        std::as_const(*this).FindAdmission(tenant_id, key));
+}
+
+std::optional<DynamicReplicaPending>
+DynamicReplicationController::PendingLocked(const TenantId& tenant_id,
+                                            const std::string& key) const {
+    std::lock_guard lock(pending_mutex_);
+    const auto* admission = FindAdmission(tenant_id, key);
+    if (!admission || !admission->pending) return std::nullopt;
+    return *admission->pending;
+}
 
 tl::expected<void, ErrorCode> DynamicReplicationController::CheckCooldownLocked(
-    route::ObjectState& state) const {
-    if (state.dynamic_replication_cooldown() ==
-        std::chrono::steady_clock::time_point{}) {
-        return {};
-    }
-    if (state.dynamic_replication_cooldown() >
-        std::chrono::steady_clock::now()) {
+    const TenantId& tenant_id, const std::string& key) {
+    std::lock_guard lock(pending_mutex_);
+    const auto tenant = admissions_.find(tenant_id);
+    if (tenant == admissions_.end()) return {};
+    const auto it = tenant->second.find(key);
+    if (it == tenant->second.end()) return {};
+    if (it->second.cooldown > std::chrono::steady_clock::now()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    state.SetDynamicReplicationCooldown({});
+    if (!it->second.pending) {
+        tenant->second.erase(it);
+        if (tenant->second.empty()) admissions_.erase(tenant);
+    }
     return {};
 }
 
 ReplicaActionLease DynamicReplicationController::IssueLeaseLocked(
-    route::ObjectState& state, const TenantId& tenant_id,
-    const std::string& key, const ReplicaActionProposal& proposal,
-    const Plan& plan, uint64_t version_epoch, int64_t now_ms) {
+    const TenantId& tenant_id, const std::string& key,
+    const ReplicaActionProposal& proposal, const Plan& plan,
+    uint64_t version_epoch, int64_t now_ms) {
     const int64_t server_deadline_ms = now_ms + kLeaseTtl.count();
 
     ReplicaActionLease lease;
@@ -524,83 +548,92 @@ ReplicaActionLease DynamicReplicationController::IssueLeaseLocked(
             ? std::min(proposal.expire_at_ms_epoch, server_deadline_ms)
             : server_deadline_ms;
 
-    state.EmplaceDynamicReplicaPending(
-        {.proposal_id = lease.proposal_id,
-         .lease_id = lease.lease_id,
-         .source_segment = lease.source_segment,
-         .target_segment = lease.target_segment,
-         .target_domain = lease.target_domain,
-         .version_epoch = lease.version_epoch,
-         .expire_at_ms_epoch = lease.expire_at_ms_epoch,
-         .task_id = UUID{}});
+    DynamicReplicaPending pending{
+        .proposal_id = lease.proposal_id,
+        .lease_id = lease.lease_id,
+        .source_segment = lease.source_segment,
+        .target_segment = lease.target_segment,
+        .target_domain = lease.target_domain,
+        .version_epoch = lease.version_epoch,
+        .expire_at_ms_epoch = lease.expire_at_ms_epoch,
+        .task_id = UUID{}};
     std::lock_guard<std::mutex> lock(pending_mutex_);
-    pending_keys_[tenant_id].insert(key);
+    admissions_[tenant_id][key].pending =
+        std::make_unique<DynamicReplicaPending>(std::move(pending));
     return lease;
 }
 
 void DynamicReplicationController::CommitLeaseLocked(
-    route::ObjectState& state, const TenantId& tenant_id,
-    const std::string& key, const ReplicaActionLease& lease) {
-    assert(state.dynamic_replication_pending());
-    // A lease is filed under the key of the object it was issued for.
+    const TenantId& tenant_id, const std::string& key,
+    const ReplicaActionLease& lease) {
     assert(lease.key == key);
-    state.dynamic_replication_pending()->task_id = lease.task_id;
-    state.SetDynamicReplicationCooldown(std::chrono::steady_clock::now() +
-                                        kActionCooldown);
+    {
+        std::lock_guard lock(pending_mutex_);
+        auto& entry = admissions_.at(tenant_id).at(key);
+        assert(entry.pending);
+        entry.pending->task_id = lease.task_id;
+        entry.cooldown = std::chrono::steady_clock::now() + kActionCooldown;
+    }
     std::lock_guard<std::mutex> lock(lease_mutex_);
     leases_[tenant_id].Put(lease.proposal_id, lease);
 }
 
-bool DynamicReplicationController::PendingExpiredLocked(
-    const route::ObjectState& state, int64_t now_ms) const {
-    return state.dynamic_replication_pending() &&
-           state.dynamic_replication_pending()->expire_at_ms_epoch < now_ms;
+std::optional<UUID> DynamicReplicationController::ExpiredPendingTaskLocked(
+    const TenantId& tenant_id, const std::string& key, int64_t now_ms) const {
+    std::lock_guard lock(pending_mutex_);
+    const auto* entry = FindAdmission(tenant_id, key);
+    if (!entry || !entry->pending ||
+        entry->pending->expire_at_ms_epoch >= now_ms)
+        return std::nullopt;
+    return entry->pending->task_id;
 }
 
 bool DynamicReplicationController::HasPendingLocked(const TenantId& tenant_id,
-                                                    const std::string& key,
-                                                    route::ObjectState& state) {
-    if (!state.dynamic_replication_pending()) {
-        return false;
+                                                    const std::string& key) {
+    {
+        std::lock_guard lock(pending_mutex_);
+        const auto* entry = FindAdmission(tenant_id, key);
+        if (!entry || !entry->pending) return false;
+        if (entry->pending->expire_at_ms_epoch >= NowMs()) return true;
     }
-    if (!PendingExpiredLocked(state, NowMs())) {
-        return true;
-    }
-    ClearPendingLocked(tenant_id, key, state);
+    ClearPendingLocked(tenant_id, key);
     return false;
 }
 
-void DynamicReplicationController::ClearPendingLocked(
-    const TenantId& tenant_id, const std::string& key,
-    route::ObjectState& state) {
-    state.SetDynamicReplicationCooldown({});
-    state.ClearDynamicReplicaPending();
+void DynamicReplicationController::ClearPendingLocked(const TenantId& tenant_id,
+                                                      const std::string& key) {
+    if (!Enabled()) return;
+    {
+        std::lock_guard lock(pending_mutex_);
+        const auto tenant = admissions_.find(tenant_id);
+        if (tenant != admissions_.end()) {
+            tenant->second.erase(key);
+            if (tenant->second.empty()) admissions_.erase(tenant);
+        }
+    }
     EraseLeasesForObject(tenant_id, key);
-    UnindexPendingLocked(tenant_id, key);
 }
 
 tl::expected<void, ErrorCode>
 DynamicReplicationController::ValidateCopyStartLocked(
-    route::ObjectState& state, const TenantId& tenant_id,
-    const std::string& key, const UUID& lease_id,
+    const TenantId& tenant_id, const std::string& key, const UUID& lease_id,
     const std::string& source_segment, uint64_t current_version_epoch,
     uint64_t lease_version_epoch,
     const std::vector<std::string>& target_segments) {
     const bool dynamic_copy = lease_id != UUID{};
     // Dropping a pending task clears its cooldown and its leases with it, so
     // the next proposal is not held back by the abandoned one.
-    auto drop_pending = [&] { ClearPendingLocked(tenant_id, key, state); };
-    if (!state.dynamic_replication_pending()) {
+    auto drop_pending = [&] { ClearPendingLocked(tenant_id, key); };
+    const auto pending =
+        Enabled() ? PendingLocked(tenant_id, key) : std::nullopt;
+    if (!pending) {
         if (dynamic_copy) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
         return {};
     }
-    // Taken by value: the branches below reset the pending state this reference
-    // would otherwise point into.
-    const auto pending = *state.dynamic_replication_pending();
-    if (pending.expire_at_ms_epoch < NowMs()) {
+    if (pending->expire_at_ms_epoch < NowMs()) {
         drop_pending();
         if (dynamic_copy) {
             return tl::make_unexpected(
@@ -611,48 +644,50 @@ DynamicReplicationController::ValidateCopyStartLocked(
     if (!dynamic_copy) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
     }
-    if (pending.version_epoch != current_version_epoch) {
+    if (pending->version_epoch != current_version_epoch) {
         drop_pending();
         return tl::make_unexpected(ErrorCode::INVALID_VERSION);
     }
-    if (pending.lease_id != lease_id ||
-        pending.version_epoch != lease_version_epoch) {
+    if (pending->lease_id != lease_id ||
+        pending->version_epoch != lease_version_epoch) {
         return tl::make_unexpected(ErrorCode::INVALID_VERSION);
     }
-    if (pending.source_segment != source_segment ||
+    if (pending->source_segment != source_segment ||
         target_segments.size() != 1 ||
-        target_segments.front() != pending.target_segment) {
+        target_segments.front() != pending->target_segment) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
     }
     return {};
 }
 
 void DynamicReplicationController::RegisterCopyStartLocked(
-    ObjectMetadata& metadata, route::ObjectState& state,
+    ObjectMetadata& metadata, const TenantId& tenant_id, const std::string& key,
     const std::string& source_segment, uint64_t version_epoch,
     const std::vector<std::string>& target_segments,
-    const std::vector<ReplicaID>& replica_ids) const {
-    if (!state.dynamic_replication_pending()) {
-        return;
+    const std::vector<ReplicaID>& replica_ids) {
+    std::unique_ptr<DynamicReplicaPending> pending;
+    {
+        std::lock_guard lock(pending_mutex_);
+        auto* entry = FindAdmission(tenant_id, key);
+        if (!entry || !entry->pending) return;
+        pending = std::move(entry->pending);
     }
-    const auto pending = *state.dynamic_replication_pending();
-    state.ClearDynamicReplicaPending();
-    if (pending.source_segment != source_segment ||
-        pending.expire_at_ms_epoch < NowMs() ||
-        pending.version_epoch != version_epoch) {
+    if (pending->source_segment != source_segment ||
+        pending->expire_at_ms_epoch < NowMs() ||
+        pending->version_epoch != version_epoch) {
         return;
     }
     for (size_t i = 0; i < target_segments.size() && i < replica_ids.size();
          ++i) {
-        if (target_segments[i] != pending.target_segment) {
+        if (target_segments[i] != pending->target_segment) {
             continue;
         }
         metadata.MarkDynamicReplica(
             replica_ids[i], ObjectMetadata::DynamicReplicaRecord{
                                 .created_at = std::chrono::system_clock::now(),
-                                .source_segment = pending.source_segment,
-                                .target_segment = pending.target_segment,
-                                .target_domain = pending.target_domain,
+                                .source_segment = pending->source_segment,
+                                .target_segment = pending->target_segment,
+                                .target_domain = pending->target_domain,
                                 .complete = false});
         return;
     }

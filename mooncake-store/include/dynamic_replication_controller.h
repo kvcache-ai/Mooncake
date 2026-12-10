@@ -4,13 +4,9 @@
 // where it goes, and the lease a client copies it inside.
 //
 // The controller owns the heat windows, the admission queue and the thread
-// draining it, the per-tenant lease tables, and the index of keys carrying a
-// pending task. It owns no object: the pending task and the cooldown of a key
-// live on route::ObjectState next to its replication task, so all three are
-// guarded by the lock that guards the object's record. The *Locked methods
-// apply the rules to a state whose lock the caller already holds.
-//
-// Lock order: object lock -> lease lock, object lock -> pending-index lock.
+// draining it, per-tenant leases, pending actions and their cooldowns.
+// Admission and teardown run under the key lock. The lease and pending
+// mutexes are leaf locks and are never held while acquiring a key lock.
 // The heat lock and the queue lock are leaves, and the admission thread takes
 // neither while it submits.
 
@@ -36,7 +32,7 @@
 
 #include "client_liveness.h"
 #include "dynamic_replication_lease_table.h"
-#include "metadata/object_state.h"
+#include "object_runtime_state.h"
 #include "metadata/object_view.h"
 #include "object_metadata.h"
 #include "rpc_types.h"
@@ -131,45 +127,36 @@ class DynamicReplicationController {
     // resolve again under each object's lock. A key in it may have consumed
     // or dropped its task since, or may name an object that is gone.
     std::vector<std::pair<TenantId, std::string>> PendingKeys() const;
-    // Forgets a key of PendingKeys() found carrying no pending task; the caller
-    // holds the lock of the key's object, or knows the object is gone.
-    void UnindexPendingLocked(const TenantId& tenant_id,
-                              const std::string& key);
-
     // --- Per-object pending state; the caller holds the object lock --------
 
     // UNAVAILABLE_IN_CURRENT_STATUS while the object is cooling down from its
-    // last action; an elapsed cooldown is cleared.
-    tl::expected<void, ErrorCode> CheckCooldownLocked(
-        route::ObjectState& state) const;
+    // last action. An elapsed cooldown is released on lookup or by the sweep.
+    tl::expected<void, ErrorCode> CheckCooldownLocked(const TenantId& tenant_id,
+                                                      const std::string& key);
     // Issues the lease for `plan` and records it as the object's pending task,
     // still without a task id.
-    ReplicaActionLease IssueLeaseLocked(route::ObjectState& state,
-                                        const TenantId& tenant_id,
+    ReplicaActionLease IssueLeaseLocked(const TenantId& tenant_id,
                                         const std::string& key,
                                         const ReplicaActionProposal& proposal,
                                         const Plan& plan,
                                         uint64_t version_epoch, int64_t now_ms);
     // Binds the submitted task to the pending record, starts the cooldown and
     // files the lease.
-    void CommitLeaseLocked(route::ObjectState& state, const TenantId& tenant_id,
-                           const std::string& key,
+    void CommitLeaseLocked(const TenantId& tenant_id, const std::string& key,
                            const ReplicaActionLease& lease);
     // Whether a task is still pending; an expired one is cleared.
-    bool HasPendingLocked(const TenantId& tenant_id, const std::string& key,
-                          route::ObjectState& state);
-    bool PendingExpiredLocked(const route::ObjectState& state,
-                              int64_t now_ms) const;
+    bool HasPendingLocked(const TenantId& tenant_id, const std::string& key);
+    std::optional<UUID> ExpiredPendingTaskLocked(const TenantId& tenant_id,
+                                                 const std::string& key,
+                                                 int64_t now_ms) const;
     // Drops the pending task, the cooldown and the leases of the key.
-    void ClearPendingLocked(const TenantId& tenant_id, const std::string& key,
-                            route::ObjectState& state);
+    void ClearPendingLocked(const TenantId& tenant_id, const std::string& key);
     // Checks a CopyStart against the pending task. A plain copy passes only
     // when no task is pending; a dynamic copy only for the pending task's own
     // lease, epoch, source and target. An expired or outdated pending task is
     // cleared. Which client owns the source segment is left to the caller.
     tl::expected<void, ErrorCode> ValidateCopyStartLocked(
-        route::ObjectState& state, const TenantId& tenant_id,
-        const std::string& key, const UUID& lease_id,
+        const TenantId& tenant_id, const std::string& key, const UUID& lease_id,
         const std::string& source_segment, uint64_t current_version_epoch,
         uint64_t lease_version_epoch,
         const std::vector<std::string>& target_segments);
@@ -182,15 +169,14 @@ class DynamicReplicationController {
        public:
         PendingCopyGuard(DynamicReplicationController& controller,
                          const TenantId& tenant_id, const std::string& key,
-                         route::ObjectState& state, bool active)
+                         bool active)
             : controller_(controller),
               tenant_id_(tenant_id),
               key_(key),
-              state_(state),
               active_(active) {}
         ~PendingCopyGuard() {
             if (active_) {
-                controller_.ClearPendingLocked(tenant_id_, key_, state_);
+                controller_.ClearPendingLocked(tenant_id_, key_);
             }
         }
         PendingCopyGuard(const PendingCopyGuard&) = delete;
@@ -203,15 +189,14 @@ class DynamicReplicationController {
         DynamicReplicationController& controller_;
         const TenantId& tenant_id_;
         const std::string& key_;
-        route::ObjectState& state_;
         bool active_;
     };
     // Consumes the pending task at CopyStart, marking the replica it adds.
     void RegisterCopyStartLocked(
-        ObjectMetadata& metadata, route::ObjectState& state,
-        const std::string& source_segment, uint64_t version_epoch,
-        const std::vector<std::string>& target_segments,
-        const std::vector<ReplicaID>& replica_ids) const;
+        ObjectMetadata& metadata, const TenantId& tenant_id,
+        const std::string& key, const std::string& source_segment,
+        uint64_t version_epoch, const std::vector<std::string>& target_segments,
+        const std::vector<ReplicaID>& replica_ids);
     // Forgets removed dynamic replicas and holds off recreating them.
     size_t RecordReplicaRemoval(
         ObjectMetadata& metadata,
@@ -276,11 +261,20 @@ class DynamicReplicationController {
     std::unordered_map<TenantId, DynamicReplicationLeaseTable, TenantIdHash>
         leases_;
 
-    // The expiry sweep resolves these keys instead of walking every object.
-    // Only tenants with at least one key have a set.
+    struct Admission {
+        std::unique_ptr<DynamicReplicaPending> pending;
+        std::chrono::steady_clock::time_point cooldown{};
+    };
+    // A consumed task keeps only its cooldown until the next expiry sweep.
     mutable std::mutex pending_mutex_;
-    std::unordered_map<TenantId, std::unordered_set<std::string>, TenantIdHash>
-        pending_keys_;
+    std::unordered_map<TenantId, std::unordered_map<std::string, Admission>,
+                       TenantIdHash>
+        admissions_;
+    Admission* FindAdmission(const TenantId& tenant_id, const std::string& key);
+    const Admission* FindAdmission(const TenantId& tenant_id,
+                                   const std::string& key) const;
+    std::optional<DynamicReplicaPending> PendingLocked(
+        const TenantId& tenant_id, const std::string& key) const;
 };
 
 }  // namespace mooncake

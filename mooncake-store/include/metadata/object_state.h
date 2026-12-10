@@ -1,195 +1,99 @@
 #pragma once
 
-#include <chrono>
 #include <cstdint>
+#include <cassert>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 
-#include "common/heap_optional.h"
+#include <boost/unordered/concurrent_node_map.hpp>
+
+#include "common/shrink_buckets.h"
 #include "object_runtime_state.h"
 
-namespace mooncake {
-namespace route {
+namespace mooncake::route {
 
-// The per-object runtime state kept next to the object's metadata: the task
-// in flight for the key, at most one of each kind, and the promotion retry
-// candidate. It lives and dies with the object, under the same lock as its
-// metadata.
-//
-// Every object carries one, and almost every object carries neither a task nor
-// a candidate. Keep the optional task pointers and cooldown in one block.
+// Kept under the key lock. The three presence bits let admission and the
+// in-flight list inspect an idle object without consulting any task table.
 struct ObjectState {
-    // A primary write or a background task is in flight for this key.
-    bool is_processing{false};
-    // KV event state fits in the padding after `is_processing`, so it adds
-    // zero bytes to KeySlot. Announcements may outlive availability while a
-    // removed replica waits for durable finalization.
-    uint8_t announced_kv_media{0};
-    uint8_t live_kv_media{0};
-    // An in-place overwrite invalidates the old contents even if a pending
-    // REMOVED replica still retains their tier. Consumed on write release.
-    bool kv_content_invalidated{false};
+    ObjectState() = default;
+    ObjectState(const ObjectState&) = delete;
 
+    bool is_processing : 1 = false;
+
+    template <typename T>
+    bool HasTask() const noexcept {
+        return (active_tasks_ & Mask(static_cast<T*>(nullptr))) != 0;
+    }
+    bool HasBackgroundTask() const noexcept { return active_tasks_ != 0; }
     bool HasWorkInFlight() const noexcept {
-        return is_processing || replication_task() || offloading_task() ||
-               promotion_task();
-    }
-    bool HasTaskFields() const noexcept { return tasks_.has_value(); }
-
-    const ReplicationTask* replication_task() const noexcept {
-        if (!tasks_ || !tasks_->replication_task) {
-            return nullptr;
-        }
-        return &*tasks_->replication_task;
-    }
-    ReplicationTask* replication_task() noexcept {
-        if (!tasks_ || !tasks_->replication_task) {
-            return nullptr;
-        }
-        return &*tasks_->replication_task;
-    }
-    ReplicationTask& EmplaceReplicationTask(ReplicationTask value) {
-        return Emplace(&TaskFields::replication_task, std::move(value));
-    }
-    void ClearReplicationTask() noexcept {
-        Clear(&TaskFields::replication_task);
-    }
-
-    const OffloadingTask* offloading_task() const noexcept {
-        if (!tasks_ || !tasks_->offloading_task) {
-            return nullptr;
-        }
-        return &*tasks_->offloading_task;
-    }
-    OffloadingTask* offloading_task() noexcept {
-        if (!tasks_ || !tasks_->offloading_task) {
-            return nullptr;
-        }
-        return &*tasks_->offloading_task;
-    }
-    OffloadingTask& EmplaceOffloadingTask(OffloadingTask value) {
-        return Emplace(&TaskFields::offloading_task, std::move(value));
-    }
-    void ClearOffloadingTask() noexcept { Clear(&TaskFields::offloading_task); }
-
-    const PromotionTask* promotion_task() const noexcept {
-        if (!tasks_ || !tasks_->promotion_task) {
-            return nullptr;
-        }
-        return &*tasks_->promotion_task;
-    }
-    PromotionTask* promotion_task() noexcept {
-        if (!tasks_ || !tasks_->promotion_task) {
-            return nullptr;
-        }
-        return &*tasks_->promotion_task;
-    }
-    PromotionTask& EmplacePromotionTask(PromotionTask value) {
-        return Emplace(&TaskFields::promotion_task, std::move(value));
-    }
-    void ClearPromotionTask() noexcept { Clear(&TaskFields::promotion_task); }
-
-    const DynamicReplicaPending* dynamic_replication_pending() const noexcept {
-        if (!tasks_ || !tasks_->dynamic_replication_pending) {
-            return nullptr;
-        }
-        return &*tasks_->dynamic_replication_pending;
-    }
-    DynamicReplicaPending* dynamic_replication_pending() noexcept {
-        if (!tasks_ || !tasks_->dynamic_replication_pending) {
-            return nullptr;
-        }
-        return &*tasks_->dynamic_replication_pending;
-    }
-    DynamicReplicaPending& EmplaceDynamicReplicaPending(
-        DynamicReplicaPending value) {
-        return Emplace(&TaskFields::dynamic_replication_pending,
-                       std::move(value));
-    }
-    void ClearDynamicReplicaPending() noexcept {
-        Clear(&TaskFields::dynamic_replication_pending);
-    }
-
-    const PromotionCandidate* promotion_candidate() const noexcept {
-        if (!tasks_ || !tasks_->promotion_candidate) {
-            return nullptr;
-        }
-        return &*tasks_->promotion_candidate;
-    }
-    PromotionCandidate* promotion_candidate() noexcept {
-        if (!tasks_ || !tasks_->promotion_candidate) {
-            return nullptr;
-        }
-        return &*tasks_->promotion_candidate;
-    }
-    PromotionCandidate& EmplacePromotionCandidate(PromotionCandidate value) {
-        return Emplace(&TaskFields::promotion_candidate, std::move(value));
-    }
-    void ClearPromotionCandidate() noexcept {
-        Clear(&TaskFields::promotion_candidate);
-    }
-
-    using TimePoint = std::chrono::steady_clock::time_point;
-    TimePoint dynamic_replication_cooldown() const noexcept {
-        return tasks_ ? tasks_->dynamic_replication_cooldown : TimePoint{};
-    }
-    void SetDynamicReplicationCooldown(TimePoint until) {
-        if (until != TimePoint{}) {
-            EnsureTasks().dynamic_replication_cooldown = until;
-        } else if (tasks_) {
-            tasks_->dynamic_replication_cooldown = {};
-            ReleaseIdleTasks();
-        }
+        return is_processing || HasBackgroundTask();
     }
 
    private:
-    struct TaskFields {
-        HeapOptional<ReplicationTask> replication_task;
-        HeapOptional<OffloadingTask> offloading_task;
-        HeapOptional<PromotionTask> promotion_task;
-        // The dynamic replica proposal admitted for this key and not yet
-        // started by its CopyStart, and how long the key waits before the next
-        // one. Owned by DynamicReplicationController; neither is work in
-        // flight.
-        HeapOptional<DynamicReplicaPending> dynamic_replication_pending;
-        std::chrono::steady_clock::time_point dynamic_replication_cooldown{};
-        // A promotion a transient gate turned away, waiting for a retry. It is
-        // not work in flight: no task holds anything for it.
-        HeapOptional<PromotionCandidate> promotion_candidate;
-    };
+    friend class ObjectRoute;
+    friend class ObjectTasks;
+    ObjectState& operator=(const ObjectState&) = default;
+    static constexpr uint8_t Mask(ReplicationTask*) { return 1; }
+    static constexpr uint8_t Mask(OffloadingTask*) { return 2; }
+    static constexpr uint8_t Mask(PromotionTask*) { return 4; }
+    uint8_t active_tasks_ : 3 = 0;
 
-    HeapOptional<TaskFields> tasks_;
+   public:
+    uint8_t announced_kv_media{0};
+    uint8_t live_kv_media{0};
+    // Consumed on write release, even if a REMOVED replica retains its tier.
+    bool kv_content_invalidated{false};
+};
 
-    TaskFields& EnsureTasks() { return tasks_ ? *tasks_ : tasks_.emplace(); }
-
+// The key guard keeps its task alive after a visit. Concurrent insertion or
+// rehash for other keys must therefore preserve the addresses of task nodes.
+class ObjectTasks {
     template <typename T>
-    T& Emplace(HeapOptional<T> TaskFields::* field, T&& value) {
-        // Construct the task before publishing an empty block on the object.
-        HeapOptional<T> task;
-        task.emplace(std::move(value));
-        auto& slot = EnsureTasks().*field;
-        slot = std::move(task);
-        return *slot;
-    }
+    using Table = boost::concurrent_node_map<uint64_t, T>;
+    mutable std::tuple<Table<ReplicationTask>, Table<OffloadingTask>,
+                       Table<PromotionTask>>
+        tables_;
 
-    template <typename T>
-    void Clear(HeapOptional<T> TaskFields::* field) noexcept {
-        if (tasks_) {
-            ((*tasks_).*field).reset();
-            ReleaseIdleTasks();
+   public:
+    template <typename T, typename State>
+    auto* Find(uint64_t generation, State& state) const {
+        std::conditional_t<std::is_const_v<State>, const T*, T*> task = nullptr;
+        if (state.template HasTask<T>()) {
+            auto& table = std::get<Table<T>>(tables_);
+            auto found = [&](auto& entry) { task = &entry.second; };
+            if constexpr (std::is_const_v<State>) {
+                table.cvisit(generation, found);
+            } else {
+                table.visit(generation, found);
+            }
+            assert(task != nullptr);
         }
+        return task;
     }
-
-    void ReleaseIdleTasks() noexcept {
-        if (!tasks_->replication_task && !tasks_->offloading_task &&
-            !tasks_->promotion_task && !tasks_->promotion_candidate &&
-            !tasks_->dynamic_replication_pending &&
-            (tasks_->dynamic_replication_cooldown == TimePoint{} ||
-             tasks_->dynamic_replication_cooldown <=
-                 std::chrono::steady_clock::now())) {
-            tasks_.reset();
+    template <typename T>
+    T& Set(uint64_t generation, ObjectState& state, T task) {
+        T* stored = nullptr;
+        std::get<Table<T>>(tables_).try_emplace_and_visit(
+            generation, std::move(task),
+            [&](auto& entry) { stored = &entry.second; },
+            [&](auto& entry) {
+                entry.second = std::move(task);
+                stored = &entry.second;
+            });
+        state.active_tasks_ |= ObjectState::Mask(stored);
+        return *stored;
+    }
+    template <typename T>
+    void Clear(uint64_t generation, ObjectState& state) {
+        if (!state.HasTask<T>()) return;
+        auto& table = std::get<Table<T>>(tables_);
+        table.erase(generation);
+        state.active_tasks_ &= ~ObjectState::Mask(static_cast<T*>(nullptr));
+        if (table.empty() && table.bucket_count() > kShrinkMinBucketCount) {
+            table.rehash(0);
         }
     }
 };
 
-}  // namespace route
-}  // namespace mooncake
+}  // namespace mooncake::route

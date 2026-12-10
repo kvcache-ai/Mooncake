@@ -8,6 +8,7 @@
 // chain itself.
 
 #include "master_service.h"
+#include "master_service/master_service_test_peer.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -99,7 +100,7 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        return accessor.Exists() && accessor.GetState().promotion_task();
+        return accessor.Exists() && accessor.guard().task<PromotionTask>();
     }
 
     static bool IsLeaseAliveForTesting(MasterService* service,
@@ -121,10 +122,13 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        if (!accessor.Exists() || !accessor.GetState().promotion_candidate()) {
+        if (!accessor.Exists()) {
             return std::nullopt;
         }
-        return accessor.GetState().promotion_candidate()->execution_failures;
+        const auto candidate = test::MasterServiceTestPeer::Candidate(
+            service->promotion_candidates_, tenant_id, key);
+        if (!candidate) return std::nullopt;
+        return candidate->execution_failures;
     }
 
     // The in-flight task's execution-failure count if a task exists.
@@ -134,10 +138,14 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        if (!accessor.Exists() || !accessor.GetState().promotion_task()) {
+        if (!accessor.Exists() || !accessor.guard().task<PromotionTask>()) {
             return std::nullopt;
         }
-        return accessor.GetState().promotion_task()->execution_failures;
+        return accessor.guard().task<PromotionTask>()->execution_failures;
+    }
+
+    static PromotionCandidateTracker& Candidates(MasterService& service) {
+        return service.promotion_candidates_;
     }
 
     // Seed an on-hit candidate carrying a prior execution-failure history,
@@ -153,11 +161,33 @@ class PrefetchTaskMasterTest : public ::testing::Test {
             return;
         }
         service->promotion_candidates_.RecordLocked(
-            tenant_id, key, accessor.GetState(), /*sketch_score=*/0,
+            tenant_id, key, /*sketch_score=*/0,
             PromotionCandidateReason::kExecutionFailed, ErrorCode::OK,
             failures);
     }
 };
+
+TEST_F(PrefetchTaskMasterTest, CandidateDoesNotSurviveRepublication) {
+    MasterService service(MasterServiceConfig{});
+    const TenantId tenant = TenantId::Default();
+    auto& ns = MasterServiceTestPeer(service).GetOrCreateNamespace(tenant);
+    auto guard = ns.objects.WriteKey("reused");
+    auto publish = [&] {
+        guard.Publish(UUID{}, std::chrono::system_clock::now(), 128,
+                      std::vector<Replica>{});
+    };
+    publish();
+    auto& tracker = Candidates(service);
+    tracker.RecordLocked(tenant, guard.key(), 1,
+                         PromotionCandidateReason::kExecutionFailed,
+                         ErrorCode::OK, 3);
+    ASSERT_FALSE(tracker.Empty());
+    EXPECT_FALSE(guard.state().HasWorkInFlight());
+    guard.TearDown();
+    publish();
+    EXPECT_TRUE(tracker.Empty());
+    EXPECT_EQ(tracker.ConsumeLocked(tenant, guard.key()), 0u);
+}
 
 TEST_F(PrefetchTaskMasterTest, RegisterSuccessThenDuplicateSkips) {
     MasterServiceConfig config;

@@ -99,28 +99,64 @@ TEST(ObjectRouteTest, PublishMakesTheObjectReachableUnderItsKey) {
 }
 
 TEST(ObjectRouteTest, ClearingTasksReclaimsOnlyIdleState) {
-    route::ObjectState state;
-    EXPECT_FALSE(state.HasTaskFields());
-    state.ClearOffloadingTask();
-    EXPECT_FALSE(state.HasTaskFields());
-    state.EmplaceOffloadingTask({});
-    state.EmplacePromotionTask({});
-    state.ClearOffloadingTask();
-    ASSERT_NE(state.promotion_task(), nullptr);
-    EXPECT_TRUE(state.HasWorkInFlight());
-    state.ClearPromotionTask();
-    EXPECT_FALSE(state.HasTaskFields());
+    ObjectRoute route;
+    auto guard = route.WriteKey("key");
+    test::PublishEnvelope(guard);
+    guard.ClearTask<OffloadingTask>();
+    EXPECT_FALSE(guard.state().HasWorkInFlight());
+    guard.SetTask<ReplicationTask>({});
+    guard.SetTask<OffloadingTask>({});
+    guard.SetTask<PromotionTask>({});
+    guard.ClearTask<OffloadingTask>();
+    EXPECT_TRUE(guard.task<ReplicationTask>());
+    EXPECT_TRUE(guard.task<PromotionTask>());
+    EXPECT_FALSE(guard.task<OffloadingTask>());
+    guard.ClearTask<ReplicationTask>();
+    EXPECT_TRUE(guard.state().HasWorkInFlight());
+    guard.ClearTask<PromotionTask>();
+    EXPECT_FALSE(guard.state().HasWorkInFlight());
 
-    state.EmplaceDynamicReplicaPending({});
-    state.SetDynamicReplicationCooldown(
-        std::chrono::steady_clock::time_point::max());
-    state.ClearDynamicReplicaPending();
-    EXPECT_FALSE(state.HasWorkInFlight());
-    EXPECT_TRUE(state.HasTaskFields());
-    EXPECT_EQ(state.dynamic_replication_cooldown(),
-              std::chrono::steady_clock::time_point::max());
-    state.SetDynamicReplicationCooldown({});
-    EXPECT_FALSE(state.HasTaskFields());
+    Replica source("file", 128, ReplicaStatus::COMPLETE);
+    OffloadingTask offload{};
+    offload.source_pin = source.Pin();
+    guard.SetTask(std::move(offload));
+    EXPECT_EQ(source.get_refcnt(), 1u);
+    guard.state().is_processing = true;
+    guard.state().announced_kv_media = 1;
+    guard.state().live_kv_media = 2;
+    guard.state().kv_content_invalidated = true;
+    guard.TearDown();
+    EXPECT_EQ(source.get_refcnt(), 0u);
+    test::PublishEnvelope(guard);
+    EXPECT_FALSE(guard.state().HasWorkInFlight());
+    EXPECT_FALSE(guard.task<OffloadingTask>());
+    EXPECT_EQ(guard.state().announced_kv_media, 0);
+    EXPECT_EQ(guard.state().live_kv_media, 0);
+    EXPECT_FALSE(guard.state().kv_content_invalidated);
+}
+
+TEST(ObjectRouteTest, TaskReferenceSurvivesOtherKeysGrowingTheTable) {
+    ObjectRoute route;
+    auto guard = route.WriteKey("anchor");
+    test::PublishEnvelope(guard);
+    auto& task = guard.SetTask<OffloadingTask>({});
+    task.weight_operation_id = 7;
+
+    std::thread writer([&] {
+        for (int i = 0; i < 2048; ++i) {
+            auto other = route.WriteKey(std::to_string(i));
+            test::PublishEnvelope(other);
+            other.SetTask<OffloadingTask>({});
+        }
+    });
+    writer.join();
+    ASSERT_EQ(guard.task<OffloadingTask>(), &task);
+    EXPECT_EQ(task.weight_operation_id, 7u);
+
+    OffloadingTask replacement{};
+    replacement.weight_operation_id = 8;
+    guard.SetTask(std::move(replacement));
+    EXPECT_EQ(guard.task<OffloadingTask>()->weight_operation_id, 8u);
 }
 
 TEST(ObjectRouteTest, WriteKeyLocksAnAbsentKeyWithoutPublishing) {
@@ -634,22 +670,22 @@ TEST(ObjectRouteTest, WriteCursorChangesMetadataAndState) {
     for (const char* key : {"k1", "k2"}) {
         auto guard = route.WriteKey(key);
         test::PublishEnvelope(guard);
-        guard.state().EmplaceOffloadingTask({});
+        guard.SetTask<OffloadingTask>({});
     }
 
     // A write cursor may change a task, but not whether the object has work
     // in flight: it does not run the observer.
     for (auto object : route.WriteCursor()) {
         object.metadata().MutablePart(0).SetChecksum(42);
-        object.state().offloading_task()->mirror_clients.push_back(UUID{3, 4});
+        object.task<OffloadingTask>()->mirror_clients.push_back(UUID{3, 4});
     }
     for (const char* key : {"k1", "k2"}) {
         auto guard = route.Read(key);
         ASSERT_TRUE(guard.has_value());
         ASSERT_TRUE(guard->metadata().GetPart(0).checksum().has_value());
         EXPECT_EQ(*guard->metadata().GetPart(0).checksum(), 42u);
-        ASSERT_TRUE(guard->state().offloading_task());
-        EXPECT_EQ(guard->state().offloading_task()->mirror_clients.size(), 1u);
+        ASSERT_TRUE(guard->task<OffloadingTask>());
+        EXPECT_EQ(guard->task<OffloadingTask>()->mirror_clients.size(), 1u);
     }
 }
 

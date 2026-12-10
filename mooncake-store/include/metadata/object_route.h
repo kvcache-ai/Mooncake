@@ -193,7 +193,6 @@ class KeySlot {
 
         Generation generation;
         ObjectMetadata metadata;
-        ObjectState state;
     };
 
     // The key the map files this slot under, in the same node.
@@ -202,6 +201,9 @@ class KeySlot {
     // holds an object; the map's own entry is not a holder. Exactly 1 means a
     // sole holder and no object, so that holder's release drops the slot.
     std::atomic<uint32_t> state_{0};
+    // Fits beside the handle count. Reset on teardown so each publication
+    // starts with fresh task and notification state, even in a reused slot.
+    ObjectState object_state_;
     mutable std::shared_mutex mutex_;
     std::optional<Record> record_;
     SlotOwnerState owner_;
@@ -360,7 +362,18 @@ class Guard {
     Generation generation() const { return record().generation; }
     ObjectRef ref() const { return {key(), generation()}; }
     Metadata& metadata() const { return record().metadata; }
-    State& state() const { return record().state; }
+    State& state() const {
+        assert(has_object());
+        return slot_->object_state_;
+    }
+    template <typename T>
+    auto* task() const;
+    template <typename T>
+    T& SetTask(T value) const
+        requires kWrite;
+    template <typename T>
+    void ClearTask() const
+        requires kWrite;
 
     // Publishes an object under this key, which must hold none: builds its
     // metadata in place from `metadata_args`, ObjectMetadata's constructor
@@ -627,9 +640,32 @@ class ObjectRoute {
     mutable std::array<Stripe, kStripeCount> stripes_;
     // Group membership and the one shared Lease per group.
     GroupIndex groups_;
+    ObjectTasks tasks_;
 };
 
 // --- Guard ------------------------------------------------------------------
+
+template <LockMode kMode>
+template <typename T>
+auto* Guard<kMode>::task() const {
+    return route_->tasks_.template Find<T>(generation(), state());
+}
+
+template <LockMode kMode>
+template <typename T>
+T& Guard<kMode>::SetTask(T value) const
+    requires kWrite
+{
+    return route_->tasks_.Set(generation(), state(), std::move(value));
+}
+
+template <LockMode kMode>
+template <typename T>
+void Guard<kMode>::ClearTask() const
+    requires kWrite
+{
+    route_->tasks_.template Clear<T>(generation(), state());
+}
 
 template <LockMode kMode>
 Guard<kMode>::~Guard() {
@@ -702,7 +738,11 @@ class ObjectRoute::Cursor {
         Generation generation() const { return slot_.record_->generation; }
         ObjectRef ref() const { return {key(), generation()}; }
         Metadata& metadata() const { return slot_.record_->metadata; }
-        State& state() const { return slot_.record_->state; }
+        State& state() const { return slot_.object_state_; }
+        template <typename T>
+        auto* task() const {
+            return route_->tasks_.Find<T>(generation(), state());
+        }
         // The owner's per-slot state, for the route's owner only.
         SlotOwnerState& owner_state() const
             requires kWrite
@@ -812,16 +852,16 @@ class ObjectRoute::Cursor {
     // the in-flight work of the object it stands on as it found it, whether
     // the cursor then advances or the loop is left early.
     void AssertInFlightUnchanged() const {
-        assert((!kWrite || current_ == nullptr ||
-                current_->record_->state.HasWorkInFlight() ==
-                    visited_in_flight_) &&
-               "a write cursor's loop body changed in-flight work");
+        assert(
+            (!kWrite || current_ == nullptr ||
+             current_->object_state_.HasWorkInFlight() == visited_in_flight_) &&
+            "a write cursor's loop body changed in-flight work");
     }
 
     void Stand(KeySlot& slot, Lock lock) {
         slot_lock_ = std::move(lock);
         current_ = &slot;
-        visited_in_flight_ = slot.record_->state.HasWorkInFlight();
+        visited_in_flight_ = slot.object_state_.HasWorkInFlight();
     }
 
     void UnlockSlot() {
@@ -1105,7 +1145,11 @@ inline void ObjectRoute::TearDownLocked(KeySlot& slot) {
     if (!group_id.empty()) {
         (void)groups_.RemoveMember(group_id, slot.key());
     }
+    tasks_.Clear<ReplicationTask>(slot.record_->generation, slot.object_state_);
+    tasks_.Clear<OffloadingTask>(slot.record_->generation, slot.object_state_);
+    tasks_.Clear<PromotionTask>(slot.record_->generation, slot.object_state_);
     slot.record_.reset();
+    slot.object_state_ = {};
     slot.state_.fetch_and(~KeySlot::kOccupied, std::memory_order_relaxed);
     object_count_.fetch_sub(1, std::memory_order_relaxed);
 }
