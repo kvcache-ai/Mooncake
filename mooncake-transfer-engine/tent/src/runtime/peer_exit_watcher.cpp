@@ -82,10 +82,15 @@ struct Fd {
 }  // namespace
 
 struct PeerExitWatcher::State {
+    struct Subscription {
+        ExitCallback on_exit;
+        MonitorLostCallback on_monitor_lost;
+    };
+
     struct WatchedPid {
         std::unique_ptr<Fd> fd;
         SubscriptionId first_sub_id;
-        std::map<SubscriptionId, ExitCallback> callbacks;
+        std::map<SubscriptionId, Subscription> callbacks;
     };
 
     void wakeLocked();
@@ -173,12 +178,13 @@ void PeerExitWatcher::State::wakeLocked() {
     }
 }
 
-bool PeerExitWatcher::watch(pid_t pid, ExitCallback callback,
-                            SubscriptionId* out_sub_id) {
+bool PeerExitWatcher::watch(pid_t pid, ExitCallback on_exit,
+                            SubscriptionId* out_sub_id,
+                            MonitorLostCallback on_monitor_lost) {
     if (out_sub_id) *out_sub_id = kInvalidSubscription;
     auto& state = *state_;
     std::lock_guard lock(state.mu_);
-    if (state.stopping_ || !callback) return false;
+    if (state.stopping_ || !on_exit) return false;
     if (pid <= 0 || pid == getpid()) return true;
 
     auto peer = state.watched_pids_.find(pid);
@@ -212,7 +218,9 @@ bool PeerExitWatcher::watch(pid_t pid, ExitCallback callback,
     }
 
     const SubscriptionId id = state.next_sub_id_++;
-    peer->second.callbacks.emplace(id, std::move(callback));
+    peer->second.callbacks.emplace(
+        id, State::Subscription{std::move(on_exit),
+                                std::move(on_monitor_lost)});
     state.subscriptions_.emplace(id, pid);
     if (out_sub_id) *out_sub_id = id;
     return true;
@@ -221,7 +229,7 @@ bool PeerExitWatcher::watch(pid_t pid, ExitCallback callback,
 void PeerExitWatcher::unwatch(SubscriptionId sub_id) {
     if (sub_id == kInvalidSubscription) return;
     // Destroy captured objects outside the lock because they can re-enter.
-    std::map<SubscriptionId, ExitCallback>::node_type callback;
+    std::map<SubscriptionId, State::Subscription>::node_type callback;
     std::unique_ptr<Fd> retired;
     auto& state = *state_;
     std::unique_lock lock(state.mu_);
@@ -281,13 +289,42 @@ void PeerExitWatcher::State::run() {
     struct Invocation {
         SubscriptionId id;
         pid_t pid;
-        ExitCallback callback;
+        std::function<void(pid_t)> callback;
+    };
+
+    auto dispatch = [&](std::vector<Invocation>& items, bool check_stopping,
+                        const char* kind) {
+        for (auto& invocation : items) {
+            {
+                std::lock_guard lock(mu_);
+                if (check_stopping && stopping_) break;
+                if (!pending_callbacks_.erase(invocation.id)) continue;
+                active_callback_sub_ = invocation.id;
+            }
+            try {
+                invocation.callback(invocation.pid);
+            } catch (const std::exception& error) {
+                LOG(ERROR) << "Peer " << kind << " callback failed for PID "
+                           << invocation.pid << ": " << error.what();
+            } catch (...) {
+                LOG(ERROR) << "Peer " << kind << " callback failed for PID "
+                           << invocation.pid;
+            }
+            invocation.callback = {};
+            {
+                std::lock_guard lock(mu_);
+                active_callback_sub_ = kInvalidSubscription;
+            }
+            cb_done_cv_.notify_all();
+        }
+        items.clear();
     };
 
     std::vector<pollfd> pollfds;
     std::vector<PollPeer> peers;
     std::vector<Invocation> callbacks;
     std::vector<std::unique_ptr<Fd>> retired_fds;
+    std::vector<std::map<SubscriptionId, Subscription>> retired_subs;
     for (;;) {
         pollfds.clear();
         peers.clear();
@@ -314,8 +351,32 @@ void PeerExitWatcher::State::run() {
             const int error = errno;
             if (error == EINTR) continue;
             LOG(ERROR) << "Peer exit watcher poll failed (errno " << error
-                       << ")";
-            shutdown();
+                       << "); notifying active subscriptions of monitor loss";
+            std::vector<Invocation> lost_callbacks;
+            decltype(watched_pids_) retired;
+            std::unique_ptr<Fd> wakeup;
+            {
+                std::lock_guard lock(mu_);
+                if (!stopping_) {
+                    stopping_ = true;
+                    for (auto& [pid, peer] : watched_pids_) {
+                        for (auto& [id, sub] : peer.callbacks) {
+                            if (sub.on_monitor_lost) {
+                                lost_callbacks.push_back(
+                                    {id, pid, std::move(sub.on_monitor_lost)});
+                                pending_callbacks_.insert(id);
+                            }
+                            subscriptions_.erase(id);
+                        }
+                    }
+                    retired.swap(watched_pids_);
+                    subscriptions_.clear();
+                    wakeup = std::move(wakeup_fd_);
+                }
+            }
+            retired.clear();
+            wakeup.reset();
+            dispatch(lost_callbacks, /*check_stopping=*/false, "monitor-lost");
             break;
         }
 
@@ -331,44 +392,23 @@ void PeerExitWatcher::State::run() {
                     peer->second.first_sub_id != first_sub_id) {
                     continue;
                 }
-                for (auto& [id, callback] : peer->second.callbacks) {
-                    callbacks.push_back({id, pid, std::move(callback)});
+                for (auto& [id, sub] : peer->second.callbacks) {
+                    callbacks.push_back({id, pid, std::move(sub.on_exit)});
                     pending_callbacks_.insert(id);
                     subscriptions_.erase(id);
                 }
                 retired_fds.push_back(std::move(peer->second.fd));
+                retired_subs.push_back(std::move(peer->second.callbacks));
                 watched_pids_.erase(peer);
             }
         }
         const size_t exited = retired_fds.size();
         retired_fds.clear();
+        retired_subs.clear();
         if (exited)
             VLOG(1) << "Peer exit watcher observed " << exited << " exits";
 
-        for (auto& invocation : callbacks) {
-            {
-                std::lock_guard lock(mu_);
-                if (stopping_) break;
-                if (!pending_callbacks_.erase(invocation.id)) continue;
-                active_callback_sub_ = invocation.id;
-            }
-            try {
-                invocation.callback(invocation.pid);
-            } catch (const std::exception& error) {
-                LOG(ERROR) << "Peer exit callback failed for PID "
-                           << invocation.pid << ": " << error.what();
-            } catch (...) {
-                LOG(ERROR) << "Peer exit callback failed for PID "
-                           << invocation.pid;
-            }
-            invocation.callback = {};
-            {
-                std::lock_guard lock(mu_);
-                active_callback_sub_ = kInvalidSubscription;
-            }
-            cb_done_cv_.notify_all();
-        }
-        callbacks.clear();
+        dispatch(callbacks, /*check_stopping=*/true, "exit");
     }
 
     // Keep the worker identity valid while destroying any captures that may

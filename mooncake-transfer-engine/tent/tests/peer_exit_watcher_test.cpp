@@ -32,8 +32,18 @@ namespace {
 
 thread_local int readiness_interrupts = 0;
 thread_local int readiness_error = 0;
+std::atomic<int> watcher_poll_error{0};
 
 bool failReadinessProbe(nfds_t count, int timeout) {
+    if (timeout == -1) {
+        const int error =
+            watcher_poll_error.exchange(0, std::memory_order_acq_rel);
+        if (error != 0) {
+            errno = error;
+            return true;
+        }
+        return false;
+    }
     // Inject failures only into the calling test thread's readiness probe.
     if (count != 1 || timeout != 0) return false;
     if (readiness_interrupts > 0) {
@@ -272,7 +282,8 @@ TEST(PeerExitWatcherTest, UnwatchDropsRefcountAndPreservesSiblingSubscription) {
     const auto unexpected_exit = [](pid_t) { ADD_FAILURE(); };
     SubscriptionId first_id, second_id;
 
-    ASSERT_TRUE(watcher.watch(child.pid(), unexpected_exit, &first_id));
+    ASSERT_TRUE(watcher.watch(child.pid(), unexpected_exit, &first_id,
+                              unexpected_exit));
     if (first_id == kInvalid) GTEST_SKIP() << "pidfd is unavailable";
     watcher.unwatch(first_id);
     EXPECT_EQ(watcher.watchedPidCount(), 0);
@@ -359,7 +370,8 @@ TEST(PeerExitWatcherTest,
     PeerExitWatcher watcher;
     SubscriptionId id;
     const auto unexpected_exit = [](pid_t) { ADD_FAILURE(); };
-    ASSERT_TRUE(watcher.watch(child.pid(), unexpected_exit, &id));
+    ASSERT_TRUE(watcher.watch(child.pid(), unexpected_exit, &id,
+                              unexpected_exit));
     if (id == kInvalid) GTEST_SKIP() << "pidfd is unavailable";
 
     const auto started = std::chrono::steady_clock::now();
@@ -506,6 +518,53 @@ TEST(PeerExitWatcherTest, CallbackReleasingLastOwnerDoesNotTerminate) {
     EXPECT_TRUE(weak_state.expired());
     EXPECT_TRUE(weak_watcher.expired());
     EXPECT_TRUE(child.reap());
+}
+
+TEST(PeerExitWatcherTest, MonitorLostNotifiesActiveWatchersWithoutClosingLive) {
+    ChildProcess first_child;
+    ChildProcess second_child;
+    ASSERT_GT(first_child.pid(), 0);
+    ASSERT_GT(second_child.pid(), 0);
+    auto watcher = std::make_shared<PeerExitWatcher>();
+    const auto weak_state = PeerExitWatcherTestPeer::weakState(*watcher);
+    auto first_lost = std::make_shared<std::promise<pid_t>>();
+    auto second_lost = std::make_shared<std::promise<pid_t>>();
+    auto first_lost_future = first_lost->get_future();
+    auto second_lost_future = second_lost->get_future();
+    SubscriptionId first_id = kInvalid;
+    SubscriptionId second_id = kInvalid;
+
+    ASSERT_TRUE(watcher->watch(
+        first_child.pid(), [](pid_t) { ADD_FAILURE(); }, &first_id,
+        [first_lost](pid_t pid) { first_lost->set_value(pid); }));
+    if (first_id == kInvalid) GTEST_SKIP() << "pidfd is unavailable";
+
+    watcher_poll_error.store(EIO, std::memory_order_release);
+    ASSERT_TRUE(watcher->watch(
+        second_child.pid(), [](pid_t) { ADD_FAILURE(); }, &second_id,
+        [owner = watcher, second_lost](pid_t pid) {
+            EXPECT_FALSE(owner->isRunning());
+            EXPECT_FALSE(owner->watch(pid, [](pid_t) {}));
+            second_lost->set_value(pid);
+        }));
+    ASSERT_NE(second_id, kInvalid);
+    watcher.reset();
+
+    ASSERT_EQ(first_lost_future.wait_for(kTimeout), std::future_status::ready);
+    ASSERT_EQ(second_lost_future.wait_for(kTimeout), std::future_status::ready);
+    EXPECT_EQ(first_lost_future.get(), first_child.pid());
+    EXPECT_EQ(second_lost_future.get(), second_child.pid());
+
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (!weak_state.expired() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_TRUE(weak_state.expired());
+    first_child.exit();
+    second_child.exit();
+    EXPECT_TRUE(first_child.reap());
+    EXPECT_TRUE(second_child.reap());
 }
 
 }  // namespace

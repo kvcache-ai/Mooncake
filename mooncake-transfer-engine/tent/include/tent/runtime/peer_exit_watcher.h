@@ -40,6 +40,7 @@ bool isSamePidNamespace(std::string_view local_ns, std::string_view peer_ns);
 class PeerExitWatcher {
    public:
     using ExitCallback = std::function<void(pid_t)>;
+    using MonitorLostCallback = std::function<void(pid_t)>;
     using SubscriptionId = uint64_t;
     static constexpr SubscriptionId kInvalidSubscription = 0;
 
@@ -49,13 +50,21 @@ class PeerExitWatcher {
     PeerExitWatcher(const PeerExitWatcher&) = delete;
     PeerExitWatcher& operator=(const PeerExitWatcher&) = delete;
 
-    // Register a callback to run outside internal locks when pid exits.
-    // Returns false if stopped, callback is empty, or pid has already exited.
-    // For self, nonpositive PIDs, or unavailable pidfd monitoring, returns true
-    // with kInvalidSubscription so the caller can use its normal cleanup path.
-    // Subscriptions for the same PID share one pidfd.
-    bool watch(pid_t pid, ExitCallback callback,
-               SubscriptionId* out_sub_id = nullptr);
+    // Register callbacks to run outside internal locks for `pid`:
+    // - `on_exit(pid)` runs only when `pid` is confirmed to have exited.
+    // - `on_monitor_lost(pid)` (optional) runs only if an already-accepted
+    //   subscription loses monitoring because the watcher thread terminates on
+    //   an unrecoverable poll() error (not during unwatch() or normal
+    //   shutdown()). Callers should retain open mappings and fall back to
+    //   explicit close/uninstall cleanup rather than treating monitor loss as
+    //   exporter exit.
+    // Returns false if stopped, `on_exit` is empty, or `pid` has already
+    // exited. For self, nonpositive PIDs, or registration-time unavailability,
+    // returns true with kInvalidSubscription so the caller can use its normal
+    // cleanup path. Subscriptions for the same PID share one pidfd.
+    bool watch(pid_t pid, ExitCallback on_exit,
+               SubscriptionId* out_sub_id = nullptr,
+               MonitorLostCallback on_monitor_lost = {});
 
     // Cancel a pending subscription and release its watch when it is the last
     // subscriber. A call from outside the watcher thread waits for an in-flight
