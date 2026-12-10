@@ -1866,6 +1866,142 @@ def test_structured_object_multi_buffer_put_cleans_all_chunk_keys_on_failure() -
     assert pool.release_count == 2
 
 
+def test_structured_object_single_buffer_falls_back_to_direct_put_without_batch_put_from() -> (
+    None
+):
+    pool = FakeBufferPool()
+    store = MinimalStore()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    values = np.arange(16, dtype=np.int32)
+
+    ref = transfer.put_structured_object(
+        structured_payload({"kind": "fallback"}, values=values),
+        chunk_bytes=16,
+    )
+    assert pool.acquire_count == 0
+    result = transfer.materialize(transfer.read_spec(ref))
+
+    assert np.array_equal(result.objects["values"], values)
+    MooncakeBundleTransfer.release_result(result.objects)
+    assert pool.acquire_count == pool.release_count
+
+
+class _RendezvousBatchPutStore(InMemoryStore):
+    """Deterministically verifies two concurrent batch_put_from workers overlap."""
+
+    def __init__(self, *, timeout: float = 2.0) -> None:
+        super().__init__()
+        self._timeout = timeout
+        self._cond = threading.Condition()
+        self._in_flight_rendezvous = 0
+        self._rendezvous_closed = False
+        self.concurrent_puts_observed = False
+
+    def batch_put_from(
+        self,
+        keys: list[str],
+        buffer_ptrs: list[int],
+        sizes: list[int],
+        config=None,
+    ) -> list[int]:
+        with self._cond:
+            if not self._rendezvous_closed:
+                self._in_flight_rendezvous += 1
+                if self._in_flight_rendezvous >= 2:
+                    self.concurrent_puts_observed = True
+                    self._rendezvous_closed = True
+                    self._cond.notify_all()
+                else:
+                    self._cond.wait_for(
+                        lambda: self._rendezvous_closed,
+                        timeout=self._timeout,
+                    )
+                    self._rendezvous_closed = True
+                self._in_flight_rendezvous -= 1
+        return super().batch_put_from(keys, buffer_ptrs, sizes, config=config)
+
+
+def test_structured_object_single_buffer_honors_parallel_put_policy() -> None:
+    pool = FakeBufferPool()
+    store = _RendezvousBatchPutStore()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    config = GroupConfig(["rollout-group"])
+    values = np.arange(32, dtype=np.int32)
+
+    ref = transfer.put_structured_object(
+        structured_payload({"kind": "parallel-single"}, values=values),
+        chunk_bytes=16,
+        policy=BundleTransferPolicy(max_inflight_put=4, put_mode="parallel"),
+        config=config,
+    )
+    assert pool.acquire_count == pool.release_count == 8
+    assert store.concurrent_puts_observed
+    assert len(store.batch_put_from_configs) == 8
+    assert all(
+        seen_config is not None and list(seen_config.group_ids) == ["rollout-group"]
+        for seen_config in store.batch_put_from_configs
+    )
+    assert config.group_ids == ["rollout-group"]
+    result = transfer.materialize(transfer.read_spec(ref))
+
+    assert np.array_equal(result.objects["values"], values)
+    MooncakeBundleTransfer.release_result(result.objects)
+    assert pool.acquire_count == pool.release_count
+
+
+def test_structured_object_single_buffer_auto_parallel_put(monkeypatch) -> None:
+    monkeypatch.setattr(sos, "AUTO_PARALLEL_MIN_BYTES", 64)
+    pool = FakeBufferPool()
+    store = _RendezvousBatchPutStore()
+    transfer = MooncakeBundleTransfer(store, key_prefix="test", buffer_pool=pool)
+    values = np.arange(32, dtype=np.int32)
+
+    ref = transfer.put_structured_object(
+        structured_payload({"kind": "auto-parallel-single"}, values=values),
+        chunk_bytes=16,
+        policy=BundleTransferPolicy(max_inflight_put=4, put_mode="auto"),
+    )
+    assert pool.acquire_count == pool.release_count == 8
+    assert store.concurrent_puts_observed
+    result = transfer.materialize(transfer.read_spec(ref))
+
+    assert np.array_equal(result.objects["values"], values)
+    MooncakeBundleTransfer.release_result(result.objects)
+    assert pool.acquire_count == pool.release_count
+
+
+def test_structured_object_chunked_put_cleans_written_chunks_on_pool_acquire_failure() -> (
+    None
+):
+    class FailingAcquireBufferPool(FakeBufferPool):
+        def __init__(self, *, fail_on_call: int) -> None:
+            super().__init__()
+            self.fail_on_call = fail_on_call
+
+        def acquire(self, size: int, block: object = None) -> FakeLease:
+            if self.acquire_count + 1 == self.fail_on_call:
+                raise RuntimeError("buffer pool exhausted")
+            return super().acquire(size, block=block)
+
+    pool = FailingAcquireBufferPool(fail_on_call=4)
+    store, transfer = make_transfer(buffer_pool=pool)
+    payload = structured_payload(
+        {"kind": "acquire-failure"},
+        prefix=b"ok",
+        values=np.arange(16, dtype=np.int32),
+    )
+
+    with pytest.raises(RuntimeError, match="buffer pool exhausted"):
+        transfer.put_structured_object(
+            payload,
+            chunk_bytes=16,
+            policy=BundleTransferPolicy(put_mode="batch"),
+        )
+
+    assert store.objects == {}
+    assert pool.release_count == 3
+
+
 def test_structured_object_multi_buffer_zero_copy_requires_batch_put_support() -> None:
     _store, transfer = make_transfer(MinimalStore())
     parts = [bytearray(b"ab"), bytearray(b"cd")]
