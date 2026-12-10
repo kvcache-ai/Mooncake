@@ -229,6 +229,9 @@ async def _handle_completions(api: str, request: Request):
         kv_transfer_params = response_json.get("kv_transfer_params", {})
         if kv_transfer_params:
             req_data["kv_transfer_params"] = kv_transfer_params
+        else:
+            # The client's own kv_transfer_params must never reach decode.
+            req_data.pop("kv_transfer_params", None)
 
         # Get the next decode client in round-robin fashion
         decode_client_info = get_next_client(request.app, "decode")
