@@ -3,11 +3,16 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "storage/distributed/cufile_fs_adapter.h"
@@ -294,6 +299,122 @@ INSTANTIATE_TEST_SUITE_P(IoThreads, CufileBatchReadTest,
                          ::testing::Values(0, 4), [](const auto& info) {
                              return "Threads" + std::to_string(info.param);
                          });
+
+// Holds every read of one fd until Release(), so a test can occupy pool
+// threads deterministically.
+class GatedCufileFsAdapter : public CufileFsAdapter {
+   public:
+    using CufileFsAdapter::CufileFsAdapter;
+
+    tl::expected<size_t, ErrorCode> ReadAt(int fd, iovec* iov, int iovcnt,
+                                           int64_t offset) override {
+        if (fd == gated_fd_.load()) {
+            std::unique_lock lock(gate_mutex_);
+            ++blocked_;
+            gate_changed_.notify_all();
+            gate_changed_.wait(lock, [&] { return released_; });
+        }
+        return CufileFsAdapter::ReadAt(fd, iov, iovcnt, offset);
+    }
+
+    void Gate(int fd) { gated_fd_ = fd; }
+
+    bool WaitForBlocked(int count, std::chrono::seconds timeout) {
+        std::unique_lock lock(gate_mutex_);
+        return gate_changed_.wait_for(lock, timeout,
+                                      [&] { return blocked_ >= count; });
+    }
+
+    void Release() {
+        std::lock_guard lock(gate_mutex_);
+        released_ = true;
+        gate_changed_.notify_all();
+    }
+
+   private:
+    std::atomic<int> gated_fd_{-1};
+    std::mutex gate_mutex_;
+    std::condition_variable gate_changed_;
+    int blocked_ = 0;        // Protected by gate_mutex_.
+    bool released_ = false;  // Protected by gate_mutex_.
+};
+
+// A batch whose caller reads every request itself returns at once, even though
+// its helper is still queued behind another batch that holds the only pool
+// thread.
+TEST(CufileBatchReadPoolTest, ReturnsWithoutWaitingForQueuedHelpers) {
+    if (!HasCudaDevice()) GTEST_SKIP() << "No CUDA device";
+    TempDir tmp;
+    GatedCufileFsAdapter adapter(/*io_threads=*/1);
+    if (!adapter.Init(tmp.path())) GTEST_SKIP() << "cuFile driver unavailable";
+
+    constexpr size_t kSize = 4096;
+    const auto content = Pattern(2 * kSize, 5);
+    auto create = [&](const std::string& name) {
+        auto fd = adapter.OpenFile(tmp.file(name));
+        if (!fd) return -1;
+        iovec iov{const_cast<char*>(content.data()), content.size()};
+        auto written = adapter.WriteAt(*fd, &iov, 1, 0);
+        return written && *written == content.size() ? *fd : -1;
+    };
+    const int held_fd = create("held");
+    const int free_fd = create("free");
+    ASSERT_GE(held_fd, 0);
+    ASSERT_GE(free_fd, 0);
+    adapter.Gate(held_fd);
+
+    // Two requests per batch: one for the caller, one for its single helper.
+    std::vector<char> held_buf(2 * kSize), free_buf(2 * kSize);
+    std::vector<iovec> held_iov{{held_buf.data(), kSize},
+                                {held_buf.data() + kSize, kSize}};
+    std::vector<iovec> free_iov{{free_buf.data(), kSize},
+                                {free_buf.data() + kSize, kSize}};
+    const std::vector<FdIoRequest> held_requests{
+        {held_fd, &held_iov[0], 1, 0}, {held_fd, &held_iov[1], 1, kSize}};
+    const std::vector<FdIoRequest> free_requests{
+        {free_fd, &free_iov[0], 1, 0}, {free_fd, &free_iov[1], 1, kSize}};
+
+    // The first batch blocks in both its caller and its helper, so the only
+    // pool thread stays busy until Release().
+    std::vector<tl::expected<size_t, ErrorCode>> held_results;
+    std::thread holder(
+        [&] { held_results = adapter.BatchReadAt(held_requests); });
+    struct ReleaseOnExit {
+        GatedCufileFsAdapter& adapter;
+        std::thread& holder;
+        ~ReleaseOnExit() {
+            adapter.Release();
+            if (holder.joinable()) holder.join();
+        }
+    } release_on_exit{adapter, holder};
+    ASSERT_TRUE(adapter.WaitForBlocked(2, std::chrono::seconds(30)));
+
+    // The second batch's helper queues behind the first batch, so its caller
+    // reads both requests itself and must not wait for that helper.
+    auto second = std::async(
+        std::launch::async, [&] { return adapter.BatchReadAt(free_requests); });
+    const bool returned =
+        second.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    adapter.Release();
+    holder.join();
+    EXPECT_TRUE(returned)
+        << "BatchReadAt waited for a helper queued behind another batch";
+
+    const auto results = second.get();
+    ASSERT_EQ(results.size(), 2U);
+    for (const auto& result : results) {
+        ASSERT_TRUE(result);
+        EXPECT_EQ(*result, kSize);
+    }
+    EXPECT_EQ(std::string(free_buf.data(), free_buf.size()), content);
+    ASSERT_EQ(held_results.size(), 2U);
+    for (const auto& result : held_results) EXPECT_TRUE(result);
+    EXPECT_EQ(std::string(held_buf.data(), held_buf.size()), content);
+
+    EXPECT_TRUE(adapter.CloseFile(held_fd));
+    EXPECT_TRUE(adapter.CloseFile(free_fd));
+    adapter.Shutdown();
+}
 
 TEST(CufileDfsBackendTest, ReadsDuplicateDeviceDestinationsSeparately) {
     if (!HasCudaDevice()) GTEST_SKIP() << "No CUDA device";
