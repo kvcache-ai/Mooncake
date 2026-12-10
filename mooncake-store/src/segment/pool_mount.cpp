@@ -164,9 +164,9 @@ ErrorCode SegmentPool::WriteAccess::AdoptSegment(
             return err;
         }
     }
-    auto resource = driver->Adopt(
-        MakeResourceSpec(mounted.segment, mounted.owner_session),
-        std::move(allocator));
+    auto resource =
+        driver->Adopt(MakeResourceSpec(mounted.segment, mounted.owner_session),
+                      std::move(allocator));
     if (!resource) {
         return resource.error();
     }
@@ -248,8 +248,9 @@ ErrorCode SegmentPool::WriteAccess::MountSegment(
     if (!resource) {
         return resource.error();
     }
-    MountedRegion mounted{segment, owner_session->ClientId(), SegmentStatus::OK,
-                          kind,    0,                         std::move(owner_session)};
+    MountedRegion mounted{
+        segment, owner_session->ClientId(), SegmentStatus::OK, kind,
+        0,       std::move(owner_session)};
     return PublishNewRegion(mounted, **resource,
                             /*account_capacity_metrics=*/true);
 }
@@ -318,8 +319,8 @@ ErrorCode SegmentPool::WriteAccess::ApplyRemountSegments(
                                   ClassifyRegion(segment),
                                   0,
                                   owner_session};
-            err = AdoptSegment(std::move(mounted), spec.prebuilt_allocator,
-                               true);
+            err =
+                AdoptSegment(std::move(mounted), spec.prebuilt_allocator, true);
         } else {
             err = MountSegment(segment, owner_session);
         }
@@ -393,8 +394,9 @@ ErrorCode SegmentPool::WriteAccess::MountNoFSegment(const NoFSegment& segment,
     if (!resource) {
         return resource.error();
     }
-    MountedRegion mounted{std::move(region_segment), client_id, SegmentStatus::OK,
-                          RegionKind::NOF,           0,         nullptr};
+    MountedRegion mounted{
+        std::move(region_segment), client_id, SegmentStatus::OK,
+        RegionKind::NOF,           0,         nullptr};
     return PublishNewRegion(mounted, **resource,
                             /*account_capacity_metrics=*/true);
 }

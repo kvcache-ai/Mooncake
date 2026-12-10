@@ -408,7 +408,8 @@ TEST(SegmentPoolTest, StaleGracefulUnmountCannotFinalizeNewMount) {
     auto stale_completion = access.PrepareGracefulUnmountCompletion(
         segment.id, client, *stale_gen, RegionMedia::MEMORY);
     ASSERT_FALSE(stale_completion.has_value());
-    EXPECT_EQ(stale_completion.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(stale_completion.error(),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     ASSERT_NE(access.Catalog().Find(segment.id), nullptr);
     auto current_completion = access.PrepareGracefulUnmountCompletion(
         segment.id, client, *current_gen, RegionMedia::MEMORY);
@@ -725,7 +726,8 @@ TEST(SegmentPoolTest, HostPlacementTracksLastMemberAndLifecycle) {
     EXPECT_EQ(names(), (std::vector<std::string>{"b"}));
 }
 
-TEST(SegmentPoolTest, AdoptSegmentRejectsCatalogConflictWithoutRegisteringUsage) {
+TEST(SegmentPoolTest,
+     AdoptSegmentRejectsCatalogConflictWithoutRegisteringUsage) {
     SegmentPool pool(Drivers());
     const UUID client = generate_uuid();
     auto segment = MakeSegment(0, "adopt-conflict", "tcp");
@@ -733,11 +735,11 @@ TEST(SegmentPoolTest, AdoptSegmentRejectsCatalogConflictWithoutRegisteringUsage)
     ASSERT_EQ(access.MountSegment(segment, SessionFor(client)), ErrorCode::OK);
     auto allocator = std::make_shared<TestBufferAllocator>(
         segment.name, segment.te_endpoint, kRegionSize, segment.base);
-    EXPECT_EQ(access.AdoptSegment(
-                  {segment, client, SegmentStatus::OK, RegionKind::HOST_MEMORY,
-                   0, SessionFor(client)},
-                  allocator, true),
-              ErrorCode::SEGMENT_ALREADY_EXISTS);
+    EXPECT_EQ(
+        access.AdoptSegment({segment, client, SegmentStatus::OK,
+                             RegionKind::HOST_MEMORY, 0, SessionFor(client)},
+                            allocator, true),
+        ErrorCode::SEGMENT_ALREADY_EXISTS);
     auto protocol_conflict = MakeSegment(1, segment.name, "rdma");
     auto rdma_alloc = std::make_shared<TestBufferAllocator>(
         protocol_conflict.name, protocol_conflict.te_endpoint, kRegionSize,
@@ -1152,7 +1154,7 @@ TEST(SegmentPoolTest,
     {
         auto access = pool.AcquireWriteAccess();
         auto g1 = access.BeginGracefulUnmount(segment.id, client,
-                                               RegionMedia::MEMORY);
+                                              RegionMedia::MEMORY);
         ASSERT_TRUE(g1.has_value());
         gen1 = *g1;
     }
@@ -1175,7 +1177,7 @@ TEST(SegmentPoolTest,
     {
         auto access = pool.AcquireWriteAccess();
         auto g2 = access.BeginGracefulUnmount(segment.id, client,
-                                               RegionMedia::MEMORY);
+                                              RegionMedia::MEMORY);
         ASSERT_TRUE(g2.has_value());
         gen2 = *g2;
         EXPECT_NE(gen2, gen1);
@@ -1328,8 +1330,7 @@ TEST(SegmentPoolTest,
     uint64_t first_gen = 0;
     {
         auto access = pool.AcquireWriteAccess();
-        auto g =
-            access.BeginGracefulUnmount(first.id, c1, RegionMedia::MEMORY);
+        auto g = access.BeginGracefulUnmount(first.id, c1, RegionMedia::MEMORY);
         ASSERT_TRUE(g.has_value());
         first_gen = *g;
 
@@ -1422,7 +1423,8 @@ TEST(SegmentPoolTest,
     CommitUnmount(pool2, segment, client);
 }
 
-TEST(RegionCatalogTest, FindPreferredByNameAndFindByEndpointRankByAvailability) {
+TEST(RegionCatalogTest,
+     FindPreferredByNameAndFindByEndpointRankByAvailability) {
     for (bool graceful_first : {false, true}) {
         RegionCatalog catalog;
         const UUID c1 = generate_uuid();
@@ -1433,13 +1435,11 @@ TEST(RegionCatalogTest, FindPreferredByNameAndFindByEndpointRankByAvailability) 
             ASSERT_EQ(catalog.Register(
                           {graceful, c1, SegmentStatus::GRACEFULLY_UNMOUNTING}),
                       ErrorCode::OK);
-            ASSERT_EQ(
-                catalog.Register({draining, c2, SegmentStatus::DRAINING}),
-                ErrorCode::OK);
+            ASSERT_EQ(catalog.Register({draining, c2, SegmentStatus::DRAINING}),
+                      ErrorCode::OK);
         } else {
-            ASSERT_EQ(
-                catalog.Register({draining, c2, SegmentStatus::DRAINING}),
-                ErrorCode::OK);
+            ASSERT_EQ(catalog.Register({draining, c2, SegmentStatus::DRAINING}),
+                      ErrorCode::OK);
             ASSERT_EQ(catalog.Register(
                           {graceful, c1, SegmentStatus::GRACEFULLY_UNMOUNTING}),
                       ErrorCode::OK);
@@ -1454,10 +1454,10 @@ TEST(RegionCatalogTest, FindPreferredByNameAndFindByEndpointRankByAvailability) 
         auto drained_ep = MakeSegment(3, "ep-b", "nvmeof");
         drained_ep.te_endpoint = "shared-ep";
         if (graceful_first) {
-            ASSERT_EQ(catalog.Register({unmounting, c1,
-                                        SegmentStatus::UNMOUNTING,
-                                        RegionKind::NOF}),
-                      ErrorCode::OK);
+            ASSERT_EQ(
+                catalog.Register({unmounting, c1, SegmentStatus::UNMOUNTING,
+                                  RegionKind::NOF}),
+                ErrorCode::OK);
             ASSERT_EQ(catalog.Register({drained_ep, c2, SegmentStatus::DRAINED,
                                         RegionKind::NOF}),
                       ErrorCode::OK);
@@ -1465,10 +1465,10 @@ TEST(RegionCatalogTest, FindPreferredByNameAndFindByEndpointRankByAvailability) 
             ASSERT_EQ(catalog.Register({drained_ep, c2, SegmentStatus::DRAINED,
                                         RegionKind::NOF}),
                       ErrorCode::OK);
-            ASSERT_EQ(catalog.Register({unmounting, c1,
-                                        SegmentStatus::UNMOUNTING,
-                                        RegionKind::NOF}),
-                      ErrorCode::OK);
+            ASSERT_EQ(
+                catalog.Register({unmounting, c1, SegmentStatus::UNMOUNTING,
+                                  RegionKind::NOF}),
+                ErrorCode::OK);
         }
         const auto* by_ep =
             catalog.FindByEndpoint("shared-ep", RegionMedia::NOF);

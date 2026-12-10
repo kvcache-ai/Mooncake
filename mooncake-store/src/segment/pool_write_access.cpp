@@ -123,8 +123,8 @@ SegmentPool::WriteAccess::BeginGracefulUnmount(const UUID& segment_id,
     if (!resource) {
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    const auto result = TransitionRegion(
-        *mounted, *resource, SegmentStatus::GRACEFULLY_UNMOUNTING);
+    const auto result = TransitionRegion(*mounted, *resource,
+                                         SegmentStatus::GRACEFULLY_UNMOUNTING);
     DCHECK(result == ErrorCode::OK);
     return mounted->generation;
 }

@@ -371,8 +371,8 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRequester(
             if (tier >= 2 && scratch.HasUsedRack(physical.rack)) {
                 continue;
             }
-            if (TryAddReplica(entry, requirements, placement.preferred_hca_names,
-                              scratch, result)) {
+            if (TryAddReplica(entry, requirements,
+                              placement.preferred_hca_names, scratch, result)) {
                 scratch.AddUsedRack(physical.rack);
                 if (result.size() >= requirements.count) {
                     break;

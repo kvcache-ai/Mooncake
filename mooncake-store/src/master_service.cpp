@@ -3290,8 +3290,8 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
     std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
     auto segment_access = segment_pool_.AcquireWriteAccess();
 
-    auto generation = segment_access.BeginGracefulUnmount(
-        segment_id, client_id, RegionMedia::MEMORY);
+    auto generation = segment_access.BeginGracefulUnmount(segment_id, client_id,
+                                                          RegionMedia::MEMORY);
     if (!generation) {
         if (generation.error() == ErrorCode::SEGMENT_NOT_FOUND) {
             return {};

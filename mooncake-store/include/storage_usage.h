@@ -101,10 +101,10 @@ class StorageUsageTracker {
  * RAII registration of one allocator into a StorageUsageTracker.
  *
  * Keeps the attached bit in the high bit of the allocator's usage_state word so
- * concurrent allocate/deallocate updates linearize cleanly with Attach()/Detach()
- * without locking. Constructed in the detached state so the caller can publish
- * the registration handle before calling Attach(). The registration stays valid
- * until ~BufferAllocatorBase().
+ * concurrent allocate/deallocate updates linearize cleanly with
+ * Attach()/Detach() without locking. Constructed in the detached state so the
+ * caller can publish the registration handle before calling Attach(). The
+ * registration stays valid until ~BufferAllocatorBase().
  */
 class StorageUsageRegistration {
    public:
