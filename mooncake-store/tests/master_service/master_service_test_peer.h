@@ -303,22 +303,20 @@ class MasterServiceTestPeer {
         return controller.leases_.contains(tenant_id);
     }
 
-    static auto& EnableDfs(MasterService& service) {
-        return service.enable_dfs_;
+    static bool EnableDfs(const MasterService& service) {
+        return service.dfs_tier_.IsEnabled();
     }
-    static const auto& EnableDfs(const MasterService& service) {
-        return service.enable_dfs_;
+    static void EnableFilesystemDfsForTesting(MasterService& service) {
+        service.dfs_tier_.EnableFilesystemModeForTesting();
     }
 
-    static auto& DfsAllocator(MasterService& service) {
-        return service.dfs_allocator_;
-    }
-    static const auto& DfsAllocator(const MasterService& service) {
-        return service.dfs_allocator_;
+    static const DfsAllocatorInterface* DfsAllocator(
+        const MasterService& service) {
+        return service.dfs_tier_.AllocatorForTesting();
     }
 
     static bool UsesKvcs(const MasterService& service) {
-        return service.use_kvcs_;
+        return service.dfs_tier_.IsKvcs();
     }
 
     static auto& EnableOplog(MasterService& service) {

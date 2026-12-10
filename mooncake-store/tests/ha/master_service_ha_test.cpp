@@ -386,7 +386,7 @@ class RejectOnceOrderedOpLogWriter : public OrderedOpLogWriter {
 class MasterServiceHATest : public ::testing::Test {
    protected:
     static void EnableDfsForTesting(MasterService& service) {
-        MasterServiceTestPeer::EnableDfs(service) = true;
+        MasterServiceTestPeer::EnableFilesystemDfsForTesting(service);
     }
 
     static WeightMetadataSnapshot ExportWeightMetadata(

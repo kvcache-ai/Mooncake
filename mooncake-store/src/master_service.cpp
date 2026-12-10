@@ -49,11 +49,9 @@
 #include "types.h"
 #include "common/zstd_util.h"
 #include "common/file_util.h"
-#include "storage/distributed/shard_allocator.h"
+#include "config/distributed_storage_config.h"
 #include "storage/distributed/distributed_storage_backend.h"
-#include "storage/distributed/immutable_bucket_allocator.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
-#include "storage/distributed/kvcs/kvcs_efc_target.h"
 #include "random.h"
 #include "kv_event/kv_event_config.h"
 #include "ha_metric_manager.h"
@@ -705,8 +703,7 @@ struct MasterService::KvcsDfsEviction {
             metadata::Namespace& ns, const route::WriteGuard& hold,
             const eviction::Plan& plan,
             const eviction::Report& report) override {
-            auto deleted =
-                service_.dfs_kvcs_capacity_provider_->DeleteObject(hold.key());
+            auto deleted = service_.dfs_tier_.DeleteKvcsObject(hold.key());
             if (deleted) return metadata_.Apply(ns, hold, plan, report);
             ++failures_;
             LOG(ERROR) << "KVCS DFS watermark provider delete failed, key="
@@ -1119,7 +1116,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
     client_offboarding_worker_.Start();
     client_sessions_.Start();
     VLOG(1) << "action=start_client_session_plane";
-    if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
+    if (dfs_tier_.HasKvcsCapacityProvider())
+        kvcs_capacity_refresh_worker_.Start();
 
     eviction_running_ = true;
     eviction_thread_ = std::thread(&MasterService::EvictionThreadFunc, this);
@@ -1178,124 +1176,27 @@ MasterService::MasterService(const MasterServiceConfig& config)
 }
 
 tl::expected<int, ErrorCode> MasterService::GetDfsShardCount() const {
-    if (!shard_allocator_ || !shard_allocator_->IsInitialized()) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
-    return shard_allocator_->GetShardCount();
+    return dfs_tier_.GetShardCount();
 }
 
 tl::expected<int, ErrorCode> MasterService::ExpandDfsShards(int shard_count) {
-    if (!shard_allocator_ || !shard_allocator_->IsInitialized()) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
-    return shard_allocator_->ExpandShards(shard_count);
+    return dfs_tier_.ExpandShards(shard_count);
 }
 
 void MasterService::InitDfsAllocatorFromEnvironment(
     const MasterServiceConfig& config) {
     const auto dfs_config = DistributedStorageConfig::FromEnvironment();
-    // KVCS is an object-storage backend and does not use the filesystem DFS
-    // allocator, but it still enables the distributed-storage path.
-    enable_dfs_ =
-        DfsEnablementConfig::FromEnvironment().enabled || dfs_config.UsesKvcs();
-    if (!enable_dfs_) return;
-
-    const bool recovery_enabled = enable_oplog_;
-    if (!dfs_config.Validate()) {
-        LOG(ERROR) << "Invalid distributed storage config: {"
-                   << dfs_config.FormatStr() << "}";
-        enable_dfs_ = false;
-        if (recovery_enabled) {
-            throw std::invalid_argument(
-                "Invalid distributed storage config in recovery mode");
+    const bool dfs_enabled = DfsEnablementConfig::FromEnvironment().enabled;
+    const auto failure = dfs_tier_.Init(dfs_config, dfs_enabled, enable_oplog_);
+    if (failure) {
+        if (failure->fatal_in_recovery) {
+            throw std::invalid_argument(failure->message);
         }
         return;
     }
-    if (!dfs_config.single_tenant) {
-        LOG(ERROR) << "Currently, DFS backend is not supported in "
-                      "multi-tenant mode";
-        enable_dfs_ = false;
-        if (recovery_enabled) {
-            throw std::invalid_argument(
-                "Distributed storage recovery requires single-tenant mode");
-        }
-        return;
-    }
-
-    if (dfs_config.UsesKvcs()) {
-        use_kvcs_ = true;
-        auto target = LoadKvcsEfcTarget(dfs_config.object_storage_config_path);
-        if (!target) {
-            LOG(ERROR) << "Failed to load KVCS target capacity source";
-            enable_dfs_ = false;
-            use_kvcs_ = false;
-            return;
-        }
-        auto provider = CreateKvcsCapacityProvider(*target);
-        if (!provider) {
-            if (provider.error() == ErrorCode::NOT_SUPPORTED) {
-                LOG(WARNING) << "KVCS SDK is unavailable; capacity refresh "
-                                "is disabled";
-                LOG(INFO) << "KVCS distributed object storage initialized "
-                             "without DFS extent allocator, config={"
-                          << dfs_config.FormatStr() << "}";
-                return;
-            }
-            LOG(ERROR) << "Failed to create KVCS capacity provider: "
-                       << toString(provider.error());
-            enable_dfs_ = false;
-            use_kvcs_ = false;
-            return;
-        }
-        dfs_kvcs_capacity_provider_ = std::move(*provider);
-        dfs_kvcs_capacity_check_interval_ = dfs_config.eviction_check_interval;
-        dfs_kvcs_eviction_enabled_ = dfs_config.eviction_enabled;
-        dfs_kvcs_eviction_high_watermark_ = dfs_config.eviction_high_watermark;
-        dfs_kvcs_eviction_low_watermark_ = dfs_config.eviction_low_watermark;
+    if (dfs_tier_.HasKvcsCapacityProvider()) {
         InitKvcsDfsEviction();
-        LOG(INFO) << "KVCS distributed object storage initialized without "
-                     "DFS extent allocator, config={"
-                  << dfs_config.FormatStr() << "}";
-        return;
     }
-
-    if (recovery_enabled) {
-        LOG(ERROR) << "Filesystem DFS cannot be enabled with snapshot or oplog "
-                      "recovery until allocator state restoration is supported";
-        throw std::invalid_argument(
-            "Filesystem DFS is incompatible with snapshot/oplog recovery");
-    }
-
-    shard_allocator_ = nullptr;
-    bucket_allocator_ = nullptr;
-    if (dfs_config.allocator_type == "bucket") {
-        auto allocator = std::make_unique<ImmutableBucketAllocator>();
-        bucket_allocator_ = allocator.get();
-        dfs_allocator_ = std::move(allocator);
-    } else {
-        auto allocator = std::make_unique<ShardAllocator>();
-        shard_allocator_ = allocator.get();
-        dfs_allocator_ = std::move(allocator);
-    }
-    auto init_result = dfs_allocator_->Init(dfs_config);
-    if (!init_result) {
-        LOG(ERROR) << "Failed to initialize DFS allocator, error="
-                   << init_result.error() << ", config={"
-                   << dfs_config.FormatStr() << "}";
-        dfs_allocator_.reset();
-        shard_allocator_ = nullptr;
-        bucket_allocator_ = nullptr;
-        enable_dfs_ = false;
-        return;
-    }
-
-    LOG(INFO) << "DFS allocator initialized, type="
-              << ToString(dfs_allocator_->Type()) << ", config={"
-              << dfs_config.FormatStr() << "}"
-              << (shard_allocator_ != nullptr
-                      ? ", ready_shard_count=" +
-                            std::to_string(shard_allocator_->GetShardCount())
-                      : "");
 }
 
 MasterService::~MasterService() {
@@ -1438,17 +1339,7 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
             });
     }
     snapshot.nof = segment_pool_.GetNoFUsageSnapshot();
-    if (enable_dfs_ && dfs_allocator_ && dfs_allocator_->IsInitialized()) {
-        snapshot.dfs = {
-            .enabled = true,
-            .used_bytes = dfs_allocator_->GetUsedBytes(),
-            .capacity_bytes = dfs_allocator_->GetTotalCapacity(),
-            .file_count = dfs_allocator_->GetFileCount(),
-        };
-    } else if (enable_dfs_ && dfs_kvcs_capacity_provider_) {
-        std::lock_guard lock(dfs_kvcs_usage_mutex_);
-        snapshot.dfs = dfs_kvcs_usage_;
-    }
+    snapshot.dfs = dfs_tier_.Usage();
     return snapshot;
 }
 
@@ -3934,7 +3825,8 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                     ctx.owners.FindOrCreate(local_disk_desc.client_id)));
             } else if (desc.is_dfs_replica()) {
                 const auto& dfs_desc = desc.get_dfs_descriptor();
-                if (!use_kvcs_ || dfs_desc.object_size != standby_meta.size) {
+                if (!dfs_tier_.IsKvcs() ||
+                    dfs_desc.object_size != standby_meta.size) {
                     NoteLegacyStandbyRejection(ctx, entry,
                                                "invalid_dfs_descriptor");
                     construction_ok = false;
@@ -4239,7 +4131,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
     std::optional<ReplicaID> expected_max_replica_id,
     const WeightMetadataSnapshot* legacy_weight_metadata) {
-    if (enable_dfs_ && !use_kvcs_) {
+    if (dfs_tier_.IsFilesystemDfs()) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: DFS allocator state "
                       "restoration is not supported";
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -4530,7 +4422,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         restore.FindOrCreate(local_disk_desc.client_id)));
                 } else if (desc.is_dfs_replica()) {
                     const auto& dfs_desc = desc.get_dfs_descriptor();
-                    if (!use_kvcs_ ||
+                    if (!dfs_tier_.IsKvcs() ||
                         dfs_desc.object_size != standby_meta.size) {
                         LOG(ERROR)
                             << "RestoreFromStandbySnapshot: invalid DFS "
@@ -5151,11 +5043,11 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                                     ReadFollowUps& follow_ups)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
     auto replica_list = GetReadableReplicaDescriptors(metadata);
-    if (dfs_allocator_) {
+    if (dfs_tier_.IsFilesystemDfs()) {
         for (const auto& replica : replica_list) {
             if (replica.is_dfs_replica()) {
                 const auto& desc = replica.get_dfs_descriptor();
-                dfs_allocator_->UpdateAccess(key, desc);
+                dfs_tier_.Touch(key, desc);
             }
         }
     }
@@ -5526,39 +5418,25 @@ auto MasterService::AllocateReplicas(const std::string& key,
     }
 
     if (config.dfs_replica_num > 0) {
-        if (use_kvcs_) {
-            DistributedFSDescriptor descriptor;
-            descriptor.object_size = value_length;
-            descriptor.aligned_size = value_length;
-            descriptor.shard_idx = -1;
-            replicas.emplace_back(std::move(descriptor),
-                                  ReplicaStatus::PROCESSING);
-        } else if (!dfs_allocator_ || !dfs_allocator_->IsInitialized()) {
-            LOG(ERROR) << "Failed to allocate DFS replica for key=" << key
-                       << ", error=dfs_allocator_not_initialized";
-            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
-        } else {
-            auto alloc = dfs_allocator_->Allocate(key, value_length);
-            if (!alloc) {
-                // NO_AVAILABLE_HANDLE is a capacity failure that can repeat
-                // for every PutStart and is returned to the caller, so log it
-                // like memory exhaustion above.
-                if (alloc.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
-                    VLOG(1) << "Failed to allocate DFS replica for key=" << key
-                            << ", error=" << alloc.error();
-                } else {
-                    LOG(ERROR)
-                        << "Failed to allocate DFS replica for key=" << key
+        auto alloc = dfs_tier_.Allocate(key, value_length);
+        if (!alloc) {
+            // NO_AVAILABLE_HANDLE is a capacity failure that can repeat
+            // for every PutStart and is returned to the caller, so log it
+            // like memory exhaustion above.
+            if (alloc.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
+                VLOG(1) << "Failed to allocate DFS replica for key=" << key
                         << ", error=" << alloc.error();
-                }
-                if (dfs_allocation_failed != nullptr) {
-                    *dfs_allocation_failed =
-                        alloc.error() == ErrorCode::NO_AVAILABLE_HANDLE;
-                }
-                return tl::make_unexpected(alloc.error());
+            } else if (alloc.error() != ErrorCode::DFS_SERVICE_UNAVAILABLE) {
+                LOG(ERROR) << "Failed to allocate DFS replica for key=" << key
+                           << ", error=" << alloc.error();
             }
-            replicas.emplace_back(std::move(*alloc), ReplicaStatus::PROCESSING);
+            if (dfs_allocation_failed != nullptr) {
+                *dfs_allocation_failed =
+                    alloc.error() == ErrorCode::NO_AVAILABLE_HANDLE;
+            }
+            return tl::make_unexpected(alloc.error());
         }
+        replicas.emplace_back(std::move(*alloc), ReplicaStatus::PROCESSING);
     }
 
     // Publish only after the client confirms the complete physical Store.
@@ -5726,9 +5604,7 @@ auto MasterService::PrepareWriteStart(
                    << ", error=dfs_currently_requires_default_tenant";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (config.dfs_replica_num > 0 &&
-        (!enable_dfs_ || (!use_kvcs_ && (!dfs_allocator_ ||
-                                         !dfs_allocator_->IsInitialized())))) {
+    if (config.dfs_replica_num > 0 && !dfs_tier_.IsAllocatable()) {
         LOG(ERROR) << "key=" << key
                    << ", dfs_replica_num=" << config.dfs_replica_num
                    << ", error=dfs_service_unavailable";
@@ -5842,7 +5718,7 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
     // the key. Serialize recovery and re-admit before deciding whether this
     // request still needs to evict one bucket.
     if (!result && dfs_allocation_failed && config.dfs_replica_num > 0 &&
-        bucket_allocator_ != nullptr) {
+        dfs_tier_.IsBucketMode()) {
         struct ScopedRecoveryWaiter {
             std::atomic<size_t>& waiters;
             explicit ScopedRecoveryWaiter(std::atomic<size_t>& w) : waiters(w) {
@@ -6254,8 +6130,8 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         return tl::make_unexpected(import_write.error());
     }
 
-    if (bucket_allocator_ != nullptr && (replica_type == ReplicaType::ALL ||
-                                         replica_type == ReplicaType::DFS)) {
+    if (dfs_tier_.IsBucketMode() && (replica_type == ReplicaType::ALL ||
+                                     replica_type == ReplicaType::DFS)) {
         std::vector<DistributedFSDescriptor> pending_descriptors;
         metadata.VisitReplicas(
             [](const Replica& replica) {
@@ -6265,7 +6141,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                 pending_descriptors.push_back(replica.get_dfs_descriptor());
             });
         for (const auto& descriptor : pending_descriptors) {
-            if (!bucket_allocator_->MarkCommitted(key, descriptor)) {
+            if (!dfs_tier_.MarkCommitted(key, descriptor)) {
                 LOG(ERROR) << "key=" << key
                            << ", error=dfs_runtime_commit_failed, bucket_id="
                            << descriptor.shard_idx;
@@ -6292,9 +6168,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             }
             metadata.CommitSessionTag(replica.id());
             replica.mark_complete();
-            if (replica.is_dfs_replica() && dfs_allocator_) {
+            if (replica.is_dfs_replica() && dfs_tier_.IsFilesystemDfs()) {
                 const auto& desc = replica.get_dfs_descriptor();
-                dfs_allocator_->UpdateAccess(key, desc);
+                dfs_tier_.Touch(key, desc);
             }
         });
 
@@ -6939,7 +6815,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         const size_t existing_nof_replicas =
                             metadata.CountReplicas(&Replica::fn_is_nof_replica);
                         restore_missing_bucket_dfs =
-                            bucket_allocator_ != nullptr &&
+                            dfs_tier_.IsBucketMode() &&
                             existing_memory_replicas == config.replica_num &&
                             existing_nof_replicas == config.nof_replica_num &&
                             existing_dfs_replicas == 0 &&
@@ -6975,7 +6851,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 }
 
                 const bool has_bucket_dfs_replica =
-                    bucket_allocator_ != nullptr &&
+                    dfs_tier_.IsBucketMode() &&
                     metadata.HasReplica(&Replica::fn_is_dfs_replica);
                 if (metadata.TotalLength() == slice_length && !has_read_lease &&
                     !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
@@ -7253,7 +7129,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
 
     const bool supports_dfs_condition = replica_type == ReplicaType::DFS &&
                                         expected_replica_id != nullptr &&
-                                        use_kvcs_;
+                                        dfs_tier_.IsKvcs();
     if (replica_type != ReplicaType::DISK &&
         replica_type != ReplicaType::LOCAL_DISK && !supports_dfs_condition) {
         LOG(ERROR) << "key=" << key
@@ -7270,7 +7146,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
                    r.get_descriptor().get_local_disk_descriptor().client_id ==
                        client_id;
         } else if (replica_type == ReplicaType::DFS) {
-            return use_kvcs_ && expected_replica_id != nullptr &&
+            return dfs_tier_.IsKvcs() && expected_replica_id != nullptr &&
                    r.is_dfs_replica() && r.id() == *expected_replica_id;
         }
         return false;
@@ -8551,12 +8427,7 @@ bool MasterService::CleanupStaleHandles(
 
 void MasterService::FreeDfsReplicas(const std::string& key,
                                     std::span<const Replica> replicas) {
-    if (!dfs_allocator_) return;
-    for (const auto& replica : replicas) {
-        if (!replica.is_dfs_replica()) continue;
-        const auto& desc = replica.get_dfs_descriptor();
-        dfs_allocator_->Free(key, desc);
-    }
+    dfs_tier_.FreeReplicas(key, replicas);
 }
 
 void MasterService::RunBucketDfsEviction() {
@@ -8564,8 +8435,7 @@ void MasterService::RunBucketDfsEviction() {
 }
 
 bool MasterService::TryRecoverDfsSpaceAfterAllocationFailure() {
-    if (bucket_allocator_ == nullptr ||
-        !bucket_allocator_->IsEvictionEnabled()) {
+    if (!dfs_tier_.IsBucketMode() || !dfs_tier_.IsEvictionEnabled()) {
         return false;
     }
     LOG(WARNING) << "DFS bucket allocation exhausted; forcing one validated "
@@ -8574,8 +8444,8 @@ bool MasterService::TryRecoverDfsSpaceAfterAllocationFailure() {
 }
 
 bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
-    if (bucket_allocator_ == nullptr) return false;
-    const size_t retried = bucket_allocator_->RetryFailedEvictions();
+    if (!dfs_tier_.IsBucketMode()) return false;
+    const size_t retried = dfs_tier_.RetryFailedBucketEvictions();
     bool evicted = retried > 0;
     if (force_one && retried > 0) return evicted;
 
@@ -8584,7 +8454,7 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
     std::vector<int64_t> deferred_buckets;
     bool fallback = false;
     while (true) {
-        auto pending = bucket_allocator_->PrepareEviction(force_one, excluded);
+        auto pending = dfs_tier_.PrepareBucketEviction(force_one, excluded);
         if (pending.Empty()) {
             if (evicted || deferred_buckets.empty()) return evicted;
             // Reopen only the buckets that passed every check except DEFER.
@@ -8665,8 +8535,8 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
             }
 
             if (all_accepted && !deferred) {
-                auto logical = bucket_allocator_->CommitEvictionLogical(
-                    std::move(pending));
+                auto logical =
+                    dfs_tier_.CommitBucketEvictionLogical(std::move(pending));
                 if (logical) {
                     evicted_bucket = std::move(*logical);
                     logical_committed = true;
@@ -8708,7 +8578,7 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
             if (all_accepted && deferred) {
                 deferred_buckets.push_back(pending.bucket_id());
             }
-            bucket_allocator_->AbortEviction(std::move(pending));
+            dfs_tier_.AbortBucketEviction(std::move(pending));
             continue;
         }
         // The bucket's space comes back only once the file is deleted, so a
@@ -8717,13 +8587,12 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
             VLOG(1) << "DFS bucket eviction deferred until a member's lease "
                        "runs out, bucket_id="
                     << evicted_bucket.bucket_id();
-            bucket_allocator_->DeferDeletion(std::move(evicted_bucket),
-                                             keep_until);
+            dfs_tier_.DeferBucketDeletion(std::move(evicted_bucket),
+                                          keep_until);
             continue;
         }
 
-        auto deleted =
-            bucket_allocator_->DeleteEvictedBucket(std::move(evicted_bucket));
+        auto deleted = dfs_tier_.DeleteEvictedBucket(std::move(evicted_bucket));
         if (!deleted) {
             LOG(ERROR) << "DFS bucket data deletion failed; capacity remains "
                           "reserved for runtime retry, error="
@@ -8737,8 +8606,8 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
 }
 
 void MasterService::RunDfsEviction() {
-    if (!dfs_allocator_) return;
-    if (bucket_allocator_ != nullptr) {
+    if (!dfs_tier_.IsFilesystemDfs()) return;
+    if (dfs_tier_.IsBucketMode()) {
         RunBucketDfsEviction();
         return;
     }
@@ -8746,21 +8615,11 @@ void MasterService::RunDfsEviction() {
 }
 
 void MasterService::RefreshKvcsDfsUsage() {
-    if (!AdmitsBusinessWorkers() || !dfs_kvcs_capacity_provider_) return;
+    if (!AdmitsBusinessWorkers()) return;
 
-    auto capacity = dfs_kvcs_capacity_provider_->GetCapacity();
+    auto capacity = dfs_tier_.RefreshKvcsUsage();
     if (capacity) {
-        {
-            std::lock_guard lock(dfs_kvcs_usage_mutex_);
-            dfs_kvcs_usage_ = *capacity;
-        }
         RunKvcsDfsEviction(*capacity);
-    } else {
-        // Do not let a stale success drive a later watermark decision.
-        std::lock_guard lock(dfs_kvcs_usage_mutex_);
-        dfs_kvcs_usage_ = {};
-        VLOG(1) << "KVCS DFS capacity is unknown: "
-                << toString(capacity.error());
     }
 }
 
@@ -8772,9 +8631,11 @@ void MasterService::InitKvcsDfsEviction() {
 }
 
 void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
-    if (!dfs_kvcs_capacity_provider_ || !kvcs_dfs_eviction_ ||
-        !dfs_kvcs_eviction_enabled_ || !usage.enabled ||
-        usage.capacity_bytes == 0) {
+    if (!kvcs_dfs_eviction_) {
+        return;
+    }
+    const DfsPressure pressure = dfs_tier_.ComputeKvcsPressure(usage);
+    if (!pressure.over_high_watermark) {
         return;
     }
     if (enable_oplog_) {
@@ -8782,15 +8643,7 @@ void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
         return;
     }
 
-    const long double high_bytes =
-        static_cast<long double>(usage.capacity_bytes) *
-        dfs_kvcs_eviction_high_watermark_;
-    if (static_cast<long double>(usage.used_bytes) <= high_bytes) return;
-
-    const uint64_t low_bytes =
-        static_cast<uint64_t>(static_cast<long double>(usage.capacity_bytes) *
-                              dfs_kvcs_eviction_low_watermark_);
-    const uint64_t target_bytes = usage.used_bytes - low_bytes;
+    const uint64_t target_bytes = pressure.target_eviction_bytes;
     eviction::Report report;
     {
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
@@ -8822,7 +8675,7 @@ void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
 }
 
 void MasterService::RunShardDfsEviction() {
-    if (!shard_allocator_) return;
+    if (!dfs_tier_.IsShardMode()) return;
 
     const TenantId tenant_id = TenantId::Default();
     using CandidateIdentity = std::tuple<std::string, int, uint64_t>;
@@ -8831,7 +8684,7 @@ void MasterService::RunShardDfsEviction() {
     bool saw_deferred = false;
 
     while (true) {
-        auto pending = shard_allocator_->PrepareEviction();
+        auto pending = dfs_tier_.PrepareShardEviction();
         if (pending.Empty()) return;
 
         const auto candidates = pending.Candidates();
@@ -8932,16 +8785,15 @@ void MasterService::RunShardDfsEviction() {
             }
         }
 
-        shard_allocator_->ResolvePreparedEviction(std::move(pending), accepted);
+        dfs_tier_.ResolveShardEviction(std::move(pending), accepted);
 
         // A protected allocation stays live, but moving it to the MRU side
         // lets this cycle inspect colder candidates behind it. The attempted
         // set bounds the scan when every remaining allocation is protected.
         for (size_t i = 0; i < candidates.size(); ++i) {
             if (considered[i] && !accepted[i]) {
-                shard_allocator_->UpdateAccess(candidates[i].key,
-                                               candidates[i].shard_idx,
-                                               candidates[i].offset);
+                dfs_tier_.TouchShard(candidates[i].key, candidates[i].shard_idx,
+                                     candidates[i].offset);
             }
         }
 
@@ -10557,15 +10409,11 @@ void MasterService::EvictionThreadFunc() {
         }
 #endif
 
-        if ((dfs_allocator_ && dfs_allocator_->IsEvictionEnabled()) ||
-            dfs_kvcs_capacity_provider_) {
+        if (dfs_tier_.ShouldRunMaintenance()) {
             const auto steady_now = std::chrono::steady_clock::now();
             if (steady_now >= next_dfs_eviction_time) {
-                const auto interval =
-                    dfs_kvcs_capacity_provider_
-                        ? dfs_kvcs_capacity_check_interval_
-                        : dfs_allocator_->GetEvictionCheckInterval();
-                if (dfs_kvcs_capacity_provider_) {
+                const auto interval = dfs_tier_.MaintenanceInterval();
+                if (dfs_tier_.HasKvcsCapacityProvider()) {
                     kvcs_capacity_refresh_worker_.Schedule();
                 } else {
                     RunDfsEviction();

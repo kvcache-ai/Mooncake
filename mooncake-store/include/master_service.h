@@ -59,6 +59,7 @@
 #include "rpc_types.h"
 #include "replica.h"
 #include "shared_nvme_kv_id_allocator.h"
+#include "storage/dfs_tier.h"
 #include "ha/ha_types.h"
 #include "ha/orphaned_segments.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
@@ -71,16 +72,13 @@
 
 namespace mooncake {
 
-class ShardAllocator;
-class DfsAllocatorInterface;
-class ImmutableBucketAllocator;
-class KvcsCapacityProvider;
 namespace eviction {
 class EvictionCoordinator;
 class Evictor;
 }  // namespace eviction
 
 // Forward declarations
+class KvcsCapacityProvider;
 class HaKvBackend;
 class HttpMetadataServer;
 class OpLogBatchStorage;
@@ -2238,18 +2236,7 @@ class MasterService {
     void cleanupHttpMetadata(const std::string& segment_name);
 
     bool use_disk_replica_{false};
-    bool enable_dfs_{false};
-    bool use_kvcs_{false};
-    std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
-    std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
-    bool dfs_kvcs_eviction_enabled_{false};
-    double dfs_kvcs_eviction_high_watermark_{0.9};
-    double dfs_kvcs_eviction_low_watermark_{0.7};
-    mutable std::mutex dfs_kvcs_usage_mutex_;
-    DfsUsageSnapshot dfs_kvcs_usage_;
-    std::unique_ptr<DfsAllocatorInterface> dfs_allocator_;
-    ShardAllocator* shard_allocator_{nullptr};
-    ImmutableBucketAllocator* bucket_allocator_{nullptr};
+    DfsTier dfs_tier_;
     // Serializes allocation-failure recovery so concurrent writers can reuse
     // capacity made available by the first recovery instead of each evicting
     // a different frozen bucket.
