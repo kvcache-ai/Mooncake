@@ -177,6 +177,12 @@ class GatherReadService::Impl {
     Impl(std::shared_ptr<TransferEngine> engine, GatherReadOptions options,
          const std::string& owner_name)
         : engine_(std::move(engine)), options_(options) {
+        // Fault injection for fallback tests: fail after N submitted chunks so
+        // the destination is only partially written. Non-strict callers must
+        // still end up with a complete READ copy.
+        if (const char* value =
+                std::getenv("MC_STORE_OWNER_PUSH_FAIL_AFTER_CHUNKS"))
+            fail_after_chunks_ = static_cast<int>(std::strtol(value, nullptr, 10));
         if (!engine_ || engine_->isUsingTent() || !options.workers ||
             options.workers > 64 || !options.chunk_bytes ||
             options.chunk_bytes > (16ULL << 20) || !options.pipeline_depth ||
@@ -396,6 +402,13 @@ class GatherReadService::Impl {
                 source = output;
             }
             if (!n) break;
+            if (fail_after_chunks_ >= 0 &&
+                chunk_index >= static_cast<size_t>(fail_after_chunks_)) {
+                result = Status::Memory(
+                    "injected owner-push write failure after " +
+                    std::to_string(chunk_index) + " chunks");
+                break;
+            }
             slot.batch = engine_->allocateBatchID(1);
             if (slot.batch == INVALID_BATCH_ID) {
                 result = Status::Memory("cannot allocate gather write batch");
@@ -513,6 +526,7 @@ class GatherReadService::Impl {
     std::shared_mutex sources_mutex_;
     std::map<uint64_t, uint64_t> sources_;
     GatherReadOptions options_;
+    int fail_after_chunks_ = -1;
     std::string owner_name_;
     std::vector<std::unique_ptr<Worker>> workers_;
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;
