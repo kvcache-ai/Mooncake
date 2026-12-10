@@ -305,37 +305,40 @@ std::vector<tl::expected<size_t, ErrorCode>> CufileFsAdapter::BatchReadAt(
 
     // The pool threads and the caller claim requests until none is left, so a
     // batch completes even while other batches keep every pool thread busy.
-    // Helpers touch `requests` and `results` only before they report done,
-    // and the caller waits for that, so both outlive every access.
+    // The caller returns once every request has been read, without waiting
+    // for helpers still queued behind other batches. A helper touches
+    // `requests[i]` and `results[i]` only for an index i it claimed below
+    // `count`, and the caller cannot return before that read is counted, so a
+    // helper that starts late claims nothing and touches only `progress`.
     struct Progress {
+        explicit Progress(size_t count)
+            : results(count, tl::make_unexpected(ErrorCode::INTERNAL_ERROR)) {}
         std::atomic<size_t> next{0};
+        std::vector<tl::expected<size_t, ErrorCode>> results;
         std::mutex mutex;
         std::condition_variable done;
-        size_t running = 0;  // Helpers still draining; protected by mutex.
+        size_t finished = 0;  // Requests read; protected by mutex.
     };
-    auto progress = std::make_shared<Progress>();
-    std::vector<tl::expected<size_t, ErrorCode>> results(
-        requests.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
-    auto drain = [this, requests, &results, &progress = *progress] {
-        for (size_t i; (i = progress.next.fetch_add(1)) < requests.size();) {
+    const size_t count = requests.size();
+    auto progress = std::make_shared<Progress>(count);
+    auto drain = [this, requests, count, progress] {
+        size_t completed = 0;
+        for (size_t i; (i = progress->next.fetch_add(1)) < count; ++completed) {
             const auto& request = requests[i];
-            results[i] =
+            progress->results[i] =
                 ReadAt(request.fd, request.iov, request.iovcnt, request.offset);
         }
+        if (completed == 0) return;
+        std::lock_guard lock(progress->mutex);
+        progress->finished += completed;
+        if (progress->finished == count) progress->done.notify_one();
     };
-    const size_t helpers = std::min(requests.size() - 1, pool->size());
-    progress->running = helpers;
-    for (size_t h = 0; h < helpers; ++h) {
-        pool->enqueue([drain, progress] {
-            drain();
-            std::lock_guard lock(progress->mutex);
-            if (--progress->running == 0) progress->done.notify_one();
-        });
-    }
+    const size_t helpers = std::min(count - 1, pool->size());
+    for (size_t h = 0; h < helpers; ++h) pool->enqueue(drain);
     drain();
     std::unique_lock lock(progress->mutex);
-    progress->done.wait(lock, [&] { return progress->running == 0; });
-    return results;
+    progress->done.wait(lock, [&] { return progress->finished == count; });
+    return std::move(progress->results);
 }
 
 }  // namespace mooncake
