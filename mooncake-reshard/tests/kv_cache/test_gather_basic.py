@@ -227,6 +227,77 @@ def target_geometry(width, n, stride=None):
     )
 
 
+class CountingStore(Store):
+    def __init__(self, objects):
+        super().__init__(objects)
+        self.snapshots = 0
+        self.payloads = 0
+        self.damage = None
+
+    def prepare_get_into_ranges_snapshot(self, keys):
+        self.snapshots += 1
+        return super().prepare_get_into_ranges_snapshot(keys)
+
+    def get_into_ranges_from_snapshot(self, snap, ptrs, keys, dst, src, sizes):
+        r = super().get_into_ranges_from_snapshot(snap, ptrs, keys, dst, src, sizes)
+        if len(ptrs) > 1:
+            self.payloads += 1
+            if self.damage == "partial":
+                r[1][0][0] -= 1
+            if self.damage == "proof":
+                ctypes.memset(ptrs[-1] + dst[-1][1][0], 0x66, sizes[-1][1][0])
+        return r
+
+
+@pytest.mark.parametrize("damage", [None, "partial", "proof", "missing"])
+def test_mixed_targets_report_independent_completions(damage):
+    buf = bytearray(80)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+    # Interleaved views within a single registration; different element widths.
+    a = StoreReadTarget(target_geometry(1, 80, 3), ptr)
+    b = StoreReadTarget(target_geometry(2, 79, 3), ptr + 1)
+    sa, sb = target_geometry(1, 4), target_geometry(2, 8)
+    objs = {
+        "x": encode_gather_object_header(sa) + b"ABCD",
+        "y": encode_gather_object_header(sb) + b"01234567",
+    }
+    st = CountingStore(objs)
+    r = GatherPageReader(st, a, bytearray(4096), additional_targets=(b,))
+
+    def read(x):
+        return r.batch_get_into_targets(
+            ["x", "y"], [ptr + x, ptr + x + 1], [12, 11], targets=[a, b]
+        )
+
+    assert read(0) == [4, 8] and buf[:12] == b"A01B23C45D67"
+    st.snapshots = st.payloads = 0
+    st.damage = damage
+    if damage == "missing":
+        del st.objects["y"]
+    assert read(12) == ([4, 8] if damage is None else [4, -1])
+    assert (st.snapshots, st.payloads) == (1, 1)
+    with pytest.raises(ValueError):
+        r.batch_get_into_targets(["x", "y"], [ptr, ptr + 80], [12, 11], targets=[a, b])
+
+
+def test_overlapping_targets_are_ordered_and_combined_budget_is_bounded():
+    buf = bytearray(32)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+    a = StoreReadTarget(target_geometry(1, 32), ptr)
+    head = encode_gather_object_header(target_geometry(1, 4))
+    st = CountingStore({"x": head + b"abcd", "y": head + b"WXYZ"})
+    r = GatherPageReader(st, a, bytearray(4096), max_batch_operations=2)
+    assert r.batch_get_into_targets(
+        ["x", "y"], [ptr, ptr + 2], [4, 4], targets=[a, a]
+    ) == [4, 4]
+    assert buf[:6] == b"abWXYZ" and st.snapshots == 2
+    st.snapshots = st.payloads = 0
+    assert r.batch_get_into_targets(
+        ["x", "y"], [ptr, ptr + 4], [4, 4], targets=[a, a]
+    ) == [4, 4]
+    assert buf[:8] == b"abcdWXYZ" and (st.snapshots, st.payloads) == (1, 2)
+
+
 @pytest.mark.parametrize(
     "mode", ["compact", "no_numpy", "small_scratch", "address_only"]
 )

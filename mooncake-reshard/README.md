@@ -611,6 +611,13 @@ suffix. `GatherPageReader` understands the serialized page format. The Store
 mechanism in `mooncake-store/include/gather_read.h` operates below the range API
 and can optimize the physical transfer independently.
 
+For objects with separate target bindings, call
+`reader.batch_get_into_targets(keys, pointers, capacities, targets=bindings)`.
+Supply one previously bound target per key. Disjoint destination bytes can
+share a single snapshot and transfer submission. The result contains a byte
+count or `-1` independently for each object, in input order. The caller decides
+which components must all succeed before using a composite object.
+
 A CPU-backed destination can opt into local copies with
 `StoreReadTarget(geometry, ptr, host_buffer=memoryview(buffer))`. This writable
 contiguous view must start at `ptr` and cover the registration. For a heavily

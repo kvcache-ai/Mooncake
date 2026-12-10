@@ -131,6 +131,9 @@ class GatherPageReader:
         self._cache: OrderedDict[bytes, ObjectGeometry] = OrderedDict()
         self._plans: OrderedDict[tuple[bytes, StoreReadTarget], _Plan] = OrderedDict()
         self._cached_ranges = 0
+        self._last_disjoint_signature: (
+            tuple[tuple[StoreReadTarget, int], ...] | None
+        ) = None
         self._lock = Lock()
 
     def _manifest(
@@ -203,25 +206,7 @@ class GatherPageReader:
             entry = target_manifest
         else:
             raise ValueError("unknown target binding")
-        spans = entry.spans
-        extent = spans[-1][1]
-        offsets: list[int] = []
-        for key, ptr, size in zip(keys, buffer_ptrs, buffer_sizes, strict=True):
-            if not isinstance(key, str) or not key:
-                raise ValueError("invalid object key")
-            offset = integer(ptr, "slot origin") - entry.address
-            if (
-                offset < 0
-                or integer(size, "slot capacity") < extent
-                or offset + size > entry.nbytes
-            ):
-                raise ValueError("Gather destination outside bound region")
-            offsets.append(offset)
-        ordered = sorted(offsets)
-        if any(a + extent > b for a, b in pairwise(ordered)):
-            if len(offsets) * len(spans) > 10_000_000:
-                raise ValueError("Gather alias validation budget exceeded")
-            disjoint([(lo + off, hi + off) for off in offsets for lo, hi in spans])
+        offsets = self._offsets(entry, keys, buffer_ptrs, buffer_sizes)
         result: list[int] = []
         with self._lock:
             n = min(
@@ -251,13 +236,35 @@ class GatherPageReader:
                     break
         return result + [-1] * (len(keys) - len(result))
 
-    def _resolve_plans(
-        self,
+    @staticmethod
+    def _offsets(
         entry: StoreReadTarget,
-        batch: list[str],
-        snapshot: object,
-    ) -> list[tuple[bytes, _Plan]]:
-        """Read all prefixes first; body fetches may reuse the same scratch."""
+        keys: Sequence[str],
+        buffer_ptrs: Sequence[int],
+        buffer_sizes: Sequence[int],
+    ) -> list[int]:
+        spans = entry.spans
+        extent = spans[-1][1]
+        offsets: list[int] = []
+        for key, ptr, size in zip(keys, buffer_ptrs, buffer_sizes, strict=True):
+            if not isinstance(key, str) or not key:
+                raise ValueError("invalid object key")
+            offset = integer(ptr, "slot origin") - entry.address
+            if (
+                offset < 0
+                or integer(size, "slot capacity") < extent
+                or offset + size > entry.nbytes
+            ):
+                raise ValueError("Gather destination outside bound region")
+            offsets.append(offset)
+        ordered = sorted(offsets)
+        if any(a + extent > b for a, b in pairwise(ordered)):
+            if len(offsets) * len(spans) > 10_000_000:
+                raise ValueError("Gather alias validation budget exceeded")
+            disjoint([(lo + off, hi + off) for off in offsets for lo, hi in spans])
+        return offsets
+
+    def _read_prefixes(self, batch: list[str], snapshot: object) -> list[bytes | None]:
         sizes = [[_PREFIX.size] for _ in batch]
         received = self._store.get_into_ranges_from_snapshot(
             snapshot,
@@ -270,30 +277,164 @@ class GatherPageReader:
         if len(received) != 1 or len(received[0]) != len(batch):
             raise ValueError("invalid prefix result shape")
         prefixes = bytes(self._scratch[: len(batch) * _PREFIX.size])
+        return [
+            (
+                prefixes[i * _PREFIX.size : (i + 1) * _PREFIX.size]
+                if length == sizes[i]
+                else None
+            )
+            for i, length in enumerate(received[0])
+        ]
+
+    def _verified_plan(
+        self, entry: StoreReadTarget, key: str, prefix: bytes, snapshot: object
+    ) -> _Plan | None:
+        cache_key = (prefix, entry)
+        plan = self._plans.get(cache_key)
+        if plan is None:
+            manifest = self._manifest(key, prefix, snapshot)
+            if manifest is None:
+                return None
+            plan = self._plan(
+                entry, manifest, _payload_start(_PREFIX.unpack(prefix)[1])
+            )
+            if plan.cached_range_count <= 100_000:
+                self._plans[cache_key] = plan
+                self._cached_ranges += plan.cached_range_count
+                while self._cached_ranges > 100_000 or len(self._plans) > 64:
+                    _, removed = self._plans.popitem(last=False)
+                    self._cached_ranges -= removed.cached_range_count
+        else:
+            self._plans.move_to_end(cache_key)
+        return plan
+
+    def _resolve_plans(
+        self, entry: StoreReadTarget, batch: list[str], snapshot: object
+    ) -> list[tuple[bytes, _Plan]]:
         selected: list[tuple[bytes, _Plan]] = []
-        for i, key in enumerate(batch):
-            if received[0][i] != sizes[i]:
+        for key, prefix in zip(
+            batch, self._read_prefixes(batch, snapshot), strict=True
+        ):
+            if prefix is None:
                 break
-            prefix = prefixes[i * _PREFIX.size : (i + 1) * _PREFIX.size]
-            cache_key = (prefix, entry)
-            plan = self._plans.get(cache_key)
+            plan = self._verified_plan(entry, key, prefix, snapshot)
             if plan is None:
-                manifest = self._manifest(key, prefix, snapshot)
-                if manifest is None:
-                    break
-                plan = self._plan(
-                    entry, manifest, _payload_start(_PREFIX.unpack(prefix)[1])
-                )
-                if plan.cached_range_count <= 100_000:
-                    self._plans[cache_key] = plan
-                    self._cached_ranges += plan.cached_range_count
-                    while self._cached_ranges > 100_000 or len(self._plans) > 64:
-                        _, removed = self._plans.popitem(last=False)
-                        self._cached_ranges -= removed.cached_range_count
-            else:
-                self._plans.move_to_end(cache_key)
+                break
             selected.append((prefix, plan))
         return selected
+
+    def _destinations_are_disjoint(
+        self, targets: Sequence[StoreReadTarget], pointers: Sequence[int]
+    ) -> bool:
+        # Registration extents may overlap (several views into one host pool).
+        # Only the actual bytes written must be disjoint. Slot translations
+        # preserve that proof; keep one bounded, address-relative cache entry.
+        low = min(pointers)
+        signature = tuple((t, p - low) for t, p in zip(targets, pointers, strict=True))
+        if self._last_disjoint_signature == signature:
+            return True
+        if sum(len(t.spans) for t in targets) > 100_000:
+            return False
+        spans = sorted((p + a, p + b) for t, p in signature for a, b in t.spans)
+        if any(a[1] > b[0] for a, b in pairwise(spans)):
+            return False
+        self._last_disjoint_signature = signature
+        return True
+
+    def batch_get_into_targets(
+        self,
+        keys: Sequence[str],
+        buffer_ptrs: Sequence[int],
+        buffer_sizes: Sequence[int],
+        *,
+        targets: Sequence[StoreReadTarget],
+    ) -> list[int]:
+        """Return each object's byte count or -1, in input order.
+
+        Disjoint views can share one snapshot and submission. Overlapping
+        destinations are written in caller order. Callers decide which
+        objects must all succeed before using a composite result.
+        """
+        n = len(keys)
+        if len(buffer_ptrs) != n or len(buffer_sizes) != n or len(targets) != n:
+            raise ValueError("keys and binding vectors differ in length")
+        offsets: list[int] = []
+        for t, k, p, s in zip(targets, keys, buffer_ptrs, buffer_sizes, strict=True):
+            if t not in self._targets:
+                raise ValueError("unknown target binding")
+            offsets.extend(self._offsets(t, [k], [p], [s]))
+        if not n:
+            return []
+        with self._lock:
+            if (
+                n <= self._max_batch_ops
+                and n * _PREFIX.size <= min(len(self._scratch), self._max_batch_bytes)
+                and self._destinations_are_disjoint(targets, buffer_ptrs)
+            ):
+                snap = self._store.prepare_get_into_ranges_snapshot(
+                    list(dict.fromkeys(keys))
+                )
+                tags = self._read_prefixes(list(keys), snap)
+                plans = [
+                    self._verified_plan(t, k, tag, snap) if tag is not None else None
+                    for t, k, tag in zip(targets, keys, tags, strict=True)
+                ]
+                ready = [(i, pl) for i, pl in enumerate(plans) if pl is not None]
+                result = [-1] * n
+                if not ready:
+                    return result
+                if (
+                    sum(1 + len(pl.src) for _, pl in ready) <= self._max_batch_ops
+                    and sum(_PREFIX.size + pl.useful for _, pl in ready)
+                    <= self._max_batch_bytes
+                ):
+                    names = [keys[i] for i, _ in ready]
+                    proof = [[_PREFIX.size] for _ in ready]
+                    got = self._store.get_into_ranges_from_snapshot(
+                        snap,
+                        [targets[i].address for i, _ in ready] + [self._address],
+                        [[k] for k in names] + [names],
+                        [[[offsets[i] + v for v in pl.dst]] for i, pl in ready]
+                        + [[[j * _PREFIX.size] for j in range(len(ready))]],
+                        [[pl.src] for _, pl in ready] + [[[0] for _ in ready]],
+                        [[pl.lengths] for _, pl in ready] + [proof],
+                    )
+                    if (
+                        len(got) != len(ready) + 1
+                        or len(got[-1]) != len(ready)
+                        or any(len(row) != 1 for row in got[:-1])
+                    ):
+                        raise ValueError("invalid payload result shape")
+                    for j, (i, pl) in enumerate(ready):
+                        if (
+                            got[j][0] == pl.lengths
+                            and got[-1][j] == proof[j]
+                            and bytes(
+                                self._scratch[j * _PREFIX.size : (j + 1) * _PREFIX.size]
+                            )
+                            == tags[i]
+                        ):
+                            result[i] = pl.useful
+                    return result
+                for i, pl in ready:
+                    tag = tags[i]
+                    assert tag is not None
+                    done = self._copy_pages(
+                        targets[i],
+                        [keys[i]],
+                        [offsets[i]],
+                        [(tag, pl)],
+                        snap,
+                    )
+                    if done:
+                        result[i] = done[0]
+                return result
+        # Overlapping destinations keep caller order. Large vectors retain the
+        # original transfer budgets, even when a single object exceeds them.
+        return [
+            self.batch_get_into([k], [p], [s], target_manifest=t)[0]
+            for k, p, s, t in zip(keys, buffer_ptrs, buffer_sizes, targets, strict=True)
+        ]
 
     def _copy_pages(
         self,
