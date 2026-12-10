@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -303,7 +304,8 @@ DistributedStorageBackend::GetOrOpenShard(
         if (existing != shard_files_.end()) shard = existing->second.get();
     }
     if (shard) {
-        std::lock_guard shard_lock(shard->mutex);
+        std::lock_guard admission(shard->admission_mutex);
+        std::shared_lock shard_lock(shard->mutex);
         // Only the exact path validated when this fd was opened can bypass
         // normalization. Aliases and changed descriptors take the full
         // validation path below. Cache entries live until backend teardown.
@@ -336,6 +338,7 @@ DistributedStorageBackend::GetOrOpenShard(
     // File validation and opening may block. Serialize them only with this
     // shard's initialization and non-batched I/O, leaving other cached shards
     // available.
+    std::lock_guard admission(shard->admission_mutex);
     std::lock_guard shard_lock(shard->mutex);
     auto file_path = path.string();
     if (shard->fd >= 0) {
@@ -384,9 +387,8 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ReopenShardLocked(
     if (shard.path.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    // Drop the stale descriptor first. The caller holds shard.mutex, which
-    // serializes all I/O on this shard, so no other thread can be reading or
-    // writing through the old fd while we close it.
+    // Drop the stale descriptor first. The caller holds shard.mutex
+    // exclusively, so no reader or writer can use the old fd while we close it.
     if (shard.fd >= 0) {
         (void)fs_adapter_->CloseFile(shard.fd);
         shard.fd = -1;
@@ -571,7 +573,8 @@ tl::expected<int64_t, ErrorCode> DistributedStorageBackend::BatchOffload(
 }
 
 struct DistributedStorageBackend::DfsIoOp {
-    size_t index;  // Position in the caller's request batch.
+    size_t index;     // Position in this execution's result vector.
+    size_t sequence;  // Position in the caller's original request batch.
     const std::string& key;
     const DistributedFSDescriptor& descriptor;
     std::vector<iovec> iovs;
@@ -597,7 +600,15 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ExecuteSingleIo(
                    << shard.error();
         return tl::make_unexpected(shard.error());
     }
-    std::lock_guard lock((*shard)->mutex);
+    std::unique_lock admission((*shard)->admission_mutex);
+    std::unique_lock lock((*shard)->mutex, std::defer_lock);
+    std::shared_lock read_lock((*shard)->mutex, std::defer_lock);
+    if (!write && fs_adapter_->SupportsConcurrentReadAt()) {
+        read_lock.lock();
+    } else {
+        lock.lock();
+    }
+    admission.unlock();
     const auto count = static_cast<int>(op.iovs.size());
     const auto offset = op.file_offset;
     auto result =
@@ -609,9 +620,15 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ExecuteSingleIo(
         // A cached descriptor can go stale (fd invalidated, shard file
         // rotated). Reopen once under the shard lock and retry before
         // surfacing the failure. A short transfer below is treated as genuine
-        // corruption and not retried. The lock already serializes shard I/O, so
-        // the reopen adds no cost to the success path. Only adapters whose I/O
-        // faults are fd-recoverable (POSIX) opt in via SupportsFdReopen.
+        // corruption and not retried. Readers must leave shared mode before
+        // closing the fd, and the exclusive lock waits for every other reader.
+        // Only fd-recoverable adapters opt in via SupportsFdReopen.
+        if (read_lock.owns_lock()) {
+            read_lock.unlock();
+            admission.lock();
+            lock.lock();
+            admission.unlock();
+        }
         LOG(WARNING) << "DFS " << op_name << " failed for key " << op.key
                      << ", error=" << result.error() << ", reopening shard "
                      << op.descriptor.shard_idx;
@@ -668,6 +685,45 @@ void DistributedStorageBackend::ExecuteShardBatchIo(
 void DistributedStorageBackend::ExecuteBucketBatchIo(
     std::vector<DfsIoOp>& ops,
     std::vector<tl::expected<void, ErrorCode>>& results, bool write) {
+    if (!fs_adapter_->SupportsBatchIo()) {
+        // Scalar adapters keep request order, including short-I/O completion.
+        // Reuse an fd only for consecutive reads of the same immutable bucket;
+        // an unlinked bucket can finish through this fd. The next call opens
+        // again rather than retaining a handle across requests.
+        auto first = ops.begin();
+        while (first != ops.end()) {
+            auto fd = OpenBucket(first->descriptor);
+            if (!fd) {
+                results[first->index] = tl::make_unexpected(fd.error());
+                ++first;
+                continue;
+            }
+            auto last = std::next(first);
+            while (last != ops.end() &&
+                   last->sequence == std::prev(last)->sequence + 1 &&
+                   last->descriptor.file_path == first->descriptor.file_path &&
+                   last->descriptor.shard_idx == first->descriptor.shard_idx) {
+                ++last;
+            }
+            for (auto it = first; it != last; ++it) {
+                results[it->index] =
+                    TransferAll(*fs_adapter_, *fd, std::move(it->iovs),
+                                it->file_offset, it->size, 0, write);
+            }
+            auto closed = fs_adapter_->CloseFile(*fd);
+            if (!closed) {
+                for (auto it = first; it != last; ++it) {
+                    if (results[it->index]) {
+                        results[it->index] =
+                            tl::make_unexpected(closed.error());
+                    }
+                }
+            }
+            first = last;
+        }
+        return;
+    }
+
     // Group ops by the full descriptor identity OpenBucket validates, so each
     // bucket is opened once per batch.
     std::map<std::pair<std::string, int>, std::vector<DfsIoOp*>> buckets;
@@ -869,9 +925,13 @@ DistributedStorageBackend::BatchWrite(
             results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             continue;
         }
-        DfsIoOp op{i,          request.key,
-                   desc,       std::move(iovs),
-                   total_size, static_cast<int64_t>(desc.offset)};
+        DfsIoOp op{i,
+                   i,
+                   request.key,
+                   desc,
+                   std::move(iovs),
+                   total_size,
+                   static_cast<int64_t>(desc.offset)};
         if (batch_io) {
             ops.push_back(std::move(op));
         } else {
@@ -1025,7 +1085,8 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
     };
     // Register every leader before any I/O or follower wait. The adapter can
     // complete independent sub-batches without holding unrelated joined reads.
-    auto reads = BatchReadOnce(leaders, publish, !aliased_destinations);
+    auto reads =
+        BatchReadOnce(leaders, publish, !aliased_destinations, leader_indices);
     if (reads.size() != leaders.size())
         reads.assign(leaders.size(),
                      tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
@@ -1057,7 +1118,8 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
 std::vector<tl::expected<void, ErrorCode>>
 DistributedStorageBackend::BatchReadOnce(
     const std::vector<DfsReadRequest>& requests,
-    const ReadCompletion& completed, bool allow_early_completion) {
+    const ReadCompletion& completed, bool allow_early_completion,
+    std::span<const size_t> request_indices) {
     std::vector<tl::expected<void, ErrorCode>> results(requests.size());
     if (requests.empty()) return results;
     if (UsesObjectStorage()) {
@@ -1112,7 +1174,27 @@ DistributedStorageBackend::BatchReadOnce(
             if (!finished[i]) complete_object(i, object_results[i]);
         return results;
     }
-    const bool batch_io = fs_adapter_->SupportsBatchIo();
+    // Storage layout: bucket I/O uses temporary fds and completes short reads;
+    // shard I/O reuses cached fds and fails short reads.
+    const bool bucket_mode = UsesBucketAllocator();
+    // Only collect scalar bucket reads when adjacent requests can share an fd;
+    // single-item and fully interleaved batches retain their original path.
+    // Native batching and shard locking keep their existing selection.
+    const bool native_batch_io = fs_adapter_->SupportsBatchIo();
+    bool reuse_bucket_fd = false;
+    if (!native_batch_io && bucket_mode) {
+        for (size_t i = 1; i < requests.size(); ++i) {
+            if (request_indices[i] == request_indices[i - 1] + 1 &&
+                requests[i].descriptor.file_path ==
+                    requests[i - 1].descriptor.file_path &&
+                requests[i].descriptor.shard_idx ==
+                    requests[i - 1].descriptor.shard_idx) {
+                reuse_bucket_fd = true;
+                break;
+            }
+        }
+    }
+    const bool batch_io = native_batch_io || reuse_bucket_fd;
     std::vector<DfsIoOp> ops;
     if (batch_io) ops.reserve(requests.size());
     for (size_t i = 0; i < requests.size(); ++i) {
@@ -1123,6 +1205,7 @@ DistributedStorageBackend::BatchReadOnce(
             iovs.push_back({slice.ptr, slice.size});
         const auto bytes = CalculateSliceBytes(request.slices);
         DfsIoOp op{i,
+                   request_indices[i],
                    request.key,
                    request.descriptor,
                    std::move(iovs),
