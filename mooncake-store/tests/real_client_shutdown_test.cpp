@@ -1249,7 +1249,7 @@ class BlockingScanMetaBackend final : public BucketStorageBackend {
     std::function<void()> on_scan_hook;
     std::atomic<bool> throw_on_scan{false};
     tl::expected<void, ErrorCode> scan_result{
-        tl::unexpected(ErrorCode::RPC_FAIL)};
+        tl::unexpected(ErrorCode::FILE_READ_FAIL)};
 
    private:
     std::string live_key_;
@@ -1512,7 +1512,7 @@ TEST(
     ASSERT_EQ(init_future.wait_for(5s), std::future_status::ready);
     auto init_res1 = init_future.get();
     ASSERT_FALSE(init_res1.has_value());
-    EXPECT_EQ(init_res1.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(init_res1.error(), ErrorCode::FILE_READ_FAIL);
     EXPECT_EQ(RealClientShutdownTestPeer::OffloadServerPtr(*c), nullptr);
     EXPECT_EQ(RealClientShutdownTestPeer::FileStoragePtr(*c), nullptr);
     EXPECT_TRUE(RealClientShutdownTestPeer::LocalRpcAddr(*c).empty());
