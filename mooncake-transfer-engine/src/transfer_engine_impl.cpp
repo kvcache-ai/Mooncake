@@ -171,19 +171,6 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         desc.ip_or_host_name = host_name;
         desc.rpc_port = port;
         desc.sockfd = -1;
-#ifdef USE_BAREX
-        if (use_barex_) {
-            int tmp_fd = -1;
-            desc.barex_port = findAvailableTcpPort(tmp_fd, true);
-            if (desc.barex_port == 0) {
-                LOG(ERROR)
-                    << "Barex: No valid port found for local barex service.";
-                return -1;
-            }
-            close(tmp_fd);
-            tmp_fd = -1;
-        }
-#endif
         if (metadata_conn_string == P2PHANDSHAKE) {
             rpc_binding_method = "P2P handshake";
             desc.rpc_port = findAvailableTcpPort(desc.sockfd);
@@ -219,6 +206,23 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
             return -1;
         }
     }
+
+#ifdef USE_BAREX
+    if (use_barex_) {
+        // Allocate Barex listener port across both legacy/P2P and default
+        // new RPC mapping paths. Running after desc.rpc_port reservation
+        // avoids colliding with desc.rpc_port whenever desc.sockfd is held.
+        int tmp_fd = -1;
+        desc.barex_port = findAvailableTcpPort(tmp_fd, true);
+        if (desc.barex_port == 0) {
+            if (tmp_fd >= 0) close(tmp_fd);
+            LOG(ERROR) << "Barex: No valid port found for local barex service.";
+            return -1;
+        }
+        if (tmp_fd >= 0) close(tmp_fd);
+        tmp_fd = -1;
+    }
+#endif
 
     LOG(INFO) << "Transfer Engine RPC using " << rpc_binding_method
               << ", listening on " << desc.ip_or_host_name << ":"
