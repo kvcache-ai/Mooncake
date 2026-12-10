@@ -13,13 +13,18 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "ha/kv/ha_kv_backend.h"
-#include "ha/oplog/batch_oplog_pruning_worker.h"
-#include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "types.h"
 
 namespace mooncake {
+
+class BatchOpLogPruningWorker;
+class OpLogBatchStorage;
+
+namespace test {
+class MasterServiceTestPeer;
+}
 
 struct HaJournalConfig {
     bool enabled{false};
@@ -42,9 +47,33 @@ class HaJournal {
    public:
     using DurableCallback = OrderedOpLogWriter::DurableCallback;
     using TerminalCallback = OrderedOpLogWriter::TerminalCallback;
-    using Reservation = OrderedOpLogWriter::Reservation;
     using WriterFactory = std::function<std::unique_ptr<OrderedOpLogWriter>(
         OrderedOpLogWriterConfig, OrderedOpLogWriter::WriteBatchFn)>;
+
+    // Lightweight RAII reservation bound to the owning HaJournal instance.
+    class Reservation {
+       public:
+        Reservation() = default;
+        Reservation(Reservation&& other) noexcept;
+        Reservation& operator=(Reservation&& other) noexcept;
+        Reservation(const Reservation&) = delete;
+        Reservation& operator=(const Reservation&) = delete;
+        ~Reservation() = default;
+
+        tl::expected<uint64_t, ErrorCode> Commit(
+            OpLogEntry entry, DurableCallback on_durable = nullptr);
+        tl::expected<uint64_t, ErrorCode> Commit(
+            std::vector<OpLogEntry> entries,
+            DurableCallback on_durable = nullptr);
+
+       private:
+        friend class HaJournal;
+        Reservation(HaJournal* journal,
+                    OrderedOpLogWriter::Reservation inner) noexcept;
+
+        HaJournal* journal_{nullptr};
+        OrderedOpLogWriter::Reservation inner_;
+    };
 
     explicit HaJournal(HaJournalConfig config,
                        WriterFactory writer_factory = {});
@@ -57,64 +86,46 @@ class HaJournal {
         return config_.enabled && ordered_oplog_writer_ != nullptr;
     }
 
-    // Initializes the HA KV backend and batch OpLog writer from config when
-    // enabled with a non-empty cluster_id and ha_backend_connstring. No-op
-    // returning OK when disabled or when connstring is empty.
-    ErrorCode InitializeFromConfig();
+    // Initializes the HA KV backend and batch OpLog writer.
+    // - When `backend == nullptr`: builds from config_ (no-op returning OK when
+    //   disabled or when cluster_id / ha_backend_connstring is empty).
+    // - When `backend != nullptr`: uses the injected backend; requires
+    //   config_.enabled == true and single-init (returns
+    //   UNAVAILABLE_IN_CURRENT_STATUS if already initialized).
+    // Producer-view fencing is enabled whenever config_.view_version > 0.
+    ErrorCode Initialize(std::shared_ptr<HaKvBackend> backend = nullptr);
 
-    // Attaches an explicit HA KV backend, initializes durable prefix and
-    // optional producer view fencing, and starts the OrderedOpLogWriter.
-    ErrorCode Initialize(std::shared_ptr<HaKvBackend> backend,
-                         bool require_fenced_writer);
-
+    // Late binding for MasterServiceSupervisor. Caches the callback if called
+    // before Initialize() and applies it once the writer is created. Can be
+    // folded into Initialize()/Start() once Construct -> Start is split.
     void SetTerminalCallback(TerminalCallback callback);
 
-    ErrorCode StartPruningWorker(uint64_t chunk_batch_count,
-                                 uint64_t max_batches_per_second);
-    void RequestStopPruningWorker();
-    void StopPruningWorker();
+    ErrorCode StartPruning(uint64_t chunk_batch_count,
+                           uint64_t max_batches_per_second);
 
-    void StopWriter();
-    // Stage-2 shutdown: stops the pruning worker (if running) and stops the
-    // OrderedOpLogWriter, failing pending AwaitDurable/AppendAndWait waiters
-    // and draining in-flight durable callbacks. Idempotent.
+    // Stage-1 shutdown (non-blocking): latches pruning stop and signals the
+    // pruning worker.
+    void RequestStop();
+    // Stage-2 shutdown (blocking, idempotent): joins the pruning worker (if
+    // running) and stops OrderedOpLogWriter, failing pending AwaitDurable
+    // waiters and draining in-flight durable callbacks.
     void Stop();
 
-    tl::expected<Reservation, ErrorCode> Reserve();
-    tl::expected<Reservation, ErrorCode> ReserveBatch(size_t entry_count);
-
+    tl::expected<Reservation, ErrorCode> Reserve(size_t count = 1);
     tl::expected<uint64_t, ErrorCode> Append(
         OpLogEntry entry, DurableCallback on_durable = nullptr);
-    tl::expected<uint64_t, ErrorCode> AppendReserved(
-        Reservation&& reservation, OpLogEntry entry,
-        DurableCallback on_durable = nullptr);
 
-    tl::expected<uint64_t, ErrorCode> AppendBatch(
-        std::vector<OpLogEntry> entries, DurableCallback on_durable = nullptr);
-    tl::expected<uint64_t, ErrorCode> AppendReservedBatch(
-        Reservation&& reservation, std::vector<OpLogEntry> entries,
-        DurableCallback on_durable = nullptr);
-
-    // Atomically appends entries as a single indivisible batch record and waits
-    // until durability + callback completion (or timeout / Stop() / terminal
-    // writer failure).
-    // - Standalone (!enabled): no-op returning 0.
-    // - Enabled without an active writer: fail-closed INTERNAL_ERROR.
-    // - timeout <= 0ms or max(): unbounded wait (still unblocked by Stop() or
-    //   terminal writer failure).
-    tl::expected<uint64_t, ErrorCode> AppendAndWait(
-        std::vector<OpLogEntry> entries,
-        std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
-
-    // Returns a durability future for `sequence_id`. In standalone / inactive
-    // mode returns an immediately-ready OK future.
+    // Returns a durability future for `sequence_id`.
+    // - Standalone (!enabled): immediately-ready OK future.
+    // - Enabled without active writer: fail-closed INTERNAL_ERROR future.
     async_simple::Future<ErrorCode> AwaitDurable(
         uint64_t sequence_id,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 
-    // Pre-Initialize writer factory injection (used by tests).
-    void SetWriterFactory(WriterFactory factory);
+   private:
+    friend class test::MasterServiceTestPeer;
 
+    void SetWriterFactory(WriterFactory factory);
     OpLogBatchStorage* storage() noexcept { return batch_oplog_storage_.get(); }
     const OpLogBatchStorage* storage() const noexcept {
         return batch_oplog_storage_.get();
@@ -126,12 +137,15 @@ class HaJournal {
         return ordered_oplog_writer_.get();
     }
 
-   private:
     tl::expected<std::string, ErrorCode> ResolveTenant(
         const std::string& tenant_id) const;
 
     HaJournalConfig config_;
     WriterFactory writer_factory_;
+    TerminalCallback terminal_callback_;
+    // Declared in dependency order so reverse destruction tears down
+    // pruning_worker_ -> ordered_oplog_writer_ -> batch_oplog_storage_ ->
+    // kv_backend_.
     std::shared_ptr<HaKvBackend> kv_backend_;
     std::unique_ptr<OpLogBatchStorage> batch_oplog_storage_;
     std::unique_ptr<OrderedOpLogWriter> ordered_oplog_writer_;

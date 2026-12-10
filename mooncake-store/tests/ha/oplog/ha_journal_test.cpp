@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <future>
@@ -127,6 +126,22 @@ class InMemoryHaKvBackend : public HaKvBackend {
     bool write_entered_{false};
 };
 
+// Ensures blocked backend writes are always released and threads joined even
+// if an ASSERT_* exits a test early.
+struct BlockedWriteGuard {
+    std::shared_ptr<InMemoryHaKvBackend> backend;
+    std::thread* thread_to_join{nullptr};
+
+    ~BlockedWriteGuard() {
+        if (backend) {
+            backend->ReleaseWrites();
+        }
+        if (thread_to_join && thread_to_join->joinable()) {
+            thread_to_join->join();
+        }
+    }
+};
+
 OpLogEntry MakeEntry(OpType type, std::string tenant, std::string key,
                      std::string payload = "val") {
     OpLogEntry entry;
@@ -145,19 +160,24 @@ TEST(HaJournalTest, StandaloneDisabledIsNoOp) {
     HaJournal journal(cfg);
     EXPECT_FALSE(journal.IsEnabled());
     EXPECT_FALSE(journal.IsActive());
-    EXPECT_EQ(journal.InitializeFromConfig(), ErrorCode::OK);
+    EXPECT_EQ(journal.Initialize(), ErrorCode::OK);
     EXPECT_FALSE(journal.IsActive());
 
-    auto wait_res =
-        journal.AppendAndWait({MakeEntry(OpType::PUT_END, "default", "k1")});
-    ASSERT_TRUE(wait_res.has_value());
-    EXPECT_EQ(wait_res.value(), 0u);
+    // Explicit backend injection on a disabled journal must fail closed and
+    // preserve the zero-thread standalone invariant.
+    auto backend = std::make_shared<InMemoryHaKvBackend>();
+    EXPECT_EQ(journal.Initialize(backend), ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(journal.IsActive());
 
     auto fut = journal.AwaitDurable(42);
     ASSERT_TRUE(fut.hasResult());
     EXPECT_EQ(fut.value(), ErrorCode::OK);
 
     EXPECT_EQ(journal.Reserve().error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(
+        journal.Append(MakeEntry(OpType::PUT_END, "default", "k1")).error(),
+        ErrorCode::INVALID_PARAMS);
+    journal.RequestStop();
     journal.Stop();
     journal.Stop();
 }
@@ -170,46 +190,41 @@ TEST(HaJournalTest, EnabledWithoutBackendFailsClosed) {
     HaJournal journal(cfg);
     EXPECT_TRUE(journal.IsEnabled());
     EXPECT_FALSE(journal.IsActive());
-    EXPECT_EQ(journal.InitializeFromConfig(), ErrorCode::OK);
+    EXPECT_EQ(journal.Initialize(), ErrorCode::OK);
     EXPECT_FALSE(journal.IsActive());
 
     EXPECT_EQ(journal.Reserve().error(), ErrorCode::INTERNAL_ERROR);
     EXPECT_EQ(
         journal.Append(MakeEntry(OpType::PUT_END, "default", "k1")).error(),
         ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(
-        journal.AppendAndWait({MakeEntry(OpType::PUT_END, "default", "k1")})
-            .error(),
-        ErrorCode::INTERNAL_ERROR);
+
+    auto fut = journal.AwaitDurable(1);
+    ASSERT_TRUE(fut.hasResult());
+    EXPECT_EQ(fut.value(), ErrorCode::INTERNAL_ERROR);
 }
 
-TEST(HaJournalTest, InitializeValidatesBackendAndFencingView) {
+TEST(HaJournalTest, InitializeEnforcesSingleInitTxnAndFencingView) {
     HaJournalConfig cfg;
     cfg.enabled = true;
     cfg.cluster_id = "test_cluster";
-    cfg.view_version = 0;
+    cfg.view_version = 7;
 
     HaJournal journal(cfg);
-    EXPECT_EQ(journal.Initialize(nullptr, false), ErrorCode::INVALID_PARAMS);
-
     auto no_txn = std::make_shared<InMemoryHaKvBackend>(false);
-    EXPECT_EQ(journal.Initialize(no_txn, false), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(journal.Initialize(no_txn), ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(journal.IsActive());
 
     auto backend = std::make_shared<InMemoryHaKvBackend>(true);
-    EXPECT_EQ(journal.Initialize(backend, /*require_fenced_writer=*/true),
-              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(journal.Initialize(backend), ErrorCode::OK);
+    EXPECT_TRUE(journal.IsActive());
 
-    HaJournalConfig fenced_cfg = cfg;
-    fenced_cfg.view_version = 7;
-    HaJournal fenced_journal(fenced_cfg);
-    EXPECT_EQ(
-        fenced_journal.Initialize(backend, /*require_fenced_writer=*/true),
-        ErrorCode::OK);
-    EXPECT_TRUE(fenced_journal.IsActive());
-    fenced_journal.Stop();
+    // Single-init contract: re-initializing an active journal must fail.
+    EXPECT_EQ(journal.Initialize(backend),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    journal.Stop();
 }
 
-TEST(HaJournalTest, AppendReserveAndBatchPreserveOrderAndCallbacks) {
+TEST(HaJournalTest, AppendAndReservationCommitPreserveOrderAndCallbacks) {
     auto backend = std::make_shared<InMemoryHaKvBackend>();
     HaJournalConfig cfg;
     cfg.enabled = true;
@@ -217,8 +232,10 @@ TEST(HaJournalTest, AppendReserveAndBatchPreserveOrderAndCallbacks) {
     cfg.max_entries_per_batch = 16;
 
     HaJournal journal(cfg);
-    ASSERT_EQ(journal.Initialize(backend, false), ErrorCode::OK);
+    ASSERT_EQ(journal.Initialize(backend), ErrorCode::OK);
     ASSERT_TRUE(journal.IsActive());
+
+    EXPECT_EQ(journal.Reserve(0).error(), ErrorCode::INVALID_PARAMS);
 
     std::promise<OpLogEntry> single_durable;
     auto single_seq =
@@ -234,30 +251,37 @@ TEST(HaJournalTest, AppendReserveAndBatchPreserveOrderAndCallbacks) {
 
     auto resv = journal.Reserve();
     ASSERT_TRUE(resv.has_value());
-    auto reserved_seq = journal.AppendReserved(
-        std::move(resv.value()), MakeEntry(OpType::REMOVE, "default", "k1"));
+    auto reserved_seq =
+        resv->Commit(MakeEntry(OpType::REMOVE, "default", "k1"));
     ASSERT_TRUE(reserved_seq.has_value());
     EXPECT_GT(reserved_seq.value(), single_seq.value());
+    // Consumed reservation rejects reuse.
+    EXPECT_EQ(resv->Commit(MakeEntry(OpType::REMOVE, "default", "k1")).error(),
+              ErrorCode::INVALID_PARAMS);
 
-    auto batch_resv = journal.ReserveBatch(2);
+    auto batch_resv = journal.Reserve(2);
     ASSERT_TRUE(batch_resv.has_value());
-    auto batch_last_seq = journal.AppendReservedBatch(
-        std::move(batch_resv.value()),
-        {MakeEntry(OpType::PUT_END, "default", "k2"),
-         MakeEntry(OpType::PUT_END, "default", "k3")});
+    auto batch_last_seq =
+        batch_resv->Commit({MakeEntry(OpType::PUT_END, "default", "k2"),
+                            MakeEntry(OpType::PUT_END, "default", "k3")});
     ASSERT_TRUE(batch_last_seq.has_value());
     EXPECT_EQ(batch_last_seq.value(), reserved_seq.value() + 2);
 
-    auto wait_res =
-        journal.AppendAndWait({MakeEntry(OpType::PUT_END, "default", "k4"),
-                               MakeEntry(OpType::REMOVE, "default", "k4")});
-    ASSERT_TRUE(wait_res.has_value());
-    EXPECT_EQ(wait_res.value(), batch_last_seq.value() + 2);
+    std::promise<ErrorCode> durable_promise;
+    auto durable_future = durable_promise.get_future();
+    [[maybe_unused]] auto wait_handle =
+        journal.AwaitDurable(batch_last_seq.value())
+            .thenValue([&durable_promise](ErrorCode err) {
+                durable_promise.set_value(err);
+            });
+    ASSERT_EQ(durable_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(durable_future.get(), ErrorCode::OK);
 
     journal.Stop();
 }
 
-TEST(HaJournalTest, MultiTenantValidationRejectsInvalidTenant) {
+TEST(HaJournalTest, MultiTenantValidationRunsBeforeReserve) {
     auto backend = std::make_shared<InMemoryHaKvBackend>();
     HaJournalConfig cfg;
     cfg.enabled = true;
@@ -265,93 +289,78 @@ TEST(HaJournalTest, MultiTenantValidationRejectsInvalidTenant) {
     cfg.cluster_id = "test_cluster";
 
     HaJournal journal(cfg);
-    ASSERT_EQ(journal.Initialize(backend, false), ErrorCode::OK);
+    ASSERT_EQ(journal.Initialize(backend), ErrorCode::OK);
 
     auto bad = journal.Append(MakeEntry(OpType::PUT_END, "\x01invalid", "k1"));
     ASSERT_FALSE(bad.has_value());
     EXPECT_EQ(bad.error(), ErrorCode::TENANT_NOT_REGISTERED);
 
+    auto batch_resv = journal.Reserve(2);
+    ASSERT_TRUE(batch_resv.has_value());
     auto bad_batch =
-        journal.AppendBatch({MakeEntry(OpType::PUT_END, "tenant_a", "k1"),
-                             MakeEntry(OpType::PUT_END, "\x01invalid", "k2")});
+        batch_resv->Commit({MakeEntry(OpType::PUT_END, "tenant_a", "k1"),
+                            MakeEntry(OpType::PUT_END, "\x01invalid", "k2")});
     ASSERT_FALSE(bad_batch.has_value());
     EXPECT_EQ(bad_batch.error(), ErrorCode::TENANT_NOT_REGISTERED);
 
-    auto ok =
-        journal.AppendAndWait({MakeEntry(OpType::PUT_END, "tenant_a", "k1")});
+    auto ok = journal.Append(MakeEntry(OpType::PUT_END, "tenant_a", "k1"));
     ASSERT_TRUE(ok.has_value());
     EXPECT_GT(ok.value(), 0u);
 
+    // Even after Stop(), Append() validates tenant before hitting Reserve().
     journal.Stop();
+    auto bad_after_stop =
+        journal.Append(MakeEntry(OpType::PUT_END, "\x01invalid", "k2"));
+    ASSERT_FALSE(bad_after_stop.has_value());
+    EXPECT_EQ(bad_after_stop.error(), ErrorCode::TENANT_NOT_REGISTERED);
 }
 
-TEST(HaJournalTest, AppendAndWaitTimesOutFailClosed) {
+TEST(HaJournalTest, AwaitDurableUnblocksOnStopWhileWriteBlocked) {
     auto backend = std::make_shared<InMemoryHaKvBackend>();
     HaJournalConfig cfg;
     cfg.enabled = true;
     cfg.cluster_id = "test_cluster";
 
     HaJournal journal(cfg);
-    ASSERT_EQ(journal.Initialize(backend, false), ErrorCode::OK);
+    ASSERT_EQ(journal.Initialize(backend), ErrorCode::OK);
 
     backend->BlockWrites();
-    auto timed_out = journal.AppendAndWait(
-        {MakeEntry(OpType::PUT_END, "default", "blocked_k1")},
-        std::chrono::milliseconds(30));
-    ASSERT_FALSE(timed_out.has_value());
-    EXPECT_EQ(timed_out.error(), ErrorCode::INTERNAL_ERROR);
+    std::thread stopper;
+    BlockedWriteGuard guard{.backend = backend, .thread_to_join = &stopper};
 
-    backend->ReleaseWrites();
-    journal.Stop();
-}
+    auto seq = journal.Append(MakeEntry(OpType::PUT_END, "default", "k_stop"));
+    ASSERT_TRUE(seq.has_value());
 
-TEST(HaJournalTest, AppendAndWaitUnblocksOnStop) {
-    auto backend = std::make_shared<InMemoryHaKvBackend>();
-    HaJournalConfig cfg;
-    cfg.enabled = true;
-    cfg.cluster_id = "test_cluster";
-
-    HaJournal journal(cfg);
-    ASSERT_EQ(journal.Initialize(backend, false), ErrorCode::OK);
-
-    backend->BlockWrites();
-
-    std::promise<tl::expected<uint64_t, ErrorCode>> wait_promise;
+    std::promise<ErrorCode> wait_promise;
     auto wait_future = wait_promise.get_future();
-    std::thread waiter([&] {
-        wait_promise.set_value(journal.AppendAndWait(
-            {MakeEntry(OpType::PUT_END, "default", "blocked_k2")}));
-    });
+    [[maybe_unused]] auto wait_handle =
+        journal.AwaitDurable(seq.value())
+            .thenValue([&wait_promise](ErrorCode err) {
+                wait_promise.set_value(err);
+            });
 
     // Synchronize unambiguously on the in-flight backend write before stopping.
     backend->WaitUntilWriteEntered();
 
-    // OrderedOpLogWriter::Stop() fails pending durability waiters with
+    // Stop() fails pending durability waiters with
     // UNAVAILABLE_IN_CURRENT_STATUS before joining the writer thread, so
-    // AppendAndWait() must wake up while the backend write is still blocked.
-    std::thread stopper([&] { journal.Stop(); });
+    // AwaitDurable() must resolve while the backend write is still blocked.
+    stopper = std::thread([&] { journal.Stop(); });
 
     ASSERT_EQ(wait_future.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
-    auto stop_result = wait_future.get();
-    ASSERT_FALSE(stop_result.has_value());
-    EXPECT_EQ(stop_result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-
-    // Release the blocked backend write so Stop() can join the writer thread.
-    backend->ReleaseWrites();
-    waiter.join();
-    stopper.join();
+    EXPECT_EQ(wait_future.get(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 }
 
-TEST(HaJournalTest, AppendAndWaitUnblocksOnTerminalFailure) {
+TEST(HaJournalTest, TerminalCallbackCachedBeforeInitAndUnblocksAwaitDurable) {
     auto backend = std::make_shared<InMemoryHaKvBackend>();
     HaJournalConfig cfg;
     cfg.enabled = true;
     cfg.cluster_id = "test_cluster";
 
     HaJournal journal(cfg);
-    ASSERT_EQ(journal.Initialize(backend, false), ErrorCode::OK);
 
+    // Register terminal callback before Initialize() to verify caching.
     std::promise<OrderedOpLogWriterTerminalState> terminal_promise;
     auto terminal_future = terminal_promise.get_future();
     journal.SetTerminalCallback(
@@ -359,12 +368,24 @@ TEST(HaJournalTest, AppendAndWaitUnblocksOnTerminalFailure) {
             terminal_promise.set_value(state);
         });
 
+    ASSERT_EQ(journal.Initialize(backend), ErrorCode::OK);
+
     backend->FailNextTxns(ErrorCode::ETCD_TRANSACTION_FAIL);
 
-    auto result = journal.AppendAndWait(
-        {MakeEntry(OpType::PUT_END, "default", "fenced_k1")});
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), ErrorCode::ETCD_TRANSACTION_FAIL);
+    auto seq = journal.Append(MakeEntry(OpType::PUT_END, "default", "fenced"));
+    ASSERT_TRUE(seq.has_value());
+
+    std::promise<ErrorCode> wait_promise;
+    auto wait_future = wait_promise.get_future();
+    [[maybe_unused]] auto wait_handle =
+        journal.AwaitDurable(seq.value())
+            .thenValue([&wait_promise](ErrorCode err) {
+                wait_promise.set_value(err);
+            });
+
+    ASSERT_EQ(wait_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(wait_future.get(), ErrorCode::ETCD_TRANSACTION_FAIL);
 
     ASSERT_EQ(terminal_future.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
@@ -383,23 +404,21 @@ TEST(HaJournalTest, PruningWorkerMonotonicStopLatch) {
 
     {
         HaJournal journal(cfg);
-        ASSERT_EQ(journal.Initialize(backend, false), ErrorCode::OK);
-        journal.RequestStopPruningWorker();
-        EXPECT_EQ(journal.StartPruningWorker(16, 100),
+        ASSERT_EQ(journal.Initialize(backend), ErrorCode::OK);
+        journal.RequestStop();
+        EXPECT_EQ(journal.StartPruning(16, 100),
                   ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         journal.Stop();
     }
 
     {
         HaJournal journal(cfg);
-        ASSERT_EQ(journal.Initialize(backend, false), ErrorCode::OK);
-        EXPECT_EQ(journal.StartPruningWorker(0, 100),
-                  ErrorCode::INVALID_PARAMS);
-        EXPECT_EQ(journal.StartPruningWorker(16, 100), ErrorCode::OK);
-        journal.StopPruningWorker();
-        EXPECT_EQ(journal.StartPruningWorker(16, 100),
-                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        ASSERT_EQ(journal.Initialize(backend), ErrorCode::OK);
+        EXPECT_EQ(journal.StartPruning(0, 100), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(journal.StartPruning(16, 100), ErrorCode::OK);
         journal.Stop();
+        EXPECT_EQ(journal.StartPruning(16, 100),
+                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 }
 

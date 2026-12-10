@@ -495,8 +495,18 @@ class MasterServiceTestPeer {
         OpType type, const std::string& tenant_id, const std::string& key,
         const std::string& payload,
         MasterService::DurableFinalizeCallback callback) {
-        return service_.AppendOpLogWithDurableFinalize(
+        auto seq = service_.AppendOpLogWithDurableFinalize(
             type, tenant_id, key, payload, std::move(callback));
+        if (!seq) {
+            return tl::unexpected(seq.error());
+        }
+        OpLogEntry entry;
+        entry.sequence_id = seq.value();
+        entry.op_type = type;
+        entry.tenant_id = tenant_id;
+        entry.object_key = key;
+        entry.payload = payload;
+        return entry;
     }
 
     void CleanupExpiredDynamicReplicationState() {

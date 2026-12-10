@@ -1,14 +1,13 @@
 #include "ha/oplog/ha_journal.h"
 
-#include <async_simple/Promise.h>
 #include <glog/logging.h>
 
-#include <cassert>
-#include <condition_variable>
 #include <utility>
 
 #include "ha/ha_types.h"
 #include "ha/kv/ha_kv_backend_factory.h"
+#include "ha/oplog/batch_oplog_pruning_worker.h"
+#include "ha/oplog/oplog_batch_storage.h"
 
 namespace mooncake {
 
@@ -24,6 +23,77 @@ HaJournal::WriterFactory DefaultWriterFactory() {
 
 }  // namespace
 
+HaJournal::Reservation::Reservation(
+    HaJournal* journal, OrderedOpLogWriter::Reservation inner) noexcept
+    : journal_(journal), inner_(std::move(inner)) {}
+
+HaJournal::Reservation::Reservation(Reservation&& other) noexcept
+    : journal_(std::exchange(other.journal_, nullptr)),
+      inner_(std::move(other.inner_)) {}
+
+HaJournal::Reservation& HaJournal::Reservation::operator=(
+    Reservation&& other) noexcept {
+    if (this != &other) {
+        journal_ = std::exchange(other.journal_, nullptr);
+        inner_ = std::move(other.inner_);
+    }
+    return *this;
+}
+
+tl::expected<uint64_t, ErrorCode> HaJournal::Reservation::Commit(
+    OpLogEntry entry, DurableCallback on_durable) {
+    HaJournal* journal = std::exchange(journal_, nullptr);
+    OrderedOpLogWriter::Reservation inner = std::move(inner_);
+    if (!journal) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!journal->config_.enabled) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!journal->ordered_oplog_writer_) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    auto resolved_tenant = journal->ResolveTenant(entry.tenant_id);
+    if (!resolved_tenant) {
+        return tl::unexpected(resolved_tenant.error());
+    }
+    entry.tenant_id = std::move(resolved_tenant.value());
+    auto pending = journal->ordered_oplog_writer_->Commit(
+        std::move(inner), std::move(entry), std::move(on_durable));
+    if (!pending) {
+        return tl::unexpected(pending.error());
+    }
+    return pending.value().sequence_id();
+}
+
+tl::expected<uint64_t, ErrorCode> HaJournal::Reservation::Commit(
+    std::vector<OpLogEntry> entries, DurableCallback on_durable) {
+    HaJournal* journal = std::exchange(journal_, nullptr);
+    OrderedOpLogWriter::Reservation inner = std::move(inner_);
+    if (!journal || entries.empty()) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!journal->config_.enabled) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!journal->ordered_oplog_writer_) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    for (auto& entry : entries) {
+        auto resolved_tenant = journal->ResolveTenant(entry.tenant_id);
+        if (!resolved_tenant) {
+            return tl::unexpected(resolved_tenant.error());
+        }
+        entry.tenant_id = std::move(resolved_tenant.value());
+    }
+    auto pending = journal->ordered_oplog_writer_->CommitBatch(
+        std::move(inner), std::move(entries), std::move(on_durable));
+    if (!pending) {
+        return tl::unexpected(pending.error());
+    }
+    return pending.value().back().sequence_id();
+}
+
 HaJournal::HaJournal(HaJournalConfig config, WriterFactory writer_factory)
     : config_(std::move(config)),
       writer_factory_(writer_factory ? std::move(writer_factory)
@@ -31,48 +101,50 @@ HaJournal::HaJournal(HaJournalConfig config, WriterFactory writer_factory)
 
 HaJournal::~HaJournal() { Stop(); }
 
-ErrorCode HaJournal::InitializeFromConfig() {
-    if (!config_.enabled || config_.cluster_id.empty()) {
-        return ErrorCode::OK;
-    }
-    if (config_.ha_backend_connstring.empty()) {
-        LOG(INFO) << "Skipping automatic batch-record OpLog writer "
-                     "initialization; no HA backend connstring configured";
-        return ErrorCode::OK;
-    }
-    auto backend_type = ha::ParseHABackendType(config_.ha_backend_type);
-    if (!backend_type.has_value()) {
-        LOG(ERROR) << "Failed to create HA batch-record OpLog writer: invalid "
-                      "HA backend";
-        return ErrorCode::INVALID_PARAMS;
-    }
-    auto backend = CreateHaKvBackend(ha::HABackendSpec{
-        .type = backend_type.value(),
-        .connstring = config_.ha_backend_connstring,
-        .cluster_namespace = config_.cluster_id,
-        .ha_redis_expected_replicas_per_shard =
-            config_.ha_redis_expected_replicas_per_shard,
-    });
+ErrorCode HaJournal::Initialize(std::shared_ptr<HaKvBackend> backend) {
     if (!backend) {
-        return backend.error();
+        if (!config_.enabled || config_.cluster_id.empty()) {
+            return ErrorCode::OK;
+        }
+        if (config_.ha_backend_connstring.empty()) {
+            LOG(INFO) << "Skipping automatic batch-record OpLog writer "
+                         "initialization; no HA backend connstring configured";
+            return ErrorCode::OK;
+        }
+        if (ordered_oplog_writer_ || batch_oplog_storage_) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+        auto backend_type = ha::ParseHABackendType(config_.ha_backend_type);
+        if (!backend_type.has_value()) {
+            LOG(ERROR) << "Failed to create HA batch-record OpLog writer: "
+                          "invalid HA backend";
+            return ErrorCode::INVALID_PARAMS;
+        }
+        auto created = CreateHaKvBackend(ha::HABackendSpec{
+            .type = backend_type.value(),
+            .connstring = config_.ha_backend_connstring,
+            .cluster_namespace = config_.cluster_id,
+            .ha_redis_expected_replicas_per_shard =
+                config_.ha_redis_expected_replicas_per_shard,
+        });
+        if (!created) {
+            return created.error();
+        }
+        backend = std::move(created.value());
+    } else {
+        if (!config_.enabled) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        if (ordered_oplog_writer_ || batch_oplog_storage_) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
     }
-    // Direct construction without a leadership session has view_version == 0;
-    // supervisor-created services carry a non-zero acquired view.
-    return Initialize(std::move(backend.value()),
-                      /*require_fenced_writer=*/config_.view_version > 0);
-}
 
-ErrorCode HaJournal::Initialize(std::shared_ptr<HaKvBackend> backend,
-                                bool require_fenced_writer) {
-    if (!backend || !backend->SupportsTxn()) {
+    if (!backend->SupportsTxn()) {
         return ErrorCode::INVALID_PARAMS;
     }
-    if (require_fenced_writer && config_.view_version == 0) {
-        LOG(ERROR) << "Fenced batch OpLog writer requires a non-zero acquired "
-                      "producer view";
-        return ErrorCode::INVALID_PARAMS;
-    }
 
+    const bool require_fenced_writer = config_.view_version > 0;
     auto storage =
         std::make_unique<OpLogBatchStorage>(config_.cluster_id, *backend);
     DurablePrefix durable_prefix;
@@ -109,14 +181,14 @@ ErrorCode HaJournal::Initialize(std::shared_ptr<HaKvBackend> backend,
     if (!writer) {
         return ErrorCode::INVALID_PARAMS;
     }
+    if (terminal_callback_) {
+        writer->SetTerminalCallback(terminal_callback_);
+    }
     if (!writer->IsAccepting()) {
         return writer->LastError();
     }
     writer->Start();
 
-    if (ordered_oplog_writer_) {
-        ordered_oplog_writer_->Stop();
-    }
     kv_backend_ = std::move(backend);
     batch_oplog_storage_ = std::move(storage);
     ordered_oplog_writer_ = std::move(writer);
@@ -125,13 +197,14 @@ ErrorCode HaJournal::Initialize(std::shared_ptr<HaKvBackend> backend,
 }
 
 void HaJournal::SetTerminalCallback(TerminalCallback callback) {
+    terminal_callback_ = callback;
     if (ordered_oplog_writer_) {
         ordered_oplog_writer_->SetTerminalCallback(std::move(callback));
     }
 }
 
-ErrorCode HaJournal::StartPruningWorker(uint64_t chunk_batch_count,
-                                        uint64_t max_batches_per_second) {
+ErrorCode HaJournal::StartPruning(uint64_t chunk_batch_count,
+                                  uint64_t max_batches_per_second) {
     std::lock_guard lock(pruning_mutex_);
     if (pruning_stop_requested_) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
@@ -147,7 +220,7 @@ ErrorCode HaJournal::StartPruningWorker(uint64_t chunk_batch_count,
     return pruning_worker_->Start();
 }
 
-void HaJournal::RequestStopPruningWorker() {
+void HaJournal::RequestStop() {
     std::lock_guard lock(pruning_mutex_);
     pruning_stop_requested_ = true;
     if (pruning_worker_) {
@@ -155,7 +228,7 @@ void HaJournal::RequestStopPruningWorker() {
     }
 }
 
-void HaJournal::StopPruningWorker() {
+void HaJournal::Stop() {
     std::unique_ptr<BatchOpLogPruningWorker> worker;
     {
         std::lock_guard lock(pruning_mutex_);
@@ -168,22 +241,15 @@ void HaJournal::StopPruningWorker() {
     if (worker) {
         worker->Stop();
     }
-}
-
-void HaJournal::StopWriter() {
     if (ordered_oplog_writer_) {
         ordered_oplog_writer_->Stop();
     }
 }
 
-void HaJournal::Stop() {
-    StopPruningWorker();
-    StopWriter();
-}
-
 void HaJournal::SetWriterFactory(WriterFactory factory) {
-    assert(factory);
-    assert(!ordered_oplog_writer_);
+    if (!factory || ordered_oplog_writer_) {
+        return;
+    }
     writer_factory_ = std::move(factory);
 }
 
@@ -198,42 +264,24 @@ tl::expected<std::string, ErrorCode> HaJournal::ResolveTenant(
     return resolved_tenant.value();
 }
 
-tl::expected<HaJournal::Reservation, ErrorCode> HaJournal::Reserve() {
-    if (!config_.enabled) {
+tl::expected<HaJournal::Reservation, ErrorCode> HaJournal::Reserve(
+    size_t count) {
+    if (!config_.enabled || count == 0) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (!ordered_oplog_writer_) {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    return ordered_oplog_writer_->Reserve();
-}
-
-tl::expected<HaJournal::Reservation, ErrorCode> HaJournal::ReserveBatch(
-    size_t entry_count) {
-    if (!config_.enabled) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto inner = count == 1 ? ordered_oplog_writer_->Reserve()
+                            : ordered_oplog_writer_->ReserveBatch(count);
+    if (!inner) {
+        return tl::unexpected(inner.error());
     }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    return ordered_oplog_writer_->ReserveBatch(entry_count);
+    return Reservation(this, std::move(inner.value()));
 }
 
 tl::expected<uint64_t, ErrorCode> HaJournal::Append(
     OpLogEntry entry, DurableCallback on_durable) {
-    if (!config_.enabled) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    auto reservation = Reserve();
-    if (!reservation) {
-        return tl::unexpected(reservation.error());
-    }
-    return AppendReserved(std::move(reservation.value()), std::move(entry),
-                          std::move(on_durable));
-}
-
-tl::expected<uint64_t, ErrorCode> HaJournal::AppendReserved(
-    Reservation&& reservation, OpLogEntry entry, DurableCallback on_durable) {
     if (!config_.enabled) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -245,145 +293,26 @@ tl::expected<uint64_t, ErrorCode> HaJournal::AppendReserved(
         return tl::unexpected(resolved_tenant.error());
     }
     entry.tenant_id = std::move(resolved_tenant.value());
+    auto inner = ordered_oplog_writer_->Reserve();
+    if (!inner) {
+        return tl::unexpected(inner.error());
+    }
     auto pending = ordered_oplog_writer_->Commit(
-        std::move(reservation), std::move(entry), std::move(on_durable));
+        std::move(inner.value()), std::move(entry), std::move(on_durable));
     if (!pending) {
         return tl::unexpected(pending.error());
     }
     return pending.value().sequence_id();
 }
 
-tl::expected<uint64_t, ErrorCode> HaJournal::AppendBatch(
-    std::vector<OpLogEntry> entries, DurableCallback on_durable) {
-    if (!config_.enabled) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    if (entries.empty()) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    for (auto& entry : entries) {
-        auto resolved_tenant = ResolveTenant(entry.tenant_id);
-        if (!resolved_tenant) {
-            return tl::unexpected(resolved_tenant.error());
-        }
-        entry.tenant_id = std::move(resolved_tenant.value());
-    }
-    auto reservation = ordered_oplog_writer_->ReserveBatch(entries.size());
-    if (!reservation) {
-        return tl::unexpected(reservation.error());
-    }
-    auto pending = ordered_oplog_writer_->CommitBatch(
-        std::move(reservation.value()), std::move(entries),
-        std::move(on_durable));
-    if (!pending) {
-        return tl::unexpected(pending.error());
-    }
-    return pending.value().back().sequence_id();
-}
-
-tl::expected<uint64_t, ErrorCode> HaJournal::AppendReservedBatch(
-    Reservation&& reservation, std::vector<OpLogEntry> entries,
-    DurableCallback on_durable) {
-    if (!config_.enabled) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    if (entries.empty()) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    for (auto& entry : entries) {
-        auto resolved_tenant = ResolveTenant(entry.tenant_id);
-        if (!resolved_tenant) {
-            return tl::unexpected(resolved_tenant.error());
-        }
-        entry.tenant_id = std::move(resolved_tenant.value());
-    }
-    auto pending = ordered_oplog_writer_->CommitBatch(
-        std::move(reservation), std::move(entries), std::move(on_durable));
-    if (!pending) {
-        return tl::unexpected(pending.error());
-    }
-    return pending.value().back().sequence_id();
-}
-
-tl::expected<uint64_t, ErrorCode> HaJournal::AppendAndWait(
-    std::vector<OpLogEntry> entries, std::chrono::milliseconds timeout) {
-    if (!config_.enabled) {
-        return uint64_t{0};
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    if (entries.empty()) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    struct WaitState {
-        std::mutex mutex;
-        std::condition_variable cv;
-        size_t remaining{0};
-        bool failed{false};
-        ErrorCode error{ErrorCode::OK};
-    };
-
-    auto state = std::make_shared<WaitState>();
-    state->remaining = entries.size();
-
-    auto on_durable = [state](const OpLogEntry&) {
-        std::lock_guard lock(state->mutex);
-        if (state->remaining > 0 && --state->remaining == 0) {
-            state->cv.notify_all();
-        }
-    };
-
-    auto appended = AppendBatch(std::move(entries), std::move(on_durable));
-    if (!appended) {
-        return tl::unexpected(appended.error());
-    }
-    const uint64_t last_seq = appended.value();
-
-    // Unblock immediately if Stop() or a terminal writer error prevents
-    // durability from ever completing.
-    [[maybe_unused]] auto failure_watch =
-        ordered_oplog_writer_->AwaitDurable(last_seq).thenValue(
-            [state](ErrorCode err) {
-                if (err != ErrorCode::OK) {
-                    std::lock_guard lock(state->mutex);
-                    state->failed = true;
-                    state->error = err;
-                    state->cv.notify_all();
-                }
-            });
-
-    std::unique_lock lock(state->mutex);
-    const auto done = [&state] {
-        return state->remaining == 0 || state->failed;
-    };
-    if (timeout == std::chrono::milliseconds::max() ||
-        timeout <= std::chrono::milliseconds::zero()) {
-        state->cv.wait(lock, done);
-    } else {
-        if (!state->cv.wait_for(lock, timeout, done)) {
-            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-        }
-    }
-    if (state->failed) {
-        return tl::unexpected(state->error);
-    }
-    return last_seq;
-}
-
 async_simple::Future<ErrorCode> HaJournal::AwaitDurable(
     uint64_t sequence_id, std::chrono::milliseconds timeout) {
+    if (!config_.enabled) {
+        return async_simple::makeReadyFuture<ErrorCode>(ErrorCode::OK);
+    }
     if (!ordered_oplog_writer_) {
-        async_simple::Promise<ErrorCode> promise;
-        promise.setValue(ErrorCode::OK);
-        return promise.getFuture();
+        return async_simple::makeReadyFuture<ErrorCode>(
+            ErrorCode::INTERNAL_ERROR);
     }
     return ordered_oplog_writer_->AwaitDurable(sequence_id, timeout);
 }

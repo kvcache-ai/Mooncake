@@ -76,11 +76,7 @@ class KvcsCapacityProvider;
 
 // Forward declarations
 class AllocationStrategy;
-class HaKvBackend;
 class HttpMetadataServer;
-class OpLogBatchStorage;
-class OrderedOpLogWriter;
-class BatchOpLogPruningWorker;
 
 namespace test {
 class MasterServiceTestPeer;
@@ -2077,7 +2073,6 @@ class MasterService {
 
     const bool enable_oplog_;
     const bool weight_management_mutations_enabled_;
-    const uint32_t oplog_batch_max_entries_;
     const uint64_t restore_repair_durable_timeout_ms_;
 
     // cluster id for persistent sub directory
@@ -2408,18 +2403,12 @@ class MasterService {
     tl::expected<uint64_t, ErrorCode> AppendOpLogVisibleBeforeDurable(
         OpType type, const std::string& tenant_id, const std::string& key,
         const std::string& payload);
-    tl::expected<OpLogEntry, ErrorCode> AppendOpLogWithDurableFinalize(
+    tl::expected<uint64_t, ErrorCode> AppendOpLogWithDurableFinalize(
         OpType type, const std::string& tenant_id, const std::string& key,
         const std::string& payload, DurableFinalizeCallback callback);
-    // Commit a set of entries as one indivisible batch record, so a durable
-    // prefix either covers the whole set or none of it. Returns the last
-    // assigned sequence id on success.
-    tl::expected<uint64_t, ErrorCode> AppendOpLogBatchWithDurableFinalize(
-        std::vector<OpLogEntry> entries, DurableFinalizeCallback callback);
-    tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
-    ReserveBatchOpLogSlot();
+    tl::expected<HaJournal::Reservation, ErrorCode> ReserveBatchOpLogSlot();
     tl::expected<uint64_t, ErrorCode> AppendReservedOpLogWithDurableFinalize(
-        OrderedOpLogWriter::Reservation&& reservation, OpType type,
+        HaJournal::Reservation&& reservation, OpType type,
         const std::string& tenant_id, const std::string& key,
         const std::string& payload, DurableFinalizeCallback callback);
 
@@ -2482,7 +2471,7 @@ class MasterService {
      * Does not wait for durability; commit failures are returned to the caller.
      */
     tl::expected<void, ErrorCode> PersistSegmentOpForHA(
-        const char* why, OrderedOpLogWriter::Reservation&& reservation,
+        const char* why, HaJournal::Reservation&& reservation,
         const OpLogEntry& entry, DurableFinalizeCallback callback = nullptr);
 
     /**

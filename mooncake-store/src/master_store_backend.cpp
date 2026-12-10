@@ -41,7 +41,7 @@ void MasterStoreBackend::EvictManagedWeightMembersToCold(
 }
 
 bool MasterStoreBackend::IsOpLogEnabled() const {
-    return master_.enable_oplog_;
+    return master_.ha_journal_.IsEnabled();
 }
 
 bool MasterStoreBackend::IsTenantSupported(const std::string& tenant_id) const {
@@ -55,21 +55,27 @@ MasterStoreBackend::AppendOpLogWithDurableFinalize(OpType type,
                                                    const std::string& key,
                                                    const std::string& payload,
                                                    DurableFinalize finalize) {
-    auto appended = master_.AppendOpLogWithDurableFinalize(
+    auto seq = master_.AppendOpLogWithDurableFinalize(
         type, tenant_id, key, payload,
         [finalize](const OpLogEntry& entry) { finalize(entry); });
-    if (appended) {
-        // Durability success precedes callback completion; only failures may
-        // complete this operation through the durability waiter.
-        [[maybe_unused]] auto failure_notification =
-            master_.ha_journal_.AwaitDurable(appended->sequence_id)
-                .thenValue([finalize = std::move(finalize)](ErrorCode error) {
-                    if (error != ErrorCode::OK) {
-                        finalize(tl::make_unexpected(error));
-                    }
-                });
+    if (!seq) {
+        return tl::unexpected(seq.error());
     }
-    return appended;
+    // Durability success precedes callback completion; only failures may
+    // complete this operation through the durability waiter.
+    [[maybe_unused]] auto failure_notification =
+        master_.ha_journal_.AwaitDurable(seq.value())
+            .thenValue([finalize = std::move(finalize)](ErrorCode error) {
+                if (error != ErrorCode::OK) {
+                    finalize(tl::make_unexpected(error));
+                }
+            });
+    OpLogEntry entry;
+    entry.sequence_id = seq.value();
+    entry.op_type = type;
+    entry.tenant_id = tenant_id;
+    entry.object_key = key;
+    return entry;
 }
 
 WeightMetadataStore::Result<std::vector<WeightGroupMemberSnapshot>>
