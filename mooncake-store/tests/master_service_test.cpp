@@ -5,6 +5,7 @@
 #include "rpc_service.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
+#include "weight_store_backend.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -39,6 +40,7 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <shared_mutex>
 
 #include "tenant/quota_policy_store.h"
 #include "random.h"
@@ -109,6 +111,8 @@ class ScopedTempDir {
 struct KvcsWatermarkDriverState {
     std::vector<ObjectKey> deleted_keys;
     bool fail_delete{false};
+    int stat_calls{0};
+    std::function<void()> on_get_stats;
 };
 
 class KvcsWatermarkDriver final : public KvcsDriver {
@@ -121,6 +125,10 @@ class KvcsWatermarkDriver final : public KvcsDriver {
     uint64_t MaxValueSize() const override { return 4 * 1024 * 1024; }
     tl::expected<std::vector<KvcsMountpointStat>, ErrorCode>
     GetMountpointStats() override {
+        ++state_->stat_calls;
+        if (state_->on_get_stats) {
+            state_->on_get_stats();
+        }
         return std::vector<KvcsMountpointStat>{{.index = 1,
                                                 .id = "target-mp",
                                                 .total_bytes = 100,
@@ -199,6 +207,26 @@ TEST_F(MasterServiceTest,
     ASSERT_TRUE(service.PutEnd(context.client_id, std::string(key),
                                TenantId::Default(), ReplicaType::ALL));
 
+    // Skip refresh when workers are disallowed at entry or mid-stat.
+    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
+        service, MasterService::RestoreLifecycleState::kRecovering);
+    peer.RefreshKvcsDfsUsageForTesting();
+    EXPECT_EQ(driver_state->stat_calls, 0);
+    EXPECT_TRUE(driver_state->deleted_keys.empty());
+
+    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
+        service, MasterService::RestoreLifecycleState::kConstructed);
+    driver_state->on_get_stats = [&] {
+        MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
+            service, MasterService::RestoreLifecycleState::kFailed);
+    };
+    peer.RefreshKvcsDfsUsageForTesting();
+    EXPECT_EQ(driver_state->stat_calls, 1);
+    EXPECT_TRUE(driver_state->deleted_keys.empty());
+    driver_state->on_get_stats = nullptr;
+    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
+        service, MasterService::RestoreLifecycleState::kConstructed);
+
     driver_state->fail_delete = true;
     peer.RefreshKvcsDfsUsageForTesting();
     auto unchanged =
@@ -222,6 +250,101 @@ TEST_F(MasterServiceTest,
     EXPECT_TRUE(usage.enabled);
     EXPECT_EQ(usage.used_bytes, 95u);
     EXPECT_EQ(usage.capacity_bytes, 100u);
+}
+
+TEST_F(MasterServiceTest, MasterStoreBackendRespectsMasterStateLock) {
+    MasterService service(MasterServiceConfig{});
+    const auto context = PrepareSimpleSegment(service);
+    MasterServiceTestPeer::StopEvictionForTesting(service);
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    replicate.group_ids = std::vector<std::string>{"g"};
+    ASSERT_TRUE(service.PutStart(context.client_id, "k", TenantId::Default(),
+                                 64, replicate));
+    ASSERT_TRUE(service.PutEnd(context.client_id, "k", TenantId::Default(),
+                               ReplicaType::MEMORY));
+
+    MasterStoreBackend backend(service);
+    WeightRevisionIdentity default_id;
+    default_id.tenant_id = "default";
+    // Unregistered tenant ensures Lookup() itself waits on the shared lock.
+    WeightRevisionMetadata missing_tenant_rev;
+    missing_tenant_rev.identity.tenant_id = "missing-tenant";
+    auto& state_mutex = MasterServiceTestPeer::MasterStateMutex(service);
+    auto run_while = [](const char* label, auto&& fn, auto&& while_blocked) {
+        SCOPED_TRACE(label);
+        std::promise<void> started;
+        std::promise<void> done;
+        auto done_future = done.get_future();
+        std::thread worker([&] {
+            started.set_value();
+            fn();
+            done.set_value();
+        });
+        started.get_future().wait();
+        while_blocked(done_future);
+        if (done_future.wait_for(std::chrono::seconds(5)) !=
+            std::future_status::ready) {
+            LOG(FATAL) << label << " did not finish after unlock";
+        }
+        worker.join();
+    };
+    auto wait_lockable = [&](bool want, std::chrono::milliseconds limit) {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (std::unique_lock probe(state_mutex, std::try_to_lock);
+                probe.owns_lock() == want) {
+                return true;
+            }
+            std::this_thread::yield();
+        }
+        return false;
+    };
+
+    const std::pair<const char*, std::function<void()>> ops[] = {
+        {"GetGroupMemberKeys",
+         [&] { (void)backend.GetGroupMemberKeys(TenantId::Default(), "g"); }},
+        {"SnapshotWeightGroup",
+         [&] { (void)backend.SnapshotWeightGroup(default_id, "g"); }},
+        {"PromoteWeightObject",
+         [&] { (void)backend.PromoteWeightObject(TenantId::Default(), "k"); }},
+        {"EvictManagedWeightMembersToCold",
+         [&] {
+             backend.EvictManagedWeightMembersToCold(missing_tenant_rev, {"k"});
+         }},
+    };
+    for (const auto& [name, fn] : ops) {
+        std::unique_lock<std::shared_mutex> lock(state_mutex);
+        run_while(name, fn, [&](auto& done_future) {
+            EXPECT_EQ(done_future.wait_for(std::chrono::milliseconds(100)),
+                      std::future_status::timeout);
+            lock.unlock();
+        });
+    }
+
+    // Stall SnapshotWeightGroup on "k" to confirm master_state_mutex_ stays
+    // shared-locked after GroupMembers() returns.
+    std::optional<MasterServiceTestPeer::MetadataAccessorRW> member_lock(
+        std::in_place, &service,
+        MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), "k"});
+    ASSERT_TRUE(member_lock->Exists());
+    WeightMetadataStore::Result<std::vector<WeightGroupMemberSnapshot>>
+        snapshot;
+    run_while(
+        "SnapshotWeightGroup(member read)",
+        [&] { snapshot = backend.SnapshotWeightGroup(default_id, "g"); },
+        [&](auto& done_future) {
+            const bool locked = wait_lockable(false, std::chrono::seconds(5));
+            const bool released =
+                locked && wait_lockable(true, std::chrono::milliseconds(50));
+            EXPECT_EQ(done_future.wait_for(std::chrono::milliseconds(0)),
+                      std::future_status::timeout);
+            EXPECT_TRUE(locked);
+            EXPECT_FALSE(released);
+            member_lock.reset();
+        });
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_EQ(snapshot->size(), 1u);
 }
 
 // The KVCS DFS watermark evictor walks the eviction index memory eviction
