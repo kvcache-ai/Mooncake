@@ -89,7 +89,7 @@ impl RouteGaugeSnapshot {
         }
     }
 
-    pub(crate) fn merge(&mut self, other: &Self) {
+    pub fn merge(&mut self, other: &Self) {
         for (tenant, count) in &other.objects_by_tenant {
             *self.objects_by_tenant.entry(tenant.clone()).or_default() += *count;
         }

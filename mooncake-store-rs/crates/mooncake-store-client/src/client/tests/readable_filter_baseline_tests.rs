@@ -38,7 +38,7 @@ fn readable_filter_eviction_fences_a_delayed_first_mirror() {
     let policy = ReplicationPolicy::new()
         .prefer_local(false)
         .preferred_storage_owner(dead_store.runtime_id().storage_key());
-    let mirror_gate = reader.route_write_gate.state.lock();
+    let mirror_gate = reader.route_write_gate.lock();
     dead_store
         .put_with_policy("is-exist-filter-key", data, &policy)
         .expect("initial put should succeed");
