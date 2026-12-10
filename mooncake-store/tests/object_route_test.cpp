@@ -1,16 +1,20 @@
+#include "metadata/namespace.h"
 #include "metadata/object_route.h"
 #include "object_test_helpers.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -71,7 +75,6 @@ TEST(ObjectRouteTest, PublishMakesTheObjectReachableUnderItsKey) {
         // The guard that published now holds the object it published.
         ASSERT_TRUE(guard.has_object());
         EXPECT_EQ(guard.generation(), generation);
-        EXPECT_EQ(guard.metadata().user_key, "k1");
         EXPECT_FALSE(guard.state().HasWorkInFlight());
     }
     EXPECT_NE(generation, 0u);
@@ -93,6 +96,31 @@ TEST(ObjectRouteTest, PublishMakesTheObjectReachableUnderItsKey) {
 
     EXPECT_FALSE(route.Read("missing").has_value());
     EXPECT_FALSE(route.Write("missing").has_value());
+}
+
+TEST(ObjectRouteTest, ClearingTasksReclaimsOnlyIdleState) {
+    route::ObjectState state;
+    EXPECT_FALSE(state.HasTaskFields());
+    state.ClearOffloadingTask();
+    EXPECT_FALSE(state.HasTaskFields());
+    state.EmplaceOffloadingTask({});
+    state.EmplacePromotionTask({});
+    state.ClearOffloadingTask();
+    ASSERT_NE(state.promotion_task(), nullptr);
+    EXPECT_TRUE(state.HasWorkInFlight());
+    state.ClearPromotionTask();
+    EXPECT_FALSE(state.HasTaskFields());
+
+    state.EmplaceDynamicReplicaPending({});
+    state.SetDynamicReplicationCooldown(
+        std::chrono::steady_clock::time_point::max());
+    state.ClearDynamicReplicaPending();
+    EXPECT_FALSE(state.HasWorkInFlight());
+    EXPECT_TRUE(state.HasTaskFields());
+    EXPECT_EQ(state.dynamic_replication_cooldown(),
+              std::chrono::steady_clock::time_point::max());
+    state.SetDynamicReplicationCooldown({});
+    EXPECT_FALSE(state.HasTaskFields());
 }
 
 TEST(ObjectRouteTest, WriteKeyLocksAnAbsentKeyWithoutPublishing) {
@@ -584,7 +612,6 @@ TEST(ObjectRouteTest, ReadCursorVisitsEveryObjectOnce) {
         // The cursor names the publication it stands on.
         EXPECT_EQ(object.ref().key, object.key());
         EXPECT_EQ(object.ref().generation, object.generation());
-        EXPECT_EQ(object.metadata().user_key, object.key());
         keys.push_back(object.key());
     }
     for (const auto& ref : published) {
@@ -607,22 +634,22 @@ TEST(ObjectRouteTest, WriteCursorChangesMetadataAndState) {
     for (const char* key : {"k1", "k2"}) {
         auto guard = route.WriteKey(key);
         test::PublishEnvelope(guard);
-        guard.state().offloading_task.emplace();
+        guard.state().EmplaceOffloadingTask({});
     }
 
     // A write cursor may change a task, but not whether the object has work
     // in flight: it does not run the observer.
     for (auto object : route.WriteCursor()) {
         object.metadata().MutablePart(0).SetChecksum(42);
-        object.state().offloading_task->mirror_clients.push_back(UUID{3, 4});
+        object.state().offloading_task()->mirror_clients.push_back(UUID{3, 4});
     }
     for (const char* key : {"k1", "k2"}) {
         auto guard = route.Read(key);
         ASSERT_TRUE(guard.has_value());
         ASSERT_TRUE(guard->metadata().GetPart(0).checksum().has_value());
         EXPECT_EQ(*guard->metadata().GetPart(0).checksum(), 42u);
-        ASSERT_TRUE(guard->state().offloading_task.has_value());
-        EXPECT_EQ(guard->state().offloading_task->mirror_clients.size(), 1u);
+        ASSERT_TRUE(guard->state().offloading_task());
+        EXPECT_EQ(guard->state().offloading_task()->mirror_clients.size(), 1u);
     }
 }
 
@@ -764,21 +791,6 @@ TEST(ObjectRouteDeathTest, PublishOverAnObjectAborts) {
         "already holds an object");
 }
 
-TEST(ObjectRouteDeathTest, PublishOfAnotherKeysMetadataAborts) {
-    ObjectRoute route;
-    const auto write_time =
-        std::chrono::system_clock::time_point(std::chrono::seconds(1));
-    EXPECT_DEATH(
-        {
-            auto guard = route.WriteKey("k1");
-            (void)guard.Publish(UUID{1, 2}, write_time, 128,
-                                std::vector<Replica>{}, std::nullopt, false,
-                                ObjectDataType::UNKNOWN, std::string(),
-                                TenantId(), std::string("k2"));
-        },
-        "of an object keyed k2");
-}
-
 TEST(ObjectRouteDeathTest, TearDownOfAnEmptyKeyAborts) {
     ObjectRoute route;
     EXPECT_DEATH(route.WriteKey("k1").TearDown(), "holds no object");
@@ -854,11 +866,17 @@ class RecordingObserver final : public route::RouteObserver {
         bool processing;
     };
 
+    void OnBeforeTearDown(const route::WriteGuard& guard) override {
+        ASSERT_TRUE(guard.has_object());
+        torn_down.push_back({guard.key(), guard.state().announced_kv_media});
+    }
+
     void OnWriteRelease(const route::WriteGuard& guard) override {
         releases.push_back({guard.key(), guard.has_object(),
                             guard.has_object() && guard.state().is_processing});
     }
 
+    std::vector<std::pair<std::string, uint8_t>> torn_down;
     std::vector<Release> releases;
 };
 
@@ -898,8 +916,12 @@ TEST(ObjectRouteTest, ObserverSeesEveryWriteGuardAsItIsReleased) {
     {
         auto guard = route.Write("k1");
         ASSERT_TRUE(guard.has_value());
+        guard->state().announced_kv_media = 0x3;
         guard->TearDown();
     }
+    ASSERT_EQ(observer.torn_down.size(), 1u);
+    EXPECT_EQ(observer.torn_down[0],
+              (std::pair<std::string, uint8_t>{"k1", 3}));
     ASSERT_EQ(observer.releases.size(), 4u);
     EXPECT_FALSE(observer.releases[3].has_object);
 }
@@ -1069,8 +1091,7 @@ TEST(ObjectRouteTest, ChurnKeepsTheRouteAndTheGroupConsistent) {
             std::this_thread::yield();
             std::vector<std::string> visited;
             for (auto object : route.ReadCursor()) {
-                if (object.generation() == 0 ||
-                    object.metadata().user_key != object.key()) {
+                if (object.generation() == 0) {
                     violation();
                 }
                 visited.push_back(object.key());
@@ -1122,6 +1143,325 @@ TEST(ObjectRouteTest, ChurnKeepsTheRouteAndTheGroupConsistent) {
     }
     EXPECT_TRUE(route.Empty());
     EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 0u);
+}
+
+TEST(ObjectRouteTest, PublishClassifiesKeyGroupFromSlotKey) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.configure_key_groups("kv:suffix:_k,state:prefix:st_");
+    struct ResetKeyGroups {
+        MasterMetricManager& m;
+        ~ResetKeyGroups() { m.configure_key_groups(""); }
+    } reset{metrics};
+
+    ObjectRoute route;
+    ASSERT_NE(PublishObject(route, "blk_k"), 0u);
+    ASSERT_NE(PublishObject(route, "st_one"), 0u);
+    ASSERT_NE(PublishObject(route, "plain"), 0u);
+
+    {
+        auto kv_guard = route.Read("blk_k");
+        ASSERT_TRUE(kv_guard.has_value());
+        EXPECT_EQ(kv_guard->metadata().key_group,
+                  metrics.classify_key_group("blk_k"));
+
+        auto st_guard = route.Read("st_one");
+        ASSERT_TRUE(st_guard.has_value());
+        EXPECT_EQ(st_guard->metadata().key_group,
+                  metrics.classify_key_group("st_one"));
+        EXPECT_NE(kv_guard->metadata().key_group,
+                  st_guard->metadata().key_group);
+    }
+
+    const std::string before = metrics.serialize_metrics();
+    EXPECT_NE(before.find("master_key_count_by_group{group=\"kv\"} 1"),
+              std::string::npos);
+    EXPECT_NE(before.find("master_value_bytes_by_group{group=\"kv\"} 128"),
+              std::string::npos);
+    EXPECT_NE(before.find("master_key_count_by_group{group=\"state\"} 1"),
+              std::string::npos);
+    EXPECT_NE(before.find("master_key_count_by_group{group=\"other\"} 1"),
+              std::string::npos);
+
+    EXPECT_TRUE(TearDownKey(route, "blk_k"));
+    EXPECT_TRUE(TearDownKey(route, "st_one"));
+    EXPECT_TRUE(TearDownKey(route, "plain"));
+
+    const std::string after = metrics.serialize_metrics();
+    EXPECT_NE(after.find("master_key_count_by_group{group=\"kv\"} 0"),
+              std::string::npos);
+    EXPECT_NE(after.find("master_value_bytes_by_group{group=\"kv\"} 0"),
+              std::string::npos);
+    EXPECT_NE(after.find("master_key_count_by_group{group=\"state\"} 0"),
+              std::string::npos);
+    EXPECT_NE(after.find("master_key_count_by_group{group=\"other\"} 0"),
+              std::string::npos);
+}
+
+template <typename T>
+concept SupportsOperatorNew = requires(std::size_t n) { T::operator new(n); };
+
+template <typename T>
+concept SupportsArrayOperatorNew =
+    requires(std::size_t n) { T::operator new[](n); };
+
+template <typename Ns, typename Arg>
+concept SupportsNamespaceView = requires(Ns&& n, Arg&& a) {
+    std::forward<Ns>(n).View(std::forward<Arg>(a));
+};
+
+TEST(ObjectRouteTest, NamespaceViewBindsAuthoritativeIdentity) {
+    static_assert(!std::is_copy_constructible_v<metadata::ObjectView>);
+    static_assert(!std::is_copy_assignable_v<metadata::ObjectView>);
+    static_assert(!std::is_move_constructible_v<metadata::ObjectView>);
+    static_assert(!std::is_move_assignable_v<metadata::ObjectView>);
+    static_assert(!SupportsOperatorNew<metadata::ObjectView>);
+    static_assert(!SupportsArrayOperatorNew<metadata::ObjectView>);
+    static_assert(SupportsNamespaceView<const metadata::Namespace&,
+                                        const route::WriteGuard&>);
+    static_assert(!SupportsNamespaceView<const metadata::Namespace&,
+                                         route::WriteGuard&&>);
+    static_assert(!SupportsNamespaceView<metadata::Namespace&&,
+                                         const route::WriteGuard&>);
+    static_assert(
+        !SupportsNamespaceView<metadata::Namespace&&, route::WriteGuard&&>);
+    static_assert(SupportsNamespaceView<const metadata::Namespace&,
+                                        const route::ReadGuard&>);
+    static_assert(
+        !SupportsNamespaceView<const metadata::Namespace&, route::ReadGuard&&>);
+    static_assert(
+        !SupportsNamespaceView<metadata::Namespace&&, const route::ReadGuard&>);
+    static_assert(
+        !SupportsNamespaceView<metadata::Namespace&&, route::ReadGuard&&>);
+    static_assert(SupportsNamespaceView<
+                  const metadata::Namespace&,
+                  const route::ObjectRoute::Cursor<LockMode::kRead>::Object&>);
+    static_assert(SupportsNamespaceView<
+                  const metadata::Namespace&,
+                  route::ObjectRoute::Cursor<LockMode::kRead>::Object&&>);
+    static_assert(!SupportsNamespaceView<
+                  metadata::Namespace&&,
+                  const route::ObjectRoute::Cursor<LockMode::kRead>::Object&>);
+    static_assert(SupportsNamespaceView<
+                  const metadata::Namespace&,
+                  const route::ObjectRoute::Cursor<LockMode::kWrite>::Object&>);
+    static_assert(!SupportsNamespaceView<
+                  metadata::Namespace&&,
+                  const route::ObjectRoute::Cursor<LockMode::kWrite>::Object&>);
+
+    const TenantId tenant("tenant-view");
+    metadata::Namespace ns(tenant);
+    metadata::Namespace other_ns(TenantId("other-tenant"));
+    {
+        auto guard = ns.objects.WriteKey("k1");
+        ASSERT_NE(test::PublishEnvelope(guard), 0u);
+        EXPECT_TRUE(guard.BelongsTo(ns.objects));
+        EXPECT_FALSE(guard.BelongsTo(other_ns.objects));
+        const metadata::ObjectView view = ns.View(guard);
+        EXPECT_EQ(view.tenant_id(), tenant);
+        EXPECT_EQ(view.key(), "k1");
+        EXPECT_EQ(&view.metadata(), &guard.metadata());
+    }
+    {
+        auto guard = ns.objects.Read("k1");
+        ASSERT_TRUE(guard.has_value());
+        EXPECT_TRUE(guard->BelongsTo(ns.objects));
+        EXPECT_FALSE(guard->BelongsTo(other_ns.objects));
+        const metadata::ObjectView view = ns.View(*guard);
+        EXPECT_EQ(view.tenant_id(), tenant);
+        EXPECT_EQ(view.key(), "k1");
+        EXPECT_EQ(&view.metadata(), &guard->metadata());
+    }
+    for (auto object : ns.objects.WriteCursor()) {
+        EXPECT_TRUE(object.BelongsTo(ns.objects));
+        EXPECT_FALSE(object.BelongsTo(other_ns.objects));
+        const metadata::ObjectView view = ns.View(object);
+        EXPECT_EQ(view.tenant_id(), tenant);
+        EXPECT_EQ(view.key(), "k1");
+        EXPECT_EQ(&view.metadata(), &object.metadata());
+    }
+    for (auto object : ns.objects.ReadCursor()) {
+        EXPECT_TRUE(object.BelongsTo(ns.objects));
+        EXPECT_FALSE(object.BelongsTo(other_ns.objects));
+        const metadata::ObjectView view = ns.View(object);
+        EXPECT_EQ(view.tenant_id(), tenant);
+        EXPECT_EQ(view.key(), "k1");
+        EXPECT_EQ(&view.metadata(), &object.metadata());
+    }
+}
+
+TEST(ObjectRouteTest, BatchReadMatchesPointReadsAcrossSmallAndLargeBatches) {
+    ObjectRoute route;
+    constexpr int kObjectCount = 600;
+    std::unordered_map<std::string, const ObjectMetadata*> expected_metadata;
+    expected_metadata.reserve(kObjectCount);
+    for (int i = 0; i < kObjectCount; ++i) {
+        const std::string key = "k" + std::to_string(i);
+        ASSERT_NE(PublishObject(route, key), 0u);
+        auto guard = route.Read(key);
+        ASSERT_TRUE(guard.has_value());
+        expected_metadata.emplace(key, &guard->metadata());
+    }
+
+    auto verify = [&](const std::vector<std::string>& keys) {
+        std::vector<int> hits(keys.size(), 0);
+        route.BatchRead(keys, [&](size_t i, const ObjectMetadata& metadata) {
+            const auto it = expected_metadata.find(keys[i]);
+            ASSERT_NE(it, expected_metadata.end());
+            EXPECT_EQ(&metadata, it->second);
+            hits[i] = 1;
+        });
+        for (size_t i = 0; i < keys.size(); ++i) {
+            EXPECT_EQ(hits[i], route.Contains(keys[i]) ? 1 : 0)
+                << "mismatch at i=" << i << " key=" << keys[i];
+        }
+    };
+
+    // Empty and small (< stripe grouping threshold) batches.
+    verify({});
+    verify({"k0", "missing", "k7", "k0", "k599"});
+
+    // Large (>= stripe grouping threshold) batch with duplicates and misses.
+    std::vector<std::string> large;
+    large.reserve(3000);
+    for (int i = 0; i < 3000; ++i) {
+        if (i % 3 == 0) {
+            large.push_back("k" + std::to_string(i % kObjectCount));
+        } else {
+            large.push_back("missing_" + std::to_string(i));
+        }
+    }
+    verify(large);
+}
+
+TEST(ObjectRouteTest, BatchReadDefersContendedSlotsAndPreservesLockOrder) {
+    ObjectRoute route;
+    constexpr int kObjectCount = 400;
+    for (int i = 0; i < kObjectCount; ++i) {
+        ASSERT_NE(PublishObject(route, "k" + std::to_string(i)), 0u);
+    }
+    size_t expected_slots = kObjectCount;
+
+    auto publish_same_stripe_witness = [&](std::string_view locked_key) {
+        const size_t target_stripe =
+            ObjectRouteTestPeer::StripeIndex(locked_key);
+        for (size_t suffix = 0;; ++suffix) {
+            std::string candidate = "witness_" + std::to_string(suffix);
+            if (ObjectRouteTestPeer::StripeIndex(candidate) == target_stripe &&
+                !route.Contains(candidate)) {
+                EXPECT_NE(PublishObject(route, candidate), 0u);
+                ++expected_slots;
+                return candidate;
+            }
+        }
+    };
+
+    auto run_while_write_locked = [&](std::string_view locked_key, bool grouped,
+                                      bool tear_down) {
+        const std::string witness_key = publish_same_stripe_witness(locked_key);
+
+        // Place `witness_key` (same stripe) after every occurrence of
+        // `locked_key`. Both BatchReadDirect (index order) and BatchReadGrouped
+        // (in-stripe scatter preserves input index order) probe `locked_key`
+        // before reaching `witness_key`, so observing `witness_key` in `on_hit`
+        // while the write lock is still held proves `locked_key` failed
+        // try_to_lock and entered `deferred`.
+        std::vector<std::string> batch;
+        if (grouped) {
+            batch.reserve(513);
+            for (int i = 0; i < 512; ++i) {
+                batch.push_back("k" + std::to_string(i % kObjectCount));
+            }
+            batch.push_back(witness_key);
+        } else {
+            batch = {std::string(locked_key), "k0", std::string(locked_key),
+                     witness_key};
+        }
+        const size_t witness_index = batch.size() - 1;
+        const size_t locked_occurrences = static_cast<size_t>(
+            std::count(batch.begin(), batch.end(), locked_key));
+        ASSERT_GT(locked_occurrences, 0u);
+
+        auto write_guard = route.Write(locked_key);
+        ASSERT_TRUE(write_guard.has_value());
+
+        std::mutex cv_mutex;
+        std::condition_variable cv;
+        bool witness_seen = false;
+
+        std::vector<int> results(batch.size(), 0);
+        size_t locked_hits_before_witness = 0;
+        size_t locked_hits_after_witness = 0;
+        std::thread reader([&] {
+            bool local_witness_seen = false;
+            route.BatchRead(batch, [&](size_t i, const ObjectMetadata&) {
+                results[i] = 1;
+                if (i == witness_index) {
+                    local_witness_seen = true;
+                    {
+                        std::lock_guard<std::mutex> lock(cv_mutex);
+                        witness_seen = true;
+                    }
+                    cv.notify_one();
+                } else if (batch[i] == locked_key) {
+                    if (local_witness_seen) {
+                        ++locked_hits_after_witness;
+                    } else {
+                        ++locked_hits_before_witness;
+                    }
+                }
+            });
+        });
+
+        bool witness_notified = false;
+        {
+            std::unique_lock<std::mutex> lock(cv_mutex);
+            witness_notified = cv.wait_for(lock, std::chrono::seconds(5),
+                                           [&] { return witness_seen; });
+        }
+        if (tear_down) {
+            write_guard->TearDown();
+            --expected_slots;
+        }
+        write_guard.reset();
+        reader.join();
+
+        ASSERT_TRUE(witness_notified);
+        EXPECT_EQ(results[witness_index], 1);
+        EXPECT_EQ(locked_hits_before_witness, 0u);
+        EXPECT_EQ(locked_hits_after_witness,
+                  tear_down ? 0u : locked_occurrences);
+        EXPECT_EQ(route.Contains(locked_key), !tear_down);
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const int expected = route.Contains(batch[i]) ? 1 : 0;
+            EXPECT_EQ(results[i], expected) << "key=" << batch[i];
+        }
+    };
+
+    run_while_write_locked("k5", /*grouped=*/true, /*tear_down=*/false);
+    run_while_write_locked("k7", /*grouped=*/true, /*tear_down=*/true);
+    run_while_write_locked("k9", /*grouped=*/false, /*tear_down=*/false);
+    run_while_write_locked("k11", /*grouped=*/false, /*tear_down=*/true);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), expected_slots);
+}
+
+TEST(ObjectRouteTest, BatchReadNotifiesObserverWhenReportReadsEnabled) {
+    struct CountingObserver final : route::RouteObserver {
+        void OnWriteRelease(const route::WriteGuard&) override {}
+        void OnReadRelease(const route::ReadGuard&) override {
+            ++read_releases;
+        }
+        std::atomic<int> read_releases{0};
+    } observer;
+
+    ObjectRoute route(&observer, /*report_reads=*/true);
+    ASSERT_NE(PublishObject(route, "a"), 0u);
+    ASSERT_NE(PublishObject(route, "b"), 0u);
+
+    std::vector<std::string> keys{"a", "missing", "b", "a"};
+    int hits = 0;
+    route.BatchRead(keys, [&](size_t, const ObjectMetadata&) { ++hits; });
+    EXPECT_EQ(hits, 3);
+    EXPECT_EQ(observer.read_releases.load(), 3);
 }
 
 }  // namespace

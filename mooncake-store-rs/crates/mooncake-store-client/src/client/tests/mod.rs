@@ -28,16 +28,17 @@ use super::{
     cached_live_client_snapshot, compatibility_matches, control_bind_host, copy_into_region,
     decode_backend_payload, effective_route_policy, encode_backend_component,
     encode_backend_payload, encode_lifecycle_state, flatten_slices, now_ms, payload_checksum,
-    record_success_metric, restore_payload_from_cold_backing, route_topk_from_tenant_spec,
-    run_bounded_parallel_jobs, scatter_into_buffers, shared_cold_tier_device_cache,
-    shared_suspect_runtime_cache, stable_debug_log_sample, startup_prewarm_delay, AllocationSpan,
-    ColdObjectRead, ColdObjectWrite, ColdTierBackendResolver, ColdTierKind, ColdTierOffloadMode,
-    ColdTierOffloadPriorityConfig, ColdTierRateLimitConfig, ColdTierTargetConfig,
-    ColdTierWatermarkConfig, DeletePendingEntry, LiveClientCache, LocalAllocatorAdapter,
-    LocalAllocatorState, LocalAuthorityAdapter, LocalDirPersistentStorageBackend,
-    PendingEvictionPhase, PendingReclaim, PersistentStorageBackend, ReplicaWriteTarget,
-    ResolvedObject, RouteWriteGate, SegmentAllocator, StorageOwnerColdTierConfig,
-    StorageOwnerState, StoreState, SuspectRuntimeCache, PENDING_EVICTION_RETRY_MAX_MS,
+    record_success_metric, refresh_live_client_cache, restore_payload_from_cold_backing,
+    route_topk_from_tenant_spec, run_bounded_parallel_jobs, scatter_into_buffers,
+    shared_cold_tier_device_cache, shared_suspect_runtime_cache, stable_debug_log_sample,
+    startup_prewarm_delay, AllocationSpan, ColdObjectRead, ColdObjectWrite,
+    ColdTierBackendResolver, ColdTierKind, ColdTierOffloadMode, ColdTierOffloadPriorityConfig,
+    ColdTierRateLimitConfig, ColdTierTargetConfig, ColdTierWatermarkConfig, DeletePendingEntry,
+    LiveClientCache, LocalAllocatorAdapter, LocalAllocatorState, LocalAuthorityAdapter,
+    LocalDirPersistentStorageBackend, PendingEvictionPhase, PendingReclaim,
+    PersistentStorageBackend, ReplicaWriteTarget, ResolvedObject, RouteWriteGate, SegmentAllocator,
+    StorageOwnerColdTierConfig, StorageOwnerState, StoreState, SuspectRuntimeCache,
+    PENDING_EVICTION_RETRY_MAX_MS,
 };
 use crate::{
     control_plane::{
@@ -143,10 +144,17 @@ impl HotPathBlockedMetadataBackend {
     }
 }
 
+type BeforeRouteReadHook = (ObjectKey, Box<dyn FnOnce() + Send>);
+
 struct CountingMetadataBackend {
     inner: Arc<InMemoryMetadataBackend>,
     list_live_clients_calls: AtomicUsize,
+    fail_live_client_list: AtomicBool,
+    before_route_read: Mutex<Option<BeforeRouteReadHook>>,
+    fail_next_quota_abort: AtomicBool,
+    quota_abort_calls: AtomicUsize,
     get_object_route_calls: AtomicUsize,
+    get_object_routes_calls: AtomicUsize,
     upsert_client_lease_calls: AtomicUsize,
     update_client_state_calls: AtomicUsize,
     reject_state_patch: bool,
@@ -155,6 +163,7 @@ struct CountingMetadataBackend {
 
 struct CountingRouteDirectory {
     inner: Arc<dyn RouteDirectory>,
+    miss_bounded_reads: AtomicBool,
     injected_routes: Mutex<BTreeMap<String, ObjectRoute>>,
     get_object_routes_calls: AtomicUsize,
     bounded_reads: Arc<AtomicUsize>,
@@ -282,7 +291,10 @@ struct BlockingCasMetadataBackend {
 struct RecoverableMetadataBackend {
     inner: Arc<InMemoryMetadataBackend>,
     state: StdMutex<RecoverableMetadataState>,
+    cold_usage_settlement_gate: StdMutex<Option<ColdUsageSettlementGate>>,
 }
+
+type ColdUsageSettlementGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 #[derive(Default)]
 struct BlockingCasGateState {
@@ -505,7 +517,12 @@ impl CountingMetadataBackend {
         Self {
             inner,
             list_live_clients_calls: AtomicUsize::new(0),
+            fail_live_client_list: AtomicBool::new(false),
+            before_route_read: Mutex::new(None),
+            fail_next_quota_abort: AtomicBool::new(false),
+            quota_abort_calls: AtomicUsize::new(0),
             get_object_route_calls: AtomicUsize::new(0),
+            get_object_routes_calls: AtomicUsize::new(0),
             upsert_client_lease_calls: AtomicUsize::new(0),
             update_client_state_calls: AtomicUsize::new(0),
             reject_state_patch,
@@ -546,6 +563,7 @@ impl CountingRouteDirectory {
     fn new(inner: Arc<dyn RouteDirectory>) -> Self {
         Self {
             inner,
+            miss_bounded_reads: AtomicBool::new(false),
             injected_routes: Mutex::new(BTreeMap::new()),
             get_object_routes_calls: AtomicUsize::new(0),
             bounded_reads: Arc::new(AtomicUsize::new(0)),
@@ -624,6 +642,7 @@ impl RecoverableMetadataBackend {
         Self {
             inner,
             state: StdMutex::new(RecoverableMetadataState::default()),
+            cold_usage_settlement_gate: StdMutex::new(None),
         }
     }
 
@@ -837,6 +856,15 @@ impl MetadataBackend for RecoverableMetadataBackend {
         delta: mooncake_store_core::ColdTierUsageDelta,
         updated_at_ms: u64,
     ) -> mooncake_store_core::Result<mooncake_store_core::ColdTierDeviceRecord> {
+        if delta.used_bytes > 0 {
+            let gate = self.cold_usage_settlement_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.send(()).expect("test should wait for settlement");
+                release
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("test should release settlement");
+            }
+        }
         self.inner
             .apply_cold_tier_usage_delta(device_id, delta, updated_at_ms)
     }
@@ -1781,6 +1809,11 @@ impl MetadataBackend for CountingMetadataBackend {
 
     fn list_live_clients(&self) -> mooncake_store_core::Result<Vec<ClientLease>> {
         self.list_live_clients_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_live_client_list.load(Ordering::Relaxed) {
+            return Err(StoreError::Metadata(
+                "injected membership failure".to_string(),
+            ));
+        }
         self.visible_live_clients()
     }
 
@@ -1845,7 +1878,26 @@ impl MetadataBackend for CountingMetadataBackend {
         key: &ObjectKey,
     ) -> mooncake_store_core::Result<Option<mooncake_store_core::ObjectRoute>> {
         self.get_object_route_calls.fetch_add(1, Ordering::Relaxed);
+        let hook = {
+            let mut pending = self.before_route_read.lock();
+            if pending.as_ref().is_some_and(|(target, _)| target == key) {
+                pending.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, hook)) = hook {
+            hook();
+        }
         self.inner.get_object_route(key)
+    }
+
+    fn get_object_routes(
+        &self,
+        keys: &[ObjectKey],
+    ) -> mooncake_store_core::Result<Vec<Option<ObjectRoute>>> {
+        self.get_object_routes_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_object_routes(keys)
     }
 
     fn list_object_routes(
@@ -1981,6 +2033,10 @@ impl MetadataBackend for CountingMetadataBackend {
         &self,
         reservation_id: &str,
     ) -> mooncake_store_core::Result<TenantQuotaAbortOutcome> {
+        self.quota_abort_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_next_quota_abort.swap(false, Ordering::Relaxed) {
+            return Err(StoreError::Metadata("injected quota abort failure".into()));
+        }
         self.inner.abort_tenant_quota(reservation_id)
     }
 
@@ -2050,6 +2106,9 @@ impl RouteDirectory for CountingRouteDirectory {
         keys: &[ObjectKey],
     ) -> mooncake_store_core::Result<Vec<Option<ObjectRoute>>> {
         self.bounded_reads.fetch_add(1, Ordering::Relaxed);
+        if self.miss_bounded_reads.load(Ordering::Relaxed) {
+            return Ok(vec![None; keys.len()]);
+        }
         let mut routes = self.inner.get_object_routes_bounded(observer, keys)?;
         for (key, route) in keys.iter().zip(routes.iter_mut()) {
             if let Some(injected) = self.injected_route(key) {
@@ -2183,6 +2242,15 @@ impl RouteDirectory for CountingRouteDirectory {
         }
         self.inner
             .get_allocation_route_reference_keys_consistent(observer, identities)
+    }
+
+    fn get_allocation_route_references_consistent(
+        &self,
+        observer: &ClientLease,
+        identities: &[AllocationRouteIdentity],
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::AllocationRouteReferenceState>> {
+        self.inner
+            .get_allocation_route_references_consistent(observer, identities)
     }
 
     fn metadata(&self) -> &dyn MetadataBackend {
@@ -7523,6 +7591,156 @@ fn routed_put_skips_owner_with_full_publication_ledger() {
 }
 
 #[test]
+fn single_object_put_paths_retry_after_reservation_membership_refresh() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let store_a_transport = Arc::new(TestTransport::new("single-put-refresh-a-segment"));
+    let store_b_transport = Arc::new(store_a_transport.peer("single-put-refresh-b-segment"));
+    let successor_transport =
+        Arc::new(store_a_transport.peer("single-put-refresh-successor-segment"));
+    let writer_transport = Arc::new(store_a_transport.peer("single-put-refresh-writer-segment"));
+    let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
+
+    let mut store_a = StoreClientBuilder::new(metadata.clone(), "single-put-refresh-a")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(store_a_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("store-a build should succeed");
+    let store_b = StoreClientBuilder::new(metadata.clone(), "single-put-refresh-b")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(store_b_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("store-b build should succeed");
+    let mut successor = StoreClientBuilder::new(metadata.clone(), "single-put-refresh-successor")
+        .state(ClientLifecycleState::Standby)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(successor_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("successor build should succeed");
+    let writer = StoreClientBuilder::new(metadata.clone(), "single-put-refresh-writer")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(writer_transport)
+        .local_memory(rw_only_config())
+        .routed_writes(planner, 1)
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+
+    store_a
+        .register_local_memory()
+        .expect("store-a memory should register");
+    store_b
+        .register_local_memory()
+        .expect("store-b memory should register");
+    successor
+        .register_local_memory()
+        .expect("successor memory should register");
+    writer
+        .register_local_memory()
+        .expect("writer memory should register");
+    wait_for_membership_convergence(&[&store_a, &store_b, &successor, &writer]);
+
+    store_a.enter_draining().expect("old owner should drain");
+    let stale_membership = writer
+        .live_clients_snapshot(true)
+        .expect("pre-activation membership should refresh");
+    assert!(stale_membership.iter().any(|lease| {
+        lease.runtime == *store_a.runtime_id() && lease.state == ClientLifecycleState::Draining
+    }));
+    assert!(stale_membership.iter().any(|lease| {
+        lease.runtime == *successor.runtime_id() && lease.state == ClientLifecycleState::Standby
+    }));
+    successor.activate().expect("successor should activate");
+    writer
+        .live_client_cache
+        .lock()
+        .store(stale_membership.clone());
+
+    let policy = ReplicationPolicy::new()
+        .replica_count(2)
+        .prefer_local(false);
+    let value = b"single-put-refresh-payload";
+    let route = writer
+        .put_with_policy("single-put-refresh-key", value, &policy)
+        .expect("single put should refresh stale membership and retry");
+    assert_eq!(route.replicas.len(), 2);
+    assert!(route
+        .replicas
+        .iter()
+        .any(|replica| replica.owner == *successor.runtime_id()));
+    assert_eq!(writer.get("single-put-refresh-key").unwrap(), value);
+
+    // Exercise the same reserve retry through the registered-buffer entry point.
+    writer
+        .live_client_cache
+        .lock()
+        .store(stale_membership.clone());
+    let registered_value = b"registered-put-refresh-payload".to_vec();
+    writer
+        .register_buffer(
+            registered_value.as_ptr() as *mut c_void,
+            registered_value.len(),
+        )
+        .expect("registered source should register");
+    let registered_route = writer
+        .put_from_with_policy(
+            "registered-put-refresh-key",
+            registered_value.as_ptr().cast(),
+            registered_value.len(),
+            &policy,
+        )
+        .expect("registered-buffer put should refresh stale membership and retry");
+    assert_eq!(registered_route.replicas.len(), 2);
+    assert!(registered_route
+        .replicas
+        .iter()
+        .any(|replica| replica.owner == *successor.runtime_id()));
+    assert_eq!(
+        writer.get("registered-put-refresh-key").unwrap(),
+        registered_value
+    );
+
+    // Different per-item policies intentionally select batch_put's single-object fallback.
+    writer.live_client_cache.lock().store(stale_membership);
+    let batch_value = b"fallback-batch-replica-two";
+    let single_value = b"fallback-batch-replica-one";
+    let routes = writer
+        .batch_put(&[
+            PutRequest::new("fallback-batch-two", batch_value).replication(policy),
+            PutRequest::new("fallback-batch-one", single_value).replication(
+                ReplicationPolicy::new()
+                    .replica_count(1)
+                    .prefer_local(false),
+            ),
+        ])
+        .expect("single-object batch fallback should handle stale membership");
+    assert_eq!(routes[0].replicas.len(), 2);
+    assert!(routes[0]
+        .replicas
+        .iter()
+        .any(|replica| replica.owner == *successor.runtime_id()));
+    assert_eq!(routes[1].replicas.len(), 1);
+    assert_eq!(writer.get("fallback-batch-two").unwrap(), batch_value);
+    assert_eq!(writer.get("fallback-batch-one").unwrap(), single_value);
+}
+
+#[test]
 fn routed_batch_put_from_replans_after_membership_refresh_and_uses_new_runtime() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let store_a_transport = Arc::new(TestTransport::new("batch-put-replan-a-segment"));
@@ -11362,6 +11580,163 @@ fn storage_owner_clock_evicts_cold_local_replicas_before_hot_ones() {
 }
 
 #[test]
+fn invalid_local_put_preserves_existing_object() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("invalid-local-segment"));
+    let client = StoreClientBuilder::new(metadata, "invalid-local")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(32))
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+
+    let keep = b"0123456789abcdef";
+    let keep_route = client.put("invalid-local-keep", keep).expect("seed put");
+    let segment_name = keep_route.replicas[0].segment_name.clone();
+    let oversized = [b'x'; 64];
+    for (key, value) in [("empty", &b""[..]), ("oversized", &oversized[..])] {
+        assert!(client.put(key, value).is_err(), "{key} put should fail");
+        assert_eq!(
+            client
+                .get("invalid-local-keep")
+                .expect("invalid put must preserve the existing object"),
+            keep,
+            "{key} put evicted the existing object"
+        );
+    }
+    assert!(client
+        .reserve_segment_allocation(client.runtime_id(), Some(&segment_name), 64, true)
+        .is_err());
+    assert_eq!(
+        client
+            .get("invalid-local-keep")
+            .expect("preferred-segment failure must preserve the existing object"),
+        keep
+    );
+}
+
+#[test]
+fn terminal_allocation_failures_preserve_existing_object() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("terminal-allocation-segment"));
+    let client = StoreClientBuilder::new(metadata, "terminal-allocation")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(32))
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+
+    let keep = b"0123456789abcdef";
+    let keep_route = client.put("terminal-keep", keep).expect("seed put");
+    let segment_name = keep_route.replicas[0].segment_name.clone();
+    {
+        let mut allocator = client.allocator.lock();
+        let segment = allocator.segments.get_mut(&segment_name).expect("segment");
+        segment.next_allocation_id = u64::MAX;
+    }
+    let generation_error = client
+        .reserve_segment_allocation(client.runtime_id(), Some(&segment_name), 16, true)
+        .expect_err("generation exhaustion should be terminal");
+    assert!(matches!(generation_error, StoreError::InvalidState(_)));
+    assert_eq!(
+        client
+            .get("terminal-keep")
+            .expect("generation exhaustion must preserve the existing object"),
+        keep
+    );
+
+    {
+        let mut allocator = client.allocator.lock();
+        let segment = allocator.segments.get_mut(&segment_name).expect("segment");
+        segment.next_allocation_id = 1;
+        segment.announcement.used_bytes = u64::MAX;
+        segment.cursor_bytes = 0;
+        segment.free_spans.clear();
+    }
+    let overflow_error = client
+        .reserve_segment_allocation(client.runtime_id(), Some(&segment_name), 16, true)
+        .expect_err("reservation overflow should be terminal");
+    assert!(matches!(overflow_error, StoreError::InvalidState(_)));
+    assert_eq!(
+        client
+            .get("terminal-keep")
+            .expect("reservation overflow must preserve the existing object"),
+        keep
+    );
+}
+
+#[test]
+fn invalid_remote_put_preserves_existing_object() {
+    let _guard = metrics_test_lock().lock();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let storage_transport = Arc::new(TestTransport::new("invalid-remote-storage-segment"));
+    let router_transport = Arc::new(storage_transport.peer("invalid-remote-router-segment"));
+    let storage = StoreClientBuilder::new(metadata.clone(), "invalid-remote-storage")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(storage_transport)
+        .local_memory(storage_config_with_bytes(32))
+        .build(test_future_expiry_ms())
+        .expect("storage build should succeed");
+    storage
+        .register_local_memory()
+        .expect("storage memory should register");
+    let router = StoreClientBuilder::new(metadata.clone(), "invalid-remote-router")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(router_transport)
+        .local_memory(rw_only_config())
+        .routed_writes(
+            PlacementPlanner::new(metadata.clone()).require_label("storage", "true"),
+            1,
+        )
+        .build(test_future_expiry_ms())
+        .expect("router build should succeed");
+    router
+        .register_local_memory()
+        .expect("router memory should register");
+    wait_for_membership_convergence(&[&storage, &router]);
+
+    let keep = b"0123456789abcdef";
+    router.put("invalid-remote-keep", keep).expect("seed put");
+    let oversized = [b'x'; 64];
+    for (key, value) in [("empty", &b""[..]), ("oversized", &oversized[..])] {
+        assert!(router.put(key, value).is_err(), "{key} put should fail");
+        assert_eq!(
+            router
+                .get("invalid-remote-keep")
+                .expect("invalid put must preserve the existing object"),
+            keep,
+            "{key} put evicted the existing object"
+        );
+    }
+    assert!(router
+        .batch_put(&[
+            PutRequest::new("batch-empty", b""),
+            PutRequest::new("batch-oversized", &oversized),
+        ])
+        .is_err());
+    assert_eq!(
+        router
+            .get("invalid-remote-keep")
+            .expect("batch failure must preserve the existing object"),
+        keep
+    );
+}
+
+#[test]
 fn query_route_marks_local_replica_hot_for_eviction() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("query-hot-local-segment"));
@@ -14961,6 +15336,65 @@ fn put_returns_error_when_route_publish_succeeds_but_quota_finalize_fails() {
 }
 
 #[test]
+fn remove_reclaims_legacy_allocation_when_quota_finalize_fails() {
+    let inner = Arc::new(InMemoryMetadataBackend::new());
+    inner
+        .put_tenant_policy(
+            &TenantPolicy {
+                scope: TenantPolicyScope::new("tenant-a", None::<String>, None::<String>),
+                spec: TenantPolicySpec {
+                    quota: Some(TenantQuotaPolicy {
+                        max_bytes: Some(16),
+                        max_objects: Some(2),
+                    }),
+                    routing: Some(TenantRoutePolicy {
+                        route_topk: Some(2),
+                    }),
+                    ..TenantPolicySpec::default()
+                },
+                version: 1,
+                updated_at_ms: 10,
+                updated_by: "admin".to_string(),
+            },
+            None,
+        )
+        .expect("tenant quota policy should store");
+    let metadata = Arc::new(FinalizeFailureMetadataBackend::new(
+        inner.clone(),
+        "quota-client:1:tenant-a:2",
+    ));
+    let transport = Arc::new(TestTransport::new("delete-finalize-reclaim-segment"));
+    let mut compatibility = CompatibilityDescriptor::default();
+    compatibility
+        .capabilities
+        .remove(mooncake_store_core::ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY);
+    let client = StoreClientBuilder::new(metadata, "quota-client")
+        .tenant("tenant-a")
+        .state(ClientLifecycleState::Active)
+        .compatibility(compatibility)
+        .transport(transport)
+        .local_memory(storage_config())
+        .build(10_000)
+        .expect("quota client should build");
+
+    let first = client.put("key", b"1234").expect("put should succeed");
+    let first_offset = first.replicas[0].segment_offset;
+    let error = client
+        .remove("key", true)
+        .expect_err("delete should fail when quota finalization fails");
+    assert!(error.to_string().contains("injected finalize failure"));
+    assert!(!client.is_exist("key").expect("is_exist should succeed"));
+    client
+        .remove("key", true)
+        .expect("forced retry should be idempotent after route deletion");
+
+    let second = client
+        .put("other", b"1234")
+        .expect("legacy allocation should have been reclaimed");
+    assert_eq!(second.replicas[0].segment_offset, first_offset);
+}
+
+#[test]
 fn runtime_uses_metadata_authored_fairness_shaping_and_placement_defaults() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("runtime-policy-client-segment"));
@@ -17097,7 +17531,7 @@ fn true_client_shrink_evacuates_live_routes_and_retires_segments() {
 }
 
 #[test]
-fn true_client_shrink_ignores_unreachable_route_authority() {
+fn true_client_shrink_blocks_on_unreachable_route_authority() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let store_a_transport = Arc::new(TestTransport::new("shrink-dead-auth-a-segment"));
     let store_b_transport = Arc::new(store_a_transport.peer("shrink-dead-auth-b-segment"));
@@ -17216,27 +17650,192 @@ fn true_client_shrink_ignores_unreachable_route_authority() {
         })
         .expect("dead authority lease should publish");
 
-    let migrated = store_a
-        .evacuate_owned_replicas()
-        .expect("true client shrink should ignore unreachable mirrored authorities");
-    assert_eq!(migrated, owned_keys.len());
-
+    let result = store_a.evacuate_owned_replicas();
+    assert!(
+        result.is_err(),
+        "true client shrink must stop when owner-route coverage is incomplete"
+    );
     for key in owned_keys {
         let route = router
             .query_route(&key)
-            .expect("post-shrink route query should succeed")
-            .expect("post-shrink route should exist");
+            .expect("route query should succeed")
+            .expect("route should exist");
         assert!(
             route
                 .replicas
                 .iter()
                 .all(|replica| replica.owner != *store_a.runtime_id()),
-            "post-shrink route still references evacuated runtime"
+            "known routes should still migrate before incomplete coverage blocks completion"
         );
         assert_eq!(
             reader.get(&key).expect("reader get should succeed"),
             expected[&key]
         );
+    }
+}
+
+#[test]
+fn evacuation_blocks_stale_release_after_incomplete_owner_scan() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("incomplete-owner-scan-segment"));
+    let mut client = StoreClientBuilder::new(metadata.clone(), "incomplete-owner-scan")
+        .state(ClientLifecycleState::Active)
+        .rpc_address("127.0.0.1:0")
+        .segment_name("incomplete-owner-scan-segment")
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(128))
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+    let payload = vec![7u8; 64];
+    let object_key = ObjectKey::new("default::incomplete-owner-scan-key");
+    client
+        .put("incomplete-owner-scan-key", &payload)
+        .expect("seed put should succeed");
+    let route = client
+        .route_directory
+        .get_object_route(&client.lease, &object_key)
+        .expect("seed route lookup should succeed")
+        .expect("seed route should exist");
+    let used_before = client
+        .list_segments()
+        .expect("segment listing should succeed")
+        .into_iter()
+        .map(|segment| segment.used_bytes)
+        .sum::<u64>();
+    assert_eq!(used_before, payload.len() as u64);
+
+    let route_scope = "incomplete-owner-scan-scope";
+    let make_authority_lease = |stable_id: &str, address: &str| {
+        let mut labels = BTreeMap::new();
+        labels.insert("route".to_string(), "true".to_string());
+        labels.insert("route_scope".to_string(), route_scope.to_string());
+        labels.insert(control_address_label().to_string(), address.to_string());
+        ClientLease {
+            runtime: ClientRuntimeId::new(stable_id, ClientEpoch(1)),
+            state: ClientLifecycleState::Active,
+            compatibility: client.lease.compatibility.clone(),
+            endpoints: ClientEndpointSet {
+                rpc_address: address.to_string(),
+                labels,
+                ..ClientEndpointSet::default()
+            },
+            expires_at_ms: test_future_expiry_ms(),
+        }
+    };
+    let empty_authority = make_authority_lease("incomplete-owner-scan-empty", "127.0.0.1:0");
+    let failed_authority_a = make_authority_lease("incomplete-owner-scan-failed-a", "127.0.0.1:1");
+    let failed_authority_b = make_authority_lease("incomplete-owner-scan-failed-b", "127.0.0.1:1");
+    for lease in [&empty_authority, &failed_authority_a, &failed_authority_b] {
+        metadata
+            .upsert_client_lease(lease)
+            .expect("authority lease should publish");
+    }
+    client
+        .lease
+        .endpoints
+        .labels
+        .insert("route_scope".to_string(), route_scope.to_string());
+    let live_client_cache = Arc::new(Mutex::new(LiveClientCache::default()));
+    refresh_live_client_cache(
+        metadata.as_ref(),
+        &live_client_cache,
+        "incomplete_owner_scan_test_membership",
+    )
+    .expect("authority membership should refresh");
+    let route_directory = build_route_directory(
+        crate::route_directory::RouteDirectoryBuildConfig {
+            mode: RouteControlMode::EmbeddedWrh,
+            route_topk: 3,
+            delete_marker_budget_bytes: 0,
+        },
+        metadata.clone(),
+        &empty_authority,
+        Arc::new(
+            ControlPlaneClient::with_request_timeout(Duration::from_millis(20))
+                .expect("control client should build"),
+        ),
+        live_client_cache,
+        Arc::new(Mutex::new(SuspectRuntimeCache::default())),
+    );
+    client.route_directory = route_directory;
+
+    let route_ops = mooncake_store_route::RouteOperations::new(
+        client.route_directory.clone(),
+        client.lease.clone(),
+    );
+    let mut partial_routes = Vec::new();
+    let status = route_ops
+        .visit_routes_by_replica_owner_with_status(&client.lease.runtime, &mut |route| {
+            partial_routes.push(route);
+            Ok(())
+        })
+        .expect("owner status scan should return partial coverage");
+    assert_eq!(
+        status,
+        mooncake_store_core::RouteOwnerScanStatus::Incomplete
+    );
+    assert!(partial_routes.is_empty());
+
+    authority_replace(
+        &metadata.route_namespace(),
+        &empty_authority.runtime.stable_id,
+        &object_key,
+        Some(&route),
+    )
+    .expect("healthy authority route should publish");
+    let mut healthy_partial_routes = Vec::new();
+    let partial_status = route_ops
+        .visit_routes_by_replica_owner_with_status(&client.lease.runtime, &mut |route| {
+            healthy_partial_routes.push(route);
+            Ok(())
+        })
+        .expect("partial owner scan should return status");
+    assert_eq!(
+        partial_status,
+        mooncake_store_core::RouteOwnerScanStatus::Incomplete
+    );
+    assert_eq!(healthy_partial_routes, vec![route]);
+    authority_replace(
+        &metadata.route_namespace(),
+        &empty_authority.runtime.stable_id,
+        &object_key,
+        None,
+    )
+    .expect("healthy authority route should be removed");
+
+    let mut legacy_routes = Vec::new();
+    assert!(
+        route_ops
+            .visit_routes_by_replica_owner(&client.lease.runtime, &mut |route| {
+                legacy_routes.push(route);
+                Ok(())
+            })
+            .is_err(),
+        "legacy owner visitor must reject incomplete coverage"
+    );
+    assert!(
+        route_ops
+            .list_routes_by_replica_owner(&client.lease.runtime)
+            .is_err(),
+        "legacy owner list must reject incomplete coverage"
+    );
+
+    for attempt in 0..2 {
+        let result = client.evacuate_owned_replicas();
+        assert!(
+            result.is_err(),
+            "evacuation attempt {attempt} must stop when owner-route coverage is incomplete"
+        );
+        let used_after = client
+            .list_segments()
+            .expect("segment listing should succeed")
+            .into_iter()
+            .map(|segment| segment.used_bytes)
+            .sum::<u64>();
+        assert_eq!(used_after, used_before);
     }
 }
 
@@ -18056,6 +18655,639 @@ fn drain_migration_updates_object_route_without_refreshing_draining_authority() 
         "object route facade must stop advertising the evacuated replica"
     );
     assert_eq!(writer.get(key).expect("migrated value should read"), value);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MembershipReadPath {
+    Single,
+    Batch,
+    Readable,
+    Ranges,
+}
+
+struct MembershipReadFixture {
+    metadata: Arc<CountingMetadataBackend>,
+    stores: [StoreClient; 2],
+    reader: StoreClient,
+    stale_membership: Vec<ClientLease>,
+    keys: Vec<String>,
+}
+
+impl MembershipReadFixture {
+    const PAYLOAD: &'static [u8] = b"membership-read-payload";
+
+    fn new() -> Self {
+        let metadata = Arc::new(CountingMetadataBackend::new(Arc::new(
+            InMemoryMetadataBackend::new(),
+        )));
+        let transport = TestTransport::new("membership-read-segment");
+        let build = |name: &str, storage: bool, state| {
+            StoreClientBuilder::new(metadata.clone(), name)
+                .state(state)
+                .label("pool", "pool-a")
+                .label("storage", if storage { "true" } else { "false" })
+                .route_control(RouteControlMode::MetadataOnly)
+                .live_client_sync_interval(Duration::ZERO)
+                .transport(Arc::new(transport.peer(&format!("{name}-segment"))))
+                .local_memory(if storage {
+                    storage_config_with_bytes(65536)
+                } else {
+                    rw_only_config()
+                })
+                .build(test_future_expiry_ms())
+                .unwrap()
+        };
+        let mut store_a = build("membership-read-a", true, ClientLifecycleState::Standby);
+        let store_b = build("membership-read-b", true, ClientLifecycleState::Active);
+        let mut reader = build(
+            "membership-read-reader",
+            false,
+            ClientLifecycleState::Active,
+        );
+        for client in [&store_a, &store_b, &reader] {
+            client.register_local_memory().unwrap();
+            client.live_clients_snapshot(true).unwrap();
+        }
+        let stale_membership = reader.live_clients_snapshot(true).unwrap();
+        store_a.activate().unwrap();
+        reader.live_clients_snapshot(true).unwrap();
+        let policy = ReplicationPolicy::new()
+            .replica_count(2)
+            .prefer_local(false)
+            .preferred_storage_owners([
+                store_a.runtime_id().storage_key(),
+                store_b.runtime_id().storage_key(),
+            ]);
+        // Guarantee that healthy reads exercise non-primary load balancing.
+        let keys = (0..256)
+            .map(|i| format!("membership-read-key-{i}"))
+            .filter(|key| {
+                super::replica_balance_hash(
+                    &reader.runtime_id().stable_id.0,
+                    &format!("default::{key}"),
+                ) % 2
+                    == 1
+            })
+            .take(8)
+            .collect::<Vec<_>>();
+        assert_eq!(keys.len(), 8);
+        for key in &keys {
+            let route = reader.put_with_policy(key, Self::PAYLOAD, &policy).unwrap();
+            assert_eq!(route.replicas[0].owner, *store_a.runtime_id());
+            assert_eq!(route.replicas[1].owner, *store_b.runtime_id());
+        }
+        // Isolate foreground read counts from queued writes and hit-report callbacks.
+        reader.async_replica_tracking.shutdown();
+        reader.async_route_hit_reporting.shutdown();
+        Self {
+            metadata,
+            stores: [store_a, store_b],
+            reader,
+            stale_membership,
+            keys,
+        }
+    }
+
+    fn read(&self, path: MembershipReadPath) {
+        let objects = self
+            .keys
+            .iter()
+            .map(|key| ObjectRef::new(key))
+            .collect::<Vec<_>>();
+        match path {
+            MembershipReadPath::Single => {
+                for key in &self.keys {
+                    assert_eq!(self.reader.get(key).unwrap(), Self::PAYLOAD);
+                }
+            }
+            MembershipReadPath::Batch => {
+                assert_eq!(
+                    self.reader.batch_get(&objects).unwrap(),
+                    vec![Self::PAYLOAD.to_vec(); self.keys.len()]
+                );
+            }
+            MembershipReadPath::Readable => {
+                assert_eq!(
+                    self.reader.batch_is_readable(&objects).unwrap(),
+                    vec![true; self.keys.len()]
+                );
+            }
+            MembershipReadPath::Ranges => {
+                let len = Self::PAYLOAD.len();
+                let mut buffer = vec![0u8; len * self.keys.len()];
+                let pointer = buffer.as_mut_ptr();
+                self.reader
+                    .register_buffer(pointer.cast(), buffer.len())
+                    .unwrap();
+                let keys = self.keys.iter().map(String::as_str).collect::<Vec<_>>();
+                let offsets = (0..keys.len()).map(|i| [i * len]).collect::<Vec<_>>();
+                let offsets = offsets
+                    .iter()
+                    .map(|offset| offset.as_slice())
+                    .collect::<Vec<_>>();
+                let zeros = [0];
+                let sizes = [len];
+                let sources = vec![zeros.as_slice(); keys.len()];
+                let lengths = vec![sizes.as_slice(); keys.len()];
+                let result = unsafe {
+                    self.reader.get_into_ranges(
+                        "default",
+                        &[pointer],
+                        &[buffer.len()],
+                        &[keys.as_slice()],
+                        &[offsets.as_slice()],
+                        &[sources.as_slice()],
+                        &[lengths.as_slice()],
+                    )
+                };
+                self.reader
+                    .unregister_buffer(pointer.cast(), buffer.len())
+                    .unwrap();
+                assert_eq!(result, vec![vec![vec![len as i64]; keys.len()]]);
+                assert_eq!(buffer, Self::PAYLOAD.repeat(keys.len()));
+            }
+        }
+    }
+
+    fn assert_replicas(&self, count: usize) {
+        for key in &self.keys {
+            let route = self.reader.query_route(key).unwrap().unwrap();
+            assert_eq!(route.replicas.len(), count, "route for {key}");
+            if count == 1 {
+                assert_eq!(route.replicas[0].owner, *self.stores[1].runtime_id());
+            }
+        }
+    }
+}
+
+#[test]
+fn ranged_read_preserves_routes_published_after_membership_refresh() {
+    let mut fixture = MembershipReadFixture::new();
+    fixture.keys.truncate(2);
+    let mut published = fixture
+        .reader
+        .query_route(&fixture.keys[1])
+        .unwrap()
+        .unwrap();
+    assert!(
+        fixture
+            .metadata
+            .compare_and_swap_object_route(&published.key, Some(published.version), None)
+            .unwrap()
+            .applied
+    );
+    published.version = published.version.next();
+    fixture
+        .metadata
+        .update_client_state(
+            fixture.stores[0].runtime_id(),
+            ClientLifecycleState::Standby,
+        )
+        .unwrap();
+    fixture.reader.live_clients_snapshot(true).unwrap();
+    let before = fixture.metadata.list_live_clients_calls();
+    let metadata = fixture.metadata.clone();
+    let new_route = published.clone();
+    *fixture.metadata.before_route_read.lock() = Some((
+        published.key.clone(),
+        Box::new(move || {
+            // A has already refreshed membership; B becomes visible afterward.
+            assert_eq!(metadata.list_live_clients_calls() - before, 1);
+            metadata
+                .update_client_state(&new_route.replicas[0].owner, ClientLifecycleState::Active)
+                .unwrap();
+            assert!(
+                metadata
+                    .compare_and_swap_object_route(&new_route.key, None, Some(&new_route))
+                    .unwrap()
+                    .applied
+            );
+        }),
+    ));
+
+    fixture.read(MembershipReadPath::Ranges);
+
+    assert!(fixture.metadata.before_route_read.lock().is_none());
+    assert_eq!(fixture.metadata.list_live_clients_calls() - before, 1);
+    assert_eq!(
+        fixture
+            .reader
+            .query_route(&fixture.keys[1])
+            .unwrap()
+            .unwrap(),
+        published,
+        "the shared snapshot predates B and must not remove its healthy primary"
+    );
+    assert_eq!(
+        fixture
+            .reader
+            .query_route(&fixture.keys[0])
+            .unwrap()
+            .unwrap()
+            .replicas
+            .len(),
+        1,
+        "A can still be pruned using its later membership refresh"
+    );
+}
+
+#[test]
+fn read_failure_refresh_preserves_replicas_published_during_route_lookup() {
+    let fixture = MembershipReadFixture::new();
+    let key = &fixture.keys[0];
+    let (mut resolved, _) = fixture
+        .reader
+        .resolve_objects(&[ObjectRef::new(key)])
+        .unwrap();
+    let entry = &mut resolved[0];
+    let mut published = entry.route.clone();
+    published.version = published.version.next();
+    fixture
+        .metadata
+        .update_client_state(
+            fixture.stores[0].runtime_id(),
+            ClientLifecycleState::Standby,
+        )
+        .unwrap();
+    let metadata = fixture.metadata.clone();
+    let new_route = published.clone();
+    let expected = entry.route.version;
+    *fixture.metadata.before_route_read.lock() = Some((
+        published.key.clone(),
+        Box::new(move || {
+            metadata
+                .update_client_state(&new_route.replicas[0].owner, ClientLifecycleState::Active)
+                .unwrap();
+            assert!(
+                metadata
+                    .compare_and_swap_object_route(&new_route.key, Some(expected), Some(&new_route))
+                    .unwrap()
+                    .applied
+            );
+        }),
+    ));
+    let before = fixture.metadata.list_live_clients_calls();
+
+    assert!(fixture
+        .reader
+        .refresh_resolved_route_after_read_failure(entry)
+        .unwrap());
+
+    assert!(fixture.metadata.before_route_read.lock().is_none());
+    assert_eq!(fixture.metadata.list_live_clients_calls() - before, 1);
+    assert_eq!(entry.route, published);
+    assert_eq!(fixture.reader.query_route(key).unwrap().unwrap(), published);
+}
+
+#[test]
+fn put_reservation_retry_stops_when_quota_abort_fails_before_applying() {
+    let fixture = MembershipReadFixture::new();
+    let scope = TenantPolicyScope::new("default", None::<String>, None::<String>);
+    let quota = TenantQuotaPolicy {
+        max_bytes: Some(1024),
+        max_objects: Some(16),
+    };
+    let policy = fixture
+        .metadata
+        .put_tenant_policy(
+            &TenantPolicy {
+                scope: scope.clone(),
+                spec: TenantPolicySpec {
+                    quota: Some(quota.clone()),
+                    ..Default::default()
+                },
+                version: 1,
+                updated_at_ms: now_ms(),
+                updated_by: "test".into(),
+            },
+            None,
+        )
+        .unwrap();
+    fixture
+        .reader
+        .live_client_cache
+        .lock()
+        .store_tenant_quota_policy(
+            "default".into(),
+            Some(policy.version),
+            Some(quota),
+            now_ms(),
+        );
+    fixture
+        .metadata
+        .update_client_state(
+            fixture.stores[0].runtime_id(),
+            ClientLifecycleState::Standby,
+        )
+        .unwrap();
+    fixture.reader.live_clients_snapshot(true).unwrap();
+    // A refresh would discover enough owners to retry successfully.
+    fixture
+        .metadata
+        .update_client_state(fixture.stores[0].runtime_id(), ClientLifecycleState::Active)
+        .unwrap();
+    fixture
+        .metadata
+        .fail_next_quota_abort
+        .store(true, Ordering::Relaxed);
+    let before = fixture.metadata.list_live_clients_calls();
+    let policy = ReplicationPolicy::new()
+        .replica_count(2)
+        .prefer_local(false);
+    let value = b"single-put-refresh-payload";
+    let key = "quota-abort-before-retry";
+
+    let error = fixture
+        .reader
+        .put_with_policy(key, value, &policy)
+        .unwrap_err();
+
+    assert!(
+        matches!(error, StoreError::InvalidState(ref message)
+        if message.contains("injected quota abort failure")),
+        "{error}"
+    );
+    assert_eq!(
+        fixture.metadata.quota_abort_calls.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(fixture.metadata.list_live_clients_calls() - before, 0);
+    assert!(fixture.reader.query_route(key).unwrap().is_none());
+    let object_key = fixture.reader.scoped_object_key_for_tenant("default", key);
+    assert!(fixture
+        .metadata
+        .get_tenant_object_accounting(&object_key)
+        .unwrap()
+        .is_none());
+    let reservations = fixture
+        .metadata
+        .list_tenant_quota_reservations(&scope)
+        .unwrap();
+    assert_eq!(
+        reservations.len(),
+        1,
+        "the failed abort must not create a second reservation"
+    );
+    let state = fixture
+        .metadata
+        .get_tenant_quota_state(&scope)
+        .unwrap()
+        .unwrap();
+    assert_eq!((state.used_bytes, state.used_objects), (0, 0));
+    assert_eq!(state.pending_reserved_bytes, value.len() as u64);
+    assert_eq!(state.pending_reserved_objects, 1);
+
+    // Clean up the original reservation, then prove refresh/retry would otherwise succeed.
+    fixture
+        .metadata
+        .abort_tenant_quota(&reservations[0].reservation_id)
+        .unwrap();
+    fixture.reader.put_with_policy(key, value, &policy).unwrap();
+    assert_eq!(fixture.reader.get(key).unwrap(), value);
+    let state = fixture
+        .metadata
+        .get_tenant_quota_state(&scope)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (state.used_bytes, state.used_objects),
+        (value.len() as u64, 1)
+    );
+    assert_eq!(
+        (state.pending_reserved_bytes, state.pending_reserved_objects),
+        (0, 0)
+    );
+}
+
+#[test]
+fn healthy_replicated_reads_do_not_refresh_membership() {
+    let fixture = MembershipReadFixture::new();
+    for path in [
+        MembershipReadPath::Single,
+        MembershipReadPath::Batch,
+        MembershipReadPath::Readable,
+        MembershipReadPath::Ranges,
+    ] {
+        let before = fixture.metadata.list_live_clients_calls();
+        fixture.read(path);
+        assert_eq!(
+            fixture.metadata.list_live_clients_calls() - before,
+            0,
+            "{path:?}"
+        );
+        fixture.assert_replicas(2);
+    }
+}
+
+#[test]
+fn batch_read_pruning_refreshes_membership_once() {
+    for path in [
+        MembershipReadPath::Batch,
+        MembershipReadPath::Readable,
+        MembershipReadPath::Ranges,
+    ] {
+        let fixture = MembershipReadFixture::new();
+        fixture
+            .metadata
+            .update_client_state(
+                fixture.stores[0].runtime_id(),
+                ClientLifecycleState::Offline,
+            )
+            .unwrap();
+        fixture.reader.live_clients_snapshot(true).unwrap();
+        let before = fixture.metadata.list_live_clients_calls();
+        fixture.read(path);
+        assert_eq!(
+            fixture.metadata.list_live_clients_calls() - before,
+            1,
+            "{path:?}"
+        );
+        if matches!(path, MembershipReadPath::Ranges) {
+            // Later routes were loaded after the shared snapshot and retain their replicas.
+            for (index, key) in fixture.keys.iter().enumerate() {
+                let route = fixture.reader.query_route(key).unwrap().unwrap();
+                assert_eq!(route.replicas.len(), if index == 0 { 1 } else { 2 });
+            }
+        } else {
+            fixture.assert_replicas(1);
+        }
+    }
+}
+
+#[test]
+fn batch_read_pruning_preserves_routes_when_membership_refresh_fails() {
+    for path in [
+        MembershipReadPath::Batch,
+        MembershipReadPath::Readable,
+        MembershipReadPath::Ranges,
+    ] {
+        let fixture = MembershipReadFixture::new();
+        fixture
+            .reader
+            .live_client_cache
+            .lock()
+            .store(fixture.stale_membership.clone());
+        fixture
+            .metadata
+            .fail_live_client_list
+            .store(true, Ordering::Relaxed);
+        let before = fixture.metadata.list_live_clients_calls();
+        fixture.read(path);
+        assert_eq!(
+            fixture.metadata.list_live_clients_calls() - before,
+            1,
+            "{path:?}"
+        );
+        fixture.assert_replicas(2);
+        fixture
+            .metadata
+            .fail_live_client_list
+            .store(false, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn batch_reads_refresh_missing_membership_once() {
+    for path in [
+        MembershipReadPath::Batch,
+        MembershipReadPath::Readable,
+        MembershipReadPath::Ranges,
+    ] {
+        let fixture = MembershipReadFixture::new();
+        fixture
+            .reader
+            .live_client_cache
+            .lock()
+            .store(vec![fixture.reader.lease().clone()]);
+        let before = fixture.metadata.list_live_clients_calls();
+        fixture.read(path);
+        assert_eq!(
+            fixture.metadata.list_live_clients_calls() - before,
+            1,
+            "{path:?}"
+        );
+        fixture.assert_replicas(2);
+    }
+}
+
+#[test]
+fn stale_membership_does_not_prune_active_replicas_on_single_or_batch_read() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let store_a_transport = Arc::new(TestTransport::new("stale-read-prune-a-segment"));
+    let store_b_transport = Arc::new(store_a_transport.peer("stale-read-prune-b-segment"));
+    let reader_transport = Arc::new(store_a_transport.peer("stale-read-prune-reader-segment"));
+    let writer_transport = Arc::new(store_a_transport.peer("stale-read-prune-writer-segment"));
+    let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
+
+    let mut store_a = StoreClientBuilder::new(metadata.clone(), "stale-read-prune-a")
+        .state(ClientLifecycleState::Standby)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(store_a_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("store-a build should succeed");
+    let store_b = StoreClientBuilder::new(metadata.clone(), "stale-read-prune-b")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(store_b_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("store-b build should succeed");
+    let reader = StoreClientBuilder::new(metadata.clone(), "stale-read-prune-reader")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(reader_transport)
+        .local_memory(rw_only_config())
+        .build(test_future_expiry_ms())
+        .expect("reader build should succeed");
+
+    store_a
+        .register_local_memory()
+        .expect("store-a memory should register");
+    store_b
+        .register_local_memory()
+        .expect("store-b memory should register");
+    reader
+        .register_local_memory()
+        .expect("reader memory should register");
+    wait_for_membership_convergence(&[&store_a, &store_b, &reader]);
+    let stale_membership = reader
+        .live_clients_snapshot(true)
+        .expect("standby membership should refresh");
+    assert!(stale_membership.iter().any(|lease| {
+        lease.runtime == *store_a.runtime_id() && lease.state == ClientLifecycleState::Standby
+    }));
+    store_a.activate().expect("store-a should activate");
+
+    let writer = StoreClientBuilder::new(metadata.clone(), "stale-read-prune-writer")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(writer_transport)
+        .local_memory(rw_only_config())
+        .routed_writes(planner, 1)
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+    writer
+        .register_local_memory()
+        .expect("writer memory should register");
+    reader
+        .live_client_cache
+        .lock()
+        .store(stale_membership.clone());
+
+    let policy = ReplicationPolicy::new()
+        .replica_count(2)
+        .prefer_local(false)
+        .preferred_storage_owners([
+            store_a.runtime_id().storage_key(),
+            store_b.runtime_id().storage_key(),
+        ]);
+    let single_value = b"stale-read-single-payload";
+    let single_route = writer
+        .put_with_policy("stale-read-single-key", single_value, &policy)
+        .expect("two-replica seed put should succeed");
+    assert_eq!(single_route.replicas[0].owner, *store_a.runtime_id());
+    assert_eq!(single_route.replicas.len(), 2);
+
+    assert_eq!(reader.get("stale-read-single-key").unwrap(), single_value);
+    let after_single = writer
+        .query_route("stale-read-single-key")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_single.replicas.len(),
+        2,
+        "single get must retain both active replicas"
+    );
+
+    // Restore the pre-activation snapshot so batch read exercises the same stale window.
+    reader.live_client_cache.lock().store(stale_membership);
+    let batch_value = b"stale-read-batch-payload";
+    writer
+        .put_with_policy("stale-read-batch-key", batch_value, &policy)
+        .expect("second two-replica seed put should succeed");
+    let batch_result = reader
+        .batch_get(&[ObjectRef::new("stale-read-batch-key")])
+        .expect("batch get should read through the active backup");
+    assert_eq!(batch_result, vec![batch_value.to_vec()]);
+    let after_batch = writer.query_route("stale-read-batch-key").unwrap().unwrap();
+    assert_eq!(
+        after_batch.replicas.len(),
+        2,
+        "batch get must retain both active replicas"
+    );
 }
 
 #[test]
@@ -18991,6 +20223,14 @@ fn internal_allocator_and_store_state_cover_edge_cases() {
     allocator.upsert(&primary);
     allocator.upsert(&secondary);
     allocator.upsert(&draining);
+    assert!(allocator.can_fit_after_eviction(None, 128));
+    assert!(!allocator.can_fit_after_eviction(None, 129));
+    assert!(allocator.can_fit_after_eviction(Some(&primary.segment_name), 128));
+    assert!(!allocator.can_fit_after_eviction(Some(&primary.segment_name), 129));
+    assert!(!allocator.can_fit_after_eviction(Some(&primary.segment_name), 0));
+    assert!(allocator.can_fit_after_eviction(Some(&secondary.segment_name), 63));
+    assert!(!allocator.can_fit_after_eviction(Some(&secondary.segment_name), 65));
+    assert!(!allocator.can_fit_after_eviction(Some(&draining.segment_name), 1));
     assert_eq!(allocator.announcements().len(), 3);
     assert!(allocator.announcement(&primary.segment_name).is_some());
     assert!(matches!(
@@ -20123,6 +21363,7 @@ mod namespace_adversarial;
 mod namespace_isolation_tests;
 mod perf_invariant_tests;
 mod quota_prop;
+mod review_gc_starvation;
 mod route_migration_tests;
 mod routing_prop;
 mod routing_tests;
@@ -21289,6 +22530,28 @@ fn delete_reclaim_does_not_downgrade_unknown_owner_to_legacy_release() {
 }
 
 #[test]
+fn metadata_only_directory_forwards_multi_key_lookup_once() {
+    let metadata = Arc::new(CountingMetadataBackend::new(Arc::new(
+        InMemoryMetadataBackend::new(),
+    )));
+    let client = StoreClientBuilder::new(metadata.clone(), "batch-forwarding")
+        .route_control(RouteControlMode::MetadataOnly)
+        .transport(Arc::new(TestTransport::new("batch-forwarding-segment")))
+        .build(test_future_expiry_ms())
+        .expect("metadata-only client should build");
+
+    let keys = [ObjectKey::new("first"), ObjectKey::new("second")];
+    let routes = client
+        .route_directory
+        .get_object_routes(&client.lease(), &keys)
+        .expect("batch lookup should succeed");
+
+    assert_eq!(routes, vec![None, None]);
+    assert_eq!(metadata.get_object_routes_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(metadata.get_object_route_calls(), 0);
+}
+
+#[test]
 fn metadata_only_client_does_not_advertise_allocation_lifecycle_capability() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("metadata-only-lifecycle-segment"));
@@ -21604,6 +22867,146 @@ fn capacity_pressure_forces_bounded_reclaim_of_untracked_allocation() {
             .expect("stale route lookup should succeed")
             .is_none(),
         "forced candidate reclaim must not republish the deleted route"
+    );
+}
+
+#[test]
+fn background_eviction_recovers_after_bounded_route_miss() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let mut client = StoreClientBuilder::new(metadata, "bounded-route-miss")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(RouteControlMode::EmbeddedWrh)
+        .transport(Arc::new(TestTransport::new("bounded-route-miss-segment")))
+        .local_memory(
+            LocalMemoryConfig::new()
+                .numa_aware(false)
+                .storage_bytes(64)
+                .scratch_bytes(4096)
+                .alignment(1)
+                .eviction_poll_interval(Duration::ZERO),
+        )
+        .build(test_future_expiry_ms())
+        .expect("client should build");
+    client
+        .register_local_memory()
+        .expect("memory should register");
+    let directory = Arc::new(CountingRouteDirectory::new(client.route_directory.clone()));
+    let owner = test_storage_owner_state_with_route_directory(
+        &client,
+        directory.clone(),
+        ColdTierOffloadPriorityConfig::default(),
+    );
+    for index in 0..4 {
+        let route = client
+            .put(&format!("live-{index}"), b"0123456789abcdef")
+            .expect("public put should fill local capacity");
+        wait_for_storage_clock_route(&client, &route, false);
+        owner.track_route(&route);
+    }
+    directory.miss_bounded_reads.store(true, Ordering::Relaxed);
+    let initial = owner
+        .evict_until_low_watermark(90, 50)
+        .expect("transient bounded miss should fail closed");
+    assert_eq!(initial, 0);
+    directory.miss_bounded_reads.store(false, Ordering::Relaxed);
+    sleep(Duration::from_millis(120));
+    let recovered = owner
+        .evict_until_low_watermark(90, 50)
+        .expect("healthy authorities should allow eviction again");
+    eprintln!(
+        "recovered={recovered} usage={} pending={} clock={}",
+        owner.allocator.lock().usage_bytes().0,
+        owner.pending_evictions.lock().len(),
+        owner
+            .hot_replicas
+            .clock
+            .lock()
+            .entries
+            .iter()
+            .filter(|x| x.is_some())
+            .count(),
+    );
+    client.storage_owner = owner;
+    client
+        .put("after-recovery", b"fedcba9876543210")
+        .expect("public put must resume after the bounded lookup recovers");
+}
+
+#[test]
+fn repeated_public_put_recovers_after_clock_misses() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let mut client = StoreClientBuilder::new(metadata, "clock-miss-queue")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(RouteControlMode::EmbeddedWrh)
+        .transport(Arc::new(TestTransport::new("clock-miss-queue-segment")))
+        .local_memory(
+            LocalMemoryConfig::new()
+                .numa_aware(false)
+                .storage_bytes(16 * 1024)
+                .scratch_bytes(4096)
+                .alignment(1)
+                .eviction_poll_interval(Duration::ZERO),
+        )
+        .build(test_future_expiry_ms())
+        .expect("client should build");
+    client
+        .register_local_memory()
+        .expect("memory should register");
+    let directory = Arc::new(CountingRouteDirectory::new(client.route_directory.clone()));
+    let owner = test_storage_owner_state_with_route_directory(
+        &client,
+        directory.clone(),
+        ColdTierOffloadPriorityConfig::default(),
+    );
+    for index in 0..1024 {
+        let route = client
+            .put(&format!("queue-live-{index}"), b"0123456789abcdef")
+            .expect("public put should fill local capacity");
+        owner.track_route(&route);
+    }
+    directory.miss_bounded_reads.store(true, Ordering::Relaxed);
+    for _ in 0..4 {
+        assert_eq!(
+            owner
+                .evict_until_low_watermark(90, 50)
+                .expect("bounded miss"),
+            0,
+        );
+    }
+    directory.miss_bounded_reads.store(false, Ordering::Relaxed);
+    client.storage_owner = owner.clone();
+    let mut successful_writes = 0;
+    for index in 0..40 {
+        sleep(Duration::from_millis(120));
+        if client
+            .put(&format!("queue-recovered-{index}"), b"fedcba9876543210")
+            .is_ok()
+        {
+            successful_writes += 1;
+        }
+    }
+    eprintln!(
+        "successful_writes={successful_writes} usage={} pending={} clock={}",
+        owner.allocator.lock().usage_bytes().0,
+        owner.pending_evictions.lock().len(),
+        owner
+            .hot_replicas
+            .clock
+            .lock()
+            .entries
+            .iter()
+            .filter(|x| x.is_some())
+            .count(),
+    );
+    assert_eq!(
+        successful_writes, 40,
+        "public writes must recover after the route lookup recovers"
+    );
+    assert!(
+        owner.pending_evictions.lock().is_empty(),
+        "recovery must drain the reclaim queue"
     );
 }
 
@@ -22443,3 +23846,4 @@ mod pinned_reconcile_review_tests;
 mod public_placement_rollback_tests;
 mod publication_failure_tests;
 mod readable_filter_baseline_tests;
+mod write_scratch_lifetime_tests;

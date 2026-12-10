@@ -7,6 +7,10 @@ name: _build-wheel
 on:
   workflow_call:
     inputs:
+      checkout_ref:
+        description: Immutable source revision selected by the caller
+        type: string
+        default: ''
       variant:
         # cuda | cuda13 | non-cuda
         type: string
@@ -50,6 +54,7 @@ env:
 jobs:
   build:
     runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
+    timeout-minutes: 120
     # manylinux2_28 keeps the x86 wheel's libstdc++/glibc floor compatible with
     # RHEL/Rocky/Alma 8+. The CUDA image is also the toolchain for non-CUDA builds.
     container: >-
@@ -67,6 +72,9 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+          persist-credentials: false
 
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory '*'
@@ -119,7 +127,7 @@ jobs:
               exit 1
               ;;
           esac
-          cmake_args="$cmake_args -DENABLE_KV_EVENTS=ON"
+          cmake_args="$cmake_args -DBUILD_BENCHMARK=OFF -DENABLE_KV_EVENTS=ON -DWITH_CONDUCTOR=ON"
           # AWS EFA transport. It dlopens libfabric when protocol=efa is used,
           # so the wheel only needs the headers (fetched below) and still
           # imports on hosts without libfabric.
@@ -193,14 +201,16 @@ jobs:
             tar xz -C "$dest" --strip-components=1 "libfabric-${LIBFABRIC_HEADERS_VERSION}/include/rdma"
           test -f "$dest/include/rdma/fabric.h"
 
-      - name: Configure project
+      - name: Install dependencies
         run: |
           SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
           if [ -n "$SUDO" ] && command -v apt-get >/dev/null 2>&1; then
             $SUDO apt-get update -y || true
           fi
-          $SUDO bash -x dependencies.sh -y
-          echo "/usr/local/go/bin" >> "$GITHUB_PATH"
+          $SUDO env "MOONCAKE_GO_PATH_FILE=$GITHUB_PATH" bash -x dependencies.sh -y
+
+      - name: Configure project
+        run: |
           mkdir -p build && cd build
           # Ninja is required: limit_jobs.cmake caps parallelism through Ninja
           # job pools, which Make ignores (exit 137 on GitHub-hosted runners).

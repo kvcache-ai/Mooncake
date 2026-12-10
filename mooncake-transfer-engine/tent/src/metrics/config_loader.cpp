@@ -17,9 +17,29 @@
 #include <glog/logging.h>
 
 #include <cstdlib>
+#include <limits>
 
 namespace mooncake {
 namespace tent {
+namespace {
+
+uint16_t loadHttpSetting(const Config& config, const char* key,
+                         uint16_t default_value) {
+    const auto value = config.get<json>(key, default_value);
+    if (value.is_number_integer() &&
+        (value.is_number_unsigned() || value.get<int64_t>() > 0)) {
+        const auto number = value.get<uint64_t>();
+        if (number > 0 && number <= std::numeric_limits<uint16_t>::max()) {
+            return static_cast<uint16_t>(number);
+        }
+    }
+    LOG(ERROR) << key << " must be an integer in [1, 65535]";
+    // Zero is rejected by validateConfig(). Preserve the invalid setting
+    // instead of narrowing it into a different, valid port or thread count.
+    return 0;
+}
+
+}  // namespace
 
 void MetricsConfigLoader::applyEnvironmentOverrides(MetricsConfig& config) {
     if (const char* env_val = std::getenv(config_keys::ENV_METRICS_ENABLED)) {
@@ -56,14 +76,13 @@ MetricsConfig MetricsConfigLoader::loadFromConfig(const Config& config) {
     // Load basic settings from Config object
     metrics_config.enabled =
         config.get(config_keys::METRICS_ENABLED, metrics_config.enabled);
-    metrics_config.http_port = static_cast<uint16_t>(
-        config.get(config_keys::METRICS_HTTP_PORT,
-                   static_cast<int>(metrics_config.http_port)));
+    metrics_config.http_port = loadHttpSetting(
+        config, config_keys::METRICS_HTTP_PORT, metrics_config.http_port);
     metrics_config.http_host =
         config.get(config_keys::METRICS_HTTP_HOST, metrics_config.http_host);
-    metrics_config.http_server_threads = static_cast<uint16_t>(
-        config.get(config_keys::METRICS_HTTP_SERVER_THREADS,
-                   static_cast<int>(metrics_config.http_server_threads)));
+    metrics_config.http_server_threads =
+        loadHttpSetting(config, config_keys::METRICS_HTTP_SERVER_THREADS,
+                        metrics_config.http_server_threads);
     metrics_config.report_interval_seconds =
         config.get(config_keys::METRICS_REPORT_INTERVAL,
                    metrics_config.report_interval_seconds);
@@ -99,14 +118,13 @@ MetricsConfig MetricsConfigLoader::loadWithDefaults(const Config* config) {
     if (config) {
         metrics_config.enabled =
             config->get(config_keys::METRICS_ENABLED, metrics_config.enabled);
-        metrics_config.http_port = static_cast<uint16_t>(
-            config->get(config_keys::METRICS_HTTP_PORT,
-                        static_cast<int>(metrics_config.http_port)));
+        metrics_config.http_port = loadHttpSetting(
+            *config, config_keys::METRICS_HTTP_PORT, metrics_config.http_port);
         metrics_config.http_host = config->get(config_keys::METRICS_HTTP_HOST,
                                                metrics_config.http_host);
-        metrics_config.http_server_threads = static_cast<uint16_t>(
-            config->get(config_keys::METRICS_HTTP_SERVER_THREADS,
-                        static_cast<int>(metrics_config.http_server_threads)));
+        metrics_config.http_server_threads =
+            loadHttpSetting(*config, config_keys::METRICS_HTTP_SERVER_THREADS,
+                            metrics_config.http_server_threads);
         metrics_config.report_interval_seconds =
             config->get(config_keys::METRICS_REPORT_INTERVAL,
                         metrics_config.report_interval_seconds);

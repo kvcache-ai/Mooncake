@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "common.h"
+#include "cuda_memcpy_batch_compat.h"
 #include "common/serialization.h"
 #include "config.h"
 #include "transfer_engine.h"
@@ -159,6 +160,26 @@ static int getDeviceForPointer(const void *ptr) {
     return (attr.type == cudaMemoryTypeDevice) ? attr.device : -1;
 }
 
+class ScopedIntraNodeDevice {
+   public:
+    explicit ScopedIntraNodeDevice(int device) {
+        status_ = cudaGetDevice(&saved_device_);
+        if (status_ == cudaSuccess && saved_device_ != device) {
+            status_ = cudaSetDevice(device);
+            changed_ = status_ == cudaSuccess;
+        }
+    }
+    ~ScopedIntraNodeDevice() {
+        if (changed_) cudaSetDevice(saved_device_);
+    }
+    bool ok() const { return status_ == cudaSuccess; }
+
+   private:
+    int saved_device_{-1};
+    cudaError_t status_{cudaSuccess};
+    bool changed_{false};
+};
+
 static CudaStreamEntry getStreamForRequest(const void *source) {
     int device_id = getDeviceForPointer(source);
     if (device_id < 0) {
@@ -197,8 +218,14 @@ static void submitBatchMemcpy(const std::vector<Slice *> &slices,
         LOG(INFO) << "IntraNodeNvlinkTransport: using cudaMemcpyBatchAsync "
                   << "(CUDA >= 13.0 path)";
 #elif CUDART_VERSION >= 12080
-        LOG(INFO) << "IntraNodeNvlinkTransport: using cudaMemcpyBatchAsync "
-                  << "(CUDA >= 12.8 path)";
+        if (loadCudaMemcpyBatchAsync()) {
+            LOG(INFO) << "IntraNodeNvlinkTransport: using cudaMemcpyBatchAsync "
+                      << "(CUDA >= 12.8 path)";
+        } else {
+            LOG(INFO)
+                << "IntraNodeNvlinkTransport: using per-slice cudaMemcpyAsync "
+                << "(libcudart.so.12 older than 12.8)";
+        }
 #else
         LOG(INFO)
             << "IntraNodeNvlinkTransport: using per-slice cudaMemcpyAsync "
@@ -245,10 +272,10 @@ static void submitBatchMemcpy(const std::vector<Slice *> &slices,
         }
     }
 #elif CUDART_VERSION >= 12080
-    err = cudaMemcpyBatchAsync(const_cast<void **>(dsts.data()),
-                               const_cast<void **>(srcs.data()),
-                               mutable_sizes.data(), static_cast<size_t>(count),
-                               &attr, &attrs_idx, 1, &fail_idx, stream);
+    err = cudaMemcpyBatchAsyncCompat(
+        const_cast<void **>(dsts.data()), const_cast<void **>(srcs.data()),
+        mutable_sizes.data(), static_cast<size_t>(count), &attr, &attrs_idx, 1,
+        &fail_idx, stream);
     if (err != cudaSuccess) {
         if (fail_idx < count) {
             LOG(ERROR) << "IntraNodeNvlinkTransport: cudaMemcpyBatchAsync "
@@ -395,10 +422,45 @@ IntraNodeNvlinkTransport::IntraNodeNvlinkTransport() {}
 // }
 
 IntraNodeNvlinkTransport::~IntraNodeNvlinkTransport() {
-    for (auto &entry : remap_entries_) {
-        cudaIpcCloseMemHandle(entry.second.shm_addr);
+    for (auto &[key, mapping] : remap_entries_) {
+        for (auto &[device, entry] : mapping.by_device)
+            cudaIpcCloseMemHandle(entry.shm_addr);
     }
+    for (auto &entry : retired_remap_entries_)
+        cudaIpcCloseMemHandle(entry.shm_addr);
     remap_entries_.clear();
+    retired_remap_entries_.clear();
+}
+
+int IntraNodeNvlinkTransport::resetPeerMappingsQuiescent(uint64_t peer_id) {
+    RWSpinlock::WriteGuard guard(remap_lock_);
+    for (auto it = remap_entries_.begin(); it != remap_entries_.end();) {
+        if (it->first.first != peer_id) {
+            ++it;
+            continue;
+        }
+        for (auto device_it = it->second.by_device.begin();
+             device_it != it->second.by_device.end();) {
+            auto error = cudaIpcCloseMemHandle(device_it->second.shm_addr);
+            if (error != cudaSuccess) return -1;
+            // Do not retain an entry that already closed successfully when a
+            // later device fails; retry and destruction must not double-close
+            // it.
+            device_it = it->second.by_device.erase(device_it);
+        }
+        it = remap_entries_.erase(it);
+    }
+    for (auto it = retired_remap_entries_.begin();
+         it != retired_remap_entries_.end();) {
+        if (it->target_id != peer_id) {
+            ++it;
+            continue;
+        }
+        auto error = cudaIpcCloseMemHandle(it->shm_addr);
+        if (error != cudaSuccess) return -1;
+        it = retired_remap_entries_.erase(it);
+    }
+    return 0;
 }
 
 int IntraNodeNvlinkTransport::install(
@@ -473,7 +535,7 @@ Status IntraNodeNvlinkTransport::submitTransfer(
             if (src_device < 0) src_device = saved_device;
             if (src_device != saved_device) cudaSetDevice(src_device);
             int rc = relocateSharedMemoryAddress(dest_addr, request.length,
-                                                 request.target_id);
+                                                 request.target_id, src_device);
             if (src_device != saved_device) cudaSetDevice(saved_device);
             if (rc) {
                 return Status::Memory(
@@ -620,7 +682,7 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
             if (src_device < 0) src_device = saved_device;
             if (src_device != saved_device) cudaSetDevice(src_device);
             int rc = relocateSharedMemoryAddress(dest_addr, request.length,
-                                                 request.target_id);
+                                                 request.target_id, src_device);
             if (src_device != saved_device) cudaSetDevice(saved_device);
             if (rc) {
                 return Status::Memory(
@@ -692,6 +754,13 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
         return -1;
     }
 
+    if (!remote_accessible) {
+        // TransferEngine owns local ranges; only exported IPC buffers belong
+        // in segment metadata, whose addresses cover entire CUDA allocations.
+        local_only_addrs_.insert((uint64_t)addr);
+        return 0;
+    }
+
     // Resolve the true cudaMalloc base address. Framework caching allocators
     // (PyTorch, etc.) sub-allocate tensors within larger cudaMalloc segments.
     // cudaIpcGetMemHandle always returns a handle for the entire segment, so
@@ -734,7 +803,6 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
         return -1;
     }
 
-    (void)remote_accessible;
     BufferDesc desc;
     desc.addr = (uint64_t)base_ptr;
     desc.length = alloc_size;
@@ -749,6 +817,11 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
 
 int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
                                                     bool update_metadata) {
+    std::lock_guard<std::mutex> lock(register_mutex_);
+    if (local_only_addrs_.count((uint64_t)addr)) {
+        local_only_addrs_.erase((uint64_t)addr);
+        return 0;
+    }
     CUdeviceptr base_ptr = 0;
     size_t alloc_size = 0;
     CUresult cu_err =
@@ -764,39 +837,66 @@ int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
             << "). Memory may already be freed, using provided address.";
     }
 
-    {
-        std::lock_guard<std::mutex> lock(register_mutex_);
-        registered_base_addrs_.erase((uint64_t)key_ptr);
-    }
+    registered_base_addrs_.erase((uint64_t)key_ptr);
     return metadata_->removeLocalMemoryBuffer(key_ptr, update_metadata);
 }
 
 int IntraNodeNvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                                                           uint64_t length,
-                                                          uint64_t target_id) {
+                                                          uint64_t target_id,
+                                                          int src_device) {
     auto desc = metadata_->getSegmentDescByID(target_id);
+    if (!desc) {
+        LOG(ERROR) << "IntraNodeNvlinkTransport: unknown target segment "
+                   << target_id;
+        return ERR_INVALID_ARGUMENT;
+    }
+    if (src_device < 0 && cudaGetDevice(&src_device) != cudaSuccess)
+        return ERR_DEVICE_NOT_FOUND;
     int index = 0;
     for (auto &entry : desc->buffers) {
         if (!entry.shm_name.empty() && entry.addr <= dest_addr &&
             dest_addr + length <= entry.addr + entry.length) {
-            remap_lock_.lockShared();
-            if (remap_entries_.count(std::make_pair(target_id, entry.addr))) {
-                auto shm_addr =
-                    remap_entries_[std::make_pair(target_id, entry.addr)]
-                        .shm_addr;
-                remap_lock_.unlockShared();
-                dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
-                return 0;
+            const auto key = std::make_pair(target_id, entry.addr);
+            auto find_cached = [&]() -> void * {
+                auto mapping_it = remap_entries_.find(key);
+                if (mapping_it == remap_entries_.end() ||
+                    mapping_it->second.shm_name != entry.shm_name ||
+                    mapping_it->second.length != entry.length)
+                    return nullptr;
+                auto device_it = mapping_it->second.by_device.find(src_device);
+                if (device_it == mapping_it->second.by_device.end())
+                    return nullptr;
+                return device_it->second.shm_addr;
+            };
+            {
+                RWSpinlock::ReadGuard guard(remap_lock_);
+                if (void *cached = find_cached()) {
+                    dest_addr = dest_addr - entry.addr + (uint64_t)cached;
+                    return 0;
+                }
             }
-            remap_lock_.unlockShared();
             RWSpinlock::WriteGuard lock_guard(remap_lock_);
-            if (!remap_entries_.count(std::make_pair(target_id, entry.addr))) {
+            auto &mapping = remap_entries_[key];
+            if (mapping.shm_name != entry.shm_name ||
+                mapping.length != entry.length) {
+                for (auto &[device, opened] : mapping.by_device) {
+                    retired_remap_entries_.push_back(
+                        {target_id, opened.shm_addr, opened.device_id});
+                }
+                mapping.by_device.clear();
+                mapping.shm_name = entry.shm_name;
+                mapping.length = entry.length;
+            }
+            if (!mapping.by_device.contains(src_device)) {
                 std::vector<unsigned char> output_buffer;
                 deserializeBinaryData(entry.shm_name, output_buffer);
                 if (output_buffer.size() == sizeof(cudaIpcMemHandle_t)) {
                     cudaIpcMemHandle_t handle;
                     memcpy(&handle, output_buffer.data(), sizeof(handle));
                     void *shm_addr = nullptr;
+                    ScopedIntraNodeDevice device_guard(src_device);
+                    if (!device_guard.ok()) return ERR_DEVICE_NOT_FOUND;
                     cudaError_t err = cudaIpcOpenMemHandle(
                         &shm_addr, handle, cudaIpcMemLazyEnablePeerAccess);
                     if (err != cudaSuccess) {
@@ -825,15 +925,14 @@ int IntraNodeNvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     OpenedShmEntry shm_entry;
                     shm_entry.shm_addr = shm_addr;
                     shm_entry.length = entry.length;
-                    remap_entries_[std::make_pair(target_id, entry.addr)] =
-                        shm_entry;
+                    shm_entry.device_id = src_device;
+                    mapping.by_device.emplace(src_device, shm_entry);
                 } else {
                     LOG(ERROR) << "Mismatched NVLink data transfer method";
                     return -1;
                 }
             }
-            auto shm_addr =
-                remap_entries_[std::make_pair(target_id, entry.addr)].shm_addr;
+            auto shm_addr = mapping.by_device.at(src_device).shm_addr;
             dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
             return 0;
         }

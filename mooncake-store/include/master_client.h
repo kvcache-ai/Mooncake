@@ -21,6 +21,7 @@
 #include "segment.h"
 #include "types.h"
 #include "rpc_types.h"
+#include "engram_coordinator.h"
 #include "master_metric_manager.h"
 #include "store_rpc_client_io_context.h"
 #include "task_manager.h"
@@ -122,6 +123,9 @@ class MasterClient {
 
     MasterClient(const MasterClient&) = delete;
     MasterClient& operator=(const MasterClient&) = delete;
+
+    tl::expected<EngramControlResponse, ErrorCode> EngramControl(
+        const EngramControlRequest& request);
 
     /**
      * @brief Connects to the master service
@@ -311,7 +315,8 @@ class MasterClient {
      * @return tl::expected<void, ErrorCode> indicating success/failure
      */
     [[nodiscard]] tl::expected<void, ErrorCode> PutRevoke(
-        const std::string& key, ReplicaType replica_type);
+        const std::string& key, ReplicaType replica_type,
+        uint64_t shared_allocation_id = 0);
 
     /**
      * @brief Revokes a put operation for a batch of objects
@@ -320,7 +325,8 @@ class MasterClient {
      */
     [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const std::vector<std::string>& keys,
-        ReplicaType replica_type = ReplicaType::ALL);
+        ReplicaType replica_type = ReplicaType::ALL,
+        const std::vector<uint64_t>& shared_allocation_ids = {});
 
     /**
      * @brief Starts an upsert operation (insert or update)
@@ -377,6 +383,17 @@ class MasterClient {
      * @return tl::expected<long, ErrorCode> number of removed objects or error
      */
     [[nodiscard]] tl::expected<long, ErrorCode> RemoveAll(bool force = false);
+
+    /**
+     * @brief Set the soft-pin TTL of existing objects without transferring
+     * data.
+     * @param keys Object keys in this client's tenant.
+     * @param ttl_ms TTL from now; zero clears the soft pin. Must not exceed the
+     * master's max_kv_soft_pin_ttl. Soft pins remain runtime-only hints.
+     * @return One status per key in input order; the batch is not atomic.
+     */
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchUpdateSoftPin(
+        const std::vector<std::string>& keys, uint64_t ttl_ms);
 
     /**
      * @brief Batch remove objects and all their replicas
@@ -523,6 +540,8 @@ class MasterClient {
         const GetWeightRevisionRequest& request);
     WeightRpcResult<ListWeightRevisionsResponse> ListWeightRevisions(
         const ListWeightRevisionsRequest& request);
+    WeightRpcResult<WeightRevisionMetadata> UpdateWeightPolicy(
+        const UpdateWeightPolicyRequest& request);
     WeightRpcResult<WeightRevisionLease> AcquireWeightRevisionLease(
         const AcquireWeightRevisionLeaseRequest& request);
     WeightRpcResult<WeightRevisionLease> RenewWeightRevisionLease(
@@ -735,6 +754,30 @@ class MasterClient {
     [[nodiscard]] tl::expected<QueryTaskResponse, ErrorCode> QueryTask(
         const UUID& task_id);
 
+    [[nodiscard]] tl::expected<void, ErrorCode> CancelTask(const UUID& task_id);
+    [[nodiscard]] tl::expected<bool, ErrorCode> IsTaskCancellationRequested(
+        const UUID& task_id);
+
+    /**
+     * List task summaries in this client's tenant (request.tenant_id is
+     * replaced). Keep filters fixed while following next_page_token.
+     * Pages reflect current state, not a snapshot across calls; completed
+     * tasks may disappear when task-history retention prunes them.
+     */
+    [[nodiscard]] tl::expected<ListTasksResponse, ErrorCode> ListTasks(
+        TaskListRequest request = {});
+
+    [[nodiscard]] tl::expected<UUID, ErrorCode> CreateDrainJob(
+        const CreateDrainJobRequest& request);
+    [[nodiscard]] tl::expected<UUID, ErrorCode> CreateTimedDrainJob(
+        const CreateDrainJobRequest& request, uint64_t timeout_ms);
+    [[nodiscard]] tl::expected<QueryJobResponse, ErrorCode> QueryDrainJob(
+        const UUID& job_id);
+    [[nodiscard]] tl::expected<ListDrainJobsResponse, ErrorCode> ListDrainJobs(
+        const DrainJobListRequest& request);
+    [[nodiscard]] tl::expected<void, ErrorCode> CancelDrainJob(
+        const UUID& job_id);
+
     /**
      * @brief Fetch tasks assigned to a client
      * @param batch_size Number of tasks to fetch
@@ -751,6 +794,17 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<void, ErrorCode> MarkTaskToComplete(
         const TaskCompleteRequest& task_complete);
+
+    /**
+     * @brief Report a definite shared NVMe KV miss to Master.
+     * @param key Logical object key.
+     * @param expected_allocation_id Allocation ID from the queried replica.
+     * @return Success for invalidated, absent, or superseded shared replicas;
+     *         otherwise an RPC or service error.
+     * @note Only matching metadata is removed; physical data and peers remain.
+     */
+    tl::expected<void, ErrorCode> InvalidateSharedKv(
+        const std::string& key, uint64_t expected_allocation_id);
 
     /**
      * @brief Notify master that a disk replica was evicted locally
@@ -799,7 +853,8 @@ class MasterClient {
    private:
     /**
      * @brief Generic RPC invocation helper for single-result operations
-     * @tparam ServiceMethod Pointer to WrappedMasterService member function
+     * @tparam ServiceMethod Pointer to MasterRpcContract or sibling service
+     * member function
      * @tparam ReturnType The expected return type of the RPC call
      * @tparam Args Parameter types for the RPC call
      * @param args Arguments to pass to the RPC call
@@ -821,7 +876,8 @@ class MasterClient {
 
     /**
      * @brief Generic RPC invocation helper for batch operations
-     * @tparam ServiceMethod Pointer to WrappedMasterService member function
+     * @tparam ServiceMethod Pointer to MasterRpcContract or sibling service
+     * member function
      * @tparam ResultType The expected return type of the RPC call
      * @tparam Args Parameter types for the RPC call
      * @param input_size Size of input batch for error handling
