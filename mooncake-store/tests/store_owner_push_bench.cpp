@@ -69,8 +69,8 @@ int main(int argc, char** argv) {
         master_address = master.master_address();
     }
 
-    auto owner = MakeClient("owner", master_address);
-    auto reader = MakeClient("reader", master_address);
+    auto owner = MakeClient("localhost:17901", master_address);
+    auto reader = MakeClient("localhost:17902", master_address);
 
     void* owner_buf = MapSegment(segment);
     void* reader_buf = MapSegment(segment);
@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
 
     ReplicateConfig config;
     config.replica_num = 1;
-    config.preferred_segments = {"owner"};
+    config.preferred_segments = {"localhost:17901"};
 
     for (size_t size = kKiB; size <= (1ULL << 30); size <<= 1) {
         const std::string key = "owner_push_bench_" + std::to_string(size);
