@@ -102,71 +102,71 @@ struct TreeBufferLayout {
     }
 };
 
-// Deterministic on request parameters and the common plan capacity. The
-// runtime supplies its fixed launch capacity as max_channels. Zero means the
-// request or workspace cannot support a communicating channel.
-[[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr uint32_t
-chooseTreeChannelCount(uint64_t element_count, uint64_t element_bytes,
-                       uint64_t workspace_bytes,
-                       uint32_t max_channels) noexcept {
-    if ((element_bytes != 1 && element_bytes != 2 && element_bytes != 4 &&
-         element_bytes != 8) ||
-        max_channels == 0)
-        return 0;
-
-    uint32_t channels = max_channels;
-    const uint64_t min_elements = kMinTreeBytesPerChannel / element_bytes;
-    while (channels > 1) {
-        const auto buffers = TreeBufferLayout::make(workspace_bytes, channels);
-        if (element_count / channels >= min_elements &&
-            buffers.chunk_bytes >= element_bytes)
-            return channels;
-        channels /= 2;
-    }
-    return TreeBufferLayout::make(workspace_bytes, 1).chunk_bytes >=
-                   element_bytes
-               ? 1
-               : 0;
-}
-
-struct TreeTileBinding {
-    uint64_t element_offset = 0;
-    uint64_t element_count = 0;
+struct TreeChunk {
+    uint64_t offset = 0;
+    uint64_t count = 0;
 };
 
 // Invocation operands are partitioned after a pending plan update is applied.
 // All active channels use tree 0 in the first version. The tree_id boundary
 // allows a later version to assign disjoint channels to the second topology.
-struct TreeChannelBinding {
+struct TreeChannelPartition {
     uint32_t tree_id = kInvalidTreeId;
-    uint64_t element_offset = 0;
-    uint64_t element_count = 0;
+    uint64_t offset = 0;
+    uint64_t count = 0;
 
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE static constexpr TreeChannelBinding
-    make(uint64_t count, uint32_t channel, uint32_t channels) noexcept {
-        if (channels == 0 || channel >= channels) return {};
-        const uint64_t per_channel = count / channels;
-        const uint64_t remainder = count % channels;
+    // Deterministic on request parameters and the common plan capacity. The
+    // runtime supplies its fixed launch capacity as max_channels. Zero means
+    // the request or workspace cannot support a communicating channel.
+    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE static constexpr uint32_t
+    chooseChannelCount(uint64_t element_count, uint64_t element_bytes,
+                       uint64_t workspace_bytes,
+                       uint32_t max_channels) noexcept {
+        if ((element_bytes != 1 && element_bytes != 2 && element_bytes != 4 &&
+             element_bytes != 8) ||
+            max_channels == 0)
+            return 0;
+
+        uint32_t channels = max_channels;
+        const uint64_t min_elements = kMinTreeBytesPerChannel / element_bytes;
+        while (channels > 1) {
+            const auto buffers =
+                TreeBufferLayout::make(workspace_bytes, channels);
+            if (element_count / channels >= min_elements &&
+                buffers.chunk_bytes >= element_bytes)
+                return channels;
+            channels /= 2;
+        }
+        return TreeBufferLayout::make(workspace_bytes, 1).chunk_bytes >=
+                       element_bytes
+                   ? 1
+                   : 0;
+    }
+
+    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE static constexpr TreeChannelPartition
+    make(uint64_t count, uint32_t channel, uint32_t channel_count) noexcept {
+        if (channel_count == 0 || channel >= channel_count) return {};
+        const uint64_t per_channel = count / channel_count;
+        const uint64_t remainder = count % channel_count;
         const uint64_t preceding_extra =
             channel < remainder ? channel : remainder;
         return {0, uint64_t{channel} * per_channel + preceding_extra,
                 per_channel + (channel < remainder ? 1 : 0)};
     }
 
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr uint64_t tileCount(
-        uint64_t tile_elements) const noexcept {
-        if (tree_id == kInvalidTreeId || tile_elements == 0) return 0;
-        return element_count / tile_elements +
-               (element_count % tile_elements != 0 ? 1 : 0);
+    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr uint64_t chunkCount(
+        uint64_t chunk_elements) const noexcept {
+        if (tree_id == kInvalidTreeId || chunk_elements == 0) return 0;
+        return count / chunk_elements + (count % chunk_elements != 0 ? 1 : 0);
     }
 
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr TreeTileBinding tile(
-        uint64_t tile_index, uint64_t tile_elements) const noexcept {
-        if (tile_index >= tileCount(tile_elements)) return {};
-        const uint64_t local_offset = tile_index * tile_elements;
-        const uint64_t remaining = element_count - local_offset;
-        return {element_offset + local_offset,
-                remaining < tile_elements ? remaining : tile_elements};
+    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr TreeChunk chunk(
+        uint64_t chunk_index, uint64_t chunk_elements) const noexcept {
+        if (chunk_index >= chunkCount(chunk_elements)) return {};
+        const uint64_t local_offset = chunk_index * chunk_elements;
+        const uint64_t remaining = count - local_offset;
+        return {offset + local_offset,
+                remaining < chunk_elements ? remaining : chunk_elements};
     }
 };
 
