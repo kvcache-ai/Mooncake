@@ -17,6 +17,8 @@
 namespace mooncake {
 namespace {
 
+constexpr size_t kOversizeLogicalKeyLength = 511;  // Encodes to 1026 bytes.
+
 class MemoryDriver final : public KvcsDriver {
    public:
     explicit MemoryDriver(std::vector<KvcsMountpointStat> stats = {})
@@ -27,6 +29,14 @@ class MemoryDriver final : public KvcsDriver {
     tl::expected<std::vector<KvcsMountpointStat>, ErrorCode>
     GetMountpointStats() override {
         return stats_;
+    }
+    void set_namespace_usage(KvcsNamespaceUsage usage) {
+        namespace_usage_ = usage;
+    }
+    tl::expected<KvcsNamespaceUsage, ErrorCode> GetNamespaceUsage() override {
+        if (!namespace_usage_)
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        return *namespace_usage_;
     }
 
     KvcsIoResults BatchPut(std::span<const KvcsIoRequest> requests) override {
@@ -85,6 +95,19 @@ class MemoryDriver final : public KvcsDriver {
         return results;
     }
 
+    KvcsIoResults BatchQuery(std::span<const ObjectKey> keys) override {
+        KvcsIoResults results;
+        for (const auto& key : keys) {
+            if (values_.contains(key)) {
+                results.emplace_back();
+            } else {
+                results.emplace_back(
+                    tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
+            }
+        }
+        return results;
+    }
+
     size_t put_calls() const { return put_calls_; }
     const std::vector<ObjectKey>& deleted_keys() const { return deleted_keys_; }
 
@@ -93,19 +116,21 @@ class MemoryDriver final : public KvcsDriver {
     std::map<ObjectKey, std::string> values_;
     std::vector<KvcsMountpointStat> stats_;
     std::vector<ObjectKey> deleted_keys_;
+    std::optional<KvcsNamespaceUsage> namespace_usage_;
 };
 
-class ScopedEfcEnvironment {
+class ScopedEnvironment {
    public:
-    ScopedEfcEnvironment() {
-        for (const char* name : {"KVCS_MOUNTPOINTS_JSON"}) {
-            const char* value = std::getenv(name);
-            saved_.emplace_back(
-                name, value ? std::optional<std::string>(value) : std::nullopt);
-            unsetenv(name);
+    ScopedEnvironment(
+        std::initializer_list<std::string> clear,
+        std::initializer_list<std::pair<std::string, std::string>> set = {}) {
+        for (const auto& name : clear) Save(name);
+        for (const auto& [name, value] : set) {
+            Save(name);
+            setenv(name.c_str(), value.c_str(), 1);
         }
     }
-    ~ScopedEfcEnvironment() {
+    ~ScopedEnvironment() {
         for (const auto& [name, value] : saved_) {
             if (value)
                 setenv(name.c_str(), value->c_str(), 1);
@@ -115,15 +140,21 @@ class ScopedEfcEnvironment {
     }
 
    private:
+    void Save(const std::string& name) {
+        const char* value = std::getenv(name.c_str());
+        saved_.emplace_back(
+            name, value ? std::optional<std::string>(value) : std::nullopt);
+    }
+
     std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
 };
-
 KvcsObjectStorageAdapter MakeAdapter() {
     return KvcsObjectStorageAdapter(std::make_unique<MemoryDriver>());
 }
 
 TEST(KvcsCapacityProviderTest, SelectsConfiguredMountpoint) {
     std::vector<KvcsMountpointStat> stats{
+        {.index = 0, .id = "total", .total_bytes = 300, .used_bytes = 75},
         {.index = 1, .id = "other", .total_bytes = 200, .used_bytes = 50},
         {.index = 2, .id = "target-mp", .total_bytes = 100, .used_bytes = 25}};
     KvcsCapacityProvider provider(
@@ -133,6 +164,30 @@ TEST(KvcsCapacityProviderTest, SelectsConfiguredMountpoint) {
     EXPECT_TRUE(capacity->enabled);
     EXPECT_EQ(capacity->used_bytes, 25u);
     EXPECT_EQ(capacity->capacity_bytes, 100u);
+}
+
+TEST(KvcsCapacityProviderTest, ReadsLowLevelPoolCapacityAtIndexZero) {
+    std::vector<KvcsMountpointStat> stats{
+        {.index = 0, .id = "total", .total_bytes = 300, .used_bytes = 75},
+        {.index = 1, .id = "target-mp", .total_bytes = 100, .used_bytes = 25}};
+    KvcsCapacityProvider provider(
+        0, "total", std::make_unique<MemoryDriver>(std::move(stats)));
+    auto capacity = provider.GetCapacity();
+    ASSERT_TRUE(capacity.has_value()) << capacity.error();
+    EXPECT_EQ(capacity->capacity_bytes, 300u);
+    EXPECT_EQ(capacity->used_bytes, 75u);
+}
+
+TEST(KvcsCapacityProviderTest, SelectsMountpointByIndexWithoutId) {
+    std::vector<KvcsMountpointStat> stats{
+        {.index = 0, .id = "total", .total_bytes = 300, .used_bytes = 75},
+        {.index = 2, .id = "target-mp", .total_bytes = 100, .used_bytes = 25}};
+    KvcsCapacityProvider provider(
+        2, "", std::make_unique<MemoryDriver>(std::move(stats)));
+    auto capacity = provider.GetCapacity();
+    ASSERT_TRUE(capacity.has_value()) << capacity.error();
+    EXPECT_EQ(capacity->capacity_bytes, 100u);
+    EXPECT_EQ(capacity->used_bytes, 25u);
 }
 
 TEST(KvcsCapacityProviderTest, RejectsUnknownOrInconsistentCapacity) {
@@ -163,7 +218,8 @@ TEST(KvcsCapacityProviderTest, DeletesLogicalKeyWithSharedEncoding) {
     auto* driver_ptr = driver.get();
     KvcsCapacityProvider provider(1, "target-mp", std::move(driver));
     EXPECT_TRUE(provider.DeleteObject("key"));
-    auto invalid = provider.DeleteObject(std::string(300, 'x'));
+    auto invalid =
+        provider.DeleteObject(std::string(kOversizeLogicalKeyLength, 'x'));
     ASSERT_FALSE(invalid);
     EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
     ASSERT_EQ(driver_ptr->deleted_keys().size(), 1u);
@@ -208,7 +264,8 @@ TEST(KvcsObjectStorageAdapterTest, DeleteKeepsPerKeyErrorsIsolated) {
     iovec put_iov{value.data(), value.size()};
     ASSERT_TRUE(adapter.PutBatch({{"valid", &put_iov, 1}})[0]);
 
-    const std::array<std::string, 2> keys{"valid", std::string(300, 'x')};
+    const std::array<std::string, 2> keys{
+        "valid", std::string(kOversizeLogicalKeyLength, 'x')};
     auto removed = adapter.DeleteBatch(keys);
     ASSERT_EQ(removed.size(), keys.size());
     EXPECT_TRUE(removed[0]);
@@ -240,10 +297,12 @@ TEST(KvcsObjectStorageAdapterTest, PutOverwritesAndKeepsErrorsIsolated) {
     ASSERT_TRUE(adapter.PutBatch({{"key", &first_iov, 1}})[0]);
     std::string replacement = "new";
     iovec replacement_iov{replacement.data(), replacement.size()};
+    // Stored keys are skipped by the existence pre-check, so the provider
+    // never sees the duplicate write and the first value stays.
     ASSERT_TRUE(adapter.PutBatch({{"key", &replacement_iov, 1}})[0]);
-    std::string output(replacement.size(), '\0');
+    std::string output(first.size(), '\0');
     ASSERT_TRUE(adapter.GetBatch({{"key", output.data(), output.size()}})[0]);
-    EXPECT_EQ(output, replacement);
+    EXPECT_EQ(output, first);
 
     std::string second = "two";
     iovec invalid_iov{nullptr, second.size()};
@@ -268,29 +327,36 @@ TEST(KvcsObjectStorageAdapterTest, RejectsInvalidRequests) {
     EXPECT_EQ(result[0].error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST(KvcsObjectStorageAdapterTest, DefaultEfcTargetRejectsMultipleMountpoints) {
-    ScopedEfcEnvironment environment;
+TEST(KvcsObjectStorageAdapterTest, EfcTargetUsesScalarMountpointIndex) {
+    constexpr char variable[] = "MOONCAKE_KVCS_MOUNTPOINT_INDEX";
+    ScopedEnvironment environment{variable};
     auto target = LoadKvcsEfcTarget("");
     ASSERT_TRUE(target);
-    EXPECT_EQ(target->mountpoint_index, 1u);
-    EXPECT_EQ(target->mountpoint_id, "kvcachestore-default");
-    setenv("KVCS_MOUNTPOINTS_JSON",
-           R"({"mountPoints":[{"mountPointID":"one","subpath":"/tenant"}]})",
-           1);
+    EXPECT_EQ(target->mountpoint_index, 0u);
+    EXPECT_TRUE(target->mountpoint_id.empty());
+
+    setenv(variable, "0", 1);
     target = LoadKvcsEfcTarget("");
     ASSERT_TRUE(target);
-    EXPECT_EQ(target->mountpoint_id, "one");
-    setenv("KVCS_MOUNTPOINTS_JSON",
-           R"({"mountPoints":[{"mountPointID":"one"},{"mountPointID":"two"}]})",
-           1);
-    auto multiple = LoadKvcsEfcTarget("");
-    ASSERT_FALSE(multiple);
-    EXPECT_EQ(multiple.error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(target->mountpoint_index, 0u);
+
+    setenv(variable, "2", 1);
+    target = LoadKvcsEfcTarget("");
+    ASSERT_TRUE(target);
+    EXPECT_EQ(target->mountpoint_index, 2u);
+    EXPECT_TRUE(target->mountpoint_id.empty());
+
+    for (const char* value : {"-1", "4294967296", "1,2"}) {
+        setenv(variable, value, 1);
+        auto invalid = LoadKvcsEfcTarget("");
+        ASSERT_FALSE(invalid) << value;
+        EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+    }
 }
 
 #ifdef MOONCAKE_KVCS_TEST_NO_SDK
 TEST(KvcsObjectStorageAdapterTest, MissingSdkIsExplicitlyUnsupported) {
-    ScopedEfcEnvironment environment;
+    ScopedEnvironment environment{"MOONCAKE_KVCS_MOUNTPOINT_INDEX"};
     KvcsObjectStorageAdapter adapter;
     auto result = adapter.Init();
     ASSERT_FALSE(result);
@@ -301,7 +367,7 @@ TEST(KvcsObjectStorageAdapterTest, MissingSdkIsExplicitlyUnsupported) {
 #ifdef MOONCAKE_KVCS_TEST_SDK
 TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {
     if (!std::getenv("MOONCAKE_KVCS_TEST_MOCK")) GTEST_SKIP();
-    auto created = CreateKvcsLowLevelDriver(1);
+    auto created = CreateKvcsLowLevelDriver(0);
     ASSERT_TRUE(created);
     auto& driver = **created;
     ASSERT_TRUE(driver.Init());
@@ -330,4 +396,179 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {
 #endif
 
 }  // namespace
+
+TEST(KvcsCapacityProviderTest, StandardModeUsesNamespaceAccounting) {
+    auto driver = std::make_unique<MemoryDriver>();
+    driver->set_namespace_usage({.capacity_bytes = 4096, .used_bytes = 1024});
+    KvcsCapacityProvider provider(std::move(driver));
+    auto capacity = provider.GetCapacity();
+    ASSERT_TRUE(capacity.has_value()) << capacity.error();
+    EXPECT_TRUE(capacity->enabled);
+    EXPECT_EQ(capacity->used_bytes, 1024u);
+    EXPECT_EQ(capacity->capacity_bytes, 4096u);
+}
+TEST(KvcsCapacityProviderTest, StandardModeRejectsUnknownOrInconsistentUsage) {
+    auto get_capacity = [](KvcsNamespaceUsage usage) {
+        auto driver = std::make_unique<MemoryDriver>();
+        driver->set_namespace_usage(usage);
+        KvcsCapacityProvider provider(std::move(driver));
+        return provider.GetCapacity();
+    };
+    EXPECT_FALSE(
+        get_capacity({.capacity_bytes = 0, .used_bytes = 0}).has_value());
+    EXPECT_FALSE(
+        get_capacity({.capacity_bytes = 100, .used_bytes = 101}).has_value());
+    KvcsCapacityProvider provider(std::make_unique<MemoryDriver>());
+    auto unsupported = provider.GetCapacity();
+    ASSERT_FALSE(unsupported);
+    EXPECT_EQ(unsupported.error(), ErrorCode::NOT_SUPPORTED);
+}
+TEST(KvcsObjectStorageAdapterTest, ReportsAdapterNameByMode) {
+    KvcsObjectStorageAdapter low_level;
+    EXPECT_STREQ(low_level.GetName(), "kvcs-lowlevel");
+    KvcsObjectStorageAdapter standard({}, KvcsAdapterMode::kStandard);
+    EXPECT_STREQ(standard.GetName(), "kvcs-standard");
+}
+TEST(KvcsObjectStorageAdapterTest, StandardModeRequiresControlPlane) {
+    ScopedEnvironment environment{"MOONCAKE_KVCS_REDIS_ENDPOINTS",
+                                  "MOONCAKE_KVCS_NAMESPACE"};
+    KvcsObjectStorageAdapter adapter({}, KvcsAdapterMode::kStandard);
+    auto result = adapter.Init();
+    ASSERT_FALSE(result);
+#ifdef MOONCAKE_KVCS_TEST_NO_SDK
+    EXPECT_EQ(result.error(), ErrorCode::NOT_SUPPORTED);
+#else
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+#endif
+}
+TEST(KvcsObjectStorageAdapterTest, PutDoesNotDeleteBeforeWrite) {
+    auto driver = std::make_unique<MemoryDriver>();
+    auto* driver_ptr = driver.get();
+    KvcsObjectStorageAdapter adapter(std::move(driver));
+    ASSERT_TRUE(adapter.Init());
+
+    std::string value = "value";
+    iovec put_iov{value.data(), value.size()};
+    ASSERT_TRUE(adapter.PutBatch({{"key", &put_iov, 1}})[0]);
+    ASSERT_TRUE(adapter.PutBatch({{"fresh", &put_iov, 1}})[0]);
+    // The old delete-then-write path deleted every key before writing it.
+    // Providers with deferred deletes reject the re-write of the just
+    // tombstoned chunk as a duplicate, so the offload dropped the key; puts
+    // must reach the provider without a preceding delete.
+    EXPECT_TRUE(driver_ptr->deleted_keys().empty());
+}
+TEST(KvcsObjectStorageAdapterTest, DuplicatePutIsSkippedWhenStored) {
+    auto driver = std::make_unique<MemoryDriver>();
+    auto* driver_ptr = driver.get();
+    KvcsObjectStorageAdapter adapter(std::move(driver));
+    ASSERT_TRUE(adapter.Init());
+
+    std::string first = "one";
+    iovec first_iov{first.data(), first.size()};
+    ASSERT_TRUE(adapter.PutBatch({{"key", &first_iov, 1}})[0]);
+    const size_t puts_after_first = driver_ptr->put_calls();
+    std::string replacement = "new";
+    iovec replacement_iov{replacement.data(), replacement.size()};
+    // A stored key is skipped instead of re-written: the provider rejects
+    // duplicate writes, so the pre-check must answer before it does.
+    ASSERT_TRUE(adapter.PutBatch({{"key", &replacement_iov, 1}})[0]);
+    EXPECT_EQ(driver_ptr->put_calls(), puts_after_first);
+    EXPECT_TRUE(driver_ptr->deleted_keys().empty());
+    std::string output(first.size(), '\0');
+    ASSERT_TRUE(adapter.GetBatch({{"key", output.data(), output.size()}})[0]);
+    EXPECT_EQ(output, first);
+
+    std::string second = "two";
+    iovec invalid_iov{nullptr, second.size()};
+    iovec second_iov{second.data(), second.size()};
+    const std::array<ObjectPutRequest, 2> requests{
+        ObjectPutRequest{"second", &invalid_iov, 1},
+        ObjectPutRequest{"second", &second_iov, 1}};
+    auto invalid = adapter.PutBatch(
+        std::vector<ObjectPutRequest>(requests.begin(), requests.end()));
+    ASSERT_FALSE(invalid[0]);
+    EXPECT_EQ(invalid[0].error(), ErrorCode::INVALID_PARAMS);
+    ASSERT_TRUE(invalid[1]);
+}
+#ifdef MOONCAKE_KVCS_TEST_SDK
+TEST(KvcsStandardDriverTest, RequiresControlPlaneEndpoints) {
+    ScopedEnvironment environment{"MOONCAKE_KVCS_REDIS_ENDPOINTS",
+                                  "MOONCAKE_KVCS_NAMESPACE"};
+    auto missing = CreateKvcsStandardDriver();
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error(), ErrorCode::INVALID_PARAMS);
+
+    setenv("MOONCAKE_KVCS_REDIS_ENDPOINTS", "tcp://127.0.0.1:6379", 1);
+    auto created = CreateKvcsStandardDriver();
+    ASSERT_TRUE(created);
+    EXPECT_EQ((**created).MaxKeySize(), kKvcsDefaultMaxKeySize);
+    EXPECT_EQ((**created).MaxValueSize(), 4ULL * 1024 * 1024);
+    // Before Init there is no client, so accounting must stay unavailable
+    // instead of reporting a made-up capacity.
+    auto usage = (**created).GetNamespaceUsage();
+    ASSERT_FALSE(usage);
+    EXPECT_EQ(usage.error(), ErrorCode::INTERNAL_ERROR);
+}
+TEST(KvcsStandardDriverTest, OfficialMockSingleValueRoundTrip) {
+    if (!std::getenv("MOONCAKE_KVCS_TEST_MOCK")) GTEST_SKIP();
+    ScopedEnvironment environment{"MOONCAKE_KVCS_REDIS_ENDPOINTS",
+                                  "MOONCAKE_KVCS_NAMESPACE"};
+    setenv("MOONCAKE_KVCS_REDIS_ENDPOINTS", "tcp://127.0.0.1:6379", 1);
+    setenv("MOONCAKE_KVCS_NAMESPACE", "mooncake-standard-test", 1);
+    auto created = CreateKvcsStandardDriver();
+    ASSERT_TRUE(created);
+    auto& driver = **created;
+    ASSERT_TRUE(driver.Init());
+    // The namespace carries no space limit, so capacity falls back to the
+    // pool listing instead of a namespace quota.
+    auto usage = driver.GetNamespaceUsage();
+    ASSERT_TRUE(usage) << usage.error();
+    EXPECT_GT(usage->capacity_bytes, 0u);
+
+    std::string value = "value";
+    const KvcsIoRequest put{.logical_key = "standard-mock-roundtrip",
+                            .slices = {{value.data(), value.size()}},
+                            .size = value.size()};
+    ASSERT_TRUE(driver.BatchPut({&put, 1})[0]);
+
+    std::string output(value.size(), '\0');
+    const KvcsIoRequest get{.logical_key = put.logical_key,
+                            .slices = {{output.data(), output.size()}},
+                            .size = output.size()};
+    ASSERT_TRUE(driver.BatchGet({&get, 1})[0]);
+    EXPECT_EQ(output, value);
+
+    const std::array<ObjectKey, 1> stored_key{put.logical_key};
+    auto stored = driver.BatchQuery(stored_key);
+    ASSERT_EQ(stored.size(), 1u);
+    ASSERT_TRUE(stored[0]) << stored[0].error();
+
+    const std::array<ObjectKey, 1> absent_key{"standard-mock-absent"};
+    auto absent = driver.BatchQuery(absent_key);
+    ASSERT_EQ(absent.size(), 1u);
+    ASSERT_FALSE(absent[0]);
+    EXPECT_EQ(absent[0].error(), ErrorCode::OBJECT_NOT_FOUND);
+
+    std::string short_buffer(value.size() - 1, '\0');
+    const KvcsIoRequest short_get{
+        .logical_key = put.logical_key,
+        .slices = {{short_buffer.data(), short_buffer.size()}},
+        .size = short_buffer.size()};
+    auto short_result = driver.BatchGet({&short_get, 1});
+    ASSERT_FALSE(short_result[0]);
+    EXPECT_EQ(short_result[0].error(), ErrorCode::FILE_READ_FAIL);
+
+    const std::array<ObjectKey, 1> keys{put.logical_key};
+    ASSERT_TRUE(driver.BatchDelete(keys)[0]);
+    // Deleting a missing key stays idempotent, both for a key this call already
+    // removed and for one that never existed.
+    ASSERT_TRUE(driver.BatchDelete(keys)[0]);
+    const std::array<ObjectKey, 1> never_written{"never-written"};
+    ASSERT_TRUE(driver.BatchDelete(never_written)[0]);
+    auto after_delete = driver.BatchGet({&get, 1});
+    ASSERT_FALSE(after_delete[0]);
+    EXPECT_EQ(after_delete[0].error(), ErrorCode::OBJECT_NOT_FOUND);
+}
+#endif
+
 }  // namespace mooncake

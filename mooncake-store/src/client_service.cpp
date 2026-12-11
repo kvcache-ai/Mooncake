@@ -5,7 +5,11 @@
 
 #include "ascii_string.h"
 #include "allocator.h"
+#include "environ.h"
+#include "environment_variables.h"
 #include "segment.h"
+#include "tenant_id.h"
+#include "storage/distributed/kvcs/kvcs_capi_driver.h"
 #include "nof/nof_runtime.h"
 
 #include <csignal>
@@ -581,7 +585,8 @@ Client::~Client() {
 
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
     ReplicateConfig client_cfg = config;
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
+        kvcs_sync_write_) {
         // KVCS is represented by one Mooncake DFS descriptor. The adapter
         // independently handles target placement and provider replicas, so a
         // Mooncake replica count greater than one must not create a policy the
@@ -1822,7 +1827,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             }
             const auto& desc = replica.get_dfs_descriptor();
             dfs_read_requests.push_back(
-                DfsReadRequest{key, desc, slices_it->second});
+                DfsReadRequest{StorageKey(key), desc, slices_it->second});
             dfs_read_indices.push_back(i);
             dfs_read_replicas.push_back(replica);
             continue;
@@ -3067,6 +3072,10 @@ void Client::WaitForTransfers(std::vector<PutOperation>& ops) {
     }
 }
 
+std::string Client::StorageKey(const std::string& key) const {
+    return TenantId(master_client_.tenant_id()).MakeScopedKey(key);
+}
+
 std::vector<ErrorCode> Client::WriteDfsReplicas(
     const std::vector<std::string>& keys,
     const std::vector<const std::vector<Slice>*>& slice_lists,
@@ -3161,8 +3170,8 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
             continue;
         }
 
-        requests.push_back(
-            DfsWriteRequest{keys[i], descriptors[i], std::move(host_slices)});
+        requests.push_back(DfsWriteRequest{StorageKey(keys[i]), descriptors[i],
+                                           std::move(host_slices)});
         request_indices.push_back(i);
         request_bytes.push_back(key_bytes);
     }
@@ -3898,8 +3907,18 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
 
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
         !removed_keys.empty()) {
+        // The provider stores every object under the tenant-scoped storage
+        // key the writer/offload used. Deleting the user key alone misses the
+        // object, and the provider reports a missing key as success, so the
+        // bytes would stay on the pool while the remove reports OK.
+        const TenantId storage_tenant(master_client_.tenant_id());
+        std::vector<std::string> storage_keys;
+        storage_keys.reserve(removed_keys.size());
+        for (const auto& key : removed_keys) {
+            storage_keys.emplace_back(storage_tenant.MakeScopedKey(key));
+        }
         const auto deleted =
-            dfs_storage_backend_->BatchDeleteObjects(removed_keys);
+            dfs_storage_backend_->BatchDeleteObjects(storage_keys);
         if (deleted.size() != removed_keys.size()) {
             for (size_t index : removed_indices) {
                 results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
@@ -4447,6 +4466,9 @@ tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
 void Client::SetDfsStorageBackend(
     std::shared_ptr<DistributedStorageBackend> backend) {
     dfs_storage_backend_ = std::move(backend);
+    using Variables = KvcsEnvironmentVariables;
+    kvcs_sync_write_ =
+        Environ::ReadOr(Variables::MOONCAKE_KVCS_SYNC_WRITE, kvcs_sync_write_);
     EnsureStorageControlPlaneStarted();
 }
 
@@ -5258,7 +5280,8 @@ ErrorCode Client::ReadDfsReplica(const std::string& key,
 
     auto* dfs_metric = GetDfsMetricPtr();
     const auto& desc = replica_descriptor.get_dfs_descriptor();
-    std::vector<DfsReadRequest> requests{DfsReadRequest{key, desc, slices}};
+    std::vector<DfsReadRequest> requests{
+        DfsReadRequest{StorageKey(key), desc, slices}};
     const auto read_start = std::chrono::steady_clock::now();
     auto results = dfs_storage_backend_->BatchRead(requests);
     const auto read_latency_us = elapsed_us_since(read_start);
@@ -5369,7 +5392,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchReadFileReplicaRanges(
             }
             continue;
         }
-        dfs_requests.push_back(DfsReadRequest{keys[i],
+        dfs_requests.push_back(DfsReadRequest{StorageKey(keys[i]),
                                               replicas[i].get_dfs_descriptor(),
                                               {windows[i]},
                                               value_offsets[i],

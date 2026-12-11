@@ -56,6 +56,7 @@
 #include "kv_event/kv_event_config.h"
 #include "ha_metric_manager.h"
 #include "metadata_store.h"
+#include "metadata/dfs_eviction_index.h"
 #include "eviction/evictor.h"
 #include "eviction/offloading_reclaimer.h"
 #include "eviction/report_observers.h"
@@ -424,12 +425,18 @@ struct MasterService::KvcsDfsEviction {
             metadata::Namespace& ns, const route::WriteGuard& hold,
             const eviction::Plan& plan,
             const eviction::Report& report) override {
+            // The route keys a namespace's objects by their local key; the
+            // provider stores them under the tenant-scoped storage key the
+            // writer used. Deleting the local key alone would miss the object
+            // and still report success (missing keys delete idempotently).
+            const auto storage_key = ns.id().MakeScopedKey(hold.key());
             auto deleted =
-                service_.dfs_kvcs_capacity_provider_->DeleteObject(hold.key());
+                service_.dfs_kvcs_capacity_provider_->DeleteObject(storage_key);
             if (deleted) return metadata_.Apply(ns, hold, plan, report);
             ++failures_;
-            LOG(ERROR) << "KVCS DFS watermark provider delete failed, key="
-                       << hold.key() << ", error=" << toString(deleted.error());
+            LOG(ERROR) << "KVCS DFS watermark provider delete failed, tenant="
+                       << ns.id().value() << ", key=" << hold.key()
+                       << ", error=" << toString(deleted.error());
             return tl::make_unexpected(deleted.error());
         }
 
@@ -871,14 +878,23 @@ void MasterService::InitDfsAllocatorFromEnvironment(
 
     if (dfs_config.UsesKvcs()) {
         use_kvcs_ = true;
-        auto target = LoadKvcsEfcTarget(dfs_config.object_storage_config_path);
-        if (!target) {
-            LOG(ERROR) << "Failed to load KVCS target capacity source";
-            enable_dfs_ = false;
-            use_kvcs_ = false;
-            return;
+        tl::expected<std::unique_ptr<KvcsCapacityProvider>, ErrorCode>
+            provider = tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        if (dfs_config.UsesKvcsStandard()) {
+            // Standard mode has no local mountpoint; capacity is accounted per
+            // provider namespace.
+            provider = CreateKvcsStandardCapacityProvider();
+        } else {
+            auto target =
+                LoadKvcsEfcTarget(dfs_config.object_storage_config_path);
+            if (!target) {
+                LOG(ERROR) << "Failed to load KVCS target capacity source";
+                enable_dfs_ = false;
+                use_kvcs_ = false;
+                return;
+            }
+            provider = CreateKvcsCapacityProvider(*target);
         }
-        auto provider = CreateKvcsCapacityProvider(*target);
         if (!provider) {
             if (provider.error() == ErrorCode::NOT_SUPPORTED) {
                 LOG(WARNING) << "KVCS SDK is unavailable; capacity refresh "
@@ -4761,6 +4777,16 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                 dfs_allocator_->UpdateAccess(key, desc);
             }
         }
+    } else {
+        // KVCS mode: refresh the DFS eviction index rank so the object
+        // stays hot while it is being read.
+        for (const auto& replica : replica_list) {
+            if (replica.is_dfs_replica()) {
+                dfs_eviction_index_.Touch(key,
+                                          std::chrono::system_clock::now());
+                break;
+            }
+        }
     }
 
     if (replica_list.empty()) {
@@ -5566,16 +5592,22 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         [&is_target_replica](const Replica& replica) {
             return replica.is_processing() && is_target_replica(replica);
         },
-        [this, &key, &metadata, &completed_pending_replica](Replica& replica) {
+        [this, object_tenant = object_id.tenant_id, &key, &metadata,
+         &completed_pending_replica](Replica& replica) {
             if (replica.is_processing() &&
                 metadata.PendingSoftPinOwnsReplica(replica.id())) {
                 completed_pending_replica = true;
             }
             metadata.CommitSessionTag(replica.id());
             replica.mark_complete();
-            if (replica.is_dfs_replica() && dfs_allocator_) {
-                const auto& desc = replica.get_dfs_descriptor();
-                dfs_allocator_->UpdateAccess(key, desc);
+            if (replica.is_dfs_replica() || replica.is_local_disk_replica()) {
+                if (dfs_allocator_ && replica.is_dfs_replica()) {
+                    const auto& desc = replica.get_dfs_descriptor();
+                    dfs_allocator_->UpdateAccess(key, desc);
+                }
+                // A DFS replica that completed at PutEnd (sync write path)
+                // also enters the KVCS DFS eviction index.
+                dfs_eviction_index_.File(key, std::chrono::system_clock::now());
             }
         });
 
@@ -5754,6 +5786,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         replicas.emplace_back(std::move(replica));
         metadata.AddReplicas(std::move(replicas));
         SyncCacheTotalAccounting(metadata);
+        dfs_eviction_index_.File(key, std::chrono::system_clock::now());
         SyncKvObjectState(key, metadata, object_id.tenant_id,
                           previous_kv_media);
         return true;
@@ -5776,6 +5809,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
                     .get_local_disk_descriptor()
                     .object_size;
         });
+    dfs_eviction_index_.File(key, std::chrono::system_clock::now());
     return false;
 }
 
@@ -7408,6 +7442,7 @@ auto MasterService::RemoveObject(const std::string& key,
     if (enable_ha_ && enable_oplog_) {
         return MarkRemovedAndPersist(object_id.tenant_id, key, metadata);
     }
+    dfs_eviction_index_.Unfile(key);
     accessor.Erase();
     return {};
 }
@@ -7571,28 +7606,28 @@ long MasterService::RemoveAll(bool force) {
     std::unordered_set<std::string> tenants_with_remaining_objects;
 
     // Remove per object so managed weights and concurrent imports survive.
-    VisitNamespaces([&](const TenantId& tenant_id,
-                        metadata::Namespace& /*ns*/) {
-        const RemoveResult result =
-            RemoveTenantObjects(tenant_id, force, now, nullptr);
-        removed_count += result.removed_count;
-        total_freed_size += result.freed_bytes;
-        // Record the tenant only once the walk actually reached an object. A
-        // tenant row can outlive its objects, and recording it unconditionally
-        // made every empty-but-present tenant look like a fresh wipe and emit
-        // a spurious `cleared`. Under HA+oplog the erase is deferred to the
-        // durable callback, so only a skipped object means the tenant is not
-        // empty.
-        if (track_cleared_tenants && result.saw_object) {
-            tenants_seen.insert(tenant_id.value());
-            if (result.skipped_object) {
-                tenants_with_remaining_objects.insert(tenant_id.value());
+    VisitNamespaces(
+        [&](const TenantId& tenant_id, metadata::Namespace& /*ns*/) {
+            const RemoveResult result =
+                RemoveTenantObjects(tenant_id, force, now, nullptr);
+            removed_count += result.removed_count;
+            total_freed_size += result.freed_bytes;
+            // Record the tenant only once the walk actually reached an object.
+            // A tenant row can outlive its objects, and recording it
+            // unconditionally made every empty-but-present tenant look like a
+            // fresh wipe and emit a spurious `cleared`. Under HA+oplog the
+            // erase is deferred to the durable callback, so only a skipped
+            // object means the tenant is not empty.
+            if (track_cleared_tenants && result.saw_object) {
+                tenants_seen.insert(tenant_id.value());
+                if (result.skipped_object) {
+                    tenants_with_remaining_objects.insert(tenant_id.value());
+                }
             }
-        }
-        if (kv_remove_all_tenant_hook_) {
-            kv_remove_all_tenant_hook_(tenant_id);
-        }
-    });
+            if (kv_remove_all_tenant_hook_) {
+                kv_remove_all_tenant_hook_(tenant_id);
+            }
+        });
 
     // tenants_seen holds only tenants that actually held an object, so this
     // difference is "held objects and lost all of them" — a real wipe. Both
@@ -8016,32 +8051,105 @@ void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
         static_cast<uint64_t>(static_cast<long double>(usage.capacity_bytes) *
                               dfs_kvcs_eviction_low_watermark_);
     const uint64_t target_bytes = usage.used_bytes - low_bytes;
-    eviction::Report report;
-    {
+
+    // Scan the DfsEvictionIndex, not the LeaseEvictionIndex. Objects whose
+    // memory replicas were reclaimed after the offload completed stay filed
+    // here; the lease check in the generic Evictor would skip them or never
+    // see them at all.
+    constexpr size_t kBatchSize = 64;
+    size_t evicted_objects = 0;
+    uint64_t released_bytes = 0;
+    size_t failed = 0;
+    uint64_t released = 0;
+    LOG(INFO) << "action=kvcs_dfs_eviction_index"
+              << ", filed=" << dfs_eviction_index_.Size();
+    while (released < target_bytes) {
+        const auto candidates = dfs_eviction_index_.Coldest(kBatchSize);
+        if (candidates.empty()) break;
+
+        size_t progressed = 0;
+        eviction::Report batch_report;
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        report = kvcs_dfs_eviction_->evictor.Run(
-            TenantId::Default(),
-            eviction::ByteGoal{.target_bytes = target_bytes});
+
+        for (const auto& candidate : candidates) {
+            if (released >= target_bytes) break;
+            // KVCS currently requires single_tenant, so every filed key
+            // lives in the default namespace.
+            metadata::Namespace* ns = namespaces_.Lookup(TenantId::Default());
+            if (ns == nullptr) {
+                // No objects remain for this tenant; unfile the stale entry.
+                dfs_eviction_index_.Unfile(candidate.key);
+                continue;
+            }
+            auto hold = ns->objects.Write(candidate.key);
+            if (!hold) continue;
+            if (!hold->has_object()) {
+                // The object is gone; unfile the stale entry. The index
+                // mutex is a leaf lock, safe under both guards held here.
+                dfs_eviction_index_.Unfile(candidate.key);
+                continue;
+            }
+            ObjectMetadata& metadata = hold->metadata();
+            if (metadata.IsHardPinned()) continue;
+            // The KVCS offload creates LOCAL_DISK replicas (async path);
+            // a direct dfs_replica_num write creates DFS replicas (sync
+            // path). Both live on the KVCS pool and both are evictable.
+            if (!metadata.HasReplica([](const Replica& replica) {
+                    return (replica.is_dfs_replica() ||
+                            replica.is_local_disk_replica()) &&
+                           replica.is_completed();
+                })) {
+                // No KVCS-backed replica anymore; unfile the stale entry.
+                dfs_eviction_index_.Unfile(candidate.key);
+                continue;
+            }
+
+            eviction::Plan plan;
+            for (const Replica& replica : metadata.GetAllReplicas()) {
+                if ((replica.is_dfs_replica() ||
+                     replica.is_local_disk_replica()) &&
+                    replica.is_completed()) {
+                    plan.release.push_back(replica.id());
+                }
+            }
+            if (plan.release.empty()) continue;
+
+            auto effect = kvcs_dfs_eviction_->reclaimer.Apply(*ns, *hold, plan,
+                                                              batch_report);
+            if (effect) {
+                // Unfile while the write lock is still held: after
+                // hold.reset() a concurrent offload could re-file the
+                // same key, and Unfile would drop that fresh entry.
+                dfs_eviction_index_.Unfile(candidate.key);
+                hold.reset();
+                ++evicted_objects;
+                released += effect->released_bytes;
+                released_bytes += effect->released_bytes;
+                ++progressed;
+            } else {
+                hold.reset();
+                ++failed;
+            }
+        }
+        if (progressed == 0) break;
     }
 
-    const size_t failed = kvcs_dfs_eviction_->reclaimer.TakeFailures();
-
+    // The reclaimer counts provider-delete failures internally.
+    failed += kvcs_dfs_eviction_->reclaimer.TakeFailures();
     auto& metrics = MasterMetricManager::instance();
-    if (report.MadeProgress()) {
+    if (evicted_objects > 0) {
         metrics.inc_eviction_success(
-            static_cast<int64_t>(report.evicted_objects),
+            static_cast<int64_t>(evicted_objects),
             static_cast<int64_t>(std::min<uint64_t>(
-                report.released_bytes,
+                released_bytes,
                 static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))));
-    } else if (report.filed > 0) {
-        metrics.inc_eviction_fail();
     }
     LOG(INFO) << "action=kvcs_dfs_watermark_eviction"
               << ", used_bytes=" << usage.used_bytes
               << ", capacity_bytes=" << usage.capacity_bytes
               << ", target_bytes=" << target_bytes
-              << ", evicted_objects=" << report.evicted_objects
-              << ", released_bytes=" << report.released_bytes
+              << ", evicted_objects=" << evicted_objects
+              << ", released_bytes=" << released_bytes
               << ", provider_delete_failures=" << failed;
 }
 
@@ -8520,6 +8628,9 @@ auto MasterService::NotifyOffloadSuccess(
                         replicas.emplace_back(std::move(replica));
                         obj_metadata.AddReplicas(std::move(replicas));
                         SyncCacheTotalAccounting(obj_metadata);
+                        dfs_eviction_index_.File(
+                            request_object_id.user_key,
+                            std::chrono::system_clock::now());
                         MasterMetricManager::instance().inc_offload_completed(
                             UuidToString(client_id));
                         added_new_local_disk_replica = true;
@@ -8545,6 +8656,9 @@ auto MasterService::NotifyOffloadSuccess(
                                         .get_local_disk_descriptor()
                                         .object_size;
                             });
+                        dfs_eviction_index_.File(
+                            request_object_id.user_key,
+                            std::chrono::system_clock::now());
                     }
                     handled_existing_object = true;
                     SyncKvObjectState(request_object_id.user_key, obj_metadata,

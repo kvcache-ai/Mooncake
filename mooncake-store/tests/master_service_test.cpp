@@ -193,7 +193,8 @@ TEST_F(MasterServiceTest,
     ASSERT_EQ(remaining->replicas.size(), 1u);
     EXPECT_TRUE(remaining->replicas.front().is_memory_replica());
     ASSERT_EQ(driver_state->deleted_keys.size(), 2u);
-    EXPECT_EQ(driver_state->deleted_keys.back(), EncodeKvcsKey(key));
+    EXPECT_EQ(driver_state->deleted_keys.back(),
+              EncodeKvcsKey(TenantId::Default().MakeScopedKey(key)));
 
     const auto usage = service.GetStorageUsageSnapshot().dfs;
     EXPECT_TRUE(usage.enabled);
