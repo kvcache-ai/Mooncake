@@ -19,13 +19,6 @@ if(USE_ASCEND OR USE_ASCEND_DIRECT)
   )
 endif()
 
-if(USE_XPU)
-  # Native / direct-link SYCL: keep -fsycl on tent_interface so targets linking
-  # tent_shared (which links tent_runtime PRIVATE) still compile and link SYCL.
-  target_compile_options(tent_interface INTERFACE -fsycl)
-  target_link_options(tent_interface INTERFACE -fsycl)
-endif()
-
 if(TARGET asio_shared)
   target_link_libraries(tent_interface INTERFACE asio_shared)
 endif()
@@ -278,6 +271,14 @@ target_link_libraries(tent_shared PRIVATE "-Wl,--end-group"
 target_compile_definitions(
   tent_interface INTERFACE TENT_METRICS_ENABLED=$<BOOL:${TENT_METRICS_ENABLED}>)
 set_target_properties(tent_shared PROPERTIES INSTALL_RPATH "$ORIGIN")
+if(USE_XPU)
+  # Propagate SYCL flags from platform_xpu (linked PRIVATE into tent_shared) to
+  # C++ consumers without leaking -fsycl into C targets (tent_c_status_test) or
+  # tent_metrics.
+  target_compile_options(tent_shared
+                         INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-fsycl>)
+  target_link_options(tent_shared INTERFACE -fsycl)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(tent_shared PRIVATE
                       "LINKER:--exclude-libs,libtent_xport_ascend_direct.a")
