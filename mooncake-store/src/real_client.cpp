@@ -523,7 +523,7 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
                                    StoreHcaAffinityEnabled()),
         qr.lease_timeout,
         include_object_checksum ? qr.object_checksum : std::nullopt,
-        qr.resolved_tenant_id);
+        qr.resolved_tenant_id, qr.hot_cache_token);
 }
 
 bool IsLocalDiskMasterLeaseExpired(const QueryResult &query_result,
@@ -3163,6 +3163,14 @@ tl::expected<long, ErrorCode> RealClient::removeByRegex_internal(
 
 long RealClient::removeByRegex(const std::string &str, bool force) {
     return to_py_ret(removeByRegex_internal(str, force));
+}
+
+long RealClient::removeByPrefixes(const std::vector<std::string> &prefixes,
+                                  bool force) {
+    if (!client_) {
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
+    return to_py_ret(client_->RemoveByPrefixes(prefixes, force));
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::removeAll_internal(bool force) {

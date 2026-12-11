@@ -3189,6 +3189,28 @@ NB_MODULE(_store, m) {
             "regular expression. If force=True, skip lease and replication "
             "task checks.")
         .def(
+            "remove_by_prefixes",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &prefixes, bool force) {
+                if (!self.is_client_initialized()) {
+                    return static_cast<long>(
+                        to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
+                auto client = self.real_client_;
+                if (!client) {
+                    return static_cast<long>(
+                        to_py_ret(ErrorCode::NOT_SUPPORTED));
+                }
+                py::gil_scoped_release release;
+                return client->removeByPrefixes(prefixes, force);
+            },
+            py::arg("prefixes"), py::arg("force") = false,
+            "Remove objects matching any literal prefix in one scan. Empty "
+            "lists remove nothing. Empty prefixes, more than 4096 prefixes, "
+            "or more than 1 MiB of prefix bytes are invalid. Returns the "
+            "removed object count or a negative error code. On failure some "
+            "matches may already have been removed. Direct clients only.")
+        .def(
             "remove_all",
             [](MooncakeStorePyWrapper &self, bool force) {
                 py::gil_scoped_release release;

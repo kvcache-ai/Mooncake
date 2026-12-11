@@ -1,3 +1,4 @@
+#include "common/prefix_matcher.h"
 #include "master_service.h"
 #include "config/replica_selection_config.h"
 
@@ -8297,7 +8298,12 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
             metadata.TotalLength() *
             metadata.CountReplicas(&Replica::fn_is_memory_replica);
         if (enable_ha_ && enable_oplog_) {
-            if (!MarkRemovedAndPersist(tenant_id, candidate.key, metadata)) {
+            auto persisted =
+                MarkRemovedAndPersist(tenant_id, candidate.key, metadata);
+            if (!persisted) {
+                if (result.first_persist_error == ErrorCode::OK) {
+                    result.first_persist_error = persisted.error();
+                }
                 result.skipped_object = true;
                 continue;
             }
@@ -8308,6 +8314,26 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
         result.removed_count++;
     }
     return result;
+}
+
+auto MasterService::RemoveByPrefixes(const std::vector<std::string>& prefixes,
+                                     const TenantId& tenant_id, bool force)
+    -> tl::expected<long, ErrorCode> {
+    assert(tenant_id.IsValid());
+    if (prefixes.empty()) return 0L;
+    const auto matcher = PrefixMatcher::Create(prefixes);
+    if (!matcher) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    const auto result = RemoveTenantObjects(
+        ResolveRequestTenantId(tenant_id), force,
+        std::chrono::system_clock::now(),
+        [&matcher](const std::string& key) { return matcher->Matches(key); });
+    if (result.first_persist_error != ErrorCode::OK) {
+        return tl::make_unexpected(result.first_persist_error);
+    }
+    VLOG(1) << "action=remove_by_prefixes, prefix_count=" << prefixes.size()
+            << ", removed_count=" << result.removed_count;
+    return result.removed_count;
 }
 
 auto MasterService::RemoveByRegex(const std::string& regex_pattern,
@@ -8333,6 +8359,8 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
 
     VLOG(1) << "action=remove_by_regex, pattern=" << regex_pattern
             << ", removed_count=" << result.removed_count;
+    // Preserve the regex API's partial-success count for existing callers.
+    // RemoveByPrefixes exposes the first OpLog error so its callers can retry.
     return result.removed_count;
 }
 
