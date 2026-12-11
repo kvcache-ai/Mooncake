@@ -53,9 +53,9 @@ struct OffloadingTask {
     // RAII pin on the source MEMORY replica; auto-unpins when erased.
     ReplicaPin source_pin{};
     std::optional<uint64_t> weight_operation_id;
-    // A copy LocalSsdManager tracks in flight (async offload-on-evict): the
-    // id it was queued with (OffloadTaskItem::token); a report with another
-    // one is not this copy's. 0 for an untracked copy.
+    // A copy LocalSsdTaskDispatcher tracks in flight (async
+    // offload-on-evict): the id it was queued with (OffloadTaskItem::token); a
+    // report with another one is not this copy's. 0 for an untracked copy.
     uint64_t token{0};
 };
 

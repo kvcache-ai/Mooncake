@@ -76,12 +76,13 @@ class MasterServiceTestPeer {
     using AsyncEvictionTick = MasterService::AsyncEvictionTick;
     bool OffloadAsync() const { return service_.offload_async_; }
     size_t OffloadOwnerRoom() const { return service_.offload_owner_room(); }
-    // Eviction's copies in flight (pending or taken), as LocalSsdManager
-    // counts them.
+    // Eviction's copies in flight (pending or taken), as
+    // LocalSsdTaskDispatcher counts them.
     class OffloadsInFlightView {
        public:
-        explicit OffloadsInFlightView(const mooncake::LocalSsdManager& manager)
-            : manager_(manager) {}
+        explicit OffloadsInFlightView(
+            const mooncake::LocalSsdTaskDispatcher& task_dispatcher)
+            : task_dispatcher_(task_dispatcher) {}
         uint64_t objects() const { return Sum(nullptr, nullptr, false); }
         uint64_t objects(const UUID& owner) const {
             return Sum(&owner, nullptr, false);
@@ -94,7 +95,7 @@ class MasterServiceTestPeer {
         // copying them.
         size_t detached_sources() const {
             size_t count = 0;
-            for (const auto& owner : manager_.GetOffloadStates()) {
+            for (const auto& owner : task_dispatcher_.GetOffloadStates()) {
                 count += owner.detached_sources;
             }
             return count;
@@ -104,17 +105,18 @@ class MasterServiceTestPeer {
         uint64_t Sum(const UUID* owner, const TenantId* tenant_id,
                      bool bytes) const {
             uint64_t sum = 0;
-            for (const auto& state : manager_.GetOffloadStates(tenant_id)) {
+            for (const auto& state :
+                 task_dispatcher_.GetOffloadStates(tenant_id)) {
                 if (owner == nullptr || state.client_id == *owner) {
                     sum += bytes ? state.bytes() : state.objects();
                 }
             }
             return sum;
         }
-        const mooncake::LocalSsdManager& manager_;
+        const mooncake::LocalSsdTaskDispatcher& task_dispatcher_;
     };
     OffloadsInFlightView OffloadsInFlight() const {
-        return OffloadsInFlightView(service_.local_ssd_manager_);
+        return OffloadsInFlightView(service_.local_ssd_task_dispatcher_);
     }
     // Sets the offload_evict gauges (pending, stalled bytes) now.
     void PublishOffloadGaugesForTesting() {
@@ -368,6 +370,15 @@ class MasterServiceTestPeer {
     }
     static const auto& LocalSsdManager(const MasterService& service) {
         return service.local_ssd_manager_;
+    }
+    static auto& LocalSsdTaskDispatcher(MasterService& service) {
+        return service.local_ssd_task_dispatcher_;
+    }
+    static const auto& LocalSsdTaskDispatcher(const MasterService& service) {
+        return service.local_ssd_task_dispatcher_;
+    }
+    static const auto& LocalSsdMountLock(const MasterService& service) {
+        return service.local_ssd_mount_lock_;
     }
 
     // One namespace per tenant id written to, owning that tenant's object

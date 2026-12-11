@@ -46,6 +46,8 @@
 #include "segment/pool_read_access.h"
 #include "segment/pool_write_access.h"
 #include "local_ssd/manager.h"
+#include "local_ssd/mount_lock.h"
+#include "local_ssd/task_dispatcher.h"
 #include "tenant/quota_policy.h"
 #include "types.h"
 #include "weight_store_manager.h"
@@ -99,10 +101,12 @@ class PrefetchTaskMasterTest;
  * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
  *    the tenant quota policy's policy lock)
  * 3. master_state_mutex_
- * 4. one key of a namespace (see metadata::Namespace)
- * 5. the tenant quota policy's recompute lock
- * 6. the quota table's shard locks or SegmentPool::pool_mutex_
- * 7. soft_pin_deadline_index_ mutex
+ * 4. local_ssd_mount_lock_ (per-client shared/exclusive mount lock)
+ * 5. one key of a namespace (see metadata::Namespace)
+ * 6. the tenant quota policy's recompute lock
+ * 7. the quota table's shard locks or SegmentPool::pool_mutex_ (and leaf
+ *    Tier 5 locks such as LocalSsdManager / LocalSsdTaskDispatcher)
+ * 8. soft_pin_deadline_index_ mutex
  *
  * Strict tenant admission and policy mutation paths that need both the
  * quota policy lock and master_state_mutex_ must acquire the policy lock
@@ -113,6 +117,9 @@ class PrefetchTaskMasterTest;
  * Under SSD_FREE_RATIO_FIRST placement, SsdFreeRatioRanker::Score may read
  * LocalSsdManager while holding SegmentPool::pool_mutex_ (shared);
  * LocalSsdManager never acquires SegmentPool::pool_mutex_.
+ * LocalSsdMountLock must always be acquired before KeySlot and
+ * released before sweeping namespaces or running Tier 5 stats mutations in
+ * LocalSsdManager / LocalSsdTaskDispatcher.
  */
 
 class MasterService {
@@ -1671,15 +1678,16 @@ class MasterService {
     // Async, under the key's lock, as the object (or the replica the copy
     // reads) goes: cancels a copy still queued, or, when a store already
     // took it, hands its source replica to the copies in flight
-    // (LocalSsdManager::DetachOffloadSource), so its memory is not reused
-    // while a store reads it. Either way the task goes.
+    // (LocalSsdTaskDispatcher::DetachOffloadSource), so its memory is not
+    // reused while a store reads it. Either way the task goes.
     void DetachOrCancelOffload(ObjectMetadata& metadata,
                                route::ObjectState& state,
                                const ObjectIdentity& object_id);
     // Under master_state_mutex_: the tracked offloads in `ended` ended
     // without a report (their client went, or they expired); each takes its
     // client off its task, and the task goes with its last one.
-    void EndOffloads(const std::vector<LocalSsdManager::EndedOffload>& ended);
+    void EndOffloads(
+        const std::vector<LocalSsdTaskDispatcher::EndedOffload>& ended);
     // Async, under master_state_mutex_: ends the tracked offloads no report
     // ended by their deadline (EndOffloads). Returns how many.
     size_t EndExpiredOffloads(std::chrono::system_clock::time_point now);
@@ -2259,10 +2267,9 @@ class MasterService {
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
     SegmentPool segment_pool_;
+    LocalSsdMountLock local_ssd_mount_lock_;
     LocalSsdManager local_ssd_manager_;
-    // Protected by master_state_mutex_; never restored across incarnations.
-    std::unordered_map<UUID, std::string, boost::hash<UUID>>
-        cold_write_endpoints_;
+    LocalSsdTaskDispatcher local_ssd_task_dispatcher_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
 

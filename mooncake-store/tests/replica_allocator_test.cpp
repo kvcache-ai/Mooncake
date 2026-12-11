@@ -248,8 +248,8 @@ TEST(ReplicaAllocatorTest, SsdPolicyUsesSegmentNameOwner) {
               std::make_shared<ClientLivenessRecord>(low, now));
     state.Add("high", "high", 0, false, {}, {},
               std::make_shared<ClientLivenessRecord>(high, now));
-    ASSERT_EQ(state.local_ssd.RegisterClient(low, true), ErrorCode::OK);
-    ASSERT_EQ(state.local_ssd.RegisterClient(high, true), ErrorCode::OK);
+    ASSERT_EQ(state.local_ssd.RegisterClient(low), ErrorCode::OK);
+    ASSERT_EQ(state.local_ssd.RegisterClient(high), ErrorCode::OK);
     ASSERT_TRUE(state.local_ssd.ReportCapacity(low, 1000).has_value());
     ASSERT_TRUE(state.local_ssd.ReportCapacity(high, 1000).has_value());
     ASSERT_TRUE(state.local_ssd.AdjustUsedBytes(low, 900));
