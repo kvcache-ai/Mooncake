@@ -2141,21 +2141,33 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
         SharedMutexLocker lock(&mutex_, shared_lock);
         for (const auto& [key, span] : spans) {
             const Slice& dest_slice = span.slice;
-            // Lookup key -> metadata
-            auto object_it = object_bucket_map_.find(key);
-            if (object_it == nullptr) {
+            // Lookup key -> metadata and bucket. A key whose eviction the
+            // master has not answered yet is still served: until it answers,
+            // the master may direct readers to this replica.
+            const StorageObjectMetadata* object_meta =
+                object_bucket_map_.find(key);
+            const std::shared_ptr<BucketMetadata>* bucket_ptr = nullptr;
+            if (object_meta != nullptr) {
+                if (auto it = buckets_.find(object_meta->bucket_id);
+                    it != buckets_.end()) {
+                    bucket_ptr = &it->second;
+                }
+            } else if (auto it = evicting_objects_.find(key);
+                       it != evicting_objects_.end()) {
+                object_meta = &it->second.metadata;
+                bucket_ptr = &it->second.bucket;
+            }
+            if (object_meta == nullptr) {
                 LOG(ERROR) << "Key not found: " << key;
                 return tl::make_unexpected(ErrorCode::INVALID_KEY);
             }
-            const auto& metadata = *object_it;
-
-            // Lookup bucket -> BucketMetadata
-            auto bucket_it = buckets_.find(metadata.bucket_id);
-            if (bucket_it == buckets_.end()) {
+            const auto& metadata = *object_meta;
+            if (bucket_ptr == nullptr) {
                 LOG(ERROR) << "Bucket not found for key: " << key
                            << ", bucket_id=" << metadata.bucket_id;
                 return tl::make_unexpected(ErrorCode::BUCKET_NOT_FOUND);
             }
+            const std::shared_ptr<BucketMetadata>& bucket = *bucket_ptr;
 
             if (span.offset > static_cast<uint64_t>(
                                   std::numeric_limits<int64_t>::max()) ||
@@ -2189,7 +2201,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             // (one guard per bucket is sufficient - increments refcount once)
             if (bucket_read_plans.find(metadata.bucket_id) ==
                 bucket_read_plans.end()) {
-                bucket_guards.emplace_back(bucket_it->second);
+                bucket_guards.emplace_back(bucket);
 
                 // Update LRU timestamp for this bucket.
                 if (bucket_backend_config_.eviction_policy ==
@@ -2197,8 +2209,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                     auto now = std::chrono::steady_clock::now()
                                    .time_since_epoch()
                                    .count();
-                    bucket_it->second->last_access_ns_.store(
-                        now, std::memory_order_relaxed);
+                    bucket->last_access_ns_.store(now,
+                                                  std::memory_order_relaxed);
                 }
             }
 
@@ -2206,7 +2218,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             bucket_read_plans[metadata.bucket_id].push_back(
                 ReadPlan{key, metadata.bucket_id, metadata.offset,
                          metadata.key_size, metadata.data_size, value_offset,
-                         dest_slice, bucket_it->second->disk_index});
+                         dest_slice, bucket->disk_index});
         }
     }
     // Lock released here - bucket files protected by BucketReadGuards
@@ -3611,10 +3623,8 @@ void BucketStorageBackend::RollbackCommittedBucket(
     // rolled back within microseconds — no reader had time to acquire a
     // guard. But guard against the edge case anyway.
     //
-    // Uses the same spin-then-sleep pattern as DeleteBucket (not the
-    // spin-then-yield pattern of FinalizeEviction) because rollback is a
-    // rare error-recovery path where CPU friendliness matters more than
-    // latency.
+    // Uses the same spin-then-sleep pattern as DeleteBucket and
+    // FinalizeEviction.
     {
         constexpr int kMaxSpinIterations = 1000;
         constexpr auto kSleepDuration = std::chrono::microseconds(100);
@@ -4011,14 +4021,19 @@ BucketStorageBackend::PrepareEviction(
         // commit time keeps pointing at its authoritative bucket, so
         // reporting it here would make the master drop a live replica.
         for (const auto& key : evict_meta->keys) {
+            StorageObjectMetadata evicted_object;
             if (object_bucket_map_.erase_if(key, [&](const auto& metadata) {
                     if (metadata.bucket_id != evict_id) return false;
                     const int64_t object_size =
                         metadata.data_size + metadata.key_size;
                     disk.total_size -= object_size;
                     evicted_size += object_size;
+                    evicted_object = metadata;
                     return true;
                 })) {
+                // Still readable until the master has answered.
+                evicting_objects_.insert_or_assign(
+                    key, EvictingObject{std::move(evicted_object), evict_meta});
                 pending_eviction_keys_.insert(key);
                 result.keys.push_back(key);
             }
@@ -4069,6 +4084,9 @@ void BucketStorageBackend::RestorePreparedEvictionLocked(
     if (pending.evicted_size == 0 && pending.buckets.empty()) {
         return;
     }
+    // Back in object_bucket_map_ and buckets_ below. Before the loop, which
+    // moves the buckets out of `pending`.
+    DropEvictingLocked(pending);
     auto& disk = disks_[pending.disk_index];
     CHECK_GE(disk.pending_eviction_size, pending.evicted_size);
     disk.pending_eviction_size -= pending.evicted_size;
@@ -4110,16 +4128,35 @@ void BucketStorageBackend::RestorePreparedEvictionLocked(
 
 void BucketStorageBackend::CommitPreparedEviction(
     const PendingEviction& pending) {
-    if (pending.evicted_size == 0) {
+    if (pending.evicted_size == 0 && pending.buckets.empty()) {
         return;
     }
 
     SharedMutexLocker lock(&mutex_);
+    // The master has dropped these replicas, so no new reader comes for them.
+    // Readers already in flight hold a BucketReadGuard, which FinalizeEviction
+    // waits for before it deletes the files.
+    DropEvictingLocked(pending);
     auto& disk = disks_[pending.disk_index];
     CHECK_GE(disk.pending_eviction_size, pending.evicted_size);
     disk.pending_eviction_size -= pending.evicted_size;
     for (const auto& key : pending.keys) {
         pending_eviction_keys_.erase(key);
+    }
+}
+
+void BucketStorageBackend::DropEvictingLocked(const PendingEviction& pending) {
+    for (const auto& [bucket_id, bucket_meta] : pending.buckets) {
+        if (!bucket_meta) continue;
+        // Only the entries this eviction added: if a key was offloaded again
+        // meanwhile, a later eviction may have replaced its entry.
+        for (const auto& key : bucket_meta->keys) {
+            auto it = evicting_objects_.find(key);
+            if (it != evicting_objects_.end() &&
+                it->second.metadata.bucket_id == bucket_id) {
+                evicting_objects_.erase(it);
+            }
+        }
     }
 }
 
@@ -4151,6 +4188,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
     namespace fs = std::filesystem;
 
     constexpr int kMaxSpinIterations = 1000;
+    constexpr auto kSleepDuration = std::chrono::microseconds(100);
     constexpr auto kMaxWaitTime = std::chrono::seconds(10);
     size_t cleanup_failed_count = 0;
 
@@ -4177,15 +4215,18 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
             }
         }
 
-        // Wait for in-flight reads that started before the bucket was removed
-        // from the metadata maps in PrepareEviction.
+        // Wait for in-flight reads that started before the bucket left the
+        // read path: PrepareEviction took it out of buckets_, and
+        // CommitPreparedEviction dropped its keys from evicting_objects_.
+        // Spin briefly, then sleep, as DeleteBucket does: a reader that got
+        // in just before the commit may still be reading.
         bool timed_out = false;
         int spin_count = 0;
         auto wait_start = std::chrono::steady_clock::now();
         while (bucket_meta->inflight_reads_.load(std::memory_order_acquire) >
                0) {
             if (++spin_count > kMaxSpinIterations) {
-                std::this_thread::yield();
+                std::this_thread::sleep_for(kSleepDuration);
                 spin_count = 0;
                 if (std::chrono::steady_clock::now() - wait_start >
                     kMaxWaitTime) {

@@ -4887,6 +4887,281 @@ TEST_F(StorageBackendTest,
     EXPECT_FALSE(oldest_exists.value());
 }
 
+// A reader the master directed to this store before it answered an eviction
+// must be served. PrepareEviction takes the victims' keys out of the index
+// before the eviction handler tells the master; until the master answers,
+// those keys must still load instead of failing with INVALID_KEY, including
+// keys whose eviction then fails and is rolled back. These tests read from
+// inside the handler, which is where such a reader arrives.
+namespace {
+
+constexpr size_t kEvictReadValueSize = 6 * 1024;
+constexpr std::string_view kEvictReadKeyPrefix = "evict_read_key_";
+
+// Key -> whether loading it returned its value.
+using EvictReads = std::map<std::string, bool>;
+
+std::string EvictReadKey(int i) {
+    return std::string(kEvictReadKeyPrefix) + std::to_string(i);
+}
+
+std::string EvictReadValue(int i) {
+    return std::string(kEvictReadValueSize, static_cast<char>('a' + i));
+}
+
+// Room for three single-key buckets: writing a fourth evicts the oldest.
+BucketBackendConfig EvictReadBucketConfig() {
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 10;
+    bucket_config.bucket_size_limit = 8 * 1024;
+    bucket_config.max_total_size = 20 * 1024;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    return bucket_config;
+}
+
+// Offloads keys `ids` as one bucket.
+tl::expected<int64_t, ErrorCode> OffloadEvictReadKeys(
+    BucketStorageBackend& backend, const std::vector<int>& ids,
+    StorageBackendInterface::EvictionHandler eviction_handler) {
+    std::vector<std::string> values;
+    values.reserve(ids.size());
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+    for (int i : ids) {
+        std::string& value = values.emplace_back(EvictReadValue(i));
+        batch.emplace(EvictReadKey(i),
+                      std::vector<Slice>{Slice{value.data(), value.size()}});
+    }
+    return backend.BatchOffload(
+        batch,
+        [](const std::vector<std::string>&,
+           std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; },
+        std::move(eviction_handler));
+}
+
+tl::expected<int64_t, ErrorCode> OffloadEvictReadKey(
+    BucketStorageBackend& backend, int i,
+    StorageBackendInterface::EvictionHandler eviction_handler) {
+    return OffloadEvictReadKeys(backend, {i}, std::move(eviction_handler));
+}
+
+// BatchLoad of key i: its bytes, or the error.
+tl::expected<std::string, ErrorCode> LoadEvictReadKey(
+    BucketStorageBackend& backend, int i) {
+    std::string buffer(kEvictReadValueSize, '\0');
+    std::unordered_map<std::string, Slice> load;
+    load.emplace(EvictReadKey(i), Slice{buffer.data(), buffer.size()});
+    auto loaded = backend.BatchLoad(load);
+    if (!loaded) return tl::make_unexpected(loaded.error());
+    return buffer;
+}
+
+bool ReadsBack(BucketStorageBackend& backend, int i) {
+    auto loaded = LoadEvictReadKey(backend, i);
+    return loaded.has_value() && loaded.value() == EvictReadValue(i);
+}
+
+// What BatchLoad of key i fails with; OK when it loads.
+ErrorCode LoadError(BucketStorageBackend& backend, int i) {
+    auto loaded = LoadEvictReadKey(backend, i);
+    return loaded.has_value() ? ErrorCode::OK : loaded.error();
+}
+
+// Loads every key it is asked to evict, recording the outcome in `reads`,
+// then answers `answer`.
+StorageBackendInterface::EvictionHandler ReadingEvictionHandler(
+    BucketStorageBackend& backend, EvictReads* reads,
+    ErrorCode answer = ErrorCode::OK) {
+    return [&backend, reads, answer](const std::vector<std::string>& keys)
+               -> tl::expected<void, ErrorCode> {
+        for (const auto& key : keys) {
+            const int i = std::stoi(key.substr(kEvictReadKeyPrefix.size()));
+            (*reads)[key] = ReadsBack(backend, i);
+        }
+        if (answer != ErrorCode::OK) return tl::make_unexpected(answer);
+        return {};
+    };
+}
+
+}  // namespace
+
+TEST_F(StorageBackendTest, BucketEvictionServesReadsUntilMasterAnswers) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value()) << i;
+    }
+
+    EvictReads reads;
+    ASSERT_TRUE(
+        OffloadEvictReadKey(backend, 3, ReadingEvictionHandler(backend, &reads))
+            .has_value());
+    // Served while the master was being told...
+    EXPECT_EQ(reads, (EvictReads{{EvictReadKey(0), true}}));
+    // ...and gone once it answered.
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    EXPECT_FALSE(backend.IsExist(EvictReadKey(0)).value_or(true));
+    for (int i = 1; i < 4; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i)) << i;
+    }
+}
+
+TEST_F(StorageBackendTest, BucketEvictionServesReadsWhenNotificationFails) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    std::vector<int64_t> bucket_ids;
+    for (int i = 0; i < 3; ++i) {
+        auto bucket_id = OffloadEvictReadKey(backend, i, nullptr);
+        ASSERT_TRUE(bucket_id.has_value()) << i;
+        bucket_ids.push_back(bucket_id.value());
+    }
+
+    // The master cannot be told: the write is refused and the eviction rolled
+    // back.
+    EvictReads reads;
+    auto refused = OffloadEvictReadKey(
+        backend, 3,
+        ReadingEvictionHandler(backend, &reads, ErrorCode::RPC_FAIL));
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(reads, (EvictReads{{EvictReadKey(0), true}}));
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i)) << i;
+    }
+    EXPECT_EQ(LoadError(backend, 3), ErrorCode::INVALID_KEY);
+
+    // The rollback left nothing behind on the read path: once key 0 leaves
+    // the index another way, it is not found.
+    ASSERT_TRUE(backend.DeleteBucket(bucket_ids[0]).has_value());
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+}
+
+TEST_F(StorageBackendTest,
+       BucketWatermarkEvictionServesReadsUntilMasterAnswers) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value()) << i;
+    }
+    // Draining from above 50% to 40% of the quota takes the two oldest
+    // buckets.
+    const EvictReads served{{EvictReadKey(0), true}, {EvictReadKey(1), true}};
+
+    // Notification fails: served, then rolled back and still readable.
+    EvictReads reads;
+    auto failed = backend.EvictAboveDiskWatermark(
+        /*high_watermark_ratio=*/0.5, /*low_watermark_ratio=*/0.4,
+        ReadingEvictionHandler(backend, &reads, ErrorCode::RPC_FAIL));
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(reads, served);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i)) << i;
+    }
+
+    // The retry evicts the restored buckets: served, then gone.
+    reads.clear();
+    auto evicted = backend.EvictAboveDiskWatermark(
+        /*high_watermark_ratio=*/0.5, /*low_watermark_ratio=*/0.4,
+        ReadingEvictionHandler(backend, &reads));
+    ASSERT_TRUE(evicted.has_value());
+    EXPECT_EQ(evicted.value(),
+              (std::vector<std::string>{EvictReadKey(0), EvictReadKey(1)}));
+    EXPECT_EQ(reads, served);
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    EXPECT_EQ(LoadError(backend, 1), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 2));
+}
+
+// Two evictions can hold the same key at once. Eviction A takes the key's
+// bucket; an offload that had skipped the key as a duplicate just before then
+// writes it again, into a new bucket, which eviction C takes before A's master
+// has answered. A's answer must leave C's entry for the key: it is served
+// until C's master answers.
+TEST_F(StorageBackendTest,
+       BucketOverlappingEvictionsKeepEachOthersReadableKeys) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config = EvictReadBucketConfig();
+    // B's two-key bucket fits next to two single-key buckets but not three, so
+    // writing it evicts only bucket 0. C's single-key write evicts B's bucket
+    // only because A's buckets still count against the quota until A commits.
+    bucket_config.max_total_size = 28 * 1024;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value()) << i;
+    }
+
+    // Eviction A drains the watermark on its own thread and waits in its
+    // handler until `answer_a` is set. `a_in_window` is declared before
+    // `evict_a`, which waits for A, because A's thread uses it by reference.
+    // `answer_a` is declared after it, so it is destroyed first and a test
+    // that fails before answering A does not hang.
+    std::promise<void> a_in_window;
+    std::future<tl::expected<std::vector<std::string>, ErrorCode>> evict_a;
+    std::promise<void> answer_a;
+    StorageBackendInterface::EvictionHandler hold_a =
+        [&a_in_window, answered = answer_a.get_future().share()](
+            const std::vector<std::string>&) -> tl::expected<void, ErrorCode> {
+        a_in_window.set_value();
+        answered.wait();
+        return {};
+    };
+
+    // Offload B writes keys 1 and 3. Key 1 is still in bucket 1, so B skips
+    // it as a duplicate. B's write evicts bucket 0, and while B tells the
+    // master, A takes buckets 1 and 2. Key 1 has then left the index, so B
+    // writes it after all.
+    auto offload_b = OffloadEvictReadKeys(
+        backend, {1, 3},
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            EXPECT_EQ(keys, std::vector<std::string>{EvictReadKey(0)});
+            auto a_reached_handler = a_in_window.get_future();
+            evict_a = std::async(std::launch::async, [&backend, hold_a] {
+                return backend.EvictAboveDiskWatermark(
+                    /*high_watermark_ratio=*/0.3,
+                    /*low_watermark_ratio=*/0.1, hold_a);
+            });
+            EXPECT_TRUE(a_reached_handler.wait_for(std::chrono::seconds(10)) ==
+                        std::future_status::ready)
+                << "A never reached its handler";
+            return {};
+        });
+    EXPECT_TRUE(offload_b.has_value());
+    ASSERT_TRUE(evict_a.valid()) << "B's eviction handler never ran";
+
+    // Eviction C, for key 4, takes B's bucket. While C tells the master, A's
+    // master answers.
+    EvictReads reads;
+    auto read_c_keys = ReadingEvictionHandler(backend, &reads);
+    auto offload_c = OffloadEvictReadKey(
+        backend, 4,
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            answer_a.set_value();
+            EXPECT_EQ(
+                evict_a.get().value_or(std::vector<std::string>{}),
+                (std::vector<std::string>{EvictReadKey(1), EvictReadKey(2)}));
+            EXPECT_EQ(LoadError(backend, 2), ErrorCode::INVALID_KEY);
+            return read_c_keys(keys);
+        });
+    EXPECT_TRUE(offload_c.has_value());
+    // Key 1 was still served after A's master answered...
+    EXPECT_EQ(reads,
+              (EvictReads{{EvictReadKey(1), true}, {EvictReadKey(3), true}}));
+    // ...and is gone once C's has.
+    EXPECT_EQ(LoadError(backend, 1), ErrorCode::INVALID_KEY);
+    EXPECT_EQ(LoadError(backend, 3), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 4));
+}
+
 TEST_F(StorageBackendTest, BucketWatermarkEvictionNoopsWhenPolicyIsNone) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
