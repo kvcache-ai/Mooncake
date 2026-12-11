@@ -1344,6 +1344,73 @@ TEST(HandshakeNotifyTest, BoundedQueueEvictsOldestUnderFlood) {
     EXPECT_EQ(drained.back().notify_msg, "m" + std::to_string(total - 1));
 }
 
+// The daemon decodes peer JSON with jsoncpp accessors, which throw on a type
+// mismatch. A well-framed but malformed message must not let that exception
+// escape the listener thread (std::terminate aborts the whole process): the
+// daemon drops the connection without a reply and keeps serving.
+TEST(HandshakeNotifyTest, MalformedJsonIsDroppedWithoutAbortingDaemon) {
+    TransferMetadata server(P2PHANDSHAKE);
+    int sockfd = -1;
+    const uint16_t port = findAvailableTcpPort(sockfd);
+    ASSERT_NE(port, 0);
+
+    TransferMetadata::RpcMetaDesc rpc{};
+    rpc.ip_or_host_name = "127.0.0.1";
+    rpc.rpc_port = port;
+    rpc.sockfd = sockfd;
+    ASSERT_EQ(server.addRpcMetaEntry("notify-malformed-test", rpc), 0);
+
+    auto connect_to_daemon = [port]() {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr))) {
+            close(fd);
+            return -1;
+        }
+        return fd;
+    };
+
+    const std::vector<std::string> malformed = {
+        // operator[](const char *) on an array root throws.
+        "[1]",
+        // asString() on an object throws.
+        R"({"name":{"nested":1},"notify_msg":"x"})",
+    };
+    for (const auto &payload : malformed) {
+        int fd = connect_to_daemon();
+        ASSERT_NE(fd, -1);
+        ASSERT_EQ(writeString(fd, HandShakeRequestType::Notify, payload), 0);
+        auto [rtype, rjson] = readString(fd);
+        EXPECT_EQ(rtype, HandShakeRequestType::Invalid) << payload;
+        EXPECT_TRUE(rjson.empty()) << payload;
+        close(fd);
+    }
+
+    // The listener still serves a well-formed notify, and the malformed
+    // frames queued nothing.
+    int fd = connect_to_daemon();
+    ASSERT_NE(fd, -1);
+    Json::Value body;
+    body["name"] = "peer";
+    body["notify_msg"] = "valid";
+    ASSERT_EQ(writeString(fd, HandShakeRequestType::Notify,
+                          Json::FastWriter{}.write(body)),
+              0);
+    auto [rtype, rjson] = readString(fd);
+    EXPECT_EQ(rtype, HandShakeRequestType::Notify);
+    EXPECT_FALSE(rjson.empty());
+    close(fd);
+
+    std::vector<TransferMetadata::NotifyDesc> drained;
+    ASSERT_EQ(server.getNotifies(drained), 0);
+    ASSERT_EQ(drained.size(), 1u);
+    EXPECT_EQ(drained.front().notify_msg, "valid");
+}
+
 namespace {
 
 // Hardware-free in-memory MetadataStoragePlugin. get() returns false for keys
