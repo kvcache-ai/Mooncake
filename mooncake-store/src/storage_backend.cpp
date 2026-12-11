@@ -2852,6 +2852,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ScanMeta(
     const std::function<
         ErrorCode(const std::vector<std::string>& keys,
                   std::vector<StorageObjectMetadata>& metadatas)>& handler) {
+    int64_t skipped_not_owned = 0;
     while (true) {
         auto has_next_res = HasNext();
         if (!has_next_res) {
@@ -2862,12 +2863,16 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ScanMeta(
         if (!has_next_res.value()) {
             break;
         }
-        auto add_all_object_res = HandleNext(handler);
+        auto add_all_object_res = HandleNext(handler, &skipped_not_owned);
         if (!add_all_object_res) {
             LOG(ERROR) << "Failed to add all object to master: "
                        << add_all_object_res.error();
             return add_all_object_res;
         }
+    }
+    if (skipped_not_owned > 0) {
+        LOG(INFO) << "[ScanMeta] skipped " << skipped_not_owned
+                  << " key(s) listed by a bucket that does not own them";
     }
     return {};
 }
@@ -2876,10 +2881,20 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BucketScan(
     int64_t bucket_id, std::vector<std::string>& keys,
     std::vector<StorageObjectMetadata>& metadatas,
     std::vector<int64_t>& buckets, int64_t limit,
-    std::vector<BucketScanPin>* pins) {
+    std::vector<BucketScanPin>* pins, int64_t* skipped_not_owned) {
     SharedMutexLocker lock(&mutex_, shared_lock);
-    auto bucket_it = buckets_.lower_bound(bucket_id);
-    for (; bucket_it != buckets_.end(); ++bucket_it) {
+    const auto first_it = buckets_.lower_bound(bucket_id);
+    // The limit bounds the keys the visited buckets list, owned or not, so a
+    // run of buckets that own few or none of their keys is still split across
+    // calls. The first bucket is always visited so that the scan advances.
+    int64_t listed_total = 0;
+    for (auto bucket_it = first_it; bucket_it != buckets_.end(); ++bucket_it) {
+        const auto listed =
+            static_cast<int64_t>(bucket_it->second->keys.size());
+        if (bucket_it != first_it && listed_total + listed > limit) {
+            return bucket_it->first;
+        }
+        listed_total += listed;
         std::vector<size_t> mapped;
         for (size_t i = 0; i < bucket_it->second->keys.size(); i++) {
             const auto* object =
@@ -2895,8 +2910,17 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BucketScan(
                        << ", limit=" << limit;
             return tl::make_unexpected(ErrorCode::KEYS_EXCEED_BUCKET_LIMIT);
         }
-        if (static_cast<int64_t>(mapped.size() + keys.size()) > limit) {
-            return bucket_it->first;
+        const auto not_owned = listed - static_cast<int64_t>(mapped.size());
+        if (not_owned > 0) {
+            VLOG(1) << "[ScanMeta] bucket " << bucket_it->first << ": skipped "
+                    << not_owned << " key(s) it does not own";
+            if (skipped_not_owned != nullptr) {
+                *skipped_not_owned += not_owned;
+            }
+        }
+        if (mapped.empty()) {
+            // Nothing to register, so nothing to hold back from eviction.
+            continue;
         }
         buckets.emplace_back(bucket_it->first);
         if (pins != nullptr) {
@@ -4740,7 +4764,8 @@ void BucketStorageBackend::ClearFileCache() {
 tl::expected<void, ErrorCode> BucketStorageBackend::HandleNext(
     const std::function<
         ErrorCode(const std::vector<std::string>& keys,
-                  std::vector<StorageObjectMetadata>& metadatas)>& handler) {
+                  std::vector<StorageObjectMetadata>& metadatas)>& handler,
+    int64_t* skipped_not_owned) {
     MutexLocker locker(&iterator_mutex_);
     std::vector<std::string> keys;
     std::vector<StorageObjectMetadata> metadatas;
@@ -4751,7 +4776,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::HandleNext(
     std::vector<BucketScanPin> pins;
     auto key_iterator_result =
         BucketScan(next_bucket_, keys, metadatas, buckets,
-                   file_storage_config_.scanmeta_iterator_keys_limit, &pins);
+                   file_storage_config_.scanmeta_iterator_keys_limit, &pins,
+                   skipped_not_owned);
     if (!key_iterator_result) {
         LOG(ERROR) << "Bucket scan failed, error : "
                    << key_iterator_result.error();
