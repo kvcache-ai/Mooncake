@@ -224,6 +224,7 @@ design/mooncake-ep
 design/conductor/index
 design/mooncake-reshard/index
 design/p2p-store
+design/datamanager-v2
 design/hicache-design
 :::
 

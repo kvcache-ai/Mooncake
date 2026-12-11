@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="587"
+     viewBox="0 0 980 587" role="img"
+     aria-labelledby="title description">
+  <title id="title">DataManager V2 component relationships</title>
+  <desc id="description">The P2P client calls DataManagerV2, which uses the block registry,
+    per-tier managers, lease manager, local copy engine, and transfer coordinator.
+    Tier managers own the block index and pool, and their commit and access events
+    reach offload and onboard consumers through EventCenter. The consumers consult
+    frequency, movement, and placement state and enqueue commands to MigrationEngine,
+    which uses the tier managers and local copy engine. Allocation failures can
+    trigger EvictEngine to reclaim blocks from the target tier.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7"
+            markerHeight="7" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#475569"/>
+    </marker>
+    <style>
+      text { font-family: system-ui, sans-serif; text-anchor: middle; fill: #0f172a; }
+      .name { font-size: 19px; font-weight: 650; }
+      .detail { font-size: 15px; fill: #334155; }
+      .label { font-size: 15px; fill: #334155; text-anchor: start; }
+      .node { fill: #fff; stroke: #94a3b8; }
+      .tier { fill: #ecfeff; stroke: #0e7490; }
+      .movement { fill: #f5f3ff; stroke: #7c3aed; }
+      .reclaim { fill: #fff7ed; stroke: #c2410c; }
+      .edge { fill: none; stroke: #475569; stroke-width: 1.8; marker-end: url(#arrow); }
+      .bus { fill: none; stroke: #475569; stroke-width: 1.8; }
+      .optional { stroke-dasharray: 5 4; }
+    </style>
+  </defs>
+
+  <rect width="980" height="587" rx="16" fill="#f8fafc"/>
+
+  <!-- Request path and storage wiring -->
+  <path class="edge" d="M490 56V88"/>
+  <path class="bus" d="M490 148V173H124 M490 173H866"/>
+  <path class="edge" d="M124 173V196"/>
+  <path class="edge" d="M381 173V196"/>
+  <path class="edge" d="M651 173V196"/>
+  <path class="edge" d="M866 173V196"/>
+  <path class="edge" d="M766 173V287H735"/>
+  <path class="edge optional" d="M651 258V281"/>
+  <path class="edge" d="M737 320H774"/>
+  <path class="edge" d="M257 229H224"/>
+
+  <rect class="node" x="374" y="16" width="232" height="40" rx="8"/>
+  <text class="name" x="490" y="42">P2P client service</text>
+  <text class="label" x="502" y="77">DataManager API</text>
+  <rect x="359" y="88" width="262" height="60" rx="9" fill="#e0e7ff" stroke="#4338ca"/>
+  <text class="name" x="490" y="124">DataManagerV2</text>
+
+  <rect class="node" x="24" y="196" width="200" height="62" rx="8"/>
+  <text class="name" x="124" y="222">BlockRegistry</text>
+  <text class="detail" x="124" y="244">Canonical key registrations</text>
+
+  <rect class="tier" x="257" y="196" width="248" height="106" rx="8"/>
+  <text class="name" x="381" y="223">TilerManager</text>
+  <text class="detail" x="381" y="244">One per logical tier</text>
+  <rect class="node" x="269" y="254" width="106" height="35" rx="5"/>
+  <rect class="node" x="386" y="254" width="107" height="35" rx="5"/>
+  <text class="detail" x="322" y="277">BlockIndex</text>
+  <text class="detail" x="439" y="277">BlockPool</text>
+
+  <rect class="node" x="549" y="196" width="204" height="62" rx="8"/>
+  <text class="name" x="651" y="222">LocalCopyEngine</text>
+  <text class="detail" x="651" y="244">Selects a copier</text>
+
+  <rect class="node" x="778" y="196" width="176" height="62" rx="8"/>
+  <text class="name" x="866" y="222">LeaseManager</text>
+  <text class="detail" x="866" y="244">Pins and write leases</text>
+
+  <rect class="node" x="540" y="281" width="197" height="64" rx="8"/>
+  <text class="name" x="638" y="307">TransferCoordinator</text>
+  <text class="detail" x="638" y="329">Manages transfer batches</text>
+  <rect class="node" x="775" y="292" width="179" height="45" rx="8"/>
+  <text class="name" x="864" y="321">Transfer Engine</text>
+  <text class="label" x="552" y="366">Dashed arrow indicates optional TE copying.</text>
+
+  <!-- Movement and reclamation -->
+  <path class="edge" d="M124 173H12V390H24"/>
+  <path class="edge" d="M224 390H242V276H257"/>
+  <path class="edge" d="M381 302V363"/>
+  <path class="edge" d="M381 415V477"/>
+  <path class="edge" d="M257 513H225"/>
+  <path class="edge" d="M505 513H548"/>
+  <path class="edge" d="M548 495H522V229H505"/>
+  <path class="edge" d="M570 477V466H533V242H549"/>
+
+  <rect class="reclaim" x="24" y="363" width="200" height="60" rx="8"/>
+  <text class="name" x="124" y="389">EvictEngine</text>
+  <text class="detail" x="124" y="410">Allocation-failure reclaim</text>
+
+  <rect class="movement" x="257" y="363" width="248" height="52" rx="8"/>
+  <text class="name" x="381" y="395">EventCenter</text>
+  <text class="label" x="393" y="337">Commit / access</text>
+
+  <rect class="node" x="24" y="477" width="200" height="83" rx="8"/>
+  <text class="detail" x="124" y="500">FrequencyTracker</text>
+  <text class="detail" x="124" y="522">MovementTracker</text>
+  <text class="detail" x="124" y="544">Placement via TierGraph</text>
+
+  <rect class="movement" x="257" y="477" width="248" height="83" rx="8"/>
+  <text class="name" x="381" y="511">Offload / onboard</text>
+  <text class="detail" x="381" y="536">Event consumers</text>
+
+  <rect class="movement" x="549" y="477" width="204" height="83" rx="8"/>
+  <text class="name" x="651" y="511">MigrationEngine</text>
+  <text class="detail" x="651" y="536">Replicates or migrates</text>
+</svg>
