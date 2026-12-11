@@ -22,7 +22,7 @@ int64_t Saturated(uint64_t value) {
 
 void MetricsObserver::OnApplied(const ObjectView& view, const Effect& effect) {
     if (effect.released_bytes > 0) {
-        view.metadata.RecordCacheEntryEviction();
+        view.metadata().RecordCacheEntryEviction();
     }
 }
 
