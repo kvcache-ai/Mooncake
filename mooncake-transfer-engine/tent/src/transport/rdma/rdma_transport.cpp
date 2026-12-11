@@ -598,6 +598,13 @@ Status RdmaTransport::submitTransferTasks(
         task->resolved_slices.store(0, std::memory_order_relaxed);
         task->first_error = PENDING;
         task->cancel_requested.store(false, std::memory_order_relaxed);
+        if (rdma_batch->notify_progress) {
+            task->progress_batch_id = rdma_batch->progress_batch_id;
+            task->notify_progress = rdma_batch->notify_progress;
+        }
+        if (rdma_batch->on_task_complete) {
+            task->on_task_complete = rdma_batch->on_task_complete;
+        }
         task->ref();  // Batch holds a reference to the task
 
         const auto plan =

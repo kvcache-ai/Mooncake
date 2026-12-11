@@ -28,7 +28,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "tent/runtime/transport.h"
+#include "tent/common/types.h"
 #include "tent/runtime/slab.h"
 
 namespace mooncake {
@@ -116,6 +116,10 @@ struct RdmaTask {
     // Set by the control thread. Workers observe this flag before posting or
     // retrying a slice. Already-posted WRs are allowed to drain normally.
     std::atomic<bool> cancel_requested{false};
+
+    BatchID progress_batch_id{0};
+    std::function<void(BatchID)> notify_progress;
+    TaskCompleteCallback on_task_complete;
 
     // Reference counting for UAF protection
     std::atomic<int> ref_count{0};
@@ -216,8 +220,27 @@ struct RdmaSlice {
     int priority = PRIO_HIGH;
 };
 
-static inline void updateSliceStatus(RdmaSlice* slice,
-                                     TransferStatusEnum status) {
+struct DeferredTaskNotification {
+    TaskCompleteCallback on_task_complete;
+    std::function<void(BatchID)> notify_progress;
+    BatchID progress_batch_id = 0;
+    TransferStatusEnum status = PENDING;
+    size_t transferred_bytes = 0;
+
+    void invoke() {
+        if (status == PENDING) return;
+        if (on_task_complete) {
+            on_task_complete(status, transferred_bytes);
+        }
+        if (notify_progress) {
+            notify_progress(progress_batch_id);
+        }
+    }
+};
+
+static inline void updateSliceStatus(
+    RdmaSlice* slice, TransferStatusEnum status,
+    std::vector<DeferredTaskNotification>* deferred = nullptr) {
     if (status == PENDING) return;
     RdmaTask* task = slice->task;
     if (!__sync_bool_compare_and_swap(&slice->word, PENDING, status)) return;
@@ -229,6 +252,11 @@ static inline void updateSliceStatus(RdmaSlice* slice,
     }
     int resolved =
         task->resolved_slices.fetch_add(1, std::memory_order_acq_rel) + 1;
+    std::function<void(BatchID)> notify_progress;
+    TaskCompleteCallback on_task_complete;
+    BatchID progress_batch_id = 0;
+    TransferStatusEnum published_status = PENDING;
+    size_t published_bytes = 0;
     if (resolved >= task->num_slices) {
         TransferStatusEnum final_st =
             (task->success_slices.load(std::memory_order_acquire) ==
@@ -236,9 +264,37 @@ static inline void updateSliceStatus(RdmaSlice* slice,
                 ? COMPLETED
                 : task->first_error;
         if (final_st == PENDING) final_st = FAILED;
-        __sync_bool_compare_and_swap(&task->status_word, PENDING, final_st);
+        const size_t bytes = (final_st == COMPLETED)
+                                 ? static_cast<size_t>(task->transferred_bytes)
+                                 : 0;
+        if (resolved == task->num_slices) {
+            notify_progress = std::move(task->notify_progress);
+            on_task_complete = std::move(task->on_task_complete);
+            progress_batch_id = task->progress_batch_id;
+        }
+        if (__sync_bool_compare_and_swap(&task->status_word, PENDING,
+                                         final_st)) {
+            published_status = final_st;
+            published_bytes = bytes;
+        }
     }
     task->deref();
+    if (published_status != PENDING) {
+        if (deferred) {
+            if (on_task_complete || notify_progress) {
+                deferred->push_back(
+                    {std::move(on_task_complete), std::move(notify_progress),
+                     progress_batch_id, published_status, published_bytes});
+            }
+            return;
+        }
+        if (on_task_complete) {
+            on_task_complete(published_status, published_bytes);
+        }
+        if (notify_progress) {
+            notify_progress(progress_batch_id);
+        }
+    }
 }
 
 }  // namespace tent

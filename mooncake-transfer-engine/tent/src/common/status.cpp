@@ -85,6 +85,10 @@ std::string_view Status::CodeToString(Status::Code code) {
             return "NotImplemented";
         case Code::kTimedOut:
             return "TimedOut";
+        case Code::kCompletionNotificationUnsupported:
+            return "CompletionNotificationUnsupported";
+        case Code::kBatchCleanupDeferred:
+            return "BatchCleanupDeferred";
         default:
             LOG(ERROR) << "Unknown code: " << static_cast<uint16_t>(code);
             return "UnknownCode";

@@ -340,14 +340,14 @@ class TransferEngine {
     Status getBatchTransferStatus(BatchID batch_id, TransferStatus& status);
 
     // Engine-owned counter-mode eventfd for batch completion. -1 on
-    // non-Linux, when eventfd() failed, or when this engine is the TENT
-    // runtime. The caller may dup the fd. Destroying the engine closes
-    // the original.
+    // non-Linux, when eventfd() failed, or before init() completes in TENT
+    // mode. The caller may dup the fd. Destroying the engine writes the
+    // counter and closes the original.
     //
     // A non-negative fd means the engine has a notification facility. It
     // does not mean a particular batch can finish without polling. Call
     // enableBatchCompletionNotification after allocateBatchID and before
-    // the single submitTransfer. Only that opted-in, counter-capable path
+    // the single submitTransfer. Only that opted-in, push-notifying path
     // writes the fd. See RFC #5164. Timeout still requires
     // getTransferStatus; an application deadline ends the wait only.
     int completionFd() const;

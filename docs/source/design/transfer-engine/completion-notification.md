@@ -1,26 +1,31 @@
 # Completion notification
 
-Classic Transfer Engine can publish one terminal record per opted-in batch
-on an engine-owned eventfd (RFC #5164 v1). The facility is a wake for
-asynchronous batch completion. It does not replace `getBatchTransferStatus`,
-and it does not change batches that never opt in.
+Transfer Engine (both classic TE and TENT) can publish one terminal record
+per opted-in batch on an engine-owned eventfd (RFC #5164 v1). The facility
+is a wake for asynchronous batch completion. It does not replace
+`getBatchTransferStatus`, and it does not change batches that never opt in.
 
-The callable contract is on `TransferEngine` in `transfer_engine.h`. This
-page records the design choices behind that contract.
+The callable contract is on `TransferEngine` in `transfer_engine.h` and on
+`tent::TransferEngine` in `tent/include/tent/transfer_engine.h`. This page
+records the design choices behind that contract.
 
 ## Scope
 
-TENT does not implement the facility: `completionFd()` is `-1`, and
-`drainCompletions` returns `CompletionNotificationUnsupported`. On classic
-TE the fd is created once per engine. A non-negative fd means the engine
-can notify. It does not mean every batch can finish without polling.
+On Linux, each initialized engine (classic TE or TENT) creates one
+counter-mode `eventfd` (`EFD_NONBLOCK | EFD_CLOEXEC`). A non-negative
+`completionFd()` means the engine can notify. It does not mean every batch
+can finish without polling. When the fd is unavailable (non-Linux, failed
+`eventfd()`, or an uninitialized TENT engine), `completionFd()` is `-1` and
+`drainCompletions` returns `CompletionNotificationUnsupported`.
 
 A batch opts in with `enableBatchCompletionNotification` after
-`allocateBatchID` and before its only `submitTransfer`. The opt-in is
-rejected when the fd is unavailable, when `slice_timeout` is enabled, or
-when the batch already has tasks. A second submit on an opted-in batch is
-rejected. Transports that complete only by foreground polling are not
-eligible; those batches stay on today's submit and status-query path.
+`allocateBatchID` / `allocateBatch` and before its only `submitTransfer`.
+The opt-in is rejected when the fd is unavailable, when `slice_timeout` is
+enabled (classic TE), or when the batch already has tasks. Calling
+`enableBatchCompletionNotification` again on an already-enabled batch before
+submit is idempotent (`OK`). A second submit on an opted-in batch is rejected.
+Transports that complete only by foreground polling are not eligible; those
+batches stay on today's submit and status-query path.
 
 Poll-driven transports, a disabled facility, and an application deadline
 all fall back to `getBatchTransferStatus`. An application deadline ends
@@ -106,3 +111,80 @@ buffers. The caller keeps them until `freeBatchID` returns success.
 Buffers also stay allocated until the batch itself is fully settled.
 Draining some other batch, or observing one failed task while a sibling
 task is still running, is not that point.
+
+## TENT runtime support
+
+TENT implements the same RFC #5164 contract natively on
+`tent::TransferEngine` (`completionFd()`, `enableBatchCompletionNotification()`,
+`drainCompletions()`) and through the unified `mooncake::TransferEngine`
+facade (`MC_USE_TENT=1`) and its Python binding `mooncake.engine.TransferEngine`
+(`completion_fd()`, `batch_transfer_async(..., enable_completion_notification=True)`,
+`drain_completions()`, `free_batch_id()`). The standalone `tent` pybind11
+module does not expose completion-fd methods in this revision.
+
+### Push-notifying transport coverage
+
+A TENT transport opts into completion notification by overriding
+`Transport::supportsCompletionNotification()` to return `true` and invoking
+`SubBatch::on_task_complete(status, transferred_bytes)` once per task upon
+reaching a terminal state without foreground polling.
+
+Supported push-notifying transports in TENT:
+- `ShmTransport` (synchronous copy inside submit; published when the submit
+  token is released)
+- `TcpTransport` (asynchronous thread-pool workers)
+- `RdmaTransport` (asynchronous RDMA CQ workers via `updateSliceStatus`; on
+  timeout or endpoint failure, QPs are fenced to `IBV_QPS_ERR` / destroyed
+  before firing completion callbacks so consumers cannot reclaim buffers while
+  posted WRs may still DMA)
+
+All other TENT transports (`HighPerformanceTcpTransport`, `BufIoTransport`,
+`ProxyManager` staged routes, `FabricTransport`, `UbTransport`, `TpuTransport`,
+`IOUringTransport`, `GdsTransport`, `NVLinkTransport`, `MnnvlTransport`,
+`XpuTransport`, `MluTransport`, `AscendDirectTransport`, `MemFabricTransport`,
+`SunriseLinkTransport`, `HylinkTransport`, `MpcommTransport`) remain poll-only
+(`supportsCompletionNotification() == false`). Submitting an opted-in batch
+whose route selects a poll-only transport or a staged route fails atomically
+before committing any tasks with `CompletionNotificationUnsupported` (raising
+`CompletionNotificationFallback` in Python) so callers fall back to polling.
+
+### Latch, merging, and lifetime invariants in TENT
+
+- **Minimal overhead for non-opted-in batches**: No `BatchCompletionLatch`
+  allocation, callback attachment, or `eventfd` writes occur for batches that
+  never opt in. `SubBatch::on_task_complete` stays empty unless
+  `enableBatchCompletionNotification()` was called, and `notify_progress` is
+  attached only when `enable_progress_worker` is enabled. No background polling
+  thread is spawned.
+- **N+1 submit latch**: `submitTransfer()` arms a per-batch lock-free
+  `BatchCompletionLatch` to `physical_owners + 1` before dispatching work
+  (contiguous requests merged by `merge_requests` share one physical owner).
+  Synchronous or fast async completions decrement the latch without publishing;
+  `submitTransfer()` releases the extra `+1` token only after returning
+  success. A failed or rejected submit never releases the `+1` token and
+  publishes nothing.
+- **Exact-once terminal snapshot**: When the latch reaches zero, the winning
+  thread pushes one `BatchCompletionRecord` onto the lock-free Treiber
+  completion stack and writes `eventfd` on the empty-to-non-empty transition;
+  `drainCompletions()` detaches the chain wait-free via a single atomic
+  `exchange(nullptr)` and reverses it to deliver FIFO order without spinning on
+  concurrent producers. Any non-`COMPLETED` task
+  outcome (`FAILED`, `TIMEOUT`, `CANCELED`) folds into `FAILED` in
+  `BatchCompletion` and contributes `0` bytes (callers needing the finer
+  `TIMEOUT`/`CANCELED` distinction can query `getTransferStatus()` before
+  freeing the batch); completed tasks contribute their transferred byte counts.
+  Poll-time auto-failover and poll-time retries are disabled on opted-in
+  batches (and batches being freed) so a later status query or progress worker
+  cannot resurrect or contradict an already-published `FAILED` record.
+- **Suppression, deferred cleanup, and teardown**: `freeBatch()` suppresses the
+  latch immediately before inline or deferred batch reclamation, so neither
+  already-queued nor later-completing records for that `batch_id` are returned
+  by `drainCompletions()`. If an opted-in batch still has in-flight tasks when
+  `freeBatch()` is called, TENT defers reclamation and returns
+  `BatchCleanupDeferred` (mapped to `mooncake::Status::BatchCleanupDeferred`
+  and Python `free_batch_id() == 1`), matching classic TE's buffer-lifetime
+  contract; deferred entries are reclaimed opportunistically on subsequent
+  `allocateBatch()` / `freeBatch()` calls even when `enable_progress_worker` is
+  disabled. Engine teardown joins all transport workers before draining
+  leftover queue nodes, issuing the shutdown `eventfd` wake, and closing the
+  descriptor.

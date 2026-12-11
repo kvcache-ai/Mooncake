@@ -116,10 +116,13 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     // Two-phase QP destruction to avoid use-after-free in concurrent
     // submitPostSend. Phase 1 (beginDestroy): sets status_=EP_DESTROYING,
     // transitions QPs to ERR state so hardware flushes inflight WRs to CQ.
-    // Does not block. Phase 2 (finishDestroy): called after all outstanding
-    // WRs have been drained, actually destroys QPs and frees resources.
-    // Returns true if destruction is complete, false if outstanding WRs remain.
-    void beginDestroy();
+    // Returns true once all data QPs are confirmed fenced (IBV_QPS_ERR,
+    // destroyed, or never connected); false if a verbs failure left any data
+    // QP unfenced (callers may retry). Does not block. Phase 2
+    // (finishDestroy): called after all outstanding WRs have been drained,
+    // actually destroys QPs and frees resources. Returns true if destruction is
+    // complete, false if outstanding WRs remain or verbs teardown failed.
+    bool beginDestroy();
     bool finishDestroy();
 
     Status connect(const std::string& peer_server_name,
@@ -225,14 +228,22 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     // them `status`. `on_each` is invoked for every popped slice so the
     // caller can return per-slice accounting (the worker's selector charge)
     // for slices it never sees otherwise.
-    size_t acknowledge(RdmaSlice* slice, TransferStatusEnum status,
-                       const std::function<void(RdmaSlice*)>& on_each = {});
+    size_t acknowledge(
+        RdmaSlice* slice, TransferStatusEnum status,
+        const std::function<void(RdmaSlice*)>& on_each = {},
+        std::vector<DeferredTaskNotification>* deferred = nullptr);
+
+    // Returns true if `slice` is currently queued on its QP's slice_queue_,
+    // without mutating slice status or task counters.
+    bool containsInflightSlice(RdmaSlice* slice);
 
     // Resolve a posting-order prefix without retiring its hardware/CQ
     // accounting. Used for software timeouts: the endpoint is moved to ERR
     // and its eventual completions still have to drain the queue and quota.
-    size_t markPrefix(RdmaSlice* slice, TransferStatusEnum status,
-                      const std::function<void(RdmaSlice*)>& on_each = {});
+    size_t markPrefix(
+        RdmaSlice* slice, TransferStatusEnum status,
+        const std::function<void(RdmaSlice*)>& on_each = {},
+        std::vector<DeferredTaskNotification>* deferred = nullptr);
 
     // Pop the posting-order prefix ending at `tail` without resolving slice
     // status. The caller must finish accounting and status handling before it
@@ -261,11 +272,17 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     void cancelQuota(int qp_index, int wr_entries, int cqe_entries);
 
    private:
-    // Caller must hold lock_ in write mode.
-    void beginDestroyNoLock();
-    int deconstructUnlocked();
+    // Caller must hold lock_ in write mode. Returns true once all data QPs are
+    // confirmed fenced (IBV_QPS_ERR, destroyed, or never connected).
+    bool beginDestroyNoLock();
+    int deconstructUnlocked(
+        std::vector<DeferredTaskNotification>* deferred = nullptr);
 
-    void resetInflightSlices();
+    size_t resetInflightSlicesForQp(
+        int qp_index,
+        std::vector<DeferredTaskNotification>* deferred = nullptr);
+    void resetInflightSlices(
+        std::vector<DeferredTaskNotification>* deferred = nullptr);
 
     void postNotifyRecv(size_t idx);
     // postNotifyRecv() for a slot that has just been consumed, subject to
@@ -349,6 +366,14 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     static constexpr double kFinishDestroyTimeoutSec = 30.0;
     static constexpr int kMaxDestroyErrorLogs = 3;
     int destroy_error_count_ = 0;
+    // Tracks whether data QPs required and completed the IBV_QPS_ERR DMA fence.
+    bool need_qp_err_transition_ = false;
+    bool data_qps_fenced_ = false;
+    std::vector<uint8_t> qp_err_fenced_;
+    // Send-WR CQE quota popped from slice_queue_[i] after QP i was fenced,
+    // preserved across failed ibv_destroy_qp() retries until destruction
+    // succeeds and cancelQuota() releases it exact-once.
+    std::vector<size_t> pending_cq_quota_;
 };
 }  // namespace tent
 }  // namespace mooncake

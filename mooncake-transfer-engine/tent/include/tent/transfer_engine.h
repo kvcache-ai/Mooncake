@@ -424,6 +424,24 @@ class TransferEngine {
     // progress later"; terminal states (COMPLETED/FAILED) will not be revived.
     Status progressBatch(BatchID batch_id, TransferStatus& overall_status);
 
+    // Engine-owned counter-mode eventfd for batch completion (RFC #5164).
+    // Returns -1 on non-Linux, when eventfd() failed, or when the engine is
+    // unavailable. Call enableBatchCompletionNotification() after
+    // allocateBatch() and before the single submitTransfer().
+    int completionFd() const;
+
+    // Opt in after allocateBatch() and before the first submitTransfer().
+    // Repeating on an already-opted-in batch before submitTransfer() is
+    // idempotent and returns OK. Rejects invalid, freed, or already-submitted
+    // batches with InvalidArgument, and returns
+    // CompletionNotificationUnsupported when completionFd() is unavailable.
+    Status enableBatchCompletionNotification(BatchID batch_id);
+
+    // Non-blocking drain of ready terminal batches. Removes returned records
+    // from the engine queue without freeing batch handles or sending peer
+    // notifications. Single consumer at a time.
+    Status drainCompletions(std::vector<BatchCompletion>& out);
+
     Status getNicLoadStats(std::vector<NicLoadStats>& stats) const;
 
     bool supportsParallelBatchSubmit(SegmentID peer) const;

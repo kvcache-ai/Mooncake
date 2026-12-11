@@ -699,7 +699,7 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
     return endpoint;
 }
 
-void Workers::disableEndpoint(RdmaSlice* slice) {
+bool Workers::disableEndpoint(RdmaSlice* slice) {
     const auto probe_token =
         slice->rail_probe_token.exchange(0, std::memory_order_acq_rel);
     if (auto rail = slice->rail_monitor) {
@@ -707,9 +707,20 @@ void Workers::disableEndpoint(RdmaSlice* slice) {
                          probe_token);
     }
     if (auto ep = slice->ep_weak_ptr.lock()) {
-        ep->acknowledge(slice, FAILED);
-        ep->resetConnection("Endpoint failed");
+        // Fence QPs to IBV_QPS_ERR BEFORE acknowledging/resolving queued
+        // slices so a sibling slice completing concurrently cannot publish
+        // task completion while this endpoint's QPs are still unfenced.
+        if (ep->resetConnection("Endpoint failed") != 0) {
+            LOG_EVERY_N(ERROR, 100)
+                << "Delaying slice failure resolution on endpoint "
+                << ep->name() << ": QP fence failed";
+            return false;
+        }
+        std::vector<DeferredTaskNotification> deferred;
+        ep->acknowledge(slice, FAILED, {}, &deferred);
+        for (auto& n : deferred) n.invoke();
     }
+    return true;
 }
 
 void Workers::asyncPostSend() {
@@ -1028,8 +1039,8 @@ void Workers::expireTimedOutSlices(WorkerContext& worker, uint64_t now_ns) {
         }
         if (now_ns - slice->enqueue_ts > slice_timeout_ns_) {
             auto ep = slice->ep_weak_ptr.lock();
-            LOG(WARNING) << "Slice " << slice
-                         << " failed: transfer timeout (software)";
+            LOG_EVERY_N(WARNING, 100)
+                << "Slice " << slice << " failed: transfer timeout (software)";
             // Resolve the task and return its selector charge now, but keep
             // WR/CQ reservations until polling drains them. The QP's ERR
             // transition can produce flush CQEs on a CQ shared by endpoints.
@@ -1041,30 +1052,48 @@ void Workers::expireTimedOutSlices(WorkerContext& worker, uint64_t now_ns) {
                 updateSliceStatus(slice, TIMEOUT);
                 continue;
             }
-            auto num_slices = ep->markPrefix(slice, TIMEOUT, retire);
-            if (num_slices > 0) {
-                bool retired = false;
+            std::vector<DeferredTaskNotification> deferred;
+            if (ep->containsInflightSlice(slice)) {
+                // Fence QPs to IBV_QPS_ERR BEFORE mutating slice->word or
+                // incrementing task->resolved_slices so a sibling slice on
+                // another worker cannot observe all slices resolved and fire
+                // completion while posted WRs on this QP are still unfenced.
                 if (slice->source_dev_id >= 0 &&
                     slice->source_dev_id <
                         static_cast<int>(transport_->context_set_.size())) {
                     auto* context =
                         transport_->context_set_[slice->source_dev_id].get();
                     if (context && context->endpointStore()) {
-                        retired =
-                            context->endpointStore()->remove(ep.get()) == 0;
+                        (void)context->endpointStore()->remove(ep.get());
                     }
                 }
-                if (!retired) ep->beginDestroy();
-            }
-            if (num_slices == 0) {
+                if (!ep->beginDestroy()) {
+                    LOG_EVERY_N(ERROR, 100)
+                        << "Delaying timeout resolution for slice " << slice
+                        << ": QP fence failed";
+                    continue;
+                }
+                auto num_slices =
+                    ep->markPrefix(slice, TIMEOUT, retire, &deferred);
+                if (num_slices == 0) {
+                    // Concurrent completion or teardown already drained the QP
+                    // queue after containsInflightSlice(); QP is confirmed
+                    // fenced so finish resolving this slice.
+                    releaseSliceQuota(slice, now_ns);
+                    if (routeSetRemoval(worker, slice))
+                        slice_to_remove.push_back(slice);
+                    updateSliceStatus(slice, TIMEOUT, &deferred);
+                }
+            } else {
                 // A neighbour's retry already popped it off the queue pair
-                // and discounted it there, so only its charge and its set
-                // entry are still outstanding.
+                // (or the endpoint was never constructed), so only its charge
+                // and its set entry are still outstanding.
                 releaseSliceQuota(slice, now_ns);
                 if (routeSetRemoval(worker, slice))
                     slice_to_remove.push_back(slice);
-                updateSliceStatus(slice, TIMEOUT);
+                updateSliceStatus(slice, TIMEOUT, &deferred);
             }
+            for (auto& n : deferred) n.invoke();
         }
     }
     for (auto& slice : slice_to_remove) worker.inflight_slice_set.erase(slice);
@@ -1150,12 +1179,16 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
         // token; a stale/unrelated slice cannot clear another trial.
         cancelSliceProbe(slice);
         if (ep && !queue_already_drained) {
-            const auto retired =
-                ep->acknowledge(slice, slice->word, [&sweep](RdmaSlice* swept) {
+            std::vector<DeferredTaskNotification> deferred;
+            const auto retired = ep->acknowledge(
+                slice, slice->word,
+                [&sweep](RdmaSlice* swept) {
                     sweep.self->retireSweptSlice(*sweep.worker, swept,
                                                  sweep.now_ns, nullptr);
-                });
+                },
+                &deferred);
             if (retired == 0) discountFromOwner(worker, slice);
+            for (auto& n : deferred) n.invoke();
         } else {
             discountFromOwner(worker, slice);
         }
@@ -1171,13 +1204,18 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
     }
     if (wc.status != IBV_WC_SUCCESS) {
         const bool flush_error = wc.status == IBV_WC_WR_FLUSH_ERR;
-        auto handleEndpointError = [&] {
+        auto fenceEndpointError = [&]() -> bool {
             if (flush_error) {
                 cancelSliceProbe(slice);
-                ep->resetConnection("QP flush completion");
-            } else {
-                disableEndpoint(slice);
+                return ep->resetConnection("QP flush completion") == 0;
             }
+            const auto probe_token =
+                slice->rail_probe_token.exchange(0, std::memory_order_acq_rel);
+            if (auto rail = slice->rail_monitor) {
+                rail->markFailed(slice->source_dev_id, slice->target_dev_id,
+                                 probe_token);
+            }
+            return ep->resetConnection("Endpoint failed") == 0;
         };
         if (!flush_error) {
             // TE handles them automatically
@@ -1215,16 +1253,39 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
             transport_->params_->workers.max_retry_count) {
             LOG(WARNING) << "Slice " << slice
                          << " failed: retry count exceeded";
-            if (queue_already_drained) {
-                retireSweptSlice(worker, slice, poll_ts, nullptr);
-                updateSliceStatus(slice, FAILED);
-            } else {
-                ep->acknowledge(slice, FAILED, [&sweep](RdmaSlice* swept) {
-                    sweep.self->retireSweptSlice(*sweep.worker, swept,
-                                                 sweep.now_ns, nullptr);
-                });
+            // Fence all QPs on the endpoint BEFORE resolving slices into
+            // task->resolved_slices so a sibling slice completing concurrently
+            // cannot emit completion while this endpoint's QPs remain unfenced.
+            const bool fenced = fenceEndpointError();
+            if (!fenced && !queue_already_drained) {
+                // Re-track the unresolved slice on this lane so timeout sweeps
+                // keep retrying beginDestroy() rather than stranding it until
+                // the 30s finishDestroy() timeout.
+                slice->owner_worker.store(laneIndex(worker),
+                                          std::memory_order_relaxed);
+                worker.inflight_slice_set.insert(slice);
+                LOG_EVERY_N(ERROR, 100)
+                    << "Delaying retry-exhausted failure resolution for slice "
+                    << slice << ": QP fence failed";
+                return;
             }
-            handleEndpointError();
+            std::vector<DeferredTaskNotification> deferred;
+            if (queue_already_drained) {
+                // Hardware already delivered the error/flush CQE for this
+                // drained prefix, so this slice's WR is no longer active on
+                // the NIC. Fence the endpoint above first, then resolve.
+                retireSweptSlice(worker, slice, poll_ts, nullptr);
+                updateSliceStatus(slice, FAILED, &deferred);
+            } else {
+                ep->acknowledge(
+                    slice, FAILED,
+                    [&sweep](RdmaSlice* swept) {
+                        sweep.self->retireSweptSlice(*sweep.worker, swept,
+                                                     sweep.now_ns, nullptr);
+                    },
+                    &deferred);
+            }
+            for (auto& n : deferred) n.invoke();
         } else {
             // Popped but still in flight: their work requests are
             // live and their completions are still coming, so only
@@ -1236,7 +1297,7 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
                     discountFromOwner(worker, swept);
                 });
             }
-            handleEndpointError();
+            (void)fenceEndpointError();
             if (slice->task->cancel_requested.load(std::memory_order_acquire)) {
                 updateSliceStatus(slice, CANCELED);
             } else {
@@ -1249,11 +1310,16 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
                              /*bytes_moved=*/true);
             updateSliceStatus(slice, COMPLETED);
         } else {
-            ep->acknowledge(slice, COMPLETED, [&sweep](RdmaSlice* swept) {
-                sweep.self->retireSweptSlice(*sweep.worker, swept, sweep.now_ns,
-                                             nullptr,
-                                             /*bytes_moved=*/true);
-            });
+            std::vector<DeferredTaskNotification> deferred;
+            ep->acknowledge(
+                slice, COMPLETED,
+                [&sweep](RdmaSlice* swept) {
+                    sweep.self->retireSweptSlice(*sweep.worker, swept,
+                                                 sweep.now_ns, nullptr,
+                                                 /*bytes_moved=*/true);
+                },
+                &deferred);
+            for (auto& n : deferred) n.invoke();
         }
         // A successful GPU transfer re-admits any learned GDR
         // unreachability for the (GPU, NIC) pair(s) it used, so a
