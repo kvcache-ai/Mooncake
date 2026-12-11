@@ -22,10 +22,12 @@ def _stats(values):
 
 def _median_field(rows, name):
     values = [row[name] for row in rows if isinstance(row.get(name), (int, float))]
-    return statistics.median(values) if len(values) == len(rows) else None
+    return statistics.median(values) if values and len(values) == len(rows) else None
 
 
 def _summarize_case(name, rows):
+    # A resumed sweep appends successful retries after earlier failed attempts.
+    rows = [row for row in rows if row.get("exit_code", 0) == 0]
     result = {"case": name, "repeats": len(rows), "status": "ok", "missing": []}
     throughput = [
         row["entries_per_sec"]
@@ -42,7 +44,7 @@ def _summarize_case(name, rows):
         for row in rows
         if isinstance(row.get("cpu_cores_used"), (int, float))
     ]
-    if len(cpu_cores) == len(rows):
+    if cpu_cores and len(cpu_cores) == len(rows):
         result["cpu_cores_used"] = _stats(cpu_cores)
 
     if len(rows) < 3:

@@ -13,6 +13,32 @@ SPEC.loader.exec_module(report)
 
 
 class ReportTest(unittest.TestCase):
+    def test_failed_attempts_do_not_count_as_repeats(self) -> None:
+        good = {
+            "exit_code": 0,
+            "entries_per_sec": 1000,
+            "entries": 100,
+            "encoded_bytes": 500,
+            "batch_entries_mean": 4,
+            "stage_latency_us": {"txn": 100},
+        }
+        failed = dict(good, repeat=0, exit_code=1, entries_per_sec=1)
+        rows = [failed, dict(good, repeat=1), dict(good, repeat=2)]
+        partial = report._summarize_case("writer", rows)
+        self.assertEqual(partial["status"], "insufficient_data")
+        self.assertEqual(partial["repeats"], 2)
+
+        resumed = report._summarize_case("writer", rows + [dict(good, repeat=0)])
+        self.assertEqual(resumed["status"], "ok")
+        self.assertEqual(resumed["repeats"], 3)
+        self.assertEqual(resumed["entries_per_sec"]["min"], 1000)
+
+    def test_all_failed_case_has_no_throughput(self) -> None:
+        case = report._summarize_case("writer", [{"exit_code": 1}])
+        self.assertEqual(case["repeats"], 0)
+        self.assertEqual(case["status"], "insufficient_data")
+        self.assertNotIn("entries_per_sec", case)
+
     def test_summarizes_repeats_and_stage_limits(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
