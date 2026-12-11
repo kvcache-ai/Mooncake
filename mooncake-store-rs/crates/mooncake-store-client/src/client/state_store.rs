@@ -626,6 +626,7 @@ mod state_store_tests {
 
     fn test_route(key: &str, runtime: &ClientRuntimeId) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey(key.to_string()),
             namespace: None,
             logical_key: None,
@@ -1979,7 +1980,7 @@ impl StorageOwnerState {
                 || route.cold_backing.as_ref().is_some_and(|backing| {
                     backing.state == mooncake_store_core::ColdBackingState::PendingOffload
                 });
-            if route.state != RouteState::Active {
+            if route.state != RouteState::Active || route.is_hard_pinned() {
                 if self.evict_candidate(&victim)? {
                     reclaimed = reclaimed.saturating_add(1);
                 }
@@ -2680,7 +2681,7 @@ impl StorageOwnerState {
                 .mark_hot_keys(std::slice::from_ref(&victim.route_key));
             return Ok(EvictionAttempt::default());
         };
-        if route.state != RouteState::Active {
+        if route.state != RouteState::Active || route.is_hard_pinned() {
             self.hot_replicas
                 .clock
                 .lock()

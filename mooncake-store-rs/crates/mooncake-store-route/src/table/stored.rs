@@ -8,6 +8,7 @@ use mooncake_store_core::{
 // The public and wire representation remains ObjectRoute. Only table storage shares
 // compatibility descriptors; returned routes retain independent owned values.
 pub(super) struct StoredRoute {
+    storage_policy: Option<Box<mooncake_store_core::ObjectStoragePolicy>>,
     pub(super) key: Arc<str>,
     pub(super) namespace: Option<NamespaceScope>,
     logical_key: Option<String>,
@@ -29,6 +30,7 @@ impl StoredRoute {
         table_key: Arc<str>,
     ) -> Self {
         Self {
+            storage_policy: route.storage_policy.clone(),
             key: if route.key.0 == table_key.as_ref() {
                 table_key
             } else {
@@ -50,6 +52,7 @@ impl StoredRoute {
 
     pub(super) fn to_route(&self) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: self.storage_policy.clone(),
             key: ObjectKey::new(self.key.to_string()),
             namespace: self.namespace.clone(),
             logical_key: self.logical_key.clone(),

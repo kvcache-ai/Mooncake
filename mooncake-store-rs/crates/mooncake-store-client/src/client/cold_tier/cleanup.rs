@@ -982,6 +982,9 @@ impl StorageOwnerState {
             self.hot_replicas.remove_id(victim);
             return Ok(false);
         };
+        if route.is_hard_pinned() {
+            return Ok(false);
+        }
         if route.state != RouteState::Active {
             self.hot_replicas.remove_id(victim);
             return Ok(false);

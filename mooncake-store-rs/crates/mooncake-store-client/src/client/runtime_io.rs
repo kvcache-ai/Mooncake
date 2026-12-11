@@ -460,6 +460,16 @@ impl StoreClient {
         let mut current = current.cloned();
         let mut attempt = 0usize;
         loop {
+            if let Some(route) = current.as_ref() {
+                if self.existing_snapshot_matches(route, &policy.storage_policy, value.len()) {
+                    return Ok(route.clone());
+                }
+                if route.is_hard_pinned() || policy.storage_policy.with_hard_pin {
+                    return Err(StoreError::Conflict(format!(
+                        "immutable snapshot object already exists for key {key}"
+                    )));
+                }
+            }
             attempt = attempt.saturating_add(1);
             self.flush_due_reclaims_best_effort();
             let quota_reservation = self.reserve_tenant_quota_for_put(
@@ -568,6 +578,8 @@ impl StoreClient {
                 .unwrap_or(RouteVersion(1));
             let checksum = payload_checksum(value);
             let mut route = ObjectRoute {
+                storage_policy: (!policy.storage_policy.is_default())
+                    .then(|| Box::new(policy.storage_policy.clone())),
                 key: scoped_key.clone(),
                 namespace: Some(mooncake_store_core::NamespaceScope::with_defaults(
                     Some(tenant),

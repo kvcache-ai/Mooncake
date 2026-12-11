@@ -954,6 +954,7 @@ fn concurrent_managed_nof_recovery_keeps_every_target_for_the_same_object() {
                 let target_id = format!("nof-recovery-target-{index}");
                 let recovered = RecoveredColdObject {
                     manifest: super::ColdObjectManifest {
+                        storage_policy: None,
                         key: ObjectKey::new("nof-recovery-race-key"),
                         namespace: None,
                         logical_key: None,
@@ -1030,6 +1031,7 @@ fn managed_nof_resolved_read_keeps_selected_target() {
         .expect("selected locator")
         .to_hex();
     let mut route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("managed-nof-selected-key"),
         namespace: None,
         logical_key: None,

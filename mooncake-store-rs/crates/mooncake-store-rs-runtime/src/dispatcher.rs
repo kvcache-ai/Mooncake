@@ -1958,6 +1958,11 @@ fn proto_policy(policy: &Option<pb::ReplicationPolicy>) -> Option<ReplicationPol
         .prefer_local(policy.prefer_local)
         .prefer_alloc_in_same_node(policy.prefer_alloc_in_same_node)
         .with_soft_pin(policy.with_soft_pin)
+        .storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: policy.with_hard_pin,
+            group_ids: policy.group_ids.clone(),
+            data_type: policy.data_type.clone(),
+        })
         .replica_count(policy.replica_count.max(1) as usize);
     if !policy.preferred_segments.is_empty() {
         resolved = resolved.preferred_segments(policy.preferred_segments.clone());
