@@ -23,19 +23,22 @@ HaJournal::WriterFactory DefaultWriterFactory() {
 
 }  // namespace
 
-HaJournal::Reservation::Reservation(
-    HaJournal* journal, OrderedOpLogWriter::Reservation inner) noexcept
-    : journal_(journal), inner_(std::move(inner)) {}
+HaJournal::Reservation::Reservation(HaJournal* journal,
+                                    OrderedOpLogWriter::Reservation inner,
+                                    size_t count) noexcept
+    : journal_(journal), inner_(std::move(inner)), count_(count) {}
 
 HaJournal::Reservation::Reservation(Reservation&& other) noexcept
     : journal_(std::exchange(other.journal_, nullptr)),
-      inner_(std::move(other.inner_)) {}
+      inner_(std::move(other.inner_)),
+      count_(std::exchange(other.count_, 0)) {}
 
 HaJournal::Reservation& HaJournal::Reservation::operator=(
     Reservation&& other) noexcept {
     if (this != &other) {
         journal_ = std::exchange(other.journal_, nullptr);
         inner_ = std::move(other.inner_);
+        count_ = std::exchange(other.count_, 0);
     }
     return *this;
 }
@@ -44,7 +47,8 @@ tl::expected<uint64_t, ErrorCode> HaJournal::Reservation::Commit(
     OpLogEntry entry, DurableCallback on_durable) {
     HaJournal* journal = std::exchange(journal_, nullptr);
     OrderedOpLogWriter::Reservation inner = std::move(inner_);
-    if (!journal) {
+    const size_t count = std::exchange(count_, 0);
+    if (!journal || count != 1) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (!journal->config_.enabled) {
@@ -70,7 +74,8 @@ tl::expected<uint64_t, ErrorCode> HaJournal::Reservation::Commit(
     std::vector<OpLogEntry> entries, DurableCallback on_durable) {
     HaJournal* journal = std::exchange(journal_, nullptr);
     OrderedOpLogWriter::Reservation inner = std::move(inner_);
-    if (!journal || entries.empty()) {
+    const size_t count = std::exchange(count_, 0);
+    if (!journal || entries.empty() || entries.size() != count) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (!journal->config_.enabled) {
@@ -277,7 +282,7 @@ tl::expected<HaJournal::Reservation, ErrorCode> HaJournal::Reserve(
     if (!inner) {
         return tl::unexpected(inner.error());
     }
-    return Reservation(this, std::move(inner.value()));
+    return Reservation(this, std::move(inner.value()), count);
 }
 
 tl::expected<uint64_t, ErrorCode> HaJournal::Append(

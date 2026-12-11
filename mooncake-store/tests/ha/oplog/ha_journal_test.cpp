@@ -237,14 +237,17 @@ TEST(HaJournalTest, AppendAndReservationCommitPreserveOrderAndCallbacks) {
 
     EXPECT_EQ(journal.Reserve(0).error(), ErrorCode::INVALID_PARAMS);
 
-    std::promise<OpLogEntry> single_durable;
+    auto single_durable = std::make_shared<std::promise<OpLogEntry>>();
+    auto single_future = single_durable->get_future();
     auto single_seq =
         journal.Append(MakeEntry(OpType::PUT_END, "ignored_tenant", "k1"),
-                       [&single_durable](const OpLogEntry& entry) {
-                           single_durable.set_value(entry);
+                       [single_durable](const OpLogEntry& entry) {
+                           single_durable->set_value(entry);
                        });
     ASSERT_TRUE(single_seq.has_value());
-    const OpLogEntry cb_entry = single_durable.get_future().get();
+    ASSERT_EQ(single_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    const OpLogEntry cb_entry = single_future.get();
     EXPECT_EQ(cb_entry.sequence_id, single_seq.value());
     EXPECT_EQ(cb_entry.tenant_id, TenantId::kDefaultValue);
     EXPECT_EQ(cb_entry.object_key, "k1");
@@ -267,12 +270,73 @@ TEST(HaJournalTest, AppendAndReservationCommitPreserveOrderAndCallbacks) {
     ASSERT_TRUE(batch_last_seq.has_value());
     EXPECT_EQ(batch_last_seq.value(), reserved_seq.value() + 2);
 
-    std::promise<ErrorCode> durable_promise;
-    auto durable_future = durable_promise.get_future();
+    auto durable_promise = std::make_shared<std::promise<ErrorCode>>();
+    auto durable_future = durable_promise->get_future();
     [[maybe_unused]] auto wait_handle =
         journal.AwaitDurable(batch_last_seq.value())
-            .thenValue([&durable_promise](ErrorCode err) {
-                durable_promise.set_value(err);
+            .thenValue([durable_promise](ErrorCode err) {
+                durable_promise->set_value(err);
+            });
+    ASSERT_EQ(durable_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(durable_future.get(), ErrorCode::OK);
+
+    journal.Stop();
+}
+
+TEST(HaJournalTest, ReservationSlotCountMismatchReleasesSlots) {
+    auto backend = std::make_shared<InMemoryHaKvBackend>();
+    HaJournalConfig cfg;
+    cfg.enabled = true;
+    cfg.cluster_id = "test_cluster";
+    cfg.max_entries_per_batch = 2;
+
+    HaJournal journal(cfg);
+    ASSERT_EQ(journal.Initialize(backend), ErrorCode::OK);
+
+    // Mixing Reserve(2) with single-entry Commit must fail and release all 2
+    // slots rather than leaking open_waiting_slots.
+    {
+        auto resv = journal.Reserve(2);
+        ASSERT_TRUE(resv.has_value());
+        EXPECT_EQ(
+            resv->Commit(MakeEntry(OpType::PUT_END, "default", "k1")).error(),
+            ErrorCode::INVALID_PARAMS);
+    }
+
+    // Batch Commit with wrong entry count must also reject and release slots.
+    {
+        auto resv = journal.Reserve(2);
+        ASSERT_TRUE(resv.has_value());
+        EXPECT_EQ(
+            resv->Commit({MakeEntry(OpType::PUT_END, "default", "k1")}).error(),
+            ErrorCode::INVALID_PARAMS);
+    }
+
+    {
+        auto resv = journal.Reserve(1);
+        ASSERT_TRUE(resv.has_value());
+        EXPECT_EQ(resv->Commit({MakeEntry(OpType::PUT_END, "default", "k1"),
+                                MakeEntry(OpType::PUT_END, "default", "k2")})
+                      .error(),
+                  ErrorCode::INVALID_PARAMS);
+    }
+
+    // Verify full batch capacity is still available (zero leaked waiting
+    // slots).
+    auto full_resv = journal.Reserve(cfg.max_entries_per_batch);
+    ASSERT_TRUE(full_resv.has_value());
+    auto last_seq =
+        full_resv->Commit({MakeEntry(OpType::PUT_END, "default", "ok1"),
+                           MakeEntry(OpType::PUT_END, "default", "ok2")});
+    ASSERT_TRUE(last_seq.has_value());
+
+    auto durable_promise = std::make_shared<std::promise<ErrorCode>>();
+    auto durable_future = durable_promise->get_future();
+    [[maybe_unused]] auto wait_handle =
+        journal.AwaitDurable(last_seq.value())
+            .thenValue([durable_promise](ErrorCode err) {
+                durable_promise->set_value(err);
             });
     ASSERT_EQ(durable_future.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
@@ -331,12 +395,12 @@ TEST(HaJournalTest, AwaitDurableUnblocksOnStopWhileWriteBlocked) {
     auto seq = journal.Append(MakeEntry(OpType::PUT_END, "default", "k_stop"));
     ASSERT_TRUE(seq.has_value());
 
-    std::promise<ErrorCode> wait_promise;
-    auto wait_future = wait_promise.get_future();
+    auto wait_promise = std::make_shared<std::promise<ErrorCode>>();
+    auto wait_future = wait_promise->get_future();
     [[maybe_unused]] auto wait_handle =
         journal.AwaitDurable(seq.value())
-            .thenValue([&wait_promise](ErrorCode err) {
-                wait_promise.set_value(err);
+            .thenValue([wait_promise](ErrorCode err) {
+                wait_promise->set_value(err);
             });
 
     // Synchronize unambiguously on the in-flight backend write before stopping.
@@ -361,11 +425,12 @@ TEST(HaJournalTest, TerminalCallbackCachedBeforeInitAndUnblocksAwaitDurable) {
     HaJournal journal(cfg);
 
     // Register terminal callback before Initialize() to verify caching.
-    std::promise<OrderedOpLogWriterTerminalState> terminal_promise;
-    auto terminal_future = terminal_promise.get_future();
+    auto terminal_promise =
+        std::make_shared<std::promise<OrderedOpLogWriterTerminalState>>();
+    auto terminal_future = terminal_promise->get_future();
     journal.SetTerminalCallback(
-        [&terminal_promise](const OrderedOpLogWriterTerminalState& state) {
-            terminal_promise.set_value(state);
+        [terminal_promise](const OrderedOpLogWriterTerminalState& state) {
+            terminal_promise->set_value(state);
         });
 
     ASSERT_EQ(journal.Initialize(backend), ErrorCode::OK);
@@ -375,12 +440,12 @@ TEST(HaJournalTest, TerminalCallbackCachedBeforeInitAndUnblocksAwaitDurable) {
     auto seq = journal.Append(MakeEntry(OpType::PUT_END, "default", "fenced"));
     ASSERT_TRUE(seq.has_value());
 
-    std::promise<ErrorCode> wait_promise;
-    auto wait_future = wait_promise.get_future();
+    auto wait_promise = std::make_shared<std::promise<ErrorCode>>();
+    auto wait_future = wait_promise->get_future();
     [[maybe_unused]] auto wait_handle =
         journal.AwaitDurable(seq.value())
-            .thenValue([&wait_promise](ErrorCode err) {
-                wait_promise.set_value(err);
+            .thenValue([wait_promise](ErrorCode err) {
+                wait_promise->set_value(err);
             });
 
     ASSERT_EQ(wait_future.wait_for(std::chrono::seconds(5)),

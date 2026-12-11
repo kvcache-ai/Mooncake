@@ -68,11 +68,12 @@ class HaJournal {
 
        private:
         friend class HaJournal;
-        Reservation(HaJournal* journal,
-                    OrderedOpLogWriter::Reservation inner) noexcept;
+        Reservation(HaJournal* journal, OrderedOpLogWriter::Reservation inner,
+                    size_t count) noexcept;
 
         HaJournal* journal_{nullptr};
         OrderedOpLogWriter::Reservation inner_;
+        size_t count_{0};
     };
 
     explicit HaJournal(HaJournalConfig config,
