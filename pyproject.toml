@@ -2,7 +2,8 @@
 requires = [
     "scikit-build-core>=1.0",
     "pybind11>=2.13",
-    "numpy>=1.24",
+    "numpy>=2.0",
+    "nanobind>=2.13",
     # Retained for the legacy wheel helper and packaging test environment.
     "setuptools>=61",
     # Retained for the legacy wheel helper; PG Torch compilation is runtime JIT.
@@ -47,6 +48,9 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+engram = [
+    "numpy>=1.24",
+]
 structured = [
     "numpy",
     "pillow",
@@ -90,12 +94,12 @@ Slack = "https://join.slack.com/t/mooncake-project/shared_invite/zt-3qx4x35ea-zS
 [project.scripts]
 mooncake_master = "mooncake.cli:main"
 mooncake_client = "mooncake.cli_client:main"
-mooncake_p2p_master = "mooncake._launcher:store_p2p_master"
-mooncake_p2p_client = "mooncake._launcher:store_p2p_client"
 transfer_engine_bench = "mooncake.cli_bench:main"
 mooncake_http_metadata_server = "mooncake.http_metadata_server:main"
 mc_store_rest_server = "mooncake.mooncake_store_service:sync_main"
 transfer_engine_topology_dump = "mooncake.transfer_engine_topology_dump:main"
+mooncake_p2p_master = "mooncake._launcher:store_p2p_master"
+mooncake_p2p_client = "mooncake._launcher:store_p2p_client"
 mooncake-store-rs-client = "mooncake._launcher:store_rs_client"
 mooncake-store-rs-admin = "mooncake._launcher:store_rs_admin"
 mooncake-store-rs-bench = "mooncake._launcher:store_rs_bench"
@@ -115,9 +119,10 @@ sdist.exclude = ["extern/yalantinglibs/.git"]
 BUILD_BENCHMARK = false
 BUILD_UNIT_TESTS = false
 USE_CUDA = false
+WITH_CONDUCTOR = true
 WITH_EP = false
-WITH_STORE_P2P = true
 WITH_P2P_STORE = false
 WITH_STORE_GO = false
+WITH_STORE_P2P = false
 WITH_STORE_RUST = false
 WITH_STORE_RS = false

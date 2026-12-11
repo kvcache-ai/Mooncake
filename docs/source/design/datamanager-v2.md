@@ -66,8 +66,7 @@ Asynchronous operations use these identities to reject stale work.
 Each tier's `BlockIndex` owns replica visibility and victim ordering. The
 ordered implementation supports `lru`, `multi_lru`, and `tinylfu_lru`.
 Victim selection returns weak tokens, and removal validates the block ID.
-See the [Unified V2 BlockIndex RFC](rfcs/unified-block-index.md) for index
-locking, ordering, and publication details.
+See the [BlockIndex interface](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/include/client/data_manager/v2/block_index.h) for publication, lookup, and removal contracts.
 
 ## Local and peer I/O
 
@@ -249,9 +248,9 @@ Set `"data_manager_version": "v2"` at the root of the file supplied through
 SSD tiers. Cross-node I/O requires DRAM registration with Transfer Engine,
 which is enabled by default.
 
-- [V2 configuration reference](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store/conf/datamanager_v2_configuration.md)
-- [Full DRAM and SSD configuration example](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store/conf/datamanager_v2_full_example.json)
-- [Allocator node capacity](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store/conf/datamanager_v2_allocator_capacity.md)
-- [DataManager interface](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/include/p2p/client/data_manager.h)
-- [V2 implementation](https://github.com/kvcache-ai/Mooncake/tree/P2P-Mooncake-Store/mooncake-store-p2p/src/p2p/client/data_manager/v2)
-- [V2 component tests](https://github.com/kvcache-ai/Mooncake/tree/P2P-Mooncake-Store/mooncake-store/tests/p2p/v2)
+- [V2 configuration reference](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/conf/datamanager_v2_configuration.md)
+- [Full DRAM and SSD configuration example](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/conf/datamanager_v2_full_example.json)
+- [Allocator node capacity](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/conf/datamanager_v2_allocator_capacity.md)
+- [DataManager interface](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/include/client/data_manager.h)
+- [V2 implementation](https://github.com/kvcache-ai/Mooncake/tree/P2P-Mooncake-Store/mooncake-store-p2p/src/client/data_manager/v2)
+- [V2 component tests](https://github.com/kvcache-ai/Mooncake/tree/P2P-Mooncake-Store/mooncake-store-p2p/tests/v2)

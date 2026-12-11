@@ -66,14 +66,9 @@
 #define NO_THREAD_SAFETY_ANALYSIS \
     THREAD_ANNOTATION_ATTRIBUTE__(no_thread_safety_analysis)
 
-#if defined(__x86_64__) || defined(__i386__)
-#define MOONCAKE_CPU_RELAX() asm volatile("pause" ::: "memory")
-#elif defined(__aarch64__)
-#define MOONCAKE_CPU_RELAX() asm volatile("yield" ::: "memory")
-#else
-#include <thread>
-#define MOONCAKE_CPU_RELAX() std::this_thread::yield()
-#endif
+// Keep these generically named types out of the global namespace. Other
+// libraries, such as gperftools, define global types with the same names.
+namespace mooncake {
 
 // Simple mutex implementation using std::mutex for exclusive locking only.
 class CAPABILITY("mutex") Mutex {
@@ -134,6 +129,10 @@ class CAPABILITY("mutex") SpinLock {
    public:
     // Acquire/lock the spinlock.
     void lock() ACQUIRE() {
+        // Fast path: try to acquire directly
+        if (!flag.test_and_set(std::memory_order_acquire)) return;
+
+        // Slow path: spin wait with relaxed loads, acquire on success
         do {
             while (flag.test(std::memory_order_relaxed)) {
                 PAUSE();
@@ -164,14 +163,6 @@ class SCOPED_CAPABILITY MutexLocker {
    public:
     // Acquire mu, implicitly acquire *this and associate it with mu.
     MutexLocker(Mutex* mu) ACQUIRE(mu) : mut(mu), locked(true) { mu->lock(); }
-
-    // Constructor without immediate locking.
-    MutexLocker(Mutex* mu, bool lock_now) : mut(mu), locked(false) {
-        if (lock_now) {
-            mut->lock();
-            locked = true;
-        }
-    }
 
     // Release *this and all associated mutexes, if they are still held.
     ~MutexLocker() RELEASE() {
@@ -301,5 +292,7 @@ class SCOPED_CAPABILITY SpinLocker {
     // Release lock.
     ~SpinLocker() RELEASE() { lock_->unlock(); }
 };
+
+}  // namespace mooncake
 
 #endif  // THREAD_SAFETY_ANALYSIS_MUTEX_H

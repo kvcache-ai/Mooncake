@@ -1,185 +1,183 @@
 #include "common/client_buffer_allocation.h"
 
-#include <cstdint>
+#include "config.h"
+#include "config/hugepage_config.h"
+#include "ub_allocator.h"
+
 #include <cstdlib>
 #include <glog/logging.h>
 
-#include "utils.h"
-
-#ifdef USE_ASCEND_DIRECT
-#include "acl/acl.h"
-#include "config.h"
-#include "common.h"
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#endif
+#ifdef USE_INTRA_NVLINK
+#include "gpu_vendor/intra_nvlink.h"
+#endif
+#if defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM)
+#include "ascend_allocator.h"
+#elif defined(USE_MEMFABRIC)
+#include "memfabric_allocator.h"
+#endif
+#if defined(USE_SUNRISE)
+#include "sunrise_allocator.h"
 #endif
 
-namespace mooncake {
+#include "nof/dma_buffer_allocator.h"
 
-#if defined(USE_ASCEND_DIRECT) && defined(ASCEND_SUPPORT_FABRIC_MEM)
-int allocate_physical_memory(size_t total_size, aclrtDrvMemHandle& handle) {
-    int32_t user_dev_id;
-    auto ret = aclrtGetDevice(&user_dev_id);
-    if (ret != ACL_ERROR_NONE) {
-        LOG(ERROR) << "Failed to get device: " << ret;
-        return -1;
+namespace mooncake {
+namespace {
+
+#ifdef USE_VRAM_SEGMENT
+tl::expected<void *, std::string> allocate_vram_memory(
+    size_t total_size, const std::string &protocol) {
+    cudaError_t res;
+    int device;
+    void *ptr = nullptr;
+    res = cudaGetDevice(&device);
+    if (res != cudaSuccess) {
+        LOG(ERROR) << "VRAM Segment cudaGetDevice failed.";
+        return tl::make_unexpected("VRAM Segment cudaGetDevice failed.");
     }
-    int32_t physical_dev_id;
-    ret = aclrtGetPhyDevIdByLogicDevId(user_dev_id, &physical_dev_id);
-    if (ret != ACL_ERROR_NONE) {
-        LOG(ERROR) << "Failed to get physical dev id: " << ret;
-        return -1;
+    if (protocol == "nvlink_intra") {
+#ifdef USE_INTRA_NVLINK
+        ptr = allocateFabricMemory_intra(total_size);
+        return ptr;
+#else
+        LOG(ERROR) << "Protocol nvlink_intra need USE_INTRA_NVLINK=ON. Please "
+                      "rebuild mooncake from source.";
+        return tl::make_unexpected("Protocol not supported");
+#endif
     }
-    aclrtPhysicalMemProp prop = {};
-    prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
-    prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
-    prop.memAttr = ACL_MEM_P2P_HUGE1G;
-    prop.location.type = ACL_MEM_LOCATION_TYPE_HOST_NUMA;
-    // Only 0 2 4 6 is available for fabric mem, map 4 device to one numa.
-    const int32_t kDevicesPerChip = 4;
-    const int32_t kNumaNodeStep = 2;
-    prop.location.id = (physical_dev_id / kDevicesPerChip) * kNumaNodeStep;
-    prop.reserve = 0;
-    LOG(INFO) << "Malloc host memory for numa:" << prop.location.id;
-    ret = aclrtMallocPhysical(&handle, total_size, &prop, 0);
-    if (ret != ACL_ERROR_NONE) {
-        LOG(INFO) << "Malloc host memory for numa:" << prop.location.id
-                  << " failed, try common allocate instead.";
-        prop.location.type = ACL_MEM_LOCATION_TYPE_HOST;
-        prop.location.id = 0;
-        ret = aclrtMallocPhysical(&handle, total_size, &prop, 0);
-        if (ret != ACL_ERROR_NONE) {
-            LOG(ERROR) << "Failed to allocate memory: " << ret;
-            return -1;
-        }
+    res = cudaMalloc((void **)&ptr, total_size);
+    if (res != cudaSuccess) {
+        LOG(ERROR) << "VRAM Segment cudaMalloc failed.";
+        return tl::make_unexpected("VRAM Segment cudaMalloc failed.");
     }
-    return 0;
+    return ptr;
 }
 #endif
 
-size_t get_hugepage_size_from_env(unsigned int* out_flags, bool use_memfd) {
-    const char* use_hp_env = std::getenv("MC_STORE_USE_HUGEPAGE");
-    if (use_hp_env == nullptr) {
+}  // namespace
+
+size_t get_hugepage_size_from_env(unsigned int *out_flags, bool use_memfd) {
+    const HugepageConfig config = HugepageConfig::FromEnvironment();
+    if (!config.enabled) {
         return 0;
     }
 
-    constexpr size_t SZ_2MB = 2 * 1024 * 1024;
-    constexpr size_t SZ_1GB = 1024 * 1024 * 1024;
-
-    size_t size = SZ_2MB;  // Default to 2MB
-
-    const char* size_env = std::getenv("MC_STORE_HUGEPAGE_SIZE");
-    if (size_env != nullptr) {
-        size_t parsed_size = string_to_byte_size(size_env);
-
-        if (parsed_size == SZ_2MB || parsed_size == SZ_1GB) {
-            size = parsed_size;
-        } else {
-            LOG(WARNING) << "Invalid MC_STORE_HUGEPAGE_SIZE='" << size_env
-                         << "'. Supported: 2MB, 1GB. Fallback to 2MB.";
-            size = SZ_2MB;
-        }
+    const size_t size = config.page_size;
+    if (out_flags == nullptr) {
+        return size;
     }
-
-    if (out_flags != nullptr) {
-        if (use_memfd) {
-            *out_flags |= MFD_HUGETLB;
-        } else {
-            *out_flags |= MAP_HUGETLB;
-        }
-
-        // Add size specific flag
-        if (size == SZ_2MB) {
-            if (use_memfd) {
-                *out_flags |= MFD_HUGE_2MB;
-            } else {
-                *out_flags |= MAP_HUGE_2MB;
-            }
-        } else if (size == SZ_1GB) {
-            if (use_memfd) {
-                *out_flags |= MFD_HUGE_1GB;
-            } else {
-                *out_flags |= MAP_HUGE_1GB;
-            }
-        }
-        LOG(INFO) << "Using hugepage size: "
-                  << (size == SZ_2MB ? "2MB" : "1GB");
+#ifdef __linux__
+    if (use_memfd) {
+        *out_flags |= MFD_HUGETLB;
+        *out_flags |= size == SZ_2MB     ? MFD_HUGE_2MB
+                      : size == SZ_512MB ? MFD_HUGE_512MB
+                                         : MFD_HUGE_1GB;
+    } else {
+        *out_flags |= MAP_HUGETLB;
+        *out_flags |= size == SZ_2MB     ? MAP_HUGE_2MB
+                      : size == SZ_512MB ? MAP_HUGE_512MB
+                                         : MAP_HUGE_1GB;
     }
-
+    LOG(INFO) << "Using hugepage size: "
+              << (size == SZ_2MB     ? "2MB"
+                  : size == SZ_512MB ? "512MB"
+                                     : "1GB");
+#else
+    (void)use_memfd;
+    LOG(WARNING) << "Hugepage flags are not supported on this platform; "
+                    "ignoring out_flags parameter.";
+#endif
     return size;
 }
 
-void* allocate_buffer_allocator_memory(size_t total_size,
-                                       const std::string& protocol,
-                                       size_t alignment) {
+void *allocate_buffer_allocator_memory(size_t total_size,
+                                       const std::string &protocol,
+                                       size_t alignment,
+                                       DmaBufferAllocator *dma_allocator) {
     const size_t default_alignment = facebook::cachelib::Slab::kSize;
     // Ensure total_size is a multiple of alignment
     if (alignment == default_alignment && total_size < alignment) {
         LOG(ERROR) << "Total size must be at least " << alignment;
         return nullptr;
     }
-#ifdef USE_ASCEND_DIRECT
-    if (protocol == "ascend" && total_size > 0) {
-#ifdef ASCEND_SUPPORT_FABRIC_MEM
-        if (globalConfig().ascend_use_fabric_mem) {
-            aclrtDrvMemHandle handle = nullptr;
-            if (allocate_physical_memory(total_size, handle) != 0) {
-                return nullptr;
-            }
-            void* va;
-            auto ret = aclrtReserveMemAddress(&va, total_size, 0, nullptr, 1);
-            if (ret != ACL_ERROR_NONE) {
-                LOG(ERROR) << "Failed to reserve memory: " << ret;
-                return nullptr;
-            }
-            ret = aclrtMapMem(va, total_size, 0, handle, 0);
-            if (ret != ACL_ERROR_NONE) {
-                LOG(ERROR) << "Failed to map memory: " << ret;
-                return nullptr;
-            }
-            return va;
-        }
-#endif
-        void* buffer = nullptr;
-        auto ret = aclrtMallocHost(&buffer, total_size);
-        if (ret != ACL_ERROR_NONE) {
-            LOG(ERROR) << "Failed to allocate memory: " << ret;
-            return nullptr;
-        }
-        return buffer;
+#if defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM)
+    if (protocol == "ascend" || protocol == "ubshmem") {
+        return ascend_allocate_memory(total_size, protocol);
     }
+#elif defined(USE_MEMFABRIC)
+    if (protocol == "ascend") {
+        return memfabric_allocate_memory(total_size, protocol);
+    }
+#endif
+#if defined(USE_SUNRISE)
+    if (protocol == "sunrise_link") {
+        return sunrise_allocate_memory(
+            total_size, alignment,
+            mooncake::globalConfig().sunrise_use_device_mem);
+    }
+#endif
+#if defined(USE_UB)
+    if (protocol == "ub") {
+        return mooncake::ub_allocate_memory(alignment, total_size);
+    }
+#endif
+    // A DMA-specialized allocator (SPDK hugepage pool) takes precedence over
+    // the generic fallback; nullptr keeps the historical path below.
+    if (dma_allocator && total_size > 0) {
+        return dma_allocator->Alloc(total_size, alignment, -1);
+    }
+#ifdef USE_VRAM_SEGMENT
+    auto ret = allocate_vram_memory(total_size, protocol);
+    if (!ret) {
+        LOG(ERROR) << ret.error();
+        return nullptr;
+    }
+    return *ret;
 #endif
     // Allocate aligned memory
     return aligned_alloc(alignment, total_size);
 }
 
-void free_memory(const std::string& protocol, void* ptr) {
-#ifdef USE_ASCEND_DIRECT
+void free_memory(const std::string &protocol, void *ptr,
+                 DmaBufferAllocator *dma_allocator) {
+#if defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM)
+    if (protocol == "ascend" || protocol == "ubshmem") {
+        return ascend_free_memory(protocol, ptr);
+    }
+#elif defined(USE_MEMFABRIC)
     if (protocol == "ascend") {
-#ifdef ASCEND_SUPPORT_FABRIC_MEM
-        if (globalConfig().ascend_use_fabric_mem) {
-            aclrtDrvMemHandle handle;
-            auto ret = aclrtMemRetainAllocationHandle(ptr, &handle);
-            if (ret != ACL_ERROR_NONE) {
-                LOG(ERROR) << "Failed to retain allocation handle: " << ptr;
-                return;
-            }
-            ret = aclrtUnmapMem(ptr);
-            if (ret != ACL_ERROR_NONE) {
-                LOG(ERROR) << "Failed to unmap memory: " << ptr;
-            }
-            aclrtReleaseMemAddress(ptr);
-            if (ret != ACL_ERROR_NONE) {
-                LOG(ERROR) << "Failed to release mem address: " << ptr;
-            }
-            ret = aclrtFreePhysical(handle);
-            if (ret != ACL_ERROR_NONE) {
-                LOG(ERROR) << "Failed to free physical handle: " << handle;
-            }
-            return;
-        }
+        return memfabric_free_memory(protocol, ptr);
+    }
 #endif
-        aclrtFreeHost(ptr);
+#if defined(USE_SUNRISE)
+    if (protocol == "sunrise_link") {
+        return sunrise_free_memory(ptr);
+    }
+#endif
+#if defined(USE_UB)
+    if (protocol == "ub") {
+        mooncake::ub_free_memory(ptr);
         return;
     }
+#endif
+    // Mirror allocate_buffer_allocator_memory(): a buffer taken from a
+    // DMA-specialized allocator (spdk_zmalloc) must be released by that same
+    // allocator (spdk_free), never glibc free(). The mirror contract is now
+    // guaranteed by the allocator object identity.
+    if (dma_allocator) {
+        dma_allocator->Free(ptr);
+        return;
+    }
+#ifdef USE_VRAM_SEGMENT
+#ifdef USE_INTRA_NVLINK
+    freeFabricMemory_intra(ptr);
+#else
+    cudaFree(ptr);
+#endif
+    return;
 #endif
     free(ptr);
 }

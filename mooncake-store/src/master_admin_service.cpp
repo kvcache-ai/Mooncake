@@ -2,37 +2,60 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <exception>
+#include <map>
 #include <sstream>
+#include <string_view>
 #include <utility>
 #include <vector>
-#include <glog/logging.h>
-#include <ylt/reflection/user_reflect_macro.hpp>
-#include <ylt/struct_json/json_writer.h>
 
+#include <asio/executor_work_guard.hpp>
+#include <glog/logging.h>
+#if __has_include(<jsoncpp/json/json.h>)
+#include <jsoncpp/json/json.h>
+#else
+#include <json/json.h>
+#endif
+#include <ylt/coro_io/coro_io.hpp>
+#include <ylt/reflection/user_reflect_macro.hpp>
+#include <ylt/struct_json/json_reader.h>
+#include <ylt/struct_json/json_writer.h>
+#include <ylt/util/tl/expected.hpp>
+
+#include "allocator.h"
+#include "ha_metric_manager.h"
 #include "master_metric_manager.h"
 #include "rpc_service.h"
 #include "types.h"
 #include "version.h"
 
 namespace mooncake {
+
 const uint64_t kMetricReportIntervalSeconds = 10;
 
-// TODO(F02-T015, replace-in=UPG1-F14-S65):
-// Fixed U: d01447808d10af78011e9203d53796a15a032a03.
-// Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-// Stage: UPG1 / F14-S65 / storage observability implementation; due before
-// S65 acceptance. Replace the marked central-only fallbacks with fixed U
-// master_admin_service.cpp after each named business provider is received.
-// Every handler carries its receiver/stage/deadline. Do not close this item
-// until all providers and U bodies are restored, with review, verification
-// or explicit deferral, and receiving commits. T011 separately owns HA.
 namespace {
+
+std::string AppendMetricSections(std::string primary, std::string secondary) {
+    if (!primary.empty() && primary.back() != '\n') {
+        primary.push_back('\n');
+    }
+    primary += secondary;
+    return primary;
+}
+
 struct HttpErrorResponse {
     bool success{false};
     int32_t error_code{0};
     std::string error_message;
 };
 YLT_REFL(HttpErrorResponse, success, error_code, error_message);
+
+struct HttpSimpleErrorResponse {
+    bool success{false};
+    std::string error;
+};
+YLT_REFL(HttpSimpleErrorResponse, success, error);
 
 template <typename T>
 void WriteJsonResponse(coro_http::coro_http_response& resp,
@@ -41,6 +64,31 @@ void WriteJsonResponse(coro_http::coro_http_response& resp,
     struct_json::to_json(payload, json);
     resp.add_header("Content-Type", "application/json; charset=utf-8");
     resp.set_status_and_content(status, std::move(json));
+}
+
+template <typename T>
+std::string EnumToString(const T& value) {
+    std::ostringstream oss;
+    oss << value;
+    return oss.str();
+}
+
+coro_http::status_type ErrorCodeToHttpStatus(ErrorCode error) {
+    switch (error) {
+        case ErrorCode::INVALID_PARAMS:
+            return coro_http::status_type::bad_request;
+        case ErrorCode::JOB_NOT_FOUND:
+        case ErrorCode::SEGMENT_NOT_FOUND:
+        case ErrorCode::OBJECT_NOT_FOUND:
+        case ErrorCode::TENANT_NOT_REGISTERED:
+            return coro_http::status_type::not_found;
+        case ErrorCode::UNAVAILABLE_IN_CURRENT_MODE:
+        case ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS:
+        case ErrorCode::TENANT_NOT_EMPTY:
+            return coro_http::status_type::conflict;
+        default:
+            return coro_http::status_type::internal_server_error;
+    }
 }
 
 void WriteErrorResponse(coro_http::coro_http_response& resp,
@@ -53,11 +101,32 @@ void WriteErrorResponse(coro_http::coro_http_response& resp,
     WriteJsonResponse(resp, status, payload);
 }
 
+void WriteSimpleErrorResponse(coro_http::coro_http_response& resp,
+                              coro_http::status_type status,
+                              std::string error) {
+    HttpSimpleErrorResponse payload;
+    payload.error = std::move(error);
+    WriteJsonResponse(resp, status, payload);
+}
+
 void SetServiceUnavailable(coro_http::coro_http_response& resp,
                            std::string message) {
     WriteErrorResponse(resp, coro_http::status_type::service_unavailable,
                        ErrorCode::UNAVAILABLE_IN_CURRENT_MODE,
                        std::move(message));
+}
+
+tl::expected<UUID, ErrorCode> ParseJobId(std::string_view job_id_view) {
+    if (job_id_view.empty()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    UUID job_id;
+    if (!StringToUuid(std::string(job_id_view), job_id)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    return job_id;
 }
 
 std::string EscapeJson(std::string_view input) {
@@ -88,6 +157,108 @@ std::string EscapeJson(std::string_view input) {
     return escaped;
 }
 
+std::string EscapePrometheusLabel(std::string_view input) {
+    std::string escaped;
+    escaped.reserve(input.size());
+    for (char ch : input) {
+        switch (ch) {
+            case '\\':
+                escaped += "\\\\";
+                break;
+            case '"':
+                escaped += "\\\"";
+                break;
+            case '\n':
+                escaped += "\\n";
+                break;
+            default:
+                escaped.push_back(ch);
+                break;
+        }
+    }
+    return escaped;
+}
+
+struct HttpDfsShardCountResponse {
+    bool success{true};
+    int shard_count{0};
+};
+YLT_REFL(HttpDfsShardCountResponse, success, shard_count);
+
+struct HttpTenantQuotaSnapshot {
+    std::string tenant_id;
+    uint64_t requested_quota_bytes{0};
+    uint64_t effective_quota_bytes{0};
+    uint64_t charged_bytes{0};
+    bool admission_closed{true};
+    bool over_quota{false};
+    bool has_explicit_policy{false};
+};
+YLT_REFL(HttpTenantQuotaSnapshot, tenant_id, requested_quota_bytes,
+         effective_quota_bytes, charged_bytes, admission_closed, over_quota,
+         has_explicit_policy);
+
+HttpTenantQuotaSnapshot ToHttpTenantQuotaSnapshot(
+    const TenantQuotaSnapshot& snapshot) {
+    return HttpTenantQuotaSnapshot{
+        .tenant_id = snapshot.tenant_id.value(),
+        .requested_quota_bytes = snapshot.requested_quota_bytes,
+        .effective_quota_bytes = snapshot.effective_quota_bytes,
+        .charged_bytes = snapshot.charged_bytes,
+        .admission_closed = snapshot.admission_closed,
+        .over_quota = snapshot.over_quota,
+        .has_explicit_policy = snapshot.has_explicit_policy,
+    };
+}
+
+struct HttpTenantQuotaListResponse {
+    bool success{true};
+    std::vector<HttpTenantQuotaSnapshot> data;
+};
+YLT_REFL(HttpTenantQuotaListResponse, success, data);
+
+struct HttpTenantQuotaResponse {
+    bool success{true};
+    HttpTenantQuotaSnapshot data;
+};
+YLT_REFL(HttpTenantQuotaResponse, success, data);
+
+struct HttpTenantQuotaDeleteResponse {
+    bool success{true};
+    std::optional<HttpTenantQuotaSnapshot> data;
+};
+YLT_REFL(HttpTenantQuotaDeleteResponse, success, data);
+
+struct HttpTenantQuotaPolicyRequest {
+    uint64_t requested_quota_bytes{0};
+};
+YLT_REFL(HttpTenantQuotaPolicyRequest, requested_quota_bytes);
+
+tl::expected<std::string, ErrorCode> ParseAdminTenantId(
+    coro_http::coro_http_request& req) {
+    auto tenant_id_view = req.get_decode_query_value("tenant_id");
+    if (tenant_id_view.empty()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    TenantId tenant_id{std::string(tenant_id_view)};
+    if (!tenant_id.IsValid()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return tenant_id.value();
+}
+
+tl::expected<HttpTenantQuotaPolicyRequest, std::string> ParseQuotaPolicyBody(
+    coro_http::coro_http_request& req) {
+    HttpTenantQuotaPolicyRequest request;
+    try {
+        struct_json::from_json(request, req.get_body());
+    } catch (const std::exception& e) {
+        return tl::make_unexpected(std::string("Invalid JSON body: ") +
+                                   e.what());
+    }
+    return request;
+}
+
 }  // namespace
 
 MasterAdminServer::MasterAdminServer(uint16_t http_port,
@@ -105,14 +276,6 @@ bool MasterAdminServer::Start() {
         return true;
     }
 
-    // TODO-REF(F02-T015, receiver=UPG1-F14-S65):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F14-S65 / implementation; due before F14-S65 acceptance.
-    // Replace this temporary path with fixed U MasterAdminServer::Start
-    // storage/HA metric projection and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(WARNING)
-        << "Additional storage and HA metrics are not available in this build";
     RegisterHandler();
 
     auto ec = http_server_.async_start();
@@ -127,18 +290,22 @@ bool MasterAdminServer::Start() {
         metric_report_running_.store(true);
         metric_report_thread_ = std::thread([this]() {
             while (metric_report_running_.load()) {
+                RefreshStorageMetrics();
                 const auto snapshot = SnapshotState();
                 std::ostringstream log_stream;
-                log_stream
-                    << "Master Admin Metrics: role="
-                    << ha::MasterRuntimeRoleToString(snapshot.state)
-                    << ", state="
-                    << ha::MasterRuntimeStateToString(snapshot.state)
-                    << ", service_ready="
-                    << (snapshot.service_available ? "true" : "false")
-                    << ", master={"
-                    << MasterMetricManager::instance().get_summary_string()
-                    << "}";
+                log_stream << "Master Admin Metrics: role="
+                           << ha::MasterRuntimeRoleToString(snapshot.state)
+                           << ", state="
+                           << ha::MasterRuntimeStateToString(snapshot.state)
+                           << ", service_ready="
+                           << (snapshot.service_available ? "true" : "false")
+                           << ", master={"
+                           << MasterMetricManager::instance()
+                                  .get_summary_string_and_update_snapshot()
+                           << "}"
+                           << ", ha={"
+                           << HAMetricManager::instance().get_summary_string()
+                           << "}";
                 if (snapshot.leader_view.has_value()) {
                     log_stream
                         << ", leader=" << snapshot.leader_view->leader_address
@@ -183,35 +350,31 @@ void MasterAdminServer::SetObservedLeader(
 void MasterAdminServer::SetServiceDelegate(
     std::shared_ptr<WrappedMasterService> service) {
     std::lock_guard<std::mutex> refresh_lock(storage_metrics_refresh_mutex_);
+    bool clear_storage_metrics = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         service_ = std::move(service);
         if (!service_) {
             service_available_ = false;
         }
+        clear_storage_metrics = !service_available_;
     }
-    // TODO-REF(F02-T015, receiver=UPG1-F14-S65):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F14-S65 / implementation; due before F14-S65 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::SetServiceDelegate storage projection and its real
-    // provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
+    if (clear_storage_metrics) {
+        MasterMetricManager::instance().project_storage_usage({});
+    }
 }
 
 void MasterAdminServer::SetServiceAvailable(bool available) {
     std::lock_guard<std::mutex> refresh_lock(storage_metrics_refresh_mutex_);
+    bool service_available = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         service_available_ = available && service_ != nullptr;
+        service_available = service_available_;
     }
-    // TODO-REF(F02-T015, receiver=UPG1-F14-S65):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F14-S65 / implementation; due before F14-S65 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::SetServiceAvailable storage projection and its real
-    // provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
+    if (!service_available) {
+        MasterMetricManager::instance().project_storage_usage({});
+    }
 }
 
 MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
@@ -225,29 +388,100 @@ MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
 }
 
 std::string MasterAdminServer::BuildMetricsText() const {
-    // TODO-REF(F02-T015, receiver=UPG1-F14-S65):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F14-S65 / implementation; due before F14-S65 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::BuildMetricsText and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    return MasterMetricManager::instance().serialize_metrics();
+    RefreshStorageMetrics();
+    std::string metrics = AppendMetricSections(
+        MasterMetricManager::instance().serialize_metrics(),
+        HAMetricManager::instance().serialize_metrics());
+    auto tenant_metrics = BuildTenantQuotaMetricsText();
+    if (tenant_metrics.empty()) {
+        return metrics;
+    }
+    return AppendMetricSections(std::move(metrics), std::move(tenant_metrics));
+}
+
+std::string MasterAdminServer::BuildTenantQuotaMetricsText() const {
+    auto service = GetActiveService();
+    if (!service) {
+        return "";
+    }
+    auto snapshots_result = service->ListTenantQuotaSnapshots();
+    auto capacity_result = service->GetTenantQuotaAllocatableCapacityBytes();
+    if (!snapshots_result || !capacity_result) {
+        return "";
+    }
+
+    const auto& snapshots = snapshots_result.value();
+    uint64_t requested_sum = 0;
+    uint64_t effective_sum = 0;
+    std::ostringstream tenant_metrics;
+    tenant_metrics
+        << "# HELP mooncake_tenant_quota_requested_bytes Requested tenant "
+           "quota policy in bytes\n"
+        << "# TYPE mooncake_tenant_quota_requested_bytes gauge\n"
+        << "# HELP mooncake_tenant_quota_effective_bytes Effective tenant "
+           "quota in bytes\n"
+        << "# TYPE mooncake_tenant_quota_effective_bytes gauge\n"
+        << "# HELP mooncake_tenant_quota_charged_bytes Tenant quota charge in "
+           "bytes\n"
+        << "# TYPE mooncake_tenant_quota_charged_bytes gauge\n"
+        << "# HELP mooncake_tenant_quota_admission_closed Tenant quota "
+           "admission-closed flag\n"
+        << "# TYPE mooncake_tenant_quota_admission_closed gauge\n"
+        << "# HELP mooncake_tenant_quota_over_quota Tenant over-quota flag\n"
+        << "# TYPE mooncake_tenant_quota_over_quota gauge\n"
+        << "# HELP mooncake_tenant_quota_explicit_policy Tenant explicit "
+           "policy flag\n"
+        << "# TYPE mooncake_tenant_quota_explicit_policy gauge\n";
+    for (const auto& snapshot : snapshots) {
+        requested_sum += snapshot.requested_quota_bytes;
+        effective_sum += snapshot.effective_quota_bytes;
+        const auto tenant = EscapePrometheusLabel(snapshot.tenant_id.value());
+        tenant_metrics << "mooncake_tenant_quota_requested_bytes{tenant_id=\""
+                       << tenant << "\"} " << snapshot.requested_quota_bytes
+                       << "\n";
+        tenant_metrics << "mooncake_tenant_quota_effective_bytes{tenant_id=\""
+                       << tenant << "\"} " << snapshot.effective_quota_bytes
+                       << "\n";
+        tenant_metrics << "mooncake_tenant_quota_charged_bytes{tenant_id=\""
+                       << tenant << "\"} " << snapshot.charged_bytes << "\n";
+        tenant_metrics << "mooncake_tenant_quota_admission_closed{tenant_id=\""
+                       << tenant << "\"} "
+                       << (snapshot.admission_closed ? 1 : 0) << "\n";
+        tenant_metrics << "mooncake_tenant_quota_over_quota{tenant_id=\""
+                       << tenant << "\"} " << (snapshot.over_quota ? 1 : 0)
+                       << "\n";
+        tenant_metrics << "mooncake_tenant_quota_explicit_policy{tenant_id=\""
+                       << tenant << "\"} "
+                       << (snapshot.has_explicit_policy ? 1 : 0) << "\n";
+    }
+    tenant_metrics
+        << "# HELP mooncake_tenant_quota_allocatable_capacity_bytes Global "
+           "tenant quota allocatable capacity in bytes\n"
+        << "# TYPE mooncake_tenant_quota_allocatable_capacity_bytes gauge\n"
+        << "mooncake_tenant_quota_allocatable_capacity_bytes "
+        << capacity_result.value() << "\n"
+        << "# HELP mooncake_tenant_quota_requested_bytes_sum Global requested "
+           "tenant quota sum in bytes\n"
+        << "# TYPE mooncake_tenant_quota_requested_bytes_sum gauge\n"
+        << "mooncake_tenant_quota_requested_bytes_sum " << requested_sum << "\n"
+        << "# HELP mooncake_tenant_quota_effective_bytes_sum Global effective "
+           "tenant quota sum in bytes\n"
+        << "# TYPE mooncake_tenant_quota_effective_bytes_sum gauge\n"
+        << "mooncake_tenant_quota_effective_bytes_sum " << effective_sum
+        << "\n";
+
+    return tenant_metrics.str();
 }
 
 std::string MasterAdminServer::BuildMetricsSummaryText() const {
-    // TODO-REF(F02-T015, receiver=UPG1-F14-S65):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F14-S65 / implementation; due before F14-S65 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::BuildMetricsSummaryText and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
+    RefreshStorageMetrics();
     const auto snapshot = SnapshotState();
     std::ostringstream oss;
     oss << "role=" << ha::MasterRuntimeRoleToString(snapshot.state)
         << ", state=" << ha::MasterRuntimeStateToString(snapshot.state)
         << ", service_ready=" << (snapshot.service_available ? "true" : "false")
         << ", master={" << MasterMetricManager::instance().get_summary_string()
-        << "}";
+        << "}, ha={" << HAMetricManager::instance().get_summary_string() << "}";
     if (snapshot.leader_view.has_value()) {
         oss << ", leader=" << snapshot.leader_view->leader_address
             << ", view_version=" << snapshot.leader_view->view_version;
@@ -266,19 +500,6 @@ struct HttpHealthResponse {
 YLT_REFL(HttpHealthResponse, status, role, ha_state, service_ready,
          leader_address, view_version);
 
-struct HttpVersionResponse {
-    std::string version;
-    std::string display_version;
-};
-YLT_REFL(HttpVersionResponse, version, display_version);
-
-struct HttpLeaderResponse {
-    bool present{false};
-    std::optional<std::string> leader_address;
-    std::optional<uint64_t> view_version;
-};
-YLT_REFL(HttpLeaderResponse, present, leader_address, view_version);
-
 void MasterAdminServer::HandleHealth(coro_http::coro_http_request&,
                                      coro_http::coro_http_response& resp) {
     const auto snapshot = SnapshotState();
@@ -294,10 +515,12 @@ void MasterAdminServer::HandleHealth(coro_http::coro_http_request&,
     WriteJsonResponse(resp, coro_http::status_type::ok, payload);
 }
 
-// TODO(UPG-T0041, replace-in=UPG2.2): Verify the installed admin version
-// endpoint using U's display-version provider.
-// Source: management 3 UPG1-F02-B05 (F02-T015/A14),
-// 8e6f32a1957b0ccfe082f4add18d55260a08fc08:mooncake-store/src/master_admin_service.cpp.
+struct HttpVersionResponse {
+    std::string version;
+    std::string display_version;
+};
+YLT_REFL(HttpVersionResponse, version, display_version);
+
 void MasterAdminServer::HandleVersion(coro_http::coro_http_request&,
                                       coro_http::coro_http_response& resp) {
     WriteJsonResponse(
@@ -305,6 +528,13 @@ void MasterAdminServer::HandleVersion(coro_http::coro_http_request&,
         HttpVersionResponse{.version = GetMooncakeStoreVersion(),
                             .display_version = MOONCAKE_DISPLAY_VERSION});
 }
+
+struct HttpLeaderResponse {
+    bool present{false};
+    std::optional<std::string> leader_address;
+    std::optional<uint64_t> view_version;
+};
+YLT_REFL(HttpLeaderResponse, present, leader_address, view_version);
 
 void MasterAdminServer::HandleLeader(coro_http::coro_http_request&,
                                      coro_http::coro_http_response& resp) {
@@ -325,6 +555,15 @@ std::shared_ptr<WrappedMasterService> MasterAdminServer::GetActiveService()
         return nullptr;
     }
     return snapshot.service;
+}
+
+void MasterAdminServer::RefreshStorageMetrics() const {
+    std::lock_guard<std::mutex> refresh_lock(storage_metrics_refresh_mutex_);
+    const auto runtime = SnapshotState();
+    const auto storage = runtime.service_available && runtime.service
+                             ? runtime.service->GetStorageUsageSnapshot()
+                             : TieredStorageUsageSnapshot{};
+    MasterMetricManager::instance().project_storage_usage(storage);
 }
 
 template <typename Handler>
@@ -367,17 +606,36 @@ void MasterAdminServer::HandleHaStatus(coro_http::coro_http_request&,
                                 ha::MasterRuntimeStateToString(snapshot.state));
 }
 
+struct HttpKvEventsStatusResponse {
+    bool enabled{false};
+    uint64_t published_batches{0};
+    uint64_t published_events{0};
+    uint64_t dropped_events{0};
+    uint64_t skipped_keyless_events{0};
+};
+YLT_REFL(HttpKvEventsStatusResponse, enabled, published_batches,
+         published_events, dropped_events, skipped_keyless_events);
+
+void MasterAdminServer::HandleKvEventsStatus(
+    coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
+    WithActiveService(
+        resp, [&](const std::shared_ptr<WrappedMasterService>& service) {
+            const auto stats = service->GetKvEventStats();
+            HttpKvEventsStatusResponse payload;
+            payload.enabled = service->KvEventsEnabled();
+            payload.published_batches = stats.published_batches;
+            payload.published_events = stats.published_events;
+            payload.dropped_events = stats.dropped_events;
+            payload.skipped_keyless_events = stats.skipped_keyless_events;
+            WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+        });
+}
+
 void MasterAdminServer::HandleQueryKey(coro_http::coro_http_request& req,
                                        coro_http::coro_http_response& resp) {
     WithActiveService(resp, [&](auto service) {
         auto key = req.get_query_value("key");
-        // TODO-REF(F02-T015, receiver=UPG1-F05-S44):
-        // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-        // Stage: UPG1 / F05-S44 / implementation; due before F05-S44
-        // acceptance. Replace this temporary path with fixed U HandleQueryKey
-        // tenant-aware GetReplicaList and its real provider. Close with
-        // source/owner comparison, verification, review and receipt SHA.
-        auto get_result = service->GetReplicaList(std::string(key));
+        auto get_result = service->GetReplicaList(std::string(key), "default");
         resp.add_header("Content-Type", "application/json; charset=utf-8");
         if (get_result) {
             std::string ss = "{\"success\":true,\"data\":[";
@@ -455,6 +713,75 @@ void MasterAdminServer::HandleGetAllSegments(
     });
 }
 
+struct HttpSegmentDetailItem {
+    std::string segment_name;
+    std::string segment_id;
+    std::string client_id;
+    std::string base_address;
+    uint64_t size_bytes{0};
+    std::string size_human;
+    std::string te_endpoint;
+    std::string protocol;
+    std::string status;
+    uint64_t allocator_used_bytes{0};
+    uint64_t allocator_capacity_bytes{0};
+    double allocator_usage_percent{0.0};
+};
+YLT_REFL(HttpSegmentDetailItem, segment_name, segment_id, client_id,
+         base_address, size_bytes, size_human, te_endpoint, protocol, status,
+         allocator_used_bytes, allocator_capacity_bytes,
+         allocator_usage_percent);
+
+struct HttpSegmentsDetailResponse {
+    uint64_t total_segments{0};
+    std::vector<HttpSegmentDetailItem> segments;
+};
+YLT_REFL(HttpSegmentsDetailResponse, total_segments, segments);
+
+void MasterAdminServer::HandleGetSegmentsDetail(
+    coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->GetSegmentsDetailForAdmin();
+        if (!result) {
+            WriteErrorResponse(resp,
+                               coro_http::status_type::internal_server_error,
+                               result.error(), "Failed to get segments detail");
+            return;
+        }
+
+        HttpSegmentsDetailResponse payload;
+        payload.total_segments = result.value().size();
+        for (const auto& info : result.value()) {
+            HttpSegmentDetailItem item;
+            item.segment_name = info.segment_name;
+            item.segment_id = UuidToString(info.segment_id);
+            item.client_id = UuidToString(info.client_id);
+
+            std::ostringstream addr_oss;
+            addr_oss << "0x" << std::hex << info.base_address;
+            item.base_address = addr_oss.str();
+
+            item.size_bytes = info.size_bytes;
+            std::ostringstream size_oss;
+            size_oss << (info.size_bytes / 1024.0 / 1024.0 / 1024.0) << " GiB";
+            item.size_human = size_oss.str();
+
+            item.te_endpoint = info.te_endpoint;
+            item.protocol = info.protocol;
+            item.status = EnumToString(info.status);
+            item.allocator_used_bytes = info.allocator_used_bytes;
+            item.allocator_capacity_bytes = info.allocator_capacity_bytes;
+            item.allocator_usage_percent =
+                info.allocator_capacity_bytes > 0
+                    ? (static_cast<double>(info.allocator_used_bytes) /
+                       info.allocator_capacity_bytes * 100.0)
+                    : 0.0;
+            payload.segments.push_back(std::move(item));
+        }
+        WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+    });
+}
+
 void MasterAdminServer::HandleQuerySegment(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
     WithActiveService(resp, [&](auto service) {
@@ -480,279 +807,631 @@ void MasterAdminServer::HandleQuerySegment(
     });
 }
 
-void MasterAdminServer::HandleBatchQueryKeys(
-    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
-    using namespace coro_http;
-    // TODO-REF(F02-T015, receiver=UPG1-F06-S80):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F06-S80 / implementation; due before F06-S80 acceptance.
-    // Replace this temporary path with fixed U HandleBatchQueryKeys and
-    // BatchGetReplicaListForAdmin and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    WithActiveService(resp, [&](auto service) {
-        auto keys_view = req.get_query_value("keys");
-        std::vector<std::string> keys;
-
-        if (!keys_view.empty()) {
-            std::string keys_str(keys_view);
-            std::string key;
-            std::istringstream iss(keys_str);
-            while (std::getline(iss, key, ',')) {
-                keys.push_back(std::move(key));
-            }
-        }
-
-        resp.add_header("Content-Type", "application/json; charset=utf-8");
-
-        if (keys.empty()) {
-            resp.set_status_and_content(
-                status_type::bad_request,
-                "{\"success\":false,\"error\":\"No keys provided. Use "
-                "?keys=key1,key2,...\"}");
-            return;
-        }
-
-        auto results = service->BatchGetReplicaList(keys);
-        const size_t n = std::min(keys.size(), results.size());
-
-        std::string ss;
-        ss.reserve(n * 512);
-
-        ss += "{\"success\":true,\"data\":{";
-
-        for (size_t i = 0; i < n; ++i) {
-            if (i > 0) ss += ",";
-
-            const auto& key = keys[i];
-            const auto& r = results[i];
-
-            ss += "\"";
-            ss += key;
-            ss += "\":";
-
-            if (!r.has_value()) {
-                ss += "{\"ok\":false,\"error\":\"";
-                ss += toString(r.error());
-                ss += "\"}";
-                continue;
-            }
-
-            ss += "{\"ok\":true,\"values\":[";
-            bool first = true;
-
-            const auto& replicas = r.value().replicas;
-            for (const auto& rep : replicas) {
-                if (!rep.is_memory_replica()) continue;
-
-                auto& mem_desc = rep.get_memory_descriptor();
-                std::string tmp;
-                struct_json::to_json(mem_desc.buffer_descriptor, tmp);
-                if (!first) ss += ",";
-                ss += tmp;
-                first = false;
-            }
-            ss += "]}";
-        }
-
-        ss += "}}";
-
-        if (results.size() != keys.size()) {
-            LOG(WARNING) << "BatchGetReplicaList size mismatch: keys="
-                         << keys.size() << " results=" << results.size();
-        }
-
-        resp.set_status_and_content(status_type::ok, std::move(ss));
-    });
-}
-
-void MasterAdminServer::HandleGetSegmentsDetail(
-    coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F14-S75):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F14-S75 / implementation; due before F14-S75 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleGetSegmentsDetail and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleGetSegmentsDetail: U business provider is not available yet";
-    SetServiceUnavailable(resp,
-                          "Segment details is not available in this build");
-}
+struct HttpCreateDrainJobResponse {
+    bool success{false};
+    std::string job_id;
+    std::string status;
+    int32_t error_code{0};
+    std::string error_message;
+};
+YLT_REFL(HttpCreateDrainJobResponse, success, job_id, status, error_code,
+         error_message);
 
 void MasterAdminServer::HandleGetDfsShardCount(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F10-S39):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F10-S39 / implementation; due before F10-S39 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleGetDfsShardCount and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleGetDfsShardCount: U business provider is not available yet";
-    SetServiceUnavailable(
-        resp, "DFS shard management is not available in this build");
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->GetDfsShardCount();
+        if (!result) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+        WriteJsonResponse(resp, coro_http::status_type::ok,
+                          HttpDfsShardCountResponse{true, *result});
+    });
 }
 
 async_simple::coro::Lazy<void> MasterAdminServer::HandleExpandDfsShards(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F10-S39):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F10-S39 / implementation; due before F10-S39 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleExpandDfsShards and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleExpandDfsShards: U business provider is not available yet";
-    SetServiceUnavailable(resp,
-                          "DFS shard expansion is not available in this build");
-    co_return;
+    Json::CharReaderBuilder builder;
+    builder["rejectDupKeys"] = true;
+    builder["failIfExtra"] = true;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    Json::Value body;
+    std::string errors;
+    const auto text = req.get_body();
+    const bool parsed =
+        reader->parse(text.data(), text.data() + text.size(), &body, &errors);
+    if (!parsed || !body.isObject() || !body.isMember("shard_count") ||
+        (body["shard_count"].type() != Json::intValue &&
+         body["shard_count"].type() != Json::uintValue) ||
+        !body["shard_count"].isInt() || body["shard_count"].asInt() <= 0) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "shard_count must be an integer in [1, INT_MAX]");
+        co_return;
+    }
+    const int shard_count = body["shard_count"].asInt();
+    auto service = GetActiveService();
+    if (!service) {
+        SetServiceUnavailable(resp, "Master service is not available");
+        co_return;
+    }
+    auto running = dfs_expansion_running_;
+    if (running->exchange(true)) {
+        WriteErrorResponse(resp, coro_http::status_type::conflict,
+                           ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
+                           "A DFS expansion is already in progress");
+        co_return;
+    }
+    struct ResetRunning {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~ResetRunning() { flag->store(false); }
+    } reset{running};
+    // Filesystem preparation can block, especially on a shared filesystem.
+    // Retain the HTTP executor until the worker finishes: server stop() drains
+    // that executor, but does not wait for the global blocking pool itself.
+    const auto io_executor =
+        req.get_conn()->get_executor()->get_asio_executor();
+    auto work = asio::make_work_guard(io_executor);
+    // Keep the owning callable and pending operation in the coroutine frame.
+    auto expand = [service, shard_count]() {
+        return service->ExpandDfsShards(shard_count);
+    };
+    auto pending = coro_io::post(expand);
+    auto completion = co_await std::move(pending);
+    // post() resumes on the worker. Response/socket handling must return to
+    // the connection's executor before releasing its outstanding work.
+    co_await coro_io::dispatch(io_executor);
+    if (completion.hasError()) {
+        WriteErrorResponse(resp, coro_http::status_type::internal_server_error,
+                           ErrorCode::INTERNAL_ERROR);
+        co_return;
+    }
+    auto result = std::move(completion).value();
+    if (!result) {
+        WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                           result.error());
+        co_return;
+    }
+    WriteJsonResponse(resp, coro_http::status_type::ok,
+                      HttpDfsShardCountResponse{true, *result});
 }
 
 void MasterAdminServer::HandleCreateDrainJob(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F14-S23):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F14-S23 / implementation; due before F14-S23 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleCreateDrainJob and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleCreateDrainJob: U business provider is not available yet";
-    SetServiceUnavailable(resp, "Drain jobs is not available in this build");
+    CreateDrainJobRequest request;
+    try {
+        struct_json::from_json(request, req.get_body());
+    } catch (const std::exception& e) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           std::string("Invalid JSON body: ") + e.what());
+        return;
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->CreateDrainJob(request);
+        if (!result.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+
+        HttpCreateDrainJobResponse payload;
+        payload.success = true;
+        payload.job_id = UuidToString(result.value());
+        payload.status = "CREATED";
+        WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+    });
 }
+
+struct HttpQueryDrainJobResponse {
+    bool success{false};
+    std::string job_id;
+    int32_t type{0};
+    std::string type_name;
+    int32_t status{0};
+    std::string status_name;
+    int64_t created_at_ms_epoch{0};
+    int64_t last_updated_at_ms_epoch{0};
+    std::vector<std::string> segments;
+    uint64_t succeeded_units{0};
+    uint64_t failed_units{0};
+    uint64_t blocked_units{0};
+    uint64_t active_units{0};
+    uint64_t migrated_bytes{0};
+    std::string message;
+    int32_t error_code{0};
+    std::string error_message;
+};
+YLT_REFL(HttpQueryDrainJobResponse, success, job_id, type, type_name, status,
+         status_name, created_at_ms_epoch, last_updated_at_ms_epoch, segments,
+         succeeded_units, failed_units, blocked_units, active_units,
+         migrated_bytes, message, error_code, error_message);
+
+namespace {
+
+HttpQueryDrainJobResponse ToHttpQueryDrainJobResponse(
+    const QueryJobResponse& job) {
+    HttpQueryDrainJobResponse payload;
+    payload.success = true;
+    payload.job_id = UuidToString(job.id);
+    payload.type = static_cast<int32_t>(job.type);
+    payload.type_name = EnumToString(job.type);
+    payload.status = static_cast<int32_t>(job.status);
+    payload.status_name = EnumToString(job.status);
+    payload.created_at_ms_epoch = job.created_at_ms_epoch;
+    payload.last_updated_at_ms_epoch = job.last_updated_at_ms_epoch;
+    payload.segments = job.segments;
+    payload.succeeded_units = job.succeeded_units;
+    payload.failed_units = job.failed_units;
+    payload.blocked_units = job.blocked_units;
+    payload.active_units = job.active_units;
+    payload.migrated_bytes = job.migrated_bytes;
+    payload.message = job.message;
+    return payload;
+}
+
+}  // namespace
 
 void MasterAdminServer::HandleQueryDrainJob(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F14-S23):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F14-S23 / implementation; due before F14-S23 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleQueryDrainJob and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleQueryDrainJob: U business provider is not available yet";
-    SetServiceUnavailable(resp, "Drain jobs is not available in this build");
+    auto job_id_result = ParseJobId(req.get_decode_query_value("job_id"));
+    if (!job_id_result.has_value()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           job_id_result.error(), "Missing or invalid job_id");
+        return;
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->QueryDrainJob(job_id_result.value());
+        if (!result.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+
+        WriteJsonResponse(resp, coro_http::status_type::ok,
+                          ToHttpQueryDrainJobResponse(result.value()));
+    });
 }
+
+struct HttpCancelDrainJobResponse {
+    bool success{false};
+    std::string job_id;
+    std::string status;
+    int32_t error_code{0};
+    std::string error_message;
+};
+YLT_REFL(HttpCancelDrainJobResponse, success, job_id, status, error_code,
+         error_message);
 
 void MasterAdminServer::HandleCancelDrainJob(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F14-S23):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F14-S23 / implementation; due before F14-S23 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleCancelDrainJob and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleCancelDrainJob: U business provider is not available yet";
-    SetServiceUnavailable(resp, "Drain jobs is not available in this build");
+    auto job_id_result = ParseJobId(req.get_decode_query_value("job_id"));
+    if (!job_id_result.has_value()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           job_id_result.error(), "Missing or invalid job_id");
+        return;
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->CancelDrainJob(job_id_result.value());
+        if (!result.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+
+        HttpCancelDrainJobResponse payload;
+        payload.success = true;
+        payload.job_id = UuidToString(job_id_result.value());
+        auto job = service->QueryDrainJob(job_id_result.value());
+        if (job) {
+            std::ostringstream status;
+            status << job->status;
+            payload.status = status.str();
+        }
+        WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+    });
 }
+
+struct HttpSegmentStatusResponse {
+    bool success{false};
+    std::string segment;
+    int32_t status{0};
+    std::string status_name;
+    int32_t error_code{0};
+    std::string error_message;
+};
+YLT_REFL(HttpSegmentStatusResponse, success, segment, status, status_name,
+         error_code, error_message);
 
 void MasterAdminServer::HandleSegmentStatus(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F14-S75):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F14-S75 / implementation; due before F14-S75 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleSegmentStatus and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleSegmentStatus: U business provider is not available yet";
-    SetServiceUnavailable(
-        resp, "Segment status management is not available in this build");
+    auto segment_name = req.get_decode_query_value("segment");
+    if (segment_name.empty()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "Missing segment query parameter");
+        return;
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->QuerySegmentStatus(std::string(segment_name));
+        if (!result.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+
+        HttpSegmentStatusResponse payload;
+        payload.success = true;
+        payload.segment = std::string(segment_name);
+        payload.status = static_cast<int32_t>(result.value());
+        payload.status_name = EnumToString(result.value());
+        WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+    });
 }
+
+struct HttpSetSegmentStatusRequest {
+    std::string status;
+};
+YLT_REFL(HttpSetSegmentStatusRequest, status);
 
 void MasterAdminServer::HandleSetSegmentStatus(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F14-S75):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F14-S75 / implementation; due before F14-S75 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleSetSegmentStatus and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleSetSegmentStatus: U business provider is not available yet";
-    SetServiceUnavailable(
-        resp, "Segment status management is not available in this build");
+    const std::string segment_name(req.get_decode_query_value("segment"));
+    if (segment_name.empty()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "Missing segment query parameter");
+        return;
+    }
+
+    HttpSetSegmentStatusRequest request;
+    try {
+        struct_json::from_json(request, req.get_body());
+    } catch (const std::exception& e) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           std::string("Invalid JSON body: ") + e.what());
+        return;
+    }
+    SegmentStatus status;
+    if (request.status == "OK") {
+        status = SegmentStatus::OK;
+    } else if (request.status == "DRAINING") {
+        status = SegmentStatus::DRAINING;
+    } else {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "status must be OK or DRAINING");
+        return;
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->SetSegmentStatus(segment_name, status);
+        if (!result.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+
+        HttpSegmentStatusResponse payload;
+        payload.success = true;
+        payload.segment = segment_name;
+        payload.status = static_cast<int32_t>(status);
+        payload.status_name = EnumToString(status);
+        WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+    });
 }
 
-void MasterAdminServer::HandleKvEventsStatus(
-    coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F19-S47):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F19-S47 / implementation; due before F19-S47 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleKvEventsStatus and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleKvEventsStatus: U business provider is not available yet";
-    SetServiceUnavailable(resp,
-                          "KV event status is not available in this build");
+struct HttpDiskReplicaInfo {
+    std::string file_path;
+    uint64_t object_size = 0;
+    YLT_REFL(HttpDiskReplicaInfo, file_path, object_size);
+};
+
+struct HttpLocalDiskReplicaInfo {
+    std::string client_id;
+    uint64_t object_size = 0;
+    std::string transport_endpoint;
+    YLT_REFL(HttpLocalDiskReplicaInfo, client_id, object_size,
+             transport_endpoint);
+};
+
+struct HttpBatchQueryKeyResult {
+    bool ok{false};
+    std::optional<std::string> error;
+    std::optional<std::vector<AllocatedBuffer::Descriptor>> values;
+    std::optional<std::vector<HttpDiskReplicaInfo>> disk_values;
+    std::optional<std::vector<HttpLocalDiskReplicaInfo>> local_disk_values;
+    std::optional<std::vector<AllocatedBuffer::Descriptor>> nof_values;
+};
+YLT_REFL(HttpBatchQueryKeyResult, ok, error, values, disk_values,
+         local_disk_values, nof_values);
+
+struct HttpBatchQueryKeysResponse {
+    bool success{false};
+    std::map<std::string, HttpBatchQueryKeyResult> data;
+};
+YLT_REFL(HttpBatchQueryKeysResponse, success, data);
+
+void MasterAdminServer::HandleBatchQueryKeys(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    WithActiveService(resp, [&](auto service) {
+        auto keys_str = req.get_decode_query_value("keys");
+        std::vector<std::string> keys;
+        if (!keys_str.empty()) {
+            std::string_view sv(keys_str);
+            size_t pos = 0;
+            while ((pos = sv.find(',')) != std::string_view::npos) {
+                keys.emplace_back(sv.substr(0, pos));
+                sv.remove_prefix(pos + 1);
+            }
+            keys.emplace_back(sv);
+        }
+
+        if (keys.empty()) {
+            WriteSimpleErrorResponse(
+                resp, coro_http::status_type::bad_request,
+                "No keys provided. Use ?keys=key1,key2,...");
+            return;
+        }
+
+        auto results = service->BatchGetReplicaListForAdmin(keys, "default");
+        const size_t n = std::min(keys.size(), results.size());
+        HttpBatchQueryKeysResponse payload;
+        payload.success = true;
+
+        for (size_t i = 0; i < n; ++i) {
+            const auto& result = results[i];
+            HttpBatchQueryKeyResult item;
+            if (!result.has_value()) {
+                item.error = toString(result.error());
+                payload.data.emplace(keys[i], std::move(item));
+                continue;
+            }
+
+            item.ok = true;
+            item.values = std::vector<AllocatedBuffer::Descriptor>{};
+            for (const auto& replica : result.value().replicas) {
+                if (replica.is_memory_replica()) {
+                    item.values->emplace_back(
+                        replica.get_memory_descriptor().buffer_descriptor);
+                } else if (replica.is_disk_replica()) {
+                    if (!item.disk_values.has_value()) {
+                        item.disk_values = std::vector<HttpDiskReplicaInfo>{};
+                    }
+                    auto& d = replica.get_disk_descriptor();
+                    item.disk_values->emplace_back(
+                        HttpDiskReplicaInfo{d.file_path, d.object_size});
+                } else if (replica.is_local_disk_replica()) {
+                    if (!item.local_disk_values.has_value()) {
+                        item.local_disk_values =
+                            std::vector<HttpLocalDiskReplicaInfo>{};
+                    }
+                    auto& d = replica.get_local_disk_descriptor();
+                    item.local_disk_values->emplace_back(
+                        HttpLocalDiskReplicaInfo{UuidToString(d.client_id),
+                                                 d.object_size,
+                                                 d.transport_endpoint});
+                } else if (replica.is_nof_replica()) {
+                    if (!item.nof_values.has_value()) {
+                        item.nof_values =
+                            std::vector<AllocatedBuffer::Descriptor>{};
+                    }
+                    item.nof_values->emplace_back(
+                        replica.get_nof_descriptor().buffer_descriptor);
+                }
+            }
+            payload.data.emplace(keys[i], std::move(item));
+        }
+
+        if (results.size() != keys.size()) {
+            LOG(WARNING) << "BatchGetReplicaListForAdmin size mismatch: keys="
+                         << keys.size() << " results=" << results.size();
+        }
+        WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+    });
 }
 
 void MasterAdminServer::HandleGetTenantQuotas(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F06-S45):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F06-S45 / implementation; due before F06-S45 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleGetTenantQuotas and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleGetTenantQuotas: U business provider is not available yet";
-    SetServiceUnavailable(resp, "Tenant quotas is not available in this build");
+    auto tenant_id_view = req.get_decode_query_value("tenant_id");
+    WithActiveService(resp, [&](auto service) {
+        if (tenant_id_view.empty()) {
+            auto result = service->ListTenantQuotaSnapshots();
+            if (!result.has_value()) {
+                WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                                   result.error());
+                return;
+            }
+            HttpTenantQuotaListResponse payload;
+            payload.data.reserve(result->size());
+            for (const auto& snapshot : result.value()) {
+                payload.data.push_back(ToHttpTenantQuotaSnapshot(snapshot));
+            }
+            WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+            return;
+        }
+
+        auto tenant_id_result = ParseAdminTenantId(req);
+        if (!tenant_id_result.has_value()) {
+            WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                               ErrorCode::INVALID_PARAMS, "Invalid tenant_id");
+            return;
+        }
+        auto result = service->GetTenantQuotaSnapshot(tenant_id_result.value());
+        if (!result.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+        WriteJsonResponse(
+            resp, coro_http::status_type::ok,
+            HttpTenantQuotaResponse{
+                .data = ToHttpTenantQuotaSnapshot(result.value())});
+    });
 }
 
 void MasterAdminServer::HandleUpsertTenantQuota(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F06-S45):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F06-S45 / implementation; due before F06-S45 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleUpsertTenantQuota and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleUpsertTenantQuota: U business provider is not available yet";
-    SetServiceUnavailable(resp, "Tenant quotas is not available in this build");
+    auto tenant_id_result = ParseAdminTenantId(req);
+    if (!tenant_id_result.has_value()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           tenant_id_result.error(),
+                           "Missing or invalid tenant_id");
+        return;
+    }
+    auto body_result = ParseQuotaPolicyBody(req);
+    if (!body_result.has_value()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS, body_result.error());
+        return;
+    }
+    if (body_result->requested_quota_bytes == 0 ||
+        body_result->requested_quota_bytes >
+            TenantQuotaAccount::kMaxChargedBytes) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "Tenant quota must be in [1, 2^63 - 1] bytes");
+        return;
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->UpsertTenantQuotaPolicy(
+            tenant_id_result.value(), body_result->requested_quota_bytes);
+        if (!result.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+        WriteJsonResponse(
+            resp, coro_http::status_type::ok,
+            HttpTenantQuotaResponse{
+                .data = ToHttpTenantQuotaSnapshot(result.value())});
+    });
 }
 
 void MasterAdminServer::HandleDeleteTenantQuota(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F06-S45):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F06-S45 / implementation; due before F06-S45 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleDeleteTenantQuota and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR)
-        << "HandleDeleteTenantQuota: U business provider is not available yet";
-    SetServiceUnavailable(resp, "Tenant quotas is not available in this build");
+    auto tenant_id_result = ParseAdminTenantId(req);
+    if (!tenant_id_result.has_value()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           tenant_id_result.error(),
+                           "Missing or invalid tenant_id");
+        return;
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        auto result =
+            service->DeleteTenantQuotaPolicy(tenant_id_result.value());
+        if (!result.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+        HttpTenantQuotaDeleteResponse payload;
+        if (result.value().has_value()) {
+            payload.data = ToHttpTenantQuotaSnapshot(result.value().value());
+        }
+        WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+    });
 }
 
-void MasterAdminServer::HandleRemoveAll(coro_http::coro_http_request& req,
-                                        coro_http::coro_http_response& resp) {
-    // TODO-REF(F02-T015, receiver=UPG1-F06-S02):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F06-S02 / implementation; due before F06-S02 acceptance.
-    // Replace this temporary path with fixed U
-    // MasterAdminServer::HandleRemoveAll and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR) << "HandleRemoveAll: U business provider is not available yet";
-    SetServiceUnavailable(
-        resp, "Tenant-scoped remove-all is not available in this build");
-}
+struct HttpSoftPinRequest {
+    std::string tenant_id{"default"};
+    std::vector<std::string> keys;
+    std::optional<uint64_t> ttl_ms;
+};
+YLT_REFL(HttpSoftPinRequest, tenant_id, keys, ttl_ms);
+
+struct HttpSoftPinResult {
+    std::string key;
+    int32_t error_code{0};
+};
+YLT_REFL(HttpSoftPinResult, key, error_code);
+
+struct HttpSoftPinResponse {
+    std::vector<HttpSoftPinResult> results;
+};
+YLT_REFL(HttpSoftPinResponse, results);
 
 void MasterAdminServer::HandleSoftPin(coro_http::coro_http_request& req,
                                       coro_http::coro_http_response& resp,
                                       bool unpin) {
-    // TODO-REF(F02-T015, receiver=UPG1-F06-S05):
-    // Source: UPG1-F02-B05; owner: UPG1-F14-S65 (admin closure).
-    // Stage: UPG1 / F06-S05 / implementation; due before F06-S05 acceptance.
-    // Replace this temporary path with fixed U MasterAdminServer::HandleSoftPin
-    // and its real provider.
-    // Close with source/owner comparison, verification, review and receipt SHA.
-    LOG(ERROR) << "HandleSoftPin: U business provider is not available yet";
-    SetServiceUnavailable(resp,
-                          "Soft pin management is not available in this build");
+    HttpSoftPinRequest request;
+    try {
+        const auto body = req.get_body();
+        auto cursor = body.begin();
+        auto end = body.end();
+        struct_json::from_json(request, cursor, end);
+        if (!std::all_of(cursor, end, [](char ch) {
+                return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+            })) {
+            WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                               ErrorCode::INVALID_PARAMS,
+                               "Unexpected content after JSON body");
+            return;
+        }
+    } catch (const std::exception& e) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           std::string("Invalid JSON body: ") + e.what());
+        return;
+    }
+    if (request.keys.empty() || request.keys.size() > 4096 ||
+        !TenantId(request.tenant_id).IsValid() ||
+        (unpin ? request.ttl_ms.has_value() : !request.ttl_ms.has_value())) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "Expected 1..4096 keys, a valid tenant, and ttl_ms "
+                           "only for soft_pin");
+        return;
+    }
+    WithActiveService(resp, [&](auto service) {
+        const auto results = service->BatchUpdateSoftPin(
+            request.keys, unpin ? 0 : *request.ttl_ms, request.tenant_id);
+        HttpSoftPinResponse payload;
+        payload.results.reserve(results.size());
+        for (size_t i = 0; i < results.size(); ++i) {
+            payload.results.push_back(
+                {request.keys[i],
+                 static_cast<int32_t>(results[i] ? ErrorCode::OK
+                                                 : results[i].error())});
+        }
+        WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+    });
+}
+
+struct HttpRemoveAllResponse {
+    bool success{true};
+    long removed_count{0};
+};
+YLT_REFL(HttpRemoveAllResponse, success, removed_count);
+
+void MasterAdminServer::HandleRemoveAll(coro_http::coro_http_request& req,
+                                        coro_http::coro_http_response& resp) {
+    bool force = false;
+    if (auto it = req.get_query_value("force"); !it.empty()) {
+        force = (it == "true" || it == "1");
+    }
+    std::string tenant_id;
+    if (auto it = req.get_query_value("tenant_id"); !it.empty()) {
+        tenant_id = std::string(it);
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        // Empty tenant_id => clear all tenants; pass "" so WrappedMasterService
+        // dispatches to the global (broadcast) RemoveAll, not the "default"
+        // tenant-scoped one.
+        long count = service->RemoveAll(force, tenant_id);
+        WriteJsonResponse(resp, coro_http::status_type::ok,
+                          HttpRemoveAllResponse{.removed_count = count});
+    });
 }
 
 void MasterAdminServer::RegisterHandler() {
@@ -889,5 +1568,4 @@ void MasterAdminServer::RegisterHandler() {
             HandleRemoveAll(req, resp);
         });
 }
-
 }  // namespace mooncake

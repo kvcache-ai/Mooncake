@@ -24,7 +24,9 @@
 #include <cstdint>
 #include <iomanip>
 #include <memory>
+#include <unordered_map>
 
+#include "cuda_memcpy_batch_compat.h"
 #include "tent/common/status.h"
 #include "tent/runtime/slab.h"
 #include "tent/runtime/control_plane.h"
@@ -33,6 +35,81 @@
 
 namespace mooncake {
 namespace tent {
+namespace {
+
+Status setCudaDeviceForLocation(const LocationParser& location,
+                                int& saved_dev) {
+    saved_dev = -1;
+    CHECK_CUDA(cudaGetDevice(&saved_dev));
+    if (location.index() >= 0 && saved_dev != location.index()) {
+        CHECK_CUDA(cudaSetDevice(location.index()));
+    }
+    return Status::OK();
+}
+
+Status restoreCudaDeviceForLocation(const LocationParser& location,
+                                    int saved_dev) {
+    if (saved_dev >= 0 && location.index() >= 0 &&
+        saved_dev != location.index()) {
+        CHECK_CUDA(cudaSetDevice(saved_dev));
+    }
+    return Status::OK();
+}
+
+/// Thread-local cache of one caller-sync event per device. Events are
+/// created lazily and released at thread exit; the destructor restores the
+/// device around each destroy because event teardown must run on the
+/// event's device on some CUDA-compatible runtimes.
+class CallerSyncEventPool {
+   public:
+    cudaEvent_t getOrCreate(int device_id) {
+        auto it = events_.find(device_id);
+        if (it != events_.end()) return it->second;
+        cudaEvent_t event = nullptr;
+        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) !=
+            cudaSuccess) {
+            return nullptr;
+        }
+        events_[device_id] = event;
+        return event;
+    }
+    ~CallerSyncEventPool() {
+        int saved_device = 0;
+        cudaGetDevice(&saved_device);
+        for (auto& entry : events_) {
+            cudaSetDevice(entry.first);
+            if (entry.second) cudaEventDestroy(entry.second);
+        }
+        cudaSetDevice(saved_device);
+    }
+
+   private:
+    std::unordered_map<int, cudaEvent_t> events_;
+};
+
+thread_local CallerSyncEventPool tl_caller_sync_events;
+
+/// Waits for producer work already queued on the caller's per-thread stream
+/// so the copy submitted on the transport's internal stream cannot read the
+/// source buffer before that work has executed. CPU-blocking
+/// cudaEventSynchronize mirrors IntraNodeNvlinkTransport and avoids the
+/// expensive cross-device cudaStreamWaitEvent on non-NVIDIA GPUs; it is
+/// complementary to (not a replacement for) the
+/// cudaMemcpySrcAccessOrderStream attribute applied at copy submission.
+Status syncWithCallerStream() {
+    int device_id = 0;
+    CHECK_CUDA(cudaGetDevice(&device_id));
+    cudaEvent_t event = tl_caller_sync_events.getOrCreate(device_id);
+    if (!event) {
+        return Status::InternalError(
+            "unable to create caller-sync event" LOC_MARK);
+    }
+    CHECK_CUDA(cudaEventRecord(event, cudaStreamPerThread));
+    CHECK_CUDA(cudaEventSynchronize(event));
+    return Status::OK();
+}
+
+}  // namespace
 
 NVLinkTransport::NVLinkTransport() : installed_(false) {}
 
@@ -47,14 +124,18 @@ Status NVLinkTransport::install(std::string& local_segment_name,
             "NVLink transport has been installed" LOC_MARK);
     }
 
+    platform_ = dynamic_cast<CudaPlatform*>(&Platform::getLoader());
     metadata_ = metadata;
     local_segment_name_ = local_segment_name;
     local_topology_ = local_topology;
     conf_ = conf;
     machine_id_ = metadata->segmentManager().getLocal()->machine_id;
     installed_ = true;
+    // Copies below this size run as a blocking cudaMemcpy instead of the
+    // async stream + completion-event pipeline (see startTransfer). KiB
+    // units; 0 disables the sync fast path.
     async_memcpy_threshold_ =
-        conf_->get("transports/nvlink/async_memcpy_threshold", 0) * 1024;
+        conf_->get("transports/nvlink/async_memcpy_threshold", 2048) * 1024;
     host_register_ = conf_->get("transports/nvlink/host_register", false);
     caps.dram_to_gpu = true;
     caps.gpu_to_dram = true;
@@ -66,25 +147,20 @@ Status NVLinkTransport::uninstall() {
     if (installed_) {
         metadata_.reset();
         for (auto& relocate_map : relocate_map_) {
-            for (auto& entry : relocate_map.second) {
-                CHECK_CUDA(cudaIpcCloseMemHandle(entry.second.shm_addr));
+            for (auto& by_addr : relocate_map.second) {
+                for (auto& by_dev : by_addr.second) {
+                    CHECK_CUDA(cudaIpcCloseMemHandle(by_dev.second.shm_addr));
+                }
             }
         }
         relocate_map_.clear();
+        // Invalidate thread-local relocate caches that still alias the
+        // mappings closed above (see relocateSharedMemoryAddress).
+        relocate_generation_.fetch_add(1, std::memory_order_release);
         installed_ = false;
     }
     return Status::OK();
 }
-
-struct CudaStreamNVLinkRAII {
-    cudaStream_t stream_;
-    CudaStreamNVLinkRAII() {
-        cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
-    }
-    ~CudaStreamNVLinkRAII() { cudaStreamDestroy(stream_); }
-};
-
-thread_local CudaStreamNVLinkRAII tl_stream_nvlink;
 
 Status NVLinkTransport::allocateSubBatch(SubBatchRef& batch, size_t max_size) {
     auto shm_batch = Slab<NVLinkSubBatch>::Get().allocate();
@@ -93,9 +169,8 @@ Status NVLinkTransport::allocateSubBatch(SubBatchRef& batch, size_t max_size) {
     batch = shm_batch;
     shm_batch->task_list.reserve(max_size);
     shm_batch->max_size = max_size;
-    shm_batch->stream = tl_stream_nvlink.stream_;
-    // CHECK_CUDA(cudaStreamCreateWithFlags(&shm_batch->stream,
-    // cudaStreamNonBlocking));
+    // Streams are created lazily in submitTransferTasks where the correct
+    // GPU device can be inferred from request source pointers.
     return Status::OK();
 }
 
@@ -103,7 +178,45 @@ Status NVLinkTransport::freeSubBatch(SubBatchRef& batch) {
     auto shm_batch = dynamic_cast<NVLinkSubBatch*>(batch);
     if (!shm_batch)
         return Status::InvalidArgument("Invalid NVLink sub-batch" LOC_MARK);
-    // CHECK_CUDA(cudaStreamDestroy(shm_batch->stream));
+    // A transfer can report failure after earlier asynchronous copies were
+    // accepted by CUDA. Keep the batch and completion events alive until the
+    // stream is known to be drained; otherwise callers may reuse its buffers
+    // while the GPU is still accessing them.
+    if (shm_batch->async_stream.get() != nullptr) {
+        int saved_device = -1;
+        auto select_err = cudaGetDevice(&saved_device);
+        if (select_err != cudaSuccess) {
+            return Status::InternalError(
+                "unable to read CUDA device before NVLink cleanup" LOC_MARK);
+        }
+        if (shm_batch->stream_device_id >= 0 &&
+            saved_device != shm_batch->stream_device_id) {
+            select_err = cudaSetDevice(shm_batch->stream_device_id);
+            if (select_err != cudaSuccess) {
+                return Status::InternalError(
+                    "unable to select NVLink stream device for "
+                    "cleanup" LOC_MARK);
+            }
+        }
+        const auto sync_err =
+            cudaStreamSynchronize(shm_batch->async_stream.get());
+        if (saved_device != shm_batch->stream_device_id &&
+            shm_batch->stream_device_id >= 0) {
+            const auto restore_err = cudaSetDevice(saved_device);
+            if (restore_err != cudaSuccess) {
+                return Status::InternalError(
+                    "unable to restore CUDA device after NVLink "
+                    "cleanup" LOC_MARK);
+            }
+        }
+        if (sync_err != cudaSuccess) {
+            return Status::InternalError(
+                "NVLink stream drain failed; retaining sub-batch" LOC_MARK);
+        }
+    }
+    // Completion events are destroyed by ~NVLinkSubBatch(), which Slab's
+    // deallocate() invokes before returning the storage. Streams are
+    // pool-managed and not destroyed here.
     Slab<NVLinkSubBatch>::Get().deallocate(shm_batch);
     batch = nullptr;
     return Status::OK();
@@ -114,77 +227,289 @@ Status NVLinkTransport::submitTransferTasks(
     auto shm_batch = dynamic_cast<NVLinkSubBatch*>(batch);
     if (!shm_batch)
         return Status::InvalidArgument("Invalid NVLink sub-batch" LOC_MARK);
+
     if (request_list.size() + shm_batch->task_list.size() > shm_batch->max_size)
         return Status::TooManyRequests("Exceed batch capacity" LOC_MARK);
+
+    // Producer work already queued on the caller's per-thread stream must be
+    // visible before the batched copy runs on the transport's internal
+    // stream; without this the copy races with (and can read the source
+    // before) that work. Same contract as IntraNodeNvlinkTransport.
+    CHECK_STATUS(syncWithCallerStream());
+
+    // Get local segment for buffer lookup
+    auto& segment_manager = metadata_->segmentManager();
+    // Owning reference: keeps the snapshot alive while we read through it.
+    SegmentDescRef local_segment = segment_manager.getLocal();
+    if (!local_segment)
+        return Status::InternalError("Local segment not found" LOC_MARK);
+
+    // Determine device for this batch and validate all requests
+    int batch_device_id = -1;
+    std::vector<NVLinkTask*> new_tasks;
+    // No I/O is started until startTransfer() below, so a synchronous
+    // failure must also roll back the half-appended task entries: the engine
+    // fails such tasks over to another transport, and stale never-started
+    // entries must not linger in the sub-batch (failover.md, hazard 2).
+    const size_t original_task_count = shm_batch->task_list.size();
+    auto rollback_tasks = [&shm_batch, original_task_count]() {
+        shm_batch->task_list.resize(original_task_count);
+    };
+
     for (auto& request : request_list) {
+        // Find the buffer this source pointer belongs to
+        BufferDesc* buf = local_segment->findBuffer(
+            reinterpret_cast<uint64_t>(request.source), request.length);
+        if (!buf) {
+            rollback_tasks();
+            return Status::InvalidArgument(
+                "Unregistered buffer: source pointer not in any registered "
+                "buffer" LOC_MARK);
+        }
+
+        // Parse device ID from buffer location (e.g., "cuda:0" -> 0, "cpu" ->
+        // -1)
+        int device_id = LocationParser(buf->location).index();
+
+        // Capture the first GPU device encountered for stream creation.
+        // Mixed-GPU batches use the first GPU's stream and rely on CUDA P2P
+        // for cross-device access (same behavior as pre-#2569 code).
+        // A future refactor could group requests by device and dispatch to
+        // per-device streams, but that requires SubBatch structure changes.
+        if (batch_device_id < 0 && device_id >= 0) {
+            batch_device_id = device_id;
+        }
+
+        // Create and populate task
         shm_batch->task_list.push_back(NVLinkTask{});
         auto& task = shm_batch->task_list[shm_batch->task_list.size() - 1];
+
         uint64_t target_addr = request.target_offset;
         if (request.target_id != LOCAL_SEGMENT_ID) {
+            // Open the peer IPC mapping on the source buffer's device so the
+            // copy stays a direct source->target NVLink transfer instead of
+            // being routed through whatever device the calling thread happens
+            // to be on (issue #4986).
             auto status = relocateSharedMemoryAddress(
-                target_addr, request.length, request.target_id);
-            if (!status.ok()) return status;
+                target_addr, request.length, request.target_id, device_id);
+            if (!status.ok()) {
+                rollback_tasks();
+                return status;
+            }
         }
+
         task.target_addr = target_addr;
         task.request = request;
         task.status_word = TransferStatusEnum::PENDING;
-        startTransfer(&task, shm_batch);
+        new_tasks.push_back(&task);
     }
+
+    // Get or create streams for this batch's device
+    if (!shm_batch->async_stream.get()) {
+        int stream_device = batch_device_id;
+        if (stream_device < 0) {
+            // CPU-only batch: use current CUDA device
+            cudaGetDevice(&stream_device);
+        }
+        auto status =
+            platform_->getStreamFromPool(shm_batch->sync_stream, stream_device);
+        if (status.ok()) {
+            status = platform_->getStreamFromPool(shm_batch->async_stream,
+                                                  stream_device);
+        }
+        if (!status.ok()) {
+            rollback_tasks();
+            return status;
+        }
+        shm_batch->stream_device_id = stream_device;
+    }
+
+    startTransfer(new_tasks, shm_batch);
     return Status::OK();
 }
 
-void NVLinkTransport::startTransfer(NVLinkTask* task, NVLinkSubBatch* batch) {
-    cudaError_t err;
-    void *src = nullptr, *dst = nullptr;
+void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
+                                    NVLinkSubBatch* batch) {
+    if (tasks.empty()) return;
 
-    // Determine direction and addresses
-    if (task->request.opcode == Request::READ) {
-        dst = task->request.source;      // read into source buffer
-        src = (void*)task->target_addr;  // from remote
-    } else {
-        src = task->request.source;      // write from source buffer
-        dst = (void*)task->target_addr;  // to remote
-    }
-
-    bool is_async = (task->request.length >= async_memcpy_threshold_);
-
-    cudaPointerAttributes src_attr_info, dst_attr_info;
-    cudaMemoryType src_type = cudaMemoryTypeHost, dst_type = cudaMemoryTypeHost;
-    if (cudaPointerGetAttributes(&src_attr_info, src) == cudaSuccess) {
-        src_type = src_attr_info.type;
-    }
-    if (cudaPointerGetAttributes(&dst_attr_info, dst) == cudaSuccess) {
-        dst_type = dst_attr_info.type;
-    }
-
-    cudaMemcpyKind kind = cudaMemcpyDefault;
-    if (src_type == cudaMemoryTypeDevice && dst_type == cudaMemoryTypeHost) {
-        kind = cudaMemcpyDeviceToHost;
-    } else if (src_type == cudaMemoryTypeHost &&
-               dst_type == cudaMemoryTypeDevice) {
-        kind = cudaMemcpyHostToDevice;
-    } else if (src_type == cudaMemoryTypeDevice &&
-               dst_type == cudaMemoryTypeDevice) {
-        kind = cudaMemcpyDeviceToDevice;
-    } else if (src_type == cudaMemoryTypeHost &&
-               dst_type == cudaMemoryTypeHost) {
-        kind = cudaMemcpyHostToHost;
-    }
-
-    if (!is_async) {
-        err = cudaMemcpy(dst, src, task->request.length, kind);
-        if (err != cudaSuccess) {
-            task->status_word = TransferStatusEnum::FAILED;
+    // A single small copy completes faster with a blocking cudaMemcpy than
+    // with the async stream + completion-event pipeline: the sync call
+    // returns already-completed and saves the fixed event record/poll
+    // notification latency, while the copy itself runs at the same speed.
+    // Only single-task batches take this path: batched submissions amortize
+    // the per-copy submit cost across tasks, and blocking copies serialize
+    // inside the driver under concurrency, so multi-task batches and sizes
+    // at/above async_memcpy_threshold_ keep the async pipeline.
+    if (async_memcpy_threshold_ > 0 && tasks.size() == 1 &&
+        tasks[0]->request.length < async_memcpy_threshold_) {
+        NVLinkTask* task = tasks[0];
+        void* src = nullptr;
+        void* dst = nullptr;
+        if (task->request.opcode == Request::READ) {
+            dst = task->request.source;
+            src = (void*)task->target_addr;
         } else {
+            src = task->request.source;
+            dst = (void*)task->target_addr;
+        }
+        // Match the async path's device discipline (fix for #2722): run the
+        // copy on the stream's device, then restore the caller's device.
+        int saved_device = -1;
+        if (batch->stream_device_id >= 0) {
+            auto dev_err = cudaGetDevice(&saved_device);
+            if (dev_err == cudaSuccess &&
+                saved_device != batch->stream_device_id) {
+                dev_err = cudaSetDevice(batch->stream_device_id);
+            }
+            if (dev_err != cudaSuccess) {
+                LOG(ERROR) << "NVLinkTransport: cudaGetDevice/cudaSetDevice "
+                              "failed for sync copy: "
+                           << cudaGetErrorString(dev_err);
+                task->status_word = TransferStatusEnum::FAILED;
+                return;
+            }
+        }
+        auto err =
+            cudaMemcpy(dst, src, task->request.length, cudaMemcpyDefault);
+        if (saved_device >= 0 && saved_device != batch->stream_device_id) {
+            cudaSetDevice(saved_device);
+        }
+        if (err == cudaSuccess) {
             task->transferred_bytes = task->request.length;
             task->status_word = TransferStatusEnum::COMPLETED;
+        } else {
+            LOG(ERROR) << "NVLinkTransport: synchronous cudaMemcpy failed: "
+                       << cudaGetErrorString(err);
+            task->status_word = TransferStatusEnum::FAILED;
         }
         return;
     }
 
-    err = cudaMemcpyAsync(dst, src, task->request.length, kind, batch->stream);
+    std::vector<void*> srcs;
+    std::vector<void*> dsts;
+    std::vector<size_t> sizes;
+    for (auto* task : tasks) {
+        void *src = nullptr, *dst = nullptr;
+        if (task->request.opcode == Request::READ) {
+            dst = task->request.source;      // read into source buffer
+            src = (void*)task->target_addr;  // from remote
+        } else {
+            src = task->request.source;      // write from source buffer
+            dst = (void*)task->target_addr;  // to remote
+        }
+        srcs.push_back(src);
+        dsts.push_back(dst);
+        sizes.push_back(task->request.length);
+    }
 
-    if (err != cudaSuccess) task->status_word = TransferStatusEnum::FAILED;
+    cudaError_t err;
+
+#if CUDART_VERSION >= 13000
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t attrs_idx = 0;
+    err = cudaMemcpyBatchAsync(const_cast<const void**>(dsts.data()),
+                               const_cast<const void**>(srcs.data()),
+                               sizes.data(), srcs.size(), &attr, &attrs_idx, 1,
+                               batch->async_stream.get());
+#elif CUDART_VERSION >= 12080
+    cudaMemcpyAttributes attr{};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t attrs_idx = 0;
+    size_t fail_idx = tasks.size();
+    err = cudaMemcpyBatchAsyncCompat(dsts.data(), srcs.data(), sizes.data(),
+                                     srcs.size(), &attr, &attrs_idx, 1,
+                                     &fail_idx, batch->async_stream.get());
+    if (err != cudaSuccess && err != cudaErrorCallRequiresNewerDriver &&
+        fail_idx < tasks.size()) {
+        LOG(ERROR) << "NVLinkTransport::startTransfer internal error: "
+                   << "cudaMemcpyBatchAsync failed at task index " << fail_idx
+                   << " (src=" << srcs[fail_idx] << ", dst=" << dsts[fail_idx]
+                   << ", size=" << sizes[fail_idx]
+                   << "): " << cudaGetErrorString(err);
+        tasks[fail_idx]->status_word = TransferStatusEnum::FAILED;
+    }
+#else
+    err = cudaErrorCallRequiresNewerDriver;
+#endif
+
+    if (err == cudaErrorCallRequiresNewerDriver) {
+        cudaGetLastError();
+        err = cudaSuccess;
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            auto single_err =
+                cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDefault,
+                                batch->async_stream.get());
+            if (single_err != cudaSuccess) {
+                tasks[i]->status_word = TransferStatusEnum::FAILED;
+                err = single_err;
+            }
+        }
+    }
+
+    if (err != cudaSuccess) {
+        for (auto* task : tasks) {
+            if (task->status_word == TransferStatusEnum::PENDING)
+                task->status_word = TransferStatusEnum::FAILED;
+        }
+    }
+
+    // Save and set device to match the stream's device to ensure event
+    // creation and recording happen on the correct device (fix for #2722).
+    int saved_device = -1;
+    if (batch->stream_device_id >= 0) {
+        auto err = cudaGetDevice(&saved_device);
+        if (err != cudaSuccess) {
+            LOG(ERROR) << "NVLinkTransport: cudaGetDevice failed: "
+                       << cudaGetErrorString(err);
+            for (auto* task : tasks)
+                task->status_word = TransferStatusEnum::FAILED;
+            return;
+        }
+        if (saved_device != batch->stream_device_id) {
+            err = cudaSetDevice(batch->stream_device_id);
+            if (err != cudaSuccess) {
+                LOG(ERROR) << "NVLinkTransport: cudaSetDevice failed: "
+                           << cudaGetErrorString(err);
+                for (auto* task : tasks)
+                    task->status_word = TransferStatusEnum::FAILED;
+                return;
+            }
+        }
+    }
+
+    cudaEvent_t event;
+    auto event_err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+    if (event_err != cudaSuccess) {
+        LOG(ERROR) << "NVLinkTransport: cudaEventCreateWithFlags failed: "
+                   << cudaGetErrorString(event_err);
+        // Restore device before returning
+        if (saved_device >= 0 && saved_device != batch->stream_device_id) {
+            cudaSetDevice(saved_device);
+        }
+        for (auto* task : tasks) task->status_word = TransferStatusEnum::FAILED;
+        return;
+    }
+    auto record_err = cudaEventRecord(event, batch->async_stream.get());
+    if (record_err != cudaSuccess) {
+        LOG(ERROR) << "NVLinkTransport: cudaEventRecord failed: "
+                   << cudaGetErrorString(record_err);
+        cudaEventDestroy(event);
+        // Restore device before returning
+        if (saved_device >= 0 && saved_device != batch->stream_device_id) {
+            cudaSetDevice(saved_device);
+        }
+        for (auto* task : tasks) task->status_word = TransferStatusEnum::FAILED;
+        return;
+    }
+
+    // Restore original device
+    if (saved_device >= 0 && saved_device != batch->stream_device_id) {
+        cudaSetDevice(saved_device);
+    }
+
+    batch->completion_events.push_back(event);
+    for (auto* task : tasks) task->completion_event = event;
 }
 
 Status NVLinkTransport::getTransferStatus(SubBatchRef batch, int task_id,
@@ -194,17 +519,18 @@ Status NVLinkTransport::getTransferStatus(SubBatchRef batch, int task_id,
         return Status::InvalidArgument("Invalid task id" LOC_MARK);
     }
     auto& task = shm_batch->task_list[task_id];
-    status = TransferStatus{task.status_word, task.transferred_bytes};
     if (task.status_word == TransferStatusEnum::PENDING) {
-        auto err = cudaStreamQuery(shm_batch->stream);
+        auto err = cudaEventQuery(task.completion_event);
         if (err == cudaSuccess) {
-            cudaStreamSynchronize(shm_batch->stream);
             task.transferred_bytes = task.request.length;
             task.status_word = TransferStatusEnum::COMPLETED;
         } else if (err != cudaErrorNotReady) {
             task.status_word = TransferStatusEnum::FAILED;
         }
     }
+    // Read status AFTER the poll so a just-observed completion/failure is
+    // reported on this call rather than one poll cycle late.
+    status = TransferStatus{task.status_word, task.transferred_bytes};
     return Status::OK();
 }
 
@@ -212,13 +538,84 @@ Status NVLinkTransport::addMemoryBuffer(BufferDesc& desc,
                                         const MemoryOptions& options) {
     LocationParser location(desc.location);
     if (location.type() == "cuda") {
-        // If the memory region is allocated using cuMemAlloc,
-        // we cannot use cudaIpcGetMemHandle, so skip it
+        // MNNVL allocations are exported by MnnvlTransport instead of CUDA IPC.
         if (options.type == MNNVL) return Status::OK();
+
+        int saved_dev = -1;
+        CHECK_STATUS(setCudaDeviceForLocation(location, saved_dev));
+
+        // VMM allocations have driver allocation handles, but
+        // cudaIpcGetMemHandle only supports cudaMalloc-backed pointers.
+        CUmemGenericAllocationHandle generic_handle;
+        CUresult retain_result =
+            cuMemRetainAllocationHandle(&generic_handle, (void*)desc.addr);
+        if (retain_result == CUDA_SUCCESS) {
+            cuMemRelease(generic_handle);
+            CHECK_STATUS(restoreCudaDeviceForLocation(location, saved_dev));
+            LOG(INFO) << "NVLinkTransport: memory region " << (void*)desc.addr
+                      << " is not cudaMalloc-backed; skip CUDA IPC export.";
+            return Status::OK();
+        }
+
+        // Resolve the true cudaMalloc base address. Caching allocators
+        // (e.g. PyTorch) sub-allocate tensors within larger cudaMalloc
+        // segments. cudaIpcGetMemHandle returns a handle for the whole
+        // segment, so we need to register at segment granularity.
+        CUdeviceptr base_ptr = 0;
+        size_t alloc_size = 0;
+        CUresult cu_err = cuMemGetAddressRange(&base_ptr, &alloc_size,
+                                               (CUdeviceptr)desc.addr);
+        if (cu_err != CUDA_SUCCESS) {
+            LOG(ERROR) << "NVLinkTransport: cuMemGetAddressRange failed for "
+                       << "addr 0x" << std::hex << desc.addr << std::dec
+                       << " (error " << cu_err << ")";
+            CHECK_STATUS(restoreCudaDeviceForLocation(location, saved_dev));
+            return Status::InternalError(
+                "cuMemGetAddressRange failed" LOC_MARK);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(register_mutex_);
+            auto iter = registered_base_addrs_.find((uint64_t)base_ptr);
+            if (iter != registered_base_addrs_.end()) {
+                // Already registered this cudaMalloc block: expand to the
+                // segment granularity and REUSE its IPC handle. The handle
+                // must be stamped on this desc too -- torch's caching
+                // allocator sub-allocates many logical buffers (KV pool, aux
+                // pool, mamba state pool, ...) inside one cudaMalloc segment,
+                // and every desc covering the segment needs the handle or
+                // cross-process NVLink submission for that buffer fails.
+                desc.addr = (uint64_t)base_ptr;
+                desc.length = alloc_size;
+                desc.shm_path = iter->second;
+                desc.transports.push_back(TransportType::NVLINK);
+                CHECK_STATUS(restoreCudaDeviceForLocation(location, saved_dev));
+                return Status::OK();
+            }
+        }
+
         cudaIpcMemHandle_t handle;
-        CHECK_CUDA(cudaIpcGetMemHandle(&handle, (void*)desc.addr));
+        auto cuda_err = cudaIpcGetMemHandle(&handle, (void*)base_ptr);
+        CHECK_STATUS(restoreCudaDeviceForLocation(location, saved_dev));
+        if (cuda_err != cudaSuccess) {
+            LOG(ERROR) << "NVLinkTransport: cudaIpcGetMemHandle failed for "
+                       << "addr 0x" << std::hex << desc.addr << ", base 0x"
+                       << (uint64_t)base_ptr << std::dec << ", device "
+                       << location.index() << ": "
+                       << cudaGetErrorString(cuda_err);
+            return Status::InternalError(
+                std::string("cudaIpcGetMemHandle(&handle, (void*)base_ptr): ") +
+                cudaGetErrorString(cuda_err) + LOC_MARK);
+        }
+        desc.addr = (uint64_t)base_ptr;
+        desc.length = alloc_size;
         desc.shm_path =
             serializeBinaryData(&handle, sizeof(cudaIpcMemHandle_t));
+
+        {
+            std::lock_guard<std::mutex> lock(register_mutex_);
+            registered_base_addrs_.emplace((uint64_t)base_ptr, desc.shm_path);
+        }
     } else if (location.type() == "cpu" ||
                location.type() == kWildcardLocation) {
         if (host_register_)
@@ -232,46 +629,147 @@ Status NVLinkTransport::addMemoryBuffer(BufferDesc& desc,
 }
 
 Status NVLinkTransport::removeMemoryBuffer(BufferDesc& desc) {
-    desc.shm_path.clear();
     LocationParser location(desc.location);
-    if (location.type() == "cpu" && host_register_) {
-        CHECK_CUDA(cudaHostUnregister((void*)desc.addr));
+    if (location.type() == "cuda") {
+        // Resolve base the same way we did in addMemoryBuffer, so we
+        // remove the right entry even for sub-allocated addresses.
+        int saved_dev = -1;
+        CHECK_STATUS(setCudaDeviceForLocation(location, saved_dev));
+
+        CUdeviceptr base_ptr = 0;
+        size_t alloc_size = 0;
+        CUresult cu_err = cuMemGetAddressRange(&base_ptr, &alloc_size,
+                                               (CUdeviceptr)desc.addr);
+        CHECK_STATUS(restoreCudaDeviceForLocation(location, saved_dev));
+
+        uint64_t key = desc.addr;
+        if (cu_err == CUDA_SUCCESS) {
+            key = (uint64_t)base_ptr;
+        } else {
+            LOG(WARNING) << "NVLinkTransport: cuMemGetAddressRange failed for "
+                         << "addr 0x" << std::hex << desc.addr << std::dec
+                         << " during removal (error " << cu_err
+                         << "). Memory may already be freed.";
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(register_mutex_);
+            registered_base_addrs_.erase(key);
+        }
+    } else if (location.type() == "cpu" ||
+               location.type() == kWildcardLocation) {
+        if (host_register_) {
+            CHECK_CUDA(cudaHostUnregister((void*)desc.addr));
+        }
     }
+    desc.shm_path.clear();
     return Status::OK();
 }
 
 Status NVLinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                                                     uint64_t length,
-                                                    uint64_t target_id) {
-    thread_local HashMap tl_relocate_map;
-    if (tl_relocate_map.empty()) {
+                                                    uint64_t target_id,
+                                                    int src_device) {
+    // The thread-local cache is only valid for the transport instance and
+    // generation that produced it: it must not be reused across instances or
+    // across uninstall() (mappings are closed there). A fresh thread starts
+    // with instance_id == 0, which no instance ever uses.
+    struct TlRelocateCache {
+        uint64_t instance_id = 0;
+        uint64_t generation = 0;
+        HashMap map;
+    };
+    thread_local TlRelocateCache tl_relocate_cache;
+    HashMap& tl_relocate_map = tl_relocate_cache.map;
+    const uint64_t current_generation =
+        relocate_generation_.load(std::memory_order_acquire);
+    if (tl_relocate_cache.instance_id != instance_id_ ||
+        tl_relocate_cache.generation != current_generation ||
+        tl_relocate_map.empty()) {
         RWSpinlock::ReadGuard guard(relocate_lock_);
         tl_relocate_map = relocate_map_;
+        tl_relocate_cache.instance_id = instance_id_;
+        tl_relocate_cache.generation =
+            relocate_generation_.load(std::memory_order_acquire);
     }
 
-    for (auto& entry : tl_relocate_map[target_id]) {
-        if (entry.first <= dest_addr &&
-            dest_addr + length <= entry.first + entry.second.length) {
-            auto shm_addr = entry.second.shm_addr;
-            dest_addr = dest_addr - entry.first + ((uint64_t)shm_addr);
-            return Status::OK();
+    // Fast path: a mapping cached for this address on src_device. The mapping
+    // is only valid on the device it was opened on, so cuda_id must match.
+    auto it_target = tl_relocate_map.find(target_id);
+    if (it_target != tl_relocate_map.end()) {
+        auto& by_addr = it_target->second;
+        for (auto& entry : by_addr) {
+            // entry.second maps opening-device -> OpenedShmEntry. The covered
+            // length is the same for every device (same peer buffer), so read
+            // it from any entry; the mapping is only usable when src_device
+            // itself has an opened mapping.
+            auto& by_dev = entry.second;
+            if (by_dev.empty()) continue;
+            uint64_t buf_len = by_dev.begin()->second.length;
+            if (entry.first <= dest_addr &&
+                dest_addr + length <= entry.first + buf_len) {
+                auto it_dev = by_dev.find(src_device);
+                if (it_dev != by_dev.end()) {
+                    auto shm_addr = it_dev->second.shm_addr;
+                    dest_addr = dest_addr - entry.first + ((uint64_t)shm_addr);
+                    return Status::OK();
+                }
+            }
         }
     }
 
     RWSpinlock::WriteGuard guard(relocate_lock_);
-    SegmentDesc* desc = nullptr;
-    auto status = metadata_->segmentManager().getRemoteCached(desc, target_id);
-    if (!status.ok()) return status;
 
-    auto buffer = desc->findBuffer(dest_addr, length);
-    if (!buffer || buffer->shm_path.empty())
-        return Status::InvalidArgument(
-            "Requested address is not in registered buffer" LOC_MARK);
+    BufferDesc* buffer;
+    // Owning reference: `buffer` is used after the lambda returns.
+    SegmentDescRef pin;
+    auto& segment_manager = metadata_->segmentManager();
+    CHECK_STATUS(segment_manager.withCachedSegment(
+        target_id, pin, [&](SegmentDesc* segment) {
+            buffer = segment->findBuffer(dest_addr, length);
+            if (!buffer) {
+                LOG_EVERY_N(WARNING, 1000)
+                    << "NVLink relocation: no buffer covers target_addr=0x"
+                    << std::hex << dest_addr << std::dec << " length=" << length
+                    << " in segment " << target_id;
+                return Status::NeedsRefreshCache(
+                    "Requested address is not in registered buffer" LOC_MARK);
+            }
+            if (buffer->shm_path.empty()) {
+                // cudaMalloc-segment dedup used to drop the IPC handle for
+                // every desc after the first one in the same segment; this
+                // log is the fingerprint of that (fixed) bug.
+                LOG_EVERY_N(WARNING, 1000)
+                    << "NVLink relocation: target buffer at 0x" << std::hex
+                    << buffer->addr << std::dec
+                    << " (location=" << buffer->location
+                    << ") has no CUDA IPC handle; NVLink unavailable for it";
+                return Status::NeedsRefreshCache(
+                    "Requested address is not in registered buffer" LOC_MARK);
+            }
+            return Status::OK();
+        }));
 
-    if (!relocate_map_[target_id].count(buffer->addr)) {
-        void* shm_addr = nullptr;
+    // The opening device must be the local source buffer's device, not the
+    // peer's buffer->location ordinal (that is relative to the peer's
+    // CUDA_VISIBLE_DEVICES and may be invalid or denote a different physical
+    // GPU here), and not the calling thread's current device either. Opening
+    // on src_device makes cudaIpcMemLazyEnablePeerAccess establish P2P
+    // directly between src_device and the allocation's device, so the copy
+    // submitted on src_device's stream is a single NVLink hop instead of being
+    // routed through whatever device the thread defaulted to (issue #4986).
+    if (src_device < 0) {
+        cudaGetDevice(&src_device);
+    }
+
+    auto& by_addr = relocate_map_[target_id][buffer->addr];
+    auto it_dev = by_addr.find(src_device);
+    if (it_dev == by_addr.end()) {
         LocationParser location(buffer->location);
         if (location.type() != "cuda") {
+            LOG_EVERY_N(WARNING, 1000)
+                << "NVLink relocation: target buffer location "
+                << buffer->location << " is not cuda; NVLink unavailable";
             return Status::InvalidArgument(
                 "Requested address is not in registered CUDA buffer" LOC_MARK);
         }
@@ -279,21 +777,28 @@ Status NVLinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
         deserializeBinaryData(buffer->shm_path, output_buffer);
         cudaIpcMemHandle_t handle;
         memcpy(&handle, output_buffer.data(), sizeof(handle));
-        int cuda_dev = 0;
-        CHECK_CUDA(cudaGetDevice(&cuda_dev));
-        cudaSetDevice(location.index());
-        CHECK_CUDA(cudaIpcOpenMemHandle(&shm_addr, handle,
-                                        cudaIpcMemLazyEnablePeerAccess));
-        cudaSetDevice(cuda_dev);
+        void* shm_addr = nullptr;
+        int saved_dev = -1;
+        CHECK_CUDA(cudaGetDevice(&saved_dev));
+        if (saved_dev != src_device) {
+            CHECK_CUDA(cudaSetDevice(src_device));
+        }
+        auto open_err = cudaIpcOpenMemHandle(&shm_addr, handle,
+                                             cudaIpcMemLazyEnablePeerAccess);
+        if (saved_dev != src_device) {
+            cudaSetDevice(saved_dev);
+        }
+        CHECK_CUDA(open_err);
         OpenedShmEntry shm_entry;
         shm_entry.shm_addr = shm_addr;
         shm_entry.length = buffer->length;
-        shm_entry.cuda_id = location.index();
-        relocate_map_[target_id][buffer->addr] = shm_entry;
+        shm_entry.cuda_id = src_device;
+        by_addr[src_device] = shm_entry;
         tl_relocate_map = relocate_map_;
+        it_dev = by_addr.find(src_device);
     }
 
-    auto shm_addr = relocate_map_[target_id][buffer->addr].shm_addr;
+    auto shm_addr = it_dev->second.shm_addr;
     dest_addr = dest_addr - buffer->addr + ((uint64_t)shm_addr);
     return Status::OK();
 }

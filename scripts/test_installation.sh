@@ -1,16 +1,8 @@
 #!/bin/bash
 # Script to test the installation of the mooncake wheel package
 # Usage: ./scripts/test_installation.sh
-# Set MOONCAKE_STORE_BACKEND=p2p for a P2P wheel (default: centralized).
 
 set -e  # Exit immediately if a command exits with a non-zero status
-
-export MOONCAKE_STORE_BACKEND="${MOONCAKE_STORE_BACKEND:-centralized}"
-case "$MOONCAKE_STORE_BACKEND" in
-    centralized) store_commands=(mooncake_master mooncake_client) ;;
-    p2p) store_commands=(mooncake_p2p_master mooncake_p2p_client) ;;
-    *) echo "ERROR: Unsupported C++ Store backend: $MOONCAKE_STORE_BACKEND" >&2; exit 1 ;;
-esac
 
 # Ensure LD_LIBRARY_PATH includes /usr/local/lib
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
@@ -40,41 +32,48 @@ sudo apt-get install -y $SYSTEM_PACKAGES
 
 echo "Verifying that import succeeds after installation..."
 python -c "import mooncake.engine" && echo "Success: Import succeeded after installation" || { echo "ERROR: Import failed after installation!"; exit 1; }
+python -c "import mooncake.reshard.weight" && echo "Success: Reshard import succeeded after installation" || { echo "ERROR: Reshard import failed after installation!"; exit 1; }
 python -c "import mooncake.cli, mooncake.cli_bench, mooncake.cli_client, mooncake.transfer_engine_topology_dump" && echo "Success: CLI imports succeeded after installation" || { echo "ERROR: CLI imports failed after installation!"; exit 1; }
 
-# Source: UPG1-F01-3.2; clarified by F02-B05/Codex on 2026-11-12.
-# Due: public modules during UPG2 merge review; structured consumers during
-# their assigned F15 implementation review, before each task is accepted.
-# TODO: Follow F01-T113 (owner/replace-in=UPG2-F01-public-build) for U's
-# Reshard package checks, and F01-T114 (owner/replace-in=UPG1-F15) for
-# structured/fast-copy checks. Add their U import/test calls together with
-# the real installed providers; do not add calls to unavailable modules.
 echo "Running import structure test..."
 # Run the import structure test
 cp -r mooncake-wheel/tests test_env/
+cp -r python/tests/services test_env/service_tests
+cp -r python/tests/unit test_env/unit_tests
+cp -r mooncake-reshard/tests test_env/reshard_tests
+cp python/tests/store/test_fast_copy.py test_env/tests/
+cp -r python/tests/ssd test_env/ssd_tests
+mkdir -p test_env/store_tests
+cp python/tests/store/test_structured_ranges_properties.py test_env/store_tests/
 cd test_env
-# Source: UPG1-F01-3.2; clarified by F02-B05/Codex on 2026-11-12.
-# Due: UPG2-F01-public-build implementation/merge review, before UPG2 acceptance.
-# TODO: Follow F01-T113 (owner/replace-in=UPG2-F01-public-build) to restore
-# U's unpinned Torch install with its EP/PG CMake/JIT providers. The current
-# legacy wheel builds extensions for explicit Torch versions.
-pip install torch==2.10.0 numpy pytest
+pip install torch numpy
+python -c "import mooncake._fast_copy"
+python -c "import mooncake.structured_object_store"
+python tests/test_fast_copy.py
 python tests/test_import_structure.py
+python tests/test_transfer_engine_gil.py
+
+echo "Running HTTP metadata server test..."
+python -m unittest service_tests/test_http_metadata_server.py
 
 echo "Running mooncake config test..."
-python tests/test_mooncake_config.py
+python unit_tests/test_mooncake_config.py
 
-echo "Running CLI module tests..."
-python -m pytest -q tests/test_cli_modules.py
+echo "Running reshard contract tests..."
+python -m pip install pytest hypothesis==6.141.0 paramiko
+python -m pytest reshard_tests ssd_tests store_tests -q \
+  unit_tests/test_rpc_interface.py unit_tests/test_shared_segment.py \
+  unit_tests/test_transfer_engine_topology.py
 
-for command in "${store_commands[@]}"; do
-    echo "Verifying installed $command"
-    "$command" --version
-done
+echo "Verifying mooncake_master entry point..."
+# Check if the mooncake_master entry point is installed and executable
+which mooncake_master || { echo "ERROR: mooncake_master entry point not found!"; exit 1; }
+mooncake_master --version
+echo "Success: mooncake_master entry point found"
 
-echo "Verifying Store REST console entry point..."
-mc_store_rest_server --help >/dev/null
-echo "Success: Store REST entry point found"
+# Check if the mooncake_client entry point is installed and executable
+which mooncake_client || { echo "ERROR: mooncake_client entry point not found!"; exit 1; }
+echo "Success: mooncake_client entry point found"
 
 echo "Verifying transfer_engine_bench entry point..."
 # Check if the transfer_engine_bench entry point is installed and executable

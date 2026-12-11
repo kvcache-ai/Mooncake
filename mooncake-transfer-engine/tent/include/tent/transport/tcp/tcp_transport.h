@@ -15,22 +15,61 @@
 #ifndef TCP_TRANSPORT_H_
 #define TCP_TRANSPORT_H_
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 
+#include "tent/common/concurrent/thread_pool.h"
 #include "tent/runtime/control_plane.h"
 #include "tent/runtime/transport.h"
 
 namespace mooncake {
 namespace tent {
 
+struct TcpParams {
+    size_t max_retry_count = 3;
+    uint64_t retry_base_delay_ms = 100;   // 100ms initial backoff
+    uint64_t retry_max_delay_ms = 2'000;  // 2s max backoff
+    size_t max_concurrent_tasks = 16;     // worker thread pool size
+    bool allow_unsafe_legacy_data_rpc = false;
+};
+
+// Next sleep used by doTransferWithRetry after a failed attempt. Kept as a
+// pure function so the cap is unit-testable without standing up a peer.
+inline uint64_t nextTcpRetryDelay(uint64_t delay_ms, uint64_t cap) {
+    return std::min(delay_ms * 2, cap);
+}
+
+class TcpTransportTestPeer;
+
 struct TcpTask {
     Request request;
-    volatile TransferStatusEnum status_word;
-    volatile size_t transferred_bytes;
+    BatchID progress_batch_id{0};
+    std::function<void(BatchID)> notify_progress;
+    std::atomic<TransferStatusEnum> status_word{TransferStatusEnum::PENDING};
+    std::atomic<size_t> transferred_bytes{0};
+    bool non_replayable_failure{false};  // Published by status_word.
     uint64_t target_addr = 0;
+
+    TcpTask() = default;
+    TcpTask(TcpTask &&other) noexcept
+        : request(std::move(other.request)),
+          progress_batch_id(other.progress_batch_id),
+          notify_progress(std::move(other.notify_progress)),
+          status_word(other.status_word.load(std::memory_order_relaxed)),
+          transferred_bytes(
+              other.transferred_bytes.load(std::memory_order_relaxed)),
+          non_replayable_failure(other.non_replayable_failure),
+          target_addr(other.target_addr) {}
+    TcpTask(const TcpTask &) = delete;
+    TcpTask &operator=(const TcpTask &) = delete;
 };
 
 struct TcpSubBatch : public Transport::SubBatch {
@@ -40,6 +79,8 @@ struct TcpSubBatch : public Transport::SubBatch {
 };
 
 class TcpTransport : public Transport {
+    friend class TcpTransportTestPeer;
+
    public:
     TcpTransport();
 
@@ -51,6 +92,8 @@ class TcpTransport : public Transport {
                            std::shared_ptr<Config> conf = nullptr);
 
     virtual Status uninstall();
+
+    virtual Status quiesce() override;
 
     virtual Status allocateSubBatch(SubBatchRef &batch, size_t max_size);
 
@@ -77,16 +120,26 @@ class TcpTransport : public Transport {
     virtual Status receiveNotification(std::vector<Notification> &notify_list);
 
    private:
+    Status uninstallImpl(bool force);
+
     void startTransfer(TcpTask *task);
 
+    Status doTransferWithRetry(TcpTask *task);
+
     Status findRemoteSegment(uint64_t dest_addr, uint64_t length,
-                             uint64_t target_id, std::string &rpc_server_addr);
+                             uint64_t target_id, std::string &rpc_server_addr,
+                             std::optional<TcpDataPlaneIdentity> &identity);
 
    private:
     bool installed_;
     std::string local_segment_name_;
     std::shared_ptr<Topology> local_topology_;
     std::shared_ptr<ControlService> metadata_;
+    TcpParams params_;
+    std::mutex registration_mutex_;
+    std::mutex lifecycle_mutex_;
+    std::unique_ptr<ThreadPool> thread_pool_;
+    std::atomic<bool> shutting_down_{false};
 
     RWSpinlock notify_lock_;
     std::vector<Notification> notify_list_;

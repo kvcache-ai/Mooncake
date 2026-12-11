@@ -7,7 +7,6 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
-#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,7 +15,6 @@
 #include "client_service.h"
 #include "types.h"
 #include "common/client_buffer_allocation.h"
-#include "utils.h"
 
 // Configuration flags
 DEFINE_string(protocol, "rdma", "Transfer protocol: rdma|tcp");
@@ -96,13 +94,10 @@ void cleanup_segment() {
 }
 
 bool initialize_client() {
-    std::optional<std::string> rdma_devices;
-    if (!FLAGS_device_name.empty()) {
-        rdma_devices = FLAGS_device_name;
-    }
-    auto client_opt =
-        Client::Create(FLAGS_local_hostname, FLAGS_metadata_connection_string,
-                       FLAGS_protocol, rdma_devices, FLAGS_master_address);
+    auto client_opt = Client::Create(
+        FLAGS_local_hostname,              // Local hostname
+        FLAGS_metadata_connection_string,  // Metadata connection string
+        FLAGS_protocol, FLAGS_master_address);
 
     if (!client_opt.has_value()) {
         LOG(ERROR) << "Failed to create client";

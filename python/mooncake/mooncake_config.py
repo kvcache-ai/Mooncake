@@ -143,17 +143,31 @@ def _parse_segment_size(value) -> int:
     return int(value)
 
 
-# TODO(F02-T001, replace-in=UPG1-F10-S31): Add enable_ssd_offload and
-# ssd_offload_path with native SSD setup; due before S31 implementation review.
-# Receiver: UPG1-F10-S31. Wire config file/env -> REST -> native and verify paths.
-# TODO(F02-T002, replace-in=UPG1-F05-S44): Add tenant_id with the native tenant
-# isolation chain; receiver=UPG1-F05-S44, due before S44 implementation review.
-# TODO(F02-T003, replace-in=UPG1-F14-S49): Add enable_client_http_server and
-# client_http_port with the HTTP owner; receiver=UPG1-F14-S49, due before S49
-# implementation review. Verify startup failures, ports and shutdown.
-# Source: UPG1-F02-B05 block 3; written by Codex on 2026-11-12, not upstream U.
-# All three handoffs are registered candidates. Receiver analysis must confirm
-# architecture scope; code, review, validation and reception evidence close them.
+def _parse_bool(value) -> bool:
+    """Interpret a config boolean that may arrive as a real bool, number, or string.
+
+    Config files and environment variables sometimes carry booleans as strings
+    ("true", "false", "yes", "no", "on", "off", "0", "1"). Using bool() directly
+    would treat any non-empty string (including "false") as True, so parse the
+    common textual forms and reject anything unrecognized instead of silently
+    defaulting to False, mirroring how _parse_segment_size rejects bad input.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if value is None:
+        return False
+    s = str(value).strip().lower()
+    if not s:
+        return False
+    if s in ("true", "1", "yes", "on", "enable"):
+        return True
+    if s in ("false", "0", "no", "off", "disable"):
+        return False
+    raise ValueError(f"Invalid boolean value: {value!r}")
+
+
 @dataclass
 class MooncakeConfig:
     """The configuration class for Mooncake.
@@ -175,6 +189,13 @@ class MooncakeConfig:
             (e.g., "mlx5_0", "erdma_0", or "auto-discovery").
             Required when protocol is "rdma", optional for other protocols.
         master_server_address (str): The address of the master server.
+        enable_ssd_offload (bool): Enable SSD offload. Default is False.
+        ssd_offload_path (str): The path to the SSD directory for offloading.
+        tenant_id (str): Tenant identifier. Default is "default".
+        enable_client_http_server (bool): Enable the client HTTP health/metrics
+            endpoints. Default is False.
+        client_http_port (int): Port for the client HTTP endpoints.
+            Defaults to 9300.
 
     Example of configuration file:
         {
@@ -184,7 +205,12 @@ class MooncakeConfig:
             "local_buffer_size": 1073741824,
             "protocol": "tcp",
             "device_name": "",
-            "master_server_address": "localhost:8081"
+            "master_server_address": "localhost:8081",
+            "enable_ssd_offload": true,
+            "ssd_offload_path": "/nvme/mooncake_offload",
+            "tenant_id": "default",
+            "enable_client_http_server": false,
+            "client_http_port": 9300
         }
 
         For RDMA:
@@ -195,7 +221,12 @@ class MooncakeConfig:
             "local_buffer_size": 1073741824,
             "protocol": "rdma",
             "device_name": "mlx5_0",
-            "master_server_address": "master:8081"
+            "master_server_address": "master:8081",
+            "enable_ssd_offload": true,
+            "ssd_offload_path": "/nvme/mooncake_offload",
+            "tenant_id": "default",
+            "enable_client_http_server": false,
+            "client_http_port": 9300
         }
     """
 
@@ -206,6 +237,11 @@ class MooncakeConfig:
     protocol: str
     device_name: Optional[str]
     master_server_address: str
+    enable_ssd_offload: bool = False
+    ssd_offload_path: str = ""
+    tenant_id: str = "default"
+    enable_client_http_server: bool = False
+    client_http_port: int = 9300
 
     def __post_init__(self):
         """Validate and normalise configuration invariants.
@@ -270,6 +306,8 @@ class MooncakeConfig:
         for field in required_fields:
             if field not in config:
                 raise ValueError(f"Missing required config field: {field}")
+        ssd_offload_path = config.get("ssd_offload_path")
+        tenant_id = config.get("tenant_id")
         return MooncakeConfig(
             local_hostname=config.get("local_hostname"),
             metadata_server=config.get("metadata_server"),
@@ -282,6 +320,15 @@ class MooncakeConfig:
             protocol=config.get("protocol", "tcp"),
             device_name=config.get("device_name", ""),
             master_server_address=config.get("master_server_address"),
+            enable_ssd_offload=_parse_bool(config.get("enable_ssd_offload", False)),
+            ssd_offload_path=str(ssd_offload_path)
+            if ssd_offload_path is not None
+            else "",
+            tenant_id=str(tenant_id) if tenant_id is not None else "default",
+            enable_client_http_server=_parse_bool(
+                config.get("enable_client_http_server", False)
+            ),
+            client_http_port=int(config.get("client_http_port", 9300)),
         )
 
     @staticmethod
@@ -314,5 +361,14 @@ class MooncakeConfig:
                 protocol=os.getenv("MOONCAKE_PROTOCOL", "tcp"),
                 device_name=os.getenv("MOONCAKE_DEVICE", ""),
                 master_server_address=os.getenv("MOONCAKE_MASTER"),
+                enable_ssd_offload=_parse_bool(
+                    os.getenv("MOONCAKE_OFFLOAD_ENABLED", "false")
+                ),
+                ssd_offload_path=os.getenv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH", ""),
+                tenant_id=os.getenv("MOONCAKE_TENANT_ID", "default"),
+                enable_client_http_server=_parse_bool(
+                    os.getenv("MOONCAKE_ENABLE_CLIENT_HTTP_SERVER", "false")
+                ),
+                client_http_port=int(os.getenv("MOONCAKE_CLIENT_HTTP_PORT", 9300)),
             )
         return MooncakeConfig.from_file(config_file_path)

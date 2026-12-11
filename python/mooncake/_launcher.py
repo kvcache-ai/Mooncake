@@ -1,10 +1,8 @@
 """Locate and launch fixed-backend native binaries bundled with the wheel.
 
-The ``mooncake.cli`` / ``cli_client`` / ``cli_bench`` console entry points
-launch C++ binaries. The ``mooncake-store-rs-*`` entry points below launch the
-Store-RS binaries directly; they do not follow ``MOONCAKE_STORE_BACKEND``,
-which selects only the Python Store facade. Package resources keep both command
-families independent of their installation directory.
+The centralized Store, P2P Store, and Store-RS console entry points each
+select a specific native binary. ``MOONCAKE_STORE_BACKEND`` selects only the
+Python Store facade. Package resources locate binaries in the installed package.
 """
 
 from __future__ import annotations
@@ -55,10 +53,6 @@ def store_rs_bench() -> None:
     _exec_binary("mooncake-store-rs-bench")
 
 
-# TODO(UPG-T0045, replace-in=UPG1.4): Verify the installed P2P commands,
-# Real/Dummy startup and shutdown, and the shared REST entry point.
-# Source: management 3 UPG1-F01-3.1, registered in UPG0.3 (Management 4).
-# 8e6f32a1957b0ccfe082f4add18d55260a08fc08:mooncake-wheel/pyproject.toml.
 def store_p2p_master() -> None:
     _exec_binary("mooncake_p2p_master")
 
