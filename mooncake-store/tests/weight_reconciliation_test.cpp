@@ -27,6 +27,7 @@ class PendingWeightOffloadBackend : public WeightStoreBackend {
     std::vector<std::string> removals;
 
     bool CanPublishWeightMutations() const override { return true; }
+    bool CanPublishWeightLineageMutations() const override { return true; }
     PromotionQueueResult PromoteWeightObject(const TenantId&,
                                              const std::string& key) override {
         promotion_attempts.push_back(key);

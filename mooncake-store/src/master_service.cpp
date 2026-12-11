@@ -766,6 +766,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       weight_management_mutations_enabled_(
           !enable_oplog_ ||
           config.weight_management_oplog_capability_confirmed),
+      weight_lineage_mutations_enabled_(
+          !enable_oplog_ || config.weight_lineage_oplog_capability_confirmed),
       restore_repair_durable_timeout_ms_(
           config.restore_repair_durable_timeout_ms),
       cluster_id_(config.cluster_id),
