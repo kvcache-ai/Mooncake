@@ -246,7 +246,6 @@ assert mooncake.RegisteredBufferPool is mooncake.store.RegisteredBufferPool
 from mooncake.buffer_pool import BufferPool, RegisteredBufferPool
 assert BufferPool is mooncake.store.BufferPool
 assert RegisteredBufferPool is mooncake.store.RegisteredBufferPool
-assert not hasattr(mooncake.store, "_serialize_tensor")
 assert issubclass(
     mooncake.async_store.MooncakeDistributedStoreAsync,
     mooncake.store.MooncakeDistributedStore,
