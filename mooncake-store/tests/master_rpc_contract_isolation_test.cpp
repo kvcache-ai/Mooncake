@@ -31,6 +31,11 @@ TEST(MasterRpcContractIsolationTest, WireFuncIdsMatchLegacyQualifiedNames) {
                   WireHash("mooncake::WrappedMasterService::PutStart"));
     static_assert(coro_rpc::func_id<&MasterRpcContract::BatchPutStart>() ==
                   WireHash("mooncake::WrappedMasterService::BatchPutStart"));
+    static_assert(coro_rpc::func_id<&MasterRpcContract::PutStartStrict>() ==
+                  WireHash("mooncake::WrappedMasterService::PutStartStrict"));
+    static_assert(
+        coro_rpc::func_id<&MasterRpcContract::BatchPutStartStrict>() ==
+        WireHash("mooncake::WrappedMasterService::BatchPutStartStrict"));
     static_assert(coro_rpc::func_id<&MasterRpcContract::MountSegment>() ==
                   WireHash("mooncake::WrappedMasterService::MountSegment"));
     static_assert(coro_rpc::func_id<&MasterRpcContract::Ping>() ==

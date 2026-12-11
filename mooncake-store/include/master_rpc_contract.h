@@ -81,6 +81,10 @@ class MasterRpcContract {
         const uint64_t slice_length, const ReplicateConfig& config,
         const std::string& tenant_id = "default");
 
+    tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStartStrict(
+        const UUID& client_id, const std::string& key, uint64_t slice_length,
+        const ReplicateConfig& config, const std::string& tenant_id);
+
     tl::expected<std::string, ErrorCode> ValidateColdWrite(
         const ColdWriteRequest& request);
     tl::expected<void, ErrorCode> FinishColdWrite(
@@ -103,6 +107,13 @@ class MasterRpcContract {
                   const std::vector<uint64_t>& slice_lengths,
                   const ReplicateConfig& config,
                   const std::string& tenant_id = "default");
+
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+    BatchPutStartStrict(const UUID& client_id,
+                        const std::vector<std::string>& keys,
+                        const std::vector<uint64_t>& slice_lengths,
+                        const ReplicateConfig& config,
+                        const std::string& tenant_id);
 
     std::vector<tl::expected<void, ErrorCode>> BatchPutEnd(
         const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
@@ -411,12 +422,14 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaList);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaListForAdmin);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaListForAdmin);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutStart);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutStartStrict);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ValidateColdWrite);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(FinishColdWrite);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ReattachColdWrite);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutEnd);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutRevoke);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPutStart);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPutStartStrict);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPutEnd);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPutRevoke);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(UpsertStart);
