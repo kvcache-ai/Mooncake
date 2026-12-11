@@ -71,9 +71,7 @@ class HiCacheStorageMooncakeBackendBaseMixin(HiCacheStorageBaseMixin):
     @classmethod
     def _start_mooncake_services_rs(cls):
         cls.mooncake_metadata_port = cls.mooncake_master_port
-        print(
-            f"Starting Store-RS Redis metadata on port {cls.mooncake_master_port}"
-        )
+        print(f"Starting Store-RS Redis metadata on port {cls.mooncake_master_port}")
         cls.redis_service_process = subprocess.Popen(
             [
                 "redis-server",

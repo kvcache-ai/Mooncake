@@ -53,9 +53,13 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         self.setup_options = {
             "local_hostname": os.getenv("LOCAL_HOSTNAME", "127.0.0.1"),
             "metadata_server": os.getenv("MC_METADATA_SERVER", "P2PHANDSHAKE"),
-            "tiered_backend_config_json": json.dumps({
-                "tiers": [{"type": "DRAM", "capacity": tier_capacity, "priority": 100}],
-            }),
+            "tiered_backend_config_json": json.dumps(
+                {
+                    "tiers": [
+                        {"type": "DRAM", "capacity": tier_capacity, "priority": 100}
+                    ],
+                }
+            ),
             "protocol": os.getenv("PROTOCOL", "tcp"),
             "rdma_devices": os.getenv("DEVICE_NAME", ""),
             "master_server_addr": os.getenv("MASTER_SERVER", "127.0.0.1:50051"),
@@ -87,8 +91,12 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
             # Keep the ctypes owner alive until unregistration completes.
             result = self.store.unregister_buffer(pointer)
             if result != 0:
-                logging.error("P2P buffer unregistration failed: return code %s", result)
-                raise RuntimeError(f"P2P buffer unregistration failed: return code {result}")
+                logging.error(
+                    "P2P buffer unregistration failed: return code %s", result
+                )
+                raise RuntimeError(
+                    f"P2P buffer unregistration failed: return code {result}"
+                )
 
     def test_zero_local_buffer_uses_default_pool(self):
         store = self.new_store(local_buffer_size=0)
@@ -175,7 +183,9 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         self.assertEqual(self.store.get_size(key), len(expected))
         self.assertEqual(self.store.get(key), expected)
 
-        self.assertEqual(self.store.put_batch(batch_keys, [value, bytearray(expected)]), 0)
+        self.assertEqual(
+            self.store.put_batch(batch_keys, [value, bytearray(expected)]), 0
+        )
         for batch_key in batch_keys:
             self.assertEqual(self.store.get_size(batch_key), len(expected))
             self.assertEqual(self.store.get(batch_key), expected)
@@ -198,7 +208,9 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         self.assertEqual(bytes(handle), expected)
 
     def test_batch_is_exist_preserves_order(self):
-        first, second, missing = [self.key(name) for name in ("first", "second", "missing")]
+        first, second, missing = [
+            self.key(name) for name in ("first", "second", "missing")
+        ]
         self.assertEqual(self.store.put_batch([first, second], [b"one", b"second"]), 0)
         self.assertEqual(
             self.store.batch_is_exist([second, missing, first, second]), [1, 0, 1, 1]
@@ -216,8 +228,8 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
 
             ctypes.memset(pointer, 0x5A, capacity)
             self.assertEqual(self.store.get_into(key, pointer, capacity), len(value))
-            self.assertEqual(bytes(buffer[:len(value)]), value)
-            self.assertEqual(bytes(buffer[len(value):]), b"Z" * 32)
+            self.assertEqual(bytes(buffer[: len(value)]), value)
+            self.assertEqual(bytes(buffer[len(value) :]), b"Z" * 32)
 
             ctypes.memset(pointer, 0x5A, capacity)
             self.assertLess(self.store.get_into(key, pointer, len(value) - 1), 0)
@@ -233,16 +245,22 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
             for address, value in zip(pointers, values):
                 ctypes.memmove(address, value, len(value))
             self.assertEqual(self.store.batch_put_from(keys, pointers, sizes), [0, 0])
-            self.assertEqual(self.store.get_batch(list(reversed(keys))), list(reversed(values)))
+            self.assertEqual(
+                self.store.get_batch(list(reversed(keys))), list(reversed(values))
+            )
 
             ctypes.memset(pointer, 0x5A, 2 * spacing)
-            results = self.store.batch_get_into(list(reversed(keys)), pointers, [spacing] * 2)
+            results = self.store.batch_get_into(
+                list(reversed(keys)), pointers, [spacing] * 2
+            )
             self.assertEqual(results, list(reversed(sizes)))
             for index, value in enumerate(reversed(values)):
                 offset = index * spacing
-                self.assertEqual(bytes(buffer[offset:offset + len(value)]), value)
-                self.assertEqual(bytes(buffer[offset + len(value):offset + spacing]),
-                                 b"Z" * (spacing - len(value)))
+                self.assertEqual(bytes(buffer[offset : offset + len(value)]), value)
+                self.assertEqual(
+                    bytes(buffer[offset + len(value) : offset + spacing]),
+                    b"Z" * (spacing - len(value)),
+                )
 
     def test_batch_read_keeps_successes_when_one_buffer_is_short(self):
         keys = [self.key("short"), self.key("fits")]
@@ -258,13 +276,21 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
             self.assertLess(results[0], 0)
             self.assertEqual(results[1], len(values[1]))
             self.assertEqual(bytes(buffer[:spacing]), b"Z" * spacing)
-            self.assertEqual(bytes(buffer[spacing:spacing + len(values[1])]), values[1])
-            self.assertEqual(bytes(buffer[spacing + len(values[1]):]),
-                             b"Z" * (spacing - len(values[1])))
+            self.assertEqual(
+                bytes(buffer[spacing : spacing + len(values[1])]), values[1]
+            )
+            self.assertEqual(
+                bytes(buffer[spacing + len(values[1]) :]),
+                b"Z" * (spacing - len(values[1])),
+            )
 
     def test_batch_get_buffer_preserves_missing_positions(self):
-        first, second, missing = [self.key(name) for name in ("first", "second", "missing")]
-        self.assertEqual(self.store.put_batch([first, second], [b"first", b"second value"]), 0)
+        first, second, missing = [
+            self.key(name) for name in ("first", "second", "missing")
+        ]
+        self.assertEqual(
+            self.store.put_batch([first, second], [b"first", b"second value"]), 0
+        )
         results = self.store.batch_get_buffer([second, missing, first])
         self.assertEqual(len(results), 3)
         for index, value in ((0, b"second value"), (2, b"first")):
@@ -314,10 +340,14 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         # Finish every write before starting reads. The runner bounds execution;
         # the executor joins workers before fixture cleanup.
         with ThreadPoolExecutor(max_workers=num_threads) as executor:
-            futures = [executor.submit(put_worker, index) for index in range(num_threads)]
+            futures = [
+                executor.submit(put_worker, index) for index in range(num_threads)
+            ]
             for future in futures:
                 future.result()
-            futures = [executor.submit(get_worker, index) for index in range(num_threads)]
+            futures = [
+                executor.submit(get_worker, index) for index in range(num_threads)
+            ]
             for future in futures:
                 future.result()
 

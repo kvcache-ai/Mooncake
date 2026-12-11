@@ -17,7 +17,11 @@ STORE_ARTIFACTS = {
     "p2p": ("_store_p2p", ("mooncake_p2p_master", "mooncake_p2p_client")),
     "rs": (
         "_store_rs",
-        ("mooncake-store-rs-client", "mooncake-store-rs-admin", "mooncake-store-rs-bench"),
+        (
+            "mooncake-store-rs-client",
+            "mooncake-store-rs-admin",
+            "mooncake-store-rs-bench",
+        ),
     ),
 }
 
@@ -61,7 +65,9 @@ def test_wheel_imports_outside_the_repository(
         _check_missing_store_import(python, tmp_path, clean_environment, "centralized")
 
     if "rs" in backends:
-        _check_store_rs_imports_and_cli(python, tmp_path, clean_environment, project_file)
+        _check_store_rs_imports_and_cli(
+            python, tmp_path, clean_environment, project_file
+        )
     else:
         _check_missing_store_import(python, tmp_path, clean_environment, "rs")
 
@@ -279,9 +285,7 @@ for name, module in tuple(sys.modules.items()):
         ("mooncake_master", "mooncake.cli"),
         ("mooncake_client", "mooncake.cli_client"),
     ):
-        _check_cli_forwarding(
-            python, tmp_path, clean_environment, command, module
-        )
+        _check_cli_forwarding(python, tmp_path, clean_environment, command, module)
     _check_centralized_ssd_help(python, tmp_path, clean_environment)
 
 
@@ -324,7 +328,8 @@ for name, module in tuple(sys.modules.items()):
         assert Path(module.__file__).resolve().is_relative_to(package), (name, module.__file__)
 """
     if project_file == "pyproject.toml":
-        rs_smoke = """
+        rs_smoke = (
+            """
 from importlib import metadata
 
 entry_points = {
@@ -343,7 +348,9 @@ old_store_rs_commands = {
 }
 assert old_store_rs_commands.isdisjoint(entry_points)
 assert {name: entry_points[name] for name in expected_entry_points} == expected_entry_points
-""" + rs_smoke
+"""
+            + rs_smoke
+        )
     subprocess.run(
         [str(python), "-I", "-c", rs_smoke],
         cwd=tmp_path,
@@ -457,7 +464,9 @@ def _prepare_cli_echo_scripts(
         text=True,
     )
     package_directory = Path(package_result.stdout.strip())
-    assert not package_directory.resolve().is_relative_to(REPOSITORY_ROOT), package_directory
+    assert not package_directory.resolve().is_relative_to(
+        REPOSITORY_ROOT
+    ), package_directory
     binary = package_directory / "transfer_engine_bench"
     binary.write_text(CLI_ECHO_SCRIPT)
     binary.chmod(binary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -522,7 +531,9 @@ def _install_extras_and_verify_backend_commands(
     _install_and_verify_administration_extra(python, tmp_path, clean_environment, wheel)
     if "centralized" in backends:
         _check_centralized_ssd_help(python, tmp_path, clean_environment)
-    _install_and_verify_structured_extra(python, tmp_path, clean_environment, wheel, project_file)
+    _install_and_verify_structured_extra(
+        python, tmp_path, clean_environment, wheel, project_file
+    )
 
 
 def _install_and_verify_administration_extra(
@@ -745,7 +756,9 @@ assert not {
 def test_store_p2p_backend_from_installed_root_wheel(tmp_path: Path) -> None:
     wheel_value = os.environ.get("MOONCAKE_TEST_STORE_P2P_WHEEL")
     if not wheel_value:
-        pytest.skip("set MOONCAKE_TEST_STORE_P2P_WHEEL to a WITH_STORE_P2P=ON root wheel")
+        pytest.skip(
+            "set MOONCAKE_TEST_STORE_P2P_WHEEL to a WITH_STORE_P2P=ON root wheel"
+        )
 
     wheel = Path(wheel_value).resolve()
     assert wheel.is_file(), f"wheel does not exist: {wheel}"

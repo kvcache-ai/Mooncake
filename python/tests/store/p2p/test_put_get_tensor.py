@@ -77,7 +77,7 @@ class TestDistributedObjectStore(unittest.TestCase):
         self.assertTrue(torch.allclose(tensor, retrieved))
 
         # Int tensor
-        tensor_int = torch.tensor([1,2,3,4], dtype=torch.int32)
+        tensor_int = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
         key_int = "test_tensor_int"
         result = self.store.put_tensor(key_int, tensor_int)
         self.assertEqual(result, 0)
@@ -133,7 +133,9 @@ class TestDistributedObjectStore(unittest.TestCase):
         self.assertTrue(torch.allclose(tensor_2d, retrieved_tensor))
 
         # Test with 3D int tensor
-        tensor_3d = torch.tensor([[[1, 2], [3, 4]], [[5, 6], [7, 8]]], dtype=torch.int64)
+        tensor_3d = torch.tensor(
+            [[[1, 2], [3, 4]], [[5, 6], [7, 8]]], dtype=torch.int64
+        )
         key_3d = "test_tensor_with_metadata_3d"
 
         result = self.store.put_tensor(key_3d, tensor_3d)
@@ -279,5 +281,5 @@ class TestDistributedObjectStore(unittest.TestCase):
                     self.store.remove(f"{key}_tp_{rank}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

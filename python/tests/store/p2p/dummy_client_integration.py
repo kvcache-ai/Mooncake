@@ -9,28 +9,28 @@ from mooncake.store import MooncakeDistributedStore
 
 # The lease time of the kv object, should be set equal to
 # the master's value.
-DEFAULT_DEFAULT_KV_LEASE_TTL = 5000 # 5000 milliseconds
+DEFAULT_DEFAULT_KV_LEASE_TTL = 5000  # 5000 milliseconds
 # Use environment variable if set, otherwise use default
-default_kv_lease_ttl = int(os.getenv("DEFAULT_KV_LEASE_TTL", DEFAULT_DEFAULT_KV_LEASE_TTL))
+default_kv_lease_ttl = int(
+    os.getenv("DEFAULT_KV_LEASE_TTL", DEFAULT_DEFAULT_KV_LEASE_TTL)
+)
 
 
 def get_client(store, local_buffer_size_param=None):
     """Initialize and setup the distributed store client."""
     mem_pool_size = int(os.getenv("MOONCAKE_TEST_DUMMY_POOL_BYTES", 3200 << 20))
     local_buffer_size = (
-        local_buffer_size_param if local_buffer_size_param is not None
+        local_buffer_size_param
+        if local_buffer_size_param is not None
         else int(os.getenv("MOONCAKE_TEST_DUMMY_LOCAL_BYTES", 512 << 20))
     )
     real_client_address = os.getenv("MOONCAKE_REAL_CLIENT_ADDRESS", "127.0.0.1:50052")
 
-    retcode = store.setup_dummy(
-        mem_pool_size,
-        local_buffer_size,
-        real_client_address
-    )
+    retcode = store.setup_dummy(mem_pool_size, local_buffer_size, real_client_address)
 
     if retcode:
         raise RuntimeError(f"Failed to setup store client. Return code: {retcode}")
+
 
 class TestDistributedObjectStoreSingleStore(unittest.TestCase):
     """Test class for single store operations (no replication)."""
@@ -54,7 +54,9 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         expected = value.tobytes()
         self.assertEqual(len(expected), 4 * len(value))
         self.assertEqual(self.store.put(key, value), 0)
-        self.assertEqual(self.store.put_batch(batch_keys, [value, bytearray(expected)]), 0)
+        self.assertEqual(
+            self.store.put_batch(batch_keys, [value, bytearray(expected)]), 0
+        )
         for item in [key, *batch_keys]:
             self.assertEqual(self.store.get_size(item), len(expected))
             self.assertEqual(self.store.get(item), expected)
@@ -91,7 +93,7 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         keys = [f"test_batch_exist_key_{i}" for i in range(batch_size)]
 
         # Put only the first half of the keys
-        existing_keys = keys[:batch_size // 2]
+        existing_keys = keys[: batch_size // 2]
         for key in existing_keys:
             self.assertEqual(self.store.put(key, test_data), 0)
 
@@ -103,11 +105,15 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
 
         # First half should exist (result = 1)
         for i in range(batch_size // 2):
-            self.assertEqual(results[i], 1, f"Key {keys[i]} should exist but got {results[i]}")
+            self.assertEqual(
+                results[i], 1, f"Key {keys[i]} should exist but got {results[i]}"
+            )
 
         # Second half should not exist (result = 0)
         for i in range(batch_size // 2, batch_size):
-            self.assertEqual(results[i], 0, f"Key {keys[i]} should not exist but got {results[i]}")
+            self.assertEqual(
+                results[i], 0, f"Key {keys[i]} should not exist but got {results[i]}"
+            )
 
         # Test with empty keys list
         empty_results = self.store.batch_is_exist([])
@@ -152,7 +158,9 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         # Allocate one large buffer with significant spacing
         total_buffer_size = buffer_spacing * batch_size
         large_buffer_ptr = self.store.alloc_from_mem_pool(total_buffer_size)
-        large_buffer = (ctypes.c_char * total_buffer_size).from_address(large_buffer_ptr)
+        large_buffer = (ctypes.c_char * total_buffer_size).from_address(
+            large_buffer_ptr
+        )
 
         # Register the entire large buffer once
         result = self.store.register_buffer(large_buffer_ptr, total_buffer_size)
@@ -179,28 +187,46 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         self.assertEqual(len(results), batch_size, "Should return result for each key")
 
         for i, (expected_data, result) in enumerate(zip(test_data, results)):
-            self.assertGreater(result, 0, f"batch_get_into should succeed for key {keys[i]}")
-            self.assertEqual(result, len(expected_data), f"Should read correct number of bytes for key {keys[i]}")
+            self.assertGreater(
+                result, 0, f"batch_get_into should succeed for key {keys[i]}"
+            )
+            self.assertEqual(
+                result,
+                len(expected_data),
+                f"Should read correct number of bytes for key {keys[i]}",
+            )
 
             # Verify data integrity - read from the correct offset in the large buffer
             offset = i * buffer_spacing
-            read_data = bytes(large_buffer[offset:offset + result])
-            self.assertEqual(read_data, expected_data, f"Data should match for key {keys[i]}")
+            read_data = bytes(large_buffer[offset : offset + result])
+            self.assertEqual(
+                read_data, expected_data, f"Data should match for key {keys[i]}"
+            )
 
         # Test error cases
         # Test with mismatched array sizes
-        mismatched_results = self.store.batch_get_into(keys[:2], buffer_ptrs[:3], buffer_sizes[:3])
-        self.assertEqual(len(mismatched_results), 2, "Should return results for provided keys")
+        mismatched_results = self.store.batch_get_into(
+            keys[:2], buffer_ptrs[:3], buffer_sizes[:3]
+        )
+        self.assertEqual(
+            len(mismatched_results), 2, "Should return results for provided keys"
+        )
         for result in mismatched_results:
             self.assertLess(result, 0, "Should fail with mismatched array sizes")
 
         # Test with empty arrays
         empty_results = self.store.batch_get_into([], [], [])
-        self.assertEqual(len(empty_results), 0, "Should return empty results for empty input")
+        self.assertEqual(
+            len(empty_results), 0, "Should return empty results for empty input"
+        )
 
         # Cleanup
         time.sleep(default_kv_lease_ttl / 1000)
-        self.assertEqual(self.store.unregister_buffer(large_buffer_ptr), 0, "Buffer unregistration should succeed")
+        self.assertEqual(
+            self.store.unregister_buffer(large_buffer_ptr),
+            0,
+            "Buffer unregistration should succeed",
+        )
         for key in keys:
             self.assertEqual(self.store.remove(key), 0)
 
@@ -223,7 +249,9 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         # Allocate one large buffer with significant spacing
         total_buffer_size = buffer_spacing * batch_size
         large_buffer_ptr = self.store.alloc_from_mem_pool(total_buffer_size)
-        large_buffer = (ctypes.c_char * total_buffer_size).from_address(large_buffer_ptr)
+        large_buffer = (ctypes.c_char * total_buffer_size).from_address(
+            large_buffer_ptr
+        )
 
         # Register the entire large buffer once
         result = self.store.register_buffer(large_buffer_ptr, total_buffer_size)
@@ -253,31 +281,47 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         self.assertEqual(len(results), batch_size, "Should return result for each key")
 
         for i, result in enumerate(results):
-            self.assertEqual(result, 0, f"batch_put_from should succeed for key {keys[i]}")
+            self.assertEqual(
+                result, 0, f"batch_put_from should succeed for key {keys[i]}"
+            )
 
         # Verify data was stored correctly using regular get
         for i, (key, expected_data) in enumerate(zip(keys, test_data)):
             retrieved_data = self.store.get(key)
-            self.assertEqual(retrieved_data, expected_data, f"Data should match after batch_put_from for key {key}")
+            self.assertEqual(
+                retrieved_data,
+                expected_data,
+                f"Data should match after batch_put_from for key {key}",
+            )
 
         # Test error cases
         # Test with mismatched array sizes
-        mismatched_results = self.store.batch_put_from(keys[:2], buffer_ptrs[:3], buffer_sizes[:3])
-        self.assertEqual(len(mismatched_results), 2, "Should return results for provided keys")
+        mismatched_results = self.store.batch_put_from(
+            keys[:2], buffer_ptrs[:3], buffer_sizes[:3]
+        )
+        self.assertEqual(
+            len(mismatched_results), 2, "Should return results for provided keys"
+        )
         for result in mismatched_results:
             self.assertLess(result, 0, "Should fail with mismatched array sizes")
 
         # Test with empty arrays
         empty_results = self.store.batch_put_from([], [], [])
-        self.assertEqual(len(empty_results), 0, "Should return empty results for empty input")
+        self.assertEqual(
+            len(empty_results), 0, "Should return empty results for empty input"
+        )
 
         # Cleanup
         time.sleep(default_kv_lease_ttl / 1000)
-        self.assertEqual(self.store.unregister_buffer(large_buffer_ptr), 0, "Buffer unregistration should succeed")
+        self.assertEqual(
+            self.store.unregister_buffer(large_buffer_ptr),
+            0,
+            "Buffer unregistration should succeed",
+        )
         for key in keys:
             self.assertEqual(self.store.remove(key), 0)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     # Show which test is running; stop on first failure
     unittest.main(verbosity=2, failfast=True)

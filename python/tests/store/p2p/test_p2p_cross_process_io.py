@@ -33,9 +33,11 @@ def client(direction, prefix, role):
         result = store.setup_p2p_real_client(
             local_hostname=os.getenv("LOCAL_HOSTNAME", "127.0.0.1"),
             metadata_server=os.getenv("MC_METADATA_SERVER", "P2PHANDSHAKE"),
-            tiered_backend_config_json=json.dumps({
-                "tiers": [{"type": "DRAM", "capacity": 64 << 20, "priority": 100}],
-            }),
+            tiered_backend_config_json=json.dumps(
+                {
+                    "tiers": [{"type": "DRAM", "capacity": 64 << 20, "priority": 100}],
+                }
+            ),
             local_buffer_size=16 << 20,
             protocol=os.getenv("PROTOCOL", "tcp"),
             rdma_devices=os.getenv("DEVICE_NAME", ""),
@@ -47,10 +49,12 @@ def client(direction, prefix, role):
             enable_http_server=False,
             enable_metric_collection=False,
             p2p_transfer_direction_mode=direction,
-            runtime_config=json.dumps({
-                "write": {"remote_weight": 1.0, "local_write_waterline": 0.0},
-                "read": {"p2p_config": {"priority_limit": 101}},
-            }),
+            runtime_config=json.dumps(
+                {
+                    "write": {"remote_weight": 1.0, "local_write_waterline": 0.0},
+                    "read": {"p2p_config": {"priority_limit": 101}},
+                }
+            ),
         )
         if result != 0:
             raise RuntimeError(f"Real {role} setup failed: {result}")
@@ -62,8 +66,9 @@ def client(direction, prefix, role):
         replicas = store.get_replica_desc(key)
         check.assertEqual(len(replicas), 1, key)
         owner = tuple(replicas[0].client_id)
-        logging.info("Real %s ready: mode=%s, endpoint=%s", role, direction,
-                     store.get_hostname())
+        logging.info(
+            "Real %s ready: mode=%s, endpoint=%s", role, direction, store.get_hostname()
+        )
         yield store, owner
     except Exception:
         logging.exception("Real %s failed in %s mode", role, direction)
@@ -134,7 +139,8 @@ def check_remote_roundtrip(store, peer_owner, prefix):
 
 def peer_main(connection, direction, prefix, read_cases, b_roundtrip):
     logging.basicConfig(
-        level=logging.INFO, format="%(levelname)s [Real B pid=%(process)d] %(message)s",
+        level=logging.INFO,
+        format="%(levelname)s [Real B pid=%(process)d] %(message)s",
         force=True,
     )
     with connection, client(direction, prefix, "B") as (b, b_owner):
@@ -190,7 +196,8 @@ class TestP2PCrossProcessIO(unittest.TestCase):
             cleanup.callback(connection.close)
             cleanup.callback(child_connection.close)
             b_process = context.Process(
-                name="Real B", target=peer_main,
+                name="Real B",
+                target=peer_main,
                 args=(child_connection, direction, prefix, read_cases, b_roundtrip),
             )
             cleanup.callback(stop_peer, b_process)
@@ -213,7 +220,8 @@ class TestP2PCrossProcessIO(unittest.TestCase):
         for direction in ("reverse", "forward"):
             prefix = f"p2p_write_{uuid.uuid4().hex}"
             with self.subTest(mode=direction), self.clients(
-                direction, prefix,
+                direction,
+                prefix,
             ) as (a, a_owner, b_owner):
                 allowed = P2PReadRouteConfig()
                 allowed.priority_limit = 0
@@ -236,28 +244,39 @@ class TestP2PCrossProcessIO(unittest.TestCase):
                 self.assertEqual(a.put(singles["omitted"], values[0]), 0)
                 self.assertEqual(a.put(singles["none"], values[0], config=None), 0)
                 self.assertEqual(
-                    a.put(singles["empty"], values[0], config=P2PWriteRouteConfig()), 0,
+                    a.put(singles["empty"], values[0], config=P2PWriteRouteConfig()),
+                    0,
                 )
                 self.assertEqual(a.put(singles["local"], values[0], config=local), 0)
                 self.assertEqual(a.put(singles["remote"], values[0], config=remote), 0)
                 self.assertEqual(a.put_batch(batches["omitted"], values), 0)
                 self.assertEqual(a.put_batch(batches["none"], values, config=None), 0)
                 self.assertEqual(
-                    a.put_batch(batches["empty"], values, config=P2PWriteRouteConfig()), 0,
+                    a.put_batch(batches["empty"], values, config=P2PWriteRouteConfig()),
+                    0,
                 )
                 self.assertEqual(a.put_batch(batches["local"], values, config=local), 0)
-                self.assertEqual(a.put_batch(batches["remote"], values, config=remote), 0)
+                self.assertEqual(
+                    a.put_batch(batches["remote"], values, config=remote), 0
+                )
 
                 for name, expected_owner in (
-                    ("omitted", b_owner), ("none", b_owner),
-                    ("empty", a_owner), ("local", a_owner), ("remote", b_owner),
+                    ("omitted", b_owner),
+                    ("none", b_owner),
+                    ("empty", a_owner),
+                    ("local", a_owner),
+                    ("remote", b_owner),
                 ):
                     with self.subTest(config=name):
                         assert_owner(a, singles[name], values[0], expected_owner)
                         for key, value in zip(batches[name], values):
                             assert_owner(a, key, value, expected_owner)
-                        self.assertEqual(a.get(singles[name], config=allowed), values[0])
-                        self.assertEqual(a.get_batch(batches[name], config=allowed), values)
+                        self.assertEqual(
+                            a.get(singles[name], config=allowed), values[0]
+                        )
+                        self.assertEqual(
+                            a.get_batch(batches[name], config=allowed), values
+                        )
 
     def test_read_config(self):
         for direction in ("reverse", "forward"):
@@ -269,7 +288,9 @@ class TestP2PCrossProcessIO(unittest.TestCase):
                 for name in read_names
             }
             with self.subTest(mode=direction), self.clients(
-                direction, prefix, read_cases=read_names,
+                direction,
+                prefix,
+                read_cases=read_names,
             ) as (a, _a_owner, _b_owner):
                 allowed = P2PReadRouteConfig()
                 allowed.priority_limit = 0
@@ -280,36 +301,43 @@ class TestP2PCrossProcessIO(unittest.TestCase):
                 self.assertEqual(a.get(read_singles["none"], config=None), b"")
                 self.assertEqual(a.get_batch(read_batches["omitted"]), [b"", b""])
                 self.assertEqual(
-                    a.get_batch(read_batches["none"], config=None), [b"", b""],
+                    a.get_batch(read_batches["none"], config=None),
+                    [b"", b""],
                 )
                 self.assertEqual(
                     a.get(read_singles["empty"], config=P2PReadRouteConfig()),
                     READ_VALUES[0],
                 )
                 self.assertEqual(
-                    a.get(read_singles["allowed"], config=allowed), READ_VALUES[0],
+                    a.get(read_singles["allowed"], config=allowed),
+                    READ_VALUES[0],
                 )
                 self.assertEqual(
                     a.get_batch(read_batches["empty"], config=P2PReadRouteConfig()),
                     READ_VALUES,
                 )
                 self.assertEqual(
-                    a.get_batch(read_batches["allowed"], config=allowed), READ_VALUES,
+                    a.get_batch(read_batches["allowed"], config=allowed),
+                    READ_VALUES,
                 )
                 # Prove that the rejected keys exist and contain the full values.
                 for name in ("omitted", "none"):
                     self.assertEqual(
-                        a.get(read_singles[name], config=allowed), READ_VALUES[0],
+                        a.get(read_singles[name], config=allowed),
+                        READ_VALUES[0],
                     )
                     self.assertEqual(
-                        a.get_batch(read_batches[name], config=allowed), READ_VALUES,
+                        a.get_batch(read_batches[name], config=allowed),
+                        READ_VALUES,
                     )
 
     def test_remote_roundtrip(self):
         for direction in ("reverse", "forward"):
             prefix = f"p2p_roundtrip_{uuid.uuid4().hex}"
             with self.subTest(mode=direction), self.clients(
-                direction, prefix, b_roundtrip=True,
+                direction,
+                prefix,
+                b_roundtrip=True,
             ) as (a, _a_owner, b_owner):
                 logging.info("Checking A -> B remote roundtrip in %s mode", direction)
                 check_remote_roundtrip(a, b_owner, f"{prefix}_a_roundtrip")
@@ -317,6 +345,7 @@ class TestP2PCrossProcessIO(unittest.TestCase):
 
 if __name__ == "__main__":
     logging.basicConfig(
-        level=logging.INFO, format="%(levelname)s [Real A pid=%(process)d] %(message)s",
+        level=logging.INFO,
+        format="%(levelname)s [Real A pid=%(process)d] %(message)s",
     )
     unittest.main(verbosity=2, failfast=True)
