@@ -351,7 +351,8 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     return {};
 }
 
-tl::expected<void, ErrorCode> FileStorage::Init() {
+tl::expected<void, ErrorCode> FileStorage::Init(
+    std::function<void()> on_ready_for_rpc) {
     auto register_memory_result = RegisterLocalMemory();
     if (!register_memory_result) {
         LOG(ERROR) << "Failed to register local memory: "
@@ -368,6 +369,9 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         client_buffer_gc_running_.store(true);
         client_buffer_gc_thread_ =
             std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
+        if (on_ready_for_rpc) {
+            on_ready_for_rpc();
+        }
         return {};
     }
     auto enable_offloading_result = IsEnableOffloading();
@@ -393,6 +397,7 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
                        << mount_file_storage_result.error();
             return mount_file_storage_result;
         }
+        local_disk_mounted_ = true;
     }
     // Report configured SSD capacity to Master so it can populate
     // file_total_capacity_ (the denominator in "SSD Storage: X / Y").
@@ -417,6 +422,10 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
     for (const auto& [key, request] : *entries) {
         auto canceled = CancelUnpublishedColdWrite(request);
         if (!canceled) return canceled;
+    }
+
+    if (on_ready_for_rpc) {
+        on_ready_for_rpc();
     }
 
     auto scan_meta_result = storage_backend_->ScanMeta(
@@ -1784,6 +1793,25 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
     return {};
 }
 
+void FileStorage::UnmountLocalDiskForRollback() {
+    if (client_ == nullptr) {
+        return;
+    }
+    draining_.store(true);
+    MutexLocker offload_pass(&offload_pass_mutex_);
+    MutexLocker locker(&offloading_mutex_);
+    if (!local_disk_mounted_ || local_disk_unmounted_) {
+        return;
+    }
+    auto result = client_->UnmountLocalDiskSegment();
+    if (!result) {
+        LOG(WARNING) << "action=unmount_local_disk_for_rollback, error="
+                     << result.error();
+        return;
+    }
+    local_disk_unmounted_ = true;
+}
+
 void FileStorage::WakeHeartbeat() {
     // Locking orders the state change before the waiter's predicate check,
     // so the wakeup cannot be lost.
@@ -2412,21 +2440,57 @@ tl::expected<bool, ErrorCode> FileStorage::Exists(const std::string& key) {
 }
 
 bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
-    auto& shard = ShardFor(batch_id);
-    MutexLocker locker(&shard.mutex);
-    auto it = shard.batches.find(batch_id);
-    if (it != shard.batches.end()) {
-        // A singleflight waiter's id aliases its leader's batch, so several
-        // ids can map to one staging buffer; erasing this id drops one
-        // reference and the last one returns the memory to the pool.
-        VLOG(1) << "Releasing buffer for batch_id: " << batch_id
-                << " (transfer completed)";
-        shard.batches.erase(it);
+    bool erased = false;
+    {
+        auto& shard = ShardFor(batch_id);
+        MutexLocker locker(&shard.mutex);
+        auto it = shard.batches.find(batch_id);
+        if (it != shard.batches.end()) {
+            // A singleflight waiter's id aliases its leader's batch, so several
+            // ids can map to one staging buffer; erasing this id drops one
+            // reference and the last one returns the memory to the pool.
+            VLOG(1) << "Releasing buffer for batch_id: " << batch_id
+                    << " (transfer completed)";
+            shard.batches.erase(it);
+            erased = true;
+        }
+    }
+    if (erased) {
+        {
+            std::lock_guard<std::mutex> lk(lease_drain_mutex_);
+        }
+        lease_drain_cv_.notify_all();
         return true;
     }
     VLOG(1) << "batch_id " << batch_id
             << " not found (may have been GC'd already)";
     return false;
+}
+
+void FileStorage::WaitForActiveBufferLeases() {
+    std::unique_lock<std::mutex> drain_lock(lease_drain_mutex_);
+    while (true) {
+        const auto now = std::chrono::steady_clock::now();
+        std::optional<std::chrono::steady_clock::time_point> next_expiry;
+        for (auto& shard : client_buffer_shards_) {
+            MutexLocker shard_lock(&shard.mutex);
+            for (auto it = shard.batches.begin(); it != shard.batches.end();) {
+                if (now >= it->second.lease_timeout) {
+                    it = shard.batches.erase(it);
+                } else {
+                    if (!next_expiry.has_value() ||
+                        it->second.lease_timeout < *next_expiry) {
+                        next_expiry = it->second.lease_timeout;
+                    }
+                    ++it;
+                }
+            }
+        }
+        if (!next_expiry.has_value()) {
+            return;
+        }
+        lease_drain_cv_.wait_until(drain_lock, *next_expiry);
+    }
 }
 
 tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {

@@ -236,6 +236,7 @@ Caveats:
 | `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION` | `true` | Enable proactive local-disk eviction from the FileStorage heartbeat |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_HIGH_WATERMARK_RATIO` | `0.90` | Trigger proactive disk eviction when backend usage exceeds this ratio of its quota |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO` | `0.80` | Target backend usage ratio for proactive disk eviction |
+| `MOONCAKE_OFFLOAD_READ_IO_THREADS` | `clamp(hardware_concurrency, 8, 32)` | Per-client worker thread count (`1–128`) for serving offload read RPCs (`batch_get_offload_object`, `batch_get_offload_object_ranges`). Initialized lazily and drained/joined during client teardown (`verify_disk_replica` uses a separate 2-thread pool so slow Master RPCs cannot starve SSD reads) |
 
 The io_uring capability probe runs when each `FileStorage` is constructed; a
 failed probe is not cached across instances. Falling back to POSIX also allows

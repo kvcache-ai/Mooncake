@@ -1052,7 +1052,7 @@ class RealClient : public PyClient {
         const std::vector<int64_t> *object_sizes = nullptr);
 
     bool can_use_pinned_restore_arena(
-        const std::string &target_rpc_service_addr,
+        const FileStorage *storage, const std::string &target_rpc_service_addr,
         const std::unordered_map<std::string, std::vector<Slice>> &objects)
         const;
 
@@ -1471,9 +1471,29 @@ class RealClient : public PyClient {
     tl::expected<std::string, ErrorCode> StartEmbeddedMaster(
         bool enable_ssd_offload);
 
+    class OffloadReadThreadPool;
+    OffloadReadThreadPool *GetOrCreateOffloadReadPool();
+    OffloadReadThreadPool *GetOrCreateOffloadVerifyPool();
+    void StopOffloadReadPool();
+    void StopOffloadVerifyPool();
+    tl::expected<void, ErrorCode> InitFileStorageAndOpenOffloadAdmission(
+        std::chrono::milliseconds drain_log_interval = std::chrono::seconds(5));
+
     std::mutex teardown_mutex_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
+    // Separate drain guard for release_offload_buffer so failed-Init() rollback
+    // can stop new read/verify requests while still letting remote readers
+    // release already-granted staging buffer leases before Shutdown().
+    RpcDrainGuard offload_release_drain_;
+    // Protects lazy creation and teardown of offload_read_pool_ and
+    // offload_verify_pool_; fast-path atomic pointers are valid while callers
+    // hold a live offload_rpc_drain_ ScopedCall.
+    std::mutex offload_read_pool_mutex_;
+    std::unique_ptr<OffloadReadThreadPool> offload_read_pool_;
+    std::atomic<OffloadReadThreadPool *> offload_read_pool_fast_{nullptr};
+    std::unique_ptr<OffloadReadThreadPool> offload_verify_pool_;
+    std::atomic<OffloadReadThreadPool *> offload_verify_pool_fast_{nullptr};
     friend class RealClientShutdownTestPeer;
     void InitColdWrites();
     void StopColdWrites();
