@@ -399,6 +399,28 @@ class Workers {
         // by an endpoint through delayed teardown.
         std::unordered_map<std::string, std::shared_ptr<RailMonitor>> rails;
         PerfMetricSummary perf;
+        // Route hints of the last slice resolved in this posting round,
+        // reused for later slices of the round whose source and target lie
+        // inside the same two buffers (see generatePostPath). Active only
+        // while asyncPostSend resolves a round of more than one slice.
+        struct RouteMemo {
+            bool active = false;
+            bool valid = false;
+            SegmentID target_id = 0;
+            uint64_t source_begin = 0;
+            uint64_t source_end = 0;
+            uint64_t target_begin = 0;
+            uint64_t target_end = 0;
+            int source_gpu_ordinal = -1;
+            int target_gpu_ordinal = -1;
+            RouteHint source;
+            RouteHint target;
+            void clear() {
+                valid = false;
+                source = RouteHint{};
+                target = RouteHint{};
+            }
+        } route_memo;
         uint64_t padding[15];
     };
 
