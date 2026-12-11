@@ -53,7 +53,14 @@ std::optional<mooncake::ReplicateConfig> to_replicate_config(
         action > static_cast<int>(mooncake::SoftPinAction::DISABLE)) {
         return std::nullopt;
     }
-    config.replica_num = c_config->replica_num;
+    // replica_num == 0 means "use the store default" (the value a Rust
+    // ReplicateConfig::default() or a zero-initialized C struct carries).
+    // Overwriting the C++ default (1) with it made those puts fail with
+    // INVALID_PARAMS in the master, while omitting the config entirely
+    // succeeded.
+    if (c_config->replica_num != 0) {
+        config.replica_num = c_config->replica_num;
+    }
     config.soft_pin_action = static_cast<mooncake::SoftPinAction>(action);
     if (c_config->has_soft_pin_ttl) {
         config.soft_pin_ttl_ms = c_config->soft_pin_ttl_ms;
