@@ -30,6 +30,9 @@ class IntraNodeNvlinkTransport : public Transport {
 
     ~IntraNodeNvlinkTransport();
 
+    // Caller must fence all transfers and prevent concurrent submissions.
+    int resetPeerMappingsQuiescent(uint64_t peer_id);
+
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest>& entries) override;
 
@@ -61,7 +64,7 @@ class IntraNodeNvlinkTransport : public Transport {
         const std::vector<void*>& addr_list) override;
 
     int relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
-                                    uint64_t target_id);
+                                    uint64_t target_id, int src_device = -1);
 
     const char* getName() const override { return "nvlink_intraNode"; }
 
@@ -71,15 +74,32 @@ class IntraNodeNvlinkTransport : public Transport {
     struct OpenedShmEntry {
         void* shm_addr;
         uint64_t length;
+        int device_id{-1};
     };
 
-    std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
+    struct PeerMapping {
+        std::string shm_name;
+        uint64_t length{0};
+        std::unordered_map<int, OpenedShmEntry> by_device;
+    };
+
+    struct RetiredShmEntry {
+        uint64_t target_id;
+        void* shm_addr;
+        int device_id{-1};
+    };
+
+    std::unordered_map<std::pair<uint64_t, uint64_t>, PeerMapping, PairHash>
         remap_entries_;
+    // Keep replaced mappings alive until a quiescent reset or destruction.
+    std::vector<RetiredShmEntry> retired_remap_entries_;
     RWSpinlock remap_lock_;
     // bool use_fabric_mem_;
 
     std::mutex register_mutex_;
     std::unordered_set<uint64_t> registered_base_addrs_;
+    // Local-only ranges retain the caller's address without an IPC handle.
+    std::unordered_set<uint64_t> local_only_addrs_;
 };
 
 }  // namespace mooncake

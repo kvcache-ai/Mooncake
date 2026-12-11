@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cold_write.h"
+
 #include <atomic>
 #include <boost/functional/hash.hpp>
 #include <condition_variable>
@@ -31,6 +33,10 @@
 #include "gather_read.h"
 
 namespace mooncake {
+
+class NvmeKvObjectStore;
+class SharedNvmeKvBackend;
+struct SharedKvIORequest;
 
 class PutOperation;
 class DistributedStorageBackend;
@@ -109,9 +115,37 @@ class Client {
         return ReadReplicaSelector(this);
     }
 
+    ErrorCode ReadColdStagingChunk(const std::string& endpoint,
+                                   uint64_t address, void* destination,
+                                   size_t size);
+    using ColdWriteHandler = std::function<tl::expected<void, ErrorCode>(
+        const std::string&, const Replica::Descriptor&,
+        const std::vector<Slice>&, std::optional<uint64_t>)>;
+    void SetColdWriteHandler(ColdWriteHandler handler) {
+        cold_write_handler_ = std::move(handler);
+    }
+    tl::expected<std::string, ErrorCode> ValidateColdWrite(
+        const ColdWriteRequest& request) {
+        return master_client_.ValidateColdWrite(request);
+    }
+    tl::expected<void, ErrorCode> FinishColdWrite(
+        const ColdWriteRequest& request) {
+        return master_client_.FinishColdWrite(request);
+    }
+
+    tl::expected<void, ErrorCode> ReattachColdWrite(
+        const ColdWriteRequest& request) {
+        return master_client_.ReattachColdWrite(client_id_, request);
+    }
+
     using WriteBufferStager =
         std::function<tl::expected<std::vector<Slice>, ErrorCode>(
             const std::vector<Slice>&)>;
+
+    // Configure once before IO; every host must use the same ordered NS list.
+    // Each object resides entirely in one namespace, selected by its key hash.
+    void SetSharedKvBackends(
+        std::vector<std::shared_ptr<NvmeKvObjectStore>> backends);
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
@@ -312,9 +346,10 @@ class Client {
      * @param config Replication configuration
      * @return ErrorCode indicating success/failure
      */
-    tl::expected<void, ErrorCode> Put(const ObjectKey& key,
-                                      std::vector<Slice>& slices,
-                                      const ReplicateConfig& config);
+    tl::expected<void, ErrorCode> Put(
+        const ObjectKey& key, std::vector<Slice>& slices,
+        const ReplicateConfig& config,
+        const WriteBufferStager& prepare_memory = {});
 
     /**
      * @brief Batch put data with replication
@@ -658,7 +693,8 @@ class Client {
      * @brief Mounts a local disk segment into the master.
      * @param enable_offloading If true, enables offloading (write-to-file).
      */
-    tl::expected<void, ErrorCode> MountLocalDiskSegment(bool enable_offloading);
+    tl::expected<void, ErrorCode> MountLocalDiskSegment(
+        bool enable_offloading, const std::string& write_endpoint = "");
 
     /**
      * @brief Deregisters this client's local disk segment from the master.
@@ -853,6 +889,9 @@ class Client {
     [[nodiscard]] std::string GetTransportEndpoint() {
         return transfer_engine_->getLocalIpAndPort();
     }
+
+    std::function<tl::expected<void, ErrorCode>()> WeightMemoryRelease(
+        void* address) const;
 
     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
 
@@ -1184,6 +1223,17 @@ class Client {
         const ReplicateConfig& config, const std::vector<PutOperation>& ops,
         const std::vector<size_t>& indices) const;
 
+    // Shared NVMe KV IO helpers.
+    tl::expected<void, ErrorCode> InitSharedNvmeKv();
+
+    void SubmitSharedKvWrites(std::vector<PutOperation>& ops);
+
+    std::vector<tl::expected<void, ErrorCode>> ReadSharedKvReplicas(
+        const std::vector<SharedKvIORequest>& requests);
+
+    std::vector<tl::expected<void, ErrorCode>> WriteSharedKvReplicas(
+        const std::vector<SharedKvIORequest>& requests);
+
     // Client identification
     const UUID client_id_;
 
@@ -1206,6 +1256,7 @@ class Client {
     std::unordered_map<std::string, std::shared_ptr<GatherPeer>>
         gather_clients_;
     MasterClient master_client_;
+    ColdWriteHandler cold_write_handler_;
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
@@ -1240,6 +1291,7 @@ class Client {
     // Configuration
     const std::string local_hostname_;
     const std::string host_id_;
+    const std::optional<PhysicalPlacement> physical_placement_;
     const std::string metadata_connstring_;
     const std::string protocol_;
     const bool object_checksum_enabled_;
@@ -1251,6 +1303,7 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    std::shared_ptr<SharedNvmeKvBackend> shared_kv_backend_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of
@@ -1334,11 +1387,11 @@ class Client {
     tl::expected<void, ErrorCode> Move(const std::string& key,
                                        const std::string& source,
                                        const std::string& target);
-    tl::expected<void, ErrorCode> Move(const std::string& key,
-                                       const std::string& tenant_id,
-                                       const std::string& source,
-                                       const std::string& target,
-                                       const UUID* task_id = nullptr);
+    tl::expected<void, ErrorCode> Move(
+        const std::string& key, const std::string& tenant_id,
+        const std::string& source, const std::string& target,
+        const UUID* task_id = nullptr,
+        bool* target_allocation_failed = nullptr);
 
     // Task thread pool for async task execution
     ThreadPool task_thread_pool_;

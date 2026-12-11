@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <charconv>
 #include <map>
 #include <memory>
 #include <optional>
@@ -176,6 +177,17 @@ enum class ObjectDataType : uint8_t {
     // 10-255 reserved for future types
 };
 
+static_assert(static_cast<uint8_t>(ObjectDataType::UNKNOWN) == 0);
+static_assert(static_cast<uint8_t>(ObjectDataType::KVCACHE) == 1);
+static_assert(static_cast<uint8_t>(ObjectDataType::TENSOR) == 2);
+static_assert(static_cast<uint8_t>(ObjectDataType::WEIGHT) == 3);
+static_assert(static_cast<uint8_t>(ObjectDataType::SAMPLE) == 4);
+static_assert(static_cast<uint8_t>(ObjectDataType::ACTIVATION) == 5);
+static_assert(static_cast<uint8_t>(ObjectDataType::GRADIENT) == 6);
+static_assert(static_cast<uint8_t>(ObjectDataType::OPTIMIZER_STATE) == 7);
+static_assert(static_cast<uint8_t>(ObjectDataType::METADATA) == 8);
+static_assert(static_cast<uint8_t>(ObjectDataType::GENERAL) == 9);
+
 inline std::ostream& operator<<(std::ostream& os,
                                 const ObjectDataType& type) noexcept {
     static const std::unordered_map<ObjectDataType, std::string_view>
@@ -273,13 +285,20 @@ struct OffloadTaskItem {
     std::string tenant_id;
     std::string key;
     int64_t size;
+    // Async offload-on-evict: the master's id for this one copy; absent for
+    // write-through and legacy offload-on-evict copies, for rescans, and
+    // from older masters. A store reports the copy with it, so the master
+    // registers only the copy it is still waiting for. A compatible field,
+    // so peers on either side of the change still talk.
+    struct_pack::compatible<uint64_t, 1> token;
+    bool managed_weight{false};
 
     bool operator==(const OffloadTaskItem& other) const {
         return tenant_id == other.tenant_id && key == other.key &&
                size == other.size;
     }
 };
-YLT_REFL(OffloadTaskItem, tenant_id, key, size);
+YLT_REFL(OffloadTaskItem, tenant_id, key, size, token, managed_weight);
 
 struct PromotionTaskItem {
     std::string tenant_id;
@@ -393,6 +412,11 @@ enum class ErrorCode : int32_t {
     // RPC errors (Range: -900 to -999)
     RPC_FAIL = -900,     ///< RPC operation failed.
     RPC_TIMEOUT = -901,  ///< RPC call timed out (client-side deadline hit).
+    RPC_NOT_SUPPORTED = -902,  ///< RPC method is not registered on the peer
+                               ///< (e.g. older server).
+    RPC_INCOMPATIBLE =
+        -903,  ///< RPC argument or result layout is incompatible with the peer
+               ///< (e.g. client/server schema mismatch).
 
     // High availability errors (Range: -1000 to -1099)
     ETCD_OPERATION_ERROR = -1000,   ///< etcd operation failed.
@@ -505,6 +529,44 @@ inline int HcaAffinityTier(const std::optional<SegmentLocality>& locality,
                            const std::vector<std::string>& hcas) {
     return HcaAffinityTier(locality ? &*locality : nullptr, hcas);
 }
+// Placement identity is never a routable TE address. The fabric domain is
+// explicitly provisioned by the operator, not inferred from rack membership.
+struct PhysicalPlacement {
+    std::string fabric_domain;
+    std::string rack;
+    std::string tray;
+    int physical_gpu{-1};
+    int numa_node{-1};
+
+    bool Valid() const {
+        return !fabric_domain.empty() && !rack.empty() && !tray.empty() &&
+               physical_gpu >= 0 && numa_node >= -1;
+    }
+    bool operator==(const PhysicalPlacement&) const = default;
+
+    // Compatibility with the fork's <rack>.<host>[:port]#g<physical_gpu>.
+    // A domain must still be supplied separately by the caller.
+    static std::optional<PhysicalPlacement> FromSelfId(std::string_view id) {
+        const auto dot = id.find('.');
+        const auto gpu = id.rfind("#g");
+        if (dot == std::string_view::npos || dot == 0 ||
+            gpu == std::string_view::npos || gpu <= dot + 1)
+            return std::nullopt;
+        PhysicalPlacement result;
+        result.rack = id.substr(0, dot);
+        result.tray = id.substr(dot + 1, gpu - dot - 1);
+        const auto colon = result.tray.find(':');
+        if (colon != std::string::npos) result.tray.resize(colon);
+        const auto number = id.substr(gpu + 2);
+        auto [end, ec] = std::from_chars(
+            number.data(), number.data() + number.size(), result.physical_gpu);
+        if (ec != std::errc{} || end != number.data() + number.size() ||
+            result.physical_gpu < 0 || result.tray.empty())
+            return std::nullopt;
+        return result;
+    }
+};
+YLT_REFL(PhysicalPlacement, fabric_domain, rack, tray, physical_gpu, numa_node);
 
 /**
  * @brief Represents a contiguous memory region
@@ -519,11 +581,21 @@ struct Segment {
     std::string protocol;
     std::string host_id{};
     struct_pack::compatible<SegmentLocality, 1> locality;
+    struct_pack::compatible<PhysicalPlacement, 2> physical_placement;
     Segment() = default;
-    bool operator==(const Segment&) const = default;
+    bool operator==(const Segment& other) const {
+        return id == other.id && name == other.name && base == other.base &&
+               size == other.size && te_endpoint == other.te_endpoint &&
+               protocol == other.protocol && host_id == other.host_id &&
+               bool(locality) == bool(other.locality) &&
+               (!locality || *locality == *other.locality) &&
+               bool(physical_placement) == bool(other.physical_placement) &&
+               (!physical_placement ||
+                *physical_placement == *other.physical_placement);
+    }
 };
 YLT_REFL(Segment, id, name, base, size, te_endpoint, protocol, host_id,
-         locality);
+         locality, physical_placement);
 
 /**
  * @brief Allocation strategy type for segment allocation

@@ -13,7 +13,9 @@
 #include <glog/logging.h>
 
 #include "common.h"
+#include "config.h"
 #include "error_types.h"
+#include "control_plane/collective_algorithm_policy.h"
 #include "gpu_runtime.h"
 #include "memory_location.h"
 #include "pg_host_ip_resolve.h"
@@ -79,19 +81,8 @@ PGResult<DeviceRouteConfig> loadDeviceRouteConfigFromEnvironment() {
 PGResult<std::optional<DeviceAllReduceAlgorithm>>
 loadCollectiveAlgorithmFromEnvironment() {
     const char* raw_value = std::getenv("MOONCAKE_PG_COLLECTIVE_ALGORITHM");
-    if (!raw_value || std::string_view(raw_value) == "auto") {
-        return std::optional<DeviceAllReduceAlgorithm>{};
-    }
-    const std::string_view value(raw_value);
-    if (value == "ring") {
-        return std::optional{DeviceAllReduceAlgorithm::Ring};
-    }
-    if (value == "oneshot") {
-        return std::optional{DeviceAllReduceAlgorithm::OneShot};
-    }
-    return makePGError(PGErrorCode::InvalidArgument,
-                       "MOONCAKE_PG_COLLECTIVE_ALGORITHM must be 'auto', "
-                       "'ring', or 'oneshot'");
+    return parseCollectiveAlgorithm(raw_value ? std::string_view(raw_value)
+                                              : std::string_view("auto"));
 }
 
 void copyDeviceToDevice(void* dst, const void* src, size_t bytes,
@@ -243,8 +234,8 @@ PGResult<void> MooncakePGContext::initialize(int rank, int world_size) {
     // initialized before connectCoordinator starts the AgentHost.
     if (!engine_initialized) {
 #ifdef USE_MACA
-        PG_VALIDATE_ARG(std::getenv("MC_MACA_HOST_TRANSPORT") != nullptr,
-                        "MACA PG requires MC_MACA_HOST_TRANSPORT=1");
+        PG_VALIDATE_ARG(globalConfig().maca_host_transport,
+                        "MACA PG requires MC_MACA_HOST_TRANSPORT=1|true");
 #endif
         // P2PHANDSHAKE publishes host_ip:<rpc_port> as the segment name. The
         // default host_ip is 127.0.0.1, which hangs multi-node jobs that forget
@@ -706,8 +697,8 @@ PGResult<void> MooncakeCommunicator::initialize(
                                              meta_->activeRanks, 0));
         std::fill_n(meta_->activeRanks, max_group_size_, false);
     }
-    meta_->halfReads =
-        reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])->halfReads;
+    meta_->halfReads = reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])
+                           ->readCounts.halfReads;
     if (is_cpu_) {
         meta_->halfReadsDevice = meta_->halfReads;
     } else {
@@ -1877,8 +1868,26 @@ void MooncakeCommunicator::applyGroupState(
                             !previous_active_ranks[local_rank];
         }
         if (any_admitted) {
-            for (auto& runs : meta_->bufferHalfRuns) {
-                runs.store(0, std::memory_order_relaxed);
+            // A rank admitted here took no part in the runs before, and a peer
+            // may still be reading some of them. It learns how many reads the
+            // peer must reach first from the runs the peer had started when
+            // it applied this view, which the restart of the counts hands
+            // over. A view's epoch is never 0.
+            const uint32_t tag = static_cast<uint32_t>(view.epoch);
+            auto& counts =
+                reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])
+                    ->readCounts;
+            for (int half = 0; half < 2; ++half) {
+                admission_half_runs_[half] +=
+                    meta_->bufferHalfRuns[half].exchange(
+                        0, std::memory_order_relaxed);
+                std::atomic_ref<uint64_t>(counts.admissionHalfRuns[half])
+                    .store(syncFlagWord(tag, admission_half_runs_[half]),
+                           std::memory_order_release);
+            }
+            // The founding members of a group take part in all its runs.
+            if (self_admitted && mode != CollectiveExtensionState::Isolated) {
+                meta_->admissionTag.store(tag, std::memory_order_release);
             }
         }
     }
@@ -1953,7 +1962,7 @@ void MooncakeCommunicator::applyGroupState(
         switch (next_mode) {
             case CollectiveExtensionState::Isolated:
             case CollectiveExtensionState::Quiescing:
-                PG_ASSERT_OK(device_collective_->useLocalOnly(view.epoch));
+                PG_ASSERT_OK(device_collective_->useLocalOnly(view));
                 break;
             case CollectiveExtensionState::Normal:
                 PG_ASSERT_OK(device_collective_->applyGroupView(view));

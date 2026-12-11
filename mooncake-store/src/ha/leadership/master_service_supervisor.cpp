@@ -26,6 +26,7 @@
 #include "rpc_service.h"
 #include "rpc_worker_pool.h"
 #include "shutdown_request.h"
+#include "sibling_rpc_services.h"
 
 namespace mooncake {
 namespace ha {
@@ -79,6 +80,11 @@ tl::expected<HABackendSpec, ErrorCode> BuildHABackendSpec(
 
     auto connstring = ResolveHABackendConnstring(config);
     if (connstring.empty()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (backend_type.value() == HABackendType::REDIS &&
+        !IsValidRedisReplicaCount(
+            config.ha_redis_expected_replicas_per_shard)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -750,6 +756,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         auto wrapped_master_service = std::make_shared<WrappedMasterService>(
             wrapped_config, config.http_metadata_server,
             config.http_metadata_remote_url);
+        // Ephemeral per-term sibling RPC services; declared before worker_pool
+        // so queued handlers drain before sibling_services is destroyed.
+        SiblingRpcServices sibling_services;
         // Runs the term's handlers once they are registered. It drains before
         // the service goes, so release the service through release_service.
         std::unique_ptr<RpcWorkerPool> worker_pool;
@@ -759,8 +768,14 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // already stopped.
         auto stop_term_resources =
             [&](std::unique_ptr<LeadershipMonitorHandle>& monitor) {
+                // Close the callback gate before draining anything that can
+                // release the last service owner. A terminal writer callback
+                // captures wrapped_master_service by reference.
+                serving_state.RequestShutdown([] {});
+                wrapped_master_service->RequestStopBatchOpLogPruningWorker();
                 worker_pool.reset();
                 StopLeadershipMonitor(monitor);
+                wrapped_master_service->StopBatchOpLogPruningWorker();
                 wrapped_master_service->StopBatchOpLogWriter();
                 DeactivateServingState(admin_server, label_reconciler);
                 // Local cleanup requests finish or time out before the lease
@@ -777,7 +792,11 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 shutdown_exit("service_release",
                               term_lease);  // Does not return.
             }
+            serving_state.RequestShutdown([] {});
+            wrapped_master_service->RequestStopBatchOpLogPruningWorker();
             worker_pool.reset();
+            wrapped_master_service->StopBatchOpLogPruningWorker();
+            wrapped_master_service->StopBatchOpLogWriter();
             wrapped_master_service.reset();
         };
         wrapped_master_service->SetBatchOpLogTerminalCallback(
@@ -787,6 +806,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                << toString(state.error);
                     DeactivateServingState(admin_server, label_reconciler);
                     SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
+                    wrapped_master_service
+                        ->RequestStopBatchOpLogPruningWorker();
                     server.stop();
                 });
             });
@@ -880,22 +901,54 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
+        if (config.enable_oplog_snapshot) {
+            const ErrorCode pruning_error =
+                wrapped_master_service->StartBatchOpLogPruningWorker(
+                    config.oplog_prune_chunk_batch_count,
+                    config.oplog_prune_max_batches_per_second);
+            if (pruning_error != ErrorCode::OK) {
+                LOG(ERROR) << "Failed to start batch OpLog pruning worker: "
+                           << toString(pruning_error);
+                wrapped_master_service->StopBatchOpLogPruningWorker();
+                release_service();
+                DeactivateServingState(admin_server, label_reconciler);
+                return_to_standby(leadership_session->view);
+                if (HandleLeadershipPhaseError(
+                        "batch OpLog pruning worker startup failure",
+                        "start batch OpLog pruning worker",
+                        release_term("pruning_start"), pruning_error,
+                        spec.type)) {
+                    return -1;
+                }
+                continue;
+            }
+            LOG(INFO) << "Batch OpLog pruning worker started, chunk_batches="
+                      << config.oplog_prune_chunk_batch_count
+                      << ", max_batches_per_second="
+                      << config.oplog_prune_max_batches_per_second;
+        }
+
         worker_pool = std::make_unique<RpcWorkerPool>(
             config.handler_worker_thread_num != 0
                 ? config.handler_worker_thread_num
                 : config.rpc_thread_num);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
                                      worker_pool.get());
+        mooncake::RegisterSiblingRpcServices(server, sibling_services,
+                                             worker_pool.get());
 
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
-            *leadership_session, [&server, &admin_server, &serving_state,
-                                  &label_reconciler](auto reason) {
+            *leadership_session,
+            [&server, &admin_server, &serving_state, &label_reconciler,
+             &wrapped_master_service](auto reason) {
                 serving_state.RequestShutdown([&]() {
                     admin_server.SetServiceAvailable(false);
                     label_reconciler.SetLeader(false);
                     SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
                     LOG(INFO) << "Trying to stop server, reason="
                               << LeadershipLossReasonToString(reason);
+                    wrapped_master_service
+                        ->RequestStopBatchOpLogPruningWorker();
                     server.stop();
                 });
             });
@@ -927,6 +980,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 label_reconciler.SetLeader(false);
                 SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
                 LOG(INFO) << "Trying to stop server, reason=shutdown requested";
+                wrapped_master_service->RequestStopBatchOpLogPruningWorker();
                 server.stop();
             });
         });
@@ -1026,12 +1080,14 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         auto server_err = std::move(ec.value()).get();
         shutdown_trigger.Stop();
+        wrapped_master_service->RequestStopBatchOpLogPruningWorker();
         // Finish the calls the workers still hold before the term's OpLog
         // writer and leadership go, as inline handlers would have.
         worker_pool.reset();
         LOG(ERROR) << "Master service stopped: " << server_err;
 
         StopLeadershipMonitor(leadership_monitor_handle);
+        wrapped_master_service->StopBatchOpLogPruningWorker();
         wrapped_master_service->StopBatchOpLogWriter();
         DeactivateServingState(admin_server, label_reconciler);
         wrapped_master_service->StopHttpMetadataCleanup();
@@ -1078,7 +1134,9 @@ int MasterServiceSupervisor::Start() {
 
     std::unique_ptr<StandbyController> standby_controller;
     try {
-        standby_controller = CreateStandbyController(*spec, config_);
+        standby_controller = CreateStandbyController(
+            *spec, config_, {},
+            [this] { return ShutdownObserved(shutdown_requested_); });
     } catch (const std::exception& error) {
         LOG(ERROR) << "Standby dependency initialization failed: "
                    << error.what();

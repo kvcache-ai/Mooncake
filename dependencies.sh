@@ -23,7 +23,8 @@ NC="\033[0m" # No Color
 # Configuration
 REPO_ROOT=`pwd`
 GITHUB_PROXY=${GITHUB_PROXY:-"https://github.com"}
-GOVER=1.26.9
+GOVER=1.26.10
+GO_INSTALL_PREFIX=${MOONCAKE_GO_INSTALL_PREFIX:-/usr/local}
 OS_RELEASE_FILE=${OS_RELEASE_FILE:-/etc/os-release}
 
 # Function to print section headers
@@ -98,6 +99,7 @@ fi
 # Parse command line arguments
 SKIP_CONFIRM=false
 INSTALL_SPDK=false
+SKIP_SUBMODULES=false
 for arg in "$@"; do
     case $arg in
         -y|--yes)
@@ -106,12 +108,16 @@ for arg in "$@"; do
         --with-spdk)
             INSTALL_SPDK=true
             ;;
+        --skip-submodules)
+            SKIP_SUBMODULES=true
+            ;;
         -h|--help)
             echo -e "${YELLOW}Mooncake Dependencies Installer${NC}"
             echo -e "Usage: ./dependencies.sh [OPTIONS]"
             echo -e "\nOptions:"
             echo -e "  -y, --yes       Skip confirmation and install all dependencies"
             echo -e "  --with-spdk     Install SPDK for NVMe-oF support"
+            echo -e "  --skip-submodules  Install dependencies without initializing Git submodules"
             echo -e "  -h, --help      Show this help message and exit"
             exit 0
             ;;
@@ -123,7 +129,9 @@ echo -e "${YELLOW}Mooncake Dependencies Installer${NC}"
 echo -e "This script will install all required dependencies for Mooncake."
 echo -e "The following components will be installed:"
 echo -e "  - System packages (build tools, libraries)"
-echo -e "  - Git submodules (pybind11)"
+if [ "$SKIP_SUBMODULES" = false ]; then
+    echo -e "  - Git submodules (pybind11)"
+fi
 echo -e "  - Go $GOVER"
 if [ "$INSTALL_SPDK" = true ]; then
     echo -e "  - SPDK (for NVMe-oF support)"
@@ -175,7 +183,6 @@ if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
                      libunwind-dev \
                      libnuma-dev \
                      libpython3-dev \
-                     libboost-all-dev \
                      libssl-dev \
                      libgrpc-dev \
                      libgrpc++-dev \
@@ -198,12 +205,10 @@ if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
                      libc-bin"
 
     # ScaleFabric SHCA (shca-tools) ships its own libibverbs headers/libs; installing
-    # libibverbs-dev conflicts with it. libboost-all-dev pulls OpenMPI/libfabric,
-    # which also depend on distro ibverbs and fail on SHCA systems.
+    # libibverbs-dev conflicts with it.
     if has_shca_tools; then
         SYSTEM_PACKAGES=$(echo $SYSTEM_PACKAGES | sed 's/libibverbs-dev//g')
-        SYSTEM_PACKAGES=$(echo $SYSTEM_PACKAGES | sed "s/libboost-all-dev/libboost-dev/g")
-        echo -e "${GREEN}shca-tools package detected. Adjusting system packages accordingly; build with -DUSE_SHCA=ON to enable SHCA support.${NC}"
+        echo -e "${GREEN}shca-tools package detected. Skipping libibverbs-dev (provided by shca-tools); build with -DUSE_SHCA=ON to enable SHCA support.${NC}"
     fi
 
     # Since Ubuntu 26.04, libmsgpack-dev is a transitional package for the C-only
@@ -229,7 +234,6 @@ elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS
                      libunwind-devel \
                      numactl-devel \
                      python3-devel \
-                     boost1.78-devel \
                      openssl-devel \
                      protobuf-devel \
                      yaml-cpp-devel \
@@ -270,7 +274,6 @@ elif [ "$OS" = "kylin" ]; then
                      libunwind-devel \
                      numactl-devel \
                      python3-devel \
-                     boost-devel \
                      openssl-devel \
                      protobuf-devel \
                      yaml-cpp-devel \
@@ -322,8 +325,11 @@ print_success "System packages installed successfully"
 # Initialize and update git submodules
 print_section "Initializing Git Submodules"
 
-# Check if .gitmodules exists
-if [ -f "${REPO_ROOT}/.gitmodules" ]; then
+# Docker installs dependencies before copying the source and initializes
+# submodules afterwards. Other callers initialize submodules here by default.
+if [ "$SKIP_SUBMODULES" = true ]; then
+    echo -e "${YELLOW}Skipping Git submodule initialization (--skip-submodules).${NC}"
+elif [ -f "${REPO_ROOT}/.gitmodules" ]; then
     echo "Enter repository root: ${REPO_ROOT}"
     cd "${REPO_ROOT}"
     check_success "Failed to change to repository root directory"
@@ -399,7 +405,7 @@ install_go() {
     fi
 
     echo "Installing Go $GOVER..."
-    tar -C /usr/local -xzf "${GO_TARBALL}"
+    mkdir -p "$GO_INSTALL_PREFIX" && tar -C "$GO_INSTALL_PREFIX" -xzf "${GO_TARBALL}"
     check_success "Failed to install Go $GOVER"
 
     rm -f "${GO_TARBALL}"
@@ -408,23 +414,32 @@ install_go() {
     print_success "Go $GOVER installed successfully"
 }
 
+GO_VERSION=""
 if command -v go &> /dev/null; then
     GO_VERSION=$(go version | awk '{print $3}')
-    if [[ "$GO_VERSION" == "go$GOVER" ]]; then
-        echo -e "${YELLOW}Go $GOVER is already installed. Skipping...${NC}"
-    else
-        echo -e "${YELLOW}Found Go $GO_VERSION. Will install Go $GOVER...${NC}"
-        install_go
-    fi
-else
-    install_go
 fi
 
-# Add Go to PATH if not already there
-if ! grep -q "export PATH=\$PATH:/usr/local/go/bin" ~/.bashrc; then
-    echo -e "${YELLOW}Adding Go to your PATH in ~/.bashrc${NC}"
-    echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc
-    echo -e "${YELLOW}Please run 'source ~/.bashrc' or start a new terminal to use Go${NC}"
+if [[ "$GO_VERSION" == "go$GOVER" ]]; then
+    echo -e "${YELLOW}Go $GOVER is already installed. Skipping...${NC}"
+else
+    if [ -n "$GO_VERSION" ]; then
+        echo -e "${YELLOW}Found Go $GO_VERSION. Will install Go $GOVER...${NC}"
+    fi
+    install_go
+
+    GO_BIN_DIR="$GO_INSTALL_PREFIX/go/bin"
+    # CI can pass its path file to make the new Go available in later steps.
+    if [ -n "${MOONCAKE_GO_PATH_FILE:-}" ]; then
+        printf '%s\n' "$GO_BIN_DIR" >> "$MOONCAKE_GO_PATH_FILE"
+        check_success "Failed to register the Go binary directory for CI"
+    else
+        GO_PATH_ENTRY=$(printf 'export PATH=%q:"$PATH"' "$GO_BIN_DIR")
+        if ! grep -Fqx "$GO_PATH_ENTRY" ~/.bashrc 2>/dev/null; then
+            echo -e "${YELLOW}Adding Go to your PATH in ~/.bashrc${NC}"
+            printf '%s\n' "$GO_PATH_ENTRY" >> ~/.bashrc
+            echo -e "${YELLOW}Please run 'source ~/.bashrc' or start a new terminal to use Go${NC}"
+        fi
+    fi
 fi
 
 # Set GOPROXY only if Go download fell back to a CN mirror
@@ -432,7 +447,7 @@ if [ "$USED_CN_MIRROR" = true ] && [ -z "$GOPROXY" ]; then
     export GOPROXY=https://goproxy.cn,https://goproxy.io,direct
     echo -e "${YELLOW}Detected restricted network (Go was downloaded from a CN mirror).${NC}"
     echo -e "${YELLOW}GOPROXY set to: ${GOPROXY}${NC}"
-    if ! grep -q "export GOPROXY=" ~/.bashrc; then
+    if ! grep -q "export GOPROXY=" ~/.bashrc 2>/dev/null; then
         echo 'export GOPROXY=https://goproxy.cn,https://goproxy.io,direct' >> ~/.bashrc
         echo -e "${YELLOW}GOPROXY added to ~/.bashrc for future sessions${NC}"
     fi
@@ -516,7 +531,9 @@ print_section "Installation Complete"
 echo -e "${GREEN}All dependencies have been successfully installed!${NC}"
 echo -e "The following components were installed:"
 echo -e "  ${GREEN}✓${NC} System packages"
-echo -e "  ${GREEN}✓${NC} Git submodules"
+if [ "$SKIP_SUBMODULES" = false ]; then
+    echo -e "  ${GREEN}✓${NC} Git submodules"
+fi
 echo -e "  ${GREEN}✓${NC} Go $GOVER"
 if [ "$INSTALL_SPDK" = true ]; then
     echo -e "  ${GREEN}✓${NC} SPDK (v23.01.1)"
