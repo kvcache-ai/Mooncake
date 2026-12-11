@@ -882,11 +882,14 @@ void MemcpyWorkerPool::workerThread() {
 
 TransferEngineOperationState::~TransferEngineOperationState() {
 #ifdef USE_TENT
-    if (tent_engine_)
+    if (tent_engine_) {
         tent_engine_->freeBatch(batch_id_);
-    else
+        return;
+    }
 #endif
-        engine_.freeBatchID(batch_id_);
+    if (classic_engine_) {
+        classic_engine_->freeBatchID(batch_id_);
+    }
 }
 
 bool TransferEngineOperationState::is_completed() {
@@ -937,7 +940,13 @@ void TransferEngineOperationState::check_task_status() {
         } else
 #endif
         {
-            s = engine_.getTransferStatus(batch_id_, i, status);
+            if (!classic_engine_) {
+                LOG(ERROR) << "No transfer engine available for batch "
+                           << batch_id_;
+                set_result_internal(ErrorCode::TRANSFER_FAIL);
+                return;
+            }
+            s = classic_engine_->getTransferStatus(batch_id_, i, status);
             if (!s.ok()) {
                 LOG(ERROR) << "Failed to get transfer status for batch "
                            << batch_id_ << " task " << i << " with error "
@@ -1015,7 +1024,7 @@ void TransferEngineOperationState::wait_for_completion() {
 
 #ifdef USE_EVENT_DRIVEN_COMPLETION
     // TENT batches do not use the classic transport BatchDesc layout.
-    if (!engine_.isUsingTent()) {
+    if (!tent_engine_ && classic_engine_ && !classic_engine_->isUsingTent()) {
         VLOG(1) << "Waiting for transfer engine completion for batch "
                 << batch_id_;
         // Wait directly on BatchDesc's condition variable.
@@ -1141,8 +1150,8 @@ TransferSubmitter::TransferSubmitter(
     const std::string& local_hostname, TransferMetric* transfer_metric,
     int numa_socket_id, std::shared_ptr<NVMeoFInitiator> nof_initiator,
     NofMetric* nof_metric)
-    : engine_(engine),
-      tent_engine_(engine.getTentEngine().get()),
+    : classic_engine_(&engine),
+      tent_engine_(engine.getTentEngine()),
       local_endpoint_(engine.getLocalIpAndPort()),
       memcpy_pool_(std::make_unique<MemcpyWorkerPool>()),
       nof_initiator_(std::move(nof_initiator)),
@@ -1150,6 +1159,28 @@ TransferSubmitter::TransferSubmitter(
       fileread_pool_(std::make_unique<FilereadWorkerPool>(backend)),
       local_hostname_(local_hostname),
       transfer_metric_(transfer_metric) {
+    initRuntime(engine.isTcpOnly(), numa_socket_id);
+}
+
+TransferSubmitter::TransferSubmitter(
+    StoreTransferEngine engine, std::shared_ptr<StorageBackend>& backend,
+    const std::string& local_hostname, TransferMetric* transfer_metric,
+    int numa_socket_id, std::shared_ptr<NVMeoFInitiator> nof_initiator,
+    NofMetric* nof_metric)
+    : engine_owner_(std::move(engine)),
+      classic_engine_(engine_owner_.classicEngine().get()),
+      tent_engine_(engine_owner_.tentEngine()),
+      local_endpoint_(engine_owner_.getLocalIpAndPort()),
+      memcpy_pool_(std::make_unique<MemcpyWorkerPool>()),
+      nof_initiator_(std::move(nof_initiator)),
+      nof_metric_(nof_metric),
+      fileread_pool_(std::make_unique<FilereadWorkerPool>(backend)),
+      local_hostname_(local_hostname),
+      transfer_metric_(transfer_metric) {
+    initRuntime(engine_owner_.isTcpOnly(), numa_socket_id);
+}
+
+void TransferSubmitter::initRuntime(bool is_tcp_only, int numa_socket_id) {
     // Read MC_STORE_MEMCPY environment variable.
     // When not set, auto-detect based on transport type:
     //   - TCP-only environment: enable memcpy (avoids TCP loopback overhead)
@@ -1158,7 +1189,7 @@ TransferSubmitter::TransferSubmitter(
     if (config.memcpy_enabled_override.has_value()) {
         memcpy_enabled_ = *config.memcpy_enabled_override;
     } else {
-        memcpy_enabled_ = engine_.isTcpOnly();
+        memcpy_enabled_ = is_tcp_only;
         LOG(INFO) << "MC_STORE_MEMCPY not set, auto-detected: "
                   << (memcpy_enabled_ ? "TCP-only environment, memcpy enabled"
                                       : "non-TCP transport available, memcpy "
@@ -1279,7 +1310,12 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         } else
 #endif
         {
-            seg = engine_.openSegment(handle.transport_endpoint_);
+            if (!classic_engine_) {
+                LOG(ERROR) << "No transfer engine available for segment "
+                           << handle.transport_endpoint_;
+                return std::nullopt;
+            }
+            seg = classic_engine_->openSegment(handle.transport_endpoint_);
             if (seg == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
                 LOG(ERROR) << "Failed to open segment "
                            << handle.transport_endpoint_;
@@ -1660,7 +1696,10 @@ Status StoreScatterTransferOperation::waitFor(
 
 TransferEngine::ScatterTransferOperation TransferSubmitter::submitScatter(
     const std::vector<TransferEngine::ScatterTransferRange>& transfers) {
-    return engine_.submitScatter(transfers);
+    CHECK(classic_engine_ != nullptr)
+        << "submitScatter requires a classic TransferEngine; use "
+           "submitNativeScatter for native TENT";
+    return classic_engine_->submitScatter(transfers);
 }
 
 StoreScatterTransferOperation TransferSubmitter::submitNativeScatter(
@@ -1670,14 +1709,19 @@ StoreScatterTransferOperation TransferSubmitter::submitNativeScatter(
     if (tent_engine_) {
         return StoreScatterTransferOperation(
             std::make_unique<StoreScatterTransferOperation::Impl>(
-                engine_.getTentEngine(), transfers, intent));
+                tent_engine_, transfers, intent));
     }
 #else
     (void)intent;
 #endif
+    if (!classic_engine_) {
+        return StoreScatterTransferOperation(
+            std::make_unique<StoreScatterTransferOperation::Impl>(
+                Status::InvalidArgument("no transfer engine available")));
+    }
     return StoreScatterTransferOperation(
         std::make_unique<StoreScatterTransferOperation::Impl>(
-            engine_.submitScatter(transfers)));
+            classic_engine_->submitScatter(transfers)));
 }
 
 std::optional<TransferFuture>
@@ -1721,7 +1765,12 @@ TransferSubmitter::submit_batch_get_offload_object(
         } else
 #endif
         {
-            seg = engine_.openSegment(transfer_engine_addr);
+            if (!classic_engine_) {
+                LOG(ERROR) << "No transfer engine available for segment "
+                           << transfer_engine_addr;
+                return std::nullopt;
+            }
+            seg = classic_engine_->openSegment(transfer_engine_addr);
             if (seg == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
                 LOG(ERROR) << "Failed to open segment " << transfer_engine_addr;
                 return std::nullopt;
@@ -1860,25 +1909,30 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
             tent_engine_->freeBatch(batch_id);
             return std::nullopt;
         }
-    } else
+        auto state = std::make_shared<TransferEngineOperationState>(
+            tent_engine_, batch_id, batch_size);
+        return TransferFuture(state);
+    }
 #endif
-    {
-        batch_id = engine_.allocateBatchID(batch_size);
-        if (batch_id == INVALID_BATCH_ID) {
-            LOG(ERROR) << "Failed to allocate batch ID";
-            return std::nullopt;
-        }
-        s = engine_.submitTransfer(batch_id, requests);
-        if (!s.ok()) {
-            LOG(ERROR) << "Failed to submit all transfers, error code is "
-                       << s.code();
-            engine_.freeBatchID(batch_id);
-            return std::nullopt;
-        }
+    if (!classic_engine_) {
+        LOG(ERROR) << "No transfer engine available to submit transfer";
+        return std::nullopt;
+    }
+    batch_id = classic_engine_->allocateBatchID(batch_size);
+    if (batch_id == INVALID_BATCH_ID) {
+        LOG(ERROR) << "Failed to allocate batch ID";
+        return std::nullopt;
+    }
+    s = classic_engine_->submitTransfer(batch_id, requests);
+    if (!s.ok()) {
+        LOG(ERROR) << "Failed to submit all transfers, error code is "
+                   << s.code();
+        classic_engine_->freeBatchID(batch_id);
+        return std::nullopt;
     }
 
     auto state = std::make_shared<TransferEngineOperationState>(
-        engine_, batch_id, batch_size);
+        *classic_engine_, batch_id, batch_size);
 
     return TransferFuture(state);
 }
@@ -1907,7 +1961,12 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
     } else
 #endif
     {
-        seg = engine_.openSegment(handle.transport_endpoint_);
+        if (!classic_engine_) {
+            LOG(ERROR) << "No transfer engine available for endpoint='"
+                       << handle.transport_endpoint_ << "'";
+            return std::nullopt;
+        }
+        seg = classic_engine_->openSegment(handle.transport_endpoint_);
         if (seg == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
             LOG(ERROR) << "Failed to open segment for endpoint='"
                        << handle.transport_endpoint_ << "'";

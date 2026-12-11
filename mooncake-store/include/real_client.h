@@ -723,8 +723,30 @@ class RealClient : public PyClient {
         int64_t ssd_prefetch_dedup_ttl_sec =
             DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC);
 
+    tl::expected<void, ErrorCode> setup_internal(
+        const std::string &local_hostname, const std::string &metadata_server,
+        size_t global_segment_size, size_t local_buffer_size,
+        const std::string &protocol, const std::string &rdma_devices,
+        const std::string &master_server_addr,
+        StoreTransferEngine transfer_engine,
+        const std::string &ipc_socket_path = "", int local_rpc_port = 50052,
+        bool enable_ssd_offload = false, bool start_offload_rpc_server = false,
+        const std::string &ssd_offload_path = "",
+        const std::string &tenant_id = "default",
+        bool enable_client_http_server = false,
+        int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
+        bool enable_embedded_master = false, bool enable_ssd_prefetch = false,
+        int64_t ssd_prefetch_cooldown_sec = DEFAULT_SSD_PREFETCH_COOLDOWN_SEC,
+        int64_t ssd_prefetch_dedup_ttl_sec =
+            DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC);
+
     // Overload that accepts a configuration dictionary
     tl::expected<void, ErrorCode> setup_internal(const ConfigDict &config);
+
+    // Overload that accepts a configuration dictionary and an optional
+    // pre-initialized classic or native TENT transfer engine
+    tl::expected<void, ErrorCode> setup_internal(
+        const ConfigDict &config, StoreTransferEngine transfer_engine);
 
     tl::expected<void, ErrorCode> initAll_internal(
         const std::string &protocol, const std::string &device_name,
@@ -1629,13 +1651,13 @@ class RealClient : public PyClient {
         const std::string &metadata_server, size_t global_segment_size,
         size_t local_buffer_size, const std::string &protocol,
         const std::string &rdma_devices, const std::string &master_server_addr,
-        const std::shared_ptr<TransferEngine> &transfer_engine,
-        const std::string &ipc_socket_path, int local_rpc_port,
-        bool enable_ssd_offload, bool start_offload_rpc_server,
-        const std::string &ssd_offload_path, const std::string &tenant_id,
-        bool enable_client_http_server, int client_http_port,
-        bool enable_embedded_master, bool enable_ssd_prefetch,
-        int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec);
+        StoreTransferEngine transfer_engine, const std::string &ipc_socket_path,
+        int local_rpc_port, bool enable_ssd_offload,
+        bool start_offload_rpc_server, const std::string &ssd_offload_path,
+        const std::string &tenant_id, bool enable_client_http_server,
+        int client_http_port, bool enable_embedded_master,
+        bool enable_ssd_prefetch, int64_t ssd_prefetch_cooldown_sec,
+        int64_t ssd_prefetch_dedup_ttl_sec);
 
     friend class DirectGpuReadTest;
     friend class test::PrefetchTeardownTest;

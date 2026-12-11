@@ -215,7 +215,7 @@ void CompleteScatterRanges(
     if (builder.empty()) {
         return;
     }
-    auto operation = client.SubmitScatter(builder.ranges());
+    auto operation = client.SubmitScatterNative(builder.ranges());
     if (!operation) {
         LOG(ERROR) << submit_fail_msg;
         for (auto& result : results) {
@@ -557,7 +557,7 @@ Client::~Client() {
 
     // Unregister gracefully unmounting segments: master already has timer
     for (auto& segment : gracefully_unmounting_segments_copy) {
-        int rc = transfer_engine_->unregisterLocalMemory(
+        int rc = transfer_engine_.unregisterLocalMemory(
             reinterpret_cast<void*>(segment.base));
         if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
             LOG(ERROR) << "Failed to unregister transfer buffer in destructor: "
@@ -675,10 +675,10 @@ Client::HcaAffinity Client::MakeHcaAffinity(
 Client::HcaAffinity Client::MakeHcaAffinity() const {
     if (protocol_ != "rdma" || !StoreHcaAffinityEnabled() || !transfer_engine_)
         return {};
-    const auto topology = transfer_engine_->getLocalTopology();
+    const auto topology = transfer_engine_.getLocalTopology();
     std::vector<SegmentBufferInfo> buffers;
     if (!topology ||
-        transfer_engine_->getSegmentBuffers(LOCAL_SEGMENT_ID, buffers) != 0)
+        transfer_engine_.getSegmentBuffers(LOCAL_SEGMENT_ID, buffers) != 0)
         return {};
     return MakeHcaAffinity(*topology, std::move(buffers));
 }
@@ -972,25 +972,31 @@ ErrorCode Client::InitTransferEngine(
         globalConfig().ascend_store_te_init = true;
     }
 
+    auto classic_engine = transfer_engine_.classicEngine();
+    if (!classic_engine) {
+        LOG(ERROR) << "InitTransferEngine requires a classic TransferEngine";
+        return ErrorCode::INTERNAL_ERROR;
+    }
+
     // The Store never sends or reads Transfer Engine notifications, so the
     // engine it creates keeps RDMA notifications off; on ordinary rdma their
     // channel registers 32 MiB per endpoint. MC_RDMA_NOTIFY_ENABLED does not
     // turn them back on here. It still applies to an engine passed to
     // Client::Create and to other engines in the process.
-    transfer_engine_->setRdmaNotifyEnabled(false);
+    classic_engine->setRdmaNotifyEnabled(false);
 
     // Check if using TENT mode - TENT handles transport configuration
     // internally. Use the engine's own check rather than the raw env var:
     // if Mooncake was built without USE_TENT, the env var has no effect on
     // the TransferEngine, so the store must still install transports.
-    bool use_tent = transfer_engine_->isUsingTent();
+    bool use_tent = classic_engine->isUsingTent();
 
     bool auto_discover = false;
     if (!use_tent) {
         auto config = ClientAutoDiscoveryConfig::FromEnvironment(
             protocol, device_names.has_value());
         auto_discover = config.enabled;
-        transfer_engine_->setAutoDiscover(
+        classic_engine->setAutoDiscover(
             {.enabled = auto_discover, .protocol = protocol});
 
         // Honor filters when auto-discovery is enabled; otherwise warn once
@@ -1002,7 +1008,7 @@ ErrorCode Client::InitTransferEngine(
 
         config.LoadFiltersFromEnvironment();
         if (auto_discover) {
-            transfer_engine_->setWhitelistFilters(std::move(config.filters));
+            classic_engine->setWhitelistFilters(std::move(config.filters));
         }
     }
 
@@ -1028,8 +1034,8 @@ ErrorCode Client::InitTransferEngine(
         }
     }
     auto [hostname, port] = parseHostNameWithPort(local_hostname);
-    int rc = transfer_engine_->init(metadata_connstring, local_hostname,
-                                    hostname, port);
+    int rc = classic_engine->init(metadata_connstring, local_hostname, hostname,
+                                  port);
     if (rc != 0) {
         LOG(ERROR) << "Failed to initialize transfer engine, rc=" << rc;
         return ErrorCode::INTERNAL_ERROR;
@@ -1069,7 +1075,7 @@ ErrorCode Client::InitTransferEngine(
                 ParseDeviceNames(device_names.value());
 
             // Manually discover topology with specified devices only
-            auto topology = transfer_engine_->getLocalTopology();
+            auto topology = classic_engine->getLocalTopology();
             if (topology) {
                 topology->discover(devices);
                 LOG(INFO) << "Topology discovery complete with specified "
@@ -1077,7 +1083,7 @@ ErrorCode Client::InitTransferEngine(
                           << topology->getHcaList().size() << " HCAs";
             }
 
-            transport = transfer_engine_->installTransport(protocol, nullptr);
+            transport = classic_engine->installTransport(protocol, nullptr);
             if (!transport) {
                 LOG(ERROR) << "Failed to install RDMA transport with specified "
                               "devices";
@@ -1090,7 +1096,7 @@ ErrorCode Client::InitTransferEngine(
             }
 
             try {
-                transport = transfer_engine_->installTransport("tcp", nullptr);
+                transport = classic_engine->installTransport("tcp", nullptr);
             } catch (std::exception& e) {
                 LOG(ERROR) << "tcp_transport_install_failed error_message=\""
                            << e.what() << "\"";
@@ -1108,8 +1114,7 @@ ErrorCode Client::InitTransferEngine(
                              << " protocol does not use device names, ignoring";
             }
             try {
-                transport =
-                    transfer_engine_->installTransport(protocol, nullptr);
+                transport = classic_engine->installTransport(protocol, nullptr);
             } catch (std::exception& e) {
                 LOG(ERROR) << protocol
                            << "_transport_install_failed error_message=\""
@@ -1127,7 +1132,7 @@ ErrorCode Client::InitTransferEngine(
                                 "names, ignoring";
             }
             try {
-                transport = transfer_engine_->installTransport("cxl", nullptr);
+                transport = classic_engine->installTransport("cxl", nullptr);
             } catch (std::exception& e) {
                 LOG(ERROR) << "cxl_transport_install_failed error_message=\""
                            << e.what() << "\"";
@@ -1146,14 +1151,14 @@ ErrorCode Client::InitTransferEngine(
             if (device_names.has_value() && !device_names->empty()) {
                 devices = ParseDeviceNames(device_names.value());
             }
-            auto topology = transfer_engine_->getLocalTopology();
+            auto topology = classic_engine->getLocalTopology();
             if (topology) {
                 topology->discover(devices);
                 LOG(INFO) << "Topology discovery complete for CXI. Found "
                           << topology->getHcaList().size() << " HCAs";
             }
             try {
-                transport = transfer_engine_->installTransport("cxi", nullptr);
+                transport = classic_engine->installTransport("cxi", nullptr);
             } catch (std::exception& e) {
                 LOG(ERROR) << "cxi_transport_install_failed error_message=\""
                            << e.what() << "\"";
@@ -1168,14 +1173,14 @@ ErrorCode Client::InitTransferEngine(
             auto deviceName = device_names.value_or("bonding_dev_0");
             LOG(ERROR) << "ub protocol entable device names is " << deviceName;
             auto devices = ParseDeviceNames(deviceName);
-            auto topology = transfer_engine_->getLocalTopology();
+            auto topology = classic_engine->getLocalTopology();
             if (topology) {
                 topology->discover(devices);
                 LOG(INFO) << "Topology discovery complete with specified "
                              "devices. Found "
                           << topology->getHcaList().size() << " HCAs";
             }
-            transport = transfer_engine_->installTransport("ub", nullptr);
+            transport = classic_engine->installTransport("ub", nullptr);
             if (!transport) {
                 LOG(ERROR) << "Failed to install ub transport with specified "
                               "devices";
@@ -1185,7 +1190,7 @@ ErrorCode Client::InitTransferEngine(
 #ifdef USE_INTRA_NVLINK
             LOG(INFO) << "Using intra-NVLink protocol.";
             transport =
-                transfer_engine_->installTransport("nvlink_intra", nullptr);
+                classic_engine->installTransport("nvlink_intra", nullptr);
             if (!transport) {
                 LOG(ERROR) << "Failed to install nvlink_intra transport.";
                 return ErrorCode::INTERNAL_ERROR;
@@ -1219,7 +1224,7 @@ void Client::InitTransferSubmitter() {
     nof_metric = metrics_ ? &metrics_->nof_metric : nullptr;
 #endif
     transfer_submitter_ = std::make_unique<TransferSubmitter>(
-        *transfer_engine_, storage_backend_, local_hostname_,
+        transfer_engine_, storage_backend_, local_hostname_,
         metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id,
         nof_initiator_, nof_metric);
 }
@@ -1287,11 +1292,27 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     const std::shared_ptr<TransferEngine>& transfer_engine,
     std::map<std::string, std::string> labels, const std::string& tenant_id,
     std::shared_ptr<NVMeoFInitiator> nof_initiator) {
+    return Create(local_hostname, metadata_connstring, protocol, device_names,
+                  master_server_entry,
+                  StoreTransferEngine::FromClassic(transfer_engine),
+                  std::move(labels), tenant_id, std::move(nof_initiator));
+}
+
+std::optional<std::shared_ptr<Client>> Client::Create(
+    const std::string& local_hostname, const std::string& metadata_connstring,
+    const std::string& protocol, const std::optional<std::string>& device_names,
+    const std::string& master_server_entry, StoreTransferEngine transfer_engine,
+    std::map<std::string, std::string> labels, const std::string& tenant_id,
+    std::shared_ptr<NVMeoFInitiator> nof_initiator) {
+    if (transfer_engine && !transfer_engine.available()) {
+        LOG(ERROR) << "Injected transfer engine is not available";
+        return std::nullopt;
+    }
     // Reused engines retain their metadata mode. In particular, P2PHANDSHAKE
     // must publish the engine's actual endpoint rather than the Store hostname.
-    const auto& resolved_metadata =
+    const std::string resolved_metadata =
         transfer_engine && metadata_connstring.empty()
-            ? transfer_engine->getMetadataConnectionString()
+            ? transfer_engine.getMetadataConnectionString()
             : metadata_connstring;
     auto client = std::shared_ptr<Client>(new Client(
         local_hostname, resolved_metadata, protocol, labels, tenant_id));
@@ -1393,8 +1414,9 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     }
 
     // Initialize transfer engine
-    if (transfer_engine == nullptr) {
-        client->transfer_engine_ = std::make_shared<TransferEngine>();
+    if (!transfer_engine) {
+        client->transfer_engine_ = StoreTransferEngine::FromClassic(
+            std::make_shared<TransferEngine>());
         err = client->InitTransferEngine(local_hostname, metadata_connstring,
                                          protocol, device_names);
         if (err != ErrorCode::OK) {
@@ -1402,7 +1424,7 @@ std::optional<std::shared_ptr<Client>> Client::Create(
             return std::nullopt;
         }
     } else {
-        client->transfer_engine_ = transfer_engine;
+        client->transfer_engine_ = std::move(transfer_engine);
         LOG(INFO) << "Use existing transfer engine instance. Skip its "
                      "initialization.";
     }
@@ -1824,14 +1846,14 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
 std::optional<TransferEngine::ScatterTransferOperation> Client::SubmitScatter(
     const std::vector<TransferEngine::ScatterTransferRange>& transfers,
     TransferIntent intent) {
-    if (!transfer_engine_) {
-        LOG(ERROR) << "TransferSubmitter not initialized";
+    if (!transfer_engine_.hasClassicEngine()) {
+        LOG(ERROR) << "Classic TransferEngine not initialized";
         return std::nullopt;
     }
     auto mutable_transfers = transfers;
     for (auto& transfer : mutable_transfers)
         transfer.intent_type = static_cast<int>(intent);
-    return transfer_engine_->submitScatter(mutable_transfers);
+    return transfer_engine_.classicEngine()->submitScatter(mutable_transfers);
 }
 
 std::optional<StoreScatterTransferOperation> Client::SubmitScatterNative(
@@ -2202,9 +2224,7 @@ bool Client::RedirectToHotCache(const std::string& key,
         return false;
     }
 
-    mem_desc.buffer_descriptor.transport_endpoint_ =
-        (metadata_connstring_ == P2PHANDSHAKE) ? GetTransportEndpoint()
-                                               : local_hostname_;
+    mem_desc.buffer_descriptor.transport_endpoint_ = GetSegmentEndpoint();
     mem_desc.buffer_descriptor.buffer_address_ =
         reinterpret_cast<uintptr_t>(blk->addr);
     return true;
@@ -4292,7 +4312,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchEvictDiskReplica(
 std::vector<int> Client::GetNicNumaNodes() const {
     std::set<int> nodes;
     if (!transfer_engine_) return {};
-    auto topo = transfer_engine_->getLocalTopology();
+    auto topo = transfer_engine_.getLocalTopology();
     if (!topo) return {};
     for (auto& [name, entry] : topo->getMatrix()) {
         if (name.rfind("cpu:", 0) != 0 || entry.preferred_hca.empty()) continue;
@@ -4324,7 +4344,7 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
 
     if (gather_service_)
         gather_service_->removeSource(reinterpret_cast<void*>(it->second.base));
-    int rc = transfer_engine_->unregisterLocalMemory(
+    int rc = transfer_engine_.unregisterLocalMemory(
         reinterpret_cast<void*>(it->second.base));
     if (rc != 0) {
         LOG(ERROR) << "Failed to unregister transfer buffer with transfer "
@@ -4399,8 +4419,8 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
             }
         }
 
-        int rc = transfer_engine_->registerLocalMemory((void*)buffer, size,
-                                                       location, true, true);
+        int rc = transfer_engine_.registerLocalMemory((void*)buffer, size,
+                                                      location, true, true);
         if (rc != 0) {
             LOG(ERROR) << "register_local_memory_failed base=" << buffer
                        << " size=" << size << ", error=" << rc;
@@ -4418,15 +4438,11 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
             segment.physical_placement = *physical_placement_;
         }
         if (protocol == "rdma" && StoreHcaAffinityEnabled()) {
-            if (auto topology = transfer_engine_->getLocalTopology()) {
+            if (auto topology = transfer_engine_.getLocalTopology()) {
                 segment.locality = DiscoverSegmentLocality(*topology, location);
             }
         }
-        if (metadata_connstring_ == P2PHANDSHAKE) {
-            segment.te_endpoint = transfer_engine_->getLocalIpAndPort();
-        } else {
-            segment.te_endpoint = local_hostname_;
-        }
+        segment.te_endpoint = GetSegmentEndpoint();
 
         // Only CPU memory on classic RDMA owners enables gather.
         // Service setup failure leaves the existing direct path available.
@@ -4437,12 +4453,11 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
             try {
                 if (!gather_service_) {
                     auto service = std::make_unique<store::GatherReadService>(
-                        transfer_engine_, store::GatherReadOptions{},
-                        GetSegmentEndpoint());
+                        transfer_engine_.classicEngine(),
+                        store::GatherReadOptions{}, GetSegmentEndpoint());
                     service->start("0.0.0.0");
                     auto gather_endpoint = buildHostNameWithPort(
-                        getHostNameWithoutPort(
-                            transfer_engine_->getLocalIpAndPort()),
+                        getHostNameWithoutPort(GetTransportEndpoint()),
                         service->port());
                     // Let the initial publish finish before heartbeats can
                     // see the endpoint and schedule a refresh.
@@ -4560,7 +4575,7 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
                 if (gather_service_)
                     gather_service_->removeSource(
                         reinterpret_cast<void*>(it->second.base));
-                int rc = transfer_engine_->unregisterLocalMemory(
+                int rc = transfer_engine_.unregisterLocalMemory(
                     reinterpret_cast<void*>(it->second.base));
                 if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
                     LOG(ERROR)
@@ -4605,7 +4620,7 @@ std::function<tl::expected<void, ErrorCode>()> Client::WeightMemoryRelease(
     // Quarantine retains transport registration, not Client worker threads.
     return [engine = transfer_engine_,
             address]() -> tl::expected<void, ErrorCode> {
-        const int result = engine->unregisterLocalMemory(address, true);
+        const int result = engine.unregisterLocalMemory(address, true);
         if (result != 0 && result != ERR_ADDRESS_NOT_REGISTERED) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
@@ -4620,7 +4635,7 @@ tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
     if (!check_result) {
         return tl::unexpected(check_result.error());
     }
-    if (this->transfer_engine_->registerLocalMemory(
+    if (this->transfer_engine_.registerLocalMemory(
             addr, length, location, remote_accessible, update_metadata) != 0) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -4630,7 +4645,7 @@ tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
 tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
     void* addr, bool update_metadata) {
     const int rc =
-        transfer_engine_->unregisterLocalMemory(addr, update_metadata);
+        transfer_engine_.unregisterLocalMemory(addr, update_metadata);
     if (rc != 0) {
         // Distinguish "not registered" from real failures so callers can
         // tell an already-cleaned buffer apart from a live registration
@@ -4749,7 +4764,7 @@ WeightRpcResult<WeightRevisionMetadata> Client::DeleteWeightRevision(
     return master_client_.DeleteWeightRevision(request);
 }
 
-void* Client::GetBaseAddr() { return transfer_engine_->getBaseAddr(); }
+void* Client::GetBaseAddr() { return transfer_engine_.getBaseAddr(); }
 
 tl::expected<void, ErrorCode> Client::MountLocalDiskSegment(
     bool enable_offloading, const std::string& write_endpoint) {
@@ -6206,7 +6221,9 @@ void Client::StorageHeartbeatThreadMain() {
         // the transport-level segment descriptors.  Without this, remote
         // peers get HTTP 404 when querying our segment descriptor and
         // data transfers fail.
-        auto metadata = transfer_engine_->getMetadata();
+        auto metadata = transfer_engine_.hasClassicEngine()
+                            ? transfer_engine_.classicEngine()->getMetadata()
+                            : nullptr;
         if (metadata) {
             int rc = metadata->updateLocalSegmentDesc();
             if (rc != 0) {
@@ -6242,7 +6259,9 @@ void Client::StorageHeartbeatThreadMain() {
     std::thread gather_refresh_thread;
 
     auto retry_metadata = [this]() {
-        auto metadata = transfer_engine_->getMetadata();
+        auto metadata = transfer_engine_.hasClassicEngine()
+                            ? transfer_engine_.classicEngine()->getMetadata()
+                            : nullptr;
         if (!metadata) return;
 
         if (segment_desc_publish_pending_.load()) {
@@ -6500,7 +6519,7 @@ ErrorCode Client::InitLocalHotCache() {
         if (auto shm_seg = hot_cache_->GetShmSegment()) {
             hot_cache_reg_size = shm_seg->size;
         }
-        int rc = transfer_engine_->registerLocalMemory(
+        int rc = transfer_engine_.registerLocalMemory(
             hot_cache_->GetBaseAddress(), hot_cache_reg_size, kWildcardLocation,
             true, true);
         if (rc != 0) {
@@ -6541,7 +6560,7 @@ void Client::UnregisterLocalHotCacheMemory() {
         return;
     }
 
-    int rc = transfer_engine_->unregisterLocalMemory(
+    int rc = transfer_engine_.unregisterLocalMemory(
         hot_cache_->GetBaseAddress(), true);
     if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
         LOG(ERROR)
@@ -6599,13 +6618,9 @@ bool Client::IsReplicaOnLocalMemory(const Replica::Descriptor& replica) {
     }
     const auto replica_transfer_endpoint =
         replica.get_memory_descriptor().buffer_descriptor.transport_endpoint_;
-    // Fast paths first: lock-free comparisons against this client's own
-    // endpoint/hostname.
-    if (metadata_connstring_ == P2PHANDSHAKE) {
-        if (replica_transfer_endpoint == GetTransportEndpoint()) {
-            return true;
-        }
-    } else if (local_hostname_ == replica_transfer_endpoint) {
+    // Fast path first: lock-free comparison against this client's own
+    // segment endpoint.
+    if (replica_transfer_endpoint == GetSegmentEndpoint()) {
         return true;
     }
     // Fallback: the replica's endpoint may address one of this client's
@@ -6654,8 +6669,8 @@ std::optional<store::GatherReadOperation> Client::SubmitGatherRead(
         if (clients.size() >= 64) return std::nullopt;
         try {
             clients.push_back(std::make_unique<store::GatherReadClient>(
-                transfer_engine_, peer.endpoint, std::chrono::seconds(60),
-                endpoint));
+                transfer_engine_.classicEngine(), peer.endpoint,
+                std::chrono::seconds(60), endpoint));
         } catch (const std::exception& e) {
             peer.refresh_at = now + std::chrono::seconds(5);
             peer.endpoint.clear();
@@ -6668,7 +6683,7 @@ std::optional<store::GatherReadOperation> Client::SubmitGatherRead(
     // The synchronous get_into_ranges caller owns the destination and its
     // registration until all operations (including recovery fences) finish.
     return (*it)->submitGatherRead(ranges, destination, capacity,
-                                   transfer_engine_);
+                                   transfer_engine_.classicEngine());
 }
 
 }  // namespace mooncake

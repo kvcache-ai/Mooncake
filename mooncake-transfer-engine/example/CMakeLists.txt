@@ -17,7 +17,7 @@ set_target_properties(transfer_engine_bench PROPERTIES POSITION_INDEPENDENT_CODE
                                                        ON)
 target_link_libraries(transfer_engine_bench PUBLIC transfer_engine)
 if(USE_TENT)
-  target_link_libraries(transfer_engine_bench PUBLIC tent_link_group)
+  target_link_libraries(transfer_engine_bench PUBLIC tent_interface)
   target_compile_definitions(transfer_engine_bench PRIVATE USE_TENT)
 endif()
 

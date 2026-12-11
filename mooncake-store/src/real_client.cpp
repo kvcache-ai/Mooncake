@@ -1026,11 +1026,33 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     return setup_internal(
         EgmStorePoolConfig{}, local_hostname, metadata_server,
         global_segment_size, local_buffer_size, protocol, rdma_devices,
-        master_server_addr, transfer_engine, ipc_socket_path, local_rpc_port,
-        enable_ssd_offload, start_offload_rpc_server, ssd_offload_path,
-        tenant_id, enable_client_http_server, client_http_port,
-        enable_embedded_master, enable_ssd_prefetch, ssd_prefetch_cooldown_sec,
+        master_server_addr, StoreTransferEngine::FromClassic(transfer_engine),
+        ipc_socket_path, local_rpc_port, enable_ssd_offload,
+        start_offload_rpc_server, ssd_offload_path, tenant_id,
+        enable_client_http_server, client_http_port, enable_embedded_master,
+        enable_ssd_prefetch, ssd_prefetch_cooldown_sec,
         ssd_prefetch_dedup_ttl_sec);
+}
+
+tl::expected<void, ErrorCode> RealClient::setup_internal(
+    const std::string &local_hostname, const std::string &metadata_server,
+    size_t global_segment_size, size_t local_buffer_size,
+    const std::string &protocol, const std::string &rdma_devices,
+    const std::string &master_server_addr, StoreTransferEngine transfer_engine,
+    const std::string &ipc_socket_path, int local_rpc_port,
+    bool enable_ssd_offload, bool start_offload_rpc_server,
+    const std::string &ssd_offload_path, const std::string &tenant_id,
+    bool enable_client_http_server, int client_http_port,
+    bool enable_embedded_master, bool enable_ssd_prefetch,
+    int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec) {
+    return setup_internal(
+        EgmStorePoolConfig{}, local_hostname, metadata_server,
+        global_segment_size, local_buffer_size, protocol, rdma_devices,
+        master_server_addr, std::move(transfer_engine), ipc_socket_path,
+        local_rpc_port, enable_ssd_offload, start_offload_rpc_server,
+        ssd_offload_path, tenant_id, enable_client_http_server,
+        client_http_port, enable_embedded_master, enable_ssd_prefetch,
+        ssd_prefetch_cooldown_sec, ssd_prefetch_dedup_ttl_sec);
 }
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
@@ -1038,9 +1060,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const std::string &metadata_server, size_t global_segment_size,
     size_t local_buffer_size, const std::string &protocol,
     const std::string &rdma_devices, const std::string &master_server_addr,
-    const std::shared_ptr<TransferEngine> &transfer_engine,
-    const std::string &ipc_socket_path, int local_rpc_port,
-    bool enable_ssd_offload, bool start_offload_rpc_server,
+    StoreTransferEngine transfer_engine, const std::string &ipc_socket_path,
+    int local_rpc_port, bool enable_ssd_offload, bool start_offload_rpc_server,
     const std::string &ssd_offload_path, const std::string &tenant_id,
     bool enable_client_http_server, int client_http_port,
     bool enable_embedded_master, bool enable_ssd_prefetch,
@@ -1130,6 +1151,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // Validate required parameters
     if (local_hostname.empty()) {
         LOG(ERROR) << "local_hostname is empty";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (transfer_engine && !transfer_engine.available()) {
+        LOG(ERROR) << "Injected transfer engine is not available";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -1817,6 +1842,11 @@ inline std::optional<int> get_config_int(const ConfigDict &config,
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
     const ConfigDict &config) {
+    return setup_internal(config, StoreTransferEngine{});
+}
+
+tl::expected<void, ErrorCode> RealClient::setup_internal(
+    const ConfigDict &config, StoreTransferEngine transfer_engine) {
     // Extract required parameters (no defaults)
     std::string local_hostname = get_config(config, CONFIG_KEY_LOCAL_HOSTNAME);
     std::string metadata_server =
@@ -1834,7 +1864,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         LOG(ERROR) << "Missing required config: " << CONFIG_KEY_LOCAL_HOSTNAME;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (metadata_server.empty()) {
+    if (metadata_server.empty() && !transfer_engine) {
         if (enable_embedded_master) {
             metadata_server = "P2PHANDSHAKE";
         } else {
@@ -1929,10 +1959,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         auto result = setup_internal(
             *egm_config, local_hostname, metadata_server, global_segment_size,
             local_buffer_size, protocol, rdma_devices, master_server_addr,
-            nullptr, ipc_socket_path, 50052, enable_ssd_offload, true,
-            ssd_offload_path, tenant_id, enable_client_http_server,
-            client_http_port, enable_embedded_master, enable_ssd_prefetch,
-            static_cast<int64_t>(*prefetch_cooldown_opt),
+            std::move(transfer_engine), ipc_socket_path, 50052,
+            enable_ssd_offload, true, ssd_offload_path, tenant_id,
+            enable_client_http_server, client_http_port, enable_embedded_master,
+            enable_ssd_prefetch, static_cast<int64_t>(*prefetch_cooldown_opt),
             static_cast<int64_t>(*prefetch_dedup_ttl_opt));
         if (!result && egm_config->enabled) {
             (void)tearDownAll_internal();

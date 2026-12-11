@@ -224,7 +224,11 @@ endif()
 
 if(USE_TENT)
   add_compile_definitions(transfer_engine PUBLIC USE_TENT)
-  target_link_libraries(transfer_engine PUBLIC tent_link_group)
+  if(WITH_STORE_C_SHARED OR (USE_MEMFABRIC AND BUILD_UNIT_TESTS))
+    target_link_libraries(transfer_engine PUBLIC tent_link_group)
+  else()
+    target_link_libraries(transfer_engine PUBLIC tent_shared)
+  endif()
   # TENT's HIXL engine includes <hixl/hixl.h>, which pulls in CANN's
   # external/ge_common/api_error_codes.h. That header defines the inline
   # ge::StatusFactory error registry, so the TENT Ascend transport archive

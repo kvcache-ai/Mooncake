@@ -20,6 +20,7 @@
 #include "client_metric.h"
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
+#include "store_transfer_engine.h"
 #include "storage_backend.h"
 #include "thread_pool.h"
 #include "transfer_engine.h"
@@ -178,6 +179,16 @@ class Client {
         const std::string& tenant_id = "default",
         std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr);
 
+    static std::optional<std::shared_ptr<Client>> Create(
+        const std::string& local_hostname,
+        const std::string& metadata_connstring, const std::string& protocol,
+        const std::optional<std::string>& device_names,
+        const std::string& master_server_entry,
+        StoreTransferEngine transfer_engine,
+        std::map<std::string, std::string> labels = {},
+        const std::string& tenant_id = "default",
+        std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr);
+
     // Test-only seam: when set, Client::Create builds the default NoF
     // initiator from this factory instead of CreateNofRuntime() whenever the
     // caller passes no initiator (nullptr). Not thread-safe; set before
@@ -318,8 +329,10 @@ class Client {
         TransferIntent intent = TransferIntent::kUnspecified);
 
     bool SupportsGatherRead() const {
-        return !transfer_engine_->isUsingTent() && protocol_ == "rdma" &&
-               transfer_engine_->getTransport("rdma");
+        return transfer_engine_.hasClassicEngine() &&
+               !transfer_engine_.isUsingTent() && protocol_ == "rdma" &&
+               transfer_engine_.classicEngine()->getTransport("rdma") !=
+                   nullptr;
     }
     std::optional<store::GatherReadOperation> SubmitGatherRead(
         const std::string& endpoint,
@@ -895,7 +908,7 @@ class Client {
     }
 
     [[nodiscard]] std::string GetTransportEndpoint() {
-        return transfer_engine_->getLocalIpAndPort();
+        return transfer_engine_.getLocalIpAndPort();
     }
 
     std::function<tl::expected<void, ErrorCode>()> WeightMemoryRelease(
@@ -904,8 +917,10 @@ class Client {
     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
 
     [[nodiscard]] bool HasClassicTransport(const std::string& protocol) const {
-        return transfer_engine_ && !transfer_engine_->isUsingTent() &&
-               transfer_engine_->getTransport(protocol) != nullptr;
+        return transfer_engine_.hasClassicEngine() &&
+               !transfer_engine_.isUsingTent() &&
+               transfer_engine_.classicEngine()->getTransport(protocol) !=
+                   nullptr;
     }
 
     [[nodiscard]] bool CanUseLocalMemcpy(const std::string& endpoint) const {
@@ -915,13 +930,16 @@ class Client {
 
     /**
      * @brief Get the endpoint address for segment operations.
-     * @return For P2PHANDSHAKE mode, returns the actual RPC endpoint (IP:Port).
+     * @return For P2PHANDSHAKE mode or an injected native TENT engine, returns
+     *         the active transport endpoint / segment name.
      *         For other modes, returns the logical local hostname used for
      * segment registration.
      */
     [[nodiscard]] std::string GetSegmentEndpoint() {
-        return (metadata_connstring_ == P2PHANDSHAKE) ? GetTransportEndpoint()
-                                                      : local_hostname_;
+        return (metadata_connstring_ == P2PHANDSHAKE ||
+                transfer_engine_.isNativeTent())
+                   ? GetTransportEndpoint()
+                   : local_hostname_;
     }
 
     // Return sorted NUMA node IDs that have at least one RDMA NIC.
@@ -1250,7 +1268,7 @@ class Client {
     std::unique_ptr<ClientMetric> metrics_;
 
     // Core components
-    std::shared_ptr<TransferEngine> transfer_engine_;
+    StoreTransferEngine transfer_engine_;
     std::unique_ptr<store::GatherReadService> gather_service_;
     // Protects only gather_endpoint_; never held across an RPC.
     std::mutex gather_endpoint_mutex_;
