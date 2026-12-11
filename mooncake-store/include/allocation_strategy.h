@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <set>
@@ -84,10 +85,11 @@ class AllocatorManager {
     bool removeAllocator(
         const std::string& name,
         const std::shared_ptr<SegmentAllocatorRegistration>& registration) {
-        auto it = allocators_.find(name);
-        if (it == allocators_.end()) {
+        if (!GetDirectory().allocators.contains(name)) {
             return false;
         }
+        auto& directory = MutableDirectory();
+        auto it = directory.allocators.find(name);
 
         bool registration_removed = false;
         auto registration_it =
@@ -98,12 +100,13 @@ class AllocatorManager {
         }
 
         if (it->second.empty()) {
-            allocators_.erase(name);
-            segment_metadata_.erase(name);
-            auto name_it = std::find(names_.begin(), names_.end(), name);
-            if (name_it != names_.end()) {
-                std::swap(*name_it, names_.back());
-                names_.pop_back();
+            directory.allocators.erase(it);
+            directory.segment_metadata.erase(name);
+            auto& names = directory.names;
+            auto name_it = std::find(names.begin(), names.end(), name);
+            if (name_it != names.end()) {
+                std::swap(*name_it, names.back());
+                names.pop_back();
             }
         }
 
@@ -120,11 +123,12 @@ class AllocatorManager {
         const std::vector<RegistrationReplacement>& replacements) {
         // Slot addresses remain stable: validation never resizes the per-name
         // vectors, and commit only overwrites their elements.
+        auto& allocators = MutableDirectory().allocators;
         std::vector<std::shared_ptr<SegmentAllocatorRegistration>*> targets;
         targets.reserve(replacements.size());
         for (const auto& replacement : replacements) {
-            auto it = allocators_.find(replacement.name);
-            if (it == allocators_.end() || !replacement.replacement) {
+            auto it = allocators.find(replacement.name);
+            if (it == allocators.end() || !replacement.replacement) {
                 return false;
             }
             auto target = std::find(it->second.begin(), it->second.end(),
@@ -145,25 +149,34 @@ class AllocatorManager {
         return true;
     }
 
-    AllocatorManager Snapshot(
-        const std::unordered_map<std::string, UUID>* owners = nullptr) const {
+    AllocatorManager Snapshot() const {
         AllocatorManager snapshot;
-        snapshot.names_ = names_;
-        snapshot.allocators_ = allocators_;
-        snapshot.segment_metadata_ = segment_metadata_;
-        snapshot.preferred_hcas_ = preferred_hcas_;
-        if (owners) {
-            snapshot.owner_by_name_ = *owners;
+        if (directory_ &&
+            !directory_->published.load(std::memory_order_relaxed)) {
+            directory_->published.store(true, std::memory_order_relaxed);
         }
+        snapshot.directory_ = directory_;
+        snapshot.preferred_hcas_ = preferred_hcas_;
         return snapshot;
     }
 
+    void SetOwnerClientId(const std::string& name, const UUID& client_id) {
+        MutableDirectory().owner_by_name[name] = client_id;
+    }
+
+    void RemoveOwnerClientId(const std::string& name) {
+        MutableDirectory().owner_by_name.erase(name);
+    }
+
     void SetSegmentMetadata(const Segment& segment) {
-        segment_metadata_[segment.name] = segment;
+        auto& directory = MutableDirectory();
+        directory.segment_metadata[segment.name] = segment;
+        if (segment.protocol == "mnnvl") directory.may_have_mnnvl = true;
     }
     const Segment* GetSegmentMetadata(const std::string& name) const {
-        auto it = segment_metadata_.find(name);
-        return it == segment_metadata_.end() ? nullptr : &it->second;
+        const auto& metadata = GetDirectory().segment_metadata;
+        auto it = metadata.find(name);
+        return it == metadata.end() ? nullptr : &it->second;
     }
 
     bool IsFabricEligible(const std::string& name,
@@ -203,26 +216,31 @@ class AllocatorManager {
     // Produces a restricted snapshot, including getAllocators/AllocateFrom.
     // Merely excluding fallback names would leave explicit preferences open.
     AllocatorManager FilterForFabric(const std::string& domain) const {
-        auto result = Snapshot(&owner_by_name_);
-        for (const auto& name : names_) {
-            if (!IsFabricEligible(name, domain)) {
-                result.allocators_.erase(name);
-                result.segment_metadata_.erase(name);
-                result.owner_by_name_.erase(name);
-            }
+        auto result = Snapshot();
+        if (domain.empty() && !GetDirectory().may_have_mnnvl) return result;
+
+        Directory* filtered = nullptr;
+        for (const auto& name : getNames()) {
+            if (IsFabricEligible(name, domain)) continue;
+            if (!filtered) filtered = &result.MutableDirectory();
+            filtered->allocators.erase(name);
+            filtered->segment_metadata.erase(name);
+            filtered->owner_by_name.erase(name);
         }
-        std::erase_if(result.names_, [&](const auto& name) {
-            return !result.allocators_.contains(name);
-        });
+        if (filtered) {
+            std::erase_if(filtered->names, [&](const auto& name) {
+                return !filtered->allocators.contains(name);
+            });
+        }
         return result;
     }
 
     [[nodiscard]] std::optional<UUID> GetOwnerClientId(
         const std::string& name) const {
-        const auto owner = owner_by_name_.find(name);
-        return owner == owner_by_name_.end()
-                   ? std::nullopt
-                   : std::optional<UUID>(owner->second);
+        const auto& owners = GetDirectory().owner_by_name;
+        const auto owner = owners.find(name);
+        return owner == owners.end() ? std::nullopt
+                                     : std::optional<UUID>(owner->second);
     }
 
     /**
@@ -230,12 +248,15 @@ class AllocatorManager {
      *        names so that we can randomly pick a segment without traversing.
      * @return a vector of names of all mounted segments
      */
-    const std::vector<std::string>& getNames() const { return names_; }
+    const std::vector<std::string>& getNames() const {
+        return GetDirectory().names;
+    }
 
     // A segment is serving while any of its registrations is.
     [[nodiscard]] bool isServing(const std::string& name) const {
-        const auto it = allocators_.find(name);
-        return it != allocators_.end() &&
+        const auto& allocators = GetDirectory().allocators;
+        const auto it = allocators.find(name);
+        return it != allocators.end() &&
                std::any_of(it->second.begin(), it->second.end(),
                            [](const auto& registration) {
                                return registration->IsAllocatable();
@@ -244,8 +265,8 @@ class AllocatorManager {
 
     [[nodiscard]] std::vector<std::string> getServingNames() const {
         std::vector<std::string> serving_names;
-        serving_names.reserve(names_.size());
-        for (const auto& name : names_) {
+        serving_names.reserve(getNames().size());
+        for (const auto& name : getNames()) {
             if (isServing(name)) {
                 serving_names.push_back(name);
             }
@@ -260,7 +281,7 @@ class AllocatorManager {
             return true;
         }
         size_t count = 0;
-        for (const auto& name : names_) {
+        for (const auto& name : getNames()) {
             if (isServing(name) && ++count == min_count) {
                 return true;
             }
@@ -273,7 +294,7 @@ class AllocatorManager {
     // freed memory lets a value of that size in. The reverse does not hold:
     // an allocator may refuse a value close to its capacity.
     [[nodiscard]] bool hasServingCapacityFor(size_t size) const {
-        for (const auto& [name, registrations] : allocators_) {
+        for (const auto& [name, registrations] : GetDirectory().allocators) {
             for (const auto& registration : registrations) {
                 if (registration->IsAllocatable() &&
                     registration->GetAllocator()->capacity() >= size) {
@@ -290,8 +311,9 @@ class AllocatorManager {
      */
     const std::vector<std::shared_ptr<SegmentAllocatorRegistration>>*
     getAllocators(const std::string& name) const {
-        auto it = allocators_.find(name);
-        if (it != allocators_.end()) {
+        const auto& allocators = GetDirectory().allocators;
+        auto it = allocators.find(name);
+        if (it != allocators.end()) {
             return &it->second;
         } else {
             return nullptr;
@@ -302,21 +324,57 @@ class AllocatorManager {
     void addRegistration(
         const std::string& name,
         const std::shared_ptr<SegmentAllocatorRegistration>& registration) {
-        if (!allocators_.contains(name)) {
-            names_.push_back(name);
+        auto& directory = MutableDirectory();
+        if (!directory.allocators.contains(name)) {
+            directory.names.push_back(name);
         }
-        allocators_[name].push_back(registration);
+        directory.allocators[name].push_back(registration);
     }
 
-    // Name array for randomly picking allocators.
-    std::vector<std::string> names_;
-    // Segment name to allocator registrations mapping.
-    std::unordered_map<
-        std::string, std::vector<std::shared_ptr<SegmentAllocatorRegistration>>>
-        allocators_;
-    std::unordered_map<std::string, UUID> owner_by_name_;
+    struct Directory {
+        Directory() = default;
+        Directory(const Directory& other)
+            : names(other.names),
+              allocators(other.allocators),
+              owner_by_name(other.owner_by_name),
+              segment_metadata(other.segment_metadata),
+              may_have_mnnvl(other.may_have_mnnvl) {}
+
+        std::vector<std::string> names;
+        std::unordered_map<
+            std::string,
+            std::vector<std::shared_ptr<SegmentAllocatorRegistration>>>
+            allocators;
+        // Deliberately lossy when several clients share a segment name.
+        std::unordered_map<std::string, UUID> owner_by_name;
+        std::unordered_map<std::string, Segment> segment_metadata;
+        // A conservative hint avoids scanning ordinary clusters on every Put.
+        bool may_have_mnnvl{false};
+        // Snapshot readers share the segment lock, so first publication is
+        // atomic. Once published, this directory is never modified again.
+        mutable std::atomic<bool> published{false};
+    };
+
+    const Directory& GetDirectory() const {
+        static const Directory empty;
+        return directory_ ? *directory_ : empty;
+    }
+
+    Directory& MutableDirectory() {
+        if (!directory_) {
+            directory_ = std::make_shared<Directory>();
+        } else if (directory_->published.load(std::memory_order_relaxed)) {
+            directory_ = std::make_shared<Directory>(*directory_);
+        }
+        return *directory_;
+    }
+
+    // Snapshot publication and directory mutation use the existing external
+    // segment lock. Only membership/ownership is frozen; registrations remain
+    // shared so unmount and client liveness still invalidate old snapshots.
+    std::shared_ptr<Directory> directory_;
+    // HCA hints belong to one request, never to the shared directory.
     std::vector<std::string> preferred_hcas_;
-    std::unordered_map<std::string, Segment> segment_metadata_;
     friend class ScopedSegmentAccess;
 };
 
