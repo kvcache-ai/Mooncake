@@ -1649,6 +1649,113 @@ TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_Overwrite) {
 
 //-----------------------------------------------------------------------------
 
+TEST_F(StorageBackendTest,
+       OffsetAllocatorStorageBackend_UnchangedValueKeepsRecord) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.total_size_limit = 16 * 1024 * 1024;
+    config.total_keys_limit = 1000;
+    OffsetAllocatorStorageBackend storage_backend(config);
+    ASSERT_TRUE(storage_backend.Init());
+
+    const std::string key = "stable_key";
+    const fs::path data_file = fs::path(data_path) / "kv_cache.data";
+    auto read_file = [&]() {
+        std::ifstream in(data_file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in),
+                           std::istreambuf_iterator<char>());
+    };
+    auto offload = [&](const std::string& target, const std::string& bytes,
+                       int64_t* offset_out) {
+        auto buf = std::make_unique<char[]>(bytes.size());
+        std::memcpy(buf.get(), bytes.data(), bytes.size());
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        const size_t mid = bytes.size() / 2;
+        batch.emplace(target, std::vector<Slice>{
+                                  Slice{buf.get(), mid},
+                                  Slice{buf.get() + mid, bytes.size() - mid}});
+        int64_t seen = -1;
+        auto result = storage_backend.BatchOffload(
+            batch, [&](const std::vector<std::string>& keys,
+                       std::vector<StorageObjectMetadata>& metas) {
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    if (keys[i] == target) seen = metas[i].offset;
+                }
+                return ErrorCode::OK;
+            });
+        if (offset_out != nullptr) *offset_out = seen;
+        return result;
+    };
+
+    std::string value(4096, 'a');
+    int64_t first_offset = -1;
+    auto first = offload(key, value, &first_offset);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first.value(), 1);
+    EXPECT_GE(first_offset, 0);
+    const std::string after_first = read_file();
+    ASSERT_FALSE(after_first.empty());
+
+    int64_t same_offset = -1;
+    auto same = offload(key, value, &same_offset);
+    ASSERT_TRUE(same);
+    EXPECT_EQ(same.value(), 1);
+    EXPECT_EQ(same_offset, first_offset);
+    EXPECT_EQ(read_file(), after_first);
+
+    value[0] = 'b';
+    int64_t changed_offset = -1;
+    auto changed = offload(key, value, &changed_offset);
+    ASSERT_TRUE(changed);
+    EXPECT_EQ(changed.value(), 1);
+    EXPECT_NE(changed_offset, first_offset);
+    EXPECT_NE(read_file(), after_first);
+
+    auto loaded_buf = std::make_unique<char[]>(value.size());
+    std::unordered_map<std::string, Slice> loaded;
+    loaded.emplace(key, Slice{loaded_buf.get(), value.size()});
+    ASSERT_TRUE(storage_backend.BatchLoad(loaded));
+    EXPECT_EQ(std::string(loaded_buf.get(), value.size()), value);
+
+    const std::string other = "other_key";
+    std::string other_value(128, 'c');
+    int64_t kept_offset = -1;
+    int64_t other_offset = -1;
+    {
+        auto kept_buf = std::make_unique<char[]>(value.size());
+        auto other_buf = std::make_unique<char[]>(other_value.size());
+        std::memcpy(kept_buf.get(), value.data(), value.size());
+        std::memcpy(other_buf.get(), other_value.data(), other_value.size());
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        batch.emplace(key,
+                      std::vector<Slice>{Slice{kept_buf.get(), value.size()}});
+        batch.emplace(other, std::vector<Slice>{
+                                 Slice{other_buf.get(), other_value.size()}});
+        auto result = storage_backend.BatchOffload(
+            batch, [&](const std::vector<std::string>& keys,
+                       std::vector<StorageObjectMetadata>& metas) {
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    if (keys[i] == key) kept_offset = metas[i].offset;
+                    if (keys[i] == other) other_offset = metas[i].offset;
+                }
+                return ErrorCode::OK;
+            });
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result.value(), 2);
+    }
+    EXPECT_EQ(kept_offset, changed_offset);
+    EXPECT_GE(other_offset, 0);
+    EXPECT_NE(other_offset, kept_offset);
+    auto other_loaded_buf = std::make_unique<char[]>(other_value.size());
+    std::unordered_map<std::string, Slice> other_loaded;
+    other_loaded.emplace(other,
+                         Slice{other_loaded_buf.get(), other_value.size()});
+    ASSERT_TRUE(storage_backend.BatchLoad(other_loaded));
+    EXPECT_EQ(std::string(other_loaded_buf.get(), other_value.size()),
+              other_value);
+}
+//-----------------------------------------------------------------------------
 TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_SizeMismatch) {
     FileStorageConfig config;
     config.storage_filepath = data_path;

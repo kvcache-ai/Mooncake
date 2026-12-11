@@ -1790,6 +1790,12 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         CompleteHandler complete_handler, EvictionHandler eviction_handler,
         const StreamWriter* writer);
 
+    // Record offset when key is already stored and its value bytes equal
+    // slices. Sequence number, CRC and file offset are not compared: a
+    // rewrite changes those even when the payload does not.
+    std::optional<uint64_t> ExistingValueMatches(
+        const std::shared_ptr<StorageFile>& data_file, const std::string& key,
+        const std::vector<Slice>& slices, uint32_t value_size);
     tl::expected<void, ErrorCode> ReadOffsetValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
         bool require_exact_size);
