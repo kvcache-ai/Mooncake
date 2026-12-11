@@ -63,6 +63,8 @@ weight_management_oplog_capability_confirmed: false
 enable_oplog_snapshot: false
 # Maximum objects per standby batch OpLog snapshot chunk
 snapshot_chunk_object_count: 1000000
+# Confirm all standbys support weight lineage OpLog entries
+weight_lineage_oplog_capability_confirmed: false
 # Batch standby base polling/retry delay in milliseconds
 oplog_poll_interval_ms: 1000
 # Maximum durable batch records fetched by one standby poll
