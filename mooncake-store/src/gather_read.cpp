@@ -130,7 +130,13 @@ GatherReadResult rejected(std::string error) {
 bool contains(uint64_t base, uint64_t size, uint64_t address, uint64_t bytes) {
     return address >= base && bytes <= size && address - base <= size - bytes;
 }
+using SessionOpenHook = void (*)();
+std::atomic<SessionOpenHook> session_open_hook{nullptr};
 }  // namespace
+
+void SetGatherSessionOpenHookForTest(void (*hook)()) {
+    session_open_hook.store(hook, std::memory_order_release);
+}
 
 class GatherReadService::Impl {
    public:
@@ -387,6 +393,8 @@ class GatherReadService::Impl {
         GatherReadResult result = rejected("session has no operation");
     };
     std::string open(const std::string& expected_owner) {
+        if (auto* hook = session_open_hook.load(std::memory_order_acquire))
+            hook();
         if (!expected_owner.empty() && expected_owner != owner_name_) return {};
         std::lock_guard lock(sessions_mutex_);
         if (sessions_.size() >= 4096) {
@@ -610,6 +618,13 @@ GatherReadOperation GatherReadClient::submitGatherRead(
             if (!result.drained()) {
                 impl->poisoned.store(true);
                 std::thread([state, impl] {
+                    // The data RPC already timed out, possibly while its
+                    // handler still holds the session lock. Recovery must
+                    // outlive that critical section. Reusing a sub-RTT data
+                    // timeout retries forever and never releases the
+                    // destination.
+                    const auto recovery_timeout = std::max(
+                        impl->timeout, std::chrono::milliseconds(1000));
                     LOG(ERROR) << "Gather control connection lost; fencing "
                                   "remote writes before return";
                     while (true) {
@@ -621,13 +636,14 @@ GatherReadOperation GatherReadClient::submitGatherRead(
                             auto fenced = async_simple::coro::syncAwait(
                                 recovery
                                     .call_for<&GatherReadService::Impl::fence>(
-                                        impl->timeout, state->request.session,
+                                        recovery_timeout,
+                                        state->request.session,
                                         state->request.sequence));
                             if (fenced && fenced->drained()) {
                                 async_simple::coro::syncAwait(
                                     recovery.call_for<
                                         &GatherReadService::Impl::close>(
-                                        impl->timeout, impl->session));
+                                        recovery_timeout, impl->session));
                                 impl->busy.store(false);
                                 state->promise.set_value(std::move(*fenced));
                                 return;
