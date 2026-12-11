@@ -485,6 +485,17 @@ int TransferMetadata::getNotifies(std::vector<NotifyDesc> &notifies) {
 
 void TransferMetadata::pushNotify(const NotifyDesc &notify) {
     RWSpinlock::WriteGuard guard(notify_lock_);
+    // The RDMA control-plane receive path feeds the same vector as
+    // receivePeerNotify, so it needs the same bound: a peer that floods notify
+    // frames, or an app that never drains getNotifies(), would otherwise grow
+    // RSS without limit (#4445). Evict the oldest undrained entry.
+    const size_t max_entries = getHandshakeMaxNotifyEntries();
+    if (notifys.size() >= max_entries) {
+        notifys.erase(notifys.begin());
+        LOG_EVERY_N(WARNING, 1000)
+            << "pending notify queue is full (" << max_entries
+            << " entries); evicting the oldest entry";
+    }
     notifys.push_back(notify);
 }
 
