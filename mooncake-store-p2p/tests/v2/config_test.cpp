@@ -485,7 +485,6 @@ TEST_F(V2ConfigTest,
     const auto path = std::filesystem::path(__FILE__)
                           .parent_path()
                           .parent_path()
-                          .parent_path()
                           .parent_path() /
                       "conf/datamanager_v2_full_example.json";
     std::ifstream input(path);
