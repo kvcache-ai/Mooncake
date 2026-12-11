@@ -80,6 +80,10 @@ class QueryResult {
 /**
  * @brief Client for interacting with the mooncake distributed object store
  */
+namespace test {
+struct ClientDfsStorageKeyTestPeer;
+}  // namespace test
+
 class Client {
    public:
     virtual ~Client();
@@ -1290,6 +1294,8 @@ class Client {
     // also carries a synchronous DFS replica. See
     // MOONCAKE_KVCS_SYNC_WRITE.
     bool kvcs_sync_write_ = false;
+
+    friend struct test::ClientDfsStorageKeyTestPeer;
     std::shared_ptr<SharedNvmeKvBackend> shared_kv_backend_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
