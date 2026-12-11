@@ -710,7 +710,7 @@ if(USE_ASCEND
 endif()
 if(USE_TENT)
   target_compile_definitions(mooncake_store_client_objects PRIVATE USE_TENT)
-  target_link_libraries(mooncake_store_client_objects PRIVATE tent)
+  target_link_libraries(mooncake_store_client_objects PRIVATE tent_interface)
 endif()
 
 # Reduced Store library linked by mooncake_master.
