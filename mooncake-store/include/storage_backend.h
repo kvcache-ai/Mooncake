@@ -331,9 +331,10 @@ struct FileStorageConfig {
     int64_t pinned_restore_arena_size = 0;
 
     // Limits for scanning and iteration operations
-    int64_t scanmeta_iterator_keys_limit =
-        20000;  // Max number of keys returned per Scan call, required by bucket
-                // backend only
+    // Bucket backend only: one scan call visits buckets that list at most this
+    // many keys in total (the first bucket of a call is always visited), and
+    // returns only the keys those buckets own.
+    int64_t scanmeta_iterator_keys_limit = 20000;
     // Global limits across all buckets
     int64_t total_keys_limit = 10'000'000;  // Maximum total number of keys
     int64_t total_size_limit =
@@ -1101,18 +1102,29 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     /**
      * @brief Iterate over the metadata of stored objects starting from a
-     * specified bucket.
+     * specified bucket. A bucket reports only the keys it owns (whose index
+     * entry points at it), never a duplicate it lists but does not serve.
      * @param bucket_id The ID of the bucket to start scanning from.
      * @param keys          Output vector to receive object keys
      * @param metadatas     Output vector to receive object metadata
-     * @param buckets       Output vector to receive corresponding destination
-     * bucket IDs
-     * @param limit         Maximum number of entries to return in this call
-     * @param pins          Optional output. When non-null, every returned
-     *                      bucket is pinned (see BucketScanPin) for the
+     * @param buckets       Output vector to receive the IDs of the buckets the
+     *                      returned keys come from; a visited bucket that owns
+     *                      none of the keys it lists is not included
+     * @param limit         Maximum number of keys the buckets visited in this
+     *                      call may list, owned or not, so that a call stays
+     *                      bounded however few of those keys it returns. The
+     *                      first bucket is always visited, even if it lists
+     *                      more, so that the scan advances; the call fails
+     *                      with KEYS_EXCEED_BUCKET_LIMIT if that bucket owns
+     *                      more.
+     * @param pins          Optional output. When non-null, every bucket added
+     *                      to @p buckets is pinned (see BucketScanPin) for the
      *                      caller. The caller must keep the pins alive until
      *                      the batch's metadata has been registered with the
      *                      master; dropping them re-enables eviction.
+     * @param skipped_not_owned Optional output. When non-null, the number of
+     *                      listed keys left out because the scanned bucket
+     *                      does not own them is added to it.
      * @return tl::expected<int64_t, ErrorCode>
      * - On success: the bucket ID where the next iteration should start  (or 0
      * if all data has been scanned).
@@ -1122,7 +1134,8 @@ class BucketStorageBackend : public StorageBackendInterface {
         int64_t bucket_id, std::vector<std::string>& keys,
         std::vector<StorageObjectMetadata>& metadatas,
         std::vector<int64_t>& buckets, int64_t limit,
-        std::vector<BucketScanPin>* pins = nullptr);
+        std::vector<BucketScanPin>* pins = nullptr,
+        int64_t* skipped_not_owned = nullptr);
 
     /**
      * @brief Retrieves the global metadata of the store.
@@ -1235,10 +1248,12 @@ class BucketStorageBackend : public StorageBackendInterface {
         std::vector<std::vector<std::string>>& buckets_keys,
         std::vector<std::string>* deferred_keys = nullptr);
 
+    // @p skipped_not_owned: see BucketScan.
     tl::expected<void, ErrorCode> HandleNext(
         const std::function<
             ErrorCode(const std::vector<std::string>& keys,
-                      std::vector<StorageObjectMetadata>& metadatas)>& handler);
+                      std::vector<StorageObjectMetadata>& metadatas)>& handler,
+        int64_t* skipped_not_owned = nullptr);
 
     tl::expected<bool, ErrorCode> HasNext();
 
@@ -1309,7 +1324,9 @@ class BucketStorageBackend : public StorageBackendInterface {
      *        @p required_size).
      * @param disk_hint Restrict selection to this disk (>= 0). Used by
      *        watermark eviction, which drives one disk at a time.
-     * @return PendingEviction with all keys and bucket metadata removed;
+     * @return PendingEviction with all keys and bucket metadata removed
+     *         (still readable through evicting_objects_ until the eviction
+     *         is committed or restored);
      *         NO_AVAILABLE_DISK if no disk can hold the incoming bucket;
      *         FILE_WRITE_FAIL if the quota is still exceeded afterwards.
      */
@@ -1336,6 +1353,10 @@ class BucketStorageBackend : public StorageBackendInterface {
     void RestorePreparedEvictionLocked(PendingEviction&& pending);
 
     void CommitPreparedEviction(const PendingEviction& pending);
+
+    // Drops what `pending` added to evicting_objects_.
+    // Must be called with mutex_ held (exclusive).
+    void DropEvictingLocked(const PendingEviction& pending);
 
     void ReleasePreparedWrite(const PendingEviction& pending);
 
@@ -1503,6 +1524,23 @@ class BucketStorageBackend : public StorageBackendInterface {
     // Reserved key sets stay global: key uniqueness is a property of the whole
     // backend, not of one disk.
     std::unordered_set<std::string> GUARDED_BY(mutex_) pending_eviction_keys_;
+    // Keys of an eviction whose master notification has not returned yet,
+    // with the bucket each one is read from. PrepareEviction takes them out
+    // of object_bucket_map_ and their buckets out of buckets_ before the
+    // eviction handler tells the master, which keeps directing readers to
+    // these LOCAL_DISK replicas until it answers. ReadBucketValues falls back
+    // to this map so such a reader is served instead of failing with
+    // INVALID_KEY. Nothing else reads it: duplicate checks, IsExist, ScanMeta
+    // and accounting see the key as gone. Restoring or committing the
+    // eviction drops the entries; a reader that got in before then holds a
+    // BucketReadGuard, which FinalizeEviction waits for before deleting the
+    // files.
+    struct EvictingObject {
+        StorageObjectMetadata metadata;
+        std::shared_ptr<BucketMetadata> bucket;
+    };
+    std::unordered_map<std::string, EvictingObject> GUARDED_BY(mutex_)
+        evicting_objects_;
     std::unordered_set<std::string> GUARDED_BY(mutex_) pending_write_keys_;
     std::map<int64_t, std::shared_ptr<BucketMetadata>> GUARDED_BY(
         mutex_) buckets_;

@@ -31,7 +31,6 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "aborted_piece_write_fence.h"
-#include "allocation_strategy.h"
 #include "background_worker.h"
 #include "client_liveness.h"
 #include "client_offboarding.h"
@@ -44,7 +43,9 @@
 #include "lease.h"
 #include "master_metric_manager.h"
 #include "mutex.h"
-#include "segment.h"
+#include "segment/pool.h"
+#include "segment/pool_read_access.h"
+#include "segment/pool_write_access.h"
 #include "local_ssd/manager.h"
 #include "tenant/quota_policy.h"
 #include "types.h"
@@ -81,7 +82,6 @@ class Evictor;
 }  // namespace eviction
 
 // Forward declarations
-class AllocationStrategy;
 class HaKvBackend;
 class HttpMetadataServer;
 class OpLogBatchStorage;
@@ -102,15 +102,18 @@ class PrefetchTaskMasterTest;
  * 3. master_state_mutex_
  * 4. one key of a namespace (see metadata::Namespace)
  * 5. the tenant quota policy's recompute lock
- * 6. the quota table's shard locks or segment_mutex_
+ * 6. the quota table's shard locks or SegmentPool::pool_mutex_
  * 7. soft_pin_deadline_index_ mutex
  *
  * Strict tenant admission and policy mutation paths that need both the
  * quota policy lock and master_state_mutex_ must acquire the policy lock
  * first, then master_state_mutex_.
  * The recompute lock serializes the capacity snapshot and the corresponding
- * quota-table update. The segment mutex is released before entering the
+ * quota-table update. SegmentPool::pool_mutex_ is released before entering the
  * quota table, so these two locks are never nested.
+ * Under SSD_FREE_RATIO_FIRST placement, SsdFreeRatioRanker::Score may read
+ * LocalSsdManager while holding SegmentPool::pool_mutex_ (shared);
+ * LocalSsdManager never acquires SegmentPool::pool_mutex_.
  */
 
 class MasterService {
@@ -845,7 +848,7 @@ class MasterService {
 
     /**
      * @brief Stage a PROCESSING MEMORY replica for an existing key. Allocates
-     * DRAM via the existing AllocationStrategy, optionally biased toward the
+     * DRAM via SegmentPool, optionally biased toward the
      * caller's local memory segment via preferred_segments. The new replica is
      * invisible to readers until NotifyPromotionSuccess flips it to COMPLETE.
      *
@@ -1767,7 +1770,16 @@ class MasterService {
     struct GracefulUnmountDeadlineRecord {
         UUID segment_id;
         UUID client_id;
+        uint64_t generation{0};
     };
+
+    auto UnmountSegmentImpl(
+        const UUID& segment_id, const UUID& client_id,
+        std::optional<uint64_t> expected_graceful_generation)
+        -> tl::expected<void, ErrorCode>;
+    auto CompleteGracefulUnmount(const UUID& segment_id, const UUID& client_id,
+                                 uint64_t generation)
+        -> tl::expected<void, ErrorCode>;
 
     DeadlineScheduler<GracefulUnmountDeadlineRecord>
         graceful_unmount_scheduler_;
@@ -2306,19 +2318,28 @@ class MasterService {
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
-    SegmentManager segment_manager_;
+    SegmentPool segment_pool_;
     LocalSsdManager local_ssd_manager_;
     // Protected by master_state_mutex_; never restored across incarnations.
     std::unordered_map<UUID, std::string, boost::hash<UUID>>
         cold_write_endpoints_;
-    NoFSegmentManager nof_segment_manager_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
-    std::shared_ptr<AllocationStrategy> allocation_strategy_;
     // Non-empty when the master's immutable runtime mode (OpLog, disk replica,
     // or CXL) does not support BatchPiecePutStart.
     std::optional<std::string> piece_put_unsupported_reason_;
     AbortedPieceWriteFence aborted_piece_writes_;
+
+    tl::expected<std::vector<Replica>, ErrorCode> AllocateMemoryReplicas(
+        const ReplicaAllocationRequest& request,
+        PlacementDiagnostics* diagnostics = nullptr) const;
+    tl::expected<Replica, ErrorCode> AllocateInMemorySegment(
+        std::string_view segment_name, size_t size,
+        std::span<const std::string> preferred_hca_names = {}) const;
+#ifdef USE_NOF
+    tl::expected<std::vector<Replica>, ErrorCode> AllocateNoFReplicas(
+        const ReplicaAllocationRequest& request) const;
+#endif
 
     mutable std::shared_mutex master_state_mutex_;
 
@@ -2459,7 +2480,7 @@ class MasterService {
     static bool IsDrainJobTerminal(JobStatus status);
     static bool DrainJobStopRequested(const DrainJob& job);
     tl::expected<void, ErrorCode> ValidateDrainRequestLocked(
-        ScopedSegmentAccess& segment_access,
+        const SegmentPool::WriteAccess& segment_access,
         const CreateDrainJobRequest& request);
     tl::expected<UUID, ErrorCode> CreateMoveTaskInternal(
         const std::string& key, const TenantId& tenant_id,

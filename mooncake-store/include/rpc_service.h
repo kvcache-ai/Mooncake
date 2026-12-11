@@ -15,7 +15,9 @@
 #include "rpc_types.h"
 #include "master_config.h"
 #include "kv_event/kv_event_publisher.h"
-#include "segment.h"
+#include "segment/mounted_region.h"
+#include "segment/status.h"
+#include "segment/usage.h"
 
 namespace mooncake {
 

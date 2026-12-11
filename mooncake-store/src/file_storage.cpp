@@ -196,6 +196,16 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                          std::shared_ptr<Client> client,
                          const std::string& local_rpc_addr,
                          SsdMetric* ssd_metric)
+#ifdef USE_URING
+    : FileStorage(config, std::move(client), local_rpc_addr, ssd_metric,
+                  UringFile::is_supported) {
+}
+
+FileStorage::FileStorage(const FileStorageConfig& config,
+                         std::shared_ptr<Client> client,
+                         const std::string& local_rpc_addr,
+                         SsdMetric* ssd_metric, bool (*uring_supported)())
+#endif
     : config_(config),
       client_(client),
       ssd_metric_(ssd_metric),
@@ -207,8 +217,16 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         throw std::invalid_argument("Invalid FileStorage configuration");
     }
 
+#ifdef USE_URING
+    if (config_.use_uring && !uring_supported()) {
+        LOG(ERROR) << "MOONCAKE_OFFLOAD_USE_URING is set but io_uring is "
+                      "unavailable; using POSIX file I/O";
+        config_.use_uring = false;
+    }
+#endif
+
     if (config.pinned_restore_arena_size > 0) {
-        if (config.use_uring) {
+        if (config_.use_uring) {
             LOG(WARNING) << "Pinned SSD restore is disabled with io_uring";
         } else if (!client ||
                    !client->CanUseLocalMemcpy(client->GetSegmentEndpoint())) {
@@ -262,7 +280,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     // mechanism. This must happen before any I/O threads start so that they
     // can lazily pick up the registration on their first I/O call.
 #ifdef USE_URING
-    if (config.use_uring) {
+    if (config_.use_uring) {
         auto aligned_allocator =
             std::static_pointer_cast<AlignedClientBufferAllocator>(
                 client_buffer_allocator_);
