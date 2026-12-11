@@ -4925,6 +4925,45 @@ TEST_F(MasterServiceTest, DrainJobMovesObjectsReadSinceWrittenFirst) {
     EXPECT_EQ(moved, expected);
 }
 
+TEST_F(MasterServiceTest, DrainPrefersReadObjectOverSlowUnreadWrite) {
+    constexpr uint64_t kLeaseTtlMs = 100;
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(kLeaseTtlMs)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    const auto source = PrepareSimpleSegment(service, "segment_0", 0x300000000);
+    PrepareSimpleSegment(service, "segment_1", 0x400000000);
+
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    replicate.preferred_segment = "segment_0";
+    const std::string slow_unread = "slow_unread_key";
+    const auto write_started = std::chrono::system_clock::now();
+    ASSERT_TRUE(service.PutStart(source.client_id, slow_unread,
+                                 TenantId::Default(), 1024, replicate));
+    const auto read =
+        PutObjectOnSegment(service, source.client_id, "segment_0");
+    ASSERT_TRUE(service.GetReplicaList(read, TenantId::Default()));
+    // The slow write ends past its own read TTL and the other read's lease.
+    WaitUntil([&] {
+        return std::chrono::system_clock::now() >=
+               write_started + std::chrono::milliseconds(2 * kLeaseTtlMs);
+    });
+    ASSERT_TRUE(service.PutEnd(source.client_id, slow_unread,
+                               TenantId::Default(), ReplicaType::MEMORY));
+
+    CreateDrainJobRequest request;
+    request.segments = {"segment_0"};
+    request.target_segments = {"segment_1"};
+    request.max_concurrency = 1;
+    ASSERT_TRUE(service.CreateDrainJob(request));
+    std::vector<std::string> moved;
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    ASSERT_TRUE(ExecutePendingMoveTasks(service, source.client_id, &moved));
+    EXPECT_EQ(moved, std::vector<std::string>{read});
+}
+
 TEST_F(MasterServiceTest, DrainRetargetsReadObjectFirstAndDelaysFailedMove) {
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(1000).build();

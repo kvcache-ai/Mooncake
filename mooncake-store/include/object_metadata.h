@@ -15,6 +15,7 @@
 // the envelope can read either without them tearing.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -182,6 +183,10 @@ struct ObjectMetadata {
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
+    // Whether a client got this write, checked it with ExistKey, prefetched
+    // it or put it again; drains move such objects first. Atomic because
+    // readers set it holding only the shared key lock.
+    mutable std::atomic<bool> read_since_written{false};
     // Authoritative lease: ungrouped objects own one; grouped objects share
     // the group's. Never null after construction.
     mutable std::shared_ptr<Lease> lease_ GUARDED_BY(lock) =
@@ -407,6 +412,12 @@ struct ObjectMetadata {
     void ExtendReadLeaseTo(std::chrono::system_clock::time_point deadline) const
         NO_THREAD_SAFETY_ANALYSIS {
         lease_->ExtendTo(deadline);
+    }
+
+    void MarkRead() const {
+        if (!read_since_written.load(std::memory_order_relaxed)) {
+            read_since_written.store(true, std::memory_order_relaxed);
+        }
     }
 
     // Whether the authoritative lease is expired.

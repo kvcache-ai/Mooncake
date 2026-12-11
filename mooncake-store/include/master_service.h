@@ -2318,10 +2318,8 @@ class MasterService {
     // Task manager
     ClientTaskManager task_manager_;
 
-    // Drains move objects read since they were written first, most recently
-    // read first, then the rest, most recently written first. PutEnd grants
-    // a zero lease and a read or lookup extends it to now + TTL, so a deadline
-    // at or past put_start_time + TTL means the object was used after the put.
+    // Drains move objects read since they were written first, latest lease
+    // deadline first, then the rest, most recently written first.
     struct DrainPriority {
         bool read_since_written{false};
         std::chrono::system_clock::time_point last_use{};

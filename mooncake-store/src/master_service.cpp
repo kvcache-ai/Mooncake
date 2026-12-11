@@ -3369,6 +3369,7 @@ bool MasterService::ReadExistence(
         // Protect the live object for a follow-up read. The boolean response
         // carries no descriptor or client-side deadline.
         metadata.ExtendReadLeaseTo(*lease_deadline);
+        metadata.MarkRead();
     }
     return true;
 }
@@ -5067,6 +5068,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
             results.emplace(key, std::move(replica_list));
             metadata.GrantReadLease(
                 std::chrono::milliseconds(default_kv_lease_ttl_));
+            metadata.MarkRead();
         }
     }
 
@@ -5136,6 +5138,7 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
     MasterMetricManager::instance().inc_valid_get_nums();
     // Grant the lease while the key still protects the advertised replicas.
     metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
+    metadata.MarkRead();
 
     // Promotion-on-hit eligibility: only when no MEMORY replica is
     // present but at least one LOCAL_DISK replica is. Decided here while
@@ -5883,6 +5886,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 if (HasReadableReplica(metadata)) {
                     metadata.GrantReadLease(
                         std::chrono::milliseconds(default_kv_lease_ttl_));
+                    metadata.MarkRead();
                 }
                 if (*member_tier == WeightResidencyState::COLD &&
                     !HasReadableReplica(metadata))
@@ -6930,6 +6934,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
                     metadata.client_id = client_id;
                     metadata.put_start_time = now;
+                    metadata.read_since_written.store(
+                        false, std::memory_order_relaxed);
                     if (metadata.data_type == ObjectDataType::KVCACHE ||
                         allocation_config.data_type ==
                             ObjectDataType::KVCACHE) {
@@ -10324,6 +10330,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
         // DRAM replica survives until the follow-up get() arrives.
         metadata.GrantReadLease(
             std::chrono::milliseconds(default_kv_lease_ttl_));
+        metadata.MarkRead();
     }
     return {};
 }
@@ -12315,10 +12322,8 @@ void MasterService::RequeueDrainCandidate(DrainPlan& plan,
 
 MasterService::DrainPriority MasterService::GetDrainPriority(
     const ObjectMetadata& metadata) const {
-    const auto deadline = metadata.EvictionDeadline();
-    if (deadline >= metadata.put_start_time +
-                        std::chrono::milliseconds(default_kv_lease_ttl_)) {
-        return {true, deadline};
+    if (metadata.read_since_written.load(std::memory_order_relaxed)) {
+        return {true, metadata.EvictionDeadline()};
     }
     return {false, metadata.put_start_time};
 }
