@@ -1749,20 +1749,31 @@ fn verify_rdma_bandwidth_isolation(
 }
 
 fn detect_rdma_mode() -> RdmaMode {
-    let requested = env::var("MC_STORE_RS_ENABLE_RDMA")
-        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false);
+    // The variable has three states: an explicit opt-in, an explicit opt-out,
+    // and unset. Values other than the opt-in spellings used to be silently
+    // treated as "not requested", which made it impossible to disable RDMA on
+    // an RDMA-capable host — setting the variable to 0/false/no still ended up
+    // auto-enabling RDMA. Honor the opt-out spellings explicitly.
+    let setting = env::var("MC_STORE_RS_ENABLE_RDMA").ok();
+    let request_on = setting
+        .as_deref()
+        .is_some_and(|value| matches!(value, "1" | "true" | "TRUE" | "yes" | "YES"));
+    let request_off = setting
+        .as_deref()
+        .is_some_and(|value| matches!(value, "0" | "false" | "FALSE" | "no" | "NO"));
     let supported = rdma_supported();
-    let (enabled, reason) = if supported {
+    let (enabled, reason) = if request_off {
+        (false, "explicitly disabled via MC_STORE_RS_ENABLE_RDMA")
+    } else if supported {
         (
             true,
-            if requested {
+            if request_on {
                 "explicitly requested and supported"
             } else {
                 "auto-enabled on RDMA-capable host"
             },
         )
-    } else if requested {
+    } else if request_on {
         (
             false,
             "requested but ibv_devinfo is unavailable or reports no RDMA support",
@@ -1774,7 +1785,7 @@ fn detect_rdma_mode() -> RdmaMode {
         )
     };
     RdmaMode {
-        requested,
+        requested: request_on,
         supported,
         enabled,
         reason,
