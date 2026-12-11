@@ -159,9 +159,4 @@ void mock_tpu_pjrt_reset(void) {
     g_device_count = 4;
 }
 
-void mock_tpu_pjrt_set_device_count(int count) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_device_count = count;
-}
-
 }  // extern "C"

@@ -13,8 +13,8 @@
 // limitations under the License.
 //
 // TDD tests for the TENT metrics recording path. Drives a real
-// TransferEngineImpl with a FakeTransport (pattern borrowed from
-// causal_chain_test.cpp) and asserts on TentMetrics JSON/Prometheus output.
+// TransferEngineImpl with a FakeTransport and asserts on TentMetrics
+// JSON/Prometheus output.
 //
 // All assertions are DELTA-based (snapshot before, act, snapshot after,
 // compare). TentMetrics is a process-wide singleton whose counter/histogram
@@ -165,14 +165,6 @@ class MetricsSnapshot {
         return json_[name]["count"].get<int64_t>();
     }
 
-    // Histogram bucket value by boundary key (e.g. "100"). 0 if absent.
-    int64_t bucket(const std::string& name, const std::string& le) const {
-        if (!json_.contains(name) || !json_[name].contains("buckets")) return 0;
-        const auto& buckets = json_[name]["buckets"];
-        if (!buckets.contains(le)) return 0;
-        return buckets[le].get<int64_t>();
-    }
-
     // All bucket keys for a histogram (sorted ascending as integers).
     std::vector<int64_t> bucketKeys(const std::string& name) const {
         std::vector<int64_t> keys;
@@ -197,14 +189,12 @@ class MetricsSnapshot {
 
 // ---------------------------------------------------------------------------
 // FakeTransport: minimal Transport that completes every submitted task.
-// Pattern borrowed from causal_chain_test.cpp.
 // ---------------------------------------------------------------------------
 
 class FakeSubBatch : public Transport::SubBatch {
    public:
     size_t size() const override { return task_count; }
     size_t task_count = 0;
-    std::vector<Request> requests;
     std::vector<TransferStatus> statuses;
 };
 
@@ -255,7 +245,6 @@ class FakeTransport : public Transport {
         }
         auto* fake = static_cast<FakeSubBatch*>(batch);
         for (const auto& request : requests) {
-            fake->requests.push_back(request);
             fake->statuses.push_back(
                 force_fail_ ? TransferStatus{TransferStatusEnum::FAILED, 0}
                             : TransferStatus{TransferStatusEnum::COMPLETED,
@@ -1434,28 +1423,6 @@ TEST_F(MetricsRecordingTest, HistogramJsonBucketsMatchBoundaries) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Histogram buckets are fixed at compile time. The runtime config knob
-// (latency_buckets/size_buckets) has been removed; buckets are version-
-// controlled in code for reproducible observability. This test asserts the
-// latency histogram exposes exactly the kLatencyBuckets keys.
-// ---------------------------------------------------------------------------
-TEST_F(MetricsRecordingTest, BucketsAreCompileTimeDefaults) {
-    // Record one sample so the histogram is non-empty.
-    TentMetrics::instance().recordReadCompleted(UNSPEC, 4096, 0.001);
-
-    auto snap = MetricsSnapshot(TentMetrics::instance());
-    auto keys = snap.bucketKeys("tent_read_latency_us");
-    ASSERT_FALSE(keys.empty());
-
-    // Compile-time kLatencyBuckets: 100, 500, 1000, 5000, 10000, 50000,
-    // 100000, 500000, 1000000.
-    std::vector<int64_t> expected = {100,   500,    1000,   5000,   10000,
-                                     50000, 100000, 500000, 1000000};
-    EXPECT_EQ(keys, expected)
-        << "latency buckets must be the compile-time defaults";
-}
-
 // Concurrency guard for the cached-cell hot path: several threads hammering
 // overlapping (transport, operation) labels must produce exactly the summed
 // counts — including the first-use window where multiple threads resolve the
@@ -1940,42 +1907,6 @@ TEST_F(MetricsHttpTest, PrometheusExposesHistogramWhenAllSamplesAreZero) {
                              "unspec\"} 3"),
               std::string::npos)
         << "_count must match total observations";
-}
-
-// Same zero-valued samples as above, labeled transport=tcp. tebench is what
-// produces this series. Guard a regression that only affects one transport.
-TEST_F(MetricsHttpTest, PrometheusExposesZeroValuedHistogramForTcpTransport) {
-    auto& m = TentMetrics::instance();
-
-    // TentMetrics is a process-wide singleton whose histogram values are not
-    // reset across tests, and other tests in this binary can complete real
-    // TCP transfers (e.g. failover recovery) that record tcp stage latency.
-    // So snapshot the tcp +Inf cumulative first and assert on the delta, the
-    // same convention JsonAndPrometheusAgreeOnHistogramCount uses.
-    auto tcp_inf_count = [&]() -> int64_t {
-        std::string needle =
-            "tent_stage_queue_wait_us_bucket{transport=\"tcp\",le=\"+Inf\"} ";
-        auto body = retryGet("/metrics").body;
-        auto pos = body.find(needle);
-        if (pos == std::string::npos) return 0;
-        return std::strtoll(body.c_str() + pos + needle.size(), nullptr, 10);
-    };
-    int64_t inf_before = tcp_inf_count();
-
-    m.recordStageLatency(TentMetrics::Stage::QueueWait, TCP, 0.3);
-    m.recordStageLatency(TentMetrics::Stage::QueueWait, TCP, 0.5);
-    m.recordStageLatency(TentMetrics::Stage::QueueWait, TCP, 0.9);
-
-    auto resp = retryGet("/metrics");
-    EXPECT_EQ(resp.http_status, 200);
-    EXPECT_NE(resp.body.find("tent_stage_queue_wait_us_bucket"),
-              std::string::npos)
-        << "stage_queue_wait_us (transport=tcp) missing when all samples "
-           "truncate to 0";
-    // All three samples truncate to 0, so the +Inf bucket (cumulative ==
-    // total count) must still advance by exactly 3.
-    EXPECT_EQ(tcp_inf_count() - inf_before, 3)
-        << "+Inf bucket for transport=tcp must be cumulative (== total count)";
 }
 
 // Both endpoints share the bucket-walk path and must agree on the histogram

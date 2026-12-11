@@ -15,7 +15,6 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
-#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -192,11 +191,6 @@ class TestHttpMetadataServer {
    private:
     void initServer() {
         using namespace coro_http;
-
-        server_->set_http_handler<GET>(
-            "/health", [](coro_http_request&, coro_http_response& resp) {
-                resp.set_status_and_content(status_type::ok, "OK");
-            });
 
         server_->set_http_handler<GET>(
             "/metadata",

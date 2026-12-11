@@ -169,7 +169,6 @@ class FailOnceAdapter final : public UrmaAdapter {
         return Status::OK();
     }
     Status deleteJfc(JfcPtr& jfc) override {
-        ++delete_jfc_calls;
         if (delete_jfc_failures > 0) {
             --delete_jfc_failures;
             return Status::InternalError("injected delete JFC failure");
@@ -196,7 +195,6 @@ class FailOnceAdapter final : public UrmaAdapter {
         return Status::OK();
     }
     Status unregisterLocalSegment(LocalSegmentPtr& segment) override {
-        ++unregister_calls;
         if (unregister_failures > 0) {
             --unregister_failures;
             return Status::InternalError("injected unregister failure");
@@ -226,7 +224,6 @@ class FailOnceAdapter final : public UrmaAdapter {
         return Status::OK();
     }
     Status unimportRemoteSegment(RemoteSegmentPtr& segment) override {
-        ++unimport_calls;
         if (unimport_failures > 0) {
             --unimport_failures;
             return Status::InternalError("injected unimport failure");
@@ -287,10 +284,7 @@ class FailOnceAdapter final : public UrmaAdapter {
     bool partial_register_on_failure{false};
     bool partial_import_on_failure{false};
     int close_context_calls{0};
-    int delete_jfc_calls{0};
     int register_calls{0};
-    int unregister_calls{0};
-    int unimport_calls{0};
     int delete_jetty_calls{0};
     int live_contexts{0};
     int live_jfcs{0};

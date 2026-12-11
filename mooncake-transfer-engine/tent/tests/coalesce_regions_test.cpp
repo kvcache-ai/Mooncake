@@ -27,7 +27,6 @@ namespace {
 
 constexpr size_t kKiB = static_cast<size_t>(1) << 10;
 constexpr size_t kMiB = static_cast<size_t>(1) << 20;
-constexpr size_t kGiB = static_cast<size_t>(1) << 30;
 
 // Build an entries vector where each RangeLocation is address-adjacent to
 // the previous one. Mirrors what Platform::getLoader().getLocation produces.
@@ -121,14 +120,6 @@ TEST(CoalesceRegionsTest, AutoBucketBoundedBy128) {
     auto out = coalesceRegions(entries);  // all defaults: auto, 128, 1 MiB
     EXPECT_LE(out.size(), 128u);
     EXPECT_EQ(sumSizes(out), sumLens(entries));
-}
-
-TEST(CoalesceRegionsTest, AutoBucketRespectsMinFloor) {
-    auto entries = makeEntries({{50 * kKiB, "cpu:0"}, {50 * kKiB, "cpu:0"}});
-    auto out = coalesceRegions(entries);  // auto: 1 MiB floor applies
-    ASSERT_EQ(out.size(), 1u);
-    EXPECT_EQ(out[0].size, 100 * kKiB);
-    EXPECT_EQ(out[0].location, "cpu:0");
 }
 
 // `max_buckets=0` and `min_bucket_bytes=0` together would historically

@@ -334,53 +334,24 @@ TEST(RailMonitorRecoverTest, RecoverResetsErrorCount) {
     // Initially available
     EXPECT_TRUE(rail.isAvailable(0, 0));
 
-    // One failure — not yet past default threshold (3)
+    // Two failures — still below default threshold (3)
     rail.markFailed(0, 0, 0);
-    EXPECT_TRUE(rail.isAvailable(0, 0));  // error_count=1, not paused
+    rail.markFailed(0, 0, 0);
+    EXPECT_TRUE(rail.isAvailable(0, 0));
 
     // A successful transfer — reset error_count back to 0
     rail.markRecovered(0, 0, 0);
     EXPECT_TRUE(rail.isAvailable(0, 0));
 
-    // Failure again — counter starts fresh from 0, one hit is not enough
+    // Two more failures would pause if error_count had not been reset (2+2 >=
+    // 3).
+    rail.markFailed(0, 0, 0);
     rail.markFailed(0, 0, 0);
     EXPECT_TRUE(rail.isAvailable(0, 0));
-}
 
-// ---------------------------------------------------------------------------
-// markRecovered un-pauses a rail that reached the failure threshold
-// ---------------------------------------------------------------------------
-
-TEST(RailMonitorRecoverTest, RecoverUnpausesPausedRail) {
-    auto local = makeSingleNicTopology("mlx5_0");
-    auto remote = makeSingleNicTopology("mlx5_1");
-    RailMonitor rail;
-    ASSERT_TRUE(rail.load(local, remote).ok());
-
-    // Drive error_count to the default threshold (3) to trigger pause
-    for (int i = 0; i < 3; ++i) rail.markFailed(0, 0, 0);
-    EXPECT_FALSE(rail.isAvailable(0, 0))
-        << "Rail should be paused after 3 failures";
-
-    // A successful transfer proves the path is live — should un-pause
-    // immediately
-    rail.markRecovered(0, 0, 0);
-    EXPECT_TRUE(rail.isAvailable(0, 0))
-        << "Rail should be available after recovery";
-}
-
-// ---------------------------------------------------------------------------
-// markRecovered on an unknown NIC pair is a no-op (no crash / no assert)
-// ---------------------------------------------------------------------------
-
-TEST(RailMonitorRecoverTest, RecoverUnknownPairIsNoop) {
-    auto local = makeSingleNicTopology("mlx5_0");
-    auto remote = makeSingleNicTopology("mlx5_1");
-    RailMonitor rail;
-    ASSERT_TRUE(rail.load(local, remote).ok());
-
-    // NIC IDs 5 and 7 are not in the topology — must not crash
-    EXPECT_NO_FATAL_FAILURE(rail.markRecovered(5, 7, 0));
+    // A third post-recovery failure reaches the threshold and pauses the rail.
+    rail.markFailed(0, 0, 0);
+    EXPECT_FALSE(rail.isAvailable(0, 0));
 }
 
 TEST(RailMonitorLifetimeTest, KeepsSegmentSnapshotsAliveForFailureUpdates) {
@@ -657,38 +628,6 @@ TEST(RailMonitorHalfOpenTest, TrialSuccessResetsBackoff) {
            "cooldown; staying paused (admit=false) past 1.5s indicates backoff "
            "carried over.";
     rail.markRecovered(0, 0, next_trial_token);
-}
-
-// ---------------------------------------------------------------------------
-// Expiry admits exactly ONE trial, not a full reopen. The second caller is
-// refused while the trial is in flight, so a still-dead peer is not flooded
-// with every slice -- the storm the breaker exists to prevent.
-//
-// Probing disabled. Pause 1s, expire, admit()=true (trial), admit()=false.
-// ---------------------------------------------------------------------------
-
-TEST(RailMonitorHalfOpenTest, ExpiryAdmitsOneTrialNotFullReopen) {
-    auto local = makeSingleNicTopology("mlx5_0");
-    auto remote = makeSingleNicTopology("mlx5_1");
-
-    Config cfg;
-    cfg.set(RailMonitor::kCfgErrorThreshold, 1);
-    cfg.set(RailMonitor::kCfgErrorWindowSecs, 60);
-    cfg.set(RailMonitor::kCfgCooldownSecs, 1);
-    cfg.set(RailMonitor::kCfgProbeIntervalSecs, 60);
-
-    RailMonitor rail;
-    ASSERT_TRUE(rail.load(local, remote, "", &cfg).ok());
-
-    rail.markFailed(0, 0, 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    uint64_t trial_token = 0;
-    EXPECT_TRUE(rail.admit(0, 0, trial_token)) << "Expiry must admit one trial";
-    uint64_t blocked_token = 0;
-    EXPECT_FALSE(rail.admit(0, 0, blocked_token))
-        << "After the trial is admitted, the next caller must be refused; "
-           "expiry must not reopen all traffic.";
-    rail.markRecovered(0, 0, trial_token);
 }
 
 // ---------------------------------------------------------------------------

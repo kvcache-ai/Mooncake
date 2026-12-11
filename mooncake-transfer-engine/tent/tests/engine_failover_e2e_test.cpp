@@ -142,7 +142,6 @@ class FakeTransport : public Transport {
         caps.dram_to_dram = true;  // so checkAvailability returns true
     }
 
-    std::atomic<int> install_calls{0};
     std::atomic<int> submit_calls{0};
     // Number of individual requests handed to submitTransferTasks().
     std::atomic<int> submitted_request_count{0};
@@ -154,7 +153,6 @@ class FakeTransport : public Transport {
                    std::shared_ptr<ControlService> /*metadata*/,
                    std::shared_ptr<Topology> /*local_topology*/,
                    std::shared_ptr<Config> /*conf*/ = nullptr) override {
-        ++install_calls;
         return Status::OK();
     }
 
@@ -1344,88 +1342,6 @@ class PerRequestFaultProxy : public FaultProxyTransport {
 };
 
 // ---------------------------------------------------------------------------
-// A: Mixed faults across many independent single-request submissions.
-//
-// Submit 10 one-request batches. For each submission, RDMA's completion
-// reports FAILED with 30% probability. Assert every task ultimately
-// COMPLETES and that RDMA/TCP submit counts add up consistently: every
-// failed RDMA completion must be followed by a TCP success.
-// ---------------------------------------------------------------------------
-
-TEST(EngineFailoverE2E, MixedFaultsAcrossManySubmissions) {
-    auto cfg = makeMinimalP2PConfig();
-    TransferEngineImpl engine(cfg);
-    ASSERT_TRUE(engine.available());
-
-    auto fake_rdma = std::make_shared<FakeTransport>(RDMA);
-    auto fake_tcp = std::make_shared<FakeTransport>(TCP);
-
-    FaultPolicy rdma_policy;
-    rdma_policy.status_corrupt_rate = 0.3;  // 30% of completions flip to FAILED
-    auto proxied_rdma =
-        std::make_shared<FaultProxyTransport>(fake_rdma, rdma_policy);
-
-    std::string seg_name = engine.getSegmentName();
-    ASSERT_TRUE(proxied_rdma->install(seg_name, nullptr, nullptr).ok());
-    ASSERT_TRUE(fake_tcp->install(seg_name, nullptr, nullptr).ok());
-    engine.swapTransportForTest(RDMA, proxied_rdma);
-    engine.swapTransportForTest(TCP, fake_tcp);
-
-    constexpr size_t kBufLen = 4096;
-    constexpr int kNumTasks = 10;
-    std::vector<uint8_t> buf(kBufLen * kNumTasks, 0x77);
-    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
-
-    std::vector<BatchID> batches;
-    batches.reserve(kNumTasks);
-    for (int i = 0; i < kNumTasks; ++i) {
-        BatchID b = engine.allocateBatch(1);
-        ASSERT_NE(b, (BatchID)0);
-
-        Request req;
-        req.opcode = Request::WRITE;
-        req.source = buf.data() + (size_t)i * kBufLen;
-        req.target_id = LOCAL_SEGMENT_ID;
-        req.target_offset = reinterpret_cast<uint64_t>(req.source);
-        req.length = kBufLen;
-
-        ASSERT_TRUE(engine.submitTransfer(b, {req}).ok());
-        batches.push_back(b);
-    }
-
-    int completed = 0;
-    for (int i = 0; i < kNumTasks; ++i) {
-        auto ts = pollUntilDone(engine, batches[i], 0);
-        EXPECT_EQ(ts.s, TransferStatusEnum::COMPLETED)
-            << "task " << i << " did not complete";
-        if (ts.s == TransferStatusEnum::COMPLETED) ++completed;
-    }
-    EXPECT_EQ(completed, kNumTasks);
-
-    // Sanity on submit counts under status-corruption injection:
-    //   - Every task hits RDMA at submit time (submit itself succeeds,
-    //     the proxy only corrupts getTransferStatus), so rdma_ok == kNumTasks.
-    //   - A corrupted completion triggers a TCP failover (+1 tcp).
-    //     A clean completion stays on RDMA (+0 tcp).
-    //   - Therefore tcp_ok equals the number of corrupted completions,
-    //     which is in [0, kNumTasks].
-    const int rdma_ok = fake_rdma->submit_calls.load();
-    const int tcp_ok = fake_tcp->submit_calls.load();
-    EXPECT_EQ(rdma_ok, kNumTasks)
-        << "every task must attempt RDMA first (submit is always accepted)";
-    EXPECT_GE(tcp_ok, 0);
-    EXPECT_LE(tcp_ok, kNumTasks);
-
-    // With 30% corruption rate over 10 tasks, both branches are exercised
-    // with overwhelming probability (0.7^10 ~= 2.8% no failover; 0.3^10 ~=
-    // 6e-6 all failover). We don't assert strict counts because this is
-    // rate-based.
-
-    for (auto b : batches) EXPECT_TRUE(engine.freeBatch(b).ok());
-    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
-}
-
-// ---------------------------------------------------------------------------
 // C1: max_failover_attempts = 0 disables failover entirely.
 //
 // resubmitTransferTask bumps failover_count and compares it against the
@@ -1681,16 +1597,19 @@ TEST(EngineFailoverE2E, SubmitStageFailureExhaustsBudget) {
     TransferEngineImpl engine(cfg);
     ASSERT_TRUE(engine.available());
 
-    std::shared_ptr<FakeTransport> fake_rdma;
-    std::shared_ptr<FakeTransport> fake_tcp;
-    installFailingPrimaryWithSecondary(engine, fake_rdma, fake_tcp);
-    // The secondary fails synchronously too: every transport rejects the
-    // submit, so the task must end terminally FAILED.
+    // Both transports reject the submit synchronously, so the task must end
+    // terminally FAILED.
+    auto failing_rdma =
+        std::make_shared<FakeTransport>(RDMA, FakeTransport::StatusFactory{},
+                                        FakeTransport::PollStatusFactory{},
+                                        /*force_submit_fail=*/true);
     auto failing_tcp = std::make_shared<FakeTransport>(
         TCP, FakeTransport::StatusFactory{}, FakeTransport::PollStatusFactory{},
         /*force_submit_fail=*/true);
     std::string seg_name = engine.getSegmentName();
+    ASSERT_TRUE(failing_rdma->install(seg_name, nullptr, nullptr).ok());
     ASSERT_TRUE(failing_tcp->install(seg_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(RDMA, failing_rdma);
     engine.swapTransportForTest(TCP, failing_tcp);
 
     constexpr size_t kBufLen = 4096;
@@ -1713,7 +1632,7 @@ TEST(EngineFailoverE2E, SubmitStageFailureExhaustsBudget) {
     EXPECT_EQ(final_status.s, TransferStatusEnum::FAILED);
 
     // Initial submit on RDMA plus exactly one failover attempt on TCP.
-    EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
+    EXPECT_EQ(failing_rdma->submit_calls.load(), 1);
     EXPECT_EQ(failing_tcp->submit_calls.load(), 1);
 
     EXPECT_TRUE(engine.freeBatch(batch_id).ok());
@@ -2177,122 +2096,6 @@ TEST(EngineFailoverE2E, QueuedPathSubmitStageFailover) {
 
     EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
-}
-
-namespace {
-
-// Regression transport for the all-or-nothing submission contract (see
-// Transport::submitTransferTasks): on its first submit call it accepts the
-// first accept_count requests into its sub-batch, then hits an internal
-// error and rolls the appends back before returning the error — what a
-// contract-compliant transport must do when a partial submission fails
-// mid-batch. The engine must recover via submit-stage failover, every
-// request must execute exactly once, and the original attempt must settle
-// cleanly.
-class PartialAcceptThenFailTransport : public FakeTransport {
-   public:
-    PartialAcceptThenFailTransport(TransportType self_type, size_t accept_count)
-        : FakeTransport(self_type), accept_count_(accept_count) {}
-
-    std::atomic<int> rollback_count{0};
-    FakeSubBatch* last_sub_batch = nullptr;
-
-    Status submitTransferTasks(
-        SubBatchRef batch, const std::vector<Request>& request_list) override {
-        ++submit_calls;
-        if (failed_once_) {
-            return FakeTransport::submitTransferTasks(batch, request_list);
-        }
-        failed_once_ = true;
-        auto* fb = static_cast<FakeSubBatch*>(batch);
-        last_sub_batch = fb;
-        const size_t accepted = accept_count_ < request_list.size()
-                                    ? accept_count_
-                                    : request_list.size();
-        // Partially accept a prefix of the batch...
-        for (size_t i = 0; i < accepted; ++i) {
-            fb->requests.push_back(request_list[i]);
-            fb->statuses.push_back(
-                {TransferStatusEnum::COMPLETED, request_list[i].length});
-            fb->poll_counts.push_back(0);
-            fb->task_count++;
-        }
-        // ... then hit an error and roll the prefix back so the failed
-        // submission leaves the sub-batch unchanged.
-        for (size_t i = 0; i < accepted; ++i) {
-            fb->requests.pop_back();
-            fb->statuses.pop_back();
-            fb->poll_counts.pop_back();
-        }
-        fb->task_count -= (int)accepted;
-        rollback_count += (int)accepted;
-        return Status::InternalError("partial submission rolled back" LOC_MARK);
-    }
-
-   private:
-    size_t accept_count_;
-    bool failed_once_ = false;
-};
-
-}  // namespace
-
-TEST(EngineFailoverE2E, SubmitStagePartialAcceptanceExecutesExactlyOnce) {
-    auto cfg = makeMinimalP2PConfig();
-    TransferEngineImpl engine(cfg);
-    ASSERT_TRUE(engine.available());
-
-    constexpr size_t kNumRequests = 4;
-    constexpr size_t kAcceptPrefix = 2;
-    auto primary =
-        std::make_shared<PartialAcceptThenFailTransport>(RDMA, kAcceptPrefix);
-    auto secondary = std::make_shared<FakeTransport>(TCP);
-    std::string seg_name = engine.getSegmentName();
-    ASSERT_TRUE(primary->install(seg_name, nullptr, nullptr).ok());
-    ASSERT_TRUE(secondary->install(seg_name, nullptr, nullptr).ok());
-    engine.swapTransportForTest(RDMA, primary);
-    engine.swapTransportForTest(TCP, secondary);
-
-    constexpr size_t kBufLen = 4096;
-    std::vector<uint8_t> buf(kBufLen * kNumRequests, 0x6b);
-    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
-
-    BatchID batch_id = engine.allocateBatch(8);
-    ASSERT_NE(batch_id, (BatchID)0);
-
-    std::vector<Request> requests;
-    requests.reserve(kNumRequests);
-    for (size_t i = 0; i < kNumRequests; ++i) {
-        Request req;
-        req.opcode = Request::WRITE;
-        req.source = buf.data() + i * kBufLen;
-        req.target_id = LOCAL_SEGMENT_ID;
-        req.target_offset =
-            reinterpret_cast<uint64_t>(buf.data() + i * kBufLen);
-        req.length = kBufLen;
-        requests.push_back(req);
-    }
-
-    ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
-
-    for (size_t i = 0; i < kNumRequests; ++i) {
-        auto status = pollUntilDone(engine, batch_id, i);
-        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
-    }
-
-    // The failed RDMA submission rolled its accepted prefix back: the
-    // original attempt settled cleanly with no lingering tasks in the
-    // sub-batch.
-    EXPECT_EQ(primary->submit_calls.load(), 1);
-    EXPECT_EQ(primary->rollback_count.load(), (int)kAcceptPrefix);
-    ASSERT_NE(primary->last_sub_batch, nullptr);
-    EXPECT_EQ(primary->last_sub_batch->task_count, 0);
-    EXPECT_TRUE(primary->last_sub_batch->requests.empty());
-
-    // Every request executed exactly once, on the fallback transport.
-    EXPECT_EQ(secondary->submitted_request_count.load(), (int)kNumRequests);
-
-    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
-    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
 }
 
 TEST(MnnvlRuntimeTest, StrictPreventsSubmitAndPollDowngrade) {

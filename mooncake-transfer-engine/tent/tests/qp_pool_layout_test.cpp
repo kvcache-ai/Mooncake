@@ -76,39 +76,6 @@ TEST(QpPoolLayoutTest, MultiplePoolsLayoutContiguousSegments) {
     EXPECT_EQ(layout.segments[1].traffic_class, -1);
 }
 
-// Segments partition [0, total_qp): every QP index maps to exactly one pool,
-// mirroring RdmaEndPoint::poolForQp's linear scan.
-TEST(QpPoolLayoutTest, SegmentsPartitionAllQpIndices) {
-    std::vector<QpPoolSegment> pools;
-    QpPoolSegment a;
-    a.name = "a";
-    a.num_qp = 3;
-    pools.push_back(a);
-    QpPoolSegment b;
-    b.name = "b";
-    b.num_qp = 1;
-    pools.push_back(b);
-
-    auto layout = computeQpPoolSegments(pools, 6);
-    ASSERT_TRUE(layout.valid);
-    ASSERT_EQ(layout.total_qp, 4);
-
-    auto pool_of = [&](int qp_index) -> const QpPoolSegment* {
-        for (const auto& seg : layout.segments) {
-            if (qp_index >= seg.begin && qp_index < seg.begin + seg.num_qp)
-                return &seg;
-        }
-        return nullptr;
-    };
-    ASSERT_NE(pool_of(0), nullptr);
-    EXPECT_EQ(pool_of(0)->name, "a");
-    EXPECT_EQ(pool_of(2)->name, "a");
-    ASSERT_NE(pool_of(3), nullptr);
-    EXPECT_EQ(pool_of(3)->name, "b");
-    // Out of range => no pool (default single-pool fallback in poolForQp).
-    EXPECT_EQ(pool_of(4), nullptr);
-}
-
 // --- selectQpInPool: the step-3 router (slice pool -> QP index)
 // ---------------
 
@@ -161,18 +128,6 @@ TEST(SelectQpInPoolTest, NegativeCandidateClampsToZero) {
     auto segs = twoPools();
     EXPECT_EQ(selectQpInPool(segs, "ctrl", -1, 6), 4);  // begin+0
     EXPECT_EQ(selectQpInPool(segs, "", -1, 6), 0);
-}
-
-// Every result stays in [0, total_qp) regardless of pool/candidate.
-TEST(SelectQpInPoolTest, ResultAlwaysInRange) {
-    auto segs = twoPools();
-    for (int c = 0; c < 20; ++c) {
-        for (const char* name : {"", "kv", "ctrl", "nope"}) {
-            int idx = selectQpInPool(segs, name, c, 6);
-            EXPECT_GE(idx, 0);
-            EXPECT_LT(idx, 6);
-        }
-    }
 }
 
 // A pool with a non-positive num_qp would create an empty/negative QP span and

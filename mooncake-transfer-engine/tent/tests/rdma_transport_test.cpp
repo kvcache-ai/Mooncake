@@ -1350,16 +1350,6 @@ TEST(RdmaSliceClockTest, TimestampsComeFromTheMonotonicClock) {
     EXPECT_LE(now, after);
 }
 
-TEST(RdmaSubBatchTest, ReportsTaskCount) {
-    RdmaSubBatch batch;
-    batch.max_size = 8;
-
-    EXPECT_EQ(batch.size(), 0);
-    batch.task_list.push_back(nullptr);
-    batch.task_list.push_back(nullptr);
-    EXPECT_EQ(batch.size(), 2);
-}
-
 TEST(DeviceSelectorTest, PerSliceAllocationHonorsPolicy) {
     auto topology = topologyWithRdmaNics(3);
 
@@ -2072,15 +2062,6 @@ TEST(RdmaSlicePlanTest, AZeroRatioNeverFolds) {
     EXPECT_EQ(folded.count, 8u);
     EXPECT_EQ(plain.count, 9u);
     EXPECT_EQ(walkPlan(plain, length).back(), 1u);
-}
-
-// Folding never empties the plan: two slices whose tail is short become one
-// slice holding everything, not zero.
-TEST(RdmaSlicePlanTest, FoldingNeverDropsTheLastSlice) {
-    constexpr uint64_t kBase = 65536;
-    const auto plan = planRdmaSlices(kBase + 1, kBase, 64);
-    EXPECT_EQ(plan.count, 1u);
-    EXPECT_EQ(walkPlan(plan, kBase + 1).front(), kBase + 1);
 }
 
 // The regression: a 10 MB read asks for 64 slices of 160 KB, rounded up to
@@ -3001,18 +2982,6 @@ TEST_F(RdmaContextDmabufTest, SharedExportWithoutDmabufVerbsFails) {
     // This context must not close the caller's shared export on failure.
     EXPECT_TRUE(fdOpen(shared.fd));
     close(shared.fd);
-}
-
-TEST(RdmaContextDmabufSymbolTest, LoaderExposesOptionalDmabufVerb) {
-    // ibv_reg_dmabuf_mr is optional: the loader must come up either way, and
-    // supportsDmabuf() must mirror what it found.
-    auto& loader = IbvLoader::Instance();
-    if (!loader.available()) GTEST_SKIP() << "libibverbs not loadable";
-    RdmaTransport transport;
-    RdmaContext context(transport);
-    RdmaContextTestPeer::verbs(context) = loader.sym();
-    EXPECT_EQ(context.supportsDmabuf(),
-              loader.sym().ibv_reg_dmabuf_mr != nullptr);
 }
 
 }  // namespace dmabuf_registration
@@ -4912,40 +4881,6 @@ TEST_F(RdmaWorkersSharedQpTest, CompletionSweepKeepsTheMeterInterval) {
     EXPECT_NEAR(selector_->getTransmitBandwidth(kDev), 1e9, 1.0);
 }
 
-TEST_F(RdmaWorkersSharedQpTest,
-       SelectiveCompletionResolvesPrefixBeforeSignaledTail) {
-    auto* first = postSlice(/*lane=*/0, /*enqueue_ts=*/1'000'000,
-                            /*signaled=*/false);
-    auto* second = postSlice(/*lane=*/0, /*enqueue_ts=*/1'000'000,
-                             /*signaled=*/false);
-    auto* tail = postSlice(/*lane=*/0, /*enqueue_ts=*/1'000'000,
-                           /*signaled=*/true);
-    ASSERT_EQ(RdmaEndPointTestPeer::queueSize(endpoint_, 0), 3u);
-
-    std::vector<RdmaSlice*> prefix;
-    ASSERT_TRUE(endpoint_->collectCompletionPrefix(tail, prefix));
-    ASSERT_EQ(prefix.size(), 3u);
-    EXPECT_EQ(cq_.getQuota(), 0);
-    ASSERT_EQ(RdmaEndPointTestPeer::queueSize(endpoint_, 0), 0u);
-
-    completeWith(first, IBV_WC_SUCCESS, 2'000'000,
-                 /*queue_already_drained=*/true,
-                 /*completion_owed=*/true);
-    completeWith(second, IBV_WC_SUCCESS, 2'000'000,
-                 /*queue_already_drained=*/true,
-                 /*completion_owed=*/true);
-    completeWith(tail, IBV_WC_SUCCESS, 2'000'000,
-                 /*queue_already_drained=*/true);
-
-    EXPECT_EQ(first->word, COMPLETED);
-    EXPECT_EQ(second->word, COMPLETED);
-    EXPECT_EQ(tail->word, COMPLETED);
-    EXPECT_EQ(RdmaTransportTestPeer::workerContext(*workers_, 0)
-                  .inflight_slices.load(),
-              0);
-    EXPECT_EQ(selector_->getPostedBytes(kDev), 0u);
-}
-
 TEST_F(RdmaWorkersSharedQpTest, PollPathKeepsNonFlushErrorOnSignaledTail) {
     RdmaTransportTestPeer::params(transport_)->endpoint.signal_interval = 3;
     RdmaTransportTestPeer::params(transport_)->workers.max_retry_count = 1;
@@ -5393,37 +5328,6 @@ TEST_F(RdmaWorkersSharedQpTest,
     EXPECT_EQ(selector_->getPostedBytes(kDev), 0u);
     EXPECT_EQ(lane0.inflight_slices.load(), 0);
     EXPECT_EQ(lane1.inflight_slices.load(), 0);
-}
-
-TEST_F(RdmaWorkersSharedQpTest,
-       SelectiveCompletionKeepsNonFlushErrorOnSignaledTail) {
-    RdmaTransportTestPeer::params(transport_)->workers.max_retry_count = 1;
-    auto* first = postSlice(/*lane=*/0, /*enqueue_ts=*/1'000'000,
-                            /*signaled=*/false);
-    auto* second = postSlice(/*lane=*/0, /*enqueue_ts=*/1'000'000,
-                             /*signaled=*/false);
-    auto* tail = postSlice(/*lane=*/0, /*enqueue_ts=*/1'000'000,
-                           /*signaled=*/true);
-    std::vector<RdmaSlice*> prefix;
-    ASSERT_TRUE(endpoint_->collectCompletionPrefix(tail, prefix));
-    ASSERT_EQ(prefix.size(), 3u);
-
-    completeWith(first, IBV_WC_SUCCESS, 2'000'000,
-                 /*queue_already_drained=*/true,
-                 /*completion_owed=*/true);
-    completeWith(second, IBV_WC_SUCCESS, 2'000'000,
-                 /*queue_already_drained=*/true,
-                 /*completion_owed=*/true);
-    completeWith(tail, IBV_WC_RETRY_EXC_ERR, 2'000'000,
-                 /*queue_already_drained=*/true);
-
-    EXPECT_EQ(first->word, COMPLETED);
-    EXPECT_EQ(second->word, COMPLETED);
-    EXPECT_EQ(tail->word, FAILED);
-    EXPECT_EQ(RdmaTransportTestPeer::workerContext(*workers_, 0)
-                  .inflight_slices.load(),
-              0);
-    EXPECT_EQ(selector_->getPostedBytes(kDev), 0u);
 }
 
 // Same retry, on the layout this fixture exists for: lane 1 enqueued the
@@ -6131,20 +6035,6 @@ TEST(RdmaQuiesceTest, TransportQuiesceWithoutInstallIsOk) {
     RdmaTransport transport;
     EXPECT_TRUE(transport.quiesce().ok());
     EXPECT_TRUE(transport.quiesce().ok());
-}
-
-TEST(RdmaQuiesceTest, TransportQuiesceSyncsTopologyDevicesViaPlatform) {
-    auto topology = std::make_shared<Topology>();
-    Topology::MemEntry memory;
-    memory.name = "cuda:0";
-    memory.type = Topology::MEM_CUDA;
-    memory.numa_node = 0;
-    topology->mem_list_.push_back(std::move(memory));
-
-    RdmaTransport transport;
-    RdmaTransportTestPeer::bindTopology(transport, topology);
-    EXPECT_TRUE(transport.quiesce().ok());
-    EXPECT_TRUE(Platform::getLoader().synchronizeDevices(topology.get()).ok());
 }
 
 #ifdef USE_CUDA

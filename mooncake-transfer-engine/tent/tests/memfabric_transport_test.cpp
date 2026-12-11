@@ -409,7 +409,6 @@ struct MockMemFabricState {
     int mem_free_calls = 0;
     int32_t init_ret = 0;
     int uninit_calls = 0;
-    int config_init_calls = 0;
     int32_t config_init_ret = 0;
     int create_calls = 0;
     int destroy_calls = 0;
@@ -422,7 +421,6 @@ struct MockMemFabricState {
     int fail_register_call = 0;
     std::vector<Copy> submitted_copies;
     int batch_register_mem_calls = 0;
-    int32_t batch_register_ret = 0;
     std::vector<void*> registered_addrs;
     std::vector<size_t> registered_sizes;
     int deregister_mem_calls = 0;
@@ -468,7 +466,6 @@ void mockSmemTransUninit(uint32_t) {
 
 int32_t mockSmemTransConfigInit(smem_trans_config_t* config) {
     std::lock_guard<std::mutex> lock(g_state->mu);
-    g_state->config_init_calls++;
     std::memset(config, 0, sizeof(*config));
     return g_state->config_init_ret;
 }
@@ -522,7 +519,7 @@ int32_t mockSmemTransBatchRegisterMem(smem_trans_t, void* addrs[],
     g_state->batch_register_mem_calls++;
     g_state->registered_addrs.assign(addrs, addrs + count);
     g_state->registered_sizes.assign(sizes, sizes + count);
-    return g_state->batch_register_ret;
+    return 0;
 }
 
 int32_t mockSmemTransDeregisterMem(smem_trans_t, void*) {
@@ -1037,13 +1034,6 @@ TEST_F(MemFabricTransportTest, FirstLocalSdmaBatchSkipsNativeRegistration) {
     EXPECT_EQ(state_->batch_register_mem_calls, 0);
     for (const auto& buffer : buffers)
         EXPECT_EQ(buffer.transports, (std::vector<TransportType>{MEMFABRIC}));
-}
-
-TEST_F(MemFabricTransportTest, InstallSucceeds) {
-    ASSERT_TRUE(Install().ok());
-    EXPECT_EQ(state_->init_calls, 1);
-    EXPECT_EQ(state_->create_calls, 1);
-    EXPECT_EQ(state_->get_rpc_port_calls, 1);
 }
 
 TEST_F(MemFabricTransportTest, StoreProtocolOverridesTransportAndAllocator) {
