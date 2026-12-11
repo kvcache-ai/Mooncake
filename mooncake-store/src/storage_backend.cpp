@@ -71,6 +71,9 @@ std::string ErrnoSuffix(int err) {
 #ifdef HAVE_S3_ADAPTER
 #include "storage/distributed/s3_adapter.h"
 #endif
+#ifdef STORE_USE_REDIS
+#include "storage/distributed/valkey_adapter.h"
+#endif
 #ifdef USE_3FS
 #include "storage/distributed/hf3fs_adapter.h"
 #endif
@@ -7318,6 +7321,15 @@ CreateStorageBackend(const FileStorageConfig& config) {
                 object_storage_adapter =
                     std::make_unique<KvcsObjectStorageAdapter>(
                         distributed_config.object_storage_config_path);
+            } else if (distributed_config.fs_adapter_type == "valkey") {
+#ifdef STORE_USE_REDIS
+                object_storage_adapter =
+                    std::make_unique<ValkeyObjectStorageAdapter>(
+                        distributed_config.fsdir);
+#else
+                LOG(ERROR) << "Valkey adapter requires STORE_USE_REDIS=ON";
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+#endif
             } else {
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
