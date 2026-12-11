@@ -615,9 +615,7 @@ class MooncakeConnectorWorker:
             if ret_value != 0:
                 raise RuntimeError(f"Error in batch_transfer_sync_write: {ret_value}")
         except Exception:
-            fallback_expire = (
-                time.perf_counter() + VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
-            )
+            fallback_expire = time.perf_counter() + VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
             for send_meta, prev_expire in prev_expire_times:
                 send_meta.expire_time = (
                     prev_expire if math.isfinite(prev_expire) else fallback_expire
