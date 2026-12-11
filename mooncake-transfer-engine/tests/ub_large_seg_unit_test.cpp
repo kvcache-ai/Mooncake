@@ -96,6 +96,34 @@ using TransferStatusEnum = Transport::TransferStatusEnum;
 
 constexpr char kLocalServerName[] = "ub-unit-test:1234";
 
+TEST(UrmaPassiveHandshakeTest, PeerEidDoesNotRequireSegmentMetadata) {
+    UbTransport transport;
+    UbTransportTestPeer::bindMetadata(
+        transport, std::make_shared<TransferMetadata>(P2PHANDSHAKE),
+        kLocalServerName);
+    UrmaContext context(transport, "mock_urma_device", 1);
+    UrmaEndpoint endpoint(&context);
+    TransferMetadata::HandShakeDesc peer_desc, reply;
+    peer_desc.local_nic_path = MakeNicPath("127.0.0.1:0", "peer-nic");
+    peer_desc.peer_nic_path = context.nicPath();
+    peer_desc.payload = "01:02:03:04:05:06:07:08:09:0a:0b:0c:0d:0e:0f:10";
+    endpoint.setPeerNicPath(peer_desc.local_nic_path);
+
+    // Drive the endpoint control path without creating or binding hardware
+    // jetties. There is no peer segment record to consult.
+    EXPECT_EQ(0, endpoint.setupConnectionsByPassive(peer_desc, reply));
+    EXPECT_TRUE(endpoint.connected());
+    EXPECT_TRUE(reply.reply_msg.empty());
+    EXPECT_EQ(peer_desc.local_nic_path, reply.peer_nic_path);
+
+    peer_desc.payload[1] = 'z';
+    reply = {};
+    EXPECT_EQ(ERR_INVALID_ARGUMENT,
+              endpoint.setupConnectionsByPassive(peer_desc, reply));
+    EXPECT_FALSE(endpoint.connected());
+    EXPECT_EQ("Invalid peer EID", reply.reply_msg);
+}
+
 class ScopedUbConfig {
    public:
     ScopedUbConfig(uint64_t max_seg_size, size_t slice_size,
