@@ -834,6 +834,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       enable_multi_tenants_(config.enable_multi_tenants),
       offload_config_(config.offload_config),
       segment_pool_(CreateMasterRegionDrivers(config)),
+      local_ssd_manager_(config.offload_config.enable_offload &&
+                         config.offload_config.offload_ordered_buckets),
       memory_allocator_type_(config.memory_allocator),
       allocation_strategy_type_(config.enable_cxl
                                     ? AllocationStrategyType::CXL
@@ -1012,6 +1014,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
                       << ", backoff_ms=" << async_offload.backoff.count()
                       << ", stall_ms=" << async_offload.stall_window.count();
         }
+    }
+    if (local_ssd_manager_.ordered_offloads()) {
+        LOG(INFO) << "offload_ordered_buckets: offload tasks are handed to "
+                     "the clients in enqueue order";
     }
     // With offload-on-evict and offload_force_evict, a round that has queued
     // offload_cap_ratio of the offloading queue limit lets the rest of the

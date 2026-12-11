@@ -1080,12 +1080,21 @@ class BucketStorageBackend : public StorageBackendInterface {
      * caller must keep their offload tasks alive across the deferral — a key
      * re-emitted from the pool arrives without a task otherwise
      * (neuralwatt: the silent deferred-tail loss, upstream #3006).
+     * @param key_order Optional: keys of offloading_objects in the order to
+     * pack them, so that consecutive keys share a bucket. FileStorage passes
+     * the order in which the master delivered the tasks. Entries that are
+     * not in offloading_objects are ignored; keys it does not list follow in
+     * the map's iteration order, which is the whole order when it is null. A
+     * deferred tail still opens the next call's first bucket, ahead of that
+     * call's keys. Only bucket membership follows the order; the layout
+     * inside a bucket file is unchanged.
      * @return tl::expected<void, ErrorCode> indicating operation status.
      */
     tl::expected<void, ErrorCode> AllocateOffloadingBuckets(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
         std::vector<std::vector<std::string>>& buckets_keys,
-        std::vector<std::string>* deferred_keys = nullptr);
+        std::vector<std::string>* deferred_keys = nullptr,
+        const std::vector<std::string>* key_order = nullptr);
 
     void ClearUngroupedOffloadingObjects();
 
@@ -1246,7 +1255,8 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<void, ErrorCode> GroupOffloadingKeysByBucket(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
         std::vector<std::vector<std::string>>& buckets_keys,
-        std::vector<std::string>* deferred_keys = nullptr);
+        std::vector<std::string>* deferred_keys = nullptr,
+        const std::vector<std::string>* key_order = nullptr);
 
     // @p skipped_not_owned: see BucketScan.
     tl::expected<void, ErrorCode> HandleNext(
