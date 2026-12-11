@@ -84,6 +84,11 @@ struct BufferDesc {
     // Local-only ownership token; copies in registry snapshots retain identity.
     std::shared_ptr<const uint8_t> mnnvl_host_pin;
 
+    bool contains(uint64_t base, uint64_t len) const {
+        if (base + len < base || addr + length < addr) return false;
+        return addr <= base && len <= addr + length - base;
+    }
+
    public:
     NLOHMANN_DEFINE_TYPE_INTRUSIVE(BufferDesc, addr, length, location,
                                    transports, regions, transport_attrs, rkey,
