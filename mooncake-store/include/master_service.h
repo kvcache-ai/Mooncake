@@ -496,6 +496,16 @@ class MasterService {
         -> tl::expected<void, ErrorCode>;
 
     /**
+     * @brief Start a batch of put operations
+     * @return Per-key replica descriptor lists or errors, in input order
+     */
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+    BatchPutStart(const UUID& client_id, const std::vector<std::string>& keys,
+                  const TenantId& tenant_id,
+                  const std::vector<uint64_t>& slice_lengths,
+                  const ReplicateConfig& config);
+
+    /**
      * @brief Complete a batch of put operations
      * @return ErrorCode::OK on success, ErrorCode::OBJECT_NOT_FOUND if not
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
@@ -1372,9 +1382,11 @@ class MasterService {
 
     mutable SoftPinDeadlineIndex soft_pin_deadline_index_;
 
+    struct CacheTotalDelta;
     static bool HasCompletedMemoryCacheReplica(const ObjectMetadata& metadata);
     static bool HasCompletedDiskCacheReplica(const ObjectMetadata& metadata);
-    static void SyncCacheTotalAccounting(ObjectMetadata& metadata);
+    static void SyncCacheTotalAccounting(ObjectMetadata& metadata,
+                                         CacheTotalDelta* delta = nullptr);
     static void AccountCacheTotalRemoval(ObjectMetadata& metadata);
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata,
@@ -1529,21 +1541,26 @@ class MasterService {
     // write cannot straddle a deregistration.
     bool HasMountedLocalDiskSegment(const UUID& client_id);
 
+    // Batch-local state and per-key hints defined in master_service.cpp.
+    struct BatchAllocationContext;
+    struct KeyWriteHints;
+
     // Allocate the physical replicas without changing object metadata.  This
     // is used by leased upserts to prove that replacement storage is available
     // before the old metadata is removed.
-    auto AllocateReplicas(const std::string& key, uint64_t value_length,
-                          const ReplicateConfig& config,
-                          const std::string& writer_host_id,
-                          bool* dfs_allocation_failed = nullptr)
+    auto AllocateReplicas(
+        const std::string& key, uint64_t value_length,
+        const ReplicateConfig& config, const std::string& writer_host_id,
+        bool* dfs_allocation_failed = nullptr,
+        BatchAllocationContext* alloc_ctx = nullptr,
+        const std::vector<std::string>* preferred_hca_names = nullptr)
         -> tl::expected<std::vector<Replica>, ErrorCode>;
 
     // Publishes a new object under the key `accessor` holds, which must hold
     // none.
     auto InsertMetadata(MetadataAccessorRW& accessor, const UUID& client_id,
                         uint64_t value_length, const ReplicateConfig& config,
-                        const std::string& group_id,
-                        const std::string& residency_affinity_id,
+                        const KeyWriteHints& hints,
                         const std::chrono::system_clock::time_point& now,
                         const ResolvedSoftPinRequest& soft_pin_request,
                         std::vector<Replica>&& replicas,
@@ -1553,27 +1570,37 @@ class MasterService {
 
     // Helper: allocate replicas, publish the object under the key `accessor`
     // holds, which must hold none, and return descriptor list.  Shared by
-    // PutStart and UpsertStart.
+    // PutStart, BatchPutStart, and UpsertStart.
     auto AllocateAndInsertMetadata(
         MetadataAccessorRW& accessor, const UUID& client_id,
         uint64_t value_length, const ReplicateConfig& config,
-        const std::string& writer_host_id, const std::string& group_id,
-        const std::string& residency_affinity_id,
+        const std::string& writer_host_id, const KeyWriteHints& hints,
         const std::chrono::system_clock::time_point& now,
         const ResolvedSoftPinRequest& soft_pin_request,
         std::optional<std::chrono::system_clock::time_point>
             committed_soft_pin_timeout = std::nullopt,
-        bool* dfs_allocation_failed = nullptr)
+        bool* dfs_allocation_failed = nullptr,
+        BatchAllocationContext* alloc_ctx = nullptr)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
-    // What PutStart and UpsertStart settle before they take the key.
-    struct WriteStartPlan {
+    // Batch-invariant setup settled once before iterating keys.
+    struct WriteStartCommon {
         ResolvedSoftPinRequest soft_pin_request;
         // The writer's host, for same-node placement; empty when unused.
         std::string writer_host_id;
+    };
+
+    // What PutStart and UpsertStart settle before they take the key.
+    struct WriteStartPlan : WriteStartCommon {
         std::string group_id;
         std::string residency_affinity_id;
     };
+
+    auto PrepareWriteStartCommon(const UUID& client_id,
+                                 const TenantId& tenant_id,
+                                 const ReplicateConfig& config,
+                                 std::string_view context_label)
+        -> tl::expected<WriteStartCommon, ErrorCode>;
     // The checks and setup PutStart and UpsertStart share before they take the
     // key: validates `config` for a write of `slice_length` bytes, records the
     // client's host, resolves the soft pin, the writer's host and the group,
@@ -1584,6 +1611,24 @@ class MasterService {
                            const ReplicateConfig& config,
                            std::string_view action)
         -> tl::expected<WriteStartPlan, ErrorCode>;
+    // Core PutStart and PutEnd execution under an already-held
+    // master_state_mutex_ and resolved namespace.
+    auto PutStartInNamespace(metadata::Namespace& ns, const UUID& client_id,
+                             const std::string& key, uint64_t slice_length,
+                             const ReplicateConfig& config,
+                             const WriteStartCommon& write_common,
+                             const KeyWriteHints& hints,
+                             std::chrono::system_clock::time_point now,
+                             bool* dfs_allocation_failed,
+                             BatchAllocationContext* alloc_ctx = nullptr)
+        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+    auto PutEndInNamespace(
+        metadata::Namespace& ns, const UUID& client_id,
+        const ObjectMeta& object_meta, ReplicaType replica_type,
+        std::chrono::system_clock::time_point now,
+        CacheTotalDelta* cache_delta = nullptr,
+        std::optional<ReplicaID> cold_reservation = std::nullopt)
+        -> tl::expected<void, ErrorCode>;
     // A write's first step under the key: drops the held object's stale
     // replica handles and, without the oplog, the object itself when none is
     // left. With the oplog the cleanup is only queued and the write is refused
@@ -1850,6 +1895,16 @@ class MasterService {
             }
         }
 
+        // Holds the key only while it holds an object, in an already-resolved
+        // namespace.
+        MetadataAccessorRW(MasterService* service, metadata::Namespace& ns,
+                           std::string_view key)
+            : service_(service), ns_(&ns), guard_(ns_->objects.Write(key)) {
+            if (IsPublished()) {
+                service_->CleanupInvalidMemoryReplicas(*this);
+            }
+        }
+
         struct CreateKey {
             bool cleanup_invalid = true;
         };
@@ -1857,9 +1912,16 @@ class MasterService {
         // namespace if needed, so the caller can publish one under it.
         MetadataAccessorRW(MasterService* service,
                            const ObjectIdentity& object_id, CreateKey options)
-            : service_(service),
-              ns_(&service_->namespaces_.GetOrCreate(object_id.tenant_id)),
-              guard_(ns_->objects.WriteKey(object_id.user_key)) {
+            : MetadataAccessorRW(
+                  service,
+                  service->namespaces_.GetOrCreate(object_id.tenant_id),
+                  object_id.user_key, options) {}
+
+        // Holds the key whether or not it holds an object, in an
+        // already-resolved namespace.
+        MetadataAccessorRW(MasterService* service, metadata::Namespace& ns,
+                           std::string_view key, CreateKey options)
+            : service_(service), ns_(&ns), guard_(ns_->objects.WriteKey(key)) {
             if (options.cleanup_invalid && IsPublished()) {
                 service_->CleanupInvalidMemoryReplicas(*this);
             }

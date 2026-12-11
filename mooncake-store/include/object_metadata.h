@@ -476,6 +476,11 @@ struct ObjectMetadata {
     void BeginSoftPinAction(
         const ResolvedSoftPinRequest& request,
         std::unordered_set<ReplicaID> eligible_replica_ids) {
+        if (request.action == SoftPinAction::PRESERVE &&
+            !GetCommittedSoftPinTimeout().has_value()) {
+            pending_soft_pin_action.reset();
+            return;
+        }
         pending_soft_pin_action = PendingSoftPinAction{
             request.action, request.ttl, std::move(eligible_replica_ids)};
     }
