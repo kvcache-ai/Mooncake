@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "client/tiered_cache/tiered_backend.h"  // TierView
-#include "common/types.h"                    // UUID
+#include "common/types.h"                        // UUID
 
 namespace mooncake {
 

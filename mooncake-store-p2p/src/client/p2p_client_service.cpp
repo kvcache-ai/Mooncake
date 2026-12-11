@@ -2591,8 +2591,7 @@ async_simple::coro::Lazy<void> P2PClientService::RunReadWithRetry(
                     transfer_direction_mode_ == TransferDirectionMode::FORWARD;
                 ErrorCode route_result;
                 if (forward_read) {
-                    route_result =
-                        co_await RunForwardReadOnRoute(*route, req);
+                    route_result = co_await RunForwardReadOnRoute(*route, req);
                 } else {
                     auto result =
                         co_await route->peer->AsyncReadRemoteData(*req);

@@ -525,9 +525,7 @@ class RealClientDeploymentTest : public ::testing::Test {
 
     static void TearDownTestSuite() { google::ShutdownGoogleLogging(); }
 
-    void SetUp() override {
-        ASSERT_TRUE(master_.Start());
-    }
+    void SetUp() override { ASSERT_TRUE(master_.Start()); }
 
     void TearDown() override { master_.Stop(); }
 
@@ -645,7 +643,6 @@ TEST_F(RealClientDeploymentTest, PingConcurrentWithMapMutation) {
     for (auto& th : threads) th.join();
     SUCCEED();
 }
-
 
 TEST_F(RealClientDeploymentTest,
        InvalidShmRegistrationClosesFdAndLeavesNoContext) {

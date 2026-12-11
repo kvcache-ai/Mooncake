@@ -6,7 +6,7 @@
 
 #include "client/tiered_cache/event_driven_scheduler/scheduler_context.h"
 #include "client/tiered_cache/scheduler/stats_collector.h"  // AccessStats
-#include "common/types.h"                               // UUID
+#include "common/types.h"                                   // UUID
 
 namespace mooncake {
 

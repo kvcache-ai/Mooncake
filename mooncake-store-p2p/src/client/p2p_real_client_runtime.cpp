@@ -1060,8 +1060,8 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto result = client_service_->RegisterTransferBuffer(
-        buffer, size, kWildcardLocation);
+    auto result = client_service_->RegisterTransferBuffer(buffer, size,
+                                                          kWildcardLocation);
     if (!result) {
         LOG(ERROR) << "register_buffer_internal failed"
                    << ", error=" << result.error();

@@ -451,9 +451,10 @@ tl::expected<void, ErrorCode> ClientResources::unregisterLocalMemory(
     return {};
 }
 
-ErrorCode ClientResources::InitLocalBufferAllocator(
-    size_t pool_size, const std::string& protocol, bool use_hugepage,
-    bool remote_accessible) {
+ErrorCode ClientResources::InitLocalBufferAllocator(size_t pool_size,
+                                                    const std::string& protocol,
+                                                    bool use_hugepage,
+                                                    bool remote_accessible) {
     if (pool_size == 0) {
         LOG(INFO) << "Local buffer size is 0, skip registering local memory";
         return ErrorCode::OK;

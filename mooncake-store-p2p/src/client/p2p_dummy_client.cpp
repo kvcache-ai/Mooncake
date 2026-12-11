@@ -587,7 +587,8 @@ std::vector<int64_t> DummyClient::batch_get_into(
     return results;
 }
 
-// TODO(v6 S3-19): Evaluate Dummy writes from separate data and metadata buffers.
+// TODO(v6 S3-19): Evaluate Dummy writes from separate data and metadata
+// buffers.
 int DummyClient::put_from_with_metadata(
     const std::string& key, void* buffer, void* metadata_buffer, size_t size,
     size_t metadata_size, const std::optional<WriteConfig>& config) {

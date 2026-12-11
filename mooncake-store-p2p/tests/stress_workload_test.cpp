@@ -177,9 +177,9 @@ bool initialize_client() {
         return false;
     }
 
-    auto result = g_client->RegisterTransferBuffer(
-        g_worker_buffer_base, total_buffer_size, "cpu:0",
-        /*update_metadata=*/false);
+    auto result = g_client->RegisterTransferBuffer(g_worker_buffer_base,
+                                                   total_buffer_size, "cpu:0",
+                                                   /*update_metadata=*/false);
 
     if (!result.has_value()) {
         std::free(g_worker_buffer_base);

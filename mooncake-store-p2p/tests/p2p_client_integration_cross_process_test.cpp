@@ -1035,8 +1035,8 @@ int RunParentTests(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) ==
-                         mooncake::testing::kP2PMasterChildMode) {
+    if (argc == 2 &&
+        std::string_view(argv[1]) == mooncake::testing::kP2PMasterChildMode) {
         return RunMasterChildProcess();
     }
     return RunParentTests(argc, argv);
