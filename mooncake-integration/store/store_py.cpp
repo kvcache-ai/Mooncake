@@ -2572,6 +2572,11 @@ NB_MODULE(_store, m) {
         .value("LINEAR", KVCacheKind::LINEAR)
         .export_values();
 
+    py::class_<AgentHints>(m, "AgentHints")
+        .def(py::init<>())
+        .def_rw("reuse_hint", &AgentHints::reuse_hint)
+        .def_rw("cache_ttl_ms", &AgentHints::cache_ttl_ms);
+
     py::enum_<SoftPinAction>(m, "SoftPinAction")
         .value("PRESERVE", SoftPinAction::PRESERVE)
         .value("ENABLE", SoftPinAction::ENABLE)
@@ -2705,6 +2710,16 @@ NB_MODULE(_store, m) {
             [](ReplicateConfig &config,
                std::optional<std::vector<std::vector<std::string>>> value) {
                 config.per_key_preferred_hca_names = std::move(value);
+            })
+        .def_prop_rw(
+            "agent_hints",
+            [](const ReplicateConfig &config) -> std::optional<AgentHints> {
+                if (!config.agent_hints) return std::nullopt;
+                return *config.agent_hints;
+            },
+            [](ReplicateConfig &config, std::optional<AgentHints> hints) {
+                config.agent_hints.reset();
+                if (hints) config.agent_hints = std::move(*hints);
             })
         .def("__str__", [](const ReplicateConfig &config) {
             std::ostringstream oss;

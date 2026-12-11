@@ -693,14 +693,14 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         print(f"Total threads: {NUM_THREADS}")
         print(f"Operations per thread: {OPERATIONS_PER_THREAD}")
         print(f"Total operations: {total_operations}")
-        print(f"Data block size: {VALUE_SIZE/1024/1024:.2f}MB")
+        print(f"Data block size: {VALUE_SIZE / 1024 / 1024:.2f}MB")
         print(f"Total data processed: {total_data_size_gb:.2f}GB")
         print(f"Put duration: {put_duration:.2f} seconds")
         print(f"Get duration: {get_duration:.2f} seconds")
-        print(f"System Put throughput: {total_operations/put_duration:.2f} ops/sec")
-        print(f"System Get throughput: {total_operations/get_duration:.2f} ops/sec")
-        print(f"System Put bandwidth: {total_data_size_gb/put_duration:.2f} GB/sec")
-        print(f"System Get bandwidth: {total_data_size_gb/get_duration:.2f} GB/sec")
+        print(f"System Put throughput: {total_operations / put_duration:.2f} ops/sec")
+        print(f"System Get throughput: {total_operations / get_duration:.2f} ops/sec")
+        print(f"System Put bandwidth: {total_data_size_gb / put_duration:.2f} GB/sec")
+        print(f"System Get bandwidth: {total_data_size_gb / get_duration:.2f} GB/sec")
 
     # Mark this test as zzz_ so that it is the last test to run
     def zzz_test_dict_fuzz_e2e(self):
@@ -792,6 +792,36 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         config_str = str(config)
         self.assertIsInstance(config_str, str)
         self.assertIn("3", config_str)  # Should contain replica_num
+
+    def test_put_get_with_agent_hints_config(self):
+        """Test put/get succeeds when ReplicateConfig carries AgentHints."""
+        from mooncake.store import AgentHints, ReplicateConfig
+
+        hints = AgentHints()
+        hints.reuse_hint = "keep"
+        hints.cache_ttl_ms = 60000
+
+        config = ReplicateConfig()
+        config.agent_hints = hints
+
+        key = f"agent_hints_put_get_{os.getpid()}"
+        value = b"agent hints payload"
+        self.assertEqual(self.store.put(key, value, config), 0)
+        self.assertEqual(self.store.get(key), value)
+        self.assertEqual(self.store.remove(key, force=True), 0)
+
+    def test_put_rejects_invalid_agent_hints_config(self):
+        """Test raw byte puts reject invalid AgentHints."""
+        from mooncake.store import AgentHints, ReplicateConfig
+
+        config = ReplicateConfig()
+        hints = AgentHints()
+        hints.reuse_hint = "maybe"
+        config.agent_hints = hints
+
+        invalid_reuse_key = f"agent_hints_bad_reuse_{os.getpid()}"
+        self.assertEqual(self.store.put(invalid_reuse_key, b"payload", config), -600)
+        self.assertEqual(self.store.get(invalid_reuse_key), b"")
 
     def test_batch_get_buffer_operations(self):
         """Test batch_get_buffer operations for multiple keys."""

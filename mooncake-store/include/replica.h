@@ -105,6 +105,25 @@ inline std::ostream& operator<<(std::ostream& os,
 }
 
 /**
+ * @brief Optional agent retention hint carried by ReplicateConfig.
+ *
+ * Soft contract: a "keep" hint requests soft-pin retention; the master may
+ * clamp or ignore it.
+ */
+struct AgentHints {
+    std::string reuse_hint{"neutral"};  // "keep", "discard", or "neutral"
+    int64_t cache_ttl_ms{0};
+
+    bool RequestsRetention() const noexcept { return reuse_hint == "keep"; }
+
+    bool IsValid() const noexcept {
+        return (reuse_hint == "keep" || reuse_hint == "discard" ||
+                reuse_hint == "neutral") &&
+               cache_ttl_ms >= 0;
+    }
+};
+
+/**
  * @brief Configuration for replica management
  */
 inline constexpr size_t kMaxSharedKvReplicaCount = 1;
@@ -232,6 +251,8 @@ struct ReplicateConfig {
     // Version 5 is physical placement on main, so the kind is the next
     // extension and stays behind those fields on the wire.
     struct_pack::compatible<std::vector<KVCacheKind>, 6> kv_cache_kinds;
+    // Optional agent retention hint. Version 6 is kv_cache_kinds on main.
+    struct_pack::compatible<AgentHints, 7> agent_hints;
 
     bool ValidSessionIds(size_t key_count) const {
         return !session_ids ||
@@ -354,6 +375,12 @@ struct ReplicateConfig {
                 if (i + 1 < config.residency_affinity_ids->size()) os << ", ";
             }
             os << "]";
+        }
+        if (config.agent_hints.has_value()) {
+            os << ", agent_hints: { reuse_hint: "
+               << config.agent_hints->reuse_hint
+               << ", cache_ttl_ms: " << config.agent_hints->cache_ttl_ms
+               << " }";
         }
         os << " }";
         return os;
