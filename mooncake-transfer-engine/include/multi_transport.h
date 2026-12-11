@@ -139,7 +139,8 @@ class MultiTransport {
 
    private:
     Status freeBatchID(BatchID batch_id,
-                       const std::function<void()> &before_delete);
+                       const std::function<void()> &before_delete,
+                       bool defer_if_busy = true);
 
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest> &entries,

@@ -227,13 +227,16 @@ class TransferEngineImpl {
         return multi_transports_->allocateBatchID(batch_size);
     }
 
-    Status freeBatchID(BatchID batch_id) {
-        return multi_transports_->freeBatchID(batch_id, [this, batch_id] {
-            // BatchID is pointer-derived. Remove side-table state before the
-            // descriptor is deleted and its address can be reused.
-            RWSpinlock::WriteGuard guard(send_notifies_lock_);
-            notifies_to_send_.erase(batch_id);
-        });
+    Status freeBatchID(BatchID batch_id, bool defer_if_busy = true) {
+        return multi_transports_->freeBatchID(
+            batch_id,
+            [this, batch_id] {
+                // BatchID is pointer-derived. Remove side-table state before
+                // the descriptor is deleted and its address can be reused.
+                RWSpinlock::WriteGuard guard(send_notifies_lock_);
+                notifies_to_send_.erase(batch_id);
+            },
+            defer_if_busy);
     }
 
     int getNotifies(std::vector<TransferMetadata::NotifyDesc>& notifies);

@@ -316,6 +316,10 @@ class TransferEngine {
     // cleanup means in-flight transport work may still own transfer buffers.
     Status freeBatchID(BatchID batch_id);
 
+    // Classic engine only. A busy batch stays owned by the caller and
+    // remains pollable. Only OK releases the batch ID.
+    Status tryFreeBatchID(BatchID batch_id);
+
     int getNotifies(std::vector<TransferMetadata::NotifyDesc>& notifies);
 
     // RDMA success means queued on the notification QP, not remote delivery.

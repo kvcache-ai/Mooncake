@@ -39,6 +39,8 @@ namespace py = nanobind;
 using namespace mooncake;
 
 class ScatterTransferTicket;
+class PreparedTransferBatch;
+struct PreparedBatchLifetime;
 
 const static size_t kDefaultBufferCapacity = 2ull * 1024 * 1024 * 1024;
 const static size_t kSlabSizeKBTabLen = 16;
@@ -229,6 +231,17 @@ class TransferEnginePy {
         const std::string &nic_hint = "",
         bool enable_completion_notification = false);
 
+    std::shared_ptr<PreparedTransferBatch> prepareBatch(
+        const std::string &target_hostname,
+        const std::vector<uintptr_t> &buffers,
+        const std::vector<uintptr_t> &peer_buffer_addresses,
+        const std::vector<size_t> &lengths, TransferOpcode opcode,
+        const std::string &transport_hint, const std::string &nic_hint);
+
+    int submitPreparedBatch(PreparedTransferBatch &batch);
+    int checkPreparedBatchStatus(PreparedTransferBatch &batch);
+    int freePreparedBatch(PreparedTransferBatch &batch);
+
     int getBatchTransferStatus(const std::vector<batch_id_t> &batch_ids);
 
 #ifdef USE_CUDA
@@ -366,6 +379,9 @@ class TransferEnginePy {
 
    private:
     std::shared_ptr<TransferEngine> engine_;
+    // Accessed with the GIL. Plans and native submissions hold a reference
+    // while reinitialization would invalidate their buffer registrations.
+    std::shared_ptr<PreparedBatchLifetime> prepared_batch_lifetime_;
     Transport *xport_;
 
     std::mutex mutex_;

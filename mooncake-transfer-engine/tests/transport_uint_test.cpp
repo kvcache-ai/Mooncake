@@ -1123,6 +1123,58 @@ class TransportTest : public ::testing::Test {
     void TearDown() override { google::ShutdownGoogleLogging(); }
 };
 
+TEST_F(TransportTest, PreparedBatchRejectsHeterogeneousRdmaBeforePosting) {
+    class AscendRoute : public BatchResultTransport {
+       public:
+        Status submitTransferTask(const std::vector<TransferTask*>&) override {
+            ++submissions;
+            return Status::OK();
+        }
+
+        int submissions = 0;
+    };
+
+    TransferEngineImpl engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+    auto transport = std::make_shared<AscendRoute>();
+    TransferEngineImplTestPeer::replaceTransports(engine,
+                                                  {{"ascend", transport}});
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    desc->name = "ascend";
+    desc->protocol = "ascend";
+    ASSERT_EQ(engine.getMetadata()->addLocalSegment(LOCAL_SEGMENT_ID, "ascend",
+                                                    std::move(desc)),
+              0);
+
+    std::array<char, 16> buffer{};
+    TransferRequest request{};
+    request.opcode = TransferRequest::WRITE;
+    request.source = buffer.data();
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uintptr_t>(buffer.data());
+    request.length = buffer.size();
+
+    const std::vector<TransferRequest> ordinary_requests{request};
+    const auto ordinary_id = engine.allocateBatchID(1);
+    ASSERT_TRUE(Transport::isValidBatchID(ordinary_id));
+    EXPECT_TRUE(engine.submitTransfer(ordinary_id, ordinary_requests).ok());
+    EXPECT_EQ(transport->submissions, 1);
+    EXPECT_TRUE(engine.freeBatchID(ordinary_id).ok());
+
+    const auto prepared_id = engine.allocateBatchID(1);
+    ASSERT_TRUE(Transport::isValidBatchID(prepared_id));
+    auto& batch = Transport::toBatchDesc(prepared_id);
+    batch.prepared_submission =
+        std::make_unique<Transport::PreparedSubmission>();
+    batch.prepared_submission->requests.push_back(request);
+    const auto status =
+        engine.submitTransfer(prepared_id, batch.prepared_submission->requests);
+    EXPECT_TRUE(status.IsNotSupportedTransport()) << status.ToString();
+    EXPECT_TRUE(batch.task_list.empty());
+    EXPECT_EQ(transport->submissions, 1);
+    EXPECT_TRUE(engine.freeBatchID(prepared_id, /*defer_if_busy=*/false).ok());
+}
+
 TEST_F(TransportTest, SegmentBuffersClassicSnapshotAndErrors) {
 #ifdef USE_TENT
     ScopedUnsetEnvVar use_tent("MC_USE_TENT");
