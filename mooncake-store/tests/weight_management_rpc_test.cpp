@@ -276,6 +276,61 @@ class WeightManagementTcpTest : public ::testing::Test {
         EXPECT_EQ(bytes, std::string(io_.data(), bytes.size()));
     }
 
+    static BeginWeightImportRequest UpsertImportRequest(
+        const WeightRevisionIdentity& identity,
+        const std::string& payload_key) {
+        return BeginWeightImportRequest{
+            .identity = identity,
+            .expected_payload_count = 1,
+            .expected_logical_bytes = kPayloadSize,
+            .policy =
+                WeightStoragePolicy{
+                    .preferred_residency = WeightResidencyState::HOT,
+                    .migration_mode = WeightMigrationMode::MANUAL,
+                },
+            .affinity_summary = {.affinity_count = 1,
+                                 .affinity_digest =
+                                     ComputeWeightAffinityMappingSha256(
+                                         {{payload_key, kPayloadSize,
+                                           payload_key}})},
+        };
+    }
+
+    void PublishUpsertRevision(const WeightRevisionMetadata& importing,
+                               const std::string& payload_key,
+                               WeightRevisionMetadata* ready) {
+        ReplicateConfig config;
+        config.replica_num = 1;
+        config.data_type = ObjectDataType::WEIGHT;
+        config.group_ids =
+            std::vector<std::string>{importing.manifest.payload_group_id};
+        config.residency_affinity_ids = std::vector<std::string>{payload_key};
+        ASSERT_NO_FATAL_FAILURE(
+            PutBytes(payload_key, std::string(kPayloadSize, 'w'), config));
+        config.data_type = ObjectDataType::METADATA;
+        config.residency_affinity_ids.reset();
+        const auto manifest_key = MakeWeightManifestKey(importing.identity);
+        ASSERT_NO_FATAL_FAILURE(PutBytes(manifest_key, "{}", config));
+        auto committed = reader_->CommitWeightImport({
+            .identity = importing.identity,
+            .expected_metadata_generation = importing.metadata_generation,
+            .manifest =
+                WeightManifestReference{
+                    .manifest_key = manifest_key,
+                    .manifest_sha256 =
+                        "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe"
+                        "77e8310c060f61caaff8a",
+                    .payload_group_id = importing.manifest.payload_group_id,
+                    .payload_keys_sha256 =
+                        ComputeWeightPayloadKeysSha256({payload_key}),
+                    .payload_count = 1,
+                    .logical_bytes = kPayloadSize,
+                },
+        });
+        ASSERT_TRUE(committed && *committed);
+        *ready = **committed;
+    }
+
     InProcMaster server_;
     std::shared_ptr<Client> storage_;
     std::shared_ptr<Client> reader_;
@@ -437,6 +492,156 @@ TEST_F(WeightManagementTcpTest, LeaseProtectsPublishedBytesUntilManagedDelete) {
         ASSERT_FALSE(get.has_value());
         EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get.error());
     }
+}
+
+TEST(WeightManagementRpcTest, RegistersUpsertApisAndBindsLineageTenant) {
+    InProcMaster server;
+    ASSERT_TRUE(server.Start(InProcMasterConfigBuilder().build()));
+    MasterClient client(generate_uuid(), nullptr, "default");
+    ASSERT_EQ(ErrorCode::OK, client.Connect(server.master_address()));
+
+    auto base = Identity();
+    auto target = base;
+    target.weight_generation = 8;
+    auto begin = client.BeginWeightUpsert(BeginWeightUpsertRequest{
+        .request_id = "request-1",
+        .mode = WeightUpsertMode::PUT_FIRST,
+        .base_identity = base,
+        .expected_base_metadata_generation = 2,
+        .target_identity = target,
+        .import =
+            BeginWeightImportRequest{
+                .identity = target,
+                .payload_group_id = {},
+                .expected_payload_count = 1,
+                .expected_logical_bytes = 1024,
+                .policy =
+                    WeightStoragePolicy{
+                        .preferred_residency = WeightResidencyState::HOT,
+                        .migration_mode = WeightMigrationMode::MANUAL,
+                    },
+                .affinity_summary =
+                    WeightAffinitySummary{
+                        .affinity_count = 1,
+                        .affinity_digest = std::string(64, 'c'),
+                    },
+            },
+    });
+    ASSERT_FALSE(Domain(begin).has_value());
+    EXPECT_EQ(WeightManagementError::NOT_FOUND, Domain(begin).error());
+
+    auto lineage = client.GetWeightLineage(GetWeightLineageRequest{
+        .identity = ToWeightLineageIdentity(base),
+    });
+    ASSERT_FALSE(Domain(lineage).has_value());
+    EXPECT_EQ(WeightManagementError::NOT_FOUND, Domain(lineage).error());
+}
+
+TEST_F(WeightManagementTcpTest, AbortUpsertPreservesPublishedBaseBytes) {
+    auto base = Identity();
+    auto importing =
+        reader_->BeginWeightImport(UpsertImportRequest(base, "base-rpc"));
+    ASSERT_TRUE(importing && *importing);
+    WeightRevisionMetadata ready;
+    ASSERT_NO_FATAL_FAILURE(
+        PublishUpsertRevision(**importing, "base-rpc", &ready));
+    auto target = base;
+    target.weight_generation = 8;
+    target.tenant_id = "forged-target";
+    auto import = UpsertImportRequest(target, "aborted-rpc");
+    import.identity.tenant_id = "forged-import";
+    auto started = reader_->BeginWeightUpsert({
+        .request_id = "rpc-abort",
+        .mode = WeightUpsertMode::PUT_FIRST,
+        .base_identity = base,
+        .expected_base_metadata_generation = ready.metadata_generation,
+        .target_identity = target,
+        .import = import,
+    });
+    ASSERT_TRUE(started && *started);
+    EXPECT_EQ("default", (*started)->identity.tenant_id);
+    auto aborted = reader_->AbortWeightUpsert({
+        .request_id = "rpc-abort",
+        .base_identity = base,
+        .target_identity = target,
+    });
+    ASSERT_TRUE(aborted && *aborted);
+    ASSERT_TRUE((*aborted)->latest_claim);
+    EXPECT_EQ(WeightUpsertPhase::ABORTED, (*aborted)->latest_claim->phase);
+    EXPECT_EQ("default", (*aborted)->identity.tenant_id);
+
+    auto observed = reader_->GetWeightLineage({
+        .identity = ToWeightLineageIdentity(base),
+    });
+    ASSERT_TRUE(observed && *observed);
+    EXPECT_EQ(**aborted, **observed);
+    auto base_view = reader_->GetWeightRevision({.identity = base});
+    ASSERT_TRUE(base_view && *base_view);
+    EXPECT_EQ(WeightAvailabilityState::READY,
+              (*base_view)->metadata.availability);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectBytes("base-rpc", std::string(kPayloadSize, 'w')));
+}
+
+TEST_F(WeightManagementTcpTest, CommitUpsertPublishesTenantBoundLineage) {
+    auto base = Identity();
+    auto importing =
+        reader_->BeginWeightImport(UpsertImportRequest(base, "base-rpc"));
+    ASSERT_TRUE(importing && *importing);
+    WeightRevisionMetadata ready;
+    ASSERT_NO_FATAL_FAILURE(
+        PublishUpsertRevision(**importing, "base-rpc", &ready));
+    auto lease = reader_->AcquireWeightRevisionLease({
+        .identity = base,
+        .expected_metadata_generation = ready.metadata_generation,
+        .holder = "rpc-upsert-reader",
+        .ttl_ms = 60'000,
+    });
+    ASSERT_TRUE(lease && *lease);
+
+    auto target = base;
+    target.weight_generation = 9;
+    target.tenant_id = "forged-target";
+    auto import = UpsertImportRequest(target, "committed-rpc");
+    import.identity.tenant_id = "forged-import";
+    auto started = reader_->BeginWeightUpsert({
+        .request_id = "rpc-commit",
+        .mode = WeightUpsertMode::PUT_FIRST,
+        .base_identity = base,
+        .expected_base_metadata_generation = ready.metadata_generation,
+        .target_identity = target,
+        .import = import,
+    });
+    ASSERT_TRUE(started && *started);
+    WeightRevisionMetadata target_ready;
+    ASSERT_NO_FATAL_FAILURE(
+        PublishUpsertRevision(**started, "committed-rpc", &target_ready));
+    auto committed = reader_->CommitWeightUpsert({
+        .request_id = "rpc-commit",
+        .base_identity = base,
+        .target_identity = target,
+    });
+    ASSERT_TRUE(committed && *committed);
+    ASSERT_TRUE((*committed)->latest_claim);
+    EXPECT_EQ(WeightUpsertPhase::RETIRING_BASE,
+              (*committed)->latest_claim->phase);
+    EXPECT_EQ(target.weight_generation,
+              (*committed)->committed_weight_generation);
+    EXPECT_EQ("default", (*committed)->latest_claim->base_identity.tenant_id);
+    EXPECT_EQ("default", (*committed)->latest_claim->target_identity.tenant_id);
+    auto observed = reader_->GetWeightLineage({
+        .identity = ToWeightLineageIdentity(base),
+    });
+    ASSERT_TRUE(observed && *observed);
+    EXPECT_EQ(**committed, **observed);
+    auto base_view = reader_->GetWeightRevision({.identity = base});
+    ASSERT_TRUE(base_view && *base_view);
+    EXPECT_EQ(WeightAvailabilityState::READY,
+              (*base_view)->metadata.availability);
+    auto released = reader_->ReleaseWeightRevisionLease({
+        .lease_id = (*lease)->lease_id,
+    });
+    ASSERT_TRUE(released && *released);
 }
 
 }  // namespace
