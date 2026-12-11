@@ -211,6 +211,14 @@ class FakeBatchWriter {
         }
         blocked_cv_.notify_all();
     }
+    void ClearWriteBlocks() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            block_after_writes_ = 0;
+            blocked_ = false;
+        }
+        blocked_cv_.notify_all();
+    }
     bool WaitForBlockedWrite(
         std::chrono::milliseconds timeout = std::chrono::milliseconds(1000)) {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -242,7 +250,7 @@ class UnblockWritesOnExit {
    public:
     explicit UnblockWritesOnExit(FakeBatchWriter& storage)
         : storage_(storage) {}
-    ~UnblockWritesOnExit() { storage_.UnblockWrites(); }
+    ~UnblockWritesOnExit() { storage_.ClearWriteBlocks(); }
 
    private:
     FakeBatchWriter& storage_;
