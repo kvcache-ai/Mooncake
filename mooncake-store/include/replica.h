@@ -256,6 +256,13 @@ struct ReplicateConfig {
         return session_ids && !session_ids->empty() ? session_ids->front() : "";
     }
 
+    std::string_view SessionIdForKey(size_t key_index) const {
+        if (!session_ids || key_index >= session_ids->size()) {
+            return {};
+        }
+        return (*session_ids)[key_index];
+    }
+
     // Reuse a copy of the batch config; select metadata from the original
     // batch.
     void SetKeyIds(const ReplicateConfig& batch_config, size_t key_index) {
