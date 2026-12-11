@@ -9,6 +9,7 @@ on:
     branches:
       - "main"
       - "release/**"
+      - "P2P-Mooncake-Store"
     # `labeled` is intentionally omitted. Auto-labeler already applies
     # `run-ci`, so any new label (including `run-e2e-ci`) would retrigger
     # this whole workflow and cancel the in-progress run. Same-SHA
