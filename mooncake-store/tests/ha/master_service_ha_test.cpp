@@ -10097,6 +10097,120 @@ TEST_F(MasterServiceHATest,
     }
 }
 
+TEST_F(MasterServiceHATest, ColdReattachCannotLeaveUnpublishedDurableLineage) {
+    const std::string cluster_id = "cold_reattach_upsert_public_red";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_weight_management_oplog_capability_confirmed(true)
+                      .set_weight_lineage_oplog_capability_confirmed(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    config.offload_config.enable_offload = true;
+    MasterService service(config);
+    MasterServiceTestPeer(service).StopWeightReconciliationForTesting();
+    MasterServiceTestPeer::PauseReplicaCleanup(service);
+    auto baseline = ReadyWeightLeaseDeletionBaseline();
+    auto& base = baseline.metadata.front();
+    const UUID original_owner{3, 4};
+    const UUID new_owner{5, 6};
+    const UUID original_writer{1, 2};
+    base.committed_cold_replicas.push_back(WeightColdReplicaToken{
+        .key = "cold-payload",
+        .size = 1024,
+        .writer = original_writer,
+        .original_owner = original_owner,
+        .reservation = 9,
+        .checksum = 17,
+        .affinity_id = "cold-payload",
+        .current_owner = original_owner,
+    });
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, baseline));
+    ASSERT_TRUE(service.MountLocalDiskSegment(new_owner, true, "cold-new"));
+    ASSERT_TRUE(service.ReportSsdCapacity(new_owner, 1024 * 1024));
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+
+    // Declare futures before the resume guard so every assertion exit releases
+    // callbacks before future destruction can join an in-flight API call.
+    std::future<tl::expected<void, ErrorCode>> reattaching;
+    std::future<WeightMetadataStore::Result<WeightRevisionMetadata>> beginning;
+    struct ResumeOnExit {
+        GatedOrderedOpLogWriter& writer;
+        ~ResumeOnExit() { writer.ResumeCallbacks(); }
+    } resume{*writer};
+    ASSERT_TRUE(writer->PauseCallbacksAfter(0));
+    ColdWriteRequest cold_request{original_writer, original_owner, 9, "default",
+                                  "cold-payload",  1024,           0, 17};
+    cold_request.group_id = base.manifest.payload_group_id;
+    reattaching = std::async(std::launch::async, [&] {
+        return service.ReattachColdWrite(new_owner, cold_request);
+    });
+    ASSERT_TRUE(writer->WaitForSubmittedCount(1, std::chrono::seconds(3)));
+
+    auto target = base.identity;
+    target.weight_generation = 8;
+    beginning = std::async(std::launch::async, [&] {
+        return service.BeginWeightUpsert(BeginWeightUpsertRequest{
+            .request_id = "reattach-overlap",
+            .mode = WeightUpsertMode::PUT_FIRST,
+            .base_identity = base.identity,
+            .expected_base_metadata_generation = base.metadata_generation,
+            .target_identity = target,
+            .import =
+                BeginWeightImportRequest{
+                    .identity = target,
+                    .expected_payload_count = 1,
+                    .expected_logical_bytes = 1024,
+                    .policy =
+                        WeightStoragePolicy{
+                            .preferred_residency = WeightResidencyState::HOT,
+                            .migration_mode = WeightMigrationMode::MANUAL,
+                        },
+                    .affinity_summary = {.affinity_count = 1,
+                                         .affinity_digest =
+                                             std::string(64, 'c')},
+                },
+        });
+    });
+    // On the candidate this proves Begin crossed the public preparation and
+    // append boundary while reattach still owns the base group lock.
+    const bool overlapped =
+        writer->WaitForSubmittedCount(2, std::chrono::seconds(3));
+    writer->ResumeCallbacks();
+    ASSERT_TRUE(reattaching.get());
+    const auto begin_result = beginning.get();
+    const auto primary = service.GetWeightLineage(
+        {.identity = ToWeightLineageIdentity(base.identity)});
+
+    StandbyMetadataStore standby;
+    ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
+    OpLogApplier applier(&standby, cluster_id);
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord first;
+    ReadBatchEventually(storage, 1, first);
+    ASSERT_EQ(first.entries.size(), 1u);
+    ASSERT_EQ(applier.ApplyOpLogEntries(first.entries), 1u);
+    if (overlapped) {
+        OpLogBatchRecord second;
+        ReadBatchEventually(storage, 2, second);
+        ASSERT_EQ(second.entries.size(), 1u);
+        ASSERT_EQ(second.entries.front().op_type,
+                  OpType::WEIGHT_LINEAGE_UPSERT);
+        ASSERT_EQ(applier.ApplyOpLogEntries(second.entries), 1u);
+    }
+    const auto replayed =
+        standby.GetWeightLineage(ToWeightLineageIdentity(base.identity));
+    EXPECT_EQ(primary.has_value(), replayed.has_value())
+        << "A failed public BeginWeightUpsert must not leave a durable lineage "
+           "that is absent on the primary and appears after standby replay; "
+           "overlapped="
+        << overlapped << ", begin_succeeded=" << begin_result.has_value();
+    if (primary && replayed) EXPECT_EQ(*primary, *replayed);
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {
