@@ -1,6 +1,7 @@
 #pragma once
 
 #include <concepts>
+#include <cmath>
 #include <cstddef>
 #include <random>
 #include <stdexcept>
@@ -48,6 +49,23 @@ size_t randomIndex(size_t upper_bound, Generator& generator) {
 // Returns an unbiased random index in [0, upper_bound).
 inline size_t randomIndex(size_t upper_bound) {
     return randomIndex(upper_bound, threadLocalRandomEngine());
+}
+
+inline double checkedProbability(double probability) {
+    if (!std::isfinite(probability) || probability < 0 || probability > 1) {
+        throw std::invalid_argument("probability must be finite and in 0..1");
+    }
+    return probability;
+}
+
+template <std::uniform_random_bit_generator Generator>
+bool randomBernoulli(double probability, Generator& generator) {
+    return std::bernoulli_distribution(checkedProbability(probability))(
+        generator);
+}
+
+inline bool randomBernoulli(double probability) {
+    return randomBernoulli(probability, threadLocalRandomEngine());
 }
 
 template <std::integral Integer, std::uniform_random_bit_generator Generator>

@@ -40,6 +40,7 @@
 #include "glog_compat.h"
 
 #include "master_config.h"
+#include "random.h"
 #include "version.h"
 
 using namespace coro_rpc;
@@ -154,6 +155,9 @@ DEFINE_bool(enable_metric_reporting,
             "Enable periodic metric reporting");
 DEFINE_int32(metrics_port, mooncake::MetricsBootstrapConfig::kDefaultPort,
              "Port for HTTP metrics server to listen on");
+DEFINE_double(kv_cache_metrics_sample, 0,
+              "Cache residency/reuse sampling rate (0..1). "
+              "0 disables tracking; 0.01 samples 1%; 1 tracks every entry");
 DEFINE_string(metrics_host,
               std::string(mooncake::MetricsBootstrapConfig::kDefaultHost),
               "Address for the HTTP metrics/admin server to listen on. "
@@ -1676,6 +1680,8 @@ int main(int argc, char* argv[]) {
             loaded_default_config, GetMetricsBootstrapCommandLineOverrides());
         mooncake::MasterMetricManager::instance().configure_key_groups(
             FLAGS_metrics_key_groups);
+        master_config.kv_cache_metrics_sample =
+            mooncake::checkedProbability(FLAGS_kv_cache_metrics_sample);
     } catch (const std::exception& error) {
         LOG(ERROR) << "Invalid metrics bootstrap configuration: "
                    << error.what();
