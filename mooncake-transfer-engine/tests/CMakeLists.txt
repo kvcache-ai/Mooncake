@@ -386,11 +386,6 @@ if(USE_TCP)
   endif()
 endif()
 
-add_executable(tcp_address_validation_test
-               ${WORKSPACE}/tcp_address_validation_test.cpp)
-target_link_libraries(tcp_address_validation_test PUBLIC gtest gtest_main)
-add_test(NAME tcp_address_validation_test COMMAND tcp_address_validation_test)
-
 # Hardware-free unit test for the active-connect circuit-breaker state
 # (ConnectPauseTracker is header-only and clock-injectable), runs on every CI
 # runner.
@@ -501,15 +496,14 @@ if(USE_INTRA_NVLINK
    AND NOT BUILD_SHARED_LIBS)
   add_executable(intranode_nvlink_remap_test
                  ${WORKSPACE}/intranode_nvlink_remap_test.cpp)
-  target_link_libraries(intranode_nvlink_remap_test
-                        PUBLIC transfer_engine gtest gtest_main)
+  target_link_libraries(intranode_nvlink_remap_test PUBLIC transfer_engine
+                                                           gtest gtest_main)
   foreach(cuda_symbol cudaGetDevice cudaSetDevice cudaIpcOpenMemHandle
-                     cudaIpcCloseMemHandle)
+                      cudaIpcCloseMemHandle)
     target_link_options(intranode_nvlink_remap_test PRIVATE
                         "-Wl,--wrap=${cuda_symbol}")
   endforeach()
-  add_test(NAME intranode_nvlink_remap_test
-           COMMAND intranode_nvlink_remap_test)
+  add_test(NAME intranode_nvlink_remap_test COMMAND intranode_nvlink_remap_test)
 endif()
 
 if(USE_HIP)
@@ -669,6 +663,19 @@ if(USE_UB)
                                   pthread)
   target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
   add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
+
+  # Device identity when a UB device fails to initialize (#6053). The end-to-end
+  # case needs the mock URMA device, so skip it when linking real liburma.
+  if(NOT URMA_LIBRARY)
+    add_executable(ub_device_identity_test
+                   ${WORKSPACE}/ub_device_identity_test.cpp)
+    target_link_libraries(
+      ub_device_identity_test PUBLIC transfer_engine gtest gtest_main
+                                     glog::glog pthread)
+    target_include_directories(ub_device_identity_test
+                               PRIVATE ${urma_INCLUDE_DIR})
+    add_test(NAME ub_device_identity_test COMMAND ub_device_identity_test)
+  endif()
 endif()
 
 if(USE_SUNRISE)

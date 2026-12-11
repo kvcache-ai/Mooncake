@@ -7,6 +7,8 @@
 #include <vector>
 
 #include "client_session/client_session_registry_test_peer.h"
+#include "eviction/coordinator.h"
+#include "eviction/evictor.h"
 #include "master_service.h"
 
 namespace mooncake::test {
@@ -70,14 +72,95 @@ class MasterServiceTestPeer {
     void RunNoFBatchEvictForTesting(double evict_ratio_target,
                                     double evict_ratio_lowerbound);
 
+    // Async offload-on-evict (--offload_on_evict_async).
+    using AsyncEvictionTick = MasterService::AsyncEvictionTick;
+    bool OffloadAsync() const { return service_.offload_async_; }
+    size_t OffloadOwnerRoom() const { return service_.offload_owner_room(); }
+    // Eviction's copies in flight (pending or taken), as LocalSsdManager
+    // counts them.
+    class OffloadsInFlightView {
+       public:
+        explicit OffloadsInFlightView(const mooncake::LocalSsdManager& manager)
+            : manager_(manager) {}
+        uint64_t objects() const { return Sum(nullptr, nullptr, false); }
+        uint64_t objects(const UUID& owner) const {
+            return Sum(&owner, nullptr, false);
+        }
+        uint64_t bytes() const { return Sum(nullptr, nullptr, true); }
+        uint64_t bytes(const TenantId& tenant_id) const {
+            return Sum(nullptr, &tenant_id, true);
+        }
+        // Sources of copies whose object went, held for the stores still
+        // copying them.
+        size_t detached_sources() const {
+            size_t count = 0;
+            for (const auto& owner : manager_.GetOffloadStates()) {
+                count += owner.detached_sources;
+            }
+            return count;
+        }
+
+       private:
+        uint64_t Sum(const UUID* owner, const TenantId* tenant_id,
+                     bool bytes) const {
+            uint64_t sum = 0;
+            for (const auto& state : manager_.GetOffloadStates(tenant_id)) {
+                if (owner == nullptr || state.client_id == *owner) {
+                    sum += bytes ? state.bytes() : state.objects();
+                }
+            }
+            return sum;
+        }
+        const mooncake::LocalSsdManager& manager_;
+    };
+    OffloadsInFlightView OffloadsInFlight() const {
+        return OffloadsInFlightView(service_.local_ssd_manager_);
+    }
+    // Sets the offload_evict gauges (pending, stalled bytes) now.
+    void PublishOffloadGaugesForTesting() {
+        service_.PublishOffloadEvictGauges();
+    }
+    // One step of the eviction thread's async memory round.
+    AsyncEvictionTick RunAsyncOffloadEvictionTickForTesting() {
+        return service_.RunAsyncMemoryEviction();
+    }
+    // The eviction thread's async tick at `now`, with the sweeps it runs
+    // when no round does.
+    using AsyncSweeps = MasterService::AsyncSweeps;
+    AsyncEvictionTick RunAsyncEvictionTickForTesting(
+        std::chrono::system_clock::time_point now, AsyncSweeps& swept) {
+        return service_.RunAsyncEvictionTick(now, swept);
+    }
+    // Whether the eviction coordinator holds memory rounds back.
+    bool InEvictionBackoffForTesting() const {
+        return service_.memory_coordinator().IsInMemoryNoProgressBackoff();
+    }
+    // Waits out the coordinator's backoff as the eviction thread does (or
+    // until a copy ends), for a test that stopped the thread. False if it
+    // has not ended by `limit`.
+    bool WaitOutEvictionBackoffForTesting(
+        std::chrono::milliseconds limit = std::chrono::seconds(10)) {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        auto& coordinator = service_.memory_coordinator();
+        while (coordinator.IsInMemoryNoProgressBackoff()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            coordinator.WaitForNextCycle(/*keep_draining_memory=*/false);
+        }
+        return true;
+    }
+    // Queues `key`'s move to cold storage as the weight manager does for a
+    // member of `revision`'s payload group.
+    bool QueueManagedWeightMemberOffloadForTesting(
+        const WeightRevisionMetadata& revision, const std::string& key) {
+        return service_.QueueManagedWeightMemberOffload(revision, key);
+    }
+
     // The expiry sweep of every namespace and of the replicas whose release
     // was deferred, as of `now`, as an eviction round runs it.
     void DiscardExpiredForTesting(std::chrono::system_clock::time_point now) {
-        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
-        service_.VisitNamespaces([&](const TenantId&, metadata::Namespace& ns) {
-            service_.DiscardExpiredProcessingReplicas(ns, now);
-        });
-        service_.ReleaseExpiredDiscardedReplicas(now);
+        service_.DiscardExpired(now);
     }
     // The keys `tenant_id`'s eviction index has due at `now`, in the order a
     // walk meets them.
@@ -94,6 +177,21 @@ class MasterServiceTestPeer {
             keys.insert(keys.end(), entry->keys.begin(), entry->keys.end());
         }
         return keys;
+    }
+    // The workers memory eviction's run in `tenant_id` takes; the run's goal
+    // is nothing, so it takes nothing.
+    uint32_t MemoryEvictionWorkersForTesting(const TenantId& tenant_id) {
+        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
+        return service_.memory_evictor()
+            .Run(tenant_id, eviction::ByteGoal{})
+            .workers;
+    }
+    // Stops and joins the eviction thread, so a test drives every round.
+    void StopEvictionThreadForTesting() {
+        service_.eviction_running_.store(false, std::memory_order_relaxed);
+        if (service_.eviction_thread_.joinable()) {
+            service_.eviction_thread_.join();
+        }
     }
 
     void RunDfsEvictionForTesting();
@@ -153,11 +251,11 @@ class MasterServiceTestPeer {
 
     size_t SoftPinRegistrationCount() const;
 
-    static auto& AllocationStrategy(MasterService& service) {
-        return service.allocation_strategy_;
+    static SegmentPool& GetSegmentPool(MasterService& service) {
+        return service.segment_pool_;
     }
-    static const auto& AllocationStrategy(const MasterService& service) {
-        return service.allocation_strategy_;
+    static const SegmentPool& GetSegmentPool(const MasterService& service) {
+        return service.segment_pool_;
     }
 
     static auto& BatchOplogStorage(MasterService& service) {
@@ -312,13 +410,6 @@ class MasterServiceTestPeer {
         return service.need_mem_eviction_;
     }
 
-    static auto& NofSegmentManager(MasterService& service) {
-        return service.nof_segment_manager_;
-    }
-    static const auto& NofSegmentManager(const MasterService& service) {
-        return service.nof_segment_manager_;
-    }
-
     static auto& OrderedOplogWriter(MasterService& service) {
         return service.ordered_oplog_writer_;
     }
@@ -360,13 +451,6 @@ class MasterServiceTestPeer {
     }
     static const auto& RootFsDir(const MasterService& service) {
         return service.root_fs_dir_;
-    }
-
-    static auto& SegmentManager(MasterService& service) {
-        return service.segment_manager_;
-    }
-    static const auto& SegmentManager(const MasterService& service) {
-        return service.segment_manager_;
     }
 
     static auto& MasterStateMutex(MasterService& service) {
@@ -638,7 +722,12 @@ class MasterServiceTestPeer {
     tl::expected<void, ErrorCode> PushOffloadingQueue(
         const ObjectIdentity& object_id, Replica& replica,
         std::vector<UUID>* mirror_clients = nullptr) {
-        return service_.PushOffloadingQueue(object_id, replica, mirror_clients);
+        auto queued =
+            service_.PushOffloadingQueue(object_id, replica, mirror_clients);
+        if (!queued) {
+            return tl::make_unexpected(queued.error());
+        }
+        return {};
     }
 
     const TenantId& ResolveRequestTenantId(const TenantId& tenant_id) const {

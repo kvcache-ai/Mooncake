@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mooncake_store_client::{
     http_transport_label, ClassicTeTransportFactory, ColdTierRateLimitConfig,
     HttpStoreTransportFactory, HttpTransportServerHandle, LocalMemoryConfig,
-    MooncakeCompatibilityFacade, PlacementPlanner, RouteControlMode, StoreClient,
+    MooncakeCompatibilityFacade, NofTargetConfig, PlacementPlanner, RouteControlMode, StoreClient,
     StoreClientBuilder, StoreTransportFactory, TentTransportFactory,
 };
 use mooncake_store_core::{ClientEpoch, ClientLifecycleState, CompatibilityDescriptor, Result};
@@ -54,6 +54,30 @@ impl CompatRuntimeArgs {
         self,
         cold_tier_rate_limits: ColdTierRateLimitConfig,
     ) -> Result<CompatRuntime> {
+        self.build_with_storage(cold_tier_rate_limits, Vec::new(), 1)
+    }
+
+    pub fn build_with_nof_targets(
+        self,
+        targets: Vec<NofTargetConfig>,
+        replica_count: usize,
+    ) -> Result<CompatRuntime> {
+        self.build_with_storage(ColdTierRateLimitConfig::default(), targets, replica_count)
+    }
+
+    fn build_with_storage(
+        self,
+        cold_tier_rate_limits: ColdTierRateLimitConfig,
+        nof_targets: Vec<NofTargetConfig>,
+        nof_replica_count: usize,
+    ) -> Result<CompatRuntime> {
+        if !(1..=8).contains(&nof_replica_count)
+            || (!nof_targets.is_empty() && nof_replica_count > nof_targets.len())
+        {
+            return Err(mooncake_store_core::StoreError::InvalidState(
+                "NoF replica count must be in 1..=8 and cannot exceed target count".to_string(),
+            ));
+        }
         let plan = self.setup.build()?;
         let timeouts = plan.timeouts;
         let planner_metadata = plan.routed_writes.then(|| plan.metadata.clone());
@@ -124,6 +148,12 @@ impl CompatRuntimeArgs {
             .route_control(self.route_control)
             .route_topk(plan.route_topk)
             .cold_tier_rate_limits(cold_tier_rate_limits);
+
+        if !nof_targets.is_empty() {
+            builder = builder
+                .nof_targets(nof_targets)
+                .nof_replica_count(nof_replica_count);
+        }
 
         if !plan.cold_tier_targets.is_empty() {
             builder = builder.cold_tier_targets(plan.cold_tier_targets);
@@ -343,6 +373,10 @@ mod tests {
         reader.setup.keyspace = Some("runtime/test".to_string());
         reader.local_segment_name = Some("runtime-reader-segment".to_string());
         reader.route_control = RouteControlMode::MetadataOnly;
+        reader
+            .setup
+            .labels
+            .insert("storage".to_string(), "false".to_string());
 
         let writer = writer.build().expect("writer runtime should build");
         let reader = reader.build().expect("reader runtime should build");
@@ -431,37 +465,55 @@ mod tests {
         assert!(reader.expires_at_ms >= now_ms());
     }
 
-    #[test]
-    fn runtime_keyspace_isolates_read_and_write_access() {
+    fn assert_runtime_keyspace_isolates_read_and_write_access(
+        protocol: &str,
+        transport_backend: Option<&str>,
+    ) {
         let _guard = env_test_lock().lock();
         let Some(server) = RedisTestServer::start() else {
             return;
         };
         let metadata_url = format!("{}/{}", server.url().trim_end_matches("/0"), 0);
+        let backend = transport_backend.map(str::to_string);
 
-        let mut writer_a = sample_args("tcp", &metadata_url);
+        let mut writer_a = sample_args(protocol, &metadata_url);
+        writer_a.setup.transport_backend = backend.clone();
         writer_a.setup.stable_id = Some("runtime-scope-writer-a".to_string());
         writer_a.setup.keyspace = Some("runtime/scope-a".to_string());
         writer_a.local_segment_name = Some("runtime-scope-writer-a-segment".to_string());
         writer_a.route_control = RouteControlMode::MetadataOnly;
 
-        let mut reader_a = sample_args("tcp", &metadata_url);
+        // Readers must opt out of storage placement so compatibility `put`
+        // (`prefer_local = false`) does not place replicas onto the reader once
+        // the live-client cache observes it as Active.
+        let mut reader_a = sample_args(protocol, &metadata_url);
+        reader_a.setup.transport_backend = backend.clone();
         reader_a.setup.stable_id = Some("runtime-scope-reader-a".to_string());
         reader_a.setup.keyspace = Some("runtime/scope-a".to_string());
         reader_a.local_segment_name = Some("runtime-scope-reader-a-segment".to_string());
         reader_a.route_control = RouteControlMode::MetadataOnly;
+        reader_a
+            .setup
+            .labels
+            .insert("storage".to_string(), "false".to_string());
 
-        let mut writer_b = sample_args("tcp", &metadata_url);
+        let mut writer_b = sample_args(protocol, &metadata_url);
+        writer_b.setup.transport_backend = backend.clone();
         writer_b.setup.stable_id = Some("runtime-scope-writer-b".to_string());
         writer_b.setup.keyspace = Some("runtime/scope-b".to_string());
         writer_b.local_segment_name = Some("runtime-scope-writer-b-segment".to_string());
         writer_b.route_control = RouteControlMode::MetadataOnly;
 
-        let mut reader_b = sample_args("tcp", &metadata_url);
+        let mut reader_b = sample_args(protocol, &metadata_url);
+        reader_b.setup.transport_backend = backend;
         reader_b.setup.stable_id = Some("runtime-scope-reader-b".to_string());
         reader_b.setup.keyspace = Some("runtime/scope-b".to_string());
         reader_b.local_segment_name = Some("runtime-scope-reader-b-segment".to_string());
         reader_b.route_control = RouteControlMode::MetadataOnly;
+        reader_b
+            .setup
+            .labels
+            .insert("storage".to_string(), "false".to_string());
 
         let writer_a = writer_a.build().expect("scope a writer should build");
         let reader_a = reader_a.build().expect("scope a reader should build");
@@ -484,6 +536,38 @@ mod tests {
             .client
             .register_local_memory()
             .expect("scope b reader local memory should register");
+
+        // Synchronously refresh each keyspace's live-client cache so placement
+        // sees the active reader before writes execute, eliminating timing
+        // dependence on the background membership sync tick.
+        assert_eq!(
+            writer_a
+                .client
+                .runtime_state(reader_a.client.runtime_id())
+                .expect("scope a reader state query should succeed"),
+            Some(ClientLifecycleState::Active)
+        );
+        assert_eq!(
+            writer_b
+                .client
+                .runtime_state(reader_b.client.runtime_id())
+                .expect("scope b reader state query should succeed"),
+            Some(ClientLifecycleState::Active)
+        );
+        assert_eq!(
+            writer_a
+                .client
+                .runtime_state(writer_b.client.runtime_id())
+                .expect("cross-scope writer state query should succeed"),
+            None
+        );
+        assert_eq!(
+            writer_b
+                .client
+                .runtime_state(writer_a.client.runtime_id())
+                .expect("cross-scope writer state query should succeed"),
+            None
+        );
 
         writer_a
             .client
@@ -525,6 +609,16 @@ mod tests {
             route_a.replicas[0].owner.stable_id.0,
             route_b.replicas[0].owner.stable_id.0
         );
+    }
+
+    #[test]
+    fn runtime_keyspace_isolates_read_and_write_access() {
+        assert_runtime_keyspace_isolates_read_and_write_access("tcp", None);
+    }
+
+    #[test]
+    fn runtime_keyspace_isolates_read_and_write_access_over_http() {
+        assert_runtime_keyspace_isolates_read_and_write_access("http", Some("http"));
     }
 
     #[test]
@@ -570,9 +664,21 @@ mod tests {
         reader.setup.keyspace = Some("runtime/http".to_string());
         reader.local_segment_name = Some("runtime-http-reader-segment".to_string());
         reader.route_control = RouteControlMode::MetadataOnly;
+        reader
+            .setup
+            .labels
+            .insert("storage".to_string(), "false".to_string());
 
         let writer = writer.build().expect("writer http runtime should build");
         let reader = reader.build().expect("reader http runtime should build");
+
+        assert_eq!(
+            writer
+                .client
+                .runtime_state(reader.client.runtime_id())
+                .expect("http reader state query should succeed"),
+            Some(ClientLifecycleState::Active)
+        );
 
         writer
             .client
@@ -585,6 +691,15 @@ mod tests {
                 PutRequest::new("gamma", b"gamma"),
             ])
             .expect("writer batch put should succeed over http transport");
+
+        for key in ["alpha", "beta", "gamma"] {
+            let route = writer
+                .client
+                .query_route(key)
+                .expect("route query should succeed")
+                .expect("route should exist");
+            assert_eq!(route.replicas[0].owner.stable_id.0, writer.stable_id);
+        }
 
         assert_eq!(
             reader
@@ -629,6 +744,10 @@ mod tests {
         reader.setup.keyspace = Some("runtime/auth".to_string());
         reader.local_segment_name = Some("runtime-auth-reader-segment".to_string());
         reader.route_control = RouteControlMode::MetadataOnly;
+        reader
+            .setup
+            .labels
+            .insert("storage".to_string(), "false".to_string());
 
         let writer = writer
             .build()

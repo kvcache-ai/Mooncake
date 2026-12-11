@@ -74,13 +74,41 @@ Status CUDAStreamPool::DevicePool::acquire(cudaStream_t& outStream) {
         CHECK_CUDA(cudaSetDevice(deviceId_));
     }
 
-    CHECK_CUDA(cudaStreamCreateWithFlags(&outStream, cudaStreamNonBlocking));
+    cudaStream_t stream = nullptr;
+    const auto createError =
+        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
 
-    // Restore previous device
+    cudaError_t restoreError = cudaSuccess;
     if (currentDevice != deviceId_) {
-        CHECK_CUDA(cudaSetDevice(currentDevice));
+        restoreError = cudaSetDevice(currentDevice);
     }
 
+    if (createError != cudaSuccess) {
+        if (restoreError != cudaSuccess) {
+            LOG(ERROR) << "CUDA error: cudaSetDevice(currentDevice): "
+                       << cudaGetErrorString(restoreError) << LOC_MARK;
+        }
+        auto message = std::string("cudaStreamCreateWithFlags: ") +
+                       cudaGetErrorString(createError) + LOC_MARK;
+        LOG(ERROR) << "CUDA error: " << message;
+        return Status::InternalError(std::move(message));
+    }
+
+    if (restoreError != cudaSuccess) {
+        if (stream != nullptr) {
+            const auto destroyError = cudaStreamDestroy(stream);
+            if (destroyError != cudaSuccess) {
+                LOG(ERROR) << "CUDA error: cudaStreamDestroy(stream): "
+                           << cudaGetErrorString(destroyError) << LOC_MARK;
+            }
+        }
+        auto message = std::string("cudaSetDevice(currentDevice): ") +
+                       cudaGetErrorString(restoreError) + LOC_MARK;
+        LOG(ERROR) << "CUDA error: " << message;
+        return Status::InternalError(std::move(message));
+    }
+
+    outStream = stream;
     return Status::OK();
 }
 

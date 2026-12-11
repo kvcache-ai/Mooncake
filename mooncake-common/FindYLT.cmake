@@ -1,11 +1,11 @@
 include_guard(GLOBAL)
 
-set(YLT_COMMIT 54f9c0642386e7860e8e11ada698c484dc562d7d)
+set(YLT_COMMIT de066540b0089818045c5434de9dfd2cef921196)
 set(_ylt_url
     "${GH_MIRROR}https://github.com/alibaba/yalantinglibs/archive/${YLT_COMMIT}.tar.gz"
 )
 set(_ylt_hash
-    SHA256=11040b1d3f859599e5453ef7e9b5f84f8afa2388b057330f4c667973e5b20f01)
+    SHA256=c1e8c188394fa5e70930136174cfa032e49aae74e1401d61434141dd92b13821)
 
 # Docker runs this file in script mode to prefetch the same verified archive.
 if(CMAKE_SCRIPT_MODE_FILE)
