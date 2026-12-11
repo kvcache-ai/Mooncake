@@ -16,6 +16,7 @@
 #define RDMA_ENDPOINT_H
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -137,6 +138,32 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
         auto status = status_.load(std::memory_order_relaxed);
         return status == DESTROYING || status == DESTROYED;
     }
+
+    // Last moment this endpoint was observed in use on the steady clock.
+    // Stamped on construction, endpoint-store lookup, handshake completion,
+    // send/completion activity, and inbound RDMA notifications.
+    void noteUsed() {
+        last_used_ts_.store(steadyNowNs(), std::memory_order_release);
+    }
+
+    uint64_t lastUsedTs() const {
+        return last_used_ts_.load(std::memory_order_acquire);
+    }
+
+    // Deliberately uses steady_clock rather than getCurrentTimeInNano() so a
+    // wall-clock adjustment cannot expire every endpoint at once.
+    static uint64_t steadyNowNs() {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+    }
+
+    // True when the endpoint is not actively handshaking or already retired,
+    // has no inflight WRs on any QP, and has been idle for at least
+    // idle_timeout_ns. If idle_ns is non-null, receives the observed idle age.
+    bool canEvictIdle(uint64_t now_ns, uint64_t idle_timeout_ns,
+                      uint64_t *idle_ns = nullptr) const;
 
     // Interrupts the connection, which can be triggered by user or by internal
     // error. Use setupConnectionsByActive or setupConnectionsByPassive to
@@ -320,6 +347,7 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     ibv_cq *cq_;
     std::atomic<int> *cq_outstanding_;
     std::atomic<uint64_t> inactive_time_;
+    std::atomic<uint64_t> last_used_ts_;
     bool finish_destroy_timeout_logged_ = false;
     int finish_destroy_retries_ = 0;
 };

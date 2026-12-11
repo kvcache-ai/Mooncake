@@ -1243,5 +1243,53 @@ TEST_F(MaxSegSizeEnvTest, InvalidOrNonPositiveValuesAreIgnored) {
     }
 }
 
+class EpIdleTimeoutEnvTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        if (const char* prev = std::getenv("MC_EP_IDLE_TIMEOUT_SECS")) {
+            saved_env_ = prev;
+        }
+    }
+
+    void TearDown() override {
+        if (saved_env_.has_value()) {
+            ::setenv("MC_EP_IDLE_TIMEOUT_SECS", saved_env_->c_str(), 1);
+        } else {
+            ::unsetenv("MC_EP_IDLE_TIMEOUT_SECS");
+        }
+    }
+
+   private:
+    std::optional<std::string> saved_env_;
+};
+
+TEST_F(EpIdleTimeoutEnvTest, UnsetKeepsDefault) {
+    ::unsetenv("MC_EP_IDLE_TIMEOUT_SECS");
+    GlobalConfig config;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.ep_idle_timeout_secs, 1800);
+}
+
+TEST_F(EpIdleTimeoutEnvTest, ZeroDisablesAndPositiveOverrides) {
+    ASSERT_EQ(::setenv("MC_EP_IDLE_TIMEOUT_SECS", "0", 1), 0);
+    GlobalConfig disabled;
+    loadGlobalConfig(disabled);
+    EXPECT_EQ(disabled.ep_idle_timeout_secs, 0);
+
+    ASSERT_EQ(::setenv("MC_EP_IDLE_TIMEOUT_SECS", "300", 1), 0);
+    GlobalConfig overridden;
+    loadGlobalConfig(overridden);
+    EXPECT_EQ(overridden.ep_idle_timeout_secs, 300);
+}
+
+TEST_F(EpIdleTimeoutEnvTest, InvalidValuesAreIgnored) {
+    for (const char* bad : {"", "-1", "abc", "10s", " 10"}) {
+        ASSERT_EQ(::setenv("MC_EP_IDLE_TIMEOUT_SECS", bad, 1), 0);
+        GlobalConfig config;
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.ep_idle_timeout_secs, 1800) << "value=" << bad;
+    }
+}
+
 }  // namespace
 }  // namespace mooncake

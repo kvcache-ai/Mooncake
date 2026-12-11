@@ -125,4 +125,56 @@ TEST(EndpointStoreIntegration, MonitorWorkerTickDrainsWaitingList) {
            "reclaim is failing on quiescent entries.";
 }
 
+TEST(EndpointStoreIntegration, MonitorWorkerEvictsAndReclaimsIdleEndpoint) {
+    const std::string device = pickRdmaDevice();
+    if (device.empty()) {
+        GTEST_SKIP() << "no RDMA device available — integration test requires "
+                        "rxe0, mlx5, or similar. Set MC_TEST_DEVICE_NAME to "
+                        "override.";
+    }
+
+    struct TimeoutGuard {
+        int saved = globalConfig().ep_idle_timeout_secs;
+        TimeoutGuard() { globalConfig().ep_idle_timeout_secs = 1; }
+        ~TimeoutGuard() { globalConfig().ep_idle_timeout_secs = saved; }
+    } timeout_guard;
+
+    auto *transport = new RdmaTransport();
+    MC_LSAN_IGNORE_OBJECT(transport);
+    auto context = std::make_shared<RdmaContext>(*transport, device);
+    auto &config = globalConfig();
+    int rc = context->construct(config.num_cq_per_ctx,
+                                config.num_comp_channels_per_ctx, config.port,
+                                config.gid_index, config.max_cqe,
+                                /*max_endpoints=*/4);
+    if (rc != 0) {
+        GTEST_SKIP() << "RdmaContext::construct failed on device " << device
+                     << " (rc=" << rc << "); no usable RDMA device on this "
+                     << "host.";
+    }
+
+    const std::string peer = "10.0.0.99:12345@" + device;
+    auto ep = context->endpoint(peer);
+    ASSERT_NE(ep, nullptr);
+    ASSERT_GT(context->getTotalQPNumber(), 0u);
+    std::weak_ptr<RdmaEndPoint> weak_ep = ep;
+    ep.reset();
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (weak_ep.expired() && context->waitingListSize() == 0 &&
+            context->getTotalQPNumber() == 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    EXPECT_TRUE(weak_ep.expired())
+        << "monitorWorker must retire and reclaim idle endpoints";
+    EXPECT_EQ(context->waitingListSize(), 0u);
+    EXPECT_EQ(context->getTotalQPNumber(), 0u);
+    EXPECT_EQ(context->findEndpoint(peer), nullptr);
+}
+
 }  // namespace

@@ -709,3 +709,44 @@ TEST_F(NativeNotifyTest, SharedCqRoutesConcurrentPeers) {
     ASSERT_TRUE(waitForNotifies(*receiver_, peers.size() - 1, got));
     EXPECT_EQ(got.size(), peers.size() - 1);
 }
+
+TEST_F(NativeNotifyTest,
+       DepartedPeerPassiveEndpointIsReclaimedAndNewPeerConnects) {
+    struct TimeoutGuard {
+        int saved = globalConfig().ep_idle_timeout_secs;
+        TimeoutGuard() { globalConfig().ep_idle_timeout_secs = 1; }
+        ~TimeoutGuard() { globalConfig().ep_idle_timeout_secs = saved; }
+    } timeout_guard;
+
+    ASSERT_EQ(sender_->sendNotifyByName(receiver_name_, {"hello", "peer1"}), 0);
+    std::vector<Notify> got;
+    ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+
+    auto *rdma = RdmaNotificationTestPeer::transport(*receiver_);
+    ASSERT_NE(rdma, nullptr);
+    ASSERT_FALSE(rdma->getContextList().empty());
+    auto recv_ctx = rdma->getContextList().front();
+    ASSERT_GT(recv_ctx->getTotalQPNumber(), 0u);
+
+    // Departed initiator: never sends again and never calls closeSegment().
+    sender_.reset();
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (recv_ctx->getTotalQPNumber() == 0 &&
+            recv_ctx->waitingListSize() == 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_EQ(recv_ctx->getTotalQPNumber(), 0u);
+    EXPECT_EQ(recv_ctx->waitingListSize(), 0u);
+
+    // A fresh peer can still connect and deliver native notifications.
+    auto sender2 = makeEngine("127.0.0.1:0");
+    ASSERT_NE(sender2, nullptr);
+    ASSERT_EQ(sender2->sendNotifyByName(receiver_name_, {"hello", "peer2"}), 0);
+    ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+    EXPECT_EQ(got[0].notify_msg, "peer2");
+}
