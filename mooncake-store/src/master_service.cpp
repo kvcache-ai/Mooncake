@@ -517,7 +517,7 @@ struct MasterService::MemoryEviction {
         InFlight in_flight;
         const auto now = std::chrono::steady_clock::now();
         for (const auto& owner :
-             service.local_ssd_manager_.GetOffloadStates(tenant_id)) {
+             service.local_ssd_task_dispatcher_.GetOffloadStates(tenant_id)) {
             const uint64_t bytes = owner.bytes();
             in_flight.bytes += bytes;
             in_flight.objects += owner.objects();
@@ -2565,7 +2565,7 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
         // The mailbox entry must be dropped too, otherwise the next
         // OffloadObjectHeartbeat drains a task-less key back to the client and
         // produces an orphan bucket.
-        local_ssd_manager_.RemoveOffloadFromAll(tenant_id, key);
+        local_ssd_task_dispatcher_.RemoveOffloadFromAll(tenant_id, key);
     }
     state.ClearReplicationTask();
     ErasePromotionTaskIfPresent(state);
@@ -3041,15 +3041,24 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
         }
 
         if (!job.local_ssd_unregistered) {
-            auto unregistered =
-                local_ssd_manager_.UnregisterClient(job.client_id);
-            if (unregistered && unregistered->reported_capacity > 0) {
+            std::optional<int64_t> reported_capacity;
+            std::optional<std::vector<LocalSsdTaskDispatcher::EndedOffload>>
+                ended_offloads;
+            {
+                auto mount_lock =
+                    local_ssd_mount_lock_.LockExclusive(job.client_id);
+                reported_capacity =
+                    local_ssd_manager_.UnregisterClient(job.client_id);
+                ended_offloads =
+                    local_ssd_task_dispatcher_.UnregisterClient(job.client_id);
+            }
+            if (reported_capacity && *reported_capacity > 0) {
                 MasterMetricManager::instance().dec_total_file_capacity(
-                    unregistered->reported_capacity);
+                    *reported_capacity);
                 quota_recompute_needed = true;
             }
-            if (unregistered && offload_async_) {
-                EndOffloads(unregistered->ended_offloads);
+            if (offload_async_ && ended_offloads && !ended_offloads->empty()) {
+                EndOffloads(*ended_offloads);
             }
             job.local_ssd_unregistered = true;
         }
@@ -5897,18 +5906,24 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
 
-    using ColdOwnerGuard = std::pair<UUID, ClientSessionRegistry::SessionGuard>;
+    struct ColdOwnerGuard {
+        UUID owner;
+        std::string endpoint;
+        ClientSessionRegistry::SessionGuard session;
+    };
     std::vector<ColdOwnerGuard> cold_owner_guards;
     if (*member_tier == WeightResidencyState::COLD) {
-        std::vector<UUID> owners;
-        {
-            std::shared_lock lock(master_state_mutex_);
-            for (const auto& [owner, endpoint] : cold_write_endpoints_)
-                owners.push_back(owner);
-        }
-        for (const auto& owner : owners) {
+        auto endpoints = local_ssd_manager_.SnapshotWriteEndpoints();
+        std::sort(
+            endpoints.begin(), endpoints.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+        cold_owner_guards.reserve(endpoints.size());
+        for (auto& [owner, endpoint] : endpoints) {
             auto guard = client_sessions_.TryAcquireRetainingSession(owner);
-            if (guard) cold_owner_guards.emplace_back(owner, std::move(*guard));
+            if (guard) {
+                cold_owner_guards.push_back(ColdOwnerGuard{
+                    owner, std::move(endpoint), std::move(*guard)});
+            }
         }
     }
 
@@ -5916,6 +5931,14 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
         auto now = std::chrono::system_clock::now();
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        std::vector<LocalSsdMountLock::SharedGuard> cold_mount_locks;
+        if (*member_tier == WeightResidencyState::COLD) {
+            cold_mount_locks.reserve(cold_owner_guards.size());
+            for (const auto& candidate : cold_owner_guards) {
+                cold_mount_locks.push_back(
+                    local_ssd_mount_lock_.LockShared(candidate.owner));
+            }
+        }
         // The accessor holds the key across the stale cleanup and the
         // create, so no other writer of the key lands in between.
         MetadataAccessorRW accessor(this, object_id,
@@ -5965,22 +5988,24 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
 
         if (*member_tier == WeightResidencyState::COLD) {
-            std::vector<std::pair<UUID, std::string>> owners(
-                cold_write_endpoints_.begin(), cold_write_endpoints_.end());
-            std::stable_partition(
-                owners.begin(), owners.end(),
-                [&](const auto& entry) { return entry.first == client_id; });
-            for (const auto& [owner, endpoint] : owners) {
-                auto guard = std::find_if(
-                    cold_owner_guards.begin(), cold_owner_guards.end(),
-                    [&](const auto& entry) { return entry.first == owner; });
-                if (guard == cold_owner_guards.end() ||
-                    !local_ssd_manager_.TryReserveBytes(owner, slice_length))
+            std::vector<const ColdOwnerGuard*> ordered;
+            ordered.reserve(cold_owner_guards.size());
+            for (const auto& entry : cold_owner_guards) {
+                ordered.push_back(&entry);
+            }
+            std::stable_partition(ordered.begin(), ordered.end(),
+                                  [&](const ColdOwnerGuard* entry) {
+                                      return entry->owner == client_id;
+                                  });
+            for (const ColdOwnerGuard* candidate : ordered) {
+                if (!local_ssd_manager_.TryReserveBytes(candidate->owner,
+                                                        slice_length)) {
                     continue;
+                }
                 std::vector<Replica> replicas;
-                replicas.emplace_back(owner, slice_length, endpoint,
-                                      ReplicaStatus::PROCESSING,
-                                      guard->second.Session());
+                replicas.emplace_back(
+                    candidate->owner, slice_length, candidate->endpoint,
+                    ReplicaStatus::PROCESSING, candidate->session.Session());
                 return InsertMetadata(
                     accessor, client_id, slice_length, config, plan->group_id,
                     plan->residency_affinity_id, now, plan->soft_pin_request,
@@ -6079,8 +6104,7 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
             client_sessions_.TryAcquireRetainingSession(token.current_owner))
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        if (!HasMountedLocalDiskSegment(owner) ||
-            !cold_write_endpoints_.contains(owner))
+        if (!local_ssd_manager_.GetWriteEndpoint(owner))
             return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
         MetadataAccessorRO accessor(this,
                                     MakeObjectIdentity(request.key, tenant));
@@ -6106,8 +6130,9 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
         identity, token.reservation, token.current_owner, owner);
     if (!rebound) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     std::shared_lock lock(master_state_mutex_);
-    if (!HasMountedLocalDiskSegment(owner) ||
-        !cold_write_endpoints_.contains(owner))
+    auto mount_lock = local_ssd_mount_lock_.LockShared(owner);
+    const auto write_endpoint = local_ssd_manager_.GetWriteEndpoint(owner);
+    if (!write_endpoint)
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     auto current = weight_manager_.GetColdReplica(request.group_id, request.key,
                                                   request.reservation);
@@ -6135,7 +6160,7 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
                    replica.get_local_disk_client_id() == owner;
         }))
         return {};
-    Replica recovered(owner, token.size, cold_write_endpoints_.at(owner),
+    Replica recovered(owner, token.size, *write_endpoint,
                       ReplicaStatus::COMPLETE, owner_guard->Session());
     if (enable_oplog_ && ordered_oplog_writer_) {
         std::vector<Replica::Descriptor> post;
@@ -6403,15 +6428,15 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         admission = std::move(admitted.value());
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    // Same admission rule as NotifyOffloadSuccess's existing-object path,
-    // checked inside the same shared-lock section as the write below: a disk
-    // replica may only be registered for a client whose LOCAL_DISK segment
-    // entry still exists, so a registration cannot land after a concurrent
-    // UnmountLocalDiskSegment's sweep and survive as a stale owner. Scoped
-    // to enable_offload_, where the segment registry exists and a
-    // deregistration can race; with the subsystem off both the mount and
-    // unmount RPCs refuse, so there is nothing to check against and no race
-    // to close.
+    // Same admission rule as NotifyOffloadSuccess's existing-object path:
+    // hold the per-client registration gate shared across both the
+    // registration check and the KeySlot write below, so a concurrent
+    // UnmountLocalDiskSegment cannot land its deregistration + sweep in
+    // between without blocking unrelated clients.
+    std::optional<LocalSsdMountLock::SharedGuard> mount_lock;
+    if (offload_config_.enable_offload) {
+        mount_lock.emplace(local_ssd_mount_lock_.LockShared(client_id));
+    }
     if (offload_config_.enable_offload &&
         !HasMountedLocalDiskSegment(client_id)) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
@@ -8518,8 +8543,8 @@ void MasterService::CancelPromotionTaskForRemovedReplicas(
     ErasePromotionTaskIfPresent(state);
 
     // Best-effort cleanup of a task that may still be queued on the holder.
-    local_ssd_manager_.RemovePromotion(holder_id, accessor.GetTenantId(),
-                                       accessor.GetKey());
+    local_ssd_task_dispatcher_.RemovePromotion(
+        holder_id, accessor.GetTenantId(), accessor.GetKey());
 }
 
 bool MasterService::CleanupStaleHandles(MetadataAccessorRW& accessor) {
@@ -9006,12 +9031,21 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
     }
     ErrorCode err;
     {
-        std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
-        err = local_ssd_manager_.RegisterClient(client_id, enable_offloading);
-        if ((err == ErrorCode::OK ||
-             err == ErrorCode::SEGMENT_ALREADY_EXISTS) &&
-            !write_endpoint.empty())
-            cold_write_endpoints_[client_id] = write_endpoint;
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
+        err = local_ssd_manager_.RegisterClient(client_id, write_endpoint);
+        if (err == ErrorCode::OK || err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
+            const ErrorCode dispatcher_err =
+                local_ssd_task_dispatcher_.RegisterClient(client_id,
+                                                          enable_offloading);
+            if (dispatcher_err != ErrorCode::OK &&
+                dispatcher_err != ErrorCode::SEGMENT_ALREADY_EXISTS) {
+                if (err == ErrorCode::OK) {
+                    local_ssd_manager_.UnregisterClient(client_id);
+                }
+                err = dispatcher_err;
+            }
+        }
     }
     if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_ALREADY_EXISTS) {
         return tl::make_unexpected(err);
@@ -9033,35 +9067,37 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
     // this client no further offload work. Then sweep the replicas it still
     // owns, so no reader can be given a replica whose owner is about to stop
     // serving. The sweep walks every namespace, so it must run without
-    // the registry lock held -- the same order and the same reason as the
+    // the registry lock or per-client gate held -- the same order as the
     // client offboarding worker.
     //
-    // The deregistration takes master_state_mutex_ exclusively.
-    // NotifyOffloadSuccess admits a disk-replica registration by checking
-    // this client's registration inside one shared-lock section together with
-    // the metadata write, so that section lands entirely before this
-    // deregistration (the sweep below erases the replica) or entirely after
-    // (the check refuses it). Without the exclusive lock a registration
-    // admitted against the old one could land on a key the sweep had
-    // already passed and survive as a stale owner.
-    std::optional<LocalSsdManager::UnregisteredClient> unregistered;
+    // The deregistration takes the per-client registration gate exclusively
+    // without blocking unrelated clients or taking master_state_mutex_
+    // exclusively. NotifyOffloadSuccess admits a disk-replica registration
+    // by checking this client's registration under the shared per-client
+    // gate spanning the KeySlot metadata write, so that section lands
+    // entirely before this deregistration (the sweep below erases it) or
+    // entirely after (the check refuses it).
+    std::optional<int64_t> reported_capacity;
+    std::optional<std::vector<LocalSsdTaskDispatcher::EndedOffload>>
+        ended_offloads;
     {
-        std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
-        unregistered = local_ssd_manager_.UnregisterClient(client_id);
-        cold_write_endpoints_.erase(client_id);
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
+        reported_capacity = local_ssd_manager_.UnregisterClient(client_id);
+        ended_offloads = local_ssd_task_dispatcher_.UnregisterClient(client_id);
     }
-    if (!unregistered) {
+    if (!reported_capacity && !ended_offloads) {
         // Idempotent, the same way MountLocalDiskSegment treats an
         // already-mounted segment as success.
         return {};
     }
-    if (unregistered->reported_capacity > 0) {
+    if (reported_capacity && *reported_capacity > 0) {
         MasterMetricManager::instance().dec_total_file_capacity(
-            unregistered->reported_capacity);
+            *reported_capacity);
     }
-    if (offload_async_ && !unregistered->ended_offloads.empty()) {
+    if (offload_async_ && ended_offloads && !ended_offloads->empty()) {
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        EndOffloads(unregistered->ended_offloads);
+        EndOffloads(*ended_offloads);
     }
 
     // Explicit unmount removes this owner's disk replicas even while its
@@ -9075,7 +9111,7 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
 }
 
 bool MasterService::HasMountedLocalDiskSegment(const UUID& client_id) {
-    return local_ssd_manager_.GetUsage(client_id).has_value();
+    return local_ssd_manager_.HasClient(client_id);
 }
 
 auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
@@ -9086,7 +9122,7 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    auto pending = local_ssd_manager_.SetOffloadingAndTakePending(
+    auto pending = local_ssd_task_dispatcher_.SetOffloadingAndTakePending(
         client_id, enable_offloading);
     if (!pending) {
         LOG(ERROR) << "Local disk segment not found with client id = "
@@ -9102,10 +9138,10 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
     // source ReplicaPins) to avoid resource leaks and blocked writes
     // (OBJECT_HAS_REPLICATION_TASK).
     // Async: a tracked copy ended with its entry, this store's copy only.
-    std::vector<LocalSsdManager::EndedOffload> ended;
+    std::vector<LocalSsdTaskDispatcher::EndedOffload> ended;
     for (auto& task : *pending) {
         if (task.token.value_or(0) != 0) {
-            ended.push_back(LocalSsdManager::EndedOffload{
+            ended.push_back(LocalSsdTaskDispatcher::EndedOffload{
                 .client_id = client_id,
                 .tenant_id = TenantId(task.tenant_id),
                 .key = std::move(task.key),
@@ -9128,7 +9164,7 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
 auto MasterService::PollRemoveAll(const UUID& client_id)
     -> tl::expected<bool, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    return local_ssd_manager_.ConsumeRemoveAll(client_id);
+    return local_ssd_task_dispatcher_.ConsumeRemoveAll(client_id);
 }
 
 auto MasterService::ReportSsdCapacity(const UUID& client_id,
@@ -9222,7 +9258,7 @@ auto MasterService::NotifyOffloadSuccess(
         if (offload_async_) {
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
-            tracked_ended |= local_ssd_manager_.CompleteOffload(
+            tracked_ended |= local_ssd_task_dispatcher_.CompleteOffload(
                 client_id, task_tenant, task.key, token);
         }
 
@@ -9265,23 +9301,19 @@ auto MasterService::NotifyOffloadSuccess(
         {
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
-            // Async: the memory a landed offload freed, let go after the key.
+            // Async: the memory a landed offload freed, let go after the key
+            // and the per-client registration gate.
             std::vector<Replica> freed_on_landing;
             // A disk replica may only be registered for a client whose
-            // LOCAL_DISK segment entry still exists. Checked inside this
-            // shared-lock section, before the key's lock, so the check and
-            // the write below cannot straddle UnmountLocalDiskSegment's
-            // removal (which holds master_state_mutex_ exclusively): either the
-            // replica lands first and its sweep erases it, or the check here
-            // sees the segment gone and refuses. Without this, a
-            // registration racing a deregistration -- an in-flight rescan
-            // batch, or an offload completion from a heartbeat that was past
-            // its own drain check -- could land after the sweep and leave
-            // the master advertising a departed owner. Scoped to
-            // enable_offload_, where the segment registry exists and a
-            // deregistration can race; with the subsystem off both the mount
-            // and unmount RPCs refuse, so there is nothing to check against
-            // and no race to close.
+            // LOCAL_DISK segment entry still exists. Checked under the
+            // shared per-client registration gate spanning the KeySlot
+            // metadata write below, so the check and write cannot straddle
+            // UnmountLocalDiskSegment's exclusive deregistration without
+            // stalling unrelated clients.
+            std::optional<LocalSsdMountLock::SharedGuard> mount_lock;
+            if (offload_config_.enable_offload) {
+                mount_lock.emplace(local_ssd_mount_lock_.LockShared(client_id));
+            }
             const bool segment_mounted = !offload_config_.enable_offload ||
                                          HasMountedLocalDiskSegment(client_id);
             MetadataAccessorRW accessor(this, request_object_id);
@@ -9489,7 +9521,7 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushOffloadingQueue(
             source_descriptor.get_memory_descriptor().buffer_descriptor.size_;
         // Async: tracked in flight, and refused by a destination without
         // room.
-        queued = local_ssd_manager_.EnqueueOffload(
+        queued = local_ssd_task_dispatcher_.EnqueueOffload(
             std::span<const UUID>(&*client_id, 1),
             OffloadTaskItem{.tenant_id = object_id.tenant_id.value(),
                             .key = object_id.user_key,
@@ -9544,7 +9576,7 @@ bool MasterService::CancelQueuedOffloadTask(route::ObjectState& state,
         return false;
     }
 
-    if (!local_ssd_manager_.CancelOffloadsIfAllPending(
+    if (!local_ssd_task_dispatcher_.CancelOffloadsIfAllPending(
             mirror_clients, object_id.tenant_id, object_id.user_key)) {
         return false;
     }
@@ -9575,7 +9607,7 @@ tl::expected<void, ErrorCode> MasterService::PushPromotionQueue(
     if (!source_session->IsServing()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    auto err = local_ssd_manager_.EnqueuePromotion(
+    auto err = local_ssd_task_dispatcher_.EnqueuePromotion(
         *holder_id, PromotionTaskItem{.tenant_id = object_id.tenant_id.value(),
                                       .key = object_id.user_key,
                                       .size = static_cast<int64_t>(
@@ -9932,8 +9964,8 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
         // entry's recency so the next heartbeat delivers it ahead of stale
         // admissions. No-op if the heartbeat already took the entry (the
         // promotion is executing) or the holder's mailbox is gone.
-        local_ssd_manager_.TouchPromotion(promotion_task->holder_id,
-                                          object_id.tenant_id, key);
+        local_ssd_task_dispatcher_.TouchPromotion(promotion_task->holder_id,
+                                                  object_id.tenant_id, key);
         promotion_candidates_.EraseLocked(object_id.tenant_id, key, state);
         VLOG(1) << "promotion_rejected key=" << key
                 << " reason=promotion_in_flight force=" << force;
@@ -10132,8 +10164,8 @@ auto MasterService::PromotionObjectHeartbeat(const UUID& client_id)
     // stay queued in the mailbox for subsequent heartbeats. The
     // cap must live here (server side) rather than on the client so
     // leftover work isn't silently dropped.
-    return local_ssd_manager_.TakePromotions(client_id,
-                                             promotion_max_per_heartbeat_);
+    return local_ssd_task_dispatcher_.TakePromotions(
+        client_id, promotion_max_per_heartbeat_);
 }
 
 auto MasterService::PromotionAllocStart(
@@ -10347,8 +10379,8 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
 
     // Erase the per-client promotion mailbox entry (best-effort; the
     // heartbeat may have already drained it).
-    local_ssd_manager_.RemovePromotion(client_id, object_id.tenant_id,
-                                       object_id.user_key);
+    local_ssd_task_dispatcher_.RemovePromotion(client_id, object_id.tenant_id,
+                                               object_id.user_key);
 
     if (!committed) {
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
@@ -10456,8 +10488,8 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     // Clear the holder's per-client promotion mailbox entry. Same
     // best-effort cleanup pattern as NotifyPromotionSuccess — the
     // heartbeat may have already drained it.
-    local_ssd_manager_.RemovePromotion(client_id, object_id.tenant_id,
-                                       object_id.user_key);
+    local_ssd_task_dispatcher_.RemovePromotion(client_id, object_id.tenant_id,
+                                               object_id.user_key);
 
     return {};
 }
@@ -10940,7 +10972,7 @@ void MasterService::DetachOrCancelOffload(ObjectMetadata& metadata,
     OffloadingTask& task = *state.offloading_task();
     // Still queued everywhere: no store reads the source.
     if (task.mirror_clients.empty() ||
-        local_ssd_manager_.CancelOffloadsIfAllPending(
+        local_ssd_task_dispatcher_.CancelOffloadsIfAllPending(
             task.mirror_clients, object_id.tenant_id, object_id.user_key)) {
         if (!task.mirror_clients.empty()) {
             MasterMetricManager::instance().inc_offload_cancelled(
@@ -10952,8 +10984,8 @@ void MasterService::DetachOrCancelOffload(ObjectMetadata& metadata,
     if (task.token == 0) {
         // An untracked copy: as without async.
         state.ClearOffloadingTask();
-        local_ssd_manager_.RemoveOffloadFromAll(object_id.tenant_id,
-                                                object_id.user_key);
+        local_ssd_task_dispatcher_.RemoveOffloadFromAll(object_id.tenant_id,
+                                                        object_id.user_key);
         return;
     }
     // A store took the copy and may be reading the source: the source
@@ -10975,7 +11007,7 @@ void MasterService::DetachOrCancelOffload(ObjectMetadata& metadata,
     state.ClearOffloadingTask();
     // A copy that ended meanwhile holds nothing; with none left the source
     // goes here, under the key, as the rest of a torn-down object does.
-    const auto detached = local_ssd_manager_.DetachOffloadSource(
+    const auto detached = local_ssd_task_dispatcher_.DetachOffloadSource(
         clients, object_id.tenant_id, object_id.user_key, token,
         std::move(source), expires_at);
     if (detached.held_by > 0) {
@@ -10984,7 +11016,7 @@ void MasterService::DetachOrCancelOffload(ObjectMetadata& metadata,
 }
 
 void MasterService::EndOffloads(
-    const std::vector<LocalSsdManager::EndedOffload>& ended) {
+    const std::vector<LocalSsdTaskDispatcher::EndedOffload>& ended) {
     if (ended.empty()) {
         return;
     }
@@ -11016,7 +11048,7 @@ size_t MasterService::EndExpiredOffloads(
         return 0;
     }
     // A source detached for one goes with it.
-    const auto expired = local_ssd_manager_.ReapExpiredOffloads(now);
+    const auto expired = local_ssd_task_dispatcher_.ReapExpiredOffloads(now);
     if (!expired.empty()) {
         LOG(WARNING) << "action=offloads_expired_unreported, count="
                      << expired.size();

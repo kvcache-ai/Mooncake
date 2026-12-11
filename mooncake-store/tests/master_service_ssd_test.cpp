@@ -4,6 +4,8 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <barrier>
 #include <chrono>
 #include <future>
 #include <memory>
@@ -519,9 +521,12 @@ TEST_F(MasterServiceSSDTest,
 class LocalDiskUnmountInterleavingTest : public MasterServiceSSDTest {
    protected:
     static void DeregisterHalf(MasterService& service, const UUID& client_id) {
-        std::unique_lock<std::shared_mutex> snapshot_lock(
-            MasterServiceTestPeer::MasterStateMutex(service));
+        auto mount_lock =
+            MasterServiceTestPeer::LocalSsdMountLock(service).LockExclusive(
+                client_id);
         MasterServiceTestPeer::LocalSsdManager(service).UnregisterClient(
+            client_id);
+        MasterServiceTestPeer::LocalSsdTaskDispatcher(service).UnregisterClient(
             client_id);
     }
 
@@ -673,6 +678,192 @@ TEST_F(MasterServiceSSDTest, PushOffloadingQueueReportsNoopAsFailure) {
     ASSERT_FALSE(r1.has_value())
         << "empty segment names must not report a silent success (issue #2997)";
     EXPECT_EQ(ErrorCode::UNABLE_OFFLOADING, r1.error());
+}
+
+TEST_F(MasterServiceSSDTest,
+       ConcurrentUnmountAndNotifyOffloadSuccessLeavesNoStaleReplicas) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID client_a = generate_uuid();
+    const std::string segment_a = "concurrent_unmount_a";
+    Segment mem_seg;
+    mem_seg.id = generate_uuid();
+    mem_seg.name = segment_a;
+    mem_seg.base = 0x1600000000;
+    mem_seg.size = 64 * 1024 * 1024;
+    mem_seg.te_endpoint = segment_a;
+    ASSERT_TRUE(service->MountSegment(mem_seg, client_a).has_value());
+
+    constexpr int kRounds = 12;
+    for (int round = 0; round < kRounds; ++round) {
+        ASSERT_TRUE(service->MountLocalDiskSegment(client_a, true).has_value());
+        ASSERT_TRUE(
+            service->ReportSsdCapacity(client_a, 1024 * 1024).has_value());
+
+        const std::string existing_key =
+            "concurrent_existing_" + std::to_string(round);
+        const std::string retained_key =
+            "concurrent_retained_" + std::to_string(round);
+        ReplicateConfig cfg;
+        cfg.replica_num = 1;
+        ASSERT_TRUE(service
+                        ->PutStart(client_a, existing_key, TenantId::Default(),
+                                   512, cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        ->PutEnd(client_a, existing_key, TenantId::Default(),
+                                 ReplicaType::MEMORY)
+                        .has_value());
+
+        StorageObjectMetadata md_existing;
+        md_existing.data_size = 512;
+        md_existing.transport_endpoint = segment_a;
+        OffloadTaskItem task_existing{.tenant_id = TenantId::Default().value(),
+                                      .key = existing_key,
+                                      .size = 512};
+
+        StorageObjectMetadata md_retained;
+        md_retained.data_size = 512;
+        md_retained.transport_endpoint = segment_a;
+        OffloadTaskItem task_retained{.tenant_id = TenantId::Default().value(),
+                                      .key = retained_key,
+                                      .size = 512};
+
+        std::barrier sync(2);
+        auto unmount_fut = std::async(std::launch::async, [&] {
+            sync.arrive_and_wait();
+            return service->UnmountLocalDiskSegment(client_a);
+        });
+        auto notify_fut = std::async(std::launch::async, [&] {
+            sync.arrive_and_wait();
+            return service->NotifyOffloadSuccess(client_a,
+                                                 {task_existing, task_retained},
+                                                 {md_existing, md_retained});
+        });
+
+        ASSERT_TRUE(unmount_fut.get().has_value());
+        auto notify_res = notify_fut.get();
+        if (!notify_res.has_value()) {
+            EXPECT_EQ(notify_res.error(), ErrorCode::SEGMENT_NOT_FOUND);
+        }
+
+        // Neither key may retain a stale LOCAL_DISK replica after unmount.
+        auto existing_replicas =
+            service->GetReplicaList(existing_key, TenantId::Default());
+        ASSERT_TRUE(existing_replicas.has_value());
+        for (const auto& rep : existing_replicas->replicas) {
+            if (rep.is_local_disk_replica()) {
+                EXPECT_NE(rep.get_local_disk_descriptor().client_id, client_a);
+            }
+        }
+        auto retained_replicas =
+            service->GetReplicaList(retained_key, TenantId::Default());
+        if (retained_replicas.has_value()) {
+            for (const auto& rep : retained_replicas->replicas) {
+                if (rep.is_local_disk_replica()) {
+                    EXPECT_NE(rep.get_local_disk_descriptor().client_id,
+                              client_a);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(MasterServiceSSDTest, UnmountGateForOneClientDoesNotBlockOtherClients) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID client_a = generate_uuid();
+    const UUID client_b = generate_uuid();
+    const UUID client_c = generate_uuid();
+
+    MountMemoryAndLocalDisk(*service, client_a, "gate_iso_a", 0x1700000000);
+    MountMemoryAndLocalDisk(*service, client_b, "gate_iso_b", 0x1800000000);
+
+    // Hold client A's mount lock exclusively (simulating an in-progress
+    // mount/unmount deregistration of client A).
+    auto mount_lock_a =
+        MasterServiceTestPeer::LocalSsdMountLock(*service).LockExclusive(
+            client_a);
+
+    auto notify_b = std::async(std::launch::async, [&] {
+        PutAndOffload(*service, client_b, "gate_iso_b_key", 512, "gate_iso_b");
+    });
+    auto mount_c = std::async(std::launch::async, [&] {
+        return service->MountLocalDiskSegment(client_c, true, "cold-c:9000");
+    });
+
+    ASSERT_EQ(std::future_status::ready,
+              notify_b.wait_for(std::chrono::seconds(5)));
+    ASSERT_EQ(std::future_status::ready,
+              mount_c.wait_for(std::chrono::seconds(5)));
+    notify_b.get();
+    EXPECT_TRUE(mount_c.get().has_value());
+
+    // Client A's NotifyOffloadSuccess waits until client A's mount lock is
+    // released.
+    StorageObjectMetadata md_a;
+    md_a.data_size = 512;
+    md_a.transport_endpoint = "gate_iso_a";
+    OffloadTaskItem task_a{.tenant_id = TenantId::Default().value(),
+                           .key = "gate_iso_a_key",
+                           .size = 512};
+    std::promise<void> a_started;
+    auto notify_a = std::async(std::launch::async, [&] {
+        a_started.set_value();
+        return service->NotifyOffloadSuccess(client_a, {task_a}, {md_a});
+    });
+    a_started.get_future().wait();
+    EXPECT_EQ(std::future_status::timeout,
+              notify_a.wait_for(std::chrono::milliseconds(50)));
+
+    {
+        auto drop = std::move(mount_lock_a);
+    }
+    ASSERT_EQ(std::future_status::ready,
+              notify_a.wait_for(std::chrono::seconds(5)));
+    EXPECT_TRUE(notify_a.get().has_value());
+}
+
+TEST_F(MasterServiceSSDTest,
+       ConcurrentColdWriteEndpointSnapshotAndMountUnmountIsSafe) {
+    auto service = CreateSsdAwareOffloadService();
+    constexpr size_t kClients = 4;
+    std::vector<UUID> clients(kClients);
+    for (size_t i = 0; i < kClients; ++i) {
+        clients[i] = generate_uuid();
+    }
+
+    std::atomic<bool> stop{false};
+    auto mutator = std::async(std::launch::async, [&] {
+        for (int round = 0; round < 50; ++round) {
+            for (size_t i = 0; i < kClients; ++i) {
+                ASSERT_TRUE(
+                    service
+                        ->MountLocalDiskSegment(clients[i], true,
+                                                "cold-ep-" + std::to_string(i))
+                        .has_value());
+                ASSERT_TRUE(
+                    service->UnmountLocalDiskSegment(clients[i]).has_value());
+            }
+        }
+        stop.store(true, std::memory_order_release);
+    });
+
+    auto reader = std::async(std::launch::async, [&] {
+        const auto& manager = MasterServiceTestPeer::LocalSsdManager(*service);
+        while (!stop.load(std::memory_order_acquire)) {
+            const auto endpoints = manager.SnapshotWriteEndpoints();
+            for (const auto& [owner, ep] : endpoints) {
+                EXPECT_FALSE(ep.empty());
+                (void)manager.GetWriteEndpoint(owner);
+                (void)manager.HasClient(owner);
+            }
+        }
+    });
+
+    mutator.get();
+    reader.get();
+    EXPECT_TRUE(MasterServiceTestPeer::LocalSsdManager(*service)
+                    .SnapshotWriteEndpoints()
+                    .empty());
 }
 
 }  // namespace mooncake::test
