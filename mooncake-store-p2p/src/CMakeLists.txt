@@ -180,6 +180,11 @@ target_link_libraries(
           asio_shared
           yalantinglibs::yalantinglibs)
 
+if(USE_TENT)
+  target_compile_definitions(mooncake_store_p2p_client_objects PRIVATE USE_TENT)
+  target_link_libraries(mooncake_store_p2p_client_objects PRIVATE tent)
+endif()
+
 # Reduced Store library linked by the Master executable.
 add_library(
   mooncake_store_p2p_master STATIC

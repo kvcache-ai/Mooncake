@@ -28,6 +28,10 @@
 #include <csignal>
 #include <ylt/coro_io/coro_io.hpp>
 
+#ifdef USE_TENT
+#include "tent/transfer_engine.h"
+#endif
+
 namespace mooncake {
 
 namespace {
@@ -89,6 +93,16 @@ async_simple::Future<tl::expected<void, ErrorCode>> LaunchExpectedLazy(
 constexpr int64_t kTeWaitTimeoutSeconds = 10;
 constexpr int64_t kTeDrainTimeoutSeconds = 10;
 constexpr auto kTeWaitPollInterval = std::chrono::microseconds(100);
+
+bool IsTransferEngineReady(TransferEngine& engine) {
+#ifdef USE_TENT
+    if (engine.isUsingTent()) {
+        const auto tent_engine = engine.getTentEngine();
+        return tent_engine && tent_engine->available();
+    }
+#endif
+    return static_cast<bool>(engine.getMetadata());
+}
 
 struct LocalCopyPlan {
     AllocationHandle source_handle;
@@ -1590,7 +1604,7 @@ DataManagerV1::SubmitTeTransferInternal(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    if (!transfer_engine_->getMetadata()) {
+    if (!IsTransferEngineReady(*transfer_engine_)) {
         LOG(ERROR) << "TransferEngine not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
@@ -1747,7 +1761,7 @@ DataManagerV1::SubmitTransferData(
                    << total_remote_size << " vs " << total_size << ")";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (!transfer_engine_->getMetadata()) {
+    if (!IsTransferEngineReady(*transfer_engine_)) {
         LOG(ERROR) << "SubmitTransferData: TransferEngine not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
@@ -2149,9 +2163,7 @@ DataManagerV1::WaitAllTransferBatchesCoro(
 // reports stalled cleanup; it cannot establish that memory is safe to free.
 void DataManagerV1::CancelBatchTETask(Transport::BatchID batch_id,
                                       size_t num_tasks) {
-    // Submitted batches belong to an initialized engine. Classic TE retains
-    // metadata; TENT returns nullptr. Query once, outside the polling loop.
-    const bool uses_tent = transfer_engine_->getMetadata() == nullptr;
+    const bool uses_tent = transfer_engine_->isUsingTent();
     auto next_report = std::chrono::steady_clock::now() +
                        std::chrono::seconds(kTeDrainTimeoutSeconds);
     while (true) {
@@ -2171,8 +2183,7 @@ void DataManagerV1::CancelBatchTETask(Transport::BatchID batch_id,
 
 async_simple::coro::Lazy<void> DataManagerV1::CancelBatchTETaskCoro(
     Transport::BatchID batch_id, size_t num_tasks) {
-    // The same initialized-engine check also covers externally supplied TE.
-    const bool uses_tent = transfer_engine_->getMetadata() == nullptr;
+    const bool uses_tent = transfer_engine_->isUsingTent();
     auto next_report = std::chrono::steady_clock::now() +
                        std::chrono::seconds(kTeDrainTimeoutSeconds);
     while (true) {
