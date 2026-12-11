@@ -200,19 +200,51 @@ TEST_F(StrictPlacementRpc, SinglePutUsesLogicalNamesAndValidatesTheList) {
     ExpectEndpoint(*placed, kOtherEndpoint);
 }
 
+TEST_F(StrictPlacementRpc, RejectsDiskBackedWeightImport) {
+    ASSERT_NO_FATAL_FAILURE(Start());
+    const std::string key = "cold-weight";
+    std::vector<WeightAffinityMappingEntry> layout{{key, kMiB, "tensor"}};
+    auto begin = client.BeginWeightImport({
+        .identity = {.tenant_id = "default",
+                     .name_space = "placement",
+                     .resource_id = "model",
+                     .revision = "one",
+                     .weight_generation = 1},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = kMiB,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(begin && *begin);
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids =
+        std::vector<std::string>{(*begin)->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"tensor"};
+    config.allowed_memory_segments = std::vector<std::string>{"home"};
+    auto result = client.PutStart(key, {kMiB}, config);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::NOT_SUPPORTED);
+    ExpectUsage("home", 0);
+}
+
 TEST_F(StrictPlacementRpc, OldMethodSetRejectsStrictButServesBestEffort) {
     ASSERT_NO_FATAL_FAILURE(Start(true));
     ReplicateConfig config;
     config.allowed_memory_segments = std::vector<std::string>{"home"};
     auto single = client.PutStart("one", {kMiB}, config);
     ASSERT_FALSE(single);
-    EXPECT_EQ(single.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(single.error(), ErrorCode::RPC_NOT_SUPPORTED);
     auto batch =
         client.BatchPutStart({"two", "three"}, {{kMiB}, {kMiB}}, config);
     ASSERT_EQ(batch.size(), 2u);
     for (const auto& result : batch) {
         ASSERT_FALSE(result);
-        EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
+        EXPECT_EQ(result.error(), ErrorCode::RPC_NOT_SUPPORTED);
     }
     ExpectUsage("home", 0);
     ExpectUsage("other", 0);

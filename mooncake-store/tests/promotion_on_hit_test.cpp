@@ -110,8 +110,7 @@ class PromotionOnHitTest : public ::testing::Test {
         MasterServiceTestPeer::MetadataAccessorRO accessor(
             service, MasterServiceTestPeer::ObjectIdentity{
                          .tenant_id = tenant_id, .user_key = key});
-        return accessor.IsPublished() &&
-               accessor.GetState().promotion_task.has_value();
+        return accessor.IsPublished() && accessor.GetState().promotion_task();
     }
 
     // std::nullopt when the key has no in-flight promotion task.
@@ -121,10 +120,10 @@ class PromotionOnHitTest : public ::testing::Test {
         MasterServiceTestPeer::MetadataAccessorRO accessor(
             service, MasterServiceTestPeer::ObjectIdentity{
                          .tenant_id = tenant_id, .user_key = key});
-        if (!accessor.IsPublished() || !accessor.GetState().promotion_task) {
+        if (!accessor.IsPublished() || !accessor.GetState().promotion_task()) {
             return std::nullopt;
         }
-        return accessor.GetState().promotion_task->execution_failures;
+        return accessor.GetState().promotion_task()->execution_failures;
     }
 
     static bool PromotionAdmissionBlockedByPrimaryWriteForTesting(

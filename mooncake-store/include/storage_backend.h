@@ -322,12 +322,19 @@ struct FileStorageConfig {
     // Size of the local client-side buffer (used for caching or batching)
     int64_t local_buffer_size = 1280 * kMB;  // ~1.2 GB
 
+    // Allocate the buffer above from HugeTLB pages (MC_STORE_USE_HUGEPAGE /
+    // MC_STORE_HUGEPAGE_SIZE). It is registered with the NIC, and NICs that
+    // budget memory-registration translations per 4 KiB page cannot register
+    // a multi-GiB base-page buffer.
+    bool staging_use_hugepage = false;
+
     int64_t pinned_restore_arena_size = 0;
 
     // Limits for scanning and iteration operations
-    int64_t scanmeta_iterator_keys_limit =
-        20000;  // Max number of keys returned per Scan call, required by bucket
-                // backend only
+    // Bucket backend only: one scan call visits buckets that list at most this
+    // many keys in total (the first bucket of a call is always visited), and
+    // returns only the keys those buckets own.
+    int64_t scanmeta_iterator_keys_limit = 20000;
     // Global limits across all buckets
     int64_t total_keys_limit = 10'000'000;  // Maximum total number of keys
     int64_t total_size_limit =
@@ -1095,18 +1102,29 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     /**
      * @brief Iterate over the metadata of stored objects starting from a
-     * specified bucket.
+     * specified bucket. A bucket reports only the keys it owns (whose index
+     * entry points at it), never a duplicate it lists but does not serve.
      * @param bucket_id The ID of the bucket to start scanning from.
      * @param keys          Output vector to receive object keys
      * @param metadatas     Output vector to receive object metadata
-     * @param buckets       Output vector to receive corresponding destination
-     * bucket IDs
-     * @param limit         Maximum number of entries to return in this call
-     * @param pins          Optional output. When non-null, every returned
-     *                      bucket is pinned (see BucketScanPin) for the
+     * @param buckets       Output vector to receive the IDs of the buckets the
+     *                      returned keys come from; a visited bucket that owns
+     *                      none of the keys it lists is not included
+     * @param limit         Maximum number of keys the buckets visited in this
+     *                      call may list, owned or not, so that a call stays
+     *                      bounded however few of those keys it returns. The
+     *                      first bucket is always visited, even if it lists
+     *                      more, so that the scan advances; the call fails
+     *                      with KEYS_EXCEED_BUCKET_LIMIT if that bucket owns
+     *                      more.
+     * @param pins          Optional output. When non-null, every bucket added
+     *                      to @p buckets is pinned (see BucketScanPin) for the
      *                      caller. The caller must keep the pins alive until
      *                      the batch's metadata has been registered with the
      *                      master; dropping them re-enables eviction.
+     * @param skipped_not_owned Optional output. When non-null, the number of
+     *                      listed keys left out because the scanned bucket
+     *                      does not own them is added to it.
      * @return tl::expected<int64_t, ErrorCode>
      * - On success: the bucket ID where the next iteration should start  (or 0
      * if all data has been scanned).
@@ -1116,7 +1134,8 @@ class BucketStorageBackend : public StorageBackendInterface {
         int64_t bucket_id, std::vector<std::string>& keys,
         std::vector<StorageObjectMetadata>& metadatas,
         std::vector<int64_t>& buckets, int64_t limit,
-        std::vector<BucketScanPin>* pins = nullptr);
+        std::vector<BucketScanPin>* pins = nullptr,
+        int64_t* skipped_not_owned = nullptr);
 
     /**
      * @brief Retrieves the global metadata of the store.
@@ -1194,14 +1213,17 @@ class BucketStorageBackend : public StorageBackendInterface {
         std::vector<iovec>& iovs,
         std::vector<StorageObjectMetadata>& metadatas);
 
+    // serialized_meta: the bucket's encoded metadata, as reserved by
+    // BatchOffload (bucket_metadata->meta_size); written to the .meta file as
+    // is.
     tl::expected<void, ErrorCode> WriteBucket(
         int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
         std::vector<iovec>& iovs, int disk_index,
+        const std::string& serialized_meta,
         const StreamWriter* writer = nullptr);
 
     tl::expected<void, ErrorCode> StoreBucketMetadata(
-        int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
-        int disk_index);
+        int64_t bucket_id, int disk_index, const std::string& serialized_meta);
 
     tl::expected<void, ErrorCode> LoadBucketMetadata(
         int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
@@ -1226,10 +1248,12 @@ class BucketStorageBackend : public StorageBackendInterface {
         std::vector<std::vector<std::string>>& buckets_keys,
         std::vector<std::string>* deferred_keys = nullptr);
 
+    // @p skipped_not_owned: see BucketScan.
     tl::expected<void, ErrorCode> HandleNext(
         const std::function<
             ErrorCode(const std::vector<std::string>& keys,
-                      std::vector<StorageObjectMetadata>& metadatas)>& handler);
+                      std::vector<StorageObjectMetadata>& metadatas)>& handler,
+        int64_t* skipped_not_owned = nullptr);
 
     tl::expected<bool, ErrorCode> HasNext();
 

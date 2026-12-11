@@ -135,8 +135,10 @@ class MooncakeEpXpuBuffer {
 
    private:
     sycl::queue& queueFor(uint64_t stream_ptr);
-    // Both need mu_ held.
+    // These need mu_ held. track keeps a launch's event as last_event_.
     void orderAfterLast(sycl::queue& q);
+    void rejectCaptureWithRdma(sycl::queue& q) const;
+    void track(sycl::event e);
     RecvTable recvTable(int slot);
     int64_t timeoutTicks(int timeout_us) const;
     int64_t* topkShadow(int slot) const;
@@ -172,6 +174,8 @@ class MooncakeEpXpuBuffer {
     // it, so calls run in issue order whichever streams they come from.
     sycl::event last_event_;
     std::optional<sycl::queue> last_queue_;
+    // Whether the current call's queue records into a graph.
+    bool recording_ = false;
     // Each dispatch's slot for its top-k snapshot, shared with the CUDA
     // buffer, and whether that dispatch had top-k weights, so its combine
     // reads pre-reduced rows.

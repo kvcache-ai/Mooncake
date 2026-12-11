@@ -295,6 +295,22 @@ class AllocatorManager {
         return false;
     }
 
+    // Whether some serving registration is at least `size` bytes large. A
+    // value never spans registrations, so when this is false no amount of
+    // freed memory lets a value of that size in. The reverse does not hold:
+    // an allocator may refuse a value close to its capacity.
+    [[nodiscard]] bool hasServingCapacityFor(size_t size) const {
+        for (const auto& [name, registrations] : allocators_) {
+            for (const auto& registration : registrations) {
+                if (registration->IsAllocatable() &&
+                    registration->GetAllocator()->capacity() >= size) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /**
      * @brief Get allocator registrations belonging to the given segment name.
      * @return a vector of registrations belonging to the segment name
