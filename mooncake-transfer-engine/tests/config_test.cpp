@@ -1335,5 +1335,34 @@ TEST_F(MaxSegSizeEnvTest, InvalidOrNonPositiveValuesAreIgnored) {
     }
 }
 
+// Malformed EFA timeout overrides must keep the default: a unit typo like
+// "1s" used to parse to 1 ms through atoll (live transfers then hit the
+// deadline), and garbage like "off" parsed to 0, silently disabling the
+// drain safety net.
+TEST(EfaTimeoutEnvTest, RejectsMalformedOverrides) {
+    for (const char *value : {"1s", "off", "30 s", "1.5", ""}) {
+        SCOPED_TRACE(value);
+        ASSERT_EQ(::setenv("MC_EFA_CQ_DRAIN_TIMEOUT_MS", value, 1), 0);
+        ASSERT_EQ(::setenv("MC_EFA_STALL_MIN_MS", value, 1), 0);
+        GlobalConfig config;
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.efa_cq_drain_timeout_ms, 1000);
+        EXPECT_EQ(config.efa_stall_min_ms, 1000);
+    }
+    ::unsetenv("MC_EFA_CQ_DRAIN_TIMEOUT_MS");
+    ::unsetenv("MC_EFA_STALL_MIN_MS");
+}
+
+TEST(EfaTimeoutEnvTest, AcceptsIntegerOverrides) {
+    ASSERT_EQ(::setenv("MC_EFA_CQ_DRAIN_TIMEOUT_MS", "2500", 1), 0);
+    ASSERT_EQ(::setenv("MC_EFA_STALL_MIN_MS", "0", 1), 0);
+    GlobalConfig config;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.efa_cq_drain_timeout_ms, 2500);
+    EXPECT_EQ(config.efa_stall_min_ms, 0);
+    ::unsetenv("MC_EFA_CQ_DRAIN_TIMEOUT_MS");
+    ::unsetenv("MC_EFA_STALL_MIN_MS");
+}
+
 }  // namespace
 }  // namespace mooncake

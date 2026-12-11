@@ -710,12 +710,39 @@ void loadGlobalConfig(GlobalConfig& config) {
     const char* efa_cq_drain_timeout_env =
         std::getenv("MC_EFA_CQ_DRAIN_TIMEOUT_MS");
     if (efa_cq_drain_timeout_env) {
-        config.efa_cq_drain_timeout_ms = atoll(efa_cq_drain_timeout_env);
+        // Strict parse (not atoll): a unit typo like "1s" would otherwise
+        // become a 1 ms deadline that fails live transfers, and garbage like
+        // "off" would silently disable the drain safety net. Keep the default
+        // unless the whole value is an integer.
+        int64_t val = 0;
+        const char* end =
+            efa_cq_drain_timeout_env + strlen(efa_cq_drain_timeout_env);
+        auto [ptr, ec] = std::from_chars(efa_cq_drain_timeout_env, end, val);
+        if (ec == std::errc() && ptr == end) {
+            config.efa_cq_drain_timeout_ms = val;
+        } else {
+            LOG(WARNING) << "Invalid MC_EFA_CQ_DRAIN_TIMEOUT_MS environment "
+                            "value: "
+                         << efa_cq_drain_timeout_env
+                         << ". Expected an integer; keeping the default "
+                         << config.efa_cq_drain_timeout_ms;
+        }
     }
 
     const char* efa_stall_min_env = std::getenv("MC_EFA_STALL_MIN_MS");
     if (efa_stall_min_env) {
-        config.efa_stall_min_ms = atoll(efa_stall_min_env);
+        // Strict parse, same rationale as MC_EFA_CQ_DRAIN_TIMEOUT_MS above.
+        int64_t val = 0;
+        const char* end = efa_stall_min_env + strlen(efa_stall_min_env);
+        auto [ptr, ec] = std::from_chars(efa_stall_min_env, end, val);
+        if (ec == std::errc() && ptr == end) {
+            config.efa_stall_min_ms = val;
+        } else {
+            LOG(WARNING) << "Invalid MC_EFA_STALL_MIN_MS environment value: "
+                         << efa_stall_min_env
+                         << ". Expected an integer; keeping the default "
+                         << config.efa_stall_min_ms;
+        }
     }
 
     const char* use_rdma_twosided_env = std::getenv("MC_USE_RDMA_TWOSIDED");
