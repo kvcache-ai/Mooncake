@@ -1133,9 +1133,13 @@ std::optional<EventHandle> MooncakeElasticBuffer::combine(
     int num_experts, int num_max_tokens_per_rank, bool do_expand, int num_sms,
     bool async_with_compute_stream, uint64_t compute_stream_ptr,
     uint64_t combined_x_ptr) {
-    EP_HOST_ASSERT(x_ptr != 0 && topk_idx_ptr != 0 && topk_weights_ptr != 0);
+    EP_HOST_ASSERT(x_ptr != 0 || (do_expand && num_input_tokens == 0));
+    EP_HOST_ASSERT(topk_idx_ptr != 0);
+    EP_HOST_ASSERT(do_expand ? topk_weights_ptr == 0 : topk_weights_ptr != 0);
     EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank_ptr != 0);
-    EP_HOST_ASSERT(recv_src_metadata_ptr != 0 && active_ranks_ptr != 0);
+    EP_HOST_ASSERT(recv_src_metadata_ptr != 0 ||
+                   (do_expand && num_input_tokens == 0));
+    EP_HOST_ASSERT(active_ranks_ptr != 0);
     EP_HOST_ASSERT(combined_x_ptr != 0);
     void* x = reinterpret_cast<void*>(x_ptr);
     auto* topk_idx = reinterpret_cast<int64_t*>(topk_idx_ptr);
@@ -1167,12 +1171,16 @@ std::optional<EventHandle> MooncakeElasticBuffer::combine(
             : static_cast<int64_t>(clock_rate_khz()) *
                   static_cast<int64_t>(config_.num_gpu_timeout_secs) * 1000;
     auto launch_ctx = make_launch_context(timeout_cycles);
+    // Expanded x contains expert rows, while source metadata contains one
+    // entry per received token. Let the kernel read the true count from psum.
     void* reduce_buffer = launch_mooncake_elastic_combine(
         x, topk_weights, recv_src_metadata,
         psum_num_recv_tokens_per_scaleup_rank, token_metadata_at_forward,
-        channel_linked_list, num_input_tokens, num_max_tokens_per_rank, hidden,
-        num_experts, num_topk, num_sms, num_smem_bytes,
-        use_hybrid ? hybrid_channels : num_channels, do_expand,
+        channel_linked_list,
+        do_expand ? num_max_tokens_per_rank * topology_.num_ranks
+                  : num_input_tokens,
+        num_max_tokens_per_rank, hidden, num_experts, num_topk, num_sms,
+        num_smem_bytes, use_hybrid ? hybrid_channels : num_channels, do_expand,
         config_.allow_multiple_reduction, launch_ctx, launch_stream);
 
     launch_mooncake_elastic_combine_reduce_epilogue(

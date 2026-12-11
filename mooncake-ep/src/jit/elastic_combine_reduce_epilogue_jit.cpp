@@ -12,12 +12,12 @@ namespace jit {
 static constexpr const char* kElasticCombineReduceEpilogueJitEntryName =
     "mooncake_ep_jit_elastic_combine_reduce_epilogue_kernel";
 
-// Only the non-expanded, multiple-reduction mode is supported, and kNumSMs is
+// Multiple-reduction mode is supported, and kNumSMs is
 // fixed to 0 so the kernel reads gridDim.x, matching the instantiations of the
 // prebuilt path; num_sms only sets the grid size.
 static std::string elastic_combine_reduce_epilogue_jit_source(
     int num_warps, int num_scaleout_ranks, int num_scaleup_ranks, int hidden,
-    int num_max_tokens_per_rank, int num_experts, int num_topk) {
+    int num_max_tokens_per_rank, int num_experts, int num_topk, bool expanded) {
     std::ostringstream source;
     source << "#include "
            << "<elastic/mooncake_ep_elastic_combine_reduce_epilogue.cuh>\n"
@@ -28,10 +28,10 @@ static std::string elastic_combine_reduce_epilogue_jit_source(
            << "    const mooncake::elastic::"
            << "CombineReduceEpilogueKernelArgs p) {\n"
            << "    mooncake::elastic::combine_reduce_epilogue_kernel_impl<"
-           << "false, true, 0, " << num_warps << ", " << num_scaleout_ranks
-           << ", " << num_scaleup_ranks << ", " << hidden << ", "
-           << num_max_tokens_per_rank << ", " << num_experts << ", " << num_topk
-           << ">(p);\n"
+           << (expanded ? "true" : "false") << ", true, 0, " << num_warps
+           << ", " << num_scaleout_ranks << ", " << num_scaleup_ranks << ", "
+           << hidden << ", " << num_max_tokens_per_rank << ", " << num_experts
+           << ", " << num_topk << ">(p);\n"
            << "}\n";
     return source.str();
 }
@@ -39,8 +39,8 @@ static std::string elastic_combine_reduce_epilogue_jit_source(
 void launch_elastic_combine_reduce_epilogue_jit(
     int num_warps, int num_sms, int num_scaleout_ranks, int num_scaleup_ranks,
     int hidden, int num_max_tokens_per_rank, int num_experts, int num_topk,
-    int smem_bytes, const elastic::CombineReduceEpilogueKernelArgs& args,
-    cudaStream_t stream) {
+    bool expanded, int smem_bytes,
+    const elastic::CombineReduceEpilogueKernelArgs& args, cudaStream_t stream) {
     static const int variant_identity = 0;
 
     std::uint64_t key = kRuntimeKeySeed;
@@ -52,6 +52,7 @@ void launch_elastic_combine_reduce_epilogue_jit(
                           static_cast<std::uint64_t>(num_max_tokens_per_rank));
     key = runtime_key_mix(key, static_cast<std::uint64_t>(num_experts));
     key = runtime_key_mix(key, static_cast<std::uint64_t>(num_topk));
+    key = runtime_key_mix(key, static_cast<std::uint64_t>(expanded));
 
     JitKernelVariant variant;
     variant.kernel_family = "elastic_combine_reduce_epilogue";
@@ -76,13 +77,13 @@ void launch_elastic_combine_reduce_epilogue_jit(
     name << "elastic_combine_reduce_epilogue_w" << num_warps << "_so"
          << num_scaleout_ranks << "_su" << num_scaleup_ranks << "_h" << hidden
          << "_t" << num_max_tokens_per_rank << "_e" << num_experts << "_topk"
-         << num_topk;
+         << num_topk << "_expanded" << expanded;
     variant_name = name.str();
 
     if (status != JitKernelStatus::kLaunchFailed) {
         const std::string source = elastic_combine_reduce_epilogue_jit_source(
             num_warps, num_scaleout_ranks, num_scaleup_ranks, hidden,
-            num_max_tokens_per_rank, num_experts, num_topk);
+            num_max_tokens_per_rank, num_experts, num_topk, expanded);
         variant.variant_name = variant_name;
         variant.source = source;
         status = launch_jit_kernel(

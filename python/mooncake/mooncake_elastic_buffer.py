@@ -2654,7 +2654,11 @@ class ElasticBuffer:
         assert x.dim() == 2 and x.is_contiguous()
         assert x.dtype == torch.bfloat16
         active_ranks = self._active_ranks
-        if topk_weights is None:
+        if handle.do_expand and topk_weights is not None:
+            raise ValueError(
+                "expanded combine expects weights applied to expert outputs"
+            )
+        if topk_weights is None and not handle.do_expand:
             topk_weights = torch.ones_like(
                 handle.topk_idx, dtype=torch.float32, device=x.device
             )
@@ -2668,7 +2672,7 @@ class ElasticBuffer:
             handle.topk_idx.data_ptr(),
             handle.topk_idx.shape[0],
             handle.topk_idx.shape[1],
-            topk_weights.data_ptr(),
+            0 if topk_weights is None else topk_weights.data_ptr(),
             handle.psum_num_recv_tokens_per_scaleup_rank.data_ptr(),
             handle.recv_src_metadata.data_ptr(),
             0

@@ -13,13 +13,13 @@ namespace jit {
 static constexpr const char *kElasticCombineJitEntryName =
     "mooncake_ep_jit_elastic_combine_kernel";
 
-// Only the scale-up NVLink, non-expanded, multiple-reduction mode is
-// supported, matching the instantiations of the prebuilt path.
+// The scale-up kernel supports expanded and non-expanded inputs.
 static std::string elastic_combine_jit_source(const char *ops_name,
                                               int num_warps, int num_sms,
                                               int num_scaleup_ranks, int hidden,
                                               int num_max_tokens_per_rank,
-                                              int num_experts, int num_topk) {
+                                              int num_experts, int num_topk,
+                                              bool expanded) {
     std::ostringstream source;
     source << "#include <mooncake_ep_configs.cuh>\n"
            << "#include <elastic/mooncake_ep_elastic_combine_official.cuh>\n"
@@ -30,9 +30,9 @@ static std::string elastic_combine_jit_source(const char *ops_name,
            << "__launch_bounds__(" << num_warps << " * 32, 1)\n"
            << "void " << kElasticCombineJitEntryName << "(\n"
            << "    const mooncake::elastic::CombineKernelArgs<Ops> p) {\n"
-           << "    mooncake::elastic::combine_kernel_impl<Ops, true, false, "
-           << "true, " << num_sms << ", " << num_warps << ", "
-           << num_scaleup_ranks << ", " << hidden << ", "
+           << "    mooncake::elastic::combine_kernel_impl<Ops, true, "
+           << (expanded ? "true" : "false") << ", true, " << num_sms << ", "
+           << num_warps << ", " << num_scaleup_ranks << ", " << hidden << ", "
            << num_max_tokens_per_rank << ", " << num_experts << ", " << num_topk
            << ", Ops::kNumQPs, NUM_TIMEOUT_CYCLES>(p);\n"
            << "}\n";
@@ -42,8 +42,8 @@ static std::string elastic_combine_jit_source(const char *ops_name,
 void launch_elastic_combine_jit(ElasticTransportBackend backend, int num_warps,
                                 int num_sms, int num_scaleup_ranks, int hidden,
                                 int num_max_tokens_per_rank, int num_experts,
-                                int num_topk, int smem_bytes, const void *args,
-                                cudaStream_t stream) {
+                                int num_topk, bool expanded, int smem_bytes,
+                                const void *args, cudaStream_t stream) {
     static const int variant_identity = 0;
     const char *ops_name =
         backend == ElasticTransportBackend::kNccl ? "NcclOps" : "IbgdaOps";
@@ -58,6 +58,7 @@ void launch_elastic_combine_jit(ElasticTransportBackend backend, int num_warps,
                           static_cast<std::uint64_t>(num_max_tokens_per_rank));
     key = runtime_key_mix(key, static_cast<std::uint64_t>(num_experts));
     key = runtime_key_mix(key, static_cast<std::uint64_t>(num_topk));
+    key = runtime_key_mix(key, static_cast<std::uint64_t>(expanded));
 
     JitKernelVariant variant;
     variant.kernel_family = "elastic_combine";
@@ -81,13 +82,13 @@ void launch_elastic_combine_jit(ElasticTransportBackend backend, int num_warps,
     name << "elastic_combine_" << ops_name << "_w" << num_warps << "_sm"
          << num_sms << "_r" << num_scaleup_ranks << "_h" << hidden << "_t"
          << num_max_tokens_per_rank << "_e" << num_experts << "_topk"
-         << num_topk;
+         << num_topk << "_expanded" << expanded;
     variant_name = name.str();
 
     if (status != JitKernelStatus::kLaunchFailed) {
         const std::string source = elastic_combine_jit_source(
             ops_name, num_warps, num_sms, num_scaleup_ranks, hidden,
-            num_max_tokens_per_rank, num_experts, num_topk);
+            num_max_tokens_per_rank, num_experts, num_topk, expanded);
         variant.variant_name = variant_name;
         variant.source = source;
         status = launch_jit_kernel(variant, const_cast<void *>(args), stream,
