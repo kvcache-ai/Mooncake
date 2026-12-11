@@ -136,6 +136,8 @@ class WeightStoreManager {
     WeightMetadataStore::Result<void> RemoveWeightMembers(
         const WeightRevisionMetadata& revision, size_t* member_budget);
     void ForgetReconciliationCursor(const WeightRevisionIdentity& identity);
+    std::unique_lock<std::mutex> LockLineage(
+        const WeightLineageIdentity& identity);
     WeightMetadataStore::Result<WeightResidencyOperation>
     PersistAndPublishWeightOperationMutation(
         const WeightOperationMutation& mutation);
@@ -165,6 +167,7 @@ class WeightStoreManager {
     WeightMetadataStore weight_metadata_;
     std::shared_mutex mutation_mutex_;
     std::array<std::mutex, 4096> group_locks_;
+    std::array<std::mutex, 4096> lineage_locks_;
     size_t weight_reconciliation_offset_{0};
     bool expire_leases_on_unit_budget_{true};
     std::mutex reconciliation_mutex_;
