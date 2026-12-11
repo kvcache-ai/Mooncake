@@ -861,7 +861,11 @@ void ResourceTracker::rearmStandaloneSignals() {
     struct sigaction sa;
     sa.sa_handler = &ResourceTracker::fallbackSignalHandler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
+    // SA_ONSTACK keeps the handler off a small runtime stack when the signal
+    // lands on a thread created by a Go c-shared library (e.g. the etcd
+    // wrapper); such runtimes install their own alternate signal stack and
+    // require handlers to honour it.
+    sa.sa_flags = SA_ONSTACK | SA_RESTART;
     for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGUSR1}) {
         if (sigaction(sig, &sa, nullptr) != 0) {
             LOG(ERROR) << "rearmStandaloneSignals: sigaction(" << sig
