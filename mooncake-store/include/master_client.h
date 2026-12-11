@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cold_write.h"
+
 #include <atomic>
 #include <csignal>
 #include <memory>
@@ -290,6 +292,13 @@ class MasterClient {
                   const std::vector<std::vector<uint64_t>>& slice_lengths,
                   const ReplicateConfig& config);
 
+    tl::expected<std::string, ErrorCode> ValidateColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> FinishColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> ReattachColdWrite(
+        const UUID& owner, const ColdWriteRequest& request);
+
     /**
      * @brief Ends a put operation
      * @param object_meta Object key and optional checksum
@@ -506,7 +515,8 @@ class MasterClient {
      * @param enable_offloading If true, enables offloading (write-to-file).
      */
     [[nodiscard]] tl::expected<void, ErrorCode> MountLocalDiskSegment(
-        const UUID& client_id, bool enable_offloading);
+        const UUID& client_id, bool enable_offloading,
+        const std::string& write_endpoint = "");
 
     /**
      * @brief Deregisters this client's local disk segment from the master,
@@ -862,7 +872,8 @@ class MasterClient {
    private:
     /**
      * @brief Generic RPC invocation helper for single-result operations
-     * @tparam ServiceMethod Pointer to WrappedMasterService member function
+     * @tparam ServiceMethod Pointer to MasterRpcContract or sibling service
+     * member function
      * @tparam ReturnType The expected return type of the RPC call
      * @tparam Args Parameter types for the RPC call
      * @param args Arguments to pass to the RPC call
@@ -884,7 +895,8 @@ class MasterClient {
 
     /**
      * @brief Generic RPC invocation helper for batch operations
-     * @tparam ServiceMethod Pointer to WrappedMasterService member function
+     * @tparam ServiceMethod Pointer to MasterRpcContract or sibling service
+     * member function
      * @tparam ResultType The expected return type of the RPC call
      * @tparam Args Parameter types for the RPC call
      * @param input_size Size of input batch for error handling

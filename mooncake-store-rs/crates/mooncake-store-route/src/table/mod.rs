@@ -3,6 +3,7 @@
 mod delete_marker;
 mod gauges;
 mod local;
+mod stored;
 
 #[cfg(test)]
 pub(crate) use delete_marker::DEFAULT_DELETE_MARKER_BUDGET_BYTES;

@@ -32,6 +32,16 @@ streams, captures on independent streams with other communicators' collectives
 between them, a replay concurrent with unordered collectives of the same
 communicator, and independent streams across a membership change. No case here
 runs them.
+
+A rank admitted into a group took no part in the runs before, so no flag tells
+it what a peer has yet to read. With the peer's counts it reads how many runs the
+peer had started when it applied the admission, and it waits for the peer's count
+to reach that. The shim counts that longer READ apart from the READs of the
+counts alone, which the admitted rank sends while the peer is short: a count of
+those above zero on the admitted rank shows that it waited. No case here runs a
+replay that a peer had launched but not started when it applied the admission,
+which is not among those runs, a peer that applies the admission after the
+admitted rank's first READ, or a CPU communicator.
 """
 
 import os
@@ -58,6 +68,10 @@ FLAG_HOLD_S = 0.003
 RUNS = 100
 # Long enough for the other ranks to capture and issue during the hold.
 LONG_FLAG_HOLD_S = 2.0
+# Longer than rank 2 takes to come back into the group, well under a second on
+# an idle host: the cases that check rank 2's wait fail when the hold ends
+# before rank 2 issues.
+ADMISSION_FLAG_HOLD_S = 5.0
 SMALL_NUMEL = 1024
 # Op i's inputs are shifted by i times this. A run adds 13 to the inputs, modulo
 # 61, so two ops whose steps are equal or one apart never take the same input.
@@ -271,9 +285,9 @@ def _eager_worker(
     ctx.record_result({"ops": [op.report() for op in ops], **counts})
 
 
-def _small_tensor(ctx: MooncakePGWorkerContext, factor: int):
+def _small_tensor(ctx: MooncakePGWorkerContext, factor: int, numel: int = SMALL_NUMEL):
     return torch.full(
-        (SMALL_NUMEL,),
+        (numel,),
         float(factor * (ctx.rank + 1)),
         dtype=torch.float32,
         device=ctx.device,
@@ -347,20 +361,36 @@ def _admission_worker(
     fault_library: str,
     setup_done: mp.Barrier,
     x_done: mp.Event,
+    y_numel: int = SMALL_NUMEL,
+    capture_first: bool = False,
+    x_replays: int = 0,
+    hold_s: float = LONG_FLAG_HOLD_S,
 ) -> None:
     """Rank 2 leaves and comes back between two collectives X and Y. Each change
     of membership starts the halves again, so X and Y both use half 0, and rank 1
     reads X late, after rank 2 is back. The admission must not make rank 0 forget
-    that rank 1 has yet to read X."""
+    that rank 1 has yet to read X, and rank 2 must not store into it either.
+
+    With capture_first every rank first captures a collective on half 0 and
+    never replays it. With x_replays ranks 0 and 1 capture X and replay it that
+    many times, and rank 1 reads the last replay late. With hold_s zero rank 1
+    reads X at once."""
     fault = _start(ctx, fault_library)
     backend = ctx.get_backend()
     device = ctx.device
     # X is the second run of half 0 and Y the first after the admission restarts
-    # the counts, so they use different flag sets. Rank 2's flag of Y can land at
-    # rank 1 before rank 1 has finished X.
+    # the counts, so they use different flag sets. Unless rank 2 waits for rank
+    # 1's reads, its flag of Y can land at rank 1 before rank 1 has finished X. A
+    # capture is no run, and an odd number of replays leaves X on the same flag
+    # set.
     _connect(ctx)
     x = _small_tensor(ctx, 1)
-    y = _small_tensor(ctx, 10)
+    y = _small_tensor(ctx, 10, y_numel)
+    if capture_first:
+        captured = _small_tensor(ctx, 100)
+        never_replayed = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(never_replayed):
+            dist.all_reduce(captured)
     # No rank still runs a collective of the old membership when it changes.
     setup_done.wait(timeout=60.0)
 
@@ -380,9 +410,21 @@ def _admission_worker(
             poll_interval_s=0.05,
             description=f"rank {ctx.rank} waiting for the view without rank 2",
         )
-        _hold_flags(ctx, fault, LONG_FLAG_HOLD_S)
-        dist.all_reduce(x)
-        if ctx.rank == SLOW_RANK:
+        graph = None
+        if x_replays:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                dist.all_reduce(x)
+            for _ in range(x_replays - 1):
+                graph.replay()
+                torch.cuda.synchronize(device)
+                x.fill_(float(ctx.rank + 1))
+        _hold_flags(ctx, fault, hold_s)
+        if graph is None:
+            dist.all_reduce(x)
+        else:
+            graph.replay()
+        if ctx.rank == SLOW_RANK and hold_s > 0:
             # X's flags are posted once rank 0 has finished X. Rank 1 does not
             # synchronize, so it reads X only when the hold ends.
             if not x_done.wait(timeout=30.0):
@@ -403,14 +445,30 @@ def _admission_worker(
         ), f"rank {ctx.rank}: recover_ranks should apply, got {response.status}"
 
     held = fault.held_flag_batches
+    admission_reads_before = fault.admission_reads
     # Only the reads of Y count.
     fault.reset_transfer_counts()
     dist.all_reduce(y)
     torch.cuda.synchronize(device)
-    errors = _errors_in_sums(ctx, {"y": (y, 10)})
+    reads = fault.count_reads
+    admission_reads = fault.admission_reads
+    # Z runs on the other half, after rank 2's first stores.
+    z = _small_tensor(ctx, 100)
+    dist.all_reduce(z)
+    torch.cuda.synchronize(device)
+    errors = _errors_in_sums(ctx, {"y": (y, 10), "z": (z, 100)})
     if ctx.rank != ADMITTED_RANK:
         errors += _errors_in_sums(ctx, {"x": (x, 1)}, ranks=(0, 1))
-    ctx.record_result({"errors": errors, "held": held, "reads": fault.count_reads})
+    ctx.record_result(
+        {
+            "errors": errors,
+            "held": held,
+            "reads": reads,
+            "admission_reads_before": admission_reads_before,
+            "admission_reads": admission_reads,
+            "admission_reads_of_z": fault.admission_reads - admission_reads,
+        }
+    )
 
 
 def _failed_count_read_worker(
@@ -655,6 +713,23 @@ class TestPGHalfReuseCUDA(MooncakePGCUDABackendTestCase):
         for rank, row in by_rank.items():
             self.assertEqual(row["reads"], 0, f"rank {rank} read counts")
 
+    def _assert_admission_reads(self, rows: list[dict]) -> None:
+        # Only rank 2, admitted into the running group, asks for the admission
+        # words, and only before its first stores: not the founding members,
+        # not the ranks that stayed, and not for Z.
+        for row in rows:
+            rank = row["rank"]
+            self.assertEqual(
+                row["admission_reads_before"], 0, f"rank {rank} as a founder"
+            )
+            self.assertEqual(row["admission_reads_of_z"], 0, f"rank {rank} for Z")
+            if rank == ADMITTED_RANK:
+                self.assertGreater(
+                    row["admission_reads"], 0, "rank 2 asked for no admission words"
+                )
+            else:
+                self.assertEqual(row["admission_reads"], 0, f"rank {rank} stayed")
+
     def _assert_replays_right(
         self, collectives: list[tuple[str, int]], world=2, reuse=True
     ):
@@ -715,6 +790,64 @@ class TestPGHalfReuseCUDA(MooncakePGCUDABackendTestCase):
         for row in rows:
             self.assertEqual(row["errors"], [], f"rank {row['rank']}")
         self._assert_counts(rows, reuse=True)
+
+    def _admit_with_small_y(
+        self, capture_first: bool, x_replays: int, hold_s: float
+    ) -> dict[int, dict]:
+        """Runs the admission case with Y two thirds of X. A rank's piece of a
+        chunk goes at its rank times the piece, so rank 2's piece of Y lands in
+        the piece of X that rank 1 has from itself."""
+        spawn_ctx = mp.get_context("spawn")
+        rows = self._spawn(
+            _admission_worker,
+            spawn_ctx.Barrier(3),
+            spawn_ctx.Event(),
+            SMALL_NUMEL * 2 // 3,
+            capture_first,
+            x_replays,
+            hold_s,
+            world=3,
+        )
+        for row in rows:
+            self.assertEqual(row["errors"], [], f"rank {row['rank']}")
+        return {row["rank"]: row for row in rows}
+
+    def _assert_admitted_rank_waits(
+        self, capture_first: bool = False, x_replays: int = 0
+    ) -> None:
+        by_rank = self._admit_with_small_y(
+            capture_first, x_replays, ADMISSION_FLAG_HOLD_S
+        )
+        self._assert_counts(list(by_rank.values()), reuse=True)
+        # Rank 2 asks for rank 1's counts alone only while they are short of
+        # the runs that rank 1 had started when rank 2 came back.
+        self.assertGreater(
+            by_rank[ADMITTED_RANK]["reads"], 0, "rank 2 did not wait for rank 1"
+        )
+        self._assert_admission_reads(list(by_rank.values()))
+
+    def test_admitted_rank_keeps_off_unread_data(self) -> None:
+        # Rank 2 took no part in X, so no flag of X told it that rank 1 has yet
+        # to read X.
+        self._assert_admitted_rank_waits()
+
+    def test_admission_after_a_capture_that_never_replays(self) -> None:
+        # A capture takes a half without running, so no read follows it, and
+        # rank 2 must not wait for one when it comes back.
+        self._assert_admitted_rank_waits(capture_first=True)
+
+    def test_admitted_rank_keeps_off_an_unread_replay(self) -> None:
+        # X is the third replay of a capture. A replay runs without a call of
+        # the collective, so rank 1 has read more runs than were ever issued
+        # when rank 2 comes back, and still has X to read.
+        self._assert_admitted_rank_waits(x_replays=3)
+
+    def test_control_admission_without_a_slow_reader(self) -> None:
+        # Rank 1 has read X when rank 2 comes back, so rank 2 finds its count
+        # complete and asks for it no more.
+        by_rank = self._admit_with_small_y(False, 0, 0.0)
+        self.assertEqual(by_rank[SLOW_RANK]["held"], 0, "a flag batch was held")
+        self.assertEqual(by_rank[ADMITTED_RANK]["reads"], 0, "rank 2 read counts")
 
     def test_control_replay_of_two_chunks(self) -> None:
         self._assert_replays_right([("all_reduce", 2)], reuse=False)

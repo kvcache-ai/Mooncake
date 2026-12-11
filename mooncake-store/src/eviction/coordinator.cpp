@@ -18,6 +18,10 @@ void EvictionCoordinator::NotifyMemoryPressureSlow() {
 void EvictionCoordinator::RecordMemoryRound(bool freed_memory,
                                             bool pace_alloc_failures) {
     std::lock_guard lock(mutex_);
+    if (async_progress_ != async_progress_recorded_) {
+        async_progress_recorded_ = async_progress_;
+        freed_memory = true;
+    }
     if (!freed_memory && options_.no_progress_backoff.count() > 0) {
         mem_alloc_cooldown_until_.reset();
         mem_backoff_until_ =
@@ -41,6 +45,24 @@ void EvictionCoordinator::RecordMemoryRound(bool freed_memory,
                 break;
             }
         }
+    }
+}
+
+void EvictionCoordinator::NotifyAsyncProgress() {
+    bool wake = false;
+    {
+        std::lock_guard lock(mutex_);
+        ++async_progress_;
+        // Under the lock, so a round being recorded either sees the progress
+        // or has already entered the backoff this ends.
+        if (mem_state_.load(std::memory_order_relaxed) == MemState::kBackoff) {
+            mem_backoff_until_.reset();
+            mem_state_.store(MemState::kWakePending, std::memory_order_release);
+            wake = !stopped_;
+        }
+    }
+    if (wake) {
+        wake_cv_.notify_one();
     }
 }
 

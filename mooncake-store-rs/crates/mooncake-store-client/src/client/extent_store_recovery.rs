@@ -37,6 +37,7 @@ fn recover_extent_store_segments(
         generation: 1,
         segments: BTreeMap::new(),
         free_extents: ExtentStoreFreeExtents::default(),
+        pending_deletes: BTreeMap::new(),
         delete_journal: open_delete_journal(root)?,
     };
     let mut empty_segment_ids = Vec::new();
@@ -44,12 +45,8 @@ fn recover_extent_store_segments(
     for segment_id in segment_ids.iter().copied() {
         let mut segment = open_segment(root, segment_id, segment_size)?;
         let scan_len = segment.allocated_len;
-        let live_bytes = recover_extent_store_segment_live_bytes(
-            &segment.file,
-            segment_id,
-            scan_len,
-            &mut segment.packed_blocks,
-        )?;
+        let live_bytes =
+            recover_extent_store_segment_live_bytes(&mut segment, segment_id, scan_len)?;
         if live_bytes == 0 {
             empty_segment_ids.push(segment_id);
             continue;
@@ -168,11 +165,11 @@ fn apply_recovered_delete_locator(
 }
 
 fn recover_extent_store_segment_live_bytes(
-    file: &ExtentStoreFile,
+    segment: &mut ExtentStoreSegment,
     segment_id: u64,
     segment_size: u64,
-    packed_blocks: &mut BTreeMap<(u64, u64), PackedBlockLiveState>,
 ) -> Result<u64> {
+    let file = segment.file.clone();
     scan_extent_store_headers(
         0,
         segment_size,
@@ -203,9 +200,11 @@ fn recover_extent_store_segment_live_bytes(
                 checksum: Some(header.checksum),
                 record_kind: header.record_kind,
             };
-            if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED && recovered.key_len > 0 {
+            let validation = if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED
+                && recovered.key_len > 0
+            {
                 validate_recovered_packed_record_payload(RecoveredPackedRecordPayload {
-                    file,
+                    file: &file,
                     segment_id,
                     offset,
                     record_len: recovered.record_len,
@@ -213,23 +212,44 @@ fn recover_extent_store_segment_live_bytes(
                     value_len: recovered.value_len,
                     checksum: recovered.checksum,
                     entry_count: recovered.key_len,
-                })?;
+                })
             } else {
                 validate_extent_store_recovery_record_payload(
-                    file,
+                    &file,
                     segment_id,
                     offset,
                     recovered.value_offset,
                     recovered.value_len,
                     recovered.checksum,
-                )?;
+                )
+            };
+            match validation {
+                Ok(RecoveredPayloadValidation::Valid) => {}
+                Ok(RecoveredPayloadValidation::ChecksumMismatch) => {
+                    warn!(
+                        segment_id,
+                        offset,
+                        record_len = recovered.record_len,
+                        "discarding extent store record after payload checksum mismatch"
+                    );
+                    segment
+                        .corrupt_records
+                        .insert((offset, recovered.record_len));
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
             }
             if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED {
-                register_recovered_packed_block(packed_blocks, offset, &recovered)?;
+                register_recovered_packed_block(&mut segment.packed_blocks, offset, &recovered)?;
             }
             Ok(())
         },
     )
+}
+
+enum RecoveredPayloadValidation {
+    Valid,
+    ChecksumMismatch,
 }
 
 struct ExtentStoreRecoveredRecordHeader {
@@ -534,7 +554,7 @@ fn register_recovered_packed_block(
     Ok(())
 }
 
-fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayload<'_>) -> Result<()> {
+fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayload<'_>) -> Result<RecoveredPayloadValidation> {
     let RecoveredPackedRecordPayload {
         file,
         segment_id,
@@ -546,7 +566,7 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
         entry_count,
     } = payload;
     let Some(expected) = checksum else {
-        return Ok(());
+        return Ok(RecoveredPayloadValidation::Valid);
     };
     if value_offset.saturating_add(value_len) > record_len {
         return Err(StoreError::InvalidState(format!(
@@ -571,7 +591,7 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
             ))
         })?;
     if packed_entry_checksum_from_index(&index_buffer) == expected {
-        return Ok(());
+        return Ok(RecoveredPayloadValidation::Valid);
     }
     let mut actual_hasher = xxhash_rust::xxh3::Xxh3::new();
     for entry_index in 0..entry_count {
@@ -599,9 +619,7 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
         }
         let actual = payload_checksum(&payload[entry_offset as usize..(entry_offset + entry_len) as usize]);
         if entry_checksum != 0 && actual != entry_checksum {
-            return Err(StoreError::InvalidState(format!(
-                "extent store segment {segment_id} packed entry checksum mismatch at offset {offset}: expected {entry_checksum} actual {actual}"
-            )));
+            return Ok(RecoveredPayloadValidation::ChecksumMismatch);
         }
         actual_hasher.update(&entry_offset.to_le_bytes());
         actual_hasher.update(&entry_len.to_le_bytes());
@@ -611,12 +629,10 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
     if actual != expected {
         let legacy_actual = payload_checksum(&payload);
         if legacy_actual != expected {
-            return Err(StoreError::InvalidState(format!(
-                "extent store segment {segment_id} packed payload checksum mismatch at offset {offset}: expected {expected} actual {actual} legacy_actual {legacy_actual}"
-            )));
+            return Ok(RecoveredPayloadValidation::ChecksumMismatch);
         }
     }
-    Ok(())
+    Ok(RecoveredPayloadValidation::Valid)
 }
 
 fn packed_entry_checksum_from_index(index: &[u8]) -> u64 {
@@ -630,9 +646,9 @@ fn validate_extent_store_recovery_record_payload(
     value_offset: u64,
     value_len: u64,
     checksum: Option<u64>,
-) -> Result<()> {
+) -> Result<RecoveredPayloadValidation> {
     let Some(checksum) = checksum else {
-        return Ok(());
+        return Ok(RecoveredPayloadValidation::Valid);
     };
     let mut remaining = value_len;
     let mut read_offset = offset.saturating_add(value_offset);
@@ -656,14 +672,12 @@ fn validate_extent_store_recovery_record_payload(
     }
     let actual = hasher.digest();
     if actual != checksum {
-        return Err(StoreError::InvalidState(format!(
-            "extent store segment {segment_id} payload checksum mismatch at offset {offset}: expected {checksum} actual {actual}"
-        )));
+        return Ok(RecoveredPayloadValidation::ChecksumMismatch);
     }
-    Ok(())
+    Ok(RecoveredPayloadValidation::Valid)
 }
 
-fn open_delete_journal(root: &ExtentStorePath) -> Result<ExtentStoreDeleteJournal> {
+fn open_delete_journal(root: &ExtentStorePath) -> Result<Arc<ExtentStoreDeleteJournal>> {
     let meta_dir = root.join("meta");
     std::fs::create_dir_all(&meta_dir).map_err(|error| {
         StoreError::Transport(format!(
@@ -685,7 +699,26 @@ fn open_delete_journal(root: &ExtentStorePath) -> Result<ExtentStoreDeleteJourna
                 path.display()
             ))
         })?;
-    Ok(ExtentStoreDeleteJournal { file })
+    Ok(Arc::new(ExtentStoreDeleteJournal {
+        state: Mutex::new(ExtentStoreDeleteJournalState {
+            file: Some(file),
+            pending: Vec::new(),
+            next_sequence: 1,
+            durable_sequence: 0,
+            failed_through_sequence: 0,
+            last_error: None,
+            terminal_error: None,
+            flushing: false,
+            commit_delay: EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_DELAY,
+            #[cfg(test)]
+            fail_next_persists: 0,
+            #[cfg(test)]
+            committed_batch_sizes: Vec::new(),
+            #[cfg(test)]
+            leader_elections: 0,
+        }),
+        commit_cv: Condvar::new(),
+    }))
 }
 
 fn delete_journal_path(root: &ExtentStorePath) -> ExtentStorePathBuf {
@@ -693,17 +726,248 @@ fn delete_journal_path(root: &ExtentStorePath) -> ExtentStorePathBuf {
 }
 
 fn append_delete_journal_record(
-    journal: &mut ExtentStoreDeleteJournal,
+    journal: &ExtentStoreDeleteJournal,
     locator: &ExtentStoreLocator,
 ) -> Result<()> {
-    let record = encode_delete_journal_record(locator);
-    journal.file.write_all(&record).map_err(|error| {
+    journal.append(locator)
+}
+
+impl ExtentStoreDeleteJournal {
+    fn append(&self, locator: &ExtentStoreLocator) -> Result<()> {
+        let record = encode_delete_journal_record(locator);
+        let mut state = self.state.lock();
+        if let Some(error) = delete_journal_terminal_error(&state) {
+            return Err(error);
+        }
+        // Bound the in-memory backlog while a batch is being collected or
+        // synced. Producers resume when the leader drains a batch.
+        while state.pending.len() >= EXTENT_STORE_DELETE_JOURNAL_MAX_PENDING_RECORDS {
+            self.commit_cv.wait(&mut state);
+        }
+        if let Some(error) = delete_journal_terminal_error(&state) {
+            return Err(error);
+        }
+        let sequence = state.next_sequence;
+        state.next_sequence = sequence.checked_add(1).ok_or_else(|| {
+            StoreError::InvalidState("extent store delete journal sequence overflow".to_string())
+        })?;
+        state.pending.push((sequence, record));
+        if state.flushing {
+            self.commit_cv.notify_all();
+        }
+
+        loop {
+            if let Some(result) = delete_journal_commit_result(&state, sequence) {
+                return result;
+            }
+            if !state.flushing {
+                state.flushing = true;
+                #[cfg(test)]
+                {
+                    state.leader_elections = state.leader_elections.saturating_add(1);
+                }
+                break;
+            }
+            self.commit_cv.wait(&mut state);
+        }
+
+        let commit_delay = state.commit_delay;
+        collect_delete_journal_group(self, &mut state, commit_delay);
+
+        loop {
+            if state.pending.is_empty() {
+                state.flushing = false;
+                self.commit_cv.notify_all();
+                return delete_journal_leader_result(&state, sequence, None);
+            }
+            let batch_len = state
+                .pending
+                .len()
+                .min(EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_MAX_RECORDS);
+            let batch = state.pending.drain(..batch_len).collect::<Vec<_>>();
+            let batch_last_sequence = batch
+                .last()
+                .map(|(batch_sequence, _)| *batch_sequence)
+                .expect("delete journal group commit must have a pending batch");
+            #[cfg(test)]
+            if state.fail_next_persists > 0 {
+                state.fail_next_persists -= 1;
+                let failed_through =
+                    discarded_delete_journal_sequence(&state, batch_last_sequence);
+                let error = abort_delete_journal_commit(
+                    self,
+                    &mut state,
+                    failed_through,
+                    "injected extent store delete journal persistence failure",
+                );
+                return delete_journal_leader_result(&state, sequence, Some(error));
+            }
+            let Some(mut file) = state.file.take() else {
+                let failed_through =
+                    discarded_delete_journal_sequence(&state, batch_last_sequence);
+                let error = abort_delete_journal_commit(
+                    self,
+                    &mut state,
+                    failed_through,
+                    "extent store delete journal file is unavailable",
+                );
+                return delete_journal_leader_result(&state, sequence, Some(error));
+            };
+            drop(state);
+
+            let result = persist_delete_journal_batch(&mut file, &batch);
+            state = self.state.lock();
+            state.file = Some(file);
+
+            if let Err(error) = result {
+                let failed_through =
+                    discarded_delete_journal_sequence(&state, batch_last_sequence);
+                let detail = error.to_string();
+                let error = abort_delete_journal_commit(
+                    self,
+                    &mut state,
+                    failed_through,
+                    &detail,
+                );
+                return delete_journal_leader_result(&state, sequence, Some(error));
+            }
+
+            state.durable_sequence = state.durable_sequence.max(batch_last_sequence);
+            #[cfg(test)]
+            state.committed_batch_sizes.push(batch.len());
+            // This caller is done once its own record is durable. Later deletes
+            // stay queued for the next leader instead of extending this call.
+            let leader_done = sequence <= batch_last_sequence || state.pending.is_empty();
+            if leader_done {
+                state.flushing = false;
+            }
+            self.commit_cv.notify_all();
+            if leader_done {
+                return delete_journal_leader_result(&state, sequence, None);
+            }
+        }
+    }
+}
+
+fn collect_delete_journal_group(
+    journal: &ExtentStoreDeleteJournal,
+    state: &mut parking_lot::MutexGuard<'_, ExtentStoreDeleteJournalState>,
+    commit_delay: std::time::Duration,
+) {
+    let deadline = std::time::Instant::now() + commit_delay;
+    while state.pending.len() < EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_MAX_RECORDS {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if journal
+            .commit_cv
+            .wait_for(&mut *state, remaining)
+            .timed_out()
+        {
+            break;
+        }
+    }
+}
+
+fn delete_journal_leader_result(
+    state: &ExtentStoreDeleteJournalState,
+    sequence: u64,
+    fallback: Option<StoreError>,
+) -> Result<()> {
+    // A group commit can persist this leader's record and then fail a later
+    // batch. The leader must observe its own sequence: an earlier durable
+    // record stays successful, and a discarded record stays failed.
+    if let Some(result) = delete_journal_commit_result(state, sequence) {
+        return result;
+    }
+    Err(fallback.unwrap_or_else(|| {
+        StoreError::Transport(
+            "extent store delete journal commit ended without a result".to_string(),
+        )
+    }))
+}
+
+fn discarded_delete_journal_sequence(
+    state: &ExtentStoreDeleteJournalState,
+    batch_last_sequence: u64,
+) -> u64 {
+    state
+        .pending
+        .last()
+        .map(|(sequence, _)| *sequence)
+        .unwrap_or(batch_last_sequence)
+        .max(batch_last_sequence)
+}
+
+/// Fail this batch and every record still queued behind it, then refuse later
+/// commits. A newer durable watermark must not acknowledge a record that was
+/// discarded without being written.
+fn abort_delete_journal_commit(
+    journal: &ExtentStoreDeleteJournal,
+    state: &mut ExtentStoreDeleteJournalState,
+    failed_through: u64,
+    error: &str,
+) -> StoreError {
+    state.failed_through_sequence = state.failed_through_sequence.max(failed_through);
+    if state.terminal_error.is_none() {
+        state.terminal_error = Some(error.to_string());
+    }
+    state.last_error = Some(error.to_string());
+    state.pending.clear();
+    state.flushing = false;
+    journal.commit_cv.notify_all();
+    StoreError::Transport(
+        state
+            .terminal_error
+            .clone()
+            .unwrap_or_else(|| error.to_string()),
+    )
+}
+
+fn delete_journal_terminal_error(state: &ExtentStoreDeleteJournalState) -> Option<StoreError> {
+    state
+        .terminal_error
+        .as_deref()
+        .map(|error| StoreError::Transport(error.to_string()))
+}
+
+fn persist_delete_journal_batch(
+    file: &mut ExtentStoreFile,
+    batch: &[(u64, [u8; EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN])],
+) -> Result<()> {
+    let mut bytes = Vec::with_capacity(batch.len() * EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN);
+    for (_, record) in batch {
+        bytes.extend_from_slice(record);
+    }
+    file.write_all(&bytes).map_err(|error| {
         StoreError::Transport(format!("failed to write extent store delete journal: {error}"))
     })?;
-    journal.file.sync_data().map_err(|error| {
+    file.sync_data().map_err(|error| {
         StoreError::Transport(format!("failed to sync extent store delete journal: {error}"))
     })?;
     Ok(())
+}
+
+fn delete_journal_commit_result(
+    state: &ExtentStoreDeleteJournalState,
+    sequence: u64,
+) -> Option<Result<()>> {
+    // Durable wins for this sequence. A terminal journal failure freezes the
+    // watermark, so a discarded sequence cannot later look durable. Checking
+    // the failure watermark first would reject an earlier committed sequence
+    // whose waiter resumes after the failure.
+    if state.durable_sequence >= sequence {
+        return Some(Ok(()));
+    }
+    if state.failed_through_sequence >= sequence {
+        let detail = state
+            .last_error
+            .as_deref()
+            .unwrap_or("extent store delete journal commit failed");
+        return Some(Err(StoreError::Transport(detail.to_string())));
+    }
+    None
 }
 
 fn encode_delete_journal_record(locator: &ExtentStoreLocator) -> [u8; EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN] {
@@ -928,6 +1192,7 @@ fn open_segment(
         dead_bytes: 0,
         deleted_extents: BTreeSet::new(),
         packed_blocks: BTreeMap::new(),
+        corrupt_records: BTreeSet::new(),
     })
 }
 
