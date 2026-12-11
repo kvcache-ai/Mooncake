@@ -365,8 +365,8 @@ endif()
 
 if(WITH_TE OR WITH_STORE)
   # Co-locate libtent_metrics.so and libtent_shared.so with the Python C
-  # extensions so engine.so, _store.so, and tent.so resolve them via $ORIGIN
-  # RPATH and share one process-wide TENT runtime and metrics singleton.
+  # extensions so engine.so and _store.so resolve them via $ORIGIN RPATH and
+  # share one process-wide TENT runtime and metrics singleton.
   if(TARGET tent_metrics)
     install(TARGETS tent_metrics
             LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR} COMPONENT python)
