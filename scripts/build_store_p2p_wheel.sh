@@ -15,12 +15,17 @@ if [[ ! -f "$CMAKE_CACHE" ]]; then
     echo "P2P wheel build requires a configured CMake tree: ${BUILD_DIR}" >&2
     exit 1
 fi
-for option in WITH_STORE_P2P WITH_TE WITH_CONDUCTOR; do
+for option in WITH_STORE_P2P WITH_TE; do
     if ! grep -Eiq "^${option}:BOOL=(ON|TRUE|YES|Y|1)$" "$CMAKE_CACHE"; then
         echo "The legacy P2P wheel requires -D${option}=ON: ${CMAKE_CACHE}" >&2
         exit 1
     fi
 done
+
+if ! grep -Eiq '^WITH_CONDUCTOR:BOOL=(ON|TRUE|YES|Y|1)$' "$CMAKE_CACHE"; then
+    echo "The legacy P2P wheel requires -DWITH_CONDUCTOR=ON: ${CMAKE_CACHE}" >&2
+    exit 1
+fi
 
 wheel_builder=./scripts/build_wheel.sh
 if grep -Eiq '^WITH_STORE_RS:BOOL=(ON|TRUE|YES|Y|1)$' "$CMAKE_CACHE"; then
