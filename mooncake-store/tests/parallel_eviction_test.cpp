@@ -585,6 +585,131 @@ TEST_F(ShardedLeaseIndexTest, ASerialWalkEndsWhileWritersMoveItsBuckets) {
     EXPECT_EQ(ns_.objects.ObjectCount(), static_cast<size_t>(kKeys));
 }
 
+TEST_F(ShardedLeaseIndexTest,
+       OrderedBucketWalkMatchesSerialDueScheduleAcrossMixedRanks) {
+    // Mix due ranks (before now_) with many unexpired future ranks so bounded
+    // ordered walks must skip future buckets while matching SerialCursor's
+    // exact due key set and monotonic rank ordering across both fused
+    // (target_for_total == nullptr) and targeted + Widen range scans.
+    const auto w = metadata::LeaseEvictionIndex::kBucketWidth;
+    std::map<metadata::EvictionIndex::Rank, std::set<std::string>> expected;
+    constexpr int kDueKeys = 240;
+    constexpr int kFutureKeys = 300;
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    const auto next_u64 = [&] {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+    for (int i = 0; i < kDueKeys; ++i) {
+        const int offset = static_cast<int>(next_u64() % 80) + 1;
+        const auto deadline = now_ - offset * w;
+        const std::string key = "due_" + std::to_string(i);
+        PublishAt(key, deadline);
+    }
+    for (int i = 0; i < kFutureKeys; ++i) {
+        const int offset = static_cast<int>(next_u64() % 400) + 2;
+        const auto deadline = now_ + offset * w;
+        PublishAt("future_" + std::to_string(i), deadline);
+    }
+    // Also add grouped entries at due and future ranks.
+    PublishAt("gd_1", now_ - 15 * w, "g_due");
+    PublishAt("gd_2", now_ - 15 * w, "g_due");
+    PublishAt("gf_1", now_ + 50 * w, "g_future");
+
+    // Reference: SerialCursor due schedule grouped by rank.
+    auto serial = ns_.eviction_index().Scan(now_);
+    while (auto entry = serial->Next()) {
+        for (const std::string_view k : entry->keys) {
+            expected[entry->rank].emplace(k);
+        }
+    }
+    ASSERT_FALSE(expected.empty());
+
+    // 1. Fused single-pass ShardedCursor (target_for_total == nullptr).
+    {
+        auto cursor = ns_.eviction_index().ScanRanges(
+            now_, metadata::EvictionIndex::TargetForTotal{});
+        std::map<metadata::EvictionIndex::Rank, std::set<std::string>> actual;
+        metadata::EvictionIndex::Rank prev_rank =
+            std::numeric_limits<metadata::EvictionIndex::Rank>::min();
+        for (uint64_t i = 0; i < cursor->Limit(); ++i) {
+            cursor->VisitRange(i, i + 1, [&](const auto& entry) {
+                EXPECT_GE(entry.rank, prev_rank);
+                prev_rank = entry.rank;
+                for (const std::string_view k : entry.keys) {
+                    actual[entry.rank].emplace(k);
+                }
+                return true;
+            });
+        }
+        EXPECT_EQ(actual, expected);
+    }
+
+    // 2. Targeted ShardedCursor + Widen + early-stop VisitRange reuse.
+    {
+        auto cursor = ns_.eviction_index().ScanRanges(
+            now_, [](size_t) -> size_t { return 25; });
+        std::map<metadata::EvictionIndex::Rank, std::set<std::string>> actual;
+        // Exercise early return inside VisitRange to verify thread_local
+        // CopiedBucket cleanup does not leak entries into the next visit.
+        size_t total_expected_keys = 0;
+        for (const auto& [_, ks] : expected) {
+            total_expected_keys += ks.size();
+        }
+        if (cursor->Limit() > 0) {
+            size_t seen = 0;
+            cursor->VisitRange(0, 1, [&](const auto&) {
+                ++seen;
+                return false;
+            });
+            EXPECT_EQ(seen, 1u);
+        }
+        size_t visited_keys = 0;
+        do {
+            for (uint64_t i = 0; i < cursor->Limit(); ++i) {
+                cursor->VisitRange(i, i + 1, [&](const auto& entry) {
+                    for (const std::string_view k : entry.keys) {
+                        actual[entry.rank].emplace(k);
+                        ++visited_keys;
+                    }
+                    return true;
+                });
+            }
+        } while (cursor->Widen());
+        EXPECT_EQ(actual, expected);
+        EXPECT_EQ(visited_keys, total_expected_keys);
+    }
+}
+
+TEST_F(ShardedLeaseIndexTest, OrderedBucketsSurviveShrinkRehash) {
+    // Populate >1024 distinct rank buckets on a single group shard (same group
+    // lease hashes to one shard? Use standalone keys spread across ranks and
+    // verify erasing 90% triggers ShrinkBucketsIfSparse without dangling
+    // ordered_buckets_ pointers).
+    const auto w = metadata::LeaseEvictionIndex::kBucketWidth;
+    constexpr int kTotalBuckets = 2400;
+    for (int i = 0; i < kTotalBuckets; ++i) {
+        PublishAt("shrink_k_" + std::to_string(i), now_ - (i + 1) * w);
+    }
+    for (int i = 0; i < kTotalBuckets - 200; ++i) {
+        auto g = ns_.objects.Write("shrink_k_" + std::to_string(i));
+        ASSERT_TRUE(g.has_value());
+        g->TearDown();
+    }
+    auto cursor = ns_.eviction_index().ScanRanges(
+        now_, metadata::EvictionIndex::TargetForTotal{});
+    size_t visited = 0;
+    for (uint64_t i = 0; i < cursor->Limit(); ++i) {
+        cursor->VisitRange(i, i + 1, [&](const auto& entry) {
+            visited += entry.keys.size();
+            return true;
+        });
+    }
+    EXPECT_EQ(visited, 200u);
+}
+
 // A mock live range cursor: first wave exposes only 20 slots; after widening
 // the remaining slots are reachable. Successful slots cannot be taken twice.
 struct TwoWaves {

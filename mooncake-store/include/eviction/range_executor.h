@@ -171,15 +171,22 @@ class RangeExecutor {
         return progress_.load(std::memory_order_relaxed);
     }
 
+    static constexpr size_t kCacheLineSize = 64;
+
     Cursor& cursor_;
     const uint64_t goal_;
     const uint64_t range_slots_;
     Visit& visit_;
-    RangeStop run_stop_;                   // Whole run, set by the visitor.
-    uint64_t limit_ = 0;                   // Size of the view, per wave.
-    std::atomic<uint64_t> progress_{0};    // Cumulative over waves.
-    std::atomic<uint64_t> next_range_{0};  // Next unclaimed range, per wave.
-    std::atomic<bool> wave_stop_{false};   // Set once the current wave ends.
+    uint64_t limit_ = 0;                  // Size of the view, per wave.
+    RangeStop run_stop_;                  // Whole run, set by the visitor.
+    std::atomic<bool> wave_stop_{false};  // Set once the current wave ends.
+    // Isolate hot written atomics onto dedicated cache lines so worker
+    // fetch_add traffic does not false-share with Stopped() reads or each
+    // other.
+    alignas(kCacheLineSize) std::atomic<uint64_t> next_range_{
+        0};  // Next unclaimed range, per wave.
+    alignas(kCacheLineSize) std::atomic<uint64_t> progress_{
+        0};  // Cumulative over waves.
 };
 
 }  // namespace detail

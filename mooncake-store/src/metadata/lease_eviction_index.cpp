@@ -5,9 +5,9 @@
 #include <cassert>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -96,6 +96,23 @@ class CopiedBucket {
         key_ends_.clear();
         keys_.clear();
         entries_.clear();
+    }
+
+    // Clears entries and releases retained capacity after an unusually large
+    // bucket so a thread-local buffer cannot permanently bloat worker RSS.
+    void ClearAndTrim() {
+        Clear();
+        constexpr size_t kMaxRetainedEntries = 65536;
+        constexpr size_t kMaxRetainedBytes = 4u << 20;
+        if (entries_.capacity() > kMaxRetainedEntries ||
+            key_ends_.capacity() > kMaxRetainedEntries ||
+            keys_.capacity() > kMaxRetainedEntries ||
+            bytes_.capacity() > kMaxRetainedBytes) {
+            std::string{}.swap(bytes_);
+            std::vector<size_t>{}.swap(key_ends_);
+            std::vector<std::string_view>{}.swap(keys_);
+            std::vector<Filed>{}.swap(entries_);
+        }
     }
 
     void StartEntry(Rank rank, uint64_t identity) {
@@ -230,8 +247,8 @@ class Buckets {
             hot_bucket_->keys.erase(hot_bucket_->keys.iterator_to(slot));
             if (hot_bucket_->Empty()) {
                 hot_bucket_ = nullptr;
+                ordered_buckets_.erase(rank);
                 buckets_.erase(rank);
-                ranks_.erase(rank);
                 ShrinkBucketsIfSparse(buckets_);
             }
             return;
@@ -256,8 +273,8 @@ class Buckets {
             hot_bucket_->group_members -= group.member_count();
             if (hot_bucket_->Empty()) {
                 hot_bucket_ = nullptr;
+                ordered_buckets_.erase(rank);
                 buckets_.erase(rank);
-                ranks_.erase(rank);
                 ShrinkBucketsIfSparse(buckets_);
             }
             return;
@@ -296,14 +313,17 @@ class Buckets {
     }
 
     [[nodiscard]] const Map& map() const { return buckets_; }
+    [[nodiscard]] const std::map<Rank, const Bucket*>& ordered() const {
+        return ordered_buckets_;
+    }
 
     // The rank of the first bucket at or after `from`, if there is one.
     [[nodiscard]] std::optional<Rank> FirstFrom(Rank from) const {
-        const auto it = ranks_.lower_bound(from);
-        if (it == ranks_.end()) {
+        const auto it = ordered_buckets_.lower_bound(from);
+        if (it == ordered_buckets_.end()) {
             return std::nullopt;
         }
-        return *it;
+        return it->first;
     }
 
    private:
@@ -313,7 +333,7 @@ class Buckets {
         }
         auto [it, inserted] = buckets_.try_emplace(rank);
         if (inserted) {
-            ranks_.insert(rank);
+            ordered_buckets_.emplace(rank, &it->second);
         }
         hot_rank_ = rank;
         hot_bucket_ = &it->second;
@@ -343,15 +363,17 @@ class Buckets {
             if (hot_bucket_ == &it->second) {
                 hot_bucket_ = nullptr;
             }
-            ranks_.erase(it->first);
+            ordered_buckets_.erase(it->first);
             buckets_.erase(it);
             ShrinkBucketsIfSparse(buckets_);
         }
     }
 
+    // Node-based map: Bucket* pointers stored in `ordered_buckets_` and
+    // `hot_bucket_` remain valid across inserts, unrelated erases, and rehash.
     Map buckets_;
-    // The keys of `buckets_`, in order.
-    std::set<Rank> ranks_;
+    // The entries of `buckets_`, ordered by rank for bounded due-rank walks.
+    std::map<Rank, const Bucket*> ordered_buckets_;
     Rank hot_rank_ = std::numeric_limits<Rank>::min();
     Bucket* hot_bucket_ = nullptr;
 };
@@ -549,6 +571,26 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
                   const TargetForTotal& target_for_total)
         : index_(index), last_rank_(last_rank) {
         size_t total = 0;
+        if (!target_for_total) {
+            // Without a target callback, `target_ == 0` so ChooseBandRank
+            // unconditionally selects `last_rank_`. Fuse total counting and
+            // first-wave scheduling into a single lock pass per shard so
+            // `born_cutoff_`, `wave_seq_`, and scheduled units are captured
+            // atomically under the same shard lock.
+            band_rank_ = last_rank_;
+            for (uint16_t s = 0; s < kShards; ++s) {
+                const Shard& shard = index_.shards_[s];
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                born_cutoff_[s] = shard.seq;
+                wave_seq_[s] = shard.seq;
+                total += shard.size;
+                (void)ScheduleUpTo(shard, s, last_rank_);
+            }
+            total_ = total;
+            target_ = 0;
+            SortSchedule();
+            return;
+        }
         for (uint16_t s = 0; s < kShards; ++s) {
             const Shard& shard = index_.shards_[s];
             std::lock_guard<std::mutex> lock(shard.mutex);
@@ -557,7 +599,7 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
             total += shard.size;
         }
         total_ = total;
-        target_ = target_for_total ? target_for_total(total_) : 0;
+        target_ = target_for_total(total_);
         BuildFirstWave();
     }
 
@@ -588,7 +630,33 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
 
     void VisitRange(uint64_t begin, uint64_t end,
                     const Visitor& visitor) const override {
-        CopiedBucket local;
+        // Non-reentrant: `visitor` must never recursively call VisitRange on
+        // the same thread. Reuse per-thread buffers across buckets (GrainSize
+        // is 1) and always clear/trim on exit so no entries outlive the scan.
+        thread_local CopiedBucket local;
+#ifndef NDEBUG
+        thread_local bool in_use = false;
+        assert(!in_use && "ShardedCursor::VisitRange is not re-entrant");
+        in_use = true;
+#endif
+        struct ScopedCleanup {
+            CopiedBucket& bucket;
+#ifndef NDEBUG
+            bool& active;
+#endif
+            ~ScopedCleanup() {
+                bucket.ClearAndTrim();
+#ifndef NDEBUG
+                active = false;
+#endif
+            }
+        } cleanup{local
+#ifndef NDEBUG
+                  ,
+                  in_use
+#endif
+        };
+
         uint64_t inspected = 0;
         for (uint64_t i = begin; i < end; ++i) {
             ReadUnit(schedule_[i], local);
@@ -639,15 +707,15 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
             if (prev_band == last_rank_ && shard.seq == prev_wave_seq) {
                 continue;
             }
-            for (const auto& [rank, bucket] : shard.buckets.map()) {
+            for (const auto& [rank, bucket] : shard.buckets.ordered()) {
                 if (rank > last_rank_) {
-                    continue;
+                    break;
                 }
                 if (rank > prev_band) {
                     schedule_.push_back(
                         WorkUnit{.rank = rank,
                                  .min_refile_seq = 0,
-                                 .key_count = bucket.TotalKeys(),
+                                 .key_count = bucket->TotalKeys(),
                                  .shard = s});
                     continue;
                 }
@@ -656,7 +724,7 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
                 if (it != observed[s].end()) {
                     floor = it->second;
                 }
-                if (bucket.last_refile_seq > floor) {
+                if (bucket->last_refile_seq > floor) {
                     schedule_.push_back(WorkUnit{.rank = rank,
                                                  .min_refile_seq = floor + 1,
                                                  .key_count = 0,
@@ -687,10 +755,11 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
         for (size_t i = 0; i < kSampleShards; ++i) {
             const Shard& shard = index_.shards_[i * kStep];
             std::lock_guard<std::mutex> lock(shard.mutex);
-            for (const auto& [rank, bucket] : shard.buckets.map()) {
-                if (rank <= last_rank_) {
-                    sample.emplace_back(rank, bucket.TotalKeys());
+            for (const auto& [rank, bucket] : shard.buckets.ordered()) {
+                if (rank > last_rank_) {
+                    break;
                 }
+                sample.emplace_back(rank, bucket->TotalKeys());
             }
         }
         if (sample.empty()) {
@@ -722,16 +791,7 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
             const Shard& shard = index_.shards_[s];
             std::lock_guard<std::mutex> lock(shard.mutex);
             wave_seq_[s] = shard.seq;
-            for (const auto& [rank, bucket] : shard.buckets.map()) {
-                if (rank <= band_rank_) {
-                    const size_t keys = bucket.TotalKeys();
-                    schedule_.push_back(WorkUnit{.rank = rank,
-                                                 .min_refile_seq = 0,
-                                                 .key_count = keys,
-                                                 .shard = s});
-                    scheduled_keys += keys;
-                }
-            }
+            scheduled_keys += ScheduleUpTo(shard, s, band_rank_);
         }
 
         // If sampled shards over-estimated density, include the remaining due
@@ -743,14 +803,14 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
                 const Shard& shard = index_.shards_[s];
                 std::lock_guard<std::mutex> lock(shard.mutex);
                 wave_seq_[s] = shard.seq;
-                for (const auto& [rank, bucket] : shard.buckets.map()) {
-                    if (rank > prev_band && rank <= last_rank_) {
-                        schedule_.push_back(
-                            WorkUnit{.rank = rank,
-                                     .min_refile_seq = 0,
-                                     .key_count = bucket.TotalKeys(),
-                                     .shard = s});
-                    }
+                const auto& ordered = shard.buckets.ordered();
+                for (auto it = ordered.upper_bound(prev_band);
+                     it != ordered.end() && it->first <= last_rank_; ++it) {
+                    schedule_.push_back(
+                        WorkUnit{.rank = it->first,
+                                 .min_refile_seq = 0,
+                                 .key_count = it->second->TotalKeys(),
+                                 .shard = s});
                 }
             }
         }
@@ -784,6 +844,22 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
                 return;
             }
         }
+    }
+
+    size_t ScheduleUpTo(const Shard& shard, uint16_t s, Rank rank_cap) {
+        size_t scheduled_keys = 0;
+        for (const auto& [rank, bucket] : shard.buckets.ordered()) {
+            if (rank > rank_cap) {
+                break;
+            }
+            const size_t keys = bucket->TotalKeys();
+            schedule_.push_back(WorkUnit{.rank = rank,
+                                         .min_refile_seq = 0,
+                                         .key_count = keys,
+                                         .shard = s});
+            scheduled_keys += keys;
+        }
+        return scheduled_keys;
     }
 
     void SortSchedule() {

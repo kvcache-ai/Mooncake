@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
 #include <ylt/util/tl/expected.hpp>
 
 #include "metadata/object_view.h"
@@ -45,9 +46,10 @@ struct Candidate {
     }
 };
 
-// The replicas to take off the candidate.
+// The replicas to take off the candidate. Inline storage avoids a heap
+// allocation on the common 1–2 replica eviction path.
 struct Plan {
-    std::vector<ReplicaID> release;
+    boost::container::small_vector<ReplicaID, 2> release;
 };
 
 enum class SkipReason : uint8_t {

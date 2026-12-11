@@ -172,7 +172,7 @@ class Evictor::Pass {
     using Entry = metadata::EvictionIndex::Entry;
 
     void RunEntry(const Entry& entry, bool nonblocking) {
-        deferred_.emplace_back();
+        entry_has_deferred_ = false;
         for (const std::string_view key : entry.keys) {
             if (Ended()) {
                 break;
@@ -184,9 +184,7 @@ class Evictor::Pass {
             }
             Evict(std::move(hold), &entry);
         }
-        if (deferred_.back().empty()) {
-            deferred_.pop_back();
-        }
+        entry_has_deferred_ = false;
     }
 
     // Takes over what a worker's pass left for the fallback, and the objects
@@ -317,6 +315,10 @@ class Evictor::Pass {
             }
             reason = plan.error();
             if (reason == SkipReason::kDeferred && !fallback) {
+                if (!entry_has_deferred_) {
+                    deferred_.emplace_back();
+                    entry_has_deferred_ = true;
+                }
                 deferred_.back().push_back(hold.ref());
             }
         }
@@ -351,6 +353,7 @@ class Evictor::Pass {
     const Clock::time_point now_;
     // In the order the walk met them, one list for each entry that had any.
     std::vector<std::vector<route::ObjectRef>> deferred_;
+    bool entry_has_deferred_ = false;
 };
 
 Evictor::Evictor(metadata::NamespaceTable& namespaces,
