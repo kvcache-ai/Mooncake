@@ -6,6 +6,7 @@
 #include <boost/functional/hash.hpp>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -922,6 +923,17 @@ class Client {
     tl::expected<Replica::Descriptor, ErrorCode> GetPreferredReplica(
         const std::vector<Replica::Descriptor>& replica_list);
 
+    // Observes the memory of mounted segments: called with registered=true
+    // once a segment is mounted, and registered=false before its memory is
+    // unregistered from the Transfer Engine (at unmount, or when a graceful
+    // unmount completes). Adding an observer replays the mounted segments.
+    // Observers run under the Client's segment lock and must not call back
+    // into the Client. Returns an id for RemoveSegmentMemoryObserver.
+    using SegmentMemoryObserver =
+        std::function<void(void* base, size_t size, bool registered)>;
+    uint64_t AddSegmentMemoryObserver(SegmentMemoryObserver observer);
+    void RemoveSegmentMemoryObserver(uint64_t id);
+
     std::unordered_set<std::string> GetLocalEndpoints() const {
         std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
         std::unordered_set<std::string> endpoints;
@@ -1264,6 +1276,11 @@ class Client {
     // Mutex to protect mounted_segments_
     mutable std::mutex mounted_segments_mutex_;
     std::unordered_map<UUID, Segment, boost::hash<UUID>> mounted_segments_;
+    // Guarded by mounted_segments_mutex_.
+    std::map<uint64_t, SegmentMemoryObserver> segment_memory_observers_;
+    uint64_t next_segment_memory_observer_ = 1;
+    // Caller holds mounted_segments_mutex_.
+    void NotifySegmentMemory(const Segment& segment, bool registered);
 
     // Segments in graceful unmount: readable by remote peers, not allocatable
     // locally. TE MR remains registered until master confirms removal.

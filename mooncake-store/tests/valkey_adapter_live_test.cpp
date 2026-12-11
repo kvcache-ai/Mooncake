@@ -10,6 +10,11 @@
 // Engine transport and an address the server can reach:
 //
 //   MOONCAKE_VALKEY_RDMA_PROTOCOL=efa MOONCAKE_VALKEY_RDMA_LOCAL_IP=10.0.0.5
+//
+// or, for a server on the module's efa-direct transport (e.g. ElastiCache
+// distributed KV caching), an EFA device with RDMA write on this host:
+//
+//   MOONCAKE_VALKEY_RDMA_PROTOCOL=efa-direct
 
 #include "storage/distributed/valkey_adapter.h"
 
@@ -302,7 +307,26 @@ class ValkeyAdapterRdmaLiveTest : public ::testing::Test {
    protected:
     static constexpr size_t kBufferSize = 256ull << 20;
 
+    static bool EfaDirect() {
+        return RdmaProtocol() && std::string(RdmaProtocol()) == "efa-direct";
+    }
+
     void SetUp() override {
+        if (LiveEnabled() && EfaDirect()) {
+            buffer_ = static_cast<char*>(std::aligned_alloc(4096, kBufferSize));
+            ASSERT_NE(buffer_, nullptr);
+            std::memset(buffer_, 0, kBufferSize);
+            setenv("MOONCAKE_VALKEY_TRANSPORT", "efa-direct", 1);
+            prefix_ =
+                "/mooncake-valkey-efa-test-" + std::to_string(getpid()) + "-" +
+                ::testing::UnitTest::GetInstance()->current_test_info()->name();
+            adapter_ = std::make_unique<ValkeyObjectStorageAdapter>(prefix_);
+            // Before Init(), as FileStorage does: registered once the
+            // endpoint opens.
+            adapter_->RegisterBuffer(buffer_, kBufferSize);
+            ASSERT_TRUE(adapter_->Init());
+            return;
+        }
         if (!LiveEnabled() || !RdmaProtocol() || !RdmaLocalIp()) {
             GTEST_SKIP() << "Set MOONCAKE_VALKEY_ADDR, "
                             "MOONCAKE_VALKEY_RDMA_PROTOCOL and "
@@ -337,6 +361,7 @@ class ValkeyAdapterRdmaLiveTest : public ::testing::Test {
                     (void)adapter_->Delete(key.logical_key);
                 }
             }
+            adapter_->UnregisterBuffer(buffer_);
             adapter_.reset();
         }
         if (engine_ && buffer_) engine_->unregisterLocalMemory(buffer_);
@@ -424,6 +449,35 @@ TEST_F(ValkeyAdapterRdmaLiveTest, PrefixReadFallsBackToTcp) {
     ASSERT_TRUE(got);
     EXPECT_EQ(std::string(Region(64 << 20), 4096), data.substr(0, 4096));
     EXPECT_EQ(adapter_->GetTransportStats().rdma_fallbacks, 1u);
+}
+
+// efa-direct: a buffer registered after Init() carries RDMA, and once
+// unregistered its requests go over TCP.
+TEST_F(ValkeyAdapterRdmaLiveTest, EfaDirectRegistrationFollowsBuffers) {
+    if (!EfaDirect()) GTEST_SKIP() << "efa-direct only";
+    constexpr size_t kSize = 4 << 20;
+    char* extra = static_cast<char*>(std::aligned_alloc(4096, kSize));
+    ASSERT_NE(extra, nullptr);
+    const std::string data = Pattern(kSize, 'e');
+    std::memcpy(extra, data.data(), kSize);
+    adapter_->RegisterBuffer(extra, kSize);
+    ASSERT_TRUE(adapter_->Put("late", {extra, kSize}));
+    std::memset(extra, 0, kSize);
+    ASSERT_TRUE(adapter_->Get("late", extra, kSize));
+    EXPECT_EQ(std::string(extra, kSize), data);
+    auto stats = adapter_->GetTransportStats();
+    EXPECT_EQ(stats.rdma_requests, 2u);
+    EXPECT_EQ(stats.rdma_fallbacks, 0u);
+
+    adapter_->UnregisterBuffer(extra);
+    std::memset(extra, 0, kSize);
+    ASSERT_TRUE(adapter_->Get("late", extra, kSize));
+    EXPECT_EQ(std::string(extra, kSize), data);
+    stats = adapter_->GetTransportStats();
+    EXPECT_EQ(stats.rdma_requests, 2u);
+    EXPECT_EQ(stats.rdma_fallbacks, 1u);
+    EXPECT_EQ(stats.tcp_requests, 1u);
+    std::free(extra);
 }
 
 }  // namespace

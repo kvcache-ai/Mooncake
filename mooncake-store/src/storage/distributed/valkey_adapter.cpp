@@ -21,6 +21,9 @@
 #include "environ.h"
 #include "environment_value_parser.h"
 #include "environment_variables.h"
+#ifdef HAVE_VALKEY_EFA
+#include "storage/distributed/valkey_efa_direct.h"
+#endif
 
 namespace mooncake {
 namespace {
@@ -182,19 +185,38 @@ bool TcpSetWouldFailToo(const redisReply& reply) {
 
 // Append the (rkey, addr, len) triples of a BLOB.RDMA_* command. The key is
 // unused with the Transfer Engine backend, which resolves it from the segment.
+// Appends a (key, address, length) triple per region. `storage` holds the
+// text and must not grow until the command has been sent.
 void AppendRegions(Command& command, std::vector<std::string>& storage,
-                   const iovec* iov, int iovcnt) {
-    storage.reserve(storage.size() + static_cast<size_t>(iovcnt) * 2);
+                   const iovec* iov, int iovcnt,
+                   const std::vector<uint64_t>& keys) {
+    const size_t first = storage.size();
+    storage.reserve(first + static_cast<size_t>(iovcnt) * 3);
     for (int i = 0; i < iovcnt; ++i) {
+        storage.push_back(std::to_string(keys[i]));
         storage.push_back(
             std::to_string(reinterpret_cast<uintptr_t>(iov[i].iov_base)));
         storage.push_back(std::to_string(iov[i].iov_len));
     }
-    for (int i = 0; i < iovcnt; ++i) {
-        command.Arg("0", 1)
-            .Arg(storage[storage.size() - 2 * (iovcnt - i)])
-            .Arg(storage[storage.size() - 2 * (iovcnt - i) + 1]);
+    for (size_t i = first; i < storage.size(); ++i) command.Arg(storage[i]);
+}
+
+std::string HexDecode(const char* hex, size_t len) {
+    auto digit = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string bytes;
+    if (len % 2) return bytes;
+    bytes.reserve(len / 2);
+    for (size_t i = 0; i < len; i += 2) {
+        const int high = digit(hex[i]), low = digit(hex[i + 1]);
+        if (high < 0 || low < 0) return {};
+        bytes.push_back(static_cast<char>(high << 4 | low));
     }
+    return bytes;
 }
 
 }  // namespace
@@ -244,11 +266,17 @@ ValkeyAdapterConfig::FromEnvironment() {
         Environ::Read(Variables::MOONCAKE_VALKEY_TRANSPORT).value_or("tcp");
     if (transport == "rdma") {
         config.rdma = true;
+    } else if (transport == "efa-direct") {
+        config.rdma = true;
+        config.efa_direct = true;
     } else if (transport != "tcp") {
-        LOG(ERROR) << "MOONCAKE_VALKEY_TRANSPORT must be tcp or rdma: "
-                   << transport;
+        LOG(ERROR)
+            << "MOONCAKE_VALKEY_TRANSPORT must be tcp, rdma or efa-direct: "
+            << transport;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    config.efa_device =
+        Environ::Read(Variables::MOONCAKE_VALKEY_EFA_DEVICE).value_or("");
     config.tls = Environ::ReadOr(Variables::MOONCAKE_VALKEY_TLS, false);
     config.tls_ca_cert =
         Environ::Read(Variables::MOONCAKE_VALKEY_TLS_CA_CERT).value_or("");
@@ -568,11 +596,49 @@ void ValkeyObjectStorageAdapter::BindTransferEndpoint(
     transfer_endpoint_ = segment_name;
 }
 
+void ValkeyObjectStorageAdapter::RegisterBuffer(void* base, size_t size) {
+    std::lock_guard<std::mutex> lock(buffers_mutex_);
+    buffers_[base] = size;
+#ifdef HAVE_VALKEY_EFA
+    if (efa_) efa_->Register(base, size);
+#endif
+}
+
+void ValkeyObjectStorageAdapter::UnregisterBuffer(void* base) {
+    std::lock_guard<std::mutex> lock(buffers_mutex_);
+    buffers_.erase(base);
+#ifdef HAVE_VALKEY_EFA
+    if (efa_) efa_->Unregister(base);
+#endif
+}
+
+bool ValkeyObjectStorageAdapter::RegionKeys(const iovec* iov, int iovcnt,
+                                            std::vector<uint64_t>& keys) const {
+    keys.assign(static_cast<size_t>(iovcnt), 0);
+    // Transfer Engine resolves each address on the server side.
+    if (!config_.efa_direct) return true;
+#ifdef HAVE_VALKEY_EFA
+    if (!efa_) return false;
+    for (int i = 0; i < iovcnt; ++i) {
+        auto key = efa_->KeyFor(iov[i].iov_base, iov[i].iov_len);
+        if (!key) return false;
+        keys[i] = *key;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool ValkeyObjectStorageAdapter::EnsureRdma(Connection& connection) {
     if (!config_.rdma) return false;
     if (connection.rdma_tried) return connection.rdma_ready;
     std::string endpoint;
-    {
+    if (config_.efa_direct) {
+#ifdef HAVE_VALKEY_EFA
+        if (efa_) endpoint = efa_->Address();
+#endif
+    } else {
         std::lock_guard<std::mutex> lock(endpoint_mutex_);
         endpoint = transfer_endpoint_;
     }
@@ -584,8 +650,23 @@ bool ValkeyObjectStorageAdapter::EnsureRdma(Connection& connection) {
     hello.Arg("BLOB.RDMA_HELLO", 15).Arg(hex);
     auto reply = Run(connection.context, hello);
     connection.rdma_ready = reply && reply->type == REDIS_REPLY_ARRAY;
+#ifdef HAVE_VALKEY_EFA
+    // efa-direct takes RMA only from peers in its address vector: add the
+    // server's (one per server EFA device).
+    if (connection.rdma_ready && config_.efa_direct) {
+        for (size_t i = 0; i < reply->elements; ++i) {
+            const redisReply* address = reply->element[i];
+            if (address->type != REDIS_REPLY_STRING ||
+                !efa_->AddPeer(HexDecode(address->str, address->len))) {
+                connection.rdma_ready = false;
+            }
+        }
+    }
+#endif
     if (!connection.rdma_ready) {
-        LOG(WARNING) << "Valkey BLOB.RDMA_HELLO for segment " << endpoint
+        LOG(WARNING) << "Valkey BLOB.RDMA_HELLO for "
+                     << (config_.efa_direct ? std::string("efa-direct")
+                                            : "segment " + endpoint)
                      << " failed ("
                      << (reply && reply->type == REDIS_REPLY_ERROR
                              ? std::string(reply->str, reply->len)
@@ -593,6 +674,25 @@ bool ValkeyObjectStorageAdapter::EnsureRdma(Connection& connection) {
                      << "); this connection uses TCP";
     }
     return connection.rdma_ready;
+}
+
+tl::expected<std::vector<std::string>, ErrorCode>
+ValkeyObjectStorageAdapter::Info(const std::string& section) {
+    std::vector<std::string> infos;
+    for (Node* node : ServingNodes()) {
+        Lease lease(*this, *node);
+        if (!lease) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        Command command;
+        command.Arg("INFO", 4).Arg(section);
+        auto reply = Run(lease.get(), command);
+        if (!reply || reply->type != REDIS_REPLY_STRING) {
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        infos.emplace_back(reply->str, reply->len);
+    }
+    return infos;
 }
 
 ValkeyObjectStorageAdapter::TransportStats
@@ -627,6 +727,19 @@ tl::expected<void, ErrorCode> ValkeyObjectStorageAdapter::Init() {
 #else
         LOG(ERROR) << "MOONCAKE_VALKEY_TLS is set, but this build has no TLS "
                       "support (hiredis_ssl and OpenSSL)";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+#endif
+    }
+    if (config_.efa_direct) {
+#ifdef HAVE_VALKEY_EFA
+        auto endpoint = ValkeyEfaDirectEndpoint::Open(config_.efa_device);
+        if (!endpoint) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        std::lock_guard<std::mutex> lock(buffers_mutex_);
+        efa_ = std::move(endpoint);
+        for (const auto& [base, size] : buffers_) efa_->Register(base, size);
+#else
+        LOG(ERROR) << "MOONCAKE_VALKEY_TRANSPORT=efa-direct, but this build "
+                      "has no efa-direct support (libfabric)";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 #endif
     }
@@ -667,12 +780,14 @@ tl::expected<void, ErrorCode> ValkeyObjectStorageAdapter::Init() {
     if (cluster_) {
         if (auto refreshed = RefreshSlots(); !refreshed) return refreshed;
     }
+    const char* transport = config_.efa_direct ? "efa-direct"
+                            : config_.rdma     ? "rdma"
+                                               : "tcp";
     LOG(INFO) << "Valkey adapter initialized: " << config_.host << ":"
               << config_.port << (cluster_ ? ", cluster" : ", standalone")
               << ", nodes=" << NodeCount() << ", pool=" << config_.pool_size
               << " per node, tls=" << (config_.tls ? "on" : "off")
-              << ", transport=" << (config_.rdma ? "rdma" : "tcp")
-              << ", key_prefix=" << key_prefix_;
+              << ", transport=" << transport << ", key_prefix=" << key_prefix_;
     return {};
 }
 
@@ -715,13 +830,17 @@ bool ValkeyObjectStorageAdapter::PutOn(Connection& connection,
         result = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         return false;
     }
-    if (EnsureRdma(connection)) {
+    std::vector<uint64_t> keys;
+    const bool rdma = EnsureRdma(connection);
+    if (rdma && !RegionKeys(iov, iovcnt, keys)) {
+        rdma_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+    } else if (rdma) {
         // The server pulls each region straight from our buffers.
         const std::string total_text = std::to_string(total);
         std::vector<std::string> storage;
         Command command;
         command.Arg("BLOB.RDMA_SET", 13).Arg(key).Arg(total_text);
-        AppendRegions(command, storage, iov, iovcnt);
+        AppendRegions(command, storage, iov, iovcnt, keys);
         auto reply = Run(connection.context, command);
         if (!reply) {
             result = tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -839,21 +958,31 @@ void ValkeyObjectStorageAdapter::GetOnConnection(
     redisContext* context = connection.context;
     const bool rdma = EnsureRdma(connection);
     std::vector<size_t> retry_tcp;
+    // Per request: whether it went out over RDMA.
+    std::vector<char> via_rdma;
+    via_rdma.reserve(indices.size());
     for (size_t i : indices) {
         const std::string key = PhysicalKey(requests[i].logical_key);
         const iovec iov{requests[i].buffer, requests[i].size};
         std::vector<std::string> storage;
+        std::vector<uint64_t> keys;
         Command command;
-        if (rdma) {
+        const bool this_rdma = rdma && RegionKeys(&iov, 1, keys);
+        if (rdma && !this_rdma) {
+            rdma_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+        }
+        via_rdma.push_back(this_rdma);
+        if (this_rdma) {
             command.Arg("BLOB.RDMA_GET", 13).Arg(key);
-            AppendRegions(command, storage, &iov, 1);
+            AppendRegions(command, storage, &iov, 1, keys);
         } else {
             command.Arg("BLOB.TCP_GET", 12).Arg(key);
         }
         redisAppendCommandArgv(context, static_cast<int>(command.argv.size()),
                                command.argv.data(), command.argvlen.data());
     }
-    for (size_t i : indices) {
+    for (size_t n = 0; n < indices.size(); ++n) {
+        const size_t i = indices[n];
         void* raw = nullptr;
         if (redisGetReply(context, &raw) != REDIS_OK) {
             results[i] =
@@ -865,7 +994,7 @@ void ValkeyObjectStorageAdapter::GetOnConnection(
             redirected.push_back(i);
             continue;
         }
-        if (!rdma) {
+        if (!via_rdma[n]) {
             tcp_requests_.fetch_add(1, std::memory_order_relaxed);
             results[i] = GetResult(reply, requests[i].buffer, requests[i].size);
             continue;

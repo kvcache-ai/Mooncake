@@ -320,6 +320,16 @@ if(STORE_USE_REDIS)
   else()
     message(STATUS "Valkey adapter TLS: Disabled (requires hiredis_ssl and OpenSSL)")
   endif()
+  # efa-direct RDMA (ElastiCache distributed KV caching), through the Transfer
+  # Engine's runtime-loaded libfabric.
+  if(USE_EFA)
+    message(STATUS "Valkey adapter efa-direct: Enabled")
+    list(APPEND MOONCAKE_STORE_CLIENT_SOURCES
+         storage/distributed/valkey_efa_direct.cpp)
+    add_definitions(-DHAVE_VALKEY_EFA)
+  else()
+    message(STATUS "Valkey adapter efa-direct: Disabled (requires USE_EFA)")
+  endif()
 endif()
 
 # Find AWS SDK

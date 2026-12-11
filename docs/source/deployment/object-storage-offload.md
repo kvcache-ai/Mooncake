@@ -207,7 +207,8 @@ export MOONCAKE_VALKEY_ADDR=valkey-host:6379
 | `MOONCAKE_VALKEY_PASSWORD` | Empty | Password; `AUTH` is skipped when empty. |
 | `MOONCAKE_VALKEY_POOL_SIZE` | `8` | Connections per server node, opened on demand. Batch requests are grouped by node, spread across its connections and pipelined per connection. |
 | `MOONCAKE_VALKEY_TIMEOUT_MS` | `30000` | Connect and per-command timeout. |
-| `MOONCAKE_VALKEY_TRANSPORT` | `tcp` | `tcp`, or `rdma` to let the server move object bytes with RDMA (see below). |
+| `MOONCAKE_VALKEY_TRANSPORT` | `tcp` | `tcp`; or `efa-direct` or `rdma` to let the server move object bytes with RDMA (see below). |
+| `MOONCAKE_VALKEY_EFA_DEVICE` | The first EFA device | EFA device for `efa-direct`, e.g. `rdmap159s0`. |
 | `MOONCAKE_VALKEY_TLS` | `false` | Use TLS on every connection. Requires a build with hiredis_ssl and OpenSSL (CMake reports `Valkey adapter TLS: Enabled`). |
 | `MOONCAKE_VALKEY_TLS_CA_CERT` | Empty | CA certificate file to verify the server with. Empty uses the system trust store. |
 | `MOONCAKE_VALKEY_TLS_SERVER_NAME` | The host of `MOONCAKE_VALKEY_ADDR`, if it is a name | Server name sent with SNI. |
@@ -217,19 +218,43 @@ export MOONCAKE_VALKEY_ADDR=valkey-host:6379
 [Distributed KV caching](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/distributed-kv-caching.html)
 clusters run the large-object module in cluster mode, with encryption in
 transit required. Point the adapter at the configuration endpoint, with TLS,
-and use the `tcp` transport:
+and, on an owner with an EFA device, the `efa-direct` transport:
 
 ```bash
 export MOONCAKE_DISTRIBUTED_FS_TYPE=valkey
 export MOONCAKE_VALKEY_ADDR=<configuration-endpoint>:6379
 export MOONCAKE_VALKEY_TLS=true
 export MOONCAKE_VALKEY_USERNAME=<user>
+export MOONCAKE_VALKEY_TRANSPORT=efa-direct   # or tcp, without EFA
 # Supply MOONCAKE_VALKEY_PASSWORD through your credential-management mechanism.
 ```
 
-ElastiCache's RDMA path uses the module's efa-direct transport, so the
-adapter's `rdma` transport, which works with the module's Transfer Engine
-backend, does not apply to it.
+#### RDMA transports
+
+With RDMA the Valkey server reads offloaded objects straight out of the
+owner's mounted segments, and writes loaded objects into FileStorage's load
+buffers, with one-sided RDMA (`BLOB.RDMA_SET`, `BLOB.RDMA_GET`). There are two
+transports, one for each of the module's RDMA backends.
+
+`MOONCAKE_VALKEY_TRANSPORT=efa-direct` works with the module's efa-direct
+transport, which ElastiCache distributed KV caching uses. The adapter opens a
+libfabric `efa-direct` endpoint of its own, shared by all its connections,
+and sends its address in `BLOB.RDMA_HELLO`, once per connection. It registers
+the owner's mounted segments, which it learns of from the client as they are
+mounted and unmounted, and FileStorage's load buffers, and sends the memory
+key of the buffer with each request. This path requires:
+
+- a build with `-DUSE_EFA=ON` (CMake reports `Valkey adapter efa-direct:
+  Enabled`); libfabric is loaded at runtime, as for the Transfer Engine's EFA
+  transport;
+- an EFA device on the owner with RDMA read and write (`fi_info -p efa -f
+  efa-direct -c "FI_RMA|FI_WRITE"` lists it), in the server's Availability
+  Zone, with a security group that allows all traffic to and from itself;
+- an unlimited locked-memory limit (`ulimit -l unlimited`), as the
+  registrations pin the segments and load buffers.
+
+The adapter uses one EFA device per process; set `MOONCAKE_VALKEY_EFA_DEVICE`
+to choose it.
 
 With `MOONCAKE_VALKEY_TRANSPORT=rdma`, the Valkey server reads offloaded
 objects straight out of the owner's mounted segment, and writes loaded objects
@@ -245,11 +270,11 @@ into FileStorage's registered buffers, with one-sided RDMA (`BLOB.RDMA_SET`,
 - that the server can open the owner's segment: `P2PHANDSHAKE` on both sides,
   or the same metadata service.
 
-A request the server cannot carry over RDMA, for example one whose buffer is
-not registered with the owner's Transfer Engine, is redone over TCP. On hosts
-with several NICs, Transfer Engine sends a host buffer's traffic over the NICs
-local to its NUMA node, so spread the server's pool across nodes (the module's
-`te-locations`) to use every NIC.
+With either transport, a request that cannot go over RDMA, for example one
+whose buffer is not registered, or a read shorter than the object, is done
+over TCP. With `rdma` on hosts with several NICs, Transfer Engine sends a
+host buffer's traffic over the NICs local to its NUMA node, so spread the
+server's pool across nodes (the module's `te-locations`) to use every NIC.
 
 Initialization fails if the server does not have `BLOB.TCP_SET`. The module
 rejects empty objects and objects larger than its `max-object-size` (512 MiB by

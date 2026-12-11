@@ -377,6 +377,8 @@ add_store_test(real_client_regular_page_register_test
 add_store_test(real_client_uninitialized_test
                real_client_uninitialized_test.cpp)
 add_store_test(client_tcp_local_memcpy_test client_tcp_local_memcpy_test.cpp)
+add_store_test(client_segment_memory_observer_test
+               client_segment_memory_observer_test.cpp)
 add_store_test(pybind_client_test pybind_client_test.cpp)
 add_store_test(standalone_client_test standalone_client_test.cpp)
 add_store_test(client_rdma_notify_test client_rdma_notify_test.cpp)

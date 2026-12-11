@@ -89,6 +89,19 @@ class DistributedStorageBackend : public StorageBackendInterface {
         }
     }
 
+    // Forwards buffer registrations to the object storage adapter, if there
+    // is one (see ObjectStorageAdapter::RegisterBuffer).
+    void RegisterBuffer(void* base, size_t size) {
+        if (object_storage_adapter_) {
+            object_storage_adapter_->RegisterBuffer(base, size);
+        }
+    }
+    void UnregisterBuffer(void* base) {
+        if (object_storage_adapter_) {
+            object_storage_adapter_->UnregisterBuffer(base);
+        }
+    }
+
     tl::expected<void, ErrorCode> Init() override;
 
     tl::expected<int64_t, ErrorCode> BatchOffload(

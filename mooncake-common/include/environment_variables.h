@@ -216,6 +216,7 @@ struct ValkeyAdapterEnvironmentVariables {
     MC_DEFINE_ENV_VAR(bool, MOONCAKE_VALKEY_TLS);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_VALKEY_TLS_CA_CERT);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_VALKEY_TLS_SERVER_NAME);
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_VALKEY_EFA_DEVICE);
 };
 
 struct S3AdapterEnvironmentVariables {

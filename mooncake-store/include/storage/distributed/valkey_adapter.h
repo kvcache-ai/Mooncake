@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -19,14 +20,16 @@ struct redisContext;
 
 namespace mooncake {
 
+class ValkeyEfaDirectEndpoint;
+
 /**
  * @brief Connection settings for the Valkey object storage adapter.
  *
  * Read from MOONCAKE_VALKEY_ADDR (host:port), MOONCAKE_VALKEY_USERNAME,
  * MOONCAKE_VALKEY_PASSWORD, MOONCAKE_VALKEY_POOL_SIZE,
- * MOONCAKE_VALKEY_TIMEOUT_MS, MOONCAKE_VALKEY_TRANSPORT (`tcp` or `rdma`),
- * MOONCAKE_VALKEY_TLS, MOONCAKE_VALKEY_TLS_CA_CERT and
- * MOONCAKE_VALKEY_TLS_SERVER_NAME.
+ * MOONCAKE_VALKEY_TIMEOUT_MS, MOONCAKE_VALKEY_TRANSPORT (`tcp`, `rdma` or
+ * `efa-direct`), MOONCAKE_VALKEY_EFA_DEVICE, MOONCAKE_VALKEY_TLS,
+ * MOONCAKE_VALKEY_TLS_CA_CERT and MOONCAKE_VALKEY_TLS_SERVER_NAME.
  */
 struct ValkeyAdapterConfig {
     std::string host = "127.0.0.1";
@@ -36,9 +39,15 @@ struct ValkeyAdapterConfig {
     // Connections per server node.
     int pool_size = 8;
     int timeout_ms = 30000;
-    // Move object bytes with server-initiated RDMA (BLOB.RDMA_*) between the
-    // Valkey server and this process's Transfer Engine buffers.
+    // Move object bytes with server-initiated RDMA (BLOB.RDMA_*): into and
+    // out of this process's Transfer Engine buffers (`rdma`, for a server with
+    // the module's Transfer Engine backend), or of buffers registered with an
+    // efa-direct endpoint of the adapter's own (`efa-direct`, for a server on
+    // the module's efa-direct transport, such as ElastiCache).
     bool rdma = false;
+    bool efa_direct = false;
+    // EFA device for efa-direct, e.g. rdmap159s0; empty picks the first.
+    std::string efa_device;
     // TLS on every connection. The server certificate is verified against
     // `tls_ca_cert`, or the system trust store when it is empty.
     bool tls = false;
@@ -68,15 +77,19 @@ uint16_t ValkeyKeyHashSlot(std::string_view key);
  * a MOVED reply refreshes the slot map and the request is retried once.
  *
  * Transport: object bytes travel over the RESP connection by default
- * (BLOB.TCP_SET / BLOB.TCP_GET), optionally with TLS. With
- * MOONCAKE_VALKEY_TRANSPORT=rdma and a Transfer Engine segment bound through
- * BindTransferEndpoint(), the server reads and writes the caller's buffers
- * directly with one-sided RDMA (BLOB.RDMA_SET / BLOB.RDMA_GET). That needs the
- * module's Transfer Engine backend on the server, and the buffers registered
- * with this process's Transfer Engine, which offload sources (mounted
- * segments) and FileStorage's load buffers are. A request the server cannot
- * carry over RDMA, e.g. one whose buffer is not registered, is redone over
- * TCP.
+ * (BLOB.TCP_SET / BLOB.TCP_GET), optionally with TLS. With RDMA the server
+ * reads and writes the caller's buffers directly with one-sided RDMA
+ * (BLOB.RDMA_SET / BLOB.RDMA_GET):
+ * - MOONCAKE_VALKEY_TRANSPORT=rdma: the buffers are this process's Transfer
+ *   Engine memory, under the segment bound through BindTransferEndpoint().
+ *   That needs the module's Transfer Engine backend on the server.
+ * - MOONCAKE_VALKEY_TRANSPORT=efa-direct: the adapter opens its own
+ *   efa-direct endpoint, and the buffers are those passed to
+ *   RegisterBuffer(). That is what the module's efa-direct transport, e.g.
+ *   ElastiCache distributed KV caching, accepts.
+ * FileStorage passes both kinds: offload sources (mounted segments) and its
+ * load buffers. A request that cannot go over RDMA, e.g. one whose buffer is
+ * not registered, is done over TCP.
  *
  * Thread-safe: requests draw connections from per-node pools, and batch
  * requests are grouped by node, spread across its pool and pipelined per
@@ -114,11 +127,16 @@ class ValkeyObjectStorageAdapter : public ObjectStorageAdapter {
     tl::expected<void, ErrorCode> Init() override;
     tl::expected<void, ErrorCode> CheckHealth() override;
     void BindTransferEndpoint(const std::string& segment_name) override;
+    void RegisterBuffer(void* base, size_t size) override;
+    void UnregisterBuffer(void* base) override;
     const char* GetName() const override { return "valkey"; }
 
     TransportStats GetTransportStats() const;
     // Number of nodes serving keys: 1 for a standalone server.
     size_t NodeCount() const;
+    // INFO `section` from each node serving keys, e.g. "largeobj_rdma".
+    tl::expected<std::vector<std::string>, ErrorCode> Info(
+        const std::string& section);
 
    private:
     struct Node;
@@ -152,6 +170,10 @@ class ValkeyObjectStorageAdapter : public ObjectStorageAdapter {
     void Release(Connection* connection);
     // Whether this connection carries RDMA, opening its session on first use.
     bool EnsureRdma(Connection& connection);
+    // The memory key of each region, or false if one is not reachable by the
+    // server (efa-direct: not inside a registered buffer).
+    bool RegionKeys(const iovec* iov, int iovcnt,
+                    std::vector<uint64_t>& keys) const;
 
     // Each returns true on a redirect, leaving `result` unset.
     bool PutOn(Connection& connection, const std::string& key, const iovec* iov,
@@ -180,6 +202,12 @@ class ValkeyObjectStorageAdapter : public ObjectStorageAdapter {
     void* ssl_context_ = nullptr;
     std::mutex endpoint_mutex_;
     std::string transfer_endpoint_;
+
+    // efa-direct: the endpoint, opened by Init(), and every buffer passed to
+    // RegisterBuffer(), so ones that come before Init() are registered then.
+    std::mutex buffers_mutex_;
+    std::map<void*, size_t> buffers_;
+    std::shared_ptr<ValkeyEfaDirectEndpoint> efa_;
 
     // Topology. Nodes are never removed, so Node pointers stay valid.
     mutable std::shared_mutex topology_mutex_;

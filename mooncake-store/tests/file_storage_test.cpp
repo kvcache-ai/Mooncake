@@ -38,8 +38,6 @@
 #include "common/client_buffer_allocation.h"
 #include "utils/common.h"
 #ifdef STORE_USE_REDIS
-#include <hiredis/hiredis.h>
-
 #include "storage/distributed/valkey_adapter.h"
 #endif
 
@@ -894,25 +892,20 @@ class FileStorageTest : public ::testing::Test {
 #endif
 
 #ifdef STORE_USE_REDIS
-    // A `largeobj_*` counter from the Valkey server's INFO.
+    // A `largeobj_rdma_*` counter from the Valkey servers' INFO, summed
+    // over the nodes serving keys (connection settings from the environment).
     static uint64_t ValkeyInfoCounter(const std::string& field) {
-        const std::string addr = std::getenv("MOONCAKE_VALKEY_ADDR");
-        const auto colon = addr.rfind(':');
-        redisContext* context = redisConnect(addr.substr(0, colon).c_str(),
-                                             std::stoi(addr.substr(colon + 1)));
-        EXPECT_TRUE(context && !context->err);
-        auto* reply = static_cast<redisReply*>(
-            redisCommand(context, "INFO largeobj_rdma"));
+        ValkeyObjectStorageAdapter valkey("");
+        EXPECT_TRUE(valkey.Init());
+        auto infos = valkey.Info("largeobj_rdma");
+        EXPECT_TRUE(infos);
         uint64_t value = 0;
-        if (reply && reply->type == REDIS_REPLY_STRING) {
-            const std::string info(reply->str, reply->len);
+        for (const auto& info : infos.value_or(std::vector<std::string>{})) {
             const auto at = info.find(field + ":");
             if (at != std::string::npos) {
-                value = std::stoull(info.substr(at + field.size() + 1));
+                value += std::stoull(info.substr(at + field.size() + 1));
             }
         }
-        freeReplyObject(reply);
-        redisFree(context);
         return value;
     }
 
@@ -920,11 +913,21 @@ class FileStorageTest : public ::testing::Test {
     // transport and the adapter uses RDMA: the Valkey server pulls offloaded
     // objects straight from the mounted segment and pushes loads into
     // FileStorage's registered buffers. Needs the module's Transfer Engine
-    // backend, MOONCAKE_VALKEY_RDMA_PROTOCOL and MOONCAKE_VALKEY_RDMA_LOCAL_IP.
+    // backend, MOONCAKE_VALKEY_RDMA_PROTOCOL and MOONCAKE_VALKEY_RDMA_LOCAL_IP;
+    // or, with MOONCAKE_VALKEY_RDMA_PROTOCOL=efa-direct, a server on the
+    // module's efa-direct transport (e.g. ElastiCache) and an EFA device here.
+    // There the client's Transfer Engine runs tcp, and the segment is mounted
+    // before FileStorage starts and unmounted while it runs, as the adapter
+    // learns of segment memory through the Client.
     void RunValkeyRdmaOffloadScenario() {
         const char* addr = std::getenv("MOONCAKE_VALKEY_ADDR");
-        const char* protocol = std::getenv("MOONCAKE_VALKEY_RDMA_PROTOCOL");
+        const char* rdma_protocol =
+            std::getenv("MOONCAKE_VALKEY_RDMA_PROTOCOL");
+        const bool efa_direct =
+            rdma_protocol && std::string(rdma_protocol) == "efa-direct";
+        const char* protocol = efa_direct ? "tcp" : rdma_protocol;
         const char* local_ip = std::getenv("MOONCAKE_VALKEY_RDMA_LOCAL_IP");
+        if (efa_direct && !local_ip) local_ip = "127.0.0.1";
         if (!addr || !*addr || !protocol || !local_ip) {
             GTEST_SKIP() << "Set MOONCAKE_VALKEY_ADDR, "
                             "MOONCAKE_VALKEY_RDMA_PROTOCOL and "
@@ -934,7 +937,7 @@ class FileStorageTest : public ::testing::Test {
             "/mooncake-file-storage-rdma-test-" + std::to_string(getpid());
         SetEnv("MOONCAKE_DISTRIBUTED_FS_TYPE", "valkey");
         SetEnv("MOONCAKE_DISTRIBUTED_ROOT_DIR", root);
-        SetEnv("MOONCAKE_VALKEY_TRANSPORT", "rdma");
+        SetEnv("MOONCAKE_VALKEY_TRANSPORT", efa_direct ? "efa-direct" : "rdma");
 
         testing::InProcMaster master;
         ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()

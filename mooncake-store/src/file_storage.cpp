@@ -269,6 +269,20 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         if (!config_.enable_dfs && client_) {
             distributed_backend->BindTransferEndpoint(
                 client_->GetSegmentEndpoint());
+            // An adapter may also register them with its own transport. The
+            // observer keeps the backend alive until Shutdown removes it.
+            distributed_backend->RegisterBuffer(
+                client_buffer_allocator_->getBase(), config_.local_buffer_size);
+            segment_memory_backend_ = distributed_backend;
+            segment_memory_observer_ = client_->AddSegmentMemoryObserver(
+                [backend = distributed_backend](void* base, size_t size,
+                                                bool registered) {
+                    if (registered) {
+                        backend->RegisterBuffer(base, size);
+                    } else {
+                        backend->UnregisterBuffer(base);
+                    }
+                });
         }
     }
 
@@ -338,6 +352,12 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     }
     // A metadata rescan can still be reading through the storage backend.
     if (rescan_future_.valid()) rescan_future_.wait();
+    if (segment_memory_backend_) {
+        client_->RemoveSegmentMemoryObserver(segment_memory_observer_);
+        segment_memory_backend_->UnregisterBuffer(
+            client_buffer_allocator_->getBase());
+        segment_memory_backend_.reset();
+    }
     if (staging_registered_) {
         auto result = client_->unregisterLocalMemory(
             client_buffer_allocator_->getBase(), true);
