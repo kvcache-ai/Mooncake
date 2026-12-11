@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include <string>
 
 #include "weight_metadata_store.h"
@@ -251,6 +253,36 @@ TEST(WeightRevisionLeaseTest, PutFirstFencesBaseAfterTargetCommit) {
         250);
     ASSERT_TRUE(retire.has_value());
     ASSERT_TRUE(metadata_store.Publish(*retire).has_value());
+
+    auto base_view = metadata_store.Get(ready.identity, 260);
+    ASSERT_TRUE(base_view);
+    EXPECT_EQ(WeightAvailabilityState::READY, base_view->metadata.availability);
+    EXPECT_EQ(1, base_view->active_lease_count);
+    EXPECT_TRUE(metadata_store.HasActiveLease(ready.identity,
+                                              ready.metadata_generation, 260));
+    EXPECT_TRUE(metadata_store.GetLease(lease->lease_id));
+    auto listed = metadata_store.List(
+        ListWeightRevisionsRequest{
+            .tenant_id = ready.identity.tenant_id,
+            .name_space = ready.identity.name_space,
+            .resource_id = ready.identity.resource_id,
+        },
+        260);
+    ASSERT_TRUE(listed);
+    auto base_entry =
+        std::find_if(listed->revisions.begin(), listed->revisions.end(),
+                     [&](const auto& view) {
+                         return view.metadata.identity == ready.identity;
+                     });
+    ASSERT_NE(listed->revisions.end(), base_entry);
+    EXPECT_EQ(WeightAvailabilityState::READY,
+              base_entry->metadata.availability);
+    EXPECT_EQ(1, base_entry->active_lease_count);
+    auto lineage =
+        metadata_store.GetLineage(ToWeightLineageIdentity(ready.identity));
+    ASSERT_TRUE(lineage);
+    ASSERT_TRUE(lineage->latest_claim);
+    EXPECT_EQ(WeightUpsertPhase::RETIRING_BASE, lineage->latest_claim->phase);
 
     auto fenced_acquire = metadata_store.PrepareAcquireLease(
         AcquireWeightRevisionLeaseRequest{
