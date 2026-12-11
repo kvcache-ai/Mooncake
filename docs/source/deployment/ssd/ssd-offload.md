@@ -119,6 +119,10 @@ These flags control when the master asks clients to persist objects to SSD, whet
 | `--offload_force_evict` | `false` | If offload-on-evict exceeds the per-cycle offload cap, force-evict excess objects instead of leaving them in DRAM |
 | `--offloading_queue_limit` | `50000` | Maximum pending offload objects per local disk segment. Must be greater than `0` and at most `100000000` |
 | `--offload_cap_ratio` | `0.5` | Per-eviction-cycle cap as a fraction of `offloading_queue_limit`; range `[0.0, 1.0]`. Default cap is `25000` objects per cycle |
+| `--offload_on_evict_async` | `false` | Asynchronous offload-on-evict, see {ref}`below <ssd-offload-async-offload-on-evict>`. Needs `--offload_on_evict=true` and no OpLog |
+| `--offload_on_evict_stall_ms` | `30000` | Async offload-on-evict: a store that has reported none of its copies in flight for this long is stalled. Must be greater than `0` |
+| `--offload_on_evict_backoff_ms` | `200` | Async offload-on-evict: how long a cycle that queued and freed nothing holds back the next one |
+| `--offload_ordered_buckets` | `false` | Hand each client its offload tasks in the order they were queued instead of hash order, so that objects queued together share a bucket. Takes effect with `--enable_offload=true` — see {ref}`Ordered bucket packing <ssd-offload-ordered-buckets>` |
 | `--promotion_on_hit` | `false` | Promote SSD-resident objects back to DRAM after read hits |
 | `--promotion_admission_threshold` | `2` | Minimum CountMinSketch count before promotion is admitted. Set `1` to disable second-touch gating |
 | `--promotion_max_per_heartbeat` | `1` | Maximum promotion tasks returned to one client per heartbeat. Keep conservative for large objects because each task does SSD read plus memory write |
@@ -127,6 +131,88 @@ These flags control when the master asks clients to persist objects to SSD, whet
 Start with `--enable_offload=true` for eager SSD persistence. Add `--offload_on_evict=true` when SSD writes should happen only under memory pressure. For SSD-heavy workloads where offload-on-evict is dropping too many objects, raise both `--offloading_queue_limit` and `--offload_cap_ratio`; for example, `--offloading_queue_limit=500000 --offload_cap_ratio=0.8` allows up to `400000` objects to be queued in one eviction cycle.
 
 > **Warning:** Do not combine `--offload_on_evict=true` with OpLog (`--enable_oplog=true`) if you rely on automatic `LOCAL_DISK` offload. `--offload_on_evict=true` disables `PutEnd` enqueueing, while OpLog takes precedence in memory eviction (`OpLogReclaimer` instead of `OffloadingReclaimer`), so neither normal offload enqueue path runs.
+
+(ssd-offload-async-offload-on-evict)=
+
+### Asynchronous offload-on-evict (`--offload_on_evict_async`)
+
+Plain `--offload_on_evict=true` cannot keep up with a high put rate: an object queued for offload frees nothing until its copy lands, so every eviction cycle walks past its target and queues every expired object it meets; the trigger fires again every 10 ms while the copies are in flight; nothing bounds the copies in flight; and the memory of a landed copy waits for a later cycle to come back to the object. Puts then wait on allocation failures.
+
+`--offload_on_evict_async=true` (default `false`) changes how eviction drives the offloads:
+
+| | `--offload_on_evict=true` | with `--offload_on_evict_async=true` |
+|---|---|---|
+| Cycle target | Queued objects do not count; the cycle queues every candidate | A queued object counts toward the target (`--eviction_ratio` of the objects, more when usage overshoots the watermark) |
+| Trigger | Memory usage over `--eviction_high_watermark_ratio`, or an allocation failure | Usage **minus the memory whose copy is in flight to a store that is not stalled** over the watermark, or an allocation failure. An allocation failure while at least `--eviction_ratio` of DRAM is in flight to stores that reported a copy (or got their first) within `max(5 x --offload_on_evict_backoff_ms, 1 s)` (at most `--offload_on_evict_stall_ms`) waits for those copies (a cycle then frees only objects already on disk); a store quiet for longer is not waited on |
+| Copies in flight | Unbounded (the mailbox limit only bounds what a store has not picked up yet) | At most `--offloading_queue_limit` x `--offload_cap_ratio` objects per store, queued or taken; a full store holds back only its own objects. A store that has copies in flight and has reported none of them (landed or failed) for `--offload_on_evict_stall_ms` is stalled: it gets no more copies, and its copies in flight count as used memory, until it reports one |
+| Memory freed | By a later cycle | When the copy lands (`NotifyOffloadSuccess`), unless the object was read, pinned or taken by another task meanwhile, in which case eviction judges it again later |
+| `--offload_force_evict` | Drops past the per-cycle cap, also on watermark cycles | Drops an object it cannot queue only after a failed allocation (or with usage past halfway from the watermark to full) |
+| A cycle that achieved nothing | Retried every 10 ms | The next one waits `--offload_on_evict_backoff_ms`, or until a copy ends. A put over the watermark wakes the eviction thread only when it is idle, not for every put while copies are in flight |
+| Victim order | Oldest lease first | Oldest lease first, also under sustained overload: an object kept because its store is full keeps its place for the next room, and a cycle ends once every store is full |
+
+Requirements and fallback: the master needs `--enable_offload=true` and `--offload_on_evict=true` and must not run with the OpLog (`--enable_oplog`), which uses its own reclaimer. If any is missing, the master logs one warning at startup and keeps the configured mode. HA with leader election and no OpLog is supported (see the failover caveat below). With the requirements met, `--offloading_queue_limit` x `--offload_cap_ratio` must be at least `1` and `--offload_on_evict_stall_ms` above `0`; otherwise the master logs an error at startup and keeps offload-on-evict synchronous. Memory eviction with offload-on-evict, async or not, walks the eviction index on one thread: `--eviction_worker_threads` does not apply to it. The three master settings can also be set in the master's configuration file (`offload_on_evict_async`, `offload_on_evict_stall_ms`, `offload_on_evict_backoff_ms`).
+
+| Setting | Where | Default | Description |
+|---|---|---|---|
+| `--offload_on_evict_async` | master | `false` | The behaviour above. The master hands each copy to its store with a token (`OffloadTaskItem::token`, a struct_pack compatible field, so older stores and masters still interoperate) and registers a landed copy only if its task still carries that token: the report of a copy whose object was removed or replaced, or whose task failed or expired, never creates or overwrites the key |
+| `--offload_on_evict_backoff_ms` | master | `200` | How long a cycle that queued and freed nothing holds back the next one, unless a copy ends sooner |
+| `--offload_on_evict_stall_ms` | master | `30000` | A store that has copies in flight and has reported none (nor received its first) for this long is stalled: a hung store, or a heartbeat reply that never reached it. Keep it at least three times the stores' `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` plus one bucket write (see the caveats) |
+| `--offloading_queue_limit` x `--offload_cap_ratio` | master | `50000` x `0.5` | Copies one store may have in flight. Each must cover what the store receives between two heartbeats, or eviction backs off (`master_offload_evict_no_room_total`) |
+| `--eviction_ratio` | master | `0.05` | Share of the evictable objects one cycle queues, plus the overshoot past the watermark. Also the amount in flight that makes an allocation failure wait for landings |
+| `--eviction_high_watermark_ratio` | master | `0.90` | The headroom above it (1 - ratio of DRAM) has to absorb the puts of one evict-to-land interval: the store's heartbeat pickup plus its bucket write |
+| `--offload_force_evict` | master | `false` | See the table above. Not recommended with this mode (see the caveats) |
+| `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` | real clients | `10` | How often a store picks up its copies. Eviction hands work out in bursts, so a short interval (e.g. `1`) keeps the copies in flight, and the memory they pin, small |
+
+How the master keeps track: each store's offload queue on the master (`LocalSsdManager`) keeps every copy eviction queued to the store, with its token, from the moment it is queued until the store reports it (landed or failed), it expires, or the store's disk goes. That is where a store's room, its last report and the bytes it has in flight are read from; the eviction thread's pacing (the backoff, and waking up when a copy ends) is the eviction coordinator's. When an object goes while a store is copying it, its memory is detached from the object and held by that copy until it ends, so a later put does not reuse it. A managed weight member's move to cold storage is tracked the same way, but takes no eviction room.
+
+Example:
+
+```bash
+# master
+mooncake_master \
+    --rpc_port=50051 \
+    --enable_offload=true \
+    --offload_on_evict=true \
+    --offload_on_evict_async=true \
+    --offloading_queue_limit=20000 \
+    --offload_cap_ratio=0.5 \
+    --eviction_ratio=0.03 \
+    --eviction_high_watermark_ratio=0.9
+
+# every real client
+export MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS=1
+mooncake_client --enable_offload=true ...
+```
+
+Master metrics (only reported with the mode on):
+
+- `master_offload_evict_pending_bytes`, `master_offload_evict_pending_objects`: memory queued for offload whose copy has not ended.
+- `master_offload_evict_stalled_bytes`: of those, the bytes queued to stalled stores.
+- `master_offload_evict_freed_total`, `master_offload_evict_freed_bytes_total`: memory freed as copies landed. These frees are not counted in `master_evicted_key_count` / `master_evicted_size_bytes`, which count what the eviction cycles themselves released.
+- `master_offload_evict_kept_total{reason=read_again|pinned|busy}`: landed copies whose memory stayed.
+- `master_offload_evict_write_latency_ms`, `master_offload_evict_free_latency_ms`: from eviction queueing the copy to the copy being registered, and to its memory being freed as it landed. A copy whose memory stayed is not in the second.
+- `master_offload_evict_lease_wait_total`: landed copies whose memory stayed because a reader took a lease while the copy was written (`kept_total{reason=read_again}`); a later eviction frees it without another copy.
+- `master_offload_evict_no_room_total`: pushes refused because the store had its full share in flight (or has stalled), or its queue was full.
+- `master_offload_evict_stale_landings_total`: copy reports whose token no task carries any more; never registered.
+- `master_offload_evict_round_skipped_total{reason=no_room|wait_for_landings}`: eviction ticks over the watermark that did not run a full cycle (`wait_for_landings`: a cycle that queues nothing new and frees only objects already on disk). Ticks held back by the backoff are not counted: the eviction thread sleeps through them.
+- `master_offload_evict_waited_for_frees_total`: the `wait_for_landings` ticks alone.
+- `master_offload_evict_detached_total`: sources detached from their object, which was removed while a store was copying them, and held until that copy ended.
+
+Caveats:
+
+- An object is written to SSD only when it leaves DRAM, so after a master restart without the OpLog the DRAM-only hot set is gone; write-through keeps it readable from SSD.
+- HA failover (leader election, no OpLog): the new leader does not know the copies the old one had in flight or their tokens. A store's later report of such a copy carries a token no task holds, so it is dropped as stale (`master_offload_evict_stale_landings_total`) and not registered: the new leader cannot tell whether the source stayed pinned while the store read it. The copy stays on the store's disk, unregistered, like any copy the master declines (the last caveat says when a later copy of the key replaces it), and a store that re-registers its disk content after a restart or a re-mount registers it as before (its rescan reports without tokens). The orphaned copies are at most what each store had in flight at the failover: `--offloading_queue_limit` x `--offload_cap_ratio` objects per store.
+- A remove of an object whose copy a store already took (`Remove`, forced or not, `RemoveAll`, `RemoveByRegex`, `BatchRemove`, `BatchReplicaClear`) succeeds at once, and a copy still queued is cancelled. The source's memory of a taken copy stays allocated, and charged to that store, until the copy is reported, its store's disk is unmounted, or it would have expired; the report registers nothing (`master_offload_evict_detached_total`). An upsert of such a key still waits for the copy (`OBJECT_HAS_REPLICATION_TASK`), as before.
+- Disk unmount: a store that drains its disk first waits for the offload pass it is running (and stops it at the next bucket), so no copy it took is still reading its source when the master ends the store's copies and frees their detached sources. A store from before this change drains without waiting; with such stores, keep `--offload_on_evict_async` off or upgrade the stores first.
+- Stall window: a store counts as stalled after `--offload_on_evict_stall_ms` in which it reported none of its copies (landed or failed), and gets no new copies until it reports one; a copy that is cancelled or expires does not count. A store's heartbeat alone does not count: a heartbeat reply lost on the way holds copies that will never land, and counting heartbeats would keep them in the in-flight discount until they expire. A store that took copies and then stays quiet longer than the window (several lost heartbeat replies, or a heartbeat interval at least as long as the window) is held there until a copy is reported or expires (`--put_start_release_timeout_sec` after it was queued, 600 s by default; the eviction thread ends an expired copy within a second, round or not); with a single store, eviction then frees only what is already on disk. The default window (30 s) is three times the default heartbeat interval (10 s); keep that ratio if you change either.
+- A store that hangs (or never receives its tasks) keeps getting copies until it counts as stalled, so it can pin up to its room (`--offloading_queue_limit` x `--offload_cap_ratio` objects) until the copies expire; a smaller stall window bounds how long the pool runs short meanwhile.
+- Overload: while every store is full and usage stays over the watermark, eviction waits for a copy to end; after a failed allocation a cycle still walks the expired objects to find any already on disk, and one that frees nothing holds the next back for `--offload_on_evict_backoff_ms` or until a copy ends. The walks keep the eviction thread busy in proportion to the expired objects they meet.
+- Without `--offload_force_evict`, a failed allocation waits for the landings once `--eviction_ratio` of DRAM is in flight, so under sustained put pressure puts go only as fast as the stores pick up and land the copies they are handed. A store that waits a full `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` after every tick, including one that wrote, lands about one batch per interval, and puts then go no faster than with plain offload-on-evict; a store that polls again right after a tick that wrote keeps up. Run the stores with such adaptive offload polling, and a short heartbeat interval.
+- `--offload_force_evict` is not recommended with this mode. Under pressure a cycle stops counting queued copies toward its target and keeps queueing until every store is full, so SSD writes come in bursts, which raises read latency and the time from eviction to free; and, combined with a stall window too short for the heartbeat interval, a store judged stalled refuses copies that pressure cycles then drop.
+- A failed copy (`NotifyOffloadSuccess` NACK) releases the object's slot at once, and eviction does not queue the object again for 10 seconds, except a cycle that may drop it. A copy that is never reported is released by the offload task timeout (`--put_start_release_timeout_sec`), queued or taken; unmounting a store's disk, or the store going away, ends the copies queued to it at once.
+- A tenant's quota eviction subtracts what the tenant already has in flight to stores that are not stalled from its target, counts what it queues, and never drops.
+- The `[EVICT] No memory freed` warnings of a cycle that only queued copies are expected: the memory is freed as the copies land.
+- When the master declines to register a landed copy (stale token, removed object), the store keeps it on disk, unregistered. With `bucket_storage_backend` and reclaim on (the default), the next copy of that key to the same store drops it and writes the new value, and reclaim frees it once the object is removed (see {ref}`Reclaim of removed objects <ssd-offload-reclaim>`). With reclaim off (`MOONCAKE_OFFLOAD_RECLAIM_INTERVAL_SECONDS=0`), while the store re-registers its objects with the master, or with another backend, a later copy of that key is instead skipped by the store as a duplicate and reported as failed, so the key stays in DRAM (and is retried) until the store's disk eviction removes the old copy. This is the same as for any registration the master refuses.
 
 ---
 
@@ -147,10 +233,16 @@ Start with `--enable_offload=true` for eager SSD persistence. Add `--offload_on_
 | `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` | `10` | Interval for offload heartbeat to master (seconds) |
 | `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS` | `1` | Interval in seconds for reclaiming expired offload buffers |
 | `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS` | `5000` | Lease time for buffers returned by `batch_get_offload_object` before GC reclaims them |
-| `MOONCAKE_OFFLOAD_USE_URING` | `false` | Enable io_uring for async file I/O |
+| `MOONCAKE_OFFLOAD_USE_URING` | `false` | Enable io_uring for async file I/O. If the process cannot create an io_uring (for example, a container seccomp profile blocks `io_uring_setup`), FileStorage logs an error and uses POSIX file I/O |
 | `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION` | `true` | Enable proactive local-disk eviction from the FileStorage heartbeat |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_HIGH_WATERMARK_RATIO` | `0.90` | Trigger proactive disk eviction when backend usage exceeds this ratio of its quota |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO` | `0.80` | Target backend usage ratio for proactive disk eviction |
+
+The io_uring capability probe runs when each `FileStorage` is constructed; a
+failed probe is not cached across instances. Falling back to POSIX also allows
+pinned SSD restore to initialize when its arena is configured and local memcpy
+is available. Direct callers of `CreateStorageBackend()` must select a supported
+I/O mode themselves; the automatic fallback is provided by `FileStorage`.
 
 The `MOONCAKE_OFFLOAD_*` watermark names are preferred. Short aliases `MOONCAKE_DISK_EVICTION_HIGH_WATERMARK_RATIO` and `MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO` are also accepted. The high watermark must be greater than the low watermark.
 
@@ -163,6 +255,25 @@ The staging buffer is registered with the NIC so that remote readers can fetch S
 - With the mmap arena enabled (`MC_MMAP_ARENA_POOL_SIZE`), the staging buffer is taken from the arena's HugeTLB pool when it fits, and is then released only when the process exits; otherwise it is mapped directly.
 - If the pages are not available, client setup fails with an error naming the page size and count; the staging buffer does not fall back to base pages.
 - Without `MC_STORE_USE_HUGEPAGE`, or with a protocol that allocates the staging buffer itself (`ascend`, `ubshmem`, `sunrise_link`), the switch is ignored with a warning. `MC_STORE_USE_HUGEPAGE` alone does not change the staging buffer.
+
+### Read chunking
+
+These settings apply on the reading client (the process that calls `batch_get_into`, `batch_get_into_multi_buffers` or `batch_get_buffer`), not on the owner. They are read when the client is created. Chunking is off by default.
+
+| Environment Variable | Default | Description |
+|---|---|---|
+| `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES` | `0` (off) | Maximum bytes per owner RPC when a batch read gets LOCAL_DISK objects from one owner. `0` sends all of an owner's objects in one RPC |
+| `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY` | `4` | Chunks of one owner's read in flight at once, from `1` to `64`; a number outside that range is clamped with a warning. Used only when `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES` is set |
+
+The owner stages each SSD read in its staging buffer (`MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES`) until the reader has pulled the data. If all of a batch's objects on one owner go in one RPC and add up to more than the free part of that buffer, the RPC fails with `BUFFER_OVERFLOW` for all of them. With chunking, each chunk is its own RPC, transfer and release, so one batch read holds at most about `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY` x `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES` of an owner's buffer (an object larger than the cap is read as a chunk of its own). A batch whose objects on an owner fit in one chunk is still read with one RPC.
+
+Turn chunking on when a batch's objects on one owner can add up to more than that owner's staging buffer. A starting point is `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES=67108864` (64 MiB) with the default concurrency of `4`, which holds at most about 256 MiB of an owner's buffer per batch read. When several readers share an owner, keep the sum of their concurrency x chunk bytes well below the owner's buffer size.
+
+With `MOONCAKE_OFFLOAD_USE_URING=true`, the owner pads each object's staging allocation for O_DIRECT reads: the object is rounded up to 4 KiB, plus 8 KiB. A chunk of many small objects therefore takes more of the staging buffer than its byte count, so leave room for the padding when you choose the chunk size.
+
+The objects of a read are put into chunks in key order, so concurrent readers of the same batch send the same chunks. The owner reads a chunk that several readers request at the same time from SSD once for all of them, as it does for identical unchunked batches.
+
+When a chunk fails with an error about the owner or the read as a whole (for example `RPC_FAIL`, `TRANSFER_FAIL`, `BUFFER_OVERFLOW`, `OBJECT_HAS_LEASE` or `LEASE_EXPIRED`), the owner's chunks that have not started are not sent, and the chunks in flight finish. A chunk that fails because the owner could not find or read its objects (`INVALID_KEY`, `OBJECT_NOT_FOUND`, `BUCKET_NOT_FOUND`, `FILE_NOT_FOUND`, `FILE_OPEN_FAIL` or `FILE_READ_FAIL`) fails only its own objects, and the read goes on. Objects from chunks that were read keep their data. A failed chunk's objects fail with its error, and the unsent objects fail with the error of the failed chunk with the lowest index among those that stopped the read. The master lease of each object is checked right after its chunk is read: an object whose lease has run out fails with `LEASE_EXPIRED`, and no further chunk is sent. Single-key reads (`get_buffer`, `get_into`, ranged reads) and Get Session range reads are not chunked.
 
 ### Bucket backend settings
 
@@ -237,6 +348,37 @@ size of written buckets count only keys and values, so it suits large values.
 Offloaded data is not left in the page cache. Where the filesystem refuses
 `O_DIRECT`, the same aligned writes go through the page cache. Buckets written
 this way remain readable with the option off.
+
+(ssd-offload-ordered-buckets)=
+
+### Ordered bucket packing
+
+A client packs the objects of one heartbeat into buckets in the order the
+master hands them over. By default that is the hash order of the master's
+offload queue, so a bucket holds an arbitrary subset of the objects queued for
+the client between two heartbeats. Objects written together, such as the KV
+blocks of one prefix, end up in several buckets. Reading them back then touches
+several bucket files, and with `lru` eviction a read also refreshes the
+unrelated objects that share those buckets.
+
+Start the master with `--offload_ordered_buckets=true` (or
+`offload_ordered_buckets: true` in its config file) to keep the order. The
+clients need no setting:
+
+- The master hands each client its offload tasks in the order they were
+  queued: at `PutEnd`, or by eviction with `--offload_on_evict=true`. A task
+  removed before the heartbeat is skipped; one queued again takes its new
+  place.
+- The client packs buckets in that order. With
+  `MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS=0` (the default), the partial last
+  bucket of one heartbeat opens the first bucket of the next, so objects
+  queued on either side of a heartbeat still share a bucket.
+
+Only which objects share a bucket follows the order; the layout of the objects
+inside a bucket file is unchanged. The master logs a line at startup when the
+flag is on. The on-disk format does not change, and buckets written either way
+stay readable. A real client's in-process master (`enable_embedded_master`)
+cannot turn ordered delivery on, so its clients keep hash order.
 
 (ssd-offload-multiple-disks)=
 

@@ -29,6 +29,7 @@ except ModuleNotFoundError as exc:
 _logger = logging.getLogger("mooncake.store.rs.store")
 BufferPool = _native.BufferPool
 RegisteredBufferPool = BufferPool
+NOF_ENABLED = getattr(_native, "NOF_ENABLED", False)
 
 _CONFIG_UNSET = object()
 _CACHE_STATUS = "status"
@@ -282,7 +283,9 @@ class MooncakeDistributedStore:
         self._default_object_set: str | None = None
 
     def __getattr__(self, name: str):
-        if name.startswith("_"):
+        if name.startswith("_") or not callable(
+            getattr(_native.MooncakeDistributedStore, name, None)
+        ):
             raise AttributeError(name)
         return lambda *args, **kwargs: self._invoke(name, *args, **kwargs)
 
@@ -1649,6 +1652,7 @@ READ_MODE_SHARD = _native.READ_MODE_SHARD()
 READ_MODE_FULL = _native.READ_MODE_FULL()
 
 __all__ = [
+    "NOF_ENABLED",
     "MooncakeDistributedStore",
     "MooncakeHostMemAllocator",
     "BufferPool",

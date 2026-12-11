@@ -26,7 +26,7 @@ CST = timezone(timedelta(hours=8))
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 IGNORED_NEED_KEYS = frozenset({"e2e-gate", "prepare"})
 
-JOB_LABELS = (
+ALL_JOB_LABELS = (
     ("build-wheel-cu13", "Build Wheel (CUDA 13)"),
     ("integration-test", "Integration Test (CUDA / Classic)"),
     ("integration-test-tent", "Integration Test (CUDA / TENT)"),
@@ -35,9 +35,11 @@ JOB_LABELS = (
     ("build-wheel-xpu", "Build Wheel (XPU)"),
     ("xpu-integration-test", "Integration Test (XPU)"),
     ("ascend-test", "Integration Test (Ascend)"),
+    ("hygon-test", "Integration Test (Hygon HCU)"),
 )
-OPTIONAL_JOB_LABELS = (("hygon-test", "Integration Test (Hygon HCU)"),)
-ALL_JOB_LABELS = JOB_LABELS + OPTIONAL_JOB_LABELS
+OPTIONAL_JOB_KEYS = frozenset(
+    {"build-wheel-rocm", "rocm-integration-test", "hygon-test"}
+)
 FAILURE_STATES = frozenset(
     {"failure", "timed_out", "startup_failure", "action_required"}
 )
@@ -169,13 +171,14 @@ def build_needs_from_run_jobs(
             if (name := str(job.get("name") or "")) == exact or name.startswith(nested)
         ]
 
-    needs: dict[str, dict] = {
-        key: {"result": _aggregate_job_states(states_for(key))} for key, _ in JOB_LABELS
-    }
-    for key, _ in OPTIONAL_JOB_LABELS:
+    needs: dict[str, dict] = {}
+    for key, _ in ALL_JOB_LABELS:
         states = states_for(key)
-        if states and not all(state == "skipped" for state in states):
-            needs[key] = {"result": _aggregate_job_states(states)}
+        if key in OPTIONAL_JOB_KEYS and (
+            not states or all(state == "skipped" for state in states)
+        ):
+            continue
+        needs[key] = {"result": _aggregate_job_states(states)}
     needs["e2e-gate"] = {"result": gate_result}
     return needs
 

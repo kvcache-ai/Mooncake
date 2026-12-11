@@ -33,6 +33,7 @@
 #include "master_admin_service.h"
 #include "rpc_worker_pool.h"
 #include "rpc_service.h"
+#include "sibling_rpc_services.h"
 #include "shutdown_request.h"
 #include "types.h"
 #include "common/network.h"
@@ -327,6 +328,25 @@ DEFINE_validator(offload_cap_ratio, [](const char* flagname, double value) {
     }
     return true;
 });
+DEFINE_bool(offload_on_evict_async, false,
+            "Asynchronous offload-on-evict (needs --offload_on_evict=true and "
+            "no OpLog): queued offloads count toward each eviction round, "
+            "each store has at most offloading_queue_limit x "
+            "offload_cap_ratio copies in flight, and memory is freed as its "
+            "copy lands");
+DEFINE_uint64(offload_on_evict_stall_ms, 30000,
+              "Async offload-on-evict: a store with copies in flight that has "
+              "reported none of them (landed or failed) for this long is "
+              "stalled: it gets no new copies and its copies count as used "
+              "memory. Keep it at least 3x the stores' heartbeat interval");
+DEFINE_uint64(offload_on_evict_backoff_ms, 200,
+              "Async offload-on-evict: how long an eviction round that queued "
+              "and freed nothing holds back the next one, unless a copy ends "
+              "sooner");
+DEFINE_bool(offload_ordered_buckets, false,
+            "Hand each client its offload tasks in enqueue order instead of "
+            "hash order; clients pack buckets in the order they get them, so "
+            "objects queued together share a bucket");
 DEFINE_bool(promotion_on_hit, false,
             "Promote LOCAL_DISK-only keys to MEMORY on read access (mirror of "
             "offload_on_evict)");
@@ -686,6 +706,18 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetDouble("offload_cap_ratio",
                              &master_config.offload_cap_ratio,
                              FLAGS_offload_cap_ratio);
+    default_config.GetBool("offload_on_evict_async",
+                           &master_config.offload_on_evict_async,
+                           FLAGS_offload_on_evict_async);
+    default_config.GetUInt64("offload_on_evict_stall_ms",
+                             &master_config.offload_on_evict_stall_ms,
+                             FLAGS_offload_on_evict_stall_ms);
+    default_config.GetUInt64("offload_on_evict_backoff_ms",
+                             &master_config.offload_on_evict_backoff_ms,
+                             FLAGS_offload_on_evict_backoff_ms);
+    default_config.GetBool("offload_ordered_buckets",
+                           &master_config.offload_ordered_buckets,
+                           FLAGS_offload_ordered_buckets);
     default_config.GetBool("promotion_on_hit", &master_config.promotion_on_hit,
                            FLAGS_promotion_on_hit);
     default_config.GetUInt32("promotion_admission_threshold",
@@ -1078,6 +1110,28 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.offload_cap_ratio = FLAGS_offload_cap_ratio;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_async", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_async = FLAGS_offload_on_evict_async;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_stall_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_stall_ms =
+            FLAGS_offload_on_evict_stall_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_backoff_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_backoff_ms =
+            FLAGS_offload_on_evict_backoff_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_ordered_buckets", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_ordered_buckets = FLAGS_offload_ordered_buckets;
     }
     if ((google::GetCommandLineFlagInfo("promotion_on_hit", &info) &&
          !info.is_default) ||
@@ -1814,6 +1868,12 @@ int main(int argc, char* argv[]) {
         << ", offload_force_evict=" << master_config.offload_force_evict
         << ", offloading_queue_limit=" << master_config.offloading_queue_limit
         << ", offload_cap_ratio=" << master_config.offload_cap_ratio
+        << ", offload_on_evict_async=" << master_config.offload_on_evict_async
+        << ", offload_on_evict_stall_ms="
+        << master_config.offload_on_evict_stall_ms
+        << ", offload_on_evict_backoff_ms="
+        << master_config.offload_on_evict_backoff_ms
+        << ", offload_ordered_buckets=" << master_config.offload_ordered_buckets
         << ", ha_backend_type=" << master_config.ha_backend_type
         << ", ha_backend_connstring=" << ha_backend_connstring_for_log
         << ", ha_leader_lease_ttl_sec=" << master_config.ha_leader_lease_ttl_sec
@@ -1955,12 +2015,19 @@ int main(int argc, char* argv[]) {
         wrapped_master_service->MarkReadyForServing();
         wrapped_master_service->ActivateServing();
 
-        // Declared after the service so that it drains before the service
-        // is destroyed.
+        // Sibling services hold ephemeral runtime-only state with zero
+        // MasterService dependency; declared before worker_pool so queued
+        // handlers drain before either service is destroyed.
+        mooncake::SiblingRpcServices sibling_services;
+
+        // Declared after the services so that it drains before they are
+        // destroyed.
         mooncake::RpcWorkerPool worker_pool(
             master_config.handler_worker_thread_num);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
                                      &worker_pool);
+        mooncake::RegisterSiblingRpcServices(server, sibling_services,
+                                             &worker_pool);
 
         static std::atomic<bool> shutdown_requested{false};
         auto signal_handler = [](int /* signum */) {

@@ -2141,21 +2141,33 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
         SharedMutexLocker lock(&mutex_, shared_lock);
         for (const auto& [key, span] : spans) {
             const Slice& dest_slice = span.slice;
-            // Lookup key -> metadata
-            auto object_it = object_bucket_map_.find(key);
-            if (object_it == nullptr) {
+            // Lookup key -> metadata and bucket. A key whose eviction the
+            // master has not answered yet is still served: until it answers,
+            // the master may direct readers to this replica.
+            const StorageObjectMetadata* object_meta =
+                object_bucket_map_.find(key);
+            const std::shared_ptr<BucketMetadata>* bucket_ptr = nullptr;
+            if (object_meta != nullptr) {
+                if (auto it = buckets_.find(object_meta->bucket_id);
+                    it != buckets_.end()) {
+                    bucket_ptr = &it->second;
+                }
+            } else if (auto it = evicting_objects_.find(key);
+                       it != evicting_objects_.end()) {
+                object_meta = &it->second.metadata;
+                bucket_ptr = &it->second.bucket;
+            }
+            if (object_meta == nullptr) {
                 LOG(ERROR) << "Key not found: " << key;
                 return tl::make_unexpected(ErrorCode::INVALID_KEY);
             }
-            const auto& metadata = *object_it;
-
-            // Lookup bucket -> BucketMetadata
-            auto bucket_it = buckets_.find(metadata.bucket_id);
-            if (bucket_it == buckets_.end()) {
+            const auto& metadata = *object_meta;
+            if (bucket_ptr == nullptr) {
                 LOG(ERROR) << "Bucket not found for key: " << key
                            << ", bucket_id=" << metadata.bucket_id;
                 return tl::make_unexpected(ErrorCode::BUCKET_NOT_FOUND);
             }
+            const std::shared_ptr<BucketMetadata>& bucket = *bucket_ptr;
 
             if (span.offset > static_cast<uint64_t>(
                                   std::numeric_limits<int64_t>::max()) ||
@@ -2189,7 +2201,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             // (one guard per bucket is sufficient - increments refcount once)
             if (bucket_read_plans.find(metadata.bucket_id) ==
                 bucket_read_plans.end()) {
-                bucket_guards.emplace_back(bucket_it->second);
+                bucket_guards.emplace_back(bucket);
 
                 // Update LRU timestamp for this bucket.
                 if (bucket_backend_config_.eviction_policy ==
@@ -2197,8 +2209,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                     auto now = std::chrono::steady_clock::now()
                                    .time_since_epoch()
                                    .count();
-                    bucket_it->second->last_access_ns_.store(
-                        now, std::memory_order_relaxed);
+                    bucket->last_access_ns_.store(now,
+                                                  std::memory_order_relaxed);
                 }
             }
 
@@ -2206,7 +2218,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             bucket_read_plans[metadata.bucket_id].push_back(
                 ReadPlan{key, metadata.bucket_id, metadata.offset,
                          metadata.key_size, metadata.data_size, value_offset,
-                         dest_slice, bucket_it->second->disk_index});
+                         dest_slice, bucket->disk_index});
         }
     }
     // Lock released here - bucket files protected by BucketReadGuards
@@ -2852,6 +2864,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ScanMeta(
     const std::function<
         ErrorCode(const std::vector<std::string>& keys,
                   std::vector<StorageObjectMetadata>& metadatas)>& handler) {
+    int64_t skipped_not_owned = 0;
     while (true) {
         auto has_next_res = HasNext();
         if (!has_next_res) {
@@ -2862,12 +2875,16 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ScanMeta(
         if (!has_next_res.value()) {
             break;
         }
-        auto add_all_object_res = HandleNext(handler);
+        auto add_all_object_res = HandleNext(handler, &skipped_not_owned);
         if (!add_all_object_res) {
             LOG(ERROR) << "Failed to add all object to master: "
                        << add_all_object_res.error();
             return add_all_object_res;
         }
+    }
+    if (skipped_not_owned > 0) {
+        LOG(INFO) << "[ScanMeta] skipped " << skipped_not_owned
+                  << " key(s) listed by a bucket that does not own them";
     }
     return {};
 }
@@ -2876,10 +2893,20 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BucketScan(
     int64_t bucket_id, std::vector<std::string>& keys,
     std::vector<StorageObjectMetadata>& metadatas,
     std::vector<int64_t>& buckets, int64_t limit,
-    std::vector<BucketScanPin>* pins) {
+    std::vector<BucketScanPin>* pins, int64_t* skipped_not_owned) {
     SharedMutexLocker lock(&mutex_, shared_lock);
-    auto bucket_it = buckets_.lower_bound(bucket_id);
-    for (; bucket_it != buckets_.end(); ++bucket_it) {
+    const auto first_it = buckets_.lower_bound(bucket_id);
+    // The limit bounds the keys the visited buckets list, owned or not, so a
+    // run of buckets that own few or none of their keys is still split across
+    // calls. The first bucket is always visited so that the scan advances.
+    int64_t listed_total = 0;
+    for (auto bucket_it = first_it; bucket_it != buckets_.end(); ++bucket_it) {
+        const auto listed =
+            static_cast<int64_t>(bucket_it->second->keys.size());
+        if (bucket_it != first_it && listed_total + listed > limit) {
+            return bucket_it->first;
+        }
+        listed_total += listed;
         std::vector<size_t> mapped;
         for (size_t i = 0; i < bucket_it->second->keys.size(); i++) {
             const auto* object =
@@ -2895,8 +2922,17 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BucketScan(
                        << ", limit=" << limit;
             return tl::make_unexpected(ErrorCode::KEYS_EXCEED_BUCKET_LIMIT);
         }
-        if (static_cast<int64_t>(mapped.size() + keys.size()) > limit) {
-            return bucket_it->first;
+        const auto not_owned = listed - static_cast<int64_t>(mapped.size());
+        if (not_owned > 0) {
+            VLOG(1) << "[ScanMeta] bucket " << bucket_it->first << ": skipped "
+                    << not_owned << " key(s) it does not own";
+            if (skipped_not_owned != nullptr) {
+                *skipped_not_owned += not_owned;
+            }
+        }
+        if (mapped.empty()) {
+            // Nothing to register, so nothing to hold back from eviction.
+            continue;
         }
         buckets.emplace_back(bucket_it->first);
         if (pins != nullptr) {
@@ -2931,9 +2967,10 @@ BucketStorageBackend::GetStoreMetadata() {
 tl::expected<void, ErrorCode> BucketStorageBackend::AllocateOffloadingBuckets(
     const std::unordered_map<std::string, int64_t>& offloading_objects,
     std::vector<std::vector<std::string>>& buckets_keys,
-    std::vector<std::string>* deferred_keys) {
+    std::vector<std::string>* deferred_keys,
+    const std::vector<std::string>* key_order) {
     return GroupOffloadingKeysByBucket(offloading_objects, buckets_keys,
-                                       deferred_keys);
+                                       deferred_keys, key_order);
 }
 
 void BucketStorageBackend::ClearUngroupedOffloadingObjects() {
@@ -2955,7 +2992,8 @@ size_t BucketStorageBackend::UngroupedOffloadingObjectsSize() const {
 tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
     const std::unordered_map<std::string, int64_t>& offloading_objects,
     std::vector<std::vector<std::string>>& buckets_keys,
-    std::vector<std::string>* deferred_keys) {
+    std::vector<std::string>* deferred_keys,
+    const std::vector<std::string>* key_order) {
     MutexLocker offloading_locker(&offloading_mutex_);
     if (offloading_objects.empty()) {
         return {};
@@ -2980,7 +3018,31 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
         return {};
     }
     bool carryover_loaded = false;
-    auto it = offloading_objects.cbegin();
+    // Packing order: key_order (FileStorage passes the order in which the
+    // master delivered the tasks), then the objects it does not list, in the
+    // map's iteration order. Consecutive entries share a bucket. key_order
+    // entries that are not in offloading_objects, and repeated ones, are
+    // skipped.
+    using Entry = std::pair<const std::string, int64_t>;
+    std::vector<const Entry*> entries;
+    entries.reserve(offloading_objects.size());
+    std::unordered_set<const Entry*> listed;
+    if (key_order != nullptr) {
+        listed.reserve(offloading_objects.size());
+        for (const auto& key : *key_order) {
+            auto found = offloading_objects.find(key);
+            if (found != offloading_objects.end() &&
+                listed.insert(&*found).second) {
+                entries.push_back(&*found);
+            }
+        }
+    }
+    if (entries.size() < offloading_objects.size()) {
+        for (const auto& entry : offloading_objects) {
+            if (!listed.contains(&entry)) entries.push_back(&entry);
+        }
+    }
+    auto it = entries.cbegin();
     int64_t residue_count = static_cast<int64_t>(offloading_objects.size() +
                                                  carryover_objects.size());
     int64_t total_count = residue_count;
@@ -2990,7 +3052,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
         return IsExist(key);
     };
 
-    while (it != offloading_objects.cend()) {
+    while (it != entries.cend()) {
         std::vector<std::string> bucket_keys;
         std::unordered_map<std::string, int64_t> bucket_objects;
         int64_t bucket_data_size = 0;
@@ -3009,7 +3071,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
 
         while (static_cast<int64_t>(bucket_keys.size()) <
                bucket_backend_config_.bucket_keys_limit) {
-            if (it == offloading_objects.cend()) {
+            if (it == entries.cend()) {
                 if (bucket_backend_config_.flush_partial_buckets) {
                     // Keep these keys in the current cycle, while FileStorage
                     // still has their tasks and source replicas are pinned.
@@ -3036,41 +3098,42 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
                 return {};
             }
 
-            if (carryover_objects.find(it->first) != carryover_objects.end()) {
+            const auto& [key, size] = **it;
+            if (carryover_objects.find(key) != carryover_objects.end()) {
                 ++it;
                 continue;
             }
 
-            if (it->second > bucket_backend_config_.bucket_size_limit) {
+            if (size > bucket_backend_config_.bucket_size_limit) {
                 VLOG(1) << "Object size exceeds bucket size limit: "
-                        << "key=" << it->first << ", object_size=" << it->second
+                        << "key=" << key << ", object_size=" << size
                         << ", limit="
                         << bucket_backend_config_.bucket_size_limit;
                 ++it;
                 continue;
             }
 
-            auto is_exist_result = is_exist_func(it->first);
+            auto is_exist_result = is_exist_func(key);
             if (!is_exist_result) {
                 LOG(ERROR) << "Failed to check existence in storage backend: "
-                           << "key=" << it->first
+                           << "key=" << key
                            << ", error=" << is_exist_result.error();
             }
             if (is_exist_result && is_exist_result.value()) {
                 VLOG(1) << "Key already exists in storage backend, skipping: "
-                        << "key=" << it->first;
+                        << "key=" << key;
                 ++it;
                 continue;
             }
 
-            if (bucket_data_size + it->second >
+            if (bucket_data_size + size >
                 bucket_backend_config_.bucket_size_limit) {
                 break;
             }
 
-            bucket_data_size += it->second;
-            bucket_keys.push_back(it->first);
-            bucket_objects.emplace(it->first, it->second);
+            bucket_data_size += size;
+            bucket_keys.push_back(key);
+            bucket_objects.emplace(key, size);
             ++it;
 
             if (bucket_data_size == bucket_backend_config_.bucket_size_limit) {
@@ -3587,10 +3650,8 @@ void BucketStorageBackend::RollbackCommittedBucket(
     // rolled back within microseconds — no reader had time to acquire a
     // guard. But guard against the edge case anyway.
     //
-    // Uses the same spin-then-sleep pattern as DeleteBucket (not the
-    // spin-then-yield pattern of FinalizeEviction) because rollback is a
-    // rare error-recovery path where CPU friendliness matters more than
-    // latency.
+    // Uses the same spin-then-sleep pattern as DeleteBucket and
+    // FinalizeEviction.
     {
         constexpr int kMaxSpinIterations = 1000;
         constexpr auto kSleepDuration = std::chrono::microseconds(100);
@@ -3987,14 +4048,19 @@ BucketStorageBackend::PrepareEviction(
         // commit time keeps pointing at its authoritative bucket, so
         // reporting it here would make the master drop a live replica.
         for (const auto& key : evict_meta->keys) {
+            StorageObjectMetadata evicted_object;
             if (object_bucket_map_.erase_if(key, [&](const auto& metadata) {
                     if (metadata.bucket_id != evict_id) return false;
                     const int64_t object_size =
                         metadata.data_size + metadata.key_size;
                     disk.total_size -= object_size;
                     evicted_size += object_size;
+                    evicted_object = metadata;
                     return true;
                 })) {
+                // Still readable until the master has answered.
+                evicting_objects_.insert_or_assign(
+                    key, EvictingObject{std::move(evicted_object), evict_meta});
                 pending_eviction_keys_.insert(key);
                 result.keys.push_back(key);
             }
@@ -4045,6 +4111,9 @@ void BucketStorageBackend::RestorePreparedEvictionLocked(
     if (pending.evicted_size == 0 && pending.buckets.empty()) {
         return;
     }
+    // Back in object_bucket_map_ and buckets_ below. Before the loop, which
+    // moves the buckets out of `pending`.
+    DropEvictingLocked(pending);
     auto& disk = disks_[pending.disk_index];
     CHECK_GE(disk.pending_eviction_size, pending.evicted_size);
     disk.pending_eviction_size -= pending.evicted_size;
@@ -4086,16 +4155,35 @@ void BucketStorageBackend::RestorePreparedEvictionLocked(
 
 void BucketStorageBackend::CommitPreparedEviction(
     const PendingEviction& pending) {
-    if (pending.evicted_size == 0) {
+    if (pending.evicted_size == 0 && pending.buckets.empty()) {
         return;
     }
 
     SharedMutexLocker lock(&mutex_);
+    // The master has dropped these replicas, so no new reader comes for them.
+    // Readers already in flight hold a BucketReadGuard, which FinalizeEviction
+    // waits for before it deletes the files.
+    DropEvictingLocked(pending);
     auto& disk = disks_[pending.disk_index];
     CHECK_GE(disk.pending_eviction_size, pending.evicted_size);
     disk.pending_eviction_size -= pending.evicted_size;
     for (const auto& key : pending.keys) {
         pending_eviction_keys_.erase(key);
+    }
+}
+
+void BucketStorageBackend::DropEvictingLocked(const PendingEviction& pending) {
+    for (const auto& [bucket_id, bucket_meta] : pending.buckets) {
+        if (!bucket_meta) continue;
+        // Only the entries this eviction added: if a key was offloaded again
+        // meanwhile, a later eviction may have replaced its entry.
+        for (const auto& key : bucket_meta->keys) {
+            auto it = evicting_objects_.find(key);
+            if (it != evicting_objects_.end() &&
+                it->second.metadata.bucket_id == bucket_id) {
+                evicting_objects_.erase(it);
+            }
+        }
     }
 }
 
@@ -4127,6 +4215,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
     namespace fs = std::filesystem;
 
     constexpr int kMaxSpinIterations = 1000;
+    constexpr auto kSleepDuration = std::chrono::microseconds(100);
     constexpr auto kMaxWaitTime = std::chrono::seconds(10);
     size_t cleanup_failed_count = 0;
 
@@ -4153,15 +4242,18 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
             }
         }
 
-        // Wait for in-flight reads that started before the bucket was removed
-        // from the metadata maps in PrepareEviction.
+        // Wait for in-flight reads that started before the bucket left the
+        // read path: PrepareEviction took it out of buckets_, and
+        // CommitPreparedEviction dropped its keys from evicting_objects_.
+        // Spin briefly, then sleep, as DeleteBucket does: a reader that got
+        // in just before the commit may still be reading.
         bool timed_out = false;
         int spin_count = 0;
         auto wait_start = std::chrono::steady_clock::now();
         while (bucket_meta->inflight_reads_.load(std::memory_order_acquire) >
                0) {
             if (++spin_count > kMaxSpinIterations) {
-                std::this_thread::yield();
+                std::this_thread::sleep_for(kSleepDuration);
                 spin_count = 0;
                 if (std::chrono::steady_clock::now() - wait_start >
                     kMaxWaitTime) {
@@ -4740,7 +4832,8 @@ void BucketStorageBackend::ClearFileCache() {
 tl::expected<void, ErrorCode> BucketStorageBackend::HandleNext(
     const std::function<
         ErrorCode(const std::vector<std::string>& keys,
-                  std::vector<StorageObjectMetadata>& metadatas)>& handler) {
+                  std::vector<StorageObjectMetadata>& metadatas)>& handler,
+    int64_t* skipped_not_owned) {
     MutexLocker locker(&iterator_mutex_);
     std::vector<std::string> keys;
     std::vector<StorageObjectMetadata> metadatas;
@@ -4751,7 +4844,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::HandleNext(
     std::vector<BucketScanPin> pins;
     auto key_iterator_result =
         BucketScan(next_bucket_, keys, metadatas, buckets,
-                   file_storage_config_.scanmeta_iterator_keys_limit, &pins);
+                   file_storage_config_.scanmeta_iterator_keys_limit, &pins,
+                   skipped_not_owned);
     if (!key_iterator_result) {
         LOG(ERROR) << "Bucket scan failed, error : "
                    << key_iterator_result.error();
