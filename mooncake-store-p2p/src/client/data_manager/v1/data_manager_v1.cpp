@@ -12,6 +12,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#include "client/client_resources.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
 #include "client/tiered_cache/tiered_backend.h"
@@ -27,10 +28,6 @@
 #include <async_simple/coro/SyncAwait.h>
 #include <csignal>
 #include <ylt/coro_io/coro_io.hpp>
-
-#ifdef USE_TENT
-#include "tent/transfer_engine.h"
-#endif
 
 namespace mooncake {
 
@@ -93,16 +90,6 @@ async_simple::Future<tl::expected<void, ErrorCode>> LaunchExpectedLazy(
 constexpr int64_t kTeWaitTimeoutSeconds = 10;
 constexpr int64_t kTeDrainTimeoutSeconds = 10;
 constexpr auto kTeWaitPollInterval = std::chrono::microseconds(100);
-
-bool IsTransferEngineReady(TransferEngine& engine) {
-#ifdef USE_TENT
-    if (engine.isUsingTent()) {
-        const auto tent_engine = engine.getTentEngine();
-        return tent_engine && tent_engine->available();
-    }
-#endif
-    return static_cast<bool>(engine.getMetadata());
-}
 
 struct LocalCopyPlan {
     AllocationHandle source_handle;
@@ -1604,7 +1591,7 @@ DataManagerV1::SubmitTeTransferInternal(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    if (!IsTransferEngineReady(*transfer_engine_)) {
+    if (!ClientResources::IsTransferEngineReady(*transfer_engine_)) {
         LOG(ERROR) << "TransferEngine not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
@@ -1761,7 +1748,7 @@ DataManagerV1::SubmitTransferData(
                    << total_remote_size << " vs " << total_size << ")";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (!IsTransferEngineReady(*transfer_engine_)) {
+    if (!ClientResources::IsTransferEngineReady(*transfer_engine_)) {
         LOG(ERROR) << "SubmitTransferData: TransferEngine not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }

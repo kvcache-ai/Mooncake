@@ -38,6 +38,8 @@ class ClientResources {
     std::shared_ptr<TransferEngine> GetTransferEngine() const {
         return transfer_engine_;
     }
+    static bool IsTransferEngineReady(TransferEngine& engine);
+
     const std::string& GetLocalIp() const { return local_ip_; }
     std::string GetLocalEndpoint() const;
     std::shared_ptr<ClientBufferAllocator> GetBufferAllocator() const {

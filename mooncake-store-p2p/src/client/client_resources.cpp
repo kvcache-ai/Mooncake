@@ -18,6 +18,10 @@
 #include "transfer_engine.h"
 #include "common/utils.h"
 
+#ifdef USE_TENT
+#include "tent/transfer_engine.h"
+#endif
+
 namespace mooncake {
 namespace {
 
@@ -138,6 +142,16 @@ void ClientResources::InitTransferEngine(
     const std::shared_ptr<TransferEngine>& engine) {
     ParseLocalHostname(local_hostname);
     transfer_engine_ = engine;
+}
+
+bool ClientResources::IsTransferEngineReady(TransferEngine& engine) {
+#ifdef USE_TENT
+    if (engine.isUsingTent()) {
+        const auto tent_engine = engine.getTentEngine();
+        return tent_engine && tent_engine->available();
+    }
+#endif
+    return static_cast<bool>(engine.getMetadata());
 }
 
 std::string ClientResources::GetLocalEndpoint() const {

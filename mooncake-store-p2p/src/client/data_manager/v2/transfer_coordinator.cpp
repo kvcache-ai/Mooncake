@@ -11,6 +11,7 @@
 #include <glog/logging.h>
 #include <ylt/coro_io/coro_io.hpp>
 
+#include "client/client_resources.h"
 #include "transport/transport.h"
 
 namespace mooncake::v2 {
@@ -273,9 +274,7 @@ bool TransferCoordinator::IsDrained(Transport::BatchID batch_id,
 
 void TransferCoordinator::CancelBatch(Transport::BatchID batch_id,
                                       size_t num_tasks) {
-    // Submitted batches belong to an initialized engine. As in V1, Classic
-    // TE retains metadata while TENT returns nullptr.
-    const bool uses_tent = transfer_engine_->getMetadata() == nullptr;
+    const bool uses_tent = transfer_engine_->isUsingTent();
     auto next_report = std::chrono::steady_clock::now() + kDrainReportInterval;
     while (!IsDrained(batch_id, num_tasks, uses_tent)) {
         const auto now = std::chrono::steady_clock::now();
@@ -295,7 +294,7 @@ void TransferCoordinator::CancelBatch(Transport::BatchID batch_id,
 
 async_simple::coro::Lazy<void> TransferCoordinator::CancelBatchCoro(
     Transport::BatchID batch_id, size_t num_tasks) {
-    const bool uses_tent = transfer_engine_->getMetadata() == nullptr;
+    const bool uses_tent = transfer_engine_->isUsingTent();
     auto next_report = std::chrono::steady_clock::now() + kDrainReportInterval;
     while (!IsDrained(batch_id, num_tasks, uses_tent)) {
         const auto now = std::chrono::steady_clock::now();
@@ -411,7 +410,7 @@ tl::expected<void, ErrorCode> TransferCoordinator::Transfer(
                    << "local buffer is " << total_size;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (!transfer_engine_->getMetadata()) {
+    if (!ClientResources::IsTransferEngineReady(*transfer_engine_)) {
         LOG(ERROR) << "TransferEngine is not initialized";
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
@@ -459,7 +458,7 @@ TransferCoordinator::TransferAsync(void* local_base, size_t total_size,
                    << "local buffer is " << total_size;
         return MakeReadyFuture(tl::make_unexpected(ErrorCode::INVALID_PARAMS));
     }
-    if (!transfer_engine_->getMetadata()) {
+    if (!ClientResources::IsTransferEngineReady(*transfer_engine_)) {
         LOG(ERROR) << "TransferEngine is not initialized";
         return MakeReadyFuture(tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
     }
