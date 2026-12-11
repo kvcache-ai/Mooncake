@@ -800,7 +800,7 @@ TEST_F(OpLogApplierTest, RejectsPr3OperationWireShapesWithoutMutation) {
     }
 }
 
-TEST_F(OpLogApplierTest, AcceptsUnchangedWeightLeaseWireShape) {
+TEST_F(OpLogApplierTest, RejectsLegacyWeightLeaseWireShapeWithoutMutation) {
     StandbyMetadataStore standby;
     OpLogApplier applier(&standby, cluster_id_);
     const auto current = MakeWeightMetadata(1);
@@ -808,6 +808,7 @@ TEST_F(OpLogApplierTest, AcceptsUnchangedWeightLeaseWireShape) {
         MakeEntry(1, OpType::WEIGHT_METADATA_UPSERT,
                   MakeWeightRevisionMetadataKey(current.identity),
                   SerializeWeightUpsert(current))));
+    const auto before = standby.SnapshotWeightMetadata();
     const WeightRevisionLease lease{.lease_id = 1,
                                     .identity = current.identity,
                                     .holder = "old-reader",
@@ -817,11 +818,11 @@ TEST_F(OpLogApplierTest, AcceptsUnchangedWeightLeaseWireShape) {
         struct_pack::serialize<struct_pack::sp_config::ENABLE_TYPE_INFO>(lease);
     ASSERT_EQ(105u, lease_bytes.size());
     ASSERT_EQ(0xddba1156u, XXH32(lease_bytes.data(), lease_bytes.size(), 0));
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
+    EXPECT_FALSE(applier.ApplyOpLogEntry(
         MakeEntry(2, OpType::WEIGHT_LEASE_UPSERT, MakeWeightLeaseMetadataKey(1),
                   std::string(lease_bytes.begin(), lease_bytes.end()))));
-    EXPECT_EQ(3u, applier.GetExpectedSequenceId());
-    EXPECT_EQ(lease, standby.GetWeightLease(1));
+    EXPECT_EQ(2u, applier.GetExpectedSequenceId());
+    EXPECT_EQ(before, standby.SnapshotWeightMetadata());
 }
 
 TEST_F(OpLogApplierTest, PublishesWeightOperationAtomicallyToSnapshotReaders) {
@@ -1004,8 +1005,14 @@ TEST_F(OpLogApplierTest, AppliesWeightLeaseAndDeleteTombstones) {
     };
     EXPECT_TRUE(applier_->ApplyOpLogEntry(
         MakeEntry(2, OpType::WEIGHT_LEASE_UPSERT, "weight-lease:42",
-                  SerializePayload(lease))));
+                  SerializePayload(WeightLeaseUpsertOp{
+                      .lease = lease,
+                      .last_accessed_at_ms = 500,
+                  }))));
     EXPECT_EQ(lease, mock_metadata_store_->GetWeightLease(lease.lease_id));
+    auto accessed = mock_metadata_store_->GetWeightMetadata(metadata.identity);
+    ASSERT_TRUE(accessed.has_value());
+    EXPECT_EQ(500, accessed->last_accessed_at_ms);
 
     WeightLeaseDeleteOp lease_delete{
         .lease_id = lease.lease_id,

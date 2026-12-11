@@ -616,13 +616,20 @@ WeightStoreManager::PersistAndPublishWeightLeaseMutation(
     OpType type;
     std::string tenant_id;
     std::string payload;
-    if (mutation.kind == WeightMetadataMutationKind::UPSERT &&
-        mutation.next.has_value()) {
+    if (mutation.kind == WeightMetadataMutationKind::UPSERT) {
+        if (!mutation.next.has_value() ||
+            !mutation.last_accessed_at_ms.has_value()) {
+            return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+        }
         type = OpType::WEIGHT_LEASE_UPSERT;
         tenant_id = mutation.next->identity.tenant_id;
-        const auto encoded = struct_pack::serialize(*mutation.next);
+        const auto encoded = struct_pack::serialize(WeightLeaseUpsertOp{
+            .lease = *mutation.next,
+            .last_accessed_at_ms = *mutation.last_accessed_at_ms,
+        });
         payload.assign(encoded.begin(), encoded.end());
-    } else if (mutation.previous.has_value()) {
+    } else if (mutation.kind == WeightMetadataMutationKind::ERASE &&
+               mutation.previous.has_value()) {
         type = OpType::WEIGHT_LEASE_DELETE;
         tenant_id = mutation.previous->identity.tenant_id;
         WeightLeaseDeleteOp deletion{
