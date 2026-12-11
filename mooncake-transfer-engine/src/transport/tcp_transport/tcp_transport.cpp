@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -66,6 +67,8 @@ using LaneObserverHook = void (*)(int, size_t, uint64_t, size_t, bool) noexcept;
 using LaneFailureReasonHook = void (*)(int) noexcept;
 using SessionProgressHook = int (*)(int, bool) noexcept;
 using StartTransferMetadataHook = void (*)() noexcept;
+using LaneIdlePeekFailureInjectionHook = bool (*)(size_t) noexcept;
+using LaneHandoffPostFailureInjectionHook = bool (*)() noexcept;
 
 std::mutex lane_test_hook_mutex;
 LaneConnectHandlerHook lane_connect_handler_hook = nullptr;
@@ -76,6 +79,10 @@ LaneObserverHook lane_observer_hook = nullptr;
 LaneFailureReasonHook lane_failure_reason_hook = nullptr;
 SessionProgressHook session_progress_hook = nullptr;
 StartTransferMetadataHook start_transfer_metadata_hook = nullptr;
+LaneIdlePeekFailureInjectionHook lane_idle_peek_failure_injection_hook =
+    nullptr;
+LaneHandoffPostFailureInjectionHook lane_handoff_post_failure_injection_hook =
+    nullptr;
 std::atomic<size_t> staging_buffer_allocation_count{0};
 std::atomic<size_t> staging_device_query_count{0};
 
@@ -109,6 +116,8 @@ enum LaneTestEvent {
     kLaneAdmissionTimerFired = 15,
     kLaneAdmissionTimerLate = 16,
     kLaneAdmissionHardRejected = 17,
+    kLanePumpRun = 18,
+    kLaneHandoff = 19,
 };
 
 enum SessionProgressTestEvent {
@@ -200,6 +209,24 @@ void invokeStartTransferMetadataHook() noexcept {
     }
     if (hook) hook();
 }
+
+bool invokeLaneIdlePeekFailureInjectionHook(size_t lane_id) noexcept {
+    LaneIdlePeekFailureInjectionHook hook;
+    {
+        std::lock_guard<std::mutex> lock(lane_test_hook_mutex);
+        hook = lane_idle_peek_failure_injection_hook;
+    }
+    return hook && hook(lane_id);
+}
+
+bool invokeLaneHandoffPostFailureInjectionHook() noexcept {
+    LaneHandoffPostFailureInjectionHook hook;
+    {
+        std::lock_guard<std::mutex> lock(lane_test_hook_mutex);
+        hook = lane_handoff_post_failure_injection_hook;
+    }
+    return hook && hook();
+}
 }  // namespace
 
 void tcpTransportSetLaneConnectHandlerHookForTest(
@@ -247,6 +274,18 @@ void tcpTransportSetStartTransferMetadataHookForTest(
     StartTransferMetadataHook hook) noexcept {
     std::lock_guard<std::mutex> lock(lane_test_hook_mutex);
     start_transfer_metadata_hook = hook;
+}
+
+void tcpTransportSetLaneIdlePeekFailureInjectionHookForTest(
+    LaneIdlePeekFailureInjectionHook hook) noexcept {
+    std::lock_guard<std::mutex> lock(lane_test_hook_mutex);
+    lane_idle_peek_failure_injection_hook = hook;
+}
+
+void tcpTransportSetLaneHandoffPostFailureInjectionHookForTest(
+    LaneHandoffPostFailureInjectionHook hook) noexcept {
+    std::lock_guard<std::mutex> lock(lane_test_hook_mutex);
+    lane_handoff_post_failure_injection_hook = hook;
 }
 
 bool tcpTransportLaneTypesAreMoveOnlyForTest() noexcept {

@@ -661,7 +661,8 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 
     // Single terminal path. The invoking Asio operation has already released
     // its buffer before entering its completion handler. The lane posts any
-    // follow-up pump, so a clean socket cannot be reused inline here.
+    // follow-up session or pump, so a clean socket cannot be reused inline
+    // here.
     void finalize(TransferStatusEnum status, bool clean) {
         if (terminal_reported_) return;
         terminal_reported_ = true;

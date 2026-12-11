@@ -429,6 +429,11 @@ class TcpTransport : public Transport {
     void enqueuePooledTransfer(const std::string &logical_peer,
                                const ConnectionKey &key, TcpWorkItem work);
     static uint64_t requestGroupPumpLocked(PeerConnectionGroup &group);
+    // Moves the group's next queued item onto an IDLE lane and marks it BUSY.
+    // Returns the lane's new operation epoch, or 0 if nothing was assigned.
+    static uint64_t assignQueuedWorkLocked(PeerConnectionGroup &group,
+                                           ConnectionLane &lane,
+                                           size_t &promoted);
     static void postGroupPump(const std::shared_ptr<PeerConnectionGroup> &group,
                               uint64_t pump_epoch);
     static bool requestGroupRetirementLocked(PeerConnectionGroup &group);
