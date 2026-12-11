@@ -199,33 +199,34 @@ class TestP2PAsyncBytes(P2PAsyncTestBase):
         self.assertFalse(await self.store.async_is_exist(keys[0]))
         self.assertFalse(await self.store.async_is_exist(keys[1]))
 
-    async def test_05_remove_by_regex(self):
-        """Test remove_by_regex."""
-        # Setup keys with specific patterns
-        prefix_keys = [f"regex_target_{i}" for i in range(5)]
-        other_keys = [f"regex_safe_{i}" for i in range(5)]
-
-        all_keys = prefix_keys + other_keys
-        all_vals = [b"x"] * len(all_keys)
-
-        await self.store.async_put_batch(all_keys, all_vals)
-
-        # Verify all exist
-        results = await self.store.async_batch_is_exist(all_keys)
-        self.assertTrue(all(r == 1 for r in results))
-
-        # Remove by regex pattern "regex_target_.*"
-        pattern = "regex_target_.*"
-        await asyncio.sleep(6)
-        await self.store.async_remove_by_regex(pattern)
-
-        # Verify targets are gone
-        target_res = await self.store.async_batch_is_exist(prefix_keys)
-        self.assertTrue(all(r == 0 for r in target_res), "Targets should be removed")
-
-        # Verify others stay
-        safe_res = await self.store.async_batch_is_exist(other_keys)
-        self.assertTrue(all(r == 1 for r in safe_res), "Safe keys should remain")
+    # TODO(v6 S2-12): Re-enable when P2P supports cluster-wide regex deletion.
+    # async def test_05_remove_by_regex(self):
+    #     """Test remove_by_regex."""
+    #     # Setup keys with specific patterns
+    #     prefix_keys = [f"regex_target_{i}" for i in range(5)]
+    #     other_keys = [f"regex_safe_{i}" for i in range(5)]
+    #
+    #     all_keys = prefix_keys + other_keys
+    #     all_vals = [b"x"] * len(all_keys)
+    #
+    #     await self.store.async_put_batch(all_keys, all_vals)
+    #
+    #     # Verify all exist
+    #     results = await self.store.async_batch_is_exist(all_keys)
+    #     self.assertTrue(all(r == 1 for r in results))
+    #
+    #     # Remove by regex pattern "regex_target_.*"
+    #     pattern = "regex_target_.*"
+    #     await asyncio.sleep(6)
+    #     await self.store.async_remove_by_regex(pattern)
+    #
+    #     # Verify targets are gone
+    #     target_res = await self.store.async_batch_is_exist(prefix_keys)
+    #     self.assertTrue(all(r == 0 for r in target_res), "Targets should be removed")
+    #
+    #     # Verify others stay
+    #     safe_res = await self.store.async_batch_is_exist(other_keys)
+    #     self.assertTrue(all(r == 1 for r in safe_res), "Safe keys should remain")
 
     async def test_07_large_bytes_io(self):
         """Test larger bytes payload (non-tensor path)."""

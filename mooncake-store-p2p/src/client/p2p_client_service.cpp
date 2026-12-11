@@ -3045,6 +3045,9 @@ tl::expected<void, ErrorCode> P2PClientService::Remove(const ObjectKey& key,
 
 tl::expected<long, ErrorCode> P2PClientService::RemoveByRegex(
     const ObjectKey& str, bool force) {
+    // TODO(v6 S2-12): Implement regex deletion through replica owners.
+    // Define distinct-key counts, partial failures, and force semantics,
+    // then re-enable the P2P async regression test (UPG-T0057).
     auto guard = AcquireInflightGuard();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
