@@ -7,6 +7,7 @@
 
 #include "device_comm/device_collective/device_collective_kernel.cuh"
 #include "device_comm/device_collective/protocols/simple/simple_primitives.cuh"
+#include "device_comm/device_primitives/value_primitives.cuh"
 
 namespace mooncake {
 namespace {
@@ -68,6 +69,14 @@ runTreeChannel(const AllReduceRequest& request, TreeDeviceState* state,
     }
 
     auto* parent = connections[static_cast<uint32_t>(TreeReceiveRole::Parent)];
+    int32_t last_child = -1;
+    for (uint32_t child = 0; child < kTreeChildCount; ++child) {
+        if (connections[child]) last_child = static_cast<int32_t>(child);
+    }
+    T avg_factor{};
+    if constexpr (Op == ReduceOp::Avg && !std::is_integral_v<T>) {
+        avg_factor = reciprocal<T>(view.participant_count);
+    }
     const auto chunk_count = partition.chunkCount(chunk_elements);
     // Complete the upward stream before starting the downward stream. With
     // bounded two-slot connections this avoids a cross-phase wait cycle.
@@ -75,14 +84,50 @@ runTreeChannel(const AllReduceRequest& request, TreeDeviceState* state,
         const auto chunk = partition.chunk(chunk_index, chunk_elements);
         const T* partial = input + chunk.offset;
         auto* destination = output + chunk.offset;
+        bool has_accumulated = false;
         for (uint32_t child = 0; child < kTreeChildCount; ++child) {
             if (!connections[child]) continue;
-            PG_COLL_TRY(connections[child]->template recvReduceCopy<Op>(
-                {partial, destination, chunk.count}, block));
+            const CollectiveChunk<T> step_chunk{partial, destination,
+                                                chunk.count};
+            if constexpr (Op == ReduceOp::Avg && !std::is_integral_v<T>) {
+                // Scale local input once on its first use; received child
+                // partials are already scaled.
+                if (!has_accumulated) {
+                    PG_COLL_TRY(connections[child]->recvTransformCopy(
+                        step_chunk, block, MulAdd<T>{avg_factor}));
+                } else {
+                    PG_COLL_TRY(connections[child]->recvTransformCopy(
+                        step_chunk, block, Reduce<T, ReduceOp::Sum>{}));
+                }
+            } else if constexpr (Op == ReduceOp::Avg) {
+                if (!parent && static_cast<int32_t>(child) == last_child) {
+                    PG_COLL_TRY(connections[child]->recvTransformCopy(
+                        step_chunk, block, SumDiv<T>{view.participant_count}));
+                } else {
+                    PG_COLL_TRY(connections[child]->recvTransformCopy(
+                        step_chunk, block, Reduce<T, ReduceOp::Sum>{}));
+                }
+            } else {
+                PG_COLL_TRY(connections[child]->recvTransformCopy(
+                    step_chunk, block, Reduce<T, Op>{}));
+            }
             partial = destination;
+            has_accumulated = true;
         }
         if (parent) {
-            PG_COLL_TRY(parent->send({partial, nullptr, chunk.count}, block));
+            if constexpr (Op == ReduceOp::Avg && !std::is_integral_v<T>) {
+                if (!has_accumulated) {
+                    PG_COLL_TRY(
+                        parent->transformSend({partial, nullptr, chunk.count},
+                                              block, Mul<T>{avg_factor}));
+                } else {
+                    PG_COLL_TRY(
+                        parent->send({partial, nullptr, chunk.count}, block));
+                }
+            } else {
+                PG_COLL_TRY(
+                    parent->send({partial, nullptr, chunk.count}, block));
+            }
         } else if (partial != destination) {
             copyValuesTo(partial, chunk.count, block, destination);
         }
@@ -128,59 +173,12 @@ PGResult<void> launchKernel(const AllReduceRequest& request,
     return {};
 }
 
-template <typename T>
-PGResult<void> launchForType(const AllReduceRequest& request,
-                             TreeDeviceState* state, cudaStream_t stream) {
-    switch (request.op) {
-        case ReduceOp::Sum:
-            return launchKernel<T, ReduceOp::Sum>(request, state, stream);
-        case ReduceOp::Product:
-            return launchKernel<T, ReduceOp::Product>(request, state, stream);
-        case ReduceOp::Min:
-            return launchKernel<T, ReduceOp::Min>(request, state, stream);
-        case ReduceOp::Max:
-            return launchKernel<T, ReduceOp::Max>(request, state, stream);
-        default:
-            return makePGError(
-                PGErrorCode::NotSupported,
-                "Tree AllReduce reduction operation is not supported");
-    }
-}
-
 }  // namespace
 
 PGResult<void> launchTreeAllReduceKernel(const AllReduceRequest& request,
                                          TreeDeviceState* state,
                                          cudaStream_t stream) {
-    if (!isDeviceReductionCombinationSupported(request.datatype, request.op))
-        return makePGError(PGErrorCode::NotSupported,
-                           "Tree AllReduce datatype/reduction combination "
-                           "is not supported");
-    switch (request.datatype) {
-        case DataType::Float16:
-            return launchForType<__half>(request, state, stream);
-        case DataType::Uint8:
-            return launchForType<uint8_t>(request, state, stream);
-        case DataType::Int8:
-            return launchForType<int8_t>(request, state, stream);
-        case DataType::Int16:
-            return launchForType<int16_t>(request, state, stream);
-        case DataType::Int32:
-            return launchForType<int32_t>(request, state, stream);
-        case DataType::Int64:
-            return launchForType<int64_t>(request, state, stream);
-        case DataType::Bfloat16:
-            return launchForType<__nv_bfloat16>(request, state, stream);
-        case DataType::Float32:
-            return launchForType<float>(request, state, stream);
-        case DataType::Float64:
-            return launchForType<double>(request, state, stream);
-        case DataType::Bool:
-            return launchForType<bool>(request, state, stream);
-        default:
-            return makePGError(PGErrorCode::NotSupported,
-                               "Tree AllReduce datatype is not supported");
-    }
+    PG_DISPATCH_REDUCTION(launchKernel, request, state, stream);
 }
 
 }  // namespace mooncake
