@@ -29,6 +29,7 @@
 
 #include "tent/transport/rdma/bw_arbitration.h"
 #include "tent/transport/rdma/endpoint_store.h"
+#include "tent/transport/rdma/peer_address_cache.h"
 #include "tent/transport/rdma/promotion_policy.h"
 #include "tent/transport/rdma/shared_quota.h"
 #include "tent/common/utils/ip.h"
@@ -636,8 +637,11 @@ void Workers::markPosted(WorkerContext& worker, RdmaSlice* slice,
 }
 
 std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
-    std::string rpc_server_addr, target_seg_name, target_dev_name,
-        target_nic_path_name;
+    // The peer strings depend only on the target snapshot and NIC, so build
+    // them once per snapshot instead of on every post round. The endpoint
+    // store is still consulted below on every call.
+    thread_local PeerAddressCache tl_peer_cache;
+    const PeerAddress* peer = nullptr;
     RouteHint hint;
     auto& segment_manager = transport_->metadata_->segmentManager();
     auto target_id = path.remote_segment_id;
@@ -650,17 +654,24 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
                 return Status::NeedsRefreshCache(
                     "Segment type is not Memory" LOC_MARK);
             }
+            peer = tl_peer_cache.find(target_id, device_id, hint.pin);
+            if (peer) return Status::OK();
+            PeerAddress address;
             hint.topo = &std::get<MemorySegmentDesc>(segment->detail).topology;
             if (target_id != LOCAL_SEGMENT_ID) {
-                rpc_server_addr = segment->rpc_server_addr;
+                address.rpc_server_addr = segment->rpc_server_addr;
             }
-            target_seg_name = segment->name;
-            target_nic_path_name = segment->nicPathServerName();
-            target_dev_name = hint.topo->getNicName(device_id);
-            if (target_seg_name.empty() || target_dev_name.empty()) {
+            address.target_seg_name = segment->name;
+            address.target_dev_name = hint.topo->getNicName(device_id);
+            if (address.target_seg_name.empty() ||
+                address.target_dev_name.empty()) {
                 return Status::NeedsRefreshCache(
                     "Empty target segment or device name" LOC_MARK);
             }
+            address.peer_name = MakeNicPath(segment->nicPathServerName(),
+                                            address.target_dev_name);
+            peer = &tl_peer_cache.store(target_id, device_id, hint.pin,
+                                        std::move(address));
             return Status::OK();
         });
 
@@ -668,6 +679,12 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
         LOG(ERROR) << status.ToString();
         return nullptr;
     }
+    // These refer into this thread's cache slot. Only getEndpoint() stores
+    // into the cache and nothing below re-enters it on this thread (connect()
+    // does not reach Workers), so they stay valid until we return.
+    const std::string& rpc_server_addr = peer->rpc_server_addr;
+    const std::string& target_seg_name = peer->target_seg_name;
+    const std::string& target_dev_name = peer->target_dev_name;
 
     auto context = transport_->context_set_[path.local_device_id].get();
     if (context->status() != RdmaContext::DEVICE_ENABLED) {
@@ -676,7 +693,7 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
                          // connection unavailable
     }
     std::shared_ptr<RdmaEndPoint> endpoint;
-    auto peer_name = MakeNicPath(target_nic_path_name, target_dev_name);
+    const std::string& peer_name = peer->peer_name;
     endpoint = context->endpointStore()->getOrInsert(peer_name);
     if (!endpoint) {
         LOG(ERROR) << "Cannot allocate endpoint " << peer_name;
