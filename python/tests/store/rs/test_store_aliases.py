@@ -8,6 +8,72 @@ import types
 import pytest
 
 
+def test_snapshot_backend_keeps_strict_io_and_per_key_groups(store_module):
+    from mooncake.store.rs.weight.backend import StoreBackend, _SnapshotWriteConfig
+    from mooncake.reshard.weight.store import WeightStoreError
+
+    calls = []
+
+    class Raw:
+        def _invoke(self, name, *args, **kwargs):
+            calls.append((name, args, kwargs))
+            if name == "get":
+                raise RuntimeError("transport failed")
+            if name == "is_exist":
+                return True
+            return [0, 0]
+
+        def get(self, key):
+            pytest.fail("snapshot reads must not use the cache soft-failure wrapper")
+
+    backend = StoreBackend(Raw())
+    config = _SnapshotWriteConfig(
+        group_ids=["group-a", "group-b"],
+        with_hard_pin=True,
+        data_type="weight",
+        replica_num=2,
+    )
+    assert backend.batch_put_from(["a", "b"], [10, 20], [3, 4], config) == (0, 0)
+    name, args, kwargs = calls[-1]
+    assert name == "_snapshot_batch_put_from"
+    assert args == ([("a", 10, 3), ("b", 20, 4)],)
+    assert kwargs["group_ids"] == ["group-a", "group-b"]
+    assert kwargs["replica_count"] == 2
+    assert kwargs["data_type"] == "weight"
+    assert backend.is_exist("a") == 1
+    with pytest.raises(WeightStoreError, match="transport failed"):
+        backend.get("a")
+
+
+def test_snapshot_backend_requires_hard_pin(store_module):
+    from mooncake.store.rs.weight.backend import StoreBackend
+    from mooncake.reshard.weight.store import WeightStoreError
+
+    class Raw:
+        def _invoke(self, *args, **kwargs):
+            pytest.fail("unprotected snapshot writes must not reach native I/O")
+
+    with pytest.raises(WeightStoreError, match="hard-pinned"):
+        StoreBackend(Raw()).put("manifest", b"payload", store_module.ReplicateConfig())
+
+
+def test_rs_client_snapshot_entry_uses_rs_executor(store_module, monkeypatch):
+    from mooncake.store.rs.weight import WeightStore
+
+    seen = []
+    expected = object()
+
+    def begin(self, snapshot, adapter):
+        seen.append((self.store._raw, snapshot, adapter))
+        return expected
+
+    monkeypatch.setattr(WeightStore, "begin_weight_snapshot", begin)
+    raw = store_module.MooncakeDistributedStore()
+    snapshot, adapter = object(), object()
+    assert raw.begin_weight_snapshot(snapshot, adapter) is expected
+    assert seen == [(raw, snapshot, adapter)]
+
+
 @pytest.fixture
 def store_module(monkeypatch: pytest.MonkeyPatch):
     import mooncake
@@ -109,6 +175,56 @@ def test_setup_preserves_explicit_thp_disable(store_module, monkeypatch) -> None
 def test_rs_source_module_exports_native_buffer_pool(store_module) -> None:
     assert store_module.BufferPool is not None
     assert store_module.RegisteredBufferPool is store_module.BufferPool
+
+
+def test_removed_parallelism_helpers_are_not_exported(store_module):
+    public = importlib.import_module("mooncake.store")
+    for name in (
+        "ParallelAxis",
+        "TensorParallelism",
+        "ReadTarget",
+        "AXIS_DP",
+        "AXIS_TP",
+        "AXIS_EP",
+        "AXIS_PP",
+        "READ_MODE_AS_STORED",
+        "READ_MODE_SHARD",
+        "READ_MODE_FULL",
+    ):
+        assert not hasattr(public, name), name
+        assert not hasattr(store_module, name), name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "put_tensor_with_parallelism",
+        "upsert_tensor_with_parallelism",
+        "get_tensor_with_parallelism",
+        "get_tensor_with_parallelism_into",
+        "put_tensor_with_parallelism_from",
+        "upsert_tensor_with_parallelism_from",
+        "batch_put_tensor_with_parallelism",
+        "batch_upsert_tensor_with_parallelism",
+        "batch_put_tensor_with_parallelism_from",
+        "batch_upsert_tensor_with_parallelism_from",
+        "batch_get_tensor_with_parallelism",
+        "batch_get_tensor_with_parallelism_into",
+    ],
+)
+def test_removed_parallelism_methods_do_not_dispatch_to_stale_native(
+    store_module, monkeypatch, name
+):
+    def stale_method(*args, **kwargs):
+        pytest.fail("removed parallelism methods must not reach a stale native wheel")
+
+    monkeypatch.setattr(
+        store_module._native.MooncakeDistributedStore, name, stale_method, raising=False
+    )
+    store = store_module.MooncakeDistributedStore()
+    assert not hasattr(store, name)
+    with pytest.raises(AttributeError):
+        getattr(store, name)
 
 
 @pytest.mark.parametrize("use_worker", [False, True])
