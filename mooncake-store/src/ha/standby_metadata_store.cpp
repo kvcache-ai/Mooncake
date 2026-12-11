@@ -382,6 +382,22 @@ StandbyMetadataStore::GetWeightOperation(uint64_t operation_id) const {
                : std::optional<WeightResidencyOperation>(it->second);
 }
 
+bool StandbyMetadataStore::PutWeightLineage(
+    const WeightLineageMetadata& lineage) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    weight_lineages_[lineage.identity] = lineage;
+    return true;
+}
+
+std::optional<WeightLineageMetadata> StandbyMetadataStore::GetWeightLineage(
+    const WeightLineageIdentity& identity) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto lineage = weight_lineages_.find(identity);
+    return lineage == weight_lineages_.end()
+               ? std::nullopt
+               : std::optional<WeightLineageMetadata>(lineage->second);
+}
+
 bool StandbyMetadataStore::RestoreWeightMetadata(
     const WeightMetadataSnapshot& snapshot) {
     if (!ValidateWeightMetadataSnapshot(snapshot)) {
