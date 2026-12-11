@@ -32,6 +32,9 @@ class UbWorkerpool;
 
 enum UB_ENDPOINT_TYPE { URMA_ENDPOINT = 0, OBMM_ENDPOINT = 1 };
 
+// MC_UB_BACKEND=urma|obmm, default urma. Returns false for any other value.
+bool ubEndpointTypeFromEnv(UB_ENDPOINT_TYPE& type);
+
 // ub transport supports integration of endpoints that use UB protocol software.
 // Currently, two types of endpoints are supported: urma and obmm.
 // urma link : https://atomgit.com/openeuler/umdk
@@ -41,6 +44,7 @@ class UbTransport : public Transport {
     friend class UbEndPoint;
     friend class UbWorkerPool;
     friend class UbTransportTestPeer;
+    friend class UbObmmTestPeer;
 
    public:
     using BufferDesc = TransferMetadata::BufferDesc;
@@ -48,7 +52,10 @@ class UbTransport : public Transport {
     using HandShakeDesc = TransferMetadata::HandShakeDesc;
 
    public:
-    UbTransport(UB_ENDPOINT_TYPE endpoint_type = URMA_ENDPOINT);
+    // Runs the backend MC_UB_BACKEND selects; install() fails on an unknown
+    // value.
+    UbTransport();
+    explicit UbTransport(UB_ENDPOINT_TYPE endpoint_type);
 
     ~UbTransport();
 
@@ -56,6 +63,8 @@ class UbTransport : public Transport {
     // which is the only mode supported by UBoE (UB over Ethernet) devices.
     // Selected via the MC_UB_TRANS_MODE=rm environment variable.
     bool rmMode() const { return rm_mode_; }
+
+    const std::string& localServerName() const { return local_server_name_; }
 
     int install(std::string& local_server_name,
                 std::shared_ptr<TransferMetadata> meta,
@@ -102,12 +111,18 @@ class UbTransport : public Transport {
     bool tryBeginTargetRefresh(SegmentID target_id);
 
    public:
+    // A segment published by the other UB backend cannot be reached.
+    bool backendMatches(const SegmentDesc* desc) const;
+
+   private:
+   public:
     int onSetupConnections(const HandShakeDesc& peer_desc,
                            HandShakeDesc& local_desc);
 
-    int sendHandshake(const std::string& peer_server_name,
-                      const HandShakeDesc& local_desc,
-                      HandShakeDesc& peer_desc) {
+    // Virtual so hardware-free tests can deliver handshakes in process.
+    virtual int sendHandshake(const std::string& peer_server_name,
+                              const HandShakeDesc& local_desc,
+                              HandShakeDesc& peer_desc) {
         return metadata_->sendHandshake(peer_server_name, local_desc,
                                         peer_desc);
     }
@@ -118,6 +133,10 @@ class UbTransport : public Transport {
     static void uninit(UbTransport* transport);
 
     static int initializeUbResources(UbTransport* transport);
+
+    // OBMM has no NICs: its one "device" is the exported memory device,
+    // reachable from every memory location.
+    int buildObmmTopology();
 
     static std::shared_ptr<UbContext> buildContext(
         UbTransport* transport, const std::string& device_name,
@@ -136,6 +155,8 @@ class UbTransport : public Transport {
     std::vector<std::shared_ptr<UbContext>> context_list_;
     std::shared_ptr<Topology> local_topology_;
     UB_ENDPOINT_TYPE endpoint_type_;
+    // False when MC_UB_BACKEND named no known backend; install() fails.
+    bool backend_valid_ = true;
     bool rm_mode_ = false;
     bool urma_initialized_ = false;
     // Mooncake#3503: buffers larger than max_seg_size are split into multiple

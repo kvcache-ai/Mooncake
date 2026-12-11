@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <json/json.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cassert>
@@ -25,8 +26,29 @@
 #include "transport/kunpeng_transport/ub_transport.h"
 #include "transport/kunpeng_transport/ub_endpoint.h"
 #include "transport/kunpeng_transport/urma/urma_endpoint.h"
+#include "transport/kunpeng_transport/obmm/obmm_context.h"
 
 namespace mooncake {
+bool ubEndpointTypeFromEnv(UB_ENDPOINT_TYPE& type) {
+    const char* backend = getenv("MC_UB_BACKEND");
+    if (backend == nullptr || *backend == '\0' ||
+        strcmp(backend, "urma") == 0) {
+        type = URMA_ENDPOINT;
+        return true;
+    }
+    if (strcmp(backend, "obmm") == 0) {
+        type = OBMM_ENDPOINT;
+        return true;
+    }
+    LOG(ERROR) << "UbTransport: unknown MC_UB_BACKEND=" << backend
+               << " (expected urma or obmm)";
+    return false;
+}
+
+UbTransport::UbTransport() : UbTransport(URMA_ENDPOINT) {
+    backend_valid_ = ubEndpointTypeFromEnv(endpoint_type_);
+}
+
 UbTransport::UbTransport(UB_ENDPOINT_TYPE endpoint_type)
     : endpoint_type_(endpoint_type) {
     const char* mode = getenv("MC_UB_TRANS_MODE");
@@ -61,6 +83,12 @@ int UbTransport::install(std::string& local_server_name,
     metadata_ = meta;
     local_server_name_ = local_server_name;
     local_topology_ = topo;
+    // ubEndpointTypeFromEnv() has logged the value it rejected.
+    if (!backend_valid_) return ERR_INVALID_ARGUMENT;
+    if (endpoint_type_ == OBMM_ENDPOINT) {
+        int rc = buildObmmTopology();
+        if (rc) return rc;
+    }
     auto ret = initializeUbResources(this);
     if (ret) {
         LOG(ERROR) << "UbTransport: cannot initialize Ub resources";
@@ -549,9 +577,25 @@ Status UbTransport::submitTransferTask(
         globalConfig().max_wr * globalConfig().num_jetty_per_ep;
     size_t pending_slice_count = 0;
 
-    auto fail_unposted_slices = [&]() {
-        for (auto& entry : slices_to_post)
-            for (auto* slice : entry.second) slice->markFailed();
+    // OBMM defers posting until every task is sliced (see below), so on a
+    // submit failure the queue still holds the slices of earlier tasks that
+    // were fully sliced. Post those and fail only the slices of the failing
+    // and later tasks, as URMA's early flushes would have.
+    auto fail_unposted_slices = [&](size_t first_failed_task) {
+        std::unordered_set<const TransferTask*> failing(
+            task_list.begin() + first_failed_task, task_list.end());
+        for (auto& entry : slices_to_post) {
+            std::vector<Slice*> to_post;
+            for (auto* slice : entry.second) {
+                if (endpoint_type_ == OBMM_ENDPOINT &&
+                    !failing.count(slice->task.load())) {
+                    to_post.push_back(slice);
+                } else {
+                    slice->markFailed();
+                }
+            }
+            if (!to_post.empty()) entry.first->submitPostSend(to_post);
+        }
         slices_to_post.clear();
     };
     // A task that cannot be fully submitted, and every task after it, gets a
@@ -560,7 +604,7 @@ Status UbTransport::submitTransferTask(
     // partially flushed task (mirrors RdmaTransport::submitTransferTask).
     // ~TransferTask() reclaims the slice through slice_list.
     auto fail_tasks_from = [&](size_t first_task_index) {
-        fail_unposted_slices();
+        fail_unposted_slices(first_task_index);
         for (size_t i = first_task_index; i < task_list.size(); ++i) {
             auto& task = *task_list[i];
             Slice* slice = getSliceCache().allocate();
@@ -595,6 +639,18 @@ Status UbTransport::submitTransferTask(
                     .first;
         }
         const auto& target_segment_desc = target_desc_it->second;
+        if (!backendMatches(target_segment_desc.get())) {
+            fail_tasks_from(index);
+            LOG(ERROR) << "UbTransport: segment " << target_segment_desc->name
+                       << " uses UB backend '"
+                       << (ObmmContext::isObmmSegment(*target_segment_desc)
+                               ? "obmm"
+                               : "urma")
+                       << "', which this transport does not run";
+            return Status::InvalidArgument(
+                "UbTransport: UB backend mismatch for segment " +
+                target_segment_desc->name);
+        }
         if (request.target_id != last_remote_target_id) {
             last_remote_buffer_id = -1;
             last_remote_target_id = request.target_id;
@@ -729,8 +785,12 @@ Status UbTransport::submitTransferTask(
             task.total_bytes += slice->length;
             __sync_fetch_and_add(&task.slice_count, 1);
             // Count every queued slice: counting only fresh allocations never
-            // reached the watermark once the slice cache was warm.
-            if (++pending_slice_count >= kSubmitWatermark) {
+            // reached the watermark once the slice cache was warm. OBMM
+            // completes slices inside submitPostSend(); posting only after
+            // every task is sliced keeps a task from finishing while later
+            // slices of it are still being created.
+            if (endpoint_type_ != OBMM_ENDPOINT &&
+                ++pending_slice_count >= kSubmitWatermark) {
                 for (auto& entry : slices_to_post)
                     entry.first->submitPostSend(entry.second);
                 slices_to_post.clear();
@@ -751,6 +811,35 @@ Status UbTransport::submitTransferTask(
 // target per cooldown. The value matches the failed-target cooldown in
 // UbWorkerPool::submitPostSend, which still refreshes on its own miss.
 static constexpr auto kTargetRefreshCooldown = std::chrono::milliseconds(100);
+
+// A private topology keeps the engine-wide one, which other transports use,
+// untouched.
+int UbTransport::buildObmmTopology() {
+    const char* device = getenv("MC_UB_OBMM_DEV_PATH");
+    if (device == nullptr || *device == '\0') {
+        LOG(ERROR) << "UbTransport: MC_UB_OBMM_DEV_PATH must name the local "
+                      "exported OBMM device (e.g. /dev/obmm_shmdev1)";
+        return ERR_INVALID_ARGUMENT;
+    }
+    Json::Value entry(Json::arrayValue), preferred(Json::arrayValue);
+    preferred.append(device);
+    entry.append(preferred);
+    entry.append(Json::Value(Json::arrayValue));
+    Json::Value matrix;
+    matrix[kWildcardLocation] = entry;
+    local_topology_ = std::make_shared<Topology>();
+    if (local_topology_->parse(matrix.toStyledString())) {
+        LOG(ERROR) << "UbTransport: cannot build the OBMM topology";
+        return ERR_INVALID_ARGUMENT;
+    }
+    return 0;
+}
+
+bool UbTransport::backendMatches(const SegmentDesc* desc) const {
+    if (!desc) return true;
+    return ObmmContext::isObmmSegment(*desc) ==
+           (endpoint_type_ == OBMM_ENDPOINT);
+}
 
 bool UbTransport::tryBeginTargetRefresh(SegmentID target_id) {
     const auto now = std::chrono::steady_clock::now();
@@ -815,6 +904,25 @@ int UbTransport::allocateLocalSegmentID() {
 
 int UbTransport::onSetupConnections(const HandShakeDesc& peer_desc,
                                     HandShakeDesc& local_desc) {
+    // Peers of the other backend share no connection state with this one;
+    // reject them before looking up a device, with a reason they can log.
+    const bool local_obmm = endpoint_type_ == OBMM_ENDPOINT;
+    const bool peer_obmm = ObmmContext::isObmmHandshake(peer_desc);
+    if (peer_obmm != local_obmm) {
+        local_desc.reply_msg =
+            std::string("UB backend mismatch: ") + peer_desc.local_nic_path +
+            " runs '" + (peer_obmm ? "obmm" : "urma") + "', " +
+            local_server_name_ + " runs '" + (local_obmm ? "obmm" : "urma") +
+            "' (check MC_UB_BACKEND on both)";
+        LOG(ERROR) << "UbTransport: " << local_desc.reply_msg;
+        return ERR_REJECT_HANDSHAKE;
+    }
+    if (endpoint_type_ == OBMM_ENDPOINT) {
+        if (context_list_.empty()) return ERR_DEVICE_NOT_FOUND;
+        return static_cast<ObmmContext*>(context_list_.front().get())
+            ->onHandshake(peer_desc, local_desc);
+    }
+
     auto local_nic_name = getNicNameFromNicPath(peer_desc.peer_nic_path);
     if (local_nic_name.empty()) return ERR_INVALID_ARGUMENT;
 
@@ -909,7 +1017,7 @@ int UbTransport::initializeUbResources(UbTransport* t) {
     }
 
     // If no devices from topology, use mock device
-    if (hca_list.empty()) {
+    if (hca_list.empty() && t->endpoint_type_ == URMA_ENDPOINT) {
         hca_list.push_back("mock_urma_device");
         LOG(INFO) << "Using mock_urma_device for testing";
     }
@@ -918,6 +1026,7 @@ int UbTransport::initializeUbResources(UbTransport* t) {
         auto& config = globalConfig();
         auto max_endpoints = config.max_ep_per_ctx;
         auto context = buildContext(t, device_name, max_endpoints);
+        if (!context) return ERR_DEVICE_NOT_FOUND;
         ret = context->doConstruct(config);
         if (ret) {
             if (t->local_topology_) {
@@ -947,8 +1056,7 @@ int UbTransport::init(UbTransport* transport) {
         }
         transport->urma_initialized_ = true;
     } else if (transport->endpoint_type_ == OBMM_ENDPOINT) {
-        LOG(ERROR) << "ObmmContext not support now.";
-        return -1;
+        // OBMM maps deployment-managed devices; there is no library to init.
     } else {
         LOG(ERROR) << "invalid endpoint type : " << transport->endpoint_type_;
         return -1;
@@ -965,9 +1073,7 @@ void UbTransport::uninit(UbTransport* transport) {
         if (!UrmaContext::uninit()) {
             LOG(ERROR) << "UrmaContext uninit failed";
         }
-    } else if (transport->endpoint_type_ == OBMM_ENDPOINT) {
-        LOG(ERROR) << "ObmmContext not support now.";
-    } else {
+    } else if (transport->endpoint_type_ != OBMM_ENDPOINT) {
         LOG(ERROR) << "invalid endpoint type : " << transport->endpoint_type_;
     }
 }
@@ -983,8 +1089,7 @@ std::shared_ptr<UbContext> UbTransport::buildContext(
         }
         return context;
     } else if (t->endpoint_type_ == OBMM_ENDPOINT) {
-        LOG(ERROR) << "ObmmContext not support now.";
-        return nullptr;
+        return std::make_shared<ObmmContext>(*t, device_name, max_endpoints);
     } else {
         LOG(ERROR) << "invalid endpoint type : " << t->endpoint_type_;
         return nullptr;

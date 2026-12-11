@@ -262,7 +262,10 @@ int UbWorkerPool::submitPostSend(
                 continue;
             }
         }
-        if (!peer_segment_desc) {
+        // A refreshed descriptor may now come from the other UB backend,
+        // whose tseg the URMA importer cannot decode.
+        if (!peer_segment_desc ||
+            !context_.engine().backendMatches(peer_segment_desc.get())) {
             slice->markFailed();
             continue;
         }
@@ -482,6 +485,7 @@ void UbWorkerPool::redispatch(std::vector<Transport::Slice*>& slice_list,
             auto& peer_segment_desc = segment_desc_map[slice->target_id];
             int buffer_id, device_id;
             if (!peer_segment_desc ||
+                !context_.engine().backendMatches(peer_segment_desc.get()) ||
                 UbTransport::selectDevice(
                     peer_segment_desc.get(), slice->ub.dest_addr, slice->length,
                     buffer_id, device_id, slice->ub.retry_cnt)) {
