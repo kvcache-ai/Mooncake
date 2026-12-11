@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
 namespace mooncake {
@@ -16,6 +17,18 @@ struct OffloadConfig {
     bool offload_force_evict = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
+    // Async offload-on-evict (docs/source/deployment/ssd/ssd-offload.md):
+    // needs offload_on_evict and no OpLog.
+    bool offload_on_evict_async = false;
+    // A store that has reported none of its copies in flight for this long
+    // is stalled.
+    uint64_t offload_on_evict_stall_ms = 30000;
+    // How long a round that made no progress holds the next one back.
+    uint64_t offload_on_evict_backoff_ms = 200;
+    // Hand each client its offload tasks in enqueue order instead of hash
+    // order; clients pack buckets in the order they get them, so objects
+    // queued together share a bucket. Only takes effect with enable_offload.
+    bool offload_ordered_buckets = false;
 
     void Validate() const {
         if (std::isnan(offload_cap_ratio) || offload_cap_ratio < 0.0 ||

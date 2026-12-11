@@ -25,6 +25,23 @@ using namespace mooncake::tent;
 
 extern "C" int tent_register_device_plugin(device_plugin_t* out);
 
+TEST(CudaPointerGpuTest, CrossDeviceStreamCreationRestoresCallerDevice) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2)
+        GTEST_SKIP() << "Requires two visible CUDA devices";
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+    CUDAStreamPool pool;
+    CUDAStreamHandle stream;
+
+    const auto status = pool.acquire(stream, 1);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_NE(nullptr, stream.get());
+    int device = -1;
+    ASSERT_EQ(cudaSuccess, cudaGetDevice(&device));
+    EXPECT_EQ(0, device);
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.get()));
+}
+
 TEST(CudaPointerGpuTest, RealAllocationsCopiesAndContextRestoration) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
