@@ -127,6 +127,13 @@ jobs:
         bash scripts/test_installation.sh
       shell: bash
 
+    - name: Run TCP completion notification wheel test
+      run: |
+        source test_env/bin/activate
+        export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}:/usr/local/lib
+        python mooncake-wheel/tests/test_transfer_engine_completion_fd.py -v
+      shell: bash
+
     - name: Test installed Conductor wheel API
       # Recheck the repaired artifact on both consumer distributions, without
       # build-tree imports or loader overrides masking missing dependencies.
