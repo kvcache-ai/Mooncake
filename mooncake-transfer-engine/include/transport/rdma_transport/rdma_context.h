@@ -248,6 +248,13 @@ class RdmaContext {
     // load while evictions/deletions continue). See issue #1845.
     void reclaimEndpoints();
 
+    // Retire endpoints idle for at least idle_timeout_ns with no inflight WRs
+    // so departed peers release their QPs and pinned notification buffers.
+    size_t evictIdleEndpoints(
+        uint64_t idle_timeout_ns,
+        std::vector<std::pair<std::string, RdmaEndPoint *>> *retired_endpoints =
+            nullptr);
+
     // Number of endpoints awaiting reclaim. For tests and operator
     // observability.
     size_t waitingListSize() const;

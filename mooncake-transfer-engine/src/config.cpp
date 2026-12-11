@@ -234,6 +234,24 @@ void loadGlobalConfig(GlobalConfig& config) {
                 << "Ignore value from environment variable MC_MAX_EP_PER_CTX";
     }
 
+    const char* ep_idle_timeout_secs_env =
+        std::getenv("MC_EP_IDLE_TIMEOUT_SECS");
+    if (ep_idle_timeout_secs_env) {
+        // Strict parse (not atoi): a typo keeps the default instead of
+        // silently disabling idle eviction with 0.
+        int val = 0;
+        const char* end =
+            ep_idle_timeout_secs_env + strlen(ep_idle_timeout_secs_env);
+        auto [ptr, ec] = std::from_chars(ep_idle_timeout_secs_env, end, val);
+        if (ec == std::errc() && ptr == end && val >= 0) {
+            config.ep_idle_timeout_secs = val;
+        } else {
+            LOG(WARNING) << "Ignore value from environment variable "
+                            "MC_EP_IDLE_TIMEOUT_SECS: "
+                         << ep_idle_timeout_secs_env;
+        }
+    }
+
     const char* num_qp_per_ep_env = std::getenv("MC_NUM_QP_PER_EP");
     if (num_qp_per_ep_env) {
         int val = atoi(num_qp_per_ep_env);
@@ -1034,6 +1052,7 @@ void dumpGlobalConfig() {
     LOG(INFO) << "max_seg_size = " << config.max_seg_size;
     LOG(INFO) << "max_cqe = " << config.max_cqe;
     LOG(INFO) << "max_ep_per_ctx = " << config.max_ep_per_ctx;
+    LOG(INFO) << "ep_idle_timeout_secs = " << config.ep_idle_timeout_secs;
     LOG(INFO) << "num_qp_per_ep = " << config.num_qp_per_ep;
     LOG(INFO) << "max_sge = " << config.max_sge;
     LOG(INFO) << "max_wr = " << config.max_wr;

@@ -1647,6 +1647,9 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
         Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
         if (!completed) continue;
         assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
+        if (wc[i].status == IBV_WC_SUCCESS && completed->rdma.endpoint) {
+            completed->rdma.endpoint->noteUsed();
+        }
 #ifdef WITH_METRICS
         auto *rail = completed->rdma.endpoint
                          ? completed->rdma.endpoint->railCounters()
@@ -2622,6 +2625,27 @@ void WorkerPool::monitorWorker() {
         // Check short breaker TTLs on every loop, like GID recovery.
         maybeReactivateContext();
         if (current_ts - last_reset_ts > 1000000000ll) {
+            // Retire idle endpoints (e.g. departed peers) before reclaiming so
+            // pre-connected / zero-inflight endpoints are freed promptly.
+            const int idle_timeout_secs = globalConfig().ep_idle_timeout_secs;
+            if (idle_timeout_secs > 0) {
+                const uint64_t idle_timeout_ns =
+                    static_cast<uint64_t>(idle_timeout_secs) * 1000000000ull;
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+                if (adaptive_congestion_control_.enabled()) {
+                    std::vector<std::pair<std::string, RdmaEndPoint *>> retired;
+                    context_.evictIdleEndpoints(idle_timeout_ns, &retired);
+                    for (const auto &[peer_nic_path, ep_ptr] : retired) {
+                        adaptive_congestion_control_.retireEndpoint(
+                            peer_nic_path, ep_ptr);
+                    }
+                } else {
+                    context_.evictIdleEndpoints(idle_timeout_ns);
+                }
+#else
+                context_.evictIdleEndpoints(idle_timeout_ns);
+#endif
+            }
             // Drain endpoint_store_->waiting_list_ even when no new
             // insertions are happening. Without this, reclaim only runs
             // from RdmaContext::endpoint() and the waiting list grows

@@ -58,6 +58,12 @@ struct GlobalConfig {
     uint64_t max_mr_size = 0x10000000000;
     size_t max_cqe = 4096;
     int max_ep_per_ctx = 65536;
+    // Retire an RDMA endpoint unused for this many seconds (with no inflight
+    // WRs), releasing its QPs and pinned notification buffers (32 MiB by
+    // default). max_ep_per_ctx only evicts on new insertions, so without this
+    // endpoints of departed peers are held until process exit. 0 disables.
+    // Override via MC_EP_IDLE_TIMEOUT_SECS.
+    int ep_idle_timeout_secs = 1800;
     size_t num_qp_per_ep = 2;
     size_t max_sge = 4;
     size_t max_wr = 256;
