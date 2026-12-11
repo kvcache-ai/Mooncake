@@ -1764,6 +1764,153 @@ int64_t BucketIdGenerator::CurrentId() {
     return current_id_.load(std::memory_order_relaxed);
 }
 
+class BucketStorageBackend::OpenStreamTracker
+    : public std::enable_shared_from_this<OpenStreamTracker> {
+   public:
+    explicit OpenStreamTracker(size_t disk_count) : disks_(disk_count) {}
+
+    std::shared_ptr<void> AcquireLease(int disk_index, int64_t bucket_id,
+                                       int64_t logical_data_bytes) {
+        if (disk_index < 0) return nullptr;
+        const int64_t clamped_bytes = std::max<int64_t>(0, logical_data_bytes);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (static_cast<size_t>(disk_index) >= disks_.size()) {
+                return nullptr;
+            }
+            auto& entry = disks_[disk_index].entries[bucket_id];
+            ++entry.open_fds;
+            entry.logical_data_bytes =
+                std::max(entry.logical_data_bytes, clamped_bytes);
+            entry.physical_data_bytes =
+                std::max(entry.physical_data_bytes, clamped_bytes);
+        }
+        auto self = shared_from_this();
+        return std::shared_ptr<void>(
+            reinterpret_cast<void*>(1),
+            [self = std::move(self), disk_index, bucket_id](void*) {
+                self->OnFdClosed(disk_index, bucket_id);
+            });
+    }
+
+    void UpdatePhysicalBytes(int disk_index, int64_t bucket_id,
+                             int64_t physical_data_bytes) {
+        if (disk_index < 0) return;
+        const int64_t clamped_bytes = std::max<int64_t>(0, physical_data_bytes);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (static_cast<size_t>(disk_index) >= disks_.size()) return;
+        auto& disk = disks_[disk_index];
+        auto it = disk.entries.find(bucket_id);
+        if (it == disk.entries.end() || it->second.open_fds == 0) return;
+        if (clamped_bytes > it->second.physical_data_bytes) {
+            const int64_t delta =
+                clamped_bytes - it->second.physical_data_bytes;
+            it->second.physical_data_bytes = clamped_bytes;
+            if (it->second.physically_unlinked) {
+                disk.unlinked_open_physical_bytes += delta;
+            }
+        }
+    }
+
+    bool HasOpenStream(int disk_index, int64_t bucket_id) const {
+        if (disk_index < 0) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (static_cast<size_t>(disk_index) >= disks_.size()) return false;
+        const auto& entries = disks_[disk_index].entries;
+        auto it = entries.find(bucket_id);
+        return it != entries.end() && it->second.open_fds > 0;
+    }
+
+    void OnBucketLogicallyRemoved(int disk_index, int64_t bucket_id) {
+        if (disk_index < 0) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (static_cast<size_t>(disk_index) >= disks_.size()) return;
+        auto& disk = disks_[disk_index];
+        auto it = disk.entries.find(bucket_id);
+        if (it == disk.entries.end() || it->second.open_fds == 0 ||
+            it->second.logically_removed) {
+            return;
+        }
+        it->second.logically_removed = true;
+        disk.unlinked_open_logical_bytes += it->second.logical_data_bytes;
+    }
+
+    void OnBucketPhysicallyUnlinked(int disk_index, int64_t bucket_id) {
+        if (disk_index < 0) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (static_cast<size_t>(disk_index) >= disks_.size()) return;
+        auto& disk = disks_[disk_index];
+        auto it = disk.entries.find(bucket_id);
+        if (it == disk.entries.end() || it->second.open_fds == 0 ||
+            it->second.physically_unlinked) {
+            return;
+        }
+        it->second.physically_unlinked = true;
+        disk.unlinked_open_physical_bytes += it->second.physical_data_bytes;
+    }
+
+    int64_t UnlinkedOpenLogicalBytes(int disk_index) const {
+        if (disk_index < 0) return 0;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (static_cast<size_t>(disk_index) >= disks_.size()) return 0;
+        return disks_[disk_index].unlinked_open_logical_bytes;
+    }
+
+    int64_t UnlinkedOpenPhysicalBytes(int disk_index) const {
+        if (disk_index < 0) return 0;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (static_cast<size_t>(disk_index) >= disks_.size()) return 0;
+        return disks_[disk_index].unlinked_open_physical_bytes;
+    }
+
+    void Reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& disk : disks_) {
+            disk.unlinked_open_logical_bytes = 0;
+            disk.unlinked_open_physical_bytes = 0;
+            disk.entries.clear();
+        }
+    }
+
+   private:
+    void OnFdClosed(int disk_index, int64_t bucket_id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (disk_index < 0 ||
+            static_cast<size_t>(disk_index) >= disks_.size()) {
+            return;
+        }
+        auto& disk = disks_[disk_index];
+        auto it = disk.entries.find(bucket_id);
+        if (it == disk.entries.end()) return;
+        if (--it->second.open_fds == 0) {
+            if (it->second.logically_removed) {
+                disk.unlinked_open_logical_bytes -=
+                    it->second.logical_data_bytes;
+            }
+            if (it->second.physically_unlinked) {
+                disk.unlinked_open_physical_bytes -=
+                    it->second.physical_data_bytes;
+            }
+            disk.entries.erase(it);
+        }
+    }
+
+    struct Entry {
+        size_t open_fds = 0;
+        int64_t logical_data_bytes = 0;
+        int64_t physical_data_bytes = 0;
+        bool logically_removed = false;
+        bool physically_unlinked = false;
+    };
+    struct DiskEntries {
+        int64_t unlinked_open_logical_bytes = 0;
+        int64_t unlinked_open_physical_bytes = 0;
+        std::unordered_map<int64_t, Entry> entries;
+    };
+    mutable std::mutex mutex_;
+    std::vector<DiskEntries> disks_;
+};
+
 BucketStorageBackend::BucketStorageBackend(
     const FileStorageConfig& file_storage_config_,
     const BucketBackendConfig& bucket_backend_config_)
@@ -1778,6 +1925,7 @@ BucketStorageBackend::BucketStorageBackend(
         ResolveOffloadDiskPaths(file_storage_config_.storage_filepath);
     const auto& per_disk = bucket_backend_config_.max_total_size_per_disk;
     disks_.resize(disk_paths_.size());
+    stream_tracker_ = std::make_shared<OpenStreamTracker>(disks_.size());
     // Init() rejects a per-disk list of the wrong length; guard the indexing
     // here so construction itself stays safe.
     const bool use_per_disk = per_disk.size() == disks_.size();
@@ -2340,6 +2488,125 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     return {};
 }
 
+tl::expected<BucketStorageBackend::AcquiredReadSources, ErrorCode>
+BucketStorageBackend::AcquireReadSources(
+    const std::vector<ReadSourceRequest>& requests,
+    const std::function<bool(size_t)>& reserve_credits) {
+    AcquiredReadSources result;
+    if (requests.empty()) return result;
+
+    struct PendingBucket {
+        int64_t bucket_id;
+        int disk_index;
+        uint64_t min_file_bytes;
+        std::shared_ptr<BucketReadGuard> guard;
+        std::shared_ptr<void> stream_lease;
+    };
+    std::vector<PendingBucket> pending_buckets;
+    std::unordered_map<int64_t, size_t> bucket_to_source;
+    result.locations.reserve(requests.size());
+    {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        const bool update_lru =
+            bucket_backend_config_.eviction_policy == BucketEvictionPolicy::LRU;
+        const int64_t now_ns =
+            update_lru
+                ? std::chrono::steady_clock::now().time_since_epoch().count()
+                : 0;
+        for (const auto& req : requests) {
+            auto object = object_bucket_map_.find(std::string(req.key));
+            if (!object) return tl::make_unexpected(ErrorCode::INVALID_KEY);
+            const auto& metadata = *object;
+            if (metadata.data_size < 0 || metadata.offset < 0 ||
+                metadata.key_size < 0 ||
+                uint64_t(metadata.data_size) != req.expected_size ||
+                metadata.offset >
+                    std::numeric_limits<int64_t>::max() - metadata.key_size) {
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            const uint64_t value_file_offset =
+                uint64_t(metadata.offset) + uint64_t(metadata.key_size);
+            if (req.expected_size >
+                uint64_t(std::numeric_limits<int64_t>::max()) -
+                    value_file_offset) {
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            const uint64_t end_offset = value_file_offset + req.expected_size;
+            auto [it, inserted] = bucket_to_source.emplace(
+                metadata.bucket_id, pending_buckets.size());
+            if (inserted) {
+                auto bucket = buckets_.find(metadata.bucket_id);
+                if (bucket == buckets_.end()) {
+                    return tl::make_unexpected(ErrorCode::BUCKET_NOT_FOUND);
+                }
+                if (update_lru) {
+                    bucket->second->last_access_ns_.store(
+                        now_ns, std::memory_order_relaxed);
+                }
+                pending_buckets.push_back(
+                    {metadata.bucket_id, bucket->second->disk_index, end_offset,
+                     std::make_shared<BucketReadGuard>(bucket->second),
+                     stream_tracker_->AcquireLease(bucket->second->disk_index,
+                                                   metadata.bucket_id,
+                                                   bucket->second->data_size)});
+            } else {
+                auto& pending = pending_buckets[it->second];
+                pending.min_file_bytes =
+                    std::max(pending.min_file_bytes, end_offset);
+            }
+            result.locations.push_back(
+                {it->second, req.expected_size, value_file_offset});
+        }
+    }
+
+    if (reserve_credits && !reserve_credits(pending_buckets.size())) {
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+
+    result.sources.reserve(pending_buckets.size());
+    for (auto& pending : pending_buckets) {
+        // Hold BucketReadGuard only until OpenPosixReadSource opens and
+        // validates the regular file descriptor. Once the fd is open,
+        // concurrent DeleteBucket / eviction can unlink the path immediately
+        // without affecting pread(fd, ...) or timing out after 10s.
+        auto guard = std::move(pending.guard);
+        auto path = GetBucketDataPath(pending.bucket_id, pending.disk_index);
+        if (!path) return tl::make_unexpected(path.error());
+        auto opened = ssd_offload::OpenPosixReadSource(
+            *path, pending.min_file_bytes, std::move(pending.stream_lease));
+        if (opened.error == ssd_offload::Error::kOk) {
+            const int64_t phys_bytes = static_cast<int64_t>(std::min<uint64_t>(
+                opened.allocated_bytes,
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+            stream_tracker_->UpdatePhysicalBytes(pending.disk_index,
+                                                 pending.bucket_id, phys_bytes);
+        }
+        guard.reset();
+        if (opened.error != ssd_offload::Error::kOk) {
+            if (opened.error == ssd_offload::Error::kIoError &&
+                (opened.sys_errno == EMFILE || opened.sys_errno == ENFILE)) {
+                LOG(WARNING) << "Bucket read source hit file descriptor limit; "
+                                "falling back to non-streaming read: bucket_id="
+                             << pending.bucket_id << ", path=" << *path
+                             << ErrnoSuffix(opened.sys_errno);
+                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            }
+            LOG(ERROR) << "Failed to open bucket read source: bucket_id="
+                       << pending.bucket_id << ", path=" << *path
+                       << ", min_file_bytes=" << pending.min_file_bytes
+                       << ", error=" << static_cast<int>(opened.error)
+                       << ErrnoSuffix(opened.sys_errno);
+            if (opened.error == ssd_offload::Error::kIoError &&
+                opened.sys_errno != 0) {
+                NotifyDiskError(opened.sys_errno, "open");
+            }
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        }
+        result.sources.push_back(std::move(opened.source));
+    }
+    return result;
+}
+
 tl::expected<void, ErrorCode> BucketStorageBackend::GetBucketKeys(
     int64_t bucket_id, std::vector<std::string>& bucket_keys) {
     SharedMutexLocker locker(&mutex_, shared_lock);
@@ -2413,6 +2680,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
             disk.lru_index.clear();
             disk.cached_disk_bytes = -1;
         }
+        stream_tracker_->Reset();
         int64_t max_bucket_id = BucketIdGenerator::INIT_NEW_START_ID;
 
         // Every entry names one disk, so skipping an empty one would silently
@@ -2945,8 +3213,10 @@ tl::expected<OffloadMetadata, ErrorCode>
 BucketStorageBackend::GetStoreMetadata() {
     SharedMutexLocker lock(&mutex_, shared_lock);
     int64_t total_size = 0;
-    for (const auto& disk : disks_) {
-        total_size += disk.total_size;
+    for (size_t i = 0; i < disks_.size(); ++i) {
+        total_size +=
+            disks_[i].total_size +
+            stream_tracker_->UnlinkedOpenLogicalBytes(static_cast<int>(i));
     }
     OffloadMetadata metadata(object_bucket_map_.size(), total_size);
     return metadata;
@@ -3541,9 +3811,12 @@ void BucketStorageBackend::CleanupOrphanedBucket(int64_t bucket_id,
             file_cache_.erase(data_path_res.value());
         }
         if (fs::remove(data_path_res.value(), ec)) {
+            stream_tracker_->OnBucketPhysicallyUnlinked(disk_index, bucket_id);
             LOG(INFO) << "Cleaned up orphaned bucket data file: "
                       << data_path_res.value();
-        } else if (ec && ec != std::errc::no_such_file_or_directory) {
+        } else if (!ec || ec == std::errc::no_such_file_or_directory) {
+            stream_tracker_->OnBucketPhysicallyUnlinked(disk_index, bucket_id);
+        } else {
             LOG(WARNING) << "Failed to cleanup bucket data file: "
                          << data_path_res.value()
                          << ", error: " << ec.message();
@@ -3597,6 +3870,8 @@ void BucketStorageBackend::RollbackCommittedBucket(
 
         // Remove bucket metadata
         disk.total_size -= bucket_meta->meta_size;
+        stream_tracker_->OnBucketLogicallyRemoved(bucket_meta->disk_index,
+                                                  bucket_id);
         disk.fifo_index.erase(bucket_id);
         disk.lru_index.erase(
             {bucket_meta->last_access_ns_.load(std::memory_order_relaxed),
@@ -3775,8 +4050,11 @@ tl::expected<int, ErrorCode> BucketStorageBackend::SelectDiskForWrite(
         // Without eviction nothing is ever reclaimed, so the disk must already
         // have the room. With eviction, PrepareEviction makes room afterwards,
         // so a large enough quota is sufficient.
+        const int64_t unlinked_open =
+            stream_tracker_->UnlinkedOpenLogicalBytes(index);
         if (!eviction_enabled && disk.max_total_size > 0 &&
-            disk.max_total_size - disk.total_size - disk.pending_write_size <
+            disk.max_total_size - disk.total_size - unlinked_open -
+                    disk.pending_write_size <
                 required_size) {
             continue;
         }
@@ -3790,12 +4068,14 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked(int disk_index) const {
     namespace fs = std::filesystem;
     auto& disk = disks_[disk_index];
     const std::string& disk_path = disk_paths_[disk_index];
+    const int64_t unlinked_open_phys =
+        stream_tracker_->UnlinkedOpenPhysicalBytes(disk_index);
     auto now = std::chrono::steady_clock::now();
     if (disk.cached_disk_bytes >= 0 &&
         now - disk.cached_disk_bytes_at <
             std::chrono::milliseconds(
                 bucket_backend_config_.disk_scan_cache_ms)) {
-        return disk.cached_disk_bytes;
+        return disk.cached_disk_bytes + unlinked_open_phys;
     }
     int64_t total = 0;
     std::error_code ec;
@@ -3809,7 +4089,8 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked(int disk_index) const {
         // (next call re-scans once the directory is readable again).
         LOG(WARNING) << "[Bucket] physcap disk scan could not open "
                      << disk_path << ": " << ec.message() << ", failing closed";
-        return bucket_backend_config_.max_physical_bytes;
+        return std::max(bucket_backend_config_.max_physical_bytes,
+                        unlinked_open_phys);
     }
     for (; it != end; it.increment(ec)) {
         if (ec) {
@@ -3819,7 +4100,8 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked(int disk_index) const {
             LOG(WARNING) << "[Bucket] physcap disk scan error under "
                          << disk_path << ": " << ec.message()
                          << ", failing closed";
-            return bucket_backend_config_.max_physical_bytes;
+            return std::max(bucket_backend_config_.max_physical_bytes,
+                            unlinked_open_phys);
         }
         struct stat st;
         // st_blocks counts 512-byte blocks actually allocated on disk — the
@@ -3833,7 +4115,7 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked(int disk_index) const {
     }
     disk.cached_disk_bytes = total;
     disk.cached_disk_bytes_at = now;
-    return total;
+    return total + unlinked_open_phys;
 }
 
 tl::expected<BucketStorageBackend::PendingEviction, ErrorCode>
@@ -3967,12 +4249,16 @@ BucketStorageBackend::PrepareEviction(
     };
 
     const int64_t quota_limit = disk.max_total_size;
+    const int64_t base_unlinked_open_logical =
+        stream_tracker_->UnlinkedOpenLogicalBytes(disk_index);
+    int64_t newly_pinned_open_logical = 0;
 
     while (!buckets_.empty() && evict_count < kMaxEvictionBuckets) {
-        bool quota_exceeded = disk.total_size + disk.pending_eviction_size +
-                                  disk.pending_write_size +
-                                  synthetic_required_size >
-                              quota_limit;
+        bool quota_exceeded =
+            disk.total_size + base_unlinked_open_logical +
+                newly_pinned_open_logical + disk.pending_eviction_size +
+                disk.pending_write_size + synthetic_required_size >
+            quota_limit;
 
         bool disk_still_full =
             initial_disk_full && (accumulated_freed_space < deficit);
@@ -4026,23 +4312,38 @@ BucketStorageBackend::PrepareEviction(
         disk.total_size -= evict_meta->meta_size;
         result.evicted_size += evicted_size;
 
-        accumulated_freed_space +=
-            static_cast<uint64_t>(evict_meta->data_size) +
-            static_cast<uint64_t>(evict_meta->meta_size);
+        // If an active streaming read still holds an open fd on this bucket,
+        // unlinking .bucket will not free its data blocks until the last fd
+        // closes; only .meta is reclaimed immediately.
+        if (stream_tracker_->HasOpenStream(disk_index, evict_id)) {
+            newly_pinned_open_logical +=
+                std::max<int64_t>(0, evict_meta->data_size);
+            accumulated_freed_space += static_cast<uint64_t>(
+                std::max<int64_t>(0, evict_meta->meta_size));
+        } else {
+            accumulated_freed_space +=
+                static_cast<uint64_t>(evict_meta->data_size) +
+                static_cast<uint64_t>(evict_meta->meta_size);
+        }
         result.buckets.emplace_back(evict_id, std::move(evict_meta));
         evict_count++;
     }
 
-    const bool quota_exceeded = disk.total_size + disk.pending_eviction_size +
-                                    disk.pending_write_size +
-                                    synthetic_required_size >
-                                quota_limit;
+    const bool quota_exceeded =
+        disk.total_size + base_unlinked_open_logical +
+            newly_pinned_open_logical + disk.pending_eviction_size +
+            disk.pending_write_size + synthetic_required_size >
+        quota_limit;
     // Physical cap still exceeded after evicting up to kMaxEvictionBuckets:
     // reject the write (FILE_WRITE_FAIL, handled as an offload miss upstream)
     // rather than overrun the disk quota and get OOM-evicted.
     const bool phys_exceeded = phys_over_cap(accumulated_freed_space);
+    const bool stream_pinned_deficit = newly_pinned_open_logical > 0 &&
+                                       initial_disk_full &&
+                                       (accumulated_freed_space < deficit);
     disk.pending_eviction_size += result.evicted_size;
-    if (!result.write_keys.empty() && (quota_exceeded || phys_exceeded)) {
+    if (!result.write_keys.empty() &&
+        (quota_exceeded || phys_exceeded || stream_pinned_deficit)) {
         RestorePreparedEvictionLocked(std::move(result));
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
@@ -4118,6 +4419,11 @@ void BucketStorageBackend::CommitPreparedEviction(
     auto& disk = disks_[pending.disk_index];
     CHECK_GE(disk.pending_eviction_size, pending.evicted_size);
     disk.pending_eviction_size -= pending.evicted_size;
+    for (const auto& [bucket_id, bucket_meta] : pending.buckets) {
+        const int bucket_disk =
+            bucket_meta ? bucket_meta->disk_index : pending.disk_index;
+        stream_tracker_->OnBucketLogicallyRemoved(bucket_disk, bucket_id);
+    }
     for (const auto& key : pending.keys) {
         pending_eviction_keys_.erase(key);
     }
@@ -4224,6 +4530,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
                 LOG(ERROR) << "FinalizeEviction: failed to remove data file: "
                            << data_path.value() << ", error: " << ec.message();
                 bucket_cleanup_failed = true;
+            } else {
+                stream_tracker_->OnBucketPhysicallyUnlinked(bucket_disk,
+                                                            bucket_id);
             }
         }
         if (bucket_cleanup_failed) {
@@ -4279,7 +4588,9 @@ BucketStorageBackend::EvictAboveDiskWatermark(
         int64_t max_total_size = 0;
         {
             SharedMutexLocker lock(&mutex_, shared_lock);
-            total_size = disks_[index].total_size;
+            total_size = disks_[index].total_size +
+                         stream_tracker_->UnlinkedOpenLogicalBytes(
+                             static_cast<int>(index));
             max_total_size = disks_[index].max_total_size;
         }
         if (max_total_size <= 0) {
@@ -4362,6 +4673,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
 
         // Subtract metadata size
         disk.total_size -= bucket_metadata->meta_size;
+        stream_tracker_->OnBucketLogicallyRemoved(bucket_metadata->disk_index,
+                                                  bucket_id);
     }
     // Lock released - new readers can't find this bucket anymore
 
@@ -4405,6 +4718,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
             LOG(WARNING) << "DeleteBucket: failed to remove data file: "
                          << data_path_res.value()
                          << ", error: " << ec.message();
+        } else {
+            stream_tracker_->OnBucketPhysicallyUnlinked(delete_disk, bucket_id);
+            SharedMutexLocker lock(&mutex_);
+            disks_[delete_disk].cached_disk_bytes = -1;
         }
     }
 

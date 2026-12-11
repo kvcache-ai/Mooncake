@@ -1031,7 +1031,8 @@ class RealClient : public PyClient {
     tl::expected<void, ErrorCode> batch_get_into_offload_object_internal(
         const std::string &target_rpc_service_addr,
         std::unordered_map<std::string, std::vector<Slice>> &objects,
-        const OffloadReadRange *read_range = nullptr);
+        const OffloadReadRange *read_range = nullptr,
+        bool allow_local_streaming = true);
 
     // Owner restore for LOCAL_DISK: RPC batch_get_offload_object or
     // BatchGetLocal. Callers copy out of the restored arena (sequential
@@ -1058,6 +1059,10 @@ class RealClient : public PyClient {
 
     int64_t get_offload_rpc_read_count() const {
         return offload_rpc_read_count_.load(std::memory_order_relaxed);
+    }
+
+    int64_t get_local_streaming_read_count() const {
+        return local_streaming_read_count_.load(std::memory_order_relaxed);
     }
 
     /**
@@ -1403,6 +1408,10 @@ class RealClient : public PyClient {
 
     // Counts every LOCAL_DISK read served via peer offload-RPC.
     std::atomic<int64_t> offload_rpc_read_count_{0};
+
+    // Fast-path gate and counter for same-client local streaming SSD restores.
+    std::atomic<bool> local_streaming_enabled_{false};
+    std::atomic<int64_t> local_streaming_read_count_{0};
 
     // Dummy Client manage related members
     void dummy_client_monitor_func();

@@ -154,6 +154,55 @@ When a local SSD fails at runtime, `FileStorage` can fence the client's `LOCAL_D
 
 ---
 
+## Bounded local streaming restore
+
+`MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ=true` enables a CPU restore path for
+objects owned by the same Store client. Each bucket's `BucketReadGuard` is held
+only across metadata lookup and `open()`/`fstat()`, after which the open file
+descriptor backs a bounded set of staging slots that read and copy chunks into
+the caller's destinations (allowing concurrent eviction or `DeleteBucket` to
+unlink `.bucket` files without waiting on long streams). Nearby small-object
+reads in the same bucket (gaps up to `64 KiB`) are coalesced up to `slot_bytes`,
+and staging slots are right-sized to `min(slot_bytes, max_chunk_bytes)`. Whole
+objects and ranges can exceed the staging arena. The default is disabled; when
+disabled, `RealClient` short-circuits the local streaming check via an atomic
+flag. Invalid `MOONCAKE_OFFLOAD_STREAM_*` environment settings
+log an error and disable local streaming rather than failing client setup.
+
+Streaming read tuning knobs (validated when
+`MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ=true` on `BucketStorageBackend`):
+
+- `MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES`: maximum per-slot staging size (default
+  `1 MiB`, valid range `1 B–64 MiB`).
+- `MOONCAKE_OFFLOAD_STREAM_SLOTS`: reusable slot count (default `4`, valid
+  range `1–64`; `slots * normalized_slot_bytes` must fit in the staging arena).
+- `MOONCAKE_OFFLOAD_STREAM_READ_THREADS`: lazily created `pread` worker threads
+  (default `4`, valid range `1–64`, must be `<= max_outstanding`). Local CPU
+  restores copy chunks inline on the calling thread without spawning a separate
+  write thread pool.
+- `MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING`: upper bound on accepted read tasks
+  and unique open bucket descriptors (default `64`, valid range `slots–65536`;
+  keys in the same bucket share one open file descriptor). Full executors apply
+  backpressure.
+- Plan limits: each batch is bounded to at most `65536` chunks and `65536`
+  destination fragments. Shutdown waits for accepted local reads before
+  releasing their staging memory.
+
+Destination pointers, staging-arena overlap, non-empty slice limits, and
+destination overlaps are checked before opening any bucket files. Deduplicated
+bucket sources are then opened within `max_outstanding` before range planning
+and same-bucket coalescing enforce the `65536` chunk and fragment budgets prior
+to writing any destination bytes. Overlapping destinations, destinations
+overlapping the staging arena, and preflight capacity/slot/budget limits
+(`NOT_SUPPORTED` / `NO_AVAILABLE_HANDLE`) fall back to the existing sequential
+restore path; invalid pointers/ranges (`INVALID_PARAMS`), shut-down
+`FileStorage` (`UNAVAILABLE_IN_CURRENT_STATUS`) or draining `RealClient`
+(`INTERNAL_ERROR`), and post-preflight I/O errors (`FILE_READ_FAIL`) fail
+directly. Local streaming reads are tracked in `local_streaming_read_count_`
+separately from `offload_rpc_read_count_`. An I/O failure after copying starts
+reports failure after accepted work has drained and may leave caller buffers
+partially written; publish the destination data only after the read succeeds.
+
 ## Storage Backends
 
 ### BucketStorageBackend (default)

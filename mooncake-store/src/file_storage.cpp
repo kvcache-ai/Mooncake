@@ -33,6 +33,33 @@ namespace mooncake {
 
 namespace {
 
+class CpuStreamingTarget final : public ssd_offload::WriteTarget {
+   public:
+    explicit CpuStreamingTarget(std::vector<Slice> destinations)
+        : destinations_(std::move(destinations)) {}
+    ssd_offload::Error Write(const ssd_offload::ReadChunk& chunk,
+                             ssd_offload::SlotBuffer buffer) noexcept override {
+        for (const auto& fragment : chunk.fragments) {
+            const auto& destination = fragment.destination;
+            if (destination.destination_index >= destinations_.size())
+                return ssd_offload::Error::kInvalidArgument;
+            const auto& slice = destinations_[destination.destination_index];
+            if (destination.offset > slice.size ||
+                destination.length > slice.size - destination.offset ||
+                fragment.buffer_offset > buffer.capacity ||
+                destination.length > buffer.capacity - fragment.buffer_offset)
+                return ssd_offload::Error::kInvalidArgument;
+            std::memcpy(static_cast<std::byte*>(slice.ptr) + destination.offset,
+                        buffer.data + fragment.buffer_offset,
+                        destination.length);
+        }
+        return ssd_offload::Error::kOk;
+    }
+
+   private:
+    const std::vector<Slice> destinations_;
+};
+
 // syncfs for every failure except a data or metadata read: reads leave the
 // log nothing to write (measured: they alone never shut XFS down), and one
 // bad file would otherwise flush the whole filesystem on every failed read.
@@ -210,11 +237,17 @@ FileStorage::FileStorage(const FileStorageConfig& config,
       client_(client),
       ssd_metric_(ssd_metric),
       local_rpc_addr_(local_rpc_addr),
-      pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
-      client_buffer_allocator_(CreateStagingBufferAllocator(
-          config, client ? client->GetProtocol() : "")) {
+      pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()) {
     if (!config_.Validate()) {
         throw std::invalid_argument("Invalid FileStorage configuration");
+    }
+    client_buffer_allocator_ = CreateStagingBufferAllocator(
+        config, client ? client->GetProtocol() : "");
+    if (!client_buffer_allocator_) {
+        LOG(ERROR) << "Failed to allocate FileStorage staging buffer of size "
+                   << config.local_buffer_size;
+        throw std::runtime_error(
+            "Failed to allocate FileStorage staging buffer");
     }
 
 #ifdef USE_URING
@@ -255,6 +288,13 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     }
 
     storage_backend_ = create_storage_backend_result.value();
+    streaming_bucket_ready_ =
+        config_.streaming_read.enabled && client_buffer_allocator_ != nullptr &&
+        config_.local_buffer_size > 0 &&
+        config_.streaming_read.Validate(
+            static_cast<uint64_t>(config_.local_buffer_size)) &&
+        std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_) !=
+            nullptr;
     if (auto distributed_backend =
             std::dynamic_pointer_cast<DistributedStorageBackend>(
                 storage_backend_)) {
@@ -316,9 +356,14 @@ FileStorage::~FileStorage() {
 }
 
 tl::expected<void, ErrorCode> FileStorage::Shutdown() {
-    std::lock_guard lock(shutdown_mutex_);
+    std::lock_guard shutdown_lock(shutdown_mutex_);
     LOG(INFO) << "Shutdown FileStorage...";
     draining_.store(true);
+    {
+        std::unique_lock streaming_lock(streaming_mutex_);
+        streaming_stopped_ = true;
+        streaming_reads_.reset();
+    }
     heartbeat_running_ = false;
     WakeHeartbeat();
     client_buffer_gc_running_ = false;
@@ -808,6 +853,348 @@ FileStorage::BatchGetLocalRanges(const std::vector<std::string>& keys,
     result.pointers = std::move(batch->pointers);
     result.owner = std::move(batch);
     return result;
+}
+
+bool FileStorage::SupportsLocalStreamingRead() const {
+    if (!streaming_bucket_ready_ || !client_buffer_allocator_) return false;
+    std::shared_lock lock(streaming_mutex_);
+    return !streaming_stopped_;
+}
+
+ssd_offload::BoundedExecutor* FileStorage::GetOrCreateStreamingReadsLocked() {
+    std::lock_guard init_lock(streaming_init_mutex_);
+    if (!streaming_reads_) {
+        const auto& stream = config_.streaming_read;
+        auto executor = std::make_unique<ssd_offload::BoundedExecutor>(
+            stream.read_workers, stream.max_outstanding);
+        if (!executor->valid()) {
+            LOG(ERROR) << "Failed to initialize local streaming read pool";
+            return nullptr;
+        }
+        streaming_reads_ = std::move(executor);
+    }
+    return streaming_reads_.get();
+}
+
+void FileStorage::ReapExpiredClientBuffers() {
+    auto gc_now = std::chrono::steady_clock::now();
+    for (auto& shard : client_buffer_shards_) {
+        MutexLocker locker(&shard.mutex);
+        for (auto it = shard.batches.begin(); it != shard.batches.end();) {
+            if (gc_now >= it->second.lease_timeout) {
+                it = shard.batches.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
+tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
+    const std::vector<LocalReadRequest>& requests) {
+    using namespace ssd_offload;
+    if (!streaming_bucket_ready_)
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    std::shared_lock lock(streaming_mutex_);
+    if (streaming_stopped_)
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    if (disk_fenced_.load())
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    const auto start = std::chrono::steady_clock::now();
+    const auto& config = config_.streaming_read;
+    auto* buckets = dynamic_cast<BucketStorageBackend*>(storage_backend_.get());
+    if (!buckets) return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    if (!client_buffer_allocator_)
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    if (config_.local_buffer_size <= 0 ||
+        !config.Validate(static_cast<uint64_t>(config_.local_buffer_size)))
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+
+    const auto arena_begin =
+        reinterpret_cast<uintptr_t>(client_buffer_allocator_->getBase());
+    const auto arena_end = arena_begin + client_buffer_allocator_->size();
+    size_t non_empty_slices = 0;
+    size_t total_slices = 0;
+    bool overlaps_staging_arena = false;
+    // Validate caller pointer/size parameters on every slice first so nullptr
+    // or overflow always surfaces INVALID_PARAMS, while destination buffers
+    // overlapping the staging arena return NOT_SUPPORTED for clean fallback.
+    for (const auto& request : requests) {
+        total_slices += request.destinations.size();
+        for (const auto& slice : request.destinations) {
+            if (slice.size && !slice.ptr)
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            const auto begin = reinterpret_cast<uintptr_t>(slice.ptr);
+            if (slice.size > std::numeric_limits<uintptr_t>::max() - begin)
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            const auto end = begin + slice.size;
+            if (slice.size && begin < arena_end && end > arena_begin) {
+                overlaps_staging_arena = true;
+            }
+            if (slice.size) {
+                ++non_empty_slices;
+            }
+        }
+    }
+    if (overlaps_staging_arena)
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    if (non_empty_slices > config.max_fragments)
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+
+    std::vector<std::vector<DestinationSlice>> request_destinations;
+    request_destinations.reserve(requests.size());
+    std::vector<Slice> all_destinations;
+    all_destinations.reserve(total_slices);
+    std::vector<std::pair<uintptr_t, uintptr_t>> intervals;
+    intervals.reserve(non_empty_slices);
+    // Validate non-overlapping destinations before opening any bucket files.
+    // Overlapping destinations return NOT_SUPPORTED so RealClient can fall back
+    // to the sequential restore path.
+    for (const auto& request : requests) {
+        std::vector<DestinationSlice> dst_slices;
+        dst_slices.reserve(request.destinations.size());
+        for (const auto& slice : request.destinations) {
+            if (slice.size) {
+                const auto begin = reinterpret_cast<uintptr_t>(slice.ptr);
+                intervals.emplace_back(begin, begin + slice.size);
+            }
+            const size_t dst_index = all_destinations.size();
+            all_destinations.push_back(slice);
+            dst_slices.push_back({dst_index, 0, slice.size});
+        }
+        request_destinations.push_back(std::move(dst_slices));
+    }
+    std::sort(intervals.begin(), intervals.end());
+    for (size_t i = 1; i < intervals.size(); ++i) {
+        if (intervals[i].first < intervals[i - 1].second)
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
+    // Reserve open-file credits against deduplicated bucket sources before
+    // opening any descriptors.
+    struct SourceCredits {
+        std::atomic<size_t>& active;
+        size_t count{0};
+        ~SourceCredits() {
+            if (count) active.fetch_sub(count, std::memory_order_relaxed);
+        }
+    } source_credits{active_streaming_sources_};
+
+    std::vector<BucketStorageBackend::ReadSourceRequest> source_requests;
+    source_requests.reserve(requests.size());
+    for (const auto& request : requests) {
+        source_requests.push_back({request.storage_key, request.expected_size});
+    }
+    auto acquired = buckets->AcquireReadSources(
+        source_requests, [&](size_t unique_sources) {
+            size_t active =
+                active_streaming_sources_.load(std::memory_order_relaxed);
+            do {
+                if (active > config.max_outstanding ||
+                    unique_sources > config.max_outstanding - active)
+                    return false;
+            } while (!active_streaming_sources_.compare_exchange_weak(
+                active, active + unique_sources, std::memory_order_relaxed));
+            source_credits.count = unique_sources;
+            return true;
+        });
+    if (!acquired) return tl::make_unexpected(acquired.error());
+
+    std::vector<size_t> chunk_sources;
+    ReadPlan batch_plan;
+    batch_plan.slot_bytes = config.slot_bytes;
+    batch_plan.alignment = 1;
+    size_t fragments = 0;
+    // Preflight the complete batch before writing any destination, merging all
+    // objects into one multi-source plan so small-object batches read in
+    // parallel while sharing deduplicated bucket file descriptors.
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto& loc = acquired->locations[i];
+        bool has_payload = false;
+        for (const auto& slice : request_destinations[i]) {
+            if (slice.length > 0) {
+                has_payload = true;
+                break;
+            }
+        }
+        const size_t remaining_chunks =
+            config.max_chunks - batch_plan.chunks.size();
+        const size_t remaining_fragments = config.max_fragments - fragments;
+        if (has_payload && (remaining_chunks == 0 || remaining_fragments == 0))
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        auto result = BuildReadPlan(
+            {loc.object_bytes, loc.value_file_offset, requests[i].source_offset,
+             std::move(request_destinations[i])},
+            {config.slot_bytes, 1, has_payload ? remaining_chunks : size_t{1},
+             has_payload ? remaining_fragments : size_t{1}});
+        if (result.error == Error::kPlanLimit ||
+            result.plan.chunks.size() > remaining_chunks)
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        if (result.error != Error::kOk ||
+            result.plan.payload_bytes >
+                uint64_t(std::numeric_limits<int64_t>::max()) -
+                    batch_plan.payload_bytes ||
+            result.plan.io_bytes >
+                std::numeric_limits<uint64_t>::max() - batch_plan.io_bytes)
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        for (const auto& chunk : result.plan.chunks) {
+            if (chunk.fragments.size() > config.max_fragments - fragments)
+                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            fragments += chunk.fragments.size();
+        }
+        batch_plan.payload_bytes += result.plan.payload_bytes;
+        batch_plan.io_bytes += result.plan.io_bytes;
+        for (auto& chunk : result.plan.chunks) {
+            batch_plan.chunks.push_back(std::move(chunk));
+            chunk_sources.push_back(loc.source_index);
+        }
+    }
+    auto observe_read_metrics = [&](uint64_t bytes) {
+        if (!ssd_metric_ || requests.empty()) return;
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count();
+        ssd_metric_->ssd_read_ops.inc(requests.size());
+        ssd_metric_->ssd_read_bytes.inc(bytes);
+        ssd_metric_->ssd_read_latency_us.observe(elapsed);
+        ssd_metric_->ssd_read_latency_summary.observe(elapsed);
+        ssd_metric_->ssd_total_ops.inc(requests.size());
+        ssd_metric_->ssd_total_bytes.inc(bytes);
+        ssd_metric_->ssd_total_latency_us.observe(elapsed);
+        ssd_metric_->ssd_total_latency_summary.observe(elapsed);
+    };
+    if (batch_plan.chunks.empty()) {
+        observe_read_metrics(0);
+        return {};
+    }
+    if (CoalesceReadPlan(batch_plan, chunk_sources) != Error::kOk) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (disk_fenced_.load())
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+
+    size_t max_chunk_read_bytes = 0;
+    for (const auto& chunk : batch_plan.chunks) {
+        max_chunk_read_bytes = std::max(max_chunk_read_bytes, chunk.read_bytes);
+    }
+    const size_t effective_slot_bytes =
+        std::min(config.slot_bytes, max_chunk_read_bytes);
+    batch_plan.slot_bytes = effective_slot_bytes;
+
+    const uint64_t payload_bytes = batch_plan.payload_bytes;
+    std::vector<BufferHandle> handles;
+    std::vector<SlotBuffer> buffers;
+    bool gc_triggered = false;
+    const size_t desired_slots =
+        std::min(config.slots, batch_plan.chunks.size());
+    for (size_t i = 0; i < desired_slots; ++i) {
+        auto handle = client_buffer_allocator_->allocate(effective_slot_bytes);
+        if (!handle && !gc_triggered) {
+            gc_triggered = true;
+            ReapExpiredClientBuffers();
+            handle = client_buffer_allocator_->allocate(effective_slot_bytes);
+        }
+        if (!handle) {
+            if (handles.empty())
+                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            // Degrade gracefully to the slots already reserved when concurrent
+            // remote leases occupy part of the shared staging arena.
+            break;
+        }
+        buffers.push_back(
+            {static_cast<std::byte*>(handle->ptr()), effective_slot_bytes});
+        handles.push_back(std::move(*handle));
+    }
+
+    auto target =
+        std::make_shared<CpuStreamingTarget>(std::move(all_destinations));
+    // Declare ownership before the driver so exceptional unwinding drains the
+    // driver while its ReadChunk pointers still refer to a live plan.
+    // Local CPU memcpy runs inline on this scheduler thread without spawning a
+    // separate write thread pool.
+    auto* reads = GetOrCreateStreamingReadsLocked();
+    if (!reads) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    std::unique_ptr<ReadPipeline> pipeline;
+    auto driver = std::make_unique<ThreadedPipelineDriver>(
+        std::move(acquired->sources), std::move(chunk_sources), target, *reads,
+        buffers.size());
+    pipeline =
+        std::make_unique<ReadPipeline>(std::move(batch_plan), buffers, *driver);
+    const auto start_err = pipeline->Start();
+    if (start_err != Error::kOk && !pipeline->inflight()) {
+        LOG(ERROR) << "Local streaming read pipeline failed to start: error="
+                   << static_cast<int>(start_err)
+                   << ", requests=" << requests.size()
+                   << ", slots=" << buffers.size();
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    }
+    bool logged_completion_error = false;
+    while (pipeline->inflight()) {
+        IoCompletion completion;
+        if (!driver->WaitForEvent(completion, std::chrono::seconds(1)))
+            continue;  // A wait timeout never releases an accepted slot.
+        if (completion.result != Error::kOk && !logged_completion_error) {
+            logged_completion_error = true;
+            std::string errno_suffix;
+            if (completion.sys_errno != 0) {
+                char err_buf[128]{};
+                errno_suffix =
+                    ", errno=" + std::to_string(completion.sys_errno);
+#if (_POSIX_C_SOURCE >= 200112L) && !_GNU_SOURCE
+                if (strerror_r(completion.sys_errno, err_buf,
+                               sizeof(err_buf)) == 0) {
+                    errno_suffix += std::string(" (") + err_buf + ")";
+                }
+#else
+                const char* msg =
+                    strerror_r(completion.sys_errno, err_buf, sizeof(err_buf));
+                if (msg != nullptr && *msg != '\0') {
+                    errno_suffix += std::string(" (") + msg + ")";
+                }
+#endif
+            }
+            LOG(ERROR) << "Local streaming read completion failed: stage="
+                       << (completion.stage == SlotStage::kReading ? "read"
+                                                                   : "write")
+                       << ", slot=" << completion.token.slot_index
+                       << ", chunk=" << completion.token.chunk_index
+                       << ", bytes=" << completion.bytes
+                       << ", error=" << static_cast<int>(completion.result)
+                       << errno_suffix;
+        }
+        Error drain_err = Error::kOk;
+        if (completion.stage == SlotStage::kReading) {
+            if (completion.result == Error::kIoError &&
+                completion.sys_errno != 0) {
+                OnDiskError(completion.sys_errno, "read");
+            }
+            drain_err = pipeline->ReadDrained(
+                completion.token, completion.bytes, completion.result);
+        } else {
+            drain_err =
+                pipeline->WriteDrained(completion.token, completion.result);
+        }
+        if (drain_err != Error::kOk) {
+            LOG(ERROR) << "Local streaming read drain failed: stage="
+                       << (completion.stage == SlotStage::kReading ? "read"
+                                                                   : "write")
+                       << ", slot=" << completion.token.slot_index
+                       << ", chunk=" << completion.token.chunk_index
+                       << ", drain_error=" << static_cast<int>(drain_err);
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        }
+    }
+    if (pipeline->state() != PipelineState::kSucceeded) {
+        if (!logged_completion_error) {
+            LOG(ERROR) << "Local streaming read pipeline failed: error="
+                       << static_cast<int>(pipeline->error())
+                       << ", requests=" << requests.size();
+        }
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    }
+    observe_read_metrics(payload_bytes);
+    return {};
 }
 
 bool FileStorage::IsPerBucketSoftOffloadError(ErrorCode error) {
@@ -2336,20 +2723,7 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
         if (!alloc_result && !gc_triggered &&
             &allocator == client_buffer_allocator_.get()) {
             gc_triggered = true;
-            {
-                auto gc_now = std::chrono::steady_clock::now();
-                for (auto& shard : client_buffer_shards_) {
-                    MutexLocker locker(&shard.mutex);
-                    for (auto it = shard.batches.begin();
-                         it != shard.batches.end();) {
-                        if (gc_now >= it->second.lease_timeout) {
-                            it = shard.batches.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
-                }
-            }
+            ReapExpiredClientBuffers();
             alloc_result = allocator.allocate(alloc_size);
         }
         if (!alloc_result) {

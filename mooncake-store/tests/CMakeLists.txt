@@ -82,6 +82,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
     "-Wl,--wrap=_ZN8mooncake6Client21unregisterLocalMemoryEPvb")
 endif()
 add_store_test(batch_read_fanout_test batch_read_fanout_test.cpp)
+add_store_test(real_client_local_streaming_test
+               real_client_local_streaming_test.cpp)
+add_test(
+  NAME real_client_offload_streaming_checksum_test
+  COMMAND
+    real_client_local_streaming_test
+    "--gtest_filter=RealClientPublicOffloadStreamingTest.PublicApiEndToEndOffloadStreamingWithChecksum"
+)
+set_tests_properties(real_client_offload_streaming_checksum_test
+                     PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
 add_store_test(read_singleflight_test read_singleflight_test.cpp)
 add_store_test(real_client_heartbeat_test real_client_heartbeat_test.cpp)
 add_store_test(real_client_heartbeat_progress_test
@@ -517,6 +527,9 @@ add_store_test(file_storage_config_test file_storage_config_test.cpp)
 add_store_test(fileread_worker_pool_test fileread_worker_pool_test.cpp
                fileread_worker_pool_config_test.cpp)
 add_store_test(nof_slice_coalescing_test nof_slice_coalescing_test.cpp)
+add_store_test(ssd_read_pipeline_test ssd_read_pipeline_test.cpp)
+add_store_test(ssd_read_source_test ssd_read_source_test.cpp)
+add_store_test(ssd_pipeline_io_test ssd_pipeline_io_test.cpp)
 if(MOONCAKE_OSS_ADAPTER_ENABLED)
   target_compile_definitions(file_storage_test PRIVATE HAVE_OSS_ADAPTER)
 endif()

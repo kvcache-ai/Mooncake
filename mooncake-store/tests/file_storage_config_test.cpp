@@ -74,6 +74,12 @@ struct FileStorageEnvironment {
         "MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO"};
     ScopedEnvVar use_uring{"MOONCAKE_OFFLOAD_USE_URING"};
     ScopedEnvVar legacy_use_uring{"MOONCAKE_USE_URING"};
+    ScopedEnvVar local_streaming_read{"MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ"};
+    ScopedEnvVar stream_slot_bytes{"MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES"};
+    ScopedEnvVar stream_slots{"MOONCAKE_OFFLOAD_STREAM_SLOTS"};
+    ScopedEnvVar stream_read_threads{"MOONCAKE_OFFLOAD_STREAM_READ_THREADS"};
+    ScopedEnvVar stream_max_outstanding{
+        "MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING"};
 };
 
 void ExpectDefaultFileStorageConfig(const FileStorageConfig& config) {
@@ -93,6 +99,11 @@ void ExpectDefaultFileStorageConfig(const FileStorageConfig& config) {
     EXPECT_TRUE(config.enable_disk_watermark_eviction);
     EXPECT_DOUBLE_EQ(config.disk_eviction_high_watermark_ratio, 0.90);
     EXPECT_DOUBLE_EQ(config.disk_eviction_low_watermark_ratio, 0.80);
+    EXPECT_FALSE(config.streaming_read.enabled);
+    EXPECT_EQ(config.streaming_read.slot_bytes, 1024u * 1024u);
+    EXPECT_EQ(config.streaming_read.slots, 4u);
+    EXPECT_EQ(config.streaming_read.read_workers, 4u);
+    EXPECT_EQ(config.streaming_read.max_outstanding, 64u);
 }
 
 class FileStorageConfigTest : public ::testing::Test {
@@ -399,6 +410,129 @@ TEST_F(FileStorageConfigTest, ValidateFailsOnInvalidLimits) {
     config.disk_eviction_low_watermark_ratio = 0.8;
     config.disk_eviction_high_watermark_ratio = 1.1;
     EXPECT_FALSE(config.Validate());
+}
+
+TEST_F(FileStorageConfigTest, StreamingReadEnvAndValidation) {
+    env.storage_path.Set(data_path.c_str());
+    env.local_buffer_size.Set("16777216");
+    env.local_streaming_read.Set("true");
+    env.stream_slot_bytes.Set("1048576");
+    env.stream_slots.Set("4");
+    env.stream_read_threads.Set("2");
+    env.stream_max_outstanding.Set("16");
+
+    auto config = FileStorageConfig::FromEnvironment();
+    EXPECT_TRUE(config.streaming_read.enabled);
+    EXPECT_EQ(config.streaming_read.slot_bytes, 1048576u);
+    EXPECT_EQ(config.streaming_read.slots, 4u);
+    EXPECT_EQ(config.streaming_read.read_workers, 2u);
+    EXPECT_EQ(config.streaming_read.max_outstanding, 16u);
+    EXPECT_TRUE(config.Validate());
+
+    config.streaming_read.slots = 32;  // 32 * 1 MiB > 16 MiB arena
+    EXPECT_FALSE(config.Validate());
+
+    config.streaming_read.slots = 4;
+    config.streaming_read.max_outstanding = 4;
+    config.streaming_read.read_workers = 8;  // read_workers > max_outstanding
+    EXPECT_FALSE(config.Validate());
+    config.storage_backend_type = StorageBackendType::kFilePerKey;
+    EXPECT_TRUE(config.Validate());  // non-bucket ignores streaming limits
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.streaming_read.read_workers = 2;
+    config.streaming_read.max_outstanding = 16;
+
+    // Minimal single-slot / single-reader configuration validates cleanly.
+    {
+        FileStorageConfig minimal;
+        minimal.storage_filepath = data_path;
+        minimal.local_buffer_size = 16 * 1024 * 1024;
+        minimal.streaming_read.enabled = true;
+        minimal.streaming_read.slots = 1;
+        minimal.streaming_read.read_workers = 1;
+        minimal.streaming_read.max_outstanding = 1;
+        EXPECT_TRUE(minimal.Validate());
+
+        // Exhaustive negative boundary checks for streaming_read knobs.
+        auto bad = minimal;
+        bad.local_buffer_size = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.slot_bytes = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.slot_bytes = 64ULL * 1024 * 1024 + 1;
+        bad.local_buffer_size = 256ULL * 1024 * 1024;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.slots = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.slots = 65;
+        bad.streaming_read.max_outstanding = 128;
+        bad.local_buffer_size = 256ULL * 1024 * 1024;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.read_workers = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.max_outstanding = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.max_chunks = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.max_fragments = 0;
+        EXPECT_FALSE(bad.Validate());
+    }
+
+    // Extreme inputs to OffsetAllocatorSlotBudget fail closed without UB.
+    EXPECT_EQ(ssd_offload::OffsetAllocatorSlotBudget(0, 4096),
+              (std::pair<uint64_t, uint64_t>{0, 0}));
+    EXPECT_EQ(ssd_offload::OffsetAllocatorSlotBudget(4096, 0),
+              (std::pair<uint64_t, uint64_t>{0, 0}));
+    EXPECT_EQ(ssd_offload::OffsetAllocatorSlotBudget(
+                  std::numeric_limits<size_t>::max(),
+                  std::numeric_limits<uint64_t>::max()),
+              (std::pair<uint64_t, uint64_t>{0, 0}));
+
+    // OffsetAllocator rounds non-exact bin sizes up (1150976 -> 1179648) and
+    // FileStorageConfig::Validate checks against local_buffer_size directly to
+    // match RegisterLocalMemory().
+    config.streaming_read.slots = 4;
+    config.streaming_read.slot_bytes = 1150976;  // 1 MiB + 100 KiB
+    config.local_buffer_size = 4 * 1150976;
+    EXPECT_FALSE(config.Validate());
+    config.local_buffer_size = 4 * 1179648 - 1024;
+    EXPECT_FALSE(config.Validate());
+    config.local_buffer_size = 4 * 1179648;
+    EXPECT_TRUE(config.Validate());
+
+    // Invalid streaming environment limits (including non-numeric, negative,
+    // and >UINT32_MAX values) disable streaming_read gracefully instead of
+    // keeping streaming enabled with defaults or failing whole-client setup.
+    for (const char* bad_slots : {"32", "-1", "abc", "", "5000000000"}) {
+        env.stream_slots.Set(bad_slots);
+        auto fallback_cfg = FileStorageConfig::FromEnvironment();
+        EXPECT_FALSE(fallback_cfg.streaming_read.enabled) << bad_slots;
+        EXPECT_TRUE(fallback_cfg.Validate()) << bad_slots;
+    }
+    env.stream_slots.Set("4");
+    env.local_streaming_read.Set("not_a_bool");
+    EXPECT_FALSE(FileStorageConfig::FromEnvironment().streaming_read.enabled);
+    env.local_streaming_read.Set("true");
+
+    for (uint64_t arena : {4ULL * 1024 * 1024, 8ULL * 1024 * 1024 * 1024}) {
+        auto allocator =
+            mooncake::offset_allocator::OffsetAllocator::create(0, arena);
+        for (size_t slot : {size_t{4096}, size_t{1048576}, size_t{1150976},
+                            size_t{2097151}, size_t{64ULL * 1024 * 1024}}) {
+            const auto [normalized, _] =
+                ssd_offload::OffsetAllocatorSlotBudget(slot, arena);
+            EXPECT_EQ(normalized, allocator->normalizedAllocationSize(slot))
+                << "arena=" << arena << " slot=" << slot;
+        }
+    }
 }
 
 }  // namespace
