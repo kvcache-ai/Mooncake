@@ -792,7 +792,7 @@ mod tests {
 
         let mut writer_args = sample_args("http", &metadata_url);
         writer_args.setup.transport_backend = Some("http".to_string());
-        writer_args.setup.global_segment_size = 4096;
+        writer_args.setup.global_segment_size = 8192;
         writer_args.setup.local_buffer_size = 1024;
         writer_args.setup.routed_writes = true;
         writer_args.setup.stable_id = Some("runtime-http-zero-writer".to_string());
@@ -803,7 +803,7 @@ mod tests {
         let mut reader_args = sample_args("http", &metadata_url);
         reader_args.setup.transport_backend = Some("http".to_string());
         reader_args.setup.global_segment_size = 0;
-        reader_args.setup.local_buffer_size = 64;
+        reader_args.setup.local_buffer_size = 1024;
         reader_args.setup.routed_writes = false;
         reader_args.setup.stable_id = Some("runtime-http-zero-reader".to_string());
         reader_args.setup.keyspace = Some("runtime/http-zero-storage".to_string());
@@ -867,10 +867,6 @@ mod tests {
             .list_segments()
             .expect("zero-storage reader segment list should succeed")
             .is_empty());
-        assert!(reader
-            .client
-            .put("local-write-disallowed", b"nope")
-            .is_err());
 
         assert!(routed_client._http_transport_server.is_none());
         assert!(!routed_client
@@ -885,7 +881,22 @@ mod tests {
             .expect("zero-storage routed client segment list should succeed")
             .is_empty());
 
-        let large_payload = vec![0x5a_u8; 256];
+        assert_eq!(
+            reader
+                .client
+                .runtime_state(writer.client.runtime_id())
+                .expect("reader should observe writer runtime state"),
+            Some(ClientLifecycleState::Active)
+        );
+        assert_eq!(
+            routed_client
+                .client
+                .runtime_state(writer.client.runtime_id())
+                .expect("routed client should observe writer runtime state"),
+            Some(ClientLifecycleState::Active)
+        );
+
+        let large_payload = vec![0x5a_u8; 2048];
         writer
             .client
             .put("alpha", b"hello-zero-http")
@@ -901,6 +912,14 @@ mod tests {
                 PutRequest::new("gamma", b"gamma"),
             ])
             .expect("writer batch put should succeed");
+        let reader_write_route = reader
+            .client
+            .put("remote-from-zero", b"remote-payload")
+            .expect("zero-storage http client write should target storage-backed http writer");
+        assert_eq!(
+            reader_write_route.replicas[0].owner.stable_id.0,
+            writer.stable_id
+        );
         routed_client
             .client
             .put("routed-from-zero", b"routed-payload")
@@ -911,6 +930,7 @@ mod tests {
             "oversized-for-scratch",
             "beta",
             "gamma",
+            "remote-from-zero",
             "routed-from-zero",
         ] {
             let route = reader
@@ -934,6 +954,13 @@ mod tests {
                 .get("oversized-for-scratch")
                 .expect("zero-storage reader get exceeding local_buffer_size should succeed"),
             large_payload
+        );
+        assert_eq!(
+            reader
+                .client
+                .get("remote-from-zero")
+                .expect("zero-storage reader get of remote write should succeed"),
+            b"remote-payload"
         );
         assert_eq!(
             reader
