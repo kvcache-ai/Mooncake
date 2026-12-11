@@ -68,7 +68,18 @@ TransferEngineMetrics::DirectionMetrics::DirectionMetrics(std::string direction)
     timeouts_total.inc(0);
 }
 
-TransferEngineMetrics::TransferEngineMetrics() {
+TransferEngineMetrics::TransferEngineMetrics()
+    : batch_free_grace_recovered_total_(
+          "mooncake_te_batch_free_grace_recovered_total",
+          "Batch frees that waited out a completion-callback pin instead of "
+          "deferring cleanup"),
+      batch_free_deferred_pin_total_(
+          "mooncake_te_batch_free_deferred_pin_total",
+          "Batch frees deferred because a completion-callback pin outlived "
+          "the grace window"),
+      batch_free_deferred_busy_total_(
+          "mooncake_te_batch_free_deferred_busy_total",
+          "Batch frees deferred because a transfer task was still running") {
     for (auto* dir : {&read_, &write_}) {
         exporter_.addCounter(&dir->bytes_total);
         exporter_.addCounter(&dir->requests_total);
@@ -76,6 +87,13 @@ TransferEngineMetrics::TransferEngineMetrics() {
         exporter_.addCounter(&dir->timeouts_total);
         exporter_.addHistogram(&dir->latency_us);
         exporter_.addHistogram(&dir->size_bytes);
+    }
+    for (auto* counter : {&batch_free_grace_recovered_total_,
+                          &batch_free_deferred_pin_total_,
+                          &batch_free_deferred_busy_total_}) {
+        exporter_.addCounter(counter);
+        // ylt hides an untouched counter; inc(0) makes the series read 0.
+        counter->inc(0);
     }
     exporter_.setSummaryProvider([this]() { return buildSummary(); });
     if (auto* rails = RailMetricsRegistry::instanceIfEnabled()) {
@@ -107,6 +125,17 @@ void TransferEngineMetrics::recordTimeout(Direction direction) {
     auto& dir = forDirection(direction);
     dir.requests_total.inc();
     dir.timeouts_total.inc();
+}
+
+void TransferEngineMetrics::recordBatchFreeGraceRecovered() {
+    batch_free_grace_recovered_total_.inc();
+}
+
+void TransferEngineMetrics::recordBatchFreeDeferred(bool pin_pending) {
+    if (pin_pending)
+        batch_free_deferred_pin_total_.inc();
+    else
+        batch_free_deferred_busy_total_.inc();
 }
 
 std::string TransferEngineMetrics::buildSummary() {

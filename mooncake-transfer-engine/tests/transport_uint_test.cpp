@@ -1342,6 +1342,122 @@ TEST_F(TransportTest, FinishedBatchWaitsForCompletionCallbackQuiescence) {
                                                                batch_id));
 }
 
+namespace {
+// Sets an environment variable for the duration of a test and restores the
+// previous value (or unsets it) on scope exit.
+struct ScopedEnvValue {
+    std::string name;
+    bool had_previous = false;
+    std::string previous;
+
+    ScopedEnvValue(const std::string& key, const std::string& value)
+        : name(key) {
+        const char* old = std::getenv(name.c_str());
+        if (old != nullptr) {
+            had_previous = true;
+            previous = old;
+        }
+        setenv(name.c_str(), value.c_str(), 1);
+    }
+    ~ScopedEnvValue() {
+        if (had_previous)
+            setenv(name.c_str(), previous.c_str(), 1);
+        else
+            unsetenv(name.c_str());
+    }
+};
+}  // namespace
+
+// Reproduces the owner-push pattern from the customer logs: the transfer has
+// already published a terminal status while the CQ thread is still unwinding
+// its CompletionCallbackPin. A free inside that microsecond window must wait
+// out the bounded grace instead of falling through to the deferred path, so
+// "Batch ... is still busy; cleanup has been deferred" is reserved for batches
+// that really are still in flight.
+TEST_F(TransportTest, TerminalBatchFreeWaitsBrieflyForCallbackPin) {
+    ScopedEnvValue grace("MC_BATCH_FREE_GRACE_US", "500000");
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport multi_transport(nullptr, server_name);
+    auto batch_id = multi_transport.allocateBatchID(1);
+    TransferEngineImplTestPeer::prepareFinishedBatchWithActiveCallback(
+        multi_transport, batch_id);
+
+    std::atomic<bool> pin_dropped{false};
+    std::thread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        TransferEngineImplTestPeer::finishActiveCompletionCallback(
+            multi_transport, batch_id);
+        pin_dropped.store(true, std::memory_order_release);
+    });
+    Status free_status = multi_transport.freeBatchID(batch_id);
+    releaser.join();
+
+    EXPECT_TRUE(pin_dropped.load(std::memory_order_acquire));
+    EXPECT_TRUE(free_status.ok()) << free_status.ToString();
+    EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(
+        multi_transport, batch_id));
+}
+
+// A batch whose callback pin outlives the grace window still takes the
+// deferred path (no behaviour change for genuinely busy batches), and is
+// reclaimed once the pin finally drops.
+TEST_F(TransportTest, TerminalBatchWithLongLivedCallbackPinStillDefers) {
+    ScopedEnvValue grace("MC_BATCH_FREE_GRACE_US", "1000");
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport multi_transport(nullptr, server_name);
+    auto batch_id = multi_transport.allocateBatchID(1);
+    TransferEngineImplTestPeer::prepareFinishedBatchWithActiveCallback(
+        multi_transport, batch_id);
+
+    Status free_status = multi_transport.freeBatchID(batch_id);
+    EXPECT_TRUE(free_status.IsBatchCleanupDeferred());
+    EXPECT_EQ(free_status.message(),
+              "BatchID is invalid because cleanup has been deferred");
+    EXPECT_TRUE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                              batch_id));
+
+    TransferEngineImplTestPeer::finishActiveCompletionCallback(multi_transport,
+                                                               batch_id);
+    constexpr auto kCleanupDeadline = std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kCleanupDeadline;
+    while (TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                         batch_id) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                               batch_id));
+}
+
+// MC_BATCH_FREE_GRACE_US=0 keeps the historical behaviour: a terminal batch
+// with a live callback pin is deferred immediately.
+TEST_F(TransportTest, ZeroGraceKeepsImmediateDeferral) {
+    ScopedEnvValue grace("MC_BATCH_FREE_GRACE_US", "0");
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport multi_transport(nullptr, server_name);
+    auto batch_id = multi_transport.allocateBatchID(1);
+    TransferEngineImplTestPeer::prepareFinishedBatchWithActiveCallback(
+        multi_transport, batch_id);
+
+    const auto begin = std::chrono::steady_clock::now();
+    Status free_status = multi_transport.freeBatchID(batch_id);
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    EXPECT_TRUE(free_status.IsBatchCleanupDeferred());
+    EXPECT_LT(elapsed, std::chrono::milliseconds(50));
+
+    TransferEngineImplTestPeer::finishActiveCompletionCallback(multi_transport,
+                                                               batch_id);
+    constexpr auto kCleanupDeadline = std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kCleanupDeadline;
+    while (TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                         batch_id) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
+                                                               batch_id));
+}
+
 TEST_F(TransportTest, TransferTaskDestructorRunsSliceCleanup) {
     int cleanup_count = 0;
     {

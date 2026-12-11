@@ -62,6 +62,14 @@ class TransferEngineMetrics {
     void recordFailed(Direction direction);
     void recordTimeout(Direction direction);
 
+    // Batch teardown accounting. A free that races a Slice completion-callback
+    // pin is normally absorbed by freeBatchID's grace wait; when it is not, the
+    // batch falls back to the deferred-cleanup thread. Both outcomes used to be
+    // visible only through log lines, which made a regression silent unless
+    // verbose logging happened to be on.
+    void recordBatchFreeGraceRecovered();
+    void recordBatchFreeDeferred(bool pin_pending);
+
     uint16_t httpPort() const { return exporter_.httpPort(); }
     std::string prometheusText() { return exporter_.prometheusText(); }
     std::string jsonText() { return exporter_.jsonText(); }
@@ -94,6 +102,11 @@ class TransferEngineMetrics {
 
     DirectionMetrics read_{"read"};
     DirectionMetrics write_{"write"};
+
+    // Batch-scoped, so not split by direction.
+    ylt::metric::counter_t batch_free_grace_recovered_total_;
+    ylt::metric::counter_t batch_free_deferred_pin_total_;
+    ylt::metric::counter_t batch_free_deferred_busy_total_;
 
     // Declared last: its destructor stops the threads that read the metrics
     // above.

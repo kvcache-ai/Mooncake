@@ -165,6 +165,10 @@ class MultiTransport {
     // True while the metrics record tasks.
     static bool metricsEnabled();
 
+    // Batch teardown accounting. No-ops when metrics are disabled.
+    static void recordBatchFreeGraceRecovered();
+    static void recordBatchFreeDeferred(bool pin_pending);
+
     // If `allows_reuse` is non-null it is written on every return. True means
     // this segment's transport is a function of `target_id` only, so the
     // caller may reuse the returned pointer for later requests with the same
@@ -173,8 +177,13 @@ class MultiTransport {
     Status selectTransport(const TransferRequest &entry, Transport *&transport,
                            bool *allows_reuse = nullptr);
 
+    // `pin_pending`, when non-null, is set on every return. True only when
+    // every task has published a terminal status and the only thing keeping
+    // the descriptor alive is an in-flight Slice::CompletionCallbackPin
+    // (i.e. not a transfer that is still running).
     Status tryFreeBatchID(BatchID batch_id,
-                          const std::function<void()> &before_delete);
+                          const std::function<void()> &before_delete,
+                          bool *pin_pending = nullptr);
 
     void deferredCleanupLoop();
 

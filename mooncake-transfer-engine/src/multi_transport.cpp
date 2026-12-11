@@ -163,6 +163,31 @@ MultiTransport::BatchID MultiTransport::allocateBatchID(size_t batch_size) {
     return batch_desc->id;
 }
 
+namespace {
+// A terminal transfer status becomes visible to pollers before the CQ thread
+// drops its CompletionCallbackPin (see Slice::markSuccess in transport.h), so
+// an eager freeBatchID() can observe "still busy" for a microsecond-scale
+// window. Owner-push gather reads free the batch the moment the status turns
+// terminal, which made that race show up as a burst of "Batch ... is still
+// busy; cleanup has been deferred" warnings after every transport hiccup.
+// Wait the pin out briefly so the deferred path stays reserved for batches
+// that are genuinely still in flight.
+std::chrono::microseconds batchFreeGraceWindow() {
+    constexpr auto kDefaultGrace = std::chrono::microseconds(100);
+    constexpr long long kMaxGraceUs = 1'000'000;
+    const char* raw = std::getenv("MC_BATCH_FREE_GRACE_US");
+    if (raw == nullptr || *raw == '\0') return kDefaultGrace;
+    char* end = nullptr;
+    errno = 0;
+    const long long value = std::strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || value < 0 ||
+        value > kMaxGraceUs) {
+        return kDefaultGrace;
+    }
+    return std::chrono::microseconds(value);
+}
+}  // namespace
+
 Status MultiTransport::freeBatchID(BatchID batch_id) {
     return freeBatchID(batch_id, std::function<void()>());
 }
@@ -172,15 +197,46 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
     if (!Transport::isValidBatchID(batch_id)) {
         return Status::InvalidArgument("Invalid batch ID");
     }
+    {
+        std::lock_guard<std::mutex> guard(deferred_cleanup_mutex_);
+        if (deferred_cleanup_batches_.count(batch_id) != 0) {
+            return Status::BatchCleanupDeferred(
+                "BatchID is invalid because cleanup has already been "
+                "deferred");
+        }
+    }
+
+    bool pin_pending = false;
+    Status status = tryFreeBatchID(batch_id, before_delete, &pin_pending);
+    if (status.IsBatchBusy() && pin_pending) {
+        // Every task already published a terminal status; only the CQ
+        // thread's CompletionCallbackPin is still unwinding. The pin is
+        // dropped a few instructions after the terminal publish (one
+        // eventfd write), so watching the counter for a bounded grace is
+        // far cheaper than re-walking the task list, and it keeps the
+        // batch off the deferred-cleanup path entirely.
+        const auto grace = batchFreeGraceWindow();
+        const auto deadline = std::chrono::steady_clock::now() + grace;
+        auto& batch_desc = Transport::toBatchDesc(batch_id);
+        while (batch_desc.active_completion_callbacks.load(
+                   std::memory_order_acquire) != 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        if (batch_desc.active_completion_callbacks.load(
+                std::memory_order_acquire) == 0) {
+            status = tryFreeBatchID(batch_id, before_delete, &pin_pending);
+            if (status.ok()) recordBatchFreeGraceRecovered();
+        }
+    }
+    if (!status.IsBatchBusy()) {
+        return status;
+    }
+
     std::lock_guard<std::mutex> guard(deferred_cleanup_mutex_);
     if (deferred_cleanup_batches_.count(batch_id) != 0) {
         return Status::BatchCleanupDeferred(
             "BatchID is invalid because cleanup has already been deferred");
-    }
-
-    Status status = tryFreeBatchID(batch_id, before_delete);
-    if (!status.IsBatchBusy()) {
-        return status;
     }
 
     // The handle is already invalid for the caller. A later publish must
@@ -195,14 +251,32 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
             std::thread(&MultiTransport::deferredCleanupLoop, this);
     }
     deferred_cleanup_cv_.notify_one();
-    LOG(WARNING) << "Batch " << batch_id
-                 << " is still busy; cleanup has been deferred";
+    recordBatchFreeDeferred(pin_pending);
+    if (pin_pending) {
+        // Expected on the owner-push path when a completion callback is
+        // unusually slow to unwind (preemption, CPU oversubscription). Keep it
+        // off the default log level: one line per completion race at WARNING
+        // is what flooded the customer logs.
+        VLOG(1) << "Batch " << batch_id
+                << " is terminal but its completion pin is still pending; "
+                   "cleanup has been deferred";
+    } else {
+        // A task is genuinely still in flight: the caller freed the batch
+        // before its transfers drained. Surface it, but rate-limit so a burst
+        // of timeouts cannot flood the log.
+        LOG_EVERY_N(WARNING, 100)
+            << "Batch " << batch_id
+            << " is still busy (task in flight); cleanup has been deferred ["
+            << google::COUNTER << "]";
+    }
     return Status::BatchCleanupDeferred(
         "BatchID is invalid because cleanup has been deferred");
 }
 
 Status MultiTransport::tryFreeBatchID(
-    BatchID batch_id, const std::function<void()>& before_delete) {
+    BatchID batch_id, const std::function<void()>& before_delete,
+    bool* pin_pending) {
+    if (pin_pending) *pin_pending = false;
     if (!Transport::isValidBatchID(batch_id)) {
         return Status::InvalidArgument("Invalid batch ID");
     }
@@ -244,10 +318,13 @@ Status MultiTransport::tryFreeBatchID(
             "BatchID cannot be freed until all tasks are done");
     }
     // A terminal status is visible to pollers before CompletionCallbackPin
-    // drops: the eventfd latch publish still runs under that pin.
-    // Return BatchBusy so the deferred-cleanup path retries; do not spin.
+    // drops: the eventfd latch publish still runs under that pin. Report it
+    // through `pin_pending` so freeBatchID can wait the pin out briefly; do
+    // not spin here, because the deferred-cleanup loop calls this while
+    // holding deferred_cleanup_mutex_.
     if (batch_desc.active_completion_callbacks.load(
             std::memory_order_acquire) != 0) {
+        if (pin_pending) *pin_pending = true;
         return Status::BatchBusy(
             "BatchID cannot be freed until completion callbacks are "
             "quiescent");
@@ -555,6 +632,16 @@ bool MultiTransport::metricsEnabled() {
     return TransferEngineMetrics::isEnabled();
 }
 
+void MultiTransport::recordBatchFreeGraceRecovered() {
+    if (!metricsEnabled()) return;
+    TransferEngineMetrics::instance().recordBatchFreeGraceRecovered();
+}
+
+void MultiTransport::recordBatchFreeDeferred(bool pin_pending) {
+    if (!metricsEnabled()) return;
+    TransferEngineMetrics::instance().recordBatchFreeDeferred(pin_pending);
+}
+
 #else
 
 void MultiTransport::recordTaskStart(Transport::TransferTask&,
@@ -566,6 +653,10 @@ void MultiTransport::recordTaskEnd(Transport::TransferTask&,
 void MultiTransport::recordFinishedTask(Transport::TransferTask&) {}
 
 bool MultiTransport::metricsEnabled() { return false; }
+
+void MultiTransport::recordBatchFreeGraceRecovered() {}
+
+void MultiTransport::recordBatchFreeDeferred(bool) {}
 
 #endif  // WITH_METRICS
 
