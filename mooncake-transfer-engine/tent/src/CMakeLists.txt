@@ -19,6 +19,13 @@ if(USE_ASCEND OR USE_ASCEND_DIRECT)
   )
 endif()
 
+if(USE_XPU)
+  # Native / direct-link SYCL: keep -fsycl on tent_interface so targets linking
+  # tent_shared (which links tent_runtime PRIVATE) still compile and link SYCL.
+  target_compile_options(tent_interface INTERFACE -fsycl)
+  target_link_options(tent_interface INTERFACE -fsycl)
+endif()
+
 if(TARGET asio_shared)
   target_link_libraries(tent_interface INTERFACE asio_shared)
 endif()
@@ -212,8 +219,18 @@ add_library(tent STATIC ${TENT_ENGINE_SOURCES})
 target_link_libraries(tent PUBLIC tent_runtime tent_interface)
 
 add_library(tent_shared SHARED ${TENT_ENGINE_SOURCES})
-target_link_libraries(tent_shared PUBLIC tent_runtime tent_interface)
+target_link_libraries(tent_shared PRIVATE tent_runtime tent_common tent_rpc
+                                  PUBLIC tent_interface)
+# Propagate TENT_METRICS_ENABLED to every consumer of tent_interface /
+# tent_shared so structs guarded by `#if TENT_METRICS_ENABLED` (e.g. TaskInfo
+# in transfer_engine_impl.h) keep identical ABI layout across DSOs.
+target_compile_definitions(
+  tent_interface INTERFACE TENT_METRICS_ENABLED=$<BOOL:${TENT_METRICS_ENABLED}>)
 set_target_properties(tent_shared PROPERTIES INSTALL_RPATH "$ORIGIN")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(tent_shared PRIVATE
+                      "LINKER:--exclude-libs,libtent_xport_ascend_direct.a")
+endif()
 
 add_library(tent_link_group INTERFACE)
 target_link_libraries(tent_link_group INTERFACE "-Wl,--start-group" tent)
