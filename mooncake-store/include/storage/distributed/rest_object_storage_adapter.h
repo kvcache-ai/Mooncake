@@ -56,6 +56,13 @@ class RestObjectStorageAdapter : public ObjectStorageAdapter {
     tl::expected<size_t, ErrorCode> GetSize(const std::string& logical_key);
 
    protected:
+    // All payload transports share this encoding of opaque logical keys.
+    std::string LogicalToPhysicalKey(const std::string& logical_key) const;
+
+    // The literal slash reserves a physical directory that no encoded logical
+    // key can occupy. A crash during initialization can leave a probe here.
+    std::string CuObjectProbePrefix() const;
+
     // Returns complete "Name: value" header lines for one request, including
     // Authorization unless the adapter is anonymous. Called when the request
     // is about to be sent, so the signing time is current.
@@ -129,7 +136,6 @@ class RestObjectStorageAdapter : public ObjectStorageAdapter {
         const std::vector<BatchRequest>& requests,
         std::vector<std::string>& transient_error);
 
-    std::string LogicalToPhysicalKey(const std::string& logical_key) const;
     tl::expected<std::string, ErrorCode> PhysicalToLogicalKey(
         const std::string& physical_key) const;
     std::string PhysicalPrefix() const;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -49,5 +50,9 @@ class S3ObjectStorageAdapter : public RestObjectStorageAdapter {
     std::string HostHeader() const;
     std::string CanonicalUri(const std::string& physical_key) const;
 };
+
+// Constructs the configured S3 payload transport for an offload owner.
+tl::expected<std::unique_ptr<ObjectStorageAdapter>, ErrorCode> CreateS3Adapter(
+    const std::string& prefix);
 
 }  // namespace mooncake

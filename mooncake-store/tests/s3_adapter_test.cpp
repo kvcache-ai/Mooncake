@@ -60,11 +60,12 @@ class ScopedEnvironment {
 // developer machine cannot leak into a test.
 void ClearS3Environment(ScopedEnvironment& env) {
     for (const char* name :
-         {"MOONCAKE_S3_ENDPOINT", "AWS_ENDPOINT_URL", "MOONCAKE_S3_BUCKET",
-          "MOONCAKE_S3_REGION", "AWS_REGION", "MOONCAKE_S3_ACCESS_KEY_ID",
-          "AWS_ACCESS_KEY_ID", "MOONCAKE_S3_SECRET_ACCESS_KEY",
-          "AWS_SECRET_ACCESS_KEY", "MOONCAKE_S3_SESSION_TOKEN",
-          "AWS_SESSION_TOKEN", "AWS_DEFAULT_REGION", "MOONCAKE_S3_PATH_STYLE",
+         {"MOONCAKE_S3_TRANSPORT", "MOONCAKE_S3_ENDPOINT", "AWS_ENDPOINT_URL",
+          "MOONCAKE_S3_BUCKET", "MOONCAKE_S3_REGION", "AWS_REGION",
+          "MOONCAKE_S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID",
+          "MOONCAKE_S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY",
+          "MOONCAKE_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN",
+          "AWS_DEFAULT_REGION", "MOONCAKE_S3_PATH_STYLE",
           "MOONCAKE_S3_ANONYMOUS", "MOONCAKE_S3_MAX_CONNECTIONS"}) {
         env.Unset(name);
     }
@@ -379,6 +380,35 @@ void ConfigureLocalEndpoint(ScopedEnvironment& env, uint16_t port) {
     env.Set("MOONCAKE_S3_ENDPOINT", "http://127.0.0.1:" + std::to_string(port));
     env.Set("MOONCAKE_S3_BUCKET", "kv-bucket");
     env.Set("MOONCAKE_S3_PATH_STYLE", "true");
+}
+
+TEST(S3ObjectStorageAdapterTest,
+     FactoryDefaultsToTcpAndRejectsUnknownTransport) {
+    ScopedEnvironment env;
+    env.Unset("MOONCAKE_S3_TRANSPORT");
+    auto adapter = CreateS3Adapter("p");
+    ASSERT_TRUE(adapter);
+    EXPECT_STREQ((*adapter)->GetName(), "s3");
+    env.Set("MOONCAKE_S3_TRANSPORT", "unknown");
+    auto invalid = CreateS3Adapter("p");
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST(S3ObjectStorageAdapterTest,
+     RecoverySkipsOnlyPhysicalCuObjectProbeDirectory) {
+    // encoding-type=url escapes the percent in an encoded logical slash.
+    OneShotHttpServer server(
+        {ListPage("p/.mooncake-cuobject-probes/orphan", true, "next"),
+         ListPage("p/.mooncake-cuobject-probes%252Fuser", false, "")});
+    ScopedEnvironment env;
+    ConfigureLocalEndpoint(env, server.port());
+    S3ObjectStorageAdapter adapter("p");
+    ASSERT_TRUE(adapter.Init());
+    auto keys = adapter.ListKeys();
+    ASSERT_TRUE(keys);
+    ASSERT_EQ(keys->size(), 1u);
+    EXPECT_EQ(keys->front().logical_key, ".mooncake-cuobject-probes/user");
 }
 
 // A throttled or failing service answers 503/5xx; the request is signed and

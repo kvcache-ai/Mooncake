@@ -144,6 +144,7 @@ export MOONCAKE_S3_PATH_STYLE=true
 
 | Environment variable | Default | Description |
 |----------------------|---------|-------------|
+| `MOONCAKE_S3_TRANSPORT` | `tcp` | Set to `cuobject` to enable NIXL OBJ for eligible offload payloads. |
 | `MOONCAKE_S3_ENDPOINT` | Required | Endpoint starting with `http://` or `https://`, without a path. Alias: `AWS_ENDPOINT_URL`. |
 | `MOONCAKE_S3_BUCKET` | Required | Existing bucket. |
 | `MOONCAKE_S3_REGION` | `us-east-1` | Signing region. Falls back to `AWS_REGION`, then `AWS_DEFAULT_REGION`; a warning is logged when none is set. |
@@ -161,10 +162,117 @@ all come from `MOONCAKE_S3_*`; otherwise all three come from `AWS_*`. An
 aliases. The adapter does not create buckets. The payload is sent as
 `UNSIGNED-PAYLOAD`; use `https://` endpoints outside trusted networks.
 
-The S3 adapter retries transient failures (connection set-up errors, resets,
+The TCP transport retries transient failures (connection set-up errors, resets,
 HTTP 429 and 5xx) up to three attempts with backoff. A request that was sent
 and then timed out is not retried, and client errors such as 403 and 404 are
 not retried.
+
+### NIXL cuObject transport
+
+An offload owner can use NIXL's generic accelerated S3 engine with a bucket
+that implements the NVIDIA cuObject RDMA protocol. The master and remote Store
+clients use their usual configuration. Configure the owner's RDMA interface
+and install the NVIDIA cuObject client SDK with queue-pair reset support and
+the AWS SDK for C++ with S3 and S3 CRT.
+
+Build the NIXL OBJ plugin with the included single-attempt and completion-fence
+patch. Mooncake checks for this capability when the owner starts. The following
+commands assume the Mooncake repository root and the dependencies above.
+
+```bash
+MOONCAKE_SRC="$PWD"
+NIXL_PREFIX="$PWD/build/nixl-install"
+git clone https://github.com/ai-dynamo/nixl.git build/nixl-src
+git -C build/nixl-src checkout a6e2de8136de86c07043f2841569ba6b529faabe
+git -C build/nixl-src apply "$MOONCAKE_SRC/mooncake-store/patches/nixl-obj-strict-completion.patch"
+meson setup build/nixl build/nixl-src --prefix="$NIXL_PREFIX" --libdir=lib \
+  -Denable_plugins=OBJ -Dbuild_tests=false -Dbuild_examples=false -Dwith_trace=false
+meson compile -C build/nixl
+meson install -C build/nixl
+cmake -S . -B build/store -DSTORE_USE_NIXL_OBJ=ON -DCMAKE_PREFIX_PATH="$NIXL_PREFIX"
+cmake --build build/store --target store mooncake_master store_s3_bench
+```
+
+Use the S3 settings above, including a dedicated owner prefix and signed
+credentials. Configure the plugin and enable token reset before starting the
+owner. The SDK used for validation was cuObject 1.3 with CUDA 13.4.
+
+```bash
+export MOONCAKE_S3_TRANSPORT=cuobject
+export NIXL_PLUGIN_DIR="$NIXL_PREFIX/lib/plugins"
+export LD_LIBRARY_PATH="$NIXL_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+export CUFILE_RDMA_ALLOW_RDMA_TOKEN_RESET=1
+```
+
+Initialization seeds a 64 KiB object over TCP, reads it over RDMA, writes
+different bytes over RDMA, and verifies them over TCP. The owner deletes the
+probe and returns an error if a check fails. Startup recovery skips the probe
+directory. Each active transfer uses one of at most two registered 16 MiB host
+buffers per owner. PUT copies into a buffer and GET copies from it after
+completion. Single-buffer payloads from 1 byte through 16 MiB use NIXL.
+Empty or larger requests and scatter/gather PUTs use the existing TCP
+implementation. Keys within one batch are processed in order.
+
+Token-bearing requests use a fresh HTTP/1.1 control connection with redirects
+disabled. An ambiguous RDMA result fails the request. A PUT may already have committed
+remotely. The transport submits each RDMA payload once and drains outstanding
+access before reusing the buffer. If the SDK cannot confirm the reset, the
+process keeps the affected memory registered and rejects further RDMA
+transfers. Restart that offload owner to restore service.
+
+For the two-client hardware test, use an isolated master with
+`--enable_offload=true --offload_on_evict=false`, the C++ Store Python
+bindings and `boto3`. Set `MASTER_SERVER` and `MC_METADATA_SERVER` to that
+master and its metadata service. Run
+`MOONCAKE_TEST_CUOBJECT=1 python3 mooncake-wheel/tests/test_s3_cuobject_offload.py`.
+The test checks the bucket contents, clears the memory replica, and restores
+the bytes from a separate client through the offload RPC.
+
+To exercise failed PUTs, build the test-only fault injector with the cuObject
+SDK that the owner loads. Point the test at the isolated master's metrics
+endpoint. For example:
+
+```bash
+cmake -S mooncake-store/tests/cuobject_prototype -B build/cuobject-test -DWITH_CUOBJECT=ON
+cmake --build build/cuobject-test --target cuobject_offload_faults
+export MOONCAKE_TEST_CUOBJECT_FAULT_LIBRARY="$PWD/build/cuobject-test/libcuobject_offload_faults.so"
+export MOONCAKE_TEST_MASTER_METRICS_URL=http://127.0.0.1:9003/metrics
+MOONCAKE_TEST_CUOBJECT=1 python3 mooncake-wheel/tests/test_s3_cuobject_offload.py -v
+```
+
+Each fault case starts a fresh owner. A loopback responder returns HTTP 503
+to one key's RDMA PUT. The test waits for the master to acknowledge the failed
+offload and checks the key has only a memory replica. With a confirmed SDK
+reset, the peer restores a different key. The second case drains the real
+transfer and injects a failed reset result. It checks that the quarantined
+owner rejects the next offload before sending a PUT.
+
+To compare the Store adapter's TCP and cuObject payload paths on your own
+endpoint, run the benchmark with the same owner settings. It creates and
+deletes a unique benchmark object. For example, run
+`build/store/mooncake-store/benchmarks/store_s3_bench --benchmark 4194304 32`.
+
+#### Cloudian benchmark results
+
+On December 4, 2026, one client used the Store S3 adapter at commit
+`0f596fc` to read and write a 4 MiB object on a cuObject-capable Cloudian
+endpoint. The test used the patched NIXL version above and cuObject client
+`1.3.0.108-1`. The benchmark runs two warm-ups and then times 32 serial
+transfers for each transport and operation. The first transport alternated across
+five runs (pass `--reverse` to start with cuObject).
+
+Four runs completed both transports. The table shows the median of those
+four per-run measurements. CPU is client process CPU time per GiB transferred.
+
+| Operation | TCP (GiB/s) | NIXL cuObject (GiB/s) | TCP (CPU s/GiB) | NIXL cuObject (CPU s/GiB) |
+|-----------|------------:|----------------------:|----------------:|--------------------------:|
+| GET       | 0.7004      | 0.9781                | 0.4899          | 0.2772                    |
+| PUT       | 0.2640      | 0.6243                | 0.5995          | 0.3061                    |
+
+In run 3, Cloudian returned HTTP 503 `ServiceUnavailable` during cuObject
+PUT. The adapter reported the error. The medians exclude that entire run.
+The [per-run measurements](../_static/benchmarks/store-s3-cloudian-2026-12-04.jsonl)
+include its three completed measurements and the failed PUT.
 
 ### Concurrency and buffers
 

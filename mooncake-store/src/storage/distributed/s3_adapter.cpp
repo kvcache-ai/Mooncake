@@ -1,5 +1,11 @@
 #include "storage/distributed/s3_adapter.h"
 
+#include "environ.h"
+#include "environment_variables.h"
+#ifdef MOONCAKE_USE_NIXL_OBJ
+#include "storage/distributed/nixl_s3_adapter.h"
+#endif
+
 #include <boost/algorithm/string.hpp>
 
 #include <string_view>
@@ -134,6 +140,25 @@ std::vector<std::string> S3ObjectStorageAdapter::BuildSignedHeadersAt(
         scope + ", SignedHeaders=" + signed_header_names +
         ", Signature=" + Hex(signature.data(), signature.size()));
     return headers;
+}
+
+tl::expected<std::unique_ptr<ObjectStorageAdapter>, ErrorCode> CreateS3Adapter(
+    const std::string& prefix) {
+    const auto mode =
+        Environ::Read(S3AdapterEnvironmentVariables::MOONCAKE_S3_TRANSPORT)
+            .value_or("tcp");
+    if (mode == "tcp") return std::make_unique<S3ObjectStorageAdapter>(prefix);
+    if (mode == "cuobject") {
+#ifdef MOONCAKE_USE_NIXL_OBJ
+        return MakeNixlS3Adapter(prefix);
+#else
+        LOG(ERROR) << "cuObject S3 transport requires a build with "
+                      "STORE_USE_NIXL_OBJ=ON";
+#endif
+    } else {
+        LOG(ERROR) << "MOONCAKE_S3_TRANSPORT must be tcp or cuobject";
+    }
+    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 }
 
 }  // namespace mooncake
