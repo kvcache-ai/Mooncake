@@ -11,7 +11,7 @@
 #include <stdexcept>
 
 #include "common/byte_size.h"
-#include "segment.h"
+#include "segment/usage.h"
 #include "version.h"
 #include "weight_metadata_store.h"
 

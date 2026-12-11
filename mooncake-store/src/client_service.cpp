@@ -5,7 +5,7 @@
 
 #include "ascii_string.h"
 #include "allocator.h"
-#include "segment.h"
+#include "segment/status.h"
 #include "nof/nof_runtime.h"
 
 #include <csignal>
