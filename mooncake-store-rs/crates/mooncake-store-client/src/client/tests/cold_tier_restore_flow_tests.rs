@@ -634,6 +634,77 @@ fn forced_eviction_preserves_in_flight_offload_owner() {
 }
 
 #[test]
+fn mixed_route_cold_fallback_preserves_hot_replicas() {
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let cold_root = cold_tier_test_root("mixed-route-preserve-hot");
+    let transport = Arc::new(TestTransport::new("mixed-route-preserve-hot-owner"));
+    let owner = StoreClientBuilder::new(metadata.clone(), "mixed-route-preserve-hot-owner")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(transport.clone())
+        .transport_factory(transport.factory())
+        .local_memory(storage_config_with_bytes(256))
+        .cold_tier_target(cold_tier_test_config_with_root(
+            "mixed-route-preserve-hot",
+            cold_root.clone(),
+        ))
+        .build(test_future_expiry_ms())
+        .expect("owner build should succeed");
+    owner.register_local_memory().unwrap();
+    let reader = StoreClientBuilder::new(metadata, "mixed-route-preserve-hot-reader")
+        .state(ClientLifecycleState::Active)
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(Arc::new(transport.peer("mixed-route-preserve-hot-reader")))
+        .local_memory(storage_config_with_bytes(256))
+        .build(test_future_expiry_ms())
+        .expect("reader build should succeed");
+    reader.register_local_memory().unwrap();
+
+    for (client, key, batch) in [
+        (&owner, "mixed-route-local-single", false),
+        (&owner, "mixed-route-local-batch", true),
+        (&reader, "mixed-route-remote-single", false),
+        (&reader, "mixed-route-remote-batch", true),
+    ] {
+        let payload = b"mixed-route-cold-payload";
+        owner.put(key, payload).unwrap();
+        wait_for_materialized_cold_backing(&owner, key);
+        let route = owner.query_route(key).unwrap().unwrap();
+        assert_eq!(route.replicas.len(), 1);
+        let mut mixed = route.clone();
+        mixed.version = route.version.next();
+        // Keep the hot record but make its runtime unavailable without waiting for lease expiry.
+        mixed.replicas[0].owner.epoch = ClientEpoch(mixed.replicas[0].owner.epoch.0 + 1);
+        assert!(
+            owner
+                .cas_route(key, Some(route.version), Some(&mixed))
+                .unwrap()
+                .applied
+        );
+
+        if batch {
+            assert_eq!(
+                client.batch_get(&[ObjectRef::new(key)]).unwrap(),
+                vec![payload.to_vec()]
+            );
+        } else {
+            assert_eq!(client.get(key).unwrap(), payload);
+        }
+        client.wait_for_restore_promotions();
+        owner.wait_for_restore_promotions();
+        assert_eq!(
+            owner.query_route(key).unwrap().unwrap(),
+            mixed,
+            "cold fallback must preserve every route field, including version and hot replicas"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(cold_root);
+}
+
+#[test]
 fn embedded_client_remote_cold_only_read_promotes_on_owner() {
     let _cold_tier_env = enable_cold_tier_for_test();
     let metadata = Arc::new(InMemoryMetadataBackend::new());
