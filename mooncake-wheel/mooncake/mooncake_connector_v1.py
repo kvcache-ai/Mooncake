@@ -8,6 +8,7 @@ Proxy: Running vllm_v1_proxy_server.py
 
 import contextlib
 import asyncio
+import math
 import threading
 import time
 import importlib.metadata
@@ -585,28 +586,43 @@ class MooncakeConnectorWorker:
 
     async def send_kv_to_decode(self, meta: MooncakeAgentMetadata):
         send_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+        prev_expire_times: list[tuple[SendBlockMeta, float]] = []
         for req_id in meta.request_ids:
             send_meta = self.reqs_need_send.get(req_id)
             if send_meta is None:
                 logger.warning("Request %s not found in reqs_need_send", req_id)
                 return
+            # Record prior deadline so a transfer error restores a finite TTL.
+            prev_expire_times.append((send_meta, send_meta.expire_time))
             # Mark it as not expired. We will send it now.
             send_meta.expire_time = float("inf")
             send_reqs.append((req_id, send_meta))
 
-        src_ptrs, dst_ptrs, lengths = await self._build_transfer_params(send_reqs, meta)
-        remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
-        ret_value = await self.sender_loop.run_in_executor(
-            self._sender_executor,
-            self._send_blocks,
-            remote_session,
-            src_ptrs,
-            dst_ptrs,
-            lengths,
-        )
+        try:
+            src_ptrs, dst_ptrs, lengths = await self._build_transfer_params(
+                send_reqs, meta
+            )
+            remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
+            ret_value = await self.sender_loop.run_in_executor(
+                self._sender_executor,
+                self._send_blocks,
+                remote_session,
+                src_ptrs,
+                dst_ptrs,
+                lengths,
+            )
 
-        if ret_value != 0:
-            raise RuntimeError(f"Error in batch_transfer_sync_write: {ret_value}")
+            if ret_value != 0:
+                raise RuntimeError(f"Error in batch_transfer_sync_write: {ret_value}")
+        except Exception:
+            fallback_expire = (
+                time.perf_counter() + VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+            )
+            for send_meta, prev_expire in prev_expire_times:
+                send_meta.expire_time = (
+                    prev_expire if math.isfinite(prev_expire) else fallback_expire
+                )
+            raise
 
         for req_id in meta.request_ids:
             del self.reqs_need_send[req_id]
@@ -885,9 +901,18 @@ class MooncakeConnectorWorker:
     async def record_send_reqs(self, metadata: MooncakeConnectorMetadata):
         for req_id, block_ids in metadata.reqs_to_send.items():
             if block_ids:
-                # Already gone through request_finished()
-                send_meta = self.reqs_need_send[req_id]
-                send_meta.local_block_ids = block_ids
+                # Same-step allocate + finish can overwrite the empty entry
+                # in _reqs_need_send before build_connector_meta runs, so
+                # create SendBlockMeta directly when missing.
+                send_meta = self.reqs_need_send.get(req_id)
+                if send_meta is None:
+                    send_meta = SendBlockMeta(
+                        local_block_ids=block_ids,
+                        ready=asyncio.Event(),
+                    )
+                    self.reqs_need_send[req_id] = send_meta
+                else:
+                    send_meta.local_block_ids = block_ids
                 send_meta.expire_time = (
                     time.perf_counter() + VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
                 )
