@@ -375,6 +375,7 @@ static mooncake::tent::MemoryOptions convert_options(
     }
     options.shm_offset = opts->shm_offset;
     options.internal = opts->internal != 0;
+    options.require_remote_export = opts->require_remote_export != 0;
     return options;
 }
 

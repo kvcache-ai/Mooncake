@@ -1022,14 +1022,33 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     bool enable_client_http_server, int client_http_port,
     bool enable_embedded_master, bool enable_ssd_prefetch,
     int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec) {
-    return setup_internal(
-        EgmStorePoolConfig{}, local_hostname, metadata_server,
-        global_segment_size, local_buffer_size, protocol, rdma_devices,
-        master_server_addr, transfer_engine, ipc_socket_path, local_rpc_port,
-        enable_ssd_offload, start_offload_rpc_server, ssd_offload_path,
-        tenant_id, enable_client_http_server, client_http_port,
-        enable_embedded_master, enable_ssd_prefetch, ssd_prefetch_cooldown_sec,
-        ssd_prefetch_dedup_ttl_sec);
+    // Python's positional setup() and the C API reach this overload without a
+    // config dict, but the defaults must match the ConfigDict entry point:
+    // for nvlink_host/mnnvl the EGM selection still comes from the
+    // environment (e.g. MC_FABRIC_NUMA). Passing EgmStorePoolConfig{} here
+    // disabled EGM, allocated plain host memory, and strict registration then
+    // rejected that memory.
+    auto egm_config =
+        ParseEgmStorePoolConfig({}, protocol, global_segment_size);
+    if (!egm_config) return tl::unexpected(egm_config.error());
+    try {
+        auto result = setup_internal(
+            *egm_config, local_hostname, metadata_server, global_segment_size,
+            local_buffer_size, protocol, rdma_devices, master_server_addr,
+            transfer_engine, ipc_socket_path, local_rpc_port,
+            enable_ssd_offload, start_offload_rpc_server, ssd_offload_path,
+            tenant_id, enable_client_http_server, client_http_port,
+            enable_embedded_master, enable_ssd_prefetch,
+            ssd_prefetch_cooldown_sec, ssd_prefetch_dedup_ttl_sec);
+        // A half-initialized EGM client still owns VMM allocations and the
+        // registrations that reference them; unwind as the ConfigDict
+        // overload does so the caller can retry or exit cleanly.
+        if (!result && egm_config->enabled) (void)tearDownAll_internal();
+        return result;
+    } catch (...) {
+        if (egm_config->enabled) (void)tearDownAll_internal();
+        throw;
+    }
 }
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
@@ -1162,7 +1181,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         auto client_opt = mooncake::Client::Create(
             this->local_hostname, resolved_metadata_server, protocol,
             device_name, resolved_master_server_addr, transfer_engine,
-            {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
+            {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator,
+            &egm_config);
         if (!client_opt) {
             LOG(ERROR) << "Failed to create client";
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -1193,7 +1213,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             auto client_opt = mooncake::Client::Create(
                 this->local_hostname, resolved_metadata_server, protocol,
                 device_name, resolved_master_server_addr, transfer_engine,
-                {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
+                {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator,
+                &egm_config);
             if (client_opt) {
                 client_ = *client_opt;
                 success = true;
@@ -1218,7 +1239,12 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
     }
 
-    if (egm_config.enabled && !client_->HasClassicTransport("nvlink")) {
+    if (egm_config.enabled && client_->GetProtocol() != "mnnvl" &&
+        !client_->HasClassicTransport("nvlink")) {
+        // Classic NVLink pools need the classic transport. A TENT MNNVL pool
+        // has no engine-wide flag to check: each mounted range is registered
+        // with a remote export and the mount fails if the fabric cannot
+        // publish it.
         LOG(ERROR) << "EGM Store requires the classic NVLink transport; "
                       "check MC_MS_AUTO_DISC and MC_FORCE_MNNVL";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -1274,9 +1300,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         LOG(INFO) << "Local buffer size is 0, skip registering local memory";
     }
 
-    // If global_segment_size is 0, skip mount segment. Transports with a
-    // registration limit split it into balanced chunks; other transports use
-    // one segment.
+    // If global_segment_size is 0, skip mount segment and its EGM capacity
+    // planning. Transports with a registration limit split it into balanced
+    // chunks; other transports use one segment.
     if (protocol == "cxl") {
         const auto cxl_config = CxlSegmentConfig::FromEnvironment();
         if (!cxl_config.device_size.has_value()) {
@@ -1304,7 +1330,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         std::vector<int> egm_numa_nodes;
         std::vector<size_t> egm_node_sizes;
         size_t egm_node_index = 0;
-        if (egm_config.enabled) {
+        if (egm_config.enabled && global_segment_size > 0) {
             if (egm_config.auto_numa_nodes) {
                 auto status = NvlinkHostNumaAllocation::DiscoverHostNumaNodes(
                     egm_numa_nodes);
@@ -1433,6 +1459,13 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 }
                 ptr = egm_owner->base();
                 mapped_size = egm_owner->length();
+                if (client_->GetProtocol() == "mnnvl") {
+                    // Strict segments derive their placement (and the
+                    // ".../numaN" suffix) from this location; kWildcardLocation
+                    // would leave numa_node at -1 for every chunk.
+                    seg_location =
+                        "cpu:" + std::to_string(egm_numa_nodes[egm_node_index]);
+                }
             } else if (!seg_numa_nodes.empty()) {
                 // NUMA-segmented allocation: contiguous VMA, per-region binding
                 segment_numa_nodes =
@@ -1506,7 +1539,18 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                       << current_glbseg_size << " of " << total_glbseg_size;
 
             if (egm_config.enabled) {
-                egm_segment_ptrs_.emplace_back(std::move(egm_owner));
+                EgmSegmentRecord record;
+                record.mount_state =
+                    std::make_shared<Client::MnnvlMountState>();
+                // The exporter cannot always recover a HOST_NUMA VMM extent:
+                // cuMemGetAddressRange is documented for cuMemAlloc memory and
+                // may report a zero base for a cuMemCreate/cuMemMap mapping.
+                // Record what this allocator actually mapped.
+                record.mount_state->allocation_base =
+                    reinterpret_cast<uint64_t>(egm_owner->base());
+                record.mount_state->allocation_length = egm_owner->length();
+                record.allocation = std::move(egm_owner);
+                egm_segments_.push_back(std::move(record));
             } else if (this->protocol == "ascend" ||
                        this->protocol == "ubshmem") {
 #ifdef USE_MEMFABRIC
@@ -1569,8 +1613,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 
             auto pinned_region =
                 TryPinStoreSegment(ptr, mapped_size, this->protocol, "setup");
-            auto mount_result =
-                client_->MountSegment(ptr, mount_size, protocol, seg_location);
+            auto mount_result = client_->MountSegment(
+                ptr, mount_size, protocol, seg_location,
+                egm_config.enabled ? egm_segments_.back().mount_state
+                                   : nullptr);
             if (!mount_result.has_value()) {
                 if (!ReleasePinnedRegionForFree(pinned_region,
                                                 "Store setup segment")) {
@@ -2005,24 +2051,33 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
 
     ErrorCode cleanup_error = storage_shutdown_error_;
     if (client_) {
-        if (!egm_segment_ptrs_.empty()) {
-            for (auto it = egm_segment_ptrs_.rbegin();
-                 it != egm_segment_ptrs_.rend(); ++it) {
-                auto &owner = *it;
-                if (!owner) continue;
-                auto result =
-                    client_->UnmountSegment(owner->base(), owner->length());
-                if (!result) {
-                    // Failed mounts may have no Client record even if
-                    // publication is uncertain. Retain memory unless unmount
-                    // confirms cleanup.
-                    LOG(ERROR)
-                        << "EGM unmount failed: " << toString(result.error())
-                        << "; retaining allocation until process exit";
-                    if (cleanup_error == ErrorCode::OK)
-                        cleanup_error = result.error();
-                    (void)owner.release();
+        for (auto it = egm_segments_.rbegin(); it != egm_segments_.rend();
+             ++it) {
+            auto &owner = it->allocation;
+            if (!owner) continue;
+            auto result =
+                client_->UnmountSegment(owner->base(), owner->length());
+            if (!result) {
+                // A mount that rolled back already erased its Client record,
+                // so unmount reports "not found" for a range that carries no
+                // publication and no export. The retained state proves that;
+                // release the backing in the pass below instead of leaking it
+                // until process exit.
+                if (it->mount_state && it->mount_state->cleanup_confirmed.load(
+                                           std::memory_order_acquire)) {
+                    LOG(INFO) << "EGM allocation has no live mount record ("
+                              << toString(result.error())
+                              << "); releasing confirmed allocation";
+                    continue;
                 }
+                // Failed mounts may have no Client record even if
+                // publication is uncertain. Retain memory unless unmount
+                // confirms cleanup.
+                LOG(ERROR) << "EGM unmount failed: " << toString(result.error())
+                           << "; retaining allocation until process exit";
+                if (cleanup_error == ErrorCode::OK)
+                    cleanup_error = result.error();
+                (void)owner.release();
             }
         }
         if (client_buffer_allocator_ && client_buffer_allocator_->size() > 0 &&
@@ -2060,9 +2115,8 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
             cleanup_error = nof_rc;
         }
     }
-    for (auto it = egm_segment_ptrs_.rbegin(); it != egm_segment_ptrs_.rend();
-         ++it) {
-        auto &owner = *it;
+    for (auto it = egm_segments_.rbegin(); it != egm_segments_.rend(); ++it) {
+        auto &owner = it->allocation;
         if (!owner) continue;
         auto status = owner->Release();
         if (!status.ok()) {
@@ -2073,7 +2127,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
             (void)owner.release();
         }
     }
-    egm_segment_ptrs_.clear();
+    egm_segments_.clear();
     ReleaseAllMountedSegmentRecords();
     ReleaseAllAllocatedSegmentRecords();
     client_buffer_allocator_.reset();

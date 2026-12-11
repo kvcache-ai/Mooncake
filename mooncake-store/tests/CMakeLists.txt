@@ -91,6 +91,9 @@ add_store_test(local_shm_conflict_test local_shm_conflict_test.cpp)
 add_store_test(ranged_disk_lease_test ranged_disk_lease_test.cpp)
 add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
 add_store_test(egm_store_pool_test egm_store_pool_test.cpp)
+set_tests_properties(
+  egm_store_pool_test
+  PROPERTIES ENVIRONMENT "MC_USE_TENT=0;MOONCAKE_STORE_CHECKSUM=0" TIMEOUT 60)
 add_store_test(allocation_strategy_test allocation_strategy_test.cpp)
 add_store_test(client_liveness_test client_liveness_test.cpp)
 add_store_test(client_session_registry_test client_session_registry_test.cpp)
@@ -665,6 +668,14 @@ add_ha_test(oplog_batch_standby_reader_test
 add_ha_test(batch_oplog_pruning_worker_test
             ha/oplog/batch_oplog_pruning_worker_test.cpp)
 add_ha_test(ordered_oplog_writer_test ha/oplog/ordered_oplog_writer_test.cpp)
+# SimpleExecutor owns a SimpleIOExecutor whose inline members call libaio when
+# <libaio.h> is available at compile time. Link aio whenever the library can be
+# located rather than relying on it being in the linker's default search path.
+find_library(MOONCAKE_AIO_LIBRARY NAMES aio)
+if(MOONCAKE_AIO_LIBRARY)
+  target_link_libraries(ordered_oplog_writer_test
+                        PRIVATE ${MOONCAKE_AIO_LIBRARY})
+endif()
 if(MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(ha_metric_manager_test
                              PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)

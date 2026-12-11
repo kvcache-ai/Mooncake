@@ -401,6 +401,34 @@ TEST(TransferEngineConfigOverrideTest, LegacyForceTcpEnvOverridesTentConfig) {
     EXPECT_FALSE(config.get("transports/hp_tcp/enable", true));
 }
 
+TEST(TransferEngineConfigOverrideTest, MnnvlProtocolLeavesEnginePolicyAlone) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports":{"mnnvl":{"enable":false,"egm":false,"egm_strict":false},"tcp":{"enable":true},"nvlink":{"handle_type":"posix","enable":true}},"max_failover_attempts":9,"enable_runtime_queue":true,"enable_progress_worker":true,"enable_auto_failover_on_poll":true})");
+    auto config = std::make_shared<Config>();
+    config->set("metadata_type", "p2p");
+    config->set("local_segment_name", "mnnvl-protocol-scope");
+    // Fail before opening transports: this is a hardware-free policy test.
+    config->set("rpc_server_hostname", kInvalidHostname);
+    // What a protocol=mnnvl caller sets: transport selection and the EGM
+    // allocation mode. Strictness is per buffer, so nothing here may retune
+    // the engine or disable the transports it also serves.
+    config->set("transports/mnnvl/enable", true);
+    config->set("transports/mnnvl/egm", true);
+    config->set("transports/nvlink/handle_type", "fabric");
+    TransferEngineImpl engine(config);
+    EXPECT_FALSE(engine.available());
+    EXPECT_TRUE(config->get("transports/mnnvl/enable", false));
+    EXPECT_TRUE(config->get("transports/mnnvl/egm", false));
+    EXPECT_EQ(config->get("transports/nvlink/handle_type", ""), "fabric");
+    // Engine-wide settings survive the reload untouched.
+    EXPECT_TRUE(config->get("transports/tcp/enable", false));
+    EXPECT_TRUE(config->get("enable_runtime_queue", false));
+    EXPECT_TRUE(config->get("enable_progress_worker", false));
+    EXPECT_TRUE(config->get("enable_auto_failover_on_poll", false));
+    EXPECT_EQ(config->get("max_failover_attempts", -1), 9);
+}
+
 TEST(TransferEngineConfigOverrideTest,
      ExplicitForceTcpSurvivesMcTentConfThroughConstructor) {
     EnvVarGuard conf_guard(

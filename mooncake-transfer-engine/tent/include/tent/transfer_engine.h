@@ -129,13 +129,17 @@ typedef struct tent_notifi_info tent_notifi_info;
 #define TRANSPORT_MLU (17)
 #define TRANSPORT_MEMFABRIC (18)
 
+/* Zero-initialize before use: fields are appended over releases, so an
+ * uninitialized tail would be read as an enabled option. The struct carries no
+ * size field, so consumers have to be rebuilt against this header. */
 struct tent_memory_options {
     char location[64];
     int permission;     /* PERM_LOCAL_READ_WRITE, etc. */
     int transport_type; /* TRANSPORT_RDMA, etc. */
     char shm_path[256];
     size_t shm_offset;
-    int internal; /* 0 = false, nonzero = true */
+    int internal;              /* 0 = false, nonzero = true */
+    int require_remote_export; /* 0 = false; must publish a fabric export */
 };
 
 typedef struct tent_memory_options tent_memory_options_t;
@@ -328,6 +332,19 @@ class TransferEngine {
     // unregisters/frees only after all peers have finished using it.
     Status unmapRemoteMemory(SegmentID peer, void* gva,
                              TransportType type = UNSPEC);
+
+    // Stops all transfer progress: requests still waiting in the dispatcher
+    // queue are canceled, because a transport drain cannot cover them, and
+    // every transport is drained. Caller must prevent concurrent submissions
+    // until memory is released; remote-initiated tasks are covered because
+    // they are owned by the local transports.
+    Status quiesce();
+
+    // Drains only what carries [addr, addr + length) and rejects later
+    // submissions overlapping it, leaving the rest of the engine usable.
+    // Use it instead of quiesce() to release one range while other segments
+    // keep transferring. The range stays registered; unregister it after.
+    Status drainLocalMemoryRange(void* addr, size_t length);
 
     Status registerLocalMemory(void* addr, size_t size,
                                Permission permission = kGlobalReadWrite);
