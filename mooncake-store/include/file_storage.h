@@ -214,7 +214,6 @@ class FileStorage {
     friend class FileStorageShutdownTestPeer;
     std::mutex shutdown_mutex_;
     bool staging_registered_ = false;
-    ErrorCode shutdown_error_ = ErrorCode::OK;
     friend class FileStoragePromotionTest;
     // TEST_F bodies are generated subclasses and do not inherit the fixture's
     // friendship, so the dangling-replica tests are friended by their

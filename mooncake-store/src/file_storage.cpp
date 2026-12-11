@@ -300,8 +300,11 @@ FileStorage::FileStorage(const FileStorageConfig& config,
 }
 
 FileStorage::~FileStorage() {
-    if (!Shutdown())
+    if (!Shutdown()) {
         LOG(ERROR) << "FileStorage shutdown retained a registered arena";
+        (void)new std::shared_ptr<ClientBufferAllocator>(
+            std::move(client_buffer_allocator_));
+    }
 #ifdef USE_URING
     // client_buffer_allocator_ frees the staging buffer after this body, so
     // unpin it here: the source registration and every I/O thread's clone of
@@ -335,19 +338,13 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
         auto result = client_->unregisterLocalMemory(
             client_buffer_allocator_->getBase(), true);
         if (!result && result.error() != ErrorCode::NOT_REGISTERED) {
-            shutdown_error_ = result.error();
-            LOG(ERROR) << "Retaining FileStorage staging arena after "
-                          "unregister failure";
-            (void)new std::shared_ptr<ClientBufferAllocator>(
-                std::move(client_buffer_allocator_));
+            return result;
         }
         staging_registered_ = false;
     }
     // All owned workers have stopped. Release this strong owner while the
     // staging allocator is still alive, so Client's destructor can drain TE.
     client_.reset();
-    if (shutdown_error_ != ErrorCode::OK)
-        return tl::unexpected(shutdown_error_);
     return {};
 }
 

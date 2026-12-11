@@ -950,6 +950,12 @@ RealClient::~RealClient() {
     // A destructor cannot propagate errors, but a teardown failure (e.g.
     // unconfirmed NoF cleanup) must still leave a trace.
     if (!tearDownAll_internal()) {
+        if (file_storage_) {
+            // Destruction cannot defer the remaining teardown for another
+            // close. FileStorage retains its arena if its final retry fails.
+            file_storage_.reset();
+            (void)tearDownAll_internal();
+        }
         LOG(ERROR) << "RealClient teardown completed with cleanup failures; "
                       "some buffers must stay mapped until process exit";
     }
@@ -1093,7 +1099,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // Reset the teardown latch so this instance can be torn down again.
     closed_.store(false, std::memory_order_release);
     offload_rpc_drain_ = RpcDrainGuard{};
-    storage_shutdown_error_ = ErrorCode::OK;
 
     this->protocol = protocol;
     this->ipc_socket_path_ = ipc_socket_path;
@@ -2000,10 +2005,14 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     }
     if (file_storage_) {
         auto result = file_storage_->Shutdown();
-        if (!result) storage_shutdown_error_ = result.error();
+        if (!result) {
+            LOG(ERROR) << "Offload shutdown failed: " << result.error()
+                       << "; retaining client and segment memory for retry";
+            return result;
+        }
     }
 
-    ErrorCode cleanup_error = storage_shutdown_error_;
+    ErrorCode cleanup_error = ErrorCode::OK;
     if (client_) {
         if (!egm_segment_ptrs_.empty()) {
             for (auto it = egm_segment_ptrs_.rbegin();
