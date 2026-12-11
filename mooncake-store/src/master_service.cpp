@@ -6408,6 +6408,8 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
          recovery->availability != WeightAvailabilityState::DEGRADED))
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     const auto identity = recovery->identity;
+    auto lineage_lock =
+        weight_manager_.LockLineage(ToWeightLineageIdentity(identity));
     auto group_lock = weight_manager_.LockGroup(TenantId(identity.tenant_id),
                                                 request.group_id);
     recovery = weight_manager_.GetColdReplica(request.group_id, request.key,
