@@ -2,7 +2,7 @@ name: E2E CI
 
 on:
   pull_request_target:
-    branches: ["main"]
+    branches: ["main", "P2P-Mooncake-Store"]
     types: [labeled]
   workflow_dispatch:
     inputs:

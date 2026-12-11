@@ -2,7 +2,7 @@ name: 'Hygon HCU PR Build & Test'
 
 on:
   pull_request_target:
-    branches: [main]
+    branches: [main, P2P-Mooncake-Store]
     types: [labeled]
 
 permissions:
