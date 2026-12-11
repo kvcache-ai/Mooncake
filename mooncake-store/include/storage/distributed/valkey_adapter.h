@@ -4,10 +4,13 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "storage/distributed/object_storage_adapter.h"
@@ -21,21 +24,34 @@ namespace mooncake {
  *
  * Read from MOONCAKE_VALKEY_ADDR (host:port), MOONCAKE_VALKEY_USERNAME,
  * MOONCAKE_VALKEY_PASSWORD, MOONCAKE_VALKEY_POOL_SIZE,
- * MOONCAKE_VALKEY_TIMEOUT_MS and MOONCAKE_VALKEY_TRANSPORT (`tcp` or `rdma`).
+ * MOONCAKE_VALKEY_TIMEOUT_MS, MOONCAKE_VALKEY_TRANSPORT (`tcp` or `rdma`),
+ * MOONCAKE_VALKEY_TLS, MOONCAKE_VALKEY_TLS_CA_CERT and
+ * MOONCAKE_VALKEY_TLS_SERVER_NAME.
  */
 struct ValkeyAdapterConfig {
     std::string host = "127.0.0.1";
     int port = 6379;
     std::string username;
     std::string password;
+    // Connections per server node.
     int pool_size = 8;
     int timeout_ms = 30000;
     // Move object bytes with server-initiated RDMA (BLOB.RDMA_*) between the
     // Valkey server and this process's Transfer Engine buffers.
     bool rdma = false;
+    // TLS on every connection. The server certificate is verified against
+    // `tls_ca_cert`, or the system trust store when it is empty.
+    bool tls = false;
+    std::string tls_ca_cert;
+    // Server name for SNI; empty sends none.
+    std::string tls_server_name;
 
     static tl::expected<ValkeyAdapterConfig, ErrorCode> FromEnvironment();
 };
+
+// The Valkey Cluster hash slot (0-16383) of a key: CRC16 of the key, or of
+// its hash tag (the bytes between the first `{` and the next `}`, if any).
+uint16_t ValkeyKeyHashSlot(std::string_view key);
 
 /**
  * @brief Stores Mooncake objects in Valkey through the valkey-large-object
@@ -46,18 +62,25 @@ struct ValkeyAdapterConfig {
  * one large object. Logical keys are binary-safe. Valkey may evict objects
  * under its own maxmemory policy; a missing object reads as FILE_NOT_FOUND.
  *
- * Transport: object bytes travel over the RESP connection by default
- * (BLOB.TCP_SET / BLOB.TCP_GET). With MOONCAKE_VALKEY_TRANSPORT=rdma and a
- * Transfer Engine segment bound through BindTransferEndpoint(), the server
- * reads and writes the caller's buffers directly with one-sided RDMA
- * (BLOB.RDMA_SET / BLOB.RDMA_GET). That needs the module's Transfer Engine
- * backend on the server, and the buffers registered with this process's
- * Transfer Engine, which offload sources (mounted segments) and FileStorage's
- * load buffers are. A request the server cannot carry over RDMA, e.g. one whose
- * buffer is not registered, is redone over TCP.
+ * Topology: MOONCAKE_VALKEY_ADDR is a standalone server or any node of a
+ * Valkey Cluster, such as an ElastiCache configuration endpoint. In cluster
+ * mode each key goes to the node that owns its hash slot, from CLUSTER SLOTS;
+ * a MOVED reply refreshes the slot map and the request is retried once.
  *
- * Thread-safe: requests draw connections from a fixed pool, and batch
- * requests are spread across the pool and pipelined per connection.
+ * Transport: object bytes travel over the RESP connection by default
+ * (BLOB.TCP_SET / BLOB.TCP_GET), optionally with TLS. With
+ * MOONCAKE_VALKEY_TRANSPORT=rdma and a Transfer Engine segment bound through
+ * BindTransferEndpoint(), the server reads and writes the caller's buffers
+ * directly with one-sided RDMA (BLOB.RDMA_SET / BLOB.RDMA_GET). That needs the
+ * module's Transfer Engine backend on the server, and the buffers registered
+ * with this process's Transfer Engine, which offload sources (mounted
+ * segments) and FileStorage's load buffers are. A request the server cannot
+ * carry over RDMA, e.g. one whose buffer is not registered, is redone over
+ * TCP.
+ *
+ * Thread-safe: requests draw connections from per-node pools, and batch
+ * requests are grouped by node, spread across its pool and pipelined per
+ * connection.
  */
 class ValkeyObjectStorageAdapter : public ObjectStorageAdapter {
    public:
@@ -66,6 +89,8 @@ class ValkeyObjectStorageAdapter : public ObjectStorageAdapter {
         uint64_t tcp_requests = 0;
         // RDMA attempts that were redone over TCP.
         uint64_t rdma_fallbacks = 0;
+        // MOVED or ASK replies, each followed by a slot map refresh.
+        uint64_t redirects = 0;
     };
 
     explicit ValkeyObjectStorageAdapter(std::string key_prefix);
@@ -92,46 +117,84 @@ class ValkeyObjectStorageAdapter : public ObjectStorageAdapter {
     const char* GetName() const override { return "valkey"; }
 
     TransportStats GetTransportStats() const;
+    // Number of nodes serving keys: 1 for a standalone server.
+    size_t NodeCount() const;
 
    private:
+    struct Node;
     struct Connection {
+        Node* node = nullptr;
         redisContext* context = nullptr;
         // BLOB.RDMA_HELLO was tried on this connection, and whether it worked.
         bool rdma_tried = false;
         bool rdma_ready = false;
     };
     class Lease;
+    // Runs on a connection to the node that owns a key; returns true if the
+    // node redirected the request (MOVED or ASK), so it should be retried.
+    using KeyOp = std::function<bool(Connection&)>;
 
     // `key_prefix_/`, or empty for an empty prefix.
     std::string PhysicalPrefix() const;
     std::string PhysicalKey(const std::string& logical_key) const;
-    Connection* Acquire();
+
+    tl::expected<redisContext*, ErrorCode> Connect(const std::string& host,
+                                                   int port) const;
+    Node* NodeAt(const std::string& host, int port);
+    Node* NodeForKey(const std::string& key);
+    std::vector<Node*> ServingNodes();
+    tl::expected<void, ErrorCode> RefreshSlots();
+    // `op` on the owner of `key`, once more after a redirect. Returns false if
+    // no connection to the owner could be made.
+    bool RunOnKey(const std::string& key, const KeyOp& op);
+
+    Connection* Acquire(Node& node);
     void Release(Connection* connection);
-    tl::expected<redisContext*, ErrorCode> Connect() const;
     // Whether this connection carries RDMA, opening its session on first use.
     bool EnsureRdma(Connection& connection);
 
-    tl::expected<void, ErrorCode> PutOn(Connection& connection,
-                                        const std::string& key,
-                                        const iovec* iov, int iovcnt);
-    tl::expected<void, ErrorCode> TcpPutOn(Connection& connection,
-                                           const std::string& key,
-                                           const iovec* iov, int iovcnt);
-    tl::expected<size_t, ErrorCode> TcpGetOn(Connection& connection,
-                                             const std::string& key, void* buf,
-                                             size_t len);
+    // Each returns true on a redirect, leaving `result` unset.
+    bool PutOn(Connection& connection, const std::string& key, const iovec* iov,
+               int iovcnt, tl::expected<void, ErrorCode>& result);
+    bool TcpPutOn(Connection& connection, const std::string& key,
+                  const iovec* iov, int iovcnt,
+                  tl::expected<void, ErrorCode>& result);
+    bool TcpGetOn(Connection& connection, const std::string& key, void* buf,
+                  size_t len, tl::expected<size_t, ErrorCode>& result);
+    // Pipelined gets of `indices` on one node (a connection from its pool, or
+    // `connection`); requests it redirects are added to `redirected`.
+    void GetOnNode(Node& node, const std::vector<ObjectGetRequest>& requests,
+                   const std::vector<size_t>& indices,
+                   std::vector<tl::expected<size_t, ErrorCode>>& results,
+                   std::vector<size_t>& redirected);
+    void GetOnConnection(Connection& connection,
+                         const std::vector<ObjectGetRequest>& requests,
+                         const std::vector<size_t>& indices,
+                         std::vector<tl::expected<size_t, ErrorCode>>& results,
+                         std::vector<size_t>& redirected);
+    void NoteRedirect();
 
     std::string key_prefix_;
     ValkeyAdapterConfig config_;
+    // Opaque hiredis redisSSLContext; null without TLS.
+    void* ssl_context_ = nullptr;
     std::mutex endpoint_mutex_;
     std::string transfer_endpoint_;
-    std::mutex pool_mutex_;
-    std::condition_variable pool_cv_;
-    std::vector<Connection*> idle_;
-    std::vector<std::unique_ptr<Connection>> all_;
+
+    // Topology. Nodes are never removed, so Node pointers stay valid.
+    mutable std::shared_mutex topology_mutex_;
+    std::vector<std::unique_ptr<Node>> nodes_;
+    bool cluster_ = false;
+    // Owner of each hash slot, in cluster mode (16384 entries; on the heap so
+    // the adapter stays small enough to live on a stack).
+    std::vector<Node*> slots_;
+    Node* seed_ = nullptr;
+    std::mutex refresh_mutex_;
+
     std::atomic<uint64_t> rdma_requests_{0};
     std::atomic<uint64_t> tcp_requests_{0};
     std::atomic<uint64_t> rdma_fallbacks_{0};
+    std::atomic<uint64_t> redirects_{0};
 };
 
 }  // namespace mooncake

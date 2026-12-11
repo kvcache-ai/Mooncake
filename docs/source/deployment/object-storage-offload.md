@@ -185,6 +185,12 @@ module, under the key `<prefix>/<logical key>`, where the prefix is
 are written with `BLOB.TCP_SET` and read with `BLOB.TCP_GET`; keys are listed
 with `SCAN` and sized with `BLOB.INFO`.
 
+`MOONCAKE_VALKEY_ADDR` can be a standalone server or any node of a Valkey
+Cluster. In cluster mode the adapter reads the slot map with `CLUSTER SLOTS`,
+sends each key to the node that owns its hash slot, and lists keys on every
+primary. A `MOVED` reply refreshes the slot map and the request is retried
+once.
+
 ```bash
 valkey-server --loadmodule /path/to/libvalkey_large_object.so
 
@@ -199,9 +205,31 @@ export MOONCAKE_VALKEY_ADDR=valkey-host:6379
 | `MOONCAKE_VALKEY_ADDR` | `127.0.0.1:6379` | Server address as `host:port`. |
 | `MOONCAKE_VALKEY_USERNAME` | Empty | ACL user; sent with `AUTH` only when a password is set. |
 | `MOONCAKE_VALKEY_PASSWORD` | Empty | Password; `AUTH` is skipped when empty. |
-| `MOONCAKE_VALKEY_POOL_SIZE` | `8` | Connections per adapter. Batch requests are spread across them and pipelined per connection. |
+| `MOONCAKE_VALKEY_POOL_SIZE` | `8` | Connections per server node, opened on demand. Batch requests are grouped by node, spread across its connections and pipelined per connection. |
 | `MOONCAKE_VALKEY_TIMEOUT_MS` | `30000` | Connect and per-command timeout. |
 | `MOONCAKE_VALKEY_TRANSPORT` | `tcp` | `tcp`, or `rdma` to let the server move object bytes with RDMA (see below). |
+| `MOONCAKE_VALKEY_TLS` | `false` | Use TLS on every connection. Requires a build with hiredis_ssl and OpenSSL (CMake reports `Valkey adapter TLS: Enabled`). |
+| `MOONCAKE_VALKEY_TLS_CA_CERT` | Empty | CA certificate file to verify the server with. Empty uses the system trust store. |
+| `MOONCAKE_VALKEY_TLS_SERVER_NAME` | The host of `MOONCAKE_VALKEY_ADDR`, if it is a name | Server name sent with SNI. |
+
+#### Amazon ElastiCache distributed KV caching
+
+[Distributed KV caching](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/distributed-kv-caching.html)
+clusters run the large-object module in cluster mode, with encryption in
+transit required. Point the adapter at the configuration endpoint, with TLS,
+and use the `tcp` transport:
+
+```bash
+export MOONCAKE_DISTRIBUTED_FS_TYPE=valkey
+export MOONCAKE_VALKEY_ADDR=<configuration-endpoint>:6379
+export MOONCAKE_VALKEY_TLS=true
+export MOONCAKE_VALKEY_USERNAME=<user>
+# Supply MOONCAKE_VALKEY_PASSWORD through your credential-management mechanism.
+```
+
+ElastiCache's RDMA path uses the module's efa-direct transport, so the
+adapter's `rdma` transport, which works with the module's Transfer Engine
+backend, does not apply to it.
 
 With `MOONCAKE_VALKEY_TRANSPORT=rdma`, the Valkey server reads offloaded
 objects straight out of the owner's mounted segment, and writes loaded objects

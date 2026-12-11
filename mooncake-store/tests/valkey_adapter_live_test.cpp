@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <map>
@@ -182,6 +183,41 @@ TEST_F(ValkeyAdapterLiveTest, BatchPutAndGet) {
     }
     ASSERT_FALSE(results.back());
     EXPECT_EQ(results.back().error(), ErrorCode::FILE_NOT_FOUND);
+}
+
+// Every key goes straight to its owner: no MOVED/ASK once the slot map is
+// loaded, which also checks the hash slot computation against the server's.
+// Against a Valkey Cluster the keys span every node, so ListKeys and
+// GetBatch have to cover all of them.
+TEST_F(ValkeyAdapterLiveTest, KeysRouteToTheirOwnersWithoutRedirects) {
+    constexpr int kCount = 96;
+    std::vector<std::string> keys;
+    for (int i = 0; i < kCount; ++i) {
+        // Mix plain keys with hash-tagged ones (prefix/{tag}...).
+        keys.push_back(i % 3 == 0 ? "{tag" + std::to_string(i % 7) + "}/obj" +
+                                        std::to_string(i)
+                                  : "route/" + std::to_string(i));
+    }
+    for (int i = 0; i < kCount; ++i) {
+        const std::string data = Pattern(4096 + i, 'a' + i % 26);
+        ASSERT_TRUE(adapter_->Put(keys[i], {data.data(), data.size()})) << i;
+    }
+    std::vector<std::string> outs(kCount);
+    std::vector<ObjectGetRequest> gets;
+    for (int i = 0; i < kCount; ++i) {
+        outs[i].assign(4096 + i, '\0');
+        gets.push_back({keys[i], outs[i].data(), outs[i].size()});
+    }
+    auto results = adapter_->GetBatch(gets);
+    for (int i = 0; i < kCount; ++i) {
+        ASSERT_TRUE(results[i]) << i;
+        EXPECT_EQ(outs[i], Pattern(4096 + i, 'a' + i % 26)) << i;
+    }
+    auto listed = adapter_->ListKeys();
+    ASSERT_TRUE(listed);
+    EXPECT_EQ(listed->size(), static_cast<size_t>(kCount));
+    EXPECT_EQ(adapter_->GetTransportStats().redirects, 0u);
+    std::printf("serving nodes: %zu\n", adapter_->NodeCount());
 }
 
 TEST_F(ValkeyAdapterLiveTest, HealthCheck) {

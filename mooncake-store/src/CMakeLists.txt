@@ -310,6 +310,16 @@ endif()
 if(STORE_USE_REDIS)
   list(APPEND MOONCAKE_STORE_CLIENT_SOURCES
        storage/distributed/valkey_adapter.cpp)
+  # TLS for the Valkey adapter (required by ElastiCache distributed KV caching).
+  find_library(MOONCAKE_HIREDIS_SSL_LIBRARY hiredis_ssl)
+  find_package(OpenSSL QUIET)
+  if(MOONCAKE_HIREDIS_SSL_LIBRARY AND OpenSSL_FOUND)
+    message(STATUS "Valkey adapter TLS: Enabled")
+    list(APPEND EXTRA_LIBS ${MOONCAKE_HIREDIS_SSL_LIBRARY} OpenSSL::SSL)
+    add_definitions(-DHAVE_VALKEY_TLS)
+  else()
+    message(STATUS "Valkey adapter TLS: Disabled (requires hiredis_ssl and OpenSSL)")
+  endif()
 endif()
 
 # Find AWS SDK
