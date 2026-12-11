@@ -1332,9 +1332,18 @@ class RealClient : public PyClient {
     std::unordered_map<UUID, ShmContext, boost::hash<UUID>> shm_contexts_;
 
     mutable std::shared_mutex registered_buffer_mutex_;
+    // Reserve each address while TE and NoF registration run without the lock.
+    std::unordered_set<void *> registering_buffers_;
+    struct BufferCleanup {
+        enum class Stage { kTransferEngine, kNof, kComplete };
+        std::mutex mutex;
+        Stage stage = Stage::kTransferEngine;
+    };
     struct BufferRegistrationRecord {
         size_t size;
-        bool te_released = false;
+        // A cleanup attempt hides this range from readers. Queued unregisters
+        // keep the same cleanup state across retries and address reuse.
+        std::shared_ptr<BufferCleanup> cleanup = nullptr;
     };
     // A present record means "registered OR cleanup-pending": a record is
     // retained when NoF/TE cleanup failed, in which case the buffer must
@@ -1511,7 +1520,9 @@ class RealClient : public PyClient {
     tl::expected<std::string, ErrorCode> StartEmbeddedMaster(
         bool enable_ssd_offload);
 
-    std::mutex teardown_mutex_;
+    // Register and unregister share this lock while using the backends.
+    // Teardown takes it exclusively before destroying the client.
+    std::shared_mutex teardown_mutex_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
     friend class RealClientShutdownTestPeer;
