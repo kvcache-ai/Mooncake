@@ -257,7 +257,9 @@ WeightStoreManager::BeginWeightImport(const BeginWeightImportRequest& request) {
         return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
     }
     normalized.payload_group_id = canonical_group;
-    auto operation_lock = LockGroup(request.identity);
+    [[maybe_unused]] auto lineage_operation_lock =
+        LockLineage(ToWeightLineageIdentity(request.identity));
+    [[maybe_unused]] auto group_operation_lock = LockGroup(request.identity);
     const auto now_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
@@ -273,11 +275,14 @@ WeightMetadataStore::Result<WeightRevisionMetadata>
 WeightStoreManager::CommitWeightImport(
     const CommitWeightImportRequest& request) {
     const auto canonical_group = MakeWeightPayloadGroupId(request.identity);
-    if (canonical_group.empty() ||
+    if (canonical_group.empty() || request.expected_metadata_generation == 0 ||
+        !ValidateWeightManifestReference(request.manifest).ok() ||
         request.manifest.payload_group_id != canonical_group) {
         return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
     }
-    auto operation_lock = LockGroup(request.identity);
+    [[maybe_unused]] auto lineage_operation_lock =
+        LockLineage(ToWeightLineageIdentity(request.identity));
+    [[maybe_unused]] auto group_operation_lock = LockGroup(request.identity);
     const auto now_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
@@ -334,7 +339,13 @@ WeightStoreManager::ReattachColdReplica(
 
 WeightMetadataStore::Result<WeightRevisionMetadata>
 WeightStoreManager::AbortWeightImport(const AbortWeightImportRequest& request) {
-    auto operation_lock = LockGroup(request.identity);
+    const auto canonical_group = MakeWeightPayloadGroupId(request.identity);
+    if (canonical_group.empty()) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    [[maybe_unused]] auto lineage_operation_lock =
+        LockLineage(ToWeightLineageIdentity(request.identity));
+    [[maybe_unused]] auto group_operation_lock = LockGroup(request.identity);
     const auto now_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
@@ -534,7 +545,9 @@ WeightStoreManager::AcquireWeightRevisionLease(
     if (canonical_group.empty()) {
         return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
     }
-    [[maybe_unused]] auto operation_lock = LockGroup(request.identity);
+    [[maybe_unused]] auto lineage_operation_lock =
+        LockLineage(ToWeightLineageIdentity(request.identity));
+    [[maybe_unused]] auto group_operation_lock = LockGroup(request.identity);
     const auto now_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
@@ -549,26 +562,24 @@ WeightStoreManager::AcquireWeightRevisionLease(
 WeightMetadataStore::Result<WeightRevisionLease>
 WeightStoreManager::RenewWeightRevisionLease(
     const RenewWeightRevisionLeaseRequest& request) {
-    auto now_ms = static_cast<uint64_t>(
+    auto current_lease = weight_metadata_.GetLease(request.lease_id);
+    if (!current_lease) {
+        return tl::make_unexpected(current_lease.error());
+    }
+    [[maybe_unused]] auto lineage_operation_lock =
+        LockLineage(ToWeightLineageIdentity(current_lease->identity));
+    const auto canonical_group =
+        MakeWeightPayloadGroupId(current_lease->identity);
+    if (canonical_group.empty()) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    [[maybe_unused]] auto group_operation_lock =
+        LockGroup(current_lease->identity);
+    const auto now_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count());
     auto mutation = weight_metadata_.PrepareRenewLease(request, now_ms);
-    if (!mutation) {
-        return tl::make_unexpected(mutation.error());
-    }
-    const auto canonical_group =
-        MakeWeightPayloadGroupId(mutation->previous->identity);
-    if (canonical_group.empty()) {
-        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
-    }
-    [[maybe_unused]] auto operation_lock =
-        LockGroup(mutation->previous->identity);
-    now_ms = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count());
-    mutation = weight_metadata_.PrepareRenewLease(request, now_ms);
     if (!mutation) {
         return tl::make_unexpected(mutation.error());
     }
@@ -668,6 +679,8 @@ WeightStoreManager::StartWeightResidencyOperation(
     if (canonical_group.empty()) {
         return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
     }
+    [[maybe_unused]] auto lineage_operation_lock =
+        LockLineage(ToWeightLineageIdentity(request.identity));
     [[maybe_unused]] auto group_operation_lock = LockGroup(request.identity);
     const auto now_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1175,6 +1188,7 @@ WeightStoreManager::ReconcileWeightRevisionBounded(
 WeightMetadataStore::Result<WeightRevisionMetadata>
 WeightStoreManager::DeleteWeightRevision(
     const DeleteWeightRevisionRequest& request) {
+    auto lineage_lock = LockLineage(ToWeightLineageIdentity(request.identity));
     const auto canonical_group = MakeWeightPayloadGroupId(request.identity);
     if (canonical_group.empty()) {
         return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
@@ -1410,10 +1424,13 @@ size_t WeightStoreManager::ReconcileWeightMetadataStoreOnce(uint64_t now_ms,
 WeightMetadataStore::Result<WeightRevisionMetadata>
 WeightStoreManager::UpdateWeightPolicy(
     const UpdateWeightPolicyRequest& request) {
-    if (MakeWeightPayloadGroupId(request.identity).empty()) {
+    const auto canonical_group = MakeWeightPayloadGroupId(request.identity);
+    if (canonical_group.empty()) {
         return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
     }
-    auto group_operation_lock = LockGroup(request.identity);
+    [[maybe_unused]] auto lineage_operation_lock =
+        LockLineage(ToWeightLineageIdentity(request.identity));
+    [[maybe_unused]] auto group_operation_lock = LockGroup(request.identity);
     const auto now_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
@@ -1472,6 +1489,13 @@ bool WeightStoreManager::RecordOffloadFailures(
         }
     }
     return !operation_error_persist_failed;
+}
+
+std::unique_lock<std::mutex> WeightStoreManager::LockLineage(
+    const WeightLineageIdentity& identity) {
+    const auto key = MakeWeightLineageMetadataKey(identity);
+    return std::unique_lock(
+        lineage_locks_[std::hash<std::string>{}(key) % lineage_locks_.size()]);
 }
 
 }  // namespace mooncake
