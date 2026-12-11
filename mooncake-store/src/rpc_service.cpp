@@ -489,6 +489,10 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
                                const uint64_t slice_length,
                                const ReplicateConfig& config,
                                const std::string& tenant_id) {
+    // Serving traffic keeps the session alive (see
+    // MasterService::RefreshClientLiveness); BatchPutStart fans into this
+    // per key, so the whole batch refreshes too.
+    master_service_.RefreshClientLiveness(client_id);
     auto result = execute_rpc(
         "PutStart",
         [&] {
