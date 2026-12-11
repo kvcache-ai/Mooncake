@@ -471,6 +471,7 @@ RegistrationResult PrefixCacheTable::Register(
 
     auto candidate =
         std::make_shared<ContextState>(registration.profile, block_limit_);
+    candidate->extra_key_format = registration.extra_key_format;
     if (registration.layout) {
         candidate->hybrid = std::make_shared<HybridIndex>(registration.layout);
         candidate->hybrid->Register(registration.instance_id,
@@ -502,6 +503,13 @@ RegistrationResult PrefixCacheTable::Register(
         return {.error =
                     "registration conflicts with the ContextKey cache layout"};
     }
+    if (state->extra_key_format && registration.extra_key_format &&
+        *state->extra_key_format != *registration.extra_key_format) {
+        return {
+            .error =
+                "registration conflicts with the ContextKey extra-key format: "
+                "vLLM < v0.31 and >= v0.31 cannot share a context"};
+    }
     auto publisher = state->instance_publishers.find(registration.instance_id);
     if (publisher != state->instance_publishers.end()) {
         auto rank = publisher->second.find(registration.dp_rank);
@@ -519,6 +527,9 @@ RegistrationResult PrefixCacheTable::Register(
             !error.empty()) {
             return {.error = std::move(error)};
         }
+    }
+    if (registration.extra_key_format) {
+        state->extra_key_format = registration.extra_key_format;
     }
     const bool inserted = state->instance_ranks[registration.instance_id]
                               .insert(registration.dp_rank)
@@ -965,10 +976,38 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
                                     instance_filter);
     }
 
+    // Resolve the optional filter and copy rank sets before probing. The copies
+    // remain valid while the probe releases and reacquires state.mutex.
+    std::map<std::string, std::set<int64_t>> selected_instances;
+    auto extra_key_format = VllmExtraKeyFormat::kUntagged;
+    const bool needs_extra_key_format =
+        DependsOnExtraKeyFormat(state->profile, context, cache_salt);
+    {
+        std::shared_lock select_lock(state->mutex);
+        if (instance_filter.has_value()) {
+            auto instance = state->instance_ranks.find(*instance_filter);
+            if (instance == state->instance_ranks.end()) {
+                return results;
+            }
+            selected_instances.emplace(instance->first, instance->second);
+        } else {
+            selected_instances = state->instance_ranks;
+        }
+        if (needs_extra_key_format) {
+            extra_key_format =
+                state->extra_key_format.value_or(VllmExtraKeyFormat::kUntagged);
+        }
+    }
+    if (selected_instances.empty()) {
+        return results;
+    }
+
     // The profile is immutable, and the shared_ptr keeps state alive while the
     // hash strategy and chain are built without holding state.mutex.
     std::string strategy_error;
-    auto strategy = CreateHashStrategy(state->profile, &strategy_error);
+    auto strategy =
+        CreateHashStrategy(state->profile, &strategy_error, HashDomain::kRaw,
+                           std::nullopt, extra_key_format);
     if (!strategy) {
         LOG(ERROR) << "Registered hash profile became invalid: "
                    << strategy_error;
@@ -991,25 +1030,6 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
         (state->profile.strategy == "sglang_bigram" && !token_ids.empty())
             ? token_ids.size() - 1
             : token_ids.size();
-
-    // Resolve the optional filter and copy rank sets before probing. The copies
-    // remain valid while the probe releases and reacquires state.mutex.
-    std::map<std::string, std::set<int64_t>> selected_instances;
-    {
-        std::shared_lock select_lock(state->mutex);
-        if (instance_filter.has_value()) {
-            auto instance = state->instance_ranks.find(*instance_filter);
-            if (instance == state->instance_ranks.end()) {
-                return results;
-            }
-            selected_instances.emplace(instance->first, instance->second);
-        } else {
-            selected_instances = state->instance_ranks;
-        }
-    }
-    if (selected_instances.empty()) {
-        return results;
-    }
 
     // Probe indexed block presence in chunks. Hashing runs outside the lock;
     // each chunk holds a shared lock only for table lookups.

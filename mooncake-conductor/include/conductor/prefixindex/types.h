@@ -55,6 +55,11 @@ struct SharedObjectOwner {
 // A storage medium does not imply that another engine can access it.
 using TierOwner = std::variant<EngineOwner, SharedObjectOwner>;
 
+// How vLLM extra keys enter block hashes. vLLM < v0.31 hashes bare strings;
+// v0.31 and later hashes tagged tuples such as ("cache_salt", salt).
+// Conductor picks the format from the engine version detected at startup.
+enum class VllmExtraKeyFormat { kUntagged, kTagged };
+
 struct EngineRegistration {
     ContextKey context;
     HashProfile profile;
@@ -65,6 +70,9 @@ struct EngineRegistration {
     common::PublisherKind publisher_kind = common::PublisherKind::kVllm;
     std::shared_ptr<const CacheLayout> layout;
     std::set<std::string> readable_domains;
+    // nullopt when no engine version was detected: the context's format, or
+    // kUntagged for a new context, applies.
+    std::optional<VllmExtraKeyFormat> extra_key_format;
 };
 
 struct EngineMutation {

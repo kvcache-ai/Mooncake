@@ -2,28 +2,145 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <utility>
+
+#include "random.h"
 
 namespace mooncake {
 
 LocalSsdTaskMailbox::LocalSsdTaskMailbox(bool enable_offloading)
     : enable_offloading_(enable_offloading) {}
 
+namespace {
+
+uint64_t TokenOf(const OffloadTaskItem& task) { return task.token.value_or(0); }
+
+// Whether `task` is the copy `token` names; 0 names any.
+bool MatchesToken(const OffloadTaskItem& task, uint64_t token) {
+    return token == 0 || TokenOf(task) == token;
+}
+
+bool IsDue(std::chrono::system_clock::time_point expires_at,
+           std::chrono::system_clock::time_point now) {
+    return expires_at != std::chrono::system_clock::time_point{} &&
+           expires_at <= now;
+}
+
+// The earlier of two deadlines, where the default value means none.
+std::chrono::system_clock::time_point EarlierDeadline(
+    std::chrono::system_clock::time_point a,
+    std::chrono::system_clock::time_point b) {
+    if (a == std::chrono::system_clock::time_point{}) {
+        return b;
+    }
+    if (b == std::chrono::system_clock::time_point{}) {
+        return a;
+    }
+    return std::min(a, b);
+}
+
+}  // namespace
+
 ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
                                               size_t limit) {
     MutexLocker lock(&mutex_);
+    const OffloadEnqueueOptions options{.pending_limit = limit};
+    const auto now = SteadyClock::now();
+    auto index = TenantId(task.tenant_id).MakeScopedKey(task.key);
+    if (auto err = CheckOffloadLocked(index, options, now);
+        err != ErrorCode::OK) {
+        return err;
+    }
+    InsertOffloadLocked(std::move(index), std::move(task), options, now);
+    return ErrorCode::OK;
+}
+
+ErrorCode LocalSsdTaskMailbox::CheckOffloadLocked(
+    const std::string& index, const OffloadEnqueueOptions& options,
+    SteadyClock::time_point now) const {
     if (!enable_offloading_) {
         return ErrorCode::UNABLE_OFFLOADING;
     }
-    if (pending_offloads_.size() >= limit) {
+    if (pending_offloads_.size() >= options.pending_limit) {
         return ErrorCode::KEYS_ULTRA_LIMIT;
     }
-    auto index = TenantId(task.tenant_id).MakeScopedKey(task.key);
-    if (!pending_offloads_.emplace(std::move(index), std::move(task)).second) {
+    if (options.track && options.max_inflight > 0) {
+        if (counted_.objects() >= options.max_inflight) {
+            return ErrorCode::KEYS_ULTRA_LIMIT;
+        }
+        if (options.stall_window.count() > 0 && counted_.objects() > 0 &&
+            now - last_progress_ > options.stall_window) {
+            return ErrorCode::KEYS_ULTRA_LIMIT;
+        }
+    }
+    if (pending_offloads_.contains(index) ||
+        inflight_offloads_.contains(index)) {
         return ErrorCode::OBJECT_ALREADY_EXISTS;
     }
     return ErrorCode::OK;
+}
+
+void LocalSsdTaskMailbox::InsertOffloadLocked(
+    std::string index, OffloadTaskItem task,
+    const OffloadEnqueueOptions& options, SteadyClock::time_point now) {
+    const bool counted = options.track && options.max_inflight > 0;
+    if (counted) {
+        if (counted_.objects() == 0) {
+            last_progress_ = now;
+        }
+        CountLocked(task, /*inflight=*/false, /*add=*/true);
+    }
+    pending_offloads_.emplace(std::move(index),
+                              PendingOffload{.task = std::move(task),
+                                             .tracked = options.track,
+                                             .counted = counted,
+                                             .expires_at = options.expires_at});
+}
+
+void LocalSsdTaskMailbox::CountLocked(const OffloadTaskItem& task,
+                                      bool inflight, bool add) {
+    const uint64_t bytes = task.size > 0 ? static_cast<uint64_t>(task.size) : 0;
+    auto apply = [&](Counts& counts) {
+        auto& objects =
+            inflight ? counts.inflight_objects : counts.pending_objects;
+        auto& total = inflight ? counts.inflight_bytes : counts.pending_bytes;
+        if (add) {
+            ++objects;
+            total += bytes;
+        } else {
+            --objects;
+            total -= bytes;
+        }
+    };
+    apply(counted_);
+    auto it =
+        counted_by_tenant_.try_emplace(TenantId(task.tenant_id).value()).first;
+    apply(it->second);
+    if (it->second.objects() == 0) {
+        counted_by_tenant_.erase(it);
+    }
+}
+
+void LocalSsdTaskMailbox::ErasePendingLocked(PendingMap::iterator it) {
+    if (it->second.counted) {
+        CountLocked(it->second.task, /*inflight=*/false, /*add=*/false);
+    }
+    pending_offloads_.erase(it);
+}
+
+LocalSsdTaskMailbox::DetachedSource LocalSsdTaskMailbox::EraseInFlightLocked(
+    InFlightMap::iterator it) {
+    if (it->second.counted) {
+        CountLocked(it->second.task, /*inflight=*/true, /*add=*/false);
+    }
+    DetachedSource source = std::move(it->second.detached_source);
+    if (source) {
+        --detached_sources_;
+    }
+    inflight_offloads_.erase(it);
+    return source;
 }
 
 std::vector<OffloadTaskItem> LocalSsdTaskMailbox::SetOffloadingAndTakePending(
@@ -32,17 +149,41 @@ std::vector<OffloadTaskItem> LocalSsdTaskMailbox::SetOffloadingAndTakePending(
     enable_offloading_ = enabled;
     std::vector<OffloadTaskItem> tasks;
     tasks.reserve(pending_offloads_.size());
-    for (auto& [_, task] : pending_offloads_) {
-        tasks.push_back(std::move(task));
+    for (auto it = pending_offloads_.begin(); it != pending_offloads_.end();) {
+        auto node = pending_offloads_.extract(it++);
+        auto& entry = node.mapped();
+        if (entry.counted) {
+            CountLocked(entry.task, /*inflight=*/false, /*add=*/false);
+        }
+        if (!enabled || !entry.tracked) {
+            tasks.push_back(std::move(entry.task));
+            continue;
+        }
+        // In flight until its copy ends. Enqueue refuses a key pending or in
+        // flight, so it is not in flight already.
+        tasks.push_back(entry.task);
+        if (entry.counted) {
+            CountLocked(entry.task, /*inflight=*/true, /*add=*/true);
+        }
+        inflight_offloads_.emplace(
+            std::move(node.key()),
+            InFlightOffload{.task = std::move(entry.task),
+                            .counted = entry.counted,
+                            .expires_at = entry.expires_at,
+                            .detached_source = nullptr});
     }
-    pending_offloads_.clear();
     return tasks;
 }
 
 bool LocalSsdTaskMailbox::RemoveOffload(const TenantId& tenant_id,
                                         std::string_view key) {
     MutexLocker lock(&mutex_);
-    return pending_offloads_.erase(tenant_id.MakeScopedKey(key)) != 0;
+    auto it = pending_offloads_.find(tenant_id.MakeScopedKey(key));
+    if (it == pending_offloads_.end()) {
+        return false;
+    }
+    ErasePendingLocked(it);
+    return true;
 }
 
 ErrorCode LocalSsdTaskMailbox::EnqueuePromotion(PromotionTaskItem task) {
@@ -114,6 +255,10 @@ bool LocalSsdTaskMailbox::ConsumeRemoveAll() {
     return std::exchange(pending_remove_all_, false);
 }
 
+LocalSsdManager::LocalSsdManager()
+    : next_token_(
+          randomUniform<uint64_t>(1, std::numeric_limits<uint64_t>::max())) {}
+
 ErrorCode LocalSsdManager::RegisterClient(const UUID& client_id,
                                           bool enable_offloading) {
     std::unique_lock lock(mutex_);
@@ -162,8 +307,35 @@ void LocalSsdManager::WaitForOperations(const ClientMap& clients) {
     }
 }
 
-std::optional<int64_t> LocalSsdManager::UnregisterClient(
-    const UUID& client_id) {
+std::optional<LocalSsdManager::LockedMailboxes> LocalSsdManager::LockMailboxes(
+    std::span<const UUID> client_ids, bool require_all) const {
+    std::vector<UUID> sorted_ids(client_ids.begin(), client_ids.end());
+    std::sort(sorted_ids.begin(), sorted_ids.end());
+    sorted_ids.erase(std::unique(sorted_ids.begin(), sorted_ids.end()),
+                     sorted_ids.end());
+
+    LockedMailboxes locked;
+    locked.clients.reserve(sorted_ids.size());
+    for (const auto& client_id : sorted_ids) {
+        auto client = FindClient(client_id);
+        if (!client) {
+            if (require_all) {
+                return std::nullopt;
+            }
+            continue;
+        }
+        locked.clients.push_back(std::move(*client));
+    }
+    // In client order, so two of these cannot deadlock.
+    locked.locks.reserve(locked.clients.size());
+    for (auto& client : locked.clients) {
+        locked.locks.emplace_back(client.record->mailbox.mutex_);
+    }
+    return locked;
+}
+
+std::optional<LocalSsdManager::UnregisteredClient>
+LocalSsdManager::UnregisterClient(const UUID& client_id) {
     std::shared_ptr<ClientRecord> record;
     {
         std::unique_lock lock(mutex_);
@@ -175,9 +347,40 @@ std::optional<int64_t> LocalSsdManager::UnregisterClient(
         clients_.erase(it);
     }
 
-    std::unique_lock lifecycle_lock(record->lifecycle_mutex);
-    MutexLocker stats_lock(&record->stats_mutex);
-    return record->total_capacity_bytes;
+    UnregisteredClient result;
+    std::vector<DetachedSource> released;
+    {
+        std::unique_lock lifecycle_lock(record->lifecycle_mutex);
+        {
+            MutexLocker stats_lock(&record->stats_mutex);
+            result.reported_capacity = record->total_capacity_bytes;
+        }
+        auto& mailbox = record->mailbox;
+        MutexLocker mailbox_lock(&mailbox.mutex_);
+        auto add_ended = [&](const OffloadTaskItem& task) {
+            result.ended_offloads.push_back(
+                EndedOffload{.client_id = client_id,
+                             .tenant_id = TenantId(task.tenant_id),
+                             .key = task.key,
+                             .token = TokenOf(task)});
+        };
+        for (auto it = mailbox.pending_offloads_.begin();
+             it != mailbox.pending_offloads_.end();) {
+            if (it->second.tracked) {
+                add_ended(it->second.task);
+            }
+            mailbox.ErasePendingLocked(it++);
+        }
+        for (auto it = mailbox.inflight_offloads_.begin();
+             it != mailbox.inflight_offloads_.end();) {
+            add_ended(it->second.task);
+            if (auto source = mailbox.EraseInFlightLocked(it++)) {
+                released.push_back(std::move(source));
+            }
+        }
+    }
+    // `released` goes here, with no lock held.
+    return result;
 }
 
 tl::expected<LocalSsdManager::CapacityChange, ErrorCode>
@@ -208,22 +411,62 @@ std::optional<LocalSsdManager::Usage> LocalSsdManager::GetUsage(
                  record.used_bytes.load(std::memory_order_relaxed)};
 }
 
+bool LocalSsdManager::TryReserveBytes(const UUID& client_id, uint64_t bytes) {
+    auto client = FindClient(client_id);
+    if (!client) return false;
+    auto& record = *client->record;
+    MutexLocker lock(&record.stats_mutex);
+    auto used = record.used_bytes.load(std::memory_order_relaxed);
+    if (used < 0 || used > record.total_capacity_bytes ||
+        bytes > static_cast<uint64_t>(record.total_capacity_bytes - used))
+        return false;
+    record.used_bytes.fetch_add(static_cast<int64_t>(bytes),
+                                std::memory_order_relaxed);
+    return true;
+}
+
 bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
     auto client = FindClient(client_id);
     if (!client) {
         return false;
     }
+    MutexLocker lock(&client->record->stats_mutex);
     client->record->used_bytes.fetch_add(delta, std::memory_order_relaxed);
     return true;
 }
 
-ErrorCode LocalSsdManager::EnqueueOffload(const UUID& client_id,
-                                          OffloadTaskItem task, size_t limit) {
-    auto client = FindClient(client_id);
-    if (!client) {
-        return ErrorCode::SEGMENT_NOT_FOUND;
+tl::expected<uint64_t, ErrorCode> LocalSsdManager::EnqueueOffload(
+    std::span<const UUID> client_ids, OffloadTaskItem task,
+    const OffloadEnqueueOptions& options) NO_THREAD_SAFETY_ANALYSIS {
+    if (client_ids.empty()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return client->record->mailbox.EnqueueOffload(std::move(task), limit);
+    auto locked = LockMailboxes(client_ids, /*require_all=*/true);
+    if (!locked) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const std::string index = TenantId(task.tenant_id).MakeScopedKey(task.key);
+    for (const auto& client : locked->clients) {
+        auto err =
+            client.record->mailbox.CheckOffloadLocked(index, options, now);
+        if (err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
+        }
+    }
+    uint64_t token = 0;
+    if (options.track) {
+        do {
+            token = next_token_.fetch_add(1, std::memory_order_relaxed);
+        } while (token == 0);
+        task.token = token;
+    } else {
+        task.token = std::nullopt;
+    }
+    for (auto& client : locked->clients) {
+        client.record->mailbox.InsertOffloadLocked(index, task, options, now);
+    }
+    return token;
 }
 
 tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
@@ -255,45 +498,172 @@ size_t LocalSsdManager::RemoveOffloadFromAll(const TenantId& tenant_id,
 
 bool LocalSsdManager::CancelOffloadsIfAllPending(
     const std::vector<UUID>& client_ids, const TenantId& tenant_id,
-    std::string_view key) {
+    std::string_view key) NO_THREAD_SAFETY_ANALYSIS {
     if (client_ids.empty()) {
         return false;
     }
-
-    std::vector<UUID> sorted_ids = client_ids;
-    std::sort(sorted_ids.begin(), sorted_ids.end());
-    sorted_ids.erase(std::unique(sorted_ids.begin(), sorted_ids.end()),
-                     sorted_ids.end());
-
-    std::vector<ClientAccess> clients;
-    clients.reserve(sorted_ids.size());
-    for (const auto& client_id : sorted_ids) {
-        auto client = FindClient(client_id);
-        if (!client) {
-            return false;
-        }
-        clients.push_back(std::move(*client));
+    // Every mailbox is held before any entry is checked, so a heartbeat
+    // drains one either before this starts or after it commits, never
+    // leaving a partially cancelled set of mirrors.
+    auto locked = LockMailboxes(client_ids, /*require_all=*/true);
+    if (!locked) {
+        return false;
     }
-
-    // Hold every mailbox lock before checking any entry. A heartbeat can
-    // therefore either drain a mailbox before this operation starts or after
-    // it commits, but cannot leave a partially cancelled set of mirrors.
-    std::vector<std::unique_lock<Mutex>> mailbox_locks;
-    mailbox_locks.reserve(clients.size());
-    for (auto& client : clients) {
-        mailbox_locks.emplace_back(client.record->mailbox.mutex_);
-    }
-
     const std::string index = tenant_id.MakeScopedKey(key);
-    for (const auto& client : clients) {
+    for (const auto& client : locked->clients) {
         if (!client.record->mailbox.pending_offloads_.contains(index)) {
             return false;
         }
     }
-    for (auto& client : clients) {
-        client.record->mailbox.pending_offloads_.erase(index);
+    for (auto& client : locked->clients) {
+        auto& mailbox = client.record->mailbox;
+        mailbox.ErasePendingLocked(mailbox.pending_offloads_.find(index));
     }
     return true;
+}
+
+bool LocalSsdManager::CompleteOffload(const UUID& client_id,
+                                      const TenantId& tenant_id,
+                                      std::string_view key, uint64_t token) {
+    DetachedSource released;
+    auto client = FindClient(client_id);
+    if (!client) {
+        return false;
+    }
+    auto& mailbox = client->record->mailbox;
+    MutexLocker lock(&mailbox.mutex_);
+    const std::string index = tenant_id.MakeScopedKey(key);
+    bool counted = false;
+    if (auto it = mailbox.inflight_offloads_.find(index);
+        it != mailbox.inflight_offloads_.end() &&
+        MatchesToken(it->second.task, token)) {
+        counted = it->second.counted;
+        released = mailbox.EraseInFlightLocked(it);
+    } else if (auto pending = mailbox.pending_offloads_.find(index);
+               pending != mailbox.pending_offloads_.end() &&
+               pending->second.tracked &&
+               MatchesToken(pending->second.task, token)) {
+        // Reported before a heartbeat handed it over: a rescan found it.
+        counted = pending->second.counted;
+        mailbox.ErasePendingLocked(pending);
+    } else {
+        return false;
+    }
+    if (counted) {
+        mailbox.last_progress_ = std::chrono::steady_clock::now();
+    }
+    lock.unlock();
+    released.reset();
+    return true;
+}
+
+LocalSsdManager::Detached LocalSsdManager::DetachOffloadSource(
+    std::span<const UUID> client_ids, const TenantId& tenant_id,
+    std::string_view key, uint64_t token, DetachedSource source,
+    std::chrono::system_clock::time_point expires_at)
+    NO_THREAD_SAFETY_ANALYSIS {
+    Detached result;
+    std::vector<DetachedSource> released;
+    {
+        auto locked = LockMailboxes(client_ids, /*require_all=*/false);
+        const std::string index = tenant_id.MakeScopedKey(key);
+        for (auto& client : locked->clients) {
+            auto& mailbox = client.record->mailbox;
+            if (auto it = mailbox.pending_offloads_.find(index);
+                it != mailbox.pending_offloads_.end() && it->second.tracked &&
+                MatchesToken(it->second.task, token)) {
+                mailbox.ErasePendingLocked(it);
+                ++result.dropped;
+                continue;
+            }
+            auto it = mailbox.inflight_offloads_.find(index);
+            if (it == mailbox.inflight_offloads_.end() ||
+                !MatchesToken(it->second.task, token)) {
+                continue;
+            }
+            auto& entry = it->second;
+            if (entry.detached_source) {
+                released.push_back(std::move(entry.detached_source));
+            } else {
+                ++mailbox.detached_sources_;
+            }
+            entry.detached_source = source;
+            entry.expires_at = EarlierDeadline(entry.expires_at, expires_at);
+            ++result.held_by;
+        }
+    }
+    // The caller's reference and any replaced one go with no lock held.
+    source.reset();
+    released.clear();
+    return result;
+}
+
+std::vector<LocalSsdManager::EndedOffload> LocalSsdManager::ReapExpiredOffloads(
+    std::chrono::system_clock::time_point now) {
+    std::vector<EndedOffload> ended;
+    std::vector<DetachedSource> released;
+    auto clients = SnapshotClients();
+    for (auto& client : clients) {
+        auto& mailbox = client.record->mailbox;
+        MutexLocker lock(&mailbox.mutex_);
+        auto add_ended = [&](const OffloadTaskItem& task) {
+            ended.push_back(EndedOffload{.client_id = client.client_id,
+                                         .tenant_id = TenantId(task.tenant_id),
+                                         .key = task.key,
+                                         .token = TokenOf(task)});
+        };
+        for (auto it = mailbox.pending_offloads_.begin();
+             it != mailbox.pending_offloads_.end();) {
+            if (it->second.tracked && IsDue(it->second.expires_at, now)) {
+                add_ended(it->second.task);
+                mailbox.ErasePendingLocked(it++);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = mailbox.inflight_offloads_.begin();
+             it != mailbox.inflight_offloads_.end();) {
+            if (IsDue(it->second.expires_at, now)) {
+                add_ended(it->second.task);
+                if (auto source = mailbox.EraseInFlightLocked(it++)) {
+                    released.push_back(std::move(source));
+                }
+            } else {
+                ++it;
+            }
+        }
+    }
+    clients.clear();
+    released.clear();
+    return ended;
+}
+
+std::vector<LocalSsdManager::ClientOffloadState>
+LocalSsdManager::GetOffloadStates(const TenantId* tenant_id) const {
+    std::vector<ClientOffloadState> states;
+    auto clients = SnapshotClients();
+    states.reserve(clients.size());
+    for (const auto& client : clients) {
+        const auto& mailbox = client.record->mailbox;
+        MutexLocker lock(&mailbox.mutex_);
+        LocalSsdTaskMailbox::Counts counts = mailbox.counted_;
+        if (tenant_id != nullptr) {
+            auto it = mailbox.counted_by_tenant_.find(tenant_id->value());
+            counts = it == mailbox.counted_by_tenant_.end()
+                         ? LocalSsdTaskMailbox::Counts{}
+                         : it->second;
+        }
+        states.push_back(
+            ClientOffloadState{.client_id = client.client_id,
+                               .offloading_enabled = mailbox.enable_offloading_,
+                               .pending_objects = counts.pending_objects,
+                               .inflight_objects = counts.inflight_objects,
+                               .pending_bytes = counts.pending_bytes,
+                               .inflight_bytes = counts.inflight_bytes,
+                               .detached_sources = mailbox.detached_sources_,
+                               .last_progress = mailbox.last_progress_});
+    }
+    return states;
 }
 
 ErrorCode LocalSsdManager::EnqueuePromotion(const UUID& client_id,

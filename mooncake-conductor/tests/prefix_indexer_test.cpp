@@ -17,6 +17,7 @@
 #include "conductor/prefixindex/hash_strategy.h"
 #include "conductor/prefixindex/prefix_indexer.h"
 #include "prefix_indexer_test_peer.h"
+#include "test_fixtures.h"
 
 namespace {
 
@@ -39,6 +40,7 @@ using mooncake::conductor::prefixindex::SharedClear;
 using mooncake::conductor::prefixindex::SharedMutation;
 using mooncake::conductor::prefixindex::SharedObjectOwner;
 using mooncake::conductor::prefixindex::StorageTier;
+using mooncake::conductor::prefixindex::VllmExtraKeyFormat;
 
 constexpr char kRootDigest[] =
     "4e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e";
@@ -602,6 +604,81 @@ TEST(Registration, ForgedSeedRootPairIsRejectedWithoutMutation) {
     EXPECT_NE(conflicting.error.find("does not match"), std::string::npos);
     EXPECT_FALSE(conflicting.inserted);
     EXPECT_EQ(PrefixCacheTableTestPeer::Snapshot(table), registered);
+}
+
+// Issue #5903: a vLLM >= v0.31 publisher indexes block hashes computed over
+// tagged extra keys.  A tagged context must recompute the same chain at query
+// time, so salted queries match the full prefix.
+TEST(Registration, TaggedFormatMatchesVllmSaltedBlockHashes) {
+    PrefixCacheTable table;
+    EngineRegistration registration = Registration();
+    registration.context = TestContext(4);
+    registration.effective_block_size = 4;
+    registration.profile = PickleProfile();
+    registration.extra_key_format = VllmExtraKeyFormat::kTagged;
+    RegisterOrFail(table, registration);
+
+    // The block hashes vLLM 0.31.0rc3+ publishes for this request, pinned in
+    // the sha256 golden fixture.
+    const Json::Value fixture = mooncake::conductor::test::LoadJsonFixture(
+        "hash_golden_vectors_sha256.json");
+    const Json::Value* salted = nullptr;
+    for (const auto& test_case : fixture["cases"]) {
+        if (test_case["name"].asString() == "salt_first_block_only") {
+            salted = &test_case;
+        }
+    }
+    ASSERT_NE(salted, nullptr);
+    ASSERT_EQ((*salted)["cache_salt"].asString(), "tenant-salt");
+    std::vector<ProjectedPrefix> published;
+    for (const auto& block : (*salted)["expected_tagged"]) {
+        published.push_back(ProjectedPrefix{
+            mooncake::conductor::test::ParseU64(block["projected_decimal"])});
+    }
+    ASSERT_EQ(published.size(), 2u);
+
+    EngineMutation mutation = Device(published);
+    mutation.context = registration.context;
+    mutation.effective_block_size = 4;
+    ASSERT_EQ(table.StoreEngine(mutation), "");
+
+    const std::vector<int32_t> tokens{1, 2, 3, 4, 5, 6, 7, 8};
+    const auto salted_hits =
+        table.Query(registration.context, tokens, std::string("tenant-salt"));
+    ASSERT_TRUE(salted_hits.contains("instance-a"));
+    EXPECT_EQ(salted_hits.at("instance-a").longest_match_tokens, 8);
+
+    // A different salt must not reuse the tenant's cache.
+    const auto other_salt =
+        table.Query(registration.context, tokens, std::string("other-salt"));
+    if (other_salt.contains("instance-a")) {
+        EXPECT_EQ(other_salt.at("instance-a").longest_match_tokens, 0);
+    }
+}
+
+TEST(Registration, ExtraKeyFormatConflictIsRejectedWithoutMutation) {
+    PrefixCacheTable table;
+    // A Mooncake publisher may bind the context before any engine does.
+    ASSERT_EQ(table.BindLayout(TestContext(), TestProfile(), nullptr), "");
+    EngineRegistration tagged = Registration("instance-a");
+    tagged.extra_key_format = VllmExtraKeyFormat::kTagged;
+    RegisterOrFail(table, tagged);
+    const auto registered = PrefixCacheTableTestPeer::Snapshot(table);
+
+    EngineRegistration untagged = Registration("instance-b");
+    untagged.extra_key_format = VllmExtraKeyFormat::kUntagged;
+    const auto rejected = table.Register(untagged);
+    EXPECT_NE(rejected.error.find("extra-key format"), std::string::npos)
+        << rejected.error;
+    EXPECT_FALSE(rejected.inserted);
+    EXPECT_EQ(PrefixCacheTableTestPeer::Snapshot(table), registered);
+
+    // Without a detected version an engine joins with the context's format.
+    RegisterOrFail(table, Registration("instance-c"));
+    EXPECT_EQ(PrefixCacheTableTestPeer::Snapshot(table)
+                  .contexts.at(TestContext())
+                  .extra_key_format,
+              VllmExtraKeyFormat::kTagged);
 }
 
 TEST(Registration, SglangSeedVariantsShareContextAndBinding) {
