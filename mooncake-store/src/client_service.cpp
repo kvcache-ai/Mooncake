@@ -4185,22 +4185,23 @@ tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
     // Removing only Master metadata would skip provider cleanup.
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
-    if (hot_cache_) {
-        hot_cache_->BumpCacheEpoch();
+    if (!hot_cache_) {
+        return master_client_.RemoveByRegex(str, force);
     }
+
+    hot_cache_->BumpCacheEpoch();
 
     auto result = master_client_.RemoveByRegex(str, force);
     // if (storage_backend_) {
     //     storage_backend_->RemoveByRegex(str);
     // }
-    if (!result) {
-        return tl::unexpected(result.error());
-    }
-    if (result.value() > 0 && hot_cache_) {
-        hot_cache_->BumpCacheEpoch();
+    // A peer may already have removed the key (zero count), or an RPC error
+    // may leave the client unable to confirm whether the master removed
+    // matches.
+    if (result || result.error() != ErrorCode::INVALID_PARAMS) {
         hot_cache_->RemoveHotKeysByRegex(str);
     }
-    return result.value();
+    return result;
 }
 
 tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
