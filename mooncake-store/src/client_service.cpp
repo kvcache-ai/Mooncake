@@ -2289,12 +2289,21 @@ tl::expected<void, ErrorCode> Client::Put(
             }
             return {};
         }
+        if (replica.is_shared_kv_replica()) {
+            shared_kv_allocation_id =
+                replica.get_shared_kv_descriptor().allocation_id;
+        }
     }
 
-    if (prepare_memory) {
+    if (prepare_memory && !start_result->empty() &&
+        !std::all_of(start_result->begin(), start_result->end(),
+                     [this](const Replica::Descriptor& replica) {
+                         return CanUseLocalMemcpy(replica);
+                     })) {
         auto prepared = prepare_memory(slices);
         if (!prepared) {
-            auto ignored = master_client_.PutRevoke(key, ReplicaType::ALL);
+            auto ignored = master_client_.PutRevoke(key, ReplicaType::ALL,
+                                                    shared_kv_allocation_id);
             return tl::make_unexpected(prepared.error());
         }
         slices = std::move(*prepared);
@@ -2303,10 +2312,6 @@ tl::expected<void, ErrorCode> Client::Put(
     ReplicaTransferSummary transfer_summary;
     for (const auto& replica : start_result.value()) {
         transfer_summary.RecordAllocatedReplica(replica);
-        if (replica.is_shared_kv_replica()) {
-            shared_kv_allocation_id =
-                replica.get_shared_kv_descriptor().allocation_id;
-        }
     }
 
     // Record Put transfer latency (all replicas)
@@ -2484,9 +2489,9 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
     return DiskReplicaHealResult::kEvicted;
 }
 
-tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
-                                             std::vector<Slice>& slices,
-                                             const ReplicateConfig& config) {
+tl::expected<void, ErrorCode> Client::Upsert(
+    const ObjectKey& key, std::vector<Slice>& slices,
+    const ReplicateConfig& config, const WriteBufferStager& prepare_memory) {
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -2526,6 +2531,19 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                        << ": " << toString(err);
         }
         return tl::unexpected(err);
+    }
+
+    if (prepare_memory && !start_result->empty() &&
+        !std::all_of(start_result->begin(), start_result->end(),
+                     [this](const Replica::Descriptor& replica) {
+                         return CanUseLocalMemcpy(replica);
+                     })) {
+        auto prepared = prepare_memory(slices);
+        if (!prepared) {
+            auto ignored = master_client_.UpsertRevoke(key, ReplicaType::ALL);
+            return tl::make_unexpected(prepared.error());
+        }
+        slices = std::move(*prepared);
     }
 
     ReplicaTransferSummary transfer_summary;

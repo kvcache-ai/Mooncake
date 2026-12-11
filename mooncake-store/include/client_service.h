@@ -435,9 +435,10 @@ class Client {
      * @param config Replication configuration
      * @return ErrorCode indicating success/failure
      */
-    tl::expected<void, ErrorCode> Upsert(const ObjectKey& key,
-                                         std::vector<Slice>& slices,
-                                         const ReplicateConfig& config);
+    tl::expected<void, ErrorCode> Upsert(
+        const ObjectKey& key, std::vector<Slice>& slices,
+        const ReplicateConfig& config,
+        const WriteBufferStager& prepare_memory = {});
 
     /**
      * @brief Batch upsert data with replication
