@@ -1074,7 +1074,24 @@ HotStandbyService::BeginBatchOpLogSnapshotCapture() {
     state->requested = true;
     service_lock.unlock();
     replication_loop_cv_.notify_all();
-    state->cv.wait(capture_lock, [&state] { return !state->requested; });
+    // Bound the wait: the replication loop may be disconnected or mid-
+    // rebootstrap and never service the request, and an unbounded wait here
+    // pins the snapshot maintenance lease forever (all other standbys see
+    // LeaseBusy for as long as this process lives -- observed as a full
+    // snapshot/prune stall). On timeout the request is withdrawn and the
+    // coordinator falls back to its CaptureUnavailable path.
+    constexpr auto kCaptureRequestTimeout = std::chrono::seconds(30);
+    const bool serviced =
+        state->cv.wait_for(capture_lock, kCaptureRequestTimeout,
+                           [&state] { return !state->requested; });
+    if (!serviced) {
+        state->requested = false;
+        capture_lock.unlock();
+        replication_loop_cv_.notify_all();
+        LOG(WARNING) << "Batch snapshot capture request not serviced within "
+                     << kCaptureRequestTimeout.count() << "s; giving up";
+        return std::nullopt;
+    }
     if (!ready_snapshot_capture_ || !state->active) {
         return std::nullopt;
     }
