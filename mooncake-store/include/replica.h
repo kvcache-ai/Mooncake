@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <span>
 #include <string>
@@ -217,6 +218,11 @@ struct ReplicateConfig {
             }
         }
         return result;
+    }
+
+    ReplicateConfig ForKeySubset(std::initializer_list<size_t> indices) const {
+        return ForKeySubset(
+            std::span<const size_t>(indices.begin(), indices.size()));
     }
 
     ReplicateConfig ForRepeatedKeySubset(const std::vector<size_t>& indices,
