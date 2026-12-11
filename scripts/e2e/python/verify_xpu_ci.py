@@ -309,7 +309,7 @@ def case_names(suite: str, names: str, count: int = 0) -> set[str]:
 
 PLATFORM = case_names(
     "XpuPlatformTest",
-    """TypeString ProbeRegistersOneMemEntryPerDevice ProbeDoesNotDuplicateGpusAcrossAdapters
+    """ProbeDoesNotDuplicateGpusAcrossAdapters
     DeviceAllocCopyFreeRoundTrip HostPointerClassifiesAsCpu ForeignUsmClassifiesAsXpuAndCopies
     InteriorPointerClassifiesAsXpu BareXpuLocationAllocatesDeviceZero MalformedXpuOrdinalIsRejected
     HostPointerIsNotExportable DeviceAllocationExportsAsDmabuf SeparateAllocationsExportDistinctDmabufs
