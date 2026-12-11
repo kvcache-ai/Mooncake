@@ -208,8 +208,31 @@ static bool isEfaDevice(const std::string &device_name) {
 }
 #endif
 
+// Best-effort name -> PCI BDF + NUMA node lookup, for diagnostics only. The
+// device is never opened here, so this cannot affect any data path.
+#ifndef USE_CXI
+static bool resolveInfinibandDevice(const std::string &device_name,
+                                    InfinibandDevice *out) {
+    char path[PATH_MAX + 32];
+    char resolved_path[PATH_MAX];
+    snprintf(path, sizeof(path), "/sys/class/infiniband/%s/../..",
+             device_name.c_str());
+    if (realpath(path, resolved_path) == NULL) return false;
+
+    int numa_node = -1;
+    snprintf(path, sizeof(path), "%s/numa_node", resolved_path);
+    std::ifstream(path) >> numa_node;
+
+    out->name = device_name;
+    out->pci_bus_id = basename(resolved_path);
+    out->numa_node = numa_node;
+    return true;
+}
+#endif
+
 static std::vector<InfinibandDevice> listInfiniBandDevices(
-    const std::vector<std::string> &filter, bool exclude_efa) {
+    const std::vector<std::string> &filter, bool exclude_efa,
+    std::vector<InfinibandDevice> *filtered_out = nullptr) {
 #ifndef USE_CXI
     int num_devices = 0;
     std::vector<InfinibandDevice> devices;
@@ -229,8 +252,17 @@ static std::vector<InfinibandDevice> listInfiniBandDevices(
     for (int i = 0; i < num_devices; ++i) {
         std::string device_name = ibv_get_device_name(device_list[i]);
         if (!filter.empty() && std::find(filter.begin(), filter.end(),
-                                         device_name) == filter.end())
+                                         device_name) == filter.end()) {
+            LOG(INFO) << "Skipping device not in the device filter: "
+                      << device_name;
+            if (filtered_out) {
+                InfinibandDevice excluded;
+                if (resolveInfinibandDevice(device_name, &excluded)) {
+                    filtered_out->push_back(std::move(excluded));
+                }
+            }
             continue;
+        }
 
         if (!whitelist.empty() &&
             whitelist.find(device_name) == whitelist.end()) {
@@ -276,6 +308,7 @@ static std::vector<InfinibandDevice> listInfiniBandDevices(
     return devices;
 #else
     (void)exclude_efa;  // CXI builds have no EFA NICs
+    (void)filtered_out;
     // assume devices available and working, later use libcxi to check if they
     // actually work
     std::vector<std::string> device_names;
@@ -636,7 +669,8 @@ static bool isSameNumaNode(const char *bus1, const char *bus2) {
 }
 
 static std::vector<TopologyEntry> discoverCudaTopology(
-    const std::vector<InfinibandDevice> &all_hca, int *rc) {
+    const std::vector<InfinibandDevice> &all_hca, int *rc,
+    const std::vector<InfinibandDevice> &excluded_hca) {
     std::vector<TopologyEntry> topology;
     int device_count;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
@@ -746,6 +780,64 @@ static std::vector<TopologyEntry> discoverCudaTopology(
                 avail_hca.push_back(hca.name);
             }
         }
+        // Diagnostics only: the device filter may have removed the HCAs that
+        // are actually closest to this GPU, in which case the preferred set
+        // above is the best of what is left rather than the best available.
+        // Recompute the minimum over the unfiltered device set (same NUMA
+        // pre-filter rule) and warn when it is smaller. The selection itself is
+        // unchanged.
+        if (!excluded_hca.empty() && min_distance != INT_MAX) {
+            std::vector<InfinibandDevice> unfiltered = all_hca;
+            unfiltered.insert(unfiltered.end(), excluded_hca.begin(),
+                              excluded_hca.end());
+            std::vector<InfinibandDevice> unfiltered_same_numa;
+            for (const auto &hca : unfiltered) {
+                if (isSameNumaNode(hca.pci_bus_id.c_str(), pci_bus_id)) {
+                    unfiltered_same_numa.push_back(hca);
+                }
+            }
+            const auto &unfiltered_candidates = unfiltered_same_numa.empty()
+                                                    ? unfiltered
+                                                    : unfiltered_same_numa;
+            int unfiltered_min_distance = INT_MAX;
+            std::vector<std::string> closer_excluded;
+            for (const auto &hca : unfiltered_candidates) {
+                int distance =
+                    getPciDistance(hca.pci_bus_id.c_str(), pci_bus_id);
+                if (distance < 0) continue;
+                if (distance < unfiltered_min_distance) {
+                    unfiltered_min_distance = distance;
+                    closer_excluded.clear();
+                }
+                if (distance == unfiltered_min_distance &&
+                    std::none_of(all_hca.begin(), all_hca.end(),
+                                 [&hca](const InfinibandDevice &kept) {
+                                     return kept.name == hca.name;
+                                 })) {
+                    closer_excluded.push_back(hca.name);
+                }
+            }
+            if (unfiltered_min_distance < min_distance &&
+                !closer_excluded.empty()) {
+                std::string preferred_list;
+                for (const auto &name : preferred_hca)
+                    preferred_list +=
+                        (preferred_list.empty() ? "" : ",") + name;
+                std::string closer_list;
+                for (const auto &name : closer_excluded)
+                    closer_list += (closer_list.empty() ? "" : ",") + name;
+                LOG(WARNING)
+                    << "Device filter excludes the closest HCA(s) for "
+                    << GPU_PREFIX << i << " (" << pci_bus_id
+                    << "): " << closer_list << " (PCIe distance "
+                    << unfiltered_min_distance << ") are closer than the "
+                    << "preferred " << preferred_list << " (PCIe distance "
+                    << min_distance
+                    << "). Transfers for this GPU will traverse a PCIe host "
+                    << "bridge unless the filter includes them.";
+            }
+        }
+
         topology.push_back(
             TopologyEntry{.name = GPU_PREFIX + std::to_string(i),
                           .preferred_hca = std::move(preferred_hca),
@@ -826,7 +918,8 @@ int Topology::discover(const std::vector<std::string> &filter,
                        bool exclude_efa) {
     matrix_.clear();
     resolved_hca_peer_affinity_by_local_.clear();
-    auto all_hca = listInfiniBandDevices(filter, exclude_efa);
+    std::vector<InfinibandDevice> excluded_hca;
+    auto all_hca = listInfiniBandDevices(filter, exclude_efa, &excluded_hca);
 #if defined(USE_EFA) && !defined(USE_CXI)
     if (!exclude_efa) useLibfabricEfaNics(all_hca, filter);
 #endif
@@ -837,7 +930,7 @@ int Topology::discover(const std::vector<std::string> &filter,
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA) || defined(USE_ENFLAME)
     int cuda_rc = 0;
-    for (auto &ent : discoverCudaTopology(all_hca, &cuda_rc)) {
+    for (auto &ent : discoverCudaTopology(all_hca, &cuda_rc, excluded_hca)) {
         matrix_[ent.name] = ent;
     }
     if (cuda_rc) return cuda_rc;
