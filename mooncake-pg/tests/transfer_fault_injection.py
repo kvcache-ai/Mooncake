@@ -185,6 +185,9 @@ class TransferFault:
         self._get_count_reads = self._library.mooncakePgTestGetCountReadCount
         self._get_count_reads.argtypes = []
         self._get_count_reads.restype = ctypes.c_uint64
+        self._get_admission_reads = self._library.mooncakePgTestGetAdmissionReadCount
+        self._get_admission_reads.argtypes = []
+        self._get_admission_reads.restype = ctypes.c_uint64
         if local_rank < 0:
             raise ValueError("local rank must be non-negative")
         self._local_rank = local_rank
@@ -253,7 +256,7 @@ class TransferFault:
         self._delay_flags(int(seconds * 1_000_000))
 
     def reset_transfer_counts(self) -> None:
-        """Restart held_flag_batches, flag_batches and count_reads from zero."""
+        """Restart the transfer counts from zero."""
         self._reset_counts()
 
     @property
@@ -271,3 +274,7 @@ class TransferFault:
     @property
     def count_reads(self) -> int:
         return int(self._get_count_reads())
+
+    @property
+    def admission_reads(self) -> int:
+        return int(self._get_admission_reads())

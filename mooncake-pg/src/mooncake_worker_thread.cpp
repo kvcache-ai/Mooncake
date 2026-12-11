@@ -66,6 +66,7 @@ static void notePeerRead(TransferGroupMeta::PeerReads& reads, int half,
 // True when a peer is known to have read the last run of its half, so that the
 // half may take new data.
 static bool peerHasRead(const TransferGroupMeta::PeerReads& reads, int half) {
+    if (reads.admissionAwaited[half]) return false;
     return !reads.awaited[half] ||
            (reads.knownValid[half] &&
             static_cast<int32_t>(reads.known[half] - reads.needed[half]) >= 0);
@@ -73,6 +74,30 @@ static bool peerHasRead(const TransferGroupMeta::PeerReads& reads, int half) {
 
 static uint64_t loadSyncFlagWord(uint64_t& word) {
     return std::atomic_ref<uint64_t>(word).load(std::memory_order_acquire);
+}
+
+// Takes note of the runs a peer had started when it applied the view that last
+// admitted a rank: the peer has read them all once its count reaches their
+// number. A word of an earlier admission says nothing yet: the peer has not
+// applied this rank's admission.
+static void noteAdmissionHalfRuns(const TransferGroupMeta& group,
+                                  TransferGroupMeta::PeerReads& reads,
+                                  ReadCounts& counts) {
+    for (int half = 0; half < 2; ++half) {
+        const uint64_t word = loadSyncFlagWord(counts.admissionHalfRuns[half]);
+        if (!reads.admissionAwaited[half] ||
+            static_cast<int32_t>(syncFlagWordTag(word) -
+                                 group.admissionTagSeen) < 0) {
+            continue;
+        }
+        const uint32_t started = syncFlagWordCount(word);
+        if (!reads.awaited[half] ||
+            static_cast<int32_t>(started - reads.needed[half]) > 0) {
+            reads.needed[half] = started;
+            reads.awaited[half] = true;
+        }
+        reads.admissionAwaited[half] = false;
+    }
 }
 
 void MooncakeWorker::Start() {
@@ -162,10 +187,12 @@ void MooncakeWorker::startWorker() {
         // A task that waits for its targets to read asks them for their read
         // counts with a batch of its own, and asks again later while a target
         // is still short. readEpochs holds the rank epoch each target had when
-        // it was asked.
+        // it was asked, and readAdmissions whether the admission words were
+        // asked for too.
         BatchID readBatchIDs[kNumTasks_]{};
         bool readPending[kNumTasks_]{};
         uint64_t readEpochs[kNumTasks_][kMaxNumRanks]{};
+        bool readAdmissions[kNumTasks_][kMaxNumRanks]{};
         // The pacing of those reads runs on a steady clock, so that a step of
         // the wall clock does not hold them back. readRejected records that the
         // engine refused a batch of the task, which is logged once.
@@ -233,6 +260,20 @@ void MooncakeWorker::startWorker() {
                         group->bufferHalfRuns[task.bufferOffset].fetch_add(
                             1, std::memory_order_relaxed);
                     syncFlagOffset[i] = syncFlagRun[i] % 2;
+                    // Once admitted, this rank waits for each peer to read
+                    // what it had started before the admission (see
+                    // PeerReads::admissionAwaited).
+                    const uint32_t admission =
+                        group->admissionTag.load(std::memory_order_acquire);
+                    if (admission != group->admissionTagSeen) {
+                        group->admissionTagSeen = admission;
+                        for (int j = 0; j < group->maxGroupSize; ++j) {
+                            if (j == group->rank) continue;
+                            auto& reads = peerReadsOf(*group, j);
+                            reads.admissionAwaited[0] = true;
+                            reads.admissionAwaited[1] = true;
+                        }
+                    }
 
                     if (task.resetFailedRanksHint &&
                         active_failed_ranks_hint[i]) {
@@ -327,10 +368,16 @@ void MooncakeWorker::startWorker() {
                                 // peer's slot say nothing about this one.
                                 auto& reads = peerReadsOf(*group, j);
                                 if (reads.rankEpoch == readEpochs[i][j]) {
-                                    const volatile uint32_t* counts =
+                                    auto& in =
                                         recvSync(*group, half)->readCountsIn[j];
+                                    const volatile uint32_t* counts =
+                                        in.halfReads;
                                     for (int h = 0; h < 2; ++h) {
                                         notePeerRead(reads, h, counts[h]);
+                                    }
+                                    if (readAdmissions[i][j]) {
+                                        noteAdmissionHalfRuns(*group, reads,
+                                                              in);
                                     }
                                 }
                             } else if (status.s == TransferStatusEnum::FAILED ||
@@ -388,15 +435,20 @@ void MooncakeWorker::startWorker() {
                             }
                             rankToTaskId[i][j] = reads.size();
                             readEpochs[i][j] = peer.rankEpoch;
+                            // The admission words follow the counts.
+                            readAdmissions[i][j] = peer.admissionAwaited[0] ||
+                                                   peer.admissionAwaited[1];
                             reads.push_back(TransferRequest{
                                 .opcode = TransferRequest::READ,
-                                .source = (void*)recvSync(*group, half)
+                                .source = (void*)&recvSync(*group, half)
                                               ->readCountsIn[j],
                                 .target_id = target,
                                 .target_offset =
                                     group->segmentInfos[j].send_sync[0] +
-                                    offsetof(HalfSendSync, halfReads),
-                                .length = sizeof(HalfSendSync::halfReads),
+                                    offsetof(HalfSendSync, readCounts),
+                                .length = readAdmissions[i][j]
+                                              ? sizeof(ReadCounts)
+                                              : sizeof(ReadCounts::halfReads),
                             });
                         }
                         if (!reads.empty()) {
@@ -429,8 +481,19 @@ void MooncakeWorker::startWorker() {
                     }
                     if (timed_out) {
                         for (int j = 0; j < group->maxGroupSize; ++j) {
-                            if (j != group->rank && storesInto(j) &&
-                                !peerHasRead(peerReadsOf(*group, j), half)) {
+                            if (j == group->rank || !storesInto(j)) {
+                                continue;
+                            }
+                            const auto& peer = peerReadsOf(*group, j);
+                            if (peer.admissionAwaited[half]) {
+                                LOG(WARNING)
+                                    << "Rank " << group->globalRank
+                                    << " [READS] peer " << j
+                                    << " (global=" << group->rank_order[j]
+                                    << ") has not reported this rank's "
+                                       "admission yet, waited_us="
+                                    << waited.count();
+                            } else if (!peerHasRead(peer, half)) {
                                 LOG(WARNING)
                                     << "Rank " << group->globalRank
                                     << " [READS] peer " << j

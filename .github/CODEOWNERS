@@ -35,6 +35,7 @@
 /mooncake-transfer-engine/tent/include/tent/transport/nvlink/ @alogfans @staryxchen @TTThanos
 /mooncake-transfer-engine/nvlink-allocator/ @alogfans @staryxchen @TTThanos
 /mooncake-transfer-engine/include/gpu_vendor/intra_nvlink.h @alogfans @staryxchen @TTThanos
+/mooncake-transfer-engine/include/gpu_vendor/supa.h @alogfans @staryxchen @cyqmonkey
 /mooncake-transfer-engine/tests/nvlink_* @alogfans @staryxchen @TTThanos
 /mooncake-transfer-engine/tent/tests/nvlink_* @alogfans @staryxchen @TTThanos
 /mooncake-transfer-engine/tent/src/transport/memfabric/ @alogfans @staryxchen @memfabric-king

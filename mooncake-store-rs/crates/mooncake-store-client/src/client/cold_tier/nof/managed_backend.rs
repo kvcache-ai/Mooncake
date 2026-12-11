@@ -203,15 +203,53 @@ impl PersistentStorageBackend for NofManagedStorageBackend {
     }
 
     fn delete_object(&self, backing: &ColdBackingRoute) -> Result<bool> {
-        let results = self
-            .target
-            .backing
-            .managed_allocator()
-            .expect("managed allocator capability was checked during construction")
-            .release_batch(&[self.read_request(backing)?]);
-        ensure_batch_len("managed release", 1, results.len())?;
-        results.into_iter().next().expect("length checked above")?;
-        Ok(true)
+        self.delete_objects_batch(&[backing])
+            .into_iter()
+            .next()
+            .expect("delete batch has one result")
+    }
+
+    fn delete_objects_batch(&self, cold_backings: &[&ColdBackingRoute]) -> Vec<Result<bool>> {
+        let mut results = vec![None; cold_backings.len()];
+        let mut requests = Vec::with_capacity(cold_backings.len());
+        let mut indices = Vec::with_capacity(cold_backings.len());
+        for (index, backing) in cold_backings.iter().enumerate() {
+            match self.read_request(backing) {
+                Ok(request) => {
+                    indices.push(index);
+                    requests.push(request);
+                }
+                Err(error) => results[index] = Some(Err(error)),
+            }
+        }
+        if !requests.is_empty() {
+            let released = self
+                .target
+                .backing
+                .managed_allocator()
+                .expect("managed allocator capability was checked during construction")
+                .release_batch(&requests);
+            if let Err(error) = ensure_batch_len("managed release", requests.len(), released.len())
+            {
+                for index in indices {
+                    results[index] = Some(Err(error.clone()));
+                }
+            } else {
+                for (index, result) in indices.into_iter().zip(released) {
+                    results[index] = Some(result.map(|()| true));
+                }
+            }
+        }
+        results
+            .into_iter()
+            .map(|result| {
+                result.unwrap_or_else(|| {
+                    Err(StoreError::InvalidState(
+                        "managed NoF delete omitted a positional result".to_string(),
+                    ))
+                })
+            })
+            .collect()
     }
 
     fn put_pending_source(&self, _backing: &ColdBackingRoute, _payload: &[u8]) -> Result<()> {

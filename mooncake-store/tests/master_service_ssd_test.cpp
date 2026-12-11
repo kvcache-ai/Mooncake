@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "master_metric_manager.h"
+#include "object_test_helpers.h"
 #include "types.h"
 
 namespace mooncake::test {
@@ -88,6 +89,65 @@ void PutAndOffload(MasterService& service, const UUID& client_id,
                          .size = object_size};
     ASSERT_TRUE(service.NotifyOffloadSuccess(client_id, {task}, {metadata})
                     .has_value());
+}
+
+TEST_F(MasterServiceSSDTest, IdleRequestPathsLeaveTaskFieldsUnallocated) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    const UUID client_id = generate_uuid();
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "idle-node";
+    segment.te_endpoint = segment.name;
+    segment.base = 0x310000000;
+    segment.size = 16 * 1024 * 1024;
+    ASSERT_TRUE(service.MountSegment(segment, client_id));
+    ASSERT_TRUE(service.MountLocalDiskSegment(client_id, false));
+
+    const auto tenant = TenantId::Default();
+    const std::string key = "idle-key";
+    auto expect_idle = [&] {
+        auto object = MasterServiceTestPeer::ReadObject(service, {tenant, key});
+        ASSERT_TRUE(object);
+        EXPECT_FALSE(object->state().HasTaskFields());
+    };
+
+    ASSERT_TRUE(service.PutStart(client_id, key, tenant, 1024, {}));
+    ASSERT_TRUE(service.PutEnd(client_id, key, tenant, ReplicaType::MEMORY));
+    expect_idle();
+    ASSERT_TRUE(service.UpsertStart(client_id, key, tenant, 1024, {}));
+    expect_idle();
+    ASSERT_TRUE(service.PutEnd(client_id, key, tenant, ReplicaType::MEMORY));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ASSERT_TRUE(service.NotifyPromotionFailure(client_id, key, tenant));
+        expect_idle();
+    }
+    ASSERT_TRUE(service.Remove(key, tenant, true));
+    EXPECT_FALSE(MasterServiceTestPeer::ReadObject(service, {tenant, key}));
+}
+
+TEST_F(MasterServiceSSDTest,
+       EraseMetadataKeepsIdleTaskFieldsAbsentUntilTearDown) {
+    // Inspect after service cleanup, while the route still owns the record.
+    struct Observer : metadata::NamespaceObserver {
+        bool saw_teardown = false;
+        void OnBeforeTearDown(const TenantId&,
+                              const route::WriteGuard& guard) override {
+            saw_teardown = true;
+            EXPECT_FALSE(guard.state().HasTaskFields());
+        }
+        void OnWriteRelease(const TenantId&,
+                            const route::WriteGuard&) override {}
+    } observer;
+    MasterService service(MasterServiceConfig{});
+    metadata::Namespace ns(TenantId::Default(), nullptr, nullptr, nullptr,
+                           &observer);
+    auto guard = ns.objects.WriteKey("idle");
+    PublishEnvelope(guard);
+    MasterServiceTestPeer(service).EraseMetadata(ns, guard);
+    EXPECT_TRUE(observer.saw_teardown);
 }
 
 TEST_F(MasterServiceSSDTest, PutRevokeProcessingDiskKeepsSsdTotal) {
@@ -573,12 +633,12 @@ TEST_F(LocalDiskUnmountInterleavingTest,
 //      metadata (e.g. a DISK/LOCAL_DISK/DFS replica).
 //   2. every segment name is nullopt  — a MEMORY/NOF replica whose backing
 //      buffer is absent or has an invalid allocator, so get_segment_names()
-//      yields a single nullopt entry and the loop body is skipped for it.
+//      yields a single nullopt entry.
 //
-// In both cases the caller's `if (result)` branch fired and executed
-// inc_refcnt() and recorded an offloading task for work that was never
-// submitted, leaking the source replica's refcount until the 600s TTL reaper
-// cleared the phantom task. The fix returns UNABLE_OFFLOADING from both paths.
+// In both cases the caller's `if (result)` branch fired, pinned the source
+// replica, and recorded an offloading task for work that was never submitted,
+// leaking the source pin until the 600s TTL reaper cleared the phantom task.
+// The fix returns UNABLE_OFFLOADING from both paths.
 //
 // These two states cannot arise from the public PutStart/PutEnd path — that
 // path always produces a MEMORY replica with a valid buffer, whose
@@ -594,8 +654,7 @@ TEST_F(MasterServiceSSDTest, PushOffloadingQueueReportsNoopAsFailure) {
     const TenantId tenant = TenantId::Default();
     const std::string key = "noop_offload_key";
 
-    // Path 2: MEMORY replica with a null buffer -> get_segment_names() is
-    // [nullopt] -> the loop enqueues nothing -> the !any_enqueued guard fires.
+    // A memory replica with a null buffer yields one absent segment name.
     Replica all_nullopt_replica(/*buffer=*/nullptr, ReplicaStatus::COMPLETE);
     ASSERT_FALSE(all_nullopt_replica.get_segment_names().empty());
     auto r2 =
@@ -605,8 +664,7 @@ TEST_F(MasterServiceSSDTest, PushOffloadingQueueReportsNoopAsFailure) {
            "(issue #2997)";
     EXPECT_EQ(ErrorCode::UNABLE_OFFLOADING, r2.error());
 
-    // Path 1: a non-MEMORY/non-NOF replica -> get_segment_names() is empty ->
-    // the empty-source guard fires before the loop.
+    // A disk replica has no source segment names.
     Replica empty_names_replica(/*file_path=*/"/tmp/nonexistent_offload_src",
                                 /*object_size=*/1024, ReplicaStatus::COMPLETE);
     ASSERT_TRUE(empty_names_replica.get_segment_names().empty());

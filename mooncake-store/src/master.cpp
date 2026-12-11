@@ -7,7 +7,8 @@
 #include <csignal>
 #include <cstdlib>  // For std::getenv
 #include <fstream>  // For std::ifstream
-#include <memory>   // For std::unique_ptr
+#include <limits>
+#include <memory>  // For std::unique_ptr
 #include <optional>
 #include <string>
 #include <string_view>
@@ -32,6 +33,7 @@
 #include "master_admin_service.h"
 #include "rpc_worker_pool.h"
 #include "rpc_service.h"
+#include "sibling_rpc_services.h"
 #include "shutdown_request.h"
 #include "types.h"
 #include "common/network.h"
@@ -180,6 +182,12 @@ DEFINE_uint64(weight_migration_max_bytes_per_round,
 DEFINE_bool(allow_evict_soft_pinned_objects,
             mooncake::DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS,
             "Whether to allow eviction of soft pinned objects during eviction");
+DEFINE_string(kv_cache_kind_evict, "",
+              "Per-kind KV cache eviction control, for example "
+              "\"MAMBA=PROTECT,INDEXER=DEFER,SWA=DEFER\". "
+              "Kinds: UNSPECIFIED, FULL, SWA, DSA, INDEXER, MLA, MAMBA, "
+              "LINEAR. Controls: NORMAL, DEFER, PROTECT. Empty keeps every "
+              "kind on NORMAL.");
 DEFINE_validator(default_kv_lease_ttl, ValidateDurationFlag);
 DEFINE_validator(default_kv_soft_pin_ttl, ValidateDurationFlag);
 DEFINE_validator(max_kv_soft_pin_ttl, ValidateDurationFlag);
@@ -320,6 +328,21 @@ DEFINE_validator(offload_cap_ratio, [](const char* flagname, double value) {
     }
     return true;
 });
+DEFINE_bool(offload_on_evict_async, false,
+            "Asynchronous offload-on-evict (needs --offload_on_evict=true and "
+            "no OpLog): queued offloads count toward each eviction round, "
+            "each store has at most offloading_queue_limit x "
+            "offload_cap_ratio copies in flight, and memory is freed as its "
+            "copy lands");
+DEFINE_uint64(offload_on_evict_stall_ms, 30000,
+              "Async offload-on-evict: a store with copies in flight that has "
+              "reported none of them (landed or failed) for this long is "
+              "stalled: it gets no new copies and its copies count as used "
+              "memory. Keep it at least 3x the stores' heartbeat interval");
+DEFINE_uint64(offload_on_evict_backoff_ms, 200,
+              "Async offload-on-evict: how long an eviction round that queued "
+              "and freed nothing holds back the next one, unless a copy ends "
+              "sooner");
 DEFINE_bool(promotion_on_hit, false,
             "Promote LOCAL_DISK-only keys to MEMORY on read access (mirror of "
             "offload_on_evict)");
@@ -374,9 +397,9 @@ DEFINE_string(ha_backend_type, "etcd",
               "HA backend type, e.g. etcd | redis | k8s");
 DEFINE_int64(ha_leader_lease_ttl_sec,
              mooncake::DEFAULT_MASTER_VIEW_LEASE_TTL_SEC,
-             "Leadership lease TTL in seconds for the etcd HA backend. A "
-             "longer TTL tolerates longer etcd apply stalls but delays "
-             "failover after a leader crash (range 2..60)");
+             "Leadership lease TTL in seconds for etcd and Redis HA backends. "
+             "Longer TTL tolerates longer stalls but delays failover after a "
+             "leader crash (range 2..60)");
 DEFINE_validator(ha_leader_lease_ttl_sec, [](const char* flagname,
                                              int64_t value) {
     if (value < kMinHaLeaderLeaseTtlSec || value > kMaxHaLeaderLeaseTtlSec) {
@@ -387,7 +410,8 @@ DEFINE_validator(ha_leader_lease_ttl_sec, [](const char* flagname,
     return true;
 });
 DEFINE_uint32(ha_redis_expected_replicas_per_shard, 0,
-              "Expected replica membership per Redis shard; must be positive");
+              "Expected replica membership per Redis shard (range 1..INT_MAX; "
+              "0 means unconfigured)");
 DEFINE_string(ha_backend_connstring, "",
               "HA backend connection string. If unset, only backend_type=etcd "
               "falls back to etcd_endpoints for backward compatibility");
@@ -627,6 +651,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetBool("allow_evict_soft_pinned_objects",
                            &master_config.allow_evict_soft_pinned_objects,
                            FLAGS_allow_evict_soft_pinned_objects);
+    default_config.GetString("kv_cache_kind_evict",
+                             &master_config.kv_cache_kind_evict,
+                             FLAGS_kv_cache_kind_evict);
     default_config.GetDouble("eviction_ratio", &master_config.eviction_ratio,
                              FLAGS_eviction_ratio);
     default_config.GetDouble("eviction_high_watermark_ratio",
@@ -675,6 +702,15 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetDouble("offload_cap_ratio",
                              &master_config.offload_cap_ratio,
                              FLAGS_offload_cap_ratio);
+    default_config.GetBool("offload_on_evict_async",
+                           &master_config.offload_on_evict_async,
+                           FLAGS_offload_on_evict_async);
+    default_config.GetUInt64("offload_on_evict_stall_ms",
+                             &master_config.offload_on_evict_stall_ms,
+                             FLAGS_offload_on_evict_stall_ms);
+    default_config.GetUInt64("offload_on_evict_backoff_ms",
+                             &master_config.offload_on_evict_backoff_ms,
+                             FLAGS_offload_on_evict_backoff_ms);
     default_config.GetBool("promotion_on_hit", &master_config.promotion_on_hit,
                            FLAGS_promotion_on_hit);
     default_config.GetUInt32("promotion_admission_threshold",
@@ -996,6 +1032,11 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         master_config.allow_evict_soft_pinned_objects =
             FLAGS_allow_evict_soft_pinned_objects;
     }
+    if (!conf_set ||
+        (google::GetCommandLineFlagInfo("kv_cache_kind_evict", &info) &&
+         !info.is_default)) {
+        master_config.kv_cache_kind_evict = FLAGS_kv_cache_kind_evict;
+    }
     if ((google::GetCommandLineFlagInfo("eviction_ratio", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1062,6 +1103,23 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.offload_cap_ratio = FLAGS_offload_cap_ratio;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_async", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_async = FLAGS_offload_on_evict_async;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_stall_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_stall_ms =
+            FLAGS_offload_on_evict_stall_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_backoff_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_backoff_ms =
+            FLAGS_offload_on_evict_backoff_ms;
     }
     if ((google::GetCommandLineFlagInfo("promotion_on_hit", &info) &&
          !info.is_default) ||
@@ -1230,8 +1288,10 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
             FLAGS_ha_redis_expected_replicas_per_shard;
     }
     if (master_config.enable_ha && master_config.ha_backend_type == "redis" &&
-        master_config.ha_redis_expected_replicas_per_shard == 0) {
-        LOG(FATAL) << "ha_redis_expected_replicas_per_shard must be positive";
+        !mooncake::ha::IsValidRedisReplicaCount(
+            master_config.ha_redis_expected_replicas_per_shard)) {
+        LOG(FATAL) << "ha_redis_expected_replicas_per_shard must be in [1, "
+                   << std::numeric_limits<int>::max() << "]";
     }
     if (master_config.ha_leader_lease_ttl_sec < kMinHaLeaderLeaseTtlSec ||
         master_config.ha_leader_lease_ttl_sec > kMaxHaLeaderLeaseTtlSec) {
@@ -1770,6 +1830,7 @@ int main(int argc, char* argv[]) {
         << master_config.weight_migration_max_bytes_per_round
         << ", allow_evict_soft_pinned_objects="
         << master_config.allow_evict_soft_pinned_objects
+        << ", kv_cache_kind_evict=" << master_config.kv_cache_kind_evict
         << ", eviction_ratio=" << master_config.eviction_ratio
         << ", eviction_high_watermark_ratio="
         << master_config.eviction_high_watermark_ratio
@@ -1795,6 +1856,11 @@ int main(int argc, char* argv[]) {
         << ", offload_force_evict=" << master_config.offload_force_evict
         << ", offloading_queue_limit=" << master_config.offloading_queue_limit
         << ", offload_cap_ratio=" << master_config.offload_cap_ratio
+        << ", offload_on_evict_async=" << master_config.offload_on_evict_async
+        << ", offload_on_evict_stall_ms="
+        << master_config.offload_on_evict_stall_ms
+        << ", offload_on_evict_backoff_ms="
+        << master_config.offload_on_evict_backoff_ms
         << ", ha_backend_type=" << master_config.ha_backend_type
         << ", ha_backend_connstring=" << ha_backend_connstring_for_log
         << ", ha_leader_lease_ttl_sec=" << master_config.ha_leader_lease_ttl_sec
@@ -1936,12 +2002,19 @@ int main(int argc, char* argv[]) {
         wrapped_master_service->MarkReadyForServing();
         wrapped_master_service->ActivateServing();
 
-        // Declared after the service so that it drains before the service
-        // is destroyed.
+        // Sibling services hold ephemeral runtime-only state with zero
+        // MasterService dependency; declared before worker_pool so queued
+        // handlers drain before either service is destroyed.
+        mooncake::SiblingRpcServices sibling_services;
+
+        // Declared after the services so that it drains before they are
+        // destroyed.
         mooncake::RpcWorkerPool worker_pool(
             master_config.handler_worker_thread_num);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
                                      &worker_pool);
+        mooncake::RegisterSiblingRpcServices(server, sibling_services,
+                                             &worker_pool);
 
         static std::atomic<bool> shutdown_requested{false};
         auto signal_handler = [](int /* signum */) {
