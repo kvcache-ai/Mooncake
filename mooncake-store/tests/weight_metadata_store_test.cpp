@@ -127,8 +127,96 @@ TEST(WeightMetadataStoreTest,
     }
 }
 
+TEST(WeightMetadataStoreTest, UpsertClaimRequiresExistingReadyBase) {
+    WeightMetadataStore store;
+    auto request = UpsertRequest();
+    auto missing = store.PrepareBeginUpsert(request, 300);
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(WeightManagementError::NOT_FOUND, missing.error());
+
+    const auto importing = PublishBegin(store, BeginRequest());
+    request.expected_base_metadata_generation = importing.metadata_generation;
+    auto not_ready = store.PrepareBeginUpsert(request, 300);
+    ASSERT_FALSE(not_ready);
+    EXPECT_EQ(WeightManagementError::NOT_READY, not_ready.error());
+    EXPECT_FALSE(
+        store.GetLineage(ToWeightLineageIdentity(request.base_identity)));
+}
+
+TEST(WeightMetadataStoreTest, UpsertClaimRejectsIncorrectBaseGeneration) {
+    WeightMetadataStore store;
+    PublishReady(store);
+    auto request = UpsertRequest();
+    request.base_identity.weight_generation = 100;
+    request.target_identity.weight_generation = 101;
+    request.import = BeginRequest(request.target_identity);
+    auto missing = store.PrepareBeginUpsert(request, 300);
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(WeightManagementError::NOT_FOUND, missing.error());
+    EXPECT_FALSE(
+        store.GetLineage(ToWeightLineageIdentity(request.base_identity)));
+}
+
+TEST(WeightMetadataStoreTest, UpsertClaimRejectsStaleBaseMetadataGeneration) {
+    WeightMetadataStore store;
+    const auto ready = PublishReady(store);
+    auto request = UpsertRequest();
+    request.expected_base_metadata_generation = ready.metadata_generation + 1;
+    auto stale = store.PrepareBeginUpsert(request, 300);
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, stale.error());
+    EXPECT_FALSE(
+        store.GetLineage(ToWeightLineageIdentity(request.base_identity)));
+}
+
+TEST(WeightMetadataStoreTest, UpsertPublicationRechecksBaseMetadataGeneration) {
+    WeightMetadataStore store;
+    const auto ready = PublishReady(store);
+    const auto request = UpsertRequest();
+    auto claim = store.PrepareBeginUpsert(request, 300);
+    ASSERT_TRUE(claim);
+    auto policy = ready.policy;
+    policy.preferred_residency = WeightResidencyState::COLD;
+    auto update = store.PrepareUpdatePolicy(
+        UpdateWeightPolicyRequest{
+            .identity = ready.identity,
+            .expected_metadata_generation = ready.metadata_generation,
+            .policy = policy,
+        },
+        301);
+    ASSERT_TRUE(update);
+    ASSERT_TRUE(store.Publish(*update));
+    auto stale = store.Publish(*claim);
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, stale.error());
+    EXPECT_FALSE(
+        store.GetLineage(ToWeightLineageIdentity(request.base_identity)));
+}
+
+TEST(WeightMetadataStoreTest, UpsertPublicationRejectsDeletedBase) {
+    WeightMetadataStore store;
+    const auto ready = PublishReady(store);
+    const auto request = UpsertRequest();
+    auto claim = store.PrepareBeginUpsert(request, 300);
+    ASSERT_TRUE(claim);
+    auto deletion = store.PrepareDelete(
+        DeleteWeightRevisionRequest{
+            .identity = ready.identity,
+            .expected_metadata_generation = ready.metadata_generation,
+        },
+        301);
+    ASSERT_TRUE(deletion);
+    ASSERT_TRUE(store.Publish(*deletion));
+    auto stale = store.Publish(*claim);
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, stale.error());
+    EXPECT_FALSE(
+        store.GetLineage(ToWeightLineageIdentity(request.base_identity)));
+}
+
 TEST(WeightMetadataStoreTest, UpsertClaimIsCasFencedAndIdempotent) {
     WeightMetadataStore metadata_store;
+    PublishReady(metadata_store);
     auto request = UpsertRequest();
     auto prepared = metadata_store.PrepareBeginUpsert(request, 300);
     ASSERT_TRUE(prepared.has_value());
@@ -149,6 +237,7 @@ TEST(WeightMetadataStoreTest, UpsertClaimIsCasFencedAndIdempotent) {
 
 TEST(WeightMetadataStoreTest, UpsertLayoutSurvivesSnapshotAndFencesRetries) {
     WeightMetadataStore store;
+    PublishReady(store);
     auto request = UpsertRequest();
     request.import.payload_layout = {
         {"a", 1024, "a"}, {"b", 1024, "b"}, {"c", 2048, "c"}};
@@ -192,6 +281,7 @@ TEST(WeightMetadataStoreTest, UpsertClaimRejectsNonIncreasingGeneration) {
 TEST(WeightMetadataStoreTest,
      LineageSnapshotRoundTripsAndRejectsEarlierSchemas) {
     WeightMetadataStore metadata_store;
+    PublishReady(metadata_store);
     auto claim = metadata_store.PrepareBeginUpsert(UpsertRequest(), 300);
     ASSERT_TRUE(claim.has_value());
     ASSERT_TRUE(metadata_store.Publish(*claim).has_value());
@@ -225,6 +315,7 @@ TEST(WeightMetadataStoreTest, RejectsDeserializedLegacyV2SnapshotBytes) {
 
 TEST(WeightMetadataStoreTest, RejectsCorruptedLineageSnapshotRecords) {
     WeightMetadataStore metadata_store;
+    PublishReady(metadata_store);
     auto claim = metadata_store.PrepareBeginUpsert(UpsertRequest(), 300);
     ASSERT_TRUE(claim.has_value());
     ASSERT_TRUE(metadata_store.Publish(*claim).has_value());
@@ -280,6 +371,7 @@ TEST(WeightMetadataStoreTest, RejectsCorruptedLineageSnapshotRecords) {
 
 TEST(WeightMetadataStoreTest, NewClaimBaseMustMatchCommittedWatermark) {
     WeightMetadataStore metadata_store;
+    PublishReady(metadata_store);
     auto first = UpsertRequest();
     auto claim = metadata_store.PrepareBeginUpsert(first, 300);
     ASSERT_TRUE(claim.has_value());
@@ -324,12 +416,27 @@ TEST(WeightMetadataStoreTest, NewClaimBaseMustMatchCommittedWatermark) {
 
 TEST(WeightMetadataStoreTest, DeleteFirstInterruptedImportRemainsRetryable) {
     WeightMetadataStore metadata_store;
+    PublishReady(metadata_store);
     auto request =
         UpsertRequest("delete-request", WeightUpsertMode::DELETE_FIRST);
     auto claim = metadata_store.PrepareBeginUpsert(request, 300);
     ASSERT_TRUE(claim.has_value());
     auto lineage = metadata_store.Publish(*claim);
     ASSERT_TRUE(lineage.has_value());
+    auto deletion = metadata_store.PrepareDelete(
+        DeleteWeightRevisionRequest{
+            .identity = request.base_identity,
+            .expected_metadata_generation =
+                request.expected_base_metadata_generation,
+        },
+        303, true);
+    ASSERT_TRUE(deletion);
+    auto deleting = metadata_store.Publish(*deletion);
+    ASSERT_TRUE(deleting);
+    auto finish = metadata_store.PrepareFinishDelete(
+        request.base_identity, deleting->metadata_generation, 305);
+    ASSERT_TRUE(finish);
+    ASSERT_TRUE(metadata_store.Publish(*finish));
     auto importing = metadata_store.PrepareAdvanceUpsert(
         lineage->identity, request.request_id,
         WeightUpsertPhase::TARGET_IMPORTING, 310);
@@ -357,6 +464,7 @@ TEST(WeightMetadataStoreTest, DeleteFirstInterruptedImportRemainsRetryable) {
     auto retry = metadata_store.PrepareBeginUpsert(request, 340);
     ASSERT_TRUE(retry.has_value());
     EXPECT_TRUE(retry->no_op);
+    EXPECT_TRUE(metadata_store.Publish(*retry));
     auto import_retry = metadata_store.PrepareBeginImport(request.import, 340);
     ASSERT_TRUE(import_retry.has_value());
     EXPECT_TRUE(import_retry->no_op);
@@ -364,6 +472,7 @@ TEST(WeightMetadataStoreTest, DeleteFirstInterruptedImportRemainsRetryable) {
 
 TEST(WeightMetadataStoreTest, DeleteFirstCanRestartAbortedTargetGeneration) {
     WeightMetadataStore metadata_store;
+    PublishReady(metadata_store);
     auto request =
         UpsertRequest("delete-restart", WeightUpsertMode::DELETE_FIRST);
     auto claim = metadata_store.PrepareBeginUpsert(request, 300);
@@ -409,6 +518,7 @@ TEST(WeightMetadataStoreTest, DeleteFirstCanRestartAbortedTargetGeneration) {
 
 TEST(WeightMetadataStoreTest, ConcurrentUpsertClaimsPublishOnlyOneSuccessor) {
     WeightMetadataStore metadata_store;
+    PublishReady(metadata_store);
     auto first =
         metadata_store.PrepareBeginUpsert(UpsertRequest("request-1"), 300);
     auto second =

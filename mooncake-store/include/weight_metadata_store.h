@@ -122,6 +122,8 @@ class WeightMetadataStore {
     Result<WeightLineageMetadata> GetLineage(
         const WeightLineageIdentity& identity) const;
 
+    // Availability describes stored data; READY does not guarantee new lease
+    // admission, which can be fenced by the lineage.
     Result<WeightRevisionView> Get(const WeightRevisionIdentity& identity,
                                    uint64_t now_ms) const;
     Result<ListWeightRevisionsResponse> List(
@@ -184,6 +186,9 @@ class WeightMetadataStore {
     void Clear();
 
    private:
+    Result<void> ValidateUpsertBaseLocked(
+        const WeightRevisionIdentity& identity,
+        uint64_t expected_metadata_generation) const;
     Result<WeightMetadataMutation> PrepareDeleteLocked(
         const DeleteWeightRevisionRequest& request, uint64_t now_ms,
         bool cancel_operation, bool allow_active_upsert) const;

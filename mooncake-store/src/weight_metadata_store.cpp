@@ -776,6 +776,22 @@ WeightMetadataStore::PrepareUpdatePolicy(
     };
 }
 
+WeightMetadataStore::Result<void> WeightMetadataStore::ValidateUpsertBaseLocked(
+    const WeightRevisionIdentity& identity,
+    uint64_t expected_metadata_generation) const {
+    const auto base = revisions_.find(identity);
+    if (base == revisions_.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    if (base->second.metadata_generation != expected_metadata_generation) {
+        return tl::make_unexpected(WeightManagementError::STALE_GENERATION);
+    }
+    if (base->second.availability != WeightAvailabilityState::READY) {
+        return tl::make_unexpected(WeightManagementError::NOT_READY);
+    }
+    return {};
+}
+
 WeightMetadataStore::Result<WeightLineageMutation>
 WeightMetadataStore::PrepareBeginUpsert(const BeginWeightUpsertRequest& request,
                                         uint64_t now_ms) const {
@@ -836,6 +852,11 @@ WeightMetadataStore::PrepareBeginUpsert(const BeginWeightUpsertRequest& request,
     if (current != lineages_.end() &&
         request.base_identity.weight_generation != watermark) {
         return tl::make_unexpected(WeightManagementError::STALE_GENERATION);
+    }
+    const auto base = ValidateUpsertBaseLocked(
+        request.base_identity, request.expected_base_metadata_generation);
+    if (!base) {
+        return tl::make_unexpected(base.error());
     }
     if (current != lineages_.end() &&
         !CanAdvanceWeightMetadataGeneration(
@@ -1054,6 +1075,29 @@ WeightMetadataStore::Result<WeightLineageMetadata> WeightMetadataStore::Publish(
     if (mutation.next.identity != mutation.identity ||
         !ValidateWeightLineageMetadata(mutation.next).ok()) {
         return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    const auto& claim = mutation.next.latest_claim;
+    const auto* previous_claim =
+        mutation.previous.has_value() &&
+                mutation.previous->latest_claim.has_value()
+            ? &*mutation.previous->latest_claim
+            : nullptr;
+    const bool new_claim =
+        claim.has_value() &&
+        (previous_claim == nullptr ||
+         claim->request_id != previous_claim->request_id ||
+         claim->base_identity != previous_claim->base_identity ||
+         claim->target_identity != previous_claim->target_identity ||
+         claim->mode != previous_claim->mode ||
+         claim->expected_base_metadata_generation !=
+             previous_claim->expected_base_metadata_generation ||
+         claim->import != previous_claim->import);
+    if (new_claim) {
+        const auto base = ValidateUpsertBaseLocked(
+            claim->base_identity, claim->expected_base_metadata_generation);
+        if (!base) {
+            return tl::make_unexpected(base.error());
+        }
     }
     lineages_[mutation.identity] = mutation.next;
     return mutation.next;
