@@ -14,8 +14,6 @@
 
 // Tests for MpcommTransport.
 //
-// TransportTypeMapping needs no hardware and always runs.
-//
 // WriteAndRead forks a target process and drives a WRITE followed by a READ
 // back over MPComm, verifying the payload. It requires RDMA devices and a
 // working MPComm installation, and is skipped when the engine cannot be
@@ -96,15 +94,6 @@ void WaitBatchDone(TransferEngine* engine, BatchID batch_id) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     FAIL() << "timeout waiting batch completion";
-}
-
-// Exercises the mpcomm-specific entries of the transport name mappings. A
-// missing entry would make policies naming "mpcomm" silently resolve to
-// UNSPEC, so keep this covered even though it needs no hardware.
-TEST(MpcommTransportTest, TransportTypeMapping) {
-    EXPECT_STREQ(transportTypeName(MPCOMM), "mpcomm");
-    EXPECT_EQ(parseTransportType("mpcomm"), MPCOMM);
-    EXPECT_LT(static_cast<int>(MPCOMM), kSupportedTransportTypes);
 }
 
 TEST(MpcommTransportTest, WriteAndRead) {

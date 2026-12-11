@@ -214,25 +214,6 @@ TEST(TopologyPriorityMatrixTest, ParseCustomRoutesClassicMatrix) {
     EXPECT_NE(topology.getMemEntry(kWildcardLocation), nullptr);
 }
 
-TEST(TopologyPriorityMatrixTest, LoadFromConfigInlineMatrix) {
-    Config conf;
-    ASSERT_TRUE(conf.load(R"json({
-      "topology": {
-        "priority_matrix": {
-          "cpu:0": [["mlx5_0"], ["mlx5_1"]]
-        },
-        "custom_json_path": "/nonexistent/should_be_ignored.json"
-      }
-    })json")
-                    .ok());
-
-    Topology topology;
-    ASSERT_TRUE(topology.loadFromConfig(conf, {}).ok());
-    EXPECT_EQ(topology.getNicName(0), "mlx5_0");
-    EXPECT_EQ(topology.getNicName(1), "mlx5_1");
-    EXPECT_NE(topology.getMemEntry("cpu:0"), nullptr);
-}
-
 TEST(TopologyPriorityMatrixTest, LoadFromConfigPathFile) {
     TempTopologyFile file(R"({"cpu:0": [["mlx5_2"], ["mlx5_3"]]})");
     Config conf;

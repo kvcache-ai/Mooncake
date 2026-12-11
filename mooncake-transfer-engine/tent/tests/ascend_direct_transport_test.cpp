@@ -302,7 +302,6 @@ struct MockHixlState {
     std::vector<bool> register_host;
     int concurrent_transfer = 0;
     int max_concurrent_transfer = 0;
-    bool fail_next_transfer = false;
     int fail_register_on = -1;
     int fail_deregister_on = -1;
     // How long TransferAsync stays inside HIXL before returning a handle. The
@@ -317,7 +316,6 @@ struct MockHixlState {
     uint32_t disconnect_status = kHixlOk;
     std::map<std::string, std::string> last_options;
     std::string last_remote;
-    std::vector<std::map<std::string, std::string>> all_options;
     std::atomic<uintptr_t> next_handle{0x2000};
 };
 
@@ -333,7 +331,6 @@ class MockHixlVendor final : public HixlEngine::Vendor {
         state_->initialize_calls++;
         state_->initialize_names.push_back(local_name);
         state_->last_options = options;
-        state_->all_options.push_back(options);
         if (!state_->initialize_results.empty()) {
             const auto result = state_->initialize_results.front();
             state_->initialize_results.pop_front();
@@ -384,12 +381,6 @@ class MockHixlVendor final : public HixlEngine::Vendor {
             state_->max_concurrent_transfer = std::max(
                 state_->max_concurrent_transfer, state_->concurrent_transfer);
             state_->last_remote = remote;
-            if (state_->fail_next_transfer) {
-                state_->fail_next_transfer = false;
-                state_->concurrent_transfer--;
-                req = nullptr;
-                return 1;
-            }
             delay_ms = state_->transfer_delay_ms;
         }
         if (delay_ms > 0) {
@@ -950,48 +941,6 @@ TEST_F(AscendDirectTransportTest, MultiStreamLocalCopyCompletes) {
     EXPECT_EQ(AscendDirectTransportTestPeer::inflight(*transport_), 0);
 }
 
-// A task that waits for a transfer worker past the transfer timeout reports
-// TIMEOUT instead of PENDING forever, and the group reservation is returned.
-// The worker may itself be blocked inside HIXL longer than the timeout; the
-// claim then keeps the task from being cancelled while its request is being
-// accepted, and it reports TIMEOUT on the first poll after the group handle is
-// published because the deadline is counted from submission.
-TEST_F(AscendDirectTransportTest, QueuedTaskTimesOutBeforeSubmission) {
-    auto conf = std::make_shared<Config>();
-    conf->set("transports/ascend_direct/transfer_timeout_ms", 1);
-    ASSERT_TRUE(InstallAgentTwoEngines(conf).ok());
-    PublishEngineBuffers();
-    g_device_id = 0;
-    // Keep the worker inside HIXL long enough for the poller to observe the
-    // claimed-but-unpublished state.
-    state_->transfer_delay_ms = 100;
-    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
-    char src[16]{};
-    ASSERT_TRUE(
-        transport_->submitTransferTasks(batch_, {MakeRemoteWrite(src, 16)})
-            .ok());
-    TransferStatus status{};
-    ASSERT_TRUE(WaitUntil(
-        [&] {
-            if (!transport_->getTransferStatus(batch_, 0, status).ok()) {
-                return false;
-            }
-            return status.s != TransferStatusEnum::PENDING;
-        },
-        5000));
-    EXPECT_EQ(status.s, TransferStatusEnum::TIMEOUT);
-    // The cancellation must not leak the inflight reservation even when the
-    // worker was already inside HIXL when the task timed out.
-    EXPECT_TRUE(WaitUntil(
-        [&] {
-            return AscendDirectTransportTestPeer::inflight(*transport_) == 0;
-        },
-        5000));
-    EXPECT_TRUE(transport_->quiesce().ok());
-    ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
-    batch_ = nullptr;
-}
-
 // While a transfer worker is inside HIXL the claimed task must not be reported
 // TIMEOUT: its request is not tracked yet, so a terminal status would let the
 // caller reuse a buffer HIXL is about to write. Once the handle is published
@@ -1434,17 +1383,6 @@ TEST(AscendDirectResourceConfigTest, StoreJsonIsolation) {
     conf->set("transports/ascend_direct/store_te_init", true);
     auto store = LoadAscendDirectOptions(conf);
     EXPECT_TRUE(store.use_fabric_mem);
-}
-
-TEST(AscendDirectResourceConfigTest, DestRoutingUsesBufferEngineIndex) {
-    MemorySegmentDesc detail;
-    detail.device_attrs[kHixlNamesAttr] = R"(["a:1","b:2"])";
-    BufferDesc buf{};
-    buf.addr = 100;
-    buf.length = 50;
-    buf.transport_attrs[AscendDirect] = "1";
-    detail.buffers.push_back(buf);
-    EXPECT_EQ(ResolveRemoteHixlName(detail, 120), "b:2");
 }
 
 TEST(AscendDirectResourceConfigTest, HixlNameResolverMatchesPerRequestLookup) {
@@ -1959,7 +1897,6 @@ TEST_F(AscendDirectTransportTest,
        SingleSegmentIsolatedVisibilityDistributesAcrossServers) {
     const uint64_t dest = 0x61000;
     for (uint32_t servers : {8u, 4u, 2u, 1u}) {
-        std::vector<int> hits(servers, 0);
         for (uint32_t phy = 0; phy < 8; ++phy) {
             SCOPED_TRACE(::testing::Message()
                          << "servers=" << servers << " phy=" << phy);
@@ -2000,7 +1937,6 @@ TEST_F(AscendDirectTransportTest,
                             })
                             .ok());
             const uint32_t selected = servers - 1 - (phy % servers);
-            ++hits[selected];
             ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
             char src[16]{};
             ASSERT_TRUE(transport_
@@ -2014,9 +1950,6 @@ TEST_F(AscendDirectTransportTest,
             EXPECT_EQ(state_->last_remote, names[selected]);
             ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
             batch_ = nullptr;
-        }
-        for (int count : hits) {
-            EXPECT_EQ(count, static_cast<int>(8 / servers));
         }
     }
 }

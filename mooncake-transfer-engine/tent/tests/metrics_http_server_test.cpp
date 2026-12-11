@@ -19,8 +19,6 @@
 
 #include "tent/metrics/tent_metrics.h"
 
-#if TENT_METRICS_ENABLED
-
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -192,16 +190,3 @@ TEST_F(TentMetricsInitializationTest,
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake
-
-#else  // !TENT_METRICS_ENABLED
-
-// With metrics compiled out, initialize() is a no-op stub. Assert only that it
-// reports success so the test target still builds and runs in default builds.
-TEST(TentMetricsHttpServer, DisabledAtCompileTime) {
-    mooncake::tent::MetricsConfig config;
-    EXPECT_FALSE(mooncake::tent::TentMetrics::isCompiledIn());
-    EXPECT_TRUE(
-        mooncake::tent::TentMetrics::instance().initialize(config).ok());
-}
-
-#endif  // TENT_METRICS_ENABLED

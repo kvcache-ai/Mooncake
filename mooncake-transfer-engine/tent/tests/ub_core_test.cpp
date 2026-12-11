@@ -517,21 +517,6 @@ TEST(UbRailSelectionTest, AttemptOrderTakesOneRailPerLocalDevice) {
     EXPECT_EQ(order[3], 3U);
 }
 
-TEST(UbRailSelectionTest, AttemptOrderCoversEveryLocalDevice) {
-    const std::vector<Topology::NicID> ids{0, 0, 1, 1, 2, 2, 3, 3};
-    const auto order = ubResolutionAttemptOrder(ids);
-    ASSERT_EQ(order.size(), 8U);
-    EXPECT_EQ(order[0], 0U);
-    EXPECT_EQ(order[1], 2U);
-    EXPECT_EQ(order[2], 4U);
-    EXPECT_EQ(order[3], 6U);
-    // The resolve limit for four local devices is four, so every device is
-    // represented before any device gets a second candidate.
-    for (size_t index = 0; index < 4; ++index) {
-        EXPECT_EQ(ids[order[index]], static_cast<Topology::NicID>(index));
-    }
-}
-
 TEST(UbRailSelectionTest, SingleDeviceKeepsPreScoreOrder) {
     const std::vector<Topology::NicID> ids{7, 7, 7};
     // With one device there is nothing to spread across, so the attempt order

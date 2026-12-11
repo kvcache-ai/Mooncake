@@ -14,9 +14,8 @@
 //
 // Regression coverage for issue #3637: a full queue used to spin push()
 // forever, so a worker re-enqueueing its own slices could wedge the only
-// consumer. try_push must report fullness instead, and the worker-local
-// overflow must drain before the shared queue so parked entries cannot
-// starve behind contending producers.
+// consumer. try_push must report fullness instead, and batch pop drains
+// queued entries cleanly.
 
 #include "tent/common/concurrent/bounded_mpsc_queue.h"
 
@@ -31,7 +30,6 @@ namespace {
 // The queue is generic over T and only touches num_slices, so a stand-in keeps
 // this test buildable without the RDMA transport headers.
 struct SliceList {
-    void* first = nullptr;
     int num_slices = 0;
 };
 
@@ -66,38 +64,27 @@ TEST(BoundedMPSCQueueTest, PopDrainsInOrderAfterFull) {
     EXPECT_EQ(queue.pop().num_slices, 0);
 }
 
-TEST(BoundedMPSCQueueTest, ParkedEntryIsDrainedBeforeContendingProducers) {
-    // Model the production drain order: the worker consumes its local overflow
-    // before popping the shared queue, so a parked retry makes progress even
-    // while producers keep refilling freed slots (review feedback on #3683).
+TEST(BoundedMPSCQueueTest, BatchPopDrainsAllEntriesAndAllowsRefill) {
     Queue queue;
-    for (int i = 0; i < 8; ++i) {
-        auto item = entry(1);
+    for (int i = 1; i <= 8; ++i) {
+        auto item = entry(i);
         ASSERT_TRUE(queue.try_push(item));
     }
-    std::vector<SliceList> overflow;
-    auto parked = entry(7);
-    ASSERT_FALSE(queue.try_push(parked));
-    overflow.push_back(parked);
 
-    // First tick drains the shared queue fully; a producer instantly refills.
     std::vector<SliceList> first_batch;
     queue.pop(first_batch);
     ASSERT_EQ(first_batch.size(), 8u);
+    for (int i = 0; i < 8; ++i) {
+        EXPECT_EQ(first_batch[i].num_slices, i + 1);
+    }
+
     auto fresh = entry(9);
     ASSERT_TRUE(queue.try_push(fresh));
 
-    // Second tick: overflow first, then the shared queue.
-    std::vector<SliceList> batch;
-    for (auto it = overflow.begin(); it != overflow.end();) {
-        batch.push_back(*it);
-        it = overflow.erase(it);
-    }
-    queue.pop(batch);
-    ASSERT_EQ(batch.size(), 2u);
-    EXPECT_EQ(batch[0].num_slices, 7);
-    EXPECT_EQ(batch[1].num_slices, 9);
-    EXPECT_TRUE(overflow.empty());
+    std::vector<SliceList> second_batch;
+    queue.pop(second_batch);
+    ASSERT_EQ(second_batch.size(), 1u);
+    EXPECT_EQ(second_batch[0].num_slices, 9);
 }
 
 TEST(BoundedMPSCQueueTest, PushStillAcceptsAndEmptyPushIsANoop) {

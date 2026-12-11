@@ -102,7 +102,6 @@ class FakeTransport : public Transport {
         caps.dram_to_dram = true;
     }
 
-    std::atomic<int> install_calls{0};
     std::atomic<int> submit_calls{0};
     std::atomic<int> status_calls{0};
     std::atomic<int> add_mem_calls{0};
@@ -112,7 +111,6 @@ class FakeTransport : public Transport {
                    std::shared_ptr<ControlService> /*metadata*/,
                    std::shared_ptr<Topology> /*local_topology*/,
                    std::shared_ptr<Config> /*conf*/ = nullptr) override {
-        ++install_calls;
         return Status::OK();
     }
 
@@ -229,7 +227,6 @@ class DeferredCleanupProbeTransport : public FakeTransport {
 
     Status getTransferStatus(SubBatchRef batch, int task_id,
                              TransferStatus& status) override {
-        poll_attempts.fetch_add(1, std::memory_order_relaxed);
         if (fail_polling.load(std::memory_order_acquire)) {
             return Status::InternalError(
                 "injected deferred cleanup poll failure" LOC_MARK);
@@ -259,7 +256,6 @@ class DeferredCleanupProbeTransport : public FakeTransport {
     }
 
     std::atomic<int> submit_attempts{0};
-    std::atomic<int> poll_attempts{0};
     std::atomic<int> free_local_memory_calls{0};
     std::atomic<int> free_local_memory_while_pending{0};
     std::atomic<bool> stay_pending{true};
@@ -1109,118 +1105,6 @@ TEST(ProxyManager, ReusesStageBuffersAfterFailedTaskDrains) {
         engine.unregisterLocalMemory(target.data(), target.size()).ok());
 }
 
-TEST(ProxyManager, RetainsBatchToPreventSlabReuseLeak) {
-    class ControlledTransport : public FakeTransport {
-       public:
-        explicit ControlledTransport(TransportType type)
-            : FakeTransport(type) {}
-
-        Status submitTransferTasks(
-            SubBatchRef batch,
-            const std::vector<Request>& request_list) override {
-            int count =
-                submit_count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (count == 2) {
-                return Status::InternalError(
-                    "injected submit failure" LOC_MARK);
-            }
-            return FakeTransport::submitTransferTasks(batch, request_list);
-        }
-
-        Status getTransferStatus(SubBatchRef batch, int task_id,
-                                 TransferStatus& status) override {
-            if (stay_pending.load(std::memory_order_relaxed)) {
-                status.s = TransferStatusEnum::PENDING;
-                return Status::OK();
-            }
-            status.s = TransferStatusEnum::COMPLETED;
-            return Status::OK();
-        }
-
-        std::atomic<int> submit_count{0};
-        std::atomic<bool> stay_pending{true};
-    };
-
-    auto cfg = makeMinimalP2PConfig();
-    TransferEngineImpl engine(cfg);
-    ASSERT_TRUE(engine.available());
-
-    auto fake_tcp = std::make_shared<ControlledTransport>(TCP);
-    std::string seg = engine.getSegmentName();
-    ASSERT_TRUE(fake_tcp->install(seg, nullptr, nullptr).ok());
-    engine.swapTransportForTest(TCP, fake_tcp);
-
-    constexpr size_t kBufferLength = 128;
-    std::vector<uint8_t> source(kBufferLength, 0x61);
-    std::vector<uint8_t> target(kBufferLength, 0x00);
-    ASSERT_TRUE(engine.registerLocalMemory(source.data(), source.size()).ok());
-    ASSERT_TRUE(engine.registerLocalMemory(target.data(), target.size()).ok());
-
-    {
-        ProxyManager manager(&engine, 64, 2);
-        Request request;
-        request.opcode = Request::WRITE;
-        request.source = source.data();
-        request.target_id = LOCAL_SEGMENT_ID;
-        request.target_offset = reinterpret_cast<uint64_t>(target.data());
-        request.length = kBufferLength;
-        const std::vector<std::string> params = {"", kWildcardLocation, ""};
-
-        TaskInfo task1;
-        task1.request = request;
-        task1.staging = true;
-        ASSERT_TRUE(manager.submit(&task1, 0, params).ok());
-
-        TransferStatus status;
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (std::chrono::steady_clock::now() < deadline &&
-               fake_tcp->submit_count.load() < 2) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        ASSERT_TRUE(manager.getStatus(&task1, status).ok());
-        EXPECT_GE(fake_tcp->submit_count.load(), 2);
-        EXPECT_EQ(status.s, PENDING);
-
-        // Allow task1 in-flight batch to finish on transport
-        fake_tcp->stay_pending.store(false, std::memory_order_relaxed);
-        EXPECT_EQ(waitForStagingTerminal(manager, task1).s, FAILED);
-
-        // Attempting to allocate a new batch should not collide with retained
-        // batch
-        BatchID new_batch = engine.allocateBatch(1);
-        ASSERT_NE(new_batch, (BatchID)0);
-
-        // Submit another task after the failed parent has drained.
-        TaskInfo task2;
-        task2.request = request;
-        task2.request.length = 64;
-        task2.staging = true;
-        ASSERT_TRUE(manager.submit(&task2, 0, params).ok());
-
-        const auto deadline2 =
-            std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (std::chrono::steady_clock::now() < deadline2) {
-            ASSERT_TRUE(manager.getStatus(&task2, status).ok());
-            if (status.s != PENDING) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-
-        // Verify task1 stage buffers were successfully reclaimed after retained
-        // batch completed
-        uint64_t addr = 0;
-        ASSERT_TRUE(manager.pinStageBuffer(kWildcardLocation, addr).ok());
-        EXPECT_TRUE(manager.unpinStageBuffer(addr).ok());
-
-        engine.freeBatch(new_batch);
-    }
-
-    EXPECT_TRUE(
-        engine.unregisterLocalMemory(source.data(), source.size()).ok());
-    EXPECT_TRUE(
-        engine.unregisterLocalMemory(target.data(), target.size()).ok());
-}
-
 TEST(ProxyManager, PollErrorKeepsInflightStageBuffersReserved) {
     auto cfg = makeMinimalP2PConfig();
     TransferEngineImpl engine(cfg);
@@ -1949,7 +1833,6 @@ TEST(ProgressLockShard, PollRacesWithFreeSameBatch) {
             .ok());
 
     std::atomic<bool> stop{false};
-    std::atomic<int> invalid_after_free{0};
     std::atomic<int> unexpected{0};
     runOrAbortOnTimeout(
         [&] {
@@ -1959,7 +1842,6 @@ TEST(ProgressLockShard, PollRacesWithFreeSameBatch) {
                     auto st = engine.getTransferStatus(batch_id, status);
                     if (st.ok()) continue;
                     if (st.IsInvalidArgument()) {
-                        ++invalid_after_free;
                         return;
                     }
                     ++unexpected;

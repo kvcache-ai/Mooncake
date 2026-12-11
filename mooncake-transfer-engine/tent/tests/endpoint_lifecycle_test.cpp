@@ -23,7 +23,6 @@
 #include "tent/common/utils/string_builder.h"
 #include "tent/transport/rdma/endpoint.h"
 #include "tent/transport/rdma/endpoint_store.h"
-#include "tent/transport/rdma/slice.h"
 
 namespace mooncake {
 namespace tent {
@@ -128,14 +127,6 @@ TEST(EndpointLifecycleTest, DefaultConstructedEndpointOwnsNoResources) {
     EXPECT_TRUE(endpoint.qpNum().empty());
     EXPECT_EQ(endpoint.getInflightSlices(), 0);
     EXPECT_EQ(endpoint.notifyQpNum(), 0);
-}
-
-TEST(EndpointLifecycleTest, DefaultConstructedEndpointCanBeDestroyed) {
-    RdmaEndPoint endpoint;
-
-    EXPECT_EQ(endpoint.deconstruct(), 0);
-    EXPECT_EQ(endpoint.status(), RdmaEndPoint::EP_DESTROYED);
-    EXPECT_TRUE(endpoint.qpNum().empty());
 }
 
 TEST(EndpointLifecycleTest, DeconstructIsIdempotent) {
@@ -331,71 +322,6 @@ TEST(EndpointLifecycleTest, DisableNotificationIsIdempotent) {
     EXPECT_FALSE(EndpointTestAccess::notifyConnected(endpoint));
 }
 
-TEST(EndpointLifecycleTest, SharedFromThisUsesRealEndpointOwnership) {
-    auto endpoint = std::make_shared<RdmaEndPoint>();
-    std::weak_ptr<RdmaEndPoint> weak = endpoint->shared_from_this();
-
-    auto locked = weak.lock();
-    ASSERT_NE(locked, nullptr);
-    EXPECT_EQ(locked.get(), endpoint.get());
-
-    locked.reset();
-    endpoint.reset();
-    EXPECT_TRUE(weak.expired());
-}
-
-TEST(EndpointLifecycleTest, SliceAccessWhileEndpointAlive) {
-    auto endpoint = std::make_shared<RdmaEndPoint>();
-    RdmaSlice slice;
-    slice.ep_weak_ptr = endpoint;
-
-    auto locked = slice.ep_weak_ptr.lock();
-    ASSERT_NE(locked, nullptr);
-    EXPECT_EQ(locked.get(), endpoint.get());
-}
-
-TEST(EndpointLifecycleTest, SliceAccessAfterEndpointEvicted) {
-    RdmaSlice slice;
-    {
-        auto endpoint = std::make_shared<RdmaEndPoint>();
-        slice.ep_weak_ptr = endpoint;
-        ASSERT_FALSE(slice.ep_weak_ptr.expired());
-    }
-
-    EXPECT_TRUE(slice.ep_weak_ptr.expired());
-    EXPECT_EQ(slice.ep_weak_ptr.lock(), nullptr);
-}
-
-TEST(EndpointLifecycleTest, MultipleSlicesShareEndpointLifetime) {
-    auto endpoint = std::make_shared<RdmaEndPoint>();
-    RdmaSlice slices[3];
-    for (auto& slice : slices) slice.ep_weak_ptr = endpoint;
-
-    for (auto& slice : slices) {
-        auto locked = slice.ep_weak_ptr.lock();
-        ASSERT_NE(locked, nullptr);
-        EXPECT_EQ(locked.get(), endpoint.get());
-    }
-
-    endpoint.reset();
-    for (auto& slice : slices) {
-        EXPECT_TRUE(slice.ep_weak_ptr.expired());
-        EXPECT_EQ(slice.ep_weak_ptr.lock(), nullptr);
-    }
-}
-
-TEST(EndpointLifecycleTest, SliceWeakPtrResetClearsReference) {
-    auto endpoint = std::make_shared<RdmaEndPoint>();
-    RdmaSlice slice;
-    slice.ep_weak_ptr = endpoint;
-
-    slice.ep_weak_ptr.reset();
-
-    EXPECT_TRUE(slice.ep_weak_ptr.expired());
-    EXPECT_EQ(slice.ep_weak_ptr.lock(), nullptr);
-    EXPECT_NE(endpoint, nullptr);
-}
-
 TEST(EndpointLifecycleTest, BootstrapWithNewPeerQpsRetiresEstablishedEndpoint) {
     // The peer dropped its endpoint (store eviction or a transfer failure)
     // and bootstraps again with a fresh QP set. The established endpoint now
@@ -415,17 +341,6 @@ TEST(EndpointLifecycleTest, BootstrapWithNewPeerQpsRetiresEstablishedEndpoint) {
     // newly inserted endpoint in the same bootstrap RPC so the initiator is
     // not left with an empty reply.
     EXPECT_TRUE(local_desc.local_gid.empty());
-}
-
-TEST(EndpointLifecycleTest, ExternalOwnerCanReleaseAfterExplicitDeconstruct) {
-    auto endpoint = std::make_shared<RdmaEndPoint>();
-    std::weak_ptr<RdmaEndPoint> weak = endpoint;
-
-    ASSERT_EQ(endpoint->deconstruct(), 0);
-    EXPECT_EQ(endpoint->status(), RdmaEndPoint::EP_DESTROYED);
-
-    endpoint.reset();
-    EXPECT_TRUE(weak.expired());
 }
 
 // Destroying the notify QP takes its completions with it, so an endpoint

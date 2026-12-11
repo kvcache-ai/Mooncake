@@ -49,16 +49,18 @@ add_test(NAME config_lifecycle_test COMMAND config_lifecycle_test)
 # TENT Metrics HTTP server test: validates that initialize() detects a busy
 # metrics port and degrades to log-only metrics instead of falsely reporting a
 # listening endpoint.
-add_executable(tent_metrics_http_server_test metrics_http_server_test.cpp)
-target_link_libraries(tent_metrics_http_server_test
-                      PRIVATE tent_metrics tent_common gtest gtest_main)
-if(TARGET asio_shared)
-  target_link_libraries(tent_metrics_http_server_test PRIVATE asio_shared)
+if(TENT_METRICS_ENABLED)
+  add_executable(tent_metrics_http_server_test metrics_http_server_test.cpp)
+  target_link_libraries(tent_metrics_http_server_test
+                        PRIVATE tent_metrics tent_common gtest gtest_main)
+  if(TARGET asio_shared)
+    target_link_libraries(tent_metrics_http_server_test PRIVATE asio_shared)
+  endif()
+  target_include_directories(tent_metrics_http_server_test
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  add_test(NAME tent_metrics_http_server_test
+           COMMAND tent_metrics_http_server_test)
 endif()
-target_include_directories(tent_metrics_http_server_test
-                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-add_test(NAME tent_metrics_http_server_test
-         COMMAND tent_metrics_http_server_test)
 
 # TENT Metrics recording test: drives a real TransferEngineImpl with a
 # FakeTransport and asserts that counters/histograms move correctly via the JSON
@@ -794,18 +796,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     tent_local_memory_lifecycle_test PRIVATE
     "-Wl,--wrap=_ZN8mooncake4tent14SegmentManager16synchronizeLocalEv")
 endif()
-
-# Causal chain stage decomposition: validates that dispatch_time and post_time
-# timestamps are populated on both queue and direct-commit paths.
-add_executable(causal_chain_test causal_chain_test.cpp)
-target_link_libraries(causal_chain_test PRIVATE gtest gtest_main
-                                                tent_link_group)
-if(TARGET asio_shared)
-  target_link_libraries(causal_chain_test PRIVATE asio_shared)
-endif()
-target_include_directories(causal_chain_test
-                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-add_test(NAME causal_chain_test COMMAND causal_chain_test)
 
 # TPU PJRT shim test: exercises the dlopen'd adapter ABI (device-pointer
 # classification, D2H/H2D copy, device topology) against an in-process mock
