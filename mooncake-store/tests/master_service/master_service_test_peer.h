@@ -206,6 +206,11 @@ class MasterServiceTestPeer {
         }
     }
 
+    // Stop reconciliation before creating durability waits.
+    void StopWeightReconciliationForTesting() {
+        service_.weight_reconciliation_scheduler_.Stop();
+    }
+
     void RunDfsEvictionForTesting();
 
     void ConfigureKvcsCapacityForTesting(

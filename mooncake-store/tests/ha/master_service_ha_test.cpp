@@ -4614,6 +4614,151 @@ TEST_F(MasterServiceHATest,
                      .has_value());
 }
 
+TEST_F(MasterServiceHATest,
+       CommittedWeightUpsertSurvivesDurableReplayAndRestore) {
+    const std::string cluster_id = "weight_upsert_successful_replay";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_weight_management_oplog_capability_confirmed(true)
+                      .set_weight_lineage_oplog_capability_confirmed(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer(service).StopWeightReconciliationForTesting();
+    const auto baseline = ReadyWeightLeaseDeletionBaseline();
+    const auto& base = baseline.metadata.front();
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, baseline));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    const auto mounted = PrepareSimpleSegment(service);
+    const auto lease = service.AcquireWeightRevisionLease({
+        .identity = base.identity,
+        .expected_metadata_generation = base.metadata_generation,
+        .holder = "upsert-replay-reader",
+        .ttl_ms = 120'000,
+    });
+    ASSERT_TRUE(lease);
+
+    auto target = base.identity;
+    ++target.weight_generation;
+    const std::string payload_key = "upsert-replay-target";
+    const auto importing = service.BeginWeightUpsert({
+        .request_id = "durable-upsert",
+        .mode = WeightUpsertMode::PUT_FIRST,
+        .base_identity = base.identity,
+        .expected_base_metadata_generation = base.metadata_generation,
+        .target_identity = target,
+        .import = {.identity = target,
+                   .expected_payload_count = 1,
+                   .expected_logical_bytes = 1024,
+                   .policy =
+                       WeightStoragePolicy{
+                           .preferred_residency = WeightResidencyState::HOT,
+                           .migration_mode = WeightMigrationMode::MANUAL},
+                   .affinity_summary =
+                       {.affinity_count = 1,
+                        .affinity_digest = ComputeWeightAffinityMappingSha256(
+                            {{payload_key, 1024, payload_key}})}},
+    });
+    ASSERT_TRUE(importing);
+    ReplicateConfig put;
+    put.replica_num = 1;
+    put.with_hard_pin = true;
+    put.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    put.residency_affinity_ids = std::vector<std::string>{payload_key};
+    put.data_type = ObjectDataType::WEIGHT;
+    ASSERT_TRUE(service.PutStart(mounted.client_id, payload_key, kDefaultTenant,
+                                 1024, put));
+    ASSERT_TRUE(service.PutEnd(mounted.client_id, payload_key, kDefaultTenant,
+                               ReplicaType::MEMORY));
+    const auto manifest_key = MakeWeightManifestKey(target);
+    put.data_type = ObjectDataType::METADATA;
+    put.residency_affinity_ids.reset();
+    ASSERT_TRUE(service.PutStart(mounted.client_id, manifest_key,
+                                 kDefaultTenant, 128, put));
+    ASSERT_TRUE(service.PutEnd(mounted.client_id, manifest_key, kDefaultTenant,
+                               ReplicaType::MEMORY));
+    const auto ready = service.CommitWeightImport({
+        .identity = target,
+        .expected_metadata_generation = importing->metadata_generation,
+        .manifest = {.manifest_key = manifest_key,
+                     .manifest_sha256 = std::string(64, 'a'),
+                     .payload_group_id = importing->manifest.payload_group_id,
+                     .payload_keys_sha256 =
+                         ComputeWeightPayloadKeysSha256({payload_key}),
+                     .payload_count = 1,
+                     .logical_bytes = 1024},
+    });
+    ASSERT_TRUE(ready);
+    const auto committed = service.CommitWeightUpsert({
+        .request_id = "durable-upsert",
+        .base_identity = base.identity,
+        .target_identity = target,
+    });
+    ASSERT_TRUE(committed && committed->latest_claim);
+    ASSERT_EQ(WeightUpsertPhase::RETIRING_BASE, committed->latest_claim->phase);
+    service.StopBatchOpLogWriter();
+
+    StandbyMetadataStore standby;
+    ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
+    OpLogApplier applier(&standby, cluster_id);
+    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    const auto replayed = reader.PollOnce();
+    ASSERT_EQ(ErrorCode::OK, replayed.error);
+    ASSERT_TRUE(replayed.durable_prefix_present);
+    ASSERT_FALSE(replayed.has_more_pages);
+    EXPECT_EQ(replayed.durable_prefix.last_seq + 1,
+              applier.GetExpectedSequenceId());
+    EXPECT_EQ(ExportWeightMetadata(service), standby.SnapshotWeightMetadata());
+
+    // Inspect the real writer output, rather than constructing lineage entries.
+    OpLogBatchStorage storage(cluster_id, *backend);
+    size_t lineage_entries = 0;
+    for (uint64_t batch_id = 1; batch_id <= replayed.applied_batches;
+         ++batch_id) {
+        OpLogBatchRecord batch;
+        ASSERT_EQ(ErrorCode::OK, storage.ReadBatch(batch_id, batch));
+        for (const auto& entry : batch.entries) {
+            lineage_entries += entry.op_type == OpType::WEIGHT_LINEAGE_UPSERT;
+        }
+    }
+    EXPECT_GE(lineage_entries, 2u);
+    EXPECT_EQ(*committed, standby.GetWeightLineage(committed->identity));
+    EXPECT_EQ(*lease, standby.GetWeightLease(lease->lease_id));
+
+    MasterService restored(MasterServiceConfig::builder().build());
+    MasterServiceTestPeer(restored).StopWeightReconciliationForTesting();
+    ASSERT_TRUE(restored.RestoreFromStandbySnapshot(
+        {}, 0, {}, standby.SnapshotWeightMetadata()));
+    const auto recovered = restored.GetWeightLineage({
+        .identity = committed->identity,
+    });
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(*committed, *recovered);
+    EXPECT_EQ(target.weight_generation, recovered->committed_weight_generation);
+    const auto recovered_target =
+        restored.GetWeightRevision({.identity = target});
+    ASSERT_TRUE(recovered_target);
+    EXPECT_EQ(*ready, recovered_target->metadata);
+    const auto recovered_base =
+        restored.GetWeightRevision({.identity = base.identity});
+    ASSERT_TRUE(recovered_base);
+    EXPECT_EQ(1u, recovered_base->active_lease_count);
+    EXPECT_EQ(WeightAvailabilityState::READY,
+              recovered_base->metadata.availability);
+    const auto deleted = restored.DeleteWeightRevision({
+        .identity = base.identity,
+        .expected_metadata_generation = base.metadata_generation,
+    });
+    ASSERT_FALSE(deleted);
+    EXPECT_EQ(WeightManagementError::BUSY, deleted.error());
+}
+
 TEST_F(MasterServiceHATest, WeightMetadataRejectsOpLogSubmissionFailure) {
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
     auto config = MasterServiceConfig::builder()
