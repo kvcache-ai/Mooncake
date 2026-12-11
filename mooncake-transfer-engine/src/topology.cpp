@@ -946,6 +946,9 @@ int Topology::discover(const std::vector<std::string> &filter,
         matrix_[ent.name] = ent;
     }
 #endif
+    if (std::getenv("MC_LOG_TOPOLOGY")) {
+        LOG(INFO) << "Discovered topology: " << toString();
+    }
     return resolve();
 }
 
