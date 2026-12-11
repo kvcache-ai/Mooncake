@@ -2293,6 +2293,7 @@ class ElasticBuffer:
         EPHandle,
         EventOverlap,
     ]:
+        """Dispatch tokens; global ``num_experts`` is required without ``handle``."""
         if not self._active:
             raise RuntimeError("rank is outside the active ElasticBuffer membership")
         if self.runtime is None:
@@ -2346,7 +2347,7 @@ class ElasticBuffer:
         # The kernels copy scale factors as 4-byte packs.
         assert sf is None or (sf.dim() == 2 and sf.element_size() == 4)
         if num_experts is None:
-            num_experts = int(torch.max(topk_idx).item()) + 1
+            raise ValueError("num_experts is required without a cached handle")
         if num_max_tokens_per_rank is None:
             num_max_tokens_per_rank = self.num_max_tokens_per_rank or x_data.shape[0]
         if num_sms is None:
