@@ -1548,4 +1548,24 @@ TEST(SegmentPoolTest, ApplyRemountSegmentsReturnsExactErrorAndRollsBack) {
     }
 }
 
+TEST(SegmentPoolTest, IsFabricEligibleRecognizesSharedCxlAllocatorName) {
+    SegmentPool pool(Drivers(/*enable_cxl=*/true));
+    const UUID client = generate_uuid();
+    auto cxl = MakeSegment(0, "cxl-client-seg", "cxl");
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountSegment(cxl, SessionFor(client)), ErrorCode::OK);
+    }
+
+    auto read = pool.AcquireReadAccess();
+    // CXL buffers report the shared DAX allocator's segment name
+    // ("cxl-test-path") rather than the client-mounted segment name.
+    EXPECT_TRUE(read.IsFabricEligible("cxl-test-path", ""));
+    EXPECT_FALSE(read.IsFabricEligible("cxl-test-path", "fabric-a"));
+    EXPECT_TRUE(read.IsFabricEligible(cxl.name, ""));
+    EXPECT_FALSE(read.IsFabricEligible(cxl.name, "fabric-a"));
+    EXPECT_FALSE(read.IsFabricEligible("unknown-segment", ""));
+    EXPECT_FALSE(read.IsFabricEligible("unknown-segment", "fabric-a"));
+}
+
 }  // namespace mooncake::test

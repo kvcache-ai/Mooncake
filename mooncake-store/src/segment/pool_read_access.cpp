@@ -91,9 +91,19 @@ bool SegmentPool::ReadAccess::CanCopyWithinFabric(
 
 bool SegmentPool::ReadAccess::IsFabricEligible(std::string_view name,
                                                std::string_view domain) const {
-    const auto* mounted =
-        catalog_.FindPreferredByName(name, RegionMedia::MEMORY);
-    return mounted && mooncake::IsFabricEligible(mounted->segment, domain);
+    if (const auto* mounted =
+            catalog_.FindPreferredByName(name, RegionMedia::MEMORY)) {
+        return mooncake::IsFabricEligible(mounted->segment, domain);
+    }
+    if (const auto* cxl_driver = GetDriver(RegionKind::CXL)) {
+        if (const auto shared = cxl_driver->GetSharedAllocator();
+            shared && shared->getSegmentName() == name) {
+            // CXL buffers resolve getSegmentName() via the shared DAX allocator
+            // (cxl_path) rather than a client-mounted segment name.
+            return domain.empty();
+        }
+    }
+    return false;
 }
 
 bool SegmentPool::ReadAccess::HasSegmentByEndpoint(std::string_view endpoint,

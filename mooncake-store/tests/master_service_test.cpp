@@ -7192,6 +7192,65 @@ TEST_F(MasterServiceTest,
     ASSERT_TRUE(service->UnmountSegment(seg_a.id, client_id).has_value());
 }
 
+TEST_F(MasterServiceTest, SameSizeInPlaceUpsertSucceedsOnCxlReplica) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_cxl(true)
+                              .set_cxl_path("cxl-upsert-test")
+                              .set_cxl_size(16 * 1024 * 1024)
+                              .build());
+    const UUID client_id = generate_uuid();
+    Segment cxl_seg;
+    cxl_seg.id = generate_uuid();
+    cxl_seg.name = "cxl-client-node";
+    cxl_seg.base = DEFAULT_CXL_BASE;
+    cxl_seg.size = 16 * 1024 * 1024;
+    cxl_seg.te_endpoint = cxl_seg.name;
+    cxl_seg.protocol = "cxl";
+    ASSERT_TRUE(service.MountSegment(cxl_seg, client_id));
+
+    ReplicateConfig config;
+    config.replica_num = 1;
+    auto put_start = service.PutStart(client_id, "cxl-upsert-key",
+                                      TenantId::Default(), 4096, config);
+    ASSERT_TRUE(put_start.has_value());
+    ASSERT_EQ(put_start->size(), 1U);
+    const auto& put_desc = (*put_start)[0].get_memory_descriptor();
+    EXPECT_EQ(put_desc.buffer_descriptor.protocol_, "cxl");
+    EXPECT_EQ(put_desc.buffer_descriptor.transport_endpoint_, cxl_seg.name);
+    const auto original_address = put_desc.buffer_descriptor.buffer_address_;
+    ASSERT_TRUE(service.PutEnd(client_id, "cxl-upsert-key", TenantId::Default(),
+                               ReplicaType::MEMORY));
+
+    // Same-size in-place upsert must accept the CXL replica whose
+    // getSegmentName() resolves to config.cxl_path rather than cxl_seg.name.
+    auto reused = service.UpsertStart(client_id, "cxl-upsert-key",
+                                      TenantId::Default(), 4096, config);
+    ASSERT_TRUE(reused.has_value());
+    ASSERT_EQ(reused->size(), 1U);
+    EXPECT_EQ(
+        (*reused)[0].get_memory_descriptor().buffer_descriptor.buffer_address_,
+        original_address);
+
+    ReplicateConfig foreign;
+    foreign.replica_num = 1;
+    foreign.fabric_domain = "fabric-a";
+    auto rejected = service.UpsertStart(client_id, "cxl-upsert-key",
+                                        TenantId::Default(), 4096, foreign);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
+
+    ASSERT_TRUE(service.UpsertEnd(client_id, "cxl-upsert-key",
+                                  TenantId::Default(), ReplicaType::MEMORY));
+
+    // After unmounting the client's CXL binding, the existing replica is
+    // unavailable and must still be rejected before the fabric check.
+    ASSERT_TRUE(service.UnmountSegment(cxl_seg.id, client_id));
+    auto after_unmount = service.UpsertStart(client_id, "cxl-upsert-key",
+                                             TenantId::Default(), 4096, config);
+    ASSERT_FALSE(after_unmount.has_value());
+    EXPECT_EQ(after_unmount.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+}
+
 #ifdef USE_NOF
 TEST_F(MasterServiceTest, CrossMediaUnmountLeavesOtherTierIntact) {
     auto service_config =
