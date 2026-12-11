@@ -1945,7 +1945,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             }
             const auto& desc = replica.get_dfs_descriptor();
             dfs_read_requests.push_back(
-                DfsReadRequest{.key = key,
+                DfsReadRequest{.key = StorageKey(key),
                                .descriptor = desc,
                                .slices = slices_it->second,
                                .source_replica_id = replica.id});
@@ -3201,6 +3201,10 @@ void Client::WaitForTransfers(std::vector<PutOperation>& ops) {
     }
 }
 
+std::string Client::StorageKey(const std::string& key) const {
+    return TenantId(master_client_.tenant_id()).MakeScopedKey(key);
+}
+
 std::vector<ErrorCode> Client::WriteDfsReplicas(
     const std::vector<std::string>& keys,
     const std::vector<const std::vector<Slice>*>& slice_lists,
@@ -3295,8 +3299,8 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
             continue;
         }
 
-        requests.push_back(
-            DfsWriteRequest{keys[i], descriptors[i], std::move(host_slices)});
+        requests.push_back(DfsWriteRequest{StorageKey(keys[i]), descriptors[i],
+                                           std::move(host_slices)});
         request_indices.push_back(i);
         request_bytes.push_back(key_bytes);
     }
@@ -5640,7 +5644,7 @@ ErrorCode Client::ReadDfsReplica(const std::string& key,
     auto* dfs_metric = GetDfsMetricPtr();
     const auto& desc = replica_descriptor.get_dfs_descriptor();
     std::vector<DfsReadRequest> requests{
-        DfsReadRequest{.key = key,
+        DfsReadRequest{.key = StorageKey(key),
                        .descriptor = desc,
                        .slices = slices,
                        .source_replica_id = replica_descriptor.id}};
@@ -5754,7 +5758,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchReadFileReplicaRanges(
             }
             continue;
         }
-        dfs_requests.push_back(DfsReadRequest{keys[i],
+        dfs_requests.push_back(DfsReadRequest{StorageKey(keys[i]),
                                               replicas[i].get_dfs_descriptor(),
                                               {windows[i]},
                                               value_offsets[i],

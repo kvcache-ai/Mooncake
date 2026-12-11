@@ -1114,6 +1114,11 @@ class Client {
     ErrorCode ReadDfsReplica(const std::string& key,
                              const Replica::Descriptor& replica_descriptor,
                              std::vector<Slice>& slices);
+    // DFS/object-storage data is addressed by the tenant-scoped storage key.
+    // The offload path scopes before it reaches the backend; the synchronous
+    // DFS path must use the same key or the two paths address different
+    // provider objects.
+    std::string StorageKey(const std::string& key) const;
     void ReconcileMissingKvcsReplica(
         const std::string& key, const QueryResult& query_result,
         const Replica::Descriptor& replica_descriptor);
