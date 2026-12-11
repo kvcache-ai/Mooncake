@@ -7,8 +7,8 @@ to preserve hardware CI.
 | Old entry point | Replacement |
 | --- | --- |
 | `run-ci` label or PR review approval | Ordinary CI remains automatic in `ci.yml`; a repository writer comments `/ci` for path-selected heavy jobs or `/ci all` for every heavy group. |
-| `run-e2e-ci` label | **E2E CI** runs automatically on `main` at 10:00, 14:00, and 19:00 UTC+8 when `main`'s current commit has no passing **E2E Gate** check run (00:00 UTC+8 is covered by **Nightly Build & Test**, evaluated separately), uses `cancel-in-progress: false` so overlapping ticks do not abort active hardware runs, updates the `e2e-status` tracking issue with a per-run comment, and remains manually runnable via **Run workflow** on `main`. |
-| `run-hygon-ci` label | In the upstream repository, open **Hygon HCU Build & Test**, select **Run workflow**, and leave the branch set to `main`. |
+| `run-e2e-ci` label | **E2E CI** runs automatically on `main` at 10:00, 14:00, and 19:00 UTC+8 when `main`'s current commit has no passing **E2E Gate** check run (00:00 UTC+8 is covered by **Nightly Build & Test**, evaluated separately), uses `cancel-in-progress: false` for scheduled ticks, and updates the `e2e-status` tracking issue. For manual or PR runs, repository writers can comment `/e2e [targets\|all\|help]` on an open PR (`e2e-comment.yml`) or manually dispatch **E2E CI** on `main` with `targets` and optional `pr_number` / `pr_sha` (`e2e-ci.yml`). |
+| `run-hygon-ci` label | Repository writers can comment `/e2e hygon` (or `/e2e hcu`) on an open PR, dispatch **E2E CI** on `main` with `targets: hygon`, or dispatch **Hygon HCU Build & Test** directly on `main`. |
 
 ## PR comment CI
 
@@ -53,11 +53,13 @@ concurrency and base-resolution behavior.
 
 ### Revision and permission boundaries
 
-`ci-comment.yml` loads `scripts/ci/comment_ci.py` and `.github/ci-paths.json`
-from its own default-branch `github.workflow_sha`. The `request` job snapshots
-the PR head SHA, selects heavy groups (including both paths of renames, and
-conservatively selecting all groups if the API file list is truncated), and
-rejects requests if the PR changes during preparation.
+`ci-comment.yml` and `e2e-comment.yml` share `scripts/ci/workflow_control.js`
+(run via `actions/github-script@v8`) checked out from their own default-branch
+`github.workflow_sha`, alongside `.github/ci-paths.json`, while keeping
+command/target definitions declarative in each workflow YAML. The `request` job
+snapshots the PR head SHA, selects heavy groups (including both paths of
+renames, and conservatively selecting all groups if the API file list is
+truncated), and rejects requests if the PR changes during preparation.
 
 `request` and `report` jobs hold narrowly scoped write permissions and never
 check out PR code or download artifacts. Heavy build jobs in `_ci-heavy.yml`
@@ -82,10 +84,49 @@ attempt, and old SHA results never satisfy checks on a newer head SHA.
 
 ## Hardware and metadata workflows
 
-A hardware run tests the exact upstream `main` commit at the scheduled or
-dispatched time. It is **not** a pre-merge check of a PR head. Confirm the
-tested SHA on the Actions run or the `e2e-status` tracking issue before using
-the result.
+Hardware E2E execution lives in the shared reusable workflow
+`.github/workflows/_e2e.yml`. It provides four default platform targets (`all` /
+scheduled `main` runs) and additional fine-grained or opt-in targets:
+
+- **Default targets (`all`)**: `cuda` (CUDA 13 wheel + T-One classic and TENT),
+  `rocm` (ROCm wheel + MI350X external PD), `ascend` (Ascend Hixl), and `xpu`
+  (Intel XPU wheel + hardware core).
+- **Fine-grained & opt-in targets** (explicit selection only; excluded from
+  `all` and scheduled runs): `cuda-classic` (`classic`), `cuda-tent` (`tent`),
+  `store-rs` (CUDA 13 combined wheel + T-One Store-RS lane), `xpu-model` (Intel
+  XPU core + vLLM Store/PD model smoke), and `hygon` (`hcu`, Hygon HCU wheel +
+  cross-node TE/Store tests).
+
+- **Scheduled `main` E2E (`e2e-ci.yml`)**: Runs automatically at 10:00, 14:00,
+  and 19:00 UTC+8 when `main`'s current commit has no passing top-level
+  **E2E Gate** check run (00:00 UTC+8 is covered by **Nightly Build & Test**),
+  uses `cancel-in-progress: false` so overlapping ticks do not abort active
+  hardware runs, and reports full `main` results to the `e2e-status` tracking
+  issue via `scripts/ci/e2e_ci.py`.
+- **Manual PR comment E2E (`e2e-comment.yml`)**: On an open PR targeting `main`
+  or `release/**`, a user with effective Write, Maintain, or Admin permission
+  can post a single-line comment: `/e2e`, `/e2e all`, `/e2e help`, or a
+  space/comma-separated target list such as `/e2e cuda`, `/e2e cuda-tent rocm`,
+  `/e2e store-rs`, `/e2e xpu-model`, or `/e2e hygon`. The trusted `request` job
+  checks live permissions, pins the immutable 40-character head SHA, scopes
+  concurrency per PR and canonical target set (so orthogonal platform runs on
+  the same PR do not cancel each other), and reports per-job status back on the
+  PR. Only review-vetted PRs should be triggered on self-hosted hardware.
+- **Manual workflow dispatch (`e2e-ci.yml`)**: In the upstream repository, open
+  **E2E CI**, leave the branch set to `main`, and optionally set `targets`
+  (default `all`), `pr_number`, and/or a 40-character `pr_sha`. Full-`main`
+  dispatches (all default targets on `main` without `pr_number`) publish
+  **E2E Gate** and report to `e2e-status`; PR and partial-target dispatches
+  skip those `main`-only gates so they neither pollute `e2e-status` nor satisfy
+  scheduled deduplication.
+- **Secret and branch isolation**: All `_e2e.yml` jobs enforce
+  `github.repository == 'kvcache-ai/Mooncake'` and
+  `github.ref == 'refs/heads/main'`, and only T-One integration jobs receive
+  `TONE_USER_NAME` and `TONE_USER_TOKEN`.
+- **Hygon HCU (`ci_hygon.yml`)**: Supports both direct upstream `main` dispatch
+  and opt-in PR/dispatch invocation via `_e2e.yml` (`hygon` / `hcu`), keeping
+  its cross-node host control scripts pinned to `github.workflow_sha` and
+  serialized on the shared `hcu-upstream-main` hardware pool.
 
 **Auto Label PRs**, **PR Size**, and **PR Tidy** still use
 `pull_request_target` for metadata writes. Their automatic behavior is not

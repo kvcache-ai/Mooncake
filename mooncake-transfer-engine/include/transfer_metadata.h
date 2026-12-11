@@ -205,7 +205,7 @@ class TransferMetadata {
         std::vector<uint32_t> jetty_num;  // for ub/urma
 #endif
 #ifdef USE_BAREX
-        uint16_t barex_port;
+        uint16_t barex_port = 0;
 #endif
         std::vector<uint32_t> qp_num;
         bool ready_ack = false;

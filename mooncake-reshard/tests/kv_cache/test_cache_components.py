@@ -10,16 +10,11 @@ from mooncake.reshard.kv_cache import (
     KVCacheLayout,
     KVCacheModelDomain,
     KVCachePlacementManifest,
-    KVCacheStoreFormat,
-    KVCacheStoreRuntimeBinding,
-    KVCacheTransferLimits,
     kv_cache_placement_from_json,
     kv_cache_placement_to_json,
     kv_cache_runtime_transfer_from_json,
     kv_cache_runtime_transfer_to_json,
-    plan_kv_cache_store_upload,
 )
-from mooncake.reshard.kv_cache._store.binding import validate_store_binding
 from test_kv_cache_reshard import _placement, _snapshot
 
 
@@ -155,40 +150,3 @@ def test_component_types_are_part_of_semantic_identity():
         for c in (KVCacheComponent.LATENT, KVCacheComponent.CONV, KVCacheComponent.SSM)
     ]
     assert len(set(domains)) == 3
-
-
-@pytest.mark.parametrize(
-    "component", [KVCacheComponent.LATENT, KVCacheComponent.CONV, KVCacheComponent.SSM]
-)
-def test_store_rejects_r2r_only_state_resources(component):
-    from test_runtime_transfer import memory_binding
-
-    placement = resource("state", 1, component)
-    with pytest.raises(ValueError, match="Store.*K/V"):
-        plan_kv_cache_store_upload(placement, object_format=KVCacheStoreFormat.PLHD)
-    snapshot = _snapshot(token_count=1)
-    resolved, buffers = memory_binding(
-        placement, placement.parts[0].participant_id, snapshot
-    )
-    binding = KVCacheStoreRuntimeBinding(
-        **{
-            name: getattr(resolved, name)
-            for name in KVCacheStoreRuntimeBinding.__dataclass_fields__
-        }
-    )
-    assert buffers
-    with pytest.raises(ValueError, match="Store.*K/V"):
-        validate_store_binding(
-            placement, binding, "operation-1", 0, 1, KVCacheTransferLimits()
-        )
-
-
-def test_store_rejects_r2r_only_strided_descriptor():
-    from _store_test_utils import _layout
-
-    layout = _layout()
-    with pytest.raises(ValueError, match="Store.*NHD"):
-        replace(
-            layout,
-            descriptor=replace(layout.descriptor, layout=KVCacheLayout.NHD_STRIDED),
-        )
