@@ -5,13 +5,17 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import signal
 import time
 
 from aiohttp import web
 from mooncake.store import MooncakeDistributedStore
 from mooncake.mooncake_config import MooncakeConfig
+
+# Caps a caller's /api/unmount_local_disk grace period so a malformed value
+# (e.g. milliseconds passed where seconds are expected) blocks a preStop hook
+# for minutes rather than hours.
+_MAX_UNMOUNT_LOCAL_DISK_GRACE_PERIOD_SECONDS = 3600
 
 
 def _timed_handler(operation_name, handler):
@@ -24,6 +28,15 @@ def _timed_handler(operation_name, handler):
             logging.info(f"{operation_name} operation completed in {elapsed_ms:.2f} ms")
 
     return wrapper
+
+
+def _shm_name_to_path(name):
+    if not isinstance(name, str) or not name:
+        return None
+    normalized = name[1:] if name.startswith("/") else name
+    if not normalized or "/" in normalized or normalized in {".", ".."}:
+        return None
+    return f"/dev/shm/{normalized}"
 
 
 def _unblock_shutdown_signals():
@@ -80,35 +93,27 @@ class MooncakeStoreService:
     def __init__(self, config_path: str = None, cli_config: dict = None):
         self.store = None
         self.config = None
-        self.is_p2p = hasattr(MooncakeDistributedStore, "setup_p2p_real_client")
         self._setup_logging()
 
-        try:
-            if self.is_p2p:
-                config_path = config_path or os.getenv("MOONCAKE_CONFIG_PATH")
-                self.config = {}
-                if config_path:
-                    with open(config_path) as source:
-                        self.config = json.load(source)
-                    if not isinstance(self.config, dict):
-                        raise ValueError("P2P configuration must be a JSON object")
-                self.config.update(cli_config or {})
-                # Native dict setup accepts JSON text for nested configuration.
-                self.config = {
-                    key: json.dumps(value) if isinstance(value, (dict, list)) else value
-                    for key, value in self.config.items()
-                }
-            else:
-                if config_path:
-                    self.config = MooncakeConfig.from_file(config_path)
-                else:
-                    self.config = MooncakeConfig.load_from_env()
+        # State for /api/reconfigure (Prefill/Decode mode switch)
+        self.current_mode = "prefill"  # "prefill" or "decode"
+        self.mounted_segment_ids = []  # persisted segment_ids from last decode mount
+        self.last_mount_info = {}  # last mount parameters for debugging
+        self._state_lock = (
+            asyncio.Lock()
+        )  # serialize reconfigure/mount/unmount state changes
 
-                # Override with CLI config if provided
-                if cli_config:
-                    for key, value in cli_config.items():
-                        if hasattr(self.config, key):
-                            setattr(self.config, key, value)
+        try:
+            if config_path:
+                self.config = MooncakeConfig.from_file(config_path)
+            else:
+                self.config = MooncakeConfig.load_from_env()
+
+            # Override with CLI config if provided
+            if cli_config:
+                for key, value in cli_config.items():
+                    if hasattr(self.config, key):
+                        setattr(self.config, key, value)
 
             logging.info("Mooncake configuration loaded")
         except Exception as e:
@@ -118,7 +123,7 @@ class MooncakeStoreService:
     def _setup_logging(self):
         logging.basicConfig(
             level=logging.INFO,
-            format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
         )
 
     async def start_store_service(
@@ -162,27 +167,24 @@ class MooncakeStoreService:
                 )
 
                 self.store = MooncakeDistributedStore()
-                if self.is_p2p:
-                    ret = self.store.setup_p2p_real_client(self.config)
-                else:
-                    # TODO-REF(F02-T001, receiver=UPG1-F10-S31): Wire SSD fields
-                    # with native setup before S31 implementation review.
-                    # TODO-REF(F02-T002, receiver=UPG1-F05-S44): Wire tenant_id
-                    # with tenant isolation before S44 implementation review.
-                    # TODO-REF(F02-T003, receiver=UPG1-F14-S49): Wire client HTTP
-                    # fields with the listener before S49 implementation review.
-                    # Source: F02-B05 block 3, Codex, 2026-11-12; not U code.
-                    ret = self.store.setup(
-                        {
-                            "local_hostname": self.config.local_hostname,
-                            "metadata_server": self.config.metadata_server,
-                            "global_segment_size": self.config.global_segment_size,
-                            "local_buffer_size": self.config.local_buffer_size,
-                            "protocol": self.config.protocol,
-                            "rdma_devices": self.config.device_name,
-                            "master_server_addr": self.config.master_server_address,
-                        }
-                    )
+                ret = self.store.setup(
+                    {
+                        "local_hostname": self.config.local_hostname,
+                        "metadata_server": self.config.metadata_server,
+                        "global_segment_size": self.config.global_segment_size,
+                        "local_buffer_size": self.config.local_buffer_size,
+                        "protocol": self.config.protocol,
+                        "rdma_devices": self.config.device_name,
+                        "master_server_addr": self.config.master_server_address,
+                        "enable_ssd_offload": self.config.enable_ssd_offload,
+                        "ssd_offload_path": self.config.ssd_offload_path,
+                        "tenant_id": self.config.tenant_id,
+                        "enable_client_http_server": (
+                            self.config.enable_client_http_server
+                        ),
+                        "client_http_port": self.config.client_http_port,
+                    }
+                )
 
                 if shutdown_event is not None:
                     # setup() is synchronous. Give asyncio signal callbacks a
@@ -198,10 +200,9 @@ class MooncakeStoreService:
                 if ret != 0:
                     raise RuntimeError("Store initialization failed")
 
-                if self.is_p2p:
-                    logging.info("Store service started successfully")
-                else:
-                    logging.info(f"Store service started successfully on {self.config.local_hostname}")
+                logging.info(
+                    f"Store service started successfully on {self.config.local_hostname}"
+                )
                 return True
 
             except Exception as e:
@@ -236,24 +237,462 @@ class MooncakeStoreService:
                     else:
                         await asyncio.sleep(actual_sleep_time)
 
-
     async def start_http_service(self, port: int = 8080):
         app = web.Application(client_max_size=1024 * 1024 * 100)  # 100MB limit
-        app.add_routes([
-            web.put('/api/put', _timed_handler("PUT", self.handle_put)),
-            web.get('/api/get/{key}', _timed_handler("GET", self.handle_get)),
-            web.get('/api/exist/{key}', _timed_handler("EXIST", self.handle_exist)),
-            web.delete('/api/remove/{key}', _timed_handler("REMOVE", self.handle_remove)),
-            web.delete('/api/remove_all', _timed_handler("REMOVE_ALL", self.handle_remove_all))
-        ])
+        app.add_routes(
+            [
+                web.post(
+                    "/api/reconfigure",
+                    _timed_handler("RECONFIGURE", self.handle_reconfigure),
+                ),
+                web.post(
+                    "/api/mount_shm", _timed_handler("MOUNT_SHM", self.handle_mount_shm)
+                ),
+                web.post(
+                    "/api/unmount_shm",
+                    _timed_handler("UNMOUNT_SHM", self.handle_unmount_shm),
+                ),
+                web.post("/api/mount", _timed_handler("MOUNT", self.handle_mount)),
+                web.post(
+                    "/api/unmount", _timed_handler("UNMOUNT", self.handle_unmount)
+                ),
+                web.post(
+                    "/api/unmount_local_disk",
+                    _timed_handler(
+                        "UNMOUNT_LOCAL_DISK", self.handle_unmount_local_disk
+                    ),
+                ),
+                web.put("/api/put", _timed_handler("PUT", self.handle_put)),
+                web.get("/api/get/{key}", _timed_handler("GET", self.handle_get)),
+                web.get("/api/exist/{key}", _timed_handler("EXIST", self.handle_exist)),
+                web.delete(
+                    "/api/remove/{key}", _timed_handler("REMOVE", self.handle_remove)
+                ),
+                web.delete(
+                    "/api/remove_all",
+                    _timed_handler("REMOVE_ALL", self.handle_remove_all),
+                ),
+            ]
+        )
         runner = web.AppRunner(app)
         await runner.setup()
-        site = web.TCPSite(runner, '0.0.0.0', port)
+        site = web.TCPSite(runner, "0.0.0.0", port)
         await site.start()
         logging.info(f"REST API started on port {port}")
         return True
 
     # REST API handlers
+    async def handle_reconfigure(self, request):
+        try:
+            data = await request.json()
+            mode = data.get("mode", "").lower()
+
+            if mode == "decode":
+                path = data.get("path")
+                size = data.get("size")
+                offset = data.get("offset", 0)
+                protocol = data.get("protocol", self.config.protocol)
+                location = data.get("location", "")
+
+                if not path or size is None:
+                    return web.Response(
+                        status=400,
+                        text=json.dumps(
+                            {"error": "Missing path or size for decode mode"}
+                        ),
+                        content_type="application/json",
+                    )
+
+                async with self._state_lock:
+                    # Make-before-break remount: capture the currently serving
+                    # segments so a failed remount can keep them alive instead of
+                    # dropping all capacity.
+                    previous_segment_ids = list(self.mounted_segment_ids)
+                    # /api/reconfigure binds through store.mount_segment ->
+                    # MooncakeDistributedStore.mount_segment -> RealClient::mountSegment
+                    # -> Client::MountSegmentAndGetId -> MasterClient::MountSegment,
+                    # the standard allocator path: each mount mints a fresh UUID
+                    # and the duplicate check is UUID-keyed. That path never calls
+                    # MountNoFSegment or enters ScopedNoFSegmentAccess, so the NoF
+                    # te_endpoint dedup restriction does not apply here even in a
+                    # USE_NOF build. A same-path make-before-break therefore cannot
+                    # collide, and the old and new segments can coexist; keeping
+                    # the old segments live across a failed replacement mount
+                    # preserves decode capacity (the bug this PR fixes). Mount the
+                    # new segment first, and only retire the previous segments
+                    # per-id once the new mount succeeds.
+                    result = self.store.mount_segment(
+                        path, size, offset, protocol, location
+                    )
+                    if result["ret"] != 0:
+                        if previous_segment_ids:
+                            # New mount failed but the previous segments are still
+                            # healthy; keep serving from them instead of demoting.
+                            logging.warning(
+                                "Reconfigure decode: mount of %s failed (ret=%s); "
+                                "keeping previous decode segments",
+                                path,
+                                result["ret"],
+                            )
+                            return web.Response(
+                                status=500,
+                                text=json.dumps(
+                                    {
+                                        "error": (
+                                            f"Mount failed, ret={result['ret']}; "
+                                            "keeping previous decode segments"
+                                        ),
+                                        "mode": self.current_mode,
+                                    }
+                                ),
+                                content_type="application/json",
+                            )
+                        # Nothing healthy to fall back to; roll back to prefill.
+                        self.current_mode = "prefill"
+                        self.mounted_segment_ids.clear()
+                        self.last_mount_info.clear()
+                        return web.Response(
+                            status=500,
+                            text=json.dumps(
+                                {
+                                    "error": (
+                                        f"Mount failed, ret={result['ret']}; "
+                                        "rolled back to prefill"
+                                    ),
+                                    "mode": self.current_mode,
+                                }
+                            ),
+                            content_type="application/json",
+                        )
+
+                    # New mount succeeded; retire any previously serving segments.
+                    # unmount_segment returns the first error for the whole batch,
+                    # so a single call can't tell which ids were actually freed.
+                    # Unmount one id at a time (as handle_unmount_shm does) and keep
+                    # only the ids whose cleanup genuinely failed: this neither leaks
+                    # them (dropping all ids on failure) nor retains stale ids for
+                    # segments that were already removed (keeping all ids on failure).
+                    failed_unmount_ids = []
+                    for sid in previous_segment_ids:
+                        ret = self.store.unmount_segment([sid])
+                        if ret != 0:
+                            failed_unmount_ids.append(sid)
+                    if failed_unmount_ids:
+                        # The new segment is already live; a failed cleanup only
+                        # leaves the old ids around. Keep them tracked so a later
+                        # unmount (or a switch back to prefill) can retry them.
+                        logging.warning(
+                            "Reconfigure decode: new mount succeeded but unmount of "
+                            "previous segments %s failed; keeping them tracked for "
+                            "future cleanup",
+                            failed_unmount_ids,
+                        )
+
+                    self.mounted_segment_ids = (
+                        list(result["segment_ids"]) + failed_unmount_ids
+                    )
+                    self.current_mode = "decode"
+                    self.last_mount_info = {
+                        "path": path,
+                        "offset": offset,
+                        "size": size,
+                        "protocol": protocol,
+                        "location": location,
+                    }
+
+                return web.Response(
+                    status=200,
+                    text=json.dumps(
+                        {
+                            "status": "success",
+                            "mode": self.current_mode,
+                            "segment_ids": self.mounted_segment_ids,
+                        }
+                    ),
+                    content_type="application/json",
+                )
+
+            elif mode == "prefill":
+                async with self._state_lock:
+                    if self.mounted_segment_ids:
+                        ret = self.store.unmount_segment(self.mounted_segment_ids)
+                        if ret != 0:
+                            return web.Response(
+                                status=500,
+                                text=json.dumps(
+                                    {"error": f"Unmount failed, ret={ret}"}
+                                ),
+                                content_type="application/json",
+                            )
+                        self.mounted_segment_ids.clear()
+
+                    self.current_mode = "prefill"
+                    self.last_mount_info.clear()
+
+                return web.Response(
+                    status=200,
+                    text=json.dumps({"status": "success", "mode": self.current_mode}),
+                    content_type="application/json",
+                )
+
+            else:
+                return web.Response(
+                    status=400,
+                    text=json.dumps(
+                        {"error": "Invalid mode. Use 'decode' or 'prefill'"}
+                    ),
+                    content_type="application/json",
+                )
+        except Exception as e:
+            logging.error("RECONFIGURE error: %s", e)
+            return web.Response(
+                status=500,
+                text=json.dumps({"error": str(e)}),
+                content_type="application/json",
+            )
+
+    async def handle_mount_shm(self, request):
+        try:
+            data = await request.json()
+            name = data.get("name")
+            path = _shm_name_to_path(name)
+            offset = data.get("offset", 0)
+            size = data.get("size")
+            protocol = data.get("protocol", self.config.protocol)
+            location = data.get("location", "")
+
+            if not path or size is None:
+                return web.Response(
+                    status=400,
+                    text=json.dumps({"error": "Missing or invalid name or size"}),
+                    content_type="application/json",
+                )
+
+            result = self.store.mount_segment(path, size, offset, protocol, location)
+            if result["ret"] != 0:
+                return web.Response(
+                    status=500,
+                    text=json.dumps({"error": f"Mount failed, ret={result['ret']}"}),
+                    content_type="application/json",
+                )
+
+            return web.Response(
+                status=200,
+                text=json.dumps(
+                    {
+                        "status": "success",
+                        "segment_ids": list(result["segment_ids"]),
+                    }
+                ),
+                content_type="application/json",
+            )
+        except Exception as e:
+            logging.error("MOUNT_SHM error: %s", e)
+            return web.Response(
+                status=500,
+                text=json.dumps({"error": str(e)}),
+                content_type="application/json",
+            )
+
+    async def handle_unmount_shm(self, request):
+        try:
+            data = await request.json()
+            segment_ids = data.get("segment_ids", [])
+            if isinstance(segment_ids, str):
+                segment_ids = [segment_ids]
+            if not segment_ids:
+                return web.Response(
+                    status=400,
+                    text=json.dumps({"error": "Missing segment_ids"}),
+                    content_type="application/json",
+                )
+
+            grace_period_seconds = data.get("grace_period_seconds", 0)
+            failed_segment_ids = []
+            async with self._state_lock:
+                for sid in segment_ids:
+                    ret = self.store.unmount_segment([sid], grace_period_seconds)
+                    if ret != 0:
+                        failed_segment_ids.append(sid)
+                        continue
+                    if sid in self.mounted_segment_ids:
+                        self.mounted_segment_ids.remove(sid)
+                if not self.mounted_segment_ids:
+                    self.current_mode = "prefill"
+
+            if failed_segment_ids:
+                return web.Response(
+                    status=500,
+                    text=json.dumps(
+                        {
+                            "error": "Unmount failed for one or more segments",
+                            "failed_segment_ids": failed_segment_ids,
+                        }
+                    ),
+                    content_type="application/json",
+                )
+
+            return web.Response(
+                status=200,
+                text=json.dumps({"status": "success"}),
+                content_type="application/json",
+            )
+        except Exception as e:
+            logging.error("UNMOUNT_SHM error: %s", e)
+            return web.Response(
+                status=500,
+                text=json.dumps({"error": str(e)}),
+                content_type="application/json",
+            )
+
+    async def handle_mount(self, request):
+        try:
+            data = await request.json()
+            size = data.get("size")
+            protocol = data.get("protocol", self.config.protocol)
+            location = data.get("location", "")
+
+            if type(size) is not int or size <= 0:
+                return web.Response(
+                    status=400,
+                    text=json.dumps(
+                        {"error": "Invalid size, must be a positive integer"}
+                    ),
+                    content_type="application/json",
+                )
+
+            result = self.store.allocate_and_mount_segment(size, protocol, location)
+            if result["ret"] != 0:
+                return web.Response(
+                    status=500,
+                    text=json.dumps(
+                        {"error": f"Allocate and mount failed, ret={result['ret']}"}
+                    ),
+                    content_type="application/json",
+                )
+
+            return web.Response(
+                status=200,
+                text=json.dumps(
+                    {
+                        "status": "success",
+                        "segment_ids": list(result["segment_ids"]),
+                        "allocated_size": result["allocated_size"],
+                    }
+                ),
+                content_type="application/json",
+            )
+        except Exception as e:
+            logging.error("MOUNT error: %s", e)
+            return web.Response(
+                status=500,
+                text=json.dumps({"error": str(e)}),
+                content_type="application/json",
+            )
+
+    async def handle_unmount(self, request):
+        try:
+            data = await request.json()
+            segment_ids = data.get("segment_ids", [])
+            if isinstance(segment_ids, str):
+                segment_ids = [segment_ids]
+            if not segment_ids:
+                return web.Response(
+                    status=400,
+                    text=json.dumps({"error": "Missing segment_ids"}),
+                    content_type="application/json",
+                )
+
+            grace_period_seconds = data.get("grace_period_seconds", 0)
+            ret = self.store.unmount_and_free_segment(segment_ids, grace_period_seconds)
+            if ret != 0:
+                return web.Response(
+                    status=500,
+                    text=json.dumps({"error": f"Unmount and free failed, ret={ret}"}),
+                    content_type="application/json",
+                )
+
+            return web.Response(
+                status=200,
+                text=json.dumps({"status": "success"}),
+                content_type="application/json",
+            )
+        except Exception as e:
+            logging.error("UNMOUNT error: %s", e)
+            return web.Response(
+                status=500,
+                text=json.dumps({"error": str(e)}),
+                content_type="application/json",
+            )
+
+    async def handle_unmount_local_disk(self, request):
+        """Deregister this store's SSD offload tier before the process goes away.
+
+        Meant for a preStop hook. The master stops naming this store as the
+        owner of its offloaded keys, so a reader gets a clean miss instead of a
+        peer that is about to disappear; the call then holds for
+        grace_period_seconds so offload reads already in flight finish here.
+        Runs off the event loop because that wait is seconds long.
+        """
+        try:
+            data = await request.json()
+        except Exception:
+            return web.Response(
+                status=400,
+                text=json.dumps({"error": "Malformed JSON body"}),
+                content_type="application/json",
+            )
+        if not isinstance(data, dict):
+            return web.Response(
+                status=400,
+                text=json.dumps({"error": "Request body must be a JSON object"}),
+                content_type="application/json",
+            )
+
+        grace_period_seconds = data.get("grace_period_seconds", 0)
+        if (
+            type(grace_period_seconds) is not int
+            or grace_period_seconds < 0
+            or grace_period_seconds > _MAX_UNMOUNT_LOCAL_DISK_GRACE_PERIOD_SECONDS
+        ):
+            return web.Response(
+                status=400,
+                text=json.dumps(
+                    {
+                        "error": (
+                            "Invalid grace_period_seconds, must be a non-negative "
+                            "integer no greater than "
+                            f"{_MAX_UNMOUNT_LOCAL_DISK_GRACE_PERIOD_SECONDS}"
+                        )
+                    }
+                ),
+                content_type="application/json",
+            )
+
+        try:
+            ret = await asyncio.to_thread(
+                self.store.unmount_local_disk_segment, grace_period_seconds
+            )
+            if ret != 0:
+                return web.Response(
+                    status=500,
+                    text=json.dumps({"error": f"Unmount local disk failed, ret={ret}"}),
+                    content_type="application/json",
+                )
+
+            return web.Response(
+                status=200,
+                text=json.dumps({"status": "success"}),
+                content_type="application/json",
+            )
+        except Exception as e:
+            logging.error("UNMOUNT_LOCAL_DISK error: %s", e)
+            return web.Response(
+                status=500,
+                text=json.dumps({"error": str(e)}),
+                content_type="application/json",
+            )
+
     async def handle_put(self, request):
         try:
             data = await request.json()
@@ -423,6 +862,7 @@ class MooncakeStoreService:
             else:
                 logging.info("Mooncake service stopped")
 
+
 def parse_arguments():
     parser = argparse.ArgumentParser(description="Mooncake Store Service with REST API")
     parser.add_argument(
@@ -450,6 +890,7 @@ def parse_arguments():
         required=False,
     )
     return parser.parse_args()
+
 
 async def main():
     args = parse_arguments()

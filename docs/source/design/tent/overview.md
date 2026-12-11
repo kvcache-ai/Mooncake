@@ -73,13 +73,9 @@ TENT extends the classic Mooncake Transfer Engine by moving transport selection,
 
 The design favors predictable behavior and operational simplicity over manual tuning and static configuration.
 
-## TENT C++ API Reference 
+## TENT C++ API Reference
 
-:::{toctree}
-:maxdepth: 1
-
-cpp-api
-:::
+[TENT C++ API Reference](../../api-reference/cpp/tent.md)
 
 ## TENT Metrics System
 
@@ -87,4 +83,60 @@ cpp-api
 :maxdepth: 1
 
 metrics
+:::
+
+## TENT Transport Selection
+
+:::{toctree}
+:maxdepth: 1
+
+transport-selector
+:::
+
+## TENT High-Performance TCP
+
+:::{toctree}
+:maxdepth: 1
+
+hp-tcp
+:::
+
+## TENT Quality of Service
+
+:::{toctree}
+:maxdepth: 1
+
+qos
+:::
+
+## TENT Slice Spraying
+
+:::{toctree}
+:maxdepth: 1
+
+slice-spraying
+:::
+
+## TENT Deadline Scheduling
+
+:::{toctree}
+:maxdepth: 1
+
+deadline-scheduling
+:::
+
+## TENT Failover
+
+:::{toctree}
+:maxdepth: 1
+
+failover
+:::
+
+## TENT Testing
+
+:::{toctree}
+:maxdepth: 1
+
+testing
 :::

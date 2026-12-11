@@ -16,10 +16,12 @@
 
 #include <arpa/inet.h>
 #include <bits/stdint-uintn.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <json/value.h>
 #include <net/if.h>
 #include <netdb.h>
+#include <poll.h>
 #include <sys/socket.h>
 
 #include <random>
@@ -67,84 +69,71 @@ static bool parseJsonString(const std::string &json_str, Json::Value &value,
 namespace mooncake {
 #ifdef USE_REDIS
 struct RedisStoragePlugin : public MetadataStoragePlugin {
+    // Match the timeouts already used by the HA leader coordinator's redis
+    // client (mooncake-store/src/ha/common/redis/redis_connection.cpp:20-21).
+    static constexpr long kConnectTimeoutSec = 3;
+    static constexpr long kCommandTimeoutSec = 3;
+
     RedisStoragePlugin(const std::string &metadata_uri)
-        : client_(nullptr), metadata_uri_(metadata_uri) {
-        auto hostname_port = parseHostNameWithPort(metadata_uri);
-        client_ =
-            redisConnect(hostname_port.first.c_str(), hostname_port.second);
-        if (!client_) {
-            LOG(ERROR) << "RedisStoragePlugin: unable to connect "
-                       << metadata_uri_;
-            return;
-        }
-        if (client_->err) {
-            LOG(ERROR) << "RedisStoragePlugin: unable to connect "
-                       << metadata_uri_ << ": " << client_->errstr;
-            redisFree(client_);
-            client_ = nullptr;
-            return;
-        }
-    }
+        : RedisStoragePlugin(metadata_uri, "", "", 0) {}
 
     RedisStoragePlugin(const std::string &metadata_uri,
-                       const std::string &password, const uint8_t &db_index)
-        : RedisStoragePlugin(metadata_uri) {
-        if (!client_) {
-            return;
-        }
-
-        if (!password.empty()) {
-            auto *reply = static_cast<redisReply *>(
-                redisCommand(client_, "AUTH %s", password.c_str()));
-            if (!reply || reply->type == REDIS_REPLY_ERROR) {
-                LOG(ERROR) << "RedisStoragePlugin: authentication failed for "
-                           << metadata_uri_;
-                freeReplyObject(reply);
-                redisFree(client_);
-                client_ = nullptr;
-                return;
-            }
-            freeReplyObject(reply);
-        }
-
-        if (db_index != 0) {
-            auto *reply = static_cast<redisReply *>(
-                redisCommand(client_, "SELECT %d", db_index));
-            if (!reply || reply->type == REDIS_REPLY_ERROR) {
-                LOG(ERROR) << "RedisStoragePlugin: failed to select database "
-                           << (int)db_index << " for " << metadata_uri_;
-                freeReplyObject(reply);
-                redisFree(client_);
-                client_ = nullptr;
-                return;
-            }
-            freeReplyObject(reply);
-        }
+                       const std::string &username, const std::string &password,
+                       const uint8_t &db_index)
+        : client_(nullptr),
+          metadata_uri_(metadata_uri),
+          username_(username),
+          password_(password),
+          db_index_(db_index) {
+        // A failure here is not fatal: every operation re-attempts the
+        // connection, so a redis that is briefly unavailable at startup no
+        // longer permanently disables metadata publishing.
+        connectLocked();
     }
 
-    virtual ~RedisStoragePlugin() {
-        if (client_) {
-            redisFree(client_);
-            client_ = nullptr;
-        }
-    }
+    virtual ~RedisStoragePlugin() { disconnectLocked(); }
 
+    // Delegates to getWithStatus() so both lookup entry points share the same
+    // reconnect-and-retry path. Deliberately does not take
+    // access_client_mutex_: getWithStatus() takes it, and the mutex is not
+    // recursive.
     virtual bool get(const std::string &key, Json::Value &value) {
-        std::lock_guard<std::mutex> lock(access_client_mutex_);
-        if (!client_) return false;
+        const GetResult status = getWithStatus(key, value);
+        if (status == GetResult::kNotFound) {
+            // A nil reply means the key is absent, which is an expected result
+            // when looking up a segment that is not registered (yet). Not an
+            // error, so it must not be logged as one.
+            LOG(WARNING) << "RedisStoragePlugin: unable to get " << key
+                         << " from " << metadata_uri_;
+        }
+        return status == GetResult::kFound;
+    }
 
-        redisReply *resp =
-            (redisReply *)redisCommand(client_, "GET %s", key.c_str());
-        if (!resp) {
-            LOG(ERROR) << "RedisStoragePlugin: unable to get " << key
-                       << " from " << metadata_uri_;
-            return false;
+    // Distinguishes a nil reply (key absent — kNotFound) from a connection
+    // or command error (kUnavailable) so syncSegmentCache does not purge the
+    // cache during a Redis outage.
+    GetResult getWithStatus(const std::string &key,
+                            Json::Value &value) override {
+        std::lock_guard<std::mutex> lock(access_client_mutex_);
+        redisReply *resp = execLocked("GET", key, [&key](redisContext *ctx) {
+            return static_cast<redisReply *>(
+                redisCommand(ctx, "GET %s", key.c_str()));
+        });
+        // execLocked() has already rebuilt the connection and retried once, so
+        // a null reply here means the backend is unreachable, never that the
+        // key is absent. Reporting kNotFound in that case would let
+        // syncSegmentCache() evict live entries during an outage.
+        if (!resp) return GetResult::kUnavailable;
+        if (resp->type == REDIS_REPLY_ERROR) {
+            LOG(ERROR) << "RedisStoragePlugin: get " << key << " rejected by "
+                       << metadata_uri_ << ": "
+                       << (resp->str ? resp->str : "unknown error");
+            freeReplyObject(resp);
+            return GetResult::kUnavailable;
         }
         if (!resp->str) {
-            LOG(ERROR) << "RedisStoragePlugin: unable to get " << key
-                       << " from " << metadata_uri_;
             freeReplyObject(resp);
-            return false;
+            return GetResult::kNotFound;
         }
 
         auto json_file = std::string(resp->str);
@@ -153,22 +142,30 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
         std::string errs;
         if (!parseJsonString(json_file, value, &errs)) {
             LOG(ERROR) << "RedisStoragePlugin: JSON parse error: " << errs;
-            return false;
+            return GetResult::kUnavailable;
         }
-        return true;
+        return GetResult::kFound;
     }
 
     virtual bool set(const std::string &key, const Json::Value &value) {
         std::lock_guard<std::mutex> lock(access_client_mutex_);
-        if (!client_) return false;
-
         Json::FastWriter writer;
         const std::string json_file = writer.write(value);
-        redisReply *resp = (redisReply *)redisCommand(
-            client_, "SET %s %s", key.c_str(), json_file.c_str());
-        if (!resp) {
-            LOG(ERROR) << "RedisStoragePlugin: unable to put " << key
-                       << " from " << metadata_uri_;
+        redisReply *resp =
+            execLocked("SET", key, [&key, &json_file](redisContext *ctx) {
+                return static_cast<redisReply *>(redisCommand(
+                    ctx, "SET %s %s", key.c_str(), json_file.c_str()));
+            });
+        if (!resp) return false;
+        if (resp->type == REDIS_REPLY_ERROR) {
+            // The server received and rejected the write (READONLY after a
+            // failover, OOM at maxmemory, MISCONF, NOAUTH). Reporting success
+            // loses the write silently; the constructor already treats the
+            // same reply type as failure for AUTH/SELECT.
+            LOG(ERROR) << "RedisStoragePlugin: put " << key << " rejected by "
+                       << metadata_uri_ << ": "
+                       << (resp->str ? resp->str : "unknown error");
+            freeReplyObject(resp);
             return false;
         }
         freeReplyObject(resp);
@@ -177,21 +174,145 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
 
     virtual bool remove(const std::string &key) {
         std::lock_guard<std::mutex> lock(access_client_mutex_);
-        if (!client_) return false;
-
-        redisReply *resp =
-            (redisReply *)redisCommand(client_, "DEL %s", key.c_str());
-        if (!resp) {
-            LOG(ERROR) << "RedisStoragePlugin: unable to remove " << key
-                       << " from " << metadata_uri_;
+        redisReply *resp = execLocked("DEL", key, [&key](redisContext *ctx) {
+            return static_cast<redisReply *>(
+                redisCommand(ctx, "DEL %s", key.c_str()));
+        });
+        if (!resp) return false;
+        if (resp->type == REDIS_REPLY_ERROR) {
+            LOG(ERROR) << "RedisStoragePlugin: remove " << key
+                       << " rejected by " << metadata_uri_ << ": "
+                       << (resp->str ? resp->str : "unknown error");
+            freeReplyObject(resp);
             return false;
         }
         freeReplyObject(resp);
         return true;
     }
 
+   private:
+    // The *Locked helpers below require access_client_mutex_ to be held, which
+    // get()/set()/remove() do. The constructor and destructor call them without
+    // the lock because no other thread can reach the object at that point.
+    void disconnectLocked() {
+        if (client_) {
+            redisFree(client_);
+            client_ = nullptr;
+        }
+    }
+
+    bool connectLocked() {
+        auto hostname_port = parseHostNameWithPort(metadata_uri_);
+
+        timeval connect_timeout{};
+        connect_timeout.tv_sec = kConnectTimeoutSec;
+        client_ = redisConnectWithTimeout(
+            hostname_port.first.c_str(), hostname_port.second, connect_timeout);
+        if (!client_) {
+            LOG(ERROR) << "RedisStoragePlugin: unable to connect "
+                       << metadata_uri_;
+            return false;
+        }
+        if (client_->err) {
+            LOG(ERROR) << "RedisStoragePlugin: unable to connect "
+                       << metadata_uri_ << ": " << client_->errstr;
+            disconnectLocked();
+            return false;
+        }
+
+        timeval command_timeout{};
+        command_timeout.tv_sec = kCommandTimeoutSec;
+        if (redisSetTimeout(client_, command_timeout) != REDIS_OK) {
+            LOG(ERROR) << "RedisStoragePlugin: unable to set command timeout "
+                          "for "
+                       << metadata_uri_;
+            disconnectLocked();
+            return false;
+        }
+
+        // This connection is only touched on segment (un)registration and on
+        // the first lookup of a given remote segment, so it can sit completely
+        // idle for hours. Without SO_KEEPALIVE it sends nothing during that
+        // time and a server-side or middlebox idle timeout closes it silently.
+        if (redisEnableKeepAlive(client_) != REDIS_OK) {
+            LOG(WARNING) << "RedisStoragePlugin: unable to enable TCP "
+                            "keepalive for "
+                         << metadata_uri_;
+        }
+
+        if (!authenticateLocked()) {
+            disconnectLocked();
+            return false;
+        }
+        return true;
+    }
+
+    bool authenticateLocked() {
+        if (!password_.empty()) {
+            redisReply *reply = nullptr;
+            if (!username_.empty()) {
+                reply = static_cast<redisReply *>(redisCommand(
+                    client_, "AUTH %b %b", username_.data(), username_.size(),
+                    password_.data(), password_.size()));
+            } else {
+                reply = static_cast<redisReply *>(redisCommand(
+                    client_, "AUTH %b", password_.data(), password_.size()));
+            }
+            if (!reply || reply->type == REDIS_REPLY_ERROR) {
+                LOG(ERROR) << "RedisStoragePlugin: authentication failed for "
+                           << metadata_uri_;
+                freeReplyObject(reply);
+                return false;
+            }
+            freeReplyObject(reply);
+        }
+
+        if (db_index_ != 0) {
+            auto *reply = static_cast<redisReply *>(
+                redisCommand(client_, "SELECT %d", db_index_));
+            if (!reply || reply->type == REDIS_REPLY_ERROR) {
+                LOG(ERROR) << "RedisStoragePlugin: failed to select database "
+                           << (int)db_index_ << " for " << metadata_uri_;
+                freeReplyObject(reply);
+                return false;
+            }
+            freeReplyObject(reply);
+        }
+        return true;
+    }
+
+    // Issues a command, reconnecting and retrying once on connection-level
+    // failure. hiredis latches the error into the redisContext and rejects
+    // every subsequent command, so a dropped connection has to be rebuilt --
+    // otherwise a single idle timeout permanently breaks metadata publishing
+    // for the lifetime of the process.
+    //
+    // Only null replies are retried. A REDIS_REPLY_ERROR means the server
+    // answered and rejected the command, and retrying that cannot help.
+    // GET/SET/DEL are all idempotent, so the retry is safe.
+    template <typename Fn>
+    redisReply *execLocked(const char *op, const std::string &key, Fn &&issue) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!client_ && !connectLocked()) return nullptr;
+
+            redisReply *resp = issue(client_);
+            if (resp) return resp;
+
+            LOG(WARNING) << "RedisStoragePlugin: " << op << " " << key
+                         << " failed on " << metadata_uri_ << ": "
+                         << (client_ ? client_->errstr : "not connected")
+                         << (attempt == 0 ? "; reconnecting and retrying once"
+                                          : "; giving up");
+            disconnectLocked();
+        }
+        return nullptr;
+    }
+
     redisContext *client_;
     const std::string metadata_uri_;
+    const std::string username_;
+    const std::string password_;
+    const uint8_t db_index_;
     std::mutex access_client_mutex_;
 };
 #endif  // USE_REDIS
@@ -319,6 +440,59 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         return true;
     }
 
+    // Distinguishes HTTP 404 (key absent — kNotFound) from curl/network
+    // errors and server-side 5xx (kUnavailable) so syncSegmentCache does not
+    // purge the cache during an etcd/master outage.
+    GetResult getWithStatus(const std::string &key,
+                            Json::Value &value) override {
+        CURL *h = tl_easy();
+        curl_easy_reset(h);
+
+        std::string readBody;
+        char errbuf[CURL_ERROR_SIZE] = {0};
+
+        curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, 3000L);
+        curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, 1500L);
+
+        const std::string url = encodeUrl(key);
+        curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(h, CURLOPT_HTTPGET, 1L);
+        curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, writeCallback);
+        curl_easy_setopt(h, CURLOPT_WRITEDATA, &readBody);
+        curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
+
+        struct curl_slist *headers = appendAuthHeader(nullptr);
+        curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
+
+        CURLcode rc = curl_easy_perform(h);
+        curl_slist_free_all(headers);
+
+        if (rc != CURLE_OK) {
+            LOG(ERROR) << "GET " << url << " curl: " << curl_easy_strerror(rc)
+                       << " err: " << errbuf;
+            return GetResult::kUnavailable;
+        }
+
+        long code = 0;
+        curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+        if (code == 404) return GetResult::kNotFound;
+        if (!is_200(code)) {
+            LOG(ERROR) << "GET " << url << " http=" << code
+                       << " body: " << readBody;
+            return GetResult::kUnavailable;
+        }
+
+        Json::CharReaderBuilder b;
+        std::string errs;
+        std::unique_ptr<Json::CharReader> r(b.newCharReader());
+        if (!r->parse(readBody.data(), readBody.data() + readBody.size(),
+                      &value, &errs)) {
+            LOG(ERROR) << "GET " << url << " json parse error: " << errs;
+            return GetResult::kUnavailable;
+        }
+        return GetResult::kFound;
+    }
+
     bool set(const std::string &key, const Json::Value &value) override {
         CURL *h = tl_easy();
         curl_easy_reset(h);
@@ -345,7 +519,14 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
 
         struct curl_slist *headers = nullptr;
         headers = curl_slist_append(headers, "Content-Type: application/json");
-        headers = appendAuthHeader(headers);
+        // The JSON body is already buffered; send it without waiting for 100
+        // Continue.
+        auto *without_expect = curl_slist_append(headers, "Expect:");
+        if (!without_expect) {
+            curl_slist_free_all(headers);
+            return false;
+        }
+        headers = appendAuthHeader(without_expect);
         curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
 
         CURLcode rc = curl_easy_perform(h);
@@ -439,6 +620,29 @@ struct EtcdStoragePlugin : public MetadataStoragePlugin {
         return true;
     }
 
+    // etcd v3 answers a range request for a missing key with an OK response
+    // carrying no value, so an empty payload is an authoritative absence;
+    // everything else that fails (RPC error, timeout, malformed payload) is
+    // reported as unavailability, never as absence.
+    GetResult getWithStatus(const std::string &key,
+                            Json::Value &value) override {
+        auto resp = client_.get(key);
+        if (!resp.is_ok()) {
+            LOG(ERROR) << "EtcdStoragePlugin: unable to get " << key << " from "
+                       << metadata_uri_ << ": " << resp.error_message();
+            return GetResult::kUnavailable;
+        }
+        auto json_file = resp.value().as_string();
+        if (json_file.empty()) return GetResult::kNotFound;
+
+        std::string errs;
+        if (!parseJsonString(json_file, value, &errs)) {
+            LOG(ERROR) << "EtcdStoragePlugin: JSON parse error: " << errs;
+            return GetResult::kUnavailable;
+        }
+        return GetResult::kFound;
+    }
+
     virtual bool set(const std::string &key, const Json::Value &value) {
         Json::FastWriter writer;
         const std::string json_file = writer.write(value);
@@ -507,6 +711,36 @@ struct EtcdStoragePlugin : public MetadataStoragePlugin {
         return true;
     }
 
+    // EtcdGetWrapper reports a missing key as ret == 0 with no payload, so
+    // that combination is an authoritative absence; a non-zero return (RPC
+    // error, timeout) is unavailability, never absence.
+    GetResult getWithStatus(const std::string &key,
+                            Json::Value &value) override {
+        char *json_data = nullptr;
+        auto ret = EtcdGetWrapper((char *)key.c_str(), &json_data, &err_msg_);
+        if (ret) {
+            LOG(ERROR) << "EtcdStoragePlugin: unable to get " << key << " in "
+                       << metadata_uri_ << ": " << err_msg_;
+            // free the memory for storing error message
+            free(err_msg_);
+            err_msg_ = nullptr;
+            return GetResult::kUnavailable;
+        }
+        if (!json_data) {
+            return GetResult::kNotFound;
+        }
+        auto json_file = std::string(json_data);
+        // free the memory allocated by EtcdGetWrapper
+        free(json_data);
+
+        std::string errs;
+        if (!parseJsonString(json_file, value, &errs)) {
+            LOG(ERROR) << "EtcdStoragePlugin: JSON parse error: " << errs;
+            return GetResult::kUnavailable;
+        }
+        return GetResult::kFound;
+    }
+
     virtual bool set(const std::string &key, const Json::Value &value) {
         Json::FastWriter writer;
         const std::string json_file = writer.write(value);
@@ -572,6 +806,9 @@ std::shared_ptr<MetadataStoragePlugin> MetadataStoragePlugin::Create(
 
 #ifdef USE_REDIS
     if (parsed_conn_string.first == "redis") {
+        const char *username = std::getenv("MC_REDIS_USERNAME");
+        std::string username_str = username ? username : "";
+
         const char *password = std::getenv("MC_REDIS_PASSWORD");
         std::string password_str = password ? password : "";
 
@@ -593,8 +830,8 @@ std::shared_ptr<MetadataStoragePlugin> MetadataStoragePlugin::Create(
             }
         }
 
-        return std::make_shared<RedisStoragePlugin>(parsed_conn_string.second,
-                                                    password_str, db_index);
+        return std::make_shared<RedisStoragePlugin>(
+            parsed_conn_string.second, username_str, password_str, db_index);
     }
 #endif  // USE_REDIS
 
@@ -664,6 +901,10 @@ struct SocketHandShakePlugin : public HandShakePlugin {
 
     virtual void registerOnNotifyCallBack(OnReceiveCallBack callback) {
         on_notify_callback_ = callback;
+    }
+
+    virtual void registerOnProbeCallBack(OnReceiveCallBack callback) {
+        on_probe_callback_ = callback;
     }
 
     virtual int startDaemon(uint16_t listen_port, int sockfd) {
@@ -742,8 +983,8 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         listener_running_ = true;
         listener_ = std::thread([this]() {
             while (listener_running_) {
-                sockaddr_storage addr{};
-                socklen_t addr_len = sizeof(addr);
+                sockaddr_in addr;
+                socklen_t addr_len = sizeof(sockaddr_in);
                 int conn_fd = accept(listen_fd_, (sockaddr *)&addr, &addr_len);
                 if (conn_fd < 0) {
                     if (errno != EWOULDBLOCK && errno != EINTR)
@@ -751,7 +992,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                     continue;
                 }
 
-                if (addr.ss_family != AF_INET && addr.ss_family != AF_INET6) {
+                if (addr.sin_family != AF_INET && addr.sin_family != AF_INET6) {
                     LOG(ERROR) << "SocketHandShakePlugin: unsupported socket "
                                   "type, should be AF_INET or AF_INET6";
                     close(conn_fd);
@@ -759,12 +1000,19 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                 }
 
                 struct timeval timeout;
-                timeout.tv_sec = 60;
+                timeout.tv_sec = 5;
                 timeout.tv_usec = 0;
                 if (setsockopt(conn_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                                sizeof(timeout))) {
                     PLOG(ERROR)
                         << "SocketHandShakePlugin: setsockopt(SO_RCVTIMEO)";
+                    close(conn_fd);
+                    continue;
+                }
+                if (setsockopt(conn_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                               sizeof(timeout))) {
+                    PLOG(ERROR)
+                        << "SocketHandShakePlugin: setsockopt(SO_SNDTIMEO)";
                     close(conn_fd);
                     continue;
                 }
@@ -775,6 +1023,11 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                 Json::Value local, peer;
 
                 auto [type, json_str] = readString(conn_fd);
+                if (type == HandShakeRequestType::Invalid) {
+                    close(conn_fd);
+                    continue;
+                }
+
                 std::string errs;
                 if (!parseJsonString(json_str, peer, &errs)) {
                     LOG(ERROR)
@@ -797,6 +1050,8 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                         on_metadata_callback_(peer, local);
                 } else if (type == HandShakeRequestType::Notify) {
                     if (on_notify_callback_) on_notify_callback_(peer, local);
+                } else if (type == HandShakeRequestType::Probe) {
+                    if (on_probe_callback_) on_probe_callback_(peer, local);
                 } else {
                     LOG(ERROR) << "SocketHandShakePlugin: unexpected handshake "
                                   "message type";
@@ -869,6 +1124,43 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                 return 0;
             }
             if (ret == ERR_MALFORMED_JSON) {
+                freeaddrinfo(result);
+                return ret;
+            }
+        }
+
+        freeaddrinfo(result);
+        return ret;
+    }
+
+    virtual int sendProbe(std::string ip_or_host_name, uint16_t rpc_port,
+                          const Json::Value &local, Json::Value &peer) {
+        struct addrinfo hints;
+        struct addrinfo *result, *rp;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = globalConfig().use_ipv6 ? AF_INET6 : AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+
+        char service[16];
+        sprintf(service, "%u", rpc_port);
+        if (getaddrinfo(ip_or_host_name.c_str(), service, &hints, &result)) {
+            PLOG(ERROR)
+                << "SocketHandShakePlugin: failed to get IP address of peer "
+                   "server "
+                << ip_or_host_name << ":" << rpc_port
+                << ", check DNS and /etc/hosts, or use IPv4 address instead";
+            return ERR_DNS;
+        }
+
+        int ret = 0;
+        for (rp = result; rp; rp = rp->ai_next) {
+            ret = doSendProbe(rp, local, peer);
+            if (ret == 0) {
+                freeaddrinfo(result);
+                return 0;
+            }
+            if (ret == ERR_MALFORMED_JSON) {
+                freeaddrinfo(result);
                 return ret;
             }
         }
@@ -904,6 +1196,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                 return 0;
             }
             if (ret == ERR_MALFORMED_JSON) {
+                freeaddrinfo(result);
                 return ret;
             }
         }
@@ -935,9 +1228,77 @@ struct SocketHandShakePlugin : public HandShakePlugin {
             return ERR_SOCKET;
         }
 
+        // SO_RCVTIMEO does not apply to connect(). A blocking connect() to
+        // an unroutable address (e.g. a torn-down pod IP) stalls for the
+        // kernel's full SYN-retry cycle -- minutes -- and this runs on RDMA
+        // worker threads, where the stall also blocks CQ polling. Connect in
+        // non-blocking mode and bound the wait with poll().
+        int flags = fcntl(conn_fd, F_GETFL, 0);
+        if (flags == -1 || fcntl(conn_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+            PLOG(ERROR) << "SocketHandShakePlugin: fcntl(O_NONBLOCK)";
+            close(conn_fd);
+            return ERR_SOCKET;
+        }
+
         if (connect(conn_fd, addr->ai_addr, addr->ai_addrlen)) {
-            PLOG(ERROR) << "SocketHandShakePlugin: connect()"
-                        << getNetworkAddress(addr->ai_addr);
+            if (errno != EINPROGRESS) {
+                PLOG(ERROR) << "SocketHandShakePlugin: connect()"
+                            << getNetworkAddress(addr->ai_addr);
+                close(conn_fd);
+                return ERR_SOCKET;
+            }
+
+            const int64_t deadline_ms =
+                getCurrentTimeInMilli() +
+                globalConfig().handshake_connect_timeout * 1000;
+            struct pollfd pfd;
+            pfd.fd = conn_fd;
+            pfd.events = POLLOUT;
+            while (true) {
+                const int64_t remaining_ms =
+                    deadline_ms - getCurrentTimeInMilli();
+                // poll() returning 0 already means the timeout expired; an
+                // exhausted deadline (only reachable after EINTR) is the
+                // same condition.
+                int ret =
+                    remaining_ms <= 0 ? 0 : poll(&pfd, 1, (int)remaining_ms);
+                if (ret > 0) break;
+                if (ret == 0) {
+                    errno = ETIMEDOUT;
+                    PLOG(ERROR) << "SocketHandShakePlugin: connect() "
+                                << getNetworkAddress(addr->ai_addr);
+                    close(conn_fd);
+                    return ERR_SOCKET;
+                }
+                if (errno != EINTR) {
+                    PLOG(ERROR) << "SocketHandShakePlugin: poll()";
+                    close(conn_fd);
+                    return ERR_SOCKET;
+                }
+                // EINTR: retry with the remaining time.
+            }
+
+            int conn_err = 0;
+            socklen_t err_len = sizeof(conn_err);
+            if (getsockopt(conn_fd, SOL_SOCKET, SO_ERROR, &conn_err,
+                           &err_len)) {
+                PLOG(ERROR) << "SocketHandShakePlugin: getsockopt(SO_ERROR)";
+                close(conn_fd);
+                return ERR_SOCKET;
+            }
+            if (conn_err) {
+                errno = conn_err;
+                PLOG(ERROR) << "SocketHandShakePlugin: connect()"
+                            << getNetworkAddress(addr->ai_addr);
+                close(conn_fd);
+                return ERR_SOCKET;
+            }
+        }
+
+        // Restore blocking mode; the request/response exchange relies on
+        // blocking reads bounded by SO_RCVTIMEO.
+        if (fcntl(conn_fd, F_SETFL, flags) == -1) {
+            PLOG(ERROR) << "SocketHandShakePlugin: fcntl(restore flags)";
             close(conn_fd);
             return ERR_SOCKET;
         }
@@ -1012,6 +1373,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                 return 0;
             }
             if (ret == ERR_MALFORMED_JSON) {
+                freeaddrinfo(result);
                 return ret;
             }
         }
@@ -1052,6 +1414,45 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         std::string errs;
         if (!parseJsonString(json_str, peer_notify, &errs)) {
             LOG(ERROR) << "SocketHandShakePlugin: failed to receive metadata "
+                          "message, malformed json format: "
+                       << errs;
+            close(conn_fd);
+            return ERR_MALFORMED_JSON;
+        }
+
+        close(conn_fd);
+        return 0;
+    }
+
+    int doSendProbe(struct addrinfo *addr, const Json::Value &local_probe,
+                    Json::Value &peer_probe) {
+        int conn_fd = -1;
+        int ret = doConnect(addr, conn_fd);
+        if (ret) {
+            return ret;
+        }
+
+        ret = writeString(conn_fd, HandShakeRequestType::Probe,
+                          Json::FastWriter{}.write(local_probe));
+        if (ret) {
+            LOG(ERROR)
+                << "SocketHandShakePlugin: failed to send probe message: "
+                   "malformed json format, check tcp connection";
+            close(conn_fd);
+            return ret;
+        }
+
+        auto [type, json_str] = readString(conn_fd);
+        if (type != HandShakeRequestType::Probe) {
+            LOG(ERROR)
+                << "SocketHandShakePlugin: unexpected probe message type";
+            close(conn_fd);
+            return ERR_SOCKET;
+        }
+
+        std::string errs;
+        if (!parseJsonString(json_str, peer_probe, &errs)) {
+            LOG(ERROR) << "SocketHandShakePlugin: failed to receive probe "
                           "message, malformed json format: "
                        << errs;
             close(conn_fd);
@@ -1112,6 +1513,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     OnReceiveCallBack on_connection_callback_;
     OnReceiveCallBack on_metadata_callback_;
     OnReceiveCallBack on_notify_callback_;
+    OnReceiveCallBack on_probe_callback_;
 };
 
 std::shared_ptr<HandShakePlugin> HandShakePlugin::Create(

@@ -20,13 +20,25 @@
 #include <sys/epoll.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef USE_SHCA
+#include <infiniband/shca_17b_types.h>
+#endif
 
 #include <atomic>
 #include <cassert>
 #include <fstream>
 #include <memory>
 #include <thread>
+#include <cstdlib>
+#include <dlfcn.h>
 
+#ifdef USE_CUDA
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include "tent/platform/cuda_utils.h"
+#endif
+
+#include "ib_link_speed.h"
 #include "tent/common/status.h"
 #include "tent/transport/rdma/endpoint_store.h"
 
@@ -186,6 +198,7 @@ static inline std::string gidBytesToString(const uint8_t* raw) {
 // 3) RoCEv2/IB + no network device
 // 4) first non-zero GID (any type)
 static inline GidNetworkState getBestGidIndex(const std::string& device_name,
+                                              const IbvSymbols& verbs,
                                               struct ibv_context* context,
                                               ibv_port_attr& port_attr,
                                               uint8_t port, int& gid_index) {
@@ -201,7 +214,7 @@ static inline GidNetworkState getBestGidIndex(const std::string& device_name,
             << device_name << " port " << (int)port;
 
     for (i = 0; i < port_attr.gid_tbl_len; i++) {
-        if (ibv_query_gid_ex(context, port, i, &gid_entry, 0)) {
+        if (QueryGidEx(verbs, context, port, i, &gid_entry)) {
             continue;  // Skip invalid GID entries
         }
 
@@ -295,7 +308,9 @@ RdmaContext::RdmaContext(RdmaTransport& transport)
 }
 
 RdmaContext::~RdmaContext() {
-    if (status_ != DEVICE_UNINIT) disable();
+    if (disable())
+        LOG(FATAL)
+            << "Cannot destroy RDMA context with live endpoint resources";
 }
 
 int RdmaContext::construct(const std::string& device_name,
@@ -313,9 +328,14 @@ int RdmaContext::construct(const std::string& device_name,
 }
 
 int RdmaContext::enable() {
-    if (status_ != DEVICE_DISABLED) {
+    if (status_ == DEVICE_ENABLED || status_ == DEVICE_PAUSED) {
         LOG(WARNING) << "RDMA context " << name() << " has been enabled";
         return 0;
+    }
+    if (status_ != DEVICE_DISABLED) {
+        LOG(ERROR) << "RDMA context " << name() << " cannot be enabled from "
+                   << statusToString(status_);
+        return -1;
     }
     if (openDevice(device_name_, params_->device.port)) {
         LOG(ERROR) << "Failed to open device [" << device_name_ << "] on port ["
@@ -362,13 +382,13 @@ int RdmaContext::enable() {
     }
 
     for (int i = 0; i < params_->device.num_cq_list; ++i) {
-        auto cq = new RdmaCQ();
+        auto cq = std::make_unique<RdmaCQ>();
         int ret = cq->construct(this, params_->device.max_cqe, i);
         if (ret) {
             disable();
             return ret;
         }
-        cq_list_.push_back(cq);
+        cq_list_.push_back(cq.release());
     }
 
     // Create dedicated notification CQ
@@ -381,15 +401,38 @@ int RdmaContext::enable() {
         return notify_ret;
     }
 
+    // Check PCIe Relaxed Ordering support from config
+    // Mode: 0 = disabled, 1 = enabled if supported, 2 = auto (default)
+    auto mode =
+        transport_.config()->get("transports/rdma/pci_relaxed_ordering", 1);
+    if (mode != 0) {
+        // Check if ibv_reg_mr_iova2 symbol is available (IBVERBS_1.8+)
+        void* sym = dlsym(RTLD_DEFAULT, "ibv_reg_mr_iova2");
+        if (sym) {
+            relaxed_ordering_enabled_ = true;
+            LOG(INFO) << "[RDMA] Relaxed ordering is supported and enabled for "
+                      << device_name_;
+        } else {
+            if (mode == 1) {
+                LOG(WARNING) << "[RDMA] Relaxed ordering requested but NOT "
+                             << "supported (ibv_reg_mr_iova2 missing). "
+                             << "Falling back to strict ordering.";
+            }
+            relaxed_ordering_enabled_ = false;
+        }
+    } else {
+        LOG(INFO) << "[RDMA] Relaxed ordering disabled via config for "
+                  << device_name_;
+        relaxed_ordering_enabled_ = false;
+    }
+
     ibv_port_attr port_attr;
     int ret = verbs_.ibv_query_port_default(native_context_,
                                             params_->device.port, &port_attr);
     if (ret) {
         PLOG(ERROR) << "Failed to query port " << params_->device.port << " on "
                     << device_name_;
-        if (verbs_.ibv_close_device(native_context_)) {
-            PLOG(ERROR) << "ibv_close_device";
-        }
+        disable();
         return -1;
     }
 
@@ -407,17 +450,32 @@ int RdmaContext::enable() {
 }
 
 int RdmaContext::disable() {
-    if (status_ == DEVICE_UNINIT || status_ == DEVICE_DISABLED) {
+    if (!native_context_ && !native_pd_ && event_fd_ < 0 &&
+        comp_channel_.empty() && cq_list_.empty() && !notify_cq_) {
         LOG(WARNING) << "RDMA context " << name() << " has been deconstructed";
         return 0;
     }
-    endpoint_store_->clear();
-
-    for (auto& entry : mr_set_) {
-        int ret = verbs_.ibv_dereg_mr(entry);
-        if (ret) PLOG(ERROR) << "ibv_dereg_mr";
+    if (endpoint_store_ && endpoint_store_->clear()) {
+        LOG(ERROR) << "Failed to destroy all endpoints for context " << name()
+                   << "; preserving CQ, PD and device resources for retry";
+        return -1;
     }
-    mr_set_.clear();
+
+    cleanupResources();
+    status_ = DEVICE_DISABLED;
+    return 0;
+}
+
+void RdmaContext::cleanupResources() {
+    {
+        std::lock_guard<std::mutex> lock(mr_set_mutex_);
+        for (auto& entry : mr_set_) {
+            int ret = verbs_.ibv_dereg_mr(entry);
+            if (ret) PLOG(ERROR) << "ibv_dereg_mr";
+        }
+        mr_set_.clear();
+        dmabuf_mr_set_.clear();
+    }
     for (auto& entry : cq_list_) {
         delete entry;
     }
@@ -450,34 +508,161 @@ int RdmaContext::disable() {
             PLOG(ERROR) << "ibv_close_device";
         native_context_ = nullptr;
     }
-
-    status_ = DEVICE_DISABLED;
-    return 0;
 }
 
 int RdmaContext::pause() {
     DeviceStatus expected = DEVICE_ENABLED;
-    status_.compare_exchange_strong(expected, DEVICE_PAUSED);
-    return (expected == DEVICE_PAUSED) ? 0 : -1;
+    if (status_.compare_exchange_strong(expected, DEVICE_PAUSED,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+        return 0;
+    }
+    // Pausing is idempotent. Other states (UNINIT/DISABLED) must not proceed
+    // into hardware reprobe or metadata publication.
+    return expected == DEVICE_PAUSED ? 0 : -1;
+}
+
+void RdmaContext::evictEndpoints() {
+    if (endpoint_store_) endpoint_store_->evictAll();
 }
 
 int RdmaContext::resume() {
+    if (status_.load(std::memory_order_acquire) != DEVICE_PAUSED) return -1;
+    // Keep the context paused while old QPs are retired. Publishing ENABLED
+    // first lets a concurrent bootstrap reuse an EP_READY endpoint from the
+    // previous address generation.
+    evictEndpoints();
     DeviceStatus expected = DEVICE_PAUSED;
-    status_.compare_exchange_strong(expected, DEVICE_ENABLED);
-    return (expected == DEVICE_ENABLED) ? 0 : -1;
+    return status_.compare_exchange_strong(expected, DEVICE_ENABLED,
+                                           std::memory_order_release,
+                                           std::memory_order_relaxed)
+               ? 0
+               : -1;
 }
 
-RdmaContext::MemReg RdmaContext::registerMemReg(void* addr, size_t length,
-                                                int access) {
+RdmaContext::MemReg RdmaContext::registerMemReg(
+    void* addr, size_t length, int access, const DmabufExport* shared_export) {
     if (status_ == DEVICE_DISABLED || status_ == DEVICE_UNINIT) {
         LOG(FATAL) << "RDMA context " << name() << " not constructed";
         return nullptr;
     }
+
+#ifdef USE_CUDA
+    // Use ibv_reg_mr() directly only when a peer-memory module is active;
+    // otherwise fall through to the shared dma-buf export path below.
+    CUmemorytype memType;
+    CUresult result = cuPointerGetAttribute(
+        &memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)addr);
+
+    if (result == CUDA_SUCCESS && memType == CU_MEMORYTYPE_DEVICE &&
+        useCudaPeerMemoryModule()) {
+        // Get device ordinal and set primary context current
+        unsigned int devOrd = 0;
+        result = cuPointerGetAttribute(
+            &devOrd, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, (CUdeviceptr)addr);
+        if (result != CUDA_SUCCESS) {
+            LOG(ERROR) << "Failed to get CUDA device ordinal: " << result;
+            return nullptr;
+        }
+
+        CUdevice cuDev;
+        result = cuDeviceGet(&cuDev, devOrd);
+        if (result != CUDA_SUCCESS) {
+            LOG(ERROR) << "Failed to get CUDA device: " << result;
+            return nullptr;
+        }
+
+        CUcontext cuCtx;
+        result = cuDevicePrimaryCtxRetain(&cuCtx, cuDev);
+        if (result != CUDA_SUCCESS) {
+            LOG(ERROR) << "Failed to retain CUDA primary context: " << result;
+            return nullptr;
+        }
+
+        result = cuCtxSetCurrent(cuCtx);
+        if (result != CUDA_SUCCESS) {
+            LOG(ERROR) << "Failed to set CUDA context current: " << result;
+            cuDevicePrimaryCtxRelease(cuDev);
+            return nullptr;
+        }
+
+        // Register GPU memory
+        ibv_mr* entry =
+            verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
+
+        // Release primary context reference
+        cuDevicePrimaryCtxRelease(cuDev);
+
+        if (!entry) {
+            const void* end = static_cast<const char*>(addr) + length;
+            PLOG(ERROR) << "Failed to register GPU memory from " << addr
+                        << " to " << end << " in RDMA device " << device_name_;
+            return nullptr;
+        }
+        mr_set_mutex_.lock();
+        mr_set_.insert(entry);
+        mr_set_mutex_.unlock();
+        return entry;
+    }
+#endif
+
+    // Register exported device memory so the NIC DMAs to VRAM directly.
+    // NotImplemented or InvalidArgument may describe ordinary host memory;
+    // the memory-type check below prevents an MLU pointer from reaching
+    // ibv_reg_mr if export is unavailable. Any other export failure, or a
+    // failed ibv_reg_dmabuf_mr, leaves the buffer to the staging route.
+    if (shared_export && shared_export->fd >= 0 && !supportsDmabuf())
+        return nullptr;
+    if (verbs_.ibv_reg_dmabuf_mr) {
+        DmabufExport handle;
+        Status s = Status::NotImplemented("No shared dma-buf export");
+        if (shared_export) {
+            handle = *shared_export;
+            handle.close_fd = false;
+            if (handle.fd >= 0) s = Status::OK();
+        } else {
+            s = exportDmabuf(addr, length, handle);
+        }
+        DmabufExportGuard export_guard{handle};
+        if (s.ok()) {
+            ibv_mr* entry = verbs_.ibv_reg_dmabuf_mr(
+                native_pd_, handle.offset, length,
+                reinterpret_cast<uint64_t>(addr), handle.fd, access);
+            // The MR takes its own reference to the dma-buf. Shared exports
+            // and Level Zero descriptors are borrowed; only a private,
+            // caller-owned export is closed by this guard.
+            if (!entry) {
+                const void* end = static_cast<const char*>(addr) + length;
+                PLOG(ERROR)
+                    << "Failed to register dma-buf device memory from " << addr
+                    << " to " << end << " in RDMA device " << device_name_;
+                return nullptr;
+            }
+            mr_set_mutex_.lock();
+            mr_set_.insert(entry);
+            dmabuf_mr_set_.insert(entry);
+            mr_set_mutex_.unlock();
+            return entry;
+        }
+        if (!s.IsNotImplemented() && !s.IsInvalidArgument()) {
+            LOG(ERROR) << "dma-buf export failed for device memory at " << addr
+                       << " (" << length << " bytes): " << s.message();
+            return nullptr;
+        }
+    }
+
+    // Device memory without peer-memory must not reach the plain host MR path
+    // when dma-buf verbs or export are unavailable. The engine may still use a
+    // separate host stage buffer.
+    const auto memory_type = Platform::getLoader().getMemoryType(addr);
+    if (memory_type == MTYPE_MLU || memory_type == MTYPE_CUDA) return nullptr;
+
+    // Standard CPU memory registration
     ibv_mr* entry = verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
     if (!entry) {
+        const void* end = static_cast<const char*>(addr) + length;
         PLOG(ERROR) << "Failed to register memory from " << addr << " to "
-                    << (char*)addr + length << " in RDMA device "
-                    << device_name_;
+                    << end << " in RDMA device " << device_name_;
         return nullptr;
     }
     mr_set_mutex_.lock();
@@ -486,38 +671,156 @@ RdmaContext::MemReg RdmaContext::registerMemReg(void* addr, size_t length,
     return entry;
 }
 
+int RdmaContext::warmupMrRegistration(void* addr, size_t length) {
+    if (status_ == DEVICE_DISABLED || status_ == DEVICE_UNINIT) {
+        LOG(FATAL) << "RDMA context " << name() << " not constructed";
+        return -1;
+    }
+    int access_flags = IBV_ACCESS_LOCAL_WRITE;
+    if (relaxed_ordering_enabled_) access_flags |= IBV_ACCESS_RELAXED_ORDERING;
+    ibv_mr* entry =
+        verbs_.ibv_reg_mr_default(native_pd_, addr, length, access_flags);
+    if (!entry) {
+        PLOG(WARNING) << "ibv_reg_mr warm-up failed on " << device_name_
+                      << " for [" << addr << ", " << length << " bytes]";
+        return -1;
+    }
+
+    int deregister_rc = verbs_.ibv_dereg_mr(entry);
+    if (deregister_rc != 0) {
+        LOG(WARNING) << "Failed to deregister warm-up MR (rc=" << deregister_rc
+                     << "), may cause resource leak";
+        return -1;
+    }
+    return 0;
+}
+
 int RdmaContext::unregisterMemReg(MemReg id) {
     if (status_ == DEVICE_DISABLED || status_ == DEVICE_UNINIT) {
         LOG(FATAL) << "RDMA context " << name() << " not constructed";
         return -1;
     }
     auto entry = (ibv_mr*)id;
+    // Cache addr/length before ibv_dereg_mr: entry is freed by dereg_mr, so
+    // reading entry->addr/entry->length afterwards is a use-after-free.
+    void* region_addr = entry->addr;
+    size_t region_length = entry->length;
     mr_set_mutex_.lock();
     mr_set_.erase(entry);
+    const bool is_dmabuf = dmabuf_mr_set_.erase(entry) != 0;
     mr_set_mutex_.unlock();
 
     if (verbs_.ibv_dereg_mr(entry)) {
-        LOG(ERROR) << "Failed to unregister memory from " << entry->addr
-                   << " to " << (char*)entry->addr + entry->length
-                   << " in RDMA device " << device_name_;
+        const void* end = static_cast<const char*>(region_addr) + region_length;
+        LOG(ERROR) << "Failed to unregister memory from " << region_addr
+                   << " to " << end << " in RDMA device " << device_name_;
+        return -1;
     }
+    // dma-buf MRs pin no host pages: rdma-core stores the dma-buf offset in
+    // `addr`, not a host VMA, so there is no fork state to restore.
+    if (is_dmabuf) return 0;
+    // No MADV_DOFORK here (reverted #3660): ibv_dereg_mr() already restores the
+    // fork state of a plain host MR through ibv_dofork_range(), and the extra
+    // call only failed with EINVAL/ENOMEM on dma-buf and device ranges.
 
     return 0;
 }
 
-std::string RdmaContext::gid() const {
-    std::string gid_str;
-    char buf[16] = {0};
-    const static size_t kGidLength = 16;
-    for (size_t i = 0; i < kGidLength; ++i) {
-        sprintf(buf, "%02x", gid_.raw[i]);
-        gid_str += i == 0 ? buf : std::string(":") + buf;
+RdmaAddressSnapshot RdmaContext::address() const {
+    std::lock_guard<std::mutex> guard(address_mutex_);
+    return {lid_, gidBytesToString(gid_.raw), gid_index_};
+}
+
+RdmaAddressRefreshResult RdmaContext::refreshAddress(
+    RdmaAddressSnapshot* previous, RdmaAddressSnapshot* current) {
+    std::lock_guard<std::mutex> refresh_guard(address_refresh_mutex_);
+    const auto old_address = address();
+    if (previous) *previous = old_address;
+    if (!native_context_ || !params_) return RdmaAddressRefreshResult::FAILED;
+
+    ibv_port_attr port_attr{};
+    const uint8_t port = params_->device.port;
+    if (verbs_.ibv_query_port_default(native_context_, port, &port_attr)) {
+        PLOG(WARNING) << "Failed to refresh RDMA address on " << device_name_
+                      << "/" << static_cast<int>(port);
+        return RdmaAddressRefreshResult::FAILED;
     }
-    return gid_str;
+    if (port_attr.state != IBV_PORT_ACTIVE) {
+        LOG(WARNING) << "Cannot refresh RDMA address on " << device_name_ << "/"
+                     << static_cast<int>(port) << " while port state is "
+                     << port_attr.state;
+        return RdmaAddressRefreshResult::FAILED;
+    }
+
+    int next_gid_index = params_->device.gid_index;
+    if (next_gid_index < 0) {
+        if (getBestGidIndex(device_name_, verbs_, native_context_, port_attr,
+                            port,
+                            next_gid_index) == GidNetworkState::GID_NOT_FOUND) {
+            LOG(WARNING) << "No suitable GID found while refreshing "
+                         << device_name_ << "/" << static_cast<int>(port);
+            return RdmaAddressRefreshResult::FAILED;
+        }
+    }
+    if (next_gid_index < 0 || next_gid_index >= port_attr.gid_tbl_len) {
+        LOG(WARNING) << "Refreshed GID index " << next_gid_index
+                     << " is out of range [0, " << port_attr.gid_tbl_len
+                     << ") for " << device_name_;
+        return RdmaAddressRefreshResult::FAILED;
+    }
+
+    ibv_gid next_gid{};
+    if (verbs_.ibv_query_gid(native_context_, port, next_gid_index,
+                             &next_gid)) {
+        PLOG(WARNING) << "Failed to refresh GID " << next_gid_index << " on "
+                      << device_name_ << "/" << static_cast<int>(port);
+        return RdmaAddressRefreshResult::FAILED;
+    }
+    if (isNullGid(&next_gid)) {
+        LOG(WARNING) << "Refreshed GID " << next_gid_index << " on "
+                     << device_name_ << "/" << static_cast<int>(port)
+                     << " is empty";
+        return RdmaAddressRefreshResult::FAILED;
+    }
+
+#ifdef USE_SHCA
+    const uint32_t next_lid = u17_to_32(port_attr.lid);
+#else
+    const uint32_t next_lid = port_attr.lid;
+#endif
+    RdmaAddressSnapshot next_address{next_lid, gidBytesToString(next_gid.raw),
+                                     next_gid_index};
+    if (current) *current = next_address;
+    const bool changed = next_address.lid != old_address.lid ||
+                         next_address.gid != old_address.gid ||
+                         next_address.gid_index != old_address.gid_index;
+
+    // Publish even when the address is unchanged: a context whose port was
+    // down during setupLocalSegment() was omitted and must be inserted when
+    // it recovers.
+    auto status = transport_.refreshLocalDeviceDesc(
+        device_name_, next_address.lid, next_address.gid);
+    if (!status.ok()) {
+        LOG(ERROR) << "Failed to publish refreshed RDMA address for "
+                   << device_name_ << ": " << status.ToString();
+        return RdmaAddressRefreshResult::FAILED;
+    }
+
+    if (!changed) return RdmaAddressRefreshResult::UNCHANGED;
+
+    {
+        std::lock_guard<std::mutex> guard(address_mutex_);
+        lid_ = next_address.lid;
+        gid_ = next_gid;
+        gid_index_ = next_address.gid_index;
+    }
+    return RdmaAddressRefreshResult::CHANGED;
 }
 
 RdmaCQ* RdmaContext::cq(int index) {
-    if (index < 0 || index >= params_->device.num_cq_list) return nullptr;
+    // params_ is null until construct(): an inert context has no CQs.
+    if (!params_ || index < 0 || index >= params_->device.num_cq_list)
+        return nullptr;
     return cq_list_.empty() ? nullptr : cq_list_[index];
 }
 
@@ -577,8 +880,32 @@ int RdmaContext::openDevice(const std::string& device_name, uint8_t port) {
         return -1;
     }
 
+    supports_rdma_atomic_ = device_attr.atomic_cap != IBV_ATOMIC_NONE;
+    max_qp_rd_atom_ = device_attr.max_qp_rd_atom;
+    max_qp_init_rd_atom_ = device_attr.max_qp_init_rd_atom;
+    if (!supports_rdma_atomic_) {
+        LOG(INFO) << "RNIC " << device_name
+                  << " reports no RDMA atomic; data QPs will not request "
+                     "IBV_ACCESS_REMOTE_ATOMIC";
+    }
+    if (max_qp_rd_atom_ < kIdealRdAtomicDepth ||
+        max_qp_init_rd_atom_ < kIdealRdAtomicDepth) {
+        LOG(WARNING) << "Device " << device_name
+                     << " advertises a reduced RD-atomic depth: max_qp_rd_atom="
+                     << max_qp_rd_atom_
+                     << ", max_qp_init_rd_atom=" << max_qp_init_rd_atom_
+                     << "; configured QP depths above this limit will be "
+                        "clamped";
+    }
+
     MIN(params_->device.max_cqe, device_attr.max_cqe);
-    MIN(params_->device.num_cq_list, device_attr.max_cq);
+    if (params_->device.num_cq_list + 1 > device_attr.max_cq) {
+        LOG(ERROR) << "Device " << device_name << " supports at most "
+                   << device_attr.max_cq << " CQs, but RDMA num_lanes requires "
+                   << params_->device.num_cq_list
+                   << " data CQs plus 1 notification CQ";
+        return -1;
+    }
     MIN(params_->endpoint.path_mtu, port_attr.active_mtu);
     MIN(params_->endpoint.max_sge, device_attr.max_sge);
     MIN(params_->endpoint.max_qp_wr, device_attr.max_qp_wr);
@@ -586,7 +913,7 @@ int RdmaContext::openDevice(const std::string& device_name, uint8_t port) {
     if (params_->verbose) {
         for (int i = 0; i < port_attr.gid_tbl_len; i++) {
             struct ibv_gid_entry entry;
-            if (ibv_query_gid_ex(context.get(), port, i, &entry, 0)) {
+            if (QueryGidEx(verbs_, context.get(), port, i, &entry)) {
                 PLOG(WARNING)
                     << "Scan: Unable to query GID " << i << " on device "
                     << device_name << " port " << port;
@@ -605,8 +932,9 @@ int RdmaContext::openDevice(const std::string& device_name, uint8_t port) {
     if (gid_index_ < 0) {
         // Auto-select GID
         int found_gid_index = -1;
-        GidNetworkState gid_state = getBestGidIndex(
-            device_name, context.get(), port_attr, port, found_gid_index);
+        GidNetworkState gid_state =
+            getBestGidIndex(device_name, verbs_, context.get(), port_attr, port,
+                            found_gid_index);
         if (gid_state == GidNetworkState::GID_NOT_FOUND) {
             LOG(ERROR) << "No valid GID found for device " << device_name
                        << " port " << static_cast<int>(port);
@@ -641,8 +969,8 @@ int RdmaContext::openDevice(const std::string& device_name, uint8_t port) {
             has_issues = true;
         }
 
-        if (ibv_query_gid_ex(context.get(), port, gid_index_, &user_gid_entry,
-                             0) == 0) {
+        if (QueryGidEx(verbs_, context.get(), port, gid_index_,
+                       &user_gid_entry) == 0) {
             bool is_ipv4 =
                 ipv6_addr_v4mapped((struct in6_addr*)user_gid_entry.gid.raw);
             bool is_roce_v2 = user_gid_entry.gid_type == IBV_GID_TYPE_ROCE_V2;
@@ -687,8 +1015,97 @@ int RdmaContext::openDevice(const std::string& device_name, uint8_t port) {
     }
 
     native_context_ = context.release();
+#ifdef USE_SHCA
+    lid_ = u17_to_32(port_attr.lid);
+#else
     lid_ = port_attr.lid;
+#endif
+    recordPortSpeed(port_attr);
+    queryEffectiveSpeed();
     return 0;
+}
+
+void RdmaContext::recordPortSpeed(const ibv_port_attr& port_attr) {
+    int speed = port_attr.active_speed;
+#ifdef HAVE_IBV_ACTIVE_SPEED_EX
+    // XDR (encoding 256) overflows the uint8_t field above, which then
+    // reads 0; the extended field carries it on rdma-core builds that have
+    // one.
+    if (port_attr.active_speed_ex) speed = port_attr.active_speed_ex;
+#endif
+    active_speed_.store(speed, std::memory_order_relaxed);
+    active_width_.store(port_attr.active_width, std::memory_order_relaxed);
+}
+
+int RdmaContext::refreshPortAttributes() {
+    if (!native_context_) return -1;
+    ibv_port_attr port_attr;
+    if (verbs_.ibv_query_port_default(native_context_, params_->device.port,
+                                      &port_attr)) {
+        PLOG(WARNING) << "Failed to re-query port "
+                      << static_cast<int>(params_->device.port) << " on "
+                      << device_name_;
+        return -1;
+    }
+    recordPortSpeed(port_attr);
+    queryEffectiveSpeed();
+    return 0;
+}
+
+int RdmaContext::queryPortState(ibv_port_state* state) const {
+    if (!state || !native_context_ || !params_) return -1;
+    ibv_port_attr port_attr;
+    if (verbs_.ibv_query_port_default(native_context_, params_->device.port,
+                                      &port_attr)) {
+        PLOG(WARNING) << "Failed to query state of port "
+                      << static_cast<int>(params_->device.port) << " on "
+                      << device_name_;
+        return -1;
+    }
+    // No recordPortSpeed() here on purpose -- see the header.
+    *state = port_attr.state;
+    return 0;
+}
+
+void RdmaContext::queryEffectiveSpeed() {
+    if (!native_context_ || !verbs_.ibv_query_port_speed) {
+        effective_speed_mbps_.store(0, std::memory_order_relaxed);
+        return;
+    }
+    uint64_t speed = 0;
+    int rc = verbs_.ibv_query_port_speed(native_context_, params_->device.port,
+                                         &speed);
+    if (rc != 0) {
+        // Keep the last known value: on a degraded LAG, dropping to the
+        // encoded rate would overstate the port until the next successful
+        // query. Log once per failure episode, not per query.
+        effective_speed_query_failures_.fetch_add(1, std::memory_order_relaxed);
+        if (!effective_speed_query_failing_.exchange(
+                true, std::memory_order_relaxed)) {
+            LOG(WARNING) << "ibv_query_port_speed failed on " << device_name_
+                         << " (rc " << rc << "), keeping "
+                         << effective_speed_mbps_.load(
+                                std::memory_order_relaxed)
+                         << " Mb/s ("
+                         << effective_speed_query_failures_.load(
+                                std::memory_order_relaxed)
+                         << " failures so far)";
+        }
+        return;
+    }
+    if (effective_speed_query_failing_.exchange(false,
+                                                std::memory_order_relaxed)) {
+        LOG(INFO) << "ibv_query_port_speed recovered on " << device_name_;
+    }
+    // The verb reports 100 Mb/s units; store plain Mb/s.
+    effective_speed_mbps_.store(speed * 100, std::memory_order_relaxed);
+}
+
+double RdmaContext::linkSpeedGbps() const {
+    return ibPortSpeedGbps(
+        effective_speed_mbps_.load(std::memory_order_relaxed),
+        active_speed_.load(std::memory_order_relaxed),
+        active_width_.load(std::memory_order_relaxed));
 }
 }  // namespace tent
 }  // namespace mooncake

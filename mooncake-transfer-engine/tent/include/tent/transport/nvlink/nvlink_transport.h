@@ -15,10 +15,15 @@
 #ifndef NVLINK_TRANSPORT_H_
 #define NVLINK_TRANSPORT_H_
 
+#include <atomic>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <queue>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -26,6 +31,7 @@
 #include "tent/common/concurrent/ticket_lock.h"
 #include "tent/runtime/control_plane.h"
 #include "tent/runtime/transport.h"
+#include "tent/platform/cuda.h"
 
 namespace mooncake {
 namespace tent {
@@ -36,13 +42,22 @@ struct NVLinkTask {
     volatile size_t transferred_bytes;
     uint64_t target_addr = 0;
     bool is_cuda_ipc;
-    int cuda_id = 0;
+    cudaEvent_t completion_event = nullptr;
 };
 
 struct NVLinkSubBatch : public Transport::SubBatch {
     std::vector<NVLinkTask> task_list;
     size_t max_size;
-    cudaStream_t stream;
+    CUDAStreamHandle sync_stream;
+    CUDAStreamHandle async_stream;
+    int stream_device_id = -1;
+    // Completion events created in startTransfer (one per submit). Destroyed by
+    // the destructor (RAII); Slab<T>::deallocate() invokes ~NVLinkSubBatch()
+    // before reusing the storage, so this runs on every free.
+    std::vector<cudaEvent_t> completion_events;
+    ~NVLinkSubBatch() {
+        for (auto event : completion_events) cudaEventDestroy(event);
+    }
     virtual size_t size() const { return task_list.size(); }
 };
 
@@ -77,20 +92,23 @@ class NVLinkTransport : public Transport {
     virtual const char *getName() const { return "nvlink"; }
 
    private:
-    void startTransfer(NVLinkTask *task, NVLinkSubBatch *batch);
+    void startTransfer(std::vector<NVLinkTask *> &tasks, NVLinkSubBatch *batch);
 
     void *createSharedMemory(const std::string &path, size_t size);
 
     Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
-                                       uint64_t target_id);
+                                       uint64_t target_id, int src_device);
 
     Status setPeerAccess();
+
+    friend class NVLinkTransportTestPeer;
 
    private:
     bool installed_;
     std::string local_segment_name_;
     std::shared_ptr<Topology> local_topology_;
     std::shared_ptr<ControlService> metadata_;
+    CudaPlatform *platform_;
 
     struct OpenedShmEntry {
         void *shm_addr;
@@ -98,17 +116,46 @@ class NVLinkTransport : public Transport {
         int cuda_id;
     };
 
-    using HashMap =
-        std::unordered_map<SegmentID,
-                           std::unordered_map<uint64_t, OpenedShmEntry>>;
+    // OpenedShmEntry::shm_addr comes from cudaIpcOpenMemHandle, which is only
+    // valid in the CUDA context of the device it was opened on. The same peer
+    // buffer can therefore need independent mappings when reached from
+    // different source devices, so the per-address map is keyed again by the
+    // opening device (cuda_id).
+    using HashMap = std::unordered_map<
+        SegmentID,
+        std::unordered_map<uint64_t, std::unordered_map<int, OpenedShmEntry>>>;
 
     RWSpinlock relocate_lock_;
     HashMap relocate_map_;
+
+    // Thread-local relocate caches (built inside
+    // relocateSharedMemoryAddress) outlive the transport object: a cache a
+    // thread built for a previous instance, or for this instance before an
+    // uninstall(), must never be reused, or it hands out pointers to IPC
+    // mappings that were already closed via cudaIpcCloseMemHandle in
+    // uninstall(). instance_id_ tells caches apart across transport
+    // objects; relocate_generation_ is bumped by uninstall() so a
+    // re-installed instance does not trust a pre-uninstall cache either.
+    static uint64_t nextInstanceId() {
+        static std::atomic<uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const uint64_t instance_id_ = nextInstanceId();
+    std::atomic<uint64_t> relocate_generation_{0};
+
     std::shared_ptr<Config> conf_;
 
     std::string machine_id_;
     uint64_t async_memcpy_threshold_;
     bool host_register_;
+
+    mutable std::mutex register_mutex_;
+    // cudaMalloc base address -> serialized cudaIpcMemHandle_t for that
+    // segment. Multiple BufferDescs can sub-allocate within one cudaMalloc
+    // segment (torch caching allocator); every one of them must carry the
+    // segment's IPC handle or NVLink submission for that buffer fails.
+    std::unordered_map<uint64_t, std::string> registered_base_addrs_;
 };
 }  // namespace tent
 }  // namespace mooncake

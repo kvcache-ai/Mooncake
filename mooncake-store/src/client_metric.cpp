@@ -4,7 +4,36 @@
 #include <chrono>
 #include <thread>
 
+#include "common/byte_size.h"
+#include "config/store_cluster_identity_config.h"
+#include "version.h"
+
 namespace mooncake {
+
+const std::map<std::string, std::string> merge_labels(
+    const std::map<std::string, std::string>& labels) {
+    static const std::string cluster_id =
+        StoreClusterIdentityConfig::FromEnvironment().cluster_id.value_or("");
+    std::map<std::string, std::string> merged_labels;
+    if (!cluster_id.empty()) {
+        merged_labels["cluster_id"] = cluster_id;
+    }
+    merged_labels.insert(labels.begin(), labels.end());
+    return merged_labels;
+}
+
+namespace {
+
+// Build info is exposed as an info-style metric, so the version strings live in
+// labels. Caller supplied labels are preserved to keep instance identification.
+std::map<std::string, std::string> WithBuildInfoLabels(
+    std::map<std::string, std::string> labels) {
+    labels["version"] = GetMooncakeStoreVersion();
+    labels["display_version"] = MOONCAKE_DISPLAY_VERSION;
+    return labels;
+}
+
+}  // anonymous namespace
 
 ClientMetric::ClientMetric(uint64_t interval_seconds,
                            const std::map<std::string, std::string>& labels,
@@ -12,13 +41,24 @@ ClientMetric::ClientMetric(uint64_t interval_seconds,
                            bool master_rpc_metrics_enabled)
     : transfer_metric(labels),
       master_client_metric(labels),
+      transfer_operation_metric(labels),
+      ssd_metric(labels),
+      dfs_metric(labels),
+#ifdef USE_NOF
+      nof_metric(labels),
+#endif
+      allocator_metric(labels),
+      build_info("mooncake_build_info",
+                 "Build version of the running client; the value is always 1 "
+                 "and the version strings are carried by the labels",
+                 WithBuildInfoLabels(labels)),
+      master_heartbeat_metric(labels),
       should_stop_metrics_thread_(false),
       metrics_interval_seconds_(interval_seconds),
       bandwidth_reporting_enabled_(bandwidth_reporting_enabled),
       master_rpc_metrics_enabled_(master_rpc_metrics_enabled) {
-    // Publish initial zero counters and their labels before the first transfer.
-    transfer_metric.total_read_bytes.inc(0);
-    transfer_metric.total_write_bytes.inc(0);
+    // Set once: the compiled-in version never changes at runtime.
+    build_info.update(1);
     last_report_snapshot_ = TransferSnapshot{
         static_cast<uint64_t>(transfer_metric.total_read_bytes.value()),
         static_cast<uint64_t>(transfer_metric.total_write_bytes.value()),
@@ -57,16 +97,43 @@ void ClientMetric::serialize(std::string& str) {
     if (master_rpc_metrics_enabled_) {
         master_client_metric.serialize(str);
     }
+    transfer_operation_metric.serialize(str);
+    ssd_metric.serialize(str);
+    dfs_metric.serialize(str);
+#ifdef USE_NOF
+    nof_metric.serialize(str);
+#endif
+    allocator_metric.Refresh();
+    allocator_metric.serialize(str);
+    build_info.serialize(str);
+    master_heartbeat_metric.serialize(str);
 }
 
 std::string ClientMetric::summary_metrics() {
     std::stringstream ss;
     ss << "Client Metrics Summary\n";
+    // Identify the build inline so one /metrics/summary request is enough to
+    // tell which binary produced the numbers below.
+    ss << "Version: " << GetMooncakeStoreVersion() << " ("
+       << MOONCAKE_DISPLAY_VERSION << ")\n";
     ss << transfer_metric.summary_metrics(bandwidth_reporting_enabled_);
     ss << "\n";
     if (master_rpc_metrics_enabled_) {
         ss << master_client_metric.summary_metrics();
+        ss << "\n";
     }
+    ss << transfer_operation_metric.summary_metrics();
+    ss << "\n";
+    ss << ssd_metric.summary_metrics();
+    ss << "\n";
+    ss << dfs_metric.summary_metrics();
+    ss << "\n";
+#ifdef USE_NOF
+    ss << nof_metric.summary_metrics();
+    ss << "\n";
+#endif
+    allocator_metric.Refresh();
+    ss << allocator_metric.summary_metrics();
     return ss.str();
 }
 

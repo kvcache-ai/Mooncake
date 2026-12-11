@@ -1,5 +1,5 @@
 #pragma once
-#include "allocator.h"
+#include "file_storage.h"
 #include "storage_backend.h"
 namespace mooncake {
 namespace fs = std::filesystem;

@@ -12,11 +12,10 @@
 #include <utility>
 #include <vector>
 
-#include <ylt/reflection/user_reflect_macro.hpp>
-#include <ylt/struct_json/json_writer.h>
 #include <ylt/util/tl/expected.hpp>
 
-#include "common_types.h"
+#include "rpc_types.h"
+#include "types.h"
 
 namespace mooncake {
 

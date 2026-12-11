@@ -6,10 +6,21 @@ from pkgutil import extend_path
 
 __path__ = extend_path(__path__, __name__)
 
-# TODO(F01-T110, replace-in=UPG1-F07-S13): Restore U's BufferPool and
-# Source: UPG1-F01-3.1; tracking clarified by F02-B05/Codex, 2026-11-12.
-# Due: UPG1-F07-S13 implementation/merge review, before task acceptance.
-# RegisteredBufferPool lazy exports, __all__, and __dir__ after the native
-# bindings, Store facade, and buffer_pool.py are available.
-# Owner: F07-S13. Remove this marker with the verified replacement.
-__all__ = []
+_BUFFER_POOL_EXPORTS = {"BufferPool", "RegisteredBufferPool"}
+__all__ = sorted(_BUFFER_POOL_EXPORTS)
+
+
+def __getattr__(name: str):
+    if name == "BufferPool":
+        from .store import BufferPool
+
+        return BufferPool
+    if name == "RegisteredBufferPool":
+        from .buffer_pool import RegisteredBufferPool
+
+        return RegisteredBufferPool
+    raise AttributeError(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _BUFFER_POOL_EXPORTS)

@@ -1,14 +1,14 @@
 #pragma once
 
+#include <functional>
 #include <optional>
-#include <memory>
-#include <span>
 #include <vector>
 #include <string>
-#include <ylt/util/tl/expected.hpp>
 
 #include "offset_allocator/offset_allocator.h"
-#include "common_types.h"
+#include "types.h"
+#include "replica.h"
+#include "nof/dma_buffer_allocator.h"
 
 namespace mooncake {
 
@@ -31,11 +31,12 @@ class ClientBufferAllocator
     // Create for heap-allocated memory
     static std::shared_ptr<ClientBufferAllocator> create(
         size_t size, const std::string& protocol = "",
-        bool use_hugepage = false);
+        bool use_hugepage = false,
+        std::shared_ptr<DmaBufferAllocator> dma_allocator = nullptr);
 
-    // Create for caller-owned memory; report allocation failures as errors.
-    static tl::expected<std::shared_ptr<ClientBufferAllocator>, ErrorCode>
-    create(void* addr, size_t size, const std::string& protocol = "");
+    // Create for shared memory
+    static std::shared_ptr<ClientBufferAllocator> create(
+        void* addr, size_t size, const std::string& protocol = "");
 
     ~ClientBufferAllocator();
 
@@ -53,19 +54,27 @@ class ClientBufferAllocator
 
     [[nodiscard]] std::optional<BufferHandle> allocate(size_t size);
 
-   private:
-    // Private constructors for different memory types
-    ClientBufferAllocator(size_t size, const std::string& protocol,
-                          bool use_hugepage);
+   protected:
+    // Constructors accessible to derived classes
     ClientBufferAllocator(void* addr, size_t size, const std::string& protocol);
+
+    void* buffer_;
+    size_t buffer_size_;
+    bool use_hugepage_ = false;
+
+   private:
+    ClientBufferAllocator(size_t size, const std::string& protocol,
+                          bool use_hugepage,
+                          std::shared_ptr<DmaBufferAllocator> dma_allocator);
 
     std::shared_ptr<offset_allocator::OffsetAllocator> allocator_;
 
     std::string protocol;
-    void* buffer_;
-    size_t buffer_size_;
     bool is_external_memory_ = false;
-    bool use_hugepage_ = false;
+    std::shared_ptr<DmaBufferAllocator> dma_allocator_;  // was use_spdk_dma_
+    // Size of the THP mapping backing an RDMA buffer (see
+    // allocate_buffer_thp()); 0 when the buffer is not THP backed.
+    size_t thp_mapped_size_ = 0;
 };
 
 /**
@@ -78,8 +87,13 @@ class ClientBufferAllocator
  */
 class BufferHandle {
    public:
+    // Owning mode: backed by allocator
     BufferHandle(std::shared_ptr<ClientBufferAllocator> allocator,
                  offset_allocator::OffsetAllocationHandle handle);
+
+    // View mode: non-owning, calls release_fn on destruction
+    BufferHandle(void* ptr, size_t size, std::function<void()> release_fn);
+
     ~BufferHandle();
 
     BufferHandle(BufferHandle&&) = default;  // Allow move operations
@@ -93,18 +107,47 @@ class BufferHandle {
     [[nodiscard]] size_t size() const;
 
    private:
+    // Owning mode members
     std::shared_ptr<ClientBufferAllocator> allocator_;
     offset_allocator::OffsetAllocationHandle handle_;
+
+    // View mode members
+    void* view_ptr_ = nullptr;
+    size_t view_size_ = 0;
+    std::function<void()> release_fn_;
 };
 
 // Utility functions for buffer and slice management
-[[nodiscard]] size_t CalculateSliceSize(std::span<const Slice> slices);
-
 /**
  * @brief Split a BufferHandle into slices of maximum size kMaxSliceSize
  * @param handle The buffer handle to split
  * @return Vector of slices covering the entire buffer
  */
 std::vector<Slice> split_into_slices(BufferHandle& handle);
+
+/**
+ * @brief Split a buffer into slices of maximum kMaxSliceSize
+ * @param buffer The buffer buffer to split
+ * @param length The length of the buffer to split
+ * @return Vector of slices covering the entire buffer
+ */
+std::vector<Slice> split_into_slices(void* buffer, size_t length);
+
+/**
+ * @brief Calculate the total size of a replica descriptor
+ * @param replica The replica descriptor to calculate size for
+ * @return Total size in bytes
+ */
+uint64_t calculate_total_size(const Replica::Descriptor& replica);
+
+/**
+ * @brief Allocate slices from a buffer handle based on replica descriptor
+ * @param slices Output vector to store the allocated slices
+ * @param replica The replica descriptor defining the slice structure
+ * @param buffer_ptr The buffer pointer to allocate slices from
+ * @return 0 on success, non-zero on error
+ */
+int allocateSlices(std::vector<Slice>& slices,
+                   const Replica::Descriptor& replica, void* buffer_ptr);
 
 }  // namespace mooncake
