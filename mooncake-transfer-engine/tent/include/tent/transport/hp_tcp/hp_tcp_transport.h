@@ -25,6 +25,16 @@ struct HighPerformanceTcpSubBatch : Transport::SubBatch {
     size_t max_size{0};
 
     size_t size() const override { return tasks.size(); }
+    bool drainedForReuse(bool uncertain_status) const override {
+        if (uncertain_status) return false;
+        for (const auto& task : tasks) {
+            if (task->snapshot().s == PENDING ||
+                task->remoteStatus() ==
+                    HighPerformanceTcpStatus::kInternalError)
+                return false;  // Includes a WRITE with a lost acknowledgement.
+        }
+        return true;
+    }
 };
 
 class HighPerformanceTcpTransport final : public Transport {

@@ -234,6 +234,17 @@ class LegacyTcpPeer {
     std::unique_ptr<CoroRpcAgent> server_;
 };
 
+TEST(TcpTransportTest, PreparedBatchNeedsAnAcknowledgedWriteBeforeReuse) {
+    TcpSubBatch batch;
+    auto& task = batch.task_list.emplace_back();
+    EXPECT_FALSE(batch.drainedForReuse(false));
+    task.status_word.store(COMPLETED);
+    EXPECT_TRUE(batch.drainedForReuse(false));
+    task.non_replayable_failure = true;
+    task.status_word.store(FAILED);
+    EXPECT_FALSE(batch.drainedForReuse(false));
+}
+
 TEST(TcpTransportConfigTest, InstallWithoutConfigKeepsStructDefaults) {
     TcpTransport transport;
     auto metadata = makeP2PMetadata();

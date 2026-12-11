@@ -83,6 +83,9 @@ class TransferNotify:
 
 class InnerTransferEngine: ...
 
+class PreparedBatch:
+    """Reusable handle returned by TransferEngine.prepare_batch."""
+
 class TransferEngine:
     TransferOpcode = _TransferOpcode
 
@@ -285,6 +288,19 @@ class TransferEngine:
         transport_hint: str = "",
         nic_hint: str = "",
     ) -> int: ...
+    def prepare_batch(
+        self,
+        target_hostname: str,
+        buffers: Sequence[int],
+        peer_buffer_addresses: Sequence[int],
+        lengths: Sequence[int],
+        opcode: _TransferOpcode,
+        transport_hint: str = "",
+        nic_hint: str = "",
+    ) -> PreparedBatch | None: ...
+    def submit_prepared_batch(self, handle: PreparedBatch) -> int: ...
+    def check_prepared_batch_status(self, handle: PreparedBatch) -> int: ...
+    def free_prepared_batch(self, handle: PreparedBatch) -> int: ...
     def batch_transfer_async(
         self,
         target_hostname: str,

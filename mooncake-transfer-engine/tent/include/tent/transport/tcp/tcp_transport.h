@@ -76,6 +76,16 @@ struct TcpSubBatch : public Transport::SubBatch {
     std::vector<TcpTask> task_list;
     size_t max_size;
     virtual size_t size() const { return task_list.size(); }
+    bool drainedForReuse(bool uncertain_status) const override {
+        if (uncertain_status) return false;
+        // A lost WRITE acknowledgement leaves the peer's use of its buffer
+        // unknown.
+        for (const auto &task : task_list)
+            if (task.status_word.load(std::memory_order_acquire) == PENDING ||
+                task.non_replayable_failure)
+                return false;
+        return true;
+    }
 };
 
 class TcpTransport : public Transport {
@@ -98,6 +108,7 @@ class TcpTransport : public Transport {
     virtual Status allocateSubBatch(SubBatchRef &batch, size_t max_size);
 
     virtual Status freeSubBatch(SubBatchRef &batch);
+    Status recycleSubBatch(SubBatchRef &batch) override;
 
     virtual Status submitTransferTasks(
         SubBatchRef batch, const std::vector<Request> &request_list);

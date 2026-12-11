@@ -221,6 +221,13 @@ class TransferEnginePy {
                           const std::string &transport_hint = "",
                           const std::string &nic_hint = "");
 
+    using PreparedBatch = TransferEngine::PreparedBatch;
+    std::optional<PreparedBatch> prepareBatch(
+        const char *target_hostname, const std::vector<uintptr_t> &buffers,
+        const std::vector<uintptr_t> &peer_buffer_addresses,
+        const std::vector<size_t> &lengths, TransferOpcode opcode,
+        const std::string &transport_hint, const std::string &nic_hint);
+
     batch_id_t batchTransferAsync(
         const char *target_hostname, const std::vector<uintptr_t> &buffers,
         const std::vector<uintptr_t> &peer_buffer_addresses,
@@ -341,6 +348,11 @@ class TransferEnginePy {
     uintptr_t getEnginePtr() const { return (uintptr_t)engine_.get(); }
 
    private:
+    std::optional<std::vector<TransferRequest>> buildBatchRequests(
+        const char *target_hostname, const std::vector<uintptr_t> &buffers,
+        const std::vector<uintptr_t> &peer_buffer_addresses,
+        const std::vector<size_t> &lengths, TransferOpcode opcode,
+        const std::string &transport_hint, const std::string &nic_hint);
     void evictStaleSegment(const std::string &target_hostname,
                            Transport::SegmentHandle failed_handle);
 

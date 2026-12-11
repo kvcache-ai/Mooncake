@@ -218,13 +218,18 @@ Status MultiTransport::tryFreeBatchID(
             if (metricsEnabled()) recordFinishedTask(task);
             continue;
         }
-        if (task.slice_count == 0) {
+        if (!batch_desc.prepared && task.slice_count == 0) {
             task.is_finished = true;
             continue;
         }
         TransferStatus status;
         Status query_status = getTransferStatus(batch_id, task_id, status);
         if (!query_status.ok()) {
+            // A dropped prepared handle still owns the request descriptors.
+            // Retain them while the transport cannot prove physical drainage.
+            if (batch_desc.prepared)
+                return Status::BatchBusy(
+                    "Prepared batch status is unavailable");
             return query_status;
         }
         // A terminal transfer status only means the task published completion;
@@ -720,6 +725,140 @@ Status MultiTransport::submitTransfer(
     batch_desc.active_completion_callbacks.fetch_sub(1,
                                                      std::memory_order_acq_rel);
     return overall_status;
+}
+
+Status MultiTransport::prepareBatch(BatchID id, PreparedTransfer& plan) {
+    std::vector<Transport*> routes;
+    auto status = selectTransports(plan.requests, routes);
+    if (!status.ok()) return status;
+
+    auto& batch = Transport::toBatchDesc(id);
+    batch.prepared = true;
+    batch.counter_eligible = std::all_of(
+        routes.begin(), routes.end(),
+        [](Transport* t) { return t->supportsBatchCompletionCounter(); });
+    auto& tasks = batch.task_list;
+    tasks.resize(routes.size());
+    plan.drained.resize(tasks.size());
+#ifdef USE_ASCEND_HETEROGENEOUS
+    plan.working_requests = plan.requests;
+    auto& requests = plan.working_requests;
+#else
+    auto& requests = plan.requests;
+#endif
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        tasks[i].batch_id = id;
+        tasks[i].request = &requests[i];
+        tasks[i].transport_ = routes[i];
+        // No work has been posted, including on a partial preparation error.
+        tasks[i].is_finished = true;
+        plan.groups[routes[i]].tasks.push_back(&tasks[i]);
+    }
+    for (auto& [transport, group] : plan.groups) {
+        auto prepared =
+            transport->prepareTransferTasks(group.tasks, group.post);
+        if (!prepared.ok()) return prepared;
+    }
+    return Status::OK();
+}
+
+Status MultiTransport::submitPreparedBatch(BatchID id, PreparedTransfer& plan) {
+    auto& batch = Transport::toBatchDesc(id);
+    batch.finished_task_count.store(0, std::memory_order_relaxed);
+    batch.finished_transfer_bytes.store(0, std::memory_order_relaxed);
+    batch.status_cached.store(false, std::memory_order_relaxed);
+    batch.has_failure.store(false, std::memory_order_relaxed);
+    batch.is_finished.store(false, std::memory_order_relaxed);
+    std::fill(plan.drained.begin(), plan.drained.end(), false);
+#ifdef USE_ASCEND_HETEROGENEOUS
+    std::copy(plan.requests.begin(), plan.requests.end(),
+              plan.working_requests.begin());
+#endif
+    Status result = Status::OK();
+    for (auto& [transport, group] : plan.groups) {
+        const bool counter = transport->supportsBatchCompletionCounter();
+        for (auto* task : group.tasks) {
+            const size_t index = task - batch.task_list.data();
+#ifdef USE_ASCEND_HETEROGENEOUS
+            auto* request = &plan.working_requests[index];
+#else
+            auto* request = &plan.requests[index];
+#endif
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+            const auto rdma_mode = task->rdma_congestion_control_mode;
+#endif
+            auto slices = group.post ? std::move(task->slice_list)
+                                     : std::vector<Transport::Slice*>{};
+            // Reinitialize all per-submission state, including metrics. Task
+            // addresses are stable for the transport plan and its CQ callbacks.
+            std::destroy_at(task);
+            std::construct_at(task);
+            task->request = request;
+            task->transport_ = transport;
+            task->batch_id = id;
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+            task->rdma_congestion_control_mode = rdma_mode;
+#endif
+            if (group.post) {
+                task->slice_list = std::move(slices);
+                task->slice_count = task->slice_list.size();
+                task->total_bytes = request->length;
+            }
+            if (counter) Transport::Slice::unsealTaskSubmission(task);
+            recordTaskStart(*task, *request);
+        }
+        auto status = group.post ? group.post()
+                                 : transport->submitTransferTask(group.tasks);
+        if (counter) {
+            for (auto* task : group.tasks)
+                Transport::Slice::sealTaskSubmission(task);
+        }
+        if (!status.ok()) {
+            result = status;
+            // A transport may already have published a prefix of the tasks.
+            for (auto* task : group.tasks) {
+                if (task->slice_count == 0) {
+                    plan.drained[task - batch.task_list.data()] = true;
+                    task->is_finished = true;
+                }
+            }
+        }
+    }
+    return result;
+}
+
+int MultiTransport::pollPreparedBatch(BatchID id, PreparedTransfer& plan,
+                                      bool failed) {
+    auto& batch = Transport::toBatchDesc(id);
+    if (batch.counter_eligible && !failed &&
+        globalConfig().slice_timeout <= 0 &&
+        !batch.has_failure.load(std::memory_order_acquire) &&
+        batch.finished_task_count.load(std::memory_order_acquire) <
+            batch.task_list.size())
+        return 0;
+    bool pending = false;
+    for (size_t i = 0; i < batch.task_list.size(); ++i) {
+        if (plan.drained[i]) continue;
+        TransferStatus status{};
+        auto rc = getTransferStatus(id, i, status);
+        if (rc.ok() && (status.s == Transport::COMPLETED ||
+                        status.s == Transport::FAILED)) {
+            plan.drained[i] = true;
+            __atomic_store_n(&batch.task_list[i].is_finished, true,
+                             __ATOMIC_RELEASE);
+            failed |= status.s == Transport::FAILED;
+        } else {
+            pending = true;
+            failed |= !rc.ok() || (status.s != Transport::WAITING &&
+                                   status.s != Transport::PENDING);
+        }
+    }
+    // Slice counters become terminal before the final callback drops its pin.
+    // A subsequent post must not reset state still used by that callback.
+    if (pending ||
+        batch.active_completion_callbacks.load(std::memory_order_acquire) != 0)
+        return failed ? -2 : 0;
+    return failed ? -1 : 1;
 }
 
 Status MultiTransport::submitScatter(

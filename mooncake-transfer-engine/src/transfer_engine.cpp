@@ -448,6 +448,7 @@ std::string TransferEngine::showLinks(bool json) const {
 #include "tent/common/config.h"
 #include "tent/common/types.h"
 #include "tent/runtime/topology.h"
+#include "tent/runtime/transfer_engine_impl.h"
 #include "topology.h"
 #if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_MEMFABRIC)
 #include "config.h"
@@ -1011,28 +1012,36 @@ Status TransferEngine::freeBatchID(BatchID batch_id) {
     }
 }
 
+static Status convertTentRequests(const std::vector<TransferRequest>& entries,
+                                  std::vector<tent::Request>& requests) {
+    requests.reserve(entries.size());
+    for (auto& item : entries) {
+        mooncake::tent::Request req;
+        auto opcode = toTentOpcode(item.opcode);
+        auto intent = toTentIntent(item.intent_type);
+        if (!opcode || !intent)
+            return Status::InvalidArgument("invalid TENT transfer request");
+        req.opcode = *opcode;
+        req.length = item.length;
+        req.source = item.source;
+        req.target_id = item.target_id;
+        req.target_offset = item.target_offset;
+        req.priority = item.priority;
+        req.transport_hint =
+            mooncake::tent::c_to_transport_hint(item.transport_hint);
+        req.intent_type = *intent;
+        req.producer_event = item.producer_event;
+        requests.push_back(req);
+    }
+    return Status::OK();
+}
+
 Status TransferEngine::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
     if (use_tent_) {
         std::vector<mooncake::tent::Request> requests;
-        for (auto& item : entries) {
-            mooncake::tent::Request req;
-            auto opcode = toTentOpcode(item.opcode);
-            auto intent = toTentIntent(item.intent_type);
-            if (!opcode || !intent)
-                return Status::InvalidArgument("invalid TENT transfer request");
-            req.opcode = *opcode;
-            req.length = item.length;
-            req.source = item.source;
-            req.target_id = item.target_id;
-            req.target_offset = item.target_offset;
-            req.priority = item.priority;
-            req.transport_hint =
-                mooncake::tent::c_to_transport_hint(item.transport_hint);
-            req.intent_type = *intent;
-            req.producer_event = item.producer_event;
-            requests.push_back(req);
-        }
+        auto converted = convertTentRequests(entries, requests);
+        if (!converted.ok()) return converted;
         auto status = impl_tent_->submitTransfer(batch_id, requests);
         if (!status.ok())
             return Status::Context(status.ToString());
@@ -1050,24 +1059,8 @@ Status TransferEngine::submitTransferWithNotify(
     TransferMetadata::NotifyDesc notify_msg) {
     if (use_tent_) {
         std::vector<mooncake::tent::Request> requests;
-        for (auto& item : entries) {
-            mooncake::tent::Request req;
-            auto opcode = toTentOpcode(item.opcode);
-            auto intent = toTentIntent(item.intent_type);
-            if (!opcode || !intent)
-                return Status::InvalidArgument("invalid TENT transfer request");
-            req.opcode = *opcode;
-            req.length = item.length;
-            req.source = item.source;
-            req.target_id = item.target_id;
-            req.target_offset = item.target_offset;
-            req.priority = item.priority;
-            req.transport_hint =
-                mooncake::tent::c_to_transport_hint(item.transport_hint);
-            req.intent_type = *intent;
-            req.producer_event = item.producer_event;
-            requests.push_back(req);
-        }
+        auto converted = convertTentRequests(entries, requests);
+        if (!converted.ok()) return converted;
         mooncake::tent::Notification notifi;
         notifi.name = notify_msg.name;
         notifi.msg = notify_msg.notify_msg;
@@ -1620,6 +1613,173 @@ std::optional<tent::IntentType> toTentIntent(int intent_type) {
 #endif
 
 }  // namespace
+
+struct TransferEngine::PreparedBatch::State {
+    std::shared_ptr<TransferEngineImpl> classic;
+    std::shared_ptr<MultiTransport::PreparedTransfer> plan;
+#ifdef USE_TENT
+    std::shared_ptr<tent::TransferEngine> tent_engine;
+    std::shared_ptr<tent::TransferEngineImpl::PreparedSubmit> tent_plan;
+#endif
+    // Serializes posts, polls and release on this handle only.
+    std::mutex mutex;
+    BatchID id = INVALID_BATCH_ID;
+    int last_status = -1;
+    bool in_flight = false;
+    bool submitting = false;
+    bool failed = false;
+
+    bool belongsTo(const TransferEngine& engine) const {
+        if (!Transport::isValidBatchID(id)) return false;
+#ifdef USE_TENT
+        if (engine.use_tent_)
+            return tent_engine && tent_engine == engine.impl_tent_;
+#endif
+        return classic && classic == engine.impl_;
+    }
+
+    Status release() {
+        Status result;
+#ifdef USE_TENT
+        if (tent_engine) {
+            auto rc = tent_engine->freeBatch(id);
+            if (!rc.ok()) return Status::Context(rc.ToString());
+            tent_plan.reset();
+            tent_engine.reset();
+        } else
+#endif
+        {
+            result = classic->freePreparedBatch(id, plan);
+            if (!result.ok() && !result.IsBatchCleanupDeferred()) return result;
+            plan.reset();
+            classic.reset();
+        }
+        id = INVALID_BATCH_ID;
+        return result;
+    }
+
+    ~State() {
+        if (Transport::isValidBatchID(id)) {
+            auto result = release();
+            if (!result.ok() && !result.IsBatchCleanupDeferred())
+                LOG(ERROR) << "Prepared batch cleanup: " << result.ToString();
+        }
+    }
+};
+
+Status TransferEngine::prepareBatch(std::vector<TransferRequest> requests,
+                                    PreparedBatch& handle) {
+    if (handle.state_) {
+        std::lock_guard<std::mutex> guard(handle.state_->mutex);
+        if (Transport::isValidBatchID(handle.state_->id))
+            return Status::InvalidArgument(
+                "Prepared batch handle is already in use");
+    }
+    if ((!use_tent_ && (!impl_ || !impl_->getMetadata())) ||
+        (use_tent_ && !impl_tent_))
+        return Status::InvalidArgument("Transfer engine is not initialized");
+    for (const auto& req : requests) {
+        if ((req.opcode != TransferRequest::READ &&
+             req.opcode != TransferRequest::WRITE) ||
+            !req.source || !req.length ||
+            req.length - 1 >
+                UINTPTR_MAX - reinterpret_cast<uintptr_t>(req.source) ||
+            req.length - 1 > UINT64_MAX - req.target_offset)
+            return Status::InvalidArgument(
+                "Invalid prepared transfer range or opcode");
+    }
+    if (!use_tent_ && hasProducerEvent(requests))
+        return Status::NotImplemented("producer_event requires TENT");
+
+    auto state = std::make_shared<PreparedBatch::State>();
+    state->classic = impl_;
+#ifdef USE_TENT
+    state->tent_engine = impl_tent_;
+#endif
+    state->id = allocateBatchID(requests.size());
+    if (!Transport::isValidBatchID(state->id))
+        return Status::Context("Cannot allocate prepared batch");
+#ifdef USE_TENT
+    if (use_tent_) {
+        std::vector<tent::Request> converted;
+        auto status = convertTentRequests(requests, converted);
+        if (!status.ok()) return status;
+        auto rc = impl_tent_->impl_->prepareReusableBatch(state->id, converted,
+                                                          state->tent_plan);
+        if (!rc.ok()) return Status::Context(rc.ToString());
+    } else
+#endif
+    {
+        state->plan = std::make_shared<MultiTransport::PreparedTransfer>();
+        state->plan->requests = std::move(requests);
+        auto status = impl_->prepareBatch(state->id, *state->plan);
+        if (!status.ok()) return status;
+    }
+    handle.state_ = std::move(state);
+    return Status::OK();
+}
+
+Status TransferEngine::submitPreparedBatch(const PreparedBatch& handle) {
+    if (!handle.state_)
+        return Status::InvalidArgument("Invalid prepared batch");
+    auto& state = *handle.state_;
+    {
+        std::lock_guard<std::mutex> guard(state.mutex);
+        if (!state.belongsTo(*this))
+            return Status::InvalidArgument("Invalid prepared batch");
+        if (state.in_flight)
+            return Status::BatchBusy(
+                "Prepared batch has an outstanding submission");
+        state.in_flight = state.submitting = true;
+    }
+    Status status;
+#ifdef USE_TENT
+    if (use_tent_) {
+        auto rc =
+            impl_tent_->impl_->submitPreparedBatch(state.id, *state.tent_plan);
+        if (!rc.ok()) status = Status::Context(rc.ToString());
+    } else
+#endif
+        status = impl_->submitPreparedBatch(state.id, *state.plan);
+    // A failed submit can publish a prefix. Poll it to establish drainage.
+    std::lock_guard<std::mutex> guard(state.mutex);
+    state.failed = !status.ok();
+    state.submitting = false;
+    return status;
+}
+
+int TransferEngine::checkPreparedBatchStatus(const PreparedBatch& handle) {
+    if (!handle.state_) return -1;
+    auto& state = *handle.state_;
+    std::lock_guard<std::mutex> guard(state.mutex);
+    if (!state.belongsTo(*this)) return -1;
+    if (state.submitting) return 0;
+    if (!state.in_flight) return state.last_status;
+#ifdef USE_TENT
+    if (use_tent_)
+        state.last_status =
+            impl_tent_->impl_->pollPreparedBatch(state.id, state.failed);
+    else
+#endif
+        state.last_status =
+            impl_->pollPreparedBatch(state.id, *state.plan, state.failed);
+    if (state.last_status == -2) state.failed = true;
+    state.in_flight = state.last_status == 0 || state.last_status == -2;
+    return state.last_status;
+}
+
+Status TransferEngine::freePreparedBatch(const PreparedBatch& handle) {
+    if (!handle.state_)
+        return Status::InvalidArgument("Invalid prepared batch");
+    auto& state = *handle.state_;
+    std::lock_guard<std::mutex> guard(state.mutex);
+    if (!state.belongsTo(*this))
+        return Status::InvalidArgument("Invalid prepared batch");
+    if (state.in_flight)
+        return Status::BatchBusy(
+            "Poll prepared batch to completion before release");
+    return state.release();
+}
 
 int TransferEngine::getSegmentBuffers(SegmentHandle handle,
                                       std::vector<SegmentBufferInfo>& buffers) {

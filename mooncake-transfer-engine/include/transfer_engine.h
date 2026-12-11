@@ -210,6 +210,23 @@ class TransferEngine {
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest>& entries);
 
+    // Copies share the same submission and explicit release. Keep every
+    // referenced registration and segment valid until the handle is released.
+    class PreparedBatch {
+       private:
+        struct State;
+        std::shared_ptr<State> state_;
+        friend class TransferEngine;
+    };
+
+    Status prepareBatch(std::vector<TransferRequest> requests,
+                        PreparedBatch& handle);
+    Status submitPreparedBatch(const PreparedBatch& handle);
+    // 0 pending, 1 completed, -1 failed and drained (also invalid/never
+    // submitted), -2 undrained. Poll again after -2, keeping buffers pinned.
+    int checkPreparedBatchStatus(const PreparedBatch& handle);
+    Status freePreparedBatch(const PreparedBatch& handle);
+
     using SubBatchRequestBuilder =
         std::function<std::vector<TransferRequest>(size_t begin, size_t end)>;
 

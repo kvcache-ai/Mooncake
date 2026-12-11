@@ -148,6 +148,24 @@ class TransferEngineImpl {
         return multi_transports_->submitTransfer(batch_id, entries);
     }
 
+    Status prepareBatch(BatchID id, MultiTransport::PreparedTransfer& plan) {
+        return multi_transports_->prepareBatch(id, plan);
+    }
+    Status submitPreparedBatch(BatchID id,
+                               MultiTransport::PreparedTransfer& plan) {
+        return multi_transports_->submitPreparedBatch(id, plan);
+    }
+    int pollPreparedBatch(BatchID id, MultiTransport::PreparedTransfer& plan,
+                          bool failed) {
+        return multi_transports_->pollPreparedBatch(id, plan, failed);
+    }
+    // A dropped in-flight handle can leave task.request in use until the
+    // deferred cleanup worker reclaims the native batch.
+    Status freePreparedBatch(
+        BatchID id, std::shared_ptr<MultiTransport::PreparedTransfer> plan) {
+        return multi_transports_->freeBatchID(id, [plan = std::move(plan)] {});
+    }
+
     Status submitScatter(const std::vector<TransferRequest>& entries,
                          MultiTransport::ScatterSubmission& submission) {
         return multi_transports_->submitScatter(entries, submission);
