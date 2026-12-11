@@ -65,9 +65,8 @@ class DelayedReadPeer {
         worker_.join();
     }
 
-    uint16_t Port() const { return acceptor_.local_endpoint().port(); }
-    std::string Endpoint() const {
-        return "127.0.0.1:" + std::to_string(Port());
+    asio::ip::tcp::endpoint Endpoint() const {
+        return acceptor_.local_endpoint();
     }
     bool WaitForRequest() {
         return request_seen_.wait_for(3s) == std::future_status::ready;
@@ -172,16 +171,21 @@ TEST_P(DataManagerTransferTest, ReverseWriteOwnsTargetUntilTransferDrains) {
     const std::string key = "reverse-write";
     const std::string payload(4096, 'x');
     DelayedReadPeer peer(payload);
+    const auto endpoint = peer.Endpoint();
+    const auto host = endpoint.address().to_string();
+    const auto port = endpoint.port();
+    const auto segment_name = host + ":" + std::to_string(port);
     auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
-    desc->name = peer.Endpoint();
+    desc->name = segment_name;
     desc->protocol = "tcp";
-    desc->tcp_data_port = peer.Port();
+    desc->tcp_data_host = host;
+    desc->tcp_data_port = port;
     desc->tcp_proto_version = 1;
-    ASSERT_EQ(engine_->getMetadata()->addLocalSegment(42, peer.Endpoint(),
+    ASSERT_EQ(engine_->getMetadata()->addLocalSegment(42, segment_name,
                                                       std::move(desc)),
               0);
     const std::vector<RemoteBufferDesc> sources = {
-        {peer.Endpoint(), 0x1000, payload.size()}};
+        {segment_name, 0x1000, payload.size()}};
     auto completed = std::async(std::launch::async, [&] {
         return async_simple::coro::syncAwait(
             manager_->WriteRemoteDataAsync(key, sources, std::nullopt));
