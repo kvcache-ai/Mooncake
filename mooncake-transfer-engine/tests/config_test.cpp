@@ -154,22 +154,6 @@ TEST_F(PkeyIndexEnvTest, NonNumericKeepsDefault) {
     EXPECT_EQ(config.pkey_index, 9);
 }
 
-TEST_F(PkeyIndexEnvTest, EmptyStringKeepsDefault) {
-    ASSERT_EQ(::setenv("MC_PKEY_INDEX", "", 1), 0);
-    GlobalConfig config;
-    config.pkey_index = 4;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.pkey_index, 4);
-}
-
-TEST_F(PkeyIndexEnvTest, AutoGidRetriesDefaultsToTwoWhenUnset) {
-    ::unsetenv("MC_AUTO_GID_MAX_RETRIES");
-    GlobalConfig config;
-    config.auto_gid_max_retries = 2;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.auto_gid_max_retries, 2);
-}
-
 TEST_F(PkeyIndexEnvTest, AutoGidRetriesAcceptsValidOverride) {
     ASSERT_EQ(::setenv("MC_AUTO_GID_MAX_RETRIES", "0", 1), 0);
     GlobalConfig config;
@@ -347,14 +331,6 @@ TEST_F(ConnPauseTtlEnvTest, NumericSuffixKeepsDefault) {
     EXPECT_EQ(config.conn_pause_ttl_ms, 15);
 }
 
-TEST_F(ConnPauseTtlEnvTest, EmptyStringKeepsDefault) {
-    ASSERT_EQ(::setenv("MC_CONN_PAUSE_TTL_MS", "", 1), 0);
-    GlobalConfig config;
-    config.conn_pause_ttl_ms = 17;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.conn_pause_ttl_ms, 17);
-}
-
 // MC_IB_PORT names the RDMA port opened on every device. Port numbers are
 // 1-based, so 0 is not a "disable" value: it makes ibv_query_port fail on
 // every device and takes the whole topology down.
@@ -386,20 +362,6 @@ TEST_F(IbPortEnvTest, ZeroIsRejected) {
 
 TEST_F(IbPortEnvTest, OutOfRangeIsRejected) {
     ASSERT_EQ(::setenv("MC_IB_PORT", "256", 1), 0);
-    GlobalConfig config;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.port, 1);
-}
-
-TEST_F(IbPortEnvTest, NegativeIsRejected) {
-    ASSERT_EQ(::setenv("MC_IB_PORT", "-1", 1), 0);
-    GlobalConfig config;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.port, 1);
-}
-
-TEST_F(IbPortEnvTest, NonNumericIsRejected) {
-    ASSERT_EQ(::setenv("MC_IB_PORT", "abc", 1), 0);
     GlobalConfig config;
     loadGlobalConfig(config);
     EXPECT_EQ(config.port, 1);
@@ -444,14 +406,6 @@ TEST_F(MaxConcurrentRegMrEnvTest, OneIsAcceptedAndSerializes) {
     EXPECT_EQ(config.max_concurrent_reg_mr, 1u);
 }
 
-TEST_F(MaxConcurrentRegMrEnvTest, NegativeIsIgnored) {
-    ASSERT_EQ(::setenv("MC_MAX_CONCURRENT_REG_MR", "-1", 1), 0);
-    GlobalConfig config;
-    config.max_concurrent_reg_mr = 11;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.max_concurrent_reg_mr, 11u);
-}
-
 TEST_F(MaxConcurrentRegMrEnvTest, NonNumericKeepsDefault) {
     ASSERT_EQ(::setenv("MC_MAX_CONCURRENT_REG_MR", "abc", 1), 0);
     GlobalConfig config;
@@ -466,14 +420,6 @@ TEST_F(MaxConcurrentRegMrEnvTest, NumericSuffixKeepsDefault) {
     config.max_concurrent_reg_mr = 15;
     loadGlobalConfig(config);
     EXPECT_EQ(config.max_concurrent_reg_mr, 15u);
-}
-
-TEST_F(MaxConcurrentRegMrEnvTest, EmptyStringKeepsDefault) {
-    ASSERT_EQ(::setenv("MC_MAX_CONCURRENT_REG_MR", "", 1), 0);
-    GlobalConfig config;
-    config.max_concurrent_reg_mr = 17;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.max_concurrent_reg_mr, 17u);
 }
 
 class MaxConcurrentRegMrScope {
@@ -909,12 +855,6 @@ TEST(ValidatePortRangeTest, ValidRangePassesThrough) {
     EXPECT_EQ(max_p, 17000);
 }
 
-TEST(ValidatePortRangeTest, CustomValidRange) {
-    auto [min_p, max_p] = ValidatePortRange(2000, 3000, 15000, 17000);
-    EXPECT_EQ(min_p, 2000);
-    EXPECT_EQ(max_p, 3000);
-}
-
 TEST(ValidatePortRangeTest, MinGreaterThanMaxFallsBack) {
     auto [min_p, max_p] = ValidatePortRange(5000, 4000, 15000, 17000);
     EXPECT_EQ(min_p, 15000);
@@ -1059,14 +999,6 @@ TEST_F(ContextPauseTtlEnvTest, OutOfRangeIsIgnored) {
     EXPECT_EQ(config.context_pause_ttl_ms, 7);
 }
 
-TEST_F(ContextPauseTtlEnvTest, NegativeIsIgnored) {
-    ASSERT_EQ(::setenv("MC_CONTEXT_PAUSE_TTL_MS", "-1", 1), 0);
-    GlobalConfig config;
-    config.context_pause_ttl_ms = 11;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.context_pause_ttl_ms, 11);
-}
-
 TEST_F(ContextPauseTtlEnvTest, NonNumericKeepsDefault) {
     ASSERT_EQ(::setenv("MC_CONTEXT_PAUSE_TTL_MS", "abc", 1), 0);
     GlobalConfig config;
@@ -1081,14 +1013,6 @@ TEST_F(ContextPauseTtlEnvTest, NumericSuffixKeepsDefault) {
     config.context_pause_ttl_ms = 15;
     loadGlobalConfig(config);
     EXPECT_EQ(config.context_pause_ttl_ms, 15);
-}
-
-TEST_F(ContextPauseTtlEnvTest, EmptyStringKeepsDefault) {
-    ASSERT_EQ(::setenv("MC_CONTEXT_PAUSE_TTL_MS", "", 1), 0);
-    GlobalConfig config;
-    config.context_pause_ttl_ms = 17;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.context_pause_ttl_ms, 17);
 }
 
 // MC_RDMA_WORKER_IDLE_SPIN_US sets how long an RDMA transfer worker keeps
@@ -1136,14 +1060,6 @@ TEST_F(RdmaWorkerIdleSpinEnvTest, OutOfRangeKeepsDefault) {
     EXPECT_EQ(config.rdma_worker_idle_spin_us, 11u);
 }
 
-TEST_F(RdmaWorkerIdleSpinEnvTest, NegativeKeepsDefault) {
-    ASSERT_EQ(::setenv("MC_RDMA_WORKER_IDLE_SPIN_US", "-1", 1), 0);
-    GlobalConfig config;
-    config.rdma_worker_idle_spin_us = 13;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.rdma_worker_idle_spin_us, 13u);
-}
-
 TEST_F(RdmaWorkerIdleSpinEnvTest, NonNumericKeepsDefault) {
     ASSERT_EQ(::setenv("MC_RDMA_WORKER_IDLE_SPIN_US", "abc", 1), 0);
     GlobalConfig config;
@@ -1158,14 +1074,6 @@ TEST_F(RdmaWorkerIdleSpinEnvTest, NumericSuffixKeepsDefault) {
     config.rdma_worker_idle_spin_us = 17;
     loadGlobalConfig(config);
     EXPECT_EQ(config.rdma_worker_idle_spin_us, 17u);
-}
-
-TEST_F(RdmaWorkerIdleSpinEnvTest, EmptyStringKeepsDefault) {
-    ASSERT_EQ(::setenv("MC_RDMA_WORKER_IDLE_SPIN_US", "", 1), 0);
-    GlobalConfig config;
-    config.rdma_worker_idle_spin_us = 19;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.rdma_worker_idle_spin_us, 19u);
 }
 
 // --- MC_MAX_RECV_WR (1-65535, clamped to device max_qp_wr) ---

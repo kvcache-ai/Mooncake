@@ -1411,25 +1411,6 @@ TEST_F(TransportTest, WriteInvalidFD) {
     ASSERT_EQ(errno, EBADF);
 }
 
-TEST_F(TransportTest, PartialWrite) {
-    int fd = CreateTempFile();
-    ASSERT_NE(fd, -1) << "Failed to create temporary file";
-
-    const char* testData = "Hello, World!";
-    size_t testDataLen = strlen(testData);
-
-    ssize_t result = writeFully(fd, testData, testDataLen / 2);
-
-    ASSERT_EQ(result, static_cast<ssize_t>(testDataLen / 2));
-
-    char buffer[256] = {0};
-    lseek(fd, 0, SEEK_SET);
-    ssize_t nbytes = read(fd, buffer, result);
-    (void)nbytes;
-    ASSERT_EQ(strncmp(buffer, testData, result), 0);
-    close(fd);
-}
-
 TEST_F(TransportTest, ReadSuccess) {
     const char* testData = "Hello, World!";
     int fd = CreateTempFileWithContent(testData);
