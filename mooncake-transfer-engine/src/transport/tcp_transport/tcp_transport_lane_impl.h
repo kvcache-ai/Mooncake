@@ -416,6 +416,41 @@ uint64_t TcpTransport::requestGroupPumpLocked(PeerConnectionGroup& group) {
     return group.pump_epoch;
 }
 
+uint64_t TcpTransport::assignQueuedWorkLocked(PeerConnectionGroup& group,
+                                              ConnectionLane& lane,
+                                              size_t& promoted) {
+    if (group.queue.empty() || lane.state != LaneState::IDLE) return 0;
+    // is_open() only describes the local descriptor. A peer may have
+    // closed an otherwise idle pooled connection since its last ACK.
+    char pending_byte;
+    asio::error_code peek_ec = asio::error::not_connected;
+    size_t received = 0;
+    if (lane.socket && lane.socket->is_open()) {
+        received =
+            lane.socket->receive(asio::buffer(&pending_byte, 1),
+                                 asio::socket_base::message_peek, peek_ec);
+    }
+    if (received != 0 || (peek_ec != asio::error::would_block &&
+                          peek_ec != asio::error::try_again)) {
+        lane.socket.reset();
+        lane.state = LaneState::DISCONNECTED;
+        lane.last_connect_round = 0;
+        return 0;
+    }
+
+    lane.current.emplace(std::move(group.queue.front()));
+    const uint64_t length = lane.current->slice->length;
+    group.queue.pop_front();
+    removeQueuedBytesLocked(group, length);
+    removeAdmittedBytesLocked(group, length);
+    if (group.queue.empty()) clearQueuedBytesLocked(group);
+    promoted += promotePendingAdmissionsLocked(group);
+    lane.state = LaneState::BUSY;
+    ++lane.operation_epoch;
+    if (lane.operation_epoch == 0) ++lane.operation_epoch;
+    return lane.operation_epoch;
+}
+
 bool TcpTransport::requestGroupRetirementLocked(PeerConnectionGroup& group) {
     if (!group.retiring || group.retirement_scheduled ||
         group.state != GroupState::OPEN) {
@@ -805,36 +840,9 @@ void TcpTransport::runGroupPump(
 
         for (const auto& lane : group->lanes) {
             if (group->queue.empty()) break;
-            if (lane->state != LaneState::IDLE) continue;
-            // is_open() only describes the local descriptor. A peer may have
-            // closed an otherwise idle pooled connection since its last ACK.
-            char pending_byte;
-            asio::error_code peek_ec = asio::error::not_connected;
-            size_t received = 0;
-            if (lane->socket && lane->socket->is_open()) {
-                received = lane->socket->receive(
-                    asio::buffer(&pending_byte, 1),
-                    asio::socket_base::message_peek, peek_ec);
-            }
-            if (received != 0 || (peek_ec != asio::error::would_block &&
-                                  peek_ec != asio::error::try_again)) {
-                lane->socket.reset();
-                lane->state = LaneState::DISCONNECTED;
-                lane->last_connect_round = 0;
-                continue;
-            }
-
-            lane->current.emplace(std::move(group->queue.front()));
-            const uint64_t length = lane->current->slice->length;
-            group->queue.pop_front();
-            removeQueuedBytesLocked(*group, length);
-            removeAdmittedBytesLocked(*group, length);
-            if (group->queue.empty()) clearQueuedBytesLocked(*group);
-            promoted += promotePendingAdmissionsLocked(*group);
-            lane->state = LaneState::BUSY;
-            ++lane->operation_epoch;
-            if (lane->operation_epoch == 0) ++lane->operation_epoch;
-            sessions[session_count++] = {lane, lane->operation_epoch};
+            const uint64_t lane_epoch =
+                assignQueuedWorkLocked(*group, *lane, promoted);
+            if (lane_epoch != 0) sessions[session_count++] = {lane, lane_epoch};
         }
 
         // Once armed, the retry timer exclusively owns the transition out of
@@ -1330,6 +1338,7 @@ void TcpTransport::handleLaneTerminal(
     completeTerminalAction(std::move(*action));
 
     uint64_t pump_epoch = 0;
+    uint64_t next_epoch = 0;
     std::shared_ptr<asio::ip::tcp::socket> shutdown_socket;
 #ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
     size_t queue_depth = 0;
@@ -1345,6 +1354,14 @@ void TcpTransport::handleLaneTerminal(
         } else if (connection_clean && lane->socket &&
                    lane->socket->is_open()) {
             lane->state = LaneState::IDLE;
+            // Take the next queued item here, on this lane's executor, instead
+            // of through the group pump: with several I/O threads the pump
+            // costs two cross-thread hand-offs per item. Admission control
+            // keeps the pump path.
+            if (group->pending_admissions.empty()) {
+                size_t promoted = 0;
+                next_epoch = assignQueuedWorkLocked(*group, *lane, promoted);
+            }
         } else {
             lane->socket.reset();
             lane->state = LaneState::DISCONNECTED;
@@ -1362,7 +1379,16 @@ void TcpTransport::handleLaneTerminal(
                 beginConnectRoundLocked(*group);
             }
         }
-        pump_epoch = requestGroupPumpLocked(*group);
+        // The pump still runs whenever another lane may need it: an idle lane,
+        // or a disconnected one to reconnect.
+        const bool pump_needed =
+            next_epoch == 0 ||
+            std::any_of(group->lanes.begin(), group->lanes.end(),
+                        [](const auto& other) {
+                            return other->state == LaneState::IDLE ||
+                                   other->state == LaneState::DISCONNECTED;
+                        });
+        if (pump_needed) pump_epoch = requestGroupPumpLocked(*group);
 #ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
         queue_depth = group->queue.size();
         queued_bytes = group->queued_bytes;
@@ -1374,6 +1400,28 @@ void TcpTransport::handleLaneTerminal(
     invokeLaneObserverHook(kLaneTerminal, queue_depth, queued_bytes,
                            active_sockets, false);
 #endif
+    if (next_epoch != 0) {
+        // Posted, not run inline: the finishing session is still on the stack
+        // and must not see its socket reused.
+        std::string post_error;
+        try {
+            asio::post(lane->executor, [group, lane, next_epoch] {
+                startLaneSession(group, lane, next_epoch);
+            });
+        } catch (const std::exception& e) {
+            post_error = e.what();
+            if (post_error.empty()) post_error = "unknown exception";
+        } catch (...) {
+            post_error = "unknown exception";
+        }
+        if (!post_error.empty()) {
+            LOG(ERROR) << "Failed to schedule TCP lane session for "
+                       << group->key.host << ":" << group->key.port
+                       << ". Error: " << post_error;
+            handleLaneTerminal(group, lane, next_epoch,
+                               TransferStatusEnum::FAILED, false);
+        }
+    }
     if (pump_epoch != 0) postGroupPump(group, pump_epoch);
     scheduleGroupRetirement(group);
 }
