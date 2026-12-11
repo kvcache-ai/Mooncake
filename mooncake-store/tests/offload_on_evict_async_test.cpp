@@ -117,9 +117,7 @@ class OffloadOnEvictAsyncTest : public ::testing::Test {
             &service,
             MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
         ASSERT_TRUE(accessor.Exists());
-        SpinLocker locker(&accessor.Get().lock);
-        accessor.Get().lease_->SetDeadline(std::chrono::system_clock::now() -
-                                           age);
+        accessor.Get().SetLeaseDeadline(std::chrono::system_clock::now() - age);
     }
 
     // The reader's lease on `key` runs out now, as it would once the lease
@@ -129,9 +127,8 @@ class OffloadOnEvictAsyncTest : public ::testing::Test {
             &service,
             MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
         ASSERT_TRUE(accessor.Exists());
-        SpinLocker locker(&accessor.Get().lock);
-        accessor.Get().lease_->SetDeadline(std::chrono::system_clock::now() -
-                                           milliseconds(1));
+        accessor.Get().SetLeaseDeadline(std::chrono::system_clock::now() -
+                                        milliseconds(1));
     }
 
     // Puts `key` in `owner`'s memory as a writer would: its lease runs out at
@@ -173,9 +170,7 @@ class OffloadOnEvictAsyncTest : public ::testing::Test {
             &service,
             MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
         ASSERT_TRUE(accessor.Exists());
-        SpinLocker locker(&accessor.Get().lock);
-        accessor.Get().lease_->SetDeadline(std::chrono::system_clock::now() -
-                                           age);
+        accessor.Get().SetLeaseDeadline(std::chrono::system_clock::now() - age);
     }
 
     // The keys the eviction index has due `ahead` from now, sorted.

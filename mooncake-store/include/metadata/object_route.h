@@ -1093,8 +1093,7 @@ Generation ObjectRoute::PublishLocked(KeySlot& slot, Args&&... metadata_args) {
         // AddMember returns null only for an empty group_id.
         auto lease = groups_.AddMember(metadata.group_id, slot.key());
         assert(lease != nullptr);
-        SpinLocker locker(&metadata.lock);
-        metadata.lease_ = std::move(lease);
+        metadata.SetGroupLease(std::move(lease));
     }
     object_count_.fetch_add(1, std::memory_order_relaxed);
     return generation;
@@ -1146,8 +1145,7 @@ inline void ObjectRoute::RebuildGroupState() {
         if (it != max_deadline_by_group.end()) {
             lease->ExtendTo(it->second);
         }
-        SpinLocker locker(&object.metadata().lock);
-        object.metadata().lease_ = std::move(lease);
+        object.metadata().SetGroupLease(std::move(lease));
     }
 }
 

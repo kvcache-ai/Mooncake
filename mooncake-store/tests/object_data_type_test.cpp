@@ -359,8 +359,7 @@ TEST_P(KVCacheKindEvictionTest, ControlsOnlyApplyToKVCacheObjects) {
                 service, {TenantId::Default(), key});
             ASSERT_TRUE(hold);
             auto& metadata = hold->metadata();
-            SpinLocker locker(&metadata.lock);
-            metadata.lease_->SetDeadline(expired);
+            metadata.SetLeaseDeadline(expired);
             objects.emplace_back(key, data_type);
         }
     }
