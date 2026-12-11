@@ -374,6 +374,175 @@ TEST_F(LocalHotCacheTest, PrefixRemovalRejectsFillFromEarlierRemoteRead) {
     EXPECT_EQ(bytes, "new");
 }
 
+TEST_F(LocalHotCacheTest, RegexRemovalInvalidatesInFlightFillAndMatches) {
+    LocalHotCache cache(4096, 1024, false);
+    const auto slice = CreateSlice(32, 'A');
+
+    // Acquire a token before the key is published; cache has no matching entry.
+    const auto stale_token = cache.AcquirePutToken("session.1/pending");
+    EXPECT_EQ(cache.RemoveHotKeysByRegex("^session\\.1/"), 0u);
+    EXPECT_FALSE(cache.IsPutTokenValid("session.1/pending", stale_token));
+
+    HotMemBlock* pending_block = cache.GetFreeBlock();
+    ASSERT_NE(pending_block, nullptr);
+    std::memcpy(pending_block->addr, slice.ptr, slice.size);
+    pending_block->size = slice.size;
+    pending_block->key_ = "session.1/pending";
+    EXPECT_FALSE(cache.PutHotKey(pending_block, stale_token));
+    EXPECT_FALSE(cache.HasHotKey("session.1/pending"));
+
+    for (const auto& key :
+         {"session.1/a", "session.1/b", "session.10/a", "keep/a"}) {
+        ASSERT_TRUE(PutHotKeyHelper(cache, key, slice));
+    }
+    const auto pre_remove_token = cache.AcquirePutToken("session.1/in_flight");
+    EXPECT_EQ(cache.RemoveHotKeysByRegex("^session\\.1/"), 2u);
+    EXPECT_FALSE(cache.HasHotKey("session.1/a"));
+    EXPECT_FALSE(cache.HasHotKey("session.1/b"));
+    EXPECT_TRUE(cache.HasHotKey("session.10/a"));
+    EXPECT_TRUE(cache.HasHotKey("keep/a"));
+    EXPECT_FALSE(
+        cache.IsPutTokenValid("session.1/in_flight", pre_remove_token));
+
+    // An invalid regex must fail cleanly without invalidating fresh tokens.
+    const auto fresh_token = cache.AcquirePutToken("keep/a");
+    EXPECT_EQ(cache.RemoveHotKeysByRegex("[invalid"), 0u);
+    EXPECT_TRUE(cache.IsPutTokenValid("keep/a", fresh_token));
+}
+
+TEST_F(LocalHotCacheTest,
+       RegexRemovalPreservesUnmatchedEntryWhenPinnedBlockIsEvicted) {
+    LocalHotCache cache(2048, 1024, false);
+    const auto slice = CreateSlice(32, 'A');
+
+    ASSERT_TRUE(PutHotKeyHelper(cache, "match/a", slice));
+    ASSERT_TRUE(PutHotKeyHelper(cache, "keep/b", slice));
+
+    // Pin both entries so both carry accessed=true before regex removal.
+    HotMemBlock* match_blk = cache.GetHotKey("match/a");
+    HotMemBlock* keep_blk = cache.GetHotKey("keep/b");
+    ASSERT_NE(match_blk, nullptr);
+    ASSERT_NE(keep_blk, nullptr);
+
+    // Regression guard: ensure RemoveHotKeysByRegex keeps calling
+    // drainDeferredTouches() before evicting pinned matching blocks so a
+    // removed block does not retain a stale accessed flag and jump back to the
+    // LRU front ahead of unmatched entries.
+    EXPECT_EQ(cache.RemoveHotKeysByRegex("^match/"), 1u);
+    EXPECT_FALSE(cache.HasHotKey("match/a"));
+    EXPECT_TRUE(cache.HasHotKey("keep/b"));
+
+    // Trigger another drainDeferredTouches() while both blocks are still
+    // pinned, then release both blocks.
+    EXPECT_EQ(cache.GetFreeBlock(), nullptr);
+    cache.ReleaseHotKey("match/a");
+    cache.ReleaseHotKey("keep/b");
+
+    // The next allocation must reuse the freed removed block rather than
+    // evicting the valid unmatched entry.
+    ASSERT_TRUE(PutHotKeyHelper(cache, "new/c", slice));
+    EXPECT_TRUE(cache.HasHotKey("keep/b"));
+    EXPECT_TRUE(cache.HasHotKey("new/c"));
+}
+
+TEST_F(LocalHotCacheTest, ClientRegexRemovalInvalidatesCacheOnZeroCount) {
+    auto& ctx = SetupTestClientWithHotCache();
+    ASSERT_NE(ctx.client, nullptr);
+    ASSERT_NE(ctx.segment_ptr, nullptr);
+    const std::string target = "regex-delete/session.1/chunk";
+    const std::string keep = "regex-delete/session.10/chunk";
+    PutTestData(ctx.client.get(), target, "target");
+    PutTestData(ctx.client.get(), keep, std::string(32, 'B'));
+    auto cache = ctx.client->GetHotCache();
+    ASSERT_NE(cache, nullptr);
+    ASSERT_TRUE(PutHotKeyHelper(*cache, target, CreateSlice(32, 'A')));
+    ASSERT_TRUE(PutHotKeyHelper(*cache, keep, CreateSlice(32, 'B')));
+
+    const auto result =
+        ctx.client->RemoveByRegex("^regex-delete/session\\.1/", true);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, 1);
+    EXPECT_FALSE(cache->HasHotKey(target));
+    EXPECT_TRUE(cache->HasHotKey(keep));
+
+    // A peer deletes the remaining key. A zero-count regex cleanup must still
+    // invalidate this client's cached value before the peer reuses the key.
+    auto peer = CreateTestClient(getLocalIpAddress() + ":12346");
+    ASSERT_TRUE(peer.has_value());
+    ASSERT_TRUE((*peer)->Remove(keep, true).has_value());
+    const auto empty = ctx.client->RemoveByRegex("^regex-delete/", true);
+    ASSERT_TRUE(empty.has_value());
+    EXPECT_EQ(*empty, 0);
+    EXPECT_FALSE(cache->HasHotKey(keep));
+
+    const std::string replacement(32, 'C');
+    PutTestData(peer->get(), keep, replacement);
+    std::string readback(replacement.size(), ' ');
+    std::vector<Slice> slices{{readback.data(), readback.size()}};
+    ASSERT_TRUE(ctx.client->Get(keep, slices).has_value());
+    EXPECT_EQ(readback, replacement);
+}
+
+TEST_F(LocalHotCacheTest, RegexRemovalRejectsFillFromEarlierRemoteRead) {
+    auto& writer = SetupTestClientWithHotCache();
+    ASSERT_NE(writer.segment_ptr, nullptr);
+    auto reader = CreateTestClient(getLocalIpAddress() + ":12346");
+    ASSERT_TRUE(reader);
+    auto cache = (*reader)->GetHotCache();
+    ASSERT_TRUE(cache);
+
+    const std::string key = "pending-regex-fill/chunk";
+    PutTestData(writer.client.get(), key, "old");
+    const auto single = (*reader)->Query(key);
+    const auto batch = (*reader)->BatchQuery({key});
+    ASSERT_TRUE(single);
+    ASSERT_EQ(batch.size(), 1u);
+    ASSERT_TRUE(batch[0]);
+    ASSERT_TRUE(cache->IsPutTokenValid(key, single->hot_cache_token));
+    ASSERT_TRUE(cache->IsPutTokenValid(key, batch[0]->hot_cache_token));
+
+    std::string bytes(3, ' ');
+    std::vector<Slice> slices{{bytes.data(), bytes.size()}};
+    ASSERT_TRUE((*reader)->Get(key, *single, slices, 0));
+    ASSERT_EQ(bytes, "old");
+    ASSERT_FALSE(cache->HasHotKey(key));
+    const auto removed = (*reader)->RemoveByRegex("^pending-regex-fill/", true);
+    ASSERT_TRUE(removed);
+    ASSERT_EQ(*removed, 1);
+
+    // single/batch above cover end-to-end rejection of fills started before the
+    // pre-RPC BumpCacheEpoch(). This half specifically exercises the post-RPC
+    // zero-count epoch bump by synthesizing a token acquired during the RPC
+    // window (between the pre-RPC bump and RemoveHotKeysByRegex). Assumes
+    // nothing else advances process-global NextCacheEpoch() during this
+    // single-client step so the pre-RPC bump is +1.
+    const auto before_zero_token = cache->AcquirePutToken(key);
+    const auto zero_removed =
+        (*reader)->RemoveByRegex("^pending-regex-fill/", true);
+    ASSERT_TRUE(zero_removed);
+    ASSERT_EQ(*zero_removed, 0);
+    HotCachePutToken in_rpc_token = before_zero_token;
+    in_rpc_token.cache_epoch = before_zero_token.cache_epoch + 1;
+    EXPECT_FALSE(cache->IsPutTokenValid(key, in_rpc_token));
+
+    PutTestData(writer.client.get(), key, "new");
+
+    {
+        LocalHotCacheHandler handler(cache, 1);
+        ASSERT_TRUE(
+            handler.SubmitPutTask(key, slices[0], single->hot_cache_token));
+        ASSERT_TRUE(
+            handler.SubmitPutTask(key, slices[0], batch[0]->hot_cache_token));
+    }
+    {
+        LocalHotCacheHandler handler(cache, 1);
+        ASSERT_TRUE(handler.SubmitPutTask(key, slices[0], in_rpc_token));
+    }
+    EXPECT_FALSE(cache->HasHotKey(key));
+    ASSERT_TRUE((*reader)->Get(key, slices));
+    EXPECT_EQ(bytes, "new");
+}
+
 // Test LocalHotCache construction
 TEST_F(LocalHotCacheTest, Construction) {
     const size_t cache_size =
