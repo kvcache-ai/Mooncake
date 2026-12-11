@@ -315,15 +315,24 @@ std::string IOUringTransport::getIOUringFilePath(SegmentID target_id) {
 
 IOUringFileContext* IOUringTransport::findFileContext(SegmentID target_id) {
     auto& tl_file_context_map = tl_file_context_map_.get();
-    if (tl_file_context_map.count(target_id))
-        return tl_file_context_map[target_id].get();
+    auto tl_it = tl_file_context_map.find(target_id);
+    if (tl_it != tl_file_context_map.end()) {
+        if (tl_it->second && tl_it->second->ready()) return tl_it->second.get();
+        tl_file_context_map.erase(tl_it);
+    }
 
     RWSpinlock::WriteGuard guard(file_context_lock_);
+    auto it = file_context_map_.find(target_id);
+    if (it != file_context_map_.end() &&
+        (!it->second || !it->second->ready())) {
+        file_context_map_.erase(it);
+    }
     if (!file_context_map_.count(target_id)) {
         std::string path = getIOUringFilePath(target_id);
         if (path.empty()) return nullptr;
-        file_context_map_[target_id] =
-            std::make_shared<IOUringFileContext>(path);
+        auto context = std::make_shared<IOUringFileContext>(path);
+        if (!context->ready()) return nullptr;
+        file_context_map_[target_id] = std::move(context);
     }
 
     tl_file_context_map = file_context_map_;
