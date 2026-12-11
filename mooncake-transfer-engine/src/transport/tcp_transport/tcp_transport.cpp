@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "common.h"
+#include "config.h"
 #include "transfer_engine.h"
 #include "transfer_metadata.h"
 #include "transfer_metadata_plugin.h"
@@ -407,11 +408,30 @@ int TcpTransport::install(std::string& local_server_name,
                           std::shared_ptr<Topology> topo) {
     metadata_ = meta;
     local_server_name_ = local_server_name;
-    int sockfd = -1;
-    int tcp_port = findAvailableTcpPort(sockfd);
-    if (tcp_port == 0) {
+    io_pool_ = std::make_unique<TcpIoPool>(num_io_threads_);
+    // The listener finds its port by binding candidates from the configured
+    // range. Probing a port with another socket first would leave it free
+    // between the probe and the bind.
+    constexpr int kMaxListenAttempts = 500;
+    const int min_port = globalConfig().rpc_min_port;
+    const int max_port = globalConfig().rpc_max_port;
+    int tcp_port = 0;
+    std::error_code listen_error;
+    for (int attempt = 0; attempt < kMaxListenAttempts && !context_;
+         ++attempt) {
+        tcp_port = min_port + SimpleRandom::Get().next(max_port - min_port + 1);
+        auto context = std::make_unique<TcpContext>(
+            *io_pool_, tcp_port, [meta](uint64_t addr, uint64_t size) {
+                return validateTcpAddress(meta, addr, size);
+            });
+        listen_error = context->listenError();
+        if (!listen_error) context_ = context.release();
+    }
+    if (!context_) {
         LOG(ERROR) << "TcpTransport: unable to find available tcp port for "
-                      "data transmission";
+                      "data transmission in ["
+                   << min_port << ", " << max_port
+                   << "]: " << listen_error.message();
         return -1;
     }
 
@@ -434,15 +454,7 @@ int TcpTransport::install(std::string& local_server_name,
         return -1;
     }
 
-    close(sockfd);  // the above function has opened a socket
     LOG(INFO) << "TcpTransport: listen on port " << tcp_port;
-    auto metadata = metadata_;
-    io_pool_ = std::make_unique<TcpIoPool>(num_io_threads_);
-    context_ = new TcpContext(
-        *io_pool_, tcp_port,
-        [metadata = std::move(metadata)](uint64_t addr, uint64_t size) {
-            return validateTcpAddress(metadata, addr, size);
-        });
     lane_runtime_ = std::make_shared<ConnectionLaneRuntime>(*io_pool_);
     lane_state_->runtime = lane_runtime_;
     running_ = true;

@@ -5,6 +5,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -2837,6 +2838,330 @@ TEST_F(StorageBackendTest, BucketEvictionDoesNotReportSkippedDuplicateKeys) {
 }
 
 //-----------------------------------------------------------------------------
+
+// ScanMeta is what a store re-registers with the master at startup and after
+// a master restart or failover, and the master then sends readers here for
+// those keys. A key skipped as a duplicate is still listed by the newer bucket
+// it was written into; once its own (older) bucket is evicted, re-reporting it
+// from the newer bucket advertises a key BatchLoad rejects with INVALID_KEY,
+// which fails the reader's whole batch.
+TEST_F(StorageBackendTest, ScanMetaReportsOnlyKeysTheBucketOwns) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 10;
+    bucket_config.bucket_size_limit = 8 * 1024;
+    bucket_config.max_total_size = 30 * 1024;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init());
+    auto complete = [](const std::vector<std::string>&,
+                       std::vector<StorageObjectMetadata>&) {
+        return ErrorCode::OK;
+    };
+
+    // keyA goes to the older bucket. Offloading it again with keyB skips it
+    // as a duplicate, but the newer bucket's key list still carries it.
+    const std::string keyA = "keyA";
+    const std::string keyB = "keyB";
+    std::string valueA(6 * 1024, 'A');
+    std::string valueB(6 * 1024, 'B');
+    std::unordered_map<std::string, std::vector<Slice>> batch1{
+        {keyA, {Slice{valueA.data(), valueA.size()}}}};
+    auto older = storage_backend.BatchOffload(batch1, complete);
+    ASSERT_TRUE(older.has_value());
+    std::unordered_map<std::string, std::vector<Slice>> batch2{
+        {keyA, {Slice{valueA.data(), valueA.size()}}},
+        {keyB, {Slice{valueB.data(), valueB.size()}}}};
+    auto newer = storage_backend.BatchOffload(batch2, complete);
+    ASSERT_TRUE(newer.has_value());
+    ASSERT_NE(older.value(), newer.value());
+
+    // What the store would re-register, as key -> bucket.
+    auto rescan = [&storage_backend] {
+        std::vector<std::pair<std::string, int64_t>> reported;
+        storage_backend.ResetScanIterator();
+        auto result = storage_backend.ScanMeta(
+            [&reported](const std::vector<std::string>& keys,
+                        std::vector<StorageObjectMetadata>& metadatas) {
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    reported.emplace_back(keys[i], metadatas[i].bucket_id);
+                }
+                return ErrorCode::OK;
+            });
+        EXPECT_TRUE(result.has_value());
+        std::sort(reported.begin(), reported.end());
+        return reported;
+    };
+    using Reported = std::vector<std::pair<std::string, int64_t>>;
+    // Each key once, from the bucket that owns it.
+    EXPECT_EQ(rescan(),
+              (Reported{{keyA, older.value()}, {keyB, newer.value()}}));
+
+    // A call always takes its first bucket unless that bucket owns more keys
+    // than the limit: the newer bucket lists two keys but owns one, so a
+    // one-key limit scans it on its own rather than failing.
+    {
+        Reported scanned;
+        int64_t next_bucket = 0;
+        do {
+            std::vector<std::string> keys;
+            std::vector<StorageObjectMetadata> metadatas;
+            std::vector<int64_t> buckets;
+            auto next = storage_backend.BucketScan(next_bucket, keys, metadatas,
+                                                   buckets, /*limit=*/1);
+            if (!next) {
+                ADD_FAILURE() << "BucketScan with limit 1: " << next.error();
+                break;
+            }
+            EXPECT_LE(keys.size(), 1u);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                scanned.emplace_back(keys[i], metadatas[i].bucket_id);
+            }
+            next_bucket = next.value();
+        } while (next_bucket != 0);
+        EXPECT_EQ(scanned,
+                  (Reported{{keyA, older.value()}, {keyB, newer.value()}}));
+    }
+
+    // FIFO eviction takes the older bucket, and with it keyA.
+    std::vector<std::string> evicted;
+    auto evict_result = storage_backend.EvictAboveDiskWatermark(
+        /*high_watermark_ratio=*/0.30, /*low_watermark_ratio=*/0.30,
+        [&evicted](const std::vector<std::string>& keys) {
+            evicted.insert(evicted.end(), keys.begin(), keys.end());
+            return tl::expected<void, ErrorCode>{};
+        });
+    ASSERT_TRUE(evict_result.has_value());
+    ASSERT_EQ(evicted, std::vector<std::string>{keyA});
+    auto existA = storage_backend.IsExist(keyA);
+    ASSERT_TRUE(existA.has_value());
+    ASSERT_FALSE(existA.value());
+
+    auto reported = rescan();
+    EXPECT_EQ(reported, (Reported{{keyB, newer.value()}}))
+        << "keyA is still listed by the newer bucket but is no longer stored";
+
+    // A reader routed here for every reported key gets all of them.
+    std::vector<std::string> buffers(reported.size(),
+                                     std::string(6 * 1024, '\0'));
+    std::unordered_map<std::string, Slice> load;
+    for (size_t i = 0; i < reported.size(); ++i) {
+        load.emplace(reported[i].first,
+                     Slice{buffers[i].data(), buffers[i].size()});
+    }
+    auto load_result = storage_backend.BatchLoad(load);
+    EXPECT_TRUE(load_result.has_value()) << load_result.error();
+}
+
+// After a restart the index is rebuilt from the .meta files, where a key
+// skipped as a duplicate is listed by two buckets. The index maps it to one
+// of them, and the startup scan reports it once, from that bucket.
+TEST_F(StorageBackendTest, ScanMetaAfterRestartReportsEachKeyOnce) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 10;
+    bucket_config.bucket_size_limit = 8 * 1024;
+    auto complete = [](const std::vector<std::string>&,
+                       std::vector<StorageObjectMetadata>&) {
+        return ErrorCode::OK;
+    };
+    const std::string keyA = "keyA";
+    const std::string keyB = "keyB";
+    std::string valueA(6 * 1024, 'A');
+    std::string valueB(6 * 1024, 'B');
+    {
+        BucketStorageBackend storage_backend(config, bucket_config);
+        ASSERT_TRUE(storage_backend.Init());
+        std::unordered_map<std::string, std::vector<Slice>> batch1{
+            {keyA, {Slice{valueA.data(), valueA.size()}}}};
+        ASSERT_TRUE(storage_backend.BatchOffload(batch1, complete));
+        std::unordered_map<std::string, std::vector<Slice>> batch2{
+            {keyA, {Slice{valueA.data(), valueA.size()}}},
+            {keyB, {Slice{valueB.data(), valueB.size()}}}};
+        ASSERT_TRUE(storage_backend.BatchOffload(batch2, complete));
+    }
+
+    // Restart: a new backend on the same directory.
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init());
+    std::vector<std::pair<std::string, int64_t>> reported;
+    auto result = storage_backend.ScanMeta(
+        [&reported](const std::vector<std::string>& keys,
+                    std::vector<StorageObjectMetadata>& metadatas) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+                reported.emplace_back(keys[i], metadatas[i].bucket_id);
+            }
+            return ErrorCode::OK;
+        });
+    ASSERT_TRUE(result.has_value());
+    std::sort(reported.begin(), reported.end());
+    ASSERT_EQ(reported.size(), 2u) << "each key must be reported exactly once";
+    EXPECT_EQ(reported[0].first, keyA);
+    EXPECT_EQ(reported[1].first, keyB);
+
+    // Each key is reported from the bucket its index entry points at, and a
+    // reader routed here for both gets their values.
+    std::unordered_map<std::string, StorageObjectMetadata> indexed;
+    ASSERT_TRUE(storage_backend.BatchQuery({keyA, keyB}, indexed));
+    EXPECT_EQ(reported[0].second, indexed.at(keyA).bucket_id);
+    EXPECT_EQ(reported[1].second, indexed.at(keyB).bucket_id);
+    std::string loadedA(valueA.size(), '\0');
+    std::string loadedB(valueB.size(), '\0');
+    std::unordered_map<std::string, Slice> load{
+        {keyA, Slice{loadedA.data(), loadedA.size()}},
+        {keyB, Slice{loadedB.data(), loadedB.size()}}};
+    auto load_result = storage_backend.BatchLoad(load);
+    ASSERT_TRUE(load_result.has_value()) << load_result.error();
+    EXPECT_EQ(loadedA, valueA);
+    EXPECT_EQ(loadedB, valueB);
+}
+
+// After a restart a key listed by two buckets is indexed at the newer one, so
+// an older bucket whose keys were all offloaded again owns none of them. One
+// BucketScan call must not walk (and pin) every such bucket: its limit bounds
+// the keys the visited buckets list, not only the keys they report.
+TEST_F(StorageBackendTest, BucketScanLimitCountsKeysVisitedBucketsList) {
+    constexpr int64_t kLimit = 4;
+    constexpr int kOlder = 6;
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.scanmeta_iterator_keys_limit = kLimit;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 10;
+    bucket_config.bucket_size_limit = 64 * 1024;
+    auto complete = [](const std::vector<std::string>&,
+                       std::vector<StorageObjectMetadata>&) {
+        return ErrorCode::OK;
+    };
+    auto dup_key = [](int i) { return "dup_" + std::to_string(i); };
+    auto own_key = [](int i) { return "own_" + std::to_string(i); };
+    std::string value(1024, 'v');
+
+    // older[i] lists dup_<2i> and dup_<2i+1>. newer[i] lists both again,
+    // skipped as duplicates, and its own key own_<i>.
+    std::vector<int64_t> older;
+    std::vector<int64_t> newer;
+    {
+        BucketStorageBackend storage_backend(config, bucket_config);
+        ASSERT_TRUE(storage_backend.Init());
+        auto offload = [&](const std::vector<std::string>& keys) {
+            std::unordered_map<std::string, std::vector<Slice>> batch;
+            for (const auto& key : keys) {
+                batch.emplace(
+                    key, std::vector<Slice>{Slice{value.data(), value.size()}});
+            }
+            auto result = storage_backend.BatchOffload(batch, complete);
+            EXPECT_TRUE(result.has_value());
+            return result.value_or(0);
+        };
+        for (int i = 0; i < kOlder; ++i) {
+            older.push_back(offload({dup_key(2 * i), dup_key(2 * i + 1)}));
+        }
+        for (int i = 0; i < kOlder; ++i) {
+            newer.push_back(
+                offload({dup_key(2 * i), dup_key(2 * i + 1), own_key(i)}));
+        }
+    }
+
+    // Restart: every dup_ key is now indexed at the newer bucket listing it,
+    // so none of the older buckets owns a key.
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init());
+    using Reported = std::vector<std::pair<std::string, int64_t>>;
+    Reported expected;
+    for (int i = 0; i < kOlder; ++i) {
+        expected.emplace_back(dup_key(2 * i), newer.at(i));
+        expected.emplace_back(dup_key(2 * i + 1), newer.at(i));
+        expected.emplace_back(own_key(i), newer.at(i));
+    }
+    std::sort(expected.begin(), expected.end());
+    {
+        std::vector<std::string> keys;
+        for (const auto& entry : expected) keys.push_back(entry.first);
+        std::unordered_map<std::string, StorageObjectMetadata> indexed;
+        ASSERT_TRUE(storage_backend.BatchQuery(keys, indexed));
+        for (const auto& [key, bucket_id] : expected) {
+            ASSERT_EQ(indexed.at(key).bucket_id, bucket_id) << key;
+        }
+    }
+
+    // The first call visits older[0] and older[1] (two listed keys each) and
+    // stops before older[2]. Neither owns a key, so the call returns no key
+    // and pins nothing.
+    {
+        std::vector<std::string> keys;
+        std::vector<StorageObjectMetadata> metadatas;
+        std::vector<int64_t> buckets;
+        std::vector<BucketScanPin> pins;
+        int64_t skipped = 0;
+        auto next = storage_backend.BucketScan(0, keys, metadatas, buckets,
+                                               kLimit, &pins, &skipped);
+        ASSERT_TRUE(next.has_value()) << next.error();
+        EXPECT_EQ(next.value(), older.at(2));
+        EXPECT_TRUE(keys.empty());
+        EXPECT_TRUE(buckets.empty());
+        EXPECT_TRUE(pins.empty());
+        EXPECT_EQ(skipped, 4);
+    }
+
+    // Every call lists at most kLimit keys (returned plus skipped), pins only
+    // the buckets it returns keys from, and the calls together report every
+    // key once, from the bucket that owns it.
+    {
+        Reported scanned;
+        int64_t total_skipped = 0;
+        int64_t next_bucket = 0;
+        int calls = 0;
+        do {
+            ASSERT_LT(++calls, 100) << "BucketScan does not advance";
+            std::vector<std::string> keys;
+            std::vector<StorageObjectMetadata> metadatas;
+            std::vector<int64_t> buckets;
+            std::vector<BucketScanPin> pins;
+            int64_t skipped = 0;
+            auto next = storage_backend.BucketScan(
+                next_bucket, keys, metadatas, buckets, kLimit, &pins, &skipped);
+            ASSERT_TRUE(next.has_value()) << next.error();
+            EXPECT_LE(static_cast<int64_t>(keys.size()) + skipped, kLimit);
+            EXPECT_EQ(pins.size(), buckets.size());
+            for (int64_t bucket_id : buckets) {
+                EXPECT_NE(std::find(newer.begin(), newer.end(), bucket_id),
+                          newer.end())
+                    << "bucket " << bucket_id << " owns no key";
+            }
+            for (size_t i = 0; i < keys.size(); ++i) {
+                scanned.emplace_back(keys[i], metadatas[i].bucket_id);
+            }
+            total_skipped += skipped;
+            next_bucket = next.value();
+        } while (next_bucket != 0);
+        std::sort(scanned.begin(), scanned.end());
+        EXPECT_EQ(scanned, expected);
+        // Both keys of every older bucket; a newer bucket owns all it lists.
+        EXPECT_EQ(total_skipped, 2 * kOlder);
+    }
+
+    // The startup scan, batched by scanmeta_iterator_keys_limit, reports the
+    // same keys, including through batches that carry none.
+    Reported reported;
+    storage_backend.ResetScanIterator();
+    auto result = storage_backend.ScanMeta(
+        [&](const std::vector<std::string>& keys,
+            std::vector<StorageObjectMetadata>& metadatas) {
+            EXPECT_LE(static_cast<int64_t>(keys.size()), kLimit);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                reported.emplace_back(keys[i], metadatas[i].bucket_id);
+            }
+            return ErrorCode::OK;
+        });
+    ASSERT_TRUE(result.has_value()) << result.error();
+    std::sort(reported.begin(), reported.end());
+    EXPECT_EQ(reported, expected);
+}
+
+//-----------------------------------------------------------------------------
 // BucketReadGuard RAII Behavior Tests (Phase 1 - D2)
 //-----------------------------------------------------------------------------
 
@@ -4560,6 +4885,281 @@ TEST_F(StorageBackendTest,
     oldest_exists = storage_backend.IsExist("rollback_bucket_key_0");
     ASSERT_TRUE(oldest_exists.has_value());
     EXPECT_FALSE(oldest_exists.value());
+}
+
+// A reader the master directed to this store before it answered an eviction
+// must be served. PrepareEviction takes the victims' keys out of the index
+// before the eviction handler tells the master; until the master answers,
+// those keys must still load instead of failing with INVALID_KEY, including
+// keys whose eviction then fails and is rolled back. These tests read from
+// inside the handler, which is where such a reader arrives.
+namespace {
+
+constexpr size_t kEvictReadValueSize = 6 * 1024;
+constexpr std::string_view kEvictReadKeyPrefix = "evict_read_key_";
+
+// Key -> whether loading it returned its value.
+using EvictReads = std::map<std::string, bool>;
+
+std::string EvictReadKey(int i) {
+    return std::string(kEvictReadKeyPrefix) + std::to_string(i);
+}
+
+std::string EvictReadValue(int i) {
+    return std::string(kEvictReadValueSize, static_cast<char>('a' + i));
+}
+
+// Room for three single-key buckets: writing a fourth evicts the oldest.
+BucketBackendConfig EvictReadBucketConfig() {
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 10;
+    bucket_config.bucket_size_limit = 8 * 1024;
+    bucket_config.max_total_size = 20 * 1024;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    return bucket_config;
+}
+
+// Offloads keys `ids` as one bucket.
+tl::expected<int64_t, ErrorCode> OffloadEvictReadKeys(
+    BucketStorageBackend& backend, const std::vector<int>& ids,
+    StorageBackendInterface::EvictionHandler eviction_handler) {
+    std::vector<std::string> values;
+    values.reserve(ids.size());
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+    for (int i : ids) {
+        std::string& value = values.emplace_back(EvictReadValue(i));
+        batch.emplace(EvictReadKey(i),
+                      std::vector<Slice>{Slice{value.data(), value.size()}});
+    }
+    return backend.BatchOffload(
+        batch,
+        [](const std::vector<std::string>&,
+           std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; },
+        std::move(eviction_handler));
+}
+
+tl::expected<int64_t, ErrorCode> OffloadEvictReadKey(
+    BucketStorageBackend& backend, int i,
+    StorageBackendInterface::EvictionHandler eviction_handler) {
+    return OffloadEvictReadKeys(backend, {i}, std::move(eviction_handler));
+}
+
+// BatchLoad of key i: its bytes, or the error.
+tl::expected<std::string, ErrorCode> LoadEvictReadKey(
+    BucketStorageBackend& backend, int i) {
+    std::string buffer(kEvictReadValueSize, '\0');
+    std::unordered_map<std::string, Slice> load;
+    load.emplace(EvictReadKey(i), Slice{buffer.data(), buffer.size()});
+    auto loaded = backend.BatchLoad(load);
+    if (!loaded) return tl::make_unexpected(loaded.error());
+    return buffer;
+}
+
+bool ReadsBack(BucketStorageBackend& backend, int i) {
+    auto loaded = LoadEvictReadKey(backend, i);
+    return loaded.has_value() && loaded.value() == EvictReadValue(i);
+}
+
+// What BatchLoad of key i fails with; OK when it loads.
+ErrorCode LoadError(BucketStorageBackend& backend, int i) {
+    auto loaded = LoadEvictReadKey(backend, i);
+    return loaded.has_value() ? ErrorCode::OK : loaded.error();
+}
+
+// Loads every key it is asked to evict, recording the outcome in `reads`,
+// then answers `answer`.
+StorageBackendInterface::EvictionHandler ReadingEvictionHandler(
+    BucketStorageBackend& backend, EvictReads* reads,
+    ErrorCode answer = ErrorCode::OK) {
+    return [&backend, reads, answer](const std::vector<std::string>& keys)
+               -> tl::expected<void, ErrorCode> {
+        for (const auto& key : keys) {
+            const int i = std::stoi(key.substr(kEvictReadKeyPrefix.size()));
+            (*reads)[key] = ReadsBack(backend, i);
+        }
+        if (answer != ErrorCode::OK) return tl::make_unexpected(answer);
+        return {};
+    };
+}
+
+}  // namespace
+
+TEST_F(StorageBackendTest, BucketEvictionServesReadsUntilMasterAnswers) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value()) << i;
+    }
+
+    EvictReads reads;
+    ASSERT_TRUE(
+        OffloadEvictReadKey(backend, 3, ReadingEvictionHandler(backend, &reads))
+            .has_value());
+    // Served while the master was being told...
+    EXPECT_EQ(reads, (EvictReads{{EvictReadKey(0), true}}));
+    // ...and gone once it answered.
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    EXPECT_FALSE(backend.IsExist(EvictReadKey(0)).value_or(true));
+    for (int i = 1; i < 4; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i)) << i;
+    }
+}
+
+TEST_F(StorageBackendTest, BucketEvictionServesReadsWhenNotificationFails) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    std::vector<int64_t> bucket_ids;
+    for (int i = 0; i < 3; ++i) {
+        auto bucket_id = OffloadEvictReadKey(backend, i, nullptr);
+        ASSERT_TRUE(bucket_id.has_value()) << i;
+        bucket_ids.push_back(bucket_id.value());
+    }
+
+    // The master cannot be told: the write is refused and the eviction rolled
+    // back.
+    EvictReads reads;
+    auto refused = OffloadEvictReadKey(
+        backend, 3,
+        ReadingEvictionHandler(backend, &reads, ErrorCode::RPC_FAIL));
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(reads, (EvictReads{{EvictReadKey(0), true}}));
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i)) << i;
+    }
+    EXPECT_EQ(LoadError(backend, 3), ErrorCode::INVALID_KEY);
+
+    // The rollback left nothing behind on the read path: once key 0 leaves
+    // the index another way, it is not found.
+    ASSERT_TRUE(backend.DeleteBucket(bucket_ids[0]).has_value());
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+}
+
+TEST_F(StorageBackendTest,
+       BucketWatermarkEvictionServesReadsUntilMasterAnswers) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value()) << i;
+    }
+    // Draining from above 50% to 40% of the quota takes the two oldest
+    // buckets.
+    const EvictReads served{{EvictReadKey(0), true}, {EvictReadKey(1), true}};
+
+    // Notification fails: served, then rolled back and still readable.
+    EvictReads reads;
+    auto failed = backend.EvictAboveDiskWatermark(
+        /*high_watermark_ratio=*/0.5, /*low_watermark_ratio=*/0.4,
+        ReadingEvictionHandler(backend, &reads, ErrorCode::RPC_FAIL));
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(reads, served);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i)) << i;
+    }
+
+    // The retry evicts the restored buckets: served, then gone.
+    reads.clear();
+    auto evicted = backend.EvictAboveDiskWatermark(
+        /*high_watermark_ratio=*/0.5, /*low_watermark_ratio=*/0.4,
+        ReadingEvictionHandler(backend, &reads));
+    ASSERT_TRUE(evicted.has_value());
+    EXPECT_EQ(evicted.value(),
+              (std::vector<std::string>{EvictReadKey(0), EvictReadKey(1)}));
+    EXPECT_EQ(reads, served);
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    EXPECT_EQ(LoadError(backend, 1), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 2));
+}
+
+// Two evictions can hold the same key at once. Eviction A takes the key's
+// bucket; an offload that had skipped the key as a duplicate just before then
+// writes it again, into a new bucket, which eviction C takes before A's master
+// has answered. A's answer must leave C's entry for the key: it is served
+// until C's master answers.
+TEST_F(StorageBackendTest,
+       BucketOverlappingEvictionsKeepEachOthersReadableKeys) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config = EvictReadBucketConfig();
+    // B's two-key bucket fits next to two single-key buckets but not three, so
+    // writing it evicts only bucket 0. C's single-key write evicts B's bucket
+    // only because A's buckets still count against the quota until A commits.
+    bucket_config.max_total_size = 28 * 1024;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value()) << i;
+    }
+
+    // Eviction A drains the watermark on its own thread and waits in its
+    // handler until `answer_a` is set. `a_in_window` is declared before
+    // `evict_a`, which waits for A, because A's thread uses it by reference.
+    // `answer_a` is declared after it, so it is destroyed first and a test
+    // that fails before answering A does not hang.
+    std::promise<void> a_in_window;
+    std::future<tl::expected<std::vector<std::string>, ErrorCode>> evict_a;
+    std::promise<void> answer_a;
+    StorageBackendInterface::EvictionHandler hold_a =
+        [&a_in_window, answered = answer_a.get_future().share()](
+            const std::vector<std::string>&) -> tl::expected<void, ErrorCode> {
+        a_in_window.set_value();
+        answered.wait();
+        return {};
+    };
+
+    // Offload B writes keys 1 and 3. Key 1 is still in bucket 1, so B skips
+    // it as a duplicate. B's write evicts bucket 0, and while B tells the
+    // master, A takes buckets 1 and 2. Key 1 has then left the index, so B
+    // writes it after all.
+    auto offload_b = OffloadEvictReadKeys(
+        backend, {1, 3},
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            EXPECT_EQ(keys, std::vector<std::string>{EvictReadKey(0)});
+            auto a_reached_handler = a_in_window.get_future();
+            evict_a = std::async(std::launch::async, [&backend, hold_a] {
+                return backend.EvictAboveDiskWatermark(
+                    /*high_watermark_ratio=*/0.3,
+                    /*low_watermark_ratio=*/0.1, hold_a);
+            });
+            EXPECT_TRUE(a_reached_handler.wait_for(std::chrono::seconds(10)) ==
+                        std::future_status::ready)
+                << "A never reached its handler";
+            return {};
+        });
+    EXPECT_TRUE(offload_b.has_value());
+    ASSERT_TRUE(evict_a.valid()) << "B's eviction handler never ran";
+
+    // Eviction C, for key 4, takes B's bucket. While C tells the master, A's
+    // master answers.
+    EvictReads reads;
+    auto read_c_keys = ReadingEvictionHandler(backend, &reads);
+    auto offload_c = OffloadEvictReadKey(
+        backend, 4,
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            answer_a.set_value();
+            EXPECT_EQ(
+                evict_a.get().value_or(std::vector<std::string>{}),
+                (std::vector<std::string>{EvictReadKey(1), EvictReadKey(2)}));
+            EXPECT_EQ(LoadError(backend, 2), ErrorCode::INVALID_KEY);
+            return read_c_keys(keys);
+        });
+    EXPECT_TRUE(offload_c.has_value());
+    // Key 1 was still served after A's master answered...
+    EXPECT_EQ(reads,
+              (EvictReads{{EvictReadKey(1), true}, {EvictReadKey(3), true}}));
+    // ...and is gone once C's has.
+    EXPECT_EQ(LoadError(backend, 1), ErrorCode::INVALID_KEY);
+    EXPECT_EQ(LoadError(backend, 3), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 4));
 }
 
 TEST_F(StorageBackendTest, BucketWatermarkEvictionNoopsWhenPolicyIsNone) {
@@ -6586,6 +7186,277 @@ TEST_F(StorageBackendTest, DatasyncFailureRemovesOrphanBucketFile) {
     ASSERT_TRUE(exists.has_value());
     EXPECT_FALSE(exists.value());
 }
+
+namespace {
+
+// One bucket of long keys and one-byte values, so that its .meta file is
+// larger than its data file.
+struct SmallValueBatch {
+    std::string value = "v";
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+
+    SmallValueBatch(const std::string& prefix, int count) {
+        for (int i = 0; i < count; ++i) {
+            batch.emplace(prefix + std::string(100, 'k') + std::to_string(i),
+                          std::vector<Slice>{Slice{value.data(), 1}});
+        }
+    }
+};
+
+// Sizes of the bucket data and .meta files in a directory.
+struct BucketFileSizes {
+    int64_t data = 0;
+    int64_t meta = 0;
+};
+
+BucketFileSizes MeasureBucketFiles(const std::string& dir) {
+    BucketFileSizes sizes;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (!entry.is_regular_file()) continue;
+        const auto size = static_cast<int64_t>(entry.file_size());
+        if (entry.path().extension() == ".bucket") sizes.data += size;
+        if (entry.path().extension() == ".meta") sizes.meta += size;
+    }
+    return sizes;
+}
+
+// Caps the size of any file this process writes (RLIMIT_FSIZE), the way a
+// full disk stops a write partway: a write past the cap fails with EFBIG.
+class FileSizeLimitForTest {
+   public:
+    explicit FileSizeLimitForTest(rlim_t limit) {
+        EXPECT_EQ(getrlimit(RLIMIT_FSIZE, &saved_limit_), 0);
+        struct sigaction ignore{};
+        ignore.sa_handler = SIG_IGN;
+        EXPECT_EQ(sigaction(SIGXFSZ, &ignore, &saved_action_), 0);
+        struct rlimit limited = saved_limit_;
+        limited.rlim_cur = limit;
+        EXPECT_EQ(setrlimit(RLIMIT_FSIZE, &limited), 0);
+    }
+    ~FileSizeLimitForTest() {
+        setrlimit(RLIMIT_FSIZE, &saved_limit_);
+        sigaction(SIGXFSZ, &saved_action_, nullptr);
+    }
+
+   private:
+    struct rlimit saved_limit_{};
+    struct sigaction saved_action_{};
+};
+
+ErrorCode AcceptOffload(const std::vector<std::string>&,
+                        std::vector<StorageObjectMetadata>&) {
+    return ErrorCode::OK;
+}
+
+}  // namespace
+
+// The .meta file is part of a bucket's footprint: admission must reserve its
+// encoded size along with the data, against both the logical quota and the
+// physical cap. Reserving the data alone lets every bucket overshoot both caps
+// by the size of its metadata.
+TEST_F(StorageBackendTest, BucketAdmissionReservesMetadataSize) {
+    SmallValueBatch bucket("reserve_", 64);
+    struct Outcome {
+        bool admitted = false;
+        int completions = 0;
+        int64_t total_size = 0;
+        int64_t total_keys = 0;
+        int files = 0;
+    };
+    auto offload = [&](const std::string& name, int64_t max_total_size,
+                       int64_t max_physical_bytes) {
+        FileStorageConfig config;
+        config.storage_filepath = data_path + "/" + name;
+        fs::create_directories(config.storage_filepath);
+        BucketBackendConfig bucket_config;
+        bucket_config.eviction_policy = BucketEvictionPolicy::LRU;
+        bucket_config.max_total_size = max_total_size;
+        bucket_config.max_physical_bytes = max_physical_bytes;
+        BucketStorageBackend backend(config, bucket_config);
+        Outcome outcome;
+        EXPECT_TRUE(backend.Init());
+        outcome.admitted =
+            backend
+                .BatchOffload(bucket.batch,
+                              [&outcome](const std::vector<std::string>&,
+                                         std::vector<StorageObjectMetadata>&) {
+                                  ++outcome.completions;
+                                  return ErrorCode::OK;
+                              })
+                .has_value();
+        auto state = backend.GetStoreMetadata();
+        EXPECT_TRUE(state.has_value());
+        if (state) {
+            outcome.total_size = state->total_size;
+            outcome.total_keys = state->total_keys;
+        }
+        outcome.files = CountDataFiles(config.storage_filepath);
+        return outcome;
+    };
+
+    // With room to spare, the committed size is the bucket's footprint: its
+    // data plus its .meta file.
+    const auto loose = offload("loose", 1LL << 30, 0);
+    ASSERT_TRUE(loose.admitted);
+    const int64_t footprint = loose.total_size;
+    const auto files = MeasureBucketFiles(data_path + "/loose");
+    ASSERT_GT(files.meta, 0);
+    ASSERT_EQ(footprint, files.data + files.meta);
+
+    struct Case {
+        const char* name;
+        int64_t max_total_size;
+        int64_t max_physical_bytes;
+        bool admitted;
+    };
+    for (const auto& c :
+         {Case{"quota_short", footprint - 1, 0, false},
+          Case{"quota_exact", footprint, 0, true},
+          Case{"physical_short", 4 * footprint, footprint - 1, false}}) {
+        SCOPED_TRACE(c.name);
+        const auto outcome =
+            offload(c.name, c.max_total_size, c.max_physical_bytes);
+        if (c.admitted) {
+            ASSERT_TRUE(outcome.admitted);
+            EXPECT_EQ(outcome.completions, 1);
+            EXPECT_EQ(outcome.total_size, footprint);
+        } else {
+            EXPECT_FALSE(outcome.admitted)
+                << "the bucket's metadata does not fit under the cap";
+            EXPECT_EQ(outcome.completions, 0);
+            EXPECT_EQ(outcome.total_size, 0);
+            EXPECT_EQ(outcome.total_keys, 0);
+            EXPECT_EQ(outcome.files, 0);
+        }
+    }
+}
+
+// A bucket write that fails partway must not leave its data or .meta file
+// behind. Nothing indexes such a file, so eviction never reclaims it: it holds
+// disk space and counts against the physical cap until the next restart.
+TEST_F(StorageBackendTest, BucketWriteFailureRemovesPartialFiles) {
+    SmallValueBatch bucket("partial_", 64);
+    BucketFileSizes sizes;
+    {
+        FileStorageConfig config;
+        config.storage_filepath = data_path + "/measure";
+        fs::create_directories(config.storage_filepath);
+        BucketStorageBackend backend(config, BucketBackendConfig{});
+        ASSERT_TRUE(backend.Init());
+        ASSERT_TRUE(backend.BatchOffload(bucket.batch, AcceptOffload));
+        sizes = MeasureBucketFiles(config.storage_filepath);
+    }
+    ASSERT_GT(sizes.meta, sizes.data + 64);
+    struct Case {
+        const char* name;
+        rlim_t file_size_limit;
+    };
+    // Below the data size, the data file is cut short. Between the two sizes,
+    // the data file is complete and the .meta file is cut short.
+    for (const auto& c :
+         {Case{"data_cut_short", static_cast<rlim_t>(sizes.data / 2)},
+          Case{"meta_cut_short",
+               static_cast<rlim_t>((sizes.data + sizes.meta) / 2)}}) {
+        SCOPED_TRACE(c.name);
+        FileStorageConfig config;
+        config.storage_filepath = data_path + "/" + c.name;
+        fs::create_directories(config.storage_filepath);
+        BucketStorageBackend backend(config, BucketBackendConfig{});
+        ASSERT_TRUE(backend.Init());
+
+        tl::expected<int64_t, ErrorCode> result;
+        {
+            FileSizeLimitForTest limit(c.file_size_limit);
+            result = backend.BatchOffload(bucket.batch, AcceptOffload);
+        }
+        EXPECT_FALSE(result.has_value());
+        EXPECT_EQ(CountDataFiles(config.storage_filepath), 0)
+            << "a failed bucket write left a partial file behind";
+        auto state = backend.GetStoreMetadata();
+        ASSERT_TRUE(state.has_value());
+        EXPECT_EQ(state->total_size, 0);
+        EXPECT_EQ(state->total_keys, 0);
+
+        // The reservation was released: the same keys go through on retry.
+        ASSERT_TRUE(backend.BatchOffload(bucket.batch, AcceptOffload));
+        EXPECT_EQ(CountDataFiles(config.storage_filepath), 2);
+    }
+}
+
+#ifdef USE_URING
+// Packed direct writes go through UringFile::write_aligned, which does not
+// remove the data file when the ring reports a write error. BatchOffload must
+// remove it, or the partial file stays on disk with nothing indexing it.
+TEST_F(StorageBackendTest, UringPackedBucketWriteFailureRemovesPartialFile) {
+    {
+        struct io_uring ring;
+        if (io_uring_queue_init(2, &ring, 0) < 0)
+            GTEST_SKIP() << "io_uring is unavailable";
+        io_uring_queue_exit(&ring);
+    }
+    const char* kDirectWrite = "MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE";
+    std::optional<std::string> saved_direct_write;
+    if (const char* value = std::getenv(kDirectWrite)) {
+        saved_direct_write = value;
+    }
+    setenv(kDirectWrite, "packed", 1);
+    struct RestoreEnv {
+        const char* name;
+        const std::optional<std::string>& saved;
+        ~RestoreEnv() {
+            if (saved) {
+                setenv(name, saved->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    } restore_env{kDirectWrite, saved_direct_write};
+
+    // Eight 64 KiB values: a 512 KiB bucket, cut short at 128 KiB.
+    const std::string value(64 * 1024, 'x');
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+    for (int i = 0; i < 8; ++i) {
+        batch.emplace("uring_partial_" + std::to_string(i),
+                      std::vector<Slice>{Slice{const_cast<char*>(value.data()),
+                                               value.size()}});
+    }
+    FileStorageConfig config;
+    config.storage_filepath = data_path + "/target";
+    fs::create_directories(config.storage_filepath);
+    config.use_uring = true;
+    {
+        // The packed path must work here at all for the failure to mean
+        // anything.
+        FileStorageConfig probe_config = config;
+        probe_config.storage_filepath = data_path + "/probe";
+        fs::create_directories(probe_config.storage_filepath);
+        BucketStorageBackend probe(probe_config, BucketBackendConfig{});
+        ASSERT_TRUE(probe.Init());
+        if (!probe.BatchOffload(batch, AcceptOffload)) {
+            GTEST_SKIP() << "packed direct bucket writes are unavailable here";
+        }
+    }
+    BucketStorageBackend backend(config, BucketBackendConfig{});
+    ASSERT_TRUE(backend.Init());
+
+    tl::expected<int64_t, ErrorCode> result;
+    {
+        FileSizeLimitForTest limit(128 * 1024);
+        result = backend.BatchOffload(batch, AcceptOffload);
+    }
+    EXPECT_FALSE(result.has_value());
+    EXPECT_EQ(CountDataFiles(config.storage_filepath), 0)
+        << "a failed io_uring bucket write left a partial file behind";
+    auto state = backend.GetStoreMetadata();
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->total_size, 0);
+    EXPECT_EQ(state->total_keys, 0);
+
+    // The reservation was released: the same keys go through on retry.
+    ASSERT_TRUE(backend.BatchOffload(batch, AcceptOffload));
+    EXPECT_EQ(CountDataFiles(config.storage_filepath), 2);
+}
+#endif
 
 // A failed disk syscall reaches the disk-error observer with its errno and
 // name; a logical failure (no errno) does not.
