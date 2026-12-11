@@ -14,6 +14,7 @@
 
 #include "transport/transport.h"
 
+#include "config.h"
 #include "error.h"
 #include "transfer_engine.h"
 
@@ -27,7 +28,8 @@ void Transport::releaseCongestionPermit(Slice *slice) {
 }
 #endif
 
-thread_local static Transport::ThreadLocalSliceCache tl_slice_cache;
+thread_local static Transport::ThreadLocalSliceCache tl_slice_cache(
+    globalConfig().slice_cache_capacity);
 
 Transport::ThreadLocalSliceCache &Transport::getSliceCache() {
     return tl_slice_cache;

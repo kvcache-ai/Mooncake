@@ -762,6 +762,28 @@ TEST_F(SliceSizeEnvTest, NegativeWrapsToLargeValue) {
     EXPECT_NE(config.slice_size, 65536u);
 }
 
+// --- MC_TE_PY_TASK_GROUP (size_t, 0 to 2^24) ---
+
+class PyTaskGroupEnvTest : public ::testing::Test {
+   protected:
+    void TearDown() override { ::unsetenv("MC_TE_PY_TASK_GROUP"); }
+
+    static size_t load(const char* value) {
+        EXPECT_EQ(::setenv("MC_TE_PY_TASK_GROUP", value, 1), 0);
+        GlobalConfig config;
+        loadGlobalConfig(config);
+        return config.py_task_group;
+    }
+};
+
+TEST_F(PyTaskGroupEnvTest, ParsesValidValuesAndIgnoresInvalidOnes) {
+    EXPECT_EQ(GlobalConfig{}.py_task_group, 256u);
+    EXPECT_EQ(load("64"), 64u);
+    EXPECT_EQ(load("0"), 0u);  // 0 or 1 disables grouping
+    for (const char* value : {"-1", "64x", "16777217"})
+        EXPECT_EQ(load(value), 256u) << value;
+}
+
 // --- MC_LOG_LEVEL (string match) ---
 
 class LogLevelEnvTest : public ::testing::Test {

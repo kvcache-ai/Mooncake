@@ -49,6 +49,8 @@ enum class HipKfdPinFix {
     FORCE = 2,  // hold anchors without probing
 };
 
+inline constexpr size_t kDefaultSliceCacheCapacity = 4096;
+
 struct GlobalConfig {
     size_t num_cq_per_ctx = 1;
     size_t num_comp_channels_per_ctx = 1;
@@ -90,6 +92,16 @@ struct GlobalConfig {
     uint16_t handshake_port = 12001;
     int workers_per_ctx = 2;
     size_t slice_size = 65536;
+    // Freed slices each thread keeps for reuse, rounded up to a power of two.
+    // Raising it to the largest batch a thread submits (e.g. 131072) lets
+    // steady-state batches skip new/delete per slice, at up to capacity x
+    // sizeof(Slice) retained by every thread that frees slices. Override via
+    // MC_SLICE_CACHE_CAPACITY.
+    size_t slice_cache_capacity = kDefaultSliceCacheCapacity;
+    // Requests of one Python batch_transfer_sync_* call that share one
+    // TransferTask; 0 or 1 submits one task per request. Override via
+    // MC_TE_PY_TASK_GROUP.
+    size_t py_task_group = 256;
     int retry_cnt = 9;
     int auto_gid_max_retries = 2;
     int handshake_listen_backlog = 128;

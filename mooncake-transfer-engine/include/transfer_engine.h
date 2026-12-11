@@ -210,6 +210,13 @@ class TransferEngine {
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest>& entries);
 
+    // Allocates batch_id and submits entries. Classic TE: adjacent entries
+    // with the same nonzero task_group_id, opcode and transport share one
+    // task, so only getBatchTransferStatus is meaningful. TENT: one task per
+    // entry. The caller frees batch_id when it is valid, also on error.
+    Status submitGroupedTransfer(const std::vector<TransferRequest>& entries,
+                                 BatchID& batch_id);
+
     using SubBatchRequestBuilder =
         std::function<std::vector<TransferRequest>(size_t begin, size_t end)>;
 

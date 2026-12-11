@@ -20,6 +20,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -33,6 +35,7 @@
 
 #include "mooncake_te_build_config.h"
 #include "common/base/status.h"
+#include "config.h"
 #include "error.h"
 #include "transfer_metadata.h"
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
@@ -487,17 +490,24 @@ class Transport {
         };
     };
 
+    // FIFO of freed slices, reused oldest first. The capacity is rounded up
+    // to a power of two; frees beyond it delete the slice. The ring starts
+    // empty and doubles only when it fills, so a thread that never frees
+    // slices holds no storage.
     struct ThreadLocalSliceCache {
-        ThreadLocalSliceCache() : head_(0), tail_(0) {
-            lazy_delete_slices_.resize(kLazyDeleteSliceCapacity);
-        }
+        explicit ThreadLocalSliceCache(
+            size_t capacity = kDefaultSliceCacheCapacity)
+            : capacity_(std::bit_ceil(std::max<size_t>(capacity, 1))) {}
 
         ~ThreadLocalSliceCache() {
-            for (uint64_t i = tail_; i != head_; i++) {
-                auto slice = lazy_delete_slices_[i % kLazyDeleteSliceCapacity];
-                delete slice;
-            }
+            for (uint64_t i = tail_; i != head_; i++)
+                delete lazy_delete_slices_[i & mask_];
         }
+
+        size_t capacity() const { return capacity_; }
+        size_t size() const { return head_ - tail_; }
+        // Ring slots currently allocated: 0 until the first free.
+        size_t slots() const { return lazy_delete_slices_.size(); }
 
         Slice *allocate() {
             Slice *slice;
@@ -506,7 +516,7 @@ class Transport {
                 slice = new Slice();
                 slice->from_cache = false;
             } else {
-                slice = lazy_delete_slices_[tail_ % kLazyDeleteSliceCapacity];
+                slice = lazy_delete_slices_[tail_ & mask_];
                 tail_++;
                 slice->from_cache = true;
             }
@@ -533,17 +543,38 @@ class Transport {
                     false, std::memory_order_relaxed);
 #endif
 
-            if (head_ - tail_ == kLazyDeleteSliceCapacity) {
-                delete slice;
-                return;
+            if (head_ - tail_ == lazy_delete_slices_.size()) {
+                if (head_ - tail_ == capacity_) {
+                    delete slice;
+                    return;
+                }
+                grow();
             }
-            lazy_delete_slices_[head_ % kLazyDeleteSliceCapacity] = slice;
+            lazy_delete_slices_[head_ & mask_] = slice;
             head_++;
         }
 
-        const static size_t kLazyDeleteSliceCapacity = 4096;
+       private:
+        // Doubles the ring (to at most capacity_), unwrapping it to start
+        // at index 0.
+        void grow() {
+            constexpr size_t kInitialSlots = 64;
+            const size_t count = head_ - tail_;
+            std::vector<Slice *> ring(std::min(
+                capacity_,
+                std::max(kInitialSlots, 2 * lazy_delete_slices_.size())));
+            for (size_t i = 0; i < count; ++i)
+                ring[i] = lazy_delete_slices_[(tail_ + i) & mask_];
+            lazy_delete_slices_ = std::move(ring);
+            mask_ = lazy_delete_slices_.size() - 1;
+            tail_ = 0;
+            head_ = count;
+        }
+
+        const size_t capacity_;
+        size_t mask_ = 0;
         std::vector<Slice *> lazy_delete_slices_;
-        uint64_t head_, tail_;
+        uint64_t head_ = 0, tail_ = 0;
     };
 
     struct TransferTask {

@@ -784,7 +784,8 @@ void WorkerPool::enqueueSlicesToOwner(int owner_thread,
     SliceList *dst = nullptr;
     for (auto *slice : slices) {
         const std::string &path = slice->peerNicPath();
-        if (dst == nullptr || *last_path != path) {
+        // Interned paths repeat by address; compare contents only on a change.
+        if (dst == nullptr || (last_path != &path && *last_path != path)) {
             last_path = &path;
             dst = &queues[path];
         }
@@ -869,6 +870,9 @@ int WorkerPool::submitPostSend(
     int last_buffer_id = -1;
     int last_device_id = -1;
     SegmentID last_target_id = static_cast<SegmentID>(-1);
+    // segment_desc_map entry of last_target_id; unordered_map references
+    // survive rehashing.
+    std::shared_ptr<RdmaTransport::SegmentDesc> *peer_desc = nullptr;
     for (auto &slice : slice_list) {
         if (failed_target_ids.count(slice->target_id)) {
             auto ts = failed_target_ids[slice->target_id];
@@ -879,13 +883,14 @@ int WorkerPool::submitPostSend(
                 failed_target_ids.erase(slice->target_id);
             }
         }
-        auto &peer_segment_desc = segment_desc_map[slice->target_id];
-        int buffer_id, device_id;
-        if (slice->target_id != last_target_id) {
+        if (!peer_desc || slice->target_id != last_target_id) {
+            peer_desc = &segment_desc_map[slice->target_id];
             last_buffer_id = -1;
             last_device_id = -1;
             last_target_id = slice->target_id;
         }
+        auto &peer_segment_desc = *peer_desc;
+        int buffer_id, device_id;
         if (peer_device_cache.select(
                 peer_segment_desc, slice->rdma.dest_addr, slice->length,
                 buffer_id, device_id, [&] {
@@ -991,8 +996,17 @@ int WorkerPool::submitPostSend(
 void WorkerPool::enqueuePreparedSlices(const SliceList &slice_list,
                                        uint64_t submitted_slice_count) {
     std::vector<SliceList> by_owner(static_cast<size_t>(worker_count_));
+    // Owner depends only on the path contents, so a repeated interned path
+    // reuses the previous hash.
+    const std::string *last_path = nullptr;
+    int last_owner = -1;
     for (auto *slice : slice_list) {
-        const int owner_thread = postingThreadForPeer(slice->peerNicPath());
+        const std::string *path = &slice->peerNicPath();
+        if (path != last_path) {
+            last_owner = postingThreadForPeer(*path);
+            last_path = path;
+        }
+        const int owner_thread = last_owner;
         if (owner_thread < 0 || owner_thread >= worker_count_) {
             LOG(ERROR) << "Invalid RDMA worker owner " << owner_thread
                        << " for peer " << slice->peerNicPath();
