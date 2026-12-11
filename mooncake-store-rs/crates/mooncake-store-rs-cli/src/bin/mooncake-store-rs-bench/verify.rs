@@ -1,6 +1,7 @@
 use mooncake_store_client::{
     GetRequest, MooncakeCompatibilityFacade, ObjectRef, PutFromRequest, PutRequest, StoreClient,
 };
+use mooncake_store_core::StoreError;
 use tracing::{error, info, warn};
 
 use crate::aligned_buffer::AlignedBuffer;
@@ -441,28 +442,31 @@ pub fn run_verify(global: GlobalArgs, args: VerifyArgs) -> Result<(), Box<dyn st
         }));
     }
 
-    // 6. Overwrite correctness (opt-in)
-    if args.verify_overwrite {
+    // 6. Duplicate put rejection (opt-in)
+    if args.verify_put_conflict {
         let writer = unsafe { &*(writer_addr as *const StoreClient) };
         let reader = unsafe { &*(reader_addr as *const StoreClient) };
         let tenant = tenant.clone();
-        results.push(run_check("overwrite-correctness", move || {
-            let key = make_key("verify-overwrite", 0, 0);
-            let mut last_value = Vec::new();
-            for gen in 0..64usize {
-                let s = make_seed(seed, &key, gen as u64);
-                let value = payload(&s, value_size);
-                write_verify_all(
-                    writer,
-                    write_interface,
-                    batch_size,
-                    &[VerifyPut {
-                        tenant: &tenant,
-                        key: &key,
-                        value: &value,
-                    }],
-                )?;
-                last_value = value;
+        results.push(run_check("put-conflict", move || {
+            let key = make_key("verify-put-conflict", 0, 0);
+            let first = payload(&make_seed(seed, &key, 0), value_size);
+            write_verify_all(
+                writer,
+                write_interface,
+                batch_size,
+                &[VerifyPut {
+                    tenant: &tenant,
+                    key: &key,
+                    value: &first,
+                }],
+            )?;
+            let second: Vec<_> = first.iter().map(|byte| !byte).collect();
+            match writer.put_in_tenant(&tenant, &key, &second) {
+                Err(StoreError::Conflict(_)) => {}
+                Err(error) => {
+                    return Err(format!("duplicate put returned {error}, expected Conflict"))
+                }
+                Ok(_) => return Err("duplicate put unexpectedly succeeded".to_string()),
             }
             let got = read_verify_all(
                 reader,
@@ -476,8 +480,8 @@ pub fn run_verify(global: GlobalArgs, args: VerifyArgs) -> Result<(), Box<dyn st
             )?
             .into_iter()
             .next()
-            .expect("overwrite read should return one value");
-            ensure_payload("overwrite", &last_value, &got)
+            .expect("put-conflict read should return one value");
+            ensure_payload("put-conflict", &first, &got)
         }));
     }
 

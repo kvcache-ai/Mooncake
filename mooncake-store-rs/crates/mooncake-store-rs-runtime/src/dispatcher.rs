@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mooncake_store_client::{
     record_heartbeat_health, register_debug_evict_all, stable_phase_spread_ms, GetRequest,
     HealthChannel, HealthUpdate, MooncakeCompatibilityFacade, MultiBufferGetRequest,
-    MultiBufferPutRequest, ObjectRef, OperationTracker, ReadQueryResultCache, ReplicationPolicy,
-    ScratchReservation, StoreClient,
+    MultiBufferPutRequest, ObjectRef, OperationTracker, PutRequest, ReadQueryResultCache,
+    ReplicationPolicy, ScratchReservation, StoreClient,
 };
 use mooncake_store_core::{
     ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, HandoffKind, HandoffPlan,
@@ -640,6 +640,25 @@ impl StoreDispatcher {
         self.run(move |client| execute_get_value(client, hot_cache.as_ref(), scope, key))
     }
 
+    pub fn put_if_absent_or_equal(
+        &self,
+        key: String,
+        value: Vec<u8>,
+        tenant: Option<String>,
+        policy: Option<ReplicationPolicy>,
+    ) -> Result<(), StoreError> {
+        let cache_key = key.clone();
+        let cache_tenant = tenant.clone();
+        let scope = self.object_scope(tenant);
+        let result = self.run(move |client| {
+            execute_put_if_absent_or_equal(client, &scope, &key, &value, policy.as_ref())
+        });
+        if result.is_ok() {
+            self.invalidate_key(cache_key, cache_tenant);
+        }
+        result
+    }
+
     pub fn batch_get_values(
         &self,
         keys: Vec<String>,
@@ -1129,17 +1148,79 @@ fn execute_put(
 ) -> i32 {
     let tenant = normalized_tenant(client, &request.tenant);
     let policy = proto_policy(&request.replication);
-    let result = match policy.as_ref() {
-        Some(policy) => {
-            client.put_in_tenant_with_policy(&tenant, &request.key, &request.value, policy)
+    let mut cache_namespace = None;
+    let result = if request.accept_identical_existing {
+        let scope = CompatObjectScope {
+            tenant: tenant.clone(),
+            domain: DEFAULT_DOMAIN.to_string(),
+            object_set: DEFAULT_OBJECT_SET.to_string(),
+        };
+        cache_namespace = Some(scope.cache_namespace());
+        execute_put_if_absent_or_equal(
+            client,
+            &scope,
+            &request.key,
+            &request.value,
+            policy.as_ref(),
+        )
+    } else {
+        match policy.as_ref() {
+            Some(policy) => {
+                client.put_in_tenant_with_policy(&tenant, &request.key, &request.value, policy)
+            }
+            None => client.put_in_tenant(&tenant, &request.key, &request.value),
         }
-        None => client.put_in_tenant(&tenant, &request.key, &request.value),
+        .map(|_| ())
     };
     if result.is_ok() {
-        invalidate_hot_cache(hot_cache, &tenant, &request.key);
+        invalidate_hot_cache(
+            hot_cache,
+            cache_namespace.as_deref().unwrap_or(&tenant),
+            &request.key,
+        );
         0
     } else {
         -1
+    }
+}
+
+fn execute_put_if_absent_or_equal(
+    client: &StoreClient,
+    scope: &CompatObjectScope,
+    key: &str,
+    value: &[u8],
+    policy: Option<&ReplicationPolicy>,
+) -> Result<(), StoreError> {
+    let read_existing = || execute_get_value(client, None, scope.clone(), key.to_string());
+    match read_existing() {
+        Ok(existing) if existing == value => return Ok(()),
+        Ok(_) => {
+            return Err(StoreError::Conflict(format!(
+                "object already exists with different bytes for key {key}"
+            )))
+        }
+        Err(StoreError::NotFound(_)) => {}
+        Err(error) => return Err(error),
+    }
+
+    let mut request = PutRequest::new(key, value).tenant(scope.tenant.as_str());
+    if scope.domain != DEFAULT_DOMAIN {
+        request = request.domain(scope.domain.as_str());
+    }
+    if scope.object_set != DEFAULT_OBJECT_SET {
+        request = request.object_set(scope.object_set.as_str());
+    }
+    if let Some(policy) = policy {
+        request = request.replication(policy.clone());
+    }
+
+    match client.batch_put(&[request]) {
+        Ok(_) => Ok(()),
+        Err(conflict @ StoreError::Conflict(_)) => match read_existing() {
+            Ok(existing) if existing == value => Ok(()),
+            _ => Err(conflict),
+        },
+        Err(error) => Err(error),
     }
 }
 

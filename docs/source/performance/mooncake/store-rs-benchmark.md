@@ -99,11 +99,11 @@ mooncake-store-rs-bench --metadata-url redis://127.0.0.1:6379/0 bench \
 - `--read-interface` selects `get`, `batch_get`, or `batch_get_into` for measured reads
 - defaults benchmark `batch_put_from` + `batch_get_into`
 - `MC_BENCH_INTERFACES` can set both env defaults at once, for example `MC_BENCH_INTERFACES=put,get`
-- batched operations advance their key cursor by the batch width, so adjacent
-  batch calls do not repeatedly rewrite or reread the same object window
+- batched operations advance their key cursor by the batch width
 - mixed mode splits each worker's key shard into a stable read half and a write
-  half; this keeps the benchmark from turning ordinary read traffic into
-  immediate read-after-overwrite route churn
+  half
+- before each timed write, the harness removes the bounded key outside the latency window; measured
+  writes therefore exercise create-only put while the fixed keyspace remains reusable
 - prefill, warmup, and measured phases heartbeat per-worker writer/reader
   clients so long scratch-only benchmark setup does not let route authorities
   expire before measured reads start
@@ -149,7 +149,7 @@ Counters always count API calls, not individual objects:
 mooncake-store-rs-bench --metadata-url redis://127.0.0.1:6379/0 verify \
   --write-interface batch-put-from \
   --read-interface batch-get-into \
-  --verify-overwrite \
+  --verify-put-conflict \
   --verify-delete \
   --verify-multi-tenant
 ```
@@ -161,7 +161,7 @@ mooncake-store-rs-bench --metadata-url redis://127.0.0.1:6379/0 verify \
 | `--value-size <BYTES>` | `4096` | Payload size |
 | `--key-count <N>` | `256` | Keys exercised in multi-key tests |
 | `--batch-size <N>` | `8` | Objects per `batch_put` / `batch_put_from` / `batch_get` / `batch_get_into`; ignored by single-key `put` / `get` |
-| `--verify-overwrite` | off | Enable overwrite correctness test (64 rounds) |
+| `--verify-put-conflict` | off | Verify that a duplicate put fails and preserves the first value |
 | `--verify-delete` | off | Enable delete + reclaim test |
 | `--verify-multi-tenant` | off | Enable tenant isolation test |
 

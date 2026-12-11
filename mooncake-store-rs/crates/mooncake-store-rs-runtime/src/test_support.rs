@@ -11,9 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::net::TcpListener;
 use std::ptr;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::sleep;
 use std::time::Duration;
@@ -434,6 +432,7 @@ pub struct BlockingHealthMetadata {
     block_route_lookup: Arc<AtomicBool>,
     block_publish_segment: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
+    blocked_calls: AtomicUsize,
     entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
@@ -480,6 +479,7 @@ impl BlockingHealthMetadata {
             block_route_lookup,
             block_publish_segment,
             release,
+            blocked_calls: AtomicUsize::new(0),
             entered: std::sync::Mutex::new(Some(entered)),
         }
     }
@@ -503,6 +503,7 @@ impl BlockingHealthMetadata {
 
     fn maybe_block(&self, enabled: &AtomicBool) {
         if enabled.load(Ordering::SeqCst) {
+            self.blocked_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(sender) = self.entered.lock().expect("mutex poisoned").take() {
                 let _ = sender.send(());
             }
@@ -510,6 +511,10 @@ impl BlockingHealthMetadata {
                 sleep(Duration::from_millis(10));
             }
         }
+    }
+
+    pub fn blocked_calls(&self) -> usize {
+        self.blocked_calls.load(Ordering::SeqCst)
     }
 }
 

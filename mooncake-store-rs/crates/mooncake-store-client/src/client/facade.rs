@@ -100,8 +100,14 @@ pub trait MooncakeCompatibilityFacade {
         policy: &ReplicationPolicy,
     ) -> Result<ObjectRoute>;
     fn batch_put(&self, requests: &[PutRequest<'_>]) -> Result<Vec<ObjectRoute>>;
+    fn batch_put_statuses(&self, requests: &[PutRequest<'_>]) -> Vec<Result<ObjectRoute>>;
     fn batch_put_from(&self, requests: &[PutFromRequest<'_>]) -> Result<Vec<ObjectRoute>>;
     fn batch_put_from_multi_buffers(
+        &self,
+        requests: &[MultiBufferPutRequest<'_>],
+    ) -> Result<Vec<ObjectRoute>>;
+    /// Create or explicitly replace objects from caller-provided buffer slices.
+    fn batch_upsert_from_multi_buffers(
         &self,
         requests: &[MultiBufferPutRequest<'_>],
     ) -> Result<Vec<ObjectRoute>>;
@@ -797,6 +803,113 @@ impl StoreClient {
         statuses
     }
 
+    pub fn batch_put_statuses(&self, requests: &[PutRequest<'_>]) -> Vec<Result<ObjectRoute>> {
+        let bytes_in = requests
+            .iter()
+            .map(|request| request.value.len() as u64)
+            .sum::<u64>();
+        let _span = info_span!(
+            "store.batch_put",
+            runtime = %self.lease.runtime,
+            items = requests.len(),
+            bytes_in
+        )
+        .entered();
+        let tracker = OperationTracker::new("batch_put")
+            .attribute_u64("mooncake.item_count", requests.len() as u64)
+            .input_bytes(bytes_in);
+        let statuses = if matches!(self.write_mode, WriteMode::Routed { .. }) {
+            if let Some(shared_policy) = Self::shared_batch_replication_policy(requests) {
+                let items = requests
+                    .iter()
+                    .map(BatchPutItem::from_put_request)
+                    .collect::<Vec<_>>();
+                self.batch_put_scoped_routed_statuses(&items, shared_policy.as_ref())
+            } else {
+                self.batch_put_statuses_serial(requests)
+            }
+        } else {
+            self.batch_put_statuses_serial(requests)
+        };
+        let aggregate = Self::aggregate_batch_put_statuses(&statuses);
+        tracker.finish(&aggregate, bytes_in);
+        statuses
+    }
+
+    fn write_multi_buffers(
+        &self,
+        requests: &[MultiBufferPutRequest<'_>],
+        create_only: bool,
+    ) -> Result<Vec<ObjectRoute>> {
+        let bytes_in = requests
+            .iter()
+            .flat_map(|request| request.buffers.iter())
+            .map(|buffer| buffer.len() as u64)
+            .sum::<u64>();
+        let _span = info_span!(
+            "store.batch_put_from_multi_buffers",
+            runtime = %self.lease.runtime,
+            items = requests.len(),
+            bytes_in
+        )
+        .entered();
+        let operation = if create_only {
+            "batch_put_from_multi_buffers"
+        } else {
+            "batch_upsert_from_multi_buffers"
+        };
+        let tracker = OperationTracker::new(operation)
+            .attribute_u64("mooncake.item_count", requests.len() as u64)
+            .input_bytes(bytes_in);
+        let mut routes = Vec::with_capacity(requests.len());
+        for request in requests {
+            self.ensure_control_plane_tenant(
+                request.tenant.unwrap_or(self.default_tenant()),
+            )?;
+            // NPU device buffers cannot be flattened with a CPU copy; stage
+            // them into host memory with an ACL D2H copy first.
+            let payload = flatten_buffers_with_device_staging(request.buffers)?;
+            let mut object = ObjectRef::new(request.key);
+            if let Some(tenant) = request.tenant {
+                object = object.tenant(tenant);
+            }
+            if let Some(domain) = request.domain {
+                object = object.domain(domain);
+            }
+            if let Some(object_set) = request.object_set {
+                object = object.object_set(object_set);
+            }
+            if let Some(qos_tier) = request.qos_tier {
+                object = object.qos_tier(qos_tier);
+            }
+            let policy = compat_put_policy(request.policy.as_ref());
+            routes.push(self.put_object_with_mode(&object, &payload, policy.as_ref(), create_only)?);
+        }
+        let result = Ok(routes);
+        tracker.finish(&result, bytes_in);
+        result
+    }
+
+    fn batch_put_statuses_serial(
+        &self,
+        requests: &[PutRequest<'_>],
+    ) -> Vec<Result<ObjectRoute>> {
+        requests
+            .iter()
+            .map(|request| {
+                let object = ObjectRef {
+                    tenant: request.tenant,
+                    domain: request.domain,
+                    object_set: request.object_set,
+                    qos_tier: request.qos_tier,
+                    key: request.key,
+                };
+                let policy = compat_put_policy(request.policy.as_ref());
+                self.put_object(&object, request.value, policy.as_ref())
+            })
+            .collect()
+    }
+
     fn aggregate_batch_put_statuses(statuses: &[Result<ObjectRoute>]) -> Result<Vec<ObjectRoute>> {
         let mut routes = Vec::with_capacity(statuses.len());
         for status in statuses {
@@ -883,7 +996,7 @@ impl StoreClient {
         if !routed_requests.is_empty() {
             let routed_statuses =
                 if let Some(shared_policy) = shared_put_from_policy {
-                    self.batch_put_scoped_routed_accept_existing_statuses(
+                    self.batch_put_scoped_routed_statuses(
                         &routed_requests,
                         shared_policy.as_ref(),
                     )
@@ -1867,6 +1980,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
         result
     }
 
+    fn batch_put_statuses(&self, requests: &[PutRequest<'_>]) -> Vec<Result<ObjectRoute>> {
+        StoreClient::batch_put_statuses(self, requests)
+    }
+
     fn batch_put_from(&self, requests: &[PutFromRequest<'_>]) -> Result<Vec<ObjectRoute>> {
         let statuses = self.batch_put_from_statuses(requests);
         Self::aggregate_batch_put_statuses(&statuses)
@@ -1876,48 +1993,14 @@ impl MooncakeCompatibilityFacade for StoreClient {
         &self,
         requests: &[MultiBufferPutRequest<'_>],
     ) -> Result<Vec<ObjectRoute>> {
-        let bytes_in = requests
-            .iter()
-            .flat_map(|request| request.buffers.iter())
-            .map(|buffer| buffer.len() as u64)
-            .sum::<u64>();
-        let _span = info_span!(
-            "store.batch_put_from_multi_buffers",
-            runtime = %self.lease.runtime,
-            items = requests.len(),
-            bytes_in
-        )
-        .entered();
-        let tracker = OperationTracker::new("batch_put_from_multi_buffers")
-            .attribute_u64("mooncake.item_count", requests.len() as u64)
-            .input_bytes(bytes_in);
-        let mut routes = Vec::with_capacity(requests.len());
-        for request in requests {
-            self.ensure_control_plane_tenant(
-                request.tenant.unwrap_or(self.default_tenant()),
-            )?;
-            // NPU device buffers cannot be flattened with a CPU copy; stage
-            // them into host memory with an ACL D2H copy first.
-            let payload = flatten_buffers_with_device_staging(request.buffers)?;
-            let mut object = ObjectRef::new(request.key);
-            if let Some(tenant) = request.tenant {
-                object = object.tenant(tenant);
-            }
-            if let Some(domain) = request.domain {
-                object = object.domain(domain);
-            }
-            if let Some(object_set) = request.object_set {
-                object = object.object_set(object_set);
-            }
-            if let Some(qos_tier) = request.qos_tier {
-                object = object.qos_tier(qos_tier);
-            }
-            let policy = compat_put_policy(request.policy.as_ref());
-            routes.push(self.put_object(&object, &payload, policy.as_ref())?);
-        }
-        let result = Ok(routes);
-        tracker.finish(&result, bytes_in);
-        result
+        self.write_multi_buffers(requests, true)
+    }
+
+    fn batch_upsert_from_multi_buffers(
+        &self,
+        requests: &[MultiBufferPutRequest<'_>],
+    ) -> Result<Vec<ObjectRoute>> {
+        self.write_multi_buffers(requests, false)
     }
 
     fn get(&self, key: &str) -> Result<Vec<u8>> {
