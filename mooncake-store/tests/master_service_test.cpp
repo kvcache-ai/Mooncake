@@ -7210,6 +7210,7 @@ TEST_F(MasterServiceTest, SameSizeInPlaceUpsertSucceedsOnCxlReplica) {
 
     ReplicateConfig config;
     config.replica_num = 1;
+    config.preferred_segment = cxl_seg.name;
     auto put_start = service.PutStart(client_id, "cxl-upsert-key",
                                       TenantId::Default(), 4096, config);
     ASSERT_TRUE(put_start.has_value());
@@ -7221,6 +7222,15 @@ TEST_F(MasterServiceTest, SameSizeInPlaceUpsertSucceedsOnCxlReplica) {
     ASSERT_TRUE(service.PutEnd(client_id, "cxl-upsert-key", TenantId::Default(),
                                ReplicaType::MEMORY));
 
+    ReplicateConfig foreign;
+    foreign.replica_num = 1;
+    foreign.preferred_segment = cxl_seg.name;
+    foreign.fabric_domain = "fabric-a";
+    auto rejected = service.UpsertStart(client_id, "cxl-upsert-key",
+                                        TenantId::Default(), 4096, foreign);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
+
     // Same-size in-place upsert must accept the CXL replica whose
     // getSegmentName() resolves to config.cxl_path rather than cxl_seg.name.
     auto reused = service.UpsertStart(client_id, "cxl-upsert-key",
@@ -7230,25 +7240,18 @@ TEST_F(MasterServiceTest, SameSizeInPlaceUpsertSucceedsOnCxlReplica) {
     EXPECT_EQ(
         (*reused)[0].get_memory_descriptor().buffer_descriptor.buffer_address_,
         original_address);
-
-    ReplicateConfig foreign;
-    foreign.replica_num = 1;
-    foreign.fabric_domain = "fabric-a";
-    auto rejected = service.UpsertStart(client_id, "cxl-upsert-key",
-                                        TenantId::Default(), 4096, foreign);
-    ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
-
     ASSERT_TRUE(service.UpsertEnd(client_id, "cxl-upsert-key",
                                   TenantId::Default(), ReplicaType::MEMORY));
 
-    // After unmounting the client's CXL binding, the existing replica is
-    // unavailable and must still be rejected before the fabric check.
     ASSERT_TRUE(service.UnmountSegment(cxl_seg.id, client_id));
+    auto after_unmount_get =
+        service.GetReplicaList("cxl-upsert-key", TenantId::Default());
+    ASSERT_FALSE(after_unmount_get.has_value());
+    EXPECT_EQ(after_unmount_get.error(), ErrorCode::OBJECT_NOT_FOUND);
     auto after_unmount = service.UpsertStart(client_id, "cxl-upsert-key",
                                              TenantId::Default(), 4096, config);
     ASSERT_FALSE(after_unmount.has_value());
-    EXPECT_EQ(after_unmount.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(after_unmount.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 }
 
 #ifdef USE_NOF
