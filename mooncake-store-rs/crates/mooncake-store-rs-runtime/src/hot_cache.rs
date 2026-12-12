@@ -342,27 +342,13 @@ impl LocalHotCache {
 
     pub(crate) fn invalidate(&self, key: &HotCacheKey) {
         let mut inner = self.inner.lock();
-        let Some(block_id) = inner.key_to_block.remove(key) else {
-            return;
-        };
-        let block = &mut inner.blocks[block_id];
-        block.key = None;
-        if block.pins == 0 {
-            block.len = 0;
-        }
+        invalidate_locked(&mut inner, key);
     }
 
     pub(crate) fn invalidate_many(&self, keys: impl IntoIterator<Item = HotCacheKey>) {
         let mut inner = self.inner.lock();
         for key in keys {
-            let Some(block_id) = inner.key_to_block.remove(&key) else {
-                continue;
-            };
-            let block = &mut inner.blocks[block_id];
-            block.generation = block.generation.saturating_add(1);
-            if block.pins == 0 {
-                block.len = 0;
-            }
+            invalidate_locked(&mut inner, &key);
         }
     }
 
@@ -415,6 +401,17 @@ fn allocate_private_region(size: usize) -> Result<usize> {
         )));
     }
     Ok(ptr as usize)
+}
+
+fn invalidate_locked(inner: &mut CacheInner, key: &HotCacheKey) {
+    let Some(block_id) = inner.key_to_block.remove(key) else {
+        return;
+    };
+    let block = &mut inner.blocks[block_id];
+    block.key = None;
+    if block.pins == 0 {
+        block.len = 0;
+    }
 }
 
 fn evictable_tail(inner: &CacheInner) -> Option<usize> {
@@ -520,6 +517,87 @@ mod tests {
         );
         assert_eq!(&a, b"ab");
         assert_eq!(&b, b"cdef");
+    }
+
+    #[test]
+    fn invalidate_many_reclaims_pinned_block_after_release() {
+        let cache = LocalHotCache::new(HotCacheConfig {
+            total_size: 4,
+            block_size: 4,
+            use_shm: false,
+        })
+        .expect("cache should allocate");
+        let a = HotCacheKey::new("default", "a");
+        let b = HotCacheKey::new("default", "b");
+
+        assert!(cache.insert(a.clone(), b"aaaa"));
+        let pinned = cache.acquire(&a).expect("a should hit");
+
+        cache.invalidate_many([a.clone()]);
+        assert!(!cache.contains(&a));
+        assert!(cache.get(&a).is_none());
+        assert!(
+            !cache.insert(b.clone(), b"bbbb"),
+            "pinned block must not be evicted before release"
+        );
+
+        cache.release(pinned);
+        assert!(
+            cache.insert(b.clone(), b"bbbb"),
+            "released block must be reclaimed for reuse after invalidate_many"
+        );
+        assert_eq!(cache.get(&b).as_deref(), Some(b"bbbb".as_slice()));
+    }
+
+    #[test]
+    fn invalidate_many_keeps_in_flight_pinned_handle_readable() {
+        let cache = LocalHotCache::new(HotCacheConfig {
+            total_size: 4,
+            block_size: 4,
+            use_shm: false,
+        })
+        .expect("cache should allocate");
+        let a = HotCacheKey::new("default", "a");
+
+        assert!(cache.insert(a.clone(), b"aaaa"));
+        let pinned = cache.acquire(&a).expect("a should hit");
+
+        cache.invalidate_many([a.clone()]);
+        assert_eq!(
+            cache.copy_handle_to_vec(pinned).as_deref(),
+            Some(b"aaaa".as_slice()),
+            "in-flight pinned handle must remain readable until released"
+        );
+
+        cache.release(pinned);
+        assert!(
+            cache.copy_handle_to_vec(pinned).is_none(),
+            "released invalidated handle must not remain readable"
+        );
+    }
+
+    #[test]
+    fn invalidate_many_clears_block_key_before_reinsert_and_eviction() {
+        let cache = LocalHotCache::new(HotCacheConfig {
+            total_size: 8,
+            block_size: 4,
+            use_shm: false,
+        })
+        .expect("cache should allocate");
+        let a = HotCacheKey::new("default", "a");
+        let b = HotCacheKey::new("default", "b");
+
+        assert!(cache.insert(a.clone(), b"aaaa"));
+        cache.invalidate_many([a.clone()]);
+        assert!(cache.insert(a.clone(), b"AAAA"));
+        assert!(cache.insert(b.clone(), b"bbbb"));
+
+        assert_eq!(
+            cache.get(&a).as_deref(),
+            Some(b"AAAA".as_slice()),
+            "evicting the old invalidated block must not unmap the reinserted live key"
+        );
+        assert_eq!(cache.get(&b).as_deref(), Some(b"bbbb".as_slice()));
     }
 
     fn clear_env() {
