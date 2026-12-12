@@ -50,6 +50,9 @@ class MooncakeWorkTracker final {
     // Captured CUDA work stays retained while graph capture is active because
     // querying its event is illegal on a capturing CUDA context.
     void notifyCapture(bool capturing) noexcept;
+    bool hasActiveCapture() const noexcept {
+        return capture_depth_.load(std::memory_order_relaxed) > 0;
+    }
 
    private:
     friend class MooncakeWorkCpu;
@@ -96,6 +99,8 @@ class MooncakeWorkCpu : public ::c10d::Work {
     std::vector<at::Tensor> keep_alive_;
     // Idempotent wrapper around the optional callback.
     std::function<void()> post_completion_;
+    bool released_ = false;
+    void releaseCompleted();
 };
 
 class MooncakeWorkCuda : public ::c10d::Work {
@@ -153,6 +158,8 @@ class MooncakeP2PWork : public ::c10d::Work {
     std::vector<at::Tensor> keep_alive_;
     // Idempotent wrapper around the optional callback.
     std::function<void()> post_completion_;
+    bool released_ = false;
+    void releaseCompleted();
 };
 
 }  // namespace mooncake

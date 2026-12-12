@@ -1,3 +1,4 @@
+from datetime import timedelta
 import os
 import unittest
 
@@ -10,6 +11,7 @@ from pg_test_utils import (
     MooncakePGCUDABackendTestCase,
     MooncakePGWorkerContext,
     resolve_device_filters,
+    wait_until,
 )
 
 
@@ -278,6 +280,31 @@ def _p2p_fault_detection_worker(
     ctx.record_result({"role": "survivor"})
 
 
+def _p2p_work_timeout_and_post_release_worker(
+    ctx: MooncakePGWorkerContext, allow_send
+) -> None:
+    dev = ctx.init_group()
+    if ctx.rank == 0:
+        assert allow_send.wait(timeout=10.0)
+        w = dist.isend(torch.tensor([10, 20, 30, 40], dtype=torch.int64, device=dev), 1)
+        wait_until(w.is_completed, timeout_s=10.0, poll_interval_s=0.001)
+        assert w.is_completed() and w.is_success() and w.wait()
+        assert pg.get_local_success(w)
+        ctx.record_result({"value": "sent"})
+        return
+
+    view = torch.zeros((4, 2), dtype=torch.int64, device=dev)[:, 0]
+    work = dist.irecv(view, src=0)
+    assert not work.wait(timedelta(milliseconds=20))
+    assert not (work.is_completed() or work.is_success() or pg.get_local_success(work))
+    allow_send.set()
+    assert work.wait() and work.is_completed() and work.is_success() and work.wait()
+    assert pg.get_local_success(work)
+    assert pg.get_failed_ranks_hint(work).cpu().tolist() == [0, 0]
+    ctx.synchronize()
+    ctx.record_result({"value": view.cpu().tolist()})
+
+
 class _P2PMixin:
     world_size = 4
 
@@ -369,6 +396,18 @@ class _P2PMixin:
         self.assert_all_ok(rows)
         receiver = next(row for row in rows if row["rank"] == 1)
         self.assertEqual(receiver["value"], {"large_ok": True, "small_ok": True})
+
+    def test_p2p_work_timeout_and_post_release_queries(self) -> None:
+        rows = self.spawn_backend_and_collect(
+            _p2p_work_timeout_and_post_release_worker,
+            mp.get_context("spawn").Event(),
+            world_size=2,
+            nprocs=2,
+        )
+        self.assert_all_ok(rows)
+        self.assertEqual(
+            next(r for r in rows if r["rank"] == 1)["value"], [10, 20, 30, 40]
+        )
 
 
 class TestMooncakePGP2PCPU(_P2PMixin, MooncakePGCPUBackendTestCase):
