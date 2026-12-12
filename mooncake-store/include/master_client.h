@@ -20,7 +20,8 @@
 #include "config/rpc_protocol_config.h"
 #include "config/rpc_timeout_config.h"
 #include "replica.h"
-#include "segment.h"
+#include "segment/status.h"
+#include "segment/usage.h"
 #include "types.h"
 #include "rpc_types.h"
 #include "engram_coordinator.h"
@@ -375,6 +376,10 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<void, ErrorCode> Remove(const std::string& key,
                                                        bool force = false);
+
+    // Literal prefix union; empty prefixes are invalid.
+    [[nodiscard]] tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false);
 
     /**
      * @brief Removes objects from the master whose keys match a regex pattern.

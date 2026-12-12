@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "local_ssd/manager.h"
@@ -177,6 +179,149 @@ TEST(LocalSsdTaskMailboxTest, TakePromotionsKeepsGlobalRecencyAcrossTicks) {
     EXPECT_EQ(rest[0], Promotion("t", "k4", 1));
     EXPECT_EQ(rest[1], Promotion("t", "k3", 1));
     EXPECT_EQ(rest[2], Promotion("t", "k1", 1));
+}
+
+std::vector<std::string> Keys(const std::vector<OffloadTaskItem>& tasks) {
+    std::vector<std::string> keys;
+    keys.reserve(tasks.size());
+    for (const auto& task : tasks) keys.push_back(task.key);
+    return keys;
+}
+
+// offload_ordered_buckets: offload tasks come out in enqueue order, so the
+// keys of one put stay adjacent and the store packs them into one bucket.
+TEST(LocalSsdTaskMailboxTest, OrderedOffloadsAreDeliveredInEnqueueOrder) {
+    LocalSsdTaskMailbox mailbox(true, /*ordered_offloads=*/true);
+    // Neither name order nor insertion into a hash map matches this order.
+    std::vector<std::string> enqueued;
+    for (int i = 0; i < 50; ++i) {
+        enqueued.push_back("k" + std::to_string((i * 37) % 50));
+        ASSERT_TRUE(mailbox.EnqueueOffload(Offload("t", enqueued.back(), i),
+                                           1000) == ErrorCode::OK);
+    }
+    // A removed key is skipped, a key removed and enqueued again goes last,
+    // and a duplicate enqueue is still rejected.
+    ASSERT_TRUE(mailbox.RemoveOffload(TenantId("t"), enqueued[3]));
+    ASSERT_TRUE(mailbox.RemoveOffload(TenantId("t"), enqueued[10]));
+    ASSERT_TRUE(mailbox.EnqueueOffload(Offload("t", enqueued[10], 10), 1000) ==
+                ErrorCode::OK);
+    ASSERT_TRUE(mailbox.EnqueueOffload(Offload("t", enqueued[5], 5), 1000) ==
+                ErrorCode::OBJECT_ALREADY_EXISTS);
+
+    std::vector<OffloadTaskItem> expected;
+    for (int i = 0; i < 50; ++i) {
+        if (i == 3 || i == 10) continue;
+        expected.push_back(Offload("t", enqueued[i], i));
+    }
+    expected.push_back(Offload("t", enqueued[10], 10));
+    EXPECT_EQ(mailbox.SetOffloadingAndTakePending(true), expected);
+    EXPECT_TRUE(mailbox.SetOffloadingAndTakePending(true).empty());
+
+    // The next take starts a fresh order, across tenants too.
+    ASSERT_TRUE(mailbox.EnqueueOffload(Offload("t2", "z", 1), 1000) ==
+                ErrorCode::OK);
+    ASSERT_TRUE(mailbox.EnqueueOffload(Offload("t", "a", 2), 1000) ==
+                ErrorCode::OK);
+    ASSERT_TRUE(mailbox.EnqueueOffload(Offload("t2", "a", 3), 1000) ==
+                ErrorCode::OK);
+    EXPECT_EQ(mailbox.SetOffloadingAndTakePending(false),
+              (std::vector<OffloadTaskItem>{Offload("t2", "z", 1),
+                                            Offload("t", "a", 2),
+                                            Offload("t2", "a", 3)}));
+}
+
+// Enqueue/remove churn between two takes: each queued task comes out once, at
+// the place of its latest enqueue, also when that is between other tasks and
+// when the same key is enqueued again many times.
+TEST(LocalSsdTaskMailboxTest, OrderedOffloadsKeepLatestEnqueueOrderUnderChurn) {
+    constexpr size_t kLimit = 8;
+    LocalSsdTaskMailbox mailbox(true, /*ordered_offloads=*/true);
+    ASSERT_TRUE(mailbox.EnqueueOffload(Offload("t", "first", 0), kLimit) ==
+                ErrorCode::OK);
+    ASSERT_TRUE(mailbox.EnqueueOffload(Offload("t", "moved", 0), kLimit) ==
+                ErrorCode::OK);
+    for (int round = 0; round < 200; ++round) {
+        const std::string key = "churn" + std::to_string(round);
+        ASSERT_TRUE(mailbox.EnqueueOffload(Offload("t", key, 1), kLimit) ==
+                    ErrorCode::OK);
+        ASSERT_TRUE(mailbox.RemoveOffload(TenantId("t"), key));
+        // "moved" is removed and enqueued again in every round.
+        ASSERT_TRUE(mailbox.RemoveOffload(TenantId("t"), "moved"));
+        ASSERT_TRUE(mailbox.EnqueueOffload(Offload("t", "moved", round),
+                                           kLimit) == ErrorCode::OK);
+    }
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_TRUE(mailbox.EnqueueOffload(
+                        Offload("t", "live" + std::to_string(i), i), kLimit) ==
+                    ErrorCode::OK);
+    }
+    EXPECT_EQ(mailbox.SetOffloadingAndTakePending(true),
+              (std::vector<OffloadTaskItem>{
+                  Offload("t", "first", 0), Offload("t", "moved", 199),
+                  Offload("t", "live0", 0), Offload("t", "live1", 1),
+                  Offload("t", "live2", 2), Offload("t", "live3", 3),
+                  Offload("t", "live4", 4)}));
+    EXPECT_TRUE(mailbox.SetOffloadingAndTakePending(true).empty());
+}
+
+// Flag off (the default): the same tasks as before, in the map's iteration
+// order, as on main; the take does not sort. A hash map with the same scoped
+// keys, inserted and erased in the same sequence, iterates in that order.
+TEST(LocalSsdTaskMailboxTest, UnorderedOffloadsDeliverTheSameSet) {
+    LocalSsdTaskMailbox mailbox(true);
+    std::unordered_map<std::string, std::string> mirror;
+    std::vector<std::string> enqueued;
+    for (int i = 0; i < 20; ++i) {
+        enqueued.push_back("k" + std::to_string(i));
+        ASSERT_TRUE(mailbox.EnqueueOffload(Offload("t", enqueued.back(), i),
+                                           1000) == ErrorCode::OK);
+        mirror.emplace(TenantId("t").MakeScopedKey(enqueued.back()),
+                       enqueued.back());
+    }
+    ASSERT_TRUE(mailbox.RemoveOffload(TenantId("t"), "k7"));
+    mirror.erase(TenantId("t").MakeScopedKey("k7"));
+    enqueued.erase(enqueued.begin() + 7);
+    std::vector<std::string> map_order;
+    for (const auto& [scoped_key, key] : mirror) map_order.push_back(key);
+    // Not the enqueue order, so a sorted take would fail the check below.
+    ASSERT_NE(map_order, enqueued);
+    auto keys = Keys(mailbox.SetOffloadingAndTakePending(true));
+    EXPECT_EQ(keys, map_order);
+    std::sort(keys.begin(), keys.end());
+    std::sort(enqueued.begin(), enqueued.end());
+    EXPECT_EQ(keys, enqueued);
+    EXPECT_TRUE(mailbox.SetOffloadingAndTakePending(true).empty());
+}
+
+// The manager hands the setting to every client's mailbox, tracked offloads
+// included, and a cancelled mirror leaves no gap in the order.
+TEST(LocalSsdManagerTest, OrderedOffloadsApplyToEveryClient) {
+    LocalSsdManager manager(/*ordered_offloads=*/true);
+    EXPECT_TRUE(manager.ordered_offloads());
+    EXPECT_FALSE(LocalSsdManager().ordered_offloads());
+    const UUID client_a{1, 2};
+    const UUID client_b{3, 4};
+    ASSERT_TRUE(manager.RegisterClient(client_a, true) == ErrorCode::OK);
+    ASSERT_TRUE(manager.RegisterClient(client_b, true) == ErrorCode::OK);
+    const std::vector<std::string> order{"m", "c", "x", "a", "q", "b"};
+    for (size_t i = 0; i < order.size(); ++i) {
+        // Mirrored to both clients; every other one tracked and counted, as
+        // async offload-on-evict queues it.
+        ASSERT_TRUE(Enqueue(manager, {client_a, client_b},
+                            Offload("t", order[i], 1),
+                            i % 2 == 0 ? Untracked(100) : Counted(100))
+                        .has_value());
+    }
+    ASSERT_TRUE(manager.CancelOffloadsIfAllPending({client_a, client_b},
+                                                   TenantId("t"), "x"));
+    const std::vector<std::string> expected{"m", "c", "a", "q", "b"};
+    for (const auto& client : {client_a, client_b}) {
+        auto tasks = manager.SetOffloadingAndTakePending(client, true);
+        ASSERT_TRUE(tasks.has_value());
+        EXPECT_EQ(Keys(*tasks), expected);
+        // The tracked ones ("c", "a", "b") went in flight.
+        EXPECT_EQ(StateOf(manager, client).inflight_objects, 3u);
+    }
 }
 
 TEST(LocalSsdManagerTest, TouchPromotionIsClientScoped) {

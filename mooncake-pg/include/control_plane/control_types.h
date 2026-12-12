@@ -29,10 +29,9 @@ using DeviceUUID = std::array<uint8_t, 16>;
 //   * Reject multiple exact matches and never modify an existing rank_order.
 //
 // AttachOrExtend:
-//   * Attach when exactly one existing group is an exact match.
-//   * Otherwise, extend only when exactly one existing rank_order is a proper
-//     prefix, max_group_size matches, and the registering rank is in the
-//     appended suffix.
+//   * Resolve exactly one matching or prefix-compatible existing order with
+//     the same max_group_size. An assigned slot can reattach or initiate an
+//     extension when it is not active.
 //   * Reject zero or multiple compatible groups and never create a new
 //     group.
 enum class GroupBootstrapIdResolvePolicy : uint8_t {
