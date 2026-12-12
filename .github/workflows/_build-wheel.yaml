@@ -7,6 +7,10 @@ name: _build-wheel
 on:
   workflow_call:
     inputs:
+      checkout_ref:
+        description: Immutable source revision selected by the caller
+        type: string
+        default: ''
       variant:
         # cuda | cuda13 | non-cuda
         type: string
@@ -27,12 +31,13 @@ on:
         type: string
         default: ''
       use-tent:
-        # Build the TENT runtime into the wheel. Runtime behavior is unchanged
-        # unless a process opts in via MC_USE_TENT=1 (classic engine is the
-        # default facade path), so callers can enable this purely to ship the
-        # capability. Currently opted in by the PR CI cuda13 build and the
-        # nightly cuda13 x86 wheel that feed T-One; release callers stay
-        # false until TENT is validated on arm64.
+        # Build the TENT runtime into the wheel. Behavior is unchanged unless a
+        # process opts in via MC_USE_TENT=1.
+        type: boolean
+        default: false
+      tent-metrics:
+        # Compile the TENT metrics instrumentation in; off by default, like
+        # TENT_METRICS_ENABLED itself.
         type: boolean
         default: false
       use-store-rs:
@@ -68,6 +73,9 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+          persist-credentials: false
 
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory '*'
@@ -129,7 +137,10 @@ jobs:
           # TENT runtime (off unless activated via MC_USE_TENT=1 at runtime).
           # liburing is provided by dependencies.sh / mooncake_provide_liburing().
           if [ "${{ inputs.use-tent }}" = "true" ]; then
-            cmake_args="$cmake_args -DUSE_TENT=ON -DTENT_METRICS_ENABLED=ON"
+            cmake_args="$cmake_args -DUSE_TENT=ON"
+            if [ "${{ inputs.tent-metrics }}" = "true" ]; then
+              cmake_args="$cmake_args -DTENT_METRICS_ENABLED=ON"
+            fi
           fi
 
           # Store-RS links both the classic TE and TENT shims. This opt-in is
@@ -194,14 +205,16 @@ jobs:
             tar xz -C "$dest" --strip-components=1 "libfabric-${LIBFABRIC_HEADERS_VERSION}/include/rdma"
           test -f "$dest/include/rdma/fabric.h"
 
-      - name: Configure project
+      - name: Install dependencies
         run: |
           SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
           if [ -n "$SUDO" ] && command -v apt-get >/dev/null 2>&1; then
             $SUDO apt-get update -y || true
           fi
-          $SUDO bash -x dependencies.sh -y
-          echo "/usr/local/go/bin" >> "$GITHUB_PATH"
+          $SUDO env "MOONCAKE_GO_PATH_FILE=$GITHUB_PATH" bash -x dependencies.sh -y
+
+      - name: Configure project
+        run: |
           mkdir -p build && cd build
           # Ninja is required: limit_jobs.cmake caps parallelism through Ninja
           # job pools, which Make ignores (exit 137 on GitHub-hosted runners).
@@ -258,6 +271,7 @@ jobs:
             "$wheel_builder"
         env:
           VERSION: ${{ env.VERSION }}
+          USE_TENT: ${{ inputs.use-tent }}
 
       - name: Smoke test repaired wheel
         shell: bash
@@ -351,6 +365,25 @@ jobs:
           fi
           "$smoke_venv/bin/python" -c \
             'from mooncake import engine; assert engine.SUPPORT_EFA, "EFA support missing"'
+
+          if [ "${{ inputs.use-tent }}" = "true" ]; then
+            # Resolve TENT from the wheel, not the build install under /usr/local/lib.
+            test -f "$site_packages/mooncake/libtent_metrics.so"
+            tent_ld_path=$("$smoke_venv/bin/python" -c \
+              'import os; print(":".join(p for p in os.environ.get("LD_LIBRARY_PATH", "").split(":") if p and p != "/usr/local/lib"))')
+            LD_LIBRARY_PATH="$tent_ld_path" "$smoke_venv/bin/python" -c \
+              'import tent; assert tent.TransferEngine, "TENT bindings missing"'
+            # A second libtent_metrics copy would split the process-wide singleton.
+            for elf in "$site_packages"/mooncake/*.so; do
+              [ -e "$elf" ] || continue
+              resolved=$( { LD_LIBRARY_PATH="$tent_ld_path" ldd "$elf" 2>/dev/null || true; } |
+                awk '/libtent_metrics/ {print $3}')
+              if [ -n "$resolved" ] && [ "$resolved" != "$site_packages/mooncake/libtent_metrics.so" ]; then
+                echo "::error::$elf resolves libtent_metrics.so to '${resolved}', not the wheel copy"
+                exit 1
+              fi
+            done
+          fi
 
           bash scripts/ci/check_wheel_typing.sh "$smoke_venv/bin/python"
 

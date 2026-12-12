@@ -70,7 +70,47 @@ impl<'a> BatchPutItem<'a> {
     }
 }
 
+struct PreparedPutSource<'a> {
+    source: &'a [u8],
+    // Transfer requests borrow raw addresses; keep staged bytes reserved for
+    // as long as the prepared source is used by any transfer chunk.
+    _scratch: Option<ScratchReservation>,
+}
+
+impl PreparedPutSource<'_> {
+    fn as_slice(&self) -> &[u8] {
+        self.source
+    }
+}
+
 impl StoreClient {
+    fn prepare_put_source<'a>(
+        &'a self,
+        value: &'a [u8],
+        registered_source: Option<*mut c_void>,
+    ) -> Result<PreparedPutSource<'a>> {
+        if let Some(source) = registered_source {
+            debug_assert_eq!(source.cast_const().cast::<u8>(), value.as_ptr());
+            return Ok(PreparedPutSource {
+                source: value,
+                _scratch: None,
+            });
+        }
+
+        let scratch = {
+            let state = self.state.lock();
+            state.memory_ref()?.plan_scratch(&[value.len()])?
+        };
+        copy_into_region(scratch[0], value);
+        // SAFETY: the reservation covers these initialized bytes and moves
+        // with the slice. Borrowing self keeps the backing local memory alive.
+        let source = unsafe { slice::from_raw_parts(scratch[0].addr.cast::<u8>(), value.len()) };
+        Ok(PreparedPutSource {
+            source,
+            _scratch: Some(scratch),
+        })
+    }
+
     fn batch_put_reserve_needs_current_routes(&self, requests: &[BatchPutItem<'_>]) -> Result<bool> {
         if self.namespace_quota.is_some() {
             return Ok(true);
@@ -223,40 +263,20 @@ impl StoreClient {
                 let tracker =
                     OperationTracker::new("put_remote_batch_write").input_bytes(remote_bytes);
                 let result = (|| {
-                    let requests = if let Some(source) = registered_source {
-                        let mut requests = Vec::new();
-                        for (handle, target_offset, info) in &remote_requests {
-                            requests.extend(Self::target_buffer_transfer_requests(
-                                Opcode::Write,
-                                *handle,
-                                *target_offset,
-                                source,
-                                value.len() as u64,
-                                info,
-                                transport.max_registration_bytes(),
-                            )?);
-                        }
-                        requests
-                    } else {
-                        let scratch = {
-                            let state = self.state.lock();
-                            state.memory_ref()?.plan_scratch(&[value.len()])?
-                        };
-                        copy_into_region(scratch[0], value);
-                        let mut requests = Vec::new();
-                        for (handle, target_offset, info) in &remote_requests {
-                            requests.extend(Self::target_buffer_transfer_requests(
-                                Opcode::Write,
-                                *handle,
-                                *target_offset,
-                                scratch[0].addr,
-                                value.len() as u64,
-                                info,
-                                transport.max_registration_bytes(),
-                            )?);
-                        }
-                        requests
-                    };
+                    let prepared_source = self.prepare_put_source(value, registered_source)?;
+                    let source = prepared_source.as_slice();
+                    let mut requests = Vec::new();
+                    for (handle, target_offset, info) in &remote_requests {
+                        requests.extend(Self::target_buffer_transfer_requests(
+                            Opcode::Write,
+                            *handle,
+                            *target_offset,
+                            source.as_ptr().cast_mut().cast(),
+                            source.len() as u64,
+                            info,
+                            transport.max_registration_bytes(),
+                        )?);
+                    }
                     let chunk_size = self.remote_write_chunk_limit(value.len(), requests.len());
                     for chunk in requests.chunks(chunk_size) {
                         let batch_id = transport.allocate_batch(chunk.len())?;

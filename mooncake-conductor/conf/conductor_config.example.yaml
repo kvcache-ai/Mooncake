@@ -1,0 +1,49 @@
+http_server_port: 13333
+rpc_server_port: 13334
+max_blocks_per_context: 200000
+
+# Keep only the entries you deploy and replace the example addresses.
+kvevent_instance:
+  vllm-prefill:
+    type: vLLM
+    endpoint: "tcp://127.0.0.1:5557"
+    # Required for new vLLM and vLLM-Ascend deployments.
+    # Use the engine's HTTP origin. Conductor adds /version.
+    engine_http_base_url: "http://127.0.0.1:8000"
+    modelname: qwen2.5
+    block_size: 16
+    dp_rank: 0
+    hash_profile:
+      strategy: vllm_v1
+      algorithm: sha256_cbor
+      # Quote numeric seeds to preserve the original string.
+      python_hash_seed: "0"
+      index_projection: low64_be
+
+  # Shared Store for vllm-prefill. Use the same cache context and hash profile.
+  mooncake-store:
+    type: Mooncake
+    # Enable KV events on the master and set its reachable ZMQ PUB address here.
+    endpoint: "tcp://127.0.0.1:7557"
+    modelname: qwen2.5
+    block_size: 16
+    dp_rank: 0
+    hash_profile:
+      strategy: vllm_v1
+      algorithm: sha256_cbor
+      python_hash_seed: "0"
+      index_projection: low64_be
+
+  sglang-prefill:
+    type: SGLang
+    endpoint: "tcp://127.0.0.1:6557"
+    # Required for new SGLang deployments.
+    # Use the engine's HTTP origin. Conductor adds /server_info.
+    engine_http_base_url: "http://127.0.0.1:30000"
+    modelname: llama3.1
+    block_size: 16
+    dp_rank: 0
+    hash_profile:
+      strategy: sglang
+      algorithm: sha256_raw
+      index_projection: first64_be

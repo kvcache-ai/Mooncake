@@ -86,12 +86,14 @@ struct ObjectMetadata {
                    bool enable_hard_pin = false,
                    ObjectDataType data_type_ = ObjectDataType::UNKNOWN,
                    std::string group_id_ = "",
-                   std::string residency_affinity_id_ = "")
+                   std::string residency_affinity_id_ = "",
+                   KVCacheKind kv_cache_kind_ = KVCacheKind::UNSPECIFIED)
         : client_id(client_id_),
           put_start_time(put_start_time_),
           group_id(std::move(group_id_)),
           residency_affinity_id(std::move(residency_affinity_id_)),
           data_type(data_type_),
+          kv_cache_kind(kv_cache_kind_),
           key_group(
               MasterMetricManager::instance().classify_key_group(key_.value)),
           hard_pinned(enable_hard_pin),
@@ -114,11 +116,12 @@ struct ObjectMetadata {
                    bool enable_hard_pin = false,
                    ObjectDataType data_type_ = ObjectDataType::UNKNOWN,
                    std::string group_id_ = "",
-                   std::string residency_affinity_id_ = "")
+                   std::string residency_affinity_id_ = "",
+                   KVCacheKind kv_cache_kind_ = KVCacheKind::UNSPECIFIED)
         : ObjectMetadata(KeyView{}, client_id_, put_start_time_, value_length,
                          std::move(reps), std::move(committed_soft_pin_timeout),
                          enable_hard_pin, data_type_, std::move(group_id_),
-                         std::move(residency_affinity_id_)) {}
+                         std::move(residency_affinity_id_), kv_cache_kind_) {}
 
     ObjectMetadata(const ObjectMetadata&) = delete;
     ObjectMetadata& operator=(const ObjectMetadata&) = delete;
@@ -171,7 +174,10 @@ struct ObjectMetadata {
     }
 
     mutable SpinLock lock;
-    const ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    // Same-size upsert may reclassify a KV cache object.
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    // Meaningful for KVCACHE objects. UNSPECIFIED keeps legacy eviction.
+    KVCacheKind kv_cache_kind{KVCacheKind::UNSPECIFIED};
     const uint8_t key_group;
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};

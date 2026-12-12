@@ -14,6 +14,10 @@ struct FileStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_FILE_STORAGE_PATH);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES);
+    // Opt-in HugeTLB backing of the staging buffer above (1/0, true/false,
+    // yes/no, on/off). Kept as a string so an invalid value can be warned
+    // about.
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE);
     MC_DEFINE_ENV_VAR(int64_t, MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_SCANMETA_ITERATOR_KEYS_LIMIT);
@@ -38,6 +42,12 @@ struct FileStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_USE_URING);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_USE_URING);
+};
+
+struct OffloadReadChunkEnvironmentVariables {
+    // Keep the raw strings so an invalid value can be warned about.
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_READ_CHUNK_BYTES);
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY);
 };
 
 struct FilePerKeyEnvironmentVariables {
@@ -313,6 +323,9 @@ struct RedisConnectionEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_REDIS_COMMAND_TIMEOUT_MS);
     MC_DEFINE_ENV_VAR(std::string, MC_REDIS_TOPOLOGY_REFRESH_MS);
     MC_DEFINE_ENV_VAR(std::string, MC_REDIS_MAX_REDIRECTS);
+    MC_DEFINE_ENV_VAR(std::string, MC_REDIS_DURABILITY_PROFILE);
+    MC_DEFINE_ENV_VAR(std::string, MC_REDIS_REPLICATION_ACK_TIMEOUT_MS);
+    MC_DEFINE_ENV_VAR(std::string, MC_REDIS_AOF_ACK_TIMEOUT_MS);
     // Keep the DB index as a string so an explicitly empty value remains
     // distinguishable from a nonempty malformed value.
     MC_DEFINE_ENV_VAR(std::string, MC_REDIS_DB_INDEX);

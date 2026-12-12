@@ -4,16 +4,19 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 #include "master_metric_manager.h"
+#include "object_test_helpers.h"
 #include "types.h"
 
 namespace mooncake::test {
@@ -43,9 +46,11 @@ class MasterServiceSSDTest : public ::testing::Test {
     }
 };
 
-std::unique_ptr<MasterService> CreateSsdAwareOffloadService() {
+std::unique_ptr<MasterService> CreateSsdAwareOffloadService(
+    bool offload_ordered_buckets = false) {
     MasterServiceConfig config;
     config.offload_config.enable_offload = true;
+    config.offload_config.offload_ordered_buckets = offload_ordered_buckets;
     config.default_kv_lease_ttl = 0;
     config.allocation_strategy_type =
         AllocationStrategyType::SSD_FREE_RATIO_FIRST;
@@ -89,6 +94,65 @@ void PutAndOffload(MasterService& service, const UUID& client_id,
                          .size = object_size};
     ASSERT_TRUE(service.NotifyOffloadSuccess(client_id, {task}, {metadata})
                     .has_value());
+}
+
+TEST_F(MasterServiceSSDTest, IdleRequestPathsLeaveTaskFieldsUnallocated) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    const UUID client_id = generate_uuid();
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "idle-node";
+    segment.te_endpoint = segment.name;
+    segment.base = 0x310000000;
+    segment.size = 16 * 1024 * 1024;
+    ASSERT_TRUE(service.MountSegment(segment, client_id));
+    ASSERT_TRUE(service.MountLocalDiskSegment(client_id, false));
+
+    const auto tenant = TenantId::Default();
+    const std::string key = "idle-key";
+    auto expect_idle = [&] {
+        auto object = MasterServiceTestPeer::ReadObject(service, {tenant, key});
+        ASSERT_TRUE(object);
+        EXPECT_FALSE(object->state().HasTaskFields());
+    };
+
+    ASSERT_TRUE(service.PutStart(client_id, key, tenant, 1024, {}));
+    ASSERT_TRUE(service.PutEnd(client_id, key, tenant, ReplicaType::MEMORY));
+    expect_idle();
+    ASSERT_TRUE(service.UpsertStart(client_id, key, tenant, 1024, {}));
+    expect_idle();
+    ASSERT_TRUE(service.PutEnd(client_id, key, tenant, ReplicaType::MEMORY));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ASSERT_TRUE(service.NotifyPromotionFailure(client_id, key, tenant));
+        expect_idle();
+    }
+    ASSERT_TRUE(service.Remove(key, tenant, true));
+    EXPECT_FALSE(MasterServiceTestPeer::ReadObject(service, {tenant, key}));
+}
+
+TEST_F(MasterServiceSSDTest,
+       EraseMetadataKeepsIdleTaskFieldsAbsentUntilTearDown) {
+    // Inspect after service cleanup, while the route still owns the record.
+    struct Observer : metadata::NamespaceObserver {
+        bool saw_teardown = false;
+        void OnBeforeTearDown(const TenantId&,
+                              const route::WriteGuard& guard) override {
+            saw_teardown = true;
+            EXPECT_FALSE(guard.state().HasTaskFields());
+        }
+        void OnWriteRelease(const TenantId&,
+                            const route::WriteGuard&) override {}
+    } observer;
+    MasterService service(MasterServiceConfig{});
+    metadata::Namespace ns(TenantId::Default(), nullptr, nullptr, nullptr,
+                           &observer);
+    auto guard = ns.objects.WriteKey("idle");
+    PublishEnvelope(guard);
+    MasterServiceTestPeer(service).EraseMetadata(ns, guard);
+    EXPECT_TRUE(observer.saw_teardown);
 }
 
 TEST_F(MasterServiceSSDTest, PutRevokeProcessingDiskKeepsSsdTotal) {
@@ -630,7 +694,7 @@ TEST_F(MasterServiceSSDTest, RemountSurvivesRetiredLocalDiskCleanup) {
 //      metadata (e.g. a DISK/LOCAL_DISK/DFS replica).
 //   2. every segment name is nullopt  — a MEMORY/NOF replica whose backing
 //      buffer is absent or has an invalid allocator, so get_segment_names()
-//      yields a single nullopt entry and the loop body is skipped for it.
+//      yields a single nullopt entry.
 //
 // In both cases the caller's `if (result)` branch fired, pinned the source
 // replica, and recorded an offloading task for work that was never submitted,
@@ -651,8 +715,7 @@ TEST_F(MasterServiceSSDTest, PushOffloadingQueueReportsNoopAsFailure) {
     const TenantId tenant = TenantId::Default();
     const std::string key = "noop_offload_key";
 
-    // Path 2: MEMORY replica with a null buffer -> get_segment_names() is
-    // [nullopt] -> the loop enqueues nothing -> the !any_enqueued guard fires.
+    // A memory replica with a null buffer yields one absent segment name.
     Replica all_nullopt_replica(/*buffer=*/nullptr, ReplicaStatus::COMPLETE);
     ASSERT_FALSE(all_nullopt_replica.get_segment_names().empty());
     auto r2 =
@@ -662,8 +725,7 @@ TEST_F(MasterServiceSSDTest, PushOffloadingQueueReportsNoopAsFailure) {
            "(issue #2997)";
     EXPECT_EQ(ErrorCode::UNABLE_OFFLOADING, r2.error());
 
-    // Path 1: a non-MEMORY/non-NOF replica -> get_segment_names() is empty ->
-    // the empty-source guard fires before the loop.
+    // A disk replica has no source segment names.
     Replica empty_names_replica(/*file_path=*/"/tmp/nonexistent_offload_src",
                                 /*object_size=*/1024, ReplicaStatus::COMPLETE);
     ASSERT_TRUE(empty_names_replica.get_segment_names().empty());
@@ -672,6 +734,44 @@ TEST_F(MasterServiceSSDTest, PushOffloadingQueueReportsNoopAsFailure) {
     ASSERT_FALSE(r1.has_value())
         << "empty segment names must not report a silent success (issue #2997)";
     EXPECT_EQ(ErrorCode::UNABLE_OFFLOADING, r1.error());
+}
+
+// offload_ordered_buckets on the master: the heartbeat hands the store its
+// offload tasks in PutEnd order, so that keys put together can share a
+// bucket. Off, the same tasks come out in unspecified order.
+TEST_F(MasterServiceSSDTest, OrderedOffloadsReachTheStoreInPutOrder) {
+    for (const bool ordered : {true, false}) {
+        SCOPED_TRACE(ordered ? "ordered" : "unordered");
+        auto service = CreateSsdAwareOffloadService(ordered);
+        const UUID client_id = generate_uuid();
+        MountMemoryAndLocalDisk(*service, client_id, "ordered_offload_segment",
+                                0x330000000);
+
+        std::vector<std::string> put_order;
+        for (int i = 0; i < 64; ++i) {
+            put_order.push_back("prefix_block_" + std::to_string(i * 23 % 64));
+            ReplicateConfig config;
+            config.replica_num = 1;
+            ASSERT_TRUE(service
+                            ->PutStart(client_id, put_order.back(),
+                                       TenantId::Default(), 1024, config)
+                            .has_value());
+            ASSERT_TRUE(service
+                            ->PutEnd(client_id, put_order.back(),
+                                     TenantId::Default(), ReplicaType::MEMORY)
+                            .has_value());
+        }
+
+        auto tasks = service->OffloadObjectHeartbeat(client_id, true);
+        ASSERT_TRUE(tasks.has_value());
+        std::vector<std::string> delivered;
+        for (const auto& task : *tasks) delivered.push_back(task.key);
+        if (!ordered) {
+            std::sort(delivered.begin(), delivered.end());
+            std::sort(put_order.begin(), put_order.end());
+        }
+        EXPECT_EQ(delivered, put_order);
+    }
 }
 
 }  // namespace mooncake::test
