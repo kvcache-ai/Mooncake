@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -505,6 +506,9 @@ class TransferEngineImpl {
         std::string location;
         bool remote_accessible;
         size_t users = 0;
+        // Unregister has started; new submits that touch this region fail.
+        // Checked under shared_lock while publishing quiesce spans so the
+        // waitMemoryIdle → dereg window cannot race a concurrent submit.
         bool releasing = false;
     };
 
@@ -541,6 +545,34 @@ class TransferEngineImpl {
     void insertMemoryRegionLocked(const MemoryRegion& region);
 
     void eraseMemoryRegionLocked(void* addr);
+
+    // Full registered length for [addr, addr+length) overlap checks.
+    // False when addr is not an exact registered base.
+    bool lookupLocalRegionLength(void* addr, uint64_t* length);
+
+    // Returns ERR_BATCH_BUSY when transfers still reference this registered
+    // region; ERR_INVALID_ARGUMENT if waitMemoryIdle fails for any other
+    // reason (refuses deregister — never treats transport error as idle).
+    // Unknown addresses return 0 and leave the transport's own
+    // not-registered result in place. timeout_ms is the remaining budget
+    // for this address (batch unregister shares one deadline).
+    // Marks the region releasing first, waits until no live batch references,
+    // then leaves releasing set until erase. Concurrent submits take a
+    // shared_lock and either fail on releasing or publish spans before the
+    // unique drain lock is free — no per-submit pin counters.
+    // Scope: local initiator batches that published req.source spans. Does
+    // not cover remote one-sided peers or polling-only transports whose
+    // caller never polled getTransferStatus().
+    int quiesceBeforeDeregister(void* addr, int64_t timeout_ms = 5000);
+
+    // Containing registered base for addr, or nullopt if unregistered.
+    std::optional<uintptr_t> findContainingRegionBaseLocked(
+        uintptr_t addr) const;
+
+    // Run publish_fn under shared_lock after confirming no source overlaps a
+    // releasing region. Fail with BatchBusy if draining.
+    Status withSubmitAdmission(const std::vector<TransferRequest>& entries,
+                               const std::function<Status()>& publish_fn);
 
     void clearSkipRegistrationLocked(void* addr);
 
