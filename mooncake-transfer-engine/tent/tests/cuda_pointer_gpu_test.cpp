@@ -42,6 +42,23 @@ TEST(CudaPointerGpuTest, CrossDeviceStreamCreationRestoresCallerDevice) {
     ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.get()));
 }
 
+TEST(CudaPointerGpuTest, CrossDeviceAllocationFailureRestoresCallerDevice) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2)
+        GTEST_SKIP() << "Requires two visible CUDA devices";
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+    CudaPlatform platform(nullptr);
+    MemoryOptions options;
+    options.location = "cuda:1";
+    void* ptr = nullptr;
+
+    EXPECT_FALSE(platform.allocate(&ptr, size_t{1} << 50, options).ok());
+    int device = -1;
+    ASSERT_EQ(cudaSuccess, cudaGetDevice(&device));
+    EXPECT_EQ(0, device);
+    (void)cudaGetLastError();
+}
+
 TEST(CudaPointerGpuTest, RealAllocationsCopiesAndContextRestoration) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();

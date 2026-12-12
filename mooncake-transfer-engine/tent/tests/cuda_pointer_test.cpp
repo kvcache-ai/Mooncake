@@ -40,6 +40,7 @@ struct Attributes {
 std::map<CUdeviceptr, Attributes> pointers;
 int copies, frees, host_frees, numa_probes, stream_creates, stream_destroys;
 bool fail_copy, fail_next_stream_create, fail_next_restore_device;
+bool fail_next_malloc;
 bool fail_set_device, fail_free;
 bool fail_restore_context;
 CUcontext current_context;
@@ -53,6 +54,7 @@ class CudaPointerTest : public testing::Test {
         copies = frees = host_frees = numa_probes = stream_creates =
             stream_destroys = 0;
         fail_copy = fail_next_stream_create = fail_next_restore_device = false;
+        fail_next_malloc = false;
         fail_set_device = fail_free = false;
         fail_restore_context = false;
         current_context = reinterpret_cast<CUcontext>(0x1234);
@@ -159,6 +161,8 @@ cudaError_t __wrap_cudaMemcpy(void* dst, const void* src, size_t size,
     return __wrap_cudaMemcpyAsync(dst, src, size, kind, nullptr);
 }
 cudaError_t __wrap_cudaMalloc(void** ptr, size_t) {
+    if (std::exchange(fail_next_malloc, false))
+        return cudaErrorMemoryAllocation;
     *ptr = allocation;
     return cudaSuccess;
 }
@@ -183,6 +187,24 @@ TEST_F(CudaPointerTest, HostControl) {
     EXPECT_EQ(0, stream_creates);
     EXPECT_TRUE(platform.free(dst, sizeof(dst)).ok());
     EXPECT_EQ(1, host_frees);
+}
+
+TEST_F(CudaPointerTest, AllocationFailureRestoresCallerDevice) {
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+    CudaPlatform platform(nullptr);
+    MemoryOptions options;
+    options.location = "cuda:1";
+    void* ptr = nullptr;
+    fail_next_malloc = true;
+
+    const auto failure = platform.allocate(&ptr, 16, options);
+    EXPECT_TRUE(failure.IsInternalError()) << failure;
+    EXPECT_NE(
+        failure.message().find(cudaGetErrorString(cudaErrorMemoryAllocation)),
+        std::string::npos);
+    int device = -1;
+    ASSERT_EQ(cudaSuccess, cudaGetDevice(&device));
+    EXPECT_EQ(0, device);
 }
 
 TEST_F(CudaPointerTest, StreamCreationFailureRestoresCallerDevice) {
