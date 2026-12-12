@@ -607,13 +607,13 @@ TEST_F(LeaseEvictionIndexTest,
     {
         auto g1 = ns_.objects.Write("k1");
         ASSERT_TRUE(g1.has_value());
-        g1->metadata().ClearGroupLease();
+        g1->metadata().SetGroupLease(nullptr);
         g1->metadata().SetLeaseDeadline(t0_ + seconds(1));
     }
     {
         auto g2 = ns_.objects.Write("k2");
         ASSERT_TRUE(g2.has_value());
-        g2->metadata().ClearGroupLease();
+        g2->metadata().SetGroupLease(nullptr);
         g2->metadata().SetLeaseDeadline(t0_ + seconds(3));
     }
     // Unattached grouped members file safely as standalone entries.

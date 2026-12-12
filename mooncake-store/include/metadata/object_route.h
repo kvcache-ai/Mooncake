@@ -937,7 +937,7 @@ void ObjectRoute::ReadKeyInLockedStripe(Stripe& stripe, size_t index,
         return;
     }
     if (slot.record_.has_value()) {
-        on_hit(index, slot.record_->metadata);
+        on_hit(index, std::as_const(slot.record_->metadata));
     }
 }
 
@@ -948,7 +948,7 @@ void ObjectRoute::ResolveDeferredReads(std::vector<DeferredRead>& deferred,
         KeySlot& slot = *item.slot;
         std::shared_lock<std::shared_mutex> slot_lock(slot.mutex_);
         if (slot.record_.has_value()) {
-            on_hit(item.index, slot.record_->metadata);
+            on_hit(item.index, std::as_const(slot.record_->metadata));
         }
     }
     deferred.clear();
