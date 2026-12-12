@@ -103,8 +103,12 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     }
 
     ha::BatchOpLogSnapshotManifest manifest;
+    const auto& weights = capture.weight_metadata;
     const bool has_weight_state =
-        capture.weight_metadata != WeightMetadataSnapshot{} ||
+        !weights.metadata.empty() || !weights.leases.empty() ||
+        !weights.operations.empty() || weights.next_lease_id != 1 ||
+        weights.next_operation_id != 1 ||
+        (weights.lineages.has_value() && !weights.lineages->empty()) ||
         capture.object_storage.target.has_value();
     if (has_weight_state) {
         manifest.schema_version = ha::kBatchOpLogWeightSnapshotSchemaVersion;

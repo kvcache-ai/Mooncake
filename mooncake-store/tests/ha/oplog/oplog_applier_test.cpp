@@ -259,6 +259,7 @@ WeightRevisionMetadata MakeWeightMetadata(uint64_t metadata_generation) {
         .metadata_generation = metadata_generation,
         .created_at_ms = 100,
         .updated_at_ms = 100 + metadata_generation,
+        .last_accessed_at_ms = 100,
     };
 }
 

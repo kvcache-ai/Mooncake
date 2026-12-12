@@ -330,6 +330,7 @@ WeightMetadataSnapshot MakeWeightSnapshot(bool active) {
     metadata.metadata_generation = active ? 3 : 2;
     metadata.created_at_ms = 100;
     metadata.updated_at_ms = 200;
+    metadata.last_accessed_at_ms = 100;
     WeightMetadataSnapshot snapshot;
     snapshot.leases.push_back({
         .lease_id = 42,
@@ -900,6 +901,110 @@ TEST_F(BatchOpLogSnapshotWriterTest, WritesEmptyClusterWithoutObjectChunks) {
 }
 
 TEST_F(BatchOpLogSnapshotWriterTest,
+       EmptyLineageRepresentationsDoNotCreateWeightObjects) {
+    for (const bool explicit_empty : {false, true}) {
+        auto capture = StartCapture(0);
+        ASSERT_TRUE(capture);
+        capture->weight_metadata = WeightMetadataSnapshot{};
+        if (explicit_empty) {
+            capture->weight_metadata.lineages =
+                std::vector<WeightLineageMetadata>{};
+        }
+        FakeObjectStore object_store;
+        BatchOpLogSnapshotWriter writer(object_store);
+        auto encoded =
+            writer.Write(*standby_, *capture, "snapshots", "0-42", 2, 1234);
+        ASSERT_TRUE(encoded) << encoded.error();
+        auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(*encoded);
+        ASSERT_TRUE(descriptor);
+        EXPECT_EQ(ha::kBatchOpLogSnapshotSchemaVersion,
+                  descriptor->schema_version);
+        std::string manifest_json;
+        ASSERT_TRUE(object_store.DownloadString(descriptor->manifest_key,
+                                                manifest_json));
+        auto manifest = ha::DecodeBatchOpLogSnapshotManifest(manifest_json);
+        ASSERT_TRUE(manifest);
+        EXPECT_FALSE(manifest->weight_metadata);
+        standby_->Stop();
+    }
+}
+
+TEST_F(BatchOpLogSnapshotWriterTest,
+       PreservesWeightCountersAndLineagesWithoutLiveRevisions) {
+    for (int state = 0; state < 3; ++state) {
+        auto capture = StartCapture(0);
+        ASSERT_TRUE(capture);
+        auto& weights = capture->weight_metadata;
+        weights = WeightMetadataSnapshot{};
+        if (state == 0) {
+            weights.next_lease_id = 2;
+        } else if (state == 1) {
+            weights.next_operation_id = 2;
+        } else {
+            const auto base =
+                MakeWeightSnapshot(false).metadata.front().identity;
+            auto target = base;
+            target.weight_generation = 8;
+            weights.lineages = std::vector<WeightLineageMetadata>{{
+                .identity = ToWeightLineageIdentity(base),
+                .lineage_metadata_generation = 1,
+                .committed_weight_generation = base.weight_generation,
+                .latest_claim =
+                    WeightUpsertClaim{
+                        .request_id = "request-1",
+                        .base_identity = base,
+                        .target_identity = target,
+                        .mode = WeightUpsertMode::PUT_FIRST,
+                        .phase = WeightUpsertPhase::PREPARING_TARGET,
+                        .expected_base_metadata_generation = 2,
+                        .import =
+                            WeightUpsertImportSummary{
+                                .payload_group_id =
+                                    MakeWeightPayloadGroupId(target),
+                                .expected_payload_count = 1,
+                                .expected_logical_bytes = 1024,
+                                .policy =
+                                    WeightStoragePolicy{
+                                        .preferred_residency =
+                                            WeightResidencyState::HOT,
+                                        .migration_mode =
+                                            WeightMigrationMode::MANUAL},
+                                .affinity_summary =
+                                    WeightAffinitySummary{
+                                        .affinity_count = 1,
+                                        .affinity_digest =
+                                            std::string(64, 'c')}},
+                        .created_at_ms = 100,
+                        .updated_at_ms = 100},
+            }};
+        }
+        ASSERT_TRUE(ValidateWeightMetadataSnapshot(weights));
+        FakeObjectStore object_store;
+        BatchOpLogSnapshotWriter writer(object_store);
+        auto encoded =
+            writer.Write(*standby_, *capture, "snapshots", "0-42", 2, 1234);
+        ASSERT_TRUE(encoded) << encoded.error();
+        auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(*encoded);
+        ASSERT_TRUE(descriptor);
+        EXPECT_EQ(ha::kBatchOpLogWeightSnapshotSchemaVersion,
+                  descriptor->schema_version);
+        std::string manifest_json;
+        ASSERT_TRUE(object_store.DownloadString(descriptor->manifest_key,
+                                                manifest_json));
+        auto manifest = ha::DecodeBatchOpLogSnapshotManifest(manifest_json);
+        ASSERT_TRUE(manifest);
+        ASSERT_TRUE(manifest->weight_metadata);
+        std::vector<uint8_t> payload;
+        ASSERT_TRUE(object_store.DownloadBuffer(manifest->weight_metadata->key,
+                                                payload));
+        auto decoded = DecodeBatchOpLogSnapshotWeightMetadata(payload);
+        ASSERT_TRUE(decoded) << decoded.error();
+        EXPECT_EQ(weights, *decoded);
+        standby_->Stop();
+    }
+}
+
+TEST_F(BatchOpLogSnapshotWriterTest,
        PromotesActiveWeightStateFromCompactedSnapshot) {
     CheckCompactedWeightPromotion(false);
 }
@@ -1213,6 +1318,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
         .metadata_generation = 2,
         .created_at_ms = 100,
         .updated_at_ms = 102,
+        .last_accessed_at_ms = 100,
     };
     const WeightRevisionLease lease{
         .lease_id = 42,
