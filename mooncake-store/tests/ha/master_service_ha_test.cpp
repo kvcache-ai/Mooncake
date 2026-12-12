@@ -7,6 +7,9 @@
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
+#if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
+#include <msgpack.hpp>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -5494,6 +5497,9 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                               .set_cluster_id("same_tier_remove_all_kv")
                               .set_oplog_batch_max_entries(1)
                               .build();
+            config.enable_kv_events = true;
+            config.kv_events_bind_endpoint = "inproc://same-tier-remove-all";
+            config.kv_events_backend_id = "test-backend";
             MasterService service(config);
             MasterServiceTestPeer peer(service);
             peer.SetKvTenantEpochTrackingForTesting(true);
@@ -5523,6 +5529,26 @@ TEST_F(MasterServiceBatchRecordE2ETest,
             }
             ASSERT_TRUE(service.PutEnd(mounted.client_id, key, kDefaultTenant,
                                        ReplicaType::ALL));
+#if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
+            const auto expect_snapshot = [&](std::vector<std::string> media) {
+                auto page = service.GetKvEventSnapshot(kDefaultTenant);
+                ASSERT_TRUE(page);
+                EXPECT_EQ(page->object_count, media.empty() ? 0u : 1u);
+                auto payload =
+                    msgpack::unpack(page->batch.data(), page->batch.size());
+                using Event = std::map<std::string, msgpack::object>;
+                std::vector<std::string> actual_media;
+                for (const auto& event :
+                     payload.get().via.array.ptr[1].as<std::vector<Event>>()) {
+                    EXPECT_EQ(event.at("object_key").as<std::string>(), key);
+                    actual_media.push_back(
+                        event.at("medium").as<std::string>());
+                }
+                std::sort(actual_media.begin(), actual_media.end());
+                EXPECT_EQ(actual_media, media);
+            };
+            expect_snapshot({"cpu", "disk"});
+#endif
             ASSERT_TRUE(writer->PauseCallbacksAfter(2));
 
             bool recovered = false;
@@ -5548,9 +5574,26 @@ TEST_F(MasterServiceBatchRecordE2ETest,
             EXPECT_EQ(peer.GetKvClearedSuppressedForTesting(),
                       recover_before_clear ? 1u : 0u);
             if (!recover_before_clear) {
+#if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
+                // Anchor after both stored events and the tenant clear have
+                // been sent, while the durable REMOVE callback stays gated.
+                const auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (service.GetKvEventStats().published_events < 3 &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                ASSERT_EQ(service.GetKvEventStats().published_events, 3u);
+                expect_snapshot({});
+#endif
                 recover_disk();
             }
             ASSERT_TRUE(recovered);
+#if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
+            // The replacement disk is available before the callback runs.
+            // CPU is still retained for teardown but must stay out of the page.
+            expect_snapshot({"disk"});
+#endif
 
             // The finalizer must remove only the old replicas, not the disk
             // registration that raced with the clear. All four interleavings

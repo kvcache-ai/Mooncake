@@ -110,7 +110,7 @@ RFC #1527 field names.
 
 ## Ordering, loss, and recovery
 
-Sequence numbers are strictly monotonic and gap-free while the publisher runs.
+Sequence numbers increase within one publisher instance.
 Use frame 1 for transport ordering and `event_id` for event ordering within the
 stream.
 
@@ -121,12 +121,27 @@ subscriber must either invalidate the affected `backend_id + tenant_id` state or
 reconcile it against the master, which is the authoritative source for key
 placement.
 
-There is no replay endpoint and no startup snapshot. A subscriber that joins
-after objects were stored receives nothing about them. Publisher state is
-per-process and not persisted, so a master restart resets the sequence counter to
-1 without emitting a reset signal; a subscriber that filters on monotonic
-sequence must be prepared for the counter to move backwards and should reconcile
-against the master rather than discarding the new events.
+The master exposes its publisher ID and sequence at `GET /kv_events/status`.
+Each publisher starts its own counter. A subscriber can recognize a restarted
+master by the new ID even when both counters have reached the same value.
+
+1. Subscribe to the live stream and read the publisher ID. On startup or
+   recovery, request `GET /kv_events/snapshot?tenant_id=...` on the admin
+   port for each tenant whose entries the source will rebuild.
+2. Retract the source's old entries once. Follow `Kv-Events-Next-Cursor` until
+   the last page of each tenant. Each page carries one `stored` event per
+   object and available medium, with `event_id` 0. Restart the walk if
+   `Kv-Events-Publisher-Id` changes or page sequences move backwards.
+3. Apply live messages above the first page's `Kv-Events-Sequence` in order.
+   The master reserves batch and overflow sequence numbers under the same
+   queue lock. A batch already included in this sequence can arrive after the
+   snapshot and is discarded.
+
+During normal consumption, Conductor checks publisher status in the background
+at five-second intervals. A changed ID triggers a new subscription and
+snapshot. When an idle subscriber is behind, Conductor gives in-flight frames
+one more interval to arrive. If the subscriber still has not reached the
+earlier sequence, it rebuilds even when the lost event was the last mutation.
 
 ## Observability
 
@@ -139,6 +154,8 @@ against the master rather than discarding the new events.
 | `published_events` | Events inside those messages |
 | `dropped_events` | Events dropped by a full queue; each leaves a sequence gap |
 | `skipped_keyless_events` | Per-object events suppressed because no `object_key` was available |
+| `publisher_id` | Identifier of the current publisher instance |
+| `last_sequence` | Highest sequence reserved at dequeue or on overflow |
 
 A nonzero `skipped_keyless_events` with `kv_events_emit_object_key=false` is
 expected: that flag suppresses all `stored` and `removed` events, leaving only

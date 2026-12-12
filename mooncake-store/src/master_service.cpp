@@ -12839,6 +12839,53 @@ KvEventPublisher::Stats MasterService::GetKvEventStats() const {
     return kv_event_publisher_->GetStats();
 }
 
+auto MasterService::GetKvEventSnapshot(const TenantId& tenant_id,
+                                       size_t first_stripe, size_t max_objects)
+    -> tl::expected<KvEventSnapshot, ErrorCode> {
+    if (!kv_events_enabled_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    constexpr size_t kStripeCount = route::ObjectRoute::kStripeCount;
+    if (first_stripe >= kStripeCount || max_objects == 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const TenantId& resolved_tenant = ResolveRequestTenantId(tenant_id);
+    KvEventSnapshot snapshot;
+    // Taken before the scan. An announcement the scan does not see changes
+    // after this point, under the object's lock, so its event is published
+    // with a larger sequence.
+    const auto stats = kv_event_publisher_->GetStats();
+    snapshot.publisher_id = stats.publisher_id;
+    snapshot.sequence = stats.last_sequence;
+    std::vector<KvEventPublisher::SnapshotObject> objects;
+    if (kv_event_publisher_->emits_object_keys()) {
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        const metadata::Namespace* ns = namespaces_.Lookup(resolved_tenant);
+        size_t stripe = ns ? first_stripe : kStripeCount;
+        for (; stripe < kStripeCount && objects.size() < max_objects;
+             ++stripe) {
+            for (auto object : ns->objects.ReadCursor(stripe, stripe + 1)) {
+                // HA retains announcements until durable removal. A tenant
+                // clear can already have retracted these unavailable tiers.
+                const uint8_t media = object.state().live_kv_media;
+                if (media == 0 || object.key().empty()) {
+                    continue;
+                }
+                const ObjectMetadata& metadata = object.metadata();
+                objects.push_back({object.key(), metadata.group_id,
+                                   metadata.session_id, media});
+            }
+        }
+        if (stripe < kStripeCount) {
+            snapshot.next_stripe = stripe;
+        }
+    }
+    snapshot.object_count = objects.size();
+    snapshot.batch = kv_event_publisher_->EncodeStoredSnapshot(
+        resolved_tenant.value(), objects);
+    return snapshot;
+}
+
 void MasterService::setHttpMetadataServer(HttpMetadataServer* server) {
     http_metadata_server_ = server;
     if (server) {

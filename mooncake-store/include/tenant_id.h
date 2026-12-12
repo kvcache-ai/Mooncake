@@ -7,6 +7,8 @@
 #include <string_view>
 #include <utility>
 
+#include "tenant_name.h"
+
 namespace mooncake {
 
 class TenantId final {
@@ -27,17 +29,7 @@ class TenantId final {
 
     bool IsDefault() const noexcept { return value_ == kDefaultValue; }
 
-    bool IsValid() const noexcept {
-        if (value_.empty() || value_.front() == kReservedPrefix) {
-            return false;
-        }
-        for (unsigned char c : value_) {
-            if (c < kFirstPrintableAscii || c == kDeleteAscii) {
-                return false;
-            }
-        }
-        return true;
-    }
+    bool IsValid() const noexcept { return IsValidTenantName(value_); }
 
     std::string MakeScopedKey(std::string_view local_key) const {
         std::string scoped_key;
@@ -70,9 +62,6 @@ class TenantId final {
     }
 
    private:
-    static constexpr char kReservedPrefix = '_';
-    static constexpr unsigned char kFirstPrintableAscii = 0x20;
-    static constexpr unsigned char kDeleteAscii = 0x7f;
     static constexpr char kScopedKeySeparator = '\0';
 
     std::string value_;

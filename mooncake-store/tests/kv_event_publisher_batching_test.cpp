@@ -21,9 +21,44 @@
 #include <vector>
 
 namespace mooncake {
+
+// Exercise the producer and worker's queue operations in a fixed order. A
+// live worker might send the first batch before the producer gets to drop K.
+struct KvEventPublisherTestPeer {
+    static void CheckOverflowAfterDequeue() {
+        KvEventConfig config;
+        config.queue_capacity = 1;
+        KvEventPublisher publisher(config);  // No background worker.
+        using Kind = KvEventPublisher::EventKind;
+        std::vector<KvEventPublisher::PendingEvent> batch;
+        std::lock_guard lock(publisher.queue_mutex_);
+        auto push = [&](Kind kind, std::string key) {
+            publisher.PushEventLocked(
+                {kind, std::move(key), "cpu", "default", "", ""});
+        };
+        push(Kind::kStored, "K");
+        const uint64_t in_flight = publisher.TakeBatchLocked(batch);
+        push(Kind::kRemoved, "K");
+        push(Kind::kStored, "B");
+        // The snapshot already excludes K. The in-flight stored K must have
+        // a sequence below the drop, so a rebuilt subscriber discards it.
+        const auto anchor = publisher.GetStats().last_sequence;
+        EXPECT_EQ(in_flight, 1u);
+        EXPECT_EQ(anchor, 2u);
+        batch.clear();
+        EXPECT_EQ(publisher.TakeBatchLocked(batch), 3u);
+        ASSERT_EQ(batch.size(), 1u);
+        EXPECT_EQ(batch.front().object_key, "B");
+    }
+};
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+TEST(KvEventPublisherBatchingTest, InFlightBatchPrecedesLaterQueueLoss) {
+    KvEventPublisherTestPeer::CheckOverflowAfterDequeue();
+}
 
 struct Event {
     uint64_t id;
