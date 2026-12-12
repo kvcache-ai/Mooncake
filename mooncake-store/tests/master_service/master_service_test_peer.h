@@ -255,11 +255,11 @@ class MasterServiceTestPeer {
 
     size_t SoftPinRegistrationCount() const;
 
-    static auto& AllocationStrategy(MasterService& service) {
-        return service.allocation_strategy_;
+    static SegmentPool& GetSegmentPool(MasterService& service) {
+        return service.segment_pool_;
     }
-    static const auto& AllocationStrategy(const MasterService& service) {
-        return service.allocation_strategy_;
+    static const SegmentPool& GetSegmentPool(const MasterService& service) {
+        return service.segment_pool_;
     }
 
     static auto& BatchOplogStorage(MasterService& service) {
@@ -414,13 +414,6 @@ class MasterServiceTestPeer {
         return service.need_mem_eviction_;
     }
 
-    static auto& NofSegmentManager(MasterService& service) {
-        return service.nof_segment_manager_;
-    }
-    static const auto& NofSegmentManager(const MasterService& service) {
-        return service.nof_segment_manager_;
-    }
-
     static auto& OrderedOplogWriter(MasterService& service) {
         return service.ordered_oplog_writer_;
     }
@@ -462,13 +455,6 @@ class MasterServiceTestPeer {
     }
     static const auto& RootFsDir(const MasterService& service) {
         return service.root_fs_dir_;
-    }
-
-    static auto& SegmentManager(MasterService& service) {
-        return service.segment_manager_;
-    }
-    static const auto& SegmentManager(const MasterService& service) {
-        return service.segment_manager_;
     }
 
     static auto& MasterStateMutex(MasterService& service) {

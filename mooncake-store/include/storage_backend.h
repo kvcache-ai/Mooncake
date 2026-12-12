@@ -1080,12 +1080,21 @@ class BucketStorageBackend : public StorageBackendInterface {
      * caller must keep their offload tasks alive across the deferral — a key
      * re-emitted from the pool arrives without a task otherwise
      * (neuralwatt: the silent deferred-tail loss, upstream #3006).
+     * @param key_order Optional: keys of offloading_objects in the order to
+     * pack them, so that consecutive keys share a bucket. FileStorage passes
+     * the order in which the master delivered the tasks. Entries that are
+     * not in offloading_objects are ignored; keys it does not list follow in
+     * the map's iteration order, which is the whole order when it is null. A
+     * deferred tail still opens the next call's first bucket, ahead of that
+     * call's keys. Only bucket membership follows the order; the layout
+     * inside a bucket file is unchanged.
      * @return tl::expected<void, ErrorCode> indicating operation status.
      */
     tl::expected<void, ErrorCode> AllocateOffloadingBuckets(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
         std::vector<std::vector<std::string>>& buckets_keys,
-        std::vector<std::string>* deferred_keys = nullptr);
+        std::vector<std::string>* deferred_keys = nullptr,
+        const std::vector<std::string>* key_order = nullptr);
 
     void ClearUngroupedOffloadingObjects();
 
@@ -1246,7 +1255,8 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<void, ErrorCode> GroupOffloadingKeysByBucket(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
         std::vector<std::vector<std::string>>& buckets_keys,
-        std::vector<std::string>* deferred_keys = nullptr);
+        std::vector<std::string>* deferred_keys = nullptr,
+        const std::vector<std::string>* key_order = nullptr);
 
     // @p skipped_not_owned: see BucketScan.
     tl::expected<void, ErrorCode> HandleNext(
@@ -1324,7 +1334,9 @@ class BucketStorageBackend : public StorageBackendInterface {
      *        @p required_size).
      * @param disk_hint Restrict selection to this disk (>= 0). Used by
      *        watermark eviction, which drives one disk at a time.
-     * @return PendingEviction with all keys and bucket metadata removed;
+     * @return PendingEviction with all keys and bucket metadata removed
+     *         (still readable through evicting_objects_ until the eviction
+     *         is committed or restored);
      *         NO_AVAILABLE_DISK if no disk can hold the incoming bucket;
      *         FILE_WRITE_FAIL if the quota is still exceeded afterwards.
      */
@@ -1351,6 +1363,10 @@ class BucketStorageBackend : public StorageBackendInterface {
     void RestorePreparedEvictionLocked(PendingEviction&& pending);
 
     void CommitPreparedEviction(const PendingEviction& pending);
+
+    // Drops what `pending` added to evicting_objects_.
+    // Must be called with mutex_ held (exclusive).
+    void DropEvictingLocked(const PendingEviction& pending);
 
     void ReleasePreparedWrite(const PendingEviction& pending);
 
@@ -1518,6 +1534,23 @@ class BucketStorageBackend : public StorageBackendInterface {
     // Reserved key sets stay global: key uniqueness is a property of the whole
     // backend, not of one disk.
     std::unordered_set<std::string> GUARDED_BY(mutex_) pending_eviction_keys_;
+    // Keys of an eviction whose master notification has not returned yet,
+    // with the bucket each one is read from. PrepareEviction takes them out
+    // of object_bucket_map_ and their buckets out of buckets_ before the
+    // eviction handler tells the master, which keeps directing readers to
+    // these LOCAL_DISK replicas until it answers. ReadBucketValues falls back
+    // to this map so such a reader is served instead of failing with
+    // INVALID_KEY. Nothing else reads it: duplicate checks, IsExist, ScanMeta
+    // and accounting see the key as gone. Restoring or committing the
+    // eviction drops the entries; a reader that got in before then holds a
+    // BucketReadGuard, which FinalizeEviction waits for before deleting the
+    // files.
+    struct EvictingObject {
+        StorageObjectMetadata metadata;
+        std::shared_ptr<BucketMetadata> bucket;
+    };
+    std::unordered_map<std::string, EvictingObject> GUARDED_BY(mutex_)
+        evicting_objects_;
     std::unordered_set<std::string> GUARDED_BY(mutex_) pending_write_keys_;
     std::map<int64_t, std::shared_ptr<BucketMetadata>> GUARDED_BY(
         mutex_) buckets_;

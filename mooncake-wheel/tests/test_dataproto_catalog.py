@@ -1032,3 +1032,164 @@ def test_concat_field_rejects_mismatched_jagged_layouts() -> None:
     right._ragged_idx = getattr(left, "_ragged_idx", 1) + 1
     with pytest.raises(ValueError, match="different layouts"):
         _concat_field([left, right])
+
+
+def test_catalog_publish_append_rejects_reader_pinned_zero_refcount_fragment() -> None:
+    catalog = DataProtoCatalog()
+    base = handle("base", ["value"], batch_size=2, partition="train")
+    base["storage_group_id"] = "structured-test"
+    existing_score = handle("score", ["score"], batch_size=2, partition="train")
+    replacement = handle("replacement", ["value"], batch_size=2, partition="train")
+
+    catalog.publish("put-base", "train", ["a", "b"], handle=base)
+    catalog.ack_publication("put-base")
+    catalog.publish("put-score", "train", ["a", "b"], handle=existing_score)
+    catalog.ack_publication("put-score")
+
+    read_plan = catalog.resolve("train", ["a", "b"], ["value"], pin=True)
+    catalog.publish("replace-value", "train", ["a", "b"], handle=replacement)
+    catalog.ack_publication("replace-value")
+    assert "manifest/base" in catalog._fragments
+    assert "manifest/base" not in catalog._fragment_refcounts
+
+    appended = copy.deepcopy(base)
+    appended["stage_refs"]["advantage"] = {"manifest_key": "manifest/advantage"}
+    appended["field_index"]["score"] = {
+        "stage": "advantage",
+        "member": "batch.score",
+        "section": "batch",
+    }
+    appended["field_index"]["advantage"] = {
+        "stage": "advantage",
+        "member": "batch.advantage",
+        "section": "batch",
+    }
+
+    rejection = catalog.publish_append(
+        "stale-pinned-append",
+        "manifest/base",
+        "train",
+        ["a", "b"],
+        previous_handle=base,
+        handle=appended,
+    )
+    assert "stale DataProto append handle" in rejection["append_rejected"]
+    assert (
+        catalog.publish_append(
+            "stale-pinned-append",
+            "manifest/base",
+            "train",
+            ["a", "b"],
+            previous_handle=base,
+            handle=appended,
+        )
+        == rejection
+    )
+    assert catalog._fragments["manifest/base"]["stage_refs"] == base["stage_refs"]
+    assert catalog._fragment_refcounts == {
+        "manifest/score": 2,
+        "manifest/replacement": 2,
+    }
+
+    retired = catalog.release_read(read_plan["read_token"])["retired_handles"]
+    assert len(retired) == 1
+    assert retired[0]["stage_refs"] == base["stage_refs"]
+    assert catalog.ack_retired(retired)["retired_handles"] == []
+
+    assert (
+        catalog.publish_append(
+            "stale-pinned-append",
+            "manifest/base",
+            "train",
+            ["a", "b"],
+            previous_handle=base,
+            handle=appended,
+        )
+        == rejection
+    )
+    catalog.ack_publication("stale-pinned-append")
+    assert catalog._publications == {}
+
+    plan = catalog.resolve("train", ["a", "b"])
+    assert plan["fields"] == ["value", "score"]
+    assert set(plan["handles"]) == {"manifest/replacement", "manifest/score"}
+
+
+def test_catalog_transfer_append_rejects_reader_pinned_overwritten_fragment() -> None:
+    initial = np.arange(2, dtype=np.float32).reshape(2, 1)
+    replaced = np.full((2, 1), 9.0, dtype=np.float32)
+
+    class TrackingAppendTransfer(AppendTransfer):
+        def __init__(self, fragments: dict[str, dict]) -> None:
+            super().__init__(fragments)
+            self.cleaned_appends: list[tuple[dict, dict]] = []
+
+        def cleanup_dataproto_append(self, previous_handle, handle):
+            self.cleaned_appends.append(
+                (copy.deepcopy(previous_handle), copy.deepcopy(handle))
+            )
+
+        def release_result(self, _result) -> None:
+            return None
+
+    fragments = sharded_fragments(initial, 1)
+    fragments["manifest/s1"] = {
+        "batch": {"score": replaced.copy()},
+        "non_tensor_batch": {},
+    }
+    transfer = TrackingAppendTransfer(fragments)
+    catalog = DataProtoCatalog()
+    keys = ["k0", "k1"]
+
+    def direct_call(method, *args, **kwargs):
+        return getattr(catalog, method)(*args, **kwargs)
+
+    writer_client = DataProtoCatalogTransfer(transfer, direct_call)
+    writer_client.register(
+        "train", keys, handle("s0", ["score"], batch_size=2, partition="train")
+    )
+    initial_plan = catalog.resolve("train", keys, ["score"])
+    fragment_id, fragment_handle = next(iter(initial_plan["handles"].items()))
+
+    pinned: dict[str, object] = {}
+    raced = False
+
+    def racing_call(method, *args, **kwargs):
+        nonlocal raced
+        if method == "publish_append" and not raced:
+            raced = True
+            pinned.update(writer_client.resolve("train", keys, ["score"]))
+            writer_client.register(
+                "train",
+                keys,
+                handle("s1", ["score"], batch_size=2, partition="train"),
+                overwrite=True,
+            )
+        return direct_call(method, *args, **kwargs)
+
+    appender_client = DataProtoCatalogTransfer(transfer, racing_call)
+    with pytest.raises(ValueError, match="stale DataProto append handle"):
+        appender_client.append(
+            fragment_id,
+            fragment_handle,
+            BatchData(advantage=np.full((2, 1), 7.0, dtype=np.float32)),
+            partition="train",
+            keys=keys,
+            stage="advantage",
+        )
+
+    assert len(transfer.cleaned_appends) == 1
+    assert "advantage" in transfer.cleaned_appends[0][1]["stage_refs"]
+    assert appender_client._pending_publications == []
+    assert catalog._publications == {}
+    assert transfer.cleaned == []
+
+    writer_client.release_read(pinned["read_token"])
+    assert transfer.cleaned == ["manifest/s0"]
+
+    plan = catalog.resolve("train", keys)
+    assert plan["fields"] == ["score"]
+    assert set(plan["handles"]) == {"manifest/s1"}
+    result = writer_client.read("train", keys)
+    np.testing.assert_array_equal(result["batch"]["score"], replaced)
+    appender_client.close()

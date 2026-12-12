@@ -5,13 +5,16 @@
 #include <limits>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 #include "random.h"
 
 namespace mooncake {
 
-LocalSsdTaskMailbox::LocalSsdTaskMailbox(bool enable_offloading)
-    : enable_offloading_(enable_offloading) {}
+LocalSsdTaskMailbox::LocalSsdTaskMailbox(bool enable_offloading,
+                                         bool ordered_offloads)
+    : enable_offloading_(enable_offloading),
+      ordered_offloads_(ordered_offloads) {}
 
 namespace {
 
@@ -96,7 +99,8 @@ void LocalSsdTaskMailbox::InsertOffloadLocked(
                               PendingOffload{.task = std::move(task),
                                              .tracked = options.track,
                                              .counted = counted,
-                                             .expires_at = options.expires_at});
+                                             .expires_at = options.expires_at,
+                                             .seq = ++offload_seq_});
 }
 
 void LocalSsdTaskMailbox::CountLocked(const OffloadTaskItem& task,
@@ -147,10 +151,24 @@ std::vector<OffloadTaskItem> LocalSsdTaskMailbox::SetOffloadingAndTakePending(
     bool enabled) {
     MutexLocker lock(&mutex_);
     enable_offloading_ = enabled;
+    // Delivery order: the map's iteration order or, with ordered_offloads_,
+    // enqueue order. The tasks are then moved out in one loop.
+    std::vector<PendingMap::iterator> order;
+    order.reserve(pending_offloads_.size());
+    for (auto it = pending_offloads_.begin(); it != pending_offloads_.end();
+         ++it) {
+        order.push_back(it);
+    }
+    if (ordered_offloads_) {
+        std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+            return a->second.seq < b->second.seq;
+        });
+    }
     std::vector<OffloadTaskItem> tasks;
-    tasks.reserve(pending_offloads_.size());
-    for (auto it = pending_offloads_.begin(); it != pending_offloads_.end();) {
-        auto node = pending_offloads_.extract(it++);
+    tasks.reserve(order.size());
+    // Extracting one entry leaves the iterators to the others valid.
+    for (auto it : order) {
+        auto node = pending_offloads_.extract(it);
         auto& entry = node.mapped();
         if (entry.counted) {
             CountLocked(entry.task, /*inflight=*/false, /*add=*/false);
@@ -255,8 +273,9 @@ bool LocalSsdTaskMailbox::ConsumeRemoveAll() {
     return std::exchange(pending_remove_all_, false);
 }
 
-LocalSsdManager::LocalSsdManager()
-    : next_token_(
+LocalSsdManager::LocalSsdManager(bool ordered_offloads)
+    : ordered_offloads_(ordered_offloads),
+      next_token_(
           randomUniform<uint64_t>(1, std::numeric_limits<uint64_t>::max())) {}
 
 ErrorCode LocalSsdManager::RegisterClient(const UUID& client_id,
@@ -265,8 +284,8 @@ ErrorCode LocalSsdManager::RegisterClient(const UUID& client_id,
     if (clients_.contains(client_id)) {
         return ErrorCode::SEGMENT_ALREADY_EXISTS;
     }
-    clients_.emplace(client_id,
-                     std::make_shared<ClientRecord>(enable_offloading));
+    clients_.emplace(client_id, std::make_shared<ClientRecord>(
+                                    enable_offloading, ordered_offloads_));
     return ErrorCode::OK;
 }
 

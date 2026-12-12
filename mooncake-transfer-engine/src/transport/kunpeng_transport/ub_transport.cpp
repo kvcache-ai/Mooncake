@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cassert>
+#include <functional>
 #include <future>
 #include <unordered_set>
 #include <utility>
@@ -818,16 +819,20 @@ int UbTransport::onSetupConnections(const HandShakeDesc& peer_desc,
     auto local_nic_name = getNicNameFromNicPath(peer_desc.peer_nic_path);
     if (local_nic_name.empty()) return ERR_INVALID_ARGUMENT;
 
-    std::shared_ptr<UbContext> context;
-    int index = 0;
-    for (auto& entry : local_topology_->getHcaList()) {
-        if (entry == local_nic_name) {
-            context = context_list_[index];
-            break;
-        }
-        index++;
+    // Resolve by name: context_list_ skips devices that failed to initialize,
+    // so topology HCA indexes do not line up with it.
+    auto context_it =
+        std::find_if(context_list_.begin(), context_list_.end(),
+                     [&](const std::shared_ptr<UbContext>& entry) {
+                         return entry && entry->deviceName() == local_nic_name;
+                     });
+    if (context_it == context_list_.end()) {
+        local_desc.reply_msg =
+            "UB device not available for handshake: " + local_nic_name;
+        LOG(ERROR) << "UbTransport: " << local_desc.reply_msg;
+        return ERR_INVALID_ARGUMENT;
     }
-    if (!context) return ERR_INVALID_ARGUMENT;
+    const auto& context = *context_it;
 
 #ifdef CONFIG_ERDMA
     if (context->deleteEndpoint(peer_desc.local_nic_path)) return ERR_ENDPOINT;
@@ -842,6 +847,34 @@ int UbTransport::startHandshakeDaemon(std::string& local_server_name) {
         std::bind(&UbTransport::onSetupConnections, this, std::placeholders::_1,
                   std::placeholders::_2),
         metadata_->localRpcMeta().rpc_port, metadata_->localRpcMeta().sockfd);
+}
+
+// Translates a topology HCA index into the segment's device slot, which also
+// indexes context_list_ and each buffer's tseg/l_seg_index. Devices that failed
+// to initialize keep their topology index but have no slot. Negative error
+// codes pass through. Mirrors the helper in RdmaTransport.
+static int topologyIndexToDeviceId(const Transport::SegmentDesc* desc,
+                                   int topology_id) {
+    if (topology_id < 0) return topology_id;
+    const auto& hca_list = desc->topology.getHcaList();
+    const size_t index = static_cast<size_t>(topology_id);
+    if (index >= hca_list.size()) return ERR_DEVICE_NOT_FOUND;
+    const auto& hca = hca_list[index];
+    if (index < desc->devices.size() && desc->devices[index].name == hca)
+        return topology_id;
+    for (size_t i = 0; i < desc->devices.size(); ++i) {
+        if (desc->devices[i].name == hca) return static_cast<int>(i);
+    }
+    return ERR_DEVICE_NOT_FOUND;
+}
+
+static bool hasValidSegment(const Transport::SegmentDesc* desc,
+                            const TransferMetadata::BufferDesc& buffer,
+                            int device_id) {
+    if (device_id < 0) return false;
+    const size_t id = static_cast<size_t>(device_id);
+    return id < desc->devices.size() && id < buffer.tseg.size() &&
+           !buffer.tseg[id].empty();
 }
 
 int UbTransport::selectDevice(SegmentDesc* desc, uint64_t offset, size_t length,
@@ -867,16 +900,24 @@ int UbTransport::selectDevice(SegmentDesc* desc, uint64_t offset, size_t length,
             !bufferCoversRange(buffer.addr, buffer.length, offset, length)) {
             return false;
         }
-        int selected =
-            hint.empty()
-                ? desc->topology.selectDevice(buffer.name, retry_cnt)
-                : desc->topology.selectDevice(buffer.name, hint, retry_cnt);
-        if (selected < 0) {
-            selected = hint.empty() ? desc->topology.selectDevice(
-                                          kWildcardLocation, retry_cnt)
-                                    : desc->topology.selectDevice(
-                                          kWildcardLocation, hint, retry_cnt);
-        }
+        const std::function<bool(int)> device_filter = [desc, &buffer](int id) {
+            return hasValidSegment(desc, buffer,
+                                   topologyIndexToDeviceId(desc, id));
+        };
+        // A hinted device without a segment for this buffer is treated like an
+        // unknown hint and falls back to the normal selection.
+        auto pick = [&](const std::string& location) -> int {
+            if (!hint.empty()) {
+                const int hinted = topologyIndexToDeviceId(
+                    desc, desc->topology.getDeviceIndex(location, hint));
+                if (hasValidSegment(desc, buffer, hinted)) return hinted;
+            }
+            return topologyIndexToDeviceId(
+                desc, desc->topology.selectDevice(location, retry_cnt,
+                                                  device_filter));
+        };
+        int selected = pick(buffer.name);
+        if (selected < 0) selected = pick(kWildcardLocation);
         if (selected < 0) return false;
         buffer_id = candidate;
         device_id = selected;

@@ -1576,6 +1576,9 @@ def remove_by_regex(self, regex: str) -> int
 **Returns:**
 - `int`: The number of objects removed, or a negative value on error.
 
+With HA OpLog enabled, the regex API returns the count of successful removals
+when an individual deletion fails to persist.
+
 **Example:**
 ```python
 # Remove all keys starting with "user_session_"
@@ -1583,6 +1586,37 @@ count = store.remove_by_regex("^user_session_.*")
 if count >= 0:
     print(f"Removed {count} objects")
 ```
+
+---
+
+#### remove_by_prefixes()
+
+Delete objects whose keys start with any of the supplied literal prefixes in
+the direct C++ Store client's tenant. For example, one call can remove the KV
+blocks of several completed sessions. The master scans the tenant once and
+counts each removed object once, including when prefixes overlap. It keeps one
+temporary object reference per removable match while it rechecks and deletes
+the candidates. A broad prefix can therefore use memory proportional to the
+number of matches.
+
+```python
+count = store.remove_by_prefixes(["session/17/", "session/23/"], force=False)
+```
+
+Each request accepts up to 4,096 prefixes and 1 MiB of prefix bytes in total,
+including duplicates. An empty list returns zero. An empty prefix or a request
+over either limit returns `INVALID_PARAMS` before deletion. `force=True`
+bypasses leases. Incomplete replicas and active replication tasks still
+protect their objects. The return value is the number removed or a negative
+error code. If an HA OpLog write fails, the call returns the first persistence
+error. Other matches may already have been deleted, so callers can retry the
+same prefixes.
+
+Prefix deletion requires the direct C++ backend and a compatible master.
+Dummy clients and KVCS return `NOT_SUPPORTED` for nonempty lists. Upgrade the
+master before enabling this RPC on clients. Existing clients can continue
+using their deletion APIs. Rebuild native C++ callers when replacing the
+client library because the layout of `QueryResult` has changed.
 
 ---
 

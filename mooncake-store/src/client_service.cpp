@@ -5,7 +5,7 @@
 
 #include "ascii_string.h"
 #include "allocator.h"
-#include "segment.h"
+#include "segment/status.h"
 #include "nof/nof_runtime.h"
 
 #include <csignal>
@@ -46,6 +46,7 @@
 #include "types.h"
 #include "client_buffer.h"
 #include "common/network.h"
+#include "common/prefix_matcher.h"
 #include "config/client_host_identity_config.h"
 #include "config/client_object_checksum_config.h"
 #include "replica_selection.h"
@@ -1507,6 +1508,8 @@ Client::QueryByRegex(const std::string& str) {
 
 tl::expected<QueryResult, ErrorCode> Client::Query(
     const std::string& object_key) {
+    const auto token = hot_cache_ ? hot_cache_->AcquirePutToken(object_key)
+                                  : HotCachePutToken{};
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
     auto result = master_client_.GetReplicaList(object_key);
@@ -1516,7 +1519,8 @@ tl::expected<QueryResult, ErrorCode> Client::Query(
     return tl::expected<QueryResult, ErrorCode>(
         tl::in_place, std::move(result.value().replicas),
         start_time + std::chrono::milliseconds(result.value().lease_ttl_ms),
-        result.value().object_checksum, result.value().resolved_tenant_id);
+        result.value().object_checksum, result.value().resolved_tenant_id,
+        token);
 }
 
 tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
@@ -1540,6 +1544,8 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
 
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
     const std::vector<std::string>& object_keys, const std::string& tenant_id) {
+    const auto tokens = hot_cache_ ? hot_cache_->AcquirePutTokens(object_keys)
+                                   : std::vector<HotCachePutToken>{};
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
     auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id);
@@ -1565,7 +1571,8 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
                 start_time +
                     std::chrono::milliseconds(response[i].value().lease_ttl_ms),
                 response[i].value().object_checksum,
-                response[i].value().resolved_tenant_id);
+                response[i].value().resolved_tenant_id,
+                tokens.empty() ? HotCachePutToken{} : tokens[i]);
         } else {
             results.emplace_back(tl::unexpected(response[i].error()));
         }
@@ -1770,7 +1777,8 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
     // Skip when cache_used — data was already served from local cache, no need
     // to re-promote or increment the CMS counter.
     if (ShouldAdmitToHotCache(object_key, cache_used)) {
-        ProcessSlicesAsync(object_key, slices, replica);
+        ProcessSlicesAsync(object_key, slices, replica,
+                           query_result.hot_cache_token);
     }
 
     if (query_result.IsLeaseExpired()) {
@@ -2158,12 +2166,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
 
             // Frequency admission: only promote frequently accessed keys.
             // Skip when cache was used (data served from local cache).
-            if (hot_cache_) {
-                auto slices_it = slices.find(key);
-                if (slices_it != slices.end() &&
-                    ShouldAdmitToHotCache(key, cache_used)) {
-                    ProcessSlicesAsync(key, slices_it->second, stored_replica);
-                }
+            if (ShouldAdmitToHotCache(key, cache_used)) {
+                ProcessSlicesAsync(key, slices_it->second, stored_replica,
+                                   query_results[index].hot_cache_token);
             }
         }
     }
@@ -4193,6 +4198,23 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
         hot_cache_->RemoveHotKey(key);
     }
     return {};
+}
+
+tl::expected<long, ErrorCode> Client::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force) {
+    if (prefixes.empty()) return 0L;
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    if (!hot_cache_) return master_client_.RemoveByPrefixes(prefixes, force);
+    const auto matcher = PrefixMatcher::Create(prefixes);
+    if (!matcher) return tl::unexpected(ErrorCode::INVALID_PARAMS);
+
+    hot_cache_->BumpCacheEpoch();
+    auto result = master_client_.RemoveByPrefixes(prefixes, force);
+    // A peer may already have removed the key (zero count), or this RPC
+    // may have deleted some matches before reporting a persistence error.
+    hot_cache_->RemoveHotKeysByPrefixes(*matcher);
+    return result;
 }
 
 tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
@@ -6602,8 +6624,9 @@ void Client::UnregisterLocalHotCacheMemory() {
 
 void Client::ProcessSlicesAsync(const std::string& key,
                                 const std::vector<Slice>& slices,
-                                const Replica::Descriptor& replica) {
-    if (!(hot_cache_ && replica.is_memory_replica())) {
+                                const Replica::Descriptor& replica,
+                                HotCachePutToken token) {
+    if (!token.cache_epoch || !hot_cache_ || !replica.is_memory_replica()) {
         return;
     }
 
@@ -6627,7 +6650,7 @@ void Client::ProcessSlicesAsync(const std::string& key,
             ++device_dest_slices;
             continue;
         }
-        if (!hot_cache_handler_->SubmitPutTask(key, slices[i])) {
+        if (!hot_cache_handler_->SubmitPutTask(key, slices[i], token)) {
             LOG(ERROR) << "Failed to submit hot cache put task for key=" << key
                        << " slice_idx=" << i;
             return;
