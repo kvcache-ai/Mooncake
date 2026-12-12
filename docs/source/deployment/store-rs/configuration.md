@@ -145,7 +145,6 @@ Policy and quota knobs:
 | `policy set --updated-by` | `MC_STORE_ADMIN_UPDATED_BY` | `admin` | policy audit author |
 | `policy list --tenant` | `MC_STORE_ADMIN_TENANT` | none | optional tenant filter |
 | `policy set --route-topk` | `MC_STORE_ADMIN_ROUTE_TOPK` | unchanged | WRH route-authority fanout |
-| `policy set --route-control` | `MC_STORE_ADMIN_ROUTE_CONTROL` | unchanged | route control mode |
 | `policy set --max-bytes` | `MC_STORE_ADMIN_MAX_BYTES` | unchanged | tenant quota byte limit |
 | `policy set --max-objects` | `MC_STORE_ADMIN_MAX_OBJECTS` | unchanged | tenant quota object limit |
 | `policy set --max-remote-batch-items-per-tenant` | `MC_STORE_ADMIN_MAX_REMOTE_BATCH_ITEMS_PER_TENANT` | unchanged | routed batch per-tenant item cap |
@@ -337,12 +336,12 @@ Startup bootstrap is metadata-authoritative:
 
 - admin-managed tenant policy is the preferred source for tenant-scoped routing
 - runtime-local `route_topk` is a bootstrap/compatibility fallback (tenant policy overrides it)
-- `route_control` is always determined by the CLI setting (cluster-level, not per-tenant)
+- `route_control` is fixed by the client's `--route-control` startup setting (cluster-level, not per-tenant)
 - if the metadata keyspace has no default route policy yet, the first successful client writes it with create-if-absent semantics
 - startup then resolves the effective policy for the client's default tenant: tenant override first, otherwise the default cluster policy
 - later clients must match that effective policy or startup fails immediately
 
-Use `mooncake-store-rs-admin policy set --tenant <tenant> --route-topk <n> --route-control <mode>` when one tenant in a shared metadata keyspace needs a different route-authority policy.
+Use `mooncake-store-rs-admin policy set --tenant <tenant> --route-topk <n>` when one tenant in a shared metadata keyspace needs a different route-authority fanout. `route_control` is a cluster-level startup setting (`--route-control` / `MC_STORE_RS_ROUTE_CONTROL` on the client) and is not part of the tenant policy patch.
 
 ## Routed Placement
 
