@@ -2004,6 +2004,11 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     int64_t high_watermark_keys_ = 0;
     int64_t low_watermark_keys_ = 0;
 
+    struct EvictionCommitResult {
+        size_t committed = 0;
+        size_t rotated = 0;
+    };
+
     // Evict keys from the FIFO index until both byte and key-count watermarks
     // are satisfied (or until the eviction cap is reached). Allocations remain
     // pinned in out_pending until notification succeeds.
@@ -2011,13 +2016,18 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
                          const std::unordered_set<std::string>& batch_keys,
                          PendingEviction& out_pending);
 
-    // Restore prepared victims when the master rejects their removal.
-    void RestorePreparedEviction(PendingEviction&& pending);
+    // Restore prepared victims when the master rejects their removal. When
+    // rotate_fifo is true, assign fresh FIFO sequence numbers so protected
+    // victims move behind ordinary entries instead of pinning the FIFO head.
+    void RestorePreparedEviction(PendingEviction&& pending,
+                                 bool rotate_fifo = false);
 
-    // Notify the master, then release prepared allocations on success or
-    // restore their metadata on failure.
-    tl::expected<void, ErrorCode> NotifyAndCommitPreparedEviction(
-        const EvictionHandler& eviction_handler, PendingEviction& pending);
+    // Notify the master, then release prepared allocations on success, rotate
+    // UNAVAILABLE_IN_CURRENT_STATUS victims behind ordinary FIFO entries, or
+    // restore their metadata unchanged on failure.
+    tl::expected<EvictionCommitResult, ErrorCode>
+    NotifyAndCommitPreparedEviction(const EvictionHandler& eviction_handler,
+                                    PendingEviction& pending);
 
     // Record restart-persistence tombstones for prepared victims whose
     // eviction has become final.  No-op when persistence is disabled.

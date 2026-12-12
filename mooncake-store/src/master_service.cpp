@@ -7295,6 +7295,16 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return false;
     }
 
+    if (expected_replica_id == nullptr && !metadata.IsLeaseExpired() &&
+        !metadata.HasReplica([&](const Replica& r) {
+            return !target_pred(r) && r.status() == ReplicaStatus::COMPLETE;
+        })) {
+        VLOG(1) << "key=" << key
+                << ", tenant_id=" << object_id.tenant_id.value()
+                << ", info=skip_evict_leased_last_disk_replica";
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+
     if (enable_oplog_ && ordered_oplog_writer_) {
         auto remaining =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
