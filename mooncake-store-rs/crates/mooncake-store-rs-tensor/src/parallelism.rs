@@ -519,6 +519,13 @@ pub struct ByteRangeTransfer {
     pub size: usize,
 }
 
+fn checked_dim_product(dims: &[i64]) -> Option<usize> {
+    dims.iter().try_fold(1usize, |acc, &d| {
+        let dim = usize::try_from(d).ok()?;
+        acc.checked_mul(dim)
+    })
+}
+
 /// Compute scatter-gather byte ranges for extracting a target shard from a source
 /// shard when `split_dim > 0` (non-leading dimension split).
 ///
@@ -533,9 +540,12 @@ pub struct ByteRangeTransfer {
 /// - `src_rank`, `src_count`: which source shard (rank) out of how many
 /// - `tgt_rank`, `tgt_count`: which target shard (rank) out of how many
 ///
-/// Returns `None` if no data from this source overlaps the target, or if
-/// parameters are invalid. Otherwise returns the list of byte-range transfers
-/// where offsets are relative to the DATA portion (after metadata header).
+/// Returns `None` if parameters are invalid (including negative dimensions,
+/// zero `element_size`, out-of-range ranks, zero `split_dim` extent, or
+/// non-uniform sharding). Returns `Some(vec![])` if no data from this source
+/// overlaps the target or if any non-split dimension is zero. Otherwise returns
+/// the list of byte-range transfers where offsets are relative to the DATA
+/// portion (after metadata header).
 pub fn calculate_strided_shard_ranges(
     global_shape: &[i64],
     split_dim: usize,
@@ -545,23 +555,36 @@ pub fn calculate_strided_shard_ranges(
     tgt_rank: usize,
     tgt_count: usize,
 ) -> Option<Vec<ByteRangeTransfer>> {
-    if split_dim >= global_shape.len() || src_count == 0 || tgt_count == 0 {
+    if element_size == 0
+        || split_dim >= global_shape.len()
+        || src_count == 0
+        || tgt_count == 0
+        || src_rank >= src_count
+        || tgt_rank >= tgt_count
+    {
         return None;
     }
 
-    let global_dim_size = global_shape[split_dim] as usize;
-    if global_dim_size == 0 {
+    for &d in global_shape {
+        usize::try_from(d).ok()?;
+    }
+
+    let global_dim_size = usize::try_from(global_shape[split_dim]).ok()?;
+    if global_dim_size == 0
+        || !global_dim_size.is_multiple_of(src_count)
+        || !global_dim_size.is_multiple_of(tgt_count)
+    {
         return None;
     }
 
     let src_dim_size = global_dim_size / src_count;
     let tgt_dim_size = global_dim_size / tgt_count;
 
-    let src_dim_start = src_rank * src_dim_size;
-    let src_dim_end = src_dim_start + src_dim_size;
+    let src_dim_start = src_rank.checked_mul(src_dim_size)?;
+    let src_dim_end = src_dim_start.checked_add(src_dim_size)?;
 
-    let tgt_dim_start = tgt_rank * tgt_dim_size;
-    let tgt_dim_end = tgt_dim_start + tgt_dim_size;
+    let tgt_dim_start = tgt_rank.checked_mul(tgt_dim_size)?;
+    let tgt_dim_end = tgt_dim_start.checked_add(tgt_dim_size)?;
 
     let overlap_start = src_dim_start.max(tgt_dim_start);
     let overlap_end = src_dim_end.min(tgt_dim_end);
@@ -573,33 +596,36 @@ pub fn calculate_strided_shard_ranges(
 
     // "inner size" = number of bytes per row at split_dim level
     // = element_size * product(shape[split_dim+1:])
-    let inner_size: usize = global_shape[split_dim + 1..]
-        .iter()
-        .map(|&d| d as usize)
-        .product::<usize>()
-        * element_size;
+    let inner_size =
+        checked_dim_product(&global_shape[split_dim + 1..])?.checked_mul(element_size)?;
 
     // "outer count" = number of independent "planes" above split_dim
     // = product(shape[:split_dim])
-    let outer_count: usize = global_shape[..split_dim]
-        .iter()
-        .map(|&d| d as usize)
-        .product::<usize>()
-        .max(1);
+    let outer_count = checked_dim_product(&global_shape[..split_dim])?;
+
+    if outer_count == 0 || inner_size == 0 {
+        return Some(vec![]);
+    }
 
     // Within the source shard, row layout: outer_count rows, each of size src_dim_size * inner_size
-    let src_row_bytes = src_dim_size * inner_size;
+    let src_row_bytes = src_dim_size.checked_mul(inner_size)?;
     // Within the target shard, row layout: outer_count rows, each of size tgt_dim_size * inner_size
-    let tgt_row_bytes = tgt_dim_size * inner_size;
+    let tgt_row_bytes = tgt_dim_size.checked_mul(inner_size)?;
+    outer_count.checked_mul(src_row_bytes)?;
+    outer_count.checked_mul(tgt_row_bytes)?;
 
-    let local_src_start = overlap_start - src_dim_start;
-    let local_tgt_start = overlap_start - tgt_dim_start;
-    let transfer_bytes = overlap_count * inner_size;
+    let local_src_offset = (overlap_start - src_dim_start).checked_mul(inner_size)?;
+    let local_tgt_offset = (overlap_start - tgt_dim_start).checked_mul(inner_size)?;
+    let transfer_bytes = overlap_count.checked_mul(inner_size)?;
 
     let mut transfers = Vec::with_capacity(outer_count);
     for outer_idx in 0..outer_count {
-        let src_offset = outer_idx * src_row_bytes + local_src_start * inner_size;
-        let dst_offset = outer_idx * tgt_row_bytes + local_tgt_start * inner_size;
+        let src_offset = outer_idx
+            .checked_mul(src_row_bytes)?
+            .checked_add(local_src_offset)?;
+        let dst_offset = outer_idx
+            .checked_mul(tgt_row_bytes)?
+            .checked_add(local_tgt_offset)?;
         transfers.push(ByteRangeTransfer {
             src_offset,
             dst_offset,
@@ -632,30 +658,42 @@ pub fn build_raw_shard_write_plan(
     count: usize,
     element_size: usize,
 ) -> Option<RawShardWritePlan> {
-    if count == 0 || split_dim >= global_shape.len() {
+    if element_size == 0 || count == 0 || rank >= count || split_dim >= global_shape.len() {
         return None;
     }
-    let dim_size = global_shape[split_dim] as usize;
+    for &d in global_shape {
+        usize::try_from(d).ok()?;
+    }
+    let dim_size = usize::try_from(global_shape[split_dim]).ok()?;
     if dim_size == 0 || !dim_size.is_multiple_of(count) {
         return None;
     }
 
     let shard_extent = dim_size / count;
-    let shard_start = rank * shard_extent;
+    let shard_start = rank.checked_mul(shard_extent)?;
 
     let mut shard_shape = global_shape.to_vec();
-    shard_shape[split_dim] = shard_extent as i64;
+    shard_shape[split_dim] = i64::try_from(shard_extent).ok()?;
 
-    let shard_numel: usize = shard_shape.iter().map(|&d| d as usize).product();
-    let shard_bytes = shard_numel * element_size;
+    let elements_before = checked_dim_product(&global_shape[..split_dim])?;
+    let elements_after = checked_dim_product(&global_shape[split_dim + 1..])?;
+    let shard_numel = elements_before
+        .checked_mul(shard_extent)?
+        .checked_mul(elements_after)?;
+    let shard_bytes = shard_numel.checked_mul(element_size)?;
 
+    if shard_bytes == 0 {
+        return Some(RawShardWritePlan {
+            shard_shape,
+            shard_bytes: 0,
+            data_ranges: vec![],
+        });
+    }
+
+    let inner_bytes = elements_after.checked_mul(element_size)?;
     if split_dim == 0 {
-        let inner: usize = global_shape[1..]
-            .iter()
-            .map(|&d| d as usize)
-            .product::<usize>()
-            .max(1);
-        let offset = shard_start * inner * element_size;
+        dim_size.checked_mul(inner_bytes)?;
+        let offset = shard_start.checked_mul(inner_bytes)?;
         return Some(RawShardWritePlan {
             shard_shape,
             shard_bytes,
@@ -664,24 +702,16 @@ pub fn build_raw_shard_write_plan(
     }
 
     // For split_dim > 0: strided extraction
-    let elements_before: usize = global_shape[..split_dim]
-        .iter()
-        .map(|&d| d as usize)
-        .product::<usize>()
-        .max(1);
-
-    let elements_after: usize = global_shape[split_dim + 1..]
-        .iter()
-        .map(|&d| d as usize)
-        .product::<usize>()
-        .max(1);
-
-    let row_bytes = shard_extent * elements_after * element_size;
-    let full_row_bytes = dim_size * elements_after * element_size;
+    let row_bytes = shard_extent.checked_mul(inner_bytes)?;
+    let full_row_bytes = dim_size.checked_mul(inner_bytes)?;
+    elements_before.checked_mul(full_row_bytes)?;
+    let shard_row_offset = shard_start.checked_mul(inner_bytes)?;
 
     let mut data_ranges = Vec::with_capacity(elements_before);
     for slice_idx in 0..elements_before {
-        let src_offset = slice_idx * full_row_bytes + shard_start * elements_after * element_size;
+        let src_offset = slice_idx
+            .checked_mul(full_row_bytes)?
+            .checked_add(shard_row_offset)?;
         data_ranges.push((src_offset, row_bytes));
     }
 
@@ -1084,5 +1114,93 @@ mod tests {
         assert!(build_raw_shard_write_plan(&[8, 4], 0, 0, 0, 4).is_none());
         assert!(build_raw_shard_write_plan(&[8, 4], 3, 0, 2, 4).is_none());
         assert!(build_raw_shard_write_plan(&[7, 4], 0, 0, 2, 4).is_none()); // 7 % 2 != 0
+    }
+
+    #[test]
+    fn test_build_raw_shard_write_plan_zero_non_split_dims() {
+        // Zero outer dim (split_dim > 0): must emit no byte ranges for 0-byte shard.
+        let plan = build_raw_shard_write_plan(&[0, 8], 1, 0, 2, 4).unwrap();
+        assert_eq!(plan.shard_shape, vec![0, 4]);
+        assert_eq!(plan.shard_bytes, 0);
+        assert!(plan.data_ranges.is_empty());
+
+        // Zero inner dim (split_dim > 0): must emit no byte ranges for 0-byte shard.
+        let plan = build_raw_shard_write_plan(&[4, 8, 0], 1, 0, 2, 4).unwrap();
+        assert_eq!(plan.shard_shape, vec![4, 4, 0]);
+        assert_eq!(plan.shard_bytes, 0);
+        assert!(plan.data_ranges.is_empty());
+
+        // Zero inner dim (split_dim == 0): must emit no byte ranges for 0-byte shard.
+        let plan = build_raw_shard_write_plan(&[8, 0], 0, 1, 2, 4).unwrap();
+        assert_eq!(plan.shard_shape, vec![4, 0]);
+        assert_eq!(plan.shard_bytes, 0);
+        assert!(plan.data_ranges.is_empty());
+
+        // Both outer and inner dims zero.
+        let plan = build_raw_shard_write_plan(&[0, 8, 0], 1, 1, 2, 4).unwrap();
+        assert_eq!(plan.shard_shape, vec![0, 4, 0]);
+        assert_eq!(plan.shard_bytes, 0);
+        assert!(plan.data_ranges.is_empty());
+    }
+
+    #[test]
+    fn test_build_raw_shard_write_plan_rejects_invalid_params() {
+        // Negative dimension must be rejected even when another dim is zero.
+        assert!(build_raw_shard_write_plan(&[0, 8, -1], 1, 0, 2, 4).is_none());
+        assert!(build_raw_shard_write_plan(&[4, 8, -1], 1, 0, 2, 4).is_none());
+        assert!(build_raw_shard_write_plan(&[4, -8], 1, 0, 2, 4).is_none());
+        // Zero split_dim remains invalid.
+        assert!(build_raw_shard_write_plan(&[0, 8], 0, 0, 2, 4).is_none());
+        // Out-of-range rank.
+        assert!(build_raw_shard_write_plan(&[8, 4], 0, 2, 2, 4).is_none());
+        assert!(build_raw_shard_write_plan(&[0, 8], 1, 2, 2, 4).is_none());
+        // Zero element_size.
+        assert!(build_raw_shard_write_plan(&[8, 4], 0, 0, 2, 0).is_none());
+        assert!(build_raw_shard_write_plan(&[0, 8], 1, 0, 2, 0).is_none());
+        // Non-divisible split_dim even with zero non-split dim.
+        assert!(build_raw_shard_write_plan(&[0, 7], 1, 0, 2, 4).is_none());
+        // Byte-size overflow must return None rather than panic or wrap.
+        assert!(build_raw_shard_write_plan(&[i64::MAX, 4], 1, 0, 2, 4).is_none());
+    }
+
+    #[test]
+    fn test_strided_ranges_zero_non_split_dims() {
+        assert_eq!(
+            calculate_strided_shard_ranges(&[0, 8], 1, 4, 0, 2, 0, 4),
+            Some(vec![])
+        );
+        assert_eq!(
+            calculate_strided_shard_ranges(&[4, 8, 0], 1, 4, 0, 2, 0, 4),
+            Some(vec![])
+        );
+        assert_eq!(
+            calculate_strided_shard_ranges(&[8, 0], 0, 4, 0, 2, 0, 4),
+            Some(vec![])
+        );
+        assert_eq!(
+            calculate_strided_shard_ranges(&[0, 8, 0], 1, 4, 0, 2, 0, 4),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn test_strided_ranges_rejects_invalid_params() {
+        // Non-divisible split_dim must not silently truncate tail elements.
+        assert!(calculate_strided_shard_ranges(&[2, 7], 1, 4, 0, 2, 0, 1).is_none());
+        assert!(calculate_strided_shard_ranges(&[2, 7], 1, 4, 0, 1, 0, 2).is_none());
+        // Negative dim must be rejected even when another dim is zero or ranks do not overlap.
+        assert!(calculate_strided_shard_ranges(&[0, 8, -1], 1, 4, 0, 2, 0, 4).is_none());
+        assert!(calculate_strided_shard_ranges(&[0, 8, -1], 1, 4, 0, 2, 1, 2).is_none());
+        assert!(calculate_strided_shard_ranges(&[4, 8, -1], 1, 4, 0, 2, 0, 4).is_none());
+        assert!(calculate_strided_shard_ranges(&[4, -8], 1, 4, 0, 2, 0, 4).is_none());
+        // Zero split_dim remains invalid.
+        assert!(calculate_strided_shard_ranges(&[0, 8], 0, 4, 0, 2, 0, 4).is_none());
+        // Out-of-range src_rank / tgt_rank.
+        assert!(calculate_strided_shard_ranges(&[4, 8], 1, 4, 2, 2, 0, 4).is_none());
+        assert!(calculate_strided_shard_ranges(&[4, 8], 1, 4, 0, 2, 4, 4).is_none());
+        // Zero element_size.
+        assert!(calculate_strided_shard_ranges(&[4, 8], 1, 0, 0, 2, 0, 4).is_none());
+        // Byte-size overflow must return None rather than panic or wrap.
+        assert!(calculate_strided_shard_ranges(&[i64::MAX, 4], 1, 4, 0, 2, 0, 2).is_none());
     }
 }
