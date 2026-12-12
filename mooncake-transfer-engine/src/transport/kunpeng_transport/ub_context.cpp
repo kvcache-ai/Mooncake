@@ -38,13 +38,15 @@ std::shared_ptr<UbEndPoint> UbSIEVEEndpointStore::getEndpoint(
 
 std::shared_ptr<UbEndPoint> UbSIEVEEndpointStore::insertEndpoint(
     const std::string& peer_nic_path, UbContext* context) {
+    // A partially constructed endpoint must tear down outside the store lock.
+    std::shared_ptr<UbEndPoint> endpoint;
     RWSpinlock::WriteGuard guard(endpoint_map_lock_);
     if (endpoint_map_.find(peer_nic_path) != endpoint_map_.end()) {
         LOG(INFO) << "Endpoint " << peer_nic_path
                   << " already exists in SIEVEEndpointStore";
         return endpoint_map_[peer_nic_path].first;
     }
-    auto endpoint = context->makeEndpoint();
+    endpoint = context->makeEndpoint();
     if (!endpoint) {
         LOG(ERROR) << "Failed to allocate memory for UbEndPoint";
         return nullptr;
@@ -66,6 +68,7 @@ int UbSIEVEEndpointStore::deleteEndpoint(const std::string& peer_nic_path) {
     RWSpinlock::WriteGuard guard(endpoint_map_lock_);
     auto iter = endpoint_map_.find(peer_nic_path);
     if (iter != endpoint_map_.end()) {
+        iter->second.first->set_active(false);
         waiting_list_len_++;
         waiting_list_.insert(iter->second.first);
         endpoint_map_.erase(iter);
@@ -86,7 +89,11 @@ int UbSIEVEEndpointStore::deleteEndpointByPtr(UbEndPoint* point_ptr) {
          iter++) {
         if (iter->second.first.get() == point_ptr) {
             std::string peer_nic_path = iter->first;
-            iter->second.first->deconstruct();
+            // Mark inactive and defer deconstruct() to reclaimEndpoint() (via
+            // ~UrmaEndpoint) once all in-flight slices have drained, avoiding
+            // blocking URMA teardown under endpoint_map_lock_ and use-after-
+            // free on wr_depth_list_ while completions are still pending.
+            iter->second.first->set_active(false);
             waiting_list_len_++;
             waiting_list_.insert(iter->second.first);
             auto fifo_iter = fifo_map_[peer_nic_path];
@@ -119,7 +126,7 @@ void UbSIEVEEndpointStore::evictEndpoint() {
             break;
         }
     }
-    hand_ = (o == fifo_list_.begin() ? --fifo_list_.end() : std::prev(o));
+    o == fifo_list_.begin() ? hand_ = std::nullopt : hand_ = std::prev(o);
     fifo_list_.erase(o);
     fifo_map_.erase(victim);
     auto victim_instance = endpoint_map_[victim].first;
@@ -132,23 +139,47 @@ void UbSIEVEEndpointStore::evictEndpoint() {
 
 void UbSIEVEEndpointStore::reclaimEndpoint() {
     if (waiting_list_len_.load(std::memory_order_relaxed) == 0) return;
-    RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+    // Declare to_delete before acquiring endpoint_map_lock_ so the last
+    // shared_ptr reference drops (and ~UrmaEndpoint()/deconstruct() runs)
+    // outside the store spinlock.
     std::vector<std::shared_ptr<UbEndPoint>> to_delete;
-    for (auto& endpoint : waiting_list_)
-        if (!endpoint->hasOutstandingSlice()) to_delete.push_back(endpoint);
-    for (auto& endpoint : to_delete) waiting_list_.erase(endpoint);
-    waiting_list_len_ -= to_delete.size();
+    {
+        RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+        for (auto& endpoint : waiting_list_) {
+            if (!endpoint->hasOutstandingSlice()) to_delete.push_back(endpoint);
+        }
+        for (auto& endpoint : to_delete) waiting_list_.erase(endpoint);
+        waiting_list_len_ -= to_delete.size();
+    }
 }
 
 int UbSIEVEEndpointStore::destroy() {
-    for (auto& endpoint : waiting_list_) endpoint->deconstruct();
-    for (auto& kv : endpoint_map_) kv.second.first->deconstruct();
+    std::vector<std::shared_ptr<UbEndPoint>> to_destroy;
+    {
+        RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+        to_destroy.reserve(waiting_list_.size() + endpoint_map_.size());
+        for (auto& endpoint : waiting_list_) to_destroy.push_back(endpoint);
+        for (auto& kv : endpoint_map_) to_destroy.push_back(kv.second.first);
+        waiting_list_.clear();
+        waiting_list_len_.store(0, std::memory_order_relaxed);
+        endpoint_map_.clear();
+        fifo_list_.clear();
+        fifo_map_.clear();
+        hand_ = std::nullopt;
+    }
+    for (auto& endpoint : to_destroy) endpoint->deconstruct();
     return 0;
 }
 
 int UbSIEVEEndpointStore::disconnect() {
-    for (auto& endpoint : waiting_list_) endpoint->disconnect();
-    for (auto& kv : endpoint_map_) kv.second.first->disconnect();
+    std::vector<std::shared_ptr<UbEndPoint>> to_disconnect;
+    {
+        RWSpinlock::ReadGuard guard(endpoint_map_lock_);
+        to_disconnect.reserve(waiting_list_.size() + endpoint_map_.size());
+        for (auto& endpoint : waiting_list_) to_disconnect.push_back(endpoint);
+        for (auto& kv : endpoint_map_) to_disconnect.push_back(kv.second.first);
+    }
+    for (auto& endpoint : to_disconnect) endpoint->disconnect();
     return 0;
 }
 
@@ -443,17 +474,19 @@ void UbWorkerPool::performPoll(int thread_id) {
             __sync_fetch_and_sub(context_.outstandingCount(jfc_index), nr_poll);
     }
 
-    for (auto& entry : jetty_depth_set)
-        __sync_fetch_and_sub(entry.first, entry.second);
-
-    // Slices that hit max_retry: final markFailed() after all reads (and the
-    // jetty depth returns above) are done. Failed slices were never published
-    // by poll(), so they remained safe to deref up to this point.
+    // Keep the endpoint alive through pointer-based retirement. Returning its
+    // last outstanding WR would allow reclaim to destroy it immediately.
     for (auto& slice : failed_slices) {
         if (slice->ub.endpoint) {
             auto ptr = static_cast<UbEndPoint*>(slice->ub.endpoint);
             context_.deleteEndpointByPtr(ptr);
         }
+    }
+    for (auto& entry : jetty_depth_set)
+        __sync_fetch_and_sub(entry.first, entry.second);
+
+    // Publish failure after all reads of the slice and endpoint are done.
+    for (auto& slice : failed_slices) {
         slice->markFailed();
         processed_slice_count_++;
     }
@@ -544,6 +577,9 @@ void UbWorkerPool::monitorWorker() {
         auto current_ts = getCurrentTimeInNano();
         if (current_ts - last_reset_ts > 1000000000ll) {
             context_.set_active(true);
+            // Drain waiting_list_ periodically even when no new endpoints are
+            // inserted (matches RDMA monitorWorker reclaim tick).
+            context_.reclaimEndpoints();
             last_reset_ts = current_ts;
         }
         struct epoll_event event{};

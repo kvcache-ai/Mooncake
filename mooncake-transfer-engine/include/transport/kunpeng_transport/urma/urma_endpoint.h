@@ -163,7 +163,12 @@ class UrmaContext : public UbContext {
 class UrmaEndpoint : public UbEndPoint {
    public:
     UrmaEndpoint(UrmaContext* context)
-        : context_(context), jfc_outstanding_(nullptr) {}
+        : context_(context),
+          wr_depth_list_(nullptr),
+          max_wr_depth_(0),
+          jfc_outstanding_(nullptr) {}
+
+    ~UrmaEndpoint() override;
 
     int construct(GlobalConfig& config) override;
 

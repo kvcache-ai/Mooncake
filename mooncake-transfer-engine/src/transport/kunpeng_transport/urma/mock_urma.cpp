@@ -27,6 +27,7 @@ std::map<urma_jfr_t *, int> jfr_map;
 std::map<urma_target_seg_t *, int> seg_map;
 std::map<urma_jetty_t *, int> jetty_map;
 std::map<urma_target_jetty_t *, int> target_jetty_map;
+std::atomic<uint64_t> unbind_jetty_calls{0};
 
 urma_device_attr_t mock_device_attr = {
     .guid = {.raw = {10}},
@@ -63,6 +64,12 @@ urma_status_t urma_uninit(void) {
         delete device;
     }
     device_list.clear();
+    for (auto &kv : context_map) {
+        if (kv.first && kv.first->async_fd >= 0) {
+            close(kv.first->async_fd);
+        }
+        delete kv.first;
+    }
     context_map.clear();
     jfce_map.clear();
     for (auto &kv : jfc_state_map) {
@@ -73,6 +80,7 @@ urma_status_t urma_uninit(void) {
     seg_map.clear();
     jetty_map.clear();
     target_jetty_map.clear();
+    unbind_jetty_calls.store(0, std::memory_order_relaxed);
     return URMA_SUCCESS;
 }
 
@@ -376,6 +384,7 @@ urma_status_t urma_delete_jetty(urma_jetty_t *jetty) {
 
 urma_status_t urma_unbind_jetty(urma_jetty_t *jetty) {
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
+    unbind_jetty_calls.fetch_add(1, std::memory_order_relaxed);
     if (!jetty || jetty_map.find(jetty) == jetty_map.end()) {
         return URMA_EINVAL;
     }
@@ -493,3 +502,21 @@ int urma_poll_jfc(urma_jfc_t *jfc, int num_entries, urma_cr_t *cr_list) {
     }
     return num_completed;
 }
+
+extern "C" {
+
+size_t mock_urma_live_jetty_count(void) {
+    std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
+    return jetty_map.size();
+}
+
+size_t mock_urma_live_target_jetty_count(void) {
+    std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
+    return target_jetty_map.size();
+}
+
+uint64_t mock_urma_unbind_jetty_count(void) {
+    return unbind_jetty_calls.load(std::memory_order_relaxed);
+}
+
+}  // extern "C"
