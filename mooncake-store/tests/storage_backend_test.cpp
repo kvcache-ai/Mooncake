@@ -60,6 +60,11 @@ class StorageBackendTest : public ::testing::Test {
    protected:
     std::string data_path;
 
+    static tl::expected<void, ErrorCode> InitWithQuota(
+        StorageBackendAdaptor& adaptor, uint64_t quota_bytes) {
+        return adaptor.InitWithQuota(quota_bytes);
+    }
+
     // Helper function to test partial success behavior for any
     // StorageBackendInterface. Uses deterministic failure injection on a batch
     // of keys to ensure that some writes succeed and exactly one write fails,
@@ -1284,6 +1289,109 @@ TEST_F(StorageBackendTest, AdaptorBatchOffload_PartialSuccess) {
     // Test partial success with deterministic failure injection
     StorageBackendTest::TestPartialSuccessBehavior(adaptor,
                                                    "StorageBackendAdaptor");
+}
+
+class FilePerKeyRegistrationTest : public StorageBackendTest {
+   protected:
+    StorageBackendAdaptor MakeAdaptor() const {
+        FileStorageConfig config;
+        config.storage_filepath = data_path + "/";
+        FilePerKeyConfig file_config;
+        file_config.fsdir = "file_per_key_registration";
+        file_config.enable_eviction = true;
+        return StorageBackendAdaptor(config, file_config);
+    }
+
+    std::string value = std::string(1024, 'v');
+    std::vector<Slice> slices{{value.data(), value.size()}};
+};
+
+TEST_F(FilePerKeyRegistrationTest, OversizedBatchReportsOnlyRetainedFiles) {
+    auto adaptor = MakeAdaptor();
+    ASSERT_TRUE(InitWithQuota(adaptor, 1536));
+    ASSERT_TRUE(adaptor.BatchOffload({{"old", slices}}, nullptr));
+
+    std::vector<std::string> evicted_keys;
+    auto record_evictions = [&](const std::vector<std::string>& keys)
+        -> tl::expected<void, ErrorCode> {
+        evicted_keys.insert(evicted_keys.end(), keys.begin(), keys.end());
+        return {};
+    };
+
+    std::vector<std::string> completed_keys;
+    auto result = adaptor.BatchOffload(
+        {{"a", slices}, {"b", slices}},
+        [&](const auto& keys, const auto& metadatas) {
+            completed_keys = keys;
+            EXPECT_EQ(metadatas.size(), keys.size());
+            for (const auto& key : keys) {
+                auto exists = adaptor.IsExist(key);
+                EXPECT_TRUE(exists && *exists) << key;
+            }
+            return ErrorCode::OK;
+        },
+        record_evictions);
+
+    ASSERT_TRUE(result);
+    EXPECT_EQ(*result, 1);
+    ASSERT_EQ(completed_keys.size(), 1);
+    EXPECT_EQ(evicted_keys, std::vector<std::string>{"old"});
+
+    // Once the callback returns, the reported key becomes evictable again.
+    ASSERT_TRUE(
+        adaptor.BatchOffload({{"next", slices}}, nullptr, record_evictions));
+    EXPECT_EQ(evicted_keys,
+              (std::vector<std::string>{"old", completed_keys.front()}));
+    auto exists = adaptor.IsExist(completed_keys.front());
+    EXPECT_TRUE(exists && !*exists);
+}
+
+TEST_F(FilePerKeyRegistrationTest, PendingRegistrationBlocksWatermarkEviction) {
+    auto adaptor = MakeAdaptor();
+    ASSERT_TRUE(InitWithQuota(adaptor, 4096));
+    auto result = adaptor.BatchOffload(
+        {{"a", slices}, {"b", slices}}, [&](const auto& keys, const auto&) {
+            EXPECT_EQ(keys.size(), 2);
+            // A later completed write is eligible even with older pending
+            // entries at the front of the queue.
+            EXPECT_TRUE(adaptor.BatchOffload({{"ready", slices}}, nullptr));
+            auto evicted = adaptor.EvictAboveDiskWatermark(0.25, 0.125);
+            EXPECT_TRUE(evicted);
+            if (evicted) EXPECT_EQ(*evicted, std::vector<std::string>{"ready"});
+            for (const auto& key : keys) {
+                auto exists = adaptor.IsExist(key);
+                EXPECT_TRUE(exists && *exists) << key;
+            }
+            return ErrorCode::INTERNAL_ERROR;
+        });
+
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
+
+    // The files remain queued for recovery or eviction after callback failure.
+    auto evicted = adaptor.EvictAboveDiskWatermark(0.25, 0.125);
+    ASSERT_TRUE(evicted);
+    std::sort(evicted->begin(), evicted->end());
+    EXPECT_EQ(*evicted, (std::vector<std::string>{"a", "b"}));
+}
+
+TEST_F(FilePerKeyRegistrationTest, ThrowingCallbackReleasesRegistration) {
+    auto adaptor = MakeAdaptor();
+    ASSERT_TRUE(InitWithQuota(adaptor, 1536));
+    for (bool standard_exception : {true, false}) {
+        auto result = adaptor.BatchOffload(
+            {{"pending", slices}},
+            [standard_exception](const auto&, auto&) -> ErrorCode {
+                if (standard_exception)
+                    throw std::runtime_error("notification failed");
+                throw ErrorCode::INTERNAL_ERROR;
+            });
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
+        auto evicted = adaptor.EvictAboveDiskWatermark(0.5, 0.25);
+        ASSERT_TRUE(evicted);
+        EXPECT_EQ(*evicted, std::vector<std::string>{"pending"});
+    }
 }
 
 //-----------------------------------------------------------------------------
