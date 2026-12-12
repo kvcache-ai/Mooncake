@@ -185,10 +185,11 @@ static inline int bindToSocket(int socket_id) {
 #endif
 }
 
+// Monotonic timestamps for elapsed-time measurements, not Unix epoch time.
 static inline int64_t getCurrentTimeInNano() {
     const int64_t kNanosPerSecond = 1000 * 1000 * 1000;
     struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts)) {
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) {
         PLOG(ERROR) << "getCurrentTimeInNano: clock_gettime failed";
         return ERR_CLOCK;
     }
