@@ -208,6 +208,175 @@ def _collective_payload(
             raise AssertionError("; ".join(errors))
         return {"value": "ok"}
 
+    if case_name == "contiguous_peer_slice_views":
+        # 1) Contiguous unbind(0)/chunk(W) views and offset arena sub-slices
+        # with boundary sentinels across all_gather, all_to_all, gather, scatter.
+        n = 16
+        arena = torch.full(
+            (world_size * n + 8,), -99, dtype=torch.float32, device=device
+        )
+        ag_outputs = list(arena[4 : 4 + world_size * n].view(world_size, n).unbind(0))
+        ag_input = torch.arange(n, dtype=torch.float32, device=device) + rank * 100
+        dist.all_gather(ag_outputs, ag_input)
+        for peer in range(world_size):
+            expected = torch.arange(n, dtype=torch.float32, device=device) + peer * 100
+            assert torch.equal(ag_outputs[peer], expected), f"all_gather peer {peer}"
+        assert torch.all(arena[:4] == -99) and torch.all(arena[-4:] == -99)
+
+        a2a_in_buf = torch.stack(
+            [
+                torch.arange(n, dtype=torch.float32, device=device)
+                + rank * 1000
+                + peer * 10
+                for peer in range(world_size)
+            ],
+            dim=0,
+        )
+        a2a_out_buf = torch.full_like(a2a_in_buf, -1.0)
+        dist.all_to_all(list(a2a_out_buf.chunk(world_size)), list(a2a_in_buf.chunk(world_size)))
+        for peer in range(world_size):
+            expected = (
+                torch.arange(n, dtype=torch.float32, device=device)
+                + peer * 1000
+                + rank * 10
+            )
+            assert torch.equal(a2a_out_buf[peer], expected), f"all_to_all peer {peer}"
+
+        # 2) >4 MiB (5 MiB/peer) in-place all_gather and scatter.
+        big_n = (1 << 20) + (1 << 18)  # 5 MiB in float32
+        big_buf = torch.empty((world_size, big_n), dtype=torch.float32, device=device)
+        big_outputs = list(big_buf.unbind(0))
+        big_outputs[rank].fill_(float(rank + 1))
+        dist.all_gather(big_outputs, big_outputs[rank])
+        for peer in range(world_size):
+            assert torch.equal(
+                big_outputs[peer],
+                torch.full((big_n,), float(peer + 1), dtype=torch.float32, device=device),
+            ), f"in-place >4MiB all_gather peer {peer}"
+
+        if rank == 0:
+            big_scatter_buf = torch.stack(
+                [
+                    torch.full(
+                        (big_n,), float(peer * 7 + 3), dtype=torch.float32, device=device
+                    )
+                    for peer in range(world_size)
+                ],
+                dim=0,
+            )
+            big_scatter_inputs = list(big_scatter_buf.unbind(0))
+            big_scatter_out = big_scatter_inputs[0]
+            dist.scatter(big_scatter_out, big_scatter_inputs, src=0)
+        else:
+            big_scatter_out = torch.empty(big_n, dtype=torch.float32, device=device)
+            dist.scatter(big_scatter_out, src=0)
+        assert torch.equal(
+            big_scatter_out,
+            torch.full((big_n,), float(rank * 7 + 3), dtype=torch.float32, device=device),
+        ), "in-place >4MiB scatter"
+
+        # 3) Misaligned intra-storage overlap fallback (all_gather, all_to_all, scatter).
+        ov_n = 1024
+        ov_buf = torch.arange(
+            world_size * ov_n + 128, dtype=torch.float32, device=device
+        ) + rank * 10000
+        ov_in = ov_buf[64 : 64 + ov_n]
+        ov_in_expected_self = ov_in.clone()
+        ov_outs = [ov_buf[i * ov_n : (i + 1) * ov_n] for i in range(world_size)]
+        dist.all_gather(ov_outs, ov_in)
+        assert torch.equal(ov_outs[rank], ov_in_expected_self)
+        for peer in range(world_size):
+            expected = (
+                torch.arange(64, 64 + ov_n, dtype=torch.float32, device=device)
+                + peer * 10000
+            )
+            assert torch.equal(ov_outs[peer], expected), f"overlap all_gather peer {peer}"
+
+        a2a_ov_buf = torch.arange(
+            world_size * ov_n + 64, dtype=torch.float32, device=device
+        ) + rank * 100000
+        a2a_ov_in = [a2a_ov_buf[i * ov_n : (i + 1) * ov_n] for i in range(world_size)]
+        a2a_ov_out = [
+            a2a_ov_buf[32 + i * ov_n : 32 + (i + 1) * ov_n] for i in range(world_size)
+        ]
+        dist.all_to_all(a2a_ov_out, a2a_ov_in)
+        for peer in range(world_size):
+            expected = (
+                torch.arange(
+                    rank * ov_n, (rank + 1) * ov_n, dtype=torch.float32, device=device
+                )
+                + peer * 100000
+            )
+            assert torch.equal(a2a_ov_out[peer], expected), f"overlap all_to_all peer {peer}"
+
+        if rank == 0:
+            sc_ov_buf = torch.arange(
+                world_size * ov_n + 64, dtype=torch.float32, device=device
+            )
+            sc_ov_in = [sc_ov_buf[i * ov_n : (i + 1) * ov_n] for i in range(world_size)]
+            sc_ov_out = sc_ov_buf[32 : 32 + ov_n]
+            dist.scatter(sc_ov_out, sc_ov_in, src=0)
+        else:
+            sc_ov_out = torch.empty(ov_n, dtype=torch.float32, device=device)
+            dist.scatter(sc_ov_out, src=0)
+        expected_sc_ov = torch.arange(
+            rank * ov_n, (rank + 1) * ov_n, dtype=torch.float32, device=device
+        )
+        assert torch.equal(sc_ov_out, expected_sc_ov), "overlap scatter"
+
+        # 4) is_neg() rejection and bit-exactness.
+        if hasattr(torch, "_neg_view"):
+            neg_src = torch.arange(1, n + 1, dtype=torch.float32, device=device) + rank * 10
+            neg_in = torch._neg_view(neg_src)
+            neg_out_buf = torch.zeros((world_size, n), dtype=torch.float32, device=device)
+            neg_outs = [torch._neg_view(t) for t in neg_out_buf.unbind(0)]
+            dist.all_gather(neg_outs, neg_in)
+            for peer in range(world_size):
+                expected = -(
+                    torch.arange(1, n + 1, dtype=torch.float32, device=device)
+                    + peer * 10
+                )
+                assert torch.equal(neg_outs[peer], expected), f"neg all_gather peer {peer}"
+
+            neg_bcast_base = torch.full(
+                (n,), float(rank + 5), dtype=torch.float32, device=device
+            )
+            neg_bcast = torch._neg_view(neg_bcast_base)
+            dist.broadcast(neg_bcast, src=0)
+            assert torch.equal(
+                neg_bcast, torch.full((n,), -5.0, dtype=torch.float32, device=device)
+            ), "neg broadcast"
+
+        if world_size >= 2 and rank in (0, 1):
+            p2p_expected = torch.arange(1, 5, dtype=torch.float32, device=device).view(2, 2)
+            if rank == 0:
+                send_t = torch.empty((2, 2), dtype=torch.float32, device=device).t()
+                send_t.copy_(p2p_expected)
+                dist.send(send_t, dst=1)
+            else:
+                recv_t = torch.full((2, 2), -1.0, dtype=torch.float32, device=device).t()
+                dist.recv(recv_t, src=0)
+                assert torch.equal(recv_t, p2p_expected), "non-contiguous recv"
+
+        # 5) requires_grad=True contiguous slice views and 0-element views.
+        grad_buf = torch.zeros(
+            (world_size, n), dtype=torch.float32, device=device, requires_grad=True
+        )
+        grad_outs = list(grad_buf.unbind(0))
+        grad_in = torch.full((n,), float(rank + 2), dtype=torch.float32, device=device)
+        dist.all_gather(grad_outs, grad_in)
+        for peer in range(world_size):
+            assert torch.equal(
+                grad_outs[peer].detach(),
+                torch.full((n,), float(peer + 2), dtype=torch.float32, device=device),
+            )
+
+        empty_in = torch.empty((0,), dtype=torch.float32, device=device)
+        empty_outs = [torch.empty((0,), dtype=torch.float32, device=device) for _ in range(world_size)]
+        dist.all_gather(empty_outs, empty_in)
+
+        return {"value": "ok"}
+
     if case_name == "all_gather_into_tensor":
         local = torch.tensor([rank], dtype=torch.int32, device=device)
         gathered = torch.empty(world_size, dtype=torch.int32, device=device)
@@ -480,6 +649,14 @@ class _CollectiveTestMixin:
     def test_noncontiguous_collectives(self) -> None:
         rows = self.spawn_backend_and_collect(
             _collective_worker, "noncontiguous_collectives"
+        )
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertEqual(row["value"], "ok")
+
+    def test_contiguous_peer_slice_views(self) -> None:
+        rows = self.spawn_backend_and_collect(
+            _collective_worker, "contiguous_peer_slice_views"
         )
         self.assert_all_ok(rows)
         for row in rows:
