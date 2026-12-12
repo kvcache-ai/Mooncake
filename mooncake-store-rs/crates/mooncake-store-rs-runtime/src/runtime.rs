@@ -92,9 +92,11 @@ impl CompatRuntimeArgs {
             .metadata
             .for_tenant(&plan.tenant)
             .unwrap_or_else(|| plan.metadata.clone());
-        let http_transport_server = match transport_config {
-            CompatTransportConfig::Http => Some(HttpTransportServerHandle::start("127.0.0.1:0")?),
-            _ => None,
+        let is_http = matches!(transport_config, CompatTransportConfig::Http);
+        let http_transport_server = if is_http && plan.storage_bytes > 0 {
+            Some(HttpTransportServerHandle::start("127.0.0.1:0")?)
+        } else {
+            None
         };
         let factory: Arc<dyn StoreTransportFactory> = match transport_config {
             CompatTransportConfig::Tent(config) => Arc::new(TentTransportFactory::new(config)),
@@ -173,13 +175,15 @@ impl CompatRuntimeArgs {
         }
 
         let client = builder.build(expires_at_ms)?;
-        if let Some(server) = http_transport_server.as_ref() {
+        if is_http {
             client.register_local_memory()?;
-            server.publish_segment(
-                &segment_name,
-                client.local_memory_base_addr()?,
-                plan.storage_bytes,
-            );
+            if let Some(server) = http_transport_server.as_ref() {
+                server.publish_segment(
+                    &segment_name,
+                    client.local_memory_base_addr()?,
+                    plan.storage_bytes,
+                );
+            }
         }
         let epoch = client.runtime_id().epoch;
 
@@ -217,7 +221,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use mooncake_store_client::{
-        GetRequest, MooncakeCompatibilityFacade, ObjectRef, PutRequest, RouteControlMode,
+        http_transport_label, GetRequest, MooncakeCompatibilityFacade, ObjectRef, PutRequest,
+        RouteControlMode,
     };
     use mooncake_store_core::{ClientLifecycleState, HandoffKind, StoreError};
 
@@ -893,6 +898,347 @@ mod tests {
                 .get("alpha")
                 .expect("reader get should succeed"),
             b"runtime-hot-upgrade-payload"
+        );
+    }
+
+    #[test]
+    fn runtime_builds_zero_storage_http_reader_and_reads_remote_bytes() {
+        let _guard = env_test_lock().lock();
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let metadata_url = format!("{}/{}", server.url().trim_end_matches("/0"), 0);
+
+        let mut writer_args = sample_args("http", &metadata_url);
+        writer_args.setup.transport_backend = Some("http".to_string());
+        writer_args.setup.global_segment_size = 8192;
+        writer_args.setup.local_buffer_size = 1024;
+        writer_args.setup.routed_writes = true;
+        writer_args.setup.stable_id = Some("runtime-http-zero-writer".to_string());
+        writer_args.setup.keyspace = Some("runtime/http-zero-storage".to_string());
+        writer_args.local_segment_name = Some("runtime-http-zero-writer-segment".to_string());
+        writer_args.route_control = RouteControlMode::MetadataOnly;
+
+        let mut reader_args = sample_args("http", &metadata_url);
+        reader_args.setup.transport_backend = Some("http".to_string());
+        reader_args.setup.global_segment_size = 0;
+        reader_args.setup.local_buffer_size = 1024;
+        reader_args.setup.routed_writes = false;
+        reader_args.setup.stable_id = Some("runtime-http-zero-reader".to_string());
+        reader_args.setup.keyspace = Some("runtime/http-zero-storage".to_string());
+        reader_args.local_segment_name = Some("runtime-http-zero-reader-segment".to_string());
+        reader_args.route_control = RouteControlMode::MetadataOnly;
+
+        let mut routed_client_args = sample_args("http", &metadata_url);
+        routed_client_args.setup.transport_backend = Some("http".to_string());
+        routed_client_args.setup.global_segment_size = 0;
+        routed_client_args.setup.local_buffer_size = 1024;
+        routed_client_args.setup.routed_writes = true;
+        routed_client_args.setup.stable_id = Some("runtime-http-zero-routed-writer".to_string());
+        routed_client_args.setup.keyspace = Some("runtime/http-zero-storage".to_string());
+        routed_client_args.local_segment_name =
+            Some("runtime-http-zero-routed-writer-segment".to_string());
+        routed_client_args.route_control = RouteControlMode::MetadataOnly;
+
+        let writer = writer_args
+            .build()
+            .expect("storage-backed http writer should build");
+        let reader = reader_args
+            .build()
+            .expect("zero-storage http reader should build without error");
+        let routed_client = routed_client_args
+            .build()
+            .expect("zero-storage routed http client should build without error");
+
+        assert!(reader._http_transport_server.is_none());
+        assert_eq!(
+            reader.client.lifecycle_state(),
+            ClientLifecycleState::Active
+        );
+        assert_eq!(
+            reader
+                .client
+                .lease()
+                .endpoints
+                .labels
+                .get("storage")
+                .map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            reader
+                .client
+                .lease()
+                .endpoints
+                .labels
+                .get("route")
+                .map(String::as_str),
+            Some("false")
+        );
+        assert!(!reader
+            .client
+            .lease()
+            .endpoints
+            .labels
+            .contains_key(http_transport_label()));
+        assert!(reader
+            .client
+            .list_segments()
+            .expect("zero-storage reader segment list should succeed")
+            .is_empty());
+
+        assert!(routed_client._http_transport_server.is_none());
+        assert!(!routed_client
+            .client
+            .lease()
+            .endpoints
+            .labels
+            .contains_key(http_transport_label()));
+        assert!(routed_client
+            .client
+            .list_segments()
+            .expect("zero-storage routed client segment list should succeed")
+            .is_empty());
+
+        assert_eq!(
+            reader
+                .client
+                .runtime_state(writer.client.runtime_id())
+                .expect("reader should observe writer runtime state"),
+            Some(ClientLifecycleState::Active)
+        );
+        assert_eq!(
+            routed_client
+                .client
+                .runtime_state(writer.client.runtime_id())
+                .expect("routed client should observe writer runtime state"),
+            Some(ClientLifecycleState::Active)
+        );
+
+        let large_payload = vec![0x5a_u8; 2048];
+        writer
+            .client
+            .put("alpha", b"hello-zero-http")
+            .expect("writer put should succeed");
+        writer
+            .client
+            .put("oversized-for-scratch", &large_payload)
+            .expect("writer put of payload larger than reader local_buffer_size should succeed");
+        writer
+            .client
+            .batch_put(&[
+                PutRequest::new("beta", b"beta"),
+                PutRequest::new("gamma", b"gamma"),
+            ])
+            .expect("writer batch put should succeed");
+        let reader_write_route = reader
+            .client
+            .put("remote-from-zero", b"remote-payload")
+            .expect("zero-storage http client write should target storage-backed http writer");
+        assert_eq!(
+            reader_write_route.replicas[0].owner.stable_id.0,
+            writer.stable_id
+        );
+        routed_client
+            .client
+            .put("routed-from-zero", b"routed-payload")
+            .expect("zero-storage routed write should target storage-backed http writer");
+
+        for key in [
+            "alpha",
+            "oversized-for-scratch",
+            "beta",
+            "gamma",
+            "remote-from-zero",
+            "routed-from-zero",
+        ] {
+            let route = reader
+                .client
+                .query_route(key)
+                .expect("route query should succeed")
+                .expect("route should exist");
+            assert_eq!(route.replicas[0].owner.stable_id.0, writer.stable_id);
+        }
+
+        assert_eq!(
+            reader
+                .client
+                .get("alpha")
+                .expect("zero-storage reader get should succeed"),
+            b"hello-zero-http"
+        );
+        assert_eq!(
+            reader
+                .client
+                .get("oversized-for-scratch")
+                .expect("zero-storage reader get exceeding local_buffer_size should succeed"),
+            large_payload
+        );
+        assert_eq!(
+            reader
+                .client
+                .get("remote-from-zero")
+                .expect("zero-storage reader get of remote write should succeed"),
+            b"remote-payload"
+        );
+        assert_eq!(
+            reader
+                .client
+                .get("routed-from-zero")
+                .expect("zero-storage reader get of routed write should succeed"),
+            b"routed-payload"
+        );
+        assert_eq!(
+            reader
+                .client
+                .batch_get(&[ObjectRef::new("beta"), ObjectRef::new("gamma")])
+                .expect("zero-storage reader batch_get should succeed"),
+            vec![b"beta".to_vec(), b"gamma".to_vec()]
+        );
+
+        let mut alpha_buf = [0u8; 15];
+        assert_eq!(
+            reader
+                .client
+                .get_into("alpha", &mut alpha_buf)
+                .expect("zero-storage reader get_into should succeed"),
+            15
+        );
+        assert_eq!(&alpha_buf, b"hello-zero-http");
+
+        let mut large_buf = vec![0u8; large_payload.len()];
+        assert_eq!(
+            reader
+                .client
+                .get_into("oversized-for-scratch", &mut large_buf)
+                .expect("zero-storage reader get_into exceeding local_buffer_size should succeed"),
+            large_payload.len()
+        );
+        assert_eq!(large_buf, large_payload);
+
+        let mut beta_buf = [0u8; 4];
+        let mut gamma_buf = [0u8; 5];
+        assert_eq!(
+            reader
+                .client
+                .batch_get_into(&mut [
+                    GetRequest::new("beta", &mut beta_buf),
+                    GetRequest::new("gamma", &mut gamma_buf),
+                ])
+                .expect("zero-storage reader batch_get_into should succeed"),
+            vec![4, 5]
+        );
+        assert_eq!(&beta_buf, b"beta");
+        assert_eq!(&gamma_buf, b"gamma");
+
+        let mut zero_scratch_args = sample_args("http", &metadata_url);
+        zero_scratch_args.setup.transport_backend = Some("http".to_string());
+        zero_scratch_args.setup.global_segment_size = 0;
+        zero_scratch_args.setup.local_buffer_size = 0;
+        zero_scratch_args.setup.stable_id = Some("runtime-http-zero-scratch".to_string());
+        zero_scratch_args.setup.keyspace = Some("runtime/http-zero-storage".to_string());
+        zero_scratch_args.route_control = RouteControlMode::MetadataOnly;
+        let error = match zero_scratch_args.build() {
+            Ok(_) => panic!("zero local_buffer_size should fail scratch validation"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, StoreError::Allocator(_)), "{error:?}");
+    }
+
+    #[test]
+    fn runtime_builds_positive_storage_http_runtime_with_server_and_segment() {
+        let _guard = env_test_lock().lock();
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let metadata_url = format!("{}/{}", server.url().trim_end_matches("/0"), 0);
+
+        let mut writer_args = sample_args("http", &metadata_url);
+        writer_args.setup.transport_backend = Some("http".to_string());
+        writer_args.setup.global_segment_size = 2048;
+        writer_args.setup.local_buffer_size = 1024;
+        writer_args.setup.stable_id = Some("runtime-http-pos-writer".to_string());
+        writer_args.setup.keyspace = Some("runtime/http-pos-storage".to_string());
+        writer_args.local_segment_name = Some("runtime-http-pos-writer-segment".to_string());
+        writer_args.route_control = RouteControlMode::MetadataOnly;
+
+        let mut reader_args = sample_args("http", &metadata_url);
+        reader_args.setup.transport_backend = Some("http".to_string());
+        reader_args.setup.global_segment_size = 1024;
+        reader_args.setup.local_buffer_size = 1024;
+        reader_args.setup.stable_id = Some("runtime-http-pos-reader".to_string());
+        reader_args.setup.keyspace = Some("runtime/http-pos-storage".to_string());
+        reader_args.local_segment_name = Some("runtime-http-pos-reader-segment".to_string());
+        reader_args.route_control = RouteControlMode::MetadataOnly;
+
+        let writer = writer_args
+            .build()
+            .expect("positive-storage http writer should build");
+        let reader = reader_args
+            .build()
+            .expect("positive-storage http reader should build");
+
+        let writer_server = writer
+            ._http_transport_server
+            .as_ref()
+            .expect("positive-storage http writer must start an http transport server");
+        assert_eq!(
+            writer.client.lifecycle_state(),
+            ClientLifecycleState::Active
+        );
+        assert_eq!(
+            writer
+                .client
+                .lease()
+                .endpoints
+                .labels
+                .get(http_transport_label())
+                .map(String::as_str),
+            Some(writer_server.address())
+        );
+        assert_eq!(
+            writer
+                .client
+                .lease()
+                .endpoints
+                .labels
+                .get("storage")
+                .map(String::as_str),
+            Some("true")
+        );
+        let writer_segments = writer
+            .client
+            .list_segments()
+            .expect("writer segment list should succeed");
+        assert_eq!(writer_segments.len(), 1);
+        assert_eq!(writer_segments[0].segment_name.0, writer.segment_name);
+        assert_eq!(writer_segments[0].capacity_bytes, 2048);
+
+        let reader_server = reader
+            ._http_transport_server
+            .as_ref()
+            .expect("positive-storage http reader must start an http transport server");
+        assert_eq!(
+            reader
+                .client
+                .lease()
+                .endpoints
+                .labels
+                .get(http_transport_label())
+                .map(String::as_str),
+            Some(reader_server.address())
+        );
+
+        writer
+            .client
+            .put("pos-key", b"positive-storage-payload")
+            .expect("writer put should succeed");
+        assert_eq!(
+            reader
+                .client
+                .get("pos-key")
+                .expect("remote http get from positive-storage writer should succeed"),
+            b"positive-storage-payload"
         );
     }
 
