@@ -4,11 +4,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include <async_simple/Promise.h>
 #include <glog/logging.h>
 
+#include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "ha_metric_manager.h"
 
@@ -136,6 +138,9 @@ struct OrderedOpLogWriter::Impl {
         // Entries committed together via CommitBatch share a non-zero group
         // id and must be sealed into the same batch record.
         uint64_t group{0};
+        // The group must start a new batch record instead of being merged
+        // with entries committed before it.
+        bool starts_new_record{false};
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
         Clock::time_point committed_at{};
         Clock::time_point durable_at{};
@@ -201,12 +206,28 @@ struct OrderedOpLogWriter::Impl {
         }
     }
 
+    void DiscardReservation(uint64_t id, size_t slots) {
+        auto reservation = active_reservations.find(id);
+        if (reservation == active_reservations.end()) {
+            return;
+        }
+        if (reservation->second.allow_oversize) {
+            oversize_group_waiting = false;
+        }
+        active_reservations.erase(reservation);
+        open_waiting_slots -= slots;
+    }
+
     void SealCommittedEntriesIfIdle() {
         if (batch_busy || committed_entries.empty()) {
             return;
         }
-        size_t count =
-            std::min(committed_entries.size(), config.max_entries_per_batch);
+        const bool separate_record =
+            committed_entries.front().starts_new_record;
+        // A size-checked group needs its own record, even below the count cap.
+        size_t count = separate_record ? 1
+                                       : std::min(committed_entries.size(),
+                                                  config.max_entries_per_batch);
         // Never split a commit group across records: if the cap lands in the
         // middle of a group, extend the seal to the end of that group. The
         // cap is a batching efficiency knob; a group's atomicity is not.
@@ -215,6 +236,13 @@ struct OrderedOpLogWriter::Impl {
                committed_entries[count].group ==
                    committed_entries[count - 1].group) {
             ++count;
+        }
+        // Do not merge a record boundary into the entries before it.
+        for (size_t i = 1; i < count; ++i) {
+            if (committed_entries[i].starts_new_record) {
+                count = i;
+                break;
+            }
         }
         ready_entries.reserve(count);
         for (size_t i = 0; i < count; ++i) {
@@ -226,6 +254,9 @@ struct OrderedOpLogWriter::Impl {
             committed_entries.size() + ready_entries.size());
 #endif
         open_waiting_slots -= count;
+        if (separate_record) {
+            oversize_group_waiting = false;
+        }
         batch_busy = true;
     }
 
@@ -348,7 +379,12 @@ struct OrderedOpLogWriter::Impl {
     UntimedWaiters untimed_waiters;
     TimedWaiters timed_waiters;
     size_t open_waiting_slots{0};
-    std::unordered_set<uint64_t> active_reservations;
+    struct ActiveReservation {
+        bool allow_oversize;
+    };
+    std::unordered_map<uint64_t, ActiveReservation> active_reservations;
+    // Protected by mutex. Kept through commit until the group seals.
+    bool oversize_group_waiting{false};
     std::deque<PendingEntry> committed_entries;
     std::vector<PendingEntry> ready_entries;
     bool batch_busy{false};
@@ -438,7 +474,7 @@ OrderedOpLogWriter::Reserve() {
 }
 
 tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
-OrderedOpLogWriter::ReserveBatch(size_t entry_count) {
+OrderedOpLogWriter::ReserveBatch(size_t entry_count, bool allow_oversize) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->terminal_state.has_value()) {
         return tl::make_unexpected(impl_->terminal_state->error);
@@ -449,13 +485,23 @@ OrderedOpLogWriter::ReserveBatch(size_t entry_count) {
     if (entry_count == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (entry_count > impl_->config.max_entries_per_batch ||
-        impl_->open_waiting_slots >
-            impl_->config.max_entries_per_batch - entry_count) {
+    if (allow_oversize) {
+        if (impl_->oversize_group_waiting ||
+            entry_count > std::numeric_limits<size_t>::max() -
+                              impl_->open_waiting_slots) {
+            return tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
+    } else if (entry_count > impl_->config.max_entries_per_batch ||
+               impl_->open_waiting_slots >
+                   impl_->config.max_entries_per_batch - entry_count) {
         return tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
     }
     const uint64_t id = impl_->next_reservation_id++;
-    impl_->active_reservations.insert(id);
+    impl_->active_reservations.emplace(id,
+                                       Impl::ActiveReservation{allow_oversize});
+    if (allow_oversize) {
+        impl_->oversize_group_waiting = true;
+    }
     impl_->open_waiting_slots += entry_count;
     impl_->PublishRuntime();
     return Reservation(this, id, entry_count);
@@ -465,13 +511,14 @@ tl::expected<OrderedOpLogWriter::PendingHandle, ErrorCode>
 OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
                            DurableCallback callback) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto active = impl_->active_reservations.find(reservation.id_);
     if (reservation.writer_ != this ||
-        impl_->active_reservations.erase(reservation.id_) == 0) {
+        active == impl_->active_reservations.end()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto reject_reservation =
         [&](ErrorCode error) -> tl::expected<PendingHandle, ErrorCode> {
-        impl_->open_waiting_slots -= reservation.slots_;
+        impl_->DiscardReservation(reservation.id_, reservation.slots_);
         reservation.writer_ = nullptr;
         reservation.id_ = 0;
         reservation.slots_ = 0;
@@ -484,10 +531,14 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
     if (impl_->stop_requested) {
         return reject_reservation(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    if (reservation.slots_ != 1 || active->second.allow_oversize) {
+        return reject_reservation(ErrorCode::INVALID_PARAMS);
+    }
     std::string reason;
     if (!ValidateOpLogBatchEntry(entry, &reason)) {
         return reject_reservation(ErrorCode::INVALID_PARAMS);
     }
+    impl_->active_reservations.erase(active);
     reservation.writer_ = nullptr;
     reservation.id_ = 0;
     reservation.slots_ = 0;
@@ -517,13 +568,14 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
                                 std::vector<OpLogEntry> entries,
                                 DurableCallback callback) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto active = impl_->active_reservations.find(reservation.id_);
     if (reservation.writer_ != this ||
-        impl_->active_reservations.erase(reservation.id_) == 0) {
+        active == impl_->active_reservations.end()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto reject_reservation = [&](ErrorCode error)
         -> tl::expected<std::vector<PendingHandle>, ErrorCode> {
-        impl_->open_waiting_slots -= reservation.slots_;
+        impl_->DiscardReservation(reservation.id_, reservation.slots_);
         reservation.writer_ = nullptr;
         reservation.id_ = 0;
         reservation.slots_ = 0;
@@ -545,6 +597,21 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
             return reject_reservation(ErrorCode::INVALID_PARAMS);
         }
     }
+    const bool separate_record = active->second.allow_oversize;
+    // Reject a repair group before queueing it, without wedging the writer.
+    if (separate_record && impl_->config.max_batch_record_bytes != 0) {
+        const size_t encoded_bytes = MaxEncodedOpLogBatchRecordSize(entries);
+        if (encoded_bytes > impl_->config.max_batch_record_bytes) {
+            LOG(ERROR) << "OrderedOpLogWriter: indivisible group of "
+                       << entries.size() << " entries has an encoded size "
+                       << "upper bound of " << encoded_bytes
+                       << " bytes, over the "
+                       << impl_->config.max_batch_record_bytes
+                       << "-byte batch record limit";
+            return reject_reservation(ErrorCode::INVALID_PARAMS);
+        }
+    }
+    impl_->active_reservations.erase(active);
     reservation.writer_ = nullptr;
     reservation.id_ = 0;
     reservation.slots_ = 0;
@@ -552,6 +619,7 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
     std::vector<PendingHandle> handles;
     handles.reserve(entries.size());
     for (auto& entry : entries) {
+        const bool first_entry = handles.empty();
         entry.timestamp_ms = 0;
         entry.checksum = ComputeOpLogChecksum(entry.payload);
         entry.prefix_hash = 0;
@@ -560,6 +628,7 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
         Impl::PendingEntry pending{.entry = std::move(entry),
                                    .callback = callback};
         pending.group = group;
+        pending.starts_new_record = separate_record && first_entry;
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
         pending.committed_at = Impl::Clock::now();
 #endif
@@ -577,9 +646,8 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
 
 void OrderedOpLogWriter::Abort(Reservation&& reservation) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (reservation.writer_ == this &&
-        impl_->active_reservations.erase(reservation.id_) != 0) {
-        impl_->open_waiting_slots -= reservation.slots_;
+    if (reservation.writer_ == this) {
+        impl_->DiscardReservation(reservation.id_, reservation.slots_);
     }
     reservation.writer_ = nullptr;
     reservation.id_ = 0;
@@ -841,6 +909,9 @@ void OrderedOpLogWriter::Start() {
                         impl_->retry_delay_ms = 0;
                         impl_->stuck_range.reset();
                         for (size_t i = 0; i < entries.size(); ++i) {
+                            if (!entries[i].callback) {
+                                continue;
+                            }
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
                             entries[i].durable_at = durable_at;
 #endif

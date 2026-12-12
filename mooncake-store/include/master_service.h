@@ -2202,6 +2202,7 @@ class MasterService {
     const bool enable_oplog_;
     const bool weight_management_mutations_enabled_;
     const uint32_t oplog_batch_max_entries_;
+    const uint32_t oplog_repair_max_batch_record_bytes_;
     const uint64_t restore_repair_durable_timeout_ms_;
 
     // cluster id for persistent sub directory
@@ -2559,9 +2560,11 @@ class MasterService {
         const std::string& payload, DurableFinalizeCallback callback);
     // Commit a set of entries as one indivisible batch record, so a durable
     // prefix either covers the whole set or none of it. Returns the last
-    // assigned sequence id on success.
+    // assigned sequence id on success. allow_oversize lets one group bypass the
+    // waiting-slot budget and gives it a size-checked record of its own.
     tl::expected<uint64_t, ErrorCode> AppendOpLogBatchWithDurableFinalize(
-        std::vector<OpLogEntry> entries, DurableFinalizeCallback callback);
+        std::vector<OpLogEntry> entries, DurableFinalizeCallback callback,
+        bool allow_oversize = false);
     tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
     ReserveBatchOpLogSlot();
     tl::expected<OpLogEntry, ErrorCode> AppendReservedOpLogWithDurableFinalize(

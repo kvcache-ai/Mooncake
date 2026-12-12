@@ -9,11 +9,36 @@ import (
 	"time"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+func TestTxnCommitErrorCode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"etcd client", rpctypes.ErrRequestTooLarge, txnRequestTooLarge},
+		{"etcd server", rpctypes.ErrGRPCRequestTooLarge, txnRequestTooLarge},
+		{"client send limit", status.Error(codes.ResourceExhausted, "trying to send message larger than max (101 vs. 100)"), txnRequestTooLarge},
+		{"server send limit", status.Error(codes.ResourceExhausted, "grpc: trying to send message larger than max (101 vs. 100)"), -1},
+		{"receive limit", status.Error(codes.ResourceExhausted, "grpc: received message larger than max (101 vs. 100)"), -1},
+		{"quota", rpctypes.ErrGRPCNoSpace, -1},
+		{"rate limit", rpctypes.ErrGRPCRequestTooManyRequests, -1},
+		{"unrelated invalid argument", rpctypes.ErrGRPCEmptyKey, -1},
+		{"deadline", context.DeadlineExceeded, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := txnCommitErrorCode(tc.err); got != tc.want {
+				t.Fatalf("txnCommitErrorCode(%v) = %d, want %d", tc.err, got, tc.want)
+			}
+		})
+	}
+}
 
 func preserveStoreMessageConfig(t *testing.T) {
 	t.Helper()
@@ -94,7 +119,7 @@ func TestStoreSendLimitOnRealGRPCTransactions(t *testing.T) {
 	if err := configureStoreMaxSendMessageBytes(2 * 1024 * 1024); err != nil {
 		t.Fatal(err)
 	}
-	if err := transact(3 * 1024 * 1024); status.Code(err) != codes.ResourceExhausted {
+	if err := transact(3 * 1024 * 1024); status.Code(err) != codes.ResourceExhausted || txnCommitErrorCode(err) != txnRequestTooLarge {
 		t.Fatalf("default send limit: expected ResourceExhausted, got %v", err)
 	}
 	if got := service.calls.Load(); got != 0 {
@@ -112,7 +137,7 @@ func TestStoreSendLimitOnRealGRPCTransactions(t *testing.T) {
 	if got := service.calls.Load(); got != 2 {
 		t.Fatalf("expected two accepted transactions, got %d", got)
 	}
-	if err := transact(5 * 1024 * 1024); status.Code(err) != codes.ResourceExhausted {
+	if err := transact(5 * 1024 * 1024); status.Code(err) != codes.ResourceExhausted || txnCommitErrorCode(err) != -1 {
 		t.Fatalf("raising the client limit bypassed the server's limit: %v", err)
 	}
 }
