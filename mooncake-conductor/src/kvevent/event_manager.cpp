@@ -1398,7 +1398,6 @@ bool EventManager::StartHTTPServer() {
     http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
     RegisterHttpHandlers();
 
-    LOG(INFO) << "HTTP server listening port=" << http_server_port_;
     // async_start returns a future that resolves on failure or stop;
     // errors surface asynchronously and are logged rather than returned.
     auto future = http_server_->async_start();
@@ -1411,6 +1410,7 @@ bool EventManager::StartHTTPServer() {
             return false;
         }
     }
+    LOG(INFO) << "HTTP server listening port=" << http_server_port_;
     return true;
 }
 

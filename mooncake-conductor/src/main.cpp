@@ -71,10 +71,11 @@ int main(int argc, char** argv) {
 
     if (!manager.StartHTTPServer()) {
         LOG(ERROR) << "Failed to start HTTP server";
+        return 1;
     }
 
     if (!manager.StartRPCServer()) {
-        LOG(ERROR) << "Failed to start RPC server";
+        LOG(WARNING) << "Failed to start RPC server; continuing without RPC";
     }
 
     manager.Start(versions);
