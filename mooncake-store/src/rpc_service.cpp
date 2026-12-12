@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <string_view>
 #include <type_traits>
@@ -11,12 +12,16 @@
 #include <ylt/util/type_traits.h>
 #include <ylt/util/utils.hpp>
 
+#include <glog/logging.h>
+
 #include "master_metric_manager.h"
 #include "master_rpc_contract.h"
 #include "master_service.h"
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "rpc_worker_pool.h"
 #include "rpc_helper.h"
+#include "traffic/ylt_adapter.h"
+#include "traffic/traffic_recorder.h"
 #include "types.h"
 #include "common/scoped_vlog_timer.h"
 #include "version.h"
@@ -2231,22 +2236,26 @@ static_assert(
     VerifyMasterRpcContractBinding<&MasterRpcContract::CalcCacheStats,
                                    &WrappedMasterService::CalcCacheStats>());
 
-template <auto ContractMethod, auto ImplMethod, typename Service>
-void RegisterInlineContractHandler(coro_rpc::coro_rpc_server& server,
-                                   Service& service) {
-    static_assert(VerifyMasterRpcContractBinding<ContractMethod, ImplMethod>());
-    server.register_handler<ImplMethod>(&service,
-                                        coro_rpc::func_id<ContractMethod>());
-}
-
-template <auto ContractMethod, auto ImplMethod, typename Service>
-void RegisterPooledContractHandler(coro_rpc::coro_rpc_server& server,
-                                   Service& service,
-                                   RpcWorkerPool* worker_pool) {
+template <auto ContractMethod, auto ImplMethod, typename Server,
+          typename Service>
+void RegisterInlineContractHandler(Server& server, Service& service,
+                                   traffic::RouteNameRegistry& names) {
     static_assert(VerifyMasterRpcContractBinding<ContractMethod, ImplMethod>());
     constexpr uint32_t kRouteKey = coro_rpc::func_id<ContractMethod>();
+    names.Add(kRouteKey, coro_rpc::get_func_name<ImplMethod>());
+    server.template register_handler<ImplMethod>(&service, kRouteKey);
+}
+
+template <auto ContractMethod, auto ImplMethod, typename Server,
+          typename Service>
+void RegisterPooledContractHandler(Server& server, Service& service,
+                                   RpcWorkerPool* worker_pool,
+                                   traffic::RouteNameRegistry& names) {
+    static_assert(VerifyMasterRpcContractBinding<ContractMethod, ImplMethod>());
+    constexpr uint32_t kRouteKey = coro_rpc::func_id<ContractMethod>();
+    names.Add(kRouteKey, coro_rpc::get_func_name<ImplMethod>());
     if (worker_pool == nullptr) {
-        server.register_handler<ImplMethod>(&service, kRouteKey);
+        server.template register_handler<ImplMethod>(&service, kRouteKey);
         return;
     }
     worker_pool->Register<ImplMethod>(server, service, kRouteKey);
@@ -2254,17 +2263,24 @@ void RegisterPooledContractHandler(coro_rpc::coro_rpc_server& server,
 
 }  // namespace
 
-void RegisterRpcService(coro_rpc::coro_rpc_server& server,
+template <typename Server>
+void RegisterRpcService(Server& server,
                         WrappedMasterService& wrapped_master_service,
-                        RpcWorkerPool* worker_pool) {
+                        RpcWorkerPool* worker_pool, std::size_t rpc_threads,
+                        bool enable_recording) {
+    // coro_rpc reports the handler it stores, which for a pooled handler is the
+    // pool's coroutine rather than the service method, so the names used by the
+    // recording configuration are collected here where both are known.
+    traffic::RouteNameRegistry route_names;
+
 #define MOONCAKE_REGISTER_INLINE_RPC(Method)                      \
     RegisterInlineContractHandler<&MasterRpcContract::Method,     \
                                   &WrappedMasterService::Method>( \
-        server, wrapped_master_service)
+        server, wrapped_master_service, route_names)
 #define MOONCAKE_REGISTER_POOLED_RPC(Method)                      \
     RegisterPooledContractHandler<&MasterRpcContract::Method,     \
                                   &WrappedMasterService::Method>( \
-        server, wrapped_master_service, worker_pool)
+        server, wrapped_master_service, worker_pool, route_names)
 
     MOONCAKE_REGISTER_INLINE_RPC(Ping);
     MOONCAKE_REGISTER_INLINE_RPC(ServiceReady);
@@ -2371,6 +2387,28 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
 
 #undef MOONCAKE_REGISTER_POOLED_RPC
 #undef MOONCAKE_REGISTER_INLINE_RPC
+
+    if (enable_recording) {
+        traffic::RedactionRegistry redaction_registry;
+        traffic::RegisterMasterRedactors(redaction_registry);
+        traffic::TrafficRecorder::Instance().Install(
+            rpc_threads, std::move(redaction_registry), std::move(route_names));
+        if (traffic::TrafficRecorder::Instance().GetStatus().state == "error") {
+            const char* config = std::getenv("MOONCAKE_TRAFFIC_CONFIG");
+            if (config != nullptr && config[0] != '\0') {
+                LOG(FATAL) << "traffic recording configuration failed: "
+                           << config;
+            }
+            LOG(ERROR) << "traffic recording is disabled: no configuration";
+        }
+    }
 }
+
+template void RegisterRpcService<traffic::RecordingServer>(
+    traffic::RecordingServer&, WrappedMasterService&, RpcWorkerPool*,
+    std::size_t, bool);
+template void RegisterRpcService<coro_rpc::coro_rpc_server>(
+    coro_rpc::coro_rpc_server&, WrappedMasterService&, RpcWorkerPool*,
+    std::size_t, bool);
 
 }  // namespace mooncake

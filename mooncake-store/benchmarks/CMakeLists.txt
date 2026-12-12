@@ -83,3 +83,9 @@ target_compile_definitions(
 target_link_libraries(
   master_trace_bench PRIVATE mooncake_store gflags::gflags glog::glog pthread
                              JsonCpp::JsonCpp)
+
+# Add KV cache data plane benchmark executable
+add_executable(kv_cache_bench kv_cache_bench.cpp)
+target_link_libraries(
+  kv_cache_bench PRIVATE mooncake_store cachelib_memory_allocator glog::glog
+                        pthread)

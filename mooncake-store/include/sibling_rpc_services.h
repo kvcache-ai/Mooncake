@@ -20,17 +20,18 @@ struct SiblingRpcServices {
 // GatherReadDirectory runs inline on IO threads; EngramCoordinator runs on
 // worker_pool when provided (matching its prior pooled dispatch) or inline on
 // IO threads when worker_pool is nullptr.
-inline void RegisterSiblingRpcServices(coro_rpc::coro_rpc_server& server,
+template <typename Server>
+inline void RegisterSiblingRpcServices(Server& server,
                                        SiblingRpcServices& siblings,
                                        RpcWorkerPool* worker_pool = nullptr) {
-    server.register_handler<&store::GatherReadDirectory::Publish,
-                            &store::GatherReadDirectory::Resolve>(
+    server.template register_handler<&store::GatherReadDirectory::Publish,
+                                     &store::GatherReadDirectory::Resolve>(
         &siblings.gather_directory);
     if (worker_pool != nullptr) {
         worker_pool->Register<&EngramCoordinator::EngramControl>(
             server, siblings.engram_coordinator);
     } else {
-        server.register_handler<&EngramCoordinator::EngramControl>(
+        server.template register_handler<&EngramCoordinator::EngramControl>(
             &siblings.engram_coordinator);
     }
 }
