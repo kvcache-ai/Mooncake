@@ -234,6 +234,23 @@ impl PersistentStorageBackend for ExtentStoreStorageBackend {
             reclaimed_bytes: 0,
         })
     }
+    fn wants_orphan_sweep(&self) -> bool {
+        true
+    }
+
+    fn orphan_sweep(
+        &self,
+        live: &super::extent_store_format::ExtentStoreLiveIndex,
+        max_segments: usize,
+        not_written_after: std::time::SystemTime,
+    ) -> Result<Option<super::extent_store_engine::ExtentStoreOrphanSweepStats>> {
+        Ok(Some(self.engine.orphan_sweep(
+            live,
+            max_segments,
+            not_written_after,
+        )))
+    }
+
 
     fn profiling_counters(&self) -> Vec<(&'static str, u64)> {
         self.engine.io_stats().to_profiling_pairs()

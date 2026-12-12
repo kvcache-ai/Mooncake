@@ -184,6 +184,9 @@ impl ColdTierHandle {
         if let Err(error) = storage_owner.garbage_collect_pending_delete_backings() {
             tracing::warn!(error = %error, "background pending-delete cold backing gc failed");
         }
+        if let Err(error) = storage_owner.sweep_extent_store_orphans() {
+            tracing::warn!(error = %error, "background extent store orphan sweep failed");
+        }
     }
 
     fn run_owner_repair_jobs(storage_owner: &StorageOwnerState) {

@@ -19,9 +19,9 @@ use parking_lot::Condvar;
 #[cfg(test)]
 use super::extent_store_format::{parse_locator_hex, EXTENT_STORE_MAGIC};
 use super::extent_store_format::{
-    scan_extent_store_headers, ExtentStoreLocator, ExtentStoreRecordHeader, EXTENT_STORE_ALIGNMENT,
-    EXTENT_STORE_HEADER_LEN, EXTENT_STORE_LOCATOR_PREFIX, EXTENT_STORE_RECORD_KIND_PACKED,
-    EXTENT_STORE_RECORD_KIND_SINGLE,
+    scan_extent_store_headers, ExtentStoreLiveIndex, ExtentStoreLocator, ExtentStoreRecordHeader,
+    EXTENT_STORE_ALIGNMENT, EXTENT_STORE_HEADER_LEN, EXTENT_STORE_LOCATOR_PREFIX,
+    EXTENT_STORE_RECORD_KIND_PACKED, EXTENT_STORE_RECORD_KIND_SINGLE,
 };
 
 const EXTENT_STORE_DENSE_COALESCE_MAX_VALUE_LEN: u64 = 4 * 1024;
@@ -33,6 +33,10 @@ const EXTENT_STORE_PACKED_BLOCK_TARGET_BYTES: u64 = 320 * 1024;
 const EXTENT_STORE_PACKED_BLOCK_MAX_ENTRIES: u64 = 64;
 const EXTENT_STORE_PACKED_BLOCK_MAX_PAYLOAD_BYTES: u64 = EXTENT_STORE_PACKED_BLOCK_TARGET_BYTES / 2;
 const EXTENT_STORE_PACKED_ENTRY_INDEX_LEN: u64 = 24;
+// Sweep deletions are journaled with a fixed generation so replaying the same
+// record stays idempotent: the on-disk header never changes, only the route
+// set does. Allocation generations start at 1, so this cannot collide.
+const EXTENT_STORE_SWEEP_GENERATION: u64 = 0;
 // Direct I/O requires a fully aligned record. Payloads arriving from the
 // cold-tier API are ordinary slices, so the worker may need a bounce buffer.
 // Keep the default bounded, while allowing larger records through the existing
@@ -459,6 +463,20 @@ pub(crate) struct ExtentStoreMaintenanceStats {
     pub(crate) live_bytes: u64,
     pub(crate) dead_bytes: u64,
     pub(crate) segment_count: u64,
+}
+
+/// Counters for one orphan sweep pass over extent store segments.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ExtentStoreOrphanSweepStats {
+    pub(crate) scanned_segments: u64,
+    pub(crate) scanned_records: u64,
+    pub(crate) reclaimed_records: u64,
+    pub(crate) reclaimed_bytes: u64,
+    pub(crate) unlinked_segments: u64,
+    pub(crate) skipped_segments: u64,
+    /// Entries left in place because a referenced packed block and its on-disk
+    /// index disagree. The next pass retries once metadata settles.
+    pub(crate) deferred_records: u64,
 }
 
 /// Generates `ExtentStoreIoCounters` (atomic) and `ExtentStoreIoStats` (snapshot) from a single
@@ -894,6 +912,10 @@ struct ExtentStoreEngineInner {
     free_extents: ExtentStoreFreeExtents,
     pending_deletes: BTreeMap<(u64, u64, u64), ExtentStorePendingDelete>,
     delete_journal: Arc<ExtentStoreDeleteJournal>,
+    // Segments are frozen while the orphan sweep reads them, so a reused
+    // extent cannot be written underneath the scan.
+    sweeping_segments: BTreeSet<u64>,
+    orphan_sweep_cursor: u64,
 }
 
 struct ExtentStoreSegment {
@@ -911,6 +933,10 @@ struct ExtentStoreSegment {
     // so an append cannot land on it, and reads treat the payload as absent.
     // Delete removes the mark and only then returns the slot to the free list.
     corrupt_records: BTreeSet<(u64, u64)>,
+    // Allocation time of the last record placed in this segment. The orphan
+    // sweep freezes a segment only when this predates its grace cutoff, so a
+    // write that took a free extent but has not landed yet is never scanned.
+    last_allocated_at: std::time::SystemTime,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -946,13 +972,26 @@ impl ExtentStoreFreeExtents {
     }
 
     fn take_exact_aligned(&mut self, len: u64) -> Option<(u64, u64)> {
+        self.take_exact_aligned_excluding(len, &BTreeSet::new())
+    }
+
+    /// Same as [`Self::take_exact_aligned`], but never hands out an extent that
+    /// belongs to one of the excluded segments. The orphan sweep freezes a
+    /// segment this way while it scans it.
+    fn take_exact_aligned_excluding(
+        &mut self,
+        len: u64,
+        excluded_segments: &BTreeSet<u64>,
+    ) -> Option<(u64, u64)> {
         let offsets = self.exact_offsets_by_len.get_mut(&len)?;
         // Legacy dense records can leave free extents at unaligned offsets.
         // Reusing one for a new aligned record would silently force that write
         // back to the buffered fd, so keep it until the whole segment is dead.
         let key = offsets
             .iter()
-            .find(|(_, offset)| is_aligned_u64(*offset))
+            .find(|(segment_id, offset)| {
+                is_aligned_u64(*offset) && !excluded_segments.contains(segment_id)
+            })
             .copied()?;
         offsets.remove(&key);
         if offsets.is_empty() {
@@ -2137,6 +2176,343 @@ impl ExtentStoreEngine {
         }
     }
 
+    /// Reclaims payload that no route references any more.
+    ///
+    /// One pass freezes up to max_segments sealed segments whose last write is
+    /// older than not_written_after, enumerates their records, and deletes
+    /// every record block (or packed entry) the live index does not pin. Each
+    /// deletion is journaled before it is applied, so a crash mid-sweep replays
+    /// cleanly at startup.
+    ///
+    /// Safety: a frozen segment takes no new allocations, so the block layout
+    /// cannot change under the scan. A segment whose file was modified after it
+    /// was selected is abandoned before anything is deleted. Segments are only
+    /// unlinked once their live reference count reaches zero.
+    pub(crate) fn orphan_sweep(
+        &self,
+        live: &ExtentStoreLiveIndex,
+        max_segments: usize,
+        not_written_after: std::time::SystemTime,
+    ) -> ExtentStoreOrphanSweepStats {
+        let mut stats = ExtentStoreOrphanSweepStats::default();
+        for segment_id in self.reserve_orphan_sweep_segments(max_segments, not_written_after) {
+            stats.scanned_segments = stats.scanned_segments.saturating_add(1);
+            match self.sweep_orphan_segment(segment_id, live, not_written_after, &mut stats) {
+                Ok(true) => {}
+                Ok(false) => {
+                    stats.skipped_segments = stats.skipped_segments.saturating_add(1);
+                }
+                Err(error) => {
+                    stats.skipped_segments = stats.skipped_segments.saturating_add(1);
+                    warn!(
+                        segment_id,
+                        error = %error,
+                        "extent store orphan sweep skipped a segment"
+                    );
+                }
+            }
+            self.release_orphan_sweep_segment(segment_id);
+        }
+        stats
+    }
+
+    /// Freezes up to max_segments sweepable segments and returns them.
+    ///
+    /// Only sealed segments qualify: the active segment is still appended to.
+    /// A segment is eligible when it still holds payload and neither wrote nor
+    /// handed out an extent since the grace cutoff. Freezing it then keeps new
+    /// allocations out for the duration of the scan.
+    fn reserve_orphan_sweep_segments(
+        &self,
+        max_segments: usize,
+        not_written_after: std::time::SystemTime,
+    ) -> Vec<u64> {
+        let max_segments = max_segments.max(1);
+        let mut inner = self.inner.lock();
+        let active_segment_id = inner.active_segment_id;
+        let cursor = inner.orphan_sweep_cursor;
+        let candidates: Vec<u64> = inner
+            .segments
+            .keys()
+            .copied()
+            .filter(|segment_id| {
+                *segment_id != active_segment_id
+                    && !inner.sweeping_segments.contains(segment_id)
+                    && inner
+                        .segments
+                        .get(segment_id)
+                        .is_some_and(|segment| segment.live_bytes > 0)
+            })
+            .collect();
+        let start = candidates.partition_point(|segment_id| *segment_id < cursor);
+        let mut selected = Vec::new();
+        for segment_id in candidates[start..].iter().chain(candidates[..start].iter()) {
+            let eligible = inner.segments.get(segment_id).is_some_and(|segment| {
+                segment.last_allocated_at <= not_written_after
+                    && segment
+                        .file
+                        .metadata()
+                        .ok()
+                        .and_then(|metadata| metadata.modified().ok())
+                        .is_some_and(|modified| modified <= not_written_after)
+            });
+            if !eligible {
+                continue;
+            }
+            selected.push(*segment_id);
+            if selected.len() >= max_segments {
+                break;
+            }
+        }
+        for segment_id in &selected {
+            inner.sweeping_segments.insert(*segment_id);
+        }
+        inner.orphan_sweep_cursor = selected.last().map(|id| id.saturating_add(1)).unwrap_or(0);
+        selected
+    }
+
+    fn release_orphan_sweep_segment(&self, segment_id: u64) {
+        let mut inner = self.inner.lock();
+        inner.sweeping_segments.remove(&segment_id);
+    }
+
+    /// Scans one frozen segment and reclaims its unreferenced payload.
+    ///
+    /// Returns Ok(false) when the segment changed after it was frozen: its
+    /// extents may already be reused, so nothing from this scan is safe.
+    fn sweep_orphan_segment(
+        &self,
+        segment_id: u64,
+        live: &ExtentStoreLiveIndex,
+        not_written_after: std::time::SystemTime,
+        stats: &mut ExtentStoreOrphanSweepStats,
+    ) -> Result<bool> {
+        let (file, scan_len) = {
+            let inner = self.inner.lock();
+            let Some(segment) = inner.segments.get(&segment_id) else {
+                return Ok(false);
+            };
+            (segment.file.clone(), segment.allocated_len)
+        };
+        let mut candidates = Vec::new();
+        let mut deferred_records = 0u64;
+        scan_extent_store_headers(
+            0,
+            scan_len,
+            Some(EXTENT_STORE_ALIGNMENT),
+            |offset| {
+                let mut header = [0u8; EXTENT_STORE_HEADER_LEN];
+                let read = file.read_at(&mut header, offset).map_err(|error| {
+                    StoreError::Transport(format!(
+                        "failed to read extent store segment {segment_id} header at {offset}: {error}"
+                    ))
+                })?;
+                if read == 0 || header.iter().all(|byte| *byte == 0) {
+                    return Ok(None);
+                }
+                if read != EXTENT_STORE_HEADER_LEN {
+                    return Err(StoreError::InvalidState(format!(
+                        "extent store segment {segment_id} has a partial header at offset {offset}"
+                    )));
+                }
+                Ok(Some(header))
+            },
+            |offset, header| {
+                stats.scanned_records = stats.scanned_records.saturating_add(1);
+                let block = (offset, header.record_len);
+                let live_values = live.block(segment_id, block);
+                if header.record_kind == EXTENT_STORE_RECORD_KIND_PACKED && header.key_len > 0 {
+                    Self::collect_packed_orphans(
+                        &file,
+                        segment_id,
+                        offset,
+                        header,
+                        live_values,
+                        &mut candidates,
+                        &mut deferred_records,
+                    )?;
+                } else if live_values.is_none() {
+                    candidates.push(ExtentStoreLocator {
+                        segment_id,
+                        offset,
+                        record_len: header.record_len,
+                        value_offset: header.value_offset,
+                        value_len: header.value_len,
+                        generation: EXTENT_STORE_SWEEP_GENERATION,
+                    });
+                }
+                Ok(())
+            },
+        )?;
+        stats.deferred_records = stats.deferred_records.saturating_add(deferred_records);
+        if candidates.is_empty() {
+            return Ok(true);
+        }
+        if !self.segment_unchanged_since(segment_id, not_written_after) {
+            return Ok(false);
+        }
+        self.apply_orphan_candidates(segment_id, &candidates, stats)?;
+        Ok(true)
+    }
+
+    /// Enumerates the entries of one packed block and queues the ones no route
+    /// pins. A referenced block whose on-disk index matches none of the route
+    /// offsets is left alone until metadata settles; deleting it would strand
+    /// the routes that still point into it.
+    fn collect_packed_orphans(
+        file: &ExtentStoreFile,
+        segment_id: u64,
+        offset: u64,
+        header: ExtentStoreRecordHeader,
+        live_values: Option<&BTreeSet<u64>>,
+        candidates: &mut Vec<ExtentStoreLocator>,
+        deferred_records: &mut u64,
+    ) -> Result<()> {
+        let entry_count = usize::try_from(header.key_len).map_err(|_| {
+            StoreError::InvalidState("extent store packed entry count overflows usize".to_string())
+        })?;
+        let index_start = offset
+            .checked_add(EXTENT_STORE_HEADER_LEN as u64)
+            .ok_or_else(|| {
+                StoreError::InvalidState("extent store packed index offset overflow".to_string())
+            })?;
+        let index_len = (entry_count as u64)
+            .checked_mul(EXTENT_STORE_PACKED_ENTRY_INDEX_LEN)
+            .ok_or_else(|| {
+                StoreError::InvalidState("extent store packed index length overflow".to_string())
+            })?;
+        if index_start.saturating_add(index_len) > offset.saturating_add(header.record_len) {
+            return Err(StoreError::InvalidState(format!(
+                "extent store packed block at {offset} has an index outside its record"
+            )));
+        }
+        let mut index = vec![0u8; index_len as usize];
+        file.read_exact_at(&mut index, index_start).map_err(|error| {
+            StoreError::Transport(format!(
+                "failed to read extent store segment {segment_id} packed index at {index_start}: {error}"
+            ))
+        })?;
+        let mut matched_live = false;
+        for entry_index in 0..entry_count {
+            let entry_start = entry_index * EXTENT_STORE_PACKED_ENTRY_INDEX_LEN as usize;
+            let relative_offset = u64::from_le_bytes(
+                index[entry_start..entry_start + 8]
+                    .try_into()
+                    .expect("packed entry offset slice length"),
+            );
+            let value_len = u64::from_le_bytes(
+                index[entry_start + 8..entry_start + 16]
+                    .try_into()
+                    .expect("packed entry length slice length"),
+            );
+            let value_offset = header
+                .value_offset
+                .checked_add(relative_offset)
+                .ok_or_else(|| {
+                    StoreError::InvalidState(
+                        "extent store packed entry offset overflow".to_string(),
+                    )
+                })?;
+            if live_values.is_some_and(|values| values.contains(&value_offset)) {
+                matched_live = true;
+                continue;
+            }
+            candidates.push(ExtentStoreLocator {
+                segment_id,
+                offset,
+                record_len: header.record_len,
+                value_offset,
+                value_len,
+                generation: EXTENT_STORE_SWEEP_GENERATION,
+            });
+        }
+        if live_values.is_some() && !matched_live {
+            *deferred_records = deferred_records.saturating_add(entry_count as u64);
+            candidates.truncate(candidates.len() - entry_count);
+        }
+        Ok(())
+    }
+
+    fn segment_unchanged_since(
+        &self,
+        segment_id: u64,
+        not_written_after: std::time::SystemTime,
+    ) -> bool {
+        let inner = self.inner.lock();
+        inner.segments.get(&segment_id).is_some_and(|segment| {
+            segment.last_allocated_at <= not_written_after
+                && segment
+                    .file
+                    .metadata()
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                    .is_some_and(|modified| modified <= not_written_after)
+        })
+    }
+
+    fn apply_orphan_candidates(
+        &self,
+        segment_id: u64,
+        candidates: &[ExtentStoreLocator],
+        stats: &mut ExtentStoreOrphanSweepStats,
+    ) -> Result<()> {
+        let journal = { self.inner.lock().delete_journal.clone() };
+        for candidate in candidates {
+            append_delete_journal_record(&journal, candidate)?;
+        }
+
+        let _permit = self.io_priority.enter_write();
+        let mut freed_extents = Vec::new();
+        let mut removed_segment = None;
+        {
+            let mut inner = self.inner.lock();
+            let active_segment_id = inner.active_segment_id;
+            let Some(segment) = inner.segments.get_mut(&segment_id) else {
+                return Ok(());
+            };
+            for candidate in candidates {
+                if extent_store_locator_deleted(segment, candidate) {
+                    continue;
+                }
+                let in_bounds = candidate
+                    .offset
+                    .checked_add(candidate.record_len)
+                    .is_some_and(|end| end <= segment.allocated_len);
+                if !in_bounds {
+                    continue;
+                }
+                let Some(delete_result) = apply_delete_to_segment(segment, candidate) else {
+                    continue;
+                };
+                stats.reclaimed_records = stats.reclaimed_records.saturating_add(1);
+                let reclaimed_bytes = delete_result
+                    .free_extent
+                    .map_or(candidate.value_len, |(_, len)| len);
+                stats.reclaimed_bytes = stats.reclaimed_bytes.saturating_add(reclaimed_bytes);
+                if let Some((offset, len)) = delete_result.free_extent {
+                    freed_extents.push((offset, len));
+                }
+            }
+            let fully_dead = inner
+                .segments
+                .get(&segment_id)
+                .is_some_and(|segment| segment.live_bytes == 0 && segment_id != active_segment_id);
+            if fully_dead {
+                removed_segment = inner.segments.remove(&segment_id);
+                inner.free_extents.remove_segment(segment_id);
+            } else {
+                for (offset, len) in freed_extents {
+                    inner.free_extents.insert_exact(segment_id, offset, len);
+                }
+            }
+        }
+        if let Some(segment) = removed_segment {
+            self.remove_segment_file(segment_id, segment)?;
+            stats.unlinked_segments = stats.unlinked_segments.saturating_add(1);
+        }
+        Ok(())
+    }
+
     fn delete_decoded(&self, locator: &ExtentStoreLocator) -> Result<bool> {
         let pending_key = (locator.segment_id, locator.offset, locator.record_len);
         let (journal, next_generation) = {
@@ -3083,7 +3459,10 @@ fn reserve_extent_store_record_space(
     record_len: u64,
     sector_writes: bool,
 ) -> Result<ExtentStoreRecordAllocation> {
-    if let Some((segment_id, offset)) = inner.free_extents.take_exact_aligned(record_len) {
+    if let Some((segment_id, offset)) = inner
+        .free_extents
+        .take_exact_aligned_excluding(record_len, &inner.sweeping_segments)
+    {
         if !inner.segments.contains_key(&segment_id) {
             inner
                 .free_extents
@@ -3107,6 +3486,7 @@ fn reserve_extent_store_record_space(
             .expect("reused extent store segment was checked");
         segment.live_bytes = segment.live_bytes.saturating_add(record_len);
         segment.dead_bytes = segment.dead_bytes.saturating_sub(record_len);
+        segment.last_allocated_at = std::time::SystemTime::now();
         return Ok(ExtentStoreRecordAllocation {
             segment_id,
             offset,
@@ -3175,6 +3555,7 @@ fn reserve_extent_store_record_space(
         .get_mut(&segment_id)
         .expect("active extent store segment was checked");
     segment.live_bytes = segment.live_bytes.saturating_add(record_len);
+    segment.last_allocated_at = std::time::SystemTime::now();
     Ok(ExtentStoreRecordAllocation {
         segment_id,
         offset,
@@ -6954,6 +7335,150 @@ mod extent_store_engine_tests {
     fn parse_locator_hex_empty_string_returns_error() {
         let result = parse_locator_hex(Some(""), "offset");
         assert!(result.is_err());
+    }
+
+    // --- Orphan sweep ---
+
+    fn orphan_sweep_cutoff() -> std::time::SystemTime {
+        std::time::SystemTime::now() + std::time::Duration::from_secs(60)
+    }
+
+    // Fills the first segment and returns the locators that landed in it. The
+    // segment is sealed once the engine rolls over to the next one.
+    fn fill_first_segment(engine: &ExtentStoreEngine, payload_len: usize) -> Vec<String> {
+        let mut locators = Vec::new();
+        while engine.inner.lock().active_segment_id == 1 {
+            let payload = vec![0x5au8; payload_len];
+            let locator = engine
+                .put(&format!("kv/orphan/{}", locators.len()), payload.as_slice())
+                .expect("orphan sweep test write should succeed");
+            if ExtentStoreLocator::decode(&locator)
+                .expect("put returns an extent store locator")
+                .segment_id
+                == 1
+            {
+                locators.push(locator);
+            }
+            assert!(
+                locators.len() < 128,
+                "segment should seal after a few writes"
+            );
+        }
+        locators
+    }
+
+    #[test]
+    fn extent_store_orphan_sweep_reclaims_records_without_routes() {
+        let root = test_extent_store_root("orphan-sweep-unreferenced");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), 64 * 1024).expect("engine");
+        let sealed = fill_first_segment(&engine, 2048);
+        assert!(
+            sealed.len() >= 3,
+            "expected several records in the sealed segment"
+        );
+
+        let keep = sealed[0].clone();
+        let mut live = ExtentStoreLiveIndex::default();
+        assert!(live.insert_locator(&keep));
+
+        let before = engine.maintenance_stats();
+        let stats = engine.orphan_sweep(&live, 4, orphan_sweep_cutoff());
+        let after = engine.maintenance_stats();
+
+        assert_eq!(stats.scanned_segments, 1);
+        assert_eq!(stats.reclaimed_records as usize, sealed.len() - 1);
+        assert_eq!(stats.unlinked_segments, 0);
+        assert!(after.live_bytes < before.live_bytes);
+        assert!(engine.get(&keep, 2048).expect("live read").is_some());
+    }
+
+    #[test]
+    fn extent_store_orphan_sweep_unlinks_a_fully_orphaned_segment() {
+        let root = test_extent_store_root("orphan-sweep-unlink");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), 64 * 1024).expect("engine");
+        let sealed = fill_first_segment(&engine, 2048);
+        let before = engine.maintenance_stats();
+
+        let stats = engine.orphan_sweep(&ExtentStoreLiveIndex::default(), 4, orphan_sweep_cutoff());
+        let after = engine.maintenance_stats();
+
+        assert_eq!(stats.scanned_segments, 1);
+        assert_eq!(stats.reclaimed_records as usize, sealed.len());
+        assert_eq!(stats.unlinked_segments, 1);
+        assert_eq!(after.segment_count + 1, before.segment_count);
+        assert!(!root
+            .path()
+            .join("segments")
+            .join(format!("{:016x}.seg", 1))
+            .exists());
+    }
+
+    #[test]
+    fn extent_store_orphan_sweep_skips_segments_inside_the_grace_window() {
+        let root = test_extent_store_root("orphan-sweep-grace");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), 64 * 1024).expect("engine");
+        let sealed = fill_first_segment(&engine, 2048);
+
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let stats = engine.orphan_sweep(&ExtentStoreLiveIndex::default(), 4, cutoff);
+
+        assert_eq!(stats.scanned_segments, 0);
+        assert_eq!(stats.reclaimed_records, 0);
+        assert!(engine
+            .get(&sealed[0], 2048)
+            .expect("record written inside the grace window stays readable")
+            .is_some());
+    }
+
+    #[test]
+    fn extent_store_orphan_sweep_reclaims_entries_of_a_partially_referenced_packed_block() {
+        let root = test_extent_store_root("orphan-sweep-packed");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), 256 * 1024).expect("engine");
+        let mut locators = Vec::new();
+        while engine.inner.lock().active_segment_id == 1 {
+            let payloads = [
+                (format!("kv/packed/{}", locators.len()), vec![0x33u8; 256]),
+                (
+                    format!("kv/packed/{}", locators.len() + 1),
+                    vec![0x44u8; 256],
+                ),
+            ];
+            let writes = payloads
+                .iter()
+                .map(|(key, payload)| ExtentStoreWrite {
+                    logical_locator: key.as_str(),
+                    payload: payload.as_slice(),
+                    checksum: None,
+                })
+                .collect::<Vec<_>>();
+            for result in engine.put_batch(&writes) {
+                locators.push(result.expect("packed write should succeed"));
+            }
+            assert!(
+                locators.len() < 256,
+                "segment should seal after a few batches"
+            );
+        }
+        assert!(
+            locators.len() >= 4,
+            "expected packed blocks in the sealed segment"
+        );
+
+        let mut live = ExtentStoreLiveIndex::default();
+        assert!(live.insert_locator(&locators[0]));
+        let stats = engine.orphan_sweep(&live, 4, orphan_sweep_cutoff());
+
+        assert_eq!(stats.scanned_segments, 1);
+        assert!(stats.reclaimed_records > 0);
+        assert_eq!(stats.unlinked_segments, 0);
+        assert!(engine
+            .get(&locators[0], 256)
+            .expect("referenced packed entry stays readable")
+            .is_some());
     }
 
     #[test]
