@@ -311,8 +311,13 @@ Per-drive host-write counters can reveal uneven writes and help assess each
 SSD's endurance budget; this client counter does not measure physical NAND
 writes or device-internal garbage collection.
 
-For `packed` direct bucket writes, each writing thread retains a 4096-byte-aligned buffer
-that grows to fit its largest bucket and is released when the thread exits.
+For `packed` direct bucket writes with one copy thread (the default), each writing
+thread retains eight 4 MiB 4096-byte-aligned staging slots. The bucket is copied
+into them slot by slot, and each slot is written as soon as it is filled, so the
+copy overlaps the device writes. With `MOONCAKE_OFFLOAD_BUCKET_COPY_THREADS`
+above 1, each writing thread instead retains a 4096-byte-aligned buffer that
+grows to fit its largest bucket; it is filled by the copy threads and then
+written. Either buffer is released when the thread exits.
 Only the end of the data file is zero-padded to a 4096-byte boundary; key order,
 metadata offsets, and logical lengths keep the existing format. Data writes and
 `datasync` finish before metadata is written and the local index is committed.
