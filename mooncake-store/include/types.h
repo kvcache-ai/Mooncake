@@ -282,6 +282,9 @@ constexpr const char* DEFAULT_MASTER_SERVER_ADDR = "127.0.0.1:50051";
 static constexpr int DEFAULT_CLIENT_HTTP_PORT = 9300;
 static constexpr size_t DEFAULT_SSD_PREFETCH_COOLDOWN_SEC = 5;
 static constexpr size_t DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC = 30;
+// How long the master keeps a closing client's segments readable before it
+// unmounts them itself, should the client die before unmounting them.
+static constexpr uint64_t DEFAULT_SHUTDOWN_UNMOUNT_GRACE_MS = 30000;
 
 struct OffloadTaskItem {
     std::string tenant_id;

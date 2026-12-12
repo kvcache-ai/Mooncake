@@ -1969,6 +1969,14 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     std::lock_guard teardown_lock(teardown_mutex_);
     // Serialize complete cleanup, including retries after a failed unregister.
     closed_.store(true, std::memory_order_release);
+    // New writes stop landing here before the drains below, which can take
+    // long. Should this process die before its own unmount at the end, the
+    // master unmounts the segments after the grace instead of waiting out the
+    // client TTLs.
+    if (const uint64_t grace_ms = shutdown_unmount_grace_ms_.load();
+        client_ && grace_ms > 0) {
+        (void)client_->StopAllocationOnMountedSegments(grace_ms);
+    }
     // Stop new offload work before draining any pool it can submit to.
     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";

@@ -4509,6 +4509,22 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentById(
     return {};
 }
 
+tl::expected<void, ErrorCode> Client::StopAllocationOnMountedSegments(
+    uint64_t grace_period_ms) {
+    std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+    tl::expected<void, ErrorCode> first_error{};
+    for (const auto& [segment_id, segment] : mounted_segments_) {
+        auto result =
+            master_client_.GracefulUnmountSegment(segment_id, grace_period_ms);
+        if (!result) {
+            LOG(ERROR) << "Failed to stop allocation on segment "
+                       << segment.name << ": " << toString(result.error());
+            if (first_error) first_error = tl::unexpected(result.error());
+        }
+    }
+    return first_error;
+}
+
 bool Client::WaitForGracefulUnmountDelay(std::chrono::milliseconds delay) {
     std::unique_lock<std::mutex> lock(graceful_unmount_timer_mutex_);
     return graceful_unmount_timer_cv_.wait_for(
