@@ -523,6 +523,7 @@ fn hugepage_memfd_flags(hugepage: HugePageConfig) -> u32 {
     libc::MFD_HUGETLB
         | match hugepage.bytes() {
             size if size == 2 * 1024 * 1024 => libc::MFD_HUGE_2MB,
+            size if size == 512 * 1024 * 1024 => libc::MFD_HUGE_512MB,
             size if size == 1024 * 1024 * 1024 => libc::MFD_HUGE_1GB,
             _ => 0,
         }
@@ -759,6 +760,12 @@ mod tests {
                 HugePageConfig::new(1024 * 1024 * 1024).expect("1GB hugepage should resolve");
             assert_ne!(hugepage_memfd_flags(two_mb) & libc::MFD_HUGETLB, 0);
             assert_ne!(hugepage_memfd_flags(one_gb) & libc::MFD_HUGETLB, 0);
+            let half_gb =
+                HugePageConfig::new(512 * 1024 * 1024).expect("512MB hugepage should resolve");
+            assert_eq!(
+                hugepage_memfd_flags(half_gb),
+                libc::MFD_HUGETLB | libc::MFD_HUGE_512MB
+            );
         }
 
         let ptr = allocate_shared_region(1024).expect("shared alloc should succeed");

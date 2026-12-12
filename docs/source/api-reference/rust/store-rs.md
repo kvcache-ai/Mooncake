@@ -247,6 +247,7 @@ let local_memory = LocalMemoryConfig::new()
 Supported sizes:
 
 - `2 MiB`
+- `512 MiB`
 - `1 GiB`
 
 If these fields are not set explicitly, the runtime can also use `MC_STORE_USE_HUGEPAGE` and `MC_STORE_HUGEPAGE_SIZE`.
