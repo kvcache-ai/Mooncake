@@ -263,7 +263,10 @@ These settings apply on the reading client (the process that calls `batch_get_in
 | Environment Variable | Default | Description |
 |---|---|---|
 | `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES` | `0` (off) | Maximum bytes per owner RPC when a batch read gets LOCAL_DISK objects from one owner. `0` sends all of an owner's objects in one RPC |
-| `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY` | `4` | Chunks of one owner's read in flight at once, from `1` to `64`; a number outside that range is clamped with a warning. Used only when `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES` is set |
+| `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY` | `4` | Chunks of one owner's read in flight at once, from `1` to `64`; a number outside that range is clamped with a warning. Used only when `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES` is set, or with `MOONCAKE_OFFLOAD_READ_POOL`, where it is the number of chunks of one batch read in flight across all owners |
+| `MOONCAKE_OFFLOAD_READ_POOL` | `0` (off) | `1` reads the chunks of every owner of one batch read through one pool instead of one owner after another; see Read pool below |
+| `MOONCAKE_OFFLOAD_READ_OVERLAP_DRAM` | `1` | With the pool, `batch_get_into_multi_buffers` starts the SSD reads on a thread of their own before it gets the batch's DRAM objects and waits for them afterwards. `0` reads them on the calling thread after the DRAM objects |
+| `MOONCAKE_OFFLOAD_READ_CHUNK_RETRIES` | `1` | With the pool, how many chunk reads of one batch read are repeated after `TRANSFER_FAIL`, from `0` to `3`; a larger number is clamped with a warning. `0` turns the retries off |
 
 The owner stages each SSD read in its staging buffer (`MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES`) until the reader has pulled the data. If all of a batch's objects on one owner go in one RPC and add up to more than the free part of that buffer, the RPC fails with `BUFFER_OVERFLOW` for all of them. With chunking, each chunk is its own RPC, transfer and release, so one batch read holds at most about `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY` x `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES` of an owner's buffer (an object larger than the cap is read as a chunk of its own). A batch whose objects on an owner fit in one chunk is still read with one RPC.
 
@@ -274,6 +277,23 @@ With `MOONCAKE_OFFLOAD_USE_URING=true`, the owner pads each object's staging all
 The objects of a read are put into chunks in key order, so concurrent readers of the same batch send the same chunks. The owner reads a chunk that several readers request at the same time from SSD once for all of them, as it does for identical unchunked batches.
 
 When a chunk fails with an error about the owner or the read as a whole (for example `RPC_FAIL`, `TRANSFER_FAIL`, `BUFFER_OVERFLOW`, `OBJECT_HAS_LEASE` or `LEASE_EXPIRED`), the owner's chunks that have not started are not sent, and the chunks in flight finish. A chunk that fails because the owner could not find or read its objects (`INVALID_KEY`, `OBJECT_NOT_FOUND`, `BUCKET_NOT_FOUND`, `FILE_NOT_FOUND`, `FILE_OPEN_FAIL` or `FILE_READ_FAIL`) fails only its own objects, and the read goes on. Objects from chunks that were read keep their data. A failed chunk's objects fail with its error, and the unsent objects fail with the error of the failed chunk with the lowest index among those that stopped the read. The master lease of each object is checked right after its chunk is read: an object whose lease has run out fails with `LEASE_EXPIRED`, and no further chunk is sent. Single-key reads (`get_buffer`, `get_into`, ranged reads) and Get Session range reads are not chunked.
+
+#### Read pool
+
+Without the pool, a batch read whose objects live on several owners reads the owners one after another, so it takes about as long as all the owners' reads added up. With `MOONCAKE_OFFLOAD_READ_POOL=1`, the reading client splits each owner's objects into the same chunks as above, interleaves the owners' chunks (one chunk of each owner in turn), and reads them with `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY` chunks in flight for the whole batch read: a chunk is sent as soon as one in flight finishes, so a slow chunk does not hold up the others. A batch read therefore holds at most about `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY` x `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES` of the owners' staging buffers in total. While another owner still has chunks to send, one owner has at most `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY` - 1 chunks in flight (at least one), so an owner that hangs cannot take every slot. With `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY=1` there is only one slot, and an owner that hangs holds up the batch read. With `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES=0`, each owner's objects are one RPC as without the pool, and up to `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY` owners are read at a time.
+
+In `batch_get_into_multi_buffers`, the pooled SSD reads also run on a thread of their own while the batch's DRAM objects are transferred (`MOONCAKE_OFFLOAD_READ_OVERLAP_DRAM`). That thread is started for each such call that has both DRAM and LOCAL_DISK objects, even with `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY=1`; with `MOONCAKE_OFFLOAD_READ_OVERLAP_DRAM=0` and a concurrency of `1`, every read stays on the calling thread.
+
+Failures with the pool are per chunk:
+
+- A chunk that fails with `TRANSFER_FAIL` is read once more, up to `MOONCAKE_OFFLOAD_READ_CHUNK_RETRIES` repeated chunk reads per batch read. No other error is retried.
+- `OBJECT_HAS_LEASE`, `BUFFER_OVERFLOW` and `RPC_TIMEOUT` mean the owner is overloaded, and `RPC_FAIL` that it could not be reached (the RPC client has already tried to connect by then, so another chunk would most likely wait as long to fail). That owner's chunks that have not started are not sent in this batch read: their objects fail with the same error, and the other owners are still read. Without the pool, these errors stop that owner's read as well. The same happens on the second chunk of the owner in a row that fails with an error about the owner or the read (any error but those that only concern the chunk's own objects, listed above); a chunk that is read resets that count.
+- Any other error fails only the objects of its own chunk.
+- The master lease of each object is checked right after its chunk is read, and also after a read that failed. Once a lease has run out, no further chunk of the batch read is sent to any owner and no chunk is retried: the object fails with `LEASE_EXPIRED` (or with its read's error, if the read failed), and so do the objects not sent.
+
+In `batch_get_buffer`, an object that failed with any error but `LEASE_EXPIRED` still goes through the existing recovery of dangling replicas, as without the pool: the reader may ask the object's owner over the offload RPC whether its file is gone and read the object once more, also when the owner was cut off for this batch read as above.
+
+With the pool off, batch reads behave as described in the previous paragraphs.
 
 ### Bucket backend settings
 

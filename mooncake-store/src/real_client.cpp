@@ -533,6 +533,35 @@ bool IsLocalDiskMasterLeaseExpired(const QueryResult &query_result,
     return true;
 }
 
+// The key check of a chunked or pooled LOCAL_DISK read: LEASE_EXPIRED once
+// the key's master lease has run out. Empty if lease_expired is.
+OffloadKeyCheck LeaseKeyCheck(
+    const RealClient::LocalDiskLeaseCheck &lease_expired) {
+    if (!lease_expired) return nullptr;
+    return [&lease_expired](const std::string &key) {
+        return lease_expired(key) ? ErrorCode::LEASE_EXPIRED : ErrorCode::OK;
+    };
+}
+
+// Takes one owner's result out of a pooled read's (endpoint -> result). The
+// pool returns a result for every owner of the call; should one be missing,
+// the owner's keys fail with INTERNAL_ERROR rather than count as read.
+template <typename ReadResult, typename Objects>
+ReadResult TakePooledLocalDiskRead(
+    std::unordered_map<std::string, ReadResult> &reads,
+    const std::string &endpoint, const Objects &objects) {
+    if (auto it = reads.find(endpoint); it != reads.end()) {
+        return std::move(it->second);
+    }
+    LOG(ERROR) << "Offload read pool returned no result for " << endpoint
+               << "; failing its " << objects.size() << " keys";
+    ReadResult read;
+    for (const auto &object : objects) {
+        read.failed_keys.emplace(object.first, ErrorCode::INTERNAL_ERROR);
+    }
+    return read;
+}
+
 // Shared object-byte range overflow check (same semantics as
 // execute_ranged_read / session ranged get-put).
 inline bool is_object_range_overflow(size_t offset, size_t size, size_t limit) {
@@ -4775,10 +4804,20 @@ RealClient::batch_get_buffer_internal(
             return IsLocalDiskMasterLeaseExpired(
                 disk_ops[disk_key_to_idx.at(key)].query_result, key);
         };
+        // MOONCAKE_OFFLOAD_READ_POOL: every owner is read here, through one
+        // pool for the whole call; the loop below takes each owner's result.
+        const bool pooled = offload_read_chunk_config_.pool;
+        std::unordered_map<std::string, LocalDiskReadResult> pooled_reads;
+        if (pooled) {
+            pooled_reads =
+                read_local_disk_objects_pooled(offload_objects, lease_expired);
+        }
         for (auto &[endpoint, objects] : offload_objects) {
             if (objects.empty()) continue;
             const auto read =
-                read_local_disk_objects(endpoint, objects, lease_expired);
+                pooled
+                    ? TakePooledLocalDiskRead(pooled_reads, endpoint, objects)
+                    : read_local_disk_objects(endpoint, objects, lease_expired);
             for (auto &[key, slices] : objects) {
                 auto idx_it = disk_key_to_idx.find(key);
                 if (idx_it == disk_key_to_idx.end()) continue;
@@ -7456,11 +7495,25 @@ RealClient::batch_get_into_internal(
             return IsLocalDiskMasterLeaseExpired(
                 valid_local_disk_operations.at(key).query_result, key);
         };
+    // MOONCAKE_OFFLOAD_READ_POOL: every owner is read here, through one pool
+    // for the whole call; the loop below takes each owner's result.
+    const bool pooled = offload_read_chunk_config_.pool;
+    std::unordered_map<std::string, LocalDiskReadResult> pooled_reads;
+    if (pooled) {
+        pooled_reads = read_local_disk_objects_pooled(
+            offload_objects, lease_expired,
+            local_disk_reader ? &local_disk_reader : nullptr);
+    }
     for (auto &offload_objects_it : offload_objects) {
         offload_object_count += offload_objects_it.second.size();
-        const auto read = read_local_disk_objects(
-            offload_objects_it.first, offload_objects_it.second, lease_expired,
-            local_disk_reader ? &local_disk_reader : nullptr);
+        const auto read =
+            pooled ? TakePooledLocalDiskRead(pooled_reads,
+                                             offload_objects_it.first,
+                                             offload_objects_it.second)
+                   : read_local_disk_objects(
+                         offload_objects_it.first, offload_objects_it.second,
+                         lease_expired,
+                         local_disk_reader ? &local_disk_reader : nullptr);
         if (!read.failed_keys.empty()) {
             LOG(ERROR) << "Batch get store object from "
                        << offload_objects_it.first << " failed for "
@@ -9190,7 +9243,8 @@ RealClient::batch_get_into_multi_buffers_internal(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
-    bool prefer_alloc_in_same_node) {
+    bool prefer_alloc_in_same_node,
+    const LocalDiskOffloadReader *local_disk_reader) {
     // Validate preconditions
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
@@ -9357,6 +9411,66 @@ RealClient::batch_get_into_multi_buffers_internal(
         return results;
     }
 
+    // ---- LOCAL_DISK plan ----
+    // LOCAL_DISK: pass user GPU buffers directly as scatter-gather slices.
+    // vLLM pre-registers all GPU KV-cache memory with TransferEngine via
+    // register_buffer(), so the offload RDMA can scatter the on-disk blob
+    // into non-contiguous per-layer GPU destinations natively — no temp
+    // CPU buffer or H2D copy needed. Grouped by owner before the DRAM
+    // BatchGet, so that with MOONCAKE_OFFLOAD_READ_POOL and
+    // MOONCAKE_OFFLOAD_READ_OVERLAP_DRAM the SSD chunk reads run while the
+    // DRAM keys transfer instead of after them.
+    std::unordered_map<std::string,
+                       std::unordered_map<std::string, std::vector<Slice>>>
+        offload_objects;
+    for (auto &[key, op] : valid_local_disk_ops) {
+        if (!op.is_local_disk) continue;
+        const auto &replica = op.replica;
+        if (!replica.is_local_disk_replica()) {
+            LOG(ERROR) << "No LOCAL_DISK replica found for key: " << key;
+            results[op.original_index] =
+                tl::make_unexpected(ErrorCode::INVALID_REPLICA);
+            continue;
+        }
+        std::vector<Slice> user_slices;
+        user_slices.reserve(op.buffers.size());
+        size_t slice_total = 0;
+        for (size_t j = 0; j < op.buffers.size(); ++j) {
+            user_slices.push_back(Slice{op.buffers[j], op.sizes[j]});
+            slice_total += op.sizes[j];
+        }
+        if (slice_total < op.total_size) {
+            LOG(ERROR) << "Slice size too small for key " << key
+                       << ": slices=" << slice_total
+                       << ", total=" << op.total_size;
+            results[op.original_index] =
+                tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+        offload_objects[replica.get_local_disk_descriptor().transport_endpoint]
+            .emplace(key, std::move(user_slices));
+    }
+    const auto lease_expired = [&valid_local_disk_ops](const std::string &key) {
+        return IsLocalDiskMasterLeaseExpired(
+            valid_local_disk_ops.at(key).query_result, key);
+    };
+    const bool pooled = offload_read_chunk_config_.pool;
+    // Declared after everything the read refers to, so that if anything
+    // below throws, its destructor waits for the read first. The read
+    // touches only offload_objects, the SSD keys' query results and their
+    // destination buffers; their results are taken on this thread after
+    // the join.
+    std::optional<OffloadReadInBackground<
+        std::unordered_map<std::string, LocalDiskReadResult>>>
+        overlapped_ssd_read;
+    if (pooled && offload_read_chunk_config_.overlap_dram &&
+        !valid_operations.empty() && !offload_objects.empty()) {
+        overlapped_ssd_read.emplace([&]() {
+            return read_local_disk_objects_pooled(
+                offload_objects, lease_expired, local_disk_reader);
+        });
+    }
+
     // ---- Memory/NOF replica: existing BatchGet path ----
     if (!valid_operations.empty()) {
         std::vector<std::string> batch_keys;
@@ -9409,56 +9523,27 @@ RealClient::batch_get_into_multi_buffers_internal(
 
     // ---- LOCAL_DISK / file-backed replica read paths ----
     if (!valid_local_disk_ops.empty()) {
-        // LOCAL_DISK: pass user GPU buffers directly as scatter-gather slices.
-        // vLLM pre-registers all GPU KV-cache memory with TransferEngine via
-        // register_buffer(), so the offload RDMA can scatter the on-disk blob
-        // into non-contiguous per-layer GPU destinations natively — no temp
-        // CPU buffer or H2D copy needed.
+        // LOCAL_DISK: the user GPU buffers go to the offload reads as
+        // scatter-gather slices (offload_objects, built above).
         {
-            std::unordered_map<
-                std::string,
-                std::unordered_map<std::string, std::vector<Slice>>>
-                offload_objects;
-
-            for (auto &[key, op] : valid_local_disk_ops) {
-                if (!op.is_local_disk) continue;
-                const auto &replica = op.replica;
-                if (!replica.is_local_disk_replica()) {
-                    LOG(ERROR)
-                        << "No LOCAL_DISK replica found for key: " << key;
-                    results[op.original_index] =
-                        tl::make_unexpected(ErrorCode::INVALID_REPLICA);
-                    continue;
-                }
-                std::vector<Slice> user_slices;
-                user_slices.reserve(op.buffers.size());
-                size_t slice_total = 0;
-                for (size_t j = 0; j < op.buffers.size(); ++j) {
-                    user_slices.push_back(Slice{op.buffers[j], op.sizes[j]});
-                    slice_total += op.sizes[j];
-                }
-                if (slice_total < op.total_size) {
-                    LOG(ERROR) << "Slice size too small for key " << key
-                               << ": slices=" << slice_total
-                               << ", total=" << op.total_size;
-                    results[op.original_index] =
-                        tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-                    continue;
-                }
-                offload_objects[replica.get_local_disk_descriptor()
-                                    .transport_endpoint]
-                    .emplace(key, std::move(user_slices));
+            // MOONCAKE_OFFLOAD_READ_POOL: every owner is read here, through
+            // one pool for the whole call (already started above when it
+            // overlaps the DRAM BatchGet); the loop below takes each owner's
+            // result.
+            std::unordered_map<std::string, LocalDiskReadResult> pooled_reads;
+            if (overlapped_ssd_read) {
+                pooled_reads = overlapped_ssd_read->Join();
+            } else if (pooled) {
+                pooled_reads = read_local_disk_objects_pooled(
+                    offload_objects, lease_expired, local_disk_reader);
             }
-
-            const auto lease_expired =
-                [&valid_local_disk_ops](const std::string &key) {
-                    return IsLocalDiskMasterLeaseExpired(
-                        valid_local_disk_ops.at(key).query_result, key);
-                };
             for (auto &[endpoint, objects] : offload_objects) {
                 if (objects.empty()) continue;
-                const auto read =
-                    read_local_disk_objects(endpoint, objects, lease_expired);
+                const auto read = pooled ? TakePooledLocalDiskRead(
+                                               pooled_reads, endpoint, objects)
+                                         : read_local_disk_objects(
+                                               endpoint, objects, lease_expired,
+                                               local_disk_reader);
                 // On success: results[original_index] was already pre-filled
                 // with total_size when valid_local_disk_ops was built; nothing
                 // to update. Only overwrite on failure.
@@ -11163,17 +11248,37 @@ RealClient::LocalDiskReadResult RealClient::read_local_disk_objects(
                 target, chunk, /*read_range=*/nullptr,
                 /*chunk_of_split_read=*/split);
         };
-    OffloadKeyCheck check_lease;
-    if (lease_expired) {
-        check_lease = [&lease_expired](const std::string &key) {
-            return lease_expired(key) ? ErrorCode::LEASE_EXPIRED
-                                      : ErrorCode::OK;
-        };
-    }
     auto read = ReadOffloadObjectsInChunks(
         endpoint, objects, config.chunk_bytes, config.chunk_concurrency,
-        read_chunk ? *read_chunk : owner_reader, check_lease);
+        read_chunk ? *read_chunk : owner_reader, LeaseKeyCheck(lease_expired));
     return LocalDiskReadResult{std::move(read.failed_keys), read.keys_checked};
+}
+
+std::unordered_map<std::string, RealClient::LocalDiskReadResult>
+RealClient::read_local_disk_objects_pooled(
+    const std::unordered_map<std::string, LocalDiskOffloadObjects>
+        &offload_objects,
+    const LocalDiskLeaseCheck &lease_expired,
+    const LocalDiskOffloadReader *read_chunk) {
+    const auto &config = offload_read_chunk_config_;
+    // The pool logs one summary per call, so each chunk logs at VLOG(1).
+    const LocalDiskOffloadReader owner_reader =
+        [this](const std::string &target, LocalDiskOffloadObjects &chunk) {
+            return batch_get_into_offload_object_internal(
+                target, chunk, /*read_range=*/nullptr,
+                /*chunk_of_split_read=*/true);
+        };
+    auto reads = ReadOffloadObjectsPooled(
+        offload_objects, config.chunk_bytes, config.chunk_concurrency,
+        config.chunk_retries, read_chunk ? *read_chunk : owner_reader,
+        LeaseKeyCheck(lease_expired));
+    std::unordered_map<std::string, LocalDiskReadResult> results;
+    for (auto &[endpoint, read] : reads) {
+        results.emplace(endpoint,
+                        LocalDiskReadResult{std::move(read.failed_keys),
+                                            read.keys_checked});
+    }
+    return results;
 }
 
 tl::expected<void, ErrorCode>
