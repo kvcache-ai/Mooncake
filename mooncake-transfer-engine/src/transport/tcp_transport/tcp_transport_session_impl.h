@@ -258,16 +258,15 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
 #endif
                 if (opcode == (uint8_t)TransferRequest::WRITE) {
                     readBody();
-                } else if (v2_) {
-                    // READ, v2: status frame precedes the data.
-                    sendStatus(kStatusOk, [this] { writeBody(); });
                 } else {
-                    writeBody();
+                    // READ: for v2, coalesce the 8-byte kStatusOk frame with
+                    // the first payload chunk in one scatter-gather write.
+                    writeBody(v2_);
                 }
             });
     }
 
-    void writeBody() {
+    void writeBody(bool prepend_ok_status = false) {
         auto self(shared_from_this());
         uint64_t size = le64toh(header_.size);
         char* addr = local_buffer_;
@@ -276,7 +275,11 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
             std::min(getChunkSize(), size - total_transferred_bytes_);
         if (buffer_size == 0) {
             // Transfer complete, wait for next request on this connection
-            start();
+            if (prepend_ok_status) {
+                sendStatus(kStatusOk, [this] { start(); });
+            } else {
+                start();
+            }
             return;
         }
 
@@ -318,22 +321,34 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
         }
 #endif
 
-        asio::async_write(
-            *socket_, asio::buffer(dram_buffer, buffer_size),
-            [this, addr, dram_buffer, self](const asio::error_code& ec,
-                                            std::size_t transferred_bytes) {
-                if (ec) {
-                    LOG(ERROR)
-                        << "ServerSession::writeBody failed. "
-                        << "Attempt to write data " << static_cast<void*>(addr)
-                        << " using buffer " << static_cast<void*>(dram_buffer)
-                        << ". Error: " << ec.message()
-                        << " (value: " << ec.value() << ")";
-                    return;  // Connection will be closed
-                }
-                total_transferred_bytes_ += transferred_bytes;
-                writeBody();
-            });
+        const size_t header_bytes =
+            prepend_ok_status ? sizeof(status_frame_) : 0;
+        auto on_write = [this, addr, dram_buffer, header_bytes, self](
+                            const asio::error_code& ec,
+                            std::size_t transferred_bytes) {
+            if (ec || transferred_bytes < header_bytes) {
+                LOG(ERROR) << "ServerSession::writeBody failed. "
+                           << "Attempt to write data "
+                           << static_cast<void*>(addr) << " using buffer "
+                           << static_cast<void*>(dram_buffer)
+                           << ". Error: " << ec.message()
+                           << " (value: " << ec.value() << ")";
+                return;  // Connection will be closed
+            }
+            total_transferred_bytes_ += transferred_bytes - header_bytes;
+            writeBody(false);
+        };
+        if (prepend_ok_status) {
+            status_frame_ = htole64(kStatusOk);
+            const std::array<asio::const_buffer, 2> buffers = {
+                asio::buffer(&status_frame_, sizeof(status_frame_)),
+                asio::buffer(dram_buffer, buffer_size),
+            };
+            asio::async_write(*socket_, buffers, std::move(on_write));
+        } else {
+            asio::async_write(*socket_, asio::buffer(dram_buffer, buffer_size),
+                              std::move(on_write));
+        }
     }
 
     void readBody() {
@@ -492,6 +507,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         }
         return 30;
     }
+    const int status_timeout_sec_ = statusFrameTimeoutSec();
     std::optional<asio::steady_timer> status_timer_;
     bool status_deadline_disarmed_ = false;
     // Unlike the status-frame deadline above, this is a sliding liveness
@@ -505,7 +521,11 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         }
         return 30;
     }
+    const int progress_timeout_sec_ = progressTimeoutSec();
     std::optional<asio::steady_timer> progress_timer_;
+    std::chrono::steady_clock::time_point progress_deadline_{};
+    bool progress_timer_armed_ = false;
+    uint64_t progress_timer_gen_ = 0;
     uint64_t progress_epoch_ = 0;
     bool progress_deadline_disarmed_ = true;
     bool progress_timeout_committed_ = false;
@@ -541,16 +561,34 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     }
 
    private:
+    bool requiresDeviceStaging() const noexcept {
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA)
+        if (cuda_device_ >= 0) return true;
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+        if (ascend_device_ >= 0) return true;
+#endif
+        return false;
+    }
+
     // The status-frame deadline is separate from the sliding progress
     // deadline below. Its expiry closes the socket, but a status completion
     // already ready in the executor queue retains its original result; the
     // status handler still owns the terminal path.
     void armStatusDeadline() {
+        // When the sliding progress deadline is active and no looser than the
+        // status-frame timeout, it already bounds the status wait; skip
+        // allocating and arming a duplicate timer.
+        if (status_timeout_sec_ >= progress_timeout_sec_ &&
+            !progress_deadline_disarmed_) {
+            return;
+        }
         auto self(shared_from_this());
         status_deadline_disarmed_ = false;
         status_timer_.emplace(socket_->get_executor());
-        status_timer_->expires_after(
-            std::chrono::seconds(statusFrameTimeoutSec()));
+        status_timer_->expires_after(std::chrono::seconds(status_timeout_sec_));
         status_timer_->async_wait([this, self](const asio::error_code& ec) {
             // The disarmed flag also covers an expiry that was already
             // queued when cancel() ran (cancel cannot revoke those, and by
@@ -560,7 +598,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                 return;
             }
             LOG(ERROR) << "ClientSession: no status frame within "
-                       << statusFrameTimeoutSec()
+                       << status_timeout_sec_
                        << "s (peer likely speaks the legacy protocol); "
                           "dropping connection";
             if (socket_ && socket_->is_open()) {
@@ -582,17 +620,38 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 
     void refreshProgressDeadline() {
         if (terminal_reported_ || progress_timeout_committed_) return;
-        auto self(shared_from_this());
         progress_deadline_disarmed_ = false;
         ++progress_epoch_;
         if (progress_epoch_ == 0) ++progress_epoch_;
-        const uint64_t progress_epoch = progress_epoch_;
+        progress_deadline_ = std::chrono::steady_clock::now() +
+                             std::chrono::seconds(progress_timeout_sec_);
+        if (!progress_timer_armed_) armProgressTimer();
+    }
+
+    void armProgressTimer() {
+        auto self(shared_from_this());
         if (!progress_timer_) progress_timer_.emplace(socket_->get_executor());
-        progress_timer_->expires_after(
-            std::chrono::seconds(progressTimeoutSec()));
+        progress_timer_armed_ = true;
+        const uint64_t armed_epoch = progress_epoch_;
+        const uint64_t timer_gen = ++progress_timer_gen_;
+        progress_timer_->expires_at(progress_deadline_);
         progress_timer_->async_wait(
-            [this, self, progress_epoch](const asio::error_code& ec) {
-                handleProgressDeadline(progress_epoch, ec);
+            [this, self, armed_epoch, timer_gen](const asio::error_code& ec) {
+                if (timer_gen != progress_timer_gen_) {
+                    handleProgressDeadline(armed_epoch, ec);
+                    return;
+                }
+                progress_timer_armed_ = false;
+                if (!ec && !progress_deadline_disarmed_ &&
+                    !terminal_reported_ && !progress_timeout_committed_) {
+                    if (std::chrono::steady_clock::now() < progress_deadline_) {
+                        armProgressTimer();
+                        return;
+                    }
+                    handleProgressDeadline(progress_epoch_, ec);
+                    return;
+                }
+                handleProgressDeadline(armed_epoch, ec);
             });
     }
 
@@ -619,7 +678,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                                         write_body_in_flight_);
 #endif
         LOG(ERROR) << "ClientSession: no transfer progress within "
-                   << progressTimeoutSec() << "s; dropping connection";
+                   << progress_timeout_sec_ << "s; dropping connection";
         if (socket_ && socket_->is_open()) {
             asio::error_code cancel_ec;
             socket_->cancel(cancel_ec);
@@ -649,6 +708,8 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 
     void cancelProgressDeadline() {
         progress_deadline_disarmed_ = true;
+        progress_timer_armed_ = false;
+        ++progress_timer_gen_;
         ++progress_epoch_;
         if (progress_epoch_ == 0) ++progress_epoch_;
         if (progress_timer_) {
@@ -687,6 +748,17 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     }
 
     void writeHeader() {
+        // Coalesce the 24-byte SessionHeader with the first payload chunk for
+        // non-empty host WRITEs. Guarding on !requiresDeviceStaging() and
+        // size > 0 ensures ClientSession::initiate() (invoked under
+        // group->mutex in startLaneSession) never blocks on device staging or
+        // calls abortWrite()/finalize() synchronously.
+        if ((header_.opcode & ~kOpcodeV2Flag) ==
+                static_cast<uint8_t>(TransferRequest::WRITE) &&
+            le64toh(header_.size) > 0 && !requiresDeviceStaging()) {
+            writeBody(/*prepend_header=*/true);
+            return;
+        }
         auto self(shared_from_this());
         asio::async_write(
             *socket_, asio::buffer(&header_, sizeof(SessionHeader)),
@@ -924,7 +996,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
             });
     }
 
-    void writeBody() {
+    void writeBody(bool prepend_header = false) {
         auto self(shared_from_this());
         uint64_t size = le64toh(header_.size);
         char* addr = local_buffer_;
@@ -938,8 +1010,8 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                     return;
                 }
                 // Completion comes from the server's acknowledgment, whose
-                // read is already in flight (armed in writeHeader) and may
-                // have finished first.
+                // read is already in flight (armed in writeHeader or the
+                // initial coalesced writeBody) and may have finished first.
                 write_body_done_ = true;
                 if (write_acked_ok_) {
                     finalize(TransferStatusEnum::COMPLETED, true);
@@ -997,37 +1069,53 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         }
 #endif
 
+        const size_t header_bytes = prepend_header ? sizeof(SessionHeader) : 0;
+        auto on_write = [this, addr, dram_buffer, header_bytes, self](
+                            const asio::error_code& ec,
+                            std::size_t transferred_bytes) {
+            write_body_in_flight_ = false;
+            if (ec || transferred_bytes < header_bytes) {
+                LOG(ERROR) << "ClientSession::writeBody failed. "
+                           << "Attempt to write data "
+                           << static_cast<void*>(addr) << " using buffer "
+                           << static_cast<void*>(dram_buffer)
+                           << ". Error: " << ec.message()
+                           << " (value: " << ec.value() << ")";
+                abortWrite();
+                return;
+            }
+            if (write_abort_requested_) {
+                // An early ACK failure or a committed progress timeout
+                // closed the socket while this operation still owned the
+                // caller's source buffer. It is safe to publish failure
+                // now that the handler has run.
+                finalize(TransferStatusEnum::FAILED, false);
+                return;
+            }
+            if (transferred_bytes > 0 && !acceptProgress()) {
+                finalize(TransferStatusEnum::FAILED, false);
+                return;
+            }
+            total_transferred_bytes_ += transferred_bytes - header_bytes;
+            writeBody(false);
+        };
+
         write_body_in_flight_ = true;
-        asio::async_write(
-            *socket_, asio::buffer(dram_buffer, buffer_size),
-            [this, addr, dram_buffer, self](const asio::error_code& ec,
-                                            std::size_t transferred_bytes) {
-                write_body_in_flight_ = false;
-                if (ec) {
-                    LOG(ERROR)
-                        << "ClientSession::writeBody failed. "
-                        << "Attempt to write data " << static_cast<void*>(addr)
-                        << " using buffer " << static_cast<void*>(dram_buffer)
-                        << ". Error: " << ec.message()
-                        << " (value: " << ec.value() << ")";
-                    abortWrite();
-                    return;
-                }
-                if (write_abort_requested_) {
-                    // An early ACK failure or a committed progress timeout
-                    // closed the socket while this operation still owned the
-                    // caller's source buffer. It is safe to publish failure
-                    // now that the handler has run.
-                    finalize(TransferStatusEnum::FAILED, false);
-                    return;
-                }
-                if (transferred_bytes > 0 && !acceptProgress()) {
-                    finalize(TransferStatusEnum::FAILED, false);
-                    return;
-                }
-                total_transferred_bytes_ += transferred_bytes;
-                writeBody();
-            });
+        if (prepend_header) {
+            const std::array<asio::const_buffer, 2> buffers = {
+                asio::buffer(&header_, sizeof(SessionHeader)),
+                asio::buffer(dram_buffer, buffer_size),
+            };
+            asio::async_write(*socket_, buffers, std::move(on_write));
+            if (v2_) readWriteAck();  // concurrent with the body
+            // Asio does not invoke completion handlers inline. Arm only after
+            // initiation succeeds so a synchronous initiation exception cannot
+            // leave a timer handler retaining this otherwise-abandoned session.
+            refreshProgressDeadline();
+        } else {
+            asio::async_write(*socket_, asio::buffer(dram_buffer, buffer_size),
+                              std::move(on_write));
+        }
     }
 };
 
