@@ -18,6 +18,7 @@
 #include "config/fileread_worker_pool_config.h"
 #include "config/nof_worker_pool_config.h"
 #include "device/accelerator_registry.h"
+#include "config.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
 #ifdef USE_TENT
@@ -880,13 +881,59 @@ void MemcpyWorkerPool::workerThread() {
 // TransferEngineOperationState Implementation
 // ============================================================================
 
+int64_t TransferEngineOperationState::default_drain_timeout_ms() {
+    const auto& config = globalConfig();
+    return (static_cast<int64_t>(config.handshake_connect_timeout) +
+            config.handshake_recv_timeout) *
+               1000 +
+           10 * 1000;
+}
+
+TransferEngineOperationState::TransferEngineOperationState(
+    TransferEngine& engine, BatchID batch_id, size_t batch_size,
+    int64_t timeout_ms, int64_t drain_timeout_ms)
+    : engine_(engine),
+      tent_engine_(engine.getTentEngine().get()),
+      batch_id_(batch_id),
+      batch_size_(batch_size),
+      start_ts_(getCurrentTimeInMilli()),
+      timeout_ms_(timeout_ms),
+      drain_timeout_ms_(drain_timeout_ms >= 0 ? drain_timeout_ms
+                                              : default_drain_timeout_ms()) {}
+
 TransferEngineOperationState::~TransferEngineOperationState() {
 #ifdef USE_TENT
-    if (tent_engine_)
+    if (tent_engine_) {
         tent_engine_->freeBatch(batch_id_);
-    else
+        return;
+    }
 #endif
-        engine_.freeBatchID(batch_id_);
+    bool finished;
+    bool succeeded;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        finished = result_.has_value();
+        succeeded = finished && *result_ == ErrorCode::OK;
+    }
+    if (!succeeded && !cancelled_) {
+        engine_.cancelBatch(batch_id_);
+    }
+    Status s = engine_.freeBatchID(batch_id_);
+    if (s.IsBatchCleanupDeferred()) {
+        if (!finished || cancelled_) {
+            LOG(ERROR) << "Batch " << batch_id_
+                       << " still has unfinished transfers; its cleanup is "
+                          "deferred until they finish (finished="
+                       << finished << ", cancelled=" << cancelled_ << ")";
+        } else {
+            VLOG(1) << "Batch " << batch_id_
+                    << " cleanup is deferred (finished=" << finished
+                    << ", cancelled=" << cancelled_ << ")";
+        }
+    } else if (!s.ok()) {
+        LOG(ERROR) << "Failed to free batch " << batch_id_ << ": "
+                   << s.ToString();
+    }
 }
 
 bool TransferEngineOperationState::is_completed() {
@@ -1010,9 +1057,6 @@ void TransferEngineOperationState::wait_for_completion() {
         return;
     }
 
-    // 60 seconds
-    constexpr int64_t timeout_milliseconds = 60 * 1000;
-
 #ifdef USE_EVENT_DRIVEN_COMPLETION
     // TENT batches do not use the classic transport BatchDesc layout.
     if (!engine_.isUsingTent()) {
@@ -1020,41 +1064,47 @@ void TransferEngineOperationState::wait_for_completion() {
                 << batch_id_;
         // Wait directly on BatchDesc's condition variable.
         auto& batch_desc = Transport::toBatchDesc(batch_id_);
-        bool completed;
-        bool failed = false;
-
-        // Fast path: if already finished, avoid taking the mutex and waiting.
-        // Use acquire here to pair with the writer's release-store, because
-        // this path may skip taking the mutex. It ensures all prior updates are
-        // visible.
-        completed = batch_desc.is_finished.load(std::memory_order_acquire);
-        if (!completed) {
-            // Use the same mutex as the notifier when updating the predicate to
-            // avoid missed notifications. The predicate is re-checked under the
-            // lock. Under the mutex, relaxed is sufficient; the mutex acquire
-            // orders prior writes.
-            std::unique_lock<std::mutex> lock(batch_desc.completion_mutex);
-            const int64_t elapsed_milliseconds =
-                getCurrentTimeInMilli() - start_ts_;
-            if (elapsed_milliseconds < timeout_milliseconds) {
-                completed = batch_desc.completion_cv.wait_for(
-                    lock,
-                    std::chrono::milliseconds(timeout_milliseconds -
-                                              elapsed_milliseconds),
-                    [&batch_desc] {
-                        return batch_desc.is_finished.load(
-                            std::memory_order_relaxed);
-                    });
+        auto wait_until = [&batch_desc](int64_t deadline_ms) {
+            // Fast path: if already finished, avoid taking the mutex and
+            // waiting. Use acquire here to pair with the writer's
+            // release-store, because this path may skip taking the mutex. It
+            // ensures all prior updates are visible.
+            if (batch_desc.is_finished.load(std::memory_order_acquire)) {
+                return true;
             }
-        }  // Explicitly release completion_mutex before acquiring mutex_
+            // Use the same mutex as the notifier when updating the predicate
+            // to avoid missed notifications. The predicate is re-checked under
+            // the lock. Under the mutex, relaxed is sufficient; the mutex
+            // acquire orders prior writes.
+            std::unique_lock<std::mutex> lock(batch_desc.completion_mutex);
+            const int64_t remaining_ms = deadline_ms - getCurrentTimeInMilli();
+            if (remaining_ms <= 0) {
+                return batch_desc.is_finished.load(std::memory_order_relaxed);
+            }
+            return batch_desc.completion_cv.wait_for(
+                lock, std::chrono::milliseconds(remaining_ms), [&batch_desc] {
+                    return batch_desc.is_finished.load(
+                        std::memory_order_relaxed);
+                });
+        };
+
+        bool completed = wait_until(start_ts_ + timeout_ms_);
+        if (!completed) {
+            cancel_and_drain();
+            const int64_t drain_start_ms = getCurrentTimeInMilli();
+            completed = wait_until(drain_start_ms + drain_timeout_ms_);
+            if (completed) {
+                LOG(WARNING) << "Batch " << batch_id_ << " drained "
+                             << getCurrentTimeInMilli() - drain_start_ms
+                             << " ms after cancellation";
+            }
+        }
 
         // Once completion is observed, read failure flag.
-        if (completed) {
-            failed = batch_desc.has_failure.load(std::memory_order_relaxed);
-        }
+        const bool failed =
+            completed && batch_desc.has_failure.load(std::memory_order_relaxed);
         ErrorCode error_code =
-            completed ? (failed ? ErrorCode::TRANSFER_FAIL : ErrorCode::OK)
-                      : ErrorCode::TRANSFER_FAIL;
+            (completed && !failed) ? ErrorCode::OK : ErrorCode::TRANSFER_FAIL;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             set_result_internal(error_code);
@@ -1064,44 +1114,74 @@ void TransferEngineOperationState::wait_for_completion() {
                     << batch_id_
                     << " with result: " << static_cast<int>(error_code);
         } else {
-            LOG(ERROR) << "Failed to complete transfers after "
-                       << timeout_milliseconds << " milliseconds for batch "
-                       << batch_id_;
+            LOG(ERROR) << "Batch " << batch_id_
+                       << " still has unfinished slices " << drain_timeout_ms_
+                       << " ms after cancellation; returning TRANSFER_FAIL";
         }
         return;
     }
 #endif
     VLOG(1) << "Starting transfer engine polling for batch " << batch_id_;
 
-    while (true) {
-        if (getCurrentTimeInMilli() - start_ts_ > timeout_milliseconds) {
-            LOG(ERROR) << "Failed to complete transfers after "
-                       << timeout_milliseconds << " milliseconds for batch "
-                       << batch_id_;
+    auto poll_until = [this](int64_t deadline_ms, bool backoff) {
+        while (true) {
             {
-                // result_ is shared with concurrent completion paths
-                // (is_completed()/check_task_status() hold mutex_ when they
-                // set it, and the event-driven branch below wraps its
-                // set_result_internal() in the same lock). Lock this path
-                // too, or a late completion racing the timeout is a data
-                // race on result_.
                 std::lock_guard<std::mutex> lock(mutex_);
-                set_result_internal(ErrorCode::TRANSFER_FAIL);
+                check_task_status();
+                if (result_.has_value()) {
+                    return true;
+                }
             }
-            return;
+            if (getCurrentTimeInMilli() > deadline_ms) {
+                return false;
+            }
+            if (backoff) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
+    };
 
-        std::unique_lock<std::mutex> lock(mutex_);
-        check_task_status();
-        if (result_.has_value()) {
-            VLOG(1) << "Transfer engine operation completed for batch "
-                    << batch_id_
-                    << " with result: " << static_cast<int>(result_.value());
-            break;
-        }
-        // Continue polling
-        VLOG(1) << "Transfer engine operation still pending for batch "
-                << batch_id_;
+    if (poll_until(start_ts_ + timeout_ms_, false)) {
+        VLOG(1) << "Transfer engine operation completed for batch " << batch_id_
+                << " with result: " << static_cast<int>(get_result());
+        return;
+    }
+
+    // TENT batches cannot be cancelled, so there is nothing to drain.
+    if (engine_.isUsingTent()) {
+        LOG(ERROR) << "Failed to complete transfers after " << timeout_ms_
+                   << " milliseconds for batch " << batch_id_;
+        std::lock_guard<std::mutex> lock(mutex_);
+        set_result_internal(ErrorCode::TRANSFER_FAIL);
+        return;
+    }
+
+    cancel_and_drain();
+    const int64_t drain_start_ms = getCurrentTimeInMilli();
+    if (poll_until(drain_start_ms + drain_timeout_ms_, true)) {
+        LOG(WARNING) << "Batch " << batch_id_ << " drained "
+                     << getCurrentTimeInMilli() - drain_start_ms
+                     << " ms after cancellation with result: "
+                     << static_cast<int>(get_result());
+        return;
+    }
+
+    LOG(ERROR) << "Batch " << batch_id_ << " still has unfinished slices "
+               << drain_timeout_ms_
+               << " ms after cancellation; returning TRANSFER_FAIL";
+    std::lock_guard<std::mutex> lock(mutex_);
+    set_result_internal(ErrorCode::TRANSFER_FAIL);
+}
+
+void TransferEngineOperationState::cancel_and_drain() {
+    LOG(ERROR) << "Cancelling batch " << batch_id_ << ", unfinished after "
+               << getCurrentTimeInMilli() - start_ts_ << " ms; waiting up to "
+               << drain_timeout_ms_ << " ms for its posted slices";
+    cancelled_ = true;
+    Status s = engine_.cancelBatch(batch_id_);
+    if (!s.ok()) {
+        LOG(WARNING) << "cancelBatch failed for batch " << batch_id_ << ": "
+                     << s.ToString();
     }
 }
 
@@ -1872,7 +1952,13 @@ std::optional<TransferFuture> TransferSubmitter::submitTransfer(
         if (!s.ok()) {
             LOG(ERROR) << "Failed to submit all transfers, error code is "
                        << s.code();
-            engine_.freeBatchID(batch_id);
+            if (Transport::toBatchDesc(batch_id).task_list.empty()) {
+                engine_.freeBatchID(batch_id);
+            } else {
+                TransferEngineOperationState drain(engine_, batch_id,
+                                                   batch_size, 0);
+                drain.wait_for_completion();
+            }
             return std::nullopt;
         }
     }

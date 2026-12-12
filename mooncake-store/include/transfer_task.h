@@ -275,13 +275,12 @@ class FilereadOperationState : public OperationState {
  */
 class TransferEngineOperationState : public OperationState {
    public:
+    static constexpr int64_t kDefaultTimeoutMs = 60 * 1000;
+
     TransferEngineOperationState(TransferEngine& engine, BatchID batch_id,
-                                 size_t batch_size)
-        : engine_(engine),
-          tent_engine_(engine.getTentEngine().get()),
-          batch_id_(batch_id),
-          batch_size_(batch_size),
-          start_ts_(getCurrentTimeInMilli()) {}
+                                 size_t batch_size,
+                                 int64_t timeout_ms = kDefaultTimeoutMs,
+                                 int64_t drain_timeout_ms = -1);
 
     ~TransferEngineOperationState();
 
@@ -303,11 +302,18 @@ class TransferEngineOperationState : public OperationState {
 
     void set_result_internal(ErrorCode error_code);
 
+    void cancel_and_drain();
+
+    static int64_t default_drain_timeout_ms();
+
     TransferEngine& engine_;
     mooncake::tent::TransferEngine* tent_engine_;
     BatchID batch_id_;
     size_t batch_size_;
     const int64_t start_ts_;
+    const int64_t timeout_ms_;
+    const int64_t drain_timeout_ms_;
+    bool cancelled_ = false;
 };
 
 /**

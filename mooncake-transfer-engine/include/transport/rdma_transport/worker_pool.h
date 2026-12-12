@@ -169,6 +169,8 @@ class WorkerPool {
     // Retry helper: increment retry count and return whether retry is allowed
     static bool shouldRetrySlice(Transport::Slice *slice);
 
+    size_t failCancelledSlices(SliceList &slice_list);
+
     void refreshPublishedLocalTopology();
     GidRefreshResult refreshPublishedLocalGid();
     bool handleContextEvent(ibv_event_type event_type, bool injected_for_test,
