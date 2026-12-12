@@ -93,6 +93,32 @@ uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
     return lhs * rhs;
 }
 
+// Master-internal OpLog appends (stale-handle cleanup, client offboarding)
+// share the oplog writer slot pool with serving traffic. Under saturation the
+// reservation fails with TASK_PENDING_LIMIT_EXCEEDED (-1401); these operations
+// are low-volume and idempotent (the reservation precedes any metadata
+// mutation, and callers roll back on failure), so a short bounded backoff lets
+// them ride out the congestion instead of dropping the cleanup pass and
+// leaving un-reclaimable metadata behind until the next sweep.
+constexpr int kInternalOpLogAppendRetryAttempts = 5;
+constexpr auto kInternalOpLogAppendRetryInterval =
+    std::chrono::milliseconds(20);
+
+template <typename Fn>
+auto RetryOnOplogPendingLimit(Fn&& fn) -> decltype(fn()) {
+    for (int attempt = 0;; ++attempt) {
+        auto result = fn();
+        if (result) {
+            return result;
+        }
+        if (result.error() != ErrorCode::TASK_PENDING_LIMIT_EXCEEDED ||
+            attempt + 1 >= kInternalOpLogAppendRetryAttempts) {
+            return result;
+        }
+        std::this_thread::sleep_for(kInternalOpLogAppendRetryInterval);
+    }
+}
+
 bool IsForegroundWrite(ReplicaType type) {
     return type == ReplicaType::MEMORY || type == ReplicaType::NOF_SSD ||
            type == ReplicaType::DFS || type == ReplicaType::SHARED_NVME_KV ||
@@ -2856,20 +2882,30 @@ void MasterService::ClearInvalidHandles() {
 }
 
 void MasterService::ClearInvalidHandlesLocked() {
-    (void)ClearStaleHandles([](const Replica& replica) {
+    const auto result = ClearStaleHandles([](const Replica& replica) {
         return (replica.has_invalid_mem_handle() ||
                 replica.has_invalid_nof_handle() ||
                 replica.has_stale_local_disk_client()) &&
                replica.is_completed();
     });
+    if (!result) {
+        LOG_EVERY_N(WARNING, 100)
+            << "ClearInvalidHandles: stale handle cleanup incomplete, err="
+            << static_cast<int>(result.error());
+    }
 }
 
 void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
-    (void)ClearStaleHandles([&owner](const Replica& replica) {
+    const auto result = ClearStaleHandles([&owner](const Replica& replica) {
         return replica.is_local_disk_replica() && replica.is_completed() &&
                replica.get_local_disk_client_id() == owner;
     });
+    if (!result) {
+        LOG_EVERY_N(WARNING, 100)
+            << "ClearLocalDiskHandlesOwnedBy: cleanup incomplete, err="
+            << static_cast<int>(result.error());
+    }
 }
 
 tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
@@ -2901,9 +2937,14 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
             if (!cleanup_plan.removed_ids.empty()) {
                 if (enable_ha_ && enable_oplog_) {
                     // The erase runs from the durable-finalize callback.
-                    auto persist_result = PersistStaleHandleCleanupForHA(
-                        "ClearStaleHandles", tenant_id, object.key, metadata,
-                        cleanup_plan);
+                    // Retry reservations briefly: the cleanup is idempotent
+                    // and would otherwise be dropped while serving traffic
+                    // saturates the shared oplog slot pool.
+                    auto persist_result = RetryOnOplogPendingLimit([&]() {
+                        return PersistStaleHandleCleanupForHA(
+                            "ClearStaleHandles", tenant_id, object.key,
+                            metadata, cleanup_plan);
+                    });
                     if (!persist_result && !first_persist_error) {
                         first_persist_error = persist_result.error();
                     }
@@ -2916,14 +2957,16 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
                 continue;
             } else if (enable_ha_) {
                 if (enable_oplog_) {
-                    auto persist_result = AppendOpLogWithDurableFinalize(
-                        OpType::REMOVE, tenant_id.value(), object.key, {},
-                        [this, object](const OpLogEntry& durable_entry) {
-                            FinalizeMetadataEraseAfterDurable(
-                                object, TenantId(durable_entry.tenant_id));
-                        });
+                    auto persist_result = RetryOnOplogPendingLimit([&]() {
+                        return AppendOpLogWithDurableFinalize(
+                            OpType::REMOVE, tenant_id.value(), object.key, {},
+                            [this, object](const OpLogEntry& durable_entry) {
+                                FinalizeMetadataEraseAfterDurable(
+                                    object, TenantId(durable_entry.tenant_id));
+                            });
+                    });
                     if (!persist_result) {
-                        LOG(WARNING)
+                        LOG_EVERY_N(WARNING, 100)
                             << "ClearStaleHandles(last replica)"
                             << ": REMOVE persist failed for key=" << object.key
                             << ", err="
@@ -13195,11 +13238,14 @@ MasterService::AppendReservedOpLogWithDurableFinalize(
 
 tl::expected<void, ErrorCode> MasterService::PersistRemoveForHA(
     const char* why, const TenantId& tenant_id, const std::string& key) {
-    auto result = AppendOpLogWithDurableFinalize(
-        OpType::REMOVE, tenant_id.value(), key, {}, nullptr);
+    auto result = RetryOnOplogPendingLimit([&]() {
+        return AppendOpLogWithDurableFinalize(OpType::REMOVE, tenant_id.value(),
+                                              key, {}, nullptr);
+    });
     if (!result) {
-        LOG(WARNING) << why << ": REMOVE persist failed for key=" << key
-                     << ", err=" << static_cast<int>(result.error());
+        LOG_EVERY_N(WARNING, 100)
+            << why << ": REMOVE persist failed for key=" << key
+            << ", err=" << static_cast<int>(result.error());
         return tl::unexpected(result.error());
     }
     return {};
