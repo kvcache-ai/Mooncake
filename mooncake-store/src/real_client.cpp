@@ -2837,36 +2837,17 @@ tl::expected<void, ErrorCode> RealClient::put_internal(
         LOG(ERROR) << "Client buffer allocator is not provided";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (config.data_type == ObjectDataType::WEIGHT) {
-        auto slices = split_into_slices(const_cast<char *>(value.data()),
-                                        value.size_bytes());
-        std::vector<BufferHandle> staging_handles;
-        return client_->Put(key, slices, config, [&](const auto &raw_slices) {
-            return StageWriteSlices(client_buffer_allocator, raw_slices,
-                                    staging_handles);
-        });
-    }
-    auto alloc_result = client_buffer_allocator->allocate(value.size_bytes());
-    if (!alloc_result) {
-        LOG(ERROR) << "Failed to allocate buffer for put operation, key: "
-                   << key << ", value size: " << value.size();
+    if (value.empty()) {
+        LOG(ERROR) << "Failed to put empty value, key: " << key;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto &buffer_handle = *alloc_result;
-    auto scatter_result = gather_maybe_device_to_host(
-        buffer_handle.ptr(), value.data(), value.size_bytes(), "put:" + key);
-    if (!scatter_result) {
-        return tl::unexpected(scatter_result.error());
-    }
-
-    std::vector<Slice> slices = split_into_slices(buffer_handle);
-
-    auto put_result = client_->Put(key, slices, config);
-    if (!put_result) {
-        return tl::unexpected(put_result.error());
-    }
-
-    return {};
+    auto slices =
+        split_into_slices(const_cast<char *>(value.data()), value.size_bytes());
+    std::vector<BufferHandle> staging_handles;
+    return client_->Put(key, slices, config, [&](const auto &raw_slices) {
+        return StageWriteSlices(client_buffer_allocator, raw_slices,
+                                staging_handles);
+    });
 }
 
 tl::expected<void, ErrorCode> RealClient::put_dummy_helper(
@@ -2926,67 +2907,26 @@ tl::expected<void, ErrorCode> RealClient::put_batch_internal(
         LOG(ERROR) << "Client buffer allocator is not provided";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (config.data_type == ObjectDataType::WEIGHT) {
-        std::vector<std::vector<Slice>> raw_slices;
-        for (const auto &value : values)
-            raw_slices.push_back(split_into_slices(
-                const_cast<char *>(value.data()), value.size_bytes()));
-        std::vector<BufferHandle> staging_handles;
-        auto results = client_->BatchPut(
-            keys, raw_slices, config, [&](const auto &slices) {
-                return StageWriteSlices(client_buffer_allocator, slices,
-                                        staging_handles);
-            });
-        for (const auto &result : results)
-            if (!result) return tl::make_unexpected(result.error());
-        return {};
-    }
-    std::vector<BufferHandle> buffer_handles;
-    std::unordered_map<std::string, std::vector<Slice>> batched_slices;
-    batched_slices.reserve(keys.size());
-
-    for (size_t i = 0; i < keys.size(); ++i) {
-        auto &key = keys[i];
-        auto &value = values[i];
-        auto alloc_result =
-            client_buffer_allocator->allocate(value.size_bytes());
-        if (!alloc_result) {
-            LOG(ERROR)
-                << "Failed to allocate buffer for put_batch operation, key: "
-                << key << ", value size: " << value.size();
+    std::vector<std::vector<Slice>> raw_slices;
+    raw_slices.reserve(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (values[i].empty()) {
+            LOG(ERROR) << "Failed to put_batch empty value, key: " << keys[i];
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
-        auto &buffer_handle = *alloc_result;
-        auto scatter_result =
-            gather_maybe_device_to_host(buffer_handle.ptr(), value.data(),
-                                        value.size_bytes(), "put_batch:" + key);
-        if (!scatter_result) {
-            return tl::unexpected(scatter_result.error());
-        }
-        auto slices = split_into_slices(buffer_handle);
-        buffer_handles.emplace_back(std::move(*alloc_result));
-        batched_slices.emplace(key, std::move(slices));
+        raw_slices.emplace_back(split_into_slices(
+            const_cast<char *>(values[i].data()), values[i].size_bytes()));
     }
-
-    // Convert unordered_map to vector format expected by BatchPut
-    std::vector<std::vector<mooncake::Slice>> ordered_batched_slices;
-    ordered_batched_slices.reserve(keys.size());
-    for (const auto &key : keys) {
-        auto it = batched_slices.find(key);
-        if (it != batched_slices.end()) {
-            ordered_batched_slices.emplace_back(it->second);
-        } else {
-            LOG(ERROR) << "Missing slices for key: " << key;
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
-    }
-
-    auto results = client_->BatchPut(keys, ordered_batched_slices, config);
-
-    // Check if any operations failed
-    for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i]) {
-            return tl::unexpected(results[i].error());
+    std::vector<BufferHandle> staging_handles;
+    staging_handles.reserve(keys.size());
+    auto results =
+        client_->BatchPut(keys, raw_slices, config, [&](const auto &slices) {
+            return StageWriteSlices(client_buffer_allocator, slices,
+                                    staging_handles);
+        });
+    for (const auto &result : results) {
+        if (!result) {
+            return tl::unexpected(result.error());
         }
     }
     return {};
@@ -3049,9 +2989,14 @@ tl::expected<void, ErrorCode> RealClient::put_parts_internal(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    // Calculate total size needed
+    // Validate total size before building slices across non-empty parts
     size_t total_size = 0;
     for (const auto &value : values) {
+        if (value.size_bytes() >
+            std::numeric_limits<size_t>::max() - total_size) {
+            LOG(ERROR) << "Total size overflow for put_parts, key: " << key;
+            return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
+        }
         total_size += value.size_bytes();
     }
 
@@ -3060,33 +3005,29 @@ tl::expected<void, ErrorCode> RealClient::put_parts_internal(
         return {};
     }
 
-    // Allocate buffer using the new allocator
-    auto alloc_result = client_buffer_allocator->allocate(total_size);
-    if (!alloc_result) {
-        LOG(ERROR) << "Failed to allocate buffer for put_parts operation, key: "
-                   << key << ", total size: " << total_size;
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    auto &buffer_handle = *alloc_result;
-
-    // Copy all parts into the contiguous buffer
-    size_t offset = 0;
+    std::vector<Slice> slices;
+    slices.reserve(values.size());
     for (const auto &value : values) {
-        auto scatter_result = gather_maybe_device_to_host(
-            static_cast<char *>(buffer_handle.ptr()) + offset, value.data(),
-            value.size_bytes(), "put_multi_value");
-        if (!scatter_result) {
-            return tl::unexpected(scatter_result.error());
+        if (value.empty()) {
+            continue;
         }
-        offset += value.size_bytes();
+        auto part_slices = split_into_slices(const_cast<char *>(value.data()),
+                                             value.size_bytes());
+        slices.insert(slices.end(), part_slices.begin(), part_slices.end());
     }
 
-    // Split into slices
-    std::vector<Slice> slices = split_into_slices(buffer_handle);
-
-    // Perform the put operation - buffer_handle will be automatically released
-    auto put_result = client_->Put(key, slices, config);
+    std::vector<BufferHandle> staging_handles;
+    auto put_result = client_->Put(
+        key, slices, config,
+        [&](const auto &raw_slices)
+            -> tl::expected<std::vector<Slice>, ErrorCode> {
+            auto staged = StageWriteSlices(client_buffer_allocator, raw_slices,
+                                           staging_handles);
+            if (!staged) {
+                return tl::unexpected(staged.error());
+            }
+            return split_into_slices(staging_handles.back());
+        });
     if (!put_result) {
         LOG(ERROR) << "Put operation failed with error: "
                    << toString(put_result.error());

@@ -6501,6 +6501,157 @@ TEST_F(RealClientTest,
     std::remove(quota_path);
 }
 
+namespace {
+
+void ExpectBufEq(RealClient& c, const std::string& k,
+                 std::span<const char> exp) {
+    auto buf = c.get_buffer(k);
+    ASSERT_NE(buf, nullptr) << "get_buffer failed for " << k;
+    ASSERT_EQ(buf->size(), exp.size());
+    EXPECT_EQ(std::memcmp(buf->ptr(), exp.data(), exp.size()), 0) << k;
+}
+
+std::shared_ptr<RealClient> MakeTcpClient(int port, size_t seg, size_t buf,
+                                          const std::string& master) {
+    auto c = RealClient::create();
+    EXPECT_EQ(c->setup_real("127.0.0.1:" + std::to_string(port), "P2PHANDSHAKE",
+                            seg, buf, "tcp", "", master),
+              0);
+    return c;
+}
+
+}  // namespace
+
+TEST_F(RealClientTest, DeferredWriteStagingLocalBypassAndPrefixHits) {
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    master_address_ = master_.master_address();
+    auto ports = getFreeTcpPorts(4);
+    ASSERT_EQ(ports.size(), 4u);
+
+    // Local TCP writer with local_buffer_size=0 is the sole mounted segment,
+    // so Put write APIs must land locally and bypass staging.
+    auto reader = MakeTcpClient(ports[0], 0, 16 << 20, master_address_);
+    auto zero_local = MakeTcpClient(ports[1], 32 << 20, 0, master_address_);
+    std::vector<char> p0(512 << 10, 'A'), p1(512 << 10, 'B');
+    std::vector<char> pa(256 << 10, 'C'), pb(256 << 10, 'D'), joined(pa);
+    joined.insert(joined.end(), pb.begin(), pb.end());
+
+    ASSERT_EQ(zero_local->put("z_put", p0), 0);
+    ASSERT_EQ(zero_local->put_batch({"z_pb0", "z_pb1"}, {p0, p1}), 0);
+    ASSERT_EQ(zero_local->put_parts("z_parts", {pa, {}, pb}), 0);
+    for (const auto& [k, exp] :
+         std::vector<std::pair<const char*, std::span<const char>>>{
+             {"z_put", p0},
+             {"z_pb0", p0},
+             {"z_pb1", p1},
+             {"z_parts", joined}}) {
+        ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*reader, k, exp));
+    }
+
+    // Pure remote writer with local_buffer_size=0 succeeds on prefix hits iff
+    // staging is skipped, and fails + revokes on a genuine miss.
+    std::vector<char> miss(512 << 10, 'M');
+    auto r0 = MakeTcpClient(ports[2], 0, 0, master_address_);
+    EXPECT_EQ(r0->put("z_put", p0), 0);
+    EXPECT_EQ(r0->put_parts("z_parts", {pa, pb}), 0);
+    EXPECT_EQ(r0->put_batch({"z_put", "z_pb0", "z_pb1"}, {p0, p0, p1}), 0);
+    EXPECT_NE(r0->put("ph_miss_zero", miss), 0);
+    EXPECT_EQ(reader->isExist("ph_miss_zero"), 0);
+
+    // 75% hit + 25% miss (2 MiB batch into 1 MiB arena): only miss stages.
+    auto r1 = MakeTcpClient(ports[3], 0, 1 << 20, master_address_);
+    ASSERT_EQ(r1->put_batch({"z_put", "z_pb0", "z_pb1", "ph_miss"},
+                            {p0, p0, p1, miss}),
+              0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*reader, "ph_miss", miss));
+
+    r1->tearDownAll();
+    r0->tearDownAll();
+    zero_local->tearDownAll();
+    reader->tearDownAll();
+}
+
+TEST_F(RealClientTest, DeferredWriteStagingRemotePartsAndEdgeCases) {
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    master_address_ = master_.master_address();
+    auto ports = getFreeTcpPorts(2);
+    ASSERT_EQ(ports.size(), 2u);
+
+    auto owner = MakeTcpClient(ports[0], 32 << 20, 16 << 20, master_address_);
+    auto remote = MakeTcpClient(ports[1], 0, 1 << 20, master_address_);
+    char dummy = 'z';
+    std::vector<std::span<const char>> ovf_parts{
+        {&dummy, std::numeric_limits<size_t>::max()}, {&dummy, 1}};
+    std::vector<char> oversize(2 << 20, 'X'), small_ok(4096, 'O');
+
+    std::vector<std::vector<char>> backing(64);
+    std::vector<std::span<const char>> parts;
+    std::vector<char> expected;
+    for (size_t i = 0; i < 64; ++i) {
+        backing[i].assign(4096, static_cast<char>('a' + i % 26));
+        parts.emplace_back(backing[i]);
+        if (i % 8 == 0) parts.emplace_back();
+        expected.insert(expected.end(), backing[i].begin(), backing[i].end());
+    }
+    auto& remote_alloc = remote->client_buffer_allocator_;
+    ASSERT_EQ(remote->put_parts("remote_parts_ok", parts), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "remote_parts_ok", expected));
+    auto ovf = remote->put_parts_internal("remote_parts_ovf", ovf_parts, {},
+                                          remote_alloc);
+    ASSERT_FALSE(ovf.has_value());
+    EXPECT_EQ(ovf.error(), ErrorCode::BUFFER_OVERFLOW);
+    auto oom = remote->put_parts_internal("remote_parts_oom", {oversize}, {},
+                                          remote_alloc);
+    ASSERT_FALSE(oom.has_value());
+    EXPECT_EQ(oom.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(owner->isExist("remote_parts_oom"), 0);
+    EXPECT_EQ(remote->put_parts("remote_parts_oom", {small_ok}), 0);
+
+    // Failed staging on remote upsert must leave an already committed value
+    // readable (same-size in-place and different-size cases).
+    std::vector<char> orig_same(2 << 20, 'S'), orig_diff(512 << 10, 'D');
+    std::vector<char> upd_oversize(2 << 20, 'U');
+    ASSERT_EQ(owner->put("upsert_same_keep", orig_same), 0);
+    ASSERT_EQ(owner->put("upsert_diff_keep", orig_diff), 0);
+    EXPECT_NE(remote->upsert("upsert_same_keep", upd_oversize), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "upsert_same_keep", orig_same));
+    EXPECT_NE(remote->upsert_parts("upsert_same_keep", {upd_oversize}), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "upsert_same_keep", orig_same));
+    EXPECT_NE(remote->upsert_batch({"upsert_same_keep"}, {upd_oversize}), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "upsert_same_keep", orig_same));
+    EXPECT_NE(remote->upsert("upsert_diff_keep", upd_oversize), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "upsert_diff_keep", orig_diff));
+
+    // put_batch reports the first error while other keys in the batch may
+    // still commit (partial completion when staging fits only one key).
+    std::vector<char> mixed_ok(640 << 10, 'P'), mixed_fail(640 << 10, 'Q');
+    const int mixed_rc = remote->put_batch({"pb_mixed_ok", "pb_mixed_fail"},
+                                           {mixed_ok, mixed_fail});
+    EXPECT_EQ(mixed_rc, toInt(ErrorCode::NO_AVAILABLE_HANDLE));
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "pb_mixed_ok", mixed_ok));
+    EXPECT_EQ(owner->isExist("pb_mixed_fail"), 0);
+    ASSERT_EQ(remote->put("pb_mixed_fail", mixed_fail), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "pb_mixed_fail", mixed_fail));
+
+    // Empty values fail atomically with INVALID_PARAMS.
+    const std::string valid("no_commit");
+    const std::span<const char> vs(valid.data(), valid.size());
+    auto& alloc = owner->client_buffer_allocator_;
+    auto check_invalid = [&](const tl::expected<void, ErrorCode>& r,
+                             std::initializer_list<const char*> keys) {
+        ASSERT_FALSE(r.has_value());
+        EXPECT_EQ(r.error(), ErrorCode::INVALID_PARAMS);
+        for (const char* k : keys) EXPECT_EQ(owner->isExist(k), 0);
+    };
+    check_invalid(owner->put_internal("e_put", {}, {}, alloc), {"e_put"});
+    check_invalid(
+        owner->put_batch_internal({"pb_ok", "pb_e"}, {vs, {}}, {}, alloc),
+        {"pb_ok", "pb_e"});
+
+    remote->tearDownAll();
+    owner->tearDownAll();
+}
+
 }  // namespace testing
 
 }  // namespace mooncake

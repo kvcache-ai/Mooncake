@@ -1381,7 +1381,7 @@ def put_batch(self, keys: List[str], values: List[bytes], config: ReplicateConfi
 - `config` (ReplicateConfig, optional): Replication configuration for all objects
 
 **Returns:**
-- `int`: Status code (0 = success, non-zero = error code)
+- `int`: Status code (0 = success, non-zero = first error code). On per-key non-local staging or transfer failures, other keys in the batch may still be committed (partial completion).
 
 **Example:**
 

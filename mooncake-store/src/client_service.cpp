@@ -2289,12 +2289,21 @@ tl::expected<void, ErrorCode> Client::Put(
             }
             return {};
         }
+        if (replica.is_shared_kv_replica()) {
+            shared_kv_allocation_id =
+                replica.get_shared_kv_descriptor().allocation_id;
+        }
     }
 
-    if (prepare_memory) {
+    if (prepare_memory && !start_result->empty() &&
+        !std::all_of(start_result->begin(), start_result->end(),
+                     [this](const Replica::Descriptor& replica) {
+                         return CanUseLocalMemcpy(replica);
+                     })) {
         auto prepared = prepare_memory(slices);
         if (!prepared) {
-            auto ignored = master_client_.PutRevoke(key, ReplicaType::ALL);
+            auto ignored = master_client_.PutRevoke(key, ReplicaType::ALL,
+                                                    shared_kv_allocation_id);
             return tl::make_unexpected(prepared.error());
         }
         slices = std::move(*prepared);
@@ -2303,10 +2312,6 @@ tl::expected<void, ErrorCode> Client::Put(
     ReplicaTransferSummary transfer_summary;
     for (const auto& replica : start_result.value()) {
         transfer_summary.RecordAllocatedReplica(replica);
-        if (replica.is_shared_kv_replica()) {
-            shared_kv_allocation_id =
-                replica.get_shared_kv_descriptor().allocation_id;
-        }
     }
 
     // Record Put transfer latency (all replicas)
