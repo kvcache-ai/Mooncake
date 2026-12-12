@@ -279,13 +279,15 @@ LocalSsdManager::LocalSsdManager(bool ordered_offloads)
           randomUniform<uint64_t>(1, std::numeric_limits<uint64_t>::max())) {}
 
 ErrorCode LocalSsdManager::RegisterClient(const UUID& client_id,
-                                          bool enable_offloading) {
+                                          bool enable_offloading,
+                                          ClientSessionSharedPtr session) {
     std::unique_lock lock(mutex_);
     if (clients_.contains(client_id)) {
         return ErrorCode::SEGMENT_ALREADY_EXISTS;
     }
     clients_.emplace(client_id, std::make_shared<ClientRecord>(
-                                    enable_offloading, ordered_offloads_));
+                                    enable_offloading, ordered_offloads_,
+                                    std::move(session)));
     return ErrorCode::OK;
 }
 
@@ -363,6 +365,7 @@ LocalSsdManager::UnregisterClient(const UUID& client_id) {
             return std::nullopt;
         }
         record = std::move(it->second);
+        record->registration->mounted.store(false, std::memory_order_release);
         clients_.erase(it);
     }
 
@@ -402,6 +405,12 @@ LocalSsdManager::UnregisterClient(const UUID& client_id) {
     return result;
 }
 
+LocalDiskRegistrationPtr LocalSsdManager::GetRegistration(
+    const UUID& client_id) const {
+    auto client = FindClient(client_id);
+    return client ? client->record->registration : nullptr;
+}
+
 tl::expected<LocalSsdManager::CapacityChange, ErrorCode>
 LocalSsdManager::ReportCapacity(const UUID& client_id, int64_t bytes) {
     if (bytes < 0) {
@@ -426,8 +435,9 @@ std::optional<LocalSsdManager::Usage> LocalSsdManager::GetUsage(
     }
     auto& record = *client->record;
     MutexLocker stats_lock(&record.stats_mutex);
-    return Usage{record.total_capacity_bytes,
-                 record.used_bytes.load(std::memory_order_relaxed)};
+    return Usage{
+        record.total_capacity_bytes,
+        record.registration->used_bytes.load(std::memory_order_relaxed)};
 }
 
 bool LocalSsdManager::TryReserveBytes(const UUID& client_id, uint64_t bytes) {
@@ -435,12 +445,15 @@ bool LocalSsdManager::TryReserveBytes(const UUID& client_id, uint64_t bytes) {
     if (!client) return false;
     auto& record = *client->record;
     MutexLocker lock(&record.stats_mutex);
-    auto used = record.used_bytes.load(std::memory_order_relaxed);
-    if (used < 0 || used > record.total_capacity_bytes ||
-        bytes > static_cast<uint64_t>(record.total_capacity_bytes - used))
-        return false;
-    record.used_bytes.fetch_add(static_cast<int64_t>(bytes),
-                                std::memory_order_relaxed);
+    auto& used_bytes = record.registration->used_bytes;
+    auto used = used_bytes.load(std::memory_order_relaxed);
+    do {
+        if (used < 0 || used > record.total_capacity_bytes ||
+            bytes > static_cast<uint64_t>(record.total_capacity_bytes - used)) {
+            return false;
+        }
+    } while (!used_bytes.compare_exchange_weak(
+        used, used + static_cast<int64_t>(bytes), std::memory_order_relaxed));
     return true;
 }
 
@@ -450,7 +463,8 @@ bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
         return false;
     }
     MutexLocker lock(&client->record->stats_mutex);
-    client->record->used_bytes.fetch_add(delta, std::memory_order_relaxed);
+    client->record->registration->used_bytes.fetch_add(
+        delta, std::memory_order_relaxed);
     return true;
 }
 
@@ -746,6 +760,10 @@ void LocalSsdManager::Clear() {
     ClientMap clients;
     {
         std::unique_lock lock(mutex_);
+        for (const auto& [_, record] : clients_) {
+            record->registration->mounted.store(false,
+                                                std::memory_order_release);
+        }
         clients.swap(clients_);
     }
     WaitForOperations(clients);

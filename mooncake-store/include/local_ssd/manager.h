@@ -15,6 +15,7 @@
 #include <vector>
 #include <ylt/util/tl/expected.hpp>
 
+#include "client_liveness.h"
 #include "mutex.h"
 #include "tenant_id.h"
 #include "types.h"
@@ -231,10 +232,12 @@ class LocalSsdManager {
 
     bool ordered_offloads() const { return ordered_offloads_; }
 
-    ErrorCode RegisterClient(const UUID& client_id, bool enable_offloading);
+    ErrorCode RegisterClient(const UUID& client_id, bool enable_offloading,
+                             ClientSessionSharedPtr session = nullptr);
     // The client's offloads end with it; a detached source only they held is
     // released once its mailbox is let go.
     std::optional<UnregisteredClient> UnregisterClient(const UUID& client_id);
+    LocalDiskRegistrationPtr GetRegistration(const UUID& client_id) const;
 
     // UUIDs of all registered LocalSSD clients. Used to rebuild client
     // liveness records after an HA snapshot restore.
@@ -304,15 +307,18 @@ class LocalSsdManager {
 
    private:
     struct ClientRecord {
-        ClientRecord(bool enable_offloading, bool ordered_offloads)
-            : mailbox(enable_offloading, ordered_offloads) {}
+        ClientRecord(bool enable_offloading, bool ordered_offloads,
+                     ClientSessionSharedPtr session)
+            : registration(
+                  std::make_shared<LocalDiskRegistration>(std::move(session))),
+              mailbox(enable_offloading, ordered_offloads) {}
 
         // Unregistration removes the record from clients_ first, then takes
         // this lock exclusively to wait for operations that already found it.
         mutable std::shared_mutex lifecycle_mutex;
         mutable Mutex stats_mutex;
         int64_t total_capacity_bytes GUARDED_BY(stats_mutex){0};
-        std::atomic<int64_t> used_bytes{0};
+        const std::shared_ptr<LocalDiskRegistration> registration;
         LocalSsdTaskMailbox mailbox;
     };
 
