@@ -281,6 +281,7 @@ TEST(TransportSelectorTest, TransportTypeNameMapping) {
     EXPECT_STREQ(transportTypeName(MPCOMM), "mpcomm");
     EXPECT_STREQ(transportTypeName(HP_TCP), "hp_tcp");
     EXPECT_STREQ(transportTypeName(MEMFABRIC), "memfabric");
+    EXPECT_STREQ(transportTypeName(BAREX), "barex");
 }
 
 TEST(TransportSelectorTest, ParseTransportType) {
@@ -298,6 +299,7 @@ TEST(TransportSelectorTest, ParseTransportType) {
     EXPECT_EQ(parseTransportType("mpcomm"), MPCOMM);
     EXPECT_EQ(parseTransportType("hp_tcp"), HP_TCP);
     EXPECT_EQ(parseTransportType("memfabric"), MEMFABRIC);
+    EXPECT_EQ(parseTransportType("barex"), BAREX);
     EXPECT_EQ(parseTransportType("unknown"), UNSPEC);
 }
 
@@ -327,7 +329,8 @@ TEST(TransportTypeTest, WireValuesRemainStableWithXpuAppended) {
     EXPECT_EQ(static_cast<int>(FABRIC), 16);
     EXPECT_EQ(static_cast<int>(MLU), 17);
     EXPECT_EQ(static_cast<int>(MEMFABRIC), 18);
-    EXPECT_EQ(static_cast<int>(kNumTransportTypes), 19);
+    EXPECT_EQ(static_cast<int>(BAREX), 19);
+    EXPECT_EQ(static_cast<int>(kNumTransportTypes), 20);
 }
 
 // MPComm is appended after UB, so it takes wire value 12. The same integer is
@@ -1271,6 +1274,50 @@ TEST(TransportSelectorTest, HylinkAvailableCrossMachine) {
     auto result = selector.select(ctx, transports);
     EXPECT_EQ(result.transport, HYLINK)
         << "HYLINK should stay selectable across machines for DTK fabric";
+}
+
+TEST(TransportSelectorTest, BarexSelectedByPolicyAndTransportHint) {
+    auto conf = std::make_shared<Config>();
+    conf->load(R"({
+        "policy": [
+            {
+                "name": "barex_memory",
+                "segment_type": "memory",
+                "transports": ["barex", "rdma", "tcp"]
+            }
+        ]
+    })");
+    TransportSelector selector(conf);
+
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    transports[BAREX] = std::make_shared<FakeTransport>(BAREX);
+    auto* barex = static_cast<FakeTransport*>(transports[BAREX].get());
+    barex->setDramToDram(true);
+    barex->setGpuToGpu(true);
+    transports[TCP] = std::make_shared<FakeTransport>(TCP);
+    auto* tcp = static_cast<FakeTransport*>(transports[TCP].get());
+    tcp->setDramToDram(true);
+    tcp->setGpuToGpu(true);
+
+    std::vector<TransportType> buffer_transports = {TCP, BAREX};
+
+    SelectionContext ctx;
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = false;
+    ctx.local_memory_type = MTYPE_CUDA;
+    ctx.remote_memory_type = MTYPE_CUDA;
+    ctx.buffer_transports = &buffer_transports;
+
+    auto policy_res = selector.select(ctx, transports);
+    EXPECT_EQ(policy_res.transport, BAREX)
+        << "BAREX should be selected when prioritized by memory policy";
+
+    auto default_conf = std::make_shared<Config>();
+    TransportSelector hint_selector(default_conf);
+    auto hint_res = hint_selector.select(ctx, transports, 0, BAREX);
+    EXPECT_EQ(hint_res.transport, BAREX)
+        << "BAREX should be selected when explicitly requested via hint arg";
 }
 
 // ---------------------------------------------------------------------------

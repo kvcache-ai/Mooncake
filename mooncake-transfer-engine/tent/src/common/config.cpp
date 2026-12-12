@@ -216,6 +216,33 @@ static inline void setArrayConfig(Config& config, const std::string& env_key,
     if (!items.empty()) config.set(config_key, items);
 }
 
+static void setTransportEnableSafely(Config& config,
+                                     const std::string& transport_name,
+                                     bool value) {
+    json root;
+    try {
+        root = json::parse(config.dump());
+    } catch (...) {
+        return;
+    }
+    if (!root.is_null() && !root.is_object()) {
+        return;
+    }
+    if (root.is_object()) {
+        auto t_it = root.find("transports");
+        if (t_it != root.end() && !t_it->is_null()) {
+            if (!t_it->is_object()) return;
+            auto sub_it = t_it->find(transport_name);
+            if (sub_it != t_it->end() && !sub_it->is_null()) {
+                if (!sub_it->is_object()) return;
+                config.set("transports/" + transport_name + "/enable", value);
+                return;
+            }
+        }
+    }
+    config.set("transports/" + transport_name + "/enable", value);
+}
+
 void ConfigHelper::forceTcp(Config& config) {
     config.set("transports/force_tcp", true);
     config.set("transports/force_fabric", false);
@@ -223,6 +250,7 @@ void ConfigHelper::forceTcp(Config& config) {
     config.set("transports/rdma/enable", false);
     config.set("transports/hp_tcp/enable", false);
     config.set("transports/fabric/enable", false);
+    setTransportEnableSafely(config, "barex", false);
 }
 
 void ConfigHelper::forceFabric(Config& config, const std::string& provider) {
@@ -233,6 +261,7 @@ void ConfigHelper::forceFabric(Config& config, const std::string& provider) {
     config.set("transports/rdma/enable", false);
     config.set("transports/hp_tcp/enable", false);
     config.set("transports/shm/enable", false);
+    setTransportEnableSafely(config, "barex", false);
     config.set("transports/fabric/enable", true);
     config.set("transports/fabric/provider", provider);
 }

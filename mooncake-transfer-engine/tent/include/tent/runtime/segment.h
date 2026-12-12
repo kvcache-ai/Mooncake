@@ -81,6 +81,9 @@ struct BufferDesc {
     bool internal{false};
     // Local registration policy, deliberately excluded from JSON metadata.
     Permission permission{kGlobalReadWrite};
+    // Local-only marker set when BAREX keys were scrubbed during a partial
+    // deregistration failure; excluded from JSON metadata.
+    bool barex_scrubbed{false};
     // Local-only ownership token; copies in registry snapshots retain identity.
     std::shared_ptr<const uint8_t> mnnvl_host_pin;
 

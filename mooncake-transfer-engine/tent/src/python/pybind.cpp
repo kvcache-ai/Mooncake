@@ -51,6 +51,8 @@ static_assert(static_cast<int>(TransportType::FABRIC) == TRANSPORT_FABRIC,
               "FABRIC wire value must match the C API macro");
 static_assert(static_cast<int>(TransportType::MEMFABRIC) == TRANSPORT_MEMFABRIC,
               "MEMFABRIC wire value must match the C API macro");
+static_assert(static_cast<int>(TransportType::BAREX) == TRANSPORT_BAREX,
+              "BAREX wire value must match the C API macro");
 
 // =============================================================================
 // Custom Exception Hierarchy
@@ -355,6 +357,7 @@ PYBIND11_MODULE(tent, m) {
         .value("HYLINK", TransportType::HYLINK)
         .value("FABRIC", TransportType::FABRIC)
         .value("MEMFABRIC", TransportType::MEMFABRIC)
+        .value("BAREX", TransportType::BAREX)
         .export_values();
 
     py::enum_<IntentType>(m, "IntentType")

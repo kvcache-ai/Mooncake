@@ -166,6 +166,34 @@ else()
   message(STATUS "Fabric (libfabric): Disabled")
 endif()
 
+# ACCL-Barex (SolarRDMA / Alibaba PPU-ZW810E)
+if(USE_BAREX)
+  find_path(
+    BAREX_INCLUDE_DIR accl/barex/barex.h
+    PATHS /usr/include /usr/local/include)
+  find_library(
+    BAREX_LIBRARY accl_barex
+    PATHS /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64)
+  if(NOT BAREX_INCLUDE_DIR OR NOT BAREX_LIBRARY)
+    message(
+      FATAL_ERROR
+        "TENT barex transport requires accl/barex/barex.h and libaccl_barex. "
+        "Set BAREX_INCLUDE_DIR and BAREX_LIBRARY.")
+  endif()
+  set(TENT_WITH_BAREX
+      ON
+      CACHE INTERNAL "")
+  message(STATUS "Barex (accl-barex): Enabled, ${BAREX_LIBRARY}")
+  target_compile_definitions(tent_interface INTERFACE USE_BAREX CMAKE_INCLUDE=1)
+  target_include_directories(tent_interface INTERFACE ${BAREX_INCLUDE_DIR})
+  target_link_libraries(tent_interface INTERFACE ${BAREX_LIBRARY})
+else()
+  set(TENT_WITH_BAREX
+      OFF
+      CACHE INTERNAL "")
+  message(STATUS "Barex (accl-barex): Disabled")
+endif()
+
 # io_uring
 if(TARGET Mooncake::liburing)
   message(STATUS "Uring: Enabled")
@@ -250,6 +278,7 @@ foreach(
   tent_xport_hylink
   tent_xport_fabric
   tent_xport_memfabric
+  tent_xport_barex
   tent_metrics)
   if(TARGET ${tgt})
     target_link_libraries(tent_link_group INTERFACE ${tgt})
