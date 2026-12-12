@@ -765,6 +765,11 @@ class StorageBackend {
         size_t required_size,
         StorageBackendInterface::EvictionHandler eviction_handler = nullptr);
 
+    tl::expected<std::vector<std::string>, ErrorCode> EnsureDiskSpacePass(
+        size_t required_size,
+        const StorageBackendInterface::EvictionHandler& eviction_handler,
+        size_t& attempts, size_t& rotated);
+
     /**
      * @brief Releases a specified amount of disk space and updates internal
      * accounting.
@@ -1302,6 +1307,8 @@ class BucketStorageBackend : public StorageBackendInterface {
                                         // duplicates are never re-pointed)
         std::vector<std::pair<int64_t, std::shared_ptr<BucketMetadata>>>
             buckets;  // (bucket_id, metadata) for file deletion
+        std::vector<std::vector<std::string>> bucket_keys;
+        std::vector<int64_t> bucket_evicted_sizes;
         std::vector<std::string> write_keys;
         // Duplicates bypassed instead of failing the batch: already
         // persisted, or being persisted by a concurrent offload. The
@@ -1342,7 +1349,13 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     tl::expected<PendingEviction, ErrorCode> PrepareEviction(
         int64_t required_size, const std::vector<std::string>& write_keys = {},
-        int disk_hint = -1);
+        int disk_hint = -1,
+        const std::unordered_set<int64_t>* excluded_buckets = nullptr);
+
+    tl::expected<size_t, ErrorCode> AuthorizeAndCommitBucketEviction(
+        const EvictionHandler& eviction_handler, PendingEviction& pending,
+        std::unordered_set<int64_t>& excluded_buckets,
+        std::vector<std::string>* committed_evicted_keys = nullptr);
 
     /**
      * @brief Pick the disk that should receive an incoming bucket.
@@ -1381,7 +1394,9 @@ class BucketStorageBackend : public StorageBackendInterface {
      *         buckets_.end() if that disk has no candidate.
      */
     std::map<int64_t, std::shared_ptr<BucketMetadata>>::iterator
-    SelectEvictionCandidate(int disk_index);
+    SelectEvictionCandidate(
+        int disk_index,
+        const std::unordered_set<int64_t>* excluded_buckets = nullptr);
 
     /**
      * @brief Actual on-disk bytes of one disk's offload directory, measured

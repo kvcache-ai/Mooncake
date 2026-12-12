@@ -4353,6 +4353,38 @@ TEST_F(StorageBackendTest, WatermarkProtectedPrefixRotatesBehindOrdinaryFiles) {
     EXPECT_TRUE(std::filesystem::exists(test_dir + "/newest"));
 }
 
+TEST_F(StorageBackendTest,
+       StoreObjectEvictionSkipsProtectedFileBehindOrdinaryFiles) {
+    const auto test_dir = data_path + "/reactive_protected_prefix";
+    std::filesystem::create_directories(test_dir);
+    StorageBackend backend(test_dir, "", true);
+    ASSERT_TRUE(backend.Init(2500));
+
+    const std::string data(1000, 'r');
+    ASSERT_TRUE(
+        backend.StoreObject(test_dir + "/protected", data, "protected"));
+    ASSERT_TRUE(backend.StoreObject(test_dir + "/ordinary", data, "ordinary"));
+
+    auto authorize = [](const std::vector<std::string>& keys)
+        -> tl::expected<void, ErrorCode> {
+        for (const auto& key : keys) {
+            if (key == "protected") {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+        }
+        return {};
+    };
+
+    auto res = backend.StoreObject(test_dir + "/incoming", data, "incoming",
+                                   authorize);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res, (std::vector<std::string>{"ordinary"}));
+    EXPECT_TRUE(std::filesystem::exists(test_dir + "/protected"));
+    EXPECT_FALSE(std::filesystem::exists(test_dir + "/ordinary"));
+    EXPECT_TRUE(std::filesystem::exists(test_dir + "/incoming"));
+}
+
 TEST_F(StorageBackendTest, StoreObjectRejectsOverwriteDuringFailedEviction) {
     std::string test_dir = data_path + "/eviction_overwrite_race_test";
     std::filesystem::create_directories(test_dir);
@@ -5453,6 +5485,64 @@ TEST_F(StorageBackendTest, BucketWatermarkEvictionNoopsWhenPolicyIsNone) {
     auto exists = storage_backend.IsExist("no_evict_key");
     ASSERT_TRUE(exists.has_value());
     EXPECT_TRUE(exists.value());
+}
+
+TEST_F(StorageBackendTest, BucketEvictionSkipsProtectedBucketsUnderLruAndFifo) {
+    for (const auto policy :
+         {BucketEvictionPolicy::LRU, BucketEvictionPolicy::FIFO}) {
+        SCOPED_TRACE(policy == BucketEvictionPolicy::LRU ? "LRU" : "FIFO");
+        FileStorageConfig config;
+        config.storage_filepath =
+            data_path +
+            (policy == BucketEvictionPolicy::LRU ? "/bkt_lru" : "/bkt_fifo");
+        std::filesystem::create_directories(config.storage_filepath);
+
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 10;
+        bucket_config.bucket_size_limit = 8 * 1024;
+        bucket_config.max_total_size = 21 * 1024;
+        bucket_config.eviction_policy = policy;
+
+        BucketStorageBackend storage_backend(config, bucket_config);
+        ASSERT_TRUE(storage_backend.Init());
+
+        auto ok_complete = [](const std::vector<std::string>&,
+                              std::vector<StorageObjectMetadata>&) {
+            return ErrorCode::OK;
+        };
+        auto guard = [](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            for (const auto& key : keys) {
+                if (key == "protected_b0") {
+                    return tl::make_unexpected(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                }
+            }
+            return {};
+        };
+
+        std::string payload(6 * 1024, 'B');
+        auto offload_one = [&](const std::string& key) {
+            std::unordered_map<std::string, std::vector<Slice>> batch{
+                {key, {Slice{payload.data(), payload.size()}}}};
+            return storage_backend.BatchOffload(batch, ok_complete, guard);
+        };
+
+        for (const auto* k : {"protected_b0", "ordinary_b1", "ordinary_b2"}) {
+            ASSERT_TRUE(offload_one(k).has_value());
+        }
+        ASSERT_TRUE(offload_one("incoming_b3").has_value());
+        EXPECT_TRUE(storage_backend.IsExist("protected_b0").value_or(false));
+        EXPECT_FALSE(storage_backend.IsExist("ordinary_b1").value_or(true));
+        EXPECT_TRUE(storage_backend.IsExist("ordinary_b2").value_or(false));
+        EXPECT_TRUE(storage_backend.IsExist("incoming_b3").value_or(false));
+
+        auto wm = storage_backend.EvictAboveDiskWatermark(0.60, 0.35, guard);
+        ASSERT_TRUE(wm.has_value());
+        EXPECT_FALSE(wm->empty());
+        EXPECT_TRUE(storage_backend.IsExist("protected_b0").value_or(false));
+        EXPECT_FALSE(storage_backend.IsExist("ordinary_b2").value_or(true));
+    }
 }
 
 TEST_F(StorageBackendTest, OffsetAllocatorWatermarkEvictionNoops) {
