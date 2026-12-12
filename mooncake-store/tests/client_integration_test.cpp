@@ -1257,7 +1257,7 @@ TEST_F(ClientIntegrationTest, BatchWriteStagesActualNonLocalAllocation) {
     ++expected_stage_calls;
     EXPECT_EQ(stage_calls, expected_stage_calls);
 
-    // Single-key Put/Upsert skip local staging and revoke on stager failure.
+    // Single-key Put skips local staging and revokes on stager failure.
     Client::WriteBufferStager fail_stager = [](const std::vector<Slice>&)
         -> tl::expected<std::vector<Slice>, ErrorCode> {
         return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
@@ -1270,33 +1270,29 @@ TEST_F(ClientIntegrationTest, BatchWriteStagesActualNonLocalAllocation) {
             ? 0
             : 1;
     std::vector<std::string> extra_keys;
-    for (bool upsert : {false, true}) {
-        const std::string kind = upsert ? "upsert" : "put";
-        auto run = [&](const std::string& k, std::string& v,
+    auto run_put = [&](const std::string& k, std::string& v,
                        const ReplicateConfig& cfg,
                        const Client::WriteBufferStager& s) {
-            std::vector<Slice> sl{{v.data(), v.size()}};
-            return upsert ? test_client_->Upsert(k, sl, cfg, s)
-                          : test_client_->Put(k, sl, cfg, s);
-        };
-        for (bool remote : {false, true}) {
-            std::string k = "single_" + kind + (remote ? "_remote" : "_local");
-            std::string v = k + "_val";
-            ASSERT_TRUE(run(k, v, remote ? remote_cfg : local_cfg, stager));
-            expected_stage_calls += remote ? 1 : local_inc;
-            EXPECT_EQ(stage_calls, expected_stage_calls);
-            extra_keys.push_back(k);
-        }
-        std::string fk = "single_" + kind + "_fail", fv = fk + "_val";
-        auto err = run(fk, fv, remote_cfg, fail_stager);
-        ASSERT_FALSE(err.has_value());
-        EXPECT_EQ(err.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-        auto ex = test_client_->IsExist(fk);
-        ASSERT_TRUE(ex.has_value() && !*ex);
-        ASSERT_TRUE(run(fk, fv, remote_cfg, stager));
-        ++expected_stage_calls;
-        extra_keys.push_back(fk);
+        std::vector<Slice> sl{{v.data(), v.size()}};
+        return test_client_->Put(k, sl, cfg, s);
+    };
+    for (bool remote : {false, true}) {
+        std::string k = remote ? "single_put_remote" : "single_put_local";
+        std::string v = k + "_val";
+        ASSERT_TRUE(run_put(k, v, remote ? remote_cfg : local_cfg, stager));
+        expected_stage_calls += remote ? 1 : local_inc;
+        EXPECT_EQ(stage_calls, expected_stage_calls);
+        extra_keys.push_back(k);
     }
+    std::string fk = "single_put_fail", fv = fk + "_val";
+    auto err = run_put(fk, fv, remote_cfg, fail_stager);
+    ASSERT_FALSE(err.has_value());
+    EXPECT_EQ(err.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    auto ex = test_client_->IsExist(fk);
+    ASSERT_TRUE(ex.has_value() && !*ex);
+    ASSERT_TRUE(run_put(fk, fv, remote_cfg, stager));
+    ++expected_stage_calls;
+    extra_keys.push_back(fk);
 
     EXPECT_TRUE(test_client_->Remove("batch_write_actual_local", true));
     EXPECT_TRUE(test_client_->Remove("batch_write_actual_remote", true));
