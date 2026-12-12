@@ -59,7 +59,8 @@
 #include "rpc_types.h"
 #include "replica.h"
 #include "shared_nvme_kv_id_allocator.h"
-#include "storage/dfs_tier.h"
+#include "storage/dfs_manager.h"
+#include "storage/kvcs_manager.h"
 #include "ha/ha_types.h"
 #include "ha/orphaned_segments.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
@@ -1530,10 +1531,10 @@ class MasterService {
     // Allocate the physical replicas without changing object metadata.  This
     // is used by leased upserts to prove that replacement storage is available
     // before the old metadata is removed.
-    auto AllocateReplicas(const std::string& key, uint64_t value_length,
-                          const ReplicateConfig& config,
-                          const std::string& writer_host_id,
-                          bool* dfs_allocation_failed = nullptr)
+    auto AllocateReplicas(
+        const std::string& key, uint64_t value_length,
+        const ReplicateConfig& config, const std::string& writer_host_id,
+        std::optional<uint64_t>* dfs_exhaustion_epoch = nullptr)
         -> tl::expected<std::vector<Replica>, ErrorCode>;
 
     // Publishes a new object under the key `accessor` holds, which must hold
@@ -1561,7 +1562,7 @@ class MasterService {
         const ResolvedSoftPinRequest& soft_pin_request,
         std::optional<std::chrono::system_clock::time_point>
             committed_soft_pin_timeout = std::nullopt,
-        bool* dfs_allocation_failed = nullptr)
+        std::optional<uint64_t>* dfs_exhaustion_epoch = nullptr)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
     // What PutStart and UpsertStart settle before they take the key.
@@ -1588,11 +1589,10 @@ class MasterService {
     // with OBJECT_ALREADY_EXISTS.
     auto CleanupStaleBeforeWrite(const char* why, MetadataAccessorRW& accessor)
         -> tl::expected<void, ErrorCode>;
-    // Runs a write's admission, which reports through its argument whether
-    // DFS allocation itself ran out of capacity. Only then is the admission
-    // retried: once behind any recovery already running, then once more
-    // after one forced bucket eviction. Memory or NoF exhaustion is left to
-    // the background eviction, so it cannot delete unrelated DFS data. Each
+    // Runs a write's admission, which reports a DFS bucket exhaustion reclaim
+    // epoch if bucket allocation hits NO_AVAILABLE_HANDLE. Only then is the
+    // admission retried after DfsManager::TryReclaimOnExhaustion() releases key
+    // locks and reclaims one frozen bucket via single-flight recovery. Each
     // attempt takes the key afresh, since recovery evicts other keys.
     template <typename Admit>
     auto AdmitWithDfsRecovery(const ReplicateConfig& config, const Admit& admit)
@@ -1608,14 +1608,10 @@ class MasterService {
         const std::chrono::system_clock::time_point& now);
     void FreeDfsReplicas(const std::string& key,
                          std::span<const Replica> replicas);
-    void RunDfsEviction();
-    void RunShardDfsEviction();
-    void RunBucketDfsEviction();
-    void InitKvcsDfsEviction();
-    void RefreshKvcsDfsUsage();
-    void RunKvcsDfsEviction(const DfsUsageSnapshot& usage);
-    bool RunBucketDfsEvictionInternal(bool force_one);
-    bool TryRecoverDfsSpaceAfterAllocationFailure();
+    StorageEvictionHost MakeStorageEvictionHost();
+    void ConfigureKvcsForTesting(std::unique_ptr<KvcsCapacityProvider> provider,
+                                 bool eviction_enabled, double high_watermark,
+                                 double low_watermark);
     void InitDfsAllocatorFromEnvironment(const MasterServiceConfig& config);
     /**
      * @brief Helper to release space of expired discarded replicas.
@@ -1727,7 +1723,6 @@ class MasterService {
     DeadlineScheduler<GracefulUnmountDeadlineRecord>
         graceful_unmount_scheduler_;
     BackgroundWorker replica_cleanup_worker_;
-    BackgroundWorker kvcs_capacity_refresh_worker_;
     const bool enable_async_segment_cleanup_;
 
     /**
@@ -1794,8 +1789,6 @@ class MasterService {
     // starts.
     struct MemoryEviction;
     std::unique_ptr<MemoryEviction> memory_eviction_;
-    struct KvcsDfsEviction;
-    std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
     // Eviction thread related members
     std::thread eviction_thread_;
@@ -2236,12 +2229,8 @@ class MasterService {
     void cleanupHttpMetadata(const std::string& segment_name);
 
     bool use_disk_replica_{false};
-    DfsTier dfs_tier_;
-    // Serializes allocation-failure recovery so concurrent writers can reuse
-    // capacity made available by the first recovery instead of each evicting
-    // a different frozen bucket.
-    std::mutex dfs_bucket_recovery_mutex_;
-    std::atomic<size_t> dfs_bucket_recovery_waiters_{0};
+    DfsManager dfs_manager_;
+    KvcsManager kvcs_manager_;
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;

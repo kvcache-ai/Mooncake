@@ -48,19 +48,18 @@ void MasterServiceTestPeer::RunNoFBatchEvictForTesting(
 }
 
 void MasterServiceTestPeer::RunDfsEvictionForTesting() {
-    service_.RunDfsEviction();
+    service_.dfs_manager_.RunEvictionForTesting();
 }
 
 void MasterServiceTestPeer::ConfigureKvcsCapacityForTesting(
     std::unique_ptr<KvcsCapacityProvider> provider, bool eviction_enabled,
     double high_watermark, double low_watermark) {
-    service_.dfs_tier_.ConfigureKvcsForTesting(
-        std::move(provider), eviction_enabled, high_watermark, low_watermark);
-    service_.InitKvcsDfsEviction();
+    service_.ConfigureKvcsForTesting(std::move(provider), eviction_enabled,
+                                     high_watermark, low_watermark);
 }
 
 void MasterServiceTestPeer::RefreshKvcsDfsUsageForTesting() {
-    service_.RefreshKvcsDfsUsage();
+    service_.kvcs_manager_.RefreshAndEvictForTesting();
 }
 
 void MasterServiceTestPeer::CleanupHttpMetadataForTesting(

@@ -189,6 +189,8 @@ class MasterServiceTestPeer {
     // Stops and joins the eviction thread, so a test drives every round.
     void StopEvictionThreadForTesting() {
         service_.eviction_running_.store(false, std::memory_order_relaxed);
+        service_.dfs_manager_.Stop();
+        service_.kvcs_manager_.Stop();
         if (service_.eviction_thread_.joinable()) {
             service_.eviction_thread_.join();
         }
@@ -304,19 +306,20 @@ class MasterServiceTestPeer {
     }
 
     static bool EnableDfs(const MasterService& service) {
-        return service.dfs_tier_.IsEnabled();
+        return service.dfs_manager_.IsEnabled() ||
+               service.kvcs_manager_.IsEnabled();
     }
     static void EnableFilesystemDfsForTesting(MasterService& service) {
-        service.dfs_tier_.EnableFilesystemModeForTesting();
+        service.dfs_manager_.EnableForTesting();
     }
 
     static const DfsAllocatorInterface* DfsAllocator(
         const MasterService& service) {
-        return service.dfs_tier_.AllocatorForTesting();
+        return service.dfs_manager_.AllocatorForTesting();
     }
 
     static bool UsesKvcs(const MasterService& service) {
-        return service.dfs_tier_.IsKvcs();
+        return service.kvcs_manager_.IsEnabled();
     }
 
     static auto& EnableOplog(MasterService& service) {
@@ -342,12 +345,16 @@ class MasterServiceTestPeer {
 
     static void StopEvictionForTesting(MasterService& service) {
         service.eviction_running_.store(false, std::memory_order_relaxed);
+        service.dfs_manager_.Stop();
+        service.kvcs_manager_.Stop();
         if (service.eviction_thread_.joinable()) {
             service.eviction_thread_.join();
         }
     }
 
     static void StartEvictionForTesting(MasterService& service) {
+        service.dfs_manager_.Start();
+        service.kvcs_manager_.Start();
         if (service.eviction_thread_.joinable()) {
             return;
         }
@@ -357,8 +364,7 @@ class MasterServiceTestPeer {
     }
 
     static size_t DfsBucketRecoveryWaiters(const MasterService& service) {
-        return service.dfs_bucket_recovery_waiters_.load(
-            std::memory_order_relaxed);
+        return service.dfs_manager_.BucketRecoveryWaitersForTesting();
     }
 
     static auto& LocalSsdManager(MasterService& service) {
