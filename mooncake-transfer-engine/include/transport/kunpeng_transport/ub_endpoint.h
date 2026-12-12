@@ -57,12 +57,31 @@ class UbEndPoint {
         return setupConnectionsByActive();
     }
 
+    bool tryBeginActiveSetup() {
+        if (setup_pending_.load(std::memory_order_relaxed)) return false;
+        bool idle = false;
+        if (!setup_pending_.compare_exchange_strong(idle, true)) return false;
+        RWSpinlock::ReadGuard guard(lock_);
+        setup_generation_ = generation_;
+        return true;
+    }
+
+    void finishActiveSetup(int result) {
+        RWSpinlock::WriteGuard guard(lock_);
+        if (result && generation_ == setup_generation_ && active_ &&
+            !connected()) {
+            inactive_time_ = getCurrentTimeInNano();
+            active_ = false;
+        }
+        setup_pending_ = false;
+    }
+
     bool active() const { return active_; }
 
     void set_active(bool flag) {
         RWSpinlock::WriteGuard guard(lock_);
-        active_ = flag;
         if (!flag) inactive_time_ = getCurrentTimeInNano();
+        active_ = flag;
     }
 
     double inactiveTime() {
@@ -83,8 +102,11 @@ class UbEndPoint {
     virtual void disconnectUnlocked() = 0;
 
    protected:
-    volatile uint64_t inactive_time_{};
-    volatile bool active_{};
+    uint64_t generation_ = 0;  // Protected by lock_.
+    uint64_t setup_generation_ = 0;
+    std::atomic<bool> setup_pending_{false};
+    std::atomic<uint64_t> inactive_time_{};
+    std::atomic<bool> active_{};
     std::atomic<Status> status_;
     RWSpinlock lock_;
     std::string peer_nic_path_;

@@ -24,5 +24,5 @@ else()
 endif()
 target_link_libraries(
   ub_transport
-  PUBLIC Urma::urma
+  PUBLIC Urma::urma asio_shared
   PRIVATE JsonCpp::JsonCpp glog::glog pthread)

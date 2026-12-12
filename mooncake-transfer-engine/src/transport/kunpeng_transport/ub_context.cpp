@@ -18,6 +18,7 @@
 #include <utility>
 #include <cassert>
 #include <sys/epoll.h>
+#include <asio/post.hpp>
 #include "config.h"
 #include "transport/kunpeng_transport/ub_context.h"
 #include "transport/kunpeng_transport/ub_endpoint.h"
@@ -165,6 +166,7 @@ UbWorkerPool::UbWorkerPool(UbContext& context, int numa_socket_id)
       submitted_slice_count_(0),
       processed_slice_count_(0) {
     for (auto& i : slice_queue_count_) i.store(0, std::memory_order_relaxed);
+    pending_refresh_.resize(kTransferWorkerCount);
     collective_slice_queue_.resize(kTransferWorkerCount);
     for (int i = 0; i < kTransferWorkerCount; ++i) {
         worker_thread_.emplace_back([this, i] { transferWorker(i); });
@@ -174,10 +176,22 @@ UbWorkerPool::UbWorkerPool(UbContext& context, int numa_socket_id)
 
 UbWorkerPool::~UbWorkerPool() {
     if (workers_running_) {
-        cond_var_.notify_all();
         workers_running_.store(false);
+        cond_var_.notify_all();
         for (auto& entry : worker_thread_) entry.join();
     }
+    // RPCs may still hold an endpoint referencing this context.
+    peer_rpc_pool_.stop();
+    peer_rpc_pool_.join();
+    for (auto& worker : pending_refresh_)
+        for (auto& entry : worker)
+            for (auto* slice : entry.second.slices) slice->markFailed();
+    for (auto& worker : collective_slice_queue_)
+        for (auto& entry : worker)
+            for (auto* slice : entry.second) slice->markFailed();
+    for (auto& shard : slice_queue_)
+        for (auto& entry : shard)
+            for (auto* slice : entry.second) slice->markFailed();
 }
 
 int UbWorkerPool::submitPostSend(
@@ -368,20 +382,19 @@ void UbWorkerPool::performPostSend(int thread_id) {
             entry.second.clear();
             continue;
         }
-        if (!endpoint->connected() && endpoint->setupConnectionsByActive()) {
-            LOG(ERROR) << "Worker: Cannot make connection for endpoint: "
-                       << entry.first << ", mark it inactive";
-            for (auto& slice : entry.second) failed_slice_list.push_back(slice);
-            endpoint->set_active(false);
-            failed_nr_polls++;
-            if (context_.active() && failed_nr_polls > 32 &&
-                !success_nr_polls) {
-                LOG(WARNING)
-                    << "Failed to establish peer endpoints on local UB device "
-                    << context_.nicPath() << ", mark it inactive";
-                context_.set_active(false);
+        if (!endpoint->connected()) {
+            if (endpoint->tryBeginActiveSetup()) {
+                asio::post(peer_rpc_pool_, [endpoint] {
+                    int rc = ERR_ENDPOINT;
+                    try {
+                        rc = endpoint->setupConnectionsByActive();
+                    } catch (const std::exception& e) {
+                        LOG(ERROR)
+                            << "UB active handshake failed: " << e.what();
+                    }
+                    endpoint->finishActiveSetup(rc);
+                });
             }
-            entry.second.clear();
             continue;
         }
         // Set endpoint pointer for each slice before submitting
@@ -464,22 +477,43 @@ void UbWorkerPool::performPoll(int thread_id) {
 
 void UbWorkerPool::redispatch(std::vector<Transport::Slice*>& slice_list,
                               int thread_id) {
-    std::unordered_map<Transport::SegmentID,
-                       std::shared_ptr<Transport::SegmentDesc>>
-        segment_desc_map;
-    for (auto& slice : slice_list) {
-        auto target_id = slice->target_id;
-        if (!segment_desc_map.count(target_id)) {
-            segment_desc_map[target_id] =
-                context_.engine().meta()->getSegmentDescByID(target_id, true);
-        }
-    }
-    for (auto& slice : slice_list) {
+    auto& pending = pending_refresh_[thread_id];
+    for (auto* slice : slice_list) {
         if (slice->ub.retry_cnt >= slice->ub.max_retry_cnt) {
             slice->markFailed();
-            processed_slice_count_++;
-        } else {
-            auto& peer_segment_desc = segment_desc_map[slice->target_id];
+            ++processed_slice_count_;
+            continue;
+        }
+        const auto target = slice->target_id;
+        auto& refresh = pending[target];
+        if (!refresh.result.valid()) {
+            std::packaged_task<std::shared_ptr<Transport::SegmentDesc>()> task(
+                [meta = context_.engine().meta(), target] {
+                    return meta->getSegmentDescByID(target, true);
+                });
+            refresh.result = task.get_future();
+            asio::post(peer_rpc_pool_, std::move(task));
+        }
+        refresh.slices.push_back(slice);
+    }
+}
+
+void UbWorkerPool::finishRedispatch(int thread_id) {
+    auto& pending = pending_refresh_[thread_id];
+    for (auto it = pending.begin(); it != pending.end();) {
+        auto& refresh = it->second;
+        if (refresh.result.wait_for(std::chrono::seconds(0)) !=
+            std::future_status::ready) {
+            ++it;
+            continue;
+        }
+        std::shared_ptr<Transport::SegmentDesc> peer_segment_desc;
+        try {
+            peer_segment_desc = refresh.result.get();
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "UB metadata refresh failed: " << e.what();
+        }
+        for (auto* slice : refresh.slices) {
             int buffer_id, device_id;
             if (!peer_segment_desc ||
                 UbTransport::selectDevice(
@@ -498,6 +532,7 @@ void UbWorkerPool::redispatch(std::vector<Transport::Slice*>& slice_list,
             slice->peer_nic_path = peer_nic_path;
             collective_slice_queue_[thread_id][peer_nic_path].push_back(slice);
         }
+        it = pending.erase(it);
     }
 }
 
@@ -530,6 +565,7 @@ void UbWorkerPool::transferWorker(int thread_id) {
             }
             continue;
         }
+        finishRedispatch(thread_id);
         performPostSend(thread_id);
 #ifndef USE_FAKE_POST_SEND
         performPoll(thread_id);
