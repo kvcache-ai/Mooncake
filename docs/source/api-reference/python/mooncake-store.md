@@ -1761,8 +1761,8 @@ else:
 ---
 
 #### batch_probe_key()
-Probe multiple objects, optionally selecting and leasing the last complete
-candidate. The default `"none"` policy remains a lease-free existence check.
+Check which keys are readable. Use `"touch"` for prefix hits served from an
+engine-local cache, or `"LastHitOnly"` to protect a checkpoint for a read.
 
 ```python
 def batch_probe_key(
@@ -1772,19 +1772,28 @@ def batch_probe_key(
 
 **Parameters:**
 - `keys` (List[str]): List of object identifiers to check
-- `policy` (str): `"none"` or `"LastHitOnly"`.
+- `policy` (str): `"none"` (default), `"touch"`, or `"LastHitOnly"`. Names are
+  case-sensitive.
 - `candidate_size` (int): Number of consecutive keys forming each candidate.
-  Ignored for `"none"`. For a nonempty `"LastHitOnly"` request, it must be
-  positive and divide the number of keys exactly. Empty input returns `[]`.
+  Ignored for `"none"` and `"touch"`. For a nonempty `"LastHitOnly"` request,
+  it must be positive and divide the number of keys exactly. Empty input
+  returns `[]`.
 
 **Returns:**
-- Both policies return per-key existence results in the same length and order
+- All policies return per-key existence results in the same length and order
   as `keys`: 1=readable when checked, 0=missing or unreadable. Negative values
   indicate errors, not cache misses.
+- `"none"` leaves deadlines unchanged.
+- `"touch"` advances each readable object's eviction deadline to the Master's
+  current time, preserving any later lease. A hit on one member refreshes
+  its shared group lease. This grants no protection for a subsequent `get()`
+  and does not trigger SSD prefetch or promotion.
 - With `"LastHitOnly"`, the last group of `candidate_size` all-1 results is
   the selected, leased candidate. Earlier complete groups and incomplete
   groups retain their existence results. If no group is all-1, no complete
   candidate was selected.
+
+**Checkpoint selection with `"LastHitOnly"`**
 
 Candidates are ordered by the caller. A candidate is complete when every key
 has a readable replica. Earlier candidates may be missing or incomplete.
@@ -1815,6 +1824,13 @@ candidates = [key for key, exists in zip(keys, results) if exists == 1]
 print("Probed candidates (unprotected from eviction):", candidates)
 ```
 
+For prefixes already served from local memory, report the physical keys
+that were hits. Missing keys stay missing.
+
+```python
+results = store.batch_probe_key(local_hit_keys, policy="touch")
+```
+
 For checkpoint selection, first use `batch_is_exist()` to protect the required
 KV data and determine its usable boundary. Pass only valid checkpoint
 candidates within that boundary, in increasing resume-position order:
@@ -1832,11 +1848,14 @@ selected = next((i for i in reversed(range(len(keys) // 2))
 # Load only the selected checkpoint, with the KV prefix it needs.
 ```
 
-**Upgrade note:** the policy changes the `BatchProbeKey` Master RPC and the
-DummyClient-to-RealClient batch-probe RPC signatures. Upgrade the Master,
-client daemon, and clients together; mixed-version batch-probe calls are not
-supported. Default Python arguments preserve the old call syntax, not wire
-compatibility. `is_exist()`, `batch_is_exist()`, and `probe_key()` are unchanged.
+**Upgrade note:** `"touch"` uses the existing policy field. A Master that
+supports `"none"` and `"LastHitOnly"` but predates `"touch"` returns
+`INVALID_PARAMS` (`-600`) per key for a nonempty touch request. Clients can
+skip the refresh in that case. `KeyProber.probe()` maps all errors to `-1`,
+so use `batch_probe_key()` to check for this specific error.
+Upgrade DummyClient and RealClient together.
+Versions predating the policy argument have incompatible batch-probe RPC
+signatures and require a coordinated upgrade with the Master.
 
 ---
 
@@ -1871,7 +1890,8 @@ def probe(self, hashes, indices=None, policy="none", candidate_size=1) -> List[b
   the hashes the group probes. `None` probes every hash in every group.
 - `options`: as for `batch_is_exist()`.
 - `policy`, `candidate_size`: as for `batch_probe_key()`, applied to all keys
-  in result order.
+  in result order. For example, `prober.probe(hashes, indices, policy="touch")`
+  refreshes readable keys across all template groups without a read lease.
 
 **Returns:** one `bytes` object per group, one signed byte per key ordered by
 hash index, then template: 1=exists, 0=missing, -1=error. `is_exist()` has

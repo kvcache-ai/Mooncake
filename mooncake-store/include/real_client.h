@@ -441,11 +441,10 @@ class RealClient : public PyClient {
     int probeKey(const std::string &key);
 
     /**
-     * @brief Probe multiple objects, optionally leasing the last complete
-     * candidate.
+     * @brief Probe multiple objects. Touch refreshes eviction recency without
+     *        a lease. LastHitOnly leases the last all-true candidate.
      * @param keys Vector of keys to check
-     * @return Per-key existence results. LastHitOnly leases the last all-1
-     * candidate. Negative values indicate errors.
+     * @return Per-key existence results. Negative values indicate errors.
      */
     std::vector<int> batchProbeKey(const std::vector<std::string> &keys,
                                    const GrantLeasePolicy &policy = {});

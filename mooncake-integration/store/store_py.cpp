@@ -590,6 +590,8 @@ GrantLeasePolicy parse_lease_policy(const std::string &policy,
     GrantLeasePolicy lease_policy;
     if (policy == "none") {
         lease_policy.lease_mode = ProbeLeaseMode::None;
+    } else if (policy == "touch") {
+        lease_policy.lease_mode = ProbeLeaseMode::Touch;
     } else if (policy == "LastHitOnly") {
         lease_policy.lease_mode = ProbeLeaseMode::LastHitOnly;
     } else {
@@ -2964,6 +2966,7 @@ NB_MODULE(_store, m) {
             py::arg("hashes"), py::arg("indices") = py::none(),
             py::arg("policy") = "none", py::arg("candidate_size") = 1,
             "batch_probe_key over the same keys and results as is_exist(). "
+            "touch refreshes eviction recency without granting a lease. "
             "LastHitOnly candidates are runs of candidate_size keys across "
             "all groups, in result order.");
 
@@ -3284,9 +3287,11 @@ NB_MODULE(_store, m) {
             py::arg("keys"), py::arg("policy") = "none",
             py::arg("candidate_size") = 1,
             "Per-key existence results: 1 if readable, 0 if missing, and "
-            "negative values on error. none grants no leases. LastHitOnly "
-            "leases the last all-1 group of candidate_size results; failed "
-            "candidates may retain partial leases after a concurrent eviction.")
+            "negative values on error. none leaves deadlines unchanged. "
+            "touch refreshes eviction recency without granting a lease. "
+            "LastHitOnly leases the last all-1 group of candidate_size "
+            "results. Failed candidates may retain partial leases after "
+            "a concurrent eviction.")
         .def(
             "create_key_prober",
             [](MooncakeStorePyWrapper &self,

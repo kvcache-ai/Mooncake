@@ -626,8 +626,8 @@ class Client {
         const DeleteWeightRevisionRequest& request);
 
     /**
-     * @brief Probe multiple objects, optionally leasing the last complete
-     *        candidate. LastHitOnly leases the last all-true candidate.
+     * @brief Probe multiple objects. Touch refreshes eviction recency without
+     *        a lease. LastHitOnly leases the last all-true candidate.
      * @param keys Vector of keys to check
      * @return Per-key existence results in input order
      */
