@@ -416,6 +416,8 @@ class TransferEngine {
                         std::vector<TransferStatus>* status_list = nullptr,
                         uint64_t timeout_ms = 0);
 
+    Status waitBatchOnStream(BatchID batch_id, void* stream);
+
     // Drive one progress step on a batch and return its aggregated status.
     // Unlike getTransferStatus, this always allows internal failover/resubmit
     // regardless of enable_auto_failover_on_poll. The call is non-blocking and

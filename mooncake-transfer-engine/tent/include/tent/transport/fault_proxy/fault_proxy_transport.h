@@ -161,6 +161,16 @@ class FaultProxyTransport : public Transport {
         return real_->warmupMemory(addr, length);
     }
 
+    // -- Stream wait (pass-through) ------------------------------------------
+
+    bool supportsStreamWait() const override {
+        return real_->supportsStreamWait();
+    }
+
+    Status waitSubBatchOnStream(SubBatchRef batch, void* stream) override {
+        return real_->waitSubBatchOnStream(batch, stream);
+    }
+
     // -- Notifications (pass-through) ----------------------------------------
 
     bool supportNotification() const override {
