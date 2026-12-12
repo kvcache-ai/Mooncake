@@ -9084,6 +9084,230 @@ TEST_F(MasterServiceHATest,
     }
 }
 
+TEST_F(MasterServiceHATest, GracefulUnmountRetriesAfterFullWriter) {
+    const std::string cluster_id = "graceful_unmount_full_writer";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+
+    auto mounted = PrepareSimpleSegment(service, "graceful-full-writer");
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+
+    {
+        auto held_reservation = ReserveBatchSlotForTesting(service);
+        ASSERT_TRUE(held_reservation.has_value())
+            << toString(held_reservation.error());
+        auto graceful = service.GracefulUnmountSegment(
+            mounted.segment_id, mounted.client_id, /*grace_period_ms=*/30);
+        ASSERT_TRUE(graceful.has_value())
+            << (graceful ? "" : toString(graceful.error()));
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        tl::expected<SegmentStatus, ErrorCode> status =
+            tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        do {
+            status = service.QuerySegmentStatusById(mounted.segment_id);
+            if (status.has_value() &&
+                status.value() == SegmentStatus::GRACEFULLY_UNMOUNTING) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } while (std::chrono::steady_clock::now() < deadline);
+        ASSERT_TRUE(status.has_value());
+        ASSERT_EQ(SegmentStatus::GRACEFULLY_UNMOUNTING, status.value());
+
+        // Keep the sole reservation held long enough for the 30 ms timer's
+        // completion attempt to observe TASK_PENDING_LIMIT_EXCEEDED.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        auto still_unmounting =
+            service.QuerySegmentStatusById(mounted.segment_id);
+        ASSERT_TRUE(still_unmounting.has_value());
+        EXPECT_EQ(SegmentStatus::GRACEFULLY_UNMOUNTING,
+                  still_unmounting.value());
+    }
+
+    const auto retry_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    tl::expected<SegmentStatus, ErrorCode> final_status =
+        service.QuerySegmentStatusById(mounted.segment_id);
+    while (final_status.has_value() &&
+           std::chrono::steady_clock::now() < retry_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        final_status = service.QuerySegmentStatusById(mounted.segment_id);
+    }
+    EXPECT_FALSE(final_status.has_value());
+
+    ReadBatchEventually(storage, 2, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::SEGMENT_UNMOUNT, batch.entries.front().op_type);
+}
+
+TEST_F(MasterServiceHATest, GracefulUnmountWithoutWriterPressureControl) {
+    const std::string cluster_id = "graceful_unmount_control";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+
+    auto mounted = PrepareSimpleSegment(service, "graceful-control");
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+
+    auto graceful = service.GracefulUnmountSegment(
+        mounted.segment_id, mounted.client_id, /*grace_period_ms=*/30);
+    ASSERT_TRUE(graceful.has_value())
+        << (graceful ? "" : toString(graceful.error()));
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    auto status = service.QuerySegmentStatusById(mounted.segment_id);
+    while (status.has_value() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        status = service.QuerySegmentStatusById(mounted.segment_id);
+    }
+    EXPECT_FALSE(status.has_value());
+
+    ReadBatchEventually(storage, 2, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::SEGMENT_UNMOUNT, batch.entries.front().op_type);
+}
+
+TEST_F(MasterServiceHATest,
+       GracefulUnmountRetryDoesNotUnmountRemountedSegmentUnderBackpressure) {
+    const std::string cluster_id = "graceful_unmount_stale_backpressure";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+
+    const UUID client_id = generate_uuid();
+    const Segment seg = MakeSegment("graceful-remount-ha", kDefaultSegmentBase);
+    const Segment sentinel = MakeSegment(
+        "graceful-sentinel-ha", kDefaultSegmentBase + kDefaultSegmentSize);
+    ASSERT_TRUE(service.MountSegment(seg, client_id).has_value());
+    ASSERT_TRUE(service.MountSegment(sentinel, client_id).has_value());
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+    ReadBatchEventually(storage, 2, batch);
+
+    // Schedule graceful unmount, then explicitly unmount and remount the same
+    // segment ID so the pending deadline becomes stale.
+    ASSERT_TRUE(
+        service
+            .GracefulUnmountSegment(seg.id, client_id, /*grace_period_ms=*/60)
+            .has_value());
+    ASSERT_TRUE(service.UnmountSegment(seg.id, client_id).has_value());
+    ReadBatchEventually(storage, 3, batch);
+    ASSERT_TRUE(service.MountSegment(seg, client_id).has_value());
+    ReadBatchEventually(storage, 4, batch);
+
+    // Hold the sole writer slot across the stale deadline; the stale timer must
+    // exit cleanly without retrying against or unmounting the remounted
+    // segment.
+    {
+        auto held_reservation = ReserveBatchSlotForTesting(service);
+        ASSERT_TRUE(held_reservation.has_value())
+            << toString(held_reservation.error());
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    }
+
+    ASSERT_TRUE(service
+                    .GracefulUnmountSegment(sentinel.id, client_id,
+                                            /*grace_period_ms=*/30)
+                    .has_value());
+    const auto sentinel_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    auto sentinel_status = service.QuerySegmentStatusById(sentinel.id);
+    while (sentinel_status.has_value() &&
+           std::chrono::steady_clock::now() < sentinel_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        sentinel_status = service.QuerySegmentStatusById(sentinel.id);
+    }
+    EXPECT_FALSE(sentinel_status.has_value());
+
+    auto remounted_status = service.QuerySegmentStatusById(seg.id);
+    ASSERT_TRUE(remounted_status.has_value());
+    EXPECT_EQ(SegmentStatus::OK, remounted_status.value());
+}
+
+TEST_F(MasterServiceHATest,
+       GracefulUnmountRetryStopsOnStoppedWriterAndShutsDownCleanly) {
+    const std::string cluster_id = "graceful_unmount_stop_writer";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+
+    const auto start = std::chrono::steady_clock::now();
+    {
+        MasterService service(config);
+        ASSERT_EQ(ErrorCode::OK,
+                  MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
+                      backend));
+
+        auto mounted = PrepareSimpleSegment(service, "graceful-stop-writer");
+        OpLogBatchStorage storage(cluster_id, *backend);
+        OpLogBatchRecord batch;
+        ReadBatchEventually(storage, 1, batch);
+
+        {
+            auto held_reservation = ReserveBatchSlotForTesting(service);
+            ASSERT_TRUE(held_reservation.has_value())
+                << toString(held_reservation.error());
+            ASSERT_TRUE(service
+                            .GracefulUnmountSegment(mounted.segment_id,
+                                                    mounted.client_id,
+                                                    /*grace_period_ms=*/20)
+                            .has_value());
+            // Let the deadline fire and enter the retry loop under
+            // backpressure.
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            // Stopping the writer switches errors to
+            // UNAVAILABLE_IN_CURRENT_STATUS, which must not reschedule further
+            // retries.
+            MasterServiceTestPeer::OrderedOplogWriter(service)->Stop();
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        auto status = service.QuerySegmentStatusById(mounted.segment_id);
+        ASSERT_TRUE(status.has_value());
+        EXPECT_EQ(SegmentStatus::GRACEFULLY_UNMOUNTING, status.value());
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(elapsed, std::chrono::seconds(5));
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {
