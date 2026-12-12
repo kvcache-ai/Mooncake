@@ -15,4 +15,8 @@ class KvcsDriver;
 tl::expected<std::unique_ptr<KvcsDriver>, ErrorCode> CreateKvcsLowLevelDriver(
     uint32_t mountpoint_index);
 
+// Standard mode owns a control-plane client: it resolves replicas through the
+// provider so it can read disk pools that are not mounted on this node.
+tl::expected<std::unique_ptr<KvcsDriver>, ErrorCode> CreateKvcsStandardDriver();
+
 }  // namespace mooncake

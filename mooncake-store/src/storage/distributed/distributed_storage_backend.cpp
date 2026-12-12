@@ -678,8 +678,11 @@ DistributedStorageBackend::BatchWrite(
             iovs.reserve(request.slices.size());
             for (const auto& slice : request.slices)
                 iovs.push_back({slice.ptr, slice.size});
+            const auto& storage_key = UsesKvcs() && !desc.file_path.empty()
+                                          ? desc.file_path
+                                          : request.key;
             object_requests.push_back(
-                {request.key, iovs.data(), static_cast<int>(iovs.size())});
+                {storage_key, iovs.data(), static_cast<int>(iovs.size())});
             request_indices.push_back(index);
         }
 
@@ -797,20 +800,28 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
             auto capacity = CalculateSliceBytes(request.slices);
             if (request.slices.empty() || !capacity ||
                 desc.object_size > std::numeric_limits<size_t>::max() ||
-                desc.object_size == 0 || *capacity < desc.object_size) {
+                desc.object_size == 0 ||
+                (request.range_read
+                     ? request.value_offset > desc.object_size ||
+                           *capacity > desc.object_size - request.value_offset
+                     : *capacity < desc.object_size)) {
                 results[index] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
+            if (request.range_read && *capacity == 0) continue;
             void* buffer = request.slices.front().ptr;
             size_t staging_position = std::numeric_limits<size_t>::max();
-            if (request.slices.size() > 1) {
+            if (request.range_read || request.slices.size() > 1) {
                 staging_position = staging_buffers.size();
                 staging_buffers.emplace_back(
                     static_cast<size_t>(desc.object_size));
                 buffer = staging_buffers.back().data();
             }
+            const auto& storage_key = UsesKvcs() && !desc.file_path.empty()
+                                          ? desc.file_path
+                                          : request.key;
             object_requests.push_back(
-                {request.key, buffer, static_cast<size_t>(desc.object_size)});
+                {storage_key, buffer, static_cast<size_t>(desc.object_size)});
             staging_request_positions.push_back(staging_position);
             request_indices.push_back(index);
         }
@@ -838,11 +849,13 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
             const size_t staging_position = staging_request_positions[i];
             if (staging_position != std::numeric_limits<size_t>::max()) {
                 const auto& buffer = staging_buffers[staging_position];
-                size_t offset = 0;
+                const auto& request = requests[request_index];
+                size_t offset = request.range_read ? request.value_offset : 0;
                 for (const auto& slice : requests[request_index].slices) {
                     if (offset == buffer.size()) break;
                     const size_t length =
                         std::min(slice.size, buffer.size() - offset);
+                    if (length == 0) continue;
                     std::memcpy(slice.ptr, buffer.data() + offset, length);
                     offset += length;
                 }

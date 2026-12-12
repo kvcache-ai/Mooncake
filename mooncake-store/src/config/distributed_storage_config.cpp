@@ -164,6 +164,18 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
         Variables::MOONCAKE_DISTRIBUTED_FS_TYPE, config.fs_adapter_type);
     config.fs_adapter_type =
         Environ::ReadOr(Variables::MOONCAKE_DFS_FS_ADAPTER, legacy_fs_adapter);
+    // MOONCAKE_KVCS_MODE predates the adapter-name split and is still the
+    // switch internal deployments set; keep honouring it so an existing
+    // Standard deployment does not silently fall back to another backend.
+    const auto kvcs_mode =
+        Environ::ReadOr(Variables::MOONCAKE_KVCS_MODE, std::string{});
+    if (kvcs_mode == "standard") {
+        config.fs_adapter_type = "kvcs-standard";
+    } else if (kvcs_mode == "low-level") {
+        config.fs_adapter_type = "kvcs-lowlevel";
+    } else if (!kvcs_mode.empty()) {
+        config.fs_adapter_type = kvcs_mode;
+    }
     config.allocator_type = Environ::ReadOr(Variables::MOONCAKE_DFS_ALLOCATOR,
                                             config.allocator_type);
     config.object_storage_config_path = Environ::ReadOr(

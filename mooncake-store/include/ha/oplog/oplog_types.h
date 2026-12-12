@@ -91,6 +91,7 @@ struct OpLogEntry {
     std::string payload;
     uint32_t checksum{0};
     uint32_t prefix_hash{0};
+    std::string kvcs_delete_key{};
 };
 
 inline constexpr size_t kMaxOpLogObjectKeySize = 4096;

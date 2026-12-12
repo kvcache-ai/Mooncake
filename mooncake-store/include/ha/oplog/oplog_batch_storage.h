@@ -9,6 +9,11 @@
 
 namespace mooncake {
 
+struct KvcsDeleteBatch {
+    std::string intent_key;
+    std::vector<std::string> storage_keys;
+};
+
 class OpLogBatchStorage {
    public:
     OpLogBatchStorage(std::string cluster_id, HaKvBackend& backend);
@@ -31,6 +36,9 @@ class OpLogBatchStorage {
     // Caller must first publish a reader-visible compaction floor covering
     // this cutoff. Does not choose/validate the cutoff or retry backend errors.
     ErrorCode DeleteBatchesThrough(uint64_t batch_id);
+    ErrorCode ReadKvcsDeletes(size_t limit,
+                              std::vector<KvcsDeleteBatch>& deletes);
+    ErrorCode CompleteKvcsDelete(std::string_view intent_key);
 
    private:
     bool IsValidClusterId() const;

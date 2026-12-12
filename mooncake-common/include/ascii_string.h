@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace mooncake {
 
@@ -32,6 +33,25 @@ inline std::string AsciiToLower(std::string_view value) {
         normalized.push_back(AsciiToLower(ch));
     }
     return normalized;
+}
+
+inline std::vector<std::string_view> SplitAsciiList(std::string_view value,
+                                                    char delimiter,
+                                                    bool keep_empty = false) {
+    std::vector<std::string_view> entries;
+    while (true) {
+        const size_t pos = value.find(delimiter);
+        const std::string_view token =
+            TrimAsciiWhitespace(value.substr(0, pos));
+        if (keep_empty || !token.empty()) {
+            entries.push_back(token);
+        }
+        if (pos == std::string_view::npos) {
+            break;
+        }
+        value.remove_prefix(pos + 1);
+    }
+    return entries;
 }
 
 inline bool AsciiCaseInsensitiveEquals(std::string_view lhs,
