@@ -717,6 +717,30 @@ Status NVLinkTransport::getTransferStatus(SubBatchRef batch, int task_id,
     return Status::OK();
 }
 
+Status NVLinkTransport::waitSubBatchOnStream(SubBatchRef batch, void* stream) {
+    auto* nvlink_batch = dynamic_cast<NVLinkSubBatch*>(batch);
+    if (!nvlink_batch) {
+        return Status::InvalidArgument("Invalid NVLink sub-batch" LOC_MARK);
+    }
+    if (nvlink_batch->task_list.empty()) {
+        return Status::InvalidArgument(
+            "Cannot wait on empty NVLink sub-batch" LOC_MARK);
+    }
+    for (const auto& task : nvlink_batch->task_list) {
+        if (task.status_word == TransferStatusEnum::FAILED) {
+            return Status::InternalError("NVLink transfer failed" LOC_MARK);
+        }
+        if (task.status_word == TransferStatusEnum::PENDING &&
+            !task.completion_event) {
+            return Status::InternalError(
+                "NVLink pending task has no completion event" LOC_MARK);
+        }
+    }
+    return enqueueStreamWaitOnEvents(stream,
+                                     nvlink_batch->completion_events.data(),
+                                     nvlink_batch->completion_events.size());
+}
+
 Status NVLinkTransport::addMemoryBuffer(BufferDesc& desc,
                                         const MemoryOptions& options) {
     {

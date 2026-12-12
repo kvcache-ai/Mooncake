@@ -344,6 +344,10 @@ class TransferEngine {
 
     Status getBatchTransferStatus(BatchID batch_id, TransferStatus& status);
 
+    // Order `stream` (non-null device stream, e.g. cudaStream_t) behind all
+    // submitted tasks in `batch_id` and seal the batch. TENT only.
+    Status waitBatchOnStream(BatchID batch_id, void* stream);
+
     // Engine-owned counter-mode eventfd for batch completion. -1 on
     // non-Linux, when eventfd() failed, or when this engine is the TENT
     // runtime. The caller may dup the fd. Destroying the engine closes

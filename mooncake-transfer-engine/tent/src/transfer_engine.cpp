@@ -314,6 +314,10 @@ Status TransferEngine::waitTransfer(BatchID batch_id,
     return impl_->waitTransfer(batch_id, status_list, timeout_ms);
 }
 
+Status TransferEngine::waitBatchOnStream(BatchID batch_id, void* stream) {
+    return impl_->waitBatchOnStream(batch_id, stream);
+}
+
 Status TransferEngine::progressBatch(BatchID batch_id,
                                      TransferStatus& overall_status) {
     return impl_->progressBatch(batch_id, overall_status);

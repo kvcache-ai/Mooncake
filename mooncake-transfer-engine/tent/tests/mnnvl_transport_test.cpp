@@ -2682,6 +2682,195 @@ TEST(MnnvlTransportTest, FreeSubBatchPreservesCustomContextAcrossDevices) {
         });
 }
 
+TEST(MnnvlTransportTest,
+     WaitSubBatchOnStreamOrdersDelayedCopyAgainstOverwrite) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 1) {
+        GTEST_SKIP() << "Requires at least one CUDA device";
+    }
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    constexpr size_t kCopyBytes = 4 << 20;
+    void* src = nullptr;
+    void* dst = nullptr;
+    ASSERT_EQ(cudaMalloc(&src, kCopyBytes), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dst, kCopyBytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(src, 0x5A, kCopyBytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(dst, 0x00, kCopyBytes), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    CUDAStreamPool pool;
+    MnnvlTransport transport;
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(transport.allocateSubBatch(batch, 1).ok());
+    auto* mnnvl_batch = dynamic_cast<MnnvlSubBatch*>(batch);
+    ASSERT_NE(mnnvl_batch, nullptr);
+    ASSERT_TRUE(pool.acquire(mnnvl_batch->async_stream, 0).ok());
+    mnnvl_batch->stream_device_id = 0;
+    cudaStream_t copy_stream = mnnvl_batch->async_stream.get();
+
+    struct Barrier {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+        void unlock() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                release = true;
+            }
+            cv.notify_all();
+        }
+        ~Barrier() { unlock(); }
+    } barrier;
+    auto cb = [](void* ud) {
+        auto& b = *static_cast<Barrier*>(ud);
+        {
+            std::lock_guard<std::mutex> lk(b.mu);
+            b.entered = true;
+        }
+        b.cv.notify_all();
+        std::unique_lock<std::mutex> lk(b.mu);
+        b.cv.wait(lk, [&] { return b.release; });
+    };
+    ASSERT_EQ(cudaLaunchHostFunc(copy_stream, cb, &barrier), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(dst, src, kCopyBytes, cudaMemcpyDeviceToDevice,
+                              copy_stream),
+              cudaSuccess);
+
+    auto completion = std::make_unique<MnnvlCompletion>();
+    completion->pool = std::make_shared<MnnvlCompletionEventPool>(4);
+    completion->device = 0;
+    ASSERT_TRUE(completion->pool->acquire(0, *completion).ok());
+    ASSERT_EQ(cudaEventRecord(completion->event, copy_stream), cudaSuccess);
+    completion->recorded = true;
+    mnnvl_batch->completion_groups.push_back(std::move(completion));
+    MnnvlTask task{};
+    task.completion_group = 0;
+    task.status_word = TransferStatusEnum::PENDING;
+    mnnvl_batch->task_list.push_back(task);
+
+    cudaStream_t consumer_stream = nullptr;
+    ASSERT_EQ(
+        cudaStreamCreateWithFlags(&consumer_stream, cudaStreamNonBlocking),
+        cudaSuccess);
+
+    // Enqueue stream-side WAR guard and immediately overwrite src while
+    // copy_stream is still blocked on the host barrier.
+    ASSERT_TRUE(transport.waitSubBatchOnStream(batch, consumer_stream).ok());
+    ASSERT_EQ(cudaMemsetAsync(src, 0xCC, kCopyBytes, consumer_stream),
+              cudaSuccess);
+
+    {
+        std::unique_lock<std::mutex> lk(barrier.mu);
+        ASSERT_TRUE(barrier.cv.wait_for(lk, std::chrono::seconds(5),
+                                        [&] { return barrier.entered; }));
+        barrier.release = true;
+    }
+    barrier.cv.notify_all();
+
+    ASSERT_EQ(cudaStreamSynchronize(consumer_stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(copy_stream), cudaSuccess);
+
+    std::vector<uint8_t> dst_host(kCopyBytes);
+    std::vector<uint8_t> src_host(kCopyBytes);
+    ASSERT_EQ(
+        cudaMemcpy(dst_host.data(), dst, kCopyBytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(src_host.data(), src, kCopyBytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_EQ(dst_host.front(), 0x5A);
+    EXPECT_EQ(dst_host.back(), 0x5A);
+    EXPECT_EQ(src_host.front(), 0xCC);
+    EXPECT_EQ(src_host.back(), 0xCC);
+
+    ASSERT_EQ(cudaStreamDestroy(consumer_stream), cudaSuccess);
+    ASSERT_TRUE(transport.freeSubBatch(batch).ok());
+    EXPECT_EQ(cudaFree(src), cudaSuccess);
+    EXPECT_EQ(cudaFree(dst), cudaSuccess);
+}
+
+TEST(MnnvlTransportTest, WaitSubBatchOnStreamGuardsAndPreservesContext) {
+    if (!hasTwoCudaDevices()) GTEST_SKIP() << "Requires two CUDA devices";
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    CUDAStreamPool pool;
+    MnnvlTransport transport;
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(transport.allocateSubBatch(batch, 1).ok());
+    auto* mnnvl_batch = dynamic_cast<MnnvlSubBatch*>(batch);
+    ASSERT_NE(mnnvl_batch, nullptr);
+    ASSERT_TRUE(pool.acquire(mnnvl_batch->async_stream, 0).ok());
+    mnnvl_batch->stream_device_id = 0;
+
+    auto completion = std::make_unique<MnnvlCompletion>();
+    completion->pool = std::make_shared<MnnvlCompletionEventPool>(0);
+    completion->device = 0;
+    ASSERT_TRUE(completion->pool->acquire(0, *completion).ok());
+    ASSERT_EQ(
+        cudaEventRecord(completion->event, mnnvl_batch->async_stream.get()),
+        cudaSuccess);
+    completion->recorded = true;
+    mnnvl_batch->completion_groups.push_back(std::move(completion));
+    MnnvlTask task{};
+    task.completion_group = 0;
+    mnnvl_batch->task_list.push_back(task);
+
+    EXPECT_TRUE(
+        transport.waitSubBatchOnStream(batch, nullptr).IsInvalidArgument());
+    EXPECT_TRUE(transport.waitSubBatchOnStream(batch, cudaStreamLegacy)
+                    .IsInvalidArgument());
+
+    cudaStream_t cap_stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeRelaxed),
+              cudaSuccess);
+    EXPECT_TRUE(
+        transport.waitSubBatchOnStream(batch, cap_stream).IsNotImplemented());
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(cap_stream, &graph), cudaSuccess);
+    if (graph) cudaGraphDestroy(graph);
+    ASSERT_EQ(cudaStreamDestroy(cap_stream), cudaSuccess);
+
+    mnnvl_batch->completion_groups[0]->result = cudaErrorIllegalAddress;
+    cudaStream_t dev1_stream = nullptr;
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&dev1_stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    EXPECT_FALSE(transport.waitSubBatchOnStream(batch, dev1_stream).ok());
+    mnnvl_batch->completion_groups[0]->result = cudaErrorNotReady;
+
+    // Cross-device stream wait preserves the caller custom CUDA context on
+    // dev 1.
+    CUdevice dev1;
+    CUcontext custom_ctx = nullptr;
+    ASSERT_EQ(cuDeviceGet(&dev1, 1), CUDA_SUCCESS);
+#if CUDA_VERSION >= 13000
+    ASSERT_EQ(cuCtxCreate(&custom_ctx, nullptr, 0, dev1), CUDA_SUCCESS);
+#else
+    ASSERT_EQ(cuCtxCreate(&custom_ctx, 0, dev1), CUDA_SUCCESS);
+#endif
+    CUcontext before = nullptr;
+    ASSERT_EQ(cuCtxGetCurrent(&before), CUDA_SUCCESS);
+    ASSERT_EQ(before, custom_ctx);
+
+    const auto wait_status = transport.waitSubBatchOnStream(batch, dev1_stream);
+    CUcontext after = nullptr;
+    const auto ctx_query = cuCtxGetCurrent(&after);
+
+    ASSERT_EQ(cuCtxDestroy(custom_ctx), CUDA_SUCCESS);
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(dev1_stream), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    ASSERT_TRUE(transport.freeSubBatch(batch).ok());
+
+    ASSERT_TRUE(wait_status.ok()) << wait_status.ToString();
+    ASSERT_EQ(ctx_query, CUDA_SUCCESS);
+    EXPECT_EQ(after, before);
+}
+
 TEST(MnnvlTransportTest, QuiescePreservesPrimaryContextAcrossDevices) {
     if (!hasTwoCudaDevices()) GTEST_SKIP() << "Requires two CUDA devices";
     expectCrossDeviceDrainKeepsCallerContext(

@@ -538,6 +538,117 @@ TEST(NVLinkVmmMemoryTest, FailedFixedMappingCanBeRetriedOnSameObject) {
     EXPECT_EQ(retry->address(), cuda_memory_test::kAddress);
 }
 
+TEST(NVLinkTransportTest, WaitSubBatchOnStreamOrdersCopyAndHandlesSyncCopy) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 1) {
+        GTEST_SKIP() << "Requires at least one CUDA device";
+    }
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    NVLinkTransport transport;
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(transport.allocateSubBatch(batch, 2).ok());
+    auto* nv_batch = dynamic_cast<NVLinkSubBatch*>(batch);
+    ASSERT_NE(nv_batch, nullptr);
+
+    cudaStream_t consumer_stream = nullptr;
+    ASSERT_EQ(
+        cudaStreamCreateWithFlags(&consumer_stream, cudaStreamNonBlocking),
+        cudaSuccess);
+
+    // 1. Small synchronous copy path: COMPLETED with no recorded event.
+    NVLinkTask sync_task{};
+    sync_task.status_word = TransferStatusEnum::COMPLETED;
+    sync_task.completion_event = nullptr;
+    nv_batch->task_list.push_back(sync_task);
+    EXPECT_TRUE(transport.waitSubBatchOnStream(batch, consumer_stream).ok());
+    EXPECT_TRUE(
+        transport.waitSubBatchOnStream(batch, nullptr).IsInvalidArgument());
+
+    // 2. Failed or eventless pending task must fail closed.
+    nv_batch->task_list[0].status_word = TransferStatusEnum::FAILED;
+    EXPECT_FALSE(transport.waitSubBatchOnStream(batch, consumer_stream).ok());
+    nv_batch->task_list[0].status_word = TransferStatusEnum::PENDING;
+    EXPECT_FALSE(transport.waitSubBatchOnStream(batch, consumer_stream).ok());
+
+    // 3. Async delayed copy + event -> WAR overwrite on consumer_stream.
+    constexpr size_t kCopyBytes = 2 << 20;
+    void* src = nullptr;
+    void* dst = nullptr;
+    ASSERT_EQ(cudaMalloc(&src, kCopyBytes), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dst, kCopyBytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(src, 0x3C, kCopyBytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(dst, 0x00, kCopyBytes), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    CUDAStreamPool pool;
+    ASSERT_TRUE(pool.acquire(nv_batch->async_stream, 0).ok());
+    nv_batch->stream_device_id = 0;
+    cudaStream_t copy_stream = nv_batch->async_stream.get();
+
+    struct Barrier {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+        void unlock() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                release = true;
+            }
+            cv.notify_all();
+        }
+        ~Barrier() { unlock(); }
+    } barrier;
+    auto cb = [](void* ud) {
+        auto& b = *static_cast<Barrier*>(ud);
+        {
+            std::lock_guard<std::mutex> lk(b.mu);
+            b.entered = true;
+        }
+        b.cv.notify_all();
+        std::unique_lock<std::mutex> lk(b.mu);
+        b.cv.wait(lk, [&] { return b.release; });
+    };
+    ASSERT_EQ(cudaLaunchHostFunc(copy_stream, cb, &barrier), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(dst, src, kCopyBytes, cudaMemcpyDeviceToDevice,
+                              copy_stream),
+              cudaSuccess);
+    cudaEvent_t ev = nullptr;
+    ASSERT_EQ(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming),
+              cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(ev, copy_stream), cudaSuccess);
+    nv_batch->completion_events.push_back(ev);
+    nv_batch->task_list[0].completion_event = ev;
+
+    ASSERT_TRUE(transport.waitSubBatchOnStream(batch, consumer_stream).ok());
+    ASSERT_EQ(cudaMemsetAsync(src, 0xAA, kCopyBytes, consumer_stream),
+              cudaSuccess);
+
+    {
+        std::unique_lock<std::mutex> lk(barrier.mu);
+        ASSERT_TRUE(barrier.cv.wait_for(lk, std::chrono::seconds(5),
+                                        [&] { return barrier.entered; }));
+        barrier.release = true;
+    }
+    barrier.cv.notify_all();
+
+    ASSERT_EQ(cudaStreamSynchronize(consumer_stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(copy_stream), cudaSuccess);
+
+    std::vector<uint8_t> dst_host(kCopyBytes);
+    ASSERT_EQ(
+        cudaMemcpy(dst_host.data(), dst, kCopyBytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_EQ(dst_host.front(), 0x3C);
+    EXPECT_EQ(dst_host.back(), 0x3C);
+
+    ASSERT_EQ(cudaStreamDestroy(consumer_stream), cudaSuccess);
+    ASSERT_TRUE(transport.freeSubBatch(batch).ok());
+    EXPECT_EQ(cudaFree(src), cudaSuccess);
+    EXPECT_EQ(cudaFree(dst), cudaSuccess);
+}
+
 TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {

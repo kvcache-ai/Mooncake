@@ -80,6 +80,7 @@ struct Batch {
     size_t max_size;
     size_t runtime_refs{0};
     bool free_requested{false};
+    bool stream_wait_attached{false};
     uint64_t queue_token{0};
     // Consecutive lazyFreeBatch passes that failed to reclaim this batch
     // (poll error or queue retire error). Reset when a pass observes the
@@ -3547,6 +3548,10 @@ Status TransferEngineImpl::submitTransfer(
         // respect to polling, cancellation and other submits on this batch.
         // Queue mode uses the global progress lock; direct mode uses its shard.
         std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
+        if (batch_ref.get()->stream_wait_attached) {
+            return Status::InvalidArgument(
+                "Cannot submit to a batch after waitBatchOnStream" LOC_MARK);
+        }
         const size_t start_task_id = batch_ref.get()->task_list.size();
         PreparedSubmit prepared;
         CHECK_STATUS(prepareSubmit(batch_ref.get(), request_list, prepared,
@@ -3745,6 +3750,11 @@ Status TransferEngineImpl::cancelTransfer(BatchID batch_id, size_t task_id) {
 Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {
     auto& task = batch->task_list[task_id];
     auto prev_type = task.type;
+    if (batch->stream_wait_attached) {
+        task.suppress_failover = true;
+        return Status::InvalidEntry(
+            "Stream wait attached prohibits transport failover" LOC_MARK);
+    }
     if (mnnvl_config_.require_fabric && prev_type == MNNVL) {
         task.suppress_failover = true;
         TentMetrics::instance().recordMnnvlEvent(
@@ -4433,6 +4443,75 @@ Status TransferEngineImpl::submitAndWaitTransfer(
     CHECK_STATUS(submitTransfer(batch_id, request_list));
     CHECK_STATUS(waitTransfer(batch_id));
     return batch_guard.reset();
+}
+
+Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
+    if (!stream) {
+        return Status::InvalidArgument(
+            "waitBatchOnStream requires a non-default stream" LOC_MARK);
+    }
+    Batch* batch = nullptr;
+    CHECK_STATUS(retainBatch(batch_id, batch));
+    BatchRef batch_ref(*this, batch);
+    {
+        std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
+        auto* b = batch_ref.get();
+        if (b->stream_wait_attached) {
+            return Status::InvalidArgument(
+                "Batch already has a stream wait attached" LOC_MARK);
+        }
+        if (b->task_list.empty()) {
+            return Status::InvalidArgument(
+                "Cannot wait on an empty batch" LOC_MARK);
+        }
+        if (runtime_queue_config_.enabled || b->queue_token != 0) {
+            return Status::InvalidArgument(
+                "waitBatchOnStream is not supported with runtime queue "
+                "enabled" LOC_MARK);
+        }
+        for (const auto& task : b->task_list) {
+            if (task.staging) {
+                return Status::NotImplemented(
+                    "waitBatchOnStream does not support staging "
+                    "transfers" LOC_MARK);
+            }
+            if (task.cancel_requested ||
+                task.status == TransferStatusEnum::CANCELED) {
+                return Status::InvalidArgument(
+                    "Cannot wait on a canceled batch" LOC_MARK);
+            }
+            if (task.status == TransferStatusEnum::FAILED ||
+                task.status == TransferStatusEnum::TIMEOUT) {
+                return Status::InternalError(
+                    "Cannot wait on a failed or timed-out batch" LOC_MARK);
+            }
+        }
+
+        std::vector<std::pair<Transport*, Transport::SubBatchRef>> active;
+        for (int i = 0; i < kSupportedTransportTypes; ++i) {
+            if (!b->sub_batch[i] || b->sub_batch[i]->size() == 0) continue;
+            auto* transport = transport_list_[i].get();
+            if (!transport || !transport->supportsStreamWait()) {
+                return Status::NotImplemented(
+                    "Transport does not support waitBatchOnStream" LOC_MARK);
+            }
+            active.emplace_back(transport, b->sub_batch[i]);
+        }
+        if (active.empty()) {
+            return Status::InvalidArgument(
+                "Batch has no active transport sub-batches" LOC_MARK);
+        }
+
+        for (auto& [transport, sub_batch] : active) {
+            CHECK_STATUS(transport->waitSubBatchOnStream(sub_batch, stream));
+        }
+
+        b->stream_wait_attached = true;
+        for (auto& task : b->task_list) {
+            task.suppress_failover = true;
+        }
+    }
+    return batch_ref.release();
 }
 
 Status TransferEngineImpl::waitTransfer(
