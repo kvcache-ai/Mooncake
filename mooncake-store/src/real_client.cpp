@@ -5558,8 +5558,6 @@ RealClient::get_into_ranges_internal(
             .first->second;
     };
 
-    auto runtime_accelerator =
-        device::GetAcceleratorRegistry().RuntimeAccelerators();
     struct ScatterLease {
         std::chrono::steady_clock::time_point expires_at;
         std::unordered_map<ReplicaID, AllocatedBuffer::Descriptor> sources;
@@ -5617,8 +5615,7 @@ RealClient::get_into_ranges_internal(
 
             const auto &metadata = metadata_result.value();
             if (metadata.replica.is_memory_replica()) {
-                if (client_->CanUseLocalMemcpy(metadata.replica) &&
-                    runtime_accelerator.FindDeviceForPointer(buffers[i])) {
+                if (client_->CanUseLocalMemcpy(metadata.replica)) {
                     if (!allow_query_refresh) {
                         for (size_t k = 0; k < range_results.size(); ++k) {
                             if (dst_offsets[k] > capacities[i] ||
@@ -5631,6 +5628,10 @@ RealClient::get_into_ranges_internal(
                             if (metadata.query_result.IsLeaseExpired()) {
                                 range_results[k] =
                                     tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                                continue;
+                            }
+                            if (sizes[k] == 0) {
+                                range_results[k] = 0;
                                 continue;
                             }
                             // Even a full-object snapshot read must bypass
@@ -5652,15 +5653,21 @@ RealClient::get_into_ranges_internal(
                         continue;
                     }
                     // Planning cache entries may be close to expiry. Renew and
-                    // reselect the replica before copying into device memory.
-                    auto refresh_result = resolve_ranged_read_metadata(keys[j]);
-                    if (!refresh_result) {
-                        std::fill(range_results.begin(), range_results.end(),
-                                  tl::unexpected(refresh_result.error()));
-                        continue;
-                    }
+                    // reselect the replica before copying via local memcpy.
                     std::optional<RangedReadMetadata> refreshed_metadata;
-                    refreshed_metadata.emplace(std::move(*refresh_result));
+                    if (query_result_cache != nullptr) {
+                        auto refresh_result =
+                            resolve_ranged_read_metadata(keys[j]);
+                        if (!refresh_result) {
+                            std::fill(range_results.begin(),
+                                      range_results.end(),
+                                      tl::unexpected(refresh_result.error()));
+                            continue;
+                        }
+                        refreshed_metadata.emplace(std::move(*refresh_result));
+                    } else {
+                        refreshed_metadata.emplace(metadata);
+                    }
                     auto lease_refresh_at =
                         [](const RangedReadMetadata &value) {
                             const auto now = std::chrono::steady_clock::now();
@@ -5689,6 +5696,16 @@ RealClient::get_into_ranges_internal(
                             refreshed_metadata.emplace(
                                 std::move(*next_refresh_result));
                             refresh_at = lease_refresh_at(*refreshed_metadata);
+                        }
+                        if (is_object_range_overflow(
+                                src_offsets[k], sizes[k],
+                                static_cast<size_t>(
+                                    refreshed_metadata->total_size))) {
+                            continue;
+                        }
+                        if (sizes[k] == 0) {
+                            range_results[k] = 0;
+                            continue;
                         }
                         range_results[k] = execute_ranged_read(
                             keys[j], buffers[i], dst_offset, src_offsets[k],
@@ -5757,6 +5774,55 @@ RealClient::get_into_ranges_internal(
                         !selected.is_memory_replica()) {
                         range_results[k] =
                             tl::unexpected(ErrorCode::INVALID_REPLICA);
+                        continue;
+                    }
+                    if (client_->CanUseLocalMemcpy(selected)) {
+                        if (is_object_range_overflow(
+                                src_offsets[k], sizes[k],
+                                static_cast<size_t>(metadata.total_size))) {
+                            continue;
+                        }
+                        if (metadata.query_result.IsLeaseExpired()) {
+                            if (!allow_query_refresh) {
+                                range_results[k] =
+                                    tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                                continue;
+                            }
+                            auto refresh_result =
+                                resolve_ranged_read_metadata(keys[j]);
+                            if (!refresh_result) {
+                                range_results[k] =
+                                    tl::unexpected(refresh_result.error());
+                                continue;
+                            }
+                            if (is_object_range_overflow(
+                                    src_offsets[k], sizes[k],
+                                    static_cast<size_t>(
+                                        refresh_result->total_size))) {
+                                continue;
+                            }
+                            if (sizes[k] == 0) {
+                                range_results[k] = 0;
+                                continue;
+                            }
+                            range_results[k] = execute_ranged_read(
+                                keys[j], buffers[i], dst_offsets[k],
+                                src_offsets[k], sizes[k], *refresh_result,
+                                false, false);
+                            continue;
+                        }
+                        if (sizes[k] == 0) {
+                            range_results[k] = 0;
+                            continue;
+                        }
+                        std::vector<Slice> slices{destination};
+                        auto query_result = FilterQueryResult(
+                            metadata.query_result, selected, false);
+                        auto read = client_->Get(keys[j], query_result, slices,
+                                                 src_offsets[k]);
+                        range_results[k] =
+                            read ? tl::expected<int64_t, ErrorCode>(sizes[k])
+                                 : tl::unexpected(read.error());
                         continue;
                     }
                     const auto &selected_handle =
