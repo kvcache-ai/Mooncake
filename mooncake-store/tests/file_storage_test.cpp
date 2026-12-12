@@ -4561,6 +4561,8 @@ TEST_F(FileStorageTest, BatchGetSingleflight_LastReleaseFreesSharedStaging) {
     config.storage_filepath = data_path;
     config.local_buffer_size = kBufferSize;
     config.total_keys_limit = 1000;
+    // Keep the lease live through the whole-pool probe.
+    config.client_buffer_gc_ttl_ms = 60 * 60 * 1000;
     config.use_uring = false;
     FileStorage storage(config, nullptr, "localhost:9003");
     ASSERT_TRUE(FileStorageBatchOffload(storage, keys, sizes, batch_data));
@@ -4573,6 +4575,7 @@ TEST_F(FileStorageTest, BatchGetSingleflight_LastReleaseFreesSharedStaging) {
     ASSERT_EQ(first->pointers.size(), 1u);
     auto staging = ClientBufferBatch(storage, first->batch_id);
     ASSERT_NE(staging, nullptr);
+    auto staging_weak = std::weak_ptr(staging);
 
     // Register a second lease on the same staging buffer, then let the
     // registered batch IDs own the buffer for the rest of the test.
@@ -4590,12 +4593,14 @@ TEST_F(FileStorageTest, BatchGetSingleflight_LastReleaseFreesSharedStaging) {
     auto probe = FileStorageAllocateBatch(storage, probe_keys, probe_sizes);
     ASSERT_FALSE(probe);
     EXPECT_EQ(probe.error(), ErrorCode::BUFFER_OVERFLOW);
+    ASSERT_FALSE(staging_weak.expired());
     const auto* data = reinterpret_cast<const char*>(last.pointers.front());
     EXPECT_EQ(std::string(data, size), batch_data.at(key));
 
     ASSERT_TRUE(storage.ReleaseBuffer(last.batch_id));
     EXPECT_FALSE(storage.ReleaseBuffer(last.batch_id));
     EXPECT_EQ(ClientBufferBatchCount(storage), 0u);
+    EXPECT_TRUE(staging_weak.expired());
     EXPECT_TRUE(FileStorageAllocateBatch(storage, probe_keys, probe_sizes))
         << "The last release should return staging memory to the pool";
 }
@@ -4654,6 +4659,8 @@ TEST_F(FileStorageTest,
     config.storage_filepath = data_path;
     config.local_buffer_size = kBufferSize;
     config.total_keys_limit = 1000;
+    // Keep the lease live through the whole-pool probe.
+    config.client_buffer_gc_ttl_ms = 60 * 60 * 1000;
     config.use_uring = false;
     FileStorage storage(config, nullptr, "localhost:9003");
     ASSERT_TRUE(FileStorageBatchOffload(storage, keys, sizes, batch_data));
@@ -4664,6 +4671,7 @@ TEST_F(FileStorageTest,
     ASSERT_TRUE(first);
     auto staging = ClientBufferBatch(storage, first->batch_id);
     ASSERT_NE(staging, nullptr);
+    auto staging_weak = std::weak_ptr(staging);
     auto second = FileStorageShareStagingBuffer(storage, staging);
     staging.reset();
     ASSERT_NE(first->batch_id, second.batch_id);
@@ -4684,6 +4692,7 @@ TEST_F(FileStorageTest,
     EXPECT_TRUE(FileStorageAllocateBatch(storage, probe_keys, probe_sizes))
         << "Expired leases should return staging memory to the pool";
     EXPECT_EQ(ClientBufferBatchCount(storage), 0u);
+    EXPECT_TRUE(staging_weak.expired());
 }
 
 class FileStorageReclaimTest
