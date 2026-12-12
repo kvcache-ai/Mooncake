@@ -383,6 +383,21 @@ class DummyClient : public PyClient {
     void ping_thread_main();
     std::atomic<bool> connected_{false};
 
+    // Cached resolved hostname of the backing RealClient (refreshed on connect
+    // and reconnect, retried on healthy heartbeats after transient failures,
+    // and cleared on disconnect/teardown).
+    enum class HostnameRefreshState {
+        kPending,
+        kSynced,
+        kUnsupported,
+    };
+    void refresh_real_hostname();
+    void clear_real_hostname();
+    mutable std::shared_mutex real_hostname_mutex_;
+    std::string real_hostname_;
+    std::atomic<HostnameRefreshState> real_hostname_state_{
+        HostnameRefreshState::kPending};
+
 #if defined(USE_ASCEND_DIRECT)
     mutable std::mutex external_fabric_registration_mutex_;
     mutable std::mutex registered_device_buffers_mutex_;

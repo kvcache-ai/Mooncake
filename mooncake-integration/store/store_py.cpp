@@ -3862,6 +3862,9 @@ NB_MODULE(_store, m) {
             py::arg("config") = ReplicateConfig{})
         .def("get_hostname",
              [](MooncakeStorePyWrapper &self) {
+                 if (!self.store_) {
+                     return std::string{};
+                 }
                  return self.store_->get_hostname();
              })
         .def(

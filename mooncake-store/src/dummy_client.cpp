@@ -174,6 +174,9 @@ constexpr bool can_invoke_when_disconnected() {
                               decltype(&RealClient::service_ready_internal)>> ||
            std::is_same_v<Method,
                           std::remove_reference_t<
+                              decltype(&RealClient::get_hostname_internal)>> ||
+           std::is_same_v<Method,
+                          std::remove_reference_t<
                               decltype(&RealClient::is_shm_mapped_internal)>> ||
            std::is_same_v<Method,
                           std::remove_reference_t<
@@ -504,6 +507,7 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
 int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
                              const std::string& server_address,
                              const std::string& ipc_socket_path) {
+    clear_real_hostname();
     const char* use_fabric_mem_env = getEnvWithFallback(
         "MC_ASCEND_ENABLE_USE_FABRIC_MEM", "ASCEND_ENABLE_USE_FABRIC_MEM");
     if (use_fabric_mem_env) {
@@ -521,6 +525,18 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
         LOG(ERROR) << "Failed to connect to real client";
         return -1;
     }
+    bool setup_completed = false;
+    struct SetupAbortGuard {
+        DummyClient* self;
+        bool* completed;
+        ~SetupAbortGuard() {
+            if (!*completed) {
+                self->connected_.store(false);
+                self->last_ping_healthy_.store(false);
+                self->clear_real_hostname();
+            }
+        }
+    } setup_abort_guard{this, &setup_completed};
 
 #ifdef USE_ASCEND_DIRECT
     // just set to true when USE_ASCEND_DIRECT
@@ -603,8 +619,11 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
         last_ping_healthy_.store(true);
     }
 
+    refresh_real_hostname();
+
     ping_running_ = true;
     ping_thread_ = std::thread([this]() mutable { this->ping_thread_main(); });
+    setup_completed = true;
     return 0;
 }
 
@@ -638,6 +657,7 @@ int DummyClient::tearDownAll() {
 
     connected_.store(false);
     last_ping_healthy_.store(false);
+    clear_real_hostname();
     std::lock_guard<std::mutex> lock(registered_external_buffers_mutex_);
     registered_external_buffers_.clear();
 #if defined(USE_ASCEND_DIRECT)
@@ -1755,9 +1775,74 @@ std::vector<tl::expected<QueryResult, ErrorCode>> DummyClient::batch_query(
     return results;
 }
 
+void DummyClient::refresh_real_hostname() {
+    auto set_state = [this](std::string hostname, HostnameRefreshState state) {
+        std::unique_lock<std::shared_mutex> lock(real_hostname_mutex_);
+        real_hostname_ = std::move(hostname);
+        real_hostname_state_.store(state, std::memory_order_release);
+    };
+
+    RpcDrainGuard::ScopedCall inflight(rpc_drain_);
+    if (!inflight.ok()) {
+        set_state("", HostnameRefreshState::kPending);
+        return;
+    }
+    auto pool = client_accessor_.GetClientPool();
+    using HostnameRpcResult =
+        std::pair<tl::expected<std::string, ErrorCode>, bool>;
+    auto call_res = async_simple::coro::syncAwait(
+        [&]() -> async_simple::coro::Lazy<HostnameRpcResult> {
+            auto ret = co_await pool->send_request(
+                [&](coro_io::client_reuse_hint,
+                    coro_rpc::coro_rpc_client& client) {
+                    return client
+                        .send_request<&RealClient::get_hostname_internal>();
+                });
+            if (!ret.has_value()) {
+                LOG(WARNING) << "Dummy Client not available while refreshing "
+                                "real hostname";
+                co_return HostnameRpcResult{
+                    tl::make_unexpected(ErrorCode::RPC_FAIL), false};
+            }
+            auto result = co_await std::move(ret.value());
+            if (!result) {
+                const bool not_registered =
+                    result.error().code ==
+                    coro_rpc::errc::function_not_registered;
+                if (not_registered) {
+                    VLOG(1) << "Backing RealClient does not expose "
+                               "get_hostname_internal; falling back to empty "
+                               "hostname";
+                } else {
+                    LOG(WARNING) << "get_hostname_internal RPC failed: "
+                                 << result.error().msg;
+                }
+                co_return HostnameRpcResult{
+                    tl::make_unexpected(ErrorCode::RPC_FAIL), not_registered};
+            }
+            co_return HostnameRpcResult{result->result(), false};
+        }());
+
+    if (call_res.first.has_value() && !call_res.first->empty()) {
+        set_state(std::move(call_res.first.value()),
+                  HostnameRefreshState::kSynced);
+    } else if (call_res.second) {
+        set_state("", HostnameRefreshState::kUnsupported);
+    } else {
+        set_state("", HostnameRefreshState::kPending);
+    }
+}
+
+void DummyClient::clear_real_hostname() {
+    std::unique_lock<std::shared_mutex> lock(real_hostname_mutex_);
+    real_hostname_.clear();
+    real_hostname_state_.store(HostnameRefreshState::kPending,
+                               std::memory_order_release);
+}
+
 std::string DummyClient::get_hostname() const {
-    // Dummy client does not have a hostname
-    return "";
+    std::shared_lock<std::shared_mutex> lock(real_hostname_mutex_);
+    return real_hostname_;
 }
 
 std::vector<int> DummyClient::batch_put_from(
@@ -2196,6 +2281,10 @@ void DummyClient::ping_thread_main() {
             ping_result.value().client_status == ClientStatus::OK) {
             ping_fail_count = 0;
             last_ping_healthy_.store(true);
+            if (real_hostname_state_.load(std::memory_order_acquire) ==
+                HostnameRefreshState::kPending) {
+                refresh_real_hostname();
+            }
             std::this_thread::sleep_for(
                 std::chrono::milliseconds(success_ping_interval_ms));
             continue;
@@ -2209,6 +2298,7 @@ void DummyClient::ping_thread_main() {
 
         if (ping_fail_count >= max_ping_fail_count) {
             connected_.store(false);
+            clear_real_hostname();
             LOG(ERROR) << "RealClient lost, entering reconnection loop...";
 
             // Reconnection Loop
@@ -2266,6 +2356,7 @@ void DummyClient::ping_thread_main() {
                     if (check_rpc.has_value() &&
                         check_rpc.value().client_status == ClientStatus::OK) {
                         LOG(INFO) << "RPC connection restored";
+                        refresh_real_hostname();
                         ping_fail_count = 0;
                         connected_.store(true);
                         break;  // Exit reconnection loop

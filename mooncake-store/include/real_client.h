@@ -704,6 +704,8 @@ class RealClient : public PyClient {
     // Internal versions that return tl::expected
     tl::expected<void, ErrorCode> service_ready_internal() { return {}; }
 
+    tl::expected<std::string, ErrorCode> get_hostname_internal();
+
     tl::expected<void, ErrorCode> setup_internal(
         const std::string &local_hostname, const std::string &metadata_server,
         size_t global_segment_size = 1024 * 1024 * 16,
@@ -1476,6 +1478,7 @@ class RealClient : public PyClient {
     std::unordered_map<UUID, DummyClientHeartbeat, boost::hash<UUID>>
         dummy_heartbeats_;
     std::weak_ptr<Client> dummy_ping_client_;
+    std::string dummy_hostname_;
     std::unordered_map<UUID, size_t, boost::hash<UUID>>
         pending_dummy_registrations_;
     const int64_t dummy_client_live_ttl_sec_ = DEFAULT_CLIENT_LIVE_TTL_SEC;
