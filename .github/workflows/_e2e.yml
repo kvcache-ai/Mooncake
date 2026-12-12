@@ -129,13 +129,14 @@ jobs:
     with:
       checkout_ref: ${{ inputs.checkout_sha }}
       variant: cuda13
-      python-versions: '["3.12"]'
+      python-versions: '["3.12", "3.14"]'
       artifact-prefix: mooncake-wheel-cu130
       version-override: 0.0.0.dev0
       use-tent: true
       # The T-One wheel also carries the metrics instrumentation.
       tent-metrics: true
       use-store-rs: ${{ inputs.store_rs }}
+      store-rs-python-versions: '["3.12"]'
 
   integration-test:
     needs:
@@ -150,6 +151,7 @@ jobs:
       pr_number: ${{ inputs.pr_number }}
       source_run_id: ${{ github.run_id }}
       artifact_name: mooncake-wheel-cu130-py312
+      vllm_artifact_name: mooncake-wheel-cu130-py314
       run-store-rs: ${{ inputs.store_rs }}
     secrets: inherit
 
@@ -181,6 +183,7 @@ jobs:
       pr_number: ${{ inputs.pr_number }}
       source_run_id: ${{ github.run_id }}
       artifact_name: mooncake-wheel-cu130-py312
+      vllm_artifact_name: mooncake-wheel-cu130-py314
       use-tent: true
       run-store-rs: ${{ inputs.store_rs }}
     secrets: inherit
