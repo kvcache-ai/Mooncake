@@ -29,6 +29,9 @@ namespace {
 
 constexpr size_t kSha256DigestSize = 32;
 constexpr uint64_t kMaxPythonHashSeed = std::numeric_limits<uint32_t>::max();
+constexpr std::string_view kInvalidSeedMessage =
+    "python_hash_seed must be \"random\", \"vllm-none-hash\", or ASCII "
+    "decimal text in 0..4294967295";
 
 // ---------------------------------------------------------------------------
 // Recipe boundary
@@ -639,12 +642,13 @@ std::string ValidatePythonHashSeed(std::string_view seed) {
     if (!IsValidUtf8(seed)) {
         return "python_hash_seed must contain valid UTF-8";
     }
-    if (seed == "random") {
+    // vLLM v0.29+ hashes with "vllm-none-hash" when PYTHONHASHSEED is unset
+    // (kv_cache_utils.DEFAULT_NONE_HASH_SEED). Matched exactly, like "random".
+    if (seed == "random" || seed == "vllm-none-hash") {
         return "";
     }
     if (seed.empty()) {
-        return "python_hash_seed must be \"random\" or ASCII decimal text in "
-               "0..4294967295";
+        return std::string(kInvalidSeedMessage);
     }
 
     // Accepts only bare ASCII decimal digits: the default options reject a
@@ -654,8 +658,7 @@ std::string ValidatePythonHashSeed(std::string_view seed) {
     // error.
     const auto value = TryParseInteger<uint64_t>(seed);
     if (!value.has_value()) {
-        return "python_hash_seed must be \"random\" or ASCII decimal text in "
-               "0..4294967295";
+        return std::string(kInvalidSeedMessage);
     }
     if (*value > kMaxPythonHashSeed) {
         return "python_hash_seed must be in range 0..4294967295";

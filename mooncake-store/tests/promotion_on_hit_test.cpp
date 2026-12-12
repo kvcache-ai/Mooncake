@@ -155,8 +155,8 @@ class PromotionOnHitTest : public ::testing::Test {
         std::shared_ptr<BufferAllocatorBase> allocator;
         {
             auto segment_access =
-                MasterServiceTestPeer::SegmentManager(*service)
-                    .getSegmentAccess();
+                MasterServiceTestPeer::GetSegmentPool(*service)
+                    .AcquireReadAccess();
             allocator = segment_access.GetAllocator(segment_id);
         }
         if (!allocator) {

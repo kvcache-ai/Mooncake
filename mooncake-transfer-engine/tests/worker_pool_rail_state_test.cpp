@@ -110,6 +110,11 @@ class WorkerPoolTestPeer {
         return pool.isRailAvailable(path);
     }
 
+    static void processCompletions(WorkerPool &pool, int thread_id,
+                                   const ibv_wc *wc_arr, size_t wc_count) {
+        pool.processCompletions(thread_id, wc_arr, wc_count);
+    }
+
     static auto railHealth(WorkerPool &pool, const std::string &path) {
         WorkerPool::RailHealthSnapshot health;
         pool.isRailAvailable(path, &health);
@@ -1050,5 +1055,91 @@ TEST_F(WorkerPoolRailStateTest, PortPollLeavesArmedEventRecoveryAlone) {
     EXPECT_EQ(WorkerPoolTestPeer::recoveryActivateAfter(*worker_pool_), armed);
 }
 #endif
+
+TEST_F(WorkerPoolRailStateTest,
+       ProcessCompletionsBatchesSingleSliceSuccessAndFallsBack) {
+    auto initBatch = [](Transport::BatchDesc &batch, size_t n,
+                        bool event_enabled) {
+        batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+        batch.batch_size = n;
+        batch.event_enabled = event_enabled;
+        batch.task_list.resize(n);
+        for (auto &t : batch.task_list) t.batch_id = batch.id;
+    };
+
+    Transport::BatchDesc batch_a{};
+    initBatch(batch_a, 3, false);
+    Transport::BatchDesc batch_b{};
+    initBatch(batch_b, 2, false);
+    Transport::BatchDesc batch_event{};
+    initBatch(batch_event, 1, true);
+    batch_event.pending.store(2, std::memory_order_relaxed);
+    Transport::BatchDesc batch_multi{};
+    initBatch(batch_multi, 1, false);
+
+    std::vector<std::unique_ptr<Transport::Slice>> slices;
+    std::vector<ibv_wc> wcs;
+    auto addSlice = [&](Transport::TransferTask &task, size_t slice_count,
+                        size_t len) {
+        __atomic_store_n(&task.slice_count, slice_count, __ATOMIC_RELEASE);
+        auto slice = std::make_unique<Transport::Slice>();
+        slice->length = len;
+        slice->task = &task;
+        ibv_wc wc{};
+        wc.wr_id = reinterpret_cast<uint64_t>(slice.get());
+        wc.status = IBV_WC_SUCCESS;
+        wcs.push_back(wc);
+        slices.push_back(std::move(slice));
+    };
+
+    for (size_t i = 0; i < 3; ++i) addSlice(batch_a.task_list[i], 1, 4096);
+    for (size_t i = 0; i < 2; ++i) addSlice(batch_b.task_list[i], 1, 8192);
+    addSlice(batch_event.task_list[0], 1, 4096);
+    // Two-slice task must fall back cleanly to Slice::markSuccess().
+    addSlice(batch_multi.task_list[0], 2, 2048);
+    addSlice(batch_multi.task_list[0], 2, 2048);
+
+    WorkerPoolTestPeer::processCompletions(*worker_pool_, 0, wcs.data(),
+                                           wcs.size());
+
+    EXPECT_EQ(batch_a.finished_task_count.load(std::memory_order_acquire), 3u);
+    EXPECT_EQ(
+        batch_a.active_completion_callbacks.load(std::memory_order_acquire),
+        0u);
+    for (const auto &t : batch_a.task_list) {
+        EXPECT_EQ(__atomic_load_n(&t.success_slice_count, __ATOMIC_ACQUIRE),
+                  1u);
+        EXPECT_EQ(__atomic_load_n(&t.transferred_bytes, __ATOMIC_ACQUIRE),
+                  4096u);
+        EXPECT_TRUE(__atomic_load_n(&t.completion_published, __ATOMIC_ACQUIRE));
+    }
+
+    EXPECT_EQ(batch_b.finished_task_count.load(std::memory_order_acquire), 2u);
+    EXPECT_EQ(
+        batch_b.active_completion_callbacks.load(std::memory_order_acquire),
+        0u);
+    for (const auto &t : batch_b.task_list) {
+        EXPECT_EQ(__atomic_load_n(&t.transferred_bytes, __ATOMIC_ACQUIRE),
+                  8192u);
+    }
+
+    EXPECT_EQ(batch_event.finished_task_count.load(std::memory_order_acquire),
+              1u);
+    EXPECT_EQ(
+        batch_event.active_completion_callbacks.load(std::memory_order_acquire),
+        0u);
+
+    EXPECT_EQ(batch_multi.finished_task_count.load(std::memory_order_acquire),
+              1u);
+    EXPECT_EQ(__atomic_load_n(&batch_multi.task_list[0].success_slice_count,
+                              __ATOMIC_ACQUIRE),
+              2u);
+    EXPECT_EQ(__atomic_load_n(&batch_multi.task_list[0].transferred_bytes,
+                              __ATOMIC_ACQUIRE),
+              4096u);
+    EXPECT_EQ(
+        batch_multi.active_completion_callbacks.load(std::memory_order_acquire),
+        0u);
+}
 
 }  // namespace
