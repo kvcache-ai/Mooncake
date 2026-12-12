@@ -2594,7 +2594,12 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                 if (bucket_id > max_bucket_id) {
                     max_bucket_id = bucket_id;
                 }
-                disk.total_size += meta.data_size + meta.meta_size;
+                // Account for bucket metadata plus only the active mapped
+                // objects owned by each disk, matching BatchOffloadImpl,
+                // UnmapKeys, DeleteBucket, and PrepareEviction. Counting
+                // meta.data_size directly would include shadowed keys that
+                // later deletions never subtract.
+                disk.total_size += meta.meta_size;
                 disk.fifo_index.insert(bucket_id);
                 disk.lru_index.emplace(0LL, bucket_id);
                 for (size_t i = 0; i < meta.keys.size(); i++) {
@@ -2602,12 +2607,26 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                         bucket_id, meta.metadatas[i].offset,
                         meta.metadatas[i].key_size, meta.metadatas[i].data_size,
                         ""};
-                    if (!object_bucket_map_.insert(meta.keys[i],
-                                                   object_metadata) &&
-                        object_bucket_map_.find(meta.keys[i])->bucket_id <
-                            bucket_id) {
+                    const int64_t object_size =
+                        object_metadata.data_size + object_metadata.key_size;
+                    if (object_bucket_map_.insert(meta.keys[i],
+                                                  object_metadata)) {
+                        disk.total_size += object_size;
+                    } else if (const auto* existing =
+                                   object_bucket_map_.find(meta.keys[i]);
+                               existing != nullptr &&
+                               existing->bucket_id < bucket_id) {
+                        const int64_t old_bucket_id = existing->bucket_id;
+                        const int64_t old_object_size =
+                            existing->data_size + existing->key_size;
+                        if (auto old_bucket_it = buckets_.find(old_bucket_id);
+                            old_bucket_it != buckets_.end()) {
+                            disks_[old_bucket_it->second->disk_index]
+                                .total_size -= old_object_size;
+                        }
                         object_bucket_map_.insert_or_assign(meta.keys[i],
                                                             object_metadata);
+                        disk.total_size += object_size;
                     }
                 }
                 buckets_.emplace(bucket_id, std::move(metadata));
