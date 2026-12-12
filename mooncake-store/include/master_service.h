@@ -1722,6 +1722,7 @@ class MasterService {
         UUID segment_id;
         UUID client_id;
         uint64_t generation{0};
+        uint32_t retry_attempt{0};
     };
 
     auto UnmountSegmentImpl(
@@ -1731,6 +1732,8 @@ class MasterService {
     auto CompleteGracefulUnmount(const UUID& segment_id, const UUID& client_id,
                                  uint64_t generation)
         -> tl::expected<void, ErrorCode>;
+    void HandleGracefulUnmountDeadline(
+        const GracefulUnmountDeadlineRecord& record);
 
     DeadlineScheduler<GracefulUnmountDeadlineRecord>
         graceful_unmount_scheduler_;

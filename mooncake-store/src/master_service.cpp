@@ -762,6 +762,10 @@ RegionDriverRegistry CreateMasterRegionDrivers(
     return std::move(*drivers);
 }
 
+constexpr uint64_t kGracefulUnmountRetryInitialDelayMs = 20;
+constexpr uint64_t kGracefulUnmountRetryMaxDelayMs = 200;
+constexpr uint32_t kGracefulUnmountRetryLogInterval = 25;
+
 }  // namespace
 
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
@@ -772,15 +776,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
                       config.weight_migration_max_bytes_per_round),
       graceful_unmount_scheduler_(
           [this](const GracefulUnmountDeadlineRecord& record) {
-              auto result = this->CompleteGracefulUnmount(
-                  record.segment_id, record.client_id, record.generation);
-              if (!result.has_value()) {
-                  LOG(WARNING)
-                      << "Failed to complete graceful unmount, segment_id="
-                      << record.segment_id << ", client_id=" << record.client_id
-                      << ", generation=" << record.generation
-                      << ", error=" << toString(result.error());
-              }
+              HandleGracefulUnmountDeadline(record);
           }),
       replica_cleanup_worker_([this] {
           // RFC #4700 slice 1: no metadata sweep while a promotion restore
@@ -3194,7 +3190,61 @@ auto MasterService::CompleteGracefulUnmount(const UUID& segment_id,
                                             const UUID& client_id,
                                             uint64_t generation)
     -> tl::expected<void, ErrorCode> {
+    {
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        auto segment_access = segment_pool_.AcquireReadAccess();
+        const auto* mounted = segment_access.Catalog().Find(segment_id);
+        if (mounted == nullptr ||
+            !MatchesRegionMedia(mounted->kind, RegionMedia::MEMORY) ||
+            mounted->client_id != client_id ||
+            mounted->status != SegmentStatus::GRACEFULLY_UNMOUNTING ||
+            mounted->generation != generation) {
+            return {};  // Segment already gone or graceful-unmount timer stale.
+        }
+    }
     return UnmountSegmentImpl(segment_id, client_id, generation);
+}
+
+void MasterService::HandleGracefulUnmountDeadline(
+    const GracefulUnmountDeadlineRecord& record) {
+    auto result = CompleteGracefulUnmount(record.segment_id, record.client_id,
+                                          record.generation);
+    if (result.has_value()) {
+        return;
+    }
+
+    if (result.error() == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+        const uint32_t shift = std::min<uint32_t>(record.retry_attempt, 4u);
+        const uint64_t retry_delay_ms =
+            std::min<uint64_t>(kGracefulUnmountRetryInitialDelayMs << shift,
+                               kGracefulUnmountRetryMaxDelayMs);
+        const uint32_t next_attempt =
+            record.retry_attempt == std::numeric_limits<uint32_t>::max()
+                ? record.retry_attempt
+                : record.retry_attempt + 1;
+        if (record.retry_attempt == 0 ||
+            next_attempt % kGracefulUnmountRetryLogInterval == 0) {
+            LOG(WARNING) << "Failed to complete graceful unmount due to OpLog "
+                            "backpressure, rescheduling retry, segment_id="
+                         << record.segment_id
+                         << ", client_id=" << record.client_id
+                         << ", generation=" << record.generation
+                         << ", retry_attempt=" << next_attempt
+                         << ", retry_delay_ms=" << retry_delay_ms
+                         << ", error=" << toString(result.error());
+        }
+        graceful_unmount_scheduler_.Schedule(
+            GracefulUnmountDeadlineRecord{record.segment_id, record.client_id,
+                                          record.generation, next_attempt},
+            std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(retry_delay_ms));
+        return;
+    }
+
+    LOG(WARNING) << "Failed to complete graceful unmount, segment_id="
+                 << record.segment_id << ", client_id=" << record.client_id
+                 << ", generation=" << record.generation
+                 << ", error=" << toString(result.error());
 }
 
 auto MasterService::UnmountSegmentImpl(
