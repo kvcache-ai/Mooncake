@@ -11,6 +11,7 @@ namespace mooncake {
 namespace tent {
 namespace {
 constexpr size_t kMaxDescriptors = 4096;
+constexpr size_t kMaxDescriptorBytes = 16U << 20;
 constexpr size_t kMaxBlobSize = 1U << 18;
 constexpr uint16_t kEntityIdLimit = 511;
 // HYBM deduplicates native entities by ID within a process. Keep the ID
@@ -127,7 +128,8 @@ Status MemFabricSharedMemory::initialize() {
             EntityIds::instance().release(*id);
             return nativeError("create entity");
         }
-        const auto ret = MemFabricGvaApi::reserve(entity_);
+        const auto ret =
+            MemFabricGvaApi::reserve(entity_, config_.reserve_base);
         if (ret) {
             destroyEntity();
             return nativeError("reserve windows", ret);
@@ -171,6 +173,110 @@ MemFabricSharedMemory::Json MemFabricSharedMemory::makeIdentity() const {
                 {"dram_size", config_.dram_size},
                 {"entity_blob", entity_blob_}};
 }
+Status MemFabricSharedMemory::exportPeerDescriptor(std::string& descriptor) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto identity = makeIdentity();
+    if (config_.protocol == "device_sdma" && config_.hbm_window) {
+        // Empty HYBM slices use the next business VA. Free the handle while
+        // that VA is still unused and publish only the detached export bytes.
+        CHECK_STATUS(bindDevice());
+        auto* slice =
+            MemFabricGvaApi::allocate(entity_, kGvaMemoryTypeDevice, 0);
+        if (!slice) return nativeError("allocate empty HBM descriptor");
+        std::vector<uint8_t> blob;
+        const auto exported = MemFabricGvaApi::exportBlob(entity_, slice, blob);
+        const auto freed = MemFabricGvaApi::free(entity_, slice);
+        if (freed) {
+            rollback_.push_back(slice);
+            return nativeError("release empty HBM descriptor", freed);
+        }
+        if (exported)
+            return nativeError("export empty HBM descriptor", exported);
+        identity["p2p_blob"] = std::move(blob);
+    }
+    descriptor = identity.dump();
+    return Status::OK();
+}
+
+Status MemFabricSharedMemory::preparePeer(SegmentID id,
+                                          const std::string& segment_name,
+                                          const std::string& descriptor) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (init_state_ != InitState::Ready) {
+        return Status::InvalidArgument(
+            "MemFabric GVA context is not initialized");
+    }
+    if (descriptor.size() > kMaxDescriptorBytes) {
+        return Status::InvalidArgument(
+            "MemFabric peer descriptor exceeds 16 MiB");
+    }
+    const auto identity = Json::parse(descriptor, nullptr, false);
+    CHECK_STATUS(validateIdentity(identity, segment_name));
+    if (config_.protocol == "device_sdma" && config_.hbm_window) {
+        const auto blob = identity.find("p2p_blob");
+        if (blob == identity.end() || !blobValid(*blob)) {
+            return invalidDescriptorField(
+                "p2p_blob", "must be a nonempty bounded byte array");
+        }
+    }
+    return prepareRank(id, segment_name, identity);
+}
+
+Status MemFabricSharedMemory::prepareRank(SegmentID id,
+                                          const std::string& segment_name,
+                                          const Json& identity) {
+    const auto rank = identity.at("rank").get<uint32_t>();
+    CHECK_STATUS(
+        validateRetainedPeers(rank, Json::array(), segment_name, identity));
+    const auto existing = imported_ranks_.find(rank);
+    if (existing != imported_ranks_.end() && !existing->second.cleaned &&
+        existing->second.prepared)
+        return Status::OK();
+    if (pending_copies_ || copy_failed_)
+        return pending("GVA copies retain resources");
+    CHECK_STATUS(bindDevice());
+
+    auto& peer = imported_ranks_[rank];
+    if (peer.cleaned) peer = ImportedRank{};
+    // Retain the identity before HYBM can acquire any resources. Rollback
+    // must work without a published slice or a reachable remote segment.
+    peer.segment_id = id;
+    peer.segment_name = segment_name;
+    peer.generation = identity.at("generation").get<std::string>();
+    peer.entity_blob = identity.at("entity_blob");
+    auto ret = MemFabricGvaApi::importBlob(
+        entity_, true, peer.entity_blob.get<std::vector<uint8_t>>());
+    if (ret) return nativeError("import peer entity", ret);
+    if (config_.protocol == "device_sdma") {
+        if (config_.hbm_window) {
+            ret = MemFabricGvaApi::importBlob(
+                entity_, false,
+                identity.at("p2p_blob").get<std::vector<uint8_t>>());
+            if (ret) return nativeError("enable peer HBM access", ret);
+        }
+    } else {
+        ret = MemFabricGvaApi::connect(entity_, rank);
+        if (ret) return pending("connect peer", ret);
+    }
+    peer.prepared = true;
+    return Status::OK();
+}
+
+Status MemFabricSharedMemory::releasePeer(SegmentID id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = imported_ranks_.begin(); it != imported_ranks_.end(); ++it) {
+        auto& peer = it->second;
+        if (peer.segment_id != id) continue;
+        if (pending_copies_ || copy_failed_)
+            return pending("GVA copies retain resources");
+        for (auto& entry : peer.slices) entry.second.active = false;
+        CHECK_STATUS(cleanupPeer(it->first, peer));
+        imported_ranks_.erase(it);
+        break;
+    }
+    return Status::OK();
+}
+
 Status MemFabricSharedMemory::allocate(void** out, size_t size,
                                        uint32_t memory_type,
                                        MemoryOptions& options) {
@@ -329,14 +435,13 @@ Status MemFabricSharedMemory::free(void* ptr, size_t size) {
     slices_.erase(slice);
     return Status::OK();
 }
-Status MemFabricSharedMemory::validateDescriptor(
+Status MemFabricSharedMemory::validateIdentity(
     const Json& descriptor, const std::string& peer_segment_name) const {
     if (!descriptor.is_object()) {
         return Status::InvalidArgument("GVA descriptor must be a JSON object");
     }
-    for (const char* key :
-         {"rank", "ranks", "hbm_window", "dram_window", "hbm_size", "dram_size",
-          "type", "address", "size", "window_base", "offset"}) {
+    for (const char* key : {"rank", "ranks", "hbm_window", "dram_window",
+                            "hbm_size", "dram_size"}) {
         auto field = descriptor.find(key);
         if (field == descriptor.end()) {
             return invalidDescriptorField(key, "is missing");
@@ -387,6 +492,27 @@ Status MemFabricSharedMemory::validateDescriptor(
     if (rank >= config_.rank_count || rank == config_.rank) {
         return invalidDescriptorField("rank", "is outside the peer ranks");
     }
+    const auto blob = descriptor.find("entity_blob");
+    if (blob == descriptor.end() || !blobValid(*blob)) {
+        return invalidDescriptorField("entity_blob",
+                                      "must be a nonempty bounded byte array");
+    }
+    return Status::OK();
+}
+
+Status MemFabricSharedMemory::validateDescriptor(
+    const Json& descriptor, const std::string& peer_segment_name) const {
+    CHECK_STATUS(validateIdentity(descriptor, peer_segment_name));
+    for (const char* key :
+         {"type", "address", "size", "window_base", "offset"}) {
+        auto field = descriptor.find(key);
+        if (field == descriptor.end())
+            return invalidDescriptorField(key, "is missing");
+        if (!field->is_number_unsigned()) {
+            return invalidDescriptorField(key, "must be an unsigned integer");
+        }
+    }
+    const auto rank = descriptor.at("rank").get<uint64_t>();
     const auto type = descriptor.at("type").get<uint64_t>();
     if (type != kGvaMemoryTypeDevice && type != kGvaMemoryTypeHost) {
         return invalidDescriptorField("type", "is not a supported memory type");
@@ -418,15 +544,10 @@ Status MemFabricSharedMemory::validateDescriptor(
         return invalidDescriptorField(
             "address", "does not match the rank base and offset");
     }
-    for (const char* key : {"entity_blob", "slice_blob"}) {
-        auto field = descriptor.find(key);
-        if (field == descriptor.end()) {
-            return invalidDescriptorField(key, "is missing");
-        }
-        if (!blobValid(*field)) {
-            return invalidDescriptorField(
-                key, "must be a nonempty bounded byte array");
-        }
+    const auto blob = descriptor.find("slice_blob");
+    if (blob == descriptor.end() || !blobValid(*blob)) {
+        return invalidDescriptorField("slice_blob",
+                                      "must be a nonempty bounded byte array");
     }
     return Status::OK();
 }
@@ -500,7 +621,7 @@ Status MemFabricSharedMemory::mapOrPrepare(const std::string& peer_segment_name,
         return Status::NotImplemented(
             "Network GVA does not provide a direct device mapping");
     }
-    if (descriptor.size() > (16U << 20)) {
+    if (descriptor.size() > kMaxDescriptorBytes) {
         return Status::InvalidArgument("GVA descriptor bundle exceeds 16 MiB");
     }
     try {
@@ -595,7 +716,14 @@ Status MemFabricSharedMemory::importBundle(uint32_t rank,
                                            const std::string& peer_segment_name,
                                            const Json& requested) {
     auto& peer = imported_ranks_[rank];
-    if (peer.cleaned) peer = ImportedRank{};
+    if (peer.cleaned) {
+        const auto id = peer.segment_name == peer_segment_name &&
+                                peer.generation == requested.at("generation")
+                            ? peer.segment_id
+                            : LOCAL_SEGMENT_ID;
+        peer = ImportedRank{};
+        peer.segment_id = id;
+    }
     if (peer.segment_name.empty()) {
         peer.segment_name = peer_segment_name;
         peer.generation = requested.at("generation").get<std::string>();
@@ -604,9 +732,11 @@ Status MemFabricSharedMemory::importBundle(uint32_t rank,
     // Record the requested allocation before HYBM can acquire resources.
     auto& slice = recordSlice(peer, requested);
     slice.active = false;
-    const auto import_ret = MemFabricGvaApi::importBlob(
-        entity_, true, peer.entity_blob.get<std::vector<uint8_t>>());
-    if (import_ret) return nativeError("import entity", import_ret);
+    if (!peer.prepared) {
+        const auto ret = MemFabricGvaApi::importBlob(
+            entity_, true, peer.entity_blob.get<std::vector<uint8_t>>());
+        if (ret) return nativeError("import entity", ret);
+    }
     for (const auto& desc : descriptors) {
         CHECK_STATUS(importPeer(peer, desc));
     }

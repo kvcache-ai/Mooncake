@@ -109,6 +109,9 @@ class MemFabricTransport : public Transport {
     Status loadConfig(const std::shared_ptr<Config>& conf);
     Status loadGvaConfig(const Config& conf, const std::string& protocol);
     Status finishInstall();
+    Status preparePeer(SegmentID id,
+                       const std::shared_ptr<ControlService>& metadata,
+                       const std::shared_ptr<MemFabricSharedMemory>& context);
     // Called with inflight_mu_ held; also serializes registration and teardown.
     Status initializeLocked();
     Status bindDevice() const;
@@ -132,6 +135,7 @@ class MemFabricTransport : public Transport {
     mutable std::mutex inflight_mu_;
     std::shared_ptr<MemFabricSharedMemory> gva_;
     MemFabricGvaConfig gva_config_;
+    bool peer_control_ = false;
     std::map<std::pair<SegmentID, uint64_t>, std::string> gva_remote_;
     std::condition_variable inflight_cv_;
     // Non-owning batch index, protected together with submission and polling.
