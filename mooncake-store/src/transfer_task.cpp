@@ -3,6 +3,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <chrono>
@@ -10,8 +11,10 @@
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 #include "config/transfer_submitter_config.h"
 #include "config/nof_debug_config.h"
@@ -735,36 +738,38 @@ void NofWorkerPool::workerThread(int work_idx) {
 // ============================================================================
 // MemcpyWorkerPool Implementation
 // ============================================================================
-// Since memcpy is bound by memory bandwidth, we only need one worker thread.
-constexpr int kDefaultMemcpyWorkers = 1;
-
 MemcpyWorkerPool::MemcpyWorkerPool() : shutdown_(false) {
-    VLOG(1) << "Creating MemcpyWorkerPool with " << kDefaultMemcpyWorkers
-            << " workers";
+    const int workers = GetPositiveEnvOrDefault("MC_STORE_MEMCPY_WORKERS", 1);
+    VLOG(1) << "Creating MemcpyWorkerPool with " << workers << " workers";
 
-    // Start worker threads
-    workers_.reserve(kDefaultMemcpyWorkers);
-    for (int i = 0; i < kDefaultMemcpyWorkers; ++i) {
-        workers_.emplace_back(&MemcpyWorkerPool::workerThread, this);
+    workers_.reserve(workers);
+    try {
+        for (int i = 0; i < workers; ++i) {
+            workers_.emplace_back(&MemcpyWorkerPool::workerThread, this);
+        }
+    } catch (...) {
+        shutdown();
+        throw;
     }
 }
 
 MemcpyWorkerPool::~MemcpyWorkerPool() {
-    // Signal shutdown
+    shutdown();
+    VLOG(1) << "MemcpyWorkerPool destroyed";
+}
+
+void MemcpyWorkerPool::shutdown() {
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         shutdown_.store(true);
     }
     queue_cv_.notify_all();
 
-    // Wait for all workers to finish
     for (auto& worker : workers_) {
         if (worker.joinable()) {
             worker.join();
         }
     }
-
-    VLOG(1) << "MemcpyWorkerPool destroyed";
 }
 
 void MemcpyWorkerPool::submitTask(MemcpyTask task) {
@@ -776,9 +781,23 @@ void MemcpyWorkerPool::submitTask(MemcpyTask task) {
             task.state->set_completed(ErrorCode::TRANSFER_FAIL);
             return;
         }
-        task_queue_.push(std::move(task));
+        task_queue_.push_back(std::move(task));
     }
     queue_cv_.notify_one();
+}
+
+void MemcpyWorkerPool::submitTaskBatch(std::list<MemcpyTask> tasks) {
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (shutdown_.load()) {
+            for (auto& task : tasks) {
+                task.state->set_completed(ErrorCode::TRANSFER_FAIL);
+            }
+            return;
+        }
+        task_queue_.splice(task_queue_.end(), tasks);
+    }
+    queue_cv_.notify_all();
 }
 
 void MemcpyWorkerPool::workerThread() {
@@ -800,7 +819,7 @@ void MemcpyWorkerPool::workerThread() {
 
             if (!task_queue_.empty()) {
                 task = std::move(task_queue_.front());
-                task_queue_.pop();
+                task_queue_.pop_front();
             }
         }
 
@@ -1798,16 +1817,49 @@ std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperation(
     return submitMemcpyOperations(std::move(operations));
 }
 
+std::list<MemcpyTask> TransferSubmitter::MakeMemcpyTasks(
+    std::vector<MemcpyOperation> operations) {
+    const size_t worker_count = memcpy_pool_->workerCount();
+    std::list<MemcpyTask> pending;
+    if (worker_count <= 1 || operations.size() <= 1) {
+        auto state = std::make_shared<MemcpyOperationState>();
+        pending.emplace_back(std::move(operations), state);
+        return pending;
+    }
+
+    const size_t task_count = std::min(operations.size(), worker_count);
+    auto state = std::make_shared<MemcpyOperationState>(task_count);
+    size_t begin = 0;
+    for (size_t i = 0; i < task_count; ++i) {
+        const size_t count = operations.size() / task_count +
+                             (i < operations.size() % task_count);
+        const size_t end = begin + count;
+        std::vector<MemcpyOperation> task_operations;
+        task_operations.reserve(count);
+        for (; begin < end; ++begin) {
+            task_operations.push_back(std::move(operations[begin]));
+        }
+        pending.emplace_back(std::move(task_operations), state);
+    }
+    return pending;
+}
+
 std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperations(
     std::vector<MemcpyOperation> operations) {
-    auto state = std::make_shared<MemcpyOperationState>();
     const size_t operation_count = operations.size();
-    MemcpyTask task(std::move(operations), state);
-    memcpy_pool_->submitTask(std::move(task));
+    auto pending = MakeMemcpyTasks(std::move(operations));
+    const size_t task_count = pending.size();
+    auto state = pending.front().state;
+
+    // Prepare every task before publishing any of them to the pool.
+    if (task_count == 1) {
+        memcpy_pool_->submitTask(std::move(pending.front()));
+    } else {
+        memcpy_pool_->submitTaskBatch(std::move(pending));
+    }
 
     VLOG(1) << "Memcpy transfer submitted to worker pool with "
-            << operation_count << " operations";
-
+            << operation_count << " operations in " << task_count << " tasks";
     return TransferFuture(state);
 }
 
