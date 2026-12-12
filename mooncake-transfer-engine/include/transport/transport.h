@@ -308,41 +308,53 @@ class Transport {
         // Every slice must be marked exactly once; the pin protocol below
         // assumes a single terminal publish per slice.
         void markSuccess() {
+            TransferTask *owner = task.load(std::memory_order_acquire);
+            markSuccess(owner, length);
+        }
+
+        void markSuccess(TransferTask *owner, size_t len) {
             // Pin the BatchDesc before publishing the terminal slice count:
             // a waiter that observes the task complete may freeBatchID()
             // while this callback still dereferences task/batch state.
             // slice->status is transport-internal, not a terminal channel,
             // so its store may stay outside the pin.
-            CompletionCallbackPin pin(task);
+            // TCP snapshots owner/length into the work item so completion can
+            // call this overload without rereading a recycled Slice.
+            CompletionCallbackPin pin(owner);
             status = Slice::SUCCESS;
-            TransferTask *t = task.load(std::memory_order_acquire);
-            __atomic_fetch_add(&t->transferred_bytes, length, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&t->success_slice_count, 1, __ATOMIC_ACQ_REL);
+            __atomic_fetch_add(&owner->transferred_bytes, len,
+                               __ATOMIC_RELAXED);
+            __atomic_fetch_add(&owner->success_slice_count, 1,
+                               __ATOMIC_ACQ_REL);
             // Second CQ RMW: handshake word. success_slice_count stays for
             // getTransferStatus; packing both into one word is a follow-up.
-            const uint64_t state =
-                __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
-            finishIfComplete(t, state);
+            const uint64_t state = __atomic_add_fetch(&owner->completion_state,
+                                                      1, __ATOMIC_ACQ_REL);
+            finishIfComplete(owner, state);
         }
 
         void markFailed() {
-            CompletionCallbackPin pin(task);
+            TransferTask *owner = task.load(std::memory_order_acquire);
+            markFailed(owner);
+        }
+
+        void markFailed(TransferTask *owner) {
+            CompletionCallbackPin pin(owner);
             status = Slice::FAILED;
-            TransferTask *t = task.load(std::memory_order_acquire);
-            __atomic_fetch_add(&t->failed_slice_count, 1, __ATOMIC_ACQ_REL);
+            __atomic_fetch_add(&owner->failed_slice_count, 1, __ATOMIC_ACQ_REL);
             // An event batch publishes one snapshot from whichever slice
             // drops the latch, and that snapshot only reads has_failure.
             // The flag must be visible before completion_state. Legacy
             // batches still record it in finishIfComplete, after the count.
             const bool event_batch =
-                t->batch_id && toBatchDesc(t->batch_id).event_enabled;
+                owner->batch_id && toBatchDesc(owner->batch_id).event_enabled;
             if (event_batch) {
-                toBatchDesc(t->batch_id)
+                toBatchDesc(owner->batch_id)
                     .has_failure.store(true, std::memory_order_release);
             }
-            const uint64_t state =
-                __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
-            finishIfComplete(t, state, /*record_failure=*/!event_batch);
+            const uint64_t state = __atomic_add_fetch(&owner->completion_state,
+                                                      1, __ATOMIC_ACQ_REL);
+            finishIfComplete(owner, state, /*record_failure=*/!event_batch);
         }
 
         static void unsealTaskSubmission(TransferTask *task) {
@@ -604,6 +616,12 @@ class Transport {
         const TransferRequest *request = nullptr;
 #endif
         size_t request_count = 1;
+        // Number of TCP slice terminal actions that have been handed
+        // out and have not fully returned yet. A transfer is only considered
+        // finished after this count reaches zero so a pooled Slice is never
+        // recycled while an I/O thread still reads it.
+        volatile uint64_t outstanding_slice_completions = 0;
+
         // record the slice list for freeing objects
         std::vector<Slice *> slice_list;
         ~TransferTask() {
