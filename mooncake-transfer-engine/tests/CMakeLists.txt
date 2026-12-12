@@ -489,6 +489,29 @@ if(USE_INTRA_NVLINK
    AND UNIX
    AND NOT APPLE
    AND NOT BUILD_SHARED_LIBS)
+  add_executable(intranode_nvlink_submit_atomicity_test
+                 ${WORKSPACE}/intranode_nvlink_submit_atomicity_test.cpp)
+  target_link_libraries(intranode_nvlink_submit_atomicity_test
+                        PUBLIC transfer_engine gtest gtest_main)
+  foreach(
+    cuda_symbol
+    cudaGetDevice
+    cudaSetDevice
+    cudaGetDeviceProperties
+    cudaPointerGetAttributes
+    cudaStreamCreateWithFlags
+    cudaStreamDestroy
+    cudaEventCreateWithFlags
+    cudaEventRecord
+    cudaEventSynchronize
+    cudaEventDestroy
+    cudaIpcOpenMemHandle)
+    target_link_options(intranode_nvlink_submit_atomicity_test PRIVATE
+                        "-Wl,--wrap=${cuda_symbol}")
+  endforeach()
+  add_test(NAME intranode_nvlink_submit_atomicity_test
+           COMMAND intranode_nvlink_submit_atomicity_test)
+
   add_executable(intranode_nvlink_remap_test
                  ${WORKSPACE}/intranode_nvlink_remap_test.cpp)
   target_link_libraries(intranode_nvlink_remap_test PUBLIC transfer_engine
