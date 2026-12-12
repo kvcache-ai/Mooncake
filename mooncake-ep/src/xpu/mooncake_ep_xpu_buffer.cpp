@@ -269,9 +269,27 @@ void MooncakeEpXpuBuffer::orderAfterLast(sycl::queue& q) {
     // they must run in issue order, as on CUDA's single comm stream. On one
     // in-order stream that holds already; across streams, wait for the last
     // launch.
+    //
+    // A graph capture only records the launch, and its event is valid only
+    // within that graph: such a launch is neither ordered after last_event_
+    // nor kept as it (see track). A replay is ordered by its stream.
+    recording_ = is_recording(q);
+    if (recording_) return;
     if (last_queue_ && *last_queue_ != q)
         q.ext_oneapi_submit_barrier({last_event_});
     last_queue_ = q;
+}
+
+void MooncakeEpXpuBuffer::rejectCaptureWithRdma(sycl::queue& q) const {
+    // The proxy's RDMA writes cannot be recorded. Reject before the call
+    // touches any state (buffer half, dispatch slot), so the buffer stays
+    // usable for eager calls.
+    XPU_EP_CHECK(!hybrid_ || !is_recording(q),
+                 "graph capture is not supported with RDMA peers");
+}
+
+void MooncakeEpXpuBuffer::track(sycl::event e) {
+    if (!recording_) last_event_ = std::move(e);
 }
 
 RecvTable MooncakeEpXpuBuffer::recvTable(int slot) {
@@ -351,6 +369,7 @@ MooncakeEpXpuBuffer::Result MooncakeEpXpuBuffer::dispatch(
     XPU_EP_CHECK(!with_topk_weights || num_tokens == 0 || topk_weights_ptr != 0,
                  "topk_weights is required for its tokens");
     sycl::queue& q = queueFor(compute_stream_ptr);
+    rejectCaptureWithRdma(q);
 
     BufferPair layout(ipc_->base(), num_max_dispatch_tokens_per_rank, hidden,
                       num_ranks_, layout_experts, hybrid_);
@@ -398,7 +417,7 @@ MooncakeEpXpuBuffer::Result MooncakeEpXpuBuffer::dispatch(
     a.timeout_ticks = timeoutTicks(timeout_us);
     a.max_wgs = max_wgs_;
 
-    last_event_ = dispatch_send(q, a);
+    track(dispatch_send(q, a));
 #if MOONCAKE_EP_XPU_RDMA
     if (hybrid_) {
         proxy_->submit(last_event_,
@@ -412,11 +431,12 @@ MooncakeEpXpuBuffer::Result MooncakeEpXpuBuffer::dispatch(
         sycl::queue hook_queue = q;
         hook = [this, hook_queue, a]() mutable {
             std::lock_guard<std::mutex> lock(mu_);
+            rejectCaptureWithRdma(hook_queue);
             orderAfterLast(hook_queue);
-            last_event_ = dispatch_recv(hook_queue, a);
+            track(dispatch_recv(hook_queue, a));
         };
     } else {
-        last_event_ = dispatch_recv(q, a);
+        track(dispatch_recv(q, a));
     }
     std::optional<XpuEventHandle> event;
     if (async) event.emplace(q.ext_oneapi_submit_barrier());
@@ -450,6 +470,7 @@ MooncakeEpXpuBuffer::Result MooncakeEpXpuBuffer::combine(
         "num_combined_tokens exceeds num_max_dispatch_tokens_per_rank");
     XPU_EP_CHECK(active_ranks_ptr != 0, "active_ranks is required");
     sycl::queue& q = queueFor(compute_stream_ptr);
+    rejectCaptureWithRdma(q);
 
     BufferPair layout(ipc_->base(), num_max_dispatch_tokens_per_rank, hidden,
                       num_ranks_, layout_experts, hybrid_);
@@ -493,7 +514,7 @@ MooncakeEpXpuBuffer::Result MooncakeEpXpuBuffer::combine(
     a.timeout_ticks = timeoutTicks(timeout_us);
     a.max_wgs = max_wgs_;
 
-    last_event_ = combine_send(q, a);
+    track(combine_send(q, a));
 #if MOONCAKE_EP_XPU_RDMA
     if (hybrid_) {
         proxy_->submit(last_event_,
@@ -507,11 +528,12 @@ MooncakeEpXpuBuffer::Result MooncakeEpXpuBuffer::combine(
         sycl::queue hook_queue = q;
         hook = [this, hook_queue, a]() mutable {
             std::lock_guard<std::mutex> lock(mu_);
+            rejectCaptureWithRdma(hook_queue);
             orderAfterLast(hook_queue);
-            last_event_ = combine_recv(hook_queue, a);
+            track(combine_recv(hook_queue, a));
         };
     } else {
-        last_event_ = combine_recv(q, a);
+        track(combine_recv(q, a));
     }
     std::optional<XpuEventHandle> event;
     if (async) event.emplace(q.ext_oneapi_submit_barrier());

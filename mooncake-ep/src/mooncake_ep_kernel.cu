@@ -164,10 +164,11 @@ void dispatch(void* packed_recv_x, float* packed_recv_x_scales,
     CUDA_CHECK(cudaGetDevice(&device));
     CUDA_CHECK(cudaGetDeviceProperties(&device_prop, device));
     num_warp_groups = cell_div(num_experts, device_prop.multiProcessorCount);
-    // Select the group count from the device shape. The S5000's 56 SMs select
-    // six groups for 288 experts and five groups for the 256-expert shape.
-    // Five is the minimum valid value for the kNumMaxTopK capacity check.
+    // Select the group count from the device shape, reserving one full warp
+    // group for counting and one data warp per top-k selection.
     num_warp_groups = max(5, min(8, num_warp_groups));
+    num_warp_groups = max(num_warp_groups,
+                          cell_div(num_topk, kNumWarpsPerGroup) + 1);
 #endif
     EP_HOST_ASSERT(kNumMaxTopK + 1 <= num_warp_groups * kNumWarpsPerGroup &&
                    "Too many top-k selections");

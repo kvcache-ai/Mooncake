@@ -129,6 +129,12 @@ target_include_directories(thread_local_storage_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME thread_local_storage_test COMMAND thread_local_storage_test)
 
+add_executable(slab_test slab_test.cpp ../src/runtime/slab.cpp)
+target_link_libraries(slab_test PRIVATE gtest gtest_main)
+target_include_directories(slab_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME slab_test COMMAND slab_test)
+
 add_executable(tent_rw_spinlock_test rw_spinlock_test.cpp)
 target_link_libraries(tent_rw_spinlock_test PRIVATE gtest gtest_main)
 target_include_directories(tent_rw_spinlock_test
@@ -970,6 +976,34 @@ if(USE_CUDA)
                         PRIVATE gtest gtest_main tent_link_group)
   target_include_directories(tent_nvlink_ipc_handle_sharing_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+endif()
+
+if(USE_CUDA
+   AND UNIX
+   AND NOT APPLE)
+  add_executable(tent_nvlink_ipc_attr_test nvlink_ipc_attr_test.cpp)
+  target_link_libraries(tent_nvlink_ipc_attr_test PRIVATE gtest gtest_main
+                                                          tent_link_group)
+  if(TARGET asio_shared)
+    target_link_libraries(tent_nvlink_ipc_attr_test PRIVATE asio_shared)
+  endif()
+  target_include_directories(tent_nvlink_ipc_attr_test
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  target_link_options(
+    tent_nvlink_ipc_attr_test
+    PRIVATE
+    "-Wl,--wrap=cudaGetDevice"
+    "-Wl,--wrap=cudaSetDevice"
+    "-Wl,--wrap=cudaGetDeviceCount"
+    "-Wl,--wrap=cudaDeviceCanAccessPeer"
+    "-Wl,--wrap=cudaDeviceEnablePeerAccess"
+    "-Wl,--wrap=cuMemRetainAllocationHandle"
+    "-Wl,--wrap=cuMemRelease"
+    "-Wl,--wrap=cuMemGetAddressRange_v2"
+    "-Wl,--wrap=cudaIpcGetMemHandle"
+    "-Wl,--wrap=cudaIpcOpenMemHandle"
+    "-Wl,--wrap=cudaIpcCloseMemHandle")
+  add_test(NAME tent_nvlink_ipc_attr_test COMMAND tent_nvlink_ipc_attr_test)
 endif()
 
 # A peer restart invalidates every connection pooled for it; one failed call

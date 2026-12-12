@@ -200,14 +200,12 @@ urma_context_t *urma_create_context(urma_device_t *device, uint32_t eid_index) {
     if (!device) {
         return nullptr;
     }
+    // A private fd that never becomes readable. Using fd 0 made epoll
+    // registration fail whenever stdin was a file or /dev/null.
+    int async_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (async_fd < 0) return nullptr;
     urma_context_t *ctx = new urma_context_t;
-    // Use an eventfd rather than fd 0 (stdin) so epoll_ctl(EPOLL_CTL_ADD) works
-    // even when tests run with stdin attached to /dev/null.
-    ctx->async_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (ctx->async_fd < 0) {
-        delete ctx;
-        return nullptr;
-    }
+    ctx->async_fd = async_fd;
     ctx->dev = device;
     context_map[ctx] = 1;
     return ctx;
@@ -219,9 +217,7 @@ urma_status_t urma_delete_context(urma_context_t *ctx) {
         return URMA_EINVAL;
     }
     context_map.erase(ctx);
-    if (ctx->async_fd >= 0) {
-        close(ctx->async_fd);
-    }
+    close(ctx->async_fd);
     delete ctx;
     return URMA_SUCCESS;
 }

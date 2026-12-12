@@ -1,9 +1,9 @@
 # XPU CI
 
 The hosted build creates a CPython 3.12 wheel and matching native tests on CPU
-runners. The hardware job consumes that exact artifact on a fixed two-B60
-allocation. It does not build while holding GPUs, use models, publish wheels,
-or run nightly hardware/application tests.
+runners. The hardware job consumes that exact artifact on a fixed two-XPU
+allocation. It does not build while holding GPUs or publish wheels. Nightly
+can also enable the optional model smoke tests.
 
 ## Runner contract
 
@@ -29,7 +29,9 @@ ZE_AFFINITY_MASK=0,1
 For example, the four masks can be `0,1`, `2,3`, `4,5`, and `6,7`, using the
 host's Level Zero whole-device ordinals. All render nodes are passed into the
 container to preserve device enumeration; the mask selects the assigned pair.
-Preflight requires exactly two visible B60s and real GPU arithmetic.
+Preflight requires exactly two visible XPUs and successful GPU arithmetic on
+each. It does not require a particular model or a matching pair; the assigned
+devices must support the required runtime and suites.
 **The mask is not a security boundary:** this setup trusts the fixed runner
 allocation and test code not to use other devices. It is not suitable for
 untrusted multi-tenant code. No privileged mode, host network/PID/IPC namespace,
@@ -58,7 +60,13 @@ EP's oneCCL KVS also excludes loopback during automatic discovery, so CI sets
 additional runner-service settings. XCCL and the native Level Zero IPC fast
 path remain enabled; no network access or fallback-only coverage is introduced.
 
-The runtime uses the same digest-pinned Intel PyTorch image as the hosted build.
+The hosted build and hardware CI use the same Intel PyTorch XPU image, tagged
+`intel/pytorch:xpu-2.15.0-ubuntu24.04-20261105`. The XPU development Dockerfile
+defaults to this tag. Optional Nightly model smoke tests use the separate image
+tagged `vllm/vllm-openai-xpu:v0.34.0`. These examples show tags only; the CI
+workflows use full `tag@sha256:<digest>` references, and the hardware runner
+enforces digest pinning. The in-container preflight records the actual PyTorch
+version in `devices.json` without comparing it to the runtime image tag.
 Provision compatible Intel GPU drivers and matching SYCL/Level Zero runtimes;
 dependency loading, wheel RECORD/native capabilities, and real GPU arithmetic
 are checked before the suites. The hosted builder also downloads the wheel's
@@ -70,20 +78,28 @@ Level Zero runtime is added to the Mooncake wheel.
 
 ## Trigger and revision binding
 
-After these workflows are available on upstream `main`, adding `run-e2e-ci`
-to a PR targeting `main` triggers the shared **E2E CI** entry point.
-It runs XPU alongside the existing ROCm,
-Ascend and other integration jobs; XPU is required, not an optional selection.
-The existing E2E label cleanup removes the label after the gate; add it again
-to rerun. Leaving the label attached does not trigger runs on later pushes.
-Execution permissions and hardware access are managed through GitHub settings,
-not custom workflow authorization logic.
+All E2E entry points delegate to the shared reusable workflow
+`.github/workflows/_e2e.yml`, which enforces upstream `main` workflow identity
+(`kvcache-ai/Mooncake` and `refs/heads/main`) and binds every job to an
+immutable 40-character `checkout_sha`:
 
-Alternatively dispatch **E2E CI**, supplying a full 40-character `pr_sha`
-to test a specific revision. `pr_number` alone does not select a PR revision.
-Without `pr_sha`, XPU tests the dispatch's commit. Label-triggered runs use
-the PR head SHA from the GitHub event.
-Fork PR heads are supported through their commit SHA.
+- **Scheduled `main` runs (`e2e-ci.yml`)**: Runs the four default platforms
+  (`cuda`, `rocm`, `ascend`, `xpu`) at 10:00, 14:00, and 19:00 UTC+8 when
+  `main`'s current commit has no passing top-level `E2E Gate` check run, with
+  `cancel-in-progress: false` and status updates on the `e2e-status` issue.
+- **PR comment trigger (`e2e-comment.yml`)**: A repository writer (Write,
+  Maintain, or Admin) posts a single-line comment `/e2e`, `/e2e all`,
+  `/e2e help`, or a target list such as `/e2e xpu`, `/e2e xpu-model` (opt-in
+  vLLM Store/PD model smoke), or `/e2e cuda xpu` on an open PR targeting `main`
+  or `release/**`. The trusted default-branch controller verifies live
+  permissions, pins the PR head SHA, and scopes cancellation per PR and target
+  set so orthogonal platform runs do not cancel each other.
+- **Manual dispatch (`e2e-ci.yml`)**: Dispatch **E2E CI** on upstream `main`
+  with `targets` (default `all`, or a comma/space-separated subset of `cuda`,
+  `cuda-classic`, `cuda-tent`, `store-rs`, `rocm`, `ascend`, `xpu`,
+  `xpu-model`, `hygon`), optional `pr_number`, and optional 40-character
+  `pr_sha`. Fork PR heads are supported through `pr_number` or their 40-character
+  commit SHA.
 
 The hosted builder receives that exact SHA. Hardware downloads its artifact
 by ID in the same run and verifies the API identity, run/attempt, ZIP digest,
@@ -94,15 +110,14 @@ sccache. Cache credentials are exported only for push/schedule builds without
 an external checkout revision; a read-only sccache setting is not a credential
 boundary for PR-controlled build code.
 
-The shared `E2E Gate` includes the XPU build and hardware job results using
-the existing gate policy. Cleanup failure fails the hardware job.
-Results are reported through the standard GitHub Actions job checks; there
-is no separately published `XPU Core` check or PR-head API lookup.
-The existing E2E concurrency policy cancels older runs for the same PR.
-Other platforms retain their existing jobs and gate policy.
+The shared `E2E Gate` validates every job against its selected target flags
+(selected platforms must report `success`; unselected platforms must report
+`skipped`, and selecting no targets fails closed). Cleanup failure fails the
+hardware job. Results are reported through GitHub Actions job checks and, for
+`/e2e` comment requests, summarized back on the PR.
 The normal hosted build remains independent and required by the
-existing PR CI gate. Nightly still builds only the XPU artifact, without
-running XPU hardware tests.
+existing PR CI gate. Nightly also exercises XPU core/Store verification by
+default (`run_xpu_integration: true`).
 
 ## Required coverage and diagnostics
 
@@ -147,7 +162,7 @@ python3 -m unittest scripts.ci.tests.test_xpu_ci -v
 ```
 
 XPU CI regressions share one test module and common workflow/module loaders;
-they validate packaging and orchestration contracts, not actual B60 behavior.
+they validate packaging and orchestration contracts, not actual GPU behavior.
 XPU XML report validation lives in `scripts/e2e/python/verify_xpu_ci.py`.
 Both the hosted XPU tests and hardware suites require GoogleTest's explicit
 `run`/`completed` status and reject skipped cases. Hardware suites additionally

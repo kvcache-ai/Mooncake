@@ -19,6 +19,7 @@
 #include "uds_transport.h"
 #include "common/result.h"
 #include "common/scoped_vlog_timer.h"
+#include "rpc_helper.h"
 #include "rpc_types.h"
 #include "types.h"
 #include "default_config.h"
@@ -211,8 +212,11 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
-                LOG(ERROR) << "RPC call failed: " << result.error().msg;
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                const ErrorCode err_code =
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "RPC call failed: error=" << toString(err_code)
+                           << ", detail=" << result.error().msg;
+                co_return tl::make_unexpected(err_code);
             }
             co_return result->result();
         }());
@@ -254,12 +258,15 @@ std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
-                LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
+                const ErrorCode err_code =
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "Batch RPC call failed: error="
+                           << toString(err_code)
+                           << ", detail=" << result.error().msg;
                 std::vector<tl::expected<ResultType, ErrorCode>> error_results;
                 error_results.reserve(input_size);
                 for (size_t i = 0; i < input_size; ++i) {
-                    error_results.emplace_back(
-                        tl::make_unexpected(ErrorCode::RPC_FAIL));
+                    error_results.emplace_back(tl::make_unexpected(err_code));
                 }
                 co_return error_results;
             }
@@ -1333,7 +1340,8 @@ int DummyClient::isExist(const std::string& key, const ExistOptions& options) {
         key, options);
     // Prefetch is best-effort, including during a rolling upgrade to a
     // server that does not yet expose the additive options RPC.
-    if (!result && result.error() == ErrorCode::RPC_FAIL) {
+    if (!result && (result.error() == ErrorCode::RPC_NOT_SUPPORTED ||
+                    result.error() == ErrorCode::RPC_INCOMPATIBLE)) {
         return isExist(key);
     }
     return result ? (*result ? 1 : 0) : toInt(result.error());
@@ -1352,7 +1360,7 @@ std::vector<int> DummyClient::batchIsExist(
             results.push_back(result.value() ? 1 : 0);
         } else {
             LOG(ERROR) << "Batch isExist failed: " << toString(result.error());
-            results.push_back(-1);
+            results.push_back(toInt(result.error()));
         }
     }
 
@@ -1382,7 +1390,7 @@ std::vector<int> DummyClient::batchProbeKey(
             results.push_back(result.value() ? 1 : 0);
         } else {
             LOG(ERROR) << "Batch probeKey failed: " << toString(result.error());
-            results.push_back(-1);
+            results.push_back(toInt(result.error()));
         }
     }
 
@@ -1399,14 +1407,17 @@ std::vector<int> DummyClient::batchIsExist(const std::vector<std::string>& keys,
             keys.size(), keys, options);
     if (std::all_of(internal_results.begin(), internal_results.end(),
                     [](const auto& result) {
-                        return !result && result.error() == ErrorCode::RPC_FAIL;
+                        return !result &&
+                               (result.error() ==
+                                    ErrorCode::RPC_NOT_SUPPORTED ||
+                                result.error() == ErrorCode::RPC_INCOMPATIBLE);
                     })) {
         return batchIsExist(keys);
     }
     std::vector<int> results;
     results.reserve(internal_results.size());
     for (const auto& result : internal_results) {
-        results.push_back(result ? (*result ? 1 : 0) : -1);
+        results.push_back(result ? (*result ? 1 : 0) : toInt(result.error()));
     }
     return results;
 }

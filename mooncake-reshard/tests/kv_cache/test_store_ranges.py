@@ -1,58 +1,61 @@
-"""Verify byte lowering without a Store service or discovery protocol."""
-
-import ctypes
-
 import pytest
-from _store_test_utils import FORMATS, _reference, memory_binding
-from mooncake.reshard.kv_cache import (
-    KVCacheTransferLimits,
-    plan_kv_cache_store_load,
-    plan_kv_cache_store_upload,
-)
-from mooncake.reshard.kv_cache._store.runtime import (
-    lower_store_ranges,
-    split_store_range_batches,
-)
-from test_kv_cache_reshard import _placement
+from _store_test_utils import ORDERS, SOURCE, TARGET, build
+from mooncake.reshard.kv_cache import plan_byte_ranges
 
 
-@pytest.mark.parametrize("source_format", FORMATS)
-@pytest.mark.parametrize("target_format", FORMATS)
-def test_lowered_ranges_restore_tp1pp3_to_tp2pp2(source_format, target_format):
-    source = _placement("source", ((0,), (1, 2), (3,)), 1)
-    target = _placement("target", ((0, 1), (2, 3)), 2)
-    layout = plan_kv_cache_store_upload(source, object_format=source_format).layout
-    parts = [
-        b"".join(
-            _reference(
-                layout, shard.layer_ids, shard.head_start, shard.head_count, component
-            )
-            for component in layout.descriptor.components
-        )
-        for shard in layout.shards
-    ]
-    plan = plan_kv_cache_store_load(layout, target)
-    limits = KVCacheTransferLimits(max_batch_operations=3, max_batch_bytes=137)
-    for part in target.parts:
-        binding, buffers, expected = memory_binding(
-            target, part.participant_id, target_format, 1, "read", fill=False
-        )
-        fragments = tuple(
-            r.fragment for r in plan.ranges if r.participant_id == part.participant_id
-        )
-        ranges = lower_store_ranges(target, binding, (fragments,), "read", limits)
-        regions = {r.region_id: r for r in binding.regions}
-        copied = 0
-        for batch in split_store_range_batches(ranges, limits):
-            assert len(batch) <= 3 and sum(n for _, _, n in batch) <= 137
-            for r, offset, size in batch:
-                data = parts[r.part_index][
-                    r.part_offset + offset : r.part_offset + offset + size
-                ]
-                assert len(data) == size
-                ctypes.memmove(
-                    regions[r.region_id].address + r.region_offset + offset, data, size
+@pytest.mark.parametrize("src_order", ORDERS)
+@pytest.mark.parametrize("dst_order", ORDERS)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_transfer_ranges_across_rank_cuts(src_order, dst_order, reverse):
+    writers, readers = (TARGET, SOURCE) if reverse else (SOURCE, TARGET)
+    src, data = build(src_order, writers, pad=5)
+    for selection in readers:
+        dst, buffers = build(dst_order, [selection], pad=9, fill=False)
+        _, expected = build(dst_order, [selection], pad=9)
+        nbytes = 0
+        for s, so, d, do, n in plan_byte_ranges(src, dst):
+            buffers[d][do : do + n] = data[s][so : so + n]
+            nbytes += n
+        assert buffers == expected and nbytes == dst.useful_bytes
+
+
+def test_unknown_axis_permutations_and_reversed_axes_against_scalar_oracle():
+    from itertools import product
+    from math import prod
+    from random import Random
+
+    from mooncake.reshard.kv_cache import ByteSlice, ObjectGeometry
+
+    rng = Random(46)
+
+    def geometry(shape, rng):
+        ndim = len(shape)
+        axes = list(range(ndim))
+        rng.shuffle(axes)
+        strides = [0] * ndim
+        pitch = rng.choice([1, 2])
+        base = 2
+        for i in axes:
+            step = pitch * rng.choice([-1, 1])
+            strides[i] = step
+            if step < 0:
+                base -= (shape[i] - 1) * step
+            pitch *= shape[i]
+        s = ByteSlice((0,) * ndim, shape, base, tuple(strides))
+        return ObjectGeometry(shape, 1, (pitch + 4,), (s,))
+
+    for ndim in range(1, 6):
+        shape = tuple(rng.randint(2, 4) for _ in range(ndim))
+        for _ in range(10):
+            src, dst = geometry(shape, rng), geometry(shape, rng)
+            a, b = (bytearray([199]) * g.part_sizes[0] for g in (src, dst))
+            want = b.copy()
+            for i, coord in enumerate(product(*map(range, shape))):
+                a[src.slices[0].byte_at(coord)] = want[dst.slices[0].byte_at(coord)] = (
+                    i % 191
                 )
-                copied += size
-        assert copied == sum(len(b) for b in expected)
-        assert [bytes(b) for b in buffers] == expected
+            moves = plan_byte_ranges(src, dst)
+            assert sum(r.nbytes for r in moves) == prod(shape)
+            for _, so, _, to, n in moves:
+                b[to : to + n] = a[so : so + n]
+            assert b == want
