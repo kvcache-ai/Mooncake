@@ -376,12 +376,12 @@ TEST(KvcsManagerTest, StartAndStopPeriodicRefreshThread) {
     driver->BlockNextStat(std::move(entered_promise), unblock_future);
 
     KvcsManager manager;
-    manager.ConfigureForTesting(
-        std::make_unique<KvcsCapacityProvider>(1, "mp-1",
-                                               std::move(driver_owner)),
-        harness.Host(), harness.reclaimer, /*eviction_enabled=*/true,
-        /*high_watermark=*/0.9, /*low_watermark=*/0.7,
-        /*allow_eviction=*/true, std::chrono::milliseconds(10));
+    manager.ConfigureForTesting(std::make_unique<KvcsCapacityProvider>(
+                                    1, "mp-1", std::move(driver_owner)),
+                                harness.Host(), harness.reclaimer,
+                                /*eviction_enabled=*/true,
+                                /*high_watermark=*/0.9, /*low_watermark=*/0.7,
+                                /*allow_eviction=*/true, std::chrono::hours(1));
 
     manager.Start();
     ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)),

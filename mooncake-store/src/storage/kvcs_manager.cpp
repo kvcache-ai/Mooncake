@@ -267,6 +267,13 @@ void KvcsManager::RunEviction(const DfsUsageSnapshot& usage) {
 void KvcsManager::ThreadFunc() {
     while (true) {
         {
+            std::lock_guard<std::mutex> lock(thread_mutex_);
+            if (!running_) {
+                return;
+            }
+        }
+        RefreshAndEvict();
+        {
             std::unique_lock<std::mutex> lock(thread_mutex_);
             thread_cv_.wait_for(lock, check_interval_,
                                 [this] { return !running_; });
@@ -274,7 +281,6 @@ void KvcsManager::ThreadFunc() {
                 return;
             }
         }
-        RefreshAndEvict();
     }
 }
 
