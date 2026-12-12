@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "pinned_host_buffer.h"
 
@@ -42,6 +43,12 @@ struct PointerInfo {
     int32_t device_id = -1;
 };
 
+struct CopyRange {
+    void* dst;
+    const void* src;
+    size_t size;
+};
+
 class AcceleratorDevice {
    public:
     virtual ~AcceleratorDevice() = default;
@@ -53,6 +60,17 @@ class AcceleratorDevice {
     virtual void SetContext(int32_t device_id) const = 0;
     virtual bool Copy(void* dst, const void* src, size_t size,
                       CopyDirection direction) const = 0;
+    // Copies the ranges in order and returns after all of them completed;
+    // false if any failed. The default calls Copy() once per range.
+    virtual bool CopyBatch(const std::vector<CopyRange>& ranges,
+                           CopyDirection direction) const {
+        for (const auto& range : ranges) {
+            if (!Copy(range.dst, range.src, range.size, direction)) {
+                return false;
+            }
+        }
+        return true;
+    }
     virtual PinnedHostBuffer AllocatePinnedHost(size_t size) const = 0;
 };
 

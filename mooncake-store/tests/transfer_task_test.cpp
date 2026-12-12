@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -406,6 +407,67 @@ TEST_F(TransferTaskTest, TransferSubmitterScatterRejectsInvalidRangeIntent) {
 #endif
 
 #ifdef USE_CUDA
+// Device slices of one task go out as one CopyBatch: every slice must have
+// landed when the task completes, for pageable and pinned host memory, and
+// two writes to the same device range keep their task order.
+TEST_F(TransferTaskTest, MemcpyWorkerPoolBatchesCudaCopies) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        GTEST_SKIP() << "CUDA device is unavailable";
+    }
+
+    constexpr size_t kSlices = 64;
+    constexpr size_t kSliceSize = 32 * 1024;
+    constexpr size_t kTotal = kSlices * kSliceSize;
+    MemcpyWorkerPool pool;
+    char* gpu = nullptr;
+    ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&gpu), kTotal), cudaSuccess);
+    auto run = [&pool](std::vector<MemcpyOperation> operations) {
+        auto state = std::make_shared<MemcpyOperationState>();
+        pool.submitTask(MemcpyTask(std::move(operations), state));
+        state->wait_for_completion();
+        return state->get_result();
+    };
+
+    for (bool pinned : {false, true}) {
+        SCOPED_TRACE(pinned ? "pinned host memory" : "pageable host memory");
+        std::vector<char> pageable(pinned ? 0 : 3 * kTotal);
+        char* host = pageable.data();
+        if (pinned) {
+            ASSERT_EQ(
+                cudaMallocHost(reinterpret_cast<void**>(&host), 3 * kTotal),
+                cudaSuccess);
+        }
+        char* source = host;
+        char* destination = host + kTotal;
+        char* stale = host + 2 * kTotal;
+        for (size_t i = 0; i < kTotal; ++i) {
+            source[i] = static_cast<char>(i * 31 + 7);
+        }
+        std::memset(destination, 0, kTotal);
+        std::memset(stale, 0x5a, kTotal);
+        ASSERT_EQ(cudaMemset(gpu, 0, kTotal), cudaSuccess);
+
+        // Host slice i goes to device slice kSlices - 1 - i, after a stale
+        // write to the same slice, and comes back.
+        std::vector<MemcpyOperation> to_device, to_host;
+        for (size_t i = 0; i < kSlices; ++i) {
+            char* device_slice = gpu + (kSlices - 1 - i) * kSliceSize;
+            to_device.emplace_back(device_slice, stale + i * kSliceSize,
+                                   kSliceSize);
+            to_device.emplace_back(device_slice, source + i * kSliceSize,
+                                   kSliceSize);
+            to_host.emplace_back(destination + i * kSliceSize, device_slice,
+                                 kSliceSize);
+        }
+        EXPECT_EQ(run(std::move(to_device)), ErrorCode::OK);
+        EXPECT_EQ(run(std::move(to_host)), ErrorCode::OK);
+        EXPECT_EQ(std::memcmp(source, destination, kTotal), 0);
+        if (pinned) cudaFreeHost(host);
+    }
+    cudaFree(gpu);
+}
+
 TEST_F(TransferTaskTest, TransferScatterHandlesFragmentedGpuBuffers) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
