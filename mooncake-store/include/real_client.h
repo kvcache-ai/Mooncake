@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "common/client_buffer_allocation.h"
+#include "timer_scheduler.h"
 #include "client_buffer.h"
 #include "client_service.h"
 #include "config/offload_read_chunk_config.h"
@@ -1457,11 +1458,11 @@ class RealClient : public PyClient {
     std::atomic<int64_t> offload_rpc_read_count_{0};
 
     // Dummy Client manage related members
-    void dummy_client_monitor_func();
+    void run_dummy_client_monitor_tick();
     int start_dummy_client_monitor();
     void stop_dummy_client_monitor();
-    std::thread dummy_client_monitor_thread_;
-    std::atomic<bool> dummy_client_monitor_running_{false};
+    TimerScheduler dummy_client_monitor_scheduler_{1};
+    TimerScheduler::TimerPtr dummy_client_monitor_timer_;
     static constexpr uint64_t kDummyClientMonitorSleepMs =
         1000;  // 1000 ms sleep between client monitor checks
    private:

@@ -13,6 +13,7 @@
 #include "client_service.h"
 #include "common/read_singleflight.h"
 #include "cold_write_journal.h"
+#include "timer_scheduler.h"
 #include "client_buffer.h"
 #include "storage_backend.h"
 #include "pinned_buffer_pool.h"
@@ -379,7 +380,7 @@ class FileStorage {
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
         bool prefer_pinned);
 
-    void ClientBufferGCThreadFunc();
+    void RunClientBufferGC();
 
     /**
      * @brief Re-registers all offloaded objects with the master.
@@ -560,12 +561,10 @@ class FileStorage {
     // the master then ends this store's copies and may free their sources
     // (async offload-on-evict). Taken before offloading_mutex_.
     mutable Mutex offload_pass_mutex_ ACQUIRED_BEFORE(offloading_mutex_);
-    std::atomic<bool> heartbeat_running_;
-    std::thread heartbeat_thread_;
-    std::atomic<bool> client_buffer_gc_running_;
-    std::thread client_buffer_gc_thread_;
-    std::mutex worker_wait_mutex_;
-    std::condition_variable worker_wait_cv_;
+    std::optional<TimerScheduler> background_scheduler_;
+    std::mutex heartbeat_wake_mutex_;
+    TimerScheduler::TimerPtr heartbeat_timer_;
+    TimerScheduler::TimerPtr client_buffer_gc_timer_;
     std::future<void> rescan_future_;
     std::atomic<bool> metadata_resync_pending_{false};
     // Set by DrainLocalDiskSegment (again under offloading_mutex_). Stops
@@ -596,8 +595,6 @@ class FileStorage {
         queued_disk_failure_;
     // Test-only replacement for CheckFilesystem; returns errno.
     std::function<int(bool sync_first)> test_filesystem_check_;
-    std::mutex heartbeat_wake_mutex_;
-    std::condition_variable heartbeat_wake_cv_;
 
     // Reclaim state, touched by the heartbeat thread only.
     std::unordered_map<int64_t, std::vector<std::string>> reclaim_dead_keys_;

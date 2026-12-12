@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 #include "client_metric.h"
+#include "timer_scheduler.h"
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
@@ -1329,18 +1330,19 @@ class Client {
     std::string direct_master_address_;
     std::thread leader_monitor_thread_;
     std::atomic<bool> leader_monitor_running_{false};
-    std::thread storage_heartbeat_thread_;
-    std::atomic<bool> storage_heartbeat_running_{false};
-    std::thread task_poll_thread_;
-    std::atomic<bool> task_poll_running_{false};
+    struct StorageHeartbeatState;
+    std::once_flag storage_control_plane_once_;
+    std::unique_ptr<StorageHeartbeatState> storage_heartbeat_state_;
+    TimerScheduler control_plane_scheduler_{2};
+    TimerScheduler::TimerPtr storage_heartbeat_timer_;
+    TimerScheduler::TimerPtr task_poll_timer_;
     std::atomic<bool> last_ping_success_{false};
     std::atomic<bool> segment_desc_publish_pending_{false};
     std::atomic<bool> rpc_meta_publish_pending_{false};
     ErrorCode ConnectMasterEndpoint(const std::string& address);
     ErrorCode SwitchLeader(const ha::MasterView& target_view);
     void LeaderMonitorThreadMain();
-    void StorageHeartbeatThreadMain();
-    void TaskPollThreadMain();
+    TimerScheduler::Duration RunStorageHeartbeatTick();
     void EnsureStorageControlPlaneStarted();
     void PollAndDispatchTasks();
     void SubmitTask(const TaskAssignment& assignment);

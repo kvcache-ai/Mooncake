@@ -44,9 +44,14 @@ class ClientSessionRegistryTestPeer {
 
     static bool WaitForExpiryStop(ClientSessionRegistry& registry,
                                   Clock::duration timeout) {
-        std::unique_lock lock(registry.expiry_mutex_);
-        return registry.expiry_cv_.wait_for(
-            lock, timeout, [&] { return registry.expiry_stopping_; });
+        const auto deadline = Clock::now() + timeout;
+        while (registry.expiry_scheduler_.IsRunning()) {
+            if (Clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
     }
 
     // Ping at an explicit time, so a recovery goes through the registry (and

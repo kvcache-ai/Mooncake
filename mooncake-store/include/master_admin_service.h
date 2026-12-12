@@ -7,12 +7,11 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <semaphore>
 #include <string>
-#include <thread>
 
 #include <ylt/coro_http/coro_http_server.hpp>
 
+#include "timer_scheduler.h"
 #include "ha/ha_types.h"
 
 namespace mooncake {
@@ -128,9 +127,8 @@ class MasterAdminServer {
     std::string http_host_;
     bool enable_metric_reporting_ = false;
     coro_http::coro_http_server http_server_;
-    std::thread metric_report_thread_;
-    std::atomic<bool> metric_report_running_{false};
-    std::binary_semaphore metric_report_stop_sem_{0};
+    TimerScheduler metric_report_scheduler_{1};
+    TimerScheduler::TimerPtr metric_report_timer_;
     std::atomic<bool> started_{false};
     // Retained by each handler across its blocking operation and completion.
     // Only one admin expansion may be pending, including disconnected requests.

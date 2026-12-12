@@ -291,9 +291,8 @@ bool MasterAdminServer::Start() {
 
     started_.store(true);
     if (enable_metric_reporting_) {
-        metric_report_running_.store(true);
-        metric_report_thread_ = std::thread([this]() {
-            while (metric_report_running_.load()) {
+        metric_report_timer_ = metric_report_scheduler_.CreateTimer(
+            [this](TimerScheduler::Timer& self) {
                 RefreshStorageMetrics();
                 const auto snapshot = SnapshotState();
                 std::ostringstream log_stream;
@@ -317,12 +316,10 @@ bool MasterAdminServer::Start() {
                         << snapshot.leader_view->view_version;
                 }
                 LOG(INFO) << log_stream.str();
-                if (metric_report_stop_sem_.try_acquire_for(
-                        std::chrono::seconds(kMetricReportIntervalSeconds))) {
-                    break;
-                }
-            }
-        });
+                self.Enable(std::chrono::seconds(kMetricReportIntervalSeconds));
+            });
+        metric_report_timer_->Enable();
+        metric_report_scheduler_.Start();
     }
 
     LOG(INFO) << "Master admin server started on port " << http_server_.port();
@@ -330,14 +327,11 @@ bool MasterAdminServer::Start() {
 }
 
 void MasterAdminServer::Stop() {
-    metric_report_running_.store(false, std::memory_order_relaxed);
     if (started_.exchange(false)) {
         http_server_.stop();
     }
-    if (metric_report_thread_.joinable()) {
-        metric_report_stop_sem_.release();
-        metric_report_thread_.join();
-    }
+    metric_report_scheduler_.Stop();
+    metric_report_timer_.reset();
 }
 
 void MasterAdminServer::SetRuntimeState(ha::MasterRuntimeState state) {

@@ -9700,26 +9700,21 @@ tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
     return PingResponse(view_version_, client_status);
 }
 
-void RealClient::dummy_client_monitor_func() {
+void RealClient::run_dummy_client_monitor_tick() {
     const auto ttl = std::chrono::seconds(dummy_client_live_ttl_sec_);
-    while (dummy_client_monitor_running_) {
-        std::vector<UUID> expired_clients;
-        {
-            std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
-            const auto now = std::chrono::steady_clock::now();
-            for (const auto &[id, heartbeat] : dummy_heartbeats_) {
-                if (now - heartbeat.last_seen > ttl &&
-                    !pending_dummy_registrations_.contains(id)) {
-                    expired_clients.push_back(id);
-                }
+    std::vector<UUID> expired_clients;
+    {
+        std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto &[id, heartbeat] : dummy_heartbeats_) {
+            if (now - heartbeat.last_seen > ttl &&
+                !pending_dummy_registrations_.contains(id)) {
+                expired_clients.push_back(id);
             }
         }
-        for (const auto &client_id : expired_clients) {
-            try_expire_dummy_client(client_id);
-        }
-
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(kDummyClientMonitorSleepMs));
+    }
+    for (const auto &client_id : expired_clients) {
+        try_expire_dummy_client(client_id);
     }
 }
 
@@ -9756,22 +9751,23 @@ bool RealClient::try_expire_dummy_client(const UUID &client_id) {
 }
 
 int RealClient::start_dummy_client_monitor() {
-    // Start client monitor thread in all modes so TTL/heartbeat works
-    dummy_client_monitor_running_ = true;
-    dummy_client_monitor_thread_ =
-        std::thread(&RealClient::dummy_client_monitor_func, this);
-    if (!dummy_client_monitor_thread_.joinable()) {
-        LOG(ERROR) << "Failed to start dummy_client_monitor_thread";
-        return -1;
-    }
+    // Start client monitor timer in all modes so TTL/heartbeat works
+    dummy_client_monitor_scheduler_.Stop();
+    dummy_client_monitor_timer_ = dummy_client_monitor_scheduler_.CreateTimer(
+        [this](TimerScheduler::Timer &self) {
+            run_dummy_client_monitor_tick();
+            self.Enable(std::chrono::milliseconds(kDummyClientMonitorSleepMs));
+        });
+    dummy_client_monitor_timer_->Enable();
+    dummy_client_monitor_scheduler_.Start();
     LOG(INFO) << "start dummy_client_monitor_thread";
     return 0;
 }
 
 void RealClient::stop_dummy_client_monitor() {
-    dummy_client_monitor_running_ = false;
-    if (dummy_client_monitor_thread_.joinable()) {
-        dummy_client_monitor_thread_.join();
+    if (dummy_client_monitor_scheduler_.IsRunning()) {
+        dummy_client_monitor_scheduler_.Stop();
+        dummy_client_monitor_timer_.reset();
         LOG(INFO) << "dummy_client_monitor_thread stopped";
     }
 }

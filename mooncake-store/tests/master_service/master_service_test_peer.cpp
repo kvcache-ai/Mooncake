@@ -252,11 +252,11 @@ void MasterServiceTestPeer::RescheduleDrainJobDeadlineForTesting(
         }
         job = it->second;
     }
-    service.drain_job_deadline_scheduler_.RemoveIf(
+    service.drain_job_deadlines_.RemoveIf(
         [&](const std::weak_ptr<MasterService::DrainJob>& weak_job) {
             return weak_job.lock() == job;
         });
-    service.drain_job_deadline_scheduler_.Schedule(job, deadline);
+    service.drain_job_deadlines_.Schedule(job, deadline);
 }
 
 bool MasterServiceTestPeer::SetPutStartTimeForTesting(

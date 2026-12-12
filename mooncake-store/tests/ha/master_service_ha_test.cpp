@@ -8219,7 +8219,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                       .build();
     config.offload_config.enable_offload = true;
     MasterService service(config);
-    MasterServiceTestPeer::ReplicaCleanupWorker(service).Stop();
+    MasterServiceTestPeer::PauseReplicaCleanup(service);
     auto* writer = InstallGatedWriter(service, backend);
     struct ResumeOnExit {
         GatedOrderedOpLogWriter& writer;

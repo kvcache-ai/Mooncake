@@ -381,7 +381,6 @@ class TransferMetadata {
     std::string getFullMetadataKey(const std::string &segment_name) const;
     void startMetadataRefreshPollingIfNeeded();
     void stopMetadataRefreshPollingThread();
-    void metadataRefreshPollingLoop(uint64_t refresh_interval_seconds);
 
     bool p2p_handshake_mode_{false};
     std::string common_key_prefix_;
@@ -413,10 +412,8 @@ class TransferMetadata {
 
     std::shared_ptr<HandShakePlugin> handshake_plugin_;
     std::shared_ptr<MetadataStoragePlugin> storage_plugin_;
-    std::mutex metadata_refresh_mutex_;
-    std::condition_variable metadata_refresh_cv_;
-    std::atomic<bool> should_stop_metadata_refresh_thread_{false};
-    std::thread metadata_refresh_thread_;
+    struct MetadataRefreshPoller;
+    std::unique_ptr<MetadataRefreshPoller> metadata_refresh_poller_;
 };
 
 }  // namespace mooncake

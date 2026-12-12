@@ -7,7 +7,7 @@ if(NOT ASIO_INCLUDE_DIR)
 endif()
 
 set(MOONCAKE_COMMON_SOURCES crc_checksum.cpp default_config.cpp environ.cpp
-                            rpc_client_io_context.cpp)
+                            rpc_client_io_context.cpp timer_scheduler.cpp)
 
 add_library(asio_shared SHARED asio_impl.cpp)
 
