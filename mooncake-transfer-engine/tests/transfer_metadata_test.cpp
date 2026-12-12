@@ -2150,6 +2150,26 @@ TEST(BarexPortAllocationTest, ValidatesAccPortRangeBounds) {
 }
 #endif
 
+// Notifications pushed through the RDMA control-plane path share the peer
+// notify vector, so they need the same bound receivePeerNotify applies
+// (#4445): a flooding peer or an app that never drains getNotifies() must not
+// grow RSS without limit.
+TEST_F(TransferMetadataTest, PushNotifyCappedLikePeerNotify) {
+    const size_t max_entries = getHandshakeMaxNotifyEntries();
+    ASSERT_GT(max_entries, 0u);
+
+    TransferMetadata::NotifyDesc desc;
+    for (size_t i = 0; i < max_entries + 4; ++i) {
+        desc.name = "notify-" + std::to_string(i);
+        metadata_client->pushNotify(desc);
+    }
+
+    std::vector<TransferMetadata::NotifyDesc> drained;
+    ASSERT_EQ(metadata_client->getNotifies(drained), 0);
+    ASSERT_EQ(max_entries, drained.size());
+    ASSERT_EQ("notify-4", drained.front().name);
+}
+
 }  // namespace mooncake
 
 int main(int argc, char **argv) {
