@@ -7438,6 +7438,198 @@ TEST_F(MasterServiceHATest, BatchRemoveFinalizesEachObjectAfterDurable) {
     EXPECT_TRUE(after_finalize.has_value()) << toString(after_finalize.error());
 }
 
+// A key that still has a readable replica next to an invalidated one must be
+// deleted as a whole no matter which entry point asks. Under HA + OpLog the
+// batch path used to journal a stale-replica cleanup and answer
+// OBJECT_ALREADY_EXISTS, leaving the key in place while a single Remove
+// deleted it.
+TEST_F(MasterServiceHATest, BatchRemoveMatchesSingleRemoveWithAStaleReplica) {
+    const std::string cluster_id = "test_batch_remove_parity_stale";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MakeStrictHAConfig();
+    config.cluster_id = cluster_id;
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+    struct ResumeOnExit {
+        GatedOrderedOpLogWriter& writer;
+        ~ResumeOnExit() { writer.ResumeCallbacks(); }
+    } resume{*writer};
+
+    const auto mounted = PrepareSimpleSegment(service);
+    OpLogBatchStorage storage(cluster_id, *backend);
+    // The writer groups entries into batches as it sees fit, so a check names
+    // the records, never a batch id.
+    const auto read_entries = [&storage](uint64_t from_id) {
+        std::vector<OpLogEntry> entries;
+        for (uint64_t id = from_id;; ++id) {
+            OpLogBatchRecord batch;
+            if (storage.ReadBatch(id, batch) != ErrorCode::OK) {
+                return entries;
+            }
+            entries.insert(entries.end(), batch.entries.begin(),
+                           batch.entries.end());
+        }
+    };
+    const auto has_entry = [](const std::vector<OpLogEntry>& entries,
+                              OpType op_type, const std::string& key) {
+        return std::any_of(
+            entries.begin(), entries.end(), [&](const OpLogEntry& entry) {
+                return entry.op_type == op_type && entry.object_key == key;
+            });
+    };
+    const auto last_batch_id = [&storage]() {
+        uint64_t last = 0;
+        for (uint64_t id = 1;; ++id) {
+            OpLogBatchRecord batch;
+            if (storage.ReadBatch(id, batch) != ErrorCode::OK) {
+                return last;
+            }
+            last = id;
+        }
+    };
+
+    for (const std::string& key : {"parity_single", "parity_batch"}) {
+        PutObject(service, mounted.client_id, key);
+        // A COMPLETE memory replica whose allocator is already gone: the
+        // object keeps its readable replica, and the dead handle is what the
+        // old batch path mistook for "already exists".
+        auto allocator =
+            std::make_shared<DummyBufferAllocator>("stale", "stale");
+        auto buffer =
+            std::make_unique<AllocatedBuffer>(allocator, nullptr, 1024);
+        allocator.reset();
+        auto guard = MasterServiceTestPeer::WriteObject(
+            service,
+            MasterServiceTestPeer::ObjectIdentity{kDefaultTenant, key});
+        ASSERT_TRUE(guard);
+        std::vector<Replica> replicas;
+        replicas.emplace_back(std::move(buffer), ReplicaStatus::COMPLETE);
+        guard->metadata().AddReplicas(std::move(replicas));
+    }
+
+    // Wait for the setup to reach the journal, then hold the durable
+    // finalizers so the answers below are the synchronous ones the caller
+    // sees.
+    uint64_t setup_last_id = 0;
+    for (int attempt = 0; attempt < 200 && setup_last_id == 0; ++attempt) {
+        if (has_entry(read_entries(1), OpType::PUT_END, "parity_batch")) {
+            setup_last_id = last_batch_id();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    ASSERT_NE(0u, setup_last_id);
+    ASSERT_TRUE(writer->PauseCallbacksAfter(setup_last_id));
+
+    const auto single = service.Remove("parity_single", kDefaultTenant, true);
+    auto batch_results =
+        service.BatchRemove({"parity_batch"}, kDefaultTenant, true);
+    ASSERT_EQ(1u, batch_results.size());
+    ASSERT_TRUE(single.has_value());
+    ASSERT_TRUE(batch_results.front().has_value())
+        << "BatchRemove error="
+        << static_cast<int>(batch_results.front().error());
+
+    // What goes is the whole key, and the journal says so for both.
+    std::vector<OpLogEntry> removals;
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        removals = read_entries(setup_last_id + 1);
+        if (has_entry(removals, OpType::REMOVE, "parity_batch")) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(has_entry(removals, OpType::REMOVE, "parity_single"));
+    EXPECT_TRUE(has_entry(removals, OpType::REMOVE, "parity_batch"));
+    // Not a partial stale sweep dressed up as the answer.
+    EXPECT_FALSE(has_entry(removals, OpType::PUT_END, "parity_batch"));
+
+    writer->ResumeCallbacks();
+    EXPECT_FALSE(
+        service.GetReplicaList("parity_single", kDefaultTenant).has_value());
+    EXPECT_FALSE(
+        service.GetReplicaList("parity_batch", kDefaultTenant).has_value());
+}
+
+// The OpLog is the write-ahead record of a removal: when the writer refuses
+// it, neither entry point may report the key as deleted, and both must answer
+// the writer's error.
+TEST_F(MasterServiceHATest, BatchRemovePropagatesOpLogRejectionLikeRemove) {
+    const std::string cluster_id = "test_batch_remove_parity_rejected";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MakeStrictHAConfig();
+    config.cluster_id = cluster_id;
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    auto* writer = InstallRejectingWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+    const auto mounted = PrepareSimpleSegment(service);
+    PutObject(service, mounted.client_id, "rejected_single");
+    PutObject(service, mounted.client_id, "rejected_batch");
+
+    writer->RejectCommitsWith(ErrorCode::PERSISTENT_FAIL);
+    const auto single = service.Remove("rejected_single", kDefaultTenant, true);
+    auto batch_results =
+        service.BatchRemove({"rejected_batch"}, kDefaultTenant, true);
+    ASSERT_EQ(1u, batch_results.size());
+    ASSERT_FALSE(single.has_value());
+    EXPECT_EQ(ErrorCode::PERSISTENT_FAIL, single.error());
+    ASSERT_FALSE(batch_results.front().has_value());
+    EXPECT_EQ(ErrorCode::PERSISTENT_FAIL, batch_results.front().error());
+    // A refused record leaves the key as it was, for both entry points.
+    EXPECT_TRUE(
+        service.GetReplicaList("rejected_single", kDefaultTenant).has_value());
+    EXPECT_TRUE(
+        service.GetReplicaList("rejected_batch", kDefaultTenant).has_value());
+
+    writer->RejectCommitsWith(ErrorCode::OK);
+    EXPECT_TRUE(
+        service.Remove("rejected_single", kDefaultTenant, true).has_value());
+    auto retried =
+        service.BatchRemove({"rejected_batch"}, kDefaultTenant, true);
+    ASSERT_EQ(1u, retried.size());
+    ASSERT_TRUE(retried.front().has_value())
+        << "BatchRemove error=" << static_cast<int>(retried.front().error());
+}
+
+// Lease protection belongs to the shared decision: an unforced batch removal
+// is refused exactly like an unforced single removal.
+TEST_F(MasterServiceHATest, BatchRemoveRefusesALeasedKeyLikeRemove) {
+    const std::string cluster_id = "test_batch_remove_parity_lease";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MakeStrictHAConfig();
+    config.cluster_id = cluster_id;
+    config.default_kv_lease_ttl = 5000;
+    MasterService service(config);
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+    struct ResumeOnExit {
+        GatedOrderedOpLogWriter& writer;
+        ~ResumeOnExit() { writer.ResumeCallbacks(); }
+    } resume{*writer};
+    const auto mounted = PrepareSimpleSegment(service);
+    PutObject(service, mounted.client_id, "leased_single");
+    PutObject(service, mounted.client_id, "leased_batch");
+    // A read extends the key's lease, so an unforced removal must refuse it.
+    ASSERT_TRUE(service.ExistKey("leased_single", kDefaultTenant).has_value());
+    ASSERT_TRUE(service.ExistKey("leased_batch", kDefaultTenant).has_value());
+
+    const auto single = service.Remove("leased_single", kDefaultTenant, false);
+    auto batch_results =
+        service.BatchRemove({"leased_batch"}, kDefaultTenant, false);
+    ASSERT_EQ(1u, batch_results.size());
+    ASSERT_FALSE(single.has_value());
+    EXPECT_EQ(ErrorCode::OBJECT_HAS_LEASE, single.error());
+    ASSERT_FALSE(batch_results.front().has_value());
+    EXPECT_EQ(ErrorCode::OBJECT_HAS_LEASE, batch_results.front().error());
+    EXPECT_TRUE(
+        service.GetReplicaList("leased_single", kDefaultTenant).has_value());
+    EXPECT_TRUE(
+        service.GetReplicaList("leased_batch", kDefaultTenant).has_value());
+}
+
 TEST_F(MasterServiceHATest, RemoveAllWritesBatchRecordOpLog) {
     const std::string cluster_id = "test_batch_record_remove_all_cluster";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();

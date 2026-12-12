@@ -1483,6 +1483,14 @@ class MasterService {
     static tl::expected<void, ErrorCode> CheckRemovable(
         const ObjectMetadata& metadata, const route::ObjectState& state,
         bool force, std::chrono::system_clock::time_point now);
+    // The delete decision every entry point shares, for a key the caller
+    // already holds the lock of: refuses an absent object, a managed weight,
+    // a held lease, an incomplete replica or a replication task, and deletes
+    // the whole key (journaled as one REMOVE under HA + OpLog).
+    tl::expected<void, ErrorCode> RemoveHeldObject(MetadataAccessorRW& accessor,
+                                                   const std::string& key,
+                                                   bool force,
+                                                   bool allow_managed_weight);
     struct RemoveResult {
         long removed_count{0};
         int64_t freed_bytes{0};
