@@ -133,6 +133,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     nvme_kv/key_conflict_policy.cpp
     nvme_kv/object_layout.cpp
     nvme_kv/object_store.cpp
+    nof_io_layout.cpp
     config/shared_nvme_kv_config.cpp
     transfer_task.cpp
     config/nof_debug_config.cpp
