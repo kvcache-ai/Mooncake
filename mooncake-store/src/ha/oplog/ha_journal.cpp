@@ -1,0 +1,325 @@
+#include "ha/oplog/ha_journal.h"
+
+#include <glog/logging.h>
+
+#include <utility>
+
+#include "ha/ha_types.h"
+#include "ha/kv/ha_kv_backend_factory.h"
+#include "ha/oplog/batch_oplog_pruning_worker.h"
+#include "ha/oplog/oplog_batch_storage.h"
+
+namespace mooncake {
+
+namespace {
+
+HaJournal::WriterFactory DefaultWriterFactory() {
+    return [](OrderedOpLogWriterConfig writer_config,
+              OrderedOpLogWriter::WriteBatchFn write_batch) {
+        return std::make_unique<OrderedOpLogWriter>(std::move(writer_config),
+                                                    std::move(write_batch));
+    };
+}
+
+}  // namespace
+
+HaJournal::Reservation::Reservation(HaJournal* journal,
+                                    OrderedOpLogWriter::Reservation inner,
+                                    size_t count) noexcept
+    : journal_(journal), inner_(std::move(inner)), count_(count) {}
+
+HaJournal::Reservation::Reservation(Reservation&& other) noexcept
+    : journal_(std::exchange(other.journal_, nullptr)),
+      inner_(std::move(other.inner_)),
+      count_(std::exchange(other.count_, 0)) {}
+
+HaJournal::Reservation& HaJournal::Reservation::operator=(
+    Reservation&& other) noexcept {
+    if (this != &other) {
+        journal_ = std::exchange(other.journal_, nullptr);
+        inner_ = std::move(other.inner_);
+        count_ = std::exchange(other.count_, 0);
+    }
+    return *this;
+}
+
+tl::expected<uint64_t, ErrorCode> HaJournal::Reservation::Commit(
+    OpLogEntry entry, DurableCallback on_durable) {
+    HaJournal* journal = std::exchange(journal_, nullptr);
+    OrderedOpLogWriter::Reservation inner = std::move(inner_);
+    const size_t count = std::exchange(count_, 0);
+    if (!journal || count != 1) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!journal->config_.enabled) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!journal->ordered_oplog_writer_) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    auto resolved_tenant = journal->ResolveTenant(entry.tenant_id);
+    if (!resolved_tenant) {
+        return tl::unexpected(resolved_tenant.error());
+    }
+    entry.tenant_id = std::move(resolved_tenant.value());
+    auto pending = journal->ordered_oplog_writer_->Commit(
+        std::move(inner), std::move(entry), std::move(on_durable));
+    if (!pending) {
+        return tl::unexpected(pending.error());
+    }
+    return pending.value().sequence_id();
+}
+
+tl::expected<uint64_t, ErrorCode> HaJournal::Reservation::Commit(
+    std::vector<OpLogEntry> entries, DurableCallback on_durable) {
+    HaJournal* journal = std::exchange(journal_, nullptr);
+    OrderedOpLogWriter::Reservation inner = std::move(inner_);
+    const size_t count = std::exchange(count_, 0);
+    if (!journal || entries.empty() || entries.size() != count) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!journal->config_.enabled) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!journal->ordered_oplog_writer_) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    for (auto& entry : entries) {
+        auto resolved_tenant = journal->ResolveTenant(entry.tenant_id);
+        if (!resolved_tenant) {
+            return tl::unexpected(resolved_tenant.error());
+        }
+        entry.tenant_id = std::move(resolved_tenant.value());
+    }
+    auto pending = journal->ordered_oplog_writer_->CommitBatch(
+        std::move(inner), std::move(entries), std::move(on_durable));
+    if (!pending) {
+        return tl::unexpected(pending.error());
+    }
+    return pending.value().back().sequence_id();
+}
+
+HaJournal::HaJournal(HaJournalConfig config, WriterFactory writer_factory)
+    : config_(std::move(config)),
+      writer_factory_(writer_factory ? std::move(writer_factory)
+                                     : DefaultWriterFactory()) {}
+
+HaJournal::~HaJournal() { Stop(); }
+
+ErrorCode HaJournal::Initialize(std::shared_ptr<HaKvBackend> backend) {
+    if (!backend) {
+        if (!config_.enabled || config_.cluster_id.empty()) {
+            return ErrorCode::OK;
+        }
+        if (config_.ha_backend_connstring.empty()) {
+            LOG(INFO) << "Skipping automatic batch-record OpLog writer "
+                         "initialization; no HA backend connstring configured";
+            return ErrorCode::OK;
+        }
+        if (ordered_oplog_writer_ || batch_oplog_storage_) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+        auto backend_type = ha::ParseHABackendType(config_.ha_backend_type);
+        if (!backend_type.has_value()) {
+            LOG(ERROR) << "Failed to create HA batch-record OpLog writer: "
+                          "invalid HA backend";
+            return ErrorCode::INVALID_PARAMS;
+        }
+        auto created = CreateHaKvBackend(ha::HABackendSpec{
+            .type = backend_type.value(),
+            .connstring = config_.ha_backend_connstring,
+            .cluster_namespace = config_.cluster_id,
+            .ha_redis_expected_replicas_per_shard =
+                config_.ha_redis_expected_replicas_per_shard,
+        });
+        if (!created) {
+            return created.error();
+        }
+        backend = std::move(created.value());
+    } else {
+        if (!config_.enabled) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        if (ordered_oplog_writer_ || batch_oplog_storage_) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+    }
+
+    if (!backend->SupportsTxn()) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+
+    const bool require_fenced_writer = config_.view_version > 0;
+    auto storage =
+        std::make_unique<OpLogBatchStorage>(config_.cluster_id, *backend);
+    DurablePrefix durable_prefix;
+    ErrorCode err = storage->InitDurablePrefix(durable_prefix);
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    if (require_fenced_writer) {
+        err = storage->ClaimProducerView(config_.view_version);
+        if (err != ErrorCode::OK) {
+            LOG(ERROR) << "Failed to claim producer view for batch OpLog "
+                       << "writer: " << toString(err);
+            return err;
+        }
+    }
+
+    OrderedOpLogWriterConfig writer_config;
+    writer_config.max_entries_per_batch = config_.max_entries_per_batch;
+    writer_config.initial_durable_prefix = durable_prefix;
+    OpLogBatchStorage* storage_ptr = storage.get();
+    const ViewVersionId producer_view_version = config_.view_version;
+    OrderedOpLogWriter::WriteBatchFn write_batch =
+        [storage_ptr, require_fenced_writer, producer_view_version](
+            const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            if (require_fenced_writer) {
+                return storage_ptr->WriteBatchAndAdvancePrefix(
+                    batch, expected_prefix, producer_view_version);
+            }
+            return storage_ptr->WriteBatchAndAdvancePrefix(batch,
+                                                           expected_prefix);
+        };
+    auto writer = writer_factory_(writer_config, std::move(write_batch));
+    if (!writer) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (terminal_callback_) {
+        writer->SetTerminalCallback(terminal_callback_);
+    }
+    if (!writer->IsAccepting()) {
+        return writer->LastError();
+    }
+    writer->Start();
+
+    kv_backend_ = std::move(backend);
+    batch_oplog_storage_ = std::move(storage);
+    ordered_oplog_writer_ = std::move(writer);
+    ordered_oplog_writer_->ActivateRuntimeMetrics();
+    return ErrorCode::OK;
+}
+
+void HaJournal::SetTerminalCallback(TerminalCallback callback) {
+    terminal_callback_ = callback;
+    if (ordered_oplog_writer_) {
+        ordered_oplog_writer_->SetTerminalCallback(std::move(callback));
+    }
+}
+
+ErrorCode HaJournal::StartPruning(uint64_t chunk_batch_count,
+                                  uint64_t max_batches_per_second) {
+    std::lock_guard lock(pruning_mutex_);
+    if (pruning_stop_requested_) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    if (chunk_batch_count == 0 || max_batches_per_second == 0 ||
+        !batch_oplog_storage_) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (!pruning_worker_) {
+        pruning_worker_ = std::make_unique<BatchOpLogPruningWorker>(
+            *batch_oplog_storage_, chunk_batch_count, max_batches_per_second);
+    }
+    return pruning_worker_->Start();
+}
+
+void HaJournal::RequestStop() {
+    std::lock_guard lock(pruning_mutex_);
+    pruning_stop_requested_ = true;
+    if (pruning_worker_) {
+        pruning_worker_->RequestStop();
+    }
+}
+
+void HaJournal::Stop() {
+    std::unique_ptr<BatchOpLogPruningWorker> worker;
+    {
+        std::lock_guard lock(pruning_mutex_);
+        pruning_stop_requested_ = true;
+        if (pruning_worker_) {
+            pruning_worker_->RequestStop();
+            worker = std::move(pruning_worker_);
+        }
+    }
+    if (worker) {
+        worker->Stop();
+    }
+    if (ordered_oplog_writer_) {
+        ordered_oplog_writer_->Stop();
+    }
+}
+
+void HaJournal::SetWriterFactory(WriterFactory factory) {
+    if (!factory || ordered_oplog_writer_) {
+        return;
+    }
+    writer_factory_ = std::move(factory);
+}
+
+tl::expected<std::string, ErrorCode> HaJournal::ResolveTenant(
+    const std::string& tenant_id) const {
+    const TenantId resolved_tenant(config_.multi_tenant
+                                       ? tenant_id
+                                       : std::string(TenantId::kDefaultValue));
+    if (!resolved_tenant.IsValid()) {
+        return tl::unexpected(ErrorCode::TENANT_NOT_REGISTERED);
+    }
+    return resolved_tenant.value();
+}
+
+tl::expected<HaJournal::Reservation, ErrorCode> HaJournal::Reserve(
+    size_t count) {
+    if (!config_.enabled || count == 0) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!ordered_oplog_writer_) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    auto inner = count == 1 ? ordered_oplog_writer_->Reserve()
+                            : ordered_oplog_writer_->ReserveBatch(count);
+    if (!inner) {
+        return tl::unexpected(inner.error());
+    }
+    return Reservation(this, std::move(inner.value()), count);
+}
+
+tl::expected<uint64_t, ErrorCode> HaJournal::Append(
+    OpLogEntry entry, DurableCallback on_durable) {
+    if (!config_.enabled) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!ordered_oplog_writer_) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    auto resolved_tenant = ResolveTenant(entry.tenant_id);
+    if (!resolved_tenant) {
+        return tl::unexpected(resolved_tenant.error());
+    }
+    entry.tenant_id = std::move(resolved_tenant.value());
+    auto inner = ordered_oplog_writer_->Reserve();
+    if (!inner) {
+        return tl::unexpected(inner.error());
+    }
+    auto pending = ordered_oplog_writer_->Commit(
+        std::move(inner.value()), std::move(entry), std::move(on_durable));
+    if (!pending) {
+        return tl::unexpected(pending.error());
+    }
+    return pending.value().sequence_id();
+}
+
+async_simple::Future<ErrorCode> HaJournal::AwaitDurable(
+    uint64_t sequence_id, std::chrono::milliseconds timeout) {
+    if (!config_.enabled) {
+        return async_simple::makeReadyFuture<ErrorCode>(ErrorCode::OK);
+    }
+    if (!ordered_oplog_writer_) {
+        return async_simple::makeReadyFuture<ErrorCode>(
+            ErrorCode::INTERNAL_ERROR);
+    }
+    return ordered_oplog_writer_->AwaitDurable(sequence_id, timeout);
+}
+
+}  // namespace mooncake

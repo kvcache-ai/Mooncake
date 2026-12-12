@@ -258,11 +258,11 @@ class MasterServiceTestPeer {
         return service.segment_pool_;
     }
 
-    static auto& BatchOplogStorage(MasterService& service) {
-        return service.batch_oplog_storage_;
+    static auto* BatchOplogStorage(MasterService& service) {
+        return service.ha_journal_.storage();
     }
-    static const auto& BatchOplogStorage(const MasterService& service) {
-        return service.batch_oplog_storage_;
+    static const auto* BatchOplogStorage(const MasterService& service) {
+        return service.ha_journal_.storage();
     }
 
     static auto& ClientSessions(MasterService& service) {
@@ -410,11 +410,11 @@ class MasterServiceTestPeer {
         return service.need_mem_eviction_;
     }
 
-    static auto& OrderedOplogWriter(MasterService& service) {
-        return service.ordered_oplog_writer_;
+    static auto* OrderedOplogWriter(MasterService& service) {
+        return service.ha_journal_.writer();
     }
-    static const auto& OrderedOplogWriter(const MasterService& service) {
-        return service.ordered_oplog_writer_;
+    static const auto* OrderedOplogWriter(const MasterService& service) {
+        return service.ha_journal_.writer();
     }
 
     static auto& PromotionAdmissionThreshold(MasterService& service) {
@@ -579,8 +579,18 @@ class MasterServiceTestPeer {
         OpType type, const std::string& tenant_id, const std::string& key,
         const std::string& payload,
         MasterService::DurableFinalizeCallback callback) {
-        return service_.AppendOpLogWithDurableFinalize(
+        auto seq = service_.AppendOpLogWithDurableFinalize(
             type, tenant_id, key, payload, std::move(callback));
+        if (!seq) {
+            return tl::unexpected(seq.error());
+        }
+        OpLogEntry entry;
+        entry.sequence_id = seq.value();
+        entry.op_type = type;
+        entry.tenant_id = tenant_id;
+        entry.object_key = key;
+        entry.payload = payload;
+        return entry;
     }
 
     void CleanupExpiredDynamicReplicationState() {

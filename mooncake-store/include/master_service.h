@@ -64,6 +64,7 @@
 #include "ha/snapshot/batch_oplog/promotion.h"
 #include "task_manager.h"
 #include "kv_event/kv_event_publisher.h"
+#include "ha/oplog/ha_journal.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "allocator.h"
@@ -81,11 +82,7 @@ class Evictor;
 }  // namespace eviction
 
 // Forward declarations
-class HaKvBackend;
 class HttpMetadataServer;
-class OpLogBatchStorage;
-class OrderedOpLogWriter;
-class BatchOpLogPruningWorker;
 
 namespace test {
 class MasterServiceTestPeer;
@@ -123,11 +120,8 @@ class MasterService {
    public:
     using NoFProbeFn =
         std::function<bool(const std::string&, uint32_t, std::string*)>;
-    using DurableFinalizeCallback =
-        std::function<void(const OpLogEntry& durable_entry)>;
-    using BatchOpLogWriterFactory =
-        std::function<std::unique_ptr<OrderedOpLogWriter>(
-            OrderedOpLogWriterConfig, OrderedOpLogWriter::WriteBatchFn)>;
+    using DurableFinalizeCallback = HaJournal::DurableCallback;
+    using BatchOpLogWriterFactory = HaJournal::WriterFactory;
 
     MasterService();
     MasterService(const MasterServiceConfig& config);
@@ -2201,7 +2195,6 @@ class MasterService {
 
     const bool enable_oplog_;
     const bool weight_management_mutations_enabled_;
-    const uint32_t oplog_batch_max_entries_;
     const uint64_t restore_repair_durable_timeout_ms_;
 
     // cluster id for persistent sub directory
@@ -2532,40 +2525,24 @@ class MasterService {
                           const route::WriteGuard& guard);
     void PublishKvCleared(const TenantId& tenant_id);
 
-    // OpLog publishing
-    std::shared_ptr<HaKvBackend> batch_oplog_kv_backend_;
-    std::unique_ptr<OpLogBatchStorage> batch_oplog_storage_;
-    std::unique_ptr<OrderedOpLogWriter> ordered_oplog_writer_;
-    std::unique_ptr<BatchOpLogPruningWorker> batch_oplog_pruning_worker_;
-    // Serializes the pruning worker's pointer publication with asynchronous
-    // stop requests. The stop latch belongs to this service instance and is
-    // intentionally not cleared by a later worker Start().
-    std::mutex batch_oplog_pruning_mutex_;
-    bool batch_oplog_pruning_stop_requested_{false};
-    BatchOpLogWriterFactory batch_oplog_writer_factory_;
+    // OpLog publishing substrate (Layer 0)
+    HaJournal ha_journal_;
 
-    // OpLog publishing helpers
+    // OpLog publishing helpers (ObjectMetadata serialization stays in
+    // MasterService / future ObjectStore to keep HaJournal domain-agnostic)
     std::string SerializeMetadataForOpLog(const ObjectMetadata& metadata) const;
     std::string SerializeMetadataForOpLogFromReplicaDescriptors(
         const ObjectMetadata& metadata,
         const std::vector<Replica::Descriptor>& replicas) const;
-    ErrorCode InitializeBatchOpLogWriter(std::shared_ptr<HaKvBackend> backend,
-                                         bool require_fenced_writer);
     tl::expected<uint64_t, ErrorCode> AppendOpLogVisibleBeforeDurable(
         OpType type, const std::string& tenant_id, const std::string& key,
         const std::string& payload);
-    tl::expected<OpLogEntry, ErrorCode> AppendOpLogWithDurableFinalize(
+    tl::expected<uint64_t, ErrorCode> AppendOpLogWithDurableFinalize(
         OpType type, const std::string& tenant_id, const std::string& key,
         const std::string& payload, DurableFinalizeCallback callback);
-    // Commit a set of entries as one indivisible batch record, so a durable
-    // prefix either covers the whole set or none of it. Returns the last
-    // assigned sequence id on success.
-    tl::expected<uint64_t, ErrorCode> AppendOpLogBatchWithDurableFinalize(
-        std::vector<OpLogEntry> entries, DurableFinalizeCallback callback);
-    tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
-    ReserveBatchOpLogSlot();
-    tl::expected<OpLogEntry, ErrorCode> AppendReservedOpLogWithDurableFinalize(
-        OrderedOpLogWriter::Reservation&& reservation, OpType type,
+    tl::expected<HaJournal::Reservation, ErrorCode> ReserveBatchOpLogSlot();
+    tl::expected<uint64_t, ErrorCode> AppendReservedOpLogWithDurableFinalize(
+        HaJournal::Reservation&& reservation, OpType type,
         const std::string& tenant_id, const std::string& key,
         const std::string& payload, DurableFinalizeCallback callback);
 
@@ -2628,7 +2605,7 @@ class MasterService {
      * Does not wait for durability; commit failures are returned to the caller.
      */
     tl::expected<void, ErrorCode> PersistSegmentOpForHA(
-        const char* why, OrderedOpLogWriter::Reservation&& reservation,
+        const char* why, HaJournal::Reservation&& reservation,
         const OpLogEntry& entry, DurableFinalizeCallback callback = nullptr);
 
     /**
