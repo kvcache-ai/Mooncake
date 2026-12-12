@@ -11,11 +11,11 @@
 //
 // It has no ownership lock: whoever owns the envelope decides how the
 // envelope as a whole is guarded. The `lock` member below is internal and
-// narrower — it protects `group_lease_` (reassigned only under both the key's
-// exclusive route lock and `lock`) and `soft_pin_timeout`, so a holder of the
-// envelope can read either without them tearing. `group_id` is immutable after
-// construction (`const`), so ungrouped objects store their authoritative
-// `Lease` inline and access it lock-free.
+// narrower — it protects `soft_pin_timeout`, so a holder of the envelope can
+// read or lazily expire it under a shared route lock without tearing. The
+// lease union (`inline_lease_` / `group_lease_`) is only re-tagged via
+// non-`const` `SetGroupLease()` under the key's exclusive route lock, and
+// `Lease` itself is lock-free atomic, so all lease accessors are lock-free.
 
 #include <algorithm>
 #include <cassert>
@@ -72,6 +72,11 @@ struct ObjectMetadata {
         if (soft_pin_timeout) {
             MasterMetricManager::instance().dec_soft_pin_key_count(1);
         }
+        if (has_group_lease_) {
+            std::destroy_at(&group_lease_);
+        } else {
+            std::destroy_at(&inline_lease_);
+        }
     }
 
     // Non-owning key view passed by ObjectRoute::PublishLocked so key-group
@@ -102,7 +107,8 @@ struct ObjectMetadata {
           key_group(
               MasterMetricManager::instance().classify_key_group(key_.value)),
           hard_pinned(enable_hard_pin),
-          is_grouped_(!group_id.empty()),
+          has_group_lease_(false),
+          inline_lease_(),
           soft_pin_timeout(std::move(committed_soft_pin_timeout)) {
         parts_.emplace_back(value_length, std::move(reps));
         MasterMetricManager::instance().inc_key_count(1);
@@ -188,17 +194,20 @@ struct ObjectMetadata {
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
-    // Cached `!group_id.empty()` stored in the 1-byte padding slot next to
-    // `inline_lease_` so ungrouped lease checks stay on a single cache line.
-    const bool is_grouped_{false};
-    // Authoritative lease for ungrouped objects, and fallback for grouped
-    // objects until PublishLocked / RebuildGroupState attaches `group_lease_`.
-    // ObjectMetadata is non-movable, so `inline_lease_` has a stable address
-    // for the envelope's lifetime and never escapes into the group index.
-    mutable Lease inline_lease_;
-    // Shared lease for grouped objects only; always null for ungrouped
-    // objects. Reassigned only under the key's exclusive route lock and `lock`.
-    mutable std::shared_ptr<Lease> group_lease_ GUARDED_BY(lock);
+    // Occupies the existing 1-byte padding slot immediately before the 16-byte
+    // lease union so the tag and `inline_lease_` share one cache line with zero
+    // sizeof(ObjectMetadata) growth relative to a standalone shared_ptr<Lease>.
+    // Mutated only under the key's exclusive route lock via `SetGroupLease()`.
+    bool has_group_lease_{false};
+    // Authoritative lease: `inline_lease_` is active for ungrouped objects (and
+    // for grouped objects before PublishLocked / RebuildGroupState attaches a
+    // shared lease); `group_lease_` is active only once attached via
+    // `SetGroupLease()`. ObjectMetadata is non-movable, so `inline_lease_` has
+    // a stable address for the envelope's lifetime.
+    union {
+        mutable Lease inline_lease_;
+        std::shared_ptr<Lease> group_lease_;
+    };
     mutable std::optional<std::chrono::system_clock::time_point>
         soft_pin_timeout GUARDED_BY(lock);  // committed object soft-pin
                                             // deadline
@@ -405,107 +414,78 @@ struct ObjectMetadata {
         });
     }
 
-    // Assign the shared group lease under the key's exclusive route lock.
-    // Must only be called on grouped objects.
-    void SetGroupLease(std::shared_ptr<Lease> lease) const EXCLUDES(lock) {
+    // Assign or detach the shared group lease under the key's exclusive route
+    // lock (non-`const` enforces exclusive access at compile time). Passing
+    // nullptr reverts a grouped object back to a fresh `inline_lease_` (e.g.
+    // when simulating snapshot restore before RebuildGroupState runs).
+    void SetGroupLease(std::shared_ptr<Lease> lease) noexcept {
         assert(IsGrouped());
-        SpinLocker locker(&lock);
-        group_lease_ = std::move(lease);
-    }
-
-    // Detach the shared group lease (used by tests simulating snapshot restore
-    // before RebuildGroupState runs; falls back to `inline_lease_` until
-    // RebuildGroupState attaches a new group lease).
-    void ClearGroupLease() const EXCLUDES(lock) {
-        assert(IsGrouped());
-        SpinLocker locker(&lock);
-        group_lease_.reset();
+        if (lease) {
+            if (has_group_lease_) {
+                group_lease_ = std::move(lease);
+            } else {
+                std::destroy_at(&inline_lease_);
+                std::construct_at(&group_lease_, std::move(lease));
+                has_group_lease_ = true;
+            }
+        } else if (has_group_lease_) {
+            std::destroy_at(&group_lease_);
+            std::construct_at(&inline_lease_);
+            has_group_lease_ = false;
+        }
     }
 
     // Raw identity of the shared group lease, or nullptr when ungrouped (or
-    // before RebuildGroupState attaches one).
-    [[nodiscard]] const Lease* GroupLeaseRaw() const EXCLUDES(lock) {
-        if (!IsGrouped()) {
-            return nullptr;
-        }
-        SpinLocker locker(&lock);
-        return group_lease_.get();
+    // before RebuildGroupState attaches one). Caller holds the key's route lock
+    // (shared or exclusive).
+    [[nodiscard]] const Lease* GroupLeaseRaw() const noexcept {
+        return has_group_lease_ ? group_lease_.get() : nullptr;
     }
 
-    // Owning handle to the shared group lease, or nullptr when ungrouped.
-    [[nodiscard]] std::shared_ptr<const Lease> GroupLeaseShared() const
-        EXCLUDES(lock) {
-        if (!IsGrouped()) {
-            return nullptr;
-        }
-        SpinLocker locker(&lock);
-        return group_lease_;
+    // Owning handle to the shared group lease, or nullptr when ungrouped (or
+    // before RebuildGroupState attaches one). Caller holds the key's route lock
+    // (shared or exclusive); copying an unmutated std::shared_ptr is
+    // thread-safe.
+    [[nodiscard]] std::shared_ptr<const Lease> GroupLeaseShared()
+        const noexcept {
+        return has_group_lease_ ? group_lease_ : nullptr;
     }
 
-    // Pointer to the authoritative lease currently active on this object
-    // (valid while the caller holds the key's route lock).
-    [[nodiscard]] const Lease* ActiveLeasePtr() const EXCLUDES(lock) {
-        if (!IsGrouped()) {
-            return &inline_lease_;
-        }
-        SpinLocker locker(&lock);
-        return &ActiveLeaseLocked();
-    }
-
-    // Grant a read lease at now() + ttl. Ungrouped objects update
-    // `inline_lease_` lock-free; grouped objects extend the shared group TTL
-    // under `lock`. A zero ttl is a no-op on a live lease (PutEnd cannot
-    // expire a live group).
-    void GrantReadLease(std::chrono::milliseconds ttl) const EXCLUDES(lock) {
-        if (!IsGrouped()) {
-            inline_lease_.GrantReadLease(ttl);
-            return;
-        }
-        SpinLocker locker(&lock);
-        ActiveLeaseLocked().GrantReadLease(ttl);
+    // Grant a read lease at now() + ttl on the authoritative lease. Caller
+    // holds the key's route lock (shared or exclusive); Lease is lock-free
+    // atomic. A zero ttl is a no-op on a live lease (PutEnd cannot expire a
+    // live group).
+    void GrantReadLease(std::chrono::milliseconds ttl) const {
+        ActiveLease().GrantReadLease(ttl);
     }
 
     // Extend the read lease to a precomputed deadline while the caller holds
-    // the key's route lock (shared or exclusive). `group_lease_` is only
-    // reassigned under the key's exclusive write lock (PublishLocked /
-    // RebuildGroupState), and Lease::ExtendTo is lock-free atomic.
-    void ExtendReadLeaseTo(std::chrono::system_clock::time_point deadline) const
-        NO_THREAD_SAFETY_ANALYSIS {
-        ActiveLeaseUnlocked().ExtendTo(deadline);
+    // the key's route lock (shared or exclusive).
+    void ExtendReadLeaseTo(
+        std::chrono::system_clock::time_point deadline) const {
+        ActiveLease().ExtendTo(deadline);
     }
 
     // Overwrite the authoritative lease deadline (may lower it). Used by tests
     // and benchmarks to force a precise expiry.
-    void SetLeaseDeadline(std::chrono::system_clock::time_point deadline) const
-        EXCLUDES(lock) {
-        if (!IsGrouped()) {
-            inline_lease_.SetDeadline(deadline);
-            return;
-        }
-        SpinLocker locker(&lock);
-        ActiveLeaseLocked().SetDeadline(deadline);
+    void SetLeaseDeadline(
+        std::chrono::system_clock::time_point deadline) const {
+        ActiveLease().SetDeadline(deadline);
     }
 
     // Whether the authoritative lease is expired.
-    bool IsLeaseExpired() const EXCLUDES(lock) {
+    bool IsLeaseExpired() const {
         return IsLeaseExpired(std::chrono::system_clock::now());
     }
 
-    bool IsLeaseExpired(std::chrono::system_clock::time_point now) const
-        EXCLUDES(lock) {
-        if (!IsGrouped()) {
-            return inline_lease_.IsExpired(now);
-        }
-        SpinLocker locker(&lock);
-        return ActiveLeaseLocked().IsExpired(now);
+    bool IsLeaseExpired(std::chrono::system_clock::time_point now) const {
+        return ActiveLease().IsExpired(now);
     }
 
     // Lease deadline eviction ranks the object by. Precondition: caller holds
-    // the key's route lock (shared or exclusive), so `group_lease_` cannot be
-    // reassigned concurrently by PublishLocked / RebuildGroupState.
-    std::chrono::system_clock::time_point EvictionDeadline() const
-        NO_THREAD_SAFETY_ANALYSIS {
-        return ActiveLeaseUnlocked().ExpiresAt();
+    // the key's route lock (shared or exclusive).
+    std::chrono::system_clock::time_point EvictionDeadline() const {
+        return ActiveLease().ExpiresAt();
     }
 
     SoftPinEvaluation EvaluateSoftPin(
@@ -656,7 +636,7 @@ struct ObjectMetadata {
 
     bool IsHardPinned() const { return hard_pinned; }
 
-    bool IsGrouped() const noexcept { return is_grouped_; }
+    bool IsGrouped() const noexcept { return !group_id.empty(); }
 
     // Check if the metadata is valid
     // Valid means it has at least one valid replica and size is greater
@@ -720,21 +700,22 @@ struct ObjectMetadata {
         dynamic_replica_state_.reset();
     }
 
-    [[nodiscard]] Lease& ActiveLeaseLocked() const REQUIRES(lock) {
-        return group_lease_ ? *group_lease_ : inline_lease_;
-    }
-
-    [[nodiscard]] Lease& ActiveLeaseUnlocked() const NO_THREAD_SAFETY_ANALYSIS {
-        if (!IsGrouped()) {
+    [[nodiscard]] Lease& ActiveLease() const noexcept {
+        if (!has_group_lease_) [[likely]] {
             return inline_lease_;
         }
-        return group_lease_ ? *group_lease_ : inline_lease_;
+        return *group_lease_;
     }
 
     // The first part sits in the object itself: every object has one today.
     boost::container::small_vector<ObjectPart, 1> parts_;
 };
 
+static_assert(std::is_trivially_destructible_v<Lease> &&
+                  std::is_nothrow_default_constructible_v<Lease>,
+              "Lease must be trivially destructible and nothrow default "
+              "constructible for union lifetime and SetGroupLease noexcept "
+              "safety");
 static_assert(!std::is_move_constructible_v<ObjectMetadata> &&
                   !std::is_copy_constructible_v<ObjectMetadata>,
               "ObjectMetadata must stay non-movable so inline_lease_ has a "

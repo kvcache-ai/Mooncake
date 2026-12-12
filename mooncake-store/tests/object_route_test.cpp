@@ -39,16 +39,6 @@ std::shared_ptr<const Lease> GroupLeaseOf(const ObjectRoute& route,
     return guard->metadata().GroupLeaseShared();
 }
 
-// The authoritative lease pointer for `key` (inline for ungrouped objects,
-// shared for grouped objects); null when the key holds no object.
-const Lease* ActiveLeaseOf(const ObjectRoute& route, std::string_view key) {
-    auto guard = route.Read(key);
-    if (!guard) {
-        return nullptr;
-    }
-    return guard->metadata().ActiveLeasePtr();
-}
-
 // Tears down whatever `key` holds; false when it holds nothing.
 bool TearDownKey(ObjectRoute& route, std::string_view key) {
     auto guard = route.Write(key);
@@ -281,14 +271,79 @@ TEST(ObjectRouteTest, PublishLeavesAnUngroupedObjectOnItsOwnLease) {
     ASSERT_NE(PublishObject(route, "k2"), 0u);
 
     // An ungrouped object joins no group and uses its inline lease: no heap
-    // group lease allocated, distinct per object, and initially expired.
+    // group lease allocated, independent per object, and initially expired.
     EXPECT_TRUE(route.GroupMembers("").empty());
     EXPECT_EQ(GroupLeaseOf(route, "k1"), nullptr);
     EXPECT_EQ(GroupLeaseOf(route, "k2"), nullptr);
-    const Lease* lease = ActiveLeaseOf(route, "k1");
-    ASSERT_NE(lease, nullptr);
-    EXPECT_NE(lease, ActiveLeaseOf(route, "k2"));
-    EXPECT_TRUE(route.Read("k1")->metadata().IsLeaseExpired());
+    const auto now = std::chrono::system_clock::now();
+    const auto future = now + std::chrono::seconds(60);
+    {
+        auto k1 = route.Read("k1");
+        auto k2 = route.Read("k2");
+        ASSERT_TRUE(k1.has_value());
+        ASSERT_TRUE(k2.has_value());
+        EXPECT_EQ(k1->metadata().GroupLeaseRaw(), nullptr);
+        EXPECT_EQ(k2->metadata().GroupLeaseRaw(), nullptr);
+        EXPECT_TRUE(k1->metadata().IsLeaseExpired(now));
+        EXPECT_TRUE(k2->metadata().IsLeaseExpired(now));
+        k1->metadata().ExtendReadLeaseTo(future);
+        EXPECT_FALSE(k1->metadata().IsLeaseExpired(now));
+        EXPECT_TRUE(k2->metadata().IsLeaseExpired(now));
+    }
+}
+
+TEST(ObjectRouteTest, SetGroupLeaseTransitionsUnionCleanly) {
+    ObjectRoute route;
+    ASSERT_NE(PublishObject(route, "gkey", "g_union"), 0u);
+
+    const auto at = [](int seconds) {
+        return std::chrono::system_clock::time_point(
+            std::chrono::seconds(seconds));
+    };
+
+    auto lease1 = std::make_shared<Lease>();
+    lease1->SetDeadline(at(100));
+    auto lease2 = std::make_shared<Lease>();
+    lease2->SetDeadline(at(200));
+    auto lease3 = std::make_shared<Lease>();
+    lease3->SetDeadline(at(300));
+
+    {
+        auto guard = route.Write("gkey");
+        ASSERT_TRUE(guard.has_value());
+        auto& meta = guard->metadata();
+        EXPECT_NE(meta.GroupLeaseRaw(), nullptr);
+
+        // group -> different group
+        meta.SetGroupLease(lease1);
+        EXPECT_EQ(meta.GroupLeaseRaw(), lease1.get());
+        EXPECT_EQ(meta.EvictionDeadline(), at(100));
+        EXPECT_EQ(lease1.use_count(), 2);
+
+        meta.SetGroupLease(lease2);
+        EXPECT_EQ(meta.GroupLeaseRaw(), lease2.get());
+        EXPECT_EQ(meta.EvictionDeadline(), at(200));
+        EXPECT_EQ(lease1.use_count(), 1);
+        EXPECT_EQ(lease2.use_count(), 2);
+
+        // group -> inline, then idempotent inline -> inline
+        meta.SetGroupLease(nullptr);
+        EXPECT_EQ(meta.GroupLeaseRaw(), nullptr);
+        EXPECT_EQ(meta.GroupLeaseShared(), nullptr);
+        EXPECT_EQ(lease2.use_count(), 1);
+        meta.SetLeaseDeadline(at(150));
+        meta.SetGroupLease(nullptr);
+        EXPECT_EQ(meta.EvictionDeadline(), at(150));
+
+        // inline -> group, then destroyed via TearDown
+        meta.SetGroupLease(lease3);
+        EXPECT_EQ(meta.GroupLeaseRaw(), lease3.get());
+        EXPECT_EQ(meta.EvictionDeadline(), at(300));
+        EXPECT_EQ(lease3.use_count(), 2);
+    }
+
+    ASSERT_TRUE(TearDownKey(route, "gkey"));
+    EXPECT_EQ(lease3.use_count(), 1);
 }
 
 TEST(ObjectRouteTest, UngroupedInlineLeaseConcurrentUpdatesKeepMaxDeadline) {
@@ -321,6 +376,7 @@ TEST(ObjectRouteTest, UngroupedInlineLeaseConcurrentUpdatesKeepMaxDeadline) {
                 }
                 (void)meta.IsLeaseExpired(base);
                 (void)meta.EvictionDeadline();
+                std::this_thread::yield();
             }
         });
     }
@@ -379,6 +435,7 @@ TEST(ObjectRouteTest, GroupedLeaseConcurrentUpdatesWithSiblingChurn) {
                 }
                 (void)meta.IsLeaseExpired(base);
                 (void)meta.EvictionDeadline();
+                std::this_thread::yield();
             }
         });
     }
@@ -466,7 +523,7 @@ TEST(ObjectRouteTest, RebuildGroupStateRegroupsMembersOnTheLatestDeadline) {
         auto guard = route.Write(key);
         ASSERT_TRUE(guard.has_value());
         if (guard->metadata().IsGrouped()) {
-            guard->metadata().ClearGroupLease();
+            guard->metadata().SetGroupLease(nullptr);
         }
         guard->metadata().SetLeaseDeadline(at(seconds));
     };
@@ -474,7 +531,6 @@ TEST(ObjectRouteTest, RebuildGroupStateRegroupsMembersOnTheLatestDeadline) {
     restore_lease("k2", 300);
     restore_lease("k3", 200);
     restore_lease("solo", 50);
-    const Lease* solo_lease = ActiveLeaseOf(route, "solo");
 
     route.RebuildGroupState();
 
@@ -493,9 +549,9 @@ TEST(ObjectRouteTest, RebuildGroupStateRegroupsMembersOnTheLatestDeadline) {
     EXPECT_EQ(g2_lease->ExpiresAt(), at(200));
     // An ungrouped object keeps its own inline lease.
     EXPECT_EQ(GroupLeaseOf(route, "solo"), nullptr);
-    EXPECT_EQ(ActiveLeaseOf(route, "solo"), solo_lease);
     auto solo_guard = route.Read("solo");
     ASSERT_TRUE(solo_guard.has_value());
+    EXPECT_EQ(solo_guard->metadata().GroupLeaseRaw(), nullptr);
     EXPECT_EQ(solo_guard->metadata().EvictionDeadline(), at(50));
     EXPECT_EQ(route.ObjectCount(), 4u);
 }
