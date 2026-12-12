@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <set>
 #include <utility>
 #include <exception>
 #include <limits>
@@ -393,13 +392,12 @@ AscendDirectOptions LoadAscendDirectOptions(
     }
 
     if (conf &&
-        conf->contains("transports/ascend_direct/standalone_single_segment")) {
-        options.standalone_single_segment = conf->get(
-            "transports/ascend_direct/standalone_single_segment", false);
+        conf->contains("transports/ascend_direct/standalone_pairwise")) {
+        options.standalone_pairwise =
+            conf->get("transports/ascend_direct/standalone_pairwise", false);
     } else {
-        options.standalone_single_segment =
-            ParseEnvBoolFlagWithFallback("MC_ASCEND_STANDALONE_SINGLE_SEGMENT",
-                                         "ASCEND_STANDALONE_SINGLE_SEGMENT");
+        options.standalone_pairwise = ParseEnvBoolFlagWithFallback(
+            "MC_ASCEND_STANDALONE_PAIRWISE", "ASCEND_STANDALONE_PAIRWISE");
     }
 
     options.roce_mode = ParseEnvEnabled("HCCL_INTRA_ROCE_ENABLE") ||
@@ -567,12 +565,40 @@ std::vector<std::string> ParseHixlNames(const MemorySegmentDesc& detail) {
     return {};
 }
 
+std::vector<int32_t> ParseHixlPhysicalIds(const MemorySegmentDesc& detail) {
+    auto it = detail.device_attrs.find(kHixlPhysicalIdsAttr);
+    if (it == detail.device_attrs.end() || it->second.empty()) {
+        return {};
+    }
+    json parsed = json::parse(it->second, nullptr, false);
+    if (!parsed.is_array()) {
+        return {};
+    }
+    std::vector<int32_t> ids;
+    ids.reserve(parsed.size());
+    for (const auto& item : parsed) {
+        if (!item.is_number_integer()) {
+            return {};
+        }
+        ids.push_back(item.get<int32_t>());
+    }
+    return ids;
+}
+
 const std::string HixlNameResolver::empty_{};
 
 HixlNameResolver::HixlNameResolver(const MemorySegmentDesc& detail) {
+    auto boot_it = detail.device_attrs.find(kHixlBootIdAttr);
+    if (boot_it != detail.device_attrs.end()) {
+        boot_id_ = boot_it->second;
+    }
     names_ = ParseHixlNames(detail);
     if (names_.size() <= 1) {
         return;
+    }
+    physical_ids_ = ParseHixlPhysicalIds(detail);
+    if (physical_ids_.size() != names_.size()) {
+        physical_ids_.clear();
     }
     ranges_.reserve(detail.buffers.size());
     for (const auto& buf : detail.buffers) {
@@ -581,8 +607,10 @@ HixlNameResolver::HixlNameResolver(const MemorySegmentDesc& detail) {
         auto attr = buf.transport_attrs.find(AscendDirect);
         if (attr != buf.transport_attrs.end() && !attr->second.empty()) {
             try {
-                const auto idx = static_cast<size_t>(std::stoul(attr->second));
-                if (idx < names_.size()) {
+                size_t pos = 0;
+                const auto idx =
+                    static_cast<size_t>(std::stoul(attr->second, &pos));
+                if (pos == attr->second.size() && idx < names_.size()) {
                     name_idx = idx;
                     resolved = true;
                 }
@@ -613,22 +641,33 @@ bool RangeCovers(uint64_t begin, uint64_t length, uint64_t offset,
 }
 }  // namespace
 
-std::vector<size_t> HixlNameResolver::CoveringNameIndices(uint64_t dest_addr,
-                                                          size_t length) const {
+void HixlNameResolver::CoveringNameIndices(uint64_t dest_addr, size_t length,
+                                           std::vector<size_t>& out) const {
+    out.clear();
     if (names_.empty()) {
-        return {};
+        return;
     }
     if (names_.size() == 1) {
-        return {0};
+        out.push_back(0);
+        return;
     }
-    std::set<size_t> found;
+    if (out.capacity() < names_.size()) {
+        out.reserve(names_.size());
+    }
     for (const auto& range : ranges_) {
         if (RangeCovers(range.begin, range.length, dest_addr, length) &&
-            range.name_idx < names_.size()) {
-            found.insert(range.name_idx);
+            range.name_idx < names_.size() &&
+            std::find(out.begin(), out.end(), range.name_idx) == out.end()) {
+            out.push_back(range.name_idx);
         }
     }
-    return {found.begin(), found.end()};
+}
+
+std::vector<size_t> HixlNameResolver::CoveringNameIndices(uint64_t dest_addr,
+                                                          size_t length) const {
+    std::vector<size_t> found;
+    CoveringNameIndices(dest_addr, length, found);
+    return found;
 }
 
 const std::string& HixlNameResolver::NameAt(size_t index) const {
@@ -636,6 +675,13 @@ const std::string& HixlNameResolver::NameAt(size_t index) const {
         return empty_;
     }
     return names_[index];
+}
+
+int32_t HixlNameResolver::PhysicalIdAt(size_t index) const {
+    if (index >= physical_ids_.size()) {
+        return -1;
+    }
+    return physical_ids_[index];
 }
 
 const std::string& HixlNameResolver::Resolve(uint64_t dest_addr) const {
@@ -670,8 +716,10 @@ std::string ResolveRemoteHixlName(const MemorySegmentDesc& detail,
         auto attr = buf.transport_attrs.find(AscendDirect);
         if (attr != buf.transport_attrs.end() && !attr->second.empty()) {
             try {
-                const auto idx = static_cast<size_t>(std::stoul(attr->second));
-                if (idx < names.size()) {
+                size_t pos = 0;
+                const auto idx =
+                    static_cast<size_t>(std::stoul(attr->second, &pos));
+                if (pos == attr->second.size() && idx < names.size()) {
                     return names[idx];
                 }
             } catch (const std::exception&) {

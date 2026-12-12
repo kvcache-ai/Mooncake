@@ -325,6 +325,175 @@ class Transport {
             finishIfComplete(t, state);
         }
 
+        // Batched fast path for transports that complete many single-slice
+        // tasks of the same BatchDesc together.
+        //
+        // Compared to calling slice->markSuccess() in a loop:
+        // 1. Pins BatchDesc and updates finished_task_count once per call
+        //    instead of 3 contended BatchDesc RMWs per slice.
+        // 2. Processes slices in fixed-size blocks using block-level acquire
+        //    and release fences rather than per-slice acquire/release ops.
+        //    On weakly ordered CPUs (e.g., ARMv8 where STLR->LDAR cannot be
+        //    reordered), per-slice release-then-acquire serializes DRAM misses
+        //    across scattered Slice/TransferTask objects; block-level fences
+        //    restore memory-level parallelism while preserving standard C++11
+        //    synchronizes-with edges ([atomics.fences]).
+        // 3. Iterates in reverse so a waiter polling from task 0 stays on task
+        //    0 until the rest of the batch is published.
+        //
+        // Any slice that does not match the single-slice, sealed, same-batch
+        // fast path falls back to markSuccess().
+        static void markSuccessBatch(const std::vector<Slice *> &slices) {
+            if (slices.empty()) return;
+            TransferTask *first_task =
+                slices[0] ? slices[0]->task.load(std::memory_order_acquire)
+                          : nullptr;
+            const BatchID batch_id = first_task ? first_task->batch_id : 0;
+            if (!batch_id) {
+                for (auto *s : slices) {
+                    if (s) s->markSuccess();
+                }
+                return;
+            }
+            auto &batch_desc = toBatchDesc(batch_id);
+            if (batch_desc.event_enabled) {
+                for (auto *s : slices) {
+                    if (s) s->markSuccess();
+                }
+                return;
+            }
+            batch_desc.active_completion_callbacks.fetch_add(
+                1, std::memory_order_acq_rel);
+
+            constexpr size_t kBlockSize = 64;
+            Slice *block_slices[kBlockSize];
+            TransferTask *block_tasks[kBlockSize];
+            size_t block_lengths[kBlockSize];
+            BatchID block_batch_ids[kBlockSize];
+            uint64_t block_states[kBlockSize];
+            TransferTask *ready[kBlockSize];
+
+            uint64_t batch_completed = 0;
+            size_t remaining = slices.size();
+            while (remaining > 0) {
+                const size_t n =
+                    remaining < kBlockSize ? remaining : kBlockSize;
+                const size_t base = remaining - n;
+
+                // Pass 1: Load Slice->task pointers in reverse order (relaxed)
+                // so the CPU overlaps DRAM misses across the block.
+                for (size_t k = 0; k < n; ++k) {
+                    Slice *s = slices[base + n - 1 - k];
+                    block_slices[k] = s;
+                    if (s != nullptr) {
+#if defined(__GNUC__) || defined(__clang__)
+                        __builtin_prefetch(&s->status, 1, 3);
+#endif
+                        block_tasks[k] =
+                            s->task.load(std::memory_order_relaxed);
+                        block_lengths[k] = s->length;
+                    } else {
+                        block_tasks[k] = nullptr;
+                        block_lengths[k] = 0;
+                    }
+                }
+                // Synchronizes-with Slice::task stores so TransferTask
+                // pointers are safe to dereference in Pass 2.
+                std::atomic_thread_fence(std::memory_order_acquire);
+
+                // Pass 2: Load completion_state and batch_id (relaxed) while
+                // prefetching each TransferTask cacheline for write.
+                for (size_t k = 0; k < n; ++k) {
+                    TransferTask *t = block_tasks[k];
+                    if (t != nullptr) {
+#if defined(__GNUC__) || defined(__clang__)
+                        __builtin_prefetch(t, 1, 3);
+#endif
+                        block_states[k] = __atomic_load_n(&t->completion_state,
+                                                          __ATOMIC_RELAXED);
+                        block_batch_ids[k] = t->batch_id;
+                    } else {
+                        block_states[k] = 0;
+                        block_batch_ids[k] = 0;
+                    }
+                }
+                // Synchronizes-with sealTaskSubmission() so slice_count and
+                // task metadata observed below are final.
+                std::atomic_thread_fence(std::memory_order_acquire);
+
+                // Pass 3: Prepare all eligible tasks with relaxed stores.
+                size_t ready_count = 0;
+                for (size_t k = 0; k < n; ++k) {
+                    Slice *s = block_slices[k];
+                    TransferTask *t = block_tasks[k];
+                    if (t != nullptr && block_batch_ids[k] == batch_id &&
+                        block_states[k] == kCompletionSealBit &&
+                        __atomic_load_n(&t->slice_count, __ATOMIC_RELAXED) ==
+                            1 &&
+                        !__atomic_load_n(&t->completion_published,
+                                         __ATOMIC_RELAXED)) {
+                        s->status = Slice::SUCCESS;
+                        __atomic_store_n(&t->transferred_bytes,
+                                         block_lengths[k], __ATOMIC_RELAXED);
+                        __atomic_store_n(&t->completion_state,
+                                         kCompletionSealBit | 1,
+                                         __ATOMIC_RELAXED);
+                        __atomic_store_n(&t->completion_published, true,
+                                         __ATOMIC_RELAXED);
+#ifdef USE_EVENT_DRIVEN_COMPLETION
+                        stampMetricsOutcome(t);
+#endif
+                        ready[ready_count++] = t;
+                    } else if (s != nullptr) {
+                        s->markSuccess();
+                    }
+                }
+
+                // Pass 4: Publish success_slice_count with a single release
+                // fence for the block, pairing with acquire loads in
+                // getTransferStatus().
+                if (ready_count > 0) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                    for (size_t k = 0; k < ready_count; ++k) {
+                        __atomic_store_n(&ready[k]->success_slice_count, 1,
+                                         __ATOMIC_RELAXED);
+                    }
+#ifdef USE_EVENT_DRIVEN_COMPLETION
+                    std::atomic_thread_fence(std::memory_order_release);
+                    for (size_t k = 0; k < ready_count; ++k) {
+                        __atomic_store_n(&ready[k]->is_finished, true,
+                                         __ATOMIC_RELAXED);
+                    }
+#endif
+                    batch_completed += ready_count;
+                }
+
+                remaining = base;
+            }
+            if (batch_completed > 0) {
+#ifndef USE_EVENT_DRIVEN_COMPLETION
+                batch_desc.finished_task_count.fetch_add(
+                    batch_completed, std::memory_order_acq_rel);
+#else
+                const auto prev = batch_desc.finished_task_count.fetch_add(
+                    batch_completed, std::memory_order_acq_rel);
+                const uint64_t wake_at =
+                    static_cast<uint64_t>(batch_desc.batch_size);
+                if (prev < wake_at && prev + batch_completed >= wake_at) {
+                    {
+                        std::lock_guard<std::mutex> lock(
+                            batch_desc.completion_mutex);
+                        batch_desc.is_finished.store(true,
+                                                     std::memory_order_release);
+                    }
+                    batch_desc.completion_cv.notify_all();
+                }
+#endif
+            }
+            batch_desc.active_completion_callbacks.fetch_sub(
+                1, std::memory_order_acq_rel);
+        }
+
         void markFailed() {
             CompletionCallbackPin pin(task);
             status = Slice::FAILED;

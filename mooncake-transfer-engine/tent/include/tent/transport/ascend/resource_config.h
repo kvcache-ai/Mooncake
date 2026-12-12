@@ -39,6 +39,8 @@ constexpr int32_t kAscendTimeoutDisconnectMs = 1000;
 constexpr const char* kDefaultLocalCommRes = R"({"version":"1.3"})";
 constexpr const char* kHixlNameAttr = "hixl_name";
 constexpr const char* kHixlNamesAttr = "hixl_names";
+constexpr const char* kHixlPhysicalIdsAttr = "hixl_physical_ids";
+constexpr const char* kHixlBootIdAttr = "hixl_boot_id";
 
 struct AscendDirectOptions {
     int32_t transfer_timeout_ms = kAscendDefaultTransferTimeoutMs;
@@ -48,7 +50,7 @@ struct AscendDirectOptions {
     bool store_te_init = false;
     bool use_fabric_mem = false;
     bool use_shmem = false;
-    bool standalone_single_segment = false;
+    bool standalone_pairwise = false;
     bool roce_mode = false;
     std::string rdma_tc;
     std::string rdma_sl;
@@ -114,13 +116,19 @@ class HixlNameResolver {
     // segment publishes no engine name.
     const std::string& Resolve(uint64_t dest_addr) const;
 
-    // Endpoint indices whose buffers cover the whole [dest, dest+length).
-    // Sorted and unique. One published name yields {0}. Empty means the caller
-    // should use Resolve() for the legacy point match.
+    // Endpoint indices whose buffers cover the whole [dest, dest+length),
+    // deduplicated in registration order (primary first). One published name
+    // yields {0}. Empty means the caller should use Resolve() for the legacy
+    // point match.
+    void CoveringNameIndices(uint64_t dest_addr, size_t length,
+                             std::vector<size_t>& out) const;
     std::vector<size_t> CoveringNameIndices(uint64_t dest_addr,
                                             size_t length) const;
 
+    size_t NameCount() const { return names_.size(); }
     const std::string& NameAt(size_t index) const;
+    int32_t PhysicalIdAt(size_t index) const;
+    const std::string& BootId() const { return boot_id_; }
 
    private:
     struct BufferRange {
@@ -130,6 +138,8 @@ class HixlNameResolver {
     };
 
     std::vector<std::string> names_;
+    std::vector<int32_t> physical_ids_;
+    std::string boot_id_;
     std::vector<BufferRange> ranges_;
 
     static const std::string empty_;

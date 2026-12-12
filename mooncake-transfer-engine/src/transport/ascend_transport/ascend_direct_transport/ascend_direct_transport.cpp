@@ -20,8 +20,8 @@
 #include <glog/logging.h>
 
 #include <cassert>
-#include <memory>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <random>
@@ -81,13 +81,13 @@ Status LocalEngineResolutionError(int32_t caller_engine) {
 }
 
 int ResolveAscendMemType(const std::string& location, void* addr,
-                         adxl::MemType& mem_type) {
+                         hixl::MemType& mem_type) {
     if (location.starts_with("cpu")) {
-        mem_type = adxl::MEM_HOST;
+        mem_type = hixl::MEM_HOST;
         return 0;
     }
     if (location.starts_with("npu")) {
-        mem_type = adxl::MEM_DEVICE;
+        mem_type = hixl::MEM_DEVICE;
         return 0;
     }
     if (location != kWildcardLocation) {
@@ -97,13 +97,13 @@ int ResolveAscendMemType(const std::string& location, void* addr,
     aclrtPtrAttributes attributes;
     CHECK_ACL(aclrtPointerGetAttributes(addr, &attributes));
     if (attributes.location.type == ACL_MEM_LOCATION_TYPE_HOST) {
-        mem_type = adxl::MEM_HOST;
+        mem_type = hixl::MEM_HOST;
     } else if (attributes.location.type == ACL_MEM_LOCATION_TYPE_DEVICE) {
-        mem_type = adxl::MEM_DEVICE;
+        mem_type = hixl::MEM_DEVICE;
     } else {
         LOG(INFO) << "mem addr:" << addr
                   << " can not be recognized, try set to host mem.";
-        mem_type = adxl::MEM_HOST;
+        mem_type = hixl::MEM_HOST;
     }
     return 0;
 }
@@ -187,22 +187,10 @@ int AscendDirectTransport::install(std::string& local_server_name,
         return ret;
     }
 
-    // RoceDummyRealSliceDispatcher is the sunset path for a standalone holder
-    // that still sets HCCL_INTRA_ROCE_ENABLE. roce:device and roce:host stay
-    // on DefaultSliceDispatcher even when agent_mode publishes every NPU.
-    if (agent_mode_ && IsHcclIntraRoceEnabled()) {
-        dispatcher_ = std::make_unique<RoceDummyRealSliceDispatcher>(
-            transfer_executor_.get(), local_engine_contexts_,
-            local_engine_device_ids_);
-    } else {
-        dispatcher_ = std::make_unique<DefaultSliceDispatcher>(
-            transfer_executor_.get(), local_engine_contexts_,
-            local_engine_device_ids_);
-    }
-    LOG(INFO) << "AscendDirectTransport: dispatcher="
-              << (agent_mode_ && IsHcclIntraRoceEnabled()
-                      ? "RoceDummyRealSliceDispatcher"
-                      : "DefaultSliceDispatcher")
+    dispatcher_ = std::make_unique<DefaultSliceDispatcher>(
+        transfer_executor_.get(), local_engine_contexts_,
+        local_engine_device_ids_);
+    LOG(INFO) << "AscendDirectTransport: dispatcher=DefaultSliceDispatcher"
               << ", agent_mode=" << agent_mode_ << ", roce_mode=" << roce_mode_
               << ", local_devices=" << local_engine_device_ids_.size();
     return 0;
@@ -231,8 +219,7 @@ int AscendDirectTransport::allocateLocalSegmentID() {
     desc->protocol = "ascend";
 
     agent_mode_ = globalConfig().ascend_agent_mode;
-    single_segment_ =
-        agent_mode_ && globalConfig().ascend_standalone_single_segment;
+    pairwise_ = agent_mode_ && globalConfig().ascend_standalone_pairwise;
     roce_mode_ = IsRoceModeEnabled();
     // Only a Store-init TE may use fabric mem; gate on ascend_store_te_init so
     // a P2P/HCCS TE does not inherit a Store TE's fabric flag left in the
@@ -274,6 +261,7 @@ int AscendDirectTransport::allocateLocalSegmentID() {
     const auto [host_ip, port] = parseHostNameWithPort(local_server_name_);
     (void)port;
     desc->rank_info.hostIp = host_ip;
+    desc->rank_info.boot_id = LocalHostBootId();
     uint32_t device_count = 0;
     CHECK_ACL(aclrtGetDeviceCount(&device_count));
     if (agent_mode_) {
@@ -305,6 +293,17 @@ int AscendDirectTransport::allocateLocalSegmentID() {
         auto ret = addEngineToSegmentDesc(device_logic_id, engine_context,
                                           host_ip, desc.get());
         if (ret != 0) return ret;
+    }
+    dual_engine_ = agent_mode_ && !pairwise_ &&
+                   local_engine_contexts_.size() > 1 && IsAscendA5Soc();
+    if (pairwise_) {
+        LOG(INFO) << "[AscendTE] Standalone pairwise registration enabled for "
+                  << local_engine_contexts_.size()
+                  << " engines (all local engines per segment)";
+    } else if (dual_engine_) {
+        LOG(INFO) << "[AscendTE] A5 dual-engine registration enabled for "
+                  << local_engine_contexts_.size()
+                  << " engines (2 engines per segment)";
     }
     metadata_->addLocalSegment(LOCAL_SEGMENT_ID, local_server_name_,
                                std::move(desc));
@@ -479,7 +478,7 @@ Status AscendDirectTransport::getTransferStatus(BatchID batch_id,
         } else {
             status.s = TransferStatusEnum::COMPLETED;
         }
-        task.is_finished = true;
+        __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
     } else {
         status.s = TransferStatusEnum::WAITING;
     }
@@ -513,27 +512,27 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
     // it, so publishing is unconditional.
     (void)ascend_get_shared_host_handle(addr, &buffer_desc.shm_name);
 
-    adxl::MemType mem_type;
+    hixl::MemType mem_type;
     int type_ret = ResolveAscendMemType(location, addr, mem_type);
     if (type_ret != 0) {
         return type_ret;
     }
     if (use_fabric_mem_ && ascend_is_direct_vmm_memory(addr, length)) {
         // Direct ACL VMM allocations bypass adxl::MallocMem and are not known
-        // to ADXL's allocation bookkeeping, so they must be registered as
-        // device memory. adxl::MallocMem allocations keep MEM_HOST: ADXL
+        // to HIXL's allocation bookkeeping, so they must be registered as
+        // device memory. adxl::MallocMem allocations keep MEM_HOST: HIXL
         // exports them through its own host-memory path. The gate is this TE's
         // own fabric flag, not the process-wide allocation table: a co-located
-        // non-fabric TE has no fabric-enabled ADXL engine, so it must keep
+        // non-fabric TE has no fabric-enabled HIXL engine, so it must keep
         // treating that memory as host.
-        mem_type = adxl::MEM_DEVICE;
+        mem_type = hixl::MEM_DEVICE;
     }
-    // hccs:device exports device memory on 2 MiB pages. ADXL RegisterMem
+    // hccs:device exports device memory on 2 MiB pages. HIXL RegisterMem
     // accepts an unaligned base, but the export then fails at connect time.
     // The gate is the resolved protocol and fabric mem, both captured at
     // install.
     const bool hccs_mode = !use_fabric_mem_ && hccs_device_protocol_;
-    if (mem_type == adxl::MEM_DEVICE && hccs_mode && remote_accessible &&
+    if (mem_type == hixl::MEM_DEVICE && hccs_mode && remote_accessible &&
         reinterpret_cast<uintptr_t>(addr) % kHccsDeviceMemAlignment != 0) {
         LOG(ERROR) << "Device mem addr:" << addr << ", length:" << length
                    << " is not aligned to " << kHccsDeviceMemAlignment
@@ -541,26 +540,45 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
         return ERR_INVALID_ARGUMENT;
     }
 
-    const bool all_engines = single_segment_ && remote_accessible;
-    if (all_engines) {
-        if (transfer_executor_->getUseBufferPool()) {
-            LOG(ERROR) << "MC_ASCEND_STANDALONE_SINGLE_SEGMENT/"
-                          "ASCEND_STANDALONE_SINGLE_SEGMENT requires "
-                          "MC_ASCEND_BUFFER_POOL/ASCEND_BUFFER_POOL=0:0";
-            return ERR_INVALID_ARGUMENT;
+    if (pairwise_ && remote_accessible &&
+        transfer_executor_->getUseBufferPool()) {
+        LOG(ERROR) << "MC_ASCEND_STANDALONE_PAIRWISE/"
+                      "ASCEND_STANDALONE_PAIRWISE requires "
+                      "MC_ASCEND_BUFFER_POOL/ASCEND_BUFFER_POOL=0:0";
+        return ERR_INVALID_ARGUMENT;
+    }
+
+    std::vector<size_t> target_engines;
+    if (remote_accessible && (pairwise_ || dual_engine_) &&
+        !transfer_executor_->getUseBufferPool()) {
+        if (pairwise_) {
+            target_engines.resize(local_engine_contexts_.size());
+            std::iota(target_engines.begin(), target_engines.end(), size_t{0});
+        } else {
+            const int32_t primary_id = buffer_desc.device_id;
+            if (primary_id < 0 || static_cast<size_t>(primary_id) >=
+                                      local_engine_contexts_.size()) {
+                LOG(ERROR) << "Invalid device id:" << primary_id;
+                return -1;
+            }
+            target_engines = DualEngineIndices(static_cast<size_t>(primary_id),
+                                               local_engine_contexts_.size());
         }
-        // Register once per engine, keeping every handle under this address.
-        // Publish the existing BufferDesc format once all engines are ready.
-        int ret = transfer_executor_->registerMem(addr, length, mem_type, false,
-                                                  remote_accessible, true);
+    }
+    if (!target_engines.empty()) {
+        // Register once per target engine, keeping every handle under this
+        // address. Publish the existing BufferDesc format once all engines are
+        // ready.
+        int ret = transfer_executor_->registerMem(
+            addr, length, mem_type, false, remote_accessible, target_engines);
         if (ret != 0) return ret;
-        for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
-            buffer_desc.device_id = static_cast<int32_t>(i);
+        for (size_t engine_idx : target_engines) {
+            buffer_desc.device_id = static_cast<int32_t>(engine_idx);
             metadata_->addLocalMemoryBuffer(buffer_desc, false);
         }
         ret = update_metadata ? metadata_->updateLocalSegmentDesc() : 0;
         if (ret != 0) {
-            for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
+            for (size_t i = 0; i < target_engines.size(); ++i) {
                 metadata_->removeLocalMemoryBuffer(
                     addr,
                     [length](const BufferDesc& buffer) {
@@ -636,7 +654,7 @@ int AscendDirectTransport::unregisterLocalMemory(void* addr,
     if (ret != 0) {
         return ret;
     }
-    if (single_segment_) {
+    if (pairwise_ || dual_engine_) {
         // Multi-engine registrations share an address. Remove every record
         // before publishing, after all handles have been deregistered.
         const auto desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);

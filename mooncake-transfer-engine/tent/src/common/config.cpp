@@ -393,10 +393,9 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     }
     setBoolConfigWithFallback(config, "MC_ASCEND_USE_SHMEM", "ASCEND_USE_SHMEM",
                               "transports/ascend_direct/use_shmem");
-    setBoolConfigWithFallback(
-        config, "MC_ASCEND_STANDALONE_SINGLE_SEGMENT",
-        "ASCEND_STANDALONE_SINGLE_SEGMENT",
-        "transports/ascend_direct/standalone_single_segment");
+    setBoolConfigWithFallback(config, "MC_ASCEND_STANDALONE_PAIRWISE",
+                              "ASCEND_STANDALONE_PAIRWISE",
+                              "transports/ascend_direct/standalone_pairwise");
     return status;
 }
 

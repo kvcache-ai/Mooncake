@@ -49,7 +49,7 @@ Transfer Engine RPC using <协议> listening on <IP>:<实际端口>，记录目�
 | `MC_ASCEND_RDMA_SL` / `ASCEND_RDMA_SL` | RDMA Service Level（未设置时回退到 `HCCL_RDMA_SL`） | - | 支持，自动转换为 `transports/ascend_direct/rdma_sl` 配置 | `MC_ASCEND_RDMA_SL=3` |
 | `MC_ASCEND_LOCAL_COMM_RES` / `ASCEND_LOCAL_COMM_RES` | HIXL 本地通信资源 JSON 配置（`LocalCommRes`） | `{"version":"1.3"}`（CS/TENT 模式） | 支持，自动转换为 `transports/ascend_direct/local_comm_res` 配置 | `MC_ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` |
 | `MC_ASCEND_USE_SHMEM` / `ASCEND_USE_SHMEM` | 为 Host 内存启用同机共享 memfd 快速拷贝路径 | 0（禁用） | 支持，自动转换为 `transports/ascend_direct/use_shmem` 配置 | `MC_ASCEND_USE_SHMEM=1` |
-| `MC_ASCEND_STANDALONE_SINGLE_SEGMENT` / `ASCEND_STANDALONE_SINGLE_SEGMENT` | 在多个 NPU 间共享同一 Store Segment 以减少建链数 | 0（禁用） | 支持，自动转换为 `transports/ascend_direct/standalone_single_segment` 配置 | `MC_ASCEND_STANDALONE_SINGLE_SEGMENT=1` |
+| `MC_ASCEND_STANDALONE_PAIRWISE` / `ASCEND_STANDALONE_PAIRWISE` | 将独立 Store 的每块 Segment 注册给全部 NPU 引擎以做 pairwise 建链 | 0（禁用） | 支持，自动转换为 `transports/ascend_direct/standalone_pairwise` 配置 | `MC_ASCEND_STANDALONE_PAIRWISE=1` |
 | `MC_CUSTOM_TOPO_JSON` | 网卡拓扑 JSON 文件路径（配置 `comm_resource_config.nic_topo_path`） | - | 支持，自动转换为 `topology/custom_json_path` 配置 | `MC_CUSTOM_TOPO_JSON=/etc/mooncake/nic_topo.json` |
 | `HCCL_RDMA_TIMEOUT` | RDMA 数据包重传超时时间系数 | - | CANN/HCCL 原生配置 | `HCCL_RDMA_TIMEOUT=14` |
 | `HCCL_RDMA_RETRY_CNT` | RDMA 数据包重传次数 | - | CANN/HCCL 原生配置 | `HCCL_RDMA_RETRY_CNT=7` |
@@ -69,13 +69,13 @@ Transfer Engine RPC using <协议> listening on <IP>:<实际端口>，记录目�
 - **MC_ASCEND_RDMA_TC / ASCEND_RDMA_TC** 与 **MC_ASCEND_RDMA_SL / ASCEND_RDMA_SL**：设置 RDMA 网卡的 Traffic Class（`RdmaTrafficClass`）与 Service Level（`RdmaServiceLevel`），未设置时会回退读取 `HCCL_RDMA_TC` / `HCCL_RDMA_SL`。TENT 下分别自动转换为 `transports/ascend_direct/rdma_tc` 和 `transports/ascend_direct/rdma_sl` 配置。
 - **MC_ASCEND_LOCAL_COMM_RES / ASCEND_LOCAL_COMM_RES**：覆盖 HIXL `LocalCommRes` JSON 配置；未设置时，Mooncake 在 HIXL Client-Server 模式和 TENT 下默认自动注入 `{"version":"1.3"}`（TENT 下自动转换为 `transports/ascend_direct/local_comm_res` 配置）。
 - **MC_ASCEND_USE_SHMEM / ASCEND_USE_SHMEM**：启用后，Host 侧 Store 内存通过共享 memfd 分配，同机对端进程可直接映射并通过本地拷贝传输（TENT 下自动转换为 `transports/ascend_direct/use_shmem` 配置）。
-- **MC_ASCEND_STANDALONE_SINGLE_SEGMENT / ASCEND_STANDALONE_SINGLE_SEGMENT**：在独立 Store 模式下设为 `1`（经典 TE 与 TENT 均支持，TENT 下自动转换为 `transports/ascend_direct/standalone_single_segment` 配置），可在所有 NPU 引擎间共享同一内存 Segment 以减少客户端到服务端的连接数，默认为 `0`。要求 `MC_ASCEND_BUFFER_POOL=0:0` / `ASCEND_BUFFER_POOL=0:0`（或未设置）。客户端按 `S - 1 - (physical_device_id % S)` 进行路由。
+- **MC_ASCEND_STANDALONE_PAIRWISE / ASCEND_STANDALONE_PAIRWISE**：在独立 Store 模式下设为 `1`（经典 TE 与 TENT 均支持，TENT 下自动转换为 `transports/ascend_direct/standalone_pairwise` 配置），仍按 `N` 张卡拆分为 `N` 块 Segment，但将每块 Segment 注册给全部 `N` 个本地 NPU 引擎（`0..N-1`）用于 pairwise 建链；默认为 `0`（未开启时在 Ascend A5 `Ascend950*` 上默认走双引擎模式，总卡数 `N` 为偶数时按 `{k, k ^ 1}`、为奇数时按 `{k, (k + 1) % N}` 注册同 NUMA 邻卡）。同机/跨机通过宿主机内核 `/proc/sys/kernel/random/boot_id` 判定（vLLM 与独立 `mooncake_client` 位于同机不同容器/Pod 时仍能准确识别同机，缺失时回退到 host IP）：同机场景故意避开同物理卡号（双引擎优先走 NUMA 本地主引擎、仅同卡冲突时回退配对引擎；pairwise 按 `S - 1 - (physical_device_id % S)` 并跳过同号卡），跨机场景则优先选择同物理卡号（候选集中无同号卡时回退到主引擎或反向索引）。要求 `MC_ASCEND_BUFFER_POOL=0:0` / `ASCEND_BUFFER_POOL=0:0`（或未设置）。
 - **MC_CUSTOM_TOPO_JSON**：网卡拓扑 JSON 文件路径，TE 也用它为 HIXL 配置 `comm_resource_config.nic_topo_path`（`npu:<user_device_id>`）以生成 Host RoCE endpoint。TENT 模式下自动转换为 `topology/custom_json_path` 配置；当 `MC_TENT_CONF` 与 `MC_CUSTOM_TOPO_JSON` 同时设置时，以 `MC_CUSTOM_TOPO_JSON` 环境变量为准。
 - **MC_ASCEND_AUTO_CONNECT / ASCEND_AUTO_CONNECT**：需要 CANN 9.0 及以上版本。默认值为 `1`：当对端异常下线后可自动断链；经典 TE 下可设置 `MC_ASCEND_AUTO_CONNECT=0`（或 `ASCEND_AUTO_CONNECT=0`）关闭。**TENT 默认开启（`AutoConnect=1`），不需要指定**（该环境变量会被忽略）。
 - **MC_ASCEND_USE_ASYNC_TRANSFER / ASCEND_USE_ASYNC_TRANSFER**：需要 CANN 8.5+，经典 TE 下用于开启 HIXL 异步传输模式（默认同步模式）。**TENT 默认开启异步传输，不需要指定**（该环境变量会被忽略）。
 - **MC_ASCEND_CONNECT_TIMEOUT / ASCEND_CONNECT_TIMEOUT**：经典 TE 下控制建链超时时间（毫秒）。**TENT 默认使用 AutoConnect 模式，不需要指定**（该环境变量会被忽略）。
 - **MC_ASCEND_USE_SHORT_CONNECTION / ASCEND_USE_SHORT_CONNECTION**：经典 TE 下启用短连接模式（每次传输后断开）。**TENT 不支持**：TENT 会保持对端会话直至析构或超时断链。
-- **MC_ASCEND_BUFFER_POOL / ASCEND_BUFFER_POOL *(已弃用 / Deprecated)***：已标记为 deprecated 的中转模式缓冲池配置（格式 `BUFFER_NUM:BUFFER_SIZE_MB`），仅用于经典 TE（且不兼容 HIXL Client-Server 模式与异步传输）。**TENT 不支持**（在单 segment 模式下若设置了非 `0:0` 值会显式报错）。
+- **MC_ASCEND_BUFFER_POOL / ASCEND_BUFFER_POOL *(已弃用 / Deprecated)***：已标记为 deprecated 的中转模式缓冲池配置（格式 `BUFFER_NUM:BUFFER_SIZE_MB`），仅用于经典 TE（且不兼容 HIXL Client-Server 模式与异步传输）。**TENT 不支持**（开启 `MC_ASCEND_STANDALONE_PAIRWISE` 时若设置了非 `0:0` 值会显式报错）。
 - **HCCL_INTRA_ROCE_ENABLE *(已弃用 / Deprecated)***：已标记为 deprecated，仅在 CANN 9.2 之前未使用 `hixl_cs`（Client-Server 模式）时按场景使能节点内 RDMA 通信。CANN 9.2+ / `hixl_cs` 模式下请改用 `MC_ASCEND_GLOBAL_RESOURCE_CONFIG` / `ASCEND_GLOBAL_RESOURCE_CONFIG` 中的 `comm_resource_config.protocol_desc` 进行配置。
 
 ### TENT 原生 JSON 配置方式
@@ -107,7 +107,7 @@ Ascend Direct 在 TENT 下的原生 JSON 配置示例：
       "global_resource_config": "{\"comm_resource_config\":{\"protocol_desc\":\"roce:device\"}}",
       "fabric_mem": false,
       "use_shmem": false,
-      "standalone_single_segment": false,
+      "standalone_pairwise": false,
       "agent_mode": false
     }
   }
@@ -116,7 +116,7 @@ Ascend Direct 在 TENT 下的原生 JSON 配置示例：
 
 **说明：**
 - `global_resource_config` 和 `local_comm_res` 必须填写为 **JSON 字符串**（需要转义引号，例如 `"{\"comm_resource_config\":{\"protocol_desc\":\"roce:device\"}}"`），`rdma_tc` / `rdma_sl` 也为字符串类型。
-- `transfer_timeout_ms`、`base_port`（有效范围 `1024`–`65435`）和 `thread_pool_size`（有效范围 `1`–`32`）为整数类型；`enable`、`fabric_mem`、`use_shmem`、`standalone_single_segment`、`agent_mode` 为布尔类型。
+- `transfer_timeout_ms`、`base_port`（有效范围 `1024`–`65435`）和 `thread_pool_size`（有效范围 `1`–`32`）为整数类型；`enable`、`fabric_mem`、`use_shmem`、`standalone_pairwise`、`agent_mode` 为布尔类型。
 - 若同时设置了 `MC_ASCEND_*` / `ASCEND_*` 或 `MC_CUSTOM_TOPO_JSON` 环境变量，`ConfigHelper::loadFromEnv()` 会在加载 `MC_TENT_CONF` 后将环境变量转换覆盖到对应配置项上（其中 `MC_ASCEND_ENABLE_USE_FABRIC_MEM` 仅在 `store_te_init=true` 时自动转换，而在 JSON 中直接配置 `"fabric_mem": true` 会对该引擎直接生效）。
 
 ### 注意事项（必看）

@@ -900,15 +900,16 @@ bool TransferEngineOperationState::is_completed() {
 }
 
 void TransferEngineOperationState::check_task_status() {
-    // Check all transfers in the batch.
-    // Wait for ALL tasks to reach a terminal state before setting the result,
-    // even if some have already failed. This prevents the caller from seeing
-    // "completed" while background transfers are still in progress, which
-    // could cause issues when freeBatchID is called in the destructor.
-    bool all_terminated = true;
-    std::vector<size_t> failed_task_ids;
-
-    for (size_t i = 0; i < batch_size_; ++i) {
+    if (result_.has_value()) {
+        return;
+    }
+    // Check all transfers in the batch using a monotonic cursor so already
+    // terminal tasks are never re-polled and we stop immediately at the first
+    // WAITING task instead of scanning thousands of tasks every poll loop.
+    // Still waits for ALL tasks to reach a terminal state before setting the
+    // result, even if some have already failed.
+    while (next_pending_task_ < batch_size_) {
+        const size_t i = next_pending_task_;
         TransferStatus status;
         Status s;
 #ifdef USE_TENT
@@ -950,6 +951,7 @@ void TransferEngineOperationState::check_task_status() {
         switch (status.s) {
             case TransferStatusEnum::COMPLETED:
                 // This transfer is done successfully
+                ++next_pending_task_;
                 break;
             case TransferStatusEnum::FAILED:
             case TransferStatusEnum::CANCELED:
@@ -958,28 +960,22 @@ void TransferEngineOperationState::check_task_status() {
                 VLOG(1) << "Transfer failed for batch " << batch_id_ << " task "
                         << i << " with status " << static_cast<int>(status.s);
 #endif
-                failed_task_ids.push_back(i);
+                failed_task_ids_.push_back(i);
+                ++next_pending_task_;
                 break;
             default:
                 // Transfer is still in progress (WAITING, PENDING, etc.)
-                all_terminated = false;
-                break;
+                return;
         }
-    }
-
-    if (!all_terminated) {
-        // Some tasks are still in progress; wait for next poll iteration.
-        // Do NOT set result yet, even if some tasks have already failed.
-        return;
     }
 
     // All tasks have reached a terminal state.
     ErrorCode ec = ErrorCode::OK;
-    if (!failed_task_ids.empty()) {
+    if (!failed_task_ids_.empty()) {
         std::ostringstream oss;
-        for (size_t j = 0; j < failed_task_ids.size(); ++j) {
+        for (size_t j = 0; j < failed_task_ids_.size(); ++j) {
             if (j > 0) oss << ", ";
-            oss << failed_task_ids[j];
+            oss << failed_task_ids_[j];
         }
         LOG(ERROR) << "Batch " << batch_id_
                    << " completed with task failures: task_ids=[" << oss.str()

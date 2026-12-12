@@ -28,11 +28,17 @@
 #include "multi_transport.h"
 #include "transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.h"
 #include "transport/ascend_transport/ascend_direct_transport/context_manager.h"
+#include "transport/ascend_transport/ascend_direct_transport/host_memory_pin.h"
 #include "transport/ascend_transport/ascend_direct_transport/local_copy_engine.h"
+#include "transport/ascend_transport/ascend_direct_transport/shared_host_mapper.h"
+#include "transport/ascend_transport/ascend_direct_transport/transfer_executor_base.h"
 #include "transport/ascend_transport/ascend_direct_transport/utils.h"
+#include "shared_segment/host_memfd.h"
 #include "ascend_allocator.h"
+#include "transport/ascend_transport/ascend_direct_transport/hixl_compat.h"
 #include "transport/ascend_transport/ascend_direct_transport/adxl_compat.h"
 #include "transfer_metadata.h"
+#include "transfer_metadata_plugin.h"
 #include "config.h"
 #include <condition_variable>
 #include <cstring>
@@ -45,6 +51,7 @@
 #include <pthread.h>
 #include <set>
 #include <string>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -62,6 +69,7 @@ constexpr int kTransferStatusMaxRetries = 1000;
 // threads do not clobber the test thread's current device.
 static thread_local int g_device_id = 0;
 static int g_device_count = 1;
+static std::string g_soc_name = "Ascend910B";
 static std::map<int32_t, int32_t> g_physical_device_ids;
 static thread_local aclrtContext g_context =
     reinterpret_cast<aclrtContext>(0x10000);
@@ -154,6 +162,7 @@ void reset() {
     g_thread_get_device_call_count = 0;
     g_thread_get_context_call_count = 0;
     g_device_count = 1;
+    g_soc_name = "Ascend910B";
     g_physical_device_ids.clear();
     g_context = ContextForDevice(0);
     g_memcpy_result = ACL_ERROR_NONE;
@@ -205,6 +214,11 @@ int malloc_physical_call_count() {
 void set_device_count(int count) {
     std::lock_guard<std::mutex> lock(g_acl_mutex);
     g_device_count = count;
+}
+
+void set_soc_name(const std::string& soc_name) {
+    std::lock_guard<std::mutex> lock(g_acl_mutex);
+    g_soc_name = soc_name;
 }
 
 void set_thread_context_bound(bool bound) {
@@ -510,6 +524,11 @@ aclError aclrtPointerGetAttributes(const void* ptr,
     return ACL_ERROR_NONE;
 }
 
+const char* aclrtGetSocName() {
+    std::lock_guard<std::mutex> lock(g_acl_mutex);
+    return g_soc_name.c_str();
+}
+
 const char* aclGetRecentErrMsg() {
     return g_null_recent_error ? nullptr : "mock acl error message";
 }
@@ -619,13 +638,13 @@ aclError aclrtFreeHost(void* host_ptr) {
 }
 }
 
-static adxl::Status g_connect_result = adxl::SUCCESS;
-static adxl::Status g_disconnect_result = adxl::SUCCESS;
-static adxl::Status g_transfer_result = adxl::SUCCESS;
-static adxl::Status g_initialize_result = adxl::SUCCESS;
-static adxl::Status g_transfer_async_result = adxl::SUCCESS;
-static adxl::Status g_get_transfer_status_result = adxl::SUCCESS;
-static adxl::Status g_register_mem_result = adxl::SUCCESS;
+static hixl::Status g_connect_result = hixl::SUCCESS;
+static hixl::Status g_disconnect_result = hixl::SUCCESS;
+static hixl::Status g_transfer_result = hixl::SUCCESS;
+static hixl::Status g_initialize_result = hixl::SUCCESS;
+static hixl::Status g_transfer_async_result = hixl::SUCCESS;
+static hixl::Status g_get_transfer_status_result = hixl::SUCCESS;
+static hixl::Status g_register_mem_result = hixl::SUCCESS;
 static int g_register_mem_block_remaining = 0;
 static bool g_register_mem_entered = false;
 static bool g_release_register_mem = false;
@@ -636,13 +655,13 @@ static int g_transfer_sync_block_remaining = 0;
 static bool g_transfer_sync_entered = false;
 static bool g_release_transfer_sync = false;
 static std::condition_variable g_adxl_cv;
-static adxl::TransferStatus g_transfer_status_enum =
-    adxl::TransferStatus::COMPLETED;
-static std::deque<adxl::Status> g_transfer_results;
-static std::deque<adxl::Status> g_transfer_async_results;
-static std::deque<adxl::Status> g_initialize_results;
-static std::deque<adxl::Status> g_register_mem_results;
-static std::deque<adxl::Status> g_deregister_mem_results;
+static hixl::TransferStatus g_transfer_status_enum =
+    hixl::TransferStatus::COMPLETED;
+static std::deque<hixl::Status> g_transfer_results;
+static std::deque<hixl::Status> g_transfer_async_results;
+static std::deque<hixl::Status> g_initialize_results;
+static std::deque<hixl::Status> g_register_mem_results;
+static std::deque<hixl::Status> g_deregister_mem_results;
 static std::vector<int> g_registered_devices;
 static std::vector<std::string> g_initialize_names;
 static std::vector<uintptr_t> g_registered_mem_handles;
@@ -655,13 +674,14 @@ static int g_connect_count = 0;
 static int g_disconnect_count = 0;
 static int g_transfer_count = 0;
 static std::vector<int> g_transfer_devices;
+static std::vector<hixl::TransferOpDesc> g_last_op_descs;
 static int g_transfer_async_count = 0;
 static int g_register_mem_count = 0;
 static int g_deregister_mem_count = 0;
 static bool g_last_local_only = false;
 static std::string g_last_connect_target;
 static std::vector<std::string> g_connect_targets;
-static adxl::Status g_get_capability_result = adxl::SUCCESS;
+static hixl::Status g_get_capability_result = hixl::SUCCESS;
 static int32_t g_get_capability_value = 0;
 static std::map<std::string, std::string> g_last_init_options;
 static std::map<void*, size_t> g_adxl_malloc_sizes;
@@ -669,8 +689,8 @@ static std::map<void*, size_t> g_adxl_malloc_sizes;
 namespace adxl_mock {
 void reset() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_connect_result = adxl::SUCCESS;
-    g_disconnect_result = adxl::SUCCESS;
+    g_connect_result = hixl::SUCCESS;
+    g_disconnect_result = hixl::SUCCESS;
     g_block_get_status = false;
     g_get_status_entered = false;
     g_release_get_status = true;
@@ -678,15 +698,15 @@ void reset() {
     g_transfer_sync_entered = false;
     g_release_transfer_sync = true;
     g_adxl_cv.notify_all();
-    g_transfer_result = adxl::SUCCESS;
-    g_initialize_result = adxl::SUCCESS;
-    g_transfer_async_result = adxl::SUCCESS;
-    g_get_transfer_status_result = adxl::SUCCESS;
-    g_register_mem_result = adxl::SUCCESS;
+    g_transfer_result = hixl::SUCCESS;
+    g_initialize_result = hixl::SUCCESS;
+    g_transfer_async_result = hixl::SUCCESS;
+    g_get_transfer_status_result = hixl::SUCCESS;
+    g_register_mem_result = hixl::SUCCESS;
     g_register_mem_block_remaining = 0;
     g_register_mem_entered = false;
     g_release_register_mem = true;
-    g_transfer_status_enum = adxl::TransferStatus::COMPLETED;
+    g_transfer_status_enum = hixl::TransferStatus::COMPLETED;
     g_transfer_results.clear();
     g_transfer_async_results.clear();
     g_initialize_results.clear();
@@ -703,30 +723,36 @@ void reset() {
     g_disconnect_count = 0;
     g_transfer_count = 0;
     g_transfer_devices.clear();
+    g_last_op_descs.clear();
     g_transfer_async_count = 0;
     g_register_mem_count = 0;
     g_deregister_mem_count = 0;
     g_last_local_only = false;
     g_last_connect_target.clear();
     g_connect_targets.clear();
-    g_get_capability_result = adxl::SUCCESS;
+    g_get_capability_result = hixl::SUCCESS;
     g_get_capability_value = 0;
     g_last_init_options.clear();
     g_adxl_malloc_sizes.clear();
 }
 
-void set_capability_result(adxl::Status status, int32_t value) {
+std::vector<hixl::TransferOpDesc> get_last_op_descs() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_last_op_descs;
+}
+
+void set_capability_result(hixl::Status status, int32_t value) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_get_capability_result = status;
     g_get_capability_value = value;
 }
 
-void set_connect_result(adxl::Status status) {
+void set_connect_result(hixl::Status status) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_connect_result = status;
 }
 
-void set_disconnect_result(adxl::Status status) {
+void set_disconnect_result(hixl::Status status) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_disconnect_result = status;
 }
@@ -782,7 +808,7 @@ void release_get_status_block() {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_block_get_status = false;
     g_release_get_status = true;
-    g_transfer_status_enum = adxl::TransferStatus::COMPLETED;
+    g_transfer_status_enum = hixl::TransferStatus::COMPLETED;
     g_adxl_cv.notify_all();
 }
 
@@ -792,44 +818,44 @@ bool wait_get_status_entered() {
                               [] { return g_get_status_entered; });
 }
 
-void set_transfer_result(adxl::Status status) {
+void set_transfer_result(hixl::Status status) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_transfer_result = status;
     g_transfer_results.clear();
 }
 
-void set_transfer_sequence(const std::vector<adxl::Status>& statuses) {
+void set_transfer_sequence(const std::vector<hixl::Status>& statuses) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_transfer_results.assign(statuses.begin(), statuses.end());
 }
 
-void set_transfer_async_result(adxl::Status status) {
+void set_transfer_async_result(hixl::Status status) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_transfer_async_result = status;
     g_transfer_async_results.clear();
 }
 
-void set_transfer_async_sequence(const std::vector<adxl::Status>& statuses) {
+void set_transfer_async_sequence(const std::vector<hixl::Status>& statuses) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_transfer_async_results.assign(statuses.begin(), statuses.end());
 }
 
-void set_get_transfer_status_result(adxl::Status status) {
+void set_get_transfer_status_result(hixl::Status status) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_get_transfer_status_result = status;
 }
 
-void set_transfer_status_enum(adxl::TransferStatus status) {
+void set_transfer_status_enum(hixl::TransferStatus status) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_transfer_status_enum = status;
 }
 
-void set_initialize_result(adxl::Status status) {
+void set_initialize_result(hixl::Status status) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_initialize_result = status;
 }
 
-void set_initialize_sequence(const std::vector<adxl::Status>& statuses) {
+void set_initialize_sequence(const std::vector<hixl::Status>& statuses) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_initialize_results.assign(statuses.begin(), statuses.end());
 }
@@ -839,7 +865,7 @@ std::vector<std::string> get_initialize_names() {
     return g_initialize_names;
 }
 
-void set_register_mem_result(adxl::Status status) {
+void set_register_mem_result(hixl::Status status) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_register_mem_result = status;
 }
@@ -912,23 +938,16 @@ std::map<std::string, std::string> get_last_init_options() {
 
 }  // namespace
 
-// Override ADXL methods with strong symbols
-namespace adxl {
+// Override HIXL methods with strong symbols
+namespace hixl {
 
-// Unit tests run without an NPU driver. When llm_datadist is linked into the
-// transport, adxl::AdxlEngine::MallocMem/FreeMem are no longer null weak
-// symbols, so the allocator's fabric path calls them instead of the ACL VMM
-// fallback. Keep a small stub allocation (test sizes reach tens of GiB) and
-// reuse the ACL mock's size limit to simulate physical allocation failures.
+class Hixl::HixlImpl {};
 
-class AdxlEngine::AdxlEngineImpl {};
+Hixl::Hixl() = default;
+Hixl::~Hixl() = default;
 
-AdxlEngine::AdxlEngine() = default;
-AdxlEngine::~AdxlEngine() = default;
-
-Status AdxlEngine::Initialize(
-    const AscendString& name,
-    const std::map<AscendString, AscendString>& options) {
+Status Hixl::Initialize(const AscendString& name,
+                        const std::map<AscendString, AscendString>& options) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_was_initialize_called = true;
     g_initialize_names.emplace_back(name.GetString());
@@ -945,10 +964,10 @@ Status AdxlEngine::Initialize(
     return g_initialize_result;
 }
 
-void AdxlEngine::Finalize() {}
+void Hixl::Finalize() {}
 
-Status AdxlEngine::Connect(const AscendString& remote_engine,
-                           int32_t timeout_in_millis) {
+Status Hixl::Connect(const AscendString& remote_engine,
+                     int32_t timeout_in_millis) {
     (void)timeout_in_millis;
     std::lock_guard<std::mutex> lock(g_mutex);
     g_connected.insert(std::string(remote_engine.GetString()));
@@ -958,8 +977,8 @@ Status AdxlEngine::Connect(const AscendString& remote_engine,
     return g_connect_result;
 }
 
-Status AdxlEngine::Disconnect(const AscendString& remote_engine,
-                              int32_t timeout_in_millis) {
+Status Hixl::Disconnect(const AscendString& remote_engine,
+                        int32_t timeout_in_millis) {
     (void)timeout_in_millis;
     std::lock_guard<std::mutex> lock(g_mutex);
     g_connected.erase(std::string(remote_engine.GetString()));
@@ -967,20 +986,20 @@ Status AdxlEngine::Disconnect(const AscendString& remote_engine,
     return g_disconnect_result;
 }
 
-Status AdxlEngine::TransferSync(const AscendString& remote_engine,
-                                TransferOp operation,
-                                const std::vector<TransferOpDesc>& op_descs,
-                                int32_t timeout_in_millis) {
+Status Hixl::TransferSync(const AscendString& remote_engine,
+                          TransferOp operation,
+                          const std::vector<TransferOpDesc>& op_descs,
+                          int32_t timeout_in_millis) {
     (void)remote_engine;
     (void)timeout_in_millis;
 
     (void)operation;
-    (void)op_descs;
 
     std::unique_lock<std::mutex> lock(g_mutex);
     g_transfer_count++;
     g_transfer_devices.push_back(g_device_id);
-    adxl::Status result;
+    g_last_op_descs = op_descs;
+    hixl::Status result;
     if (!g_transfer_results.empty()) {
         result = g_transfer_results.front();
         g_transfer_results.pop_front();
@@ -996,21 +1015,21 @@ Status AdxlEngine::TransferSync(const AscendString& remote_engine,
     return result;
 }
 
-Status AdxlEngine::TransferAsync(const AscendString& remote_engine,
-                                 TransferOp operation,
-                                 const std::vector<TransferOpDesc>& op_descs,
-                                 const TransferArgs& optional_args,
-                                 TransferReq& req) {
+Status Hixl::TransferAsync(const AscendString& remote_engine,
+                           TransferOp operation,
+                           const std::vector<TransferOpDesc>& op_descs,
+                           const TransferArgs& optional_args,
+                           TransferReq& req) {
     (void)remote_engine;
     (void)operation;
-    (void)op_descs;
     (void)optional_args;
 
-    adxl::Status result;
+    hixl::Status result;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_transfer_async_count++;
         g_transfer_devices.push_back(g_device_id);
+        g_last_op_descs = op_descs;
         if (!g_transfer_async_results.empty()) {
             result = g_transfer_async_results.front();
             g_transfer_async_results.pop_front();
@@ -1023,8 +1042,7 @@ Status AdxlEngine::TransferAsync(const AscendString& remote_engine,
     return result;
 }
 
-Status AdxlEngine::GetTransferStatus(const TransferReq& req,
-                                     TransferStatus& status) {
+Status Hixl::GetTransferStatus(const TransferReq& req, TransferStatus& status) {
     (void)req;
 
     std::unique_lock<std::mutex> lock(g_mutex);
@@ -1033,17 +1051,17 @@ Status AdxlEngine::GetTransferStatus(const TransferReq& req,
         g_adxl_cv.notify_all();
         g_adxl_cv.wait(lock, [] { return g_release_get_status; });
     }
-    const adxl::Status result = g_get_transfer_status_result;
-    const adxl::TransferStatus status_val = g_transfer_status_enum;
+    const hixl::Status result = g_get_transfer_status_result;
+    const hixl::TransferStatus status_val = g_transfer_status_enum;
     lock.unlock();
-    if (result == adxl::SUCCESS) {
+    if (result == hixl::SUCCESS) {
         status = status_val;
     }
     return result;
 }
 
-Status AdxlEngine::RegisterMem(const MemDesc& mem, MemType type,
-                               MemHandle& mem_handle) {
+Status Hixl::RegisterMem(const MemDesc& mem, MemType type,
+                         MemHandle& mem_handle) {
     (void)type;
     std::unique_lock<std::mutex> lock(g_mutex);
     g_register_mem_count++;
@@ -1051,9 +1069,9 @@ Status AdxlEngine::RegisterMem(const MemDesc& mem, MemType type,
     if (!g_register_mem_results.empty()) {
         const auto status = g_register_mem_results.front();
         g_register_mem_results.pop_front();
-        if (status != adxl::SUCCESS) return status;
+        if (status != hixl::SUCCESS) return status;
     }
-    if (g_register_mem_result != adxl::SUCCESS) {
+    if (g_register_mem_result != hixl::SUCCESS) {
         return g_register_mem_result;
     }
     if (g_register_mem_block_remaining > 0) {
@@ -1069,7 +1087,7 @@ Status AdxlEngine::RegisterMem(const MemDesc& mem, MemType type,
     return SUCCESS;
 }
 
-Status AdxlEngine::DeregisterMem(MemHandle mem_handle) {
+Status Hixl::DeregisterMem(MemHandle mem_handle) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_deregister_mem_count++;
     g_deregistered_mem_handles.push_back(
@@ -1082,12 +1100,23 @@ Status AdxlEngine::DeregisterMem(MemHandle mem_handle) {
     return SUCCESS;
 }
 
-Status AdxlEngine::GetCapability(FeatureType feature_type, int32_t& value) {
+Status Hixl::GetCapability(FeatureType feature_type, int32_t& value) {
     (void)feature_type;
     std::lock_guard<std::mutex> lock(g_mutex);
     value = g_get_capability_value;
     return g_get_capability_result;
 }
+
+}  // namespace hixl
+
+// Override ADXL fabric allocator helpers with strong symbols
+namespace adxl {
+
+// Unit tests run without an NPU driver. When llm_datadist is linked into the
+// transport, adxl::AdxlEngine::MallocMem/FreeMem are no longer null weak
+// symbols, so the allocator's fabric path calls them instead of the ACL VMM
+// fallback. Keep a small stub allocation (test sizes reach tens of GiB) and
+// reuse the ACL mock's size limit to simulate physical allocation failures.
 
 Status AdxlEngine::MallocMem(MemType type, size_t size, void** ptr) {
     (void)type;
@@ -1131,7 +1160,7 @@ class AscendDirectTransportTest : public ::testing::Test {
         unsetenv("MC_CUSTOM_TOPO_JSON");
         mock_acl::reset();
         adxl_mock::reset();
-        globalConfig().ascend_standalone_single_segment = false;
+        globalConfig().ascend_standalone_pairwise = false;
 
         mock_acl::set_pointer_location(test_buffer_src_,
                                        ACL_MEM_LOCATION_TYPE_HOST, 0);
@@ -1151,7 +1180,7 @@ class AscendDirectTransportTest : public ::testing::Test {
     }
 
     void TearDown() override {
-        globalConfig().ascend_standalone_single_segment = false;
+        globalConfig().ascend_standalone_pairwise = false;
         globalConfig().ascend_agent_mode = false;
         unsetenv("MC_ASCEND_AUTO_CONNECT");
         unsetenv("ASCEND_AUTO_CONNECT");
@@ -1178,14 +1207,15 @@ class AscendDirectTransportTest : public ::testing::Test {
     }
 
     std::unique_ptr<AscendDirectTransport> createTransport(
-        bool use_async = false) {
+        bool use_async = false,
+        const std::string& server_name = "127.0.0.1:20000") {
         if (use_async) {
             setenv("ASCEND_USE_ASYNC_TRANSFER", "1", 1);
         } else {
             unsetenv("ASCEND_USE_ASYNC_TRANSFER");
         }
         auto transport = std::make_unique<AscendDirectTransport>();
-        std::string local_server_name = "127.0.0.1:20000";
+        std::string local_server_name = server_name;
         auto metadata = std::make_shared<TransferMetadata>("P2PHANDSHAKE");
         auto topology = std::make_shared<Topology>();
 
@@ -1439,7 +1469,7 @@ TEST_F(AscendDirectTransportTest, Basic_InstallSuccess) {
 }
 
 TEST_F(AscendDirectTransportTest, Basic_InstallFailsWhenAdxlInitializeFails) {
-    adxl_mock::set_initialize_result(adxl::FAILED);
+    adxl_mock::set_initialize_result(hixl::FAILED);
 
     auto transport = std::make_unique<AscendDirectTransport>();
     std::string local_server_name = "127.0.0.1:20000";
@@ -1454,7 +1484,7 @@ TEST_F(AscendDirectTransportTest, Basic_InstallFailsWhenAdxlInitializeFails) {
 TEST_F(AscendDirectTransportTest,
        Basic_InstallRetriesPortCollisionAndPublishesSuccessfulEndpoint) {
     adxl_mock::set_initialize_sequence(
-        {adxl::FAILED, adxl::FAILED, adxl::SUCCESS});
+        {hixl::FAILED, hixl::FAILED, hixl::SUCCESS});
 
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
@@ -1680,9 +1710,9 @@ TEST_F(AscendDirectTransportTest, DummyReal_RemoteTransfer_Success) {
 }
 
 TEST_F(AscendDirectTransportTest, DummyReal_RemoteTransfer_Async_Success) {
-    adxl_mock::set_transfer_async_result(adxl::SUCCESS);
-    adxl_mock::set_get_transfer_status_result(adxl::SUCCESS);
-    adxl_mock::set_transfer_status_enum(adxl::TransferStatus::COMPLETED);
+    adxl_mock::set_transfer_async_result(hixl::SUCCESS);
+    adxl_mock::set_get_transfer_status_result(hixl::SUCCESS);
+    adxl_mock::set_transfer_status_enum(hixl::TransferStatus::COMPLETED);
 
     globalConfig().ascend_agent_mode = true;
     unsetenv("HCCL_INTRA_ROCE_ENABLE");
@@ -1813,11 +1843,12 @@ TEST_F(AscendDirectTransportTest, RegisteredHostBatchFromFreshWorker) {
 TEST_F(AscendDirectTransportTest, FallbackRoutesMixedBatchWithoutDeviceLookup) {
     for (bool task_entry : {false, true}) {
         SCOPED_TRACE(task_entry ? "task API" : "batch API");
-        globalConfig().ascend_standalone_single_segment = true;
+        globalConfig().ascend_standalone_pairwise = true;
         std::vector<char> shared_buffer(kRegisterMemSize);
         auto transport = createRoutingTransport();
         ASSERT_NE(transport, nullptr);
-        // Keep two single-engine ranges alongside an all-engine range.
+        // Keep two single-engine ranges alongside a pairwise multi-engine
+        // range.
         ASSERT_EQ(aclrtSetDevice(3), ACL_ERROR_NONE);
         ASSERT_EQ(transport->registerLocalMemory(
                       test_buffer_src_, kRegisterMemSize, "cpu:0", false, true),
@@ -1935,7 +1966,7 @@ TEST_F(AscendDirectTransportTest, UntrackedHostBuffersShareCallerLookup) {
 
 TEST_F(AscendDirectTransportTest, RegisteredRangesHandleAbsentCallerContext) {
     for (bool task_entry : {false, true}) {
-        globalConfig().ascend_standalone_single_segment = true;
+        globalConfig().ascend_standalone_pairwise = true;
         auto transport = createRoutingTransport();
         ASSERT_NE(transport, nullptr);
         ASSERT_EQ(aclrtSetDevice(3), ACL_ERROR_NONE);
@@ -2358,8 +2389,8 @@ TEST_F(AscendDirectTransportTest, EmptySubmitHandlesMissingContext) {
     }
 }
 
-TEST_F(AscendDirectTransportTest, RegisteredHostAllEnginesUsesEligibleEngine) {
-    globalConfig().ascend_standalone_single_segment = true;
+TEST_F(AscendDirectTransportTest, RegisteredHostPairwiseUsesEligibleEngine) {
+    globalConfig().ascend_standalone_pairwise = true;
     auto transport = createRoutingTransport();
     ASSERT_NE(transport, nullptr);
     ASSERT_EQ(aclrtSetDevice(2), ACL_ERROR_NONE);
@@ -2653,7 +2684,7 @@ TEST_F(AscendDirectTransportTest, Memory_RegisterStampsBufferDeviceId) {
 }
 
 TEST_F(AscendDirectTransportTest, Memory_RegisterFailureRollsBackMetadata) {
-    adxl_mock::set_register_mem_result(adxl::FAILED);
+    adxl_mock::set_register_mem_result(hixl::FAILED);
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
 
@@ -2867,17 +2898,26 @@ TEST_F(AscendDirectTransportTest,
 // Batch tests
 // -----------------------------------------------------------------------------
 
-TEST_F(AscendDirectTransportTest, SingleSegment_RegistersVisibleEnginesOnly) {
+TEST_F(AscendDirectTransportTest, Pairwise_RegistersAllVisibleEngines) {
     globalConfig().ascend_agent_mode = true;
-    globalConfig().ascend_standalone_single_segment = true;
-    for (const auto& physical_ids : std::vector<std::vector<int>>{
-             {0, 1, 2, 3}, {4, 5, 6, 7}, {4, 6}, {7}}) {
+    globalConfig().ascend_standalone_pairwise = true;
+    struct Case {
+        std::vector<int> physical_ids;
+        std::vector<size_t> expected_engines;
+    };
+    const std::vector<Case> cases = {
+        {{0, 1, 2, 3}, {0, 1, 2, 3}},
+        {{4, 5, 6, 7}, {0, 1, 2, 3}},
+        {{4, 6}, {0, 1}},
+        {{7}, {0}},
+    };
+    for (const auto& tc : cases) {
         ContextManager::getInstance().finalize();
-        mock_acl::set_device_count(physical_ids.size());
+        mock_acl::set_device_count(tc.physical_ids.size());
         ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
         g_physical_device_ids.clear();
-        for (size_t i = 0; i < physical_ids.size(); ++i) {
-            g_physical_device_ids[i] = physical_ids[i];
+        for (size_t i = 0; i < tc.physical_ids.size(); ++i) {
+            g_physical_device_ids[i] = tc.physical_ids[i];
         }
         ASSERT_TRUE(ContextManager::getInstance().initialize());
         auto transport = createTransport();
@@ -2888,26 +2928,28 @@ TEST_F(AscendDirectTransportTest, SingleSegment_RegistersVisibleEnginesOnly) {
                                            kWildcardLocation, true, true),
             0);
         auto desc = transport->meta()->getSegmentDescByID(LOCAL_SEGMENT_ID);
-        ASSERT_EQ(desc->buffers.size(), physical_ids.size());
-        ASSERT_EQ(g_registered_devices.size(), physical_ids.size());
-        for (size_t i = 0; i < physical_ids.size(); ++i) {
+        ASSERT_EQ(desc->buffers.size(), tc.expected_engines.size());
+        ASSERT_EQ(g_registered_devices.size(), tc.expected_engines.size());
+        for (size_t i = 0; i < tc.expected_engines.size(); ++i) {
             EXPECT_EQ(desc->buffers[i].addr,
                       reinterpret_cast<uint64_t>(test_buffer_src_));
             EXPECT_EQ(desc->buffers[i].name, kWildcardLocation);
-            EXPECT_EQ(desc->buffers[i].device_id, i);
-            EXPECT_EQ(g_registered_devices[i], i);
+            EXPECT_EQ(desc->buffers[i].device_id,
+                      static_cast<int32_t>(tc.expected_engines[i]));
+            EXPECT_EQ(g_registered_devices[i],
+                      static_cast<int>(tc.expected_engines[i]));
         }
         const int before = adxl_mock::get_deregister_mem_count();
         mock_acl::set_thread_context_bound(false);
         ASSERT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
         EXPECT_EQ(adxl_mock::get_deregister_mem_count() - before,
-                  physical_ids.size());
+                  static_cast<int>(tc.expected_engines.size()));
         EXPECT_EQ(getLocalBufferCount(transport.get()), 0u);
         mock_acl::set_thread_context_bound(true);
     }
 }
 
-TEST_F(AscendDirectTransportTest, SingleSegment_OffKeepsOneRegistration) {
+TEST_F(AscendDirectTransportTest, Pairwise_OffKeepsOneRegistration) {
     globalConfig().ascend_agent_mode = true;
     ContextManager::getInstance().finalize();
     mock_acl::set_device_count(4);
@@ -2926,9 +2968,9 @@ TEST_F(AscendDirectTransportTest, SingleSegment_OffKeepsOneRegistration) {
     EXPECT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
 }
 
-TEST_F(AscendDirectTransportTest, SingleSegment_LocalBuffersStayOnOneEngine) {
+TEST_F(AscendDirectTransportTest, Pairwise_LocalBuffersStayOnOneEngine) {
     globalConfig().ascend_agent_mode = true;
-    globalConfig().ascend_standalone_single_segment = true;
+    globalConfig().ascend_standalone_pairwise = true;
     ContextManager::getInstance().finalize();
     mock_acl::set_device_count(4);
     ASSERT_TRUE(ContextManager::getInstance().initialize());
@@ -2942,8 +2984,8 @@ TEST_F(AscendDirectTransportTest, SingleSegment_LocalBuffersStayOnOneEngine) {
     ASSERT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
 }
 
-TEST_F(AscendDirectTransportTest, SingleSegment_EmbeddedClientKeepsOneEngine) {
-    globalConfig().ascend_standalone_single_segment = true;
+TEST_F(AscendDirectTransportTest, Pairwise_EmbeddedClientKeepsOneEngine) {
+    globalConfig().ascend_standalone_pairwise = true;
     g_physical_device_ids = {{0, 7}};
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
@@ -2955,9 +2997,9 @@ TEST_F(AscendDirectTransportTest, SingleSegment_EmbeddedClientKeepsOneEngine) {
     EXPECT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
 }
 
-TEST_F(AscendDirectTransportTest, SingleSegment_RejectsBufferPool) {
+TEST_F(AscendDirectTransportTest, Pairwise_RejectsBufferPool) {
     globalConfig().ascend_agent_mode = true;
-    globalConfig().ascend_standalone_single_segment = true;
+    globalConfig().ascend_standalone_pairwise = true;
     setenv("ASCEND_BUFFER_POOL", "4:8", 1);
     auto transport = createTransport();
     unsetenv("ASCEND_BUFFER_POOL");
@@ -2969,61 +3011,60 @@ TEST_F(AscendDirectTransportTest, SingleSegment_RejectsBufferPool) {
     EXPECT_EQ(getLocalBufferCount(transport.get()), 0u);
 }
 
-TEST_F(AscendDirectTransportTest, SingleSegment_PartialRegisterRollsBack) {
+TEST_F(AscendDirectTransportTest, Pairwise_PartialRegisterRollsBack) {
     globalConfig().ascend_agent_mode = true;
-    globalConfig().ascend_standalone_single_segment = true;
+    globalConfig().ascend_standalone_pairwise = true;
     ContextManager::getInstance().finalize();
     mock_acl::set_device_count(4);
     ASSERT_TRUE(ContextManager::getInstance().initialize());
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
-    g_register_mem_results = {adxl::SUCCESS, adxl::SUCCESS, adxl::FAILED};
+    g_register_mem_results = {hixl::SUCCESS, hixl::FAILED};
     EXPECT_NE(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
                                              kWildcardLocation, true, true),
               0);
-    EXPECT_EQ(adxl_mock::get_register_mem_count(), 3);
-    EXPECT_EQ(adxl_mock::get_deregister_mem_count(), 2);
+    EXPECT_EQ(adxl_mock::get_register_mem_count(), 2);
+    EXPECT_EQ(adxl_mock::get_deregister_mem_count(), 1);
     EXPECT_EQ(getLocalBufferCount(transport.get()), 0u);
     EXPECT_EQ(adxl_mock::get_registered_mem_handles(),
               adxl_mock::get_deregistered_mem_handles());
 }
 
 TEST_F(AscendDirectTransportTest,
-       SingleSegment_RollbackFailureRetainsHandlesForDeregister) {
+       Pairwise_RollbackFailureRetainsHandlesForDeregister) {
     globalConfig().ascend_agent_mode = true;
-    globalConfig().ascend_standalone_single_segment = true;
+    globalConfig().ascend_standalone_pairwise = true;
     ContextManager::getInstance().finalize();
     mock_acl::set_device_count(4);
     ASSERT_TRUE(ContextManager::getInstance().initialize());
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
-    g_register_mem_results = {adxl::SUCCESS, adxl::SUCCESS, adxl::FAILED};
-    g_deregister_mem_results = {adxl::FAILED, adxl::SUCCESS};
+    g_register_mem_results = {hixl::SUCCESS, hixl::FAILED};
+    g_deregister_mem_results = {hixl::FAILED};
     EXPECT_NE(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
                                              kWildcardLocation, true, true),
               0);
-    EXPECT_EQ(adxl_mock::get_register_mem_count(), 3);
-    EXPECT_EQ(adxl_mock::get_deregister_mem_count(), 2);
+    EXPECT_EQ(adxl_mock::get_register_mem_count(), 2);
+    EXPECT_EQ(adxl_mock::get_deregister_mem_count(), 1);
     EXPECT_EQ(getLocalBufferCount(transport.get()), 0u);
 
     // Later cleanup must still find and retry the handle that failed rollback.
     EXPECT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
-    EXPECT_EQ(adxl_mock::get_deregister_mem_count(), 3);
+    EXPECT_EQ(adxl_mock::get_deregister_mem_count(), 2);
     const auto registered = adxl_mock::get_registered_mem_handles();
     const auto deregistered = adxl_mock::get_deregistered_mem_handles();
-    ASSERT_EQ(registered.size(), 2u);
-    ASSERT_EQ(deregistered.size(), 3u);
+    ASSERT_EQ(registered.size(), 1u);
+    ASSERT_EQ(deregistered.size(), 2u);
     EXPECT_EQ(deregistered.back(), registered.front());
 
     // Once cleaned up, another unregister is a no-op.
     EXPECT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
-    EXPECT_EQ(adxl_mock::get_deregister_mem_count(), 3);
+    EXPECT_EQ(adxl_mock::get_deregister_mem_count(), 2);
 }
 
-TEST_F(AscendDirectTransportTest,
-       SingleSegment_DeregisterRetriesFailedHandleOnly) {
+TEST_F(AscendDirectTransportTest, Pairwise_DeregisterRetriesFailedHandleOnly) {
     globalConfig().ascend_agent_mode = true;
-    globalConfig().ascend_standalone_single_segment = true;
+    globalConfig().ascend_standalone_pairwise = true;
     ContextManager::getInstance().finalize();
     mock_acl::set_device_count(4);
     ASSERT_TRUE(ContextManager::getInstance().initialize());
@@ -3032,8 +3073,7 @@ TEST_F(AscendDirectTransportTest,
     ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
                                              kWildcardLocation, true, true),
               0);
-    g_deregister_mem_results = {adxl::SUCCESS, adxl::FAILED, adxl::SUCCESS,
-                                adxl::SUCCESS};
+    g_deregister_mem_results = {hixl::SUCCESS, hixl::FAILED};
     EXPECT_NE(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
     EXPECT_EQ(getLocalBufferCount(transport.get()), 4u);
     EXPECT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
@@ -3062,7 +3102,581 @@ TEST(AscendDeviceMappingTest, ReversesAndBalancesByPhysicalModulo) {
     EXPECT_FALSE(ReverseDeviceIndex(0, 0));
 }
 
-TEST_F(AscendDirectTransportTest, SingleSegment_ClientRoutesByPhysicalDevice) {
+TEST(AscendDeviceMappingTest, DualEngineIndicesAndDistinctCardSelection) {
+    // 8-engine same-NUMA neighbor pairing: 0<->1, 2<->3, 4<->5, 6<->7.
+    for (size_t primary = 0; primary < 8; ++primary) {
+        const auto pair = DualEngineIndices(primary, 8);
+        ASSERT_EQ(pair.size(), 2u);
+        EXPECT_EQ(pair[0], primary);
+        EXPECT_EQ(pair[1], primary ^ size_t{1});
+    }
+    // Odd count pairs with (primary + 1) % N.
+    EXPECT_EQ(DualEngineIndices(0, 3), (std::vector<size_t>{0, 1}));
+    EXPECT_EQ(DualEngineIndices(1, 3), (std::vector<size_t>{1, 2}));
+    EXPECT_EQ(DualEngineIndices(2, 3), (std::vector<size_t>{2, 0}));
+    EXPECT_EQ(DualEngineIndices(0, 1), (std::vector<size_t>{0}));
+    EXPECT_TRUE(DualEngineIndices(2, 2).empty());
+
+    // Primary-first dual-engine selection across all 8 segments and 8 clients:
+    // never selects same card, keeps 7/8 reads on primary, and balances every
+    // server engine to exactly 8 hits total.
+    std::map<size_t, int> total_hits;
+    for (size_t k = 0; k < 8; ++k) {
+        const auto candidates = DualEngineIndices(k, 8);
+        std::map<size_t, int> seg_hits;
+        for (uint32_t phy = 0; phy < 8; ++phy) {
+            const auto selected = SelectRemoteCandidateIndex(
+                candidates, phy, [](size_t) { return -1; },
+                /*prefer_primary=*/true);
+            ASSERT_TRUE(selected.has_value());
+            EXPECT_NE(*selected, static_cast<size_t>(phy));
+            ++seg_hits[*selected];
+            ++total_hits[*selected];
+        }
+        EXPECT_EQ(seg_hits[k], 7);
+        EXPECT_EQ(seg_hits[k ^ size_t{1}], 1);
+    }
+    for (size_t ep = 0; ep < 8; ++ep) {
+        EXPECT_EQ(total_hits[ep], 8);
+    }
+
+    // Explicit physical id lookup overrides raw endpoint index so masked
+    // standalone processes (e.g. endpoints {0..3} mapped to physical {4..7})
+    // still avoid same-card selection in both primary-first and reverse modes.
+    const std::vector<size_t> masked_candidates = {1, 2};
+    const std::vector<int32_t> remote_phy = {4, 5, 6, 7};
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  masked_candidates, 5,
+                  [&](size_t idx) { return remote_phy[idx]; }, true),
+              2u);
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  masked_candidates, 6,
+                  [&](size_t idx) { return remote_phy[idx]; }, true),
+              1u);
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  masked_candidates, 5,
+                  [&](size_t idx) { return remote_phy[idx]; }, false),
+              2u);
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  masked_candidates, 6,
+                  [&](size_t idx) { return remote_phy[idx]; }, false),
+              1u);
+}
+
+TEST(AscendDeviceMappingTest, SameHostDetectionAndCrossHostSameCardSelection) {
+    const std::string boot_a = "11111111-2222-3333-4444-555555555555";
+    const std::string boot_b = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+    // Same kernel boot_id across different containers (different Pod IPs)
+    // must be classified as same-host.
+    EXPECT_TRUE(
+        IsSamePhysicalHost(boot_a, boot_a, "10.244.1.10", "10.244.1.20"));
+    // Different kernel boot_id must be classified as cross-host even if IPs
+    // happen to match (e.g., identical private/NAT addresses).
+    EXPECT_FALSE(IsSamePhysicalHost(boot_a, boot_b, "10.0.0.1", "10.0.0.1"));
+    // Fallback when boot_id is absent on either peer.
+    EXPECT_TRUE(IsSamePhysicalHost("", "", "127.0.0.1", "10.0.0.2"));
+    EXPECT_TRUE(IsSamePhysicalHost("", "", "10.0.0.1", "10.0.0.1"));
+    EXPECT_FALSE(IsSamePhysicalHost("", "", "10.0.0.1", "10.0.0.2"));
+    EXPECT_TRUE(IsSamePhysicalHost("", "", "", ""));
+
+    // TENT machine_id prefix extraction ("<boot_id>:<etc_machine_id>").
+    EXPECT_EQ(ExtractBootIdFromMachineId(boot_a + ":container-machine-id-1"),
+              boot_a);
+    EXPECT_EQ(ExtractBootIdFromMachineId(boot_b), boot_b);
+    EXPECT_TRUE(ExtractBootIdFromMachineId("synthetic-host-id").empty());
+
+    // Cross-host dual-engine (prefer_primary=true, same_host=false):
+    // deliberately prefer the same physical card when present in [primary,
+    // partner], otherwise stay on the NUMA-local primary engine. Across 8
+    // clients x 8 segments every server engine still gets exactly 8 hits.
+    std::map<size_t, int> total_hits;
+    for (size_t k = 0; k < 8; ++k) {
+        const auto candidates = DualEngineIndices(k, 8);
+        const size_t partner = k ^ 1;
+        std::map<size_t, int> seg_hits;
+        for (uint32_t phy = 0; phy < 8; ++phy) {
+            const auto selected = SelectRemoteCandidateIndex(
+                candidates, phy, [](size_t) { return -1; },
+                /*prefer_primary=*/true, /*same_host=*/false);
+            ASSERT_TRUE(selected.has_value());
+            if (phy == k) {
+                EXPECT_EQ(*selected, k);
+            } else if (phy == partner) {
+                EXPECT_EQ(*selected, partner);
+            } else {
+                EXPECT_EQ(*selected, k);
+            }
+            ++seg_hits[*selected];
+            ++total_hits[*selected];
+        }
+        EXPECT_EQ(seg_hits[k], 7);
+        EXPECT_EQ(seg_hits[partner], 1);
+    }
+    for (size_t ep = 0; ep < 8; ++ep) {
+        EXPECT_EQ(total_hits[ep], 8);
+    }
+
+    // Cross-host pairwise all-engine (prefer_primary=false, same_host=false):
+    // every client card always selects the matching physical card on the peer.
+    const std::vector<size_t> all_eight = {0, 1, 2, 3, 4, 5, 6, 7};
+    for (uint32_t phy = 0; phy < 8; ++phy) {
+        EXPECT_EQ(SelectRemoteCandidateIndex(
+                      all_eight, phy, [](size_t) { return -1; },
+                      /*prefer_primary=*/false, /*same_host=*/false),
+                  static_cast<size_t>(phy));
+    }
+
+    // Cross-host with masked remote physical IDs: prefers exact physical match
+    // and falls back to primary / reverse index when absent.
+    const std::vector<size_t> masked_candidates = {1, 2};
+    const std::vector<int32_t> remote_phy = {4, 5, 6, 7};
+    EXPECT_EQ(
+        SelectRemoteCandidateIndex(
+            masked_candidates, 5, [&](size_t idx) { return remote_phy[idx]; },
+            /*prefer_primary=*/true, /*same_host=*/false),
+        1u);
+    EXPECT_EQ(
+        SelectRemoteCandidateIndex(
+            masked_candidates, 6, [&](size_t idx) { return remote_phy[idx]; },
+            /*prefer_primary=*/true, /*same_host=*/false),
+        2u);
+    EXPECT_EQ(
+        SelectRemoteCandidateIndex(
+            masked_candidates, 0, [&](size_t idx) { return remote_phy[idx]; },
+            /*prefer_primary=*/true, /*same_host=*/false),
+        1u);
+}
+
+TEST_F(AscendDirectTransportTest, A5DualEngine_RegistersTwoEnginesPerSegment) {
+    globalConfig().ascend_agent_mode = true;
+    mock_acl::set_soc_name("Ascend950PR_9579");
+    ContextManager::getInstance().finalize();
+    mock_acl::set_device_count(8);
+    g_physical_device_ids.clear();
+    for (int i = 0; i < 8; ++i) {
+        g_physical_device_ids[i] = i;
+    }
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+
+    // Segment on device 0 -> engines {0, 1}; segment on device 2 -> {2, 3}.
+    void* buf0 = test_buffer_src_;
+    void* buf1 = test_buffer_dst_;
+    ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
+    g_registered_devices.clear();
+    ASSERT_EQ(transport->registerLocalMemory(buf0, kRegisterMemSize,
+                                             kWildcardLocation, true, true),
+              0);
+    EXPECT_EQ(g_registered_devices, (std::vector<int>{0, 1}));
+
+    ASSERT_EQ(aclrtSetDevice(2), ACL_ERROR_NONE);
+    g_registered_devices.clear();
+    ASSERT_EQ(transport->registerLocalMemory(buf1, kRegisterMemSize,
+                                             kWildcardLocation, true, true),
+              0);
+    EXPECT_EQ(g_registered_devices, (std::vector<int>{2, 3}));
+
+    auto desc = transport->meta()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_EQ(desc->buffers.size(), 4u);
+    EXPECT_EQ(desc->rank_info.endpoint_physical_ids.size(), 8u);
+    EXPECT_EQ(desc->buffers[0].device_id, 0);
+    EXPECT_EQ(desc->buffers[1].device_id, 1);
+    EXPECT_EQ(desc->buffers[2].device_id, 2);
+    EXPECT_EQ(desc->buffers[3].device_id, 3);
+
+    const int dereg_before = adxl_mock::get_deregister_mem_count();
+    ASSERT_EQ(transport->unregisterLocalMemory(buf0, true), 0);
+    EXPECT_EQ(adxl_mock::get_deregister_mem_count() - dereg_before, 2);
+    EXPECT_EQ(getLocalBufferCount(transport.get()), 2u);
+    ASSERT_EQ(transport->unregisterLocalMemory(buf1, true), 0);
+    EXPECT_EQ(getLocalBufferCount(transport.get()), 0u);
+}
+
+TEST_F(AscendDirectTransportTest, A5DualEngine_NonA5KeepsSingleEngine) {
+    globalConfig().ascend_agent_mode = true;
+    mock_acl::set_soc_name("Ascend910_9391");
+    ContextManager::getInstance().finalize();
+    mock_acl::set_device_count(8);
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+
+    ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
+    g_registered_devices.clear();
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             kWildcardLocation, true, true),
+              0);
+    EXPECT_EQ(g_registered_devices, (std::vector<int>{0}));
+    EXPECT_EQ(getLocalBufferCount(transport.get()), 1u);
+    ASSERT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
+}
+
+TEST_F(AscendDirectTransportTest, A5DualEngine_LocalBuffersStayOnOneEngine) {
+    globalConfig().ascend_agent_mode = true;
+    mock_acl::set_soc_name("Ascend950PR_9579");
+    ContextManager::getInstance().finalize();
+    mock_acl::set_device_count(8);
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+
+    ASSERT_EQ(aclrtSetDevice(2), ACL_ERROR_NONE);
+    g_registered_devices.clear();
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             kWildcardLocation, false, true),
+              0);
+    EXPECT_EQ(g_registered_devices, (std::vector<int>{2}));
+    EXPECT_EQ(getLocalBufferCount(transport.get()), 1u);
+    ASSERT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
+}
+
+TEST_F(AscendDirectTransportTest, Pairwise_NonA5RegistersAllEnginesPerSegment) {
+    globalConfig().ascend_agent_mode = true;
+    globalConfig().ascend_standalone_pairwise = true;
+    mock_acl::set_soc_name("Ascend910_9391");
+    ContextManager::getInstance().finalize();
+    mock_acl::set_device_count(8);
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+
+    ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
+    g_registered_devices.clear();
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             kWildcardLocation, true, true),
+              0);
+    EXPECT_EQ(g_registered_devices, (std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7}));
+    EXPECT_EQ(getLocalBufferCount(transport.get()), 8u);
+    ASSERT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
+}
+
+TEST_F(AscendDirectTransportTest, Pairwise_OverridesA5DualEngineToAllEngines) {
+    globalConfig().ascend_agent_mode = true;
+    globalConfig().ascend_standalone_pairwise = true;
+    mock_acl::set_soc_name("Ascend950PR_9579");
+    ContextManager::getInstance().finalize();
+    mock_acl::set_device_count(8);
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+
+    ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
+    g_registered_devices.clear();
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             kWildcardLocation, true, true),
+              0);
+    EXPECT_EQ(g_registered_devices, (std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7}));
+    EXPECT_EQ(getLocalBufferCount(transport.get()), 8u);
+    ASSERT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
+}
+
+TEST_F(AscendDirectTransportTest, A5DualEngine_ClientRoutesToDistinctCard) {
+    const uint64_t dest = reinterpret_cast<uint64_t>(test_buffer_dst_);
+    mock_acl::set_device_count(1);
+    std::map<std::string, int> total_counts;
+    for (int k = 0; k < 8; ++k) {
+        const int partner = k ^ 1;
+        std::map<std::string, int> counts;
+        for (int client_phy = 0; client_phy < 8; ++client_phy) {
+            g_physical_device_ids = {{0, client_phy}};
+            auto transport = createTransport();
+            ASSERT_NE(transport, nullptr);
+            auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+            desc->name = "standalone-a5";
+            desc->protocol = "ascend";
+            desc->rank_info.hostIp = "192.168.1.100";
+            for (int ep = 0; ep < 8; ++ep) {
+                desc->rank_info.endpoints.push_back("192.168.1.100:" +
+                                                    std::to_string(20000 + ep));
+                desc->rank_info.endpoint_physical_ids.push_back(ep);
+            }
+            for (int engine_idx : {k, partner}) {
+                TransferMetadata::BufferDesc buffer;
+                buffer.addr = dest;
+                buffer.length = kRegisterMemSize;
+                buffer.device_id = engine_idx;
+                desc->buffers.push_back(buffer);
+            }
+            transport->meta()->addLocalSegment(1, desc->name, std::move(desc));
+            const int connects_before = adxl_mock::get_connect_count();
+            const auto result = runRemoteTransfer(
+                transport.get(), test_buffer_src_, 1, dest, kTransferBufSize);
+            ASSERT_TRUE(result.finished);
+            ASSERT_FALSE(result.failed);
+            EXPECT_EQ(adxl_mock::get_connect_count(), connects_before + 1);
+            const std::string chosen = adxl_mock::get_last_connect_target();
+            const std::string same_card_ep =
+                "192.168.1.100:" + std::to_string(20000 + client_phy);
+            EXPECT_NE(chosen, same_card_ep);
+            ++counts[chosen];
+            ++total_counts[chosen];
+        }
+        const std::string ep_k = "192.168.1.100:" + std::to_string(20000 + k);
+        const std::string ep_p =
+            "192.168.1.100:" + std::to_string(20000 + partner);
+        EXPECT_EQ(counts[ep_k], 7);
+        EXPECT_EQ(counts[ep_p], 1);
+    }
+    for (int ep = 0; ep < 8; ++ep) {
+        EXPECT_EQ(total_counts["192.168.1.100:" + std::to_string(20000 + ep)],
+                  8);
+    }
+}
+
+TEST_F(AscendDirectTransportTest, A5DualEngine_CrossHostClientPrefersSameCard) {
+    const uint64_t dest = reinterpret_cast<uint64_t>(test_buffer_dst_);
+    const std::string remote_boot_id =
+        (LocalHostBootId() == "11111111-2222-3333-4444-555555555555")
+            ? "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            : "11111111-2222-3333-4444-555555555555";
+    mock_acl::set_device_count(1);
+    std::map<std::string, int> total_counts;
+    for (int k = 0; k < 8; ++k) {
+        const int partner = k ^ 1;
+        std::map<std::string, int> counts;
+        for (int client_phy = 0; client_phy < 8; ++client_phy) {
+            g_physical_device_ids = {{0, client_phy}};
+            auto transport = createTransport(false, "10.244.1.10:20000");
+            ASSERT_NE(transport, nullptr);
+            auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+            desc->name = "standalone-a5-remote";
+            desc->protocol = "ascend";
+            desc->rank_info.hostIp = "10.244.2.20";
+            desc->rank_info.boot_id = remote_boot_id;
+            for (int ep = 0; ep < 8; ++ep) {
+                desc->rank_info.endpoints.push_back("10.244.2.20:" +
+                                                    std::to_string(20000 + ep));
+                desc->rank_info.endpoint_physical_ids.push_back(ep);
+            }
+            for (int engine_idx : {k, partner}) {
+                TransferMetadata::BufferDesc buffer;
+                buffer.addr = dest;
+                buffer.length = kRegisterMemSize;
+                buffer.device_id = engine_idx;
+                desc->buffers.push_back(buffer);
+            }
+            transport->meta()->addLocalSegment(1, desc->name, std::move(desc));
+            const auto result = runRemoteTransfer(
+                transport.get(), test_buffer_src_, 1, dest, kTransferBufSize);
+            ASSERT_TRUE(result.finished);
+            ASSERT_FALSE(result.failed);
+            const std::string chosen = adxl_mock::get_last_connect_target();
+            const std::string ep_k = "10.244.2.20:" + std::to_string(20000 + k);
+            const std::string ep_p =
+                "10.244.2.20:" + std::to_string(20000 + partner);
+            if (client_phy == k) {
+                EXPECT_EQ(chosen, ep_k);
+            } else if (client_phy == partner) {
+                EXPECT_EQ(chosen, ep_p);
+            } else {
+                EXPECT_EQ(chosen, ep_k);
+            }
+            ++counts[chosen];
+            ++total_counts[chosen];
+        }
+        const std::string ep_k = "10.244.2.20:" + std::to_string(20000 + k);
+        const std::string ep_p =
+            "10.244.2.20:" + std::to_string(20000 + partner);
+        EXPECT_EQ(counts[ep_k], 7);
+        EXPECT_EQ(counts[ep_p], 1);
+    }
+    for (int ep = 0; ep < 8; ++ep) {
+        EXPECT_EQ(total_counts["10.244.2.20:" + std::to_string(20000 + ep)], 8);
+    }
+}
+
+TEST_F(AscendDirectTransportTest,
+       A5DualEngine_CrossContainerSameHostAvoidsSameCard) {
+    const std::string local_boot_id = LocalHostBootId();
+    if (local_boot_id.empty()) {
+        GTEST_SKIP() << "Host kernel boot_id unavailable";
+    }
+    const uint64_t dest = reinterpret_cast<uint64_t>(test_buffer_dst_);
+    mock_acl::set_device_count(1);
+    g_physical_device_ids = {{0, 2}};
+    auto transport = createTransport(false, "10.244.1.10:20000");
+    ASSERT_NE(transport, nullptr);
+
+    // Different Pod IP on the same physical host (matching kernel boot_id):
+    // must classify as same-host and avoid card 2 -> select partner card 3.
+    auto same_host_desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    same_host_desc->name = "standalone-a5-other-container";
+    same_host_desc->protocol = "ascend";
+    same_host_desc->rank_info.hostIp = "10.244.2.99";
+    same_host_desc->rank_info.boot_id = local_boot_id;
+    for (int ep = 0; ep < 4; ++ep) {
+        same_host_desc->rank_info.endpoints.push_back(
+            "10.244.2.99:" + std::to_string(20000 + ep));
+        same_host_desc->rank_info.endpoint_physical_ids.push_back(ep);
+    }
+    for (int engine_idx : {2, 3}) {
+        TransferMetadata::BufferDesc buffer;
+        buffer.addr = dest;
+        buffer.length = kRegisterMemSize;
+        buffer.device_id = engine_idx;
+        same_host_desc->buffers.push_back(buffer);
+    }
+    transport->meta()->addLocalSegment(1, same_host_desc->name,
+                                       std::move(same_host_desc));
+    auto res = runRemoteTransfer(transport.get(), test_buffer_src_, 1, dest,
+                                 kTransferBufSize);
+    ASSERT_TRUE(res.finished);
+    ASSERT_FALSE(res.failed);
+    EXPECT_EQ(adxl_mock::get_last_connect_target(), "10.244.2.99:20003");
+
+    // Different kernel boot_id even with an identical IP (e.g. NAT/overlay):
+    // must classify as cross-host and prefer same card 2.
+    const std::string remote_boot_id =
+        (local_boot_id == "11111111-2222-3333-4444-555555555555")
+            ? "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            : "11111111-2222-3333-4444-555555555555";
+    auto cross_host_desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    cross_host_desc->name = "standalone-a5-other-host";
+    cross_host_desc->protocol = "ascend";
+    cross_host_desc->rank_info.hostIp = "10.244.1.10";
+    cross_host_desc->rank_info.boot_id = remote_boot_id;
+    for (int ep = 0; ep < 4; ++ep) {
+        cross_host_desc->rank_info.endpoints.push_back(
+            "10.244.1.10:" + std::to_string(21000 + ep));
+        cross_host_desc->rank_info.endpoint_physical_ids.push_back(ep);
+    }
+    for (int engine_idx : {2, 3}) {
+        TransferMetadata::BufferDesc buffer;
+        buffer.addr = dest;
+        buffer.length = kRegisterMemSize;
+        buffer.device_id = engine_idx;
+        cross_host_desc->buffers.push_back(buffer);
+    }
+    transport->meta()->addLocalSegment(2, cross_host_desc->name,
+                                       std::move(cross_host_desc));
+    res = runRemoteTransfer(transport.get(), test_buffer_src_, 2, dest,
+                            kTransferBufSize);
+    ASSERT_TRUE(res.finished);
+    ASSERT_FALSE(res.failed);
+    EXPECT_EQ(adxl_mock::get_last_connect_target(), "10.244.1.10:21002");
+}
+
+TEST_F(AscendDirectTransportTest, CoalescesAdjacentAdxlTransferOps) {
+    for (bool use_async : {false, true}) {
+        SCOPED_TRACE(use_async ? "async" : "sync");
+        if (use_async) {
+            setenv("MC_ASCEND_USE_ASYNC_TRANSFER", "1", 1);
+        } else {
+            unsetenv("MC_ASCEND_USE_ASYNC_TRANSFER");
+            unsetenv("ASCEND_USE_ASYNC_TRANSFER");
+        }
+        auto transport = createTransport();
+        ASSERT_NE(transport, nullptr);
+
+        auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+        desc->name = "remote-coalesce";
+        desc->protocol = "ascend";
+        desc->rank_info.hostIp = "192.168.1.101";
+        desc->rank_info.endpoints = {"192.168.1.101:21000"};
+        TransferMetadata::BufferDesc buf;
+        buf.addr = reinterpret_cast<uint64_t>(test_buffer_dst_);
+        buf.length = kRegisterMemSize;
+        buf.device_id = 0;
+        desc->buffers.push_back(buf);
+        transport->meta()->addLocalSegment(1, desc->name, std::move(desc));
+
+        // Two layer pages separated by a 64B gap; each page has adjacent
+        // K (128B) + V (16B) slices that should coalesce into one 144B op.
+        const auto local_base = reinterpret_cast<uintptr_t>(test_buffer_src_);
+        const auto remote_base = reinterpret_cast<uint64_t>(test_buffer_dst_);
+        constexpr size_t kK = 128;
+        constexpr size_t kV = 16;
+        constexpr size_t kGap = 64;
+        std::vector<Transport::TransferRequest> reqs;
+        for (size_t layer = 0; layer < 2; ++layer) {
+            const size_t off = layer * (kK + kV + kGap);
+            reqs.push_back({Transport::TransferRequest::READ,
+                            reinterpret_cast<void*>(local_base + off), 1,
+                            remote_base + off, kK});
+            reqs.push_back({Transport::TransferRequest::READ,
+                            reinterpret_cast<void*>(local_base + off + kK), 1,
+                            remote_base + off + kK, kV});
+        }
+
+        BatchID batch_id = transport->allocateBatchID(reqs.size());
+        ASSERT_NE(batch_id, INVALID_BATCH_ID);
+        ASSERT_TRUE(transport->submitTransfer(batch_id, reqs).ok());
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            Transport::TransferStatus st;
+            for (int r = 0; r < kTransferStatusMaxRetries; ++r) {
+                ASSERT_TRUE(transport->getTransferStatus(batch_id, i, st).ok());
+                if (st.s != Transport::TransferStatusEnum::WAITING) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ASSERT_EQ(st.s, Transport::TransferStatusEnum::COMPLETED);
+        }
+        transport->freeBatchID(batch_id);
+
+        const auto ops = adxl_mock::get_last_op_descs();
+        ASSERT_EQ(ops.size(), 2u);
+        EXPECT_EQ(ops[0].local_addr, local_base);
+        EXPECT_EQ(ops[0].remote_addr, remote_base);
+        EXPECT_EQ(ops[0].len, kK + kV);
+        EXPECT_EQ(ops[1].local_addr, local_base + kK + kV + kGap);
+        EXPECT_EQ(ops[1].remote_addr, remote_base + kK + kV + kGap);
+        EXPECT_EQ(ops[1].len, kK + kV);
+    }
+    unsetenv("MC_ASCEND_USE_ASYNC_TRANSFER");
+}
+
+TEST_F(AscendDirectTransportTest,
+       A5DualEngine_MetadataRoundTripsEndpointPhysicalIds) {
+    TransferMetadata server("P2PHANDSHAKE");
+    TransferMetadata client("P2PHANDSHAKE");
+
+    int sockfd = -1;
+    const uint16_t port = findAvailableTcpPort(sockfd);
+    ASSERT_GT(port, 0);
+    const std::string remote_name = "127.0.0.1:" + std::to_string(port);
+
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    desc->name = remote_name;
+    desc->protocol = "ascend";
+    desc->rank_info.hostIp = "127.0.0.1";
+    desc->rank_info.endpoints = {"127.0.0.1:20000", "127.0.0.1:20001"};
+    desc->rank_info.endpoint_physical_ids = {4, 5};
+    desc->rank_info.boot_id = "11111111-2222-3333-4444-555555555555";
+    TransferMetadata::BufferDesc buf;
+    buf.name = "*";
+    buf.addr = 0x100000;
+    buf.length = 4096;
+    buf.device_id = 0;
+    desc->buffers.push_back(buf);
+
+    ASSERT_EQ(
+        server.addLocalSegment(LOCAL_SEGMENT_ID, remote_name, std::move(desc)),
+        0);
+    TransferMetadata::RpcMetaDesc rpc_desc;
+    rpc_desc.ip_or_host_name = "127.0.0.1";
+    rpc_desc.rpc_port = port;
+    rpc_desc.sockfd = sockfd;
+    ASSERT_EQ(server.addRpcMetaEntry(remote_name, rpc_desc), 0);
+
+    auto client_desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    client_desc->name = "127.0.0.1:0";
+    client_desc->protocol = "ascend";
+    client_desc->rank_info.hostIp = "127.0.0.1";
+    client_desc->rank_info.endpoints = {"127.0.0.1:20002"};
+    ASSERT_EQ(client.addLocalSegment(LOCAL_SEGMENT_ID, "127.0.0.1:0",
+                                     std::move(client_desc)),
+              0);
+
+    auto decoded = client.getSegmentDescByName(remote_name);
+    ASSERT_NE(decoded, nullptr);
+    EXPECT_EQ(decoded->rank_info.endpoint_physical_ids,
+              (std::vector<int32_t>{4, 5}));
+    EXPECT_EQ(decoded->rank_info.boot_id,
+              "11111111-2222-3333-4444-555555555555");
+}
+
+TEST_F(AscendDirectTransportTest, MultiEngine_ClientRoutesByPhysicalDevice) {
     const uint64_t dest = reinterpret_cast<uint64_t>(test_buffer_dst_);
     for (uint32_t host_devices : {8, 16}) {
         mock_acl::set_device_count(static_cast<int>(host_devices));
@@ -3139,7 +3753,7 @@ TEST_F(AscendDirectTransportTest, SingleSegment_ClientRoutesByPhysicalDevice) {
 }
 
 TEST_F(AscendDirectTransportTest,
-       SingleSegment_IsolatedVisibilityDistributesAcrossServers) {
+       MultiEngine_IsolatedVisibilityDistributesAcrossServers) {
     const uint64_t dest = reinterpret_cast<uint64_t>(test_buffer_dst_);
     for (uint32_t servers : {8u, 4u, 2u, 1u}) {
         std::vector<int> counts(servers, 0);
@@ -3182,7 +3796,7 @@ TEST_F(AscendDirectTransportTest,
 }
 
 TEST_F(AscendDirectTransportTest,
-       SingleSegment_UnknownPhysicalIdFailsSharedRouteOnly) {
+       MultiEngine_UnknownPhysicalIdFailsSharedRouteOnly) {
     g_physical_device_ids = {{0, -1}};
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
@@ -3207,7 +3821,7 @@ TEST_F(AscendDirectTransportTest,
     EXPECT_TRUE(result.failed);
 }
 
-TEST_F(AscendDirectTransportTest, SingleSegment_UsesSparsePhysicalModulo) {
+TEST_F(AscendDirectTransportTest, MultiEngine_UsesSparsePhysicalModulo) {
     mock_acl::set_device_count(4);
     g_physical_device_ids = {{0, 4}, {1, 6}, {2, 9}, {3, 11}};
     ASSERT_EQ(aclrtSetDevice(1), ACL_ERROR_NONE);
@@ -3234,7 +3848,7 @@ TEST_F(AscendDirectTransportTest, SingleSegment_UsesSparsePhysicalModulo) {
 }
 
 TEST_F(AscendDirectTransportTest,
-       SingleSegment_ClientUsesOnlyCoveringCandidates) {
+       MultiEngine_ClientUsesOnlyCoveringCandidates) {
     g_physical_device_ids = {{0, 0}};
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
@@ -3503,6 +4117,51 @@ TEST_F(AscendDirectParallelLocalCopyTest, AsyncCopyCoalescesContiguousSlices) {
         EXPECT_EQ(name.compare(0, 10, "ascend-wk-"), 0)
             << "aclrtMemcpyAsync ran on " << name;
     }
+}
+
+TEST_F(AscendDirectParallelLocalCopyTest, AsyncCopyCoalescesInterleavedSlices) {
+    const int streams_before = mock_acl::stream_create_count();
+    auto transport = createTransport();
+    ASSERT_NE(transport, nullptr);
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             "cpu:0", true, true),
+              0);
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_dst_, kRegisterMemSize,
+                                             "cpu:0", true, true),
+              0);
+    EXPECT_EQ(mock_acl::stream_create_count(), streams_before + 6);
+
+    mock_acl::set_pointer_location(test_buffer_src_, ACL_MEM_LOCATION_TYPE_HOST,
+                                   0);
+    mock_acl::set_pointer_location(test_buffer_dst_,
+                                   ACL_MEM_LOCATION_TYPE_DEVICE, 0);
+    initTestData(kCopyBytes);
+
+    auto batch_id = transport->allocateBatchID(kSliceCount);
+    ASSERT_NE(batch_id, 0);
+    std::vector<Transport::TransferRequest> requests;
+    requests.reserve(kSliceCount);
+    // Submit even slices then odd slices so the input is unsorted and
+    // exercises LocalCopyEngine::Copy()'s sort + in-place coalesce path.
+    for (size_t parity = 0; parity < 2; ++parity) {
+        for (size_t i = parity; i < kSliceCount; i += 2) {
+            Transport::TransferRequest req;
+            req.opcode = Transport::TransferRequest::WRITE;
+            req.source = test_buffer_src_ + i * kSliceSize;
+            req.target_id = 0;
+            req.target_offset =
+                reinterpret_cast<uint64_t>(test_buffer_dst_ + i * kSliceSize);
+            req.length = kSliceSize;
+            requests.push_back(req);
+        }
+    }
+    ASSERT_TRUE(transport->submitTransfer(batch_id, requests).ok());
+    auto result = waitForTransfer(transport.get(), batch_id, kSliceCount);
+    transport->freeBatchID(batch_id);
+    ASSERT_TRUE(result.finished);
+    EXPECT_FALSE(result.failed);
+    EXPECT_TRUE(verifyTestData(kCopyBytes));
+    EXPECT_EQ(mock_acl::memcpy_async_call_count(), 2);
 }
 
 TEST_F(AscendDirectParallelLocalCopyTest, AsyncCopyKeepsGapsSeparate) {
@@ -3881,7 +4540,7 @@ TEST_F(LocalCopyEngineTest, MultiEngineDefersStreamCreationUntilFirstCopy) {
 // -----------------------------------------------------------------------------
 
 TEST_F(AscendDirectTransportTest, RemoteTransfer_Sync_TransferFailure) {
-    adxl_mock::set_transfer_result(adxl::FAILED);
+    adxl_mock::set_transfer_result(hixl::FAILED);
 
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
@@ -3908,7 +4567,7 @@ TEST_F(AscendDirectTransportTest, RemoteTransfer_Sync_TransferFailure) {
 }
 
 TEST_F(AscendDirectTransportTest, RemoteTransfer_Sync_ConnectTimeout) {
-    adxl_mock::set_connect_result(adxl::TIMEOUT);
+    adxl_mock::set_connect_result(hixl::TIMEOUT);
 
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
@@ -3933,7 +4592,7 @@ TEST_F(AscendDirectTransportTest, RemoteTransfer_Sync_ConnectTimeout) {
 }
 
 TEST_F(AscendDirectTransportTest, RemoteTransfer_Sync_Success) {
-    adxl_mock::set_transfer_result(adxl::SUCCESS);
+    adxl_mock::set_transfer_result(hixl::SUCCESS);
 
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
@@ -3962,7 +4621,7 @@ TEST_F(AscendDirectTransportTest,
     auto remote_metadata = startRemoteMetadataServer(remote_setup);
     ASSERT_NE(remote_metadata, nullptr);
 
-    adxl_mock::set_transfer_sequence({adxl::FAILED, adxl::SUCCESS});
+    adxl_mock::set_transfer_sequence({hixl::FAILED, hixl::SUCCESS});
 
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
@@ -3984,9 +4643,9 @@ TEST_F(AscendDirectTransportTest,
 }
 
 TEST_F(AscendDirectTransportTest, RemoteTransfer_Async_Success) {
-    adxl_mock::set_transfer_async_result(adxl::SUCCESS);
-    adxl_mock::set_get_transfer_status_result(adxl::SUCCESS);
-    adxl_mock::set_transfer_status_enum(adxl::TransferStatus::COMPLETED);
+    adxl_mock::set_transfer_async_result(hixl::SUCCESS);
+    adxl_mock::set_get_transfer_status_result(hixl::SUCCESS);
+    adxl_mock::set_transfer_status_enum(hixl::TransferStatus::COMPLETED);
 
     auto transport = createTransport(true);
     ASSERT_NE(transport, nullptr);
@@ -4015,9 +4674,9 @@ TEST_F(AscendDirectTransportTest,
     auto remote_metadata = startRemoteMetadataServer(remote_setup);
     ASSERT_NE(remote_metadata, nullptr);
 
-    adxl_mock::set_transfer_async_sequence({adxl::FAILED, adxl::SUCCESS});
-    adxl_mock::set_get_transfer_status_result(adxl::SUCCESS);
-    adxl_mock::set_transfer_status_enum(adxl::TransferStatus::COMPLETED);
+    adxl_mock::set_transfer_async_sequence({hixl::FAILED, hixl::SUCCESS});
+    adxl_mock::set_get_transfer_status_result(hixl::SUCCESS);
+    adxl_mock::set_transfer_status_enum(hixl::TransferStatus::COMPLETED);
 
     auto transport = createTransport(true);
     ASSERT_NE(transport, nullptr);
@@ -4039,7 +4698,7 @@ TEST_F(AscendDirectTransportTest,
 }
 
 TEST_F(AscendDirectTransportTest, RemoteTransfer_Async_TransferFailure) {
-    adxl_mock::set_transfer_async_result(adxl::FAILED);
+    adxl_mock::set_transfer_async_result(hixl::FAILED);
 
     auto transport = createTransport(true);
     ASSERT_NE(transport, nullptr);
@@ -4065,8 +4724,8 @@ TEST_F(AscendDirectTransportTest, RemoteTransfer_Async_TransferFailure) {
 
 TEST_F(AscendDirectTransportTest,
        RemoteTransfer_Async_GetTransferStatusFailure) {
-    adxl_mock::set_transfer_async_result(adxl::SUCCESS);
-    adxl_mock::set_get_transfer_status_result(adxl::FAILED);
+    adxl_mock::set_transfer_async_result(hixl::SUCCESS);
+    adxl_mock::set_get_transfer_status_result(hixl::FAILED);
 
     auto transport = createTransport(true);
     ASSERT_NE(transport, nullptr);
@@ -4090,8 +4749,8 @@ TEST_F(AscendDirectTransportTest,
 
 TEST_F(AscendDirectTransportTest,
        RemoteTransfer_Async_GetStatusFailureWithoutAclErrorMessage) {
-    adxl_mock::set_transfer_async_result(adxl::SUCCESS);
-    adxl_mock::set_get_transfer_status_result(adxl::FAILED);
+    adxl_mock::set_transfer_async_result(hixl::SUCCESS);
+    adxl_mock::set_get_transfer_status_result(hixl::FAILED);
     g_null_recent_error = true;
 
     auto transport = createTransport(true);
@@ -4111,9 +4770,9 @@ TEST_F(AscendDirectTransportTest,
 
 TEST_F(AscendDirectTransportTest,
        RemoteTransfer_Async_FailedStatusWithoutAclErrorMessage) {
-    adxl_mock::set_transfer_async_result(adxl::SUCCESS);
-    adxl_mock::set_get_transfer_status_result(adxl::SUCCESS);
-    adxl_mock::set_transfer_status_enum(adxl::TransferStatus::FAILED);
+    adxl_mock::set_transfer_async_result(hixl::SUCCESS);
+    adxl_mock::set_get_transfer_status_result(hixl::SUCCESS);
+    adxl_mock::set_transfer_status_enum(hixl::TransferStatus::FAILED);
     g_null_recent_error = true;
 
     auto transport = createTransport(true);
@@ -4133,9 +4792,9 @@ TEST_F(AscendDirectTransportTest,
 
 TEST_F(AscendDirectTransportTest, RemoteTransfer_Async_TransferTimeout) {
     setenv("ASCEND_TRANSFER_TIMEOUT", "100", 1);
-    adxl_mock::set_transfer_async_result(adxl::SUCCESS);
-    adxl_mock::set_get_transfer_status_result(adxl::SUCCESS);
-    adxl_mock::set_transfer_status_enum(adxl::TransferStatus::WAITING);
+    adxl_mock::set_transfer_async_result(hixl::SUCCESS);
+    adxl_mock::set_get_transfer_status_result(hixl::SUCCESS);
+    adxl_mock::set_transfer_status_enum(hixl::TransferStatus::WAITING);
 
     auto transport = createTransport(true);
     ASSERT_NE(transport, nullptr);
@@ -4160,7 +4819,7 @@ TEST_F(AscendDirectTransportTest, RemoteTransfer_Async_TransferTimeout) {
 TEST_F(AscendDirectTransportTest,
        RemoteTransfer_Sync_FailureWithAutoConnect_SkipsDisconnect) {
     setenv("ASCEND_AUTO_CONNECT", "1", 1);
-    adxl_mock::set_transfer_result(adxl::FAILED);
+    adxl_mock::set_transfer_result(hixl::FAILED);
 
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
@@ -4181,7 +4840,7 @@ TEST_F(AscendDirectTransportTest,
 TEST_F(AscendDirectTransportTest,
        RemoteTransfer_Async_SubmitFailureWithAutoConnect_SkipsDisconnect) {
     setenv("ASCEND_AUTO_CONNECT", "1", 1);
-    adxl_mock::set_transfer_async_result(adxl::FAILED);
+    adxl_mock::set_transfer_async_result(hixl::FAILED);
 
     auto transport = createTransport(true);
     ASSERT_NE(transport, nullptr);
@@ -4202,8 +4861,8 @@ TEST_F(AscendDirectTransportTest,
 TEST_F(AscendDirectTransportTest,
        RemoteTransfer_Async_GetStatusFailureWithAutoConnect_SkipsDisconnect) {
     setenv("ASCEND_AUTO_CONNECT", "1", 1);
-    adxl_mock::set_transfer_async_result(adxl::SUCCESS);
-    adxl_mock::set_get_transfer_status_result(adxl::FAILED);
+    adxl_mock::set_transfer_async_result(hixl::SUCCESS);
+    adxl_mock::set_get_transfer_status_result(hixl::FAILED);
 
     auto transport = createTransport(true);
     ASSERT_NE(transport, nullptr);
@@ -4225,9 +4884,9 @@ TEST_F(AscendDirectTransportTest,
        RemoteTransfer_Async_TimeoutWithAutoConnect_StillDisconnects) {
     setenv("ASCEND_AUTO_CONNECT", "1", 1);
     setenv("ASCEND_TRANSFER_TIMEOUT", "100", 1);
-    adxl_mock::set_transfer_async_result(adxl::SUCCESS);
-    adxl_mock::set_get_transfer_status_result(adxl::SUCCESS);
-    adxl_mock::set_transfer_status_enum(adxl::TransferStatus::WAITING);
+    adxl_mock::set_transfer_async_result(hixl::SUCCESS);
+    adxl_mock::set_get_transfer_status_result(hixl::SUCCESS);
+    adxl_mock::set_transfer_status_enum(hixl::TransferStatus::WAITING);
 
     auto transport = createTransport(true);
     ASSERT_NE(transport, nullptr);
@@ -4407,11 +5066,11 @@ TEST_F(AscendDirectTransportTest,
     ASSERT_NE(transport, nullptr);
     ASSERT_TRUE(connectOneRemotePeer(transport.get()));
 
-    adxl_mock::set_disconnect_result(adxl::FAILED);
+    adxl_mock::set_disconnect_result(hixl::FAILED);
     EXPECT_EQ(transport->disconnectAllPeers(), -1);
     EXPECT_EQ(adxl_mock::get_disconnect_count(), 1);
 
-    adxl_mock::set_disconnect_result(adxl::SUCCESS);
+    adxl_mock::set_disconnect_result(hixl::SUCCESS);
     EXPECT_EQ(transport->disconnectAllPeers(), 0);
     EXPECT_EQ(adxl_mock::get_disconnect_count(), 2);
 }
@@ -4422,11 +5081,11 @@ TEST_F(AscendDirectTransportTest,
     ASSERT_NE(transport, nullptr);
     ASSERT_TRUE(connectOneRemotePeer(transport.get()));
 
-    adxl_mock::set_disconnect_result(adxl::NOT_CONNECTED);
+    adxl_mock::set_disconnect_result(hixl::NOT_CONNECTED);
     EXPECT_EQ(transport->disconnectAllPeers(), 0);
     EXPECT_EQ(adxl_mock::get_disconnect_count(), 1);
 
-    adxl_mock::set_disconnect_result(adxl::SUCCESS);
+    adxl_mock::set_disconnect_result(hixl::SUCCESS);
     EXPECT_EQ(transport->disconnectAllPeers(), 0);
     EXPECT_EQ(adxl_mock::get_disconnect_count(), 1);
 }
@@ -4485,9 +5144,9 @@ TEST_F(AscendDirectTransportTest,
 TEST_F(AscendDirectTransportTest,
        DisconnectAllPeers_Async_DrainsInFlightBeforeDisconnect) {
     adxl_mock::arm_get_status_block();
-    adxl_mock::set_transfer_async_result(adxl::SUCCESS);
-    adxl_mock::set_get_transfer_status_result(adxl::SUCCESS);
-    adxl_mock::set_transfer_status_enum(adxl::TransferStatus::WAITING);
+    adxl_mock::set_transfer_async_result(hixl::SUCCESS);
+    adxl_mock::set_get_transfer_status_result(hixl::SUCCESS);
+    adxl_mock::set_transfer_status_enum(hixl::TransferStatus::WAITING);
 
     auto transport = createTransport(true);
     ASSERT_NE(transport, nullptr);
@@ -5244,9 +5903,8 @@ TEST(RoceModeDetectionTest, IsRoceModeEnabled_FromHcclEnv) {
     unsetenv("HCCL_INTRA_ROCE_ENABLE");
 }
 
-// Dispatcher selection uses IsHcclIntraRoceEnabled(), not IsRoceModeEnabled().
-// roce:device and roce:host still report RoCE mode, and they stay on
-// DefaultSliceDispatcher.
+// roce:device and roce:host report RoCE mode without setting
+// IsHcclIntraRoceEnabled().
 TEST(RoceModeDetectionTest, HcclIntraRoceIgnoresProtocolDesc) {
     unsetenv("HCCL_INTRA_ROCE_ENABLE");
     setenv("ASCEND_GLOBAL_RESOURCE_CONFIG",
@@ -5596,30 +6254,30 @@ class ClientServerModeTest : public AscendDirectTransportTest {
 };
 
 TEST_F(ClientServerModeTest, AutoInjectLocalCommResWhenSupported) {
-    adxl_mock::set_capability_result(adxl::SUCCESS, 1);
+    adxl_mock::set_capability_result(hixl::SUCCESS, 1);
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
     const auto opts = adxl_mock::get_last_init_options();
-    auto it = opts.find("adxl.LocalCommRes");
+    auto it = opts.find("LocalCommRes");
     ASSERT_NE(it, opts.end());
     EXPECT_EQ(it->second, R"({"version":"1.3"})");
 }
 
 TEST_F(ClientServerModeTest, NoInjectWhenNotSupported) {
-    adxl_mock::set_capability_result(adxl::SUCCESS, 0);
+    adxl_mock::set_capability_result(hixl::SUCCESS, 0);
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
     const auto opts = adxl_mock::get_last_init_options();
-    EXPECT_EQ(opts.find("adxl.LocalCommRes"), opts.end());
+    EXPECT_EQ(opts.find("LocalCommRes"), opts.end());
 }
 
 TEST_F(ClientServerModeTest, UserEnvOverridesAutoInject) {
-    adxl_mock::set_capability_result(adxl::SUCCESS, 1);
+    adxl_mock::set_capability_result(hixl::SUCCESS, 1);
     setenv("ASCEND_LOCAL_COMM_RES", R"({"version":"1.2"})", 1);
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
     const auto opts = adxl_mock::get_last_init_options();
-    auto it = opts.find("adxl.LocalCommRes");
+    auto it = opts.find("LocalCommRes");
     ASSERT_NE(it, opts.end());
     EXPECT_EQ(it->second, R"({"version":"1.2"})");
 }
@@ -5627,7 +6285,7 @@ TEST_F(ClientServerModeTest, UserEnvOverridesAutoInject) {
 TEST_F(ClientServerModeTest, RejectNonzeroBufferPoolInClientServerMode) {
     // HIXL CS mode only supports BufferPool=0:0; a nonzero ASCEND_BUFFER_POOL
     // must be rejected before initialization instead of failing inside HIXL.
-    adxl_mock::set_capability_result(adxl::SUCCESS, 1);
+    adxl_mock::set_capability_result(hixl::SUCCESS, 1);
     setenv("ASCEND_BUFFER_POOL", "4:8", 1);
     auto transport = createTransport();
     EXPECT_EQ(transport, nullptr);
@@ -5635,7 +6293,7 @@ TEST_F(ClientServerModeTest, RejectNonzeroBufferPoolInClientServerMode) {
 }
 
 TEST_F(ClientServerModeTest, AcceptZeroBufferPoolInClientServerMode) {
-    adxl_mock::set_capability_result(adxl::SUCCESS, 1);
+    adxl_mock::set_capability_result(hixl::SUCCESS, 1);
     setenv("ASCEND_BUFFER_POOL", "0:0", 1);
     auto transport = createTransport();
     EXPECT_NE(transport, nullptr);
@@ -5643,7 +6301,7 @@ TEST_F(ClientServerModeTest, AcceptZeroBufferPoolInClientServerMode) {
 }
 
 TEST_F(ClientServerModeTest, McAscendEnvTakesPrecedenceOverLegacy) {
-    adxl_mock::set_capability_result(adxl::SUCCESS, 1);
+    adxl_mock::set_capability_result(hixl::SUCCESS, 1);
     setenv("ASCEND_LOCAL_COMM_RES", R"({"version":"1.2"})", 1);
     setenv("MC_ASCEND_LOCAL_COMM_RES", R"({"version":"1.5"})", 1);
     setenv("ASCEND_RDMA_TC", "10", 1);
@@ -5655,10 +6313,10 @@ TEST_F(ClientServerModeTest, McAscendEnvTakesPrecedenceOverLegacy) {
     auto transport = createTransport();
     ASSERT_NE(transport, nullptr);
     const auto opts = adxl_mock::get_last_init_options();
-    EXPECT_EQ(opts.at("adxl.LocalCommRes"), R"({"version":"1.5"})");
-    EXPECT_EQ(opts.at("adxl.RdmaTrafficClass"), "20");
-    EXPECT_EQ(opts.at("adxl.RdmaServiceLevel"), "2");
-    EXPECT_EQ(opts.at("adxl.BufferPool"), "0:0");
+    EXPECT_EQ(opts.at("LocalCommRes"), R"({"version":"1.5"})");
+    EXPECT_EQ(opts.at("RdmaTrafficClass"), "20");
+    EXPECT_EQ(opts.at("RdmaServiceLevel"), "2");
+    EXPECT_EQ(opts.at("BufferPool"), "0:0");
 }
 
 // Bind the real transport without a remote server; only device resolution
@@ -5751,6 +6409,205 @@ TEST_P(AscendScatterResolveFailureTest, RejectsEveryLegacyFragmentExactlyOnce) {
 INSTANTIATE_TEST_SUITE_P(SingleAndMultipleLegacyTasks,
                          AscendScatterResolveFailureTest,
                          ::testing::Values(size_t{1}, size_t{3}));
+
+namespace {
+
+struct MockPinState {
+    int32_t acl_v2_ret = 0;
+    int acl_v2_calls = 0;
+    int acl_unreg_calls = 0;
+    std::vector<void*> reg_addrs;
+    std::vector<void*> unreg_addrs;
+    std::vector<aclrtContext> unreg_ctxs;
+};
+
+static MockPinState* g_mock_pin_state = nullptr;
+
+int32_t MockAclV2Reg(void* addr, uint64_t /*len*/, uint32_t flag) {
+    ++g_mock_pin_state->acl_v2_calls;
+    EXPECT_EQ(flag, 0x10000000U);
+    g_mock_pin_state->reg_addrs.push_back(addr);
+    return g_mock_pin_state->acl_v2_ret;
+}
+
+int32_t MockAclUnreg(void* addr) {
+    ++g_mock_pin_state->acl_unreg_calls;
+    aclrtContext ctx = nullptr;
+    (void)aclrtGetCurrentContext(&ctx);
+    g_mock_pin_state->unreg_addrs.push_back(addr);
+    g_mock_pin_state->unreg_ctxs.push_back(ctx);
+    return 0;
+}
+
+class HostPinMockScope {
+   public:
+    HostPinMockScope() {
+        g_mock_pin_state = &state;
+        ops.acl_host_register_v2 = &MockAclV2Reg;
+        ops.acl_host_unregister = &MockAclUnreg;
+        SetHostPinOpsForTesting(&ops);
+    }
+
+    ~HostPinMockScope() {
+        SetHostPinOpsForTesting(nullptr);
+        g_mock_pin_state = nullptr;
+    }
+
+    MockPinState state;
+    HostPinOps ops;
+};
+
+}  // namespace
+
+TEST(HostMemoryPinTest, SkipsSvmManagedMemory) {
+    mock_acl::reset();
+    HostPinMockScope scope;
+    int dummy = 0;
+    mock_acl::set_pointer_location(&dummy, ACL_MEM_LOCATION_TYPE_HOST, 0);
+    HostPinHandle handle;
+    EXPECT_TRUE(
+        EnsureHostMemoryPinned(&dummy, sizeof(dummy), nullptr, &handle));
+    EXPECT_FALSE(handle.owned);
+    EXPECT_EQ(scope.state.acl_v2_calls, 0);
+}
+
+TEST(HostMemoryPinTest, PinsViaAclV2AndReleasesUnderContext) {
+    mock_acl::reset();
+    HostPinMockScope scope;
+    int dummy = 0;
+    mock_acl::set_pointer_location(&dummy, ACL_MEM_LOCATION_TYPE_UNREGISTERED,
+                                   0);
+    aclrtContext target_ctx = ContextForDevice(2);
+    HostPinHandle handle;
+    EXPECT_TRUE(EnsureHostMemoryPinned(&dummy, 4096, target_ctx, &handle));
+    EXPECT_TRUE(handle.owned);
+    EXPECT_EQ(scope.state.acl_v2_calls, 1);
+
+    // Current context should be restored after pinning and releasing.
+    aclrtContext cur = nullptr;
+    ASSERT_EQ(aclrtGetCurrentContext(&cur), ACL_ERROR_NONE);
+    EXPECT_EQ(cur, ContextForDevice(0));
+
+    ReleaseHostMemoryPin(handle);
+    ASSERT_EQ(scope.state.unreg_addrs.size(), 1U);
+    EXPECT_EQ(scope.state.unreg_addrs[0], &dummy);
+    EXPECT_EQ(scope.state.unreg_ctxs[0], target_ctx);
+    ASSERT_EQ(aclrtGetCurrentContext(&cur), ACL_ERROR_NONE);
+    EXPECT_EQ(cur, ContextForDevice(0));
+}
+
+TEST(HostMemoryPinTest, AlreadyRegisteredDoesNotTakeOwnership) {
+    mock_acl::reset();
+    HostPinMockScope scope;
+    scope.state.acl_v2_ret = 507910;  // ACL_ERROR_HOST_MEM_ALREADY_REGISTERED
+    int dummy = 0;
+    mock_acl::set_pointer_location(&dummy, ACL_MEM_LOCATION_TYPE_UNREGISTERED,
+                                   0);
+    HostPinHandle handle;
+    EXPECT_TRUE(
+        EnsureHostMemoryPinned(&dummy, 4096, ContextForDevice(1), &handle));
+    EXPECT_FALSE(handle.owned);
+    EXPECT_EQ(scope.state.acl_v2_calls, 1);
+
+    ReleaseHostMemoryPin(handle);
+    EXPECT_EQ(scope.state.acl_unreg_calls, 0);
+}
+
+TEST(HostMemoryPinTest, SharedHostMapperPinsOnceAndReleasesOnDestroy) {
+    mock_acl::reset();
+    HostPinMockScope scope;
+    const uint64_t gran = host_memfd::Granularity();
+    int fd = -1;
+    void* mapped_addr = nullptr;
+    std::string error;
+    if (!host_memfd::Create(gran, fd, mapped_addr, error)) {
+        GTEST_SKIP() << "memfd allocation unavailable: " << error;
+    }
+    mock_acl::set_pointer_location(mapped_addr,
+                                   ACL_MEM_LOCATION_TYPE_UNREGISTERED, 0);
+    const std::string handle_str = host_memfd::ExportHandle(fd);
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    TransferMetadata::BufferDesc buf{};
+    buf.addr = reinterpret_cast<uint64_t>(mapped_addr);
+    buf.length = gran;
+    buf.shm_name = handle_str;
+    desc->buffers.push_back(buf);
+
+    {
+        SharedHostMapper mapper;
+        void* local_addr = nullptr;
+        ASSERT_TRUE(mapper.Translate(desc, buf.addr + 64, 128, &local_addr,
+                                     ContextForDevice(0)));
+        EXPECT_EQ(local_addr, static_cast<char*>(mapped_addr) + 64);
+        EXPECT_EQ(scope.state.acl_v2_calls, 1);
+
+        // Process-global pin: subsequent slices (even on another context)
+        // must reuse the cached pin.
+        ASSERT_TRUE(mapper.Translate(desc, buf.addr + 256, 128, &local_addr,
+                                     ContextForDevice(1)));
+        EXPECT_EQ(scope.state.acl_v2_calls, 1);
+    }
+    EXPECT_EQ(scope.state.acl_unreg_calls, 1);
+    (void)munmap(mapped_addr, gran);
+    close(fd);
+}
+
+TEST(HostMemoryPinTest,
+     ExecutorBufferPoolHostMemPinsOnceAndReleasesOnDeregister) {
+    mock_acl::reset();
+    adxl_mock::reset();
+    mock_acl::set_device_count(8);
+    HostPinMockScope scope;
+
+    auto metadata = std::make_shared<TransferMetadata>("P2PHANDSHAKE");
+    auto local_desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    local_desc->name = "pin-exec-local";
+    for (int i = 0; i < 8; ++i) {
+        local_desc->rank_info.endpoints.push_back("127.0.0.1:" +
+                                                  std::to_string(24000 + i));
+    }
+    TransferExecutorBase::InitParams params;
+    params.metadata = metadata;
+    params.use_buffer_pool = true;
+    for (int i = 0; i < 8; ++i) {
+        params.local_adxl_engine_names.push_back(
+            local_desc->rank_info.endpoints[i]);
+        params.local_engine_contexts.push_back(ContextForDevice(i));
+        params.local_engine_device_ids.push_back(i);
+    }
+    metadata->addLocalSegment(LOCAL_SEGMENT_ID, local_desc->name,
+                              std::move(local_desc));
+
+    auto executor = TransferExecutorBase::Create(params);
+    ASSERT_NE(executor, nullptr);
+    ASSERT_EQ(executor->initialize(), 0);
+
+    std::array<char, 4096> host_buf{};
+    mock_acl::set_pointer_location(host_buf.data(),
+                                   ACL_MEM_LOCATION_TYPE_UNREGISTERED, 0);
+    // Pin once for the process even with multiple target engines and
+    // use_buffer_pool=true.
+    ASSERT_EQ(executor->registerMem(host_buf.data(), host_buf.size(),
+                                    hixl::MEM_HOST, /*use_buffer_pool=*/true,
+                                    /*remote_accessible=*/true, {1, 5}),
+              0);
+    EXPECT_EQ(scope.state.acl_v2_calls, 1);
+    EXPECT_EQ(adxl_mock::get_register_mem_count(), 0);
+
+    ASSERT_EQ(executor->deregisterMem(host_buf.data()), 0);
+    EXPECT_EQ(scope.state.acl_unreg_calls, 1);
+
+    std::array<char, 4096> host_buf_kept{};
+    mock_acl::set_pointer_location(host_buf_kept.data(),
+                                   ACL_MEM_LOCATION_TYPE_UNREGISTERED, 0);
+    ASSERT_EQ(executor->registerMem(host_buf_kept.data(), host_buf_kept.size(),
+                                    hixl::MEM_HOST, /*use_buffer_pool=*/true,
+                                    /*remote_accessible=*/true, {2, 6}),
+              0);
+    EXPECT_EQ(scope.state.acl_v2_calls, 2);
+    executor->finalize();
+    EXPECT_EQ(scope.state.acl_unreg_calls, 2);
+}
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
