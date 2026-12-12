@@ -649,6 +649,14 @@ impl StoreClient {
             .then_some(Some(shared))
     }
 
+    pub fn has_registered_cuda_source(&self, addresses: impl Iterator<Item = usize>) -> bool {
+        let state = self.state.lock();
+        addresses.into_iter().any(|address| {
+            state.registered_range(address as *mut c_void, 1)
+                .is_some_and(|registration| matches!(registration.kind, RegisteredMemoryKind::Cuda(_)))
+        })
+    }
+
     fn record_batch_put_from_items(
         &self,
         tracker: &OperationTracker,
@@ -774,6 +782,8 @@ impl StoreClient {
         (tenant, domain, object_set)
     }
 
+    /// The caller keeps each source live, registered and unmodified until all
+    /// operations using that allocation have returned, including on error.
     pub fn batch_put_from_statuses(
         &self,
         requests: &[PutFromRequest<'_>],
@@ -819,6 +829,7 @@ impl StoreClient {
         let mut routed_requests = Vec::with_capacity(requests.len());
         let shared_put_from_policy = Self::shared_batch_put_from_replication_policy(requests);
         let use_batch_put_from = shared_put_from_policy.is_some();
+        let mut ready_contexts = BTreeSet::new();
 
         for (index, request) in requests.iter().enumerate() {
             let tenant = request.tenant.unwrap_or(self.default_tenant());
@@ -832,27 +843,34 @@ impl StoreClient {
                 )));
                 continue;
             }
-            {
-                let state = self.state.lock();
-                if !state.buffer_is_registered(request.buffer.cast_mut(), request.size) {
-                    statuses[index] = Some(Err(StoreError::Allocator(format!(
-                        "put_from buffer is not registered for tenant={tenant} key={}",
-                        request.key
-                    ))));
-                    continue;
-                }
-            }
-
+            // A flat source must start inside its registration even for an empty row.
+            let registration = self.state.lock().registered_range(
+                request.buffer.cast_mut(), request.size.max(1),
+            );
+            let Some(registration) = registration.filter(|_| request.size <= isize::MAX as usize) else {
+                statuses[index] = Some(Err(StoreError::Allocator(format!(
+                    "put_from buffer is not registered for tenant={tenant} key={}", request.key
+                ))));
+                continue;
+            };
             if use_batch_put_from {
+                if let RegisteredMemoryKind::Cuda(context) = registration.kind {
+                    if !ready_contexts.contains(&context) {
+                        if let Err(error) = mooncake_store_rs_transport::cuda::synchronize_context(context) {
+                            statuses[index] = Some(Err(StoreError::Transport(error)));
+                            continue;
+                        }
+                        ready_contexts.insert(context);
+                    }
+                }
                 let routed = BatchPutItem {
                     tenant: request.tenant,
                     domain: request.domain,
                     object_set: request.object_set,
                     qos_tier: request.qos_tier,
                     key: request.key,
-                    value: None,
+                    source: BatchPutSource::Registered(request.buffer.cast_mut()),
                     value_len: request.size,
-                    registered_source: Some(request.buffer.cast_mut()),
                 };
                 routed_indices.push(index);
                 routed_requests.push(routed);
@@ -873,24 +891,16 @@ impl StoreClient {
                 object = object.qos_tier(qos_tier);
             }
             statuses[index] = Some(self.put_object_from_registered(
-                &object,
-                request.buffer.cast_mut(),
-                request.size,
-                request.policy.as_ref(),
+                &object, request.buffer.cast_mut(), request.size, request.policy.as_ref(),
             ));
         }
 
-        if !routed_requests.is_empty() {
-            let routed_statuses =
-                if let Some(shared_policy) = shared_put_from_policy {
-                    self.batch_put_scoped_routed_accept_existing_statuses(
-                        &routed_requests,
-                        shared_policy.as_ref(),
-                    )
-                } else {
-                    unreachable!("routed requests are only built for shared put_from policy")
-                };
-
+        if let Some(shared_policy) = shared_put_from_policy.filter(|_| !routed_requests.is_empty())
+        {
+            let routed_statuses = self.batch_put_scoped_routed_accept_existing_statuses(
+                &routed_requests,
+                shared_policy.as_ref(),
+            );
             for (index, status) in routed_indices.into_iter().zip(routed_statuses) {
                 statuses[index] = Some(status);
             }
@@ -1876,48 +1886,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
         &self,
         requests: &[MultiBufferPutRequest<'_>],
     ) -> Result<Vec<ObjectRoute>> {
-        let bytes_in = requests
-            .iter()
-            .flat_map(|request| request.buffers.iter())
-            .map(|buffer| buffer.len() as u64)
-            .sum::<u64>();
-        let _span = info_span!(
-            "store.batch_put_from_multi_buffers",
-            runtime = %self.lease.runtime,
-            items = requests.len(),
-            bytes_in
-        )
-        .entered();
-        let tracker = OperationTracker::new("batch_put_from_multi_buffers")
-            .attribute_u64("mooncake.item_count", requests.len() as u64)
-            .input_bytes(bytes_in);
-        let mut routes = Vec::with_capacity(requests.len());
-        for request in requests {
-            self.ensure_control_plane_tenant(
-                request.tenant.unwrap_or(self.default_tenant()),
-            )?;
-            // NPU device buffers cannot be flattened with a CPU copy; stage
-            // them into host memory with an ACL D2H copy first.
-            let payload = flatten_buffers_with_device_staging(request.buffers)?;
-            let mut object = ObjectRef::new(request.key);
-            if let Some(tenant) = request.tenant {
-                object = object.tenant(tenant);
-            }
-            if let Some(domain) = request.domain {
-                object = object.domain(domain);
-            }
-            if let Some(object_set) = request.object_set {
-                object = object.object_set(object_set);
-            }
-            if let Some(qos_tier) = request.qos_tier {
-                object = object.qos_tier(qos_tier);
-            }
-            let policy = compat_put_policy(request.policy.as_ref());
-            routes.push(self.put_object(&object, &payload, policy.as_ref())?);
-        }
-        let result = Ok(routes);
-        tracker.finish(&result, bytes_in);
-        result
+        batch_put_from_multi_buffers(self, requests)
     }
 
     fn get(&self, key: &str) -> Result<Vec<u8>> {
@@ -2565,27 +2534,215 @@ fn compat_put_policy(policy: Option<&ReplicationPolicy>) -> Option<ReplicationPo
     }
 }
 
-fn flatten_buffers_with_device_staging(buffers: &[&[u8]]) -> Result<Vec<u8>> {
-    use std::ffi::c_void;
-    let total = buffers.iter().map(|buffer| buffer.len()).sum::<usize>();
-    let mut flattened = Vec::with_capacity(total);
-    for buffer in buffers {
-        if !buffer.is_empty()
-            && mooncake_store_rs_transport::ascend_pointer_is_device(
-                buffer.as_ptr() as *mut c_void,
-            ) == Some(true)
-        {
-            let mut host = vec![0u8; buffer.len()];
-            mooncake_store_rs_transport::ascend_copy_d2h(
-                host.as_mut_ptr().cast::<c_void>(),
-                buffer.as_ptr().cast::<c_void>(),
-                buffer.len(),
+impl StoreClient {
+    fn put_gathered_object<'a>(
+        &self,
+        request: &MultiBufferPutRow<'a, impl PutBufferStorage<'a>>,
+    ) -> Result<ObjectRoute> {
+        self.ensure_control_plane_tenant(request.tenant.unwrap_or(self.default_tenant()))?;
+        let payload = self.flatten_buffers_with_device_staging(request)?;
+        let object = ObjectRef {
+            key: request.key,
+            tenant: request.tenant,
+            domain: request.domain,
+            object_set: request.object_set,
+            qos_tier: request.qos_tier,
+        };
+        self.put_object(
+            &object,
+            &payload,
+            compat_put_policy(request.policy.as_ref()).as_ref(),
+        )
+    }
+
+    fn flatten_buffers_with_device_staging<'a>(
+        &self,
+        request: &MultiBufferPutRow<'a, impl PutBufferStorage<'a>>,
+    ) -> Result<Vec<u8>> {
+        use mooncake_store_rs_transport::{ascend_copy_d2h, ascend_pointer_is_device};
+
+        let mut flattened = Vec::new();
+        let total = usize::try_from(request.input_bytes())
+            .map_err(|_| StoreError::Allocator("PUT object size overflow".into()))?;
+        flattened
+            .try_reserve_exact(total)
+            .map_err(|e| StoreError::Allocator(e.to_string()))?;
+        flattened.resize(total, 0u8);
+        let mut remaining = flattened.as_mut_slice();
+        let raw = request.host_buffers().is_none();
+        for (ptr, size) in request.spans() {
+            if size == 0 {
+                continue;
+            }
+            let kind = if raw {
+                self.classify_raw_put_buffer(ptr, size)?.0
+            } else if ascend_pointer_is_device(ptr) == Some(true) {
+                RegisteredMemoryKind::Ascend
+            } else {
+                RegisteredMemoryKind::Host
+            };
+            let (dst, rest) = remaining.split_at_mut(size);
+            remaining = rest;
+            match kind {
+                RegisteredMemoryKind::Host => {
+                    // This is either a borrowed slice or a live host span guaranteed
+                    // by the raw constructor. Device pointers never become Rust slices.
+                    dst.copy_from_slice(unsafe { slice::from_raw_parts(ptr.cast::<u8>(), size) });
+                }
+                RegisteredMemoryKind::Ascend => ascend_copy_d2h(dst.as_mut_ptr().cast(), ptr, size)
+                    .map_err(StoreError::Transport)?,
+                RegisteredMemoryKind::Cuda(_) => {
+                    return Err(StoreError::InvalidState(
+                        "CUDA source requires a scatter PUT".into(),
+                    ))
+                }
+            }
+        }
+        Ok(flattened)
+    }
+
+    fn is_cuda_put_row<'a>(
+        &self,
+        request: &MultiBufferPutRow<'a, impl PutBufferStorage<'a>>,
+    ) -> bool {
+        request.host_buffers().is_none()
+            && self.has_registered_cuda_source(
+                request
+                    .spans()
+                    .filter(|(_, n)| *n != 0)
+                    .map(|(ptr, _)| ptr as usize),
             )
-            .map_err(StoreError::Transport)?;
-            flattened.extend_from_slice(&host);
-        } else {
-            flattened.extend_from_slice(buffer);
+    }
+
+    fn write_cuda_put_batch<'a>(
+        &self,
+        requests: &[MultiBufferPutRow<'a, impl PutBufferStorage<'a>>],
+    ) -> Result<Vec<ObjectRoute>> {
+        // The caller groups equal policies and tenants. Validate before reading any source.
+        self.ensure_control_plane_tenant(requests[0].tenant.unwrap_or(self.default_tenant()))?;
+        let mut synced_contexts = BTreeSet::new();
+        let rows: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let mut parts = Vec::with_capacity(request.buffer_count());
+                let mut offset = 0usize;
+                for (address, size) in request.spans().filter(|(_, n)| *n != 0) {
+                    let (kind, can_write_remote_directly) =
+                        self.classify_raw_put_buffer(address, size)?;
+                    if let RegisteredMemoryKind::Cuda(context) = kind {
+                        if !synced_contexts.contains(&context) {
+                            mooncake_store_rs_transport::cuda::synchronize_context(context)
+                                .map_err(StoreError::Transport)?;
+                            synced_contexts.insert(context);
+                        }
+                    }
+                    parts.push(PutFragment {
+                        address,
+                        size,
+                        offset,
+                        kind,
+                        can_write_remote_directly,
+                    });
+                    offset = offset
+                        .checked_add(size)
+                        .filter(|&n| n <= isize::MAX as usize)
+                        .ok_or_else(|| StoreError::Allocator("PUT object size overflow".into()))?;
+                }
+                Ok((parts, offset))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let items: Vec<_> = requests
+            .iter()
+            .zip(&rows)
+            .map(|(r, (parts, size))| BatchPutItem {
+                key: r.key,
+                tenant: Some(r.tenant.unwrap_or(self.default_tenant())),
+                domain: r.domain,
+                object_set: r.object_set,
+                qos_tier: r.qos_tier,
+                source: BatchPutSource::Fragments(parts),
+                value_len: *size,
+            })
+            .collect();
+        let policy = compat_put_policy(requests[0].policy.as_ref());
+        self.batch_put_scoped_routed_with_route_conflicts(
+            &items,
+            policy.as_ref(),
+            BatchPutRouteConflictPolicy::ReplaceExistingActiveRoute,
+        )
+    }
+
+    fn classify_raw_put_buffer(
+        &self,
+        ptr: *mut c_void,
+        size: usize,
+    ) -> Result<(RegisteredMemoryKind, bool)> {
+        if ptr.is_null() || (ptr as usize).checked_add(size).is_none() {
+            return Err(StoreError::Allocator("invalid PUT fragment address".into()));
+        }
+        {
+            let state = self.state.lock();
+            if let Some((base, range)) = state.registered_span(ptr, size) {
+                return Ok((range.kind, range.can_write_remote_directly(base)));
+            }
+            state.ensure_non_overlapping(ptr, size)?;
+        }
+        match StoreState::buffer_memory_kind(ptr)? {
+            RegisteredMemoryKind::Cuda(_) => Err(StoreError::Allocator(
+                "unregistered CUDA PUT fragment".into(),
+            )),
+            other => Ok((other, false)),
         }
     }
-    Ok(flattened)
+}
+
+/// Return all routes on success and stop at the first failed group. Earlier
+/// publications can remain visible after an error.
+pub fn batch_put_from_multi_buffers<'a>(
+    client: &StoreClient,
+    requests: &[MultiBufferPutRow<'a, impl PutBufferStorage<'a>>],
+) -> Result<Vec<ObjectRoute>> {
+    let bytes = requests
+        .iter()
+        .fold(0u64, |n, r| n.saturating_add(r.input_bytes()));
+    let _span=info_span!("store.batch_put_from_multi_buffers",runtime=%client.lease.runtime,items=requests.len(),bytes_in=bytes).entered();
+    let tracker = OperationTracker::new("batch_put_from_multi_buffers")
+        .attribute_u64("mooncake.item_count", requests.len() as u64)
+        .input_bytes(bytes);
+    let result = (|| {
+        let mut routes = Vec::with_capacity(requests.len());
+        let mut rows = requests
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r, client.is_cuda_put_row(r)))
+            .peekable();
+        while let Some((start, first, is_cuda)) = rows.next() {
+            if !is_cuda {
+                routes.push(client.put_gathered_object(first)?);
+                continue;
+            }
+            let mut end = start + 1;
+            let mut seen = BTreeSet::from([first.key]);
+            while rows
+                .next_if(|(_, r, cuda)| {
+                    *cuda
+                        && r.tenant == first.tenant
+                        && r.policy == first.policy
+                        && seen.insert(r.key)
+                })
+                .is_some()
+            {
+                end += 1;
+            }
+            routes.extend(client.write_cuda_put_batch(&requests[start..end])?);
+        }
+        if routes.len() != requests.len() {
+            return Err(StoreError::InvalidState(
+                "multi-buffer PUT route count mismatch".into(),
+            ));
+        }
+        Ok(routes)
+    })();
+    tracker.finish(&result, bytes);
+    result
 }

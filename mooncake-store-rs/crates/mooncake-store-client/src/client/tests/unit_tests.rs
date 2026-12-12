@@ -214,7 +214,7 @@ fn multi_buffer_put_request_new_has_no_tenant() {
     assert_eq!(r.key, "mkey");
     assert!(r.tenant.is_none());
     assert!(r.policy.is_none());
-    assert_eq!(r.buffers.len(), 2);
+    assert_eq!(r.buffer_count(), 2);
 }
 
 #[test]

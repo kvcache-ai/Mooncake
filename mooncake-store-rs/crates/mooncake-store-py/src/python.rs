@@ -8,7 +8,6 @@ mod tensor_parallel;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::Range;
-use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Instant;
@@ -17,7 +16,7 @@ use mooncake_store_client::{
     init_tracing as init_store_tracing, metrics_http_server_addr, render_prometheus_metrics,
     start_metrics_http_server, stop_metrics_http_server, MooncakeCompatibilityFacade,
     MultiBufferPutRequest, ObjectRef, OperationTracker, PutFromRequest, PutRequest,
-    ReadQueryResultCache, ReplicationPolicy, RouteControlMode,
+    ReadQueryResultCache, ReplicationPolicy, RouteControlMode, StoreClient,
 };
 use mooncake_store_core::{
     ClientLifecycleState, NamespaceScope, ObjectRoute, SegmentAnnouncement, SegmentName, StoreError,
@@ -615,30 +614,32 @@ impl PyMooncakeDistributedStore {
             .map_err(store_error_to_py),
             StoreBackend::Real(dispatcher) => {
                 let _ = pointer_from_usize(buffer_ptr)?;
-                let key = key.to_string();
+                let key = key.to_owned();
                 let tenant = tenant.map(str::to_string);
-                let cache_key = key.clone();
-                let cache_tenant = tenant.clone();
-                let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
-                    dispatcher.run(move |client| {
-                        let buffer = buffer_ptr as *const c_void;
-                        let mut request =
-                            PutFromRequest::new(&key, buffer, size).tenant(scope.tenant());
-                        if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
-                            request = request.domain(scope.domain());
-                        }
-                        if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
-                            request = request.object_set(scope.object_set());
-                        }
-                        if let Some(policy) = policy {
-                            request = request.replication(policy);
-                        }
-                        client.batch_put_from(&[request]).map(|_| ())
-                    })
+                let scope = dispatcher.object_scope(tenant.clone());
+                let put = move |client: &StoreClient| {
+                    let request = PutFromRequest {
+                        tenant: Some(scope.tenant()),
+                        domain: (scope.domain() != mooncake_store_core::DEFAULT_DOMAIN)
+                            .then(|| scope.domain()),
+                        object_set: (scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET)
+                            .then(|| scope.object_set()),
+                        policy,
+                        ..PutFromRequest::new(&key, buffer_ptr as *const c_void, size)
+                    };
+                    client.batch_put_from(&[request])?;
+                    Ok(key)
+                };
+                let key = run_without_gil(|| {
+                    let client = dispatcher.registered_put_client()?;
+                    if client.has_registered_cuda_source(std::iter::once(buffer_ptr)) {
+                        put(client)
+                    } else {
+                        dispatcher.run(put)
+                    }
                 })
                 .map_err(store_error_to_py)?;
-                dispatcher.invalidate_key(cache_key, cache_tenant);
+                dispatcher.invalidate_key(key, tenant);
                 Ok(0)
             }
         }
@@ -982,7 +983,7 @@ impl PyMooncakeDistributedStore {
                 let cache_keys = items.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
                 let cache_tenant = tenant.clone();
                 let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
+                let result = run_without_gil(move || {
                     dispatcher.run(move |client| {
                         let borrowed = items
                             .iter()
@@ -1014,9 +1015,9 @@ impl PyMooncakeDistributedStore {
                             .collect::<Vec<_>>();
                         client.batch_put_from_multi_buffers(&requests).map(|_| ())
                     })
-                })
-                .map_err(store_error_to_py)?;
+                });
                 dispatcher.invalidate_keys(cache_keys, cache_tenant);
+                result.map_err(store_error_to_py)?;
                 Ok(0)
             }
         }
@@ -1096,61 +1097,33 @@ impl PyMooncakeDistributedStore {
                 .map_err(store_error_to_py)
             }
             StoreBackend::Real(dispatcher) => {
-                for (buffer_ptrs, sizes) in all_buffer_ptrs.iter().zip(all_sizes.iter()) {
-                    if buffer_ptrs.len() != sizes.len() {
-                        return Err(PyValueError::new_err(
-                            "each multi-buffer pointer group must match its sizes group",
-                        ));
-                    }
-                    for buffer_ptr in buffer_ptrs {
-                        let _ = pointer_from_usize(*buffer_ptr)?;
-                    }
-                }
-                let key_count = keys.len();
                 let tenant = tenant.map(str::to_string);
-                let cache_keys = keys.clone();
-                let cache_tenant = tenant.clone();
-                let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
-                    dispatcher.run(move |client| {
-                        let borrowed = all_buffer_ptrs
-                            .iter()
-                            .zip(all_sizes.iter())
-                            .map(|(buffer_ptrs, sizes)| {
-                                buffer_ptrs
-                                    .iter()
-                                    .zip(sizes.iter())
-                                    .map(|(buffer_ptr, size)| unsafe {
-                                        slice::from_raw_parts(*buffer_ptr as *const u8, *size)
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .collect::<Vec<_>>();
-                        let requests = keys
-                            .iter()
-                            .zip(borrowed.iter())
-                            .map(|(key, buffers)| {
-                                let mut request =
-                                    MultiBufferPutRequest::new(key, buffers.as_slice())
-                                        .tenant(scope.tenant());
-                                if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
-                                    request = request.domain(scope.domain());
-                                }
-                                if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
-                                    request = request.object_set(scope.object_set());
-                                }
-                                if let Some(policy) = policy.clone() {
-                                    request = request.replication(policy);
-                                }
-                                request
-                            })
-                            .collect::<Vec<_>>();
-                        client.batch_put_from_multi_buffers(&requests).map(|_| ())
-                    })
-                })
-                .map_err(store_error_to_py)?;
-                dispatcher.invalidate_keys(cache_keys, cache_tenant);
-                Ok(vec![0; key_count])
+                let scope = dispatcher.object_scope(tenant.clone());
+                let count = keys.len();
+                let result = run_without_gil(|| {
+                    let client = dispatcher.registered_put_client()?;
+                    let requests = keys
+                        .iter()
+                        .zip(&all_buffer_ptrs)
+                        .zip(&all_sizes)
+                        .map(|((key, ptrs), sizes)| {
+                            // The caller owns the spans and their required registrations.
+                            let mut r =
+                                unsafe { MultiBufferPutRequest::from_raw_parts(key, ptrs, sizes)? };
+                            r.tenant = Some(scope.tenant());
+                            r.domain = Some(scope.domain());
+                            r.object_set = Some(scope.object_set());
+                            r.policy = policy.clone();
+                            Ok(r)
+                        })
+                        .collect::<Result<Vec<_>, StoreError>>()?;
+                    mooncake_store_client::batch_put_from_multi_buffers(client, &requests)
+                        .map(|_| ())
+                });
+                // A prefix or part of a published group can be visible on failure.
+                dispatcher.invalidate_keys(keys, tenant);
+                result.map_err(store_error_to_py)?;
+                Ok(vec![0; count])
             }
         }
     }
@@ -1920,60 +1893,45 @@ fn execute_real_batch_put_from_shard(
     scope: CompatObjectScope,
     policy: Option<ReplicationPolicy>,
 ) -> Result<Vec<i32>, StoreError> {
-    let item_count = items.len();
-    dispatcher.run(move |client| {
-        let total_bytes = items.iter().map(|(_, _, size)| *size).sum::<usize>();
-        let requests = items
+    let client = dispatcher.registered_put_client()?;
+    let has_cuda = client.has_registered_cuda_source(items.iter().map(|row| row.1));
+    let put = move |client: &StoreClient| {
+        let item_count = items.len();
+        let mut total_bytes = 0usize;
+        let requests: Vec<_> = items
             .iter()
-            .map(|(key, buffer_ptr, size)| {
-                let mut request = PutFromRequest::new(
-                    key,
-                    (*buffer_ptr as *mut c_void).cast_const(),
-                    *size,
-                )
-                .tenant(scope.tenant());
-                if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
-                    request = request.domain(scope.domain());
+            .map(|(key, ptr, size)| {
+                total_bytes = total_bytes.saturating_add(*size);
+                PutFromRequest {
+                    tenant: Some(scope.tenant()),
+                    domain: (scope.domain() != mooncake_store_core::DEFAULT_DOMAIN)
+                        .then(|| scope.domain()),
+                    object_set: (scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET)
+                        .then(|| scope.object_set()),
+                    policy: policy.clone(),
+                    ..PutFromRequest::new(key, *ptr as *const c_void, *size)
                 }
-                if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
-                    request = request.object_set(scope.object_set());
-                }
-                if let Some(policy) = policy.clone() {
-                    request = request.replication(policy);
-                }
-                request
             })
-            .collect::<Vec<_>>();
+            .collect();
         let batch_started = Instant::now();
         let results = client.batch_put_from_statuses(&requests);
         let elapsed_ms = batch_started.elapsed().as_millis();
+        let mut statuses = Vec::with_capacity(item_count);
         let mut failed = 0usize;
-        let statuses = items
-            .iter()
-            .zip(results)
-            .map(|((key, _, size), result)| match result {
-                Ok(_) => 0,
-                Err(error) => {
-                    failed += 1;
-                    eprintln!(
-                        "[mooncake-store] batch_put_from per-key failed runtime={} key={} bytes={} batch_items={} batch_bytes={} elapsed_ms={} error={}",
-                        client.runtime_id(),
-                        key,
-                        size,
-                        item_count,
-                        total_bytes,
-                        elapsed_ms,
-                        error
-                    );
-                    tracing::debug!(
-                        key = %key,
-                        error = %error,
-                        "batch_put_from per-key write failed"
-                    );
-                    -1
-                }
-            })
-            .collect::<Vec<_>>();
+        for (request, result) in requests.iter().zip(results) {
+            if let Err(error) = result {
+                let (key, size) = (request.key, request.size);
+                eprintln!(
+                    "[mooncake-store] batch_put_from per-key failed runtime={} key={key} bytes={size} batch_items={item_count} batch_bytes={total_bytes} elapsed_ms={elapsed_ms} error={error}",
+                    client.runtime_id()
+                );
+                tracing::debug!(key = %key, error = %error, "batch_put_from per-key write failed");
+                failed += 1;
+                statuses.push(-1);
+            } else {
+                statuses.push(0);
+            }
+        }
         if failed > 0 {
             tracing::debug!(
                 failed,
@@ -1984,7 +1942,12 @@ fn execute_real_batch_put_from_shard(
             );
         }
         Ok(statuses)
-    })
+    };
+    if has_cuda {
+        put(client)
+    } else {
+        dispatcher.run(put)
+    }
 }
 
 fn execute_real_batch_put_from(

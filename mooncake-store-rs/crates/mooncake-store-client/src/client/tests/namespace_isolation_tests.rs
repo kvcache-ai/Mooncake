@@ -146,10 +146,12 @@ fn hard_isolated_client_rejects_cross_tenant_requests() {
     let empty_buffers: [&[u8]; 0] = [];
     assert!(matches!(
         client.batch_put_from_multi_buffers(&[
-            MultiBufferPutRequest::new("other", &empty_buffers).tenant("tenant-b")
+            MultiBufferPutRequest::new("other", &empty_buffers).tenant("tenant-b"),
+            MultiBufferPutRequest::new("after-invalid", &[b"value"]),
         ]),
         Err(StoreError::InvalidState(_))
     ));
+    assert!(!client.is_exist("after-invalid").unwrap());
     assert!(matches!(
         unsafe {
             client.get_into_range("tenant-b", "same-tenant", std::ptr::null_mut(), 0, 0, 0, 0)

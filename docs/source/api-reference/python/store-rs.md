@@ -56,9 +56,9 @@ can coalesce placement, remote transfer, route publication, and replica tracking
 prefer Python-side sharding for a specific workload can set
 `MC_STORE_RS_PY_BATCH_PUT_FROM_FANOUT` to an explicit positive fanout width.
 Real-mode callers use `register_buffer(ptr, size)` for registered source buffers,
-matching the upstream Mooncake Python API. CUDA buffers are transferred as
-registered sources and are not read by the CPU; writes therefore require remote
-registered-transfer placement and publish routes without a CPU payload checksum.
+matching the upstream Mooncake Python API. Flat CUDA writes copy to local DRAM
+with the CUDA driver and submit the registered source to the transfer engine
+for remote DRAM replicas.
 
 `setup(...)` accepts `eviction_high_watermark_percent=` and
 `eviction_low_watermark_percent=` for storage-role runtimes. The same values can come from
@@ -478,6 +478,63 @@ Important notes:
 - `batch_get_into`
 - `batch_get_into_multi_buffers`
 - tensor-parallel `_into` reads can reconstruct full or shard targets directly into registered buffers; full batch reconstruction shares route-query results and issues combined ranged reads when possible
+
+### Registered flat CUDA writes
+
+`batch_put_from(keys, buffer_ptrs, sizes, config)` accepts one contiguous,
+registered NVIDIA source per key and returns a status for each input row.
+Keep the source allocation live, registered and unchanged while a transfer
+may still access it. Concurrent unregistration does not wait for in-flight PUTs.
+For a remote flat PUT the registered CUDA pool base must be 2 MiB-aligned.
+Interior source addresses and lengths may be unaligned. A local D2H copy
+also accepts an unaligned pool base. With the default Python batch fanout of 1, repeated
+keys are processed in input order. With parallel fanout, requests for the same
+key can race across shards. The status list still follows input order.
+The client waits for the source CUDA context's producers before submission.
+For a remote DRAM replica it submits the original registered address to Classic
+TE or TENT. RDMA requires a working GPU memory registration on the selected
+NIC; the TCP transport may stage device data internally. A local DRAM replica
+is filled directly at its final address. Remote-only CUDA replicas use the
+existing optional checksum representation.
+
+Remote CUDA writes use the same batch submission, completion polling and
+batch-handle cleanup as registered host writes. A submission or wait error
+can leave admitted DMA outstanding, including after a timeout. Freeing the
+batch handle can defer physical cleanup. Before reusing a KV page or
+unregistering its memory after such a failure, the caller must establish
+transport quiescence separately. This API provides no per-PUT quiescence
+notification. A successful retry only confirms completion of that attempt.
+The transfer deadline applies to a batch wait. Producer synchronization,
+placement and retries also contribute to the duration of a PUT.
+
+In real mode, `batch_put_from_multi_buffers(keys, ptrs, sizes, config)`
+writes each key's fragments in input order and reports a single batch outcome.
+A successful PUT replaces the previous value. Repeating a key in the same batch
+leaves the last successful row's bytes visible for that key.
+For remote DRAM, Classic TE and TENT receive the registered CUDA spans at
+their original addresses and write them into the replica at consecutive offsets.
+Each CUDA span must fit inside a registered pool with a 2 MiB-aligned base.
+The pool length and the individual span addresses may be unaligned. A remote
+CUDA row that fails this check fails the multi-buffer PUT. For a local DRAM replica,
+the client copies each fragment directly to its final location. Host-only and
+Ascend-only rows use the existing gather path. In a mixed CUDA row, an
+unregistered host span or an Ascend span uses registered host scratch for
+remote writes. The same source-lifetime and error rules apply to all spans.
+
+The bytes and raw Python entry points both use the Rust
+`batch_put_from_multi_buffers` method. Bytes inputs retain their scalar success
+result. The raw compatibility API returns a list with one entry per input key: all
+zeros on batch success or all negative on a Store error. Processing stops
+on the first failed group. Earlier writes and successful publications in
+that group can remain visible; a failed batch is not a transaction rollback.
+Rust callers can construct a `MultiBufferPutRequest` with `new` for borrowed
+slices or unsafe `from_raw_parts` for addresses and lengths. Use
+the public `buffers` field for borrowed slices, including struct literals and
+field assignment. The raw constructor returns a row with validated address
+and size lists. Both forms provide `buffer_count()`.
+
+Distinct raw CUDA keys with the same tenant and policy can share a
+reserve/transfer/publication batch. Repeated keys are processed in caller order.
 
 ## Cache Soft-Fail Semantics
 

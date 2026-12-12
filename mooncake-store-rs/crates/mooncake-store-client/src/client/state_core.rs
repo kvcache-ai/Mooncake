@@ -762,10 +762,34 @@ mod state_core_tests {
 
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RegisteredMemoryKind {
+    Host,
+    Ascend,
+    Cuda(usize),
+}
+
+#[derive(Clone, Copy)]
+struct RegisteredBuffer {
+    size: usize,
+    kind: RegisteredMemoryKind,
+}
+
+impl RegisteredBuffer {
+    fn can_write_remote_directly(self, base: usize) -> bool {
+        match self.kind {
+            // eRDMA may accept an unaligned CUDA registration but transfer the wrong bytes.
+            RegisteredMemoryKind::Cuda(_) => base.is_multiple_of(2 << 20),
+            RegisteredMemoryKind::Host => true,
+            RegisteredMemoryKind::Ascend => false,
+        }
+    }
+}
+
 #[derive(Default)]
 struct StoreState {
     memory: Option<LocalMemoryState>,
-    registered_buffers: BTreeMap<usize, usize>,
+    registered_buffers: BTreeMap<usize, RegisteredBuffer>,
     local_transports: BTreeMap<String, Arc<dyn StoreTransport>>,
     remote_segments: BTreeMap<String, u64>,
     remote_segment_infos: BTreeMap<String, SegmentInfo>,
@@ -2301,10 +2325,9 @@ struct PreparedObjectWrite<'a> {
     object_id: LogicalObjectId,
     qos_tier: Option<&'a str>,
     scoped_key: ObjectKey,
-    value: Option<&'a [u8]>,
+    source: BatchPutSource<'a>,
     value_len: usize,
     checksum: Option<u64>,
-    registered_source: Option<*mut c_void>,
     quota_reservation: Option<mooncake_store_core::TenantQuotaReservationRequest>,
     targets: Vec<ReplicaWriteTarget>,
     reservations: Vec<mooncake_store_core::SegmentReservation>,

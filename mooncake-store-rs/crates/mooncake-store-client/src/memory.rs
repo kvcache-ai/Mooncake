@@ -882,12 +882,15 @@ pub(crate) struct StorageRegionSlice {
 }
 
 impl StorageRegionSlice {
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        (self.region.base_addr as *const u8).wrapping_add(self.offset)
+    }
+
     pub(crate) fn as_slice(&self) -> &[u8] {
         if self.len == 0 {
             return &[];
         }
-        let ptr = unsafe { (self.region.base_addr as *const u8).add(self.offset) };
-        unsafe { std::slice::from_raw_parts(ptr, self.len) }
+        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) }
     }
 }
 

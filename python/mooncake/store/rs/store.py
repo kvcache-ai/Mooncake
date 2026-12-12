@@ -31,12 +31,12 @@ BufferPool = _native.BufferPool
 RegisteredBufferPool = BufferPool
 NOF_ENABLED = getattr(_native, "NOF_ENABLED", False)
 
-_CONFIG_UNSET = object()
 _CACHE_STATUS = "status"
 _CACHE_STATUS_LIST = "status_list"
 _CACHE_BYTES = "bytes"
 _CACHE_BYTES_LIST = "bytes_list"
 _CACHE_BOOL = "bool"
+_UNSET = object()
 
 # Python compatibility policy: cache data-plane failures degrade to misses or
 # failed cache operations. Non-cache control-plane methods stay strict.
@@ -520,10 +520,11 @@ class MooncakeDistributedStore:
     ):
         return self.batch_put(keys=keys, values=values, tenant=tenant, config=config)
 
-    def batch_put_from(self, *args, tenant: str | None = None, config=_CONFIG_UNSET):
-        args, config = _split_raw_put_config(args, config)
-        if len(args) == 1:
-            items = _normalize_pointer_items(args[0])
+    def batch_put_from(
+        self, keys, buffer_ptrs=_UNSET, sizes=_UNSET, config=None, *, tenant=None
+    ):
+        if buffer_ptrs is _UNSET and sizes is _UNSET:
+            items = _normalize_pointer_items(keys)
             result = self._invoke_cache(
                 "batch_put_from",
                 items,
@@ -533,8 +534,10 @@ class MooncakeDistributedStore:
             )
             statuses = _coerce_batch_status_result(result, len(items))
             return statuses
-        if len(args) == 3:
-            keys, buffer_ptrs, sizes = _normalize_raw_batch_args(*args)
+        if buffer_ptrs is not _UNSET and sizes is not _UNSET:
+            keys, buffer_ptrs, sizes = _normalize_raw_batch_args(
+                keys, buffer_ptrs, sizes
+            )
             result = self._invoke_cache(
                 "batch_put_from_raw",
                 keys,
@@ -552,13 +555,23 @@ class MooncakeDistributedStore:
 
     def batch_put_from_multi_buffers(
         self,
-        *args,
+        keys,
+        all_buffer_ptrs=_UNSET,
+        all_sizes=_UNSET,
+        config=None,
+        *,
         tenant: str | None = None,
-        config=_CONFIG_UNSET,
     ):
-        args, config = _split_raw_put_config(args, config)
-        if len(args) == 1:
-            items = list(args[0])
+        """Put one complete object per key from its ordered source fragments.
+
+        The raw form accepts (keys, all_buffer_ptrs, all_sizes, config). Keep
+        sources live and unchanged, and keep their required registrations in place.
+        After a remote submission error or timeout, reuse requires transport
+        quiescence. In real mode, the raw form returns all zeros on success or
+        all negative codes on a Store error. Earlier writes may already be visible.
+        """
+        if all_buffer_ptrs is _UNSET and all_sizes is _UNSET:
+            items = list(keys)
             if _items_use_bytes_payloads(items):
                 return self._invoke_cache(
                     "batch_put_from_multi_buffers",
@@ -577,8 +590,10 @@ class MooncakeDistributedStore:
                 tenant=tenant,
                 **_replication_kwargs(config),
             )
-        if len(args) == 3:
-            keys, all_buffer_ptrs, all_sizes = _normalize_raw_multi_buffer_args(*args)
+        if all_buffer_ptrs is not _UNSET and all_sizes is not _UNSET:
+            keys, all_buffer_ptrs, all_sizes = _normalize_raw_multi_buffer_args(
+                keys, all_buffer_ptrs, all_sizes
+            )
             return self._invoke_cache(
                 "batch_put_from_multi_buffers_raw",
                 keys,
@@ -1360,14 +1375,6 @@ def _normalize_key_value_items(
     if len(keys) != len(values):
         raise ValueError("keys and values must have the same length")
     return list(zip(keys, values))
-
-
-def _split_raw_put_config(args, config):
-    if len(args) == 4:
-        if config is not _CONFIG_UNSET:
-            raise TypeError("multiple values for argument 'config'")
-        return args[:3], args[3]
-    return args, None if config is _CONFIG_UNSET else config
 
 
 def _normalize_raw_batch_args(
