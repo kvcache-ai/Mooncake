@@ -6622,6 +6622,17 @@ TEST_F(RealClientTest, DeferredWriteStagingRemotePartsAndEdgeCases) {
     EXPECT_NE(remote->upsert("upsert_diff_keep", upd_oversize), 0);
     ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "upsert_diff_keep", orig_diff));
 
+    // put_batch reports the first error while other keys in the batch may
+    // still commit (partial completion when staging fits only one key).
+    std::vector<char> mixed_ok(640 << 10, 'P'), mixed_fail(640 << 10, 'Q');
+    const int mixed_rc = remote->put_batch({"pb_mixed_ok", "pb_mixed_fail"},
+                                           {mixed_ok, mixed_fail});
+    EXPECT_EQ(mixed_rc, toInt(ErrorCode::NO_AVAILABLE_HANDLE));
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "pb_mixed_ok", mixed_ok));
+    EXPECT_EQ(owner->isExist("pb_mixed_fail"), 0);
+    ASSERT_EQ(remote->put("pb_mixed_fail", mixed_fail), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "pb_mixed_fail", mixed_fail));
+
     // Empty values fail atomically with INVALID_PARAMS.
     const std::string valid("no_commit");
     const std::span<const char> vs(valid.data(), valid.size());

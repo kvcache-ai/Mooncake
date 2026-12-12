@@ -312,6 +312,10 @@ class RealClient : public PyClient {
                   std::vector<std::span<const char>> values,
                   const ReplicateConfig &config = ReplicateConfig{});
 
+    // Stores each key in the batch and returns 0 if all succeed, or the first
+    // error code otherwise. Per-key non-local staging or transfer failures may
+    // still leave earlier/other keys in the batch committed (partial
+    // completion).
     int put_batch(const std::vector<std::string> &keys,
                   const std::vector<std::span<const char>> &values,
                   const ReplicateConfig &config = ReplicateConfig{});
