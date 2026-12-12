@@ -1362,7 +1362,7 @@ Status MultiTransport::selectTransports(
 
 Status MultiTransport::selectTransport(const TransferRequest& entry,
                                        Transport*& transport,
-                                       bool* allows_reuse) {
+                                       bool* allows_reuse, bool refetched) {
     auto target_segment_desc = metadata_->getSegmentDescByID(entry.target_id);
     if (!target_segment_desc) {
         if (allows_reuse) *allows_reuse = false;
@@ -1433,6 +1433,19 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
                     chosen = buffer.protocol;
                     chosen_priority = priority;
                 }
+            }
+        }
+        if (chosen.empty() && !refetched) {
+            // The cached descriptor may predate the buffer: refetch it once.
+            // A target that still misses is not refetched for 100 ms.
+            std::lock_guard<std::mutex> lock(route_miss_mutex_);
+            int64_t& missed = route_miss_ns_[entry.target_id];
+            if (getCurrentTimeInNano() - missed >= 100000000ll) {
+                metadata_->getSegmentDescByID(entry.target_id, true);
+                auto status =
+                    selectTransport(entry, transport, allows_reuse, true);
+                if (!status.ok()) missed = getCurrentTimeInNano();
+                return status;
             }
         }
         if (chosen.empty()) {
