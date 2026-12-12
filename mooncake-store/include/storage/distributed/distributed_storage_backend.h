@@ -80,6 +80,28 @@ class DistributedStorageBackend : public StorageBackendInterface {
     // into arbitrary host memory without an intermediate buffer.
     bool SupportsArbitraryHostReadBuffers() const;
 
+    // Forwards the owner's Transfer Engine segment to the object storage
+    // adapter, if there is one (see
+    // ObjectStorageAdapter::BindTransferEndpoint).
+    void BindTransferEndpoint(const std::string& segment_name) {
+        if (object_storage_adapter_) {
+            object_storage_adapter_->BindTransferEndpoint(segment_name);
+        }
+    }
+
+    // Forwards buffer registrations to the object storage adapter, if there
+    // is one (see ObjectStorageAdapter::RegisterBuffer).
+    void RegisterBuffer(void* base, size_t size) {
+        if (object_storage_adapter_) {
+            object_storage_adapter_->RegisterBuffer(base, size);
+        }
+    }
+    void UnregisterBuffer(void* base) {
+        if (object_storage_adapter_) {
+            object_storage_adapter_->UnregisterBuffer(base);
+        }
+    }
+
     tl::expected<void, ErrorCode> Init() override;
 
     tl::expected<int64_t, ErrorCode> BatchOffload(

@@ -377,6 +377,8 @@ add_store_test(real_client_regular_page_register_test
 add_store_test(real_client_uninitialized_test
                real_client_uninitialized_test.cpp)
 add_store_test(client_tcp_local_memcpy_test client_tcp_local_memcpy_test.cpp)
+add_store_test(client_segment_memory_observer_test
+               client_segment_memory_observer_test.cpp)
 add_store_test(pybind_client_test pybind_client_test.cpp)
 add_store_test(standalone_client_test standalone_client_test.cpp)
 add_store_test(client_rdma_notify_test client_rdma_notify_test.cpp)
@@ -511,6 +513,12 @@ if(NOT MOONCAKE_KVCS_SDK_FOUND)
 else()
   target_compile_definitions(kvcs_object_storage_adapter_test
                              PRIVATE MOONCAKE_KVCS_TEST_SDK=1)
+endif()
+if(STORE_USE_REDIS)
+  # Needs a Valkey server with valkey-large-object; skips unless
+  # MOONCAKE_VALKEY_ADDR is set.
+  add_store_test(valkey_adapter_test valkey_adapter_test.cpp)
+  add_store_test(valkey_adapter_live_test valkey_adapter_live_test.cpp)
 endif()
 add_store_test(mutex_test mutex_test.cpp)
 add_store_test(file_storage_test file_storage_test.cpp)
@@ -723,3 +731,7 @@ set_tests_properties(weight_cold_import_e2e_test PROPERTIES TIMEOUT 420)
 add_store_test(cold_write_journal_test cold_write_journal_test.cpp)
 add_store_test(weight_cold_write_test weight_cold_write_test.cpp)
 target_link_options(weight_cold_write_test PRIVATE "-Wl,--wrap=pwrite")
+if(STORE_USE_REDIS)
+  # file_storage_test's Valkey cases read the server's INFO counters.
+  target_link_libraries(file_storage_test PRIVATE Mooncake::hiredis)
+endif()

@@ -141,6 +141,18 @@ class ObjectStorageAdapter {
     virtual tl::expected<void, ErrorCode> CheckHealth() {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
+    // The Transfer Engine segment that this process's buffers are registered
+    // under, for adapters that let the storage service move data with RDMA.
+    // Called before Init(). Optional; the default ignores it.
+    virtual void BindTransferEndpoint(const std::string& /*segment_name*/) {}
+    // Host memory that offload sources or load buffers live in, for adapters
+    // whose storage service reads and writes it directly (e.g. efa-direct
+    // RDMA). RegisterBuffer is called before the memory is used and may come
+    // before Init(); UnregisterBuffer is called before the memory is freed.
+    // Optional; the default ignores both.
+    virtual void RegisterBuffer(void* /*base*/, size_t /*size*/) {}
+    virtual void UnregisterBuffer(void* /*base*/) {}
+
     virtual const char* GetName() const = 0;
 
     // Single-attempt entry points for the immutable-object backend. Support

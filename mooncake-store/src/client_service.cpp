@@ -557,6 +557,10 @@ Client::~Client() {
 
     // Unregister gracefully unmounting segments: master already has timer
     for (auto& segment : gracefully_unmounting_segments_copy) {
+        {
+            std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+            NotifySegmentMemory(segment, false);
+        }
         int rc = transfer_engine_->unregisterLocalMemory(
             reinterpret_cast<void*>(segment.base));
         if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
@@ -4312,6 +4316,28 @@ tl::expected<void, ErrorCode> Client::MountSegment(
     return {};
 }
 
+uint64_t Client::AddSegmentMemoryObserver(SegmentMemoryObserver observer) {
+    std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+    for (const auto& [segment_id, segment] : mounted_segments_) {
+        observer(reinterpret_cast<void*>(segment.base), segment.size, true);
+    }
+    const uint64_t id = next_segment_memory_observer_++;
+    segment_memory_observers_.emplace(id, std::move(observer));
+    return id;
+}
+
+void Client::RemoveSegmentMemoryObserver(uint64_t id) {
+    std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+    segment_memory_observers_.erase(id);
+}
+
+void Client::NotifySegmentMemory(const Segment& segment, bool registered) {
+    for (const auto& [id, observer] : segment_memory_observers_) {
+        observer(reinterpret_cast<void*>(segment.base), segment.size,
+                 registered);
+    }
+}
+
 tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
     std::unordered_map<UUID, Segment, boost::hash<UUID>>::iterator it) {
     auto unmount_result = master_client_.UnmountSegment(it->second.id);
@@ -4324,6 +4350,7 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
 
     if (gather_service_)
         gather_service_->removeSource(reinterpret_cast<void*>(it->second.base));
+    NotifySegmentMemory(it->second, false);
     int rc = transfer_engine_->unregisterLocalMemory(
         reinterpret_cast<void*>(it->second.base));
     if (rc != 0) {
@@ -4470,6 +4497,7 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
 
         segment_id = segment.id;
         mounted_segments_[segment_id] = segment;
+        NotifySegmentMemory(segment, true);
     }
 
     EnsureStorageControlPlaneStarted();
@@ -4560,6 +4588,7 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
                 if (gather_service_)
                     gather_service_->removeSource(
                         reinterpret_cast<void*>(it->second.base));
+                NotifySegmentMemory(it->second, false);
                 int rc = transfer_engine_->unregisterLocalMemory(
                     reinterpret_cast<void*>(it->second.base));
                 if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {

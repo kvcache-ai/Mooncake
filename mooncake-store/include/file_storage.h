@@ -19,6 +19,8 @@
 
 namespace mooncake {
 
+class DistributedStorageBackend;
+
 struct SsdMetric;
 
 class FileStorage {
@@ -214,6 +216,10 @@ class FileStorage {
     friend class FileStorageShutdownTestPeer;
     std::mutex shutdown_mutex_;
     bool staging_registered_ = false;
+    // The distributed backend that client_'s segment memory and the staging
+    // buffer are registered with, and the observer that keeps it current.
+    std::shared_ptr<DistributedStorageBackend> segment_memory_backend_;
+    uint64_t segment_memory_observer_ = 0;
     ErrorCode shutdown_error_ = ErrorCode::OK;
     friend class FileStoragePromotionTest;
     // TEST_F bodies are generated subclasses and do not inherit the fixture's

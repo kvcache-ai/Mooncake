@@ -306,6 +306,32 @@ else()
       CACHE INTERNAL "Whether the S3-compatible adapter is built")
 endif()
 
+# Valkey adapter (valkey-large-object module over hiredis).
+if(STORE_USE_REDIS)
+  list(APPEND MOONCAKE_STORE_CLIENT_SOURCES
+       storage/distributed/valkey_adapter.cpp)
+  # TLS for the Valkey adapter (required by ElastiCache distributed KV caching).
+  find_library(MOONCAKE_HIREDIS_SSL_LIBRARY hiredis_ssl)
+  find_package(OpenSSL QUIET)
+  if(MOONCAKE_HIREDIS_SSL_LIBRARY AND OpenSSL_FOUND)
+    message(STATUS "Valkey adapter TLS: Enabled")
+    list(APPEND EXTRA_LIBS ${MOONCAKE_HIREDIS_SSL_LIBRARY} OpenSSL::SSL)
+    add_definitions(-DHAVE_VALKEY_TLS)
+  else()
+    message(STATUS "Valkey adapter TLS: Disabled (requires hiredis_ssl and OpenSSL)")
+  endif()
+  # efa-direct RDMA (ElastiCache distributed KV caching), through the Transfer
+  # Engine's runtime-loaded libfabric.
+  if(USE_EFA)
+    message(STATUS "Valkey adapter efa-direct: Enabled")
+    list(APPEND MOONCAKE_STORE_CLIENT_SOURCES
+         storage/distributed/valkey_efa_direct.cpp)
+    add_definitions(-DHAVE_VALKEY_EFA)
+  else()
+    message(STATUS "Valkey adapter efa-direct: Disabled (requires USE_EFA)")
+  endif()
+endif()
+
 # Find AWS SDK
 find_package(AWSSDK QUIET COMPONENTS s3)
 if(AWSSDK_FOUND)
