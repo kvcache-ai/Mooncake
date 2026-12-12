@@ -90,6 +90,8 @@ std::string dataDirectSysfsRoot(ibv_context *) { return ""; }
 std::map<std::string, std::string> dataDirectRootsByDevice(
     const std::vector<std::string> &device_names) {
     std::map<std::string, std::string> roots;
+#ifdef USE_CUDA
+    if (!dataDirectSysfsPathFn()) return roots;
     int num_devices = 0;
     ibv_device **device_list = ibv_get_device_list(&num_devices);
     if (!device_list) return roots;
@@ -106,6 +108,9 @@ std::map<std::string, std::string> dataDirectRootsByDevice(
         if (!root.empty()) roots[name] = root;
     }
     ibv_free_device_list(device_list);
+#else
+    (void)device_names;
+#endif
     return roots;
 }
 
