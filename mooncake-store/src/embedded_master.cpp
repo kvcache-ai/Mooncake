@@ -143,20 +143,17 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         }
 
         wrapped_ = std::make_shared<WrappedMasterService>(wms_cfg);
+        if (const auto error = wrapped_->Start(); error != ErrorCode::OK) {
+            LOG(ERROR) << "Failed to start embedded master workers: "
+                       << toString(error);
+            Stop();
+            return false;
+        }
+        wrapped_->ActivateServing();
+
         admin_server_->SetRuntimeState(ha::MasterRuntimeState::kServing);
         admin_server_->SetServiceDelegate(wrapped_);
         admin_server_->SetServiceAvailable(true);
-
-        // Commit the restore lifecycle before the RPC service is registered,
-        // exactly as the non-HA master path does (RFC #4700, slice 1). The
-        // embedded master runs no restore, so it opens the lifecycle
-        // directly: Constructed -> Ready -> Serving. Leaving it in
-        // Constructed while it served RPCs would make the "Serving means
-        // committed to normal operation" contract depend on which startup
-        // path was taken, which is what the follow-up admission work must
-        // not have to special-case.
-        wrapped_->MarkReadyForServing();
-        wrapped_->ActivateServing();
 
         sibling_services_ = std::make_unique<SiblingRpcServices>();
         RegisterRpcService(*server_, *wrapped_);
@@ -190,10 +187,12 @@ void EmbeddedMaster::Stop() {
         admin_server_->Stop();
         admin_server_.reset();
     }
-    if (server_) {
-        server_->stop();
-        server_.reset();
+    if (server_) server_->stop();
+    if (wrapped_) {
+        wrapped_->RequestStop();
+        wrapped_->StopBatchOpLogWriter();
     }
+    server_.reset();
     wrapped_.reset();
     sibling_services_.reset();
     if (meta_server_) {

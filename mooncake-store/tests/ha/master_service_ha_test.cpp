@@ -1075,12 +1075,6 @@ class MasterServiceHATest : public ::testing::Test {
             .freed_bytes;
     }
 
-    static std::unique_lock<std::shared_mutex> LockSnapshotForTesting(
-        MasterService& service) {
-        return std::unique_lock<std::shared_mutex>(
-            MasterServiceTestPeer::MasterStateMutex(service));
-    }
-
     // Holds `key` exclusively, whether or not it holds an object, the way a
     // write path holds it.
     static route::WriteGuard LockKeyForTesting(MasterService& service,
@@ -1133,16 +1127,6 @@ class MasterServiceHATest : public ::testing::Test {
             wait_for_metadata(true, std::chrono::seconds(1));
         serving_guard.reset();
         return task.get().has_value() && reached_discovery && metadata_released;
-    }
-
-    // PutStart is the only caller in this test that holds the snapshot
-    // barrier shared. The test holds its key, so an unavailable barrier means
-    // PutStart finished the session lookups and is waiting for that key.
-    static bool PutStartHoldsSnapshotAfterClientReleaseForTesting(
-        MasterService& service) {
-        std::unique_lock<std::shared_mutex> snapshot_lock(
-            MasterServiceTestPeer::MasterStateMutex(service), std::try_to_lock);
-        return !snapshot_lock.owns_lock();
     }
 
     static void StopClientSessionsForTesting(MasterService& service) {
@@ -2204,7 +2188,7 @@ TEST_F(MasterServiceHATest, RemountRefreshesLeaseWhenAnotherReplicaIsReadable) {
 }
 
 TEST_F(MasterServiceHATest,
-       LocalFirstAllocationDoesNotReacquireClientLockUnderSnapshotBarrier) {
+       LocalFirstAllocationDoesNotRequireSessionRegistration) {
     MasterService service(
         MasterServiceConfig::builder()
             .set_allocation_strategy_type(AllocationStrategyType::LOCAL_FIRST)
@@ -2217,41 +2201,16 @@ TEST_F(MasterServiceHATest,
 
     ReplicateConfig config;
     config.replica_num = 1;
-    std::optional<route::WriteGuard> key_lock(
-        LockKeyForTesting(service, kDefaultTenant, key));
-    auto put = std::async(std::launch::async, [&] {
-        return service.PutStart(client_id, key, kDefaultTenant, 1024, config);
-    });
-
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    bool reached_snapshot = false;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (PutStartHoldsSnapshotAfterClientReleaseForTesting(service)) {
-            reached_snapshot = true;
-            break;
-        }
-        std::this_thread::yield();
-    }
-    if (!reached_snapshot) {
-        key_lock.reset();
-        EXPECT_EQ(put.wait_for(std::chrono::seconds(5)),
-                  std::future_status::ready);
-        if (put.wait_for(std::chrono::seconds(0)) ==
-            std::future_status::ready) {
-            (void)put.get();
-        }
-        FAIL() << "PutStart did not reach the snapshot barrier";
-    }
-
-    // Restore holds the session lifecycle barrier. PutStart must not need a
-    // registration scope while it holds the snapshot barrier.
-    bool completed_while_client_locked = false;
+    std::future<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>> put;
+    bool completed_while_client_locked;
     {
         auto restore = RestoreClientsForTesting(service);
-        key_lock.reset();
+        put = std::async(std::launch::async, [&] {
+            return service.PutStart(client_id, key, kDefaultTenant, 1024,
+                                    config);
+        });
         completed_while_client_locked =
-            put.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+            put.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     }
 
     ASSERT_EQ(put.wait_for(std::chrono::seconds(5)), std::future_status::ready);
@@ -2423,46 +2382,6 @@ TEST_F(MasterServiceHATest,
         service.MountSegment(replacement, replacement_client).has_value());
 }
 
-TEST_F(MasterServiceHATest, NoFBatchEvictWaitsForSnapshotBarrier) {
-    MasterService service(
-        MasterServiceConfig::builder().set_enable_ha(false).build());
-    auto snapshot_lock = LockSnapshotForTesting(service);
-    std::promise<void> started;
-    auto started_future = started.get_future();
-    auto eviction = std::async(std::launch::async, [&] {
-        started.set_value();
-        MasterServiceTestPeer(service).RunNoFBatchEvictForTesting(
-            /*evict_ratio_target=*/1.0,
-            /*evict_ratio_lowerbound=*/1.0);
-    });
-    started_future.wait();
-    EXPECT_EQ(eviction.wait_for(std::chrono::milliseconds(100)),
-              std::future_status::timeout);
-    snapshot_lock.unlock();
-    ASSERT_EQ(eviction.wait_for(std::chrono::seconds(5)),
-              std::future_status::ready);
-    eviction.get();
-}
-
-TEST_F(MasterServiceHATest, InvalidHandleCleanupWaitsForSnapshotBarrier) {
-    MasterService service(
-        MasterServiceConfig::builder().set_enable_ha(false).build());
-    auto snapshot_lock = LockSnapshotForTesting(service);
-    std::promise<void> started;
-    auto started_future = started.get_future();
-    auto cleanup = std::async(std::launch::async, [&] {
-        started.set_value();
-        ClearInvalidHandlesForTesting(service);
-    });
-    started_future.wait();
-    EXPECT_EQ(cleanup.wait_for(std::chrono::milliseconds(100)),
-              std::future_status::timeout);
-    snapshot_lock.unlock();
-    ASSERT_EQ(cleanup.wait_for(std::chrono::seconds(5)),
-              std::future_status::ready);
-    cleanup.get();
-}
-
 TEST_F(MasterServiceHATest, RemountDoesNotVisitUnrelatedObjects) {
     MasterService service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
@@ -2539,18 +2458,18 @@ TEST_F(MasterServiceHATest, RemountReadoptsAnEarlierRestoreOnTheSameEndpoint) {
         HasInvalidMemoryHandleForTesting(service, kDefaultTenant, second_key));
 }
 
-TEST_F(MasterServiceHATest, NonOrphanRemountRunsUnderSharedStateLock) {
+TEST_F(MasterServiceHATest, NonOrphanRemountDoesNotWaitForUnrelatedKey) {
     MasterService service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
-    std::shared_lock<std::shared_mutex> shared_lock(
-        MasterServiceTestPeer::MasterStateMutex(service));
+    std::optional<route::WriteGuard> unrelated(
+        LockKeyForTesting(service, kDefaultTenant, "unrelated"));
 
     auto remount = std::async(std::launch::async, [&] {
         return service.ReMountSegment({MakeSegment("non_orphan_shared_seg")},
                                       generate_uuid());
     });
     const auto status = remount.wait_for(std::chrono::seconds(2));
-    shared_lock.unlock();
+    unrelated.reset();
     ASSERT_EQ(status, std::future_status::ready);
     ASSERT_TRUE(remount.get().has_value());
 }
@@ -2580,15 +2499,18 @@ TEST_F(MasterServiceHATest,
                   .used_bytes,
               2048u);
 
-    // Hold master_state_mutex_ shared across Phase 1 (shared read) and Phase 2
-    // (lock-free allocator import), then erase one imported replica and drop
-    // the shared lock right before Phase 3 commits.
-    std::shared_lock<std::shared_mutex> shared_lock(
-        MasterServiceTestPeer::MasterStateMutex(service));
+    // Delete after import, before the final key identity check.
     auto res = MasterServiceTestPeer(service).RunTwoPhaseRemountForTesting(
         {MakeSegment(endpoint)}, generate_uuid(), [&] {
+            auto retry = service.ReMountSegment({MakeSegment(endpoint)},
+                                                generate_uuid());
+            ASSERT_FALSE(retry);
+            EXPECT_EQ(retry.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            EXPECT_EQ(service.GetStorageUsageSnapshot()
+                          .memory.segments.at(endpoint)
+                          .used_bytes,
+                      2048u);
             EraseObjectForTesting(service, kDefaultTenant, erased_key);
-            shared_lock.unlock();
         });
     ASSERT_TRUE(res.has_value());
 
@@ -3335,7 +3257,7 @@ TEST_F(MasterServiceHATest, PruningWorkerStartRacesStopRequestSafely) {
     stop.get();
     EXPECT_TRUE(start_result == ErrorCode::OK ||
                 start_result == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    service.StopBatchOpLogPruningWorker();
+    service.StopBatchOpLogWriter();
 }
 
 TEST_F(MasterServiceHATest, RestoreDiscardRepairWithoutWriterFailsRestore) {
@@ -4041,6 +3963,8 @@ TEST_F(MasterServiceHATest, OplogDisabledByDefaultDoesNotCreateWriter) {
                       .build();
 
     MasterService service(config);
+    service.MarkReadyForServing();
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
     EXPECT_FALSE(HasOpLogWriter(service));
 }
 
@@ -4451,6 +4375,8 @@ TEST_F(MasterServiceHATest, WeightDurabilityWaitDoesNotBlockTaskCleanup) {
     ASSERT_EQ(
         ErrorCode::OK,
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    service.MarkReadyForServing();
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
     const WeightRevisionIdentity identity{
         .tenant_id = "default",
         .name_space = "production",
@@ -4896,6 +4822,8 @@ TEST_F(MasterServiceHATest, OplogDoesNotStartWithUnsupportedHABackend) {
                       .build();
 
     MasterService service(config);
+    service.MarkReadyForServing();
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
     EXPECT_FALSE(HasOpLogWriter(service));
 }
 
@@ -4908,10 +4836,12 @@ TEST_F(MasterServiceHATest, OplogRedisWithoutConnstringDoesNotCreateWriter) {
                       .build();
 
     MasterService service(config);
+    service.MarkReadyForServing();
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
     EXPECT_FALSE(HasOpLogWriter(service));
 }
 
-TEST_F(MasterServiceHATest, OplogRedisInvalidConnstringThrows) {
+TEST_F(MasterServiceHATest, JournalRejectsInvalidRedisConnectionString) {
     auto config = MasterServiceConfig::builder()
                       .set_enable_ha(true)
                       .set_enable_oplog(true)
@@ -4920,11 +4850,14 @@ TEST_F(MasterServiceHATest, OplogRedisInvalidConnstringThrows) {
                       .set_cluster_id("oplog_redis_bad_connstring")
                       .build();
 
-    EXPECT_THROW({ MasterService service(config); }, std::runtime_error);
+    MasterService service(config);
+    service.MarkReadyForServing();
+    EXPECT_NE(service.Start(), ErrorCode::OK);
+    EXPECT_FALSE(HasOpLogWriter(service));
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest,
-       BatchRecordConstructorThrowsWhenProductionWriterInitFails) {
+       ProductionWriterInitFailureIsReportedBeforeServing) {
     auto service_config =
         MasterServiceConfig::builder()
             .set_enable_ha(true)
@@ -4934,8 +4867,10 @@ TEST_F(MasterServiceBatchRecordE2ETest,
             .set_ha_backend_connstring("127.0.0.1:1")
             .build();
 
-    EXPECT_THROW(
-        { MasterService service(service_config); }, std::runtime_error);
+    MasterService service(service_config);
+    service.MarkReadyForServing();
+    EXPECT_NE(service.Start(), ErrorCode::OK);
+    EXPECT_FALSE(HasOpLogWriter(service));
 }
 
 TEST_F(MasterServiceHATest, GetReplicaListClassifiesRemovedReplicaStates) {
@@ -5840,6 +5775,8 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     ASSERT_EQ(
         ErrorCode::OK,
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    service.MarkReadyForServing();
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
 
     auto mounted = PrepareSimpleSegment(service, "batch_stale_finalize_seg");
     OpLogBatchStorage storage(cluster_id, *backend);
@@ -5901,6 +5838,8 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     ASSERT_EQ(
         ErrorCode::OK,
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    service.MarkReadyForServing();
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
 
     OpLogBatchStorage storage(cluster_id, *backend);
     OpLogBatchRecord batch;
@@ -8241,6 +8180,83 @@ TEST_F(MasterServiceHATest, PutStartExpiredOverwriteWritesBatchRecordOpLog) {
     EXPECT_EQ(kDefaultTenant.value(), batch.entries[0].tenant_id);
     EXPECT_EQ(key, batch.entries[0].object_key);
     EXPECT_EQ(2u, batch.entries[0].sequence_id);
+}
+
+TEST_F(MasterServiceHATest, ReattachRechecksDiskAfterDurableOwnerChange) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_weight_management_oplog_capability_confirmed(true)
+                      .set_cluster_id("reattach_registration")
+                      .build();
+    config.offload_config.enable_offload = true;
+    MasterService service(config);
+    const WeightRevisionIdentity identity{"default", "test", "model", "r1", 1};
+    const auto group = MakeWeightPayloadGroupId(identity);
+    const auto old_owner = generate_uuid();
+    const auto owner = generate_uuid();
+    const auto writer = generate_uuid();
+    WeightRevisionMetadata revision{
+        .identity = identity,
+        .manifest = {.manifest_key = MakeWeightManifestKey(identity),
+                     .manifest_sha256 = std::string(64, 'a'),
+                     .payload_group_id = group,
+                     .payload_keys_sha256 =
+                         ComputeWeightPayloadKeysSha256({"payload"}),
+                     .payload_count = 1,
+                     .logical_bytes = 1024},
+        .availability = WeightAvailabilityState::READY,
+        .residency = WeightResidencyState::COLD,
+        .affinity_count = 1,
+        .affinity_digest = std::string(64, 'b'),
+        .metadata_generation = 2,
+        .created_at_ms = 100,
+        .updated_at_ms = 200,
+        .last_accessed_at_ms = 150,
+        .committed_cold_replicas = {
+            {"payload", 1024, writer, old_owner, 9, 17, "a", old_owner}}};
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot(
+        {}, 0, {},
+        WeightMetadataSnapshot{.metadata = {revision},
+                               .next_lease_id = 1,
+                               .next_operation_id = 1}));
+    ASSERT_EQ(
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend),
+        ErrorCode::OK);
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "first"));
+    ColdWriteRequest request{writer,    old_owner, 9, "default",
+                             "payload", 1024,      0, 17};
+    request.group_id = group;
+
+    backend->BlockTxn();
+    auto recovery = std::async(std::launch::async, [&] {
+        return service.ReattachColdWrite(owner, request);
+    });
+    const bool entered = backend->WaitForBlockedTxn();
+    auto update = std::async(std::launch::async, [&] {
+        return service.MountLocalDiskSegment(owner, true, "second");
+    });
+    const auto progress = update.wait_for(std::chrono::seconds(2));
+    backend->AllowTxn();
+    ASSERT_TRUE(entered);
+    ASSERT_EQ(progress, std::future_status::ready);
+    ASSERT_TRUE(update.get());
+    auto stale = recovery.get();
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(stale.error(), ErrorCode::SEGMENT_NOT_FOUND);
+    EXPECT_FALSE(service.GetReplicaList("payload", kDefaultTenant));
+
+    // The owner is durable. Retry must install its current route exactly once.
+    ASSERT_TRUE(service.ReattachColdWrite(owner, request));
+    ASSERT_TRUE(service.ReattachColdWrite(owner, request));
+    auto current = service.GetReplicaList("payload", kDefaultTenant);
+    ASSERT_TRUE(current);
+    ASSERT_EQ(current->replicas.size(), 1u);
+    EXPECT_EQ(current->replicas.front()
+                  .get_local_disk_descriptor()
+                  .transport_endpoint,
+              "second");
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest,

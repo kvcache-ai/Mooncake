@@ -29,10 +29,22 @@ class DeadlineQueue {
 
     // Enqueues `entry` to fire at or after `deadline`. Non-blocking; safe to
     // call from producer threads or from within the deadline callback.
-    void Schedule(Entry entry, Clock::time_point deadline) {
+    // False means the owner has stopped accepting work. The producer
+    // can undo its state change before releasing its own guard.
+    bool Schedule(Entry entry, Clock::time_point deadline) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) return false;
         entries_.push_back(Record{std::move(entry), deadline});
         RearmLocked();
+        return true;
+    }
+
+    // Terminal for this queue. The owner joins callbacks via its scheduler.
+    void Close() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closed_ = true;
+        entries_.clear();
+        timer_->Disable();
     }
 
     // Drops all pending entries matching `predicate` and updates the armed
@@ -103,6 +115,7 @@ class DeadlineQueue {
     Callback callback_;
     std::mutex mutex_;
     std::vector<Record> entries_;
+    bool closed_{false};
     TimerScheduler::TimerPtr timer_;
 };
 

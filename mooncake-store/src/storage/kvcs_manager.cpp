@@ -139,7 +139,7 @@ void KvcsManager::Start() {
         return;
     }
     std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (running_) {
+    if (refresh_thread_.joinable()) {
         return;
     }
     running_ = true;
@@ -147,15 +147,16 @@ void KvcsManager::Start() {
     VLOG(1) << "action=start_kvcs_capacity_refresh_thread";
 }
 
-void KvcsManager::Stop() {
+void KvcsManager::RequestStop() {
     {
         std::lock_guard<std::mutex> lock(thread_mutex_);
-        if (!running_ && !refresh_thread_.joinable()) {
-            return;
-        }
         running_ = false;
     }
     thread_cv_.notify_all();
+}
+
+void KvcsManager::Stop() {
+    RequestStop();
     if (refresh_thread_.joinable()) {
         refresh_thread_.join();
         VLOG(1) << "action=stop_kvcs_capacity_refresh_thread";
@@ -184,7 +185,7 @@ void KvcsManager::RefreshAndEvict() {
         return;
     }
 
-    // Never hold usage_mutex_ or host read lock across provider I/O.
+    // Never hold usage_mutex_ across provider I/O.
     auto capacity = provider_->GetCapacity();
     if (capacity) {
         {
@@ -205,7 +206,7 @@ void KvcsManager::RefreshAndEvict() {
 
 void KvcsManager::RunEviction(const DfsUsageSnapshot& usage) {
     if (!provider_ || !eviction_ || !eviction_enabled_ || !usage.enabled ||
-        usage.capacity_bytes == 0 || !host_.with_state_read_lock) {
+        usage.capacity_bytes == 0) {
         return;
     }
     if (!allow_eviction_) {
@@ -226,15 +227,10 @@ void KvcsManager::RunEviction(const DfsUsageSnapshot& usage) {
     }
     const uint64_t target_bytes = usage.used_bytes - low_bytes;
 
-    eviction::Report report;
-    const bool admitted = host_.with_state_read_lock([&] {
-        report = eviction_->evictor.Run(
-            TenantId::Default(),
-            eviction::ByteGoal{.target_bytes = target_bytes});
-    });
-    if (!admitted) {
-        return;
-    }
+    // Admission can close while the provider is returning its usage.
+    if (!host_.admits_workers()) return;
+    const auto report = eviction_->evictor.Run(
+        TenantId::Default(), eviction::ByteGoal{.target_bytes = target_bytes});
 
     const size_t failed = eviction_->reclaimer.TakeFailures();
     auto& metrics = MasterMetricManager::instance();

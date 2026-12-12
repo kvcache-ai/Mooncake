@@ -20,11 +20,14 @@ class SegmentPool::WriteAccess final {
 
    public:
     class RegionUnmountTxn;
+    class RemountTxn;
+    [[nodiscard]] RemountTxn BeginRemount(ClientSessionSharedPtr session) &&;
 
     struct RemountSegmentSpec {
         const Segment* segment = nullptr;
         std::shared_ptr<BufferAllocatorBase> prebuilt_allocator;
         std::vector<std::unique_ptr<AllocatedBuffer>>* buffers = nullptr;
+        bool serve_during_rebind = true;
     };
 
     WriteAccess(AccessKey, SegmentPool& segment_pool);
@@ -37,8 +40,8 @@ class SegmentPool::WriteAccess final {
 
     ErrorCode ValidateRemountSegment(const Segment& segment,
                                      const UUID& client_id) const;
-    ErrorCode ApplyRemountSegments(const std::vector<RemountSegmentSpec>& specs,
-                                   const ClientSessionSharedPtr& owner_session);
+    void ReplaceRestoredMemoryCharges(
+        std::unordered_map<std::string, size_t> charges);
     void BindClientSession(const ClientSessionSharedPtr& owner_session);
 
     ErrorCode MountNoFSegment(const NoFSegment& segment, const UUID& client_id);
@@ -53,9 +56,19 @@ class SegmentPool::WriteAccess final {
     tl::expected<RegionUnmountTxn, ErrorCode> PrepareGracefulUnmountCompletion(
         const UUID& segment_id, const UUID& client_id, uint64_t generation,
         RegionMedia expected_media = RegionMedia::MEMORY);
-    tl::expected<uint64_t, ErrorCode> BeginGracefulUnmount(
+    struct GracefulUnmount {
+        uint64_t generation;
+        SegmentStatus previous;
+        bool transitioned() const {
+            return previous != SegmentStatus::GRACEFULLY_UNMOUNTING;
+        }
+    };
+    tl::expected<GracefulUnmount, ErrorCode> BeginGracefulUnmount(
         const UUID& segment_id, const UUID& client_id,
         RegionMedia expected_media = RegionMedia::ANY);
+    // Only while holding the same write guard that began the unmount.
+    void CancelGracefulUnmount(const UUID& segment_id,
+                               const GracefulUnmount& start);
     void ReleaseUnmountedSegmentName(const UUID& segment_id,
                                      std::string_view segment_name);
 
@@ -77,6 +90,9 @@ class SegmentPool::WriteAccess final {
                               SegmentStatus status);
 
    private:
+    ErrorCode StageRemount(const std::vector<RemountSegmentSpec>& specs,
+                           const ClientSessionSharedPtr& owner_session,
+                           std::vector<UUID>& mounted);
     ErrorCode ValidateNewMemorySegment(const Segment& segment) const;
     ErrorCode ValidateExistingMemorySegment(const MountedRegion& existing,
                                             const Segment& incoming,

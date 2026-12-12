@@ -372,9 +372,8 @@ void ActivateServingState(MasterAdminServer& admin_server,
     admin_server.SetServiceAvailable(true);
     SetRuntimeState(admin_server, MasterRuntimeState::kServing);
     label_reconciler.SetLeader(true);
-    // RFC #4700 slice 1: the promotion restore already moved the service
-    // Constructed -> Recovering -> Ready; this is the Ready -> Serving
-    // edge, taken only after readiness is published.
+    // Restore and Start have completed. Publish Started -> Serving once
+    // the listener and readiness state are visible.
     service->ActivateServing();
 }
 
@@ -756,16 +755,14 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 // release the last service owner. A terminal writer callback
                 // captures wrapped_master_service by reference.
                 serving_state.RequestShutdown([] {});
-                wrapped_master_service->RequestStopBatchOpLogPruningWorker();
+                DeactivateServingState(admin_server, label_reconciler);
+                wrapped_master_service->RequestStop();
+                wrapped_master_service->StopBatchOpLogWriter();
                 worker_pool.reset();
                 StopLeadershipMonitor(monitor);
-                wrapped_master_service->StopBatchOpLogPruningWorker();
-                wrapped_master_service->StopBatchOpLogWriter();
-                DeactivateServingState(admin_server, label_reconciler);
-                // Local cleanup requests finish or time out before the lease
-                // release; a server that accepted a request whose reply was
-                // lost may still apply it afterwards.
-                wrapped_master_service->StopHttpMetadataCleanup();
+                // Also drains in-flight HTTP metadata cleanup before lease
+                // release.
+                wrapped_master_service->JoinWorkers();
                 LOG(INFO) << "Shutdown stopped the term's workers, monitor "
                              "and OpLog writer";
             };
@@ -777,10 +774,10 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                               term_lease);  // Does not return.
             }
             serving_state.RequestShutdown([] {});
-            wrapped_master_service->RequestStopBatchOpLogPruningWorker();
-            worker_pool.reset();
-            wrapped_master_service->StopBatchOpLogPruningWorker();
+            wrapped_master_service->RequestStop();
             wrapped_master_service->StopBatchOpLogWriter();
+            worker_pool.reset();
+            wrapped_master_service->JoinWorkers();
             wrapped_master_service.reset();
         };
         wrapped_master_service->SetBatchOpLogTerminalCallback(
@@ -885,6 +882,19 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
+        const auto workers_status = wrapped_master_service->Start();
+        if (workers_status != ErrorCode::OK) {
+            release_service();
+            DeactivateServingState(admin_server, label_reconciler);
+            return_to_standby(leadership_session->view);
+            if (HandleLeadershipPhaseError(
+                    "master worker startup failure", "start master workers",
+                    release_term("workers_start"), workers_status, spec.type)) {
+                return -1;
+            }
+            continue;
+        }
+
         if (config.enable_oplog_snapshot) {
             const ErrorCode pruning_error =
                 wrapped_master_service->StartBatchOpLogPruningWorker(
@@ -893,7 +903,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             if (pruning_error != ErrorCode::OK) {
                 LOG(ERROR) << "Failed to start batch OpLog pruning worker: "
                            << toString(pruning_error);
-                wrapped_master_service->StopBatchOpLogPruningWorker();
                 release_service();
                 DeactivateServingState(admin_server, label_reconciler);
                 return_to_standby(leadership_session->view);
@@ -1064,17 +1073,16 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         auto server_err = std::move(ec.value()).get();
         shutdown_trigger.Stop();
-        wrapped_master_service->RequestStopBatchOpLogPruningWorker();
-        // Finish the calls the workers still hold before the term's OpLog
-        // writer and leadership go, as inline handlers would have.
+        DeactivateServingState(admin_server, label_reconciler);
+        wrapped_master_service->RequestStop();
+        // Handlers can be waiting for the writer. Complete their waits while
+        // the term's callback targets and the RPC worker pool still exist.
+        wrapped_master_service->StopBatchOpLogWriter();
         worker_pool.reset();
         LOG(ERROR) << "Master service stopped: " << server_err;
 
         StopLeadershipMonitor(leadership_monitor_handle);
-        wrapped_master_service->StopBatchOpLogPruningWorker();
-        wrapped_master_service->StopBatchOpLogWriter();
-        DeactivateServingState(admin_server, label_reconciler);
-        wrapped_master_service->StopHttpMetadataCleanup();
+        wrapped_master_service->JoinWorkers();
         auto err = release_term("serving");
         LOG(INFO) << "Release leadership: " << toString(err);
         auto current_view = leader_coordinator.ReadCurrentView();

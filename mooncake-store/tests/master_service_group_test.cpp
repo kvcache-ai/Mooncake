@@ -277,6 +277,7 @@ TEST_F(MasterServiceTest, GroupedEvictionSkipsUnsafeMembersAndEvictsSafePeers) {
     constexpr size_t kSegmentSize = 4 * 1024 * 1024;
     constexpr size_t kObjectSize = 2 * 1024 * 1024;
     std::unique_ptr<MasterService> service_(new MasterService());
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     [[maybe_unused]] const auto context =
         PrepareSimpleSegment(*service_, "grouped_mixed_safety_segment",
                              kDefaultSegmentBase, kSegmentSize);
@@ -526,6 +527,7 @@ TEST_F(MasterServiceTest, TryEvictLeasedObject) {
                               .set_default_kv_lease_ttl(kv_lease_ttl)
                               .build();
     std::unique_ptr<MasterService> service_(new MasterService(service_config));
+    ASSERT_EQ(service_->Start(), ErrorCode::OK);
     const UUID client_id = generate_uuid();
     constexpr size_t buffer = 0x300000000;
     constexpr size_t size = 1024 * 1024 * 16;

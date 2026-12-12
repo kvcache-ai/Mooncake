@@ -332,6 +332,7 @@ TEST_F(PiecePutMasterTest,
 
 TEST_F(PiecePutMasterTest, TargetUnmountAbortsOnFinishAndJoinWithoutRestart) {
     MasterService service;
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
     const auto seg0 = PrepareSimpleSegment(service, "seg0", 0x300000000ULL);
     const auto seg1 = PrepareSimpleSegment(service, "seg1", 0x400000000ULL);
     const UUID joiner = generate_uuid();
@@ -419,6 +420,7 @@ TEST_F(PiecePutMasterTest, MissingProducerExpiresViaInFlightSweep) {
     cfg.put_start_discard_timeout_sec = 1;
     cfg.put_start_release_timeout_sec = 2;
     MasterService service(cfg);
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
     const auto target = PrepareSimpleSegment(service);
 
     ASSERT_TRUE(StartOne(service, target.client_id,

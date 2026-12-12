@@ -333,7 +333,7 @@ TEST(SegmentPoolTest, GracefulUnmountRetainsResourceUntilFinalization) {
     auto completion = [&] {
         auto access = pool.AcquireWriteAccess();
         return access.PrepareGracefulUnmountCompletion(
-            segment.id, client, *generation, RegionMedia::MEMORY);
+            segment.id, client, generation->generation, RegionMedia::MEMORY);
     }();
     ASSERT_TRUE(completion.has_value());
     EXPECT_TRUE(buffer->isAllocatorValid());
@@ -378,7 +378,7 @@ TEST(SegmentPoolTest, GracefulUnmountCanResumeUntilFinalization) {
     {
         auto access = pool.AcquireWriteAccess();
         auto completion = access.PrepareGracefulUnmountCompletion(
-            segment.id, client, *generation, RegionMedia::MEMORY);
+            segment.id, client, generation->generation, RegionMedia::MEMORY);
         ASSERT_TRUE(completion.has_value());
         EXPECT_NE(access.Catalog().Find(segment.id), nullptr);
         EXPECT_EQ(completion->Commit(access), ErrorCode::OK);
@@ -398,21 +398,24 @@ TEST(SegmentPoolTest, StaleGracefulUnmountCannotFinalizeNewMount) {
     auto resumed_gen = access.BeginGracefulUnmount(segment.id, client);
     ASSERT_TRUE(stale_gen.has_value());
     ASSERT_TRUE(resumed_gen.has_value());
+    EXPECT_TRUE(stale_gen->transitioned());
+    EXPECT_FALSE(resumed_gen->transitioned());
+    EXPECT_EQ(stale_gen->generation, resumed_gen->generation);
     auto resumed_completion = access.PrepareGracefulUnmountCompletion(
-        segment.id, client, *resumed_gen, RegionMedia::MEMORY);
+        segment.id, client, resumed_gen->generation, RegionMedia::MEMORY);
     ASSERT_TRUE(resumed_completion.has_value());
     ASSERT_EQ(resumed_completion->Commit(access), ErrorCode::OK);
     ASSERT_EQ(access.MountSegment(segment, SessionFor(client)), ErrorCode::OK);
     auto current_gen = access.BeginGracefulUnmount(segment.id, client);
     ASSERT_TRUE(current_gen.has_value());
     auto stale_completion = access.PrepareGracefulUnmountCompletion(
-        segment.id, client, *stale_gen, RegionMedia::MEMORY);
+        segment.id, client, stale_gen->generation, RegionMedia::MEMORY);
     ASSERT_FALSE(stale_completion.has_value());
     EXPECT_EQ(stale_completion.error(),
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     ASSERT_NE(access.Catalog().Find(segment.id), nullptr);
     auto current_completion = access.PrepareGracefulUnmountCompletion(
-        segment.id, client, *current_gen, RegionMedia::MEMORY);
+        segment.id, client, current_gen->generation, RegionMedia::MEMORY);
     ASSERT_TRUE(current_completion.has_value());
     EXPECT_EQ(current_completion->Commit(access), ErrorCode::OK);
 }
@@ -436,7 +439,7 @@ TEST(SegmentPoolTest, UnmountCannotEraseRegionOwnedByAnotherClient) {
             ASSERT_TRUE(stale_gen.has_value());
             remount();
             auto stale = access.PrepareGracefulUnmountCompletion(
-                segment.id, client, *stale_gen, RegionMedia::MEMORY);
+                segment.id, client, stale_gen->generation, RegionMedia::MEMORY);
             ASSERT_FALSE(stale.has_value());
             EXPECT_EQ(stale.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         } else {
@@ -466,7 +469,7 @@ TEST(SegmentPoolTest, GracefulUnmountCannotFinalizeUnexpectedStatus) {
     auto current = access.PrepareUnmount(segment.id, client);
     ASSERT_TRUE(current.has_value());
     auto completion = access.PrepareGracefulUnmountCompletion(
-        segment.id, client, *generation, RegionMedia::MEMORY);
+        segment.id, client, generation->generation, RegionMedia::MEMORY);
     ASSERT_FALSE(completion.has_value());
     EXPECT_EQ(completion.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     ASSERT_NE(access.Catalog().Find(segment.id), nullptr);
@@ -504,7 +507,7 @@ TEST(SegmentPoolTest, GracefulUnmountClearedRegionReturnsNotFound) {
     ASSERT_TRUE(generation.has_value());
     access.Clear();
     auto completion = access.PrepareGracefulUnmountCompletion(
-        segment.id, client, *generation, RegionMedia::MEMORY);
+        segment.id, client, generation->generation, RegionMedia::MEMORY);
     ASSERT_FALSE(completion.has_value());
     EXPECT_EQ(completion.error(), ErrorCode::SEGMENT_NOT_FOUND);
 }
@@ -548,7 +551,7 @@ TEST(SegmentPoolTest, RemovedCxlBindingInvalidatesBuffersWhileSiblingRemains) {
     auto completion = [&] {
         auto access = pool.AcquireWriteAccess();
         return access.PrepareGracefulUnmountCompletion(
-            second.id, client, *generation, RegionMedia::MEMORY);
+            second.id, client, generation->generation, RegionMedia::MEMORY);
     }();
     ASSERT_TRUE(completion.has_value());
     EXPECT_TRUE(second_buf->has_invalid_mem_handle());
@@ -703,7 +706,7 @@ TEST(SegmentPoolTest, HostPlacementTracksLastMemberAndLifecycle) {
         auto access = pool.AcquireWriteAccess();
         ASSERT_EQ(unmount->Commit(access), ErrorCode::OK);
         auto completion = access.PrepareGracefulUnmountCompletion(
-            b.id, client, *graceful_gen, RegionMedia::MEMORY);
+            b.id, client, graceful_gen->generation, RegionMedia::MEMORY);
         ASSERT_TRUE(completion.has_value());
         ASSERT_EQ(completion->Commit(access), ErrorCode::OK);
         ASSERT_EQ(access.MountSegment(b, SessionFor(client)), ErrorCode::OK);
@@ -1156,7 +1159,7 @@ TEST(SegmentPoolTest,
         auto g1 = access.BeginGracefulUnmount(segment.id, client,
                                               RegionMedia::MEMORY);
         ASSERT_TRUE(g1.has_value());
-        gen1 = *g1;
+        gen1 = g1->generation;
     }
 
     // Immediate unmount then remount with the same segment ID.
@@ -1179,7 +1182,7 @@ TEST(SegmentPoolTest,
         auto g2 = access.BeginGracefulUnmount(segment.id, client,
                                               RegionMedia::MEMORY);
         ASSERT_TRUE(g2.has_value());
-        gen2 = *g2;
+        gen2 = g2->generation;
         EXPECT_NE(gen2, gen1);
 
         auto stale_gen = access.PrepareGracefulUnmountCompletion(
@@ -1332,7 +1335,7 @@ TEST(SegmentPoolTest,
         auto access = pool.AcquireWriteAccess();
         auto g = access.BeginGracefulUnmount(first.id, c1, RegionMedia::MEMORY);
         ASSERT_TRUE(g.has_value());
-        first_gen = *g;
+        first_gen = g->generation;
 
         EXPECT_EQ(access.SetSegmentStatusByName("shared-graceful",
                                                 SegmentStatus::DRAINING),
@@ -1512,7 +1515,65 @@ TEST(SegmentPoolTest, CxlMountAndEnrichLocalityDoNotMutateSharedAllocator) {
     CommitUnmount(pool, host, client);
 }
 
-TEST(SegmentPoolTest, ApplyRemountSegmentsReturnsExactErrorAndRollsBack) {
+TEST(SegmentPoolTest, PreparedRemountFencesRangesUntilCommitOrRollback) {
+    SegmentPool pool(Drivers(/*enable_cxl=*/false));
+    const auto client = generate_uuid();
+    const auto session = SessionFor(client);
+    auto first = MakeSegment(0, "restored");
+    auto second = MakeSegment(1, "restored");
+    std::vector<SegmentPool::WriteAccess::RemountSegmentSpec> specs{
+        {&first, nullptr}, {&second, nullptr}};
+    {
+        auto rejected = pool.AcquireWriteAccess().BeginRemount(session);
+        ASSERT_EQ(rejected.Prepare(specs), ErrorCode::OK);
+        // Skip commit as on a rejected journal admission.
+    }
+    {
+        auto access = pool.AcquireWriteAccess();
+        EXPECT_EQ(access.Catalog().Find(first.id), nullptr);
+        EXPECT_EQ(access.Catalog().Find(second.id), nullptr);
+    }
+    auto prepared = pool.AcquireWriteAccess().BeginRemount(session);
+    ASSERT_EQ(prepared.Prepare(specs), ErrorCode::OK);
+    prepared.Commit(/*rebind=*/true);
+    EXPECT_FALSE(pool.AllocateInSegment(first.name,
+                                        AllocationCandidateKind::NATIVE, 4096));
+    {
+        auto access = pool.AcquireWriteAccess();
+        EXPECT_FALSE(access.PrepareUnmount(first.id, client));
+        EXPECT_FALSE(access.BeginGracefulUnmount(second.id, client,
+                                                 RegionMedia::MEMORY));
+        auto alias = MakeSegment(0, "new-name");
+        alias.te_endpoint = first.te_endpoint;
+        EXPECT_EQ(access.MountSegment(alias, session),
+                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    prepared.FinishRebind();
+    EXPECT_TRUE(pool.AllocateInSegment(first.name,
+                                       AllocationCandidateKind::NATIVE, 4096));
+    CommitUnmount(pool, first, client);
+    CommitUnmount(pool, second, client);
+}
+
+TEST(SegmentPoolTest, RemountScopeExitReleasesRebindFence) {
+    SegmentPool pool(Drivers(/*enable_cxl=*/false));
+    const auto client = generate_uuid();
+    auto region = MakeSegment(0, "rebind");
+    {
+        auto txn = pool.AcquireWriteAccess().BeginRemount(SessionFor(client));
+        ASSERT_EQ(txn.Prepare({{&region, nullptr}}), ErrorCode::OK);
+        txn.FinishRebind();  // No rebind has begun yet.
+        txn.Commit(true);
+        txn.Commit(true);
+        EXPECT_FALSE(
+            pool.AcquireWriteAccess().PrepareUnmount(region.id, client));
+    }
+    EXPECT_TRUE(pool.AllocateInSegment(region.name,
+                                       AllocationCandidateKind::NATIVE, 4096));
+    CommitUnmount(pool, region, client);
+}
+
+TEST(SegmentPoolTest, RemountTxnReturnsExactErrorAndRollsBack) {
     SegmentPool pool(Drivers(/*enable_cxl=*/false));
     const UUID client = generate_uuid();
     auto session = SessionFor(client);
@@ -1529,23 +1590,16 @@ TEST(SegmentPoolTest, ApplyRemountSegmentsReturnsExactErrorAndRollsBack) {
     auto valid = MakeSegment(1, "remount-valid");
     auto invalid_cxl = MakeSegment(2, "remount-cxl", "cxl");
     auto invalid_retained = MakeSegment(3, retained.name);
-    {
-        auto access = pool.AcquireWriteAccess();
-        std::vector<SegmentPool::WriteAccess::RemountSegmentSpec> cxl_specs{
-            {&valid, nullptr, nullptr}, {&invalid_cxl, nullptr, nullptr}};
-        EXPECT_EQ(access.ApplyRemountSegments(cxl_specs, session),
-                  ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-        EXPECT_EQ(access.Catalog().Find(valid.id), nullptr);
-
-        std::vector<SegmentPool::WriteAccess::RemountSegmentSpec>
-            retained_specs{{&valid, nullptr, nullptr},
-                           {&invalid_retained, nullptr, nullptr}};
-        EXPECT_EQ(access.ApplyRemountSegments(retained_specs, session),
-                  ErrorCode::INVALID_PARAMS);
-        EXPECT_EQ(access.Catalog().Find(valid.id), nullptr);
-
-        access.ReleaseUnmountedSegmentName(retained.id, retained.name);
-    }
+    auto prepare = [&](const Segment& invalid) {
+        auto txn = pool.AcquireWriteAccess().BeginRemount(session);
+        return txn.Prepare({{&valid, nullptr}, {&invalid, nullptr}});
+    };
+    EXPECT_EQ(prepare(invalid_cxl), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(pool.AcquireWriteAccess().Catalog().Find(valid.id), nullptr);
+    EXPECT_EQ(prepare(invalid_retained), ErrorCode::INVALID_PARAMS);
+    auto access = pool.AcquireWriteAccess();
+    EXPECT_EQ(access.Catalog().Find(valid.id), nullptr);
+    access.ReleaseUnmountedSegmentName(retained.id, retained.name);
 }
 
 TEST(SegmentPoolTest, IsFabricEligibleRecognizesSharedCxlAllocatorName) {

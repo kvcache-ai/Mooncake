@@ -685,7 +685,8 @@ TEST(BufferProtocolTest, ReplacementUsesNewBuffersProtocol) {
 
     // An ordinary memory replica keeps plain TCP across a replacement.
     Replica tcp_replica(allocator->allocate(1024), ReplicaStatus::COMPLETE);
-    ASSERT_TRUE(tcp_replica.replace_memory_buffer(allocator->allocate(1024)));
+    auto replacement = allocator->allocate(1024);
+    ASSERT_TRUE(tcp_replica.SwapMemoryBuffer(replacement));
     EXPECT_EQ(protocol_of(tcp_replica), "tcp");
 
     // A restored descriptor does not override the newly mounted protocol.
@@ -699,8 +700,8 @@ TEST(BufferProtocolTest, ReplacementUsesNewBuffersProtocol) {
     Replica unknown_replica(
         std::make_unique<AllocatedBuffer>(unknown_allocator, unknown),
         ReplicaStatus::COMPLETE);
-    ASSERT_TRUE(
-        unknown_replica.replace_memory_buffer(allocator->allocate(1024)));
+    replacement = allocator->allocate(1024);
+    ASSERT_TRUE(unknown_replica.SwapMemoryBuffer(replacement));
     EXPECT_EQ(protocol_of(unknown_replica), "tcp");
 
     // The replacement can also move from TCP to another mounted protocol.
@@ -708,8 +709,8 @@ TEST(BufferProtocolTest, ReplacementUsesNewBuffersProtocol) {
         BufferAllocatorType::OFFSET, "nvlink-segment", 0x1C0000000ULL, 1 << 20,
         "nvlink-endpoint", "nvlink");
     ASSERT_TRUE(mounted_allocator.has_value());
-    ASSERT_TRUE(tcp_replica.replace_memory_buffer(
-        (*mounted_allocator)->allocate(1024)));
+    replacement = (*mounted_allocator)->allocate(1024);
+    ASSERT_TRUE(tcp_replica.SwapMemoryBuffer(replacement));
     EXPECT_EQ(protocol_of(tcp_replica), "nvlink");
 }
 

@@ -97,17 +97,12 @@ class PrefetchTaskMasterTest;
  * 1. the session registry mutex
  * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
  *    the tenant quota policy's policy lock)
- * 3. master_state_mutex_
- * 4. local_ssd_mount_lock_ (per-client shared/exclusive mount lock)
- * 5. one key of a namespace (see metadata::Namespace)
- * 6. the tenant quota policy's recompute lock
- * 7. the quota table's shard locks or SegmentPool::pool_mutex_ (and leaf
- *    Tier 5 locks such as LocalSsdManager / LocalSsdTaskDispatcher)
- * 8. soft_pin_deadline_index_ mutex
+ * 3. LocalSsdMountLock, before publishing a local disk replica
+ * 4. one key of a namespace (see metadata::Namespace)
+ * 5. the tenant quota policy's recompute lock
+ * 6. the quota table's shard locks or SegmentPool::pool_mutex_
+ * 7. soft_pin_deadline_index_ mutex
  *
- * Strict tenant admission and policy mutation paths that need both the
- * quota policy lock and master_state_mutex_ must acquire the policy lock
- * first, then master_state_mutex_.
  * The recompute lock serializes the capacity snapshot and the corresponding
  * quota-table update. SegmentPool::pool_mutex_ is released before entering the
  * quota table, so these two locks are never nested.
@@ -183,7 +178,6 @@ class MasterService {
     ErrorCode StartBatchOpLogPruningWorker(uint64_t chunk_batch_count,
                                            uint64_t max_batches_per_second);
     void RequestStopBatchOpLogPruningWorker();
-    void StopBatchOpLogPruningWorker();
     void StopBatchOpLogWriter();
 
     /**
@@ -482,8 +476,7 @@ class MasterService {
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
     auto PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
-                const TenantId& tenant_id, ReplicaType replica_type,
-                std::optional<ReplicaID> cold_reservation = std::nullopt)
+                const TenantId& tenant_id, ReplicaType replica_type)
         -> tl::expected<void, ErrorCode>;
 
     auto PutEnd(const UUID& client_id, const std::string& key,
@@ -795,15 +788,9 @@ class MasterService {
      * as on expiry; a store that comes back re-adopts its files through the
      * MountLocalDiskSegment/NotifyOffloadSuccess path, which recreates them.
      *
-     * The replica sweep targets exactly this owner (see
-     * ClearLocalDiskHandlesOwnedBy), and the deregistration runs under
-     * master_state_mutex_ (shared) and
-     * local_ssd_mount_lock_.LockExclusive(client_id) so no registration
-     * admitted against the old mount can land after the sweep:
-     * NotifyOffloadSuccess checks the registration and writes the replica
-     * inside one local_ssd_mount_lock_.LockShared(client_id) section, which
-     * therefore falls entirely before the deregistration (registered, then
-     * swept) or entirely after (refused with SEGMENT_NOT_FOUND).
+     * Closing this registration drains its publication permits before the
+     * sweep. A later mount gets a distinct token, so its new replicas survive
+     * even if the client reuses the same UUID.
      */
     auto UnmountLocalDiskSegment(const UUID& client_id)
         -> tl::expected<void, ErrorCode>;
@@ -1014,74 +1001,29 @@ class MasterService {
         ReplicaID max_replica_id,
         size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
 
-    /**
-     * @brief Restore lifecycle state machine (RFC #4700, slice 1).
-     *
-     * The machine below is the one proposed by the RFC:
-     *
-     *   Constructed -> Recovering -> Ready -> Serving
-     *        |              |           (non-HA: Constructed -> Ready)
-     *        +----------> Failed
-     *
-     * The absence of a Serving -> Recovering edge is a proposed constraint,
-     * not an established API guarantee. Slice 1 wires the transitions that
-     * exist today and uses the state to pause business workers while a
-     * promotion restore is in flight; the master_state_mutex_ stays in
-     * place, so this slice changes no locking behavior. The Stopping state
-     * and the RPC-level admission gate land with the follow-up slices that
-     * actually remove the global lock from ordinary paths.
-     *
-     * Serving is a commitment about restore, not an observation about
-     * reachability. It marks the point after which this instance refuses
-     * restore; it does NOT mean the RPC endpoint is already accepting
-     * requests. Each entry point commits at the moment its instance stops
-     * needing restore, which lands on both sides of the publish boundary:
-     *
-     *   non-HA master    Constructed -> Ready -> Serving, then register RPC.
-     *                    There is no restore path, so committing early is free.
-     *   EmbeddedMaster   Constructed -> Ready -> Serving, then register RPC.
-     *                    Same reasoning, aligned with the non-HA path so that
-     *                    the contract does not depend on the entry point.
-     *   HA supervisor    promotion restore -> Ready, publish readiness, then
-     *                    Ready -> Serving. The commit is last because the term
-     *                    is only committed once readiness is out; a failed
-     *                    publication destroys the instance (release_service)
-     *                    rather than reusing it, so the retry builds a fresh
-     *                    service and no Serving -> Recovering edge is needed.
-     *
-     * The invariant the follow-up admission work can rely on is the same on
-     * every path: once Serving is observed, restore cannot happen for this
-     * instance, so an admission decision taken in that state needs no
-     * restore-window reasoning. Callers that need "is it reachable yet" must
-     * consult the transport, not this state machine.
-     */
+    // A candidate restores privately. Starting claims its lifecycle before any
+    // business worker can access the restored state. Serving records readiness
+    // publication, which HA performs after the listener has started.
     enum class RestoreLifecycleState {
-        kConstructed,  // components built; workers admitted (see below)
-        kRecovering,   // HA promotion restore in flight; workers paused
-        kReady,        // restore + durable repair done; serving not activated
-        kServing,      // committed to normal operation; restore refused
-        kFailed,       // restore failed; the candidate must be destroyed
+        kConstructed,
+        kRecovering,
+        kReady,
+        kStarting,
+        kStarted,
+        kServing,
+        kFailed,
+        kStopping,
     };
 
-    /// Current lifecycle state; safe to call from any thread.
     RestoreLifecycleState GetRestoreLifecycleState() const;
-
-    /**
-     * @brief Non-HA initialization step: Constructed -> Ready.
-     * The non-HA and embedded paths have no restore, so they open the
-     * lifecycle directly. Refuses (logs) any other source state.
-     */
     void MarkReadyForServing();
-
-    /**
-     * @brief Activate serving: Ready -> Serving.
-     * The commit point: after this, restore is refused for the lifetime of
-     * this instance. Whether it runs before or after the transport starts
-     * accepting requests depends on the entry point -- see the contract
-     * above. Refuses (logs) any other source state: serving must never be
-     * activated on a service whose restore did not succeed.
-     */
+    // Start once after restore (or directly after standalone construction).
+    // All workers must be running before the runtime opens ingress.
+    ErrorCode Start();
     void ActivateServing();
+    void RequestStop();
+    // Called by the runtime after stopping the journal and draining handlers.
+    void JoinWorkers();
 
     /**
      * @brief Query the status of a task
@@ -1122,11 +1064,11 @@ class MasterService {
 
     /**
      * @brief Configure cleanup against a separately-deployed HTTP metadata
-     * server (not co-located in the master process). The master sends HTTP
-     * DELETE requests to this endpoint when a client times out. Only http://
-     * and https:// connection strings are supported; other schemes (etcd /
-     * redis / P2PHANDSHAKE) are ignored with a warning and leave cleanup
-     * disabled.
+     * server (not co-located in the master process). Configure before startup.
+     * The master sends HTTP DELETE requests to this endpoint when a client
+     * times out. Only http:// connection strings are supported; other schemes
+     * (etcd / redis / P2PHANDSHAKE) are ignored with a warning and leave
+     * cleanup disabled.
      * @param metadata_connstring e.g. "http://host:8080/metadata".
      */
     void setHttpMetadataRemoteUrl(const std::string& metadata_connstring);
@@ -1248,24 +1190,22 @@ class MasterService {
                                                  uint64_t target_bytes);
 
     // Caller holds the Replica owner's retaining guard.
-    auto AddReplicaForRetainedClient(const UUID& client_id,
-                                     const std::string& key,
-                                     const TenantId& tenant_id,
-                                     Replica& replica)
+    auto AddReplicaForRetainedClient(
+        const UUID& client_id, const std::string& key,
+        const TenantId& tenant_id, Replica& replica,
+        const LocalSsdManager::Registration& expected_mount = {})
         -> tl::expected<bool, ErrorCode>;
 
     void ClearInvalidHandles();
-    // Caller owns master_state_mutex_ (shared) while metadata is swept.
-    void ClearInvalidHandlesLocked();
     // Clear completed LOCAL_DISK replicas owned by exactly this client during
     // explicit unmount, even if its session still retains resources.
-    void ClearLocalDiskHandlesOwnedBy(const UUID& owner);
+    void ClearLocalDiskHandlesOwnedBy(
+        const UUID& owner, const LocalSsdManager::Registration& registration);
     // Walk shared by the two sweeps above; removes completed replicas
     // matching is_stale, erasing a key when no valid replica remains. Each
     // tenant is first read to pick the objects that match, and only those are
     // cleaned, each under its own write lock, since a mass client expiry marks
-    // handles stale table-wide. Caller owns master_state_mutex_ (shared) while
-    // metadata is swept.
+    // handles stale table-wide.
     tl::expected<void, ErrorCode> ClearStaleHandles(
         const std::function<bool(const Replica&)>& is_stale);
     bool ProcessClientOffboardingJob(ClientOffboardingJob& job);
@@ -1276,6 +1216,8 @@ class MasterService {
     void RunTaskCleanupTick();
     void RunWeightReconciliationTick();
     void RunJobDispatchTick();
+    void StartWorkers();
+    void StopAndJoin();
 
     // Internal data structures
     struct ObjectIdentity {
@@ -1433,6 +1375,9 @@ class MasterService {
     bool QueueManagedWeightMemberOffload(const WeightRevisionMetadata& metadata,
                                          const std::string& member_key);
 
+    void PublishLocalDiskReplica(
+        ObjectMetadata& metadata, Replica& incoming,
+        const std::optional<LocalSsdManager::Mount>& disk);
     void ReleaseLocalDiskUsage(std::span<const Replica> replicas);
     // How an erase is published to KV-event subscribers: as the object's
     // removal, or, when an upsert replaces it under the same lock, as the
@@ -1543,14 +1488,7 @@ class MasterService {
         const std::function<bool(const Replica&)>& is_stale);
 
     // True when client_id currently has a LOCAL_DISK registration.
-    // Momentarily takes the LocalSsdManager registry lock, so callers must not
-    // hold it; call before taking a key's lock. Callers that need the
-    // answer to stay true across a later metadata write must hold
-    // master_state_mutex_ (shared) and
-    // local_ssd_mount_lock_.LockShared(client_id) across both --
-    // UnmountLocalDiskSegment deregisters the client under
-    // local_ssd_mount_lock_.LockExclusive(client_id), so the check and the
-    // write cannot straddle a deregistration.
+    // A snapshot only. Publication requires a permit through the key update.
     bool HasMountedLocalDiskSegment(const UUID& client_id);
 
     // Internal write-admission error carrying optional DFS bucket exhaustion
@@ -1601,6 +1539,12 @@ class MasterService {
         std::optional<std::chrono::system_clock::time_point>
             committed_soft_pin_timeout = std::nullopt)
         -> tl::expected<std::vector<Replica::Descriptor>, AllocationError>;
+
+    tl::expected<void, ErrorCode> PutEndImpl(const UUID& client_id,
+                                             const ObjectMeta& object_meta,
+                                             const TenantId& tenant_id,
+                                             ReplicaType replica_type,
+                                             const ColdWriteRequest* cold);
 
     // What PutStart and UpsertStart settle before they take the key.
     struct WriteStartPlan {
@@ -1743,21 +1687,21 @@ class MasterService {
     void DetachOrCancelOffload(ObjectMetadata& metadata,
                                route::ObjectState& state,
                                const ObjectIdentity& object_id);
-    // Under master_state_mutex_: the tracked offloads in `ended` ended
+    // The tracked offloads in the batch ended
     // without a report (their client went, or they expired); each takes its
     // client off its task, and the task goes with its last one.
     void EndOffloads(
         const std::vector<LocalSsdTaskDispatcher::EndedOffload>& ended);
-    // Async, under master_state_mutex_: ends the tracked offloads no report
+    // Async: ends the tracked offloads no report
     // ended by their deadline (EndOffloads). Returns how many.
     size_t EndExpiredOffloads(std::chrono::system_clock::time_point now);
 
     struct LocalSsdUnregisterResult {
+        LocalSsdManager::Registration registration;
         int64_t reported_capacity = 0;
         std::vector<LocalSsdTaskDispatcher::EndedOffload> ended_offloads;
     };
-    // Caller holds master_state_mutex_ (shared or unique). Atomically
-    // registers/unregisters a client across LocalSsdManager and
+    // Atomically registers/unregisters a client across LocalSsdManager and
     // LocalSsdTaskDispatcher under local_ssd_mount_lock_.LockExclusive.
     void RegisterLocalSsdClient(const UUID& client_id, bool enable_offloading,
                                 const std::string& write_endpoint);
@@ -2149,7 +2093,7 @@ class MasterService {
                 accesses_.push_back({tenant_id, key});
             }
         }
-        // The caller holds master_state_mutex_ (shared) and no key.
+        // The caller holds no key.
         void Run(MasterService& service) const;
 
        private:
@@ -2340,24 +2284,9 @@ class MasterService {
         const ReplicaAllocationRequest& request) const;
 #endif
 
-    mutable std::shared_mutex master_state_mutex_;
-
-    // Restore lifecycle state (RFC #4700, slice 1). Declared next to
-    // master_state_mutex_ because the follow-up slices replace that lock's
-    // restore-window protection with this state machine. kConstructed keeps
-    // business workers admitted so direct construction in tests keeps the
-    // constructor-starts-workers behavior; tightening that to "paused until
-    // activation" is part of the later slices once callers carry explicit
-    // activation. The embedded master no longer relies on this: it commits
-    // Constructed -> Ready -> Serving before it serves RPCs.
     std::atomic<RestoreLifecycleState> lifecycle_state_{
         RestoreLifecycleState::kConstructed};
-
-    // True in every lifecycle state except the restore windows
-    // (kRecovering / kFailed). Background workers that mutate business
-    // metadata consult this at the top of each loop iteration so a
-    // promotion restore never races them, independent of
-    // master_state_mutex_.
+    KvEventConfig kv_event_config_;
     bool AdmitsBusinessWorkers() const;
 
     // Discarded replicas management
@@ -2610,7 +2539,6 @@ class MasterService {
         const std::string& tenant_id, const std::string& key,
         const std::string& payload, DurableFinalizeCallback callback);
 
-    // Guarded by master_state_mutex_.
     OrphanedSegments orphaned_segments_;
     // Keeps the allocators behind restored NoF replicas alive. No remount
     // adopts them, so they last until the next restore.
@@ -2621,11 +2549,12 @@ class MasterService {
             TenantId tenant_id;
             route::ObjectRef object;
             ReplicaID replica_id = 0;
+            const AllocatedBuffer* original_buffer = nullptr;
         };
 
         Segment segment;
         std::shared_ptr<BufferAllocatorBase> old_allocator;
-        bool expects_orphan = false;
+        bool serve_during_rebind = true;
         std::vector<ReplicaTarget> targets;
         std::vector<AllocatedBuffer::Descriptor> descriptors;
         // Declared before `buffers` so unwinding destroys buffers (returning
@@ -2635,26 +2564,24 @@ class MasterService {
     };
     enum class RemountPrepareStatus {
         kAlreadyRemounted,
-        kCommittedFastPath,
-        kNeedsImport,
+        kPrepared,
     };
     static ErrorCode ImportRemountAllocator(RemountSegmentPlan& plan,
                                             BufferAllocatorType allocator_type);
-    // Phase 1 of ReMountSegment under shared master_state_mutex_: validates
-    // segments, finishes immediately for already-remounted or non-orphan
-    // clients, or populates `plans` with surviving standby descriptors for
-    // lock-free allocator import.
+    // Validate the layout and collect surviving standby descriptors.
+    // Import their ranges after releasing the pool and key guards.
     tl::expected<RemountPrepareStatus, ErrorCode> PrepareRemountPlans(
         const std::vector<Segment>& segments, const UUID& client_id,
         ClientSessionRegistry::Registration& remount,
+        const OrphanedSegments::Claim& claim,
         std::vector<RemountSegmentPlan>& plans);
-    // Phase 3 of ReMountSegment under exclusive master_state_mutex_: returns
-    // true once committed, or false if concurrent state changes require a
-    // retry from Phase 1.
+    // Revalidate the layout, admit the journal group, then rebind each key.
     tl::expected<bool, ErrorCode> CommitRemountPlans(
         const std::vector<Segment>& segments,
         ClientSessionRegistry::Registration& remount,
-        std::vector<RemountSegmentPlan>& plans);
+        std::vector<RemountSegmentPlan>& plans,
+        std::optional<HaJournal::Reservation>& reservation,
+        std::vector<OpLogEntry>& entries);
 
     bool TryGetReadableReplicaDescriptor(const Replica& replica,
                                          Replica::Descriptor& descriptor) const;
@@ -2692,10 +2619,7 @@ class MasterService {
     // Join before destroying the registry or the resources offboarding uses.
     ClientOffboardingWorker client_offboarding_worker_;
 
-    // Declared last so exception unwinding in MasterService's ctor destroys
-    // and joins these background-thread managers before any host member
-    // (namespaces_, memory_eviction_, master_state_mutex_, lifecycle_state_,
-    // kv_event_publisher_, etc.) is torn down.
+    // Both managers must stop before the state referenced by their host dies.
     DfsManager dfs_manager_;
     KvcsManager kvcs_manager_;
 };

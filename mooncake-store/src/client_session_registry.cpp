@@ -100,6 +100,7 @@ void ClientSessionRegistry::Stop() {
     // Let the final expiry pass publish before closing the queue.
     expiry_scheduler_.Stop();
     expiry_timer_.reset();
+    CancelExpiryDrains();
     {
         std::lock_guard lock(retirement_mutex_);
         retirement_closed_ = true;
@@ -509,8 +510,17 @@ void ClientSessionRegistry::Reset() {
     }
 }
 
+void ClientSessionRegistry::CancelExpiryDrains() {
+    for (const auto& [id, slot] : SnapshotSlots()) {
+        slot->CancelExpiryDrain();
+    }
+}
+
 void ClientSessionRegistry::ExpireSessions(Clock::time_point now) {
     if (admits_expiry_ && !admits_expiry_()) {
+        // A prior pass can have closed a busy slot to new readers. Unblock
+        // pending RPCs even if their pool drains before the timer is joined.
+        CancelExpiryDrains();
         return;
     }
     // Restore/reset freeze expiry, but not heartbeats. Do not wait here:

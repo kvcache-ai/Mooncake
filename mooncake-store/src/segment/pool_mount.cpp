@@ -79,6 +79,19 @@ ErrorCode LogAndFilterRemountError(const std::string& segment_name,
 
 ErrorCode SegmentPool::WriteAccess::ValidateNewMemorySegment(
     const Segment& segment) const {
+    for (const auto& id : segment_pool_.prepared_remount_regions_) {
+        const auto* mounted = catalog_.Find(id);
+        if (!mounted) {
+            continue;
+        }
+        const auto& reserved = mounted->segment;
+        if (reserved.te_endpoint == segment.te_endpoint &&
+            (segment.base <= reserved.base
+                 ? reserved.base - segment.base < segment.size
+                 : segment.base - reserved.base < reserved.size)) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+    }
     if (segment_pool_.retained_unmounted_names_.contains(segment.name)) {
         return ErrorCode::INVALID_PARAMS;
     }
@@ -275,9 +288,10 @@ ErrorCode SegmentPool::WriteAccess::ValidateRemountSegment(
     return ErrorCode::OK;
 }
 
-ErrorCode SegmentPool::WriteAccess::ApplyRemountSegments(
+ErrorCode SegmentPool::WriteAccess::StageRemount(
     const std::vector<RemountSegmentSpec>& specs,
-    const ClientSessionSharedPtr& owner_session) {
+    const ClientSessionSharedPtr& owner_session,
+    std::vector<UUID>& mounted_new) {
     if (!owner_session) {
         return ErrorCode::INVALID_PARAMS;
     }
@@ -293,24 +307,12 @@ ErrorCode SegmentPool::WriteAccess::ApplyRemountSegments(
         }
     }
 
-    std::vector<UUID> mounted_new;
-    auto rollback_new = [&] {
-        for (const UUID& segment_id : mounted_new) {
-            auto txn =
-                PrepareUnmount(segment_id, client_id, RegionMedia::MEMORY);
-            if (!txn || txn->Commit(*this) != ErrorCode::OK) {
-                LOG(ERROR) << "segment_id=" << segment_id
-                           << ", error=remount_rollback_unmount_failed";
-            }
-        }
-    };
-
+    mounted_new.reserve(specs.size());
     for (const auto& spec : specs) {
         const Segment& segment = *spec.segment;
         ErrorCode err = ErrorCode::OK;
         if (spec.prebuilt_allocator != nullptr) {
             if (catalog_.Find(segment.id) != nullptr) {
-                rollback_new();
                 return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
             }
             MountedRegion mounted{segment,
@@ -329,31 +331,88 @@ ErrorCode SegmentPool::WriteAccess::ApplyRemountSegments(
             mounted_new.push_back(segment.id);
         } else if (err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
             if (spec.prebuilt_allocator != nullptr) {
-                rollback_new();
                 return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
             }
         } else {
             LOG(ERROR) << "segment_name=" << segment.name
                        << ", error=fail_to_remount_segment (" << err << ")";
-            rollback_new();
             return err;
         }
         if (!GetAllocator(segment.id)) {
-            rollback_new();
             return ErrorCode::INTERNAL_ERROR;
         }
     }
 
-    BindClientSession(owner_session);
     for (const auto& spec : specs) {
-        if (spec.buffers == nullptr) {
-            continue;
-        }
+        if (!spec.buffers || spec.buffers->empty()) continue;
+        const auto* mounted = catalog_.Find(spec.segment->id);
+        segment_pool_.GetResource(*mounted)->SetServing(
+            spec.serve_during_rebind);
         for (auto& buffer : *spec.buffers) {
             BindBufferToSegment(spec.segment->id, *buffer);
         }
     }
     return ErrorCode::OK;
+}
+
+SegmentPool::WriteAccess::RemountTxn SegmentPool::WriteAccess::BeginRemount(
+    ClientSessionSharedPtr session) && {
+    return RemountTxn(TransactionKey{}, std::move(*this), std::move(session));
+}
+
+SegmentPool::WriteAccess::RemountTxn::~RemountTxn() {
+    if (phase_ == Phase::kRebinding) {
+        FinishRebind();
+        return;
+    }
+    if (phase_ != Phase::kOpen) return;
+    for (const auto& id : mounted_) {
+        auto undo = access_->PrepareUnmount(id, session_->ClientId(),
+                                            RegionMedia::MEMORY);
+        if (!undo || undo->Commit(*access_) != ErrorCode::OK) {
+            LOG(ERROR) << "Unable to roll back prepared remount of " << id;
+        }
+    }
+}
+
+ErrorCode SegmentPool::WriteAccess::RemountTxn::Prepare(
+    const std::vector<RemountSegmentSpec>& specs) {
+    if (phase_ != Phase::kOpen) return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    return access_->StageRemount(specs, session_, mounted_);
+}
+
+void SegmentPool::WriteAccess::RemountTxn::Commit(bool rebind) {
+    if (phase_ != Phase::kOpen) return;
+    for (const auto& id : mounted_) {
+        const auto* region = access_->catalog_.Find(id);
+        pool_.restored_memory_charges_.erase(region->segment.name);
+        if (rebind) {
+            auto& resource = *pool_.GetResource(*region);
+            (void)access_->TransitionRegion(*region, resource,
+                                            SegmentStatus::DRAINING);
+            pool_.prepared_remount_regions_.insert(id);
+        }
+    }
+    if (!rebind) access_->BindClientSession(session_);
+    phase_ = rebind ? Phase::kRebinding : Phase::kDone;
+    access_.reset();
+}
+
+void SegmentPool::WriteAccess::RemountTxn::FinishRebind() {
+    if (phase_ != Phase::kRebinding) return;
+    auto access = pool_.AcquireWriteAccess();
+    access.BindClientSession(session_);
+    for (const auto& id : mounted_) {
+        const auto* mounted = access.catalog_.Find(id);
+        auto& resource = *pool_.GetResource(*mounted);
+        resource.SetServing(true);
+        const auto status = access.IsDrainSourceFenced(mounted->segment.name)
+                                ? SegmentStatus::DRAINING
+                                : SegmentStatus::OK;
+        (void)access.TransitionRegion(*mounted, resource, status);
+        pool_.prepared_remount_regions_.erase(id);
+    }
+    phase_ = Phase::kDone;
 }
 
 ErrorCode SegmentPool::WriteAccess::MountNoFSegment(const NoFSegment& segment,

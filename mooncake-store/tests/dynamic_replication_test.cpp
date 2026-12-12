@@ -323,6 +323,7 @@ TEST_F(DynamicReplicationTest, EnforceGetPathQueuesCopyAfterHeatThreshold) {
     config.dynamic_replication_admission_qps_threshold = 0.2;
     config.dynamic_replication_max_memory_replicas = 2;
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
 
     auto source = PrepareSegment(service, "segment_0", 0x410000000);
     auto target = PrepareSegment(service, "segment_1", 0x420000000);
@@ -353,6 +354,7 @@ TEST_F(DynamicReplicationTest,
     config.dynamic_replication_admission_qps_threshold = 0.2;
     config.dynamic_replication_max_memory_replicas = 2;
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
 
     auto source = PrepareSegment(service, "segment_0", 0xea0000000);
     auto target = PrepareSegment(service, "segment_1", 0xeb0000000);
@@ -385,6 +387,7 @@ TEST_F(DynamicReplicationTest, ObserveModeDoesNotQueueCopy) {
     config.dynamic_replication_admission_qps_threshold = 0.1;
     config.dynamic_replication_max_memory_replicas = 2;
     MasterService service(config);
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
 
     auto source = PrepareSegment(service, "segment_0", 0x500000000);
     (void)PrepareSegment(service, "segment_1", 0x600000000);

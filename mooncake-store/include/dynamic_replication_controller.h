@@ -78,6 +78,8 @@ class DynamicReplicationController {
     // Starts the admission thread. Stop() joins it and is idempotent; the
     // owner calls it before anything `submit` reaches is torn down.
     void Start(SubmitFn submit);
+    // Wake admission without waiting for an in-flight submission.
+    void RequestStop();
     void Stop();
 
     bool Enabled() const { return mode_ != Mode::kOff; }

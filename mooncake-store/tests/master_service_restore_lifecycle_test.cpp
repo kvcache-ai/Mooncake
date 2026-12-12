@@ -1,14 +1,11 @@
 // Restore lifecycle state machine tests (RFC #4700, slice 1).
 //
 // The machine under test:
-//   Constructed -> Recovering -> Ready -> Serving
+//   Constructed -> Recovering -> Ready -> Starting -> Started -> Serving
 //   (non-HA: Constructed -> Ready via MarkReadyForServing)
 //   Recovering -> Failed on a failed restore.
 //
-// Slice 1 changes no locking behavior: master_state_mutex_ stays exactly
-// where it was. What it adds is (a) explicit transitions with a single
-// restore admission point and (b) worker admission that pauses business
-// background threads during the restore window, independent of that lock.
+// A candidate stays private until restore and worker startup succeed.
 
 #include "master_service.h"
 #include "master_service/master_service_test_peer.h"
@@ -72,7 +69,7 @@ TEST_F(MasterServiceTest, RestoreLifecycleFreshServiceStartsConstructed) {
     MasterServiceTestPeer peer(service);
     EXPECT_EQ(RestoreLifecycleState::kConstructed,
               MasterServiceTestPeer::GetRestoreLifecycleState(service));
-    EXPECT_TRUE(peer.AdmitsBusinessWorkersForTesting());
+    EXPECT_FALSE(peer.AdmitsBusinessWorkersForTesting());
 }
 
 TEST_F(MasterServiceTest, RestoreLifecycleSuccessfulRestoreReachesReady) {
@@ -85,11 +82,10 @@ TEST_F(MasterServiceTest, RestoreLifecycleSuccessfulRestoreReachesReady) {
         {entry}, /*initial_oplog_sequence_id=*/0, {seg});
     ASSERT_TRUE(result.has_value());
 
-    // Ready means the restore window is over: workers are admitted again,
-    // and serving has not been activated yet.
+    // A restored candidate still needs an explicit Start.
     EXPECT_EQ(RestoreLifecycleState::kReady,
               MasterServiceTestPeer::GetRestoreLifecycleState(service));
-    EXPECT_TRUE(
+    EXPECT_FALSE(
         MasterServiceTestPeer(service).AdmitsBusinessWorkersForTesting());
     EXPECT_TRUE(
         service.ExistKey("restored_key", TenantId::Default()).value_or(false));
@@ -105,7 +101,10 @@ TEST_F(MasterServiceTest, RestoreLifecycleRestoreAfterServingIsRefused) {
                     .RestoreFromStandbySnapshot(
                         {entry}, /*initial_oplog_sequence_id=*/0, {seg})
                     .has_value());
-    service.MarkReadyForServing();
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
+    auto before_ingress = service.RestoreFromStandbySnapshot({entry}, 0, {seg});
+    ASSERT_FALSE(before_ingress.has_value());
+    EXPECT_EQ(before_ingress.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     service.ActivateServing();
     ASSERT_EQ(RestoreLifecycleState::kServing,
               MasterServiceTestPeer::GetRestoreLifecycleState(service));
@@ -165,7 +164,7 @@ TEST_F(MasterServiceTest, RestoreLifecycleFailedRestoreReachesFailed) {
         MasterServiceTestPeer(service).AdmitsBusinessWorkersForTesting());
 }
 
-TEST_F(MasterServiceTest, RestoreLifecycleActivateServingRequiresReady) {
+TEST_F(MasterServiceTest, RestoreLifecycleActivateServingRequiresStart) {
     MasterService service(MakeStrictTenantConfig({"default"}));
 
     // Activating a Constructed (never-restored) service must not open the
@@ -174,13 +173,44 @@ TEST_F(MasterServiceTest, RestoreLifecycleActivateServingRequiresReady) {
     EXPECT_EQ(RestoreLifecycleState::kConstructed,
               MasterServiceTestPeer::GetRestoreLifecycleState(service));
 
-    // The non-HA path: Constructed -> Ready -> Serving, explicitly.
+    // A ready candidate still has no workers.
     service.MarkReadyForServing();
     EXPECT_EQ(RestoreLifecycleState::kReady,
               MasterServiceTestPeer::GetRestoreLifecycleState(service));
     service.ActivateServing();
+    EXPECT_EQ(RestoreLifecycleState::kReady,
+              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
+    service.ActivateServing();
     EXPECT_EQ(RestoreLifecycleState::kServing,
               MasterServiceTestPeer::GetRestoreLifecycleState(service));
+}
+
+TEST_F(MasterServiceTest,
+       ShutdownRejectsNewDeadlinesWithoutWithdrawingSegments) {
+    MasterService service;
+    service.MarkReadyForServing();
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
+    service.ActivateServing();
+    const auto mounted = PrepareSimpleSegment(service);
+
+    service.RequestStop();
+    auto rejected = service.GracefulUnmountSegment(mounted.segment_id,
+                                                   mounted.client_id, 0);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    auto state = service.QuerySegmentStatusById(mounted.segment_id);
+    ASSERT_TRUE(state);
+    EXPECT_EQ(*state, SegmentStatus::OK);
+    CreateDrainJobRequest request;
+    request.segments = {"test_segment"};
+    auto drain = service.CreateTimedDrainJob(request, 1000);
+    ASSERT_FALSE(drain);
+    EXPECT_EQ(drain.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(service.QuerySegmentStatusById(mounted.segment_id).value(),
+              SegmentStatus::OK);
+    service.StopBatchOpLogWriter();
+    service.JoinWorkers();
 }
 
 TEST_F(MasterServiceTest, RestoreLifecycleMarkReadyRequiresConstructed) {
@@ -200,7 +230,7 @@ TEST_F(MasterServiceTest, RestoreLifecycleMarkReadyRequiresConstructed) {
               MasterServiceTestPeer::GetRestoreLifecycleState(service));
 }
 
-TEST_F(MasterServiceTest, RestoreLifecycleWorkersPausedOnlyInRestoreWindows) {
+TEST_F(MasterServiceTest, RestoreLifecycleWorkersRequireStart) {
     auto config = MakeStrictTenantConfig({"default"});
     config.client_active_ttl_sec = 1;
     MasterService service(config);
@@ -214,11 +244,14 @@ TEST_F(MasterServiceTest, RestoreLifecycleWorkersPausedOnlyInRestoreWindows) {
         bool admitted;
     };
     const std::vector<Case> cases = {
-        {RestoreLifecycleState::kConstructed, true},
+        {RestoreLifecycleState::kConstructed, false},
         {RestoreLifecycleState::kRecovering, false},
-        {RestoreLifecycleState::kReady, true},
+        {RestoreLifecycleState::kReady, false},
+        {RestoreLifecycleState::kStarting, true},
+        {RestoreLifecycleState::kStarted, true},
         {RestoreLifecycleState::kServing, true},
         {RestoreLifecycleState::kFailed, false},
+        {RestoreLifecycleState::kStopping, false},
     };
 
     for (const auto& test_case : cases) {
@@ -255,13 +288,10 @@ TEST_F(MasterServiceTest, RestoreLifecycleOverlappingRestoreIsRefused) {
     const auto seg = MakeStandbySegment("seg", "ep1", 4096);
     auto entry = MakeStandbyEntry("restored_key", 128, 0x1000, "ep1");
 
-    // Hold the restore core's exclusive lock, so the first restore cannot
-    // finish once it has published Recovering. Admission is a compare_exchange
-    // that runs before the core takes this lock, so the wrapper still reaches
-    // Recovering deterministically -- the test does not depend on how long a
-    // restore takes or on the scheduler running the second caller in time.
-    auto& state_mutex = MasterServiceTestPeer::MasterStateMutex(service);
-    std::unique_lock<std::shared_mutex> core_hold(state_mutex);
+    // Hold the registry's restore barrier to park the first caller after
+    // admission. The second caller must be rejected before it takes this guard.
+    auto& sessions = MasterServiceTestPeer::ClientSessions(service);
+    auto core_hold = std::optional(sessions.BeginRestore());
 
     tl::expected<void, ErrorCode> first_result;
     std::thread first([&] {
@@ -300,7 +330,7 @@ TEST_F(MasterServiceTest, RestoreLifecycleOverlappingRestoreIsRefused) {
     // Release the core and join before any fatal assertion: a fatal check
     // would otherwise return from the test with a joinable std::thread and
     // call std::terminate instead of reporting an ordinary failure.
-    core_hold.unlock();
+    core_hold.reset();
     first.join();
     second.join();
 
@@ -313,7 +343,7 @@ TEST_F(MasterServiceTest, RestoreLifecycleOverlappingRestoreIsRefused) {
     ASSERT_TRUE(first_result.has_value());
     EXPECT_EQ(RestoreLifecycleState::kReady,
               MasterServiceTestPeer::GetRestoreLifecycleState(service));
-    EXPECT_TRUE(
+    EXPECT_FALSE(
         MasterServiceTestPeer(service).AdmitsBusinessWorkersForTesting());
 }
 

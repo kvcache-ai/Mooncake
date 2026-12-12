@@ -44,6 +44,7 @@ class AllocationCandidate {
     void BindBuffer(AllocatedBuffer& buffer) const {
         buffer.bindSegmentLifetime(lifetime_);
     }
+    void SetServing(bool serving) noexcept { lifetime_.SetServing(serving); }
     void InvalidateLifetime() noexcept { lifetime_.Invalidate(); }
     void ReplaceClientSession(ClientSessionSharedPtr session) {
         const bool was_valid = lifetime_.isValid();

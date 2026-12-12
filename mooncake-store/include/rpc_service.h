@@ -30,17 +30,12 @@ class WrappedMasterService {
     ErrorCode StartBatchOpLogPruningWorker(uint64_t chunk_batch_count,
                                            uint64_t max_batches_per_second);
     void RequestStopBatchOpLogPruningWorker();
-    void StopBatchOpLogPruningWorker();
     void StopBatchOpLogWriter();
-    void StopHttpMetadataCleanup();
-    // Restore lifecycle hooks (RFC #4700, slice 1). Serving means "committed
-    // to normal operation, restore refused from here on", not "already
-    // reachable": the non-HA path and EmbeddedMaster both run
-    // MarkReadyForServing + ActivateServing before registering the RPC
-    // service, while the HA supervisor's ActivateServingState takes the
-    // Ready -> Serving edge after readiness is published, on a per-term
-    // instance that is destroyed rather than reused if publication fails.
-    void MarkReadyForServing();
+    // Standalone services start directly after construction. HA services
+    // restore first. ActivateServing requires a successful Start in both cases.
+    ErrorCode Start();
+    void RequestStop();
+    void JoinWorkers();
     void ActivateServing();
     MasterService::RestoreLifecycleState GetRestoreLifecycleState() const;
     // Constructor with optional metadata-cleanup-on-timeout configuration.

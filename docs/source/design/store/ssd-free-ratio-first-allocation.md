@@ -98,7 +98,7 @@ If the ranked pass still leaves replicas unallocated (e.g., top candidates lack 
 
 `LocalSsdManager` tracks per-client `total_capacity_bytes` (from `ReportSsdCapacity`) and `used_bytes` (occupied by `LOCAL_DISK` replicas) alongside master metadata changes:
 
-- **Increment**: `NotifyOffloadSuccess` adds the object size via `LocalSsdManager::AdjustUsedBytes` when a `LOCAL_DISK` replica is newly added (not on in-place replacement). Missing keys or restart `ScanMeta` re-registrations without an `offloading_task` go through `AddReplicaForRetainedClient`, which checks `AdmitWrite` and mounted local-disk state before publishing the replica and updating `used_bytes`.
+- **Increment**: A new offload or scan registration charges the mounted SSD through `LocalSsdManager::Mount::AdjustUsedBytes` under the shared mount lock. Duplicate reports for a live replica do not charge it again. A cold write reserves capacity when it selects its destination.
 - **Decrement & cleanup**: `ReleaseLocalDiskUsage` decrements `used_bytes` whenever a `LOCAL_DISK` replica is removed (object deletion, partial erase, or local-disk eviction). `UnmountLocalDiskSegment` and client offboarding call `LocalSsdManager::UnregisterClient` to remove the client record.
 
 `used_bytes` is treated as an eventually consistent placement signal and clamped before computing the free ratio.

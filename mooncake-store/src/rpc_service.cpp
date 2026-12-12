@@ -192,21 +192,15 @@ void WrappedMasterService::RequestStopBatchOpLogPruningWorker() {
     master_service_.RequestStopBatchOpLogPruningWorker();
 }
 
-void WrappedMasterService::StopBatchOpLogPruningWorker() {
-    master_service_.StopBatchOpLogPruningWorker();
-}
-
 void WrappedMasterService::StopBatchOpLogWriter() {
     master_service_.StopBatchOpLogWriter();
 }
 
-void WrappedMasterService::StopHttpMetadataCleanup() {
-    master_service_.StopHttpMetadataCleanup();
-}
+ErrorCode WrappedMasterService::Start() { return master_service_.Start(); }
 
-void WrappedMasterService::MarkReadyForServing() {
-    master_service_.MarkReadyForServing();
-}
+void WrappedMasterService::RequestStop() { master_service_.RequestStop(); }
+
+void WrappedMasterService::JoinWorkers() { master_service_.JoinWorkers(); }
 
 void WrappedMasterService::ActivateServing() {
     master_service_.ActivateServing();

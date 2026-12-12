@@ -107,7 +107,7 @@ void DfsManager::Start() {
         return;
     }
     std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (running_) {
+    if (maintenance_thread_.joinable()) {
         return;
     }
     running_ = true;
@@ -115,15 +115,16 @@ void DfsManager::Start() {
     VLOG(1) << "action=start_dfs_maintenance_thread";
 }
 
-void DfsManager::Stop() {
+void DfsManager::RequestStop() {
     {
         std::lock_guard<std::mutex> lock(thread_mutex_);
-        if (!running_ && !maintenance_thread_.joinable()) {
-            return;
-        }
         running_ = false;
     }
     thread_cv_.notify_all();
+}
+
+void DfsManager::Stop() {
+    RequestStop();
     if (maintenance_thread_.joinable()) {
         maintenance_thread_.join();
         VLOG(1) << "action=stop_dfs_maintenance_thread";
@@ -310,17 +311,14 @@ void DfsManager::RunShardEviction() {
         }
 
         auto now = std::chrono::system_clock::now();
-        // Allocator lock is already released before acquiring host read lock.
-        const bool admitted = host_.with_state_read_lock([&] {
-            metadata::Namespace* ns = host_.namespaces->Lookup(tenant_id);
-            if (!ns) {
-                for (const size_t i : candidate_indexes) {
-                    accepted[i] = true;
-                }
-                return;
-            }
-
+        const bool admitted = host_.admits_workers();
+        if (admitted) {
+            auto* ns = host_.namespaces->Lookup(tenant_id);
             for (const size_t i : candidate_indexes) {
+                if (!ns) {
+                    accepted[i] = true;
+                    continue;
+                }
                 const auto& candidate = candidates[i];
                 auto guard = ns->objects.Write(candidate.key);
                 if (!guard) {
@@ -374,7 +372,7 @@ void DfsManager::RunShardEviction() {
                     host_.tear_down(*ns, *guard);
                 }
             }
-        });
+        }
 
         shard_allocator_->ResolvePreparedEviction(std::move(pending), accepted);
         if (!admitted) {
@@ -437,9 +435,9 @@ bool DfsManager::RunBucketEvictionInternal(bool force_one) {
         bool logical_committed = false;
         std::chrono::system_clock::time_point keep_until{};
 
-        // Validate every member and commit logically under the host's state
-        // read lock; physical unlink I/O runs strictly outside the lock below.
-        const bool admitted = host_.with_state_read_lock([&] {
+        // Finish an admitted bucket before shutdown. Physical deletion
+        // follows metadata removal and release of all key guards.
+        if (host_.admits_workers()) {
             metadata::Namespace* ns = host_.namespaces->Lookup(tenant_id);
             auto now = std::chrono::system_clock::now();
             if (ns != nullptr) {
@@ -513,9 +511,7 @@ bool DfsManager::RunBucketEvictionInternal(bool force_one) {
                     }
                 }
             }
-        });
-
-        if (!admitted) {
+        } else {
             bucket_allocator_->AbortEviction(std::move(pending));
             return evicted;
         }

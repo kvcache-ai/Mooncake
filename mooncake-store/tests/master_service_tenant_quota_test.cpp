@@ -290,12 +290,6 @@ class MasterServiceTenantQuotaTest : public ::testing::Test {
         EXPECT_TRUE(replicas->replicas.front().is_local_disk_replica());
     }
 
-    std::unique_lock<std::shared_mutex> LockSnapshotForTest(
-        MasterService& service) {
-        return std::unique_lock<std::shared_mutex>(
-            MasterServiceTestPeer::MasterStateMutex(service));
-    }
-
     std::unique_lock<std::mutex> LockTenantQuotaRecomputeForTest(
         MasterService& service) {
         return std::unique_lock<std::mutex>(
@@ -990,7 +984,9 @@ TEST_F(MasterServiceTenantQuotaTest,
     auto save_started = blocking_store_ptr->SaveStarted();
     ReplaceTenantQuotaPolicyStore(service, std::move(blocking_store));
 
-    auto snapshot_lock = LockSnapshotForTest(service);
+    auto& ns = MasterServiceTestPeer(service).GetOrCreateNamespace(
+        TenantId("tenant-a"));
+    std::optional<route::WriteGuard> key_lock(ns.objects.WriteKey("cold"));
     std::optional<tl::expected<bool, ErrorCode>> add_result;
     std::thread add_thread([&] {
         Replica replica(client_id, 128, "disk-endpoint",
@@ -1000,7 +996,7 @@ TEST_F(MasterServiceTenantQuotaTest,
     });
 
     if (!WaitForTenantQuotaPolicyMutexContention(service)) {
-        snapshot_lock.unlock();
+        key_lock.reset();
         add_thread.join();
         FAIL() << "timed out waiting for AddReplica to enter tenant policy "
                   "critical section";
@@ -1019,7 +1015,7 @@ TEST_F(MasterServiceTenantQuotaTest,
     if (premature_save == std::future_status::ready) {
         blocking_store_ptr->AllowSave();
     }
-    snapshot_lock.unlock();
+    key_lock.reset();
     add_thread.join();
     delete_thread.join();
 

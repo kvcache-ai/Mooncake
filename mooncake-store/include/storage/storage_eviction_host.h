@@ -40,14 +40,12 @@ struct StorageEvictionHost {
         decide_dfs;
     std::function<void(metadata::Namespace&, const route::WriteGuard&)>
         tear_down;
-    // Lock-free admission probe consulted before remote capacity I/O.
+    // Stop admitting new batches before joining the managers. Each key is
+    // still validated under its own guard.
     std::function<bool()> admits_workers;
-    // Runs `fn` under the service's shared state lock when business workers are
-    // admitted; returns false and skips `fn` otherwise.
-    std::function<bool(const std::function<void()>&)> with_state_read_lock;
 
     [[nodiscard]] bool Valid() const noexcept {
-        return namespaces != nullptr && admits_workers && with_state_read_lock;
+        return namespaces != nullptr && admits_workers;
     }
 };
 

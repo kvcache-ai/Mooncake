@@ -1363,6 +1363,7 @@ TEST_F(MasterAdminServerTest, CancelDrainJobReportsInFlightStatus) {
     config.enable_metric_reporting = false;
     config.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
     const UUID source_client = generate_uuid();
     Segment source;
     source.id = generate_uuid();

@@ -9,7 +9,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -204,15 +203,6 @@ struct LocalKvcsHarness {
             .policy = &policy,
             .admits_workers =
                 [this] { return admitted.load(std::memory_order_acquire); },
-            .with_state_read_lock =
-                [this](const std::function<void()>& fn) {
-                    std::shared_lock<std::shared_mutex> lock(state_mutex);
-                    if (!admitted.load(std::memory_order_acquire)) {
-                        return false;
-                    }
-                    fn();
-                    return true;
-                },
         };
     }
 
@@ -250,7 +240,6 @@ struct LocalKvcsHarness {
     std::shared_ptr<TestBufferAllocator> mem_allocator;
     KvcsDfsOnlyPolicy policy;
     LocalImmediateReclaimer reclaimer;
-    mutable std::shared_mutex state_mutex;
     std::atomic<bool> admitted{true};
 };
 
@@ -312,13 +301,9 @@ TEST(KvcsManagerTest, RefreshWatermarkEvictionAdmissionGateAndFailureReset) {
 
     harness.PublishKvcsObject("kvcs-obj", 400);
 
-    // Admission closed: must skip provider RPC completely without blocking on
-    // state_mutex even while an exclusive lock is held.
+    // Closing admission also skips the provider RPC.
     harness.admitted.store(false, std::memory_order_release);
-    {
-        std::unique_lock<std::shared_mutex> exclusive_lock(harness.state_mutex);
-        manager.RefreshAndEvictForTesting();
-    }
+    manager.RefreshAndEvictForTesting();
     EXPECT_EQ(driver->StatCalls(), 0U);
     EXPECT_EQ(harness.DfsReplicaCount("kvcs-obj"), 1U);
 
@@ -414,9 +399,16 @@ TEST(KvcsManagerTest, StartAndStopPeriodicRefreshThread) {
                                 /*allow_eviction=*/true, std::chrono::hours(1));
 
     manager.Start();
-    ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)),
-              std::future_status::ready);
+    const auto entered = entered_future.wait_for(std::chrono::seconds(5));
+    // A blocked capacity RPC must not delay the shutdown signal. Release
+    // the fake provider before asserting so a regression cannot hang teardown.
+    auto signal =
+        std::async(std::launch::async, [&] { manager.RequestStop(); });
+    const auto signaled = signal.wait_for(std::chrono::seconds(2));
     unblock_promise.set_value();
+    signal.get();
+    ASSERT_EQ(entered, std::future_status::ready);
+    EXPECT_EQ(signaled, std::future_status::ready);
 
     auto stop_future =
         std::async(std::launch::async, [&manager] { manager.Stop(); });

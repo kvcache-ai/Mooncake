@@ -26,7 +26,8 @@ SegmentPool::WriteAccess::PrepareUnmount(const UUID& segment_id,
     if (mounted->client_id != client_id) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (mounted->status == SegmentStatus::UNMOUNTING) {
+    if (mounted->status == SegmentStatus::UNMOUNTING ||
+        segment_pool_.prepared_remount_regions_.contains(segment_id)) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     RegionResource* resource = segment_pool_.GetResource(*mounted);
@@ -102,7 +103,7 @@ ErrorCode RegionUnmountTxn::Commit(SegmentPool::WriteAccess& access,
     return result;
 }
 
-tl::expected<uint64_t, ErrorCode>
+tl::expected<SegmentPool::WriteAccess::GracefulUnmount, ErrorCode>
 SegmentPool::WriteAccess::BeginGracefulUnmount(const UUID& segment_id,
                                                const UUID& client_id,
                                                RegionMedia expected_media) {
@@ -114,19 +115,30 @@ SegmentPool::WriteAccess::BeginGracefulUnmount(const UUID& segment_id,
     if (mounted->client_id != client_id) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (mounted->status != SegmentStatus::OK &&
-        mounted->status != SegmentStatus::DRAINING &&
-        mounted->status != SegmentStatus::GRACEFULLY_UNMOUNTING) {
+    if (segment_pool_.prepared_remount_regions_.contains(segment_id) ||
+        (mounted->status != SegmentStatus::OK &&
+         mounted->status != SegmentStatus::DRAINING &&
+         mounted->status != SegmentStatus::GRACEFULLY_UNMOUNTING)) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     RegionResource* resource = segment_pool_.GetResource(*mounted);
     if (!resource) {
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
+    const auto previous = mounted->status;
     const auto result = TransitionRegion(*mounted, *resource,
                                          SegmentStatus::GRACEFULLY_UNMOUNTING);
     DCHECK(result == ErrorCode::OK);
-    return mounted->generation;
+    return GracefulUnmount{mounted->generation, previous};
+}
+
+void SegmentPool::WriteAccess::CancelGracefulUnmount(
+    const UUID& segment_id, const GracefulUnmount& start) {
+    const auto* mounted = catalog_.Find(segment_id);
+    DCHECK(mounted && mounted->status == SegmentStatus::GRACEFULLY_UNMOUNTING);
+    DCHECK_EQ(mounted->generation, start.generation);
+    (void)TransitionRegion(*mounted, *segment_pool_.GetResource(*mounted),
+                           start.previous);
 }
 
 ErrorCode SegmentPool::WriteAccess::EraseUnmountedRegion(
@@ -264,6 +276,10 @@ ErrorCode SegmentPool::WriteAccess::SetSegmentStatusByName(
     for (const auto& mounted : catalog_.RegionsByName(segment_name)) {
         if (IsMemoryRegionKind(mounted.kind)) {
             has_memory_region = true;
+            if (segment_pool_.prepared_remount_regions_.contains(
+                    mounted.segment.id)) {
+                return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            }
             if (mounted.status != SegmentStatus::GRACEFULLY_UNMOUNTING) {
                 region_ids.push_back(mounted.segment.id);
             }
@@ -323,6 +339,7 @@ void SegmentPool::WriteAccess::SetDrainSourceStatus(
         const auto* mounted = catalog_.Find(id);
         if (!mounted || mounted->status == SegmentStatus::UNMOUNTING ||
             mounted->status == SegmentStatus::GRACEFULLY_UNMOUNTING ||
+            segment_pool_.prepared_remount_regions_.contains(id) ||
             (status == SegmentStatus::DRAINING &&
              mounted->status == SegmentStatus::DRAINED)) {
             continue;
@@ -350,6 +367,11 @@ ErrorCode SegmentPool::WriteAccess::TransitionRegion(
     return ErrorCode::OK;
 }
 
+void SegmentPool::WriteAccess::ReplaceRestoredMemoryCharges(
+    std::unordered_map<std::string, size_t> charges) {
+    segment_pool_.restored_memory_charges_ = std::move(charges);
+}
+
 void SegmentPool::WriteAccess::Clear() noexcept {
     for (const auto& mounted : catalog_.Regions()) {
         if (auto* driver = segment_pool_.GetDriver(mounted.kind)) {
@@ -361,6 +383,8 @@ void SegmentPool::WriteAccess::Clear() noexcept {
     catalog_.Clear();
     segment_pool_.fenced_drain_sources_.clear();
     segment_pool_.retained_unmounted_names_.clear();
+    segment_pool_.prepared_remount_regions_.clear();
+    segment_pool_.restored_memory_charges_.clear();
     segment_pool_.nof_region_count_.store(0, std::memory_order_release);
 }
 

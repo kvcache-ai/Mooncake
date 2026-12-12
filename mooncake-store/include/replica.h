@@ -451,6 +451,8 @@ struct LocalDiskReplicaData {
     // set before the replica is published and not changed while readers can
     // see it, so it needs no atomic access.
     ClientSessionSharedPtr owner_session;
+    // In-process identity and liveness of the SSD registration.
+    std::shared_ptr<const std::atomic<bool>> registration{};
 };
 
 struct DistributedFSDescriptor {
@@ -728,7 +730,10 @@ class Replica {
         if (const auto* local =
                 std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_)) {
             const auto* record = (*local)->owner_session.get();
-            return record != nullptr && record->IsServing();
+            const auto& registration = (*local)->registration;
+            return record != nullptr && record->IsServing() &&
+                   (!registration ||
+                    registration->load(std::memory_order_acquire));
         }
         return true;
     }
@@ -845,17 +850,18 @@ class Replica {
         return false;  // DiskReplicaData does not have handles
     }
 
-    bool replace_memory_buffer(std::unique_ptr<AllocatedBuffer> buffer) {
-        if (!buffer || !is_memory_replica()) {
-            return false;
-        }
-        auto& memory = std::get<MemoryReplicaData>(data_);
-        if (!memory.buffer) {
-            return false;
-        }
-        // The imported buffer carries the protocol its segment was remounted
-        // with, which is the one readers must use from now on.
-        memory.buffer = std::move(buffer);
+    const AllocatedBuffer* memory_buffer() const noexcept {
+        const auto* memory = std::get_if<MemoryReplicaData>(&data_);
+        return memory ? memory->buffer.get() : nullptr;
+    }
+
+    // The caller keeps the displaced buffer alive until after releasing the
+    // key.
+    [[nodiscard]] bool SwapMemoryBuffer(
+        std::unique_ptr<AllocatedBuffer>& replacement) noexcept {
+        auto* memory = std::get_if<MemoryReplicaData>(&data_);
+        if (!memory || !memory->buffer || !replacement) return false;
+        memory->buffer.swap(replacement);
         return true;
     }
 
@@ -877,7 +883,10 @@ class Replica {
         if (const auto* local =
                 std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_)) {
             const auto& record = (*local)->owner_session;
-            return !record || !record->ShouldRetainResources();
+            const auto& registration = (*local)->registration;
+            return !record || !record->ShouldRetainResources() ||
+                   (registration &&
+                    !registration->load(std::memory_order_acquire));
         }
         return false;
     }
@@ -892,6 +901,34 @@ class Replica {
             return LocalDiskData(data_).client_id;
         }
         return std::nullopt;
+    }
+
+    const std::shared_ptr<const std::atomic<bool>>& localDiskRegistration()
+        const {
+        static const std::shared_ptr<const std::atomic<bool>> none;
+        return is_local_disk_replica() ? LocalDiskData(data_).registration
+                                       : none;
+    }
+
+    void bindLocalDiskRegistration(
+        std::shared_ptr<const std::atomic<bool>> registration) {
+        if (is_local_disk_replica()) {
+            LocalDiskData(data_).registration = std::move(registration);
+        }
+    }
+
+    static bool IsRetainedLocalDisk(const Replica& replica) {
+        return replica.is_local_disk_replica() &&
+               !replica.has_stale_local_disk_client();
+    }
+
+    static bool IsReadableLocalDisk(const Replica& replica) {
+        return replica.is_local_disk_replica() && replica.is_completed() &&
+               replica.is_available();
+    }
+
+    uint64_t localDiskSize() const {
+        return is_local_disk_replica() ? LocalDiskData(data_).object_size : 0;
     }
 
     // Memory replicas get their session only through the segment lifetime.

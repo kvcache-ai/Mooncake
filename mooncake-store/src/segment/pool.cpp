@@ -93,7 +93,17 @@ StorageUsageSnapshot SegmentPool::GetMemoryUsageSnapshot() const {
             AddAllocatorUsage(snapshot, resource->allocator(), counted);
         }
     }
+    for (const auto& [name, bytes] : restored_memory_charges_) {
+        snapshot.used_bytes += bytes;
+        snapshot.segments[name].used_bytes += bytes;
+    }
     return snapshot;
+}
+
+std::unordered_map<std::string, size_t> SegmentPool::GetRestoredMemoryCharges()
+    const {
+    std::shared_lock lock(pool_mutex_);
+    return restored_memory_charges_;
 }
 
 StorageUsageSnapshot SegmentPool::GetNoFUsageSnapshot() const {

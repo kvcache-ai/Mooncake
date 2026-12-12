@@ -29,6 +29,7 @@ struct RegionResource final {
         return candidate->allocator_handle();
     }
 
+    void SetServing(bool serving) noexcept { candidate->SetServing(serving); }
     void InvalidateLifetime() noexcept;
     void ReplaceClientSession(ClientSessionSharedPtr session);
 
