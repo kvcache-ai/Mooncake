@@ -28,6 +28,7 @@
 
 #include "common.h"
 #include "cuda_memcpy_batch_compat.h"
+#include "transport/cuda_copy_completion.h"
 #include "common/serialization.h"
 #include "config.h"
 #include "transfer_engine.h"
@@ -544,6 +545,9 @@ Status IntraNodeNvlinkTransport::submitTransfer(
         }
         task.total_bytes = request.length;
         Slice *slice = getSliceCache().allocate();
+#ifdef USE_CUDA
+        cuda_completion::init(slice);
+#endif
         slice->source_addr = (char *)request.source;
         slice->local.dest_addr = (char *)dest_addr;
         slice->length = request.length;
@@ -569,6 +573,9 @@ Status IntraNodeNvlinkTransport::submitTransfer(
 
     // Phase 2: Submit all memcpy operations
     submitBatchMemcpy(slices, srcs, dsts, sizes, stream);
+#ifdef USE_CUDA
+    cuda_completion::record(slices, stream, stream_entry.device_id);
+#endif
 
     return Status::OK();
 }
@@ -585,6 +592,12 @@ Status IntraNodeNvlinkTransport::getTransferStatus(BatchID batch_id,
             std::to_string(batch_id));
     }
     auto &task = batch_desc.task_list[task_id];
+#ifdef USE_CUDA
+    for (auto *slice : task.slice_list) {
+        if (slice && slice->status == Slice::POSTED)
+            cuda_completion::poll(slice);
+    }
+#else
     // Poll POSTED slices for async completion via cudaStreamQuery.
     std::unordered_map<cudaStream_t, cudaError_t> stream_status_cache;
     for (auto *slice : task.slice_list) {
@@ -605,6 +618,7 @@ Status IntraNodeNvlinkTransport::getTransferStatus(BatchID batch_id,
             }
         }
     }
+#endif
     uint64_t success_slice_count =
         __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
     uint64_t failed_slice_count =
@@ -676,6 +690,9 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
         }
         task.total_bytes = request.length;
         Slice *slice = getSliceCache().allocate();
+#ifdef USE_CUDA
+        cuda_completion::init(slice);
+#endif
         slice->source_addr = (char *)request.source;
         slice->local.dest_addr = (char *)dest_addr;
         slice->length = request.length;
@@ -701,6 +718,9 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
 
     // Phase 2: Submit all memcpy operations
     submitBatchMemcpy(slices, srcs, dsts, sizes, stream);
+#ifdef USE_CUDA
+    cuda_completion::record(slices, stream, stream_entry.device_id);
+#endif
 
     return Status::OK();
 }

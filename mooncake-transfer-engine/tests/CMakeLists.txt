@@ -468,9 +468,11 @@ if(USE_MNNVL)
         cudaEventCreateWithFlags
         cudaEventRecord
         cudaEventSynchronize
+        cudaEventQuery
         cudaEventDestroy
         cudaStreamCreateWithFlags
         cudaStreamDestroy
+        cudaStreamSynchronize
         cudaStreamQuery)
         target_link_options(nvlink_submit_atomicity_test PRIVATE
                             "-Wl,--wrap=${cuda_symbol}")
@@ -479,6 +481,15 @@ if(USE_MNNVL)
                COMMAND nvlink_submit_atomicity_test)
     endif()
   endif()
+endif()
+
+if(USE_CUDA
+   AND USE_MNNVL
+   AND USE_INTRA_NVLINK)
+  add_executable(nvlink_completion_test ${WORKSPACE}/nvlink_completion_test.cpp)
+  target_link_libraries(nvlink_completion_test PUBLIC transfer_engine gtest
+                                                      gtest_main)
+  add_test(NAME nvlink_completion_test COMMAND nvlink_completion_test)
 endif()
 
 # IntraNode NVLink has its own build switch; do not tie this GPU-free regression
