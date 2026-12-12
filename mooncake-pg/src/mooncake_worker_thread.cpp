@@ -1,5 +1,6 @@
 #include <cuda_alike.h>
 #include <algorithm>
+#include <optional>
 #include <thread>
 #include <mooncake_worker.cuh>
 #include <mooncake_communicator.h>
@@ -200,6 +201,9 @@ void MooncakeWorker::startWorker() {
         pace_clock::time_point nextReadAt[kNumTasks_];
         int64_t readDelayUs[kNumTasks_]{};
         bool readRejected[kNumTasks_]{};
+        // Set while the engine rejects the task's chunk or flags: the time of
+        // the first rejection.
+        std::optional<clock::time_point> rejectedSince[kNumTasks_];
         size_t rankToTaskId[kNumTasks_][kMaxNumRanks];
         int32_t failedRanks[kNumTasks_][kMaxNumRanks]{};
         int32_t attemptedRanks[kNumTasks_][kMaxNumRanks]{};
@@ -242,6 +246,81 @@ void MooncakeWorker::startWorker() {
                             op_type != OpType::Reduce) ||
                            j == task.broadcastRoot;
                 };
+                // False if the engine rejected the batch. The task then stays
+                // in its state and sends the batch again.
+                auto submitBatch =
+                    [&](const std::vector<TransferRequest>& entries) {
+                        batchIDs[i] =
+                            group->engine->allocateBatchID(entries.size());
+                        auto s =
+                            group->engine->submitTransfer(batchIDs[i], entries);
+                        if (s.ok()) {
+                            rejectedSince[i].reset();
+                        } else if (!rejectedSince[i]) {
+                            rejectedSince[i] = clock::now();
+                            LOG(WARNING)
+                                << "Rank " << group->globalRank
+                                << " submitTransfer failed: " << s.message();
+                        }
+                        return s.ok();
+                    };
+
+                if (rejectedSince[i] && batchIDs[i] != INVALID_BATCH_ID) {
+                    // A rejected submission says nothing about its peers:
+                    // resend it, and give up on a peer only if it is gone or
+                    // the collective timeout has passed.
+                    if (pace_clock::now() < nextReadAt[i]) {
+                        continue;
+                    }
+                    const auto waited =
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            clock::now() - *rejectedSince[i]);
+                    const bool timed_out =
+                        waited.count() > *group->collectiveTimeoutUs;
+                    nextReadAt[i] =
+                        pace_clock::now() +
+                        std::clamp(waited, std::chrono::microseconds(1000),
+                                   std::chrono::microseconds(100000));
+                    bool in_flight = false;
+                    for (int j = 0; j < group->maxGroupSize; ++j) {
+                        if (!group->activeRanks[j] || hasFailed(i, j) ||
+                            rankToTaskId[i][j] == kInvalidTaskId) {
+                            continue;
+                        }
+                        TransferStatus status;
+                        const bool created =
+                            group->engine
+                                ->getTransferStatus(batchIDs[i],
+                                                    rankToTaskId[i][j], status)
+                                .ok();
+                        if (created &&
+                            status.s == TransferStatusEnum::COMPLETED) {
+                            continue;
+                        }
+                        const bool pending =
+                            created && status.s != TransferStatusEnum::FAILED;
+                        if ((timed_out && !pending) ||
+                            (j != group->rank &&
+                             group->engine->probePeerAliveByID(
+                                 group->segmentIDs[j]) !=
+                                 PeerLiveness::Alive)) {
+                            markFailed(i, j);
+                            task_detected_failure[i] = true;
+                            LOG(ERROR)
+                                << "Rank " << group->globalRank
+                                << " submission to peer " << j
+                                << " rejected for op " << (int)task.opType;
+                        } else {
+                            in_flight |= pending;
+                        }
+                    }
+                    if (in_flight) {
+                        continue;
+                    }
+                    group->engine->freeBatchID(batchIDs[i]);
+                    batchIDs[i] = INVALID_BATCH_ID;
+                    std::fill_n(rankToTaskId[i], kMaxNumRanks, kInvalidTaskId);
+                }
 
                 if (task_status[i].load(std::memory_order_acquire) == IDLE) {
                     const auto submit_sequence = task.submitSequence;
@@ -569,9 +648,9 @@ void MooncakeWorker::startWorker() {
                         // Attempted to transfer to this peer
                         markAttempted(i, j);
                     }
-                    batchIDs[i] =
-                        group->engine->allocateBatchID(entries.size());
-                    group->engine->submitTransfer(batchIDs[i], entries);
+                    if (!submitBatch(entries)) {
+                        continue;
+                    }
                     submitted_task_sequence_[i].store(
                         task.submitSequence, std::memory_order_release);
                     activeTime[i] = clock::now();
@@ -581,8 +660,10 @@ void MooncakeWorker::startWorker() {
                            TRANSFERRED_1) {
                     bool batch_done = true;
                     TransferStatus status;
+                    // A batch rejected in this state holds the flags.
+                    const bool has_chunk = !skipTransfer && !rejectedSince[i];
 
-                    if (!skipTransfer) {
+                    if (has_chunk) {
                         auto now = clock::now();
                         auto diff = std::chrono::duration_cast<
                             std::chrono::microseconds>(now - activeTime[i]);
@@ -630,7 +711,7 @@ void MooncakeWorker::startWorker() {
                         continue;
                     }
 
-                    if (!skipTransfer) {
+                    if (has_chunk) {
                         auto s = group->engine->freeBatchID(batchIDs[i]);
                         if (!s.ok()) {
                             LOG(WARNING)
@@ -685,9 +766,9 @@ void MooncakeWorker::startWorker() {
                         });
                         markAttempted(i, j);
                     }
-                    batchIDs[i] =
-                        group->engine->allocateBatchID(entries.size());
-                    group->engine->submitTransfer(batchIDs[i], entries);
+                    if (!submitBatch(entries)) {
+                        continue;
+                    }
                     activeTime[i] = clock::now();
                     task_status[i].store(SIGNALED_1, std::memory_order_release);
                 } else if (task_status[i].load(std::memory_order_acquire) ==
