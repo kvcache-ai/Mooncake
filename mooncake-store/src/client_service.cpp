@@ -2199,6 +2199,10 @@ bool Client::RedirectToHotCache(const std::string& key,
 
     if (mem_desc.buffer_descriptor.size_ != blk->size) {
         LOG(ERROR) << "Cache hit but size mismatch for key: " << key;
+        // GetHotKey marked the block in_use; the caller releases only on a
+        // cache_used=true return, so release here or the block's ref_count
+        // never returns to 0 and the hot cache loses the block for good.
+        hot_cache_->ReleaseHotKey(key);
         return false;
     }
 
