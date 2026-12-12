@@ -947,3 +947,11 @@ if(USE_CUDA OR USE_HIP)
   add_test(NAME rdma_local_nic_gpu_test COMMAND rdma_local_nic_gpu_test)
   set_tests_properties(rdma_local_nic_gpu_test PROPERTIES LABELS "rdma;gpu")
 endif()
+
+add_executable(hylink_submit_error_test
+  ${CMAKE_CURRENT_SOURCE_DIR}/hylink_submit_error_test.cpp
+  ${CMAKE_SOURCE_DIR}/mooncake-transfer-engine/src/transport/hylink_transport/hylink_transport.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/mock/mock_hip.cpp)
+target_include_directories(hylink_submit_error_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/mock)
+target_compile_definitions(hylink_submit_error_test PRIVATE USE_HIP USE_HYLINK)
+target_link_libraries(hylink_submit_error_test PRIVATE transfer_engine gtest gtest_main pthread)
