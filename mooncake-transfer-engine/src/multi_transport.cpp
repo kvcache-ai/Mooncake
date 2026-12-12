@@ -215,6 +215,15 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
         "BatchID is invalid because cleanup has been deferred");
 }
 
+Status MultiTransport::cancelBatch(BatchID batch_id) {
+    if (!Transport::isValidBatchID(batch_id)) {
+        return Status::InvalidArgument("Invalid batch ID");
+    }
+    Transport::toBatchDesc(batch_id).cancelled.store(true,
+                                                     std::memory_order_release);
+    return Status::OK();
+}
+
 Status MultiTransport::tryFreeBatchID(
     BatchID batch_id, const std::function<void()>& before_delete) {
     if (!Transport::isValidBatchID(batch_id)) {
