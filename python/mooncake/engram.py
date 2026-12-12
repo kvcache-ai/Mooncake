@@ -22,6 +22,8 @@ import numpy as np
 
 __all__ = ["EngramStore", "EngramStoreConfig"]
 
+_READER_CHUNK_BYTES = 32 << 20
+
 
 @dataclass(frozen=True)
 class EngramStoreConfig:
@@ -313,7 +315,9 @@ class EngramStore:
                     "populate requires contiguous uint8 [num_rows,row_bytes]"
                 )
             if not self._persistent:
-                self._populate_anonymous(table_id, rows)
+                self._populate_anonymous(
+                    table_id, shape, lambda target: np.copyto(target, rows)
+                )
                 return
             path = self._path(table_id)
             with open(str(path) + ".lock", "a+b") as lock:
@@ -337,23 +341,49 @@ class EngramStore:
                     temporary.rmdir()
                     raise
 
-    def _populate_anonymous(self, name, rows):
+    def populate_from_reader(self, table_id, read_rows_into):
+        """Initialize an anonymous local table without staging a full input matrix.
+
+        ``read_rows_into(start, buffer)`` synchronously fills a contiguous uint8
+        view of the final snapshot, starting at table-local row ``start``. Views
+        are at most 32 MiB (or one larger row); callbacks must not retain them.
+        Empty tables do not call the reader. Failed publication can be retried.
+        """
+        with self._lock:
+            spec = self._spec(table_id)
+            if (
+                self._assignment is not None
+                or self._remote is not None
+                or self._persistent
+            ):
+                raise ValueError("Reader publication requires anonymous local storage")
+            if not callable(read_rows_into):
+                raise TypeError("read_rows_into must be callable")
+            shape = (spec["num_rows"], spec["row_bytes"])
+            step = max(1, _READER_CHUNK_BYTES // shape[1])
+
+            def fill(target):
+                for start in range(0, shape[0], step):
+                    read_rows_into(start, target[start : start + step])
+
+            self._populate_anonymous(table_id, shape, fill)
+
+    def _populate_anonymous(self, name, shape, fill):
         if name in self._mappings:
             raise FileExistsError(name)
-        if not rows.nbytes:
-            self._mappings[name] = (None, np.empty(rows.shape, np.uint8))
+        size = math.prod(shape)
+        if not size:
+            self._mappings[name] = (None, np.empty(shape, np.uint8))
             return
         # The descriptor has no directory entry. The mmap owns its pages even
         # after the descriptor closes; SIGKILL cannot leave a named large file.
         with tempfile.TemporaryFile(dir=self._root) as f:
-            os.posix_fallocate(f.fileno(), 0, rows.nbytes)
-            mapping = mmap.mmap(f.fileno(), rows.nbytes)
+            os.posix_fallocate(f.fileno(), 0, size)
+            mapping = mmap.mmap(f.fileno(), size)
         try:
-            mapping[:] = memoryview(rows).cast("B")
-            self._mappings[name] = (
-                mapping,
-                np.ndarray(rows.shape, np.uint8, buffer=mapping),
-            )
+            target = np.ndarray(shape, np.uint8, buffer=mapping)
+            fill(target)
+            self._mappings[name] = (mapping, target)
         except BaseException:
             mapping.close()
             raise
