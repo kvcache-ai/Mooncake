@@ -496,20 +496,35 @@ void MooncakeEpXpuElasticBuffer::orderAfterLast(sycl::queue& q) {
     last_queue_ = q;
 }
 
+void MooncakeEpXpuElasticBuffer::rejectCapture(sycl::queue& q) const {
+    // Reject before the call touches any state (buffer half), so the buffer
+    // stays usable for eager calls.
+    if (!is_recording(q)) return;
+    XPU_EP_CHECK(!hybrid_, "graph capture is not supported with RDMA peers");
+    // The private queue would run the launch eagerly, outside the graph.
+    XPU_EP_CHECK(!comm_queue_,
+                 "graph capture is not supported with "
+                 "MOONCAKE_EP_XPU_ASYNC_WITH_COMPUTE_STREAM_ENABLE");
+}
+
 sycl::queue& MooncakeEpXpuElasticBuffer::launchQueue(sycl::queue& q) {
+    // A graph capture only records the launch, and its event is valid only
+    // within that graph: such a launch is neither ordered after last_event_
+    // nor kept as it by finish. A replay is ordered by its stream.
+    recording_ = is_recording(q);
     if (comm_queue_) {
         // In order, so after every earlier call; and after the compute
         // stream's queued work, which produces the inputs.
         comm_queue_->ext_oneapi_submit_barrier({q.ext_oneapi_submit_barrier()});
         return *comm_queue_;
     }
-    orderAfterLast(q);
+    if (!recording_) orderAfterLast(q);
     return q;
 }
 
 std::optional<XpuEventHandle> MooncakeEpXpuElasticBuffer::finish(
     sycl::queue& q, sycl::event done, bool async_with_compute_stream) {
-    last_event_ = done;
+    if (!recording_) last_event_ = done;
     if (comm_queue_) {
         if (async_with_compute_stream) return XpuEventHandle(std::move(done));
         q.ext_oneapi_submit_barrier({done});
@@ -621,6 +636,7 @@ std::optional<XpuEventHandle> MooncakeEpXpuElasticBuffer::dispatch(
                                  recv_src_metadata_ptr != 0),
         "recv_x, recv_topk_idx and recv_src_metadata are required");
     sycl::queue& q = queueFor(compute_stream_ptr);
+    rejectCapture(q);
 
     const ElasticMsgLayout m(hidden, x_element_size, num_sf_packs, num_topk);
     const ElasticHalfLayout hl(num_ranks_, num_max_tokens_per_rank, m, hidden,
@@ -723,6 +739,7 @@ std::optional<XpuEventHandle> MooncakeEpXpuElasticBuffer::combine(
                      (num_input_tokens == 0 || recv_src_metadata_ptr != 0),
                  "active_ranks and the dispatch handle are required");
     sycl::queue& q = queueFor(compute_stream_ptr);
+    rejectCapture(q);
 
     const ElasticHalfLayout hl(num_ranks_, num_max_tokens_per_rank,
                                ElasticMsgLayout(hidden, kBf16Size, 0, num_topk),

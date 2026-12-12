@@ -246,6 +246,9 @@ struct GlobalConfig {
     // handshake that may never complete.
     // MC_RDMA_NOTIFY_CONNECT_TIMEOUT_MS.
     uint32_t rdma_notify_connect_timeout_ms = 10000;
+    // Control whether to use HCAs on the MACA platform
+    // MC_MACA_HOST_TRANSPORT (0|false: maca_transport, 1|true: rdma_transport)
+    bool maca_host_transport = true;
     // ib_pci_relaxed_ordering_mode: 0: off, 1: on if supported, 2: auto
     int ib_pci_relaxed_ordering_mode = 1;
     bool ascend_use_fabric_mem = false;

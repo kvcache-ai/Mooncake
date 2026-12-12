@@ -1,0 +1,115 @@
+name: PR Comment CI
+run-name: "CI request for PR #${{ github.event.issue.number }} by @${{ github.event.comment.user.login }}"
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  request:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.comment.user.type == 'User' &&
+      !endsWith(github.event.comment.user.login, '[bot]') &&
+      startsWith(github.event.comment.body, '/ci')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write
+    outputs:
+      accepted: ${{ steps.request.outputs.accepted }}
+      number: ${{ steps.request.outputs.number }}
+      sha: ${{ steps.request.outputs.sha }}
+      targets: ${{ steps.request.outputs.targets }}
+      src: ${{ steps.request.outputs.src }}
+      tent: ${{ steps.request.outputs.tent }}
+      store_rs: ${{ steps.request.outputs.store_rs }}
+    steps:
+      # Never load the command handler or path rules from the PR checkout.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/ci-paths.json
+            scripts/ci/workflow_control.js
+          sparse-checkout-cone-mode: false
+      - name: Authorize command and pin source revision
+        id: request
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./scripts/ci/workflow_control.js').handleCommentRequest(
+              { github, context, core },
+              {
+                command: '/ci',
+                label: 'Heavy CI',
+                runLinkLabel: 'CI run',
+                statusContext: 'Heavy CI',
+                targets: ['src', 'tent', 'store_rs'],
+                defaultMode: 'paths',
+                pathsFile: '.github/ci-paths.json',
+                allowSubset: false,
+                usageExample: '`/ci` or `/ci all`.',
+                unauthorizedNote: 'Ordinary checks run automatically on PR updates.',
+              }
+            );
+
+  ci:
+    needs: request
+    if: needs.request.outputs.accepted == 'true'
+    permissions:
+      contents: read
+    # Cancel superseded heavy runs for the same PR. Unauthorized comments never
+    # reach this job because request authorizes first.
+    concurrency:
+      group: comment-ci-${{ needs.request.outputs.number }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/_ci-heavy.yml
+    with:
+      checkout_ref: ${{ needs.request.outputs.sha }}
+      src: ${{ needs.request.outputs.src == 'true' }}
+      tent: ${{ needs.request.outputs.tent == 'true' }}
+      store_rs: ${{ needs.request.outputs.store_rs == 'true' }}
+
+  report:
+    needs: [request, ci]
+    if: always() && needs.request.outputs.accepted == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write
+    steps:
+      # A fresh runner, with trusted code only. Do not download build artifacts.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/workflow_control.js
+          sparse-checkout-cone-mode: false
+      - name: Report result on the tested commit
+        uses: actions/github-script@v8
+        env:
+          HEAD_SHA: ${{ needs.request.outputs.sha }}
+          PR_NUMBER: ${{ needs.request.outputs.number }}
+          TARGETS: ${{ needs.request.outputs.targets }}
+          RESULT: ${{ needs.ci.result }}
+        with:
+          script: |
+            await require('./scripts/ci/workflow_control.js').handleCommentReport(
+              { github, context },
+              {
+                label: 'Heavy CI',
+                runLinkLabel: 'CI run',
+                statusContext: 'Heavy CI',
+              }
+            );

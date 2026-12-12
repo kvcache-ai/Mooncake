@@ -308,21 +308,33 @@ Status MemFabricTransport::install(std::string& local_segment_name,
     // Segment names are logical identifiers. Reuse only the RPC host and
     // let MemFabric allocate its own listening port.
     const auto bind_url = buildIpAddrWithPort(host, 0, ipv6);
-    const auto nic_url = "tcp://" + buildIpAddrWithPort(host, rpc_port, ipv6);
-    const bool device_rdma =
-        config_.data_op_type.value() & SMEMB_DATA_OP_DEVICE_RDMA;
+    const auto op_type = config_.data_op_type.value();
+    const bool host_rdma = op_type == SMEMB_DATA_OP_HOST_RDMA;
+    std::string nic_url;
+    if (op_type & SMEMB_DATA_OP_DEVICE_RDMA) {
+        nic_url = "tcp://" + buildIpAddrWithPort(host, rpc_port, ipv6);
+    } else if (host_rdma && conf) {
+        // MemFabric validates the NIC URL when creating the trans instance.
+        nic_url = conf->get("transports/memfabric/nic_url", "");
+    }
     smem_trans_config_t cfg;
     // Reserve room for any assigned port instead of silently truncating an
     // endpoint in the vendor's fixed-size fields.
     if (buildIpAddrWithPort(host, std::numeric_limits<uint16_t>::max(), ipv6)
-                .size() >= sizeof(cfg.url) ||
-        (device_rdma && nic_url.size() >= sizeof(cfg.nic))) {
+            .size() >= sizeof(cfg.url)) {
         return Status::InvalidArgument(
             "Local RPC address exceeds MemFabric endpoint capacity" LOC_MARK);
     }
+    if (nic_url.size() >= sizeof(cfg.nic)) {
+        return Status::InvalidArgument(
+            host_rdma ? "transports/memfabric/nic_url exceeds MemFabric NIC "
+                        "capacity" LOC_MARK
+                      : "Local RPC address exceeds MemFabric endpoint "
+                        "capacity" LOC_MARK);
+    }
 
     config_.bind_url = bind_url;
-    config_.nic_url = device_rdma ? nic_url : "";
+    config_.nic_url = std::move(nic_url);
     config_.store_url.clear();
     config_.device_id = -1;
     const auto log_level = conf ? conf->get("log_level", "info") : "info";
