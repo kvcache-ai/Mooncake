@@ -12,7 +12,10 @@
 #include <ylt/coro_http/coro_http_server.hpp>
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <regex>
@@ -363,7 +366,12 @@ bool ParseQueryMsgpackRequest(coro_http_request& req, coro_http_response& resp,
     const auto body = req.get_body();
     msgpack::object_handle handle;
     try {
-        handle = msgpack::unpack(body.data(), body.size());
+        // Borrow STR/BIN views directly from `body` instead of copying up to
+        // megabytes of token_ids into the msgpack zone; every field needed by
+        // `request` is copied out before `body` and `handle` leave scope.
+        handle = msgpack::unpack(body.data(), body.size(),
+                                 [](msgpack::type::object_type, std::size_t,
+                                    void*) { return true; });
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to decode query msgpack err=" << e.what();
         HttpValidationError(resp, "invalid_msgpack", "Invalid msgpack object");
@@ -443,10 +451,17 @@ bool ParseQueryMsgpackRequest(coro_http_request& req, coro_http_response& resp,
                     return false;
                 }
                 const size_t count = bin.size / sizeof(int32_t);
-                request->token_ids.reserve(count);
-                for (size_t t = 0; t < count; ++t) {
-                    request->token_ids.push_back(
-                        DecodeLeInt32(bin.ptr + t * sizeof(int32_t)));
+                request->token_ids.resize(count);
+                if constexpr (std::endian::native == std::endian::little) {
+                    if (bin.size > 0) {
+                        std::memcpy(request->token_ids.data(), bin.ptr,
+                                    bin.size);
+                    }
+                } else {
+                    for (size_t t = 0; t < count; ++t) {
+                        request->token_ids[t] =
+                            DecodeLeInt32(bin.ptr + t * sizeof(int32_t));
+                    }
                 }
             } else if (value.type == msgpack::type::ARRAY) {
                 const msgpack::object_array& array = value.via.array;
@@ -624,6 +639,18 @@ bool ParseServiceConfigRequest(const msgpack::object_map& body,
     return true;
 }
 
+void PackRankKey(MsgpackPacker& packer, int64_t rank) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), rank);
+    if (ec == std::errc{}) {
+        const uint32_t len = static_cast<uint32_t>(ptr - buf);
+        packer.pack_str(len);
+        packer.pack_str_body(buf, len);
+        return;
+    }
+    packer.pack(std::to_string(rank));
+}
+
 void PackCacheHitResult(MsgpackPacker& packer,
                         const prefixindex::CacheHitResult& result) {
     packer.pack_map(7);
@@ -634,13 +661,13 @@ void PackCacheHitResult(MsgpackPacker& packer,
     for (const auto& [rank, tokens] : result.dp) {
         // Rank keys keep their decimal-string form from the previous wire
         // contract.
-        packer.pack(std::to_string(rank));
+        PackRankKey(packer, rank);
         packer.pack(tokens);
     }
     packer.pack("rank_matches");
     packer.pack_map(static_cast<uint32_t>(result.rank_matches.size()));
     for (const auto& [rank, match] : result.rank_matches) {
-        packer.pack(std::to_string(rank));
+        PackRankKey(packer, rank);
         packer.pack_map(4);
         packer.pack("device");
         packer.pack(match.device);
