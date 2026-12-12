@@ -120,9 +120,10 @@ class NVLinkTransport : public Transport {
     CudaPlatform *platform_;
 
     struct OpenedShmEntry {
-        void *shm_addr;
-        uint64_t length;
-        int cuda_id;
+        void *shm_addr = nullptr;
+        uint64_t length = 0;
+        int cuda_id = -1;
+        cudaIpcMemHandle_t handle{};
     };
 
     // OpenedShmEntry::shm_addr comes from cudaIpcOpenMemHandle, which is only
@@ -136,6 +137,10 @@ class NVLinkTransport : public Transport {
 
     RWSpinlock relocate_lock_;
     HashMap relocate_map_;
+    // Superseded IPC mappings stay open until uninstall() so copies already
+    // queued on async_stream never hit use-after-unmap.
+    std::unordered_map<SegmentID, std::vector<OpenedShmEntry>>
+        retired_shm_entries_;
 
     // Thread-local relocate caches (built inside
     // relocateSharedMemoryAddress) outlive the transport object: a cache a
@@ -164,10 +169,17 @@ class NVLinkTransport : public Transport {
     // Explicit uninstall requires callers to release these allocations first.
     std::unordered_map<void *, std::unique_ptr<CudaSharedMemory>>
         gva_allocations_;
-    using VmmMap = std::unordered_map<
-        SegmentID,
-        std::unordered_map<uint64_t, std::shared_ptr<CudaSharedMemory>>>;
+    struct OpenedVmmEntry {
+        std::shared_ptr<CudaSharedMemory> memory;
+        std::string exported_handle;
+    };
+    using VmmMap =
+        std::unordered_map<SegmentID,
+                           std::unordered_map<uint64_t, OpenedVmmEntry>>;
     VmmMap vmm_mappings_;
+    // Superseded VMM mappings stay mapped until uninstall() so copies already
+    // queued on async_stream never hit use-after-unmap.
+    std::vector<std::shared_ptr<CudaSharedMemory>> retired_vmm_entries_;
 
     struct RegisteredSegment {
         uint64_t alloc_size = 0;
