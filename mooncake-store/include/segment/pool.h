@@ -49,6 +49,10 @@ class SegmentPool final {
         size_t size, ReplicaType replica_type = ReplicaType::MEMORY,
         std::span<const std::string> preferred_hca_names = {}) const;
 
+    // Speculative unhinted native-memory allocation; empty means scalar retry.
+    std::vector<std::unique_ptr<AllocatedBuffer>> TryAllocateBatchSingle(
+        std::span<const size_t> sizes) const;
+
     [[nodiscard]] StorageUsageSnapshot GetMemoryUsageSnapshot() const;
     [[nodiscard]] StorageUsage GetMemoryUsage() const noexcept {
         return memory_usage_tracker_->GetUsage();

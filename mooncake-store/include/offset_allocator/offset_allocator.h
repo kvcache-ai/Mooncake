@@ -5,6 +5,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -158,6 +159,11 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
     // Allocate memory and return a Handle (thread-safe)
     [[nodiscard]]
     std::optional<OffsetAllocationHandle> allocate(size_t size);
+
+    // Independent handles in input order; nullopt means that item did not fit.
+    // Lock occupancy is bounded, even for callers with very large batches.
+    [[nodiscard]] std::vector<std::optional<OffsetAllocationHandle>>
+    allocateBatch(std::span<const size_t> sizes);
 
     // ===== Recovery helpers =====
 

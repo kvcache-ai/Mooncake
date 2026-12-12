@@ -580,6 +580,26 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
     return allocated_buffer;
 }
 
+std::vector<std::unique_ptr<AllocatedBuffer>>
+OffsetBufferAllocator::allocateBatch(std::span<const size_t> sizes) {
+    std::vector<std::unique_ptr<AllocatedBuffer>> result(sizes.size());
+    if (!offset_allocator_) return result;
+    auto handles = offset_allocator_->allocateBatch(sizes);
+    const auto owner = shared_from_this();
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (!handles[i]) continue;
+        try {
+            void* address = handles[i]->ptr();
+            result[i] = std::make_unique<AllocatedBuffer>(
+                owner, address, sizes[i], std::move(handles[i]));
+            RecordAllocation(sizes[i]);
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "batch allocation handle failed: " << e.what();
+        }
+    }
+    return result;
+}
+
 void OffsetBufferAllocator::deallocate(AllocatedBuffer* handle) {
     try {
         // The OffsetAllocator handles deallocation automatically through RAII

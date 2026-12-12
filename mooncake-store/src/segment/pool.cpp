@@ -1,9 +1,12 @@
 #include "segment/pool.h"
 
+#include <algorithm>
+#include <iterator>
 #include <unordered_set>
 #include <utility>
 
 #include "master_metric_manager.h"
+#include "random.h"
 #include "segment/pool_read_access.h"
 #include "segment/pool_write_access.h"
 
@@ -69,6 +72,55 @@ tl::expected<Replica, ErrorCode> SegmentPool::AllocateInSegment(
                PreferredOnlyPlacementPolicy(kind))
         .AllocateFrom(access, size, segment_name, replica_type,
                       preferred_hca_names);
+}
+
+std::vector<std::unique_ptr<AllocatedBuffer>>
+SegmentPool::TryAllocateBatchSingle(std::span<const size_t> sizes) const {
+    if (sizes.empty()) return {};
+    auto access = AcquirePlacementAccess();
+    std::vector<const PlacementIndex::Entry*> entries;
+    for (const auto* entry :
+         access.GetView().active_entries(AllocationCandidateKind::NATIVE)) {
+        if (IsFabricEligible(entry->fabric, "") && !entry->candidates.empty()) {
+            entries.push_back(entry);
+        }
+    }
+    if (entries.empty()) return {};
+
+    struct Group {
+        const AllocationCandidate* candidate;
+        std::vector<size_t> indices;
+        std::vector<size_t> sizes;
+    };
+    std::vector<Group> groups;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (sizes[i] == 0) return {};
+        const auto* entry = entries[randomIndex(entries.size())];
+        const auto* candidate =
+            *entry->candidates.nth(randomIndex(entry->candidates.size()));
+        if (!candidate->IsServing()) return {};
+        auto group = std::find_if(groups.begin(), groups.end(),
+                                  [candidate](const Group& g) {
+                                      return g.candidate == candidate;
+                                  });
+        if (group == groups.end()) {
+            groups.push_back(Group{candidate, {}, {}});
+            group = std::prev(groups.end());
+        }
+        group->indices.push_back(i);
+        group->sizes.push_back(sizes[i]);
+    }
+
+    std::vector<std::unique_ptr<AllocatedBuffer>> result(sizes.size());
+    for (const auto& group : groups) {
+        auto buffers = group.candidate->AllocateBatch(group.sizes);
+        if (buffers.size() != group.sizes.size()) return {};
+        for (size_t i = 0; i < buffers.size(); ++i) {
+            if (!buffers[i]) return {};
+            result[group.indices[i]] = std::move(buffers[i]);
+        }
+    }
+    return result;
 }
 
 StorageUsageSnapshot SegmentPool::GetMemoryUsageSnapshot() const {
