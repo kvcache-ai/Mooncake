@@ -194,27 +194,6 @@ OpLogBatchRecord MakeBatch(uint64_t batch_id, uint64_t first_seq,
 
 }  // namespace
 
-TEST(OpLogBatchStorageTest, ReplaysDeleteIntentForPreviousKvcsUuidKey) {
-    FakeHaKvBackend backend;
-    OpLogBatchStorage primary("clusterA", backend);
-    DurablePrefix prefix;
-    ASSERT_EQ(ErrorCode::OK, primary.InitDurablePrefix(prefix));
-    auto batch = MakeBatch(1, 1, 1);
-    const std::string old_key =
-        "_kvcs/18446744073709551615-18446744073709551615";
-    batch.entries.front().kvcs_delete_key = old_key;
-    ASSERT_EQ(ErrorCode::OK, primary.WriteBatchAndAdvancePrefix(batch, prefix));
-
-    OpLogBatchStorage promoted("clusterA", backend);
-    ASSERT_EQ(ErrorCode::OK, promoted.InitDurablePrefix(prefix));
-    ASSERT_EQ(ErrorCode::OK, promoted.ReadBatch(1, batch));
-    EXPECT_EQ(old_key, batch.entries.front().kvcs_delete_key);
-    std::vector<KvcsDeleteBatch> pending;
-    ASSERT_EQ(ErrorCode::OK, promoted.ReadKvcsDeletes(1, pending));
-    ASSERT_EQ(1u, pending.size());
-    EXPECT_EQ(std::vector<std::string>{old_key}, pending.front().storage_keys);
-}
-
 TEST(OpLogBatchStorageTest, InitializesEmptyNamespaceAtZero) {
     FakeHaKvBackend backend;
     OpLogBatchStorage storage("clusterA", backend);

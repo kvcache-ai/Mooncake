@@ -183,9 +183,8 @@ With OpLog disabled, Master deletes the provider value under the key lock
 before removing the replica metadata. With OpLog enabled, Master evicts
 versioned DFS replicas after their read leases expire. It records the metadata
 change and the delete intent in the same durable transaction. The serving
-Master retries outstanding intents after failover. Legacy replicas remain
-readable and are excluded from OpLog watermark eviction. Existing
-UUID-based versioned replicas and their pending deletes are still supported.
+Master retries outstanding intents after failover. Unversioned tenant-scoped
+replicas remain readable. OpLog watermark eviction covers versioned replicas.
 
 With OpLog enabled, eager offload publishes a shared DFS replica. Upgrade all
 masters and clients together before resuming writes on an OpLog-enabled KVCS

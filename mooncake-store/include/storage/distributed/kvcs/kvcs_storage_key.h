@@ -49,19 +49,7 @@ inline std::optional<uint64_t> KvcsStorageKeyReplicaId(std::string_view key) {
 }
 
 inline bool IsVersionedKvcsStorageKey(std::string_view key) {
-    if (KvcsStorageKeyReplicaId(key).has_value()) return true;
-    if (!key.starts_with(kKvcsVersionedKeyPrefix)) return false;
-
-    // The earlier UUID format may still be referenced by replicas and
-    // pending deletes when a deployment upgrades.
-    key.remove_prefix(kKvcsVersionedKeyPrefix.size());
-    const auto end = key.data() + key.size();
-    uint64_t half = 0;
-    const auto [dash, first_error] = std::from_chars(key.data(), end, half);
-    if (first_error != std::errc{} || dash == end || *dash != '-') return false;
-    const auto [second_end, second_error] =
-        std::from_chars(dash + 1, end, half);
-    return second_error == std::errc{} && second_end == end;
+    return KvcsStorageKeyReplicaId(key).has_value();
 }
 
 }  // namespace mooncake
