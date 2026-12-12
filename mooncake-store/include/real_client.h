@@ -785,7 +785,7 @@ class RealClient : public PyClient {
     using LocalDiskOffloadObjects =
         std::unordered_map<std::string, std::vector<Slice>>;
     using LocalDiskOffloadReader = std::function<tl::expected<void, ErrorCode>(
-        const std::string &, LocalDiskOffloadObjects &)>;
+        const std::string &, const std::string &, LocalDiskOffloadObjects &)>;
 
     // Dependency-injected overload used to verify routing decisions without
     // requiring multiple live SSD offload servers. An empty local_disk_reader
@@ -1038,6 +1038,7 @@ class RealClient : public PyClient {
     tl::expected<void, ErrorCode> batch_get_into_offload_object_internal(
         const std::string &target_rpc_service_addr,
         std::unordered_map<std::string, std::vector<Slice>> &objects,
+        const std::string &tenant_id,
         const OffloadReadRange *read_range = nullptr,
         bool chunk_of_split_read = false);
 
@@ -1067,7 +1068,8 @@ class RealClient : public PyClient {
     // the lease recheck to the caller. read_chunk defaults to
     // batch_get_into_offload_object_internal.
     LocalDiskReadResult read_local_disk_objects(
-        const std::string &endpoint, LocalDiskOffloadObjects &objects,
+        const std::string &endpoint, const std::string &tenant_id,
+        LocalDiskOffloadObjects &objects,
         const LocalDiskLeaseCheck &lease_expired,
         const LocalDiskOffloadReader *read_chunk = nullptr);
 
@@ -1087,7 +1089,7 @@ class RealClient : public PyClient {
     tl::expected<std::unique_ptr<OffloadRestoreLease>, ErrorCode>
     restore_offload_objects(
         const std::string &target_rpc_service_addr,
-        const std::vector<std::string> &keys,
+        const std::string &tenant_id, const std::vector<std::string> &keys,
         const std::vector<int64_t> &restore_sizes,
         const std::unordered_map<std::string, std::vector<Slice>> &objects,
         bool allow_pinned = true,
