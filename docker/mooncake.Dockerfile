@@ -64,10 +64,13 @@ RUN kvcs_build_packages=""; \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
-COPY . /workspace
 
-# Install Mooncake dependencies (submodules, Go, etc.)
-RUN bash dependencies.sh -y
+# Cache system dependencies and Go independently of the source tree.
+COPY dependencies.sh ./
+RUN bash dependencies.sh -y --skip-submodules
+
+COPY . /workspace
+RUN git submodule sync --recursive && git submodule update --init --recursive
 
 # Configure and build the wheel in one layer, then remove build/ only after
 # auditwheel has resolved libraries from it. The large intermediate tree is
