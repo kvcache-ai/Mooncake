@@ -1586,6 +1586,10 @@ class RealClient : public PyClient {
         const std::vector<SessionRangeReadRequest> &requests,
         std::vector<int> &results);
 
+    void transfer_session_memory_ranges(
+        const std::vector<SessionRangeReadRequest> &requests,
+        const std::vector<size_t> &indices, std::vector<int> &results);
+
     DfsSessionStagingArena build_dfs_session_staging_arena(
         const std::vector<SessionRangeReadRequest> &requests,
         std::vector<int> &results);
