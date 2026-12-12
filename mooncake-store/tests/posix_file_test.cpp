@@ -572,6 +572,51 @@ TEST_F(PosixFileTest, VectorizedRead) {
     EXPECT_EQ(posix_file.get_error_code(), ErrorCode::OK);
 }
 
+// Test vectorized write/read when iovcnt exceeds IOV_MAX (typically 1024).
+TEST_F(PosixFileTest, VectorIoExceedsIovMax) {
+    ASSERT_EQ(ftruncate(test_fd, 0), 0) << "Failed to truncate file";
+    const long sys_iov_max = ::sysconf(_SC_IOV_MAX);
+    const int iov_limit =
+        sys_iov_max > 0 ? static_cast<int>(sys_iov_max) : 1024;
+    const int count = iov_limit + 37;
+    constexpr size_t kChunkLen = 13;
+    constexpr off_t kOffset = 17;
+
+    std::vector<std::string> src_chunks(count);
+    std::vector<iovec> write_iovs(count);
+    for (int i = 0; i < count; ++i) {
+        src_chunks[i].assign(kChunkLen, static_cast<char>('A' + (i % 26)));
+        write_iovs[i].iov_base = src_chunks[i].data();
+        write_iovs[i].iov_len = kChunkLen;
+    }
+
+    PosixFile posix_file(test_filename, test_fd);
+    auto wres = posix_file.vector_write(write_iovs.data(), count, kOffset);
+    ASSERT_TRUE(wres) << "vector_write (> IOV_MAX) failed: "
+                      << toString(wres.error());
+    EXPECT_EQ(*wres, static_cast<size_t>(count) * kChunkLen);
+
+    std::vector<std::string> dst_chunks(count, std::string(kChunkLen, '\0'));
+    std::vector<iovec> read_iovs(count);
+    for (int i = 0; i < count; ++i) {
+        read_iovs[i].iov_base = dst_chunks[i].data();
+        read_iovs[i].iov_len = kChunkLen;
+    }
+
+    auto rres = posix_file.vector_read(read_iovs.data(), count, kOffset);
+    ASSERT_TRUE(rres) << "vector_read (> IOV_MAX) failed: "
+                      << toString(rres.error());
+    EXPECT_EQ(*rres, static_cast<size_t>(count) * kChunkLen);
+    EXPECT_EQ(dst_chunks, src_chunks);
+
+    auto null_w = posix_file.vector_write(nullptr, 1, 0);
+    ASSERT_FALSE(null_w);
+    EXPECT_EQ(null_w.error(), ErrorCode::FILE_INVALID_BUFFER);
+    auto null_r = posix_file.vector_read(nullptr, 1, 0);
+    ASSERT_FALSE(null_r);
+    EXPECT_EQ(null_r.error(), ErrorCode::FILE_INVALID_BUFFER);
+}
+
 // Test error cases
 TEST_F(PosixFileTest, ErrorCases) {
     // Test invalid file descriptor
