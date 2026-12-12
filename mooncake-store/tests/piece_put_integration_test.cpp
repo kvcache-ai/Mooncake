@@ -1,0 +1,527 @@
+#include "client_service.h"
+#include "common/client_buffer_allocation.h"
+#include "dummy_client.h"
+#include "real_client.h"
+#include "test_server_helpers.h"
+
+#include <async_simple/coro/SyncAwait.h>
+#include <gtest/gtest.h>
+#include <ylt/coro_rpc/coro_rpc_client.hpp>
+#include <ylt/coro_rpc/coro_rpc_server.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <latch>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace mooncake::test {
+namespace {
+
+using mooncake::testing::InProcMaster;
+
+constexpr size_t kMiB = 1024 * 1024;
+constexpr uint64_t kSeed = 20261124;
+
+class ScopedDummyClientStack {
+   public:
+    ~ScopedDummyClientStack() {
+        if (dummy_) dummy_->tearDownAll();
+        if (rpc_server_) rpc_server_->stop();
+        if (real_client_) real_client_->tearDownAll();
+    }
+
+    void Start(const std::string& master_address) {
+        static std::atomic<uint64_t> next_id{0};
+        const std::string ipc_path =
+            "@piece_put_dummy_" + std::to_string(getpid()) + "_" +
+            std::to_string(next_id.fetch_add(1)) + ".sock";
+
+        real_client_ = RealClient::create();
+        ASSERT_EQ(real_client_->setup_real(
+                      "127.0.0.1:" + std::to_string(getFreeTcpPort()),
+                      "P2PHANDSHAKE", 16 * kMiB, 16 * kMiB, "tcp", "",
+                      master_address, nullptr, ipc_path),
+                  0);
+
+        const int rpc_port = getFreeTcpPort();
+        rpc_server_ = std::make_unique<coro_rpc::coro_rpc_server>(
+            2, rpc_port, "127.0.0.1", std::chrono::seconds(0), true);
+        auto* rc = real_client_.get();
+        rpc_server_->register_handler<&RealClient::service_ready_internal>(rc);
+        rpc_server_->register_handler<&RealClient::ping>(rc);
+        rpc_server_->register_handler<&RealClient::map_shm_internal>(rc);
+        rpc_server_->register_handler<&RealClient::unmap_shm_internal>(rc);
+        rpc_server_
+            ->register_handler<&RealClient::unregister_shm_buffer_internal>(rc);
+        rpc_server_->register_handler<&RealClient::allocate_buffer_dummy>(rc);
+        rpc_server_->register_handler<&RealClient::release_buffer_dummy>(rc);
+        rpc_server_->register_handler<&RealClient::batch_put_dummy_helper>(rc);
+        ASSERT_FALSE(rpc_server_->async_start().hasResult());
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool ready = false;
+        while (std::chrono::steady_clock::now() < deadline && !ready) {
+            coro_rpc::coro_rpc_client probe;
+            if (!async_simple::coro::syncAwait(
+                    probe.connect("127.0.0.1", std::to_string(rpc_port)))) {
+                auto res = async_simple::coro::syncAwait(
+                    probe.call_for<&RealClient::service_ready_internal>(
+                        std::chrono::seconds(1)));
+                ready = res.has_value() && res.value().has_value();
+            }
+            if (!ready)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ASSERT_TRUE(ready) << "Dummy RPC server did not become ready";
+
+        dummy_ = std::make_shared<DummyClient>();
+        ASSERT_EQ(dummy_->setup_dummy(16 * kMiB, 16 * kMiB,
+                                      "127.0.0.1:" + std::to_string(rpc_port),
+                                      ipc_path),
+                  0);
+    }
+
+    const std::shared_ptr<DummyClient>& dummy() const { return dummy_; }
+
+   private:
+    std::shared_ptr<RealClient> real_client_;
+    std::unique_ptr<coro_rpc::coro_rpc_server> rpc_server_;
+    std::shared_ptr<DummyClient> dummy_;
+};
+
+struct IntegrationSource {
+    std::vector<char> bytes;
+    std::shared_ptr<Client> client;
+};
+struct IntegrationTarget {
+    std::unique_ptr<void, decltype(&std::free)> bytes{nullptr, &std::free};
+    std::shared_ptr<Client> client;
+};
+
+class PiecePutIntegrationTest : public ::testing::Test {
+   protected:
+    static std::shared_ptr<Client> NewClient() {
+        auto c = Client::Create("127.0.0.1:" + std::to_string(getFreeTcpPort()),
+                                "P2PHANDSHAKE", "tcp", std::nullopt,
+                                master_.master_address());
+        return c ? *c : nullptr;
+    }
+
+    static void SetUpTestSuite() {
+        setenv("MC_STORE_MEMCPY", "0", 1);
+        setenv("MC_RPC_PROTOCOL", "tcp", 1);
+        setenv("MC_TCP_PROTO", "2", 1);
+        setenv("MC_TCP_ENABLE_CONNECTION_POOL", "1", 1);
+        unsetenv("MC_USE_TENT");
+        unsetenv("MC_USE_TEV1");
+        ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                      .set_http_metadata_port(0)
+                                      .set_default_kv_lease_ttl(60000)
+                                      .build()));
+        for (auto& t : targets_) {
+            t.bytes.reset(allocate_buffer_allocator_memory(64 * kMiB));
+            ASSERT_NE(t.bytes.get(), nullptr);
+            std::memset(t.bytes.get(), 0, 64 * kMiB);
+            ASSERT_NE((t.client = NewClient()), nullptr);
+            ASSERT_TRUE(
+                t.client->MountSegment(t.bytes.get(), 64 * kMiB, "tcp"));
+        }
+        for (auto& s : sources_) {
+            s.bytes.resize(8 * kMiB);
+            ASSERT_NE((s.client = NewClient()), nullptr);
+            ASSERT_TRUE(s.client->RegisterLocalMemory(
+                s.bytes.data(), s.bytes.size(), "cpu:0", false, false));
+        }
+        read_buffer_.resize(kMiB);
+        ASSERT_NE((reader_ = NewClient()), nullptr);
+        ASSERT_TRUE(reader_->RegisterLocalMemory(
+            read_buffer_.data(), read_buffer_.size(), "cpu:0", false, false));
+    }
+
+    static void TearDownTestSuite() {
+        for (auto& s : sources_) {
+            s.client.reset();
+            s.bytes.clear();
+        }
+        reader_.reset();
+        read_buffer_.clear();
+        for (auto& t : targets_) {
+            t.client.reset();
+            t.bytes.reset();
+        }
+        master_.Stop();
+    }
+
+    void TearDown() override {
+        if (reader_) {
+            EXPECT_TRUE(reader_->RemoveAll(true).has_value());
+        }
+    }
+
+    static char PatternByte(size_t rank, size_t key_idx, size_t byte) {
+        return static_cast<char>(
+            1 + (kSeed + rank * 17 + key_idx * 7 + byte * 13) % 251);
+    }
+
+    static std::pair<size_t, size_t> PartitionRange(size_t rank,
+                                                    size_t total_size,
+                                                    size_t producers) {
+        const size_t base = total_size / producers,
+                     rem = total_size % producers;
+        return {rank * base + std::min(rank, rem),
+                base + (rank < rem ? 1u : 0u)};
+    }
+
+    static std::vector<Client::PutItem> MakeProducerItems(
+        size_t rank, const std::vector<std::string>& keys, size_t total_size,
+        size_t producers, const std::string& write_id) {
+        const auto [offset, length] =
+            PartitionRange(rank, total_size, producers);
+        std::vector<Client::PutItem> items;
+        items.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            auto* data = sources_[rank].bytes.data() + i * length;
+            for (size_t b = 0; b < length; ++b)
+                data[b] = PatternByte(rank, i, b);
+            const size_t split = length / 3;
+            items.push_back(
+                {keys[i],
+                 {Slice{data, split}, Slice{data + split, length - split}},
+                 {offset, total_size, write_id}});
+        }
+        return items;
+    }
+
+    static std::vector<char> ExpectedBytes(size_t key_idx, size_t total_size,
+                                           size_t producers) {
+        std::vector<char> out(total_size);
+        for (size_t r = 0; r < producers; ++r) {
+            const auto [offset, length] =
+                PartitionRange(r, total_size, producers);
+            for (size_t b = 0; b < length; ++b)
+                out[offset + b] = PatternByte(r, key_idx, b);
+        }
+        return out;
+    }
+
+    static void ExpectAllOk(
+        const std::vector<tl::expected<void, ErrorCode>>& results,
+        size_t expected_size) {
+        ASSERT_EQ(results.size(), expected_size);
+        for (size_t i = 0; i < results.size(); ++i) {
+            ASSERT_TRUE(results[i])
+                << "i=" << i << " err=" << toString(results[i].error());
+        }
+    }
+
+    static void ExpectBytesEqual(std::span<const char> actual,
+                                 std::span<const char> expected,
+                                 const std::string& label = "") {
+        ASSERT_EQ(actual.size(), expected.size()) << label;
+        const auto [a_it, e_it] =
+            std::mismatch(actual.begin(), actual.end(), expected.begin());
+        if (a_it != actual.end()) {
+            ADD_FAILURE() << label << " mismatch at byte "
+                          << (a_it - actual.begin());
+        }
+    }
+
+    static void ExpectKeyBytes(const std::string& key, const QueryResult& qr,
+                               std::span<const char> expected,
+                               std::optional<uint64_t> offset = std::nullopt) {
+        ASSERT_LE(expected.size(), read_buffer_.size());
+        std::memset(read_buffer_.data(), 0, expected.size());
+        std::vector<Slice> slices{{read_buffer_.data(), expected.size()}};
+        auto res = offset ? reader_->Get(key, qr, slices, *offset)
+                          : reader_->Get(key, qr, slices);
+        ASSERT_TRUE(res) << "key=" << key << " err=" << toString(res.error());
+        ExpectBytesEqual({read_buffer_.data(), expected.size()}, expected, key);
+    }
+
+    static void ExpectKeyBytes(const std::string& key,
+                               std::span<const char> expected) {
+        auto qr = reader_->Query(key);
+        ASSERT_TRUE(qr) << "key=" << key << " err=" << toString(qr.error());
+        ExpectKeyBytes(key, *qr, expected);
+    }
+
+    inline static InProcMaster master_;
+    inline static std::array<IntegrationTarget, 2> targets_;
+    inline static std::array<IntegrationSource, 4> sources_;
+    inline static std::shared_ptr<Client> reader_;
+    inline static std::vector<char> read_buffer_;
+};
+
+TEST_F(PiecePutIntegrationTest,
+       ConcurrentProducersAssembleAndReadWholeAndSubRanges) {
+    constexpr size_t kProducers = 4, kKeys = 8, kTotalSize = 65536 + 13;
+    std::vector<std::string> keys;
+    for (size_t i = 0; i < kKeys; ++i)
+        keys.push_back("piece/c/" + std::to_string(i));
+
+    ReplicateConfig cfg;
+    cfg.replica_num = 2;
+    std::latch ready(kProducers);
+    std::vector<std::thread> threads;
+    std::array<std::vector<tl::expected<void, ErrorCode>>, kProducers> outcomes;
+    for (size_t r = 0; r < kProducers; ++r) {
+        threads.emplace_back([&, r] {
+            auto items =
+                MakeProducerItems(r, keys, kTotalSize, kProducers, "r1");
+            ready.arrive_and_wait();
+            outcomes[r] = sources_[r].client->BatchPut(items, cfg);
+        });
+    }
+    for (auto& t : threads) t.join();
+    for (size_t r = 0; r < kProducers; ++r)
+        ASSERT_NO_FATAL_FAILURE(ExpectAllOk(outcomes[r], kKeys));
+
+    auto exists = reader_->BatchIsExist(keys);
+    ASSERT_EQ(exists.size(), kKeys);
+    for (const auto& e : exists) ASSERT_TRUE(e && *e);
+
+    for (size_t i = 0; i < kKeys; ++i) {
+        const auto expected = ExpectedBytes(i, kTotalSize, kProducers);
+        auto qr = reader_->Query(keys[i]);
+        ASSERT_TRUE(qr);
+        ASSERT_NO_FATAL_FAILURE(ExpectKeyBytes(keys[i], *qr, expected));
+        ASSERT_NO_FATAL_FAILURE(ExpectKeyBytes(
+            keys[i], *qr, {expected.data() + 10000, 25000}, 10000));
+        if (i == 0) {
+            // Parallel multi-range scatter read across producer boundaries.
+            ASSERT_FALSE(qr->replicas.empty());
+            constexpr size_t kOffA = 1234, kLenA = 8000;
+            constexpr size_t kOffB = 40000, kLenB = 12000;
+            std::memset(read_buffer_.data(), 0, kLenA + kLenB);
+            auto multi = reader_->BatchTransferReadRanges(
+                {qr->replicas.front(), qr->replicas.front()},
+                {{{read_buffer_.data(), kLenA}},
+                 {{read_buffer_.data() + kLenA, kLenB}}},
+                {{kOffA}, {kOffB}});
+            ASSERT_TRUE(multi.size() == 2u && multi[0] && multi[1]);
+            EXPECT_EQ(*multi[0], static_cast<int64_t>(kLenA));
+            EXPECT_EQ(*multi[1], static_cast<int64_t>(kLenB));
+            ExpectBytesEqual({read_buffer_.data(), kLenA},
+                             {expected.data() + kOffA, kLenA}, "scatter_a");
+            ExpectBytesEqual({read_buffer_.data() + kLenA, kLenB},
+                             {expected.data() + kOffB, kLenB}, "scatter_b");
+        }
+    }
+}
+
+TEST_F(PiecePutIntegrationTest,
+       MixedBatchStaysHiddenUntilCompleteAndIsolatesInvalidItems) {
+    // Large mixed batch of single-piece, two-piece, and out-of-bounds items.
+    constexpr size_t kCount = 70, kSize = 4096;
+    std::vector<Client::PutItem> p0_items, p1_items;
+    std::vector<std::string> all_keys;
+    p0_items.reserve(kCount + 1);
+    all_keys.reserve(kCount);
+
+    for (size_t i = 0; i < kCount; ++i) {
+        std::string key = "piece/m/" + std::to_string(i);
+        all_keys.push_back(key);
+        auto* buf0 = sources_[0].bytes.data() + i * kSize;
+        std::memset(buf0, static_cast<int>('A' + (i % 26)), kSize);
+        if (i % 2 == 0) {
+            p0_items.push_back(
+                {key, {Slice{buf0, kSize}}, {0, kSize, "single"}});
+        } else {
+            auto* buf1 = sources_[1].bytes.data() + i * kSize;
+            std::memset(buf1, static_cast<int>('a' + (i % 26)), kSize);
+            p0_items.push_back(
+                {key, {Slice{buf0, kSize / 2}}, {0, kSize, "mixed"}});
+            p1_items.push_back(
+                {key, {Slice{buf1, kSize / 2}}, {kSize / 2, kSize, "mixed"}});
+        }
+    }
+    p0_items.push_back({"piece/bad_oob",
+                        {Slice{sources_[0].bytes.data(), kSize}},
+                        {kSize / 2, kSize, "bad"}});
+
+    auto res0 = sources_[0].client->BatchPut(p0_items);
+    ASSERT_EQ(res0.size(), kCount + 1);
+    for (size_t i = 0; i < kCount; ++i) ASSERT_TRUE(res0[i]) << "i=" << i;
+    ASSERT_FALSE(res0[kCount]);
+    EXPECT_EQ(res0[kCount].error(), ErrorCode::INVALID_PARAMS);
+
+    auto mid = reader_->BatchProbeKey(all_keys);
+    ASSERT_EQ(mid.size(), kCount);
+    for (size_t i = 0; i < kCount; ++i)
+        ASSERT_TRUE(mid[i] && *mid[i] == (i % 2 == 0));
+
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectAllOk(sources_[1].client->BatchPut(p1_items), p1_items.size()));
+    auto fin = reader_->BatchIsExist(all_keys);
+    ASSERT_EQ(fin.size(), kCount);
+    for (const auto& e : fin) ASSERT_TRUE(e && *e);
+    auto bad = reader_->IsExist("piece/bad_oob");
+    ASSERT_TRUE(bad && !*bad);
+
+    std::vector<char> exp69(kSize, static_cast<char>('a' + (69 % 26)));
+    std::fill_n(exp69.begin(), kSize / 2, static_cast<char>('A' + (69 % 26)));
+    ASSERT_NO_FATAL_FAILURE(ExpectKeyBytes(all_keys[69], exp69));
+    ASSERT_NO_FATAL_FAILURE(ExpectKeyBytes(
+        all_keys[68],
+        std::vector<char>(kSize, static_cast<char>('A' + (68 % 26)))));
+}
+
+TEST_F(PiecePutIntegrationTest,
+       DummyClientAssemblesMultiPieceAndIsolatesInvalidItems) {
+    ScopedDummyClientStack stack;
+    ASSERT_NO_FATAL_FAILURE(stack.Start(master_.master_address()));
+
+    constexpr size_t kHalf = 4096;
+    std::vector<char> dummy_buf(kHalf * 2), unreg_buf(kHalf, 0x3C);
+    for (size_t i = 0; i < dummy_buf.size(); ++i)
+        dummy_buf[i] = static_cast<char>((i * 19 + 3) & 0xFF);
+    const bool reg_ok =
+        stack.dummy()->register_buffer(dummy_buf.data(), dummy_buf.size()) == 0;
+    ASSERT_TRUE(reg_ok);
+    auto unreg = [d = stack.dummy()](void* p) {
+        EXPECT_EQ(d->unregister_buffer(p), 0);
+    };
+    std::unique_ptr<void, decltype(unreg)> dummy_reg(dummy_buf.data(), unreg);
+
+    // Mixed batch: piece 0 of multi-piece + standalone peer + 3 invalid items.
+    const std::vector<std::string> keys{"piece/d_mixed", "piece/d_oob",
+                                        "piece/d_null0", "piece/d_unreg",
+                                        "piece/d_good"};
+    std::vector<Client::PutItem> batch{
+        {keys[0],
+         {Slice{dummy_buf.data(), 1024},
+          Slice{dummy_buf.data() + 1024, kHalf - 1024}},
+         {0, kHalf * 2, "d-r1"}},
+        {keys[1], {Slice{dummy_buf.data(), kHalf}}, {kHalf / 2, kHalf, "w1"}},
+        {keys[2], {Slice{nullptr, 0}}, {0, kHalf, "w2"}},
+        {keys[3], {Slice{unreg_buf.data(), kHalf}}, {0, kHalf, "w3"}},
+        {keys[4], {Slice{dummy_buf.data() + kHalf, kHalf}}, {0, kHalf, "w4"}},
+    };
+    const int invalid = static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(stack.dummy()->batch_put(batch),
+              (std::vector<int>{0, invalid, invalid, invalid, 0}));
+
+    // Mismatched per-key hints fail upfront even when all items are valid.
+    ReplicateConfig bad_hints;
+    bad_hints.group_ids = std::vector<std::string>{"only-one"};
+    const std::array<Client::PutItem, 2> valid_pair{
+        Client::PutItem{"piece/hint_bad_0",
+                        {Slice{dummy_buf.data(), kHalf}},
+                        {0, kHalf, "h1"}},
+        Client::PutItem{"piece/hint_bad_1",
+                        {Slice{dummy_buf.data() + kHalf, kHalf}},
+                        {0, kHalf, "h2"}},
+    };
+    EXPECT_EQ(stack.dummy()->batch_put(valid_pair, bad_hints),
+              (std::vector<int>{invalid, invalid}));
+    auto direct_hint_res = sources_[0].client->BatchPut(
+        std::array{
+            Client::PutItem{"piece/hint_bad_0",
+                            {Slice{sources_[0].bytes.data(), kHalf}},
+                            {0, kHalf, "h3"}},
+            Client::PutItem{"piece/hint_bad_1",
+                            {Slice{sources_[0].bytes.data() + kHalf, kHalf}},
+                            {0, kHalf, "h4"}},
+        },
+        bad_hints);
+    ASSERT_EQ(direct_hint_res.size(), 2u);
+    EXPECT_EQ(direct_hint_res[0].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(direct_hint_res[1].error(), ErrorCode::INVALID_PARAMS);
+
+    // Unsupported ReplicateConfig fails uniformly with NOT_SUPPORTED even when
+    // paired with an invalid-slice item, without copying into DummyClient SHM.
+    ReplicateConfig unsupported_cfg;
+    unsupported_cfg.prefer_alloc_in_same_node = true;
+    const int not_supported = static_cast<int>(toInt(ErrorCode::NOT_SUPPORTED));
+    const std::array<Client::PutItem, 2> mixed_bad_cfg{
+        Client::PutItem{
+            "piece/cfg_bad_0", {Slice{nullptr, 0}}, {0, kHalf, "c1"}},
+        Client::PutItem{"piece/cfg_bad_1",
+                        {Slice{dummy_buf.data(), kHalf}},
+                        {0, kHalf, "c2"}},
+    };
+    EXPECT_EQ(stack.dummy()->batch_put(mixed_bad_cfg, unsupported_cfg),
+              (std::vector<int>{not_supported, not_supported}));
+    auto direct_cfg_res = sources_[0].client->BatchPut(
+        std::array{
+            Client::PutItem{
+                "piece/cfg_bad_0", {Slice{nullptr, 0}}, {0, kHalf, "c3"}},
+            Client::PutItem{"piece/cfg_bad_1",
+                            {Slice{sources_[0].bytes.data(), kHalf}},
+                            {0, kHalf, "c4"}},
+        },
+        unsupported_cfg);
+    ASSERT_EQ(direct_cfg_res.size(), 2u);
+    EXPECT_EQ(direct_cfg_res[0].error(), ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(direct_cfg_res[1].error(), ErrorCode::NOT_SUPPORTED);
+
+    auto mid = reader_->BatchIsExist(keys);
+    ASSERT_EQ(mid.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i)
+        ASSERT_TRUE(mid[i] && *mid[i] == (i == 4u)) << keys[i];
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectKeyBytes(keys[4], {dummy_buf.data() + kHalf, kHalf}));
+
+    // Direct Client finishes second half of keys[0] -> full object readable.
+    auto* direct_buf = sources_[0].bytes.data();
+    for (size_t i = 0; i < kHalf; ++i)
+        direct_buf[i] = static_cast<char>((i * 23 + 11) & 0xFF);
+    ASSERT_NO_FATAL_FAILURE(ExpectAllOk(
+        sources_[0].client->BatchPut(std::array{Client::PutItem{
+            keys[0], {Slice{direct_buf, kHalf}}, {kHalf, kHalf * 2, "d-r1"}}}),
+        1u));
+    std::vector<char> expected(kHalf * 2);
+    std::memcpy(expected.data(), dummy_buf.data(), kHalf);
+    std::memcpy(expected.data() + kHalf, direct_buf, kHalf);
+    ASSERT_NO_FATAL_FAILURE(ExpectKeyBytes(keys[0], expected));
+}
+
+TEST_F(PiecePutIntegrationTest,
+       BatchTransferWriteRangesIsolatesPerEntryFailureFromHealthyPeers) {
+    constexpr size_t kLen = 4096;
+    const std::string healthy_key = "piece/scatter_isolation_healthy";
+    ASSERT_NO_FATAL_FAILURE(ExpectAllOk(
+        sources_[0].client->BatchPut(
+            std::array{Client::PutItem{healthy_key,
+                                       {Slice{sources_[0].bytes.data(), kLen}},
+                                       {0, kLen, "seed"}}}),
+        1u));
+
+    auto qr = reader_->Query(healthy_key);
+    ASSERT_TRUE(qr && !qr->replicas.empty());
+    Replica::Descriptor good_rep = qr->replicas.front();
+    Replica::Descriptor bad_rep = good_rep;
+    bad_rep.get_memory_descriptor().buffer_descriptor.transport_endpoint_ =
+        "127.0.0.1:1";
+
+    std::vector<char> payload(kLen);
+    for (size_t i = 0; i < kLen; ++i) {
+        payload[i] = static_cast<char>((i * 31 + 7) & 0xFF);
+    }
+    std::memcpy(sources_[0].bytes.data(), payload.data(), kLen);
+
+    auto res = sources_[0].client->BatchTransferWriteRanges(
+        {{good_rep}, {bad_rep}},
+        {{{sources_[0].bytes.data(), kLen}},
+         {{sources_[0].bytes.data(), kLen}}},
+        {{0}, {0}});
+    ASSERT_EQ(res.size(), 2u);
+    ASSERT_TRUE(res[0].has_value())
+        << "Healthy entry was clobbered: " << toString(res[0].error());
+    EXPECT_EQ(*res[0], static_cast<int64_t>(kLen));
+    EXPECT_FALSE(res[1].has_value());
+    ASSERT_NO_FATAL_FAILURE(ExpectKeyBytes(healthy_key, payload));
+}
+
+}  // namespace
+}  // namespace mooncake::test

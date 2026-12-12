@@ -95,6 +95,16 @@ struct RpcNameTraits<&MasterRpcContract::BatchGetReplicaList> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::BatchPiecePutStart> {
+    static constexpr const char* value = "BatchPiecePutStart";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::BatchPiecePutFinish> {
+    static constexpr const char* value = "BatchPiecePutFinish";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::PutStart> {
     static constexpr const char* value = "PutStart";
 };
@@ -869,6 +879,31 @@ MasterClient::BatchGetReplicaListReadOnly(
         invoke_batch_rpc<&MasterRpcContract::BatchGetReplicaListForAdmin,
                          GetReplicaListResponse>(object_keys.size(),
                                                  object_keys, tenant_id);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+MasterClient::BatchPiecePutStart(const std::vector<PiecePutStartItem>& items,
+                                 const ReplicateConfig& config) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPiecePutStart");
+    timer.LogRequest("items_count=", items.size());
+
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchPiecePutStart,
+                                   PiecePutStartResponse>(
+        items.size(), client_id_, tenant_id_.value(), items, config);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPiecePutFinish(
+    const std::vector<PiecePutFinishRequest>& items) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPiecePutFinish");
+    timer.LogRequest("items_count=", items.size());
+
+    auto result =
+        invoke_batch_rpc<&MasterRpcContract::BatchPiecePutFinish, void>(
+            items.size(), client_id_, tenant_id_.value(), items);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }

@@ -131,6 +131,9 @@ endif()
 add_subdirectory(master_service)
 
 add_store_test(master_service_test master_service_test.cpp)
+add_store_test(piece_put_validation_test piece_put_validation_test.cpp)
+add_store_test(piece_put_master_test piece_put_master_test.cpp)
+add_store_test(piece_put_integration_test piece_put_integration_test.cpp)
 add_store_test(master_service_restore_lifecycle_test
                master_service_restore_lifecycle_test.cpp)
 add_store_test(master_service_probe_policy_test

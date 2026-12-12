@@ -497,6 +497,60 @@ struct Slice {
     size_t size{0};
 };
 
+/**
+ * @brief Scatter-gather buffer composed of one or more contiguous memory
+ * slices. Encapsulates slice validation, total byte length calculation, and
+ * zero-based relative offset planning.
+ */
+struct SliceBuffer {
+    std::vector<Slice> slices;
+
+    SliceBuffer() = default;
+    explicit SliceBuffer(std::vector<Slice> s) : slices(std::move(s)) {}
+    SliceBuffer(std::initializer_list<Slice> s) : slices(s) {}
+
+    [[nodiscard]] bool empty() const noexcept { return slices.empty(); }
+    [[nodiscard]] size_t size() const noexcept { return slices.size(); }
+
+    // Total byte length across slices (unvalidated, for display / metrics).
+    [[nodiscard]] uint64_t TotalBytes() const noexcept {
+        uint64_t total = 0;
+        for (const auto& s : slices) {
+            total += static_cast<uint64_t>(s.size);
+        }
+        return total;
+    }
+
+    // Validates that the buffer is non-empty, every slice has a non-null
+    // pointer and non-zero size, and total length fits in int64_t.
+    [[nodiscard]] std::optional<uint64_t> ValidatedTotalBytes() const noexcept {
+        if (slices.empty()) {
+            return std::nullopt;
+        }
+        uint64_t length = 0;
+        for (const auto& s : slices) {
+            if (!s.ptr || s.size == 0 ||
+                s.size > std::numeric_limits<int64_t>::max() - length) {
+                return std::nullopt;
+            }
+            length += s.size;
+        }
+        return length;
+    }
+
+    // Builds zero-based relative byte offsets matching `slices`.
+    [[nodiscard]] std::vector<uint64_t> ZeroBasedOffsets() const {
+        std::vector<uint64_t> offsets;
+        offsets.reserve(slices.size());
+        uint64_t offset = 0;
+        for (const auto& s : slices) {
+            offsets.push_back(offset);
+            offset += s.size;
+        }
+        return offsets;
+    }
+};
+
 const static uint64_t kMinSliceSize = facebook::cachelib::Slab::kMinAllocSize;
 const static uint64_t kMaxSliceSize =
     facebook::cachelib::Slab::kSize - 16;  // should be lower than limit

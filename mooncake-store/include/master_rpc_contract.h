@@ -76,6 +76,15 @@ class MasterRpcContract {
     tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListForAdmin(
         const std::string& key, const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const UUID& client_id, const std::string& tenant_id,
+                       const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPiecePutFinish(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::vector<PiecePutFinishRequest>& items);
+
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
@@ -414,6 +423,8 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaList);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaList);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaListForAdmin);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaListForAdmin);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPiecePutStart);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPiecePutFinish);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutStart);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ValidateColdWrite);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(FinishColdWrite);
