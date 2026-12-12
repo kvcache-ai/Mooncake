@@ -9,6 +9,7 @@ from pg_test_utils import (
     MooncakePGCUDABackendTestCase,
     MooncakePGMUSABackendTestCase,
     MooncakePGWorkerContext,
+    MooncakePGXPUBackendTestCase,
 )
 from transfer_fault_injection import TransferFault, preload_transfer_fault
 
@@ -368,17 +369,18 @@ def _async_ops_on_independent_streams_worker(
     allow_rank_one_to_start,
 ) -> None:
     device = ctx.init_group()
-    stream_a = torch.cuda.Stream(device=device)
-    stream_b = torch.cuda.Stream(device=device)
+    device_module = torch.get_device_module(device)
+    stream_a = device_module.Stream(device=device)
+    stream_b = device_module.Stream(device=device)
 
     rank_zero_submitted_both = True
     if ctx.rank == 1:
         rank_zero_submitted_both = allow_rank_one_to_start.wait(timeout=5.0)
 
-    with torch.cuda.stream(stream_a):
+    with device_module.stream(stream_a):
         tensor_a = torch.tensor([ctx.rank + 1], dtype=torch.int32, device=device)
         work_a = dist.all_reduce(tensor_a, op=dist.ReduceOp.SUM, async_op=True)
-    with torch.cuda.stream(stream_b):
+    with device_module.stream(stream_b):
         tensor_b = torch.tensor([(ctx.rank + 1) * 10], dtype=torch.int32, device=device)
         work_b = dist.all_reduce(tensor_b, op=dist.ReduceOp.SUM, async_op=True)
 
@@ -397,6 +399,161 @@ def _async_ops_on_independent_streams_worker(
             "values": [int(tensor_a.cpu().item()), int(tensor_b.cpu().item())],
         }
     )
+
+
+_REDUCE_OPS = {
+    "sum": (dist.ReduceOp.SUM, torch.sum),
+    "product": (dist.ReduceOp.PRODUCT, torch.prod),
+    "min": (dist.ReduceOp.MIN, torch.amin),
+    "max": (dist.ReduceOp.MAX, torch.amax),
+}
+
+
+_ALLREDUCE_INPUT_PERIOD = 5
+
+
+def _allreduce_input(
+    rank: int, round_index: int, count: int, dtype, device="cpu"
+) -> torch.Tensor:
+    values = torch.arange(count, device=device) % _ALLREDUCE_INPUT_PERIOD
+    values = values + round_index + rank
+    if dtype == torch.bool:
+        return values % 2 == 0
+    return values.to(dtype)
+
+
+def _allreduce_dtypes_worker(ctx: MooncakePGWorkerContext) -> None:
+    """All-reduces every dtype of the GPU reduce kernel with each operation.
+
+    The inputs change every round, so a round that reads a buffer half's data
+    from an earlier round fails. The last tensor is larger than a buffer half,
+    so one collective runs in several chunks over both halves.
+    """
+    ctx.init_group()
+    cases = 0
+    for round_index in range(3):
+        for dtype in (
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.float32,
+            torch.float64,
+            torch.bool,
+            torch.bfloat16,
+        ):
+            for count in (1, 1000, 65539):
+                for op, reduce in _REDUCE_OPS.values():
+                    tensor = _allreduce_input(
+                        ctx.rank, round_index, count, dtype, ctx.device
+                    )
+                    dist.all_reduce(tensor, op=op)
+                    # The inputs repeat, so reduce one period on the CPU and
+                    # compare on the device: CPU operations on whole tensors
+                    # are slow when both ranks start a thread per core.
+                    period = min(count, _ALLREDUCE_INPUT_PERIOD)
+                    inputs = torch.stack(
+                        [
+                            _allreduce_input(peer, round_index, period, dtype)
+                            for peer in range(ctx.world_size)
+                        ]
+                    ).to(torch.float64)
+                    expected = reduce(inputs, dim=0).to(dtype).to(ctx.device)
+                    expected = expected[torch.arange(count, device=ctx.device) % period]
+                    assert torch.equal(tensor, expected), (
+                        round_index,
+                        dtype,
+                        count,
+                        op,
+                        ctx.rank,
+                    )
+                    cases += 1
+
+        large = torch.full(((1 << 22) + 3,), ctx.rank + round_index, device=ctx.device)
+        dist.all_reduce(large)
+        expected = sum(peer + round_index for peer in range(ctx.world_size))
+        assert bool(torch.all(large == expected)), (round_index, ctx.rank)
+    ctx.record_result({"cases": cases})
+
+
+def _work_wait_on_another_stream_worker(
+    ctx: MooncakePGWorkerContext,
+    allow_rank_one_to_start,
+) -> None:
+    device = ctx.init_group()
+    device_module = torch.get_device_module(device)
+    side_stream = device_module.Stream(device=device)
+
+    rank_zero_returned_from_wait = True
+    if ctx.rank == 1:
+        rank_zero_returned_from_wait = allow_rank_one_to_start.wait(timeout=5.0)
+
+    with device_module.stream(side_stream):
+        tensor = torch.tensor([ctx.rank + 1], dtype=torch.int32, device=device)
+        work = dist.all_reduce(tensor, op=dist.ReduceOp.SUM, async_op=True)
+    # Orders the current stream after the operation without blocking the CPU,
+    # so rank 0 returns before rank 1 has submitted its part.
+    work.wait()
+    if ctx.rank == 0:
+        allow_rank_one_to_start.set()
+
+    device_module.synchronize(device)
+    ctx.record_result(
+        {
+            "rank_zero_returned_from_wait": rank_zero_returned_from_wait,
+            "value": int(tensor.cpu().item()),
+        }
+    )
+
+
+def _groups_in_opposite_orders_worker(ctx: MooncakePGWorkerContext) -> None:
+    """Keeps a collective of group A in flight while group B runs many chunks.
+
+    Rank 0 issues an async all-reduce on A and then a multi-chunk all-reduce on
+    B. Rank 1 issues B first, so A cannot complete on rank 0 until B has.
+    """
+    device = ctx.init_group()
+    device_module = torch.get_device_module(device)
+    group_a = dist.new_group(ranks=[0, 1], backend=ctx.backend_name)
+    group_b = dist.new_group(ranks=[0, 1], backend=ctx.backend_name)
+    side_stream = device_module.Stream(device=device)
+    small = torch.tensor([ctx.rank + 1], dtype=torch.int32, device=device)
+    # 20 MiB: more than one chunk of the 16 MiB collective buffer.
+    large = torch.full((5 << 20,), ctx.rank + 1, dtype=torch.int32, device=device)
+    if ctx.rank == 0:
+        with device_module.stream(side_stream):
+            work = dist.all_reduce(small, group=group_a, async_op=True)
+        dist.all_reduce(large, group=group_b)
+        work.wait()
+    else:
+        dist.all_reduce(large, group=group_b)
+        dist.all_reduce(small, group=group_a)
+    device_module.synchronize(device)
+    ctx.record_result(
+        {
+            "small": int(small.cpu().item()),
+            "large_ok": bool(torch.all(large == 3).cpu().item()),
+        }
+    )
+
+
+def _xpu_graph_capture_rejected_worker(ctx: MooncakePGWorkerContext) -> None:
+    device = ctx.init_group()
+    tensor = torch.ones(16, device=device)
+    dist.all_reduce(tensor)
+    torch.xpu.synchronize(device)
+    error = ""
+    graph = torch.xpu.XPUGraph()
+    try:
+        with torch.xpu.graph(graph):
+            dist.all_reduce(tensor)
+    except RuntimeError as exc:
+        error = str(exc)
+    # The rejected call launched nothing, so the group still works.
+    tensor.fill_(ctx.rank + 1)
+    dist.all_reduce(tensor)
+    ctx.record_result({"error": error, "value": int(tensor[0].cpu().item())})
 
 
 def _slow_finisher_of_a_half_worker(
@@ -539,12 +696,33 @@ class _CollectiveTestMixin:
             self.assertEqual(row["value"], expected)
 
 
+class _GpuStreamTestMixin:
+    """Tests of side streams, shared by the GPU backends whose streams they use."""
+
+    def test_async_ops_on_independent_streams(self) -> None:
+        spawn_ctx = mp.get_context("spawn")
+        allow_rank_one_to_start = spawn_ctx.Event()
+        rows = self.spawn_backend_and_collect(
+            _async_ops_on_independent_streams_worker,
+            allow_rank_one_to_start,
+        )
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertEqual(row["values"], [3, 30])
+
+        rank_one = next(row for row in rows if row["rank"] == 1)
+        self.assertTrue(
+            rank_one["rank_zero_submitted_both"],
+            "rank 0 blocked before submitting both async operations",
+        )
+
+
 class TestMooncakePGCollectivesCPU(_CollectiveTestMixin, MooncakePGCPUBackendTestCase):
     world_size = 4
 
 
 class TestMooncakePGCollectivesCUDA(
-    _CollectiveTestMixin, MooncakePGCUDABackendTestCase
+    _CollectiveTestMixin, _GpuStreamTestMixin, MooncakePGCUDABackendTestCase
 ):
     world_size = 2
 
@@ -573,28 +751,56 @@ class TestMooncakePGCollectivesCUDA(
         for row in rows:
             self.assertEqual(row["replays"], 12)
 
-    def test_async_ops_on_independent_streams(self) -> None:
-        spawn_ctx = mp.get_context("spawn")
-        allow_rank_one_to_start = spawn_ctx.Event()
-        rows = self.spawn_backend_and_collect(
-            _async_ops_on_independent_streams_worker,
-            allow_rank_one_to_start,
-        )
-        self.assert_all_ok(rows)
-        for row in rows:
-            self.assertEqual(row["values"], [3, 30])
-
-        rank_one = next(row for row in rows if row["rank"] == 1)
-        self.assertTrue(
-            rank_one["rank_zero_submitted_both"],
-            "rank 0 blocked before submitting both async operations",
-        )
-
 
 class TestMooncakePGCollectivesMUSA(
     _CollectiveTestMixin, MooncakePGMUSABackendTestCase
 ):
     world_size = 2
+
+
+class TestMooncakePGCollectivesXPU(
+    _CollectiveTestMixin, _GpuStreamTestMixin, MooncakePGXPUBackendTestCase
+):
+    world_size = 2
+
+    def test_allreduce_dtypes_ops_and_rounds(self) -> None:
+        rows = self.spawn_backend_and_collect(_allreduce_dtypes_worker, timeout_s=60.0)
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertEqual(row["cases"], 324)
+
+    def test_work_wait_does_not_block_the_cpu(self) -> None:
+        spawn_ctx = mp.get_context("spawn")
+        allow_rank_one_to_start = spawn_ctx.Event()
+        rows = self.spawn_backend_and_collect(
+            _work_wait_on_another_stream_worker,
+            allow_rank_one_to_start,
+        )
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertEqual(row["value"], 3)
+
+        rank_one = next(row for row in rows if row["rank"] == 1)
+        self.assertTrue(
+            rank_one["rank_zero_returned_from_wait"],
+            "Work.wait() on rank 0 blocked until the operation completed",
+        )
+
+    def test_groups_in_opposite_orders_with_a_multi_chunk_collective(self) -> None:
+        rows = self.spawn_backend_and_collect(
+            _groups_in_opposite_orders_worker, timeout_s=60.0
+        )
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertEqual(row["small"], 3)
+            self.assertTrue(row["large_ok"])
+
+    def test_graph_capture_is_rejected(self) -> None:
+        rows = self.spawn_backend_and_collect(_xpu_graph_capture_rejected_worker)
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertIn("does not support XPU graph capture", row["error"])
+            self.assertEqual(row["value"], 3)
 
 
 if __name__ == "__main__":

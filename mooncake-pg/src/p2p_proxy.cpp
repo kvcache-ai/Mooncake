@@ -2,7 +2,7 @@
 #include <mutex>
 #include <p2p_proxy.h>
 #include <mooncake_communicator.h>
-#include <cuda_alike.h>
+#include "pg_gpu_api.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>

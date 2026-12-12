@@ -50,6 +50,30 @@ PyTorch XPU installs, so build it with a oneAPI release that ships the same
 runtime major version (`libsycl.so.N`). For example, PyTorch 2.14+xpu ships
 `libsycl.so.9`, from oneAPI 2026.
 
+Mooncake PG on Intel XPU moves device memory through TENT, so it needs a TENT
+build: add `-DWITH_PG=ON` to the {ref}`Intel XPU build <build-with-intel-xpu>`
+and run with `MC_USE_TENT=1`. The `mooncake` backend then serves `xpu`
+tensors. Its Torch adapter compiles at first import against PyTorch's XPU
+headers, which need the oneAPI DPC++ compiler's SYCL headers, so source
+`/opt/intel/oneapi/setvars.sh` (or put `icpx` on `PATH`) first.
+
+Each in-flight collective holds a thread of the SYCL host-task pool, whose
+size `SYCL_QUEUE_THREAD_POOL_SIZE` defaults to one thread. When the variable
+is unset, Mooncake PG sets it to 4 as it loads. GPU communicators fail to
+initialize if it is below 2. Set it yourself to at least 2 for each XPU
+device that the process uses Mooncake PG on. The SYCL runtime reads the
+value when the process runs its first SYCL host task, so set it before that.
+
+Three limitations apply on XPU:
+
+- Collectives use the legacy GPU path.
+- XPU graph capture is not supported: an operation issued while its stream
+  is capturing raises an error.
+- `torch.xpu.Stream.wait_stream()` and `torch.xpu.Event.wait()` block the
+  calling thread until a collective queued on the other stream completes.
+  Order a stream after a collective with `Work.wait()` instead, which does
+  not block the CPU.
+
 PG symbols are exposed through `mooncake.pg`; `mooncake.ep` is the EP entry point
 and no longer re-exports PG symbols. Existing callers should move imports such
 as `MooncakeBackendOptions` and `set_host_ip` from `mooncake.ep` to
@@ -89,6 +113,16 @@ Run it with the usual PyTorch launcher, for example:
 
 ```bash
 torchrun --nproc-per-node=2 pg_quickstart.py
+```
+
+### XPU backend
+
+On Intel XPU the same script selects the XPU device instead, and runs with
+`MC_USE_TENT=1`:
+
+```python
+torch.xpu.set_device(local_rank)
+device = torch.device("xpu", local_rank)
 ```
 
 ### CPU backend

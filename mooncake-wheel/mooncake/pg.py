@@ -19,6 +19,7 @@ _SOURCE_NAMES = ("pg_py.cpp", "mooncake_backend.cpp", "work_handles.cpp")
 _HEADER_NAMES = (
     "mooncake_backend.h",
     "work_handles.h",
+    "torch_gpu.h",
     "torch_utils.h",
     "pg_utils.h",
     "mooncake_pg.h",
@@ -41,6 +42,20 @@ def _using_maca() -> bool:
     if configured is not None:
         return _env_enabled("MOONCAKE_EP_USE_MACA")
     return bool(getattr(getattr(torch, "version", None), "maca", None))
+
+
+def _using_xpu() -> bool:
+    return bool(getattr(getattr(torch, "version", None), "xpu", None))
+
+
+def _sycl_home() -> Path | None:
+    """The SYCL compiler or runtime root PyTorch XPU extensions build against."""
+    from torch.utils.cpp_extension import SYCL_HOME
+
+    if not SYCL_HOME:
+        return None
+    root = Path(SYCL_HOME)
+    return root if (root / "include" / "sycl" / "sycl.hpp").is_file() else None
 
 
 def _load_torchada() -> None:
@@ -106,6 +121,7 @@ def _cache_key(source_dir: Path, core_path: Path, backend: str) -> str:
     digest.update(torch.__version__.encode())
     digest.update(str(torch.version.cuda).encode())
     digest.update(str(getattr(torch.version, "musa", None)).encode())
+    digest.update(str(getattr(torch.version, "xpu", None)).encode())
     digest.update(str(torch._C._GLIBCXX_USE_CXX11_ABI).encode())
     digest.update(str(torch.version.git_version).encode())
     digest.update(backend.encode())
@@ -130,6 +146,8 @@ def _build_lock(lock_path: Path):
 
 
 def _adapter_module_name(is_musa: bool) -> str:
+    if _using_xpu():
+        return "_mooncake_pg_jit_xpu"
     return "_mooncake_pg_jit_musa" if is_musa else "_mooncake_pg_jit_cuda"
 
 
@@ -214,6 +232,8 @@ def _cache_directory(source_dir: Path, core_path: Path, is_musa: bool) -> Path:
         backend = f"musa:{os.environ.get('MTGPU_TARGET', 'mp_31')}"
     elif _using_maca():
         backend = "maca"
+    elif _using_xpu():
+        backend = "xpu"
     else:
         backend = "cuda"
     return _cache_root() / _cache_key(source_dir, core_path, backend)
@@ -224,6 +244,7 @@ def _build_adapter(source_dir: Path, core_path: Path, build_dir: Path):
     verbose = os.environ.get("MOONCAKE_PG_JIT_VERBOSE", "0") == "1"
     is_musa = _using_musa()
     is_maca = _using_maca()
+    is_xpu = _using_xpu()
     extra_cflags = [
         "-std=c++20",
         "-O3",
@@ -309,6 +330,25 @@ def _build_adapter(source_dir: Path, core_path: Path, build_dir: Path):
             "-DMOONCAKE_EP_USE_MUSA=1",
         ]
         extra_cflags += ["-DUSE_MUSA", "-DMOONCAKE_EP_USE_MUSA=1"]
+    elif is_xpu:
+        # The adapter is host C++ that includes PyTorch's XPU stream headers,
+        # which need the SYCL headers; no SYCL device code is compiled here.
+        from torch.utils.cpp_extension import include_paths
+
+        sycl_lib_dirs = [
+            path for path in library_paths("xpu") if path not in library_paths()
+        ]
+        extra_ldflags += [
+            *[f"-Wl,-rpath,{path}" for path in sycl_lib_dirs],
+            *[f"-L{path}" for path in sycl_lib_dirs],
+            "-lc10_xpu",
+            "-ltorch_xpu",
+            "-lsycl",
+        ]
+        extra_cuda_cflags = None
+        extra_cflags += ["-DUSE_XPU"]
+        adapter_source_dir = source_dir
+        source_paths = [_source_path(source_dir, name) for name in _SOURCE_NAMES]
     else:
         # Retain the CUDA link contract validated by the fresh-wheel smoke.
         if not is_maca:
@@ -319,20 +359,25 @@ def _build_adapter(source_dir: Path, core_path: Path, build_dir: Path):
         adapter_source_dir = source_dir
         source_paths = [_source_path(source_dir, name) for name in _SOURCE_NAMES]
 
+    extra_include_paths = [
+        str(adapter_source_dir),
+        str(adapter_source_dir / "include"),
+        str(adapter_source_dir.parent / "include"),
+    ]
+    if is_xpu:
+        extra_include_paths += [
+            path for path in include_paths("xpu") if path not in include_paths()
+        ]
     return load(
         name=_adapter_module_name(is_musa),
         sources=[str(path) for path in source_paths],
         extra_cflags=extra_cflags,
         extra_cuda_cflags=extra_cuda_cflags,
-        extra_include_paths=[
-            str(adapter_source_dir),
-            str(adapter_source_dir / "include"),
-            str(adapter_source_dir.parent / "include"),
-        ],
+        extra_include_paths=extra_include_paths,
         extra_ldflags=extra_ldflags,
         build_directory=str(build_dir),
         verbose=verbose,
-        with_cuda=True,
+        with_cuda=not is_xpu,
     )
 
 
@@ -355,6 +400,7 @@ def _load_jit_adapter():
 
     is_musa = _using_musa()
     is_maca = _using_maca()
+    is_xpu = _using_xpu()
     build_dir = _cache_directory(source_dir, core_path, is_musa)
     lock_path = build_dir.with_suffix(".lock")
     try:
@@ -385,6 +431,13 @@ def _load_jit_adapter():
                     raise ImportError(
                         "Mooncake PG MACA JIT requires the MACA compiler (mxcc). "
                         "Set MACA_HOME or add mxcc to PATH."
+                    )
+            elif is_xpu:
+                if _sycl_home() is None:
+                    raise ImportError(
+                        "Mooncake PG XPU JIT requires the SYCL headers. Install "
+                        "the Intel oneAPI DPC++ compiler and put icpx on PATH "
+                        "(for example, source /opt/intel/oneapi/setvars.sh)."
                     )
             else:
                 from torch.utils.cpp_extension import CUDA_HOME
@@ -428,12 +481,15 @@ def _load_jit_adapter():
 def _compatibility_report() -> int:
     is_musa = _using_musa()
     is_maca = _using_maca()
+    is_xpu = _using_xpu()
     ready = True
+    backend = "MUSA" if is_musa else "MACA" if is_maca else "XPU" if is_xpu else "CUDA"
     print("Mooncake PG JIT compatibility report")
     print(f"  torch: {torch.__version__}")
-    print(f"  backend: {'MUSA' if is_musa else 'MACA' if is_maca else 'CUDA'}")
+    print(f"  backend: {backend}")
     print(f"  torch.version.cuda: {torch.version.cuda}")
     print(f"  torch.version.musa: {getattr(torch.version, 'musa', None)}")
+    print(f"  torch.version.xpu: {getattr(torch.version, 'xpu', None)}")
     source_dir = _source_dir()
     core_path = Path(__file__).with_name("libmooncake_pg.so")
     source_ready = source_dir.is_dir() and all(
@@ -462,6 +518,11 @@ def _compatibility_report() -> int:
         mxcc = _mxcc_path()
         print(f"  mxcc: {mxcc or 'missing'}")
         toolchain_ready = mxcc is not None
+    elif is_xpu:
+        sycl_home = _sycl_home()
+        print(f"  SYCL headers: {sycl_home or 'missing'}")
+        print(f"  XPU available: {torch.xpu.is_available()}")
+        toolchain_ready = sycl_home is not None
     else:
         try:
             from torch.utils.cpp_extension import CUDA_HOME
