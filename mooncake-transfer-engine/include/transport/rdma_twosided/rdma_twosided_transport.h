@@ -29,12 +29,14 @@
 namespace mooncake {
 
 class CtrlChannel;
+class RdmaTwoSidedTransportTestPeer;
 
 // RDMA transport with a dedicated CtrlChannel for typed notify frames.
 // One-sided data path is inherited from RdmaTransport; install name is
 // "rdma_twosided" (mutually exclusive with classic "rdma" in MultiTransport).
 class RdmaTwoSidedTransport : public RdmaTransport {
     friend class CtrlChannel;
+    friend class RdmaTwoSidedTransportTestPeer;
 
    public:
     using NotifyDesc = TransferMetadata::NotifyDesc;

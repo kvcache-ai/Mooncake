@@ -543,8 +543,12 @@ TEST_F(NativeNotifyTest, WorkersPollWithoutNotificationChannel) {
         sender_ = makeEngine("127.0.0.1:0");
         receiver_ = makeEngine("127.0.0.1:0");
         failNotifyChannel(false);
-        if (failed_notify_channels == 0)
+        // Counted per transport: channels that failed for rdma must not
+        // stand in for rdma_twosided.
+        const int failed = failed_notify_channels.exchange(0);
+        if (!failed && twosided == std::string("0"))
             GTEST_SKIP() << "ibv_create_comp_channel is not wrapped here";
+        ASSERT_GT(failed, 0);
         ASSERT_NE(sender_, nullptr);
         ASSERT_NE(receiver_, nullptr);
         ASSERT_EQ(sender_->sendNotifyByName(receiver_->getLocalIpAndPort(),

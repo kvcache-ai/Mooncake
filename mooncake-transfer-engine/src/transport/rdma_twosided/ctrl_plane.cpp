@@ -273,15 +273,17 @@ void RdmaTwoSidedTransport::ctrlWorkerLoop() {
     bool armed = false;
     // Starts asleep: the window opens with the first completion.
     auto last_completion = std::chrono::steady_clock::now() - kNotifyPollWindow;
-    while (ctrl_worker_running_.load(std::memory_order_acquire)) {
+    const auto listChannels = [this] {
         std::vector<std::shared_ptr<CtrlChannel>> channels;
-        {
-            std::lock_guard<std::mutex> lock(ctrl_mutex_);
-            channels.reserve(ctrl_channels_.size());
-            for (auto &entry : ctrl_channels_) {
-                if (entry.second) channels.push_back(entry.second);
-            }
+        std::lock_guard<std::mutex> lock(ctrl_mutex_);
+        channels.reserve(ctrl_channels_.size());
+        for (auto &entry : ctrl_channels_) {
+            if (entry.second) channels.push_back(entry.second);
         }
+        return channels;
+    };
+    while (ctrl_worker_running_.load(std::memory_order_acquire)) {
+        const auto channels = listChannels();
         int processed = 0;
         for (auto &channel : channels) {
             int ret = channel->pollCompletions(16);
@@ -297,15 +299,18 @@ void RdmaTwoSidedTransport::ctrlWorkerLoop() {
             bool ok = true;
             if (!armed) {
                 // The loop polls once more before it sleeps: a completion
-                // queued before its CQ was armed raises no event.
+                // queued before its CQ was armed raises no event. The
+                // channels are listed again after the acknowledgement: it
+                // can take the event of a CQ created since `channels` was
+                // listed, and that CQ has to be armed again too.
                 context.ackNotifyEvents();
-                for (auto &channel : channels) ok &= channel->armCq();
-            } else if (poll(fds, 2, kNotifyWaitTimeoutMs) > 0) {
-                for (const auto &fd : fds) ok &= !(fd.revents & ~POLLIN);
+                for (auto &channel : listChannels()) ok &= channel->armCq();
+            } else {
+                ok = waitForNotifyEvents(fds, 2);
             }
             armed = !armed;
             if (!ok) {
-                // A CQ that cannot be armed, or POLLERR on the channel.
+                // A CQ that cannot be armed, or a wait that failed.
                 LOG(WARNING) << "CtrlChannel: worker cannot wait for CQ "
                                 "events and polls";
                 event_wait = false;

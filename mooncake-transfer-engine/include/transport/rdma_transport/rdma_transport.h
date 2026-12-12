@@ -16,6 +16,7 @@
 #define RDMA_TRANSPORT_H_
 
 #include <infiniband/verbs.h>
+#include <poll.h>
 
 #include <atomic>
 #include <chrono>
@@ -203,6 +204,10 @@ class RdmaTransport : public Transport {
     // kNotifyWaitTimeoutMs.
     static constexpr auto kNotifyPollWindow = std::chrono::milliseconds(100);
     static constexpr int kNotifyWaitTimeoutMs = 100;
+    // Waits in poll() until one of `fds` is readable or kNotifyWaitTimeoutMs
+    // passes. False when the worker has to poll its CQs from now on: poll()
+    // failed with an error other than EINTR, or reported one on an fd.
+    static bool waitForNotifyEvents(pollfd *fds, size_t count);
 
    public:
     // MC_RDMA_WRITE_PREFER_DEST_NIC: selectDevice() on the peer for a WRITE's

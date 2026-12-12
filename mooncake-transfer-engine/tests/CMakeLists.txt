@@ -326,6 +326,21 @@ if(UNIX AND NOT APPLE)
   add_test(NAME rdma_async_event_drain_test COMMAND rdma_async_event_drain_test)
 endif()
 
+# The sleep of the idle notification workers of rdma and rdma_twosided, on fake
+# CQs: completion-channel events and poll() are scripted through --wrap, which
+# only rewrites calls linked into the executable, so no RDMA device is needed.
+if(UNIX
+   AND NOT APPLE
+   AND NOT BUILD_SHARED_LIBS)
+  add_executable(rdma_notify_wait_test ${WORKSPACE}/rdma_notify_wait_test.cpp)
+  target_link_libraries(rdma_notify_wait_test PUBLIC transfer_engine gtest
+                                                     gtest_main)
+  target_link_options(
+    rdma_notify_wait_test PRIVATE "-Wl,--wrap=ibv_get_cq_event"
+    "-Wl,--wrap=ibv_ack_cq_events" "-Wl,--wrap=poll")
+  add_test(NAME rdma_notify_wait_test COMMAND rdma_notify_wait_test)
+endif()
+
 if(USE_CXL)
   add_executable(cxl_transport_test ${WORKSPACE}/cxl_transport_test.cpp)
   target_link_libraries(cxl_transport_test PUBLIC transfer_engine gtest

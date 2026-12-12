@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -433,6 +434,15 @@ void RdmaTransport::stopNotifyWorker() {
     if (notify_worker_.joinable()) notify_worker_.join();
 }
 
+bool RdmaTransport::waitForNotifyEvents(pollfd *fds, size_t count) {
+    const int ready = poll(fds, count, kNotifyWaitTimeoutMs);
+    // A signal only ends this wait early.
+    if (ready < 0) return errno == EINTR;
+    for (size_t i = 0; ready && i < count; ++i)
+        if (fds[i].revents & ~POLLIN) return false;
+    return true;
+}
+
 void RdmaTransport::notifyWorkerThread() {
     std::vector<RdmaContext *> contexts;
     std::vector<pollfd> fds{{notify_wakeup_fd_, POLLIN, 0}};
@@ -465,12 +475,12 @@ void RdmaTransport::notifyWorkerThread() {
                 // queued before its CQ was armed raises no event.
                 for (auto *context : contexts)
                     ok &= context->armNotificationCq();
-            } else if (poll(fds.data(), fds.size(), kNotifyWaitTimeoutMs) > 0) {
-                for (const auto &fd : fds) ok &= !(fd.revents & ~POLLIN);
+            } else {
+                ok = waitForNotifyEvents(fds.data(), fds.size());
             }
             armed = !armed;
             if (!ok) {
-                // A CQ that cannot be armed, or POLLERR on a channel.
+                // A CQ that cannot be armed, or a wait that failed.
                 LOG(WARNING) << "RDMA notification worker cannot wait for CQ "
                                 "events and polls";
                 event_wait = false;
