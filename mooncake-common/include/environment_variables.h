@@ -42,6 +42,7 @@ struct FileStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_USE_URING);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_USE_URING);
+    MC_DEFINE_ENV_VAR(bool, MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY);
 };
 
 struct OffloadReadChunkEnvironmentVariables {
