@@ -50,29 +50,24 @@ class FakeMpcommAdapter final : public MpcommAdapter {
    public:
     bool available() const noexcept override { return true; }
 
-    Status init(const std::string &, const std::string &, int port) override {
-        bound_port = port;
+    Status init(const std::string &, const std::string &, int) override {
         return Status::OK();
     }
-    int tcpPort() const override { return bound_port; }
-    Status startAcceptThread() override {
-        ++accept_thread_starts;
-        return Status::OK();
-    }
-    void stopAcceptThread() override { ++accept_thread_stops; }
-    void shutdown() override { ++shutdowns; }
+    int tcpPort() const override { return 0; }
+    Status startAcceptThread() override { return Status::OK(); }
+    void stopAcceptThread() override {}
+    void shutdown() override {}
 
     Status registerMemory(void *, size_t) override { return Status::OK(); }
     void unregisterMemory(void *) override {}
     Status publishBuffer(void *, size_t, int) override { return Status::OK(); }
     void unpublishBuffer(void *) override {}
 
-    Status connect(const std::string &host_id, const std::string &tcp_addr,
+    Status connect(const std::string &, const std::string &tcp_addr,
                    int tcp_port) override {
         {
             std::lock_guard<std::mutex> lock(mutex);
             ++connect_calls;
-            last_connect_host = host_id;
             last_connect_addr = tcp_addr;
             last_connect_port = tcp_port;
         }
@@ -88,12 +83,10 @@ class FakeMpcommAdapter final : public MpcommAdapter {
         return Status::OK();
     }
 
-    Status queryRemoteBuffer(const std::string &host_id,
-                             const std::string &tcp_addr,
+    Status queryRemoteBuffer(const std::string &, const std::string &tcp_addr,
                              int tcp_port) override {
         std::lock_guard<std::mutex> lock(mutex);
         ++query_calls;
-        last_query_host = host_id;
         last_query_addr = tcp_addr;
         last_query_port = tcp_port;
         if (query_failures > 0) {
@@ -125,10 +118,7 @@ class FakeMpcommAdapter final : public MpcommAdapter {
         ++result_calls;
         return outcome;
     }
-    void releaseTransfer(MpcommTransferHandle handle) override {
-        ++release_calls;
-        last_released = handle;
-    }
+    void releaseTransfer(MpcommTransferHandle) override { ++release_calls; }
 
     // --- knobs ---
     int connect_failures{0};
@@ -142,25 +132,18 @@ class FakeMpcommAdapter final : public MpcommAdapter {
     mutable std::mutex mutex;
     int connect_calls{0};
     int query_calls{0};
-    int accept_thread_starts{0};
-    int accept_thread_stops{0};
-    int shutdowns{0};
     int put_calls{0};
     int get_calls{0};
     int result_calls{0};
     int release_calls{0};
-    int bound_port{0};
-    std::string last_connect_host;
     std::string last_connect_addr;
     int last_connect_port{0};
-    std::string last_query_host;
     std::string last_query_addr;
     int last_query_port{0};
     uintptr_t last_local_addr{0};
     uintptr_t last_remote_addr{0};
     size_t last_length{0};
     std::string last_transfer_host;
-    MpcommTransferHandle last_released{kInvalidMpcommTransferHandle};
 
    private:
     MpcommTransferHandle record(uintptr_t local_addr,

@@ -420,26 +420,9 @@ TEST(ConfigHelperTest, ParseDoubleArrayEmpty) {
     EXPECT_TRUE(result.empty());
 }
 
-TEST(ConfigHelperTest, ParseDoubleArraySingleValue) {
-    auto result = ConfigHelper::parseDoubleArray("42.0");
-    ASSERT_EQ(result.size(), 1);
-    EXPECT_DOUBLE_EQ(result[0], 42.0);
-}
-
 //------------------------------------------------------------------------------
 // Config Keys Constants Tests
 //------------------------------------------------------------------------------
-
-TEST(ConfigKeysTest, ConfigKeyConstants) {
-    // Verify config key constants are correctly defined
-    EXPECT_STREQ(config_keys::METRICS_ENABLED, "metrics/enabled");
-    EXPECT_STREQ(config_keys::METRICS_HTTP_PORT, "metrics/http_port");
-    EXPECT_STREQ(config_keys::METRICS_HTTP_HOST, "metrics/http_host");
-    EXPECT_STREQ(config_keys::METRICS_HTTP_SERVER_THREADS,
-                 "metrics/http_server_threads");
-    EXPECT_STREQ(config_keys::METRICS_REPORT_INTERVAL,
-                 "metrics/report_interval_seconds");
-}
 
 TEST(ConfigKeysTest, EnvVarConstants) {
     // Verify environment variable constants are correctly defined

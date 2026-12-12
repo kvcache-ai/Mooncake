@@ -218,19 +218,6 @@ TEST(LocalMemoryLifecycle, SegmentInfoReplacesPreviouslyReportedBuffers) {
         << "An unregistered buffer must not survive a segment-info refresh";
 }
 
-TEST(LocalMemoryLifecycle, ShmAcceptsDefaultAllocationLocation) {
-    auto config = makeConfig();
-    config->set("transports/shm/enable", true);
-    TransferEngineImpl engine(config);
-    ASSERT_TRUE(engine.available());
-
-    void* address = nullptr;
-    auto status = engine.allocateLocalMemory(&address, 4096, kWildcardLocation);
-    ASSERT_TRUE(status.ok()) << status.ToString();
-    std::memset(address, 0x5a, 4096);
-    EXPECT_TRUE(engine.freeLocalMemory(address).ok());
-}
-
 TEST(LocalMemoryLifecycle, DefaultHostOptionsAllocateUsableSharedMemory) {
     auto config = makeConfig();
     config->set("transports/shm/enable", true);

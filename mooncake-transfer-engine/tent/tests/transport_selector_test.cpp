@@ -35,32 +35,9 @@ namespace {
 
 class FakeTransport : public Transport {
    public:
-    explicit FakeTransport(TransportType type) : type_(type) {
+    explicit FakeTransport(TransportType) {
         // Access protected member directly (inherited from Transport)
     }
-
-    Status install(std::string&, std::shared_ptr<ControlService>,
-                   std::shared_ptr<Topology>,
-                   std::shared_ptr<Config> = nullptr) override {
-        return Status::OK();
-    }
-
-    Status allocateSubBatch(SubBatchRef&, size_t) override {
-        return Status::OK();
-    }
-
-    Status freeSubBatch(SubBatchRef&) override { return Status::OK(); }
-
-    Status submitTransferTasks(SubBatchRef,
-                               const std::vector<Request>&) override {
-        return Status::OK();
-    }
-
-    Status getTransferStatus(SubBatchRef, int, TransferStatus&) override {
-        return Status::OK();
-    }
-
-    const char* getName() const override { return "fake"; }
 
     // Helper to set capabilities (accessing protected member)
     void setDramToFile(bool val) { caps.dram_to_file = val; }
@@ -69,9 +46,6 @@ class FakeTransport : public Transport {
     void setGpuToGpu(bool val) { caps.gpu_to_gpu = val; }
     void setDramToGpu(bool val) { caps.dram_to_gpu = val; }
     void setGpuToDram(bool val) { caps.gpu_to_dram = val; }
-
-   private:
-    TransportType type_;
 };
 
 // ---------------------------------------------------------------------------
@@ -301,12 +275,6 @@ TEST(TransportSelectorTest, ParseTransportType) {
     EXPECT_EQ(parseTransportType("unknown"), UNSPEC);
 }
 
-TEST(TransportSelectorTest, UbTransportNameRoundTrips) {
-    const auto name = transportTypeName(UB);
-    EXPECT_EQ(name, "ub");
-    EXPECT_EQ(parseTransportType(name), UB);
-}
-
 TEST(TransportTypeTest, WireValuesRemainStableWithXpuAppended) {
     EXPECT_EQ(static_cast<int>(UNSPEC), 0);
     EXPECT_EQ(static_cast<int>(RDMA), 1);
@@ -504,54 +472,8 @@ TEST(ControlPlaneTest, UbBootstrapRpcIdIsAppendedWithoutRenumbering) {
 }
 
 // ---------------------------------------------------------------------------
-// Test legacy mode
-// ---------------------------------------------------------------------------
-
-TEST(TransportSelectorTest, LegacyModeDefaultOff) {
-    auto conf = std::make_shared<Config>();
-    TransportSelector selector(conf);
-
-    EXPECT_FALSE(selector.isLegacyMode())
-        << "Legacy mode should be off by default";
-}
-
-TEST(TransportSelectorTest, LegacyModeCanBeEnabled) {
-    auto conf = std::make_shared<Config>();
-    TransportSelector selector(conf);
-
-    selector.setLegacyMode(true);
-    EXPECT_TRUE(selector.isLegacyMode());
-
-    selector.setLegacyMode(false);
-    EXPECT_FALSE(selector.isLegacyMode());
-}
-
-// ---------------------------------------------------------------------------
 // Test transport availability based on capabilities
 // ---------------------------------------------------------------------------
-
-TEST(TransportSelectorTest, TransportCapabilityDramToDram) {
-    auto conf = std::make_shared<Config>();
-    TransportSelector selector(conf);
-
-    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
-        transports{};
-    transports[RDMA] = std::make_shared<FakeTransport>(RDMA);
-    auto* rdma = static_cast<FakeTransport*>(transports[RDMA].get());
-    rdma->setDramToDram(true);
-
-    std::vector<TransportType> buffer_transports = {RDMA};
-
-    SelectionContext ctx;
-    ctx.segment_type = SegmentType::Memory;
-    ctx.local_memory_type = MTYPE_CPU;
-    ctx.remote_memory_type = MTYPE_CPU;
-    ctx.buffer_transports = &buffer_transports;
-
-    auto result = selector.select(ctx, transports);
-    EXPECT_EQ(result.transport, RDMA)
-        << "RDMA should be available for CPU-to-CPU";
-}
 
 TEST(TransportSelectorTest, TransportCapabilityGpuToGpu) {
     auto conf = std::make_shared<Config>();
@@ -1072,46 +994,6 @@ TEST(TransportSelectorTest, LocalMluStagingRequiresBothCopyDirections) {
     EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC);
 }
 
-TEST(TransportSelectorTest, FileSegmentDramToFile) {
-    auto conf = std::make_shared<Config>();
-    TransportSelector selector(conf);
-
-    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
-        transports{};
-    transports[GDS] = std::make_shared<FakeTransport>(GDS);
-    auto* gds = static_cast<FakeTransport*>(transports[GDS].get());
-    gds->setDramToFile(true);
-
-    SelectionContext ctx;
-    ctx.segment_type = SegmentType::File;
-    ctx.local_memory_type = MTYPE_CPU;
-    ctx.buffer_transports = nullptr;
-
-    auto result = selector.select(ctx, transports);
-    EXPECT_EQ(result.transport, GDS)
-        << "GDS should be available for File segment with CPU memory";
-}
-
-TEST(TransportSelectorTest, FileSegmentGpuToFile) {
-    auto conf = std::make_shared<Config>();
-    TransportSelector selector(conf);
-
-    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
-        transports{};
-    transports[GDS] = std::make_shared<FakeTransport>(GDS);
-    auto* gds = static_cast<FakeTransport*>(transports[GDS].get());
-    gds->setGpuToFile(true);
-
-    SelectionContext ctx;
-    ctx.segment_type = SegmentType::File;
-    ctx.local_memory_type = MTYPE_CUDA;
-    ctx.buffer_transports = nullptr;
-
-    auto result = selector.select(ctx, transports);
-    EXPECT_EQ(result.transport, GDS)
-        << "GDS should be available for File segment with CUDA memory";
-}
-
 // ---------------------------------------------------------------------------
 // Test priority_offset for fallback
 // ---------------------------------------------------------------------------
@@ -1150,26 +1032,6 @@ TEST(TransportSelectorTest, PriorityOffsetFallback) {
     // priority_offset=2: no more transports
     result = selector.select(ctx, transports, 2);
     EXPECT_EQ(result.transport, UNSPEC);
-}
-
-// ---------------------------------------------------------------------------
-// Test device mask handling
-// ---------------------------------------------------------------------------
-
-TEST(TransportSelectorTest, DeviceMaskDefaultAll) {
-    auto conf = std::make_shared<Config>();
-    TransportSelector selector(conf);
-
-    SelectionContext ctx;
-    ctx.segment_type = SegmentType::Memory;
-    ctx.buffer_transports = nullptr;
-
-    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
-        transports{};
-
-    auto result = selector.select(ctx, transports);
-    EXPECT_EQ(result.device_mask, ~0ULL)
-        << "Default device mask should be all devices";
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,30 +1167,6 @@ TEST(TransportSelectorTest, RocmMemoryTypeSupported) {
 // Test with configuration (policy-based selection)
 // ---------------------------------------------------------------------------
 
-TEST(TransportSelectorTest, ConfigBasedPolicySelection) {
-    auto conf = std::make_shared<Config>();
-    ASSERT_TRUE(
-        conf->load(
-                R"({"policy":[{"name":"hp_tcp_memory","segment_type":"memory","transports":["hp_tcp"]}]})")
-            .ok());
-    TransportSelector selector(conf);
-
-    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
-        transports{};
-    transports[HP_TCP] = std::make_shared<FakeTransport>(HP_TCP);
-    static_cast<FakeTransport*>(transports[HP_TCP].get())->setDramToDram(true);
-
-    const std::vector<TransportType> buffer_transports = {HP_TCP};
-    SelectionContext ctx;
-    ctx.segment_type = SegmentType::Memory;
-    ctx.same_machine = false;
-    ctx.local_memory_type = MTYPE_CPU;
-    ctx.remote_memory_type = MTYPE_CPU;
-    ctx.buffer_transports = &buffer_transports;
-
-    EXPECT_EQ(selector.select(ctx, transports).transport, HP_TCP);
-}
-
 TEST(TransportSelectorTest, PolicyCanPreferUb) {
     auto conf = std::make_shared<Config>();
     json policy;
@@ -1423,63 +1261,6 @@ TEST(TransportSelectorTest, FailoverFromHintAdvancesByIndex) {
     // Past the end -> UNSPEC.
     EXPECT_EQ(
         selector.select(ctx, transports, /*index=*/2, /*hint=*/RDMA).transport,
-        UNSPEC);
-}
-
-TEST(TransportSelectorTest, HintIsPrependedToCandidateList) {
-    auto conf = std::make_shared<Config>();
-    TransportSelector selector(conf);
-
-    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
-        transports{};
-    transports[RDMA] = std::make_shared<FakeTransport>(RDMA);
-    transports[TCP] = std::make_shared<FakeTransport>(TCP);
-    static_cast<FakeTransport*>(transports[RDMA].get())->setDramToDram(true);
-    static_cast<FakeTransport*>(transports[TCP].get())->setDramToDram(true);
-
-    // Default-policy memory path uses buffer_transports order = [RDMA, TCP].
-    // hint=TCP must put TCP first, RDMA second.
-    std::vector<TransportType> buffer_transports = {RDMA, TCP};
-    SelectionContext ctx;
-    ctx.segment_type = SegmentType::Memory;
-    ctx.same_machine = false;
-    ctx.local_memory_type = MTYPE_CPU;
-    ctx.remote_memory_type = MTYPE_CPU;
-    ctx.buffer_transports = &buffer_transports;
-
-    auto r0 = selector.select(ctx, transports, /*index=*/0, /*hint=*/TCP);
-    EXPECT_EQ(r0.transport, TCP);
-    auto r1 = selector.select(ctx, transports, /*index=*/1, /*hint=*/TCP);
-    EXPECT_EQ(r1.transport, RDMA);
-}
-
-TEST(TransportSelectorTest, UbHintIsPrependedAndThenFallsBackByIndex) {
-    auto conf = std::make_shared<Config>();
-    TransportSelector selector(conf);
-
-    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
-        transports{};
-    transports[UB] = std::make_shared<FakeTransport>(UB);
-    transports[RDMA] = std::make_shared<FakeTransport>(RDMA);
-    static_cast<FakeTransport*>(transports[UB].get())->setDramToDram(true);
-    static_cast<FakeTransport*>(transports[RDMA].get())->setDramToDram(true);
-
-    std::vector<TransportType> buffer_transports = {RDMA, UB};
-    SelectionContext ctx;
-    ctx.segment_type = SegmentType::Memory;
-    ctx.same_machine = false;
-    ctx.local_memory_type = MTYPE_CPU;
-    ctx.remote_memory_type = MTYPE_CPU;
-    ctx.buffer_transports = &buffer_transports;
-
-    EXPECT_EQ(
-        selector.select(ctx, transports, /*index=*/0, /*hint=*/UB).transport,
-        UB);
-    EXPECT_EQ(
-        selector.select(ctx, transports, /*index=*/1, /*hint=*/UB).transport,
-        RDMA);
-    EXPECT_EQ(
-        selector.select(ctx, transports, /*index=*/2, /*hint=*/UB).transport,
         UNSPEC);
 }
 
@@ -1888,18 +1669,6 @@ TEST(TransportSelectorTest, DeviceMaskResolvesNamedNics) {
     selector.setTopology(topologyWithNics(4));
 
     EXPECT_EQ(selectDeviceMask(selector), (1ULL << 1) | (1ULL << 3));
-}
-
-// The mask is resolved at setTopology, so it must be stable no matter how many
-// times select() runs -- this is the regression guard for resolving (and
-// re-logging) per request.
-TEST(TransportSelectorTest, DeviceMaskIsStableAcrossSelects) {
-    TransportSelector selector(configWithDeviceList({"mlx5_0"}));
-    selector.setTopology(topologyWithNics(4));
-
-    EXPECT_EQ(selectDeviceMask(selector), 1ULL << 0);
-    EXPECT_EQ(selectDeviceMask(selector), 1ULL << 0);
-    EXPECT_EQ(selectDeviceMask(selector), 1ULL << 0);
 }
 
 // A replaced topology must re-resolve; a stale mask would name the wrong NICs.

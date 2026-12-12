@@ -62,7 +62,6 @@ std::atomic<bool> fail_query{false};
 std::atomic<int> pending_queries{0};
 std::atomic<CNqueue> last_recorded_queue{nullptr};
 std::atomic<bool> fail_sync{false};
-std::atomic<int> host_malloc_calls{0}, queue_sync_calls{0};
 bool force_numa_mismatch = false;
 void *forced_pinned_allocation = nullptr;
 int forced_numa_node = -1;
@@ -121,7 +120,6 @@ extern "C" cnrtRet_t __wrap_cnrtUnMapMemHandle(void *ptr) {
 
 extern "C" cnrtRet_t __real_cnrtHostMalloc(void **, size_t);
 extern "C" cnrtRet_t __wrap_cnrtHostMalloc(void **ptr, size_t size) {
-    ++host_malloc_calls;
     auto result = __real_cnrtHostMalloc(ptr, size);
     if (force_numa_mismatch && result == cnrtSuccess)
         forced_pinned_allocation = *ptr;
@@ -205,7 +203,6 @@ extern "C" CNresult __wrap_cnMemcpyDtoH(void *dst, CNaddr src,
 }
 extern "C" CNresult __real_cnQueueSync(CNqueue);
 extern "C" CNresult __wrap_cnQueueSync(CNqueue queue) {
-    ++queue_sync_calls;
     if (fail_sync.exchange(false)) return CN_QUEUE_ERROR_INVALID;
     if (queue == fail_queue.load()) return CN_QUEUE_ERROR_INVALID;
     return __real_cnQueueSync(queue);

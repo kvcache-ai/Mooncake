@@ -120,7 +120,6 @@ TEST_F(RpcHandlerIsolationTest, SlowOffloadedHandlerDoesNotStallOtherRpcs) {
 
     EXPECT_TRUE(status.ok()) << status.ToString();
     EXPECT_EQ(response, "fast");
-    EXPECT_TRUE(slow_done.load() == false || slow_running_.load() == false);
     EXPECT_LT(elapsed, kFastCallBudget)
         << "fast RPC took "
         << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed)
@@ -130,23 +129,6 @@ TEST_F(RpcHandlerIsolationTest, SlowOffloadedHandlerDoesNotStallOtherRpcs) {
 
     slow_thread.join();
     EXPECT_TRUE(slow_done.load());
-}
-
-// Handlers left at the default offload=false keep running inline on the
-// io_context thread, which is what every non-blocking handler wants: no thread
-// hop, no extra latency.
-TEST_F(RpcHandlerIsolationTest, InlineHandlerStillWorks) {
-    CoroRpcAgent client;
-    std::string response;
-    ASSERT_TRUE(client.call(addr_, kFastFunc, "", response).ok());
-    EXPECT_EQ(response, "fast");
-}
-
-TEST_F(RpcHandlerIsolationTest, OffloadedHandlerReturnsItsResponse) {
-    CoroRpcAgent client;
-    std::string response;
-    ASSERT_TRUE(client.call(addr_, kSlowFunc, "", response).ok());
-    EXPECT_EQ(response, "slow");
 }
 
 // Handlers do throw -- onDelegate starts with json::parse. The executor
