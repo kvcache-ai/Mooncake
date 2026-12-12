@@ -6,6 +6,9 @@
 # fallback for tarball and pre-package installations.
 
 set(_NCCL_DEVICE_MIN_VERSION "2.30.4")
+if(NCCLDevice_FIND_VERSION VERSION_GREATER _NCCL_DEVICE_MIN_VERSION)
+  set(_NCCL_DEVICE_MIN_VERSION "${NCCLDevice_FIND_VERSION}")
+endif()
 set(_NCCL_DEVICE_USING_CONFIG FALSE)
 
 find_package(NCCL ${_NCCL_DEVICE_MIN_VERSION} CONFIG QUIET)

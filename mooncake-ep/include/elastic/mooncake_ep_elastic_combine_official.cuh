@@ -27,6 +27,7 @@ struct CombineKernelArgs {
     void* workspace;
     int rank_idx;
     int num_reduced_tokens;
+    ElasticKernelFault fault;
 };
 
 template <typename Ops, bool kIsScaleupNVLink, bool kUseExpandedLayout,
@@ -43,6 +44,7 @@ template <typename Ops, bool kIsScaleupNVLink, bool kUseExpandedLayout,
               kIsScaleupNVLink, transport::ScaleupTeam, transport::WorldTeam>>
 __device__ __forceinline__ void combine_kernel_impl(
     const CombineKernelArgs<Ops>& args) {
+    const auto fault = resolve_kernel_fault(args.fault);
     static_assert(std::is_trivially_copyable<CombineKernelArgs<Ops>>::value,
                   "CombineKernelArgs must be trivially copyable");
 
@@ -65,6 +67,8 @@ __device__ __forceinline__ void combine_kernel_impl(
     const auto global_warp_idx = warp_idx * kNumSMs + sm_idx;
     constexpr bool kDoExpandedSend =
         not kAllowMultipleReduction and kUseExpandedLayout;
+
+    if (comm::aborted(fault)) return;
 
     // We should assign the real number of received tokens if without CPU sync
     if (num_reduced_tokens == kNumMaxTokensPerRank * kNumRanks)
@@ -105,10 +109,11 @@ __device__ __forceinline__ void combine_kernel_impl(
     // Full barrier to ensure the remote buffer is available
     const auto workspace_layout =
         layout::WorkspaceLayout(workspace, 1, kNumRanks, kNumExperts);
-    comm::gpu_barrier<Ops, kIsScaleupNVLink, 1, kNumRanks, kNumSMs, kNumThreads,
-                      kNumQPs, kNumTimeoutCycles, comm::kCombineTag0, false,
-                      false, true>(gin, workspace_layout, 0, rank_idx, sm_idx,
-                                   thread_idx);
+    if (comm::gpu_barrier<Ops, kIsScaleupNVLink, 1, kNumRanks, kNumSMs,
+                          kNumThreads, kNumQPs, kNumTimeoutCycles,
+                          comm::kCombineTag0, false, false, true>(
+            gin, workspace_layout, 0, rank_idx, sm_idx, thread_idx, fault))
+        return;
 
     // Do TMA writes into the remote buffers
     int num_tokens_per_warp =
@@ -125,6 +130,8 @@ __device__ __forceinline__ void combine_kernel_impl(
             __ldg(src_metadata + i * kMetadataStride + 1);
         const int src_rank_idx = src_rank_topk_idx / kNumTopk;
         const int src_topk_idx = src_rank_topk_idx % kNumTopk;
+        if (!(fault.active_scaleup_mask & (uint64_t{1} << src_rank_idx)))
+            continue;
 
         // Directly to the remote or via RDMA
         const bool nvlink_bypass =
@@ -384,10 +391,11 @@ __device__ __forceinline__ void combine_kernel_impl(
     }
 
     // Final barrier to ensure data arrival
-    comm::gpu_barrier<Ops, kIsScaleupNVLink, 1, kNumRanks, kNumSMs, kNumThreads,
-                      kNumQPs, kNumTimeoutCycles, comm::kCombineTag1, true,
-                      true, false>(gin, workspace_layout, 0, rank_idx, sm_idx,
-                                   thread_idx);
+    if (comm::gpu_barrier<Ops, kIsScaleupNVLink, 1, kNumRanks, kNumSMs,
+                          kNumThreads, kNumQPs, kNumTimeoutCycles,
+                          comm::kCombineTag1, true, true, false>(
+            gin, workspace_layout, 0, rank_idx, sm_idx, thread_idx, fault))
+        return;
 }
 
 template <typename Ops, bool kIsScaleupNVLink, bool kUseExpandedLayout,

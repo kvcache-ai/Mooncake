@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include <elastic/mooncake_ep_elastic_compiled.cuh>
+#include <elastic/mooncake_ep_elastic_launch.cuh>
 #include <elastic/mooncake_ep_elastic_math.cuh>
 #include <elastic/mooncake_ep_elastic_ptx.cuh>
 
@@ -19,6 +20,7 @@ struct DispatchDeterministicPrologueKernelArgs {
     int* dst_buffer_slot_idx;
     int num_tokens;
     int scaleup_rank_idx;
+    ElasticKernelFault fault;
 };
 
 static_assert(
@@ -32,6 +34,7 @@ template <int kNumSMs, int kNumWarps, int kNumScaleupRanks,
           int kNumThreads = kNumWarps * 32>
 __device__ __forceinline__ void dispatch_deterministic_prologue_kernel_impl(
     const DispatchDeterministicPrologueKernelArgs& args) {
+    const auto fault = resolve_kernel_fault(args.fault);
     topk_idx_t* topk_idx = args.topk_idx;
     int* rank_count_buffer = args.rank_count_buffer;
     int* dst_buffer_slot_idx = args.dst_buffer_slot_idx;
@@ -81,7 +84,11 @@ __device__ __forceinline__ void dispatch_deterministic_prologue_kernel_impl(
 
     // Util functions
     const auto map_expert_to_rank_idx = [&](const int& expert_idx) {
-        return expert_idx >= 0 ? expert_idx / kNumExpertsPerRank : -1;
+        const int rank = expert_idx >= 0 ? expert_idx / kNumExpertsPerRank : -1;
+        return rank >= 0 && (!fault.state || (fault.active_scaleup_mask &
+                                              (uint64_t{1} << rank)))
+                   ? rank
+                   : -1;
     };
     const auto is_unique = [&](const int& rank_idx) {
         return ((ptx::match(rank_idx) & token_mask) >> lane_idx) == 1;
@@ -129,6 +136,10 @@ __device__ __forceinline__ void dispatch_deterministic_prologue_kernel_impl(
             rank_count_block_sum;
     }
     cooperative_groups::this_grid().sync();
+    if (fault.device_state &&
+        ptx::ld_volatile<int>(&fault.device_state->sticky_abort)) {
+        return;
+    }
 
     // Get the prefix sum before the current SM
     for (int rank_idx = lane_idx; rank_idx < kNumScaleupRanks; rank_idx += 32) {

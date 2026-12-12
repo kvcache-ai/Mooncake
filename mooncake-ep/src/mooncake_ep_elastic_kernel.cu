@@ -37,7 +37,102 @@ constexpr int kElasticNumHybridForwardWarps = 4;
 constexpr int kElasticNumHybridScaleupWarps = 4;
 constexpr int64_t kElasticTimeoutCycles = NUM_TIMEOUT_CYCLES;
 
+#ifdef USE_NCCL_DEVICE
+__global__ void nccl_elastic_recovery_fence_kernel(
+    ElasticLaunchContext ctx, uint64_t alive_scaleout_mask, uint64_t epoch) {
+    const auto gin = elastic::transport::NcclOps(
+        ctx.nccl, 0, 0, ctx.num_qps, ctx.scaleout_rank_idx,
+        ctx.scaleup_rank_idx, ctx.num_scaleup_ranks, ctx.num_ranks);
+    auto* signals = static_cast<uint64_t*>(ctx.recovery_signals);
+    const int num_slots = ctx.num_qps * ctx.num_scaleout_ranks;
+    for (int i = threadIdx.x; i < num_slots; i += blockDim.x) {
+        const int context = i / ctx.num_scaleout_ranks;
+        const int peer = i % ctx.num_scaleout_ranks;
+        if (!(alive_scaleout_mask & (uint64_t{1} << peer))) continue;
+        gin.gin.signalAddWithCounterContext<device::NcclGinTeam::kRail>(
+            context, peer,
+            signals + context * ctx.num_scaleout_ranks + ctx.scaleout_rank_idx,
+            1, peer);
+    }
+    __syncthreads();
+    const int64_t start = clock64();
+    for (int i = threadIdx.x; i < num_slots; i += blockDim.x) {
+        const int context = i / ctx.num_scaleout_ranks;
+        const int peer = i % ctx.num_scaleout_ranks;
+        if (!(alive_scaleout_mask & (uint64_t{1} << peer))) continue;
+        while (gin.gin.readCounterContext(context, peer) < epoch + 1 ||
+               gin.gin.readSignalContext(context, signals + i) < epoch + 1) {
+            if (ctx.timeout_cycles >= 0 &&
+                clock64() - start >= ctx.timeout_cycles) {
+                atomicExch(&ctx.fault_state->fence_ok, 0);
+                break;
+            }
+        }
+    }
+}
+
+__global__ void nccl_elastic_recovery_cleanup_kernel(
+    ElasticLaunchContext ctx, uint64_t fenced_scaleout_mask,
+    uint64_t active_scaleout_mask, uint64_t active_scaleup_mask,
+    int max_channels_used) {
+    const auto workspace = elastic::layout::WorkspaceLayout(
+        ctx.workspace, ctx.num_scaleout_ranks, ctx.num_scaleup_ranks,
+        ctx.num_ranks);
+    const int prefix_ints = static_cast<int>(
+        reinterpret_cast<char*>(workspace.get_scaleout_channel_signaled_tail_ptr(0, 0)) -
+        static_cast<char*>(ctx.workspace)) / sizeof(int);
+    auto* prefix = static_cast<int*>(ctx.workspace);
+    for (int i = threadIdx.x; i < prefix_ints; i += blockDim.x) prefix[i] = 0;
+    for (int i = threadIdx.x; i < max_channels_used * ctx.num_scaleup_ranks;
+         i += blockDim.x) {
+        *workspace.get_channel_scaleup_tail_ptr(
+            i / ctx.num_scaleup_ranks, i % ctx.num_scaleup_ranks) = 0;
+    }
+    if (ctx.num_ranks > 1) {
+        const auto gin = elastic::transport::NcclOps(
+            ctx.nccl, 0, 0, ctx.num_qps, ctx.scaleout_rank_idx,
+            ctx.scaleup_rank_idx, ctx.num_scaleup_ranks, ctx.num_ranks);
+        for (int i = threadIdx.x; i < max_channels_used * ctx.num_scaleout_ranks;
+             i += blockDim.x) {
+            const int peer = i % ctx.num_scaleout_ranks;
+            if (!(fenced_scaleout_mask & (uint64_t{1} << peer))) continue;
+            auto* signal = reinterpret_cast<uint64_t*>(
+                workspace.get_scaleout_channel_signaled_tail_ptr(
+                    i / ctx.num_scaleout_ranks, peer));
+            if (peer == ctx.scaleout_rank_idx) {
+                *signal = 0;
+                continue;
+            }
+            for (int context = 0; context < ctx.num_qps; ++context)
+                gin.gin.resetSignalContext(context, signal);
+        }
+        for (int peer = threadIdx.x; peer < ctx.num_scaleout_ranks;
+             peer += blockDim.x) {
+            if (fenced_scaleout_mask & (uint64_t{1} << peer))
+                gin.gin.syncSignalShadowContext0(peer);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        ctx.fault_state->sticky_abort = 0;
+        ctx.fault_state->failed_scaleout_mask = 0;
+        ctx.fault_state->failed_scaleup_mask = 0;
+        ctx.device_fault_state->sticky_abort = 0;
+        for (int& snapshot : ctx.device_fault_state->phase_snapshots)
+            snapshot = 0;
+        ctx.device_fault_state->active_scaleout_mask = active_scaleout_mask;
+        ctx.device_fault_state->active_scaleup_mask = active_scaleup_mask;
+    }
+}
+#endif
+
 inline int ceil_div(int x, int y) { return (x + y - 1) / y; }
+
+inline ElasticKernelFault kernel_fault(const ElasticLaunchContext& ctx) {
+    return {ctx.active_scaleout_mask, ctx.active_scaleup_mask,
+            ctx.timeout_cycles, ctx.fault_state, ctx.device_fault_state,
+            ctx.check_host_abort_at_start};
+}
 
 inline void* hybrid_combine_reduce_buffer_ptr(void* buffer, int hidden,
                                              int num_topk,
@@ -63,7 +158,7 @@ inline int dispatch_smem_bytes(int hidden, int elem_size, int num_sf_packs,
                                int num_dispatch_warps) {
     const int notify_smem_bytes = num_notify_warps == 0
         ? 0
-        : elastic::math::align(num_ranks + num_experts, num_notify_warps * 32) *
+        : elastic::math::align(num_ranks + num_experts + 1, num_notify_warps * 32) *
               static_cast<int>(sizeof(int));
     const auto token_layout =
         elastic::layout::TokenLayout(hidden * elem_size,
@@ -448,12 +543,36 @@ void launch_cooperative(Kernel kernel, int device_id, int num_sms,
 
 }  // namespace
 
+#ifdef USE_NCCL_DEVICE
+void launch_nccl_elastic_recovery_fence(const ElasticLaunchContext& ctx,
+                                         uint64_t alive_scaleout_mask,
+                                         uint64_t recovery_epoch,
+                                         cudaStream_t stream) {
+    if (ctx.num_ranks == 1) return;
+    nccl_elastic_recovery_fence_kernel<<<1, 128, 0, stream>>>(
+        ctx, alive_scaleout_mask, recovery_epoch);
+    CUDA_RUNTIME_CHECK(cudaGetLastError());
+}
+
+void launch_nccl_elastic_recovery_cleanup(const ElasticLaunchContext& ctx,
+                                           uint64_t fenced_scaleout_mask,
+                                           uint64_t active_scaleout_mask,
+                                           uint64_t active_scaleup_mask,
+                                           int max_channels_used,
+                                           cudaStream_t stream) {
+    nccl_elastic_recovery_cleanup_kernel<<<1, 128, 0, stream>>>(
+        ctx, fenced_scaleout_mask, active_scaleout_mask, active_scaleup_mask,
+        max_channels_used);
+    CUDA_RUNTIME_CHECK(cudaGetLastError());
+}
+#endif
+
 void launch_elastic_dispatch_deterministic_prologue(
     const int64_t* topk_idx, int* rank_count_buffer, int* dst_buffer_slot_idx,
     int num_tokens,
     int num_max_tokens_per_rank, int num_experts, int num_topk,
     int scaleup_rank_idx, int num_scaleup_ranks, int num_sms,
-    int num_smem_bytes, cudaStream_t stream) {
+    int num_smem_bytes, const ElasticLaunchContext& ctx, cudaStream_t stream) {
     constexpr int kNumWarps = kElasticNumEpilogueWarps;
     const int smem_bytes = (1 + 2 * kNumWarps) * num_scaleup_ranks * sizeof(int);
     (void)num_smem_bytes;
@@ -464,6 +583,7 @@ void launch_elastic_dispatch_deterministic_prologue(
         dst_buffer_slot_idx,
         num_tokens,
         scaleup_rank_idx,
+        kernel_fault(ctx),
     };
 
 #if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
@@ -617,6 +737,7 @@ void launch_mooncake_elastic_dispatch(
                 ctx.mapped_host_workspace,
                 ctx.scaleout_rank_idx,
                 ctx.scaleup_rank_idx,
+                kernel_fault(ctx),
             };
             jit::launch_elastic_hybrid_dispatch_jit(
                 ctx.backend, hybrid_reuse_slot_indices, num_notify_warps,
@@ -648,6 +769,7 @@ void launch_mooncake_elastic_dispatch(
             ctx.mapped_host_workspace,
             ctx.scaleout_rank_idx,
             ctx.scaleup_rank_idx,
+            kernel_fault(ctx),
         };
 
 #if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
@@ -746,6 +868,7 @@ void launch_mooncake_elastic_dispatch(
             ctx.workspace,
             ctx.mapped_host_workspace,
             ctx.scaleup_rank_idx,
+            kernel_fault(ctx),
         };
         jit::launch_elastic_dispatch_jit(
             ctx.backend, reuse_slot_indices, num_notify_warps,
@@ -774,6 +897,7 @@ void launch_mooncake_elastic_dispatch(
         ctx.workspace,
         ctx.mapped_host_workspace,
         ctx.scaleup_rank_idx,
+        kernel_fault(ctx),
     };
 
 #if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
@@ -885,6 +1009,7 @@ void launch_mooncake_elastic_dispatch_copy_epilogue(
         recv_sf_hidden_stride,
         ctx.scaleout_rank_idx,
         ctx.scaleup_rank_idx,
+        kernel_fault(ctx),
     };
 
 #if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
@@ -1083,6 +1208,7 @@ void* launch_mooncake_elastic_combine(
                 ctx.scaleout_rank_idx,
                 ctx.scaleup_rank_idx,
                 num_reduced_tokens,
+                kernel_fault(ctx),
             };
             jit::launch_elastic_hybrid_combine_jit(
                 ctx.backend, hybrid_scaleup_warps, hybrid_forward_warps,
@@ -1106,6 +1232,7 @@ void* launch_mooncake_elastic_combine(
             ctx.scaleout_rank_idx,
             ctx.scaleup_rank_idx,
             num_reduced_tokens,
+            kernel_fault(ctx),
         };
 
 #if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
@@ -1171,6 +1298,7 @@ void* launch_mooncake_elastic_combine(
             ctx.workspace,
             ctx.scaleup_rank_idx,
             num_reduced_tokens,
+            kernel_fault(ctx),
         };
         jit::launch_elastic_combine_jit(
             ctx.backend, num_combine_warps, num_sms, ctx.num_scaleup_ranks,
@@ -1190,6 +1318,7 @@ void* launch_mooncake_elastic_combine(
         ctx.workspace,
         ctx.scaleup_rank_idx,
         num_reduced_tokens,
+        kernel_fault(ctx),
     };
 
 #if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
@@ -1273,6 +1402,7 @@ void launch_mooncake_elastic_combine_reduce_epilogue(
         bias_0,
         bias_1,
         num_combined_tokens,
+        kernel_fault(ctx),
     };
 
 #if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)

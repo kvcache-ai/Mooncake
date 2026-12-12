@@ -12,6 +12,50 @@
 #include <transport/device/nccl_device.cuh>
 #endif
 
+namespace mooncake::elastic::fault_detail {
+
+static constexpr int64_t kHostAbortPollCycles = 2000000;
+
+__device__ __forceinline__ int load_gpu(const int* ptr) {
+#if defined(MOONCAKE_EP_USE_MUSA) || defined(MOONCAKE_EP_USE_MACA)
+    const int value = *reinterpret_cast<const volatile int*>(ptr);
+    __threadfence();
+    return value;
+#else
+    int value;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                 : "=r"(value)
+                 : "l"(ptr));
+    return value;
+#endif
+}
+
+__device__ __forceinline__ bool aborted(const ElasticKernelFault& fault) {
+    return fault.device_state && load_gpu(&fault.device_state->sticky_abort);
+}
+
+__device__ __forceinline__ bool poll_host_abort(
+    const ElasticKernelFault& fault) {
+    if (fault.state && ptx::ld_acquire_sys(&fault.state->sticky_abort)) {
+        atomicExch(&fault.device_state->sticky_abort, 1);
+        return true;
+    }
+    return false;
+}
+
+__device__ __forceinline__ void mark_timeout(const ElasticKernelFault& fault,
+                                             uint64_t* mask, int peer) {
+    if (!fault.state) return;
+    if (mask && peer >= 0 && peer < 64)
+        atomicOr(reinterpret_cast<unsigned long long*>(mask), 1ULL << peer);
+    __threadfence_system();
+    atomicExch(&fault.state->sticky_abort, 1);
+    __threadfence_system();
+    atomicExch(&fault.device_state->sticky_abort, 1);
+}
+
+}  // namespace mooncake::elastic::fault_detail
+
 namespace mooncake::elastic::transport {
 
 struct WorldTeam {};
@@ -439,6 +483,44 @@ struct NcclOps {
         }
     }
 
+    __device__ __forceinline__ bool wait_flush_peer(
+        const ElasticKernelFault& fault, int peer) const {
+        if (fault_detail::aborted(fault)) return false;
+        ncclGinRequest_t request;
+        gin.flushAsyncPeer<device::NcclGinTeam::kRail>(peer, &request);
+        auto result = gin.testFlush(request);
+        if (result == ncclSuccess) return !fault_detail::aborted(fault);
+        if (result != ncclTimeout) {
+            fault_detail::mark_timeout(
+                fault,
+                fault.state ? &fault.state->failed_scaleout_mask : nullptr,
+                peer);
+            return false;
+        }
+
+        const int64_t start = clock64();
+        int64_t last_host_poll = start;
+        while (true) {
+            if (fault_detail::aborted(fault)) return false;
+            const int64_t now = clock64();
+            if (now - last_host_poll >= fault_detail::kHostAbortPollCycles) {
+                if (fault_detail::poll_host_abort(fault)) return false;
+                last_host_poll = now;
+            }
+            result = gin.testFlush(request);
+            if (result == ncclSuccess) return !fault_detail::aborted(fault);
+            if (result != ncclTimeout ||
+                (fault.timeout_cycles >= 0 &&
+                 clock64() - start >= fault.timeout_cycles)) {
+                fault_detail::mark_timeout(
+                    fault,
+                    fault.state ? &fault.state->failed_scaleout_mask : nullptr,
+                    peer);
+                return false;
+            }
+        }
+    }
+
     template <typename team_t, typename value_t>
     __device__ __forceinline__ void put_value(value_t* dst_ptr, value_t value,
                                               int dst_rank,
@@ -503,22 +585,23 @@ struct NcclOps {
 
     template <typename team_t, typename value_t>
     __device__ __forceinline__ value_t read_completion_tail(
-        value_t* direct_ptr, int /*channel_idx*/, int /*sender_rank*/) const {
+        value_t* direct_ptr, int /*channel_idx*/, int sender_rank) const {
         static_assert(sizeof(value_t) == sizeof(uint64_t),
                       "NCCL completion tails must be 64-bit");
-        // NCCL's VA-signal read path resolves this same local window pointer
-        // and performs an acquire atomic load. Keep that operation explicit so
-        // the compiler does not instantiate unrelated runtime backend paths.
-        return ptx::ld_acquire_sys<value_t>(direct_ptr);
+        if (sender_rank == gin.railRank())
+            return ptx::ld_acquire_sys(direct_ptr);
+        return static_cast<value_t>(
+            gin.readSignal(reinterpret_cast<const uint64_t*>(direct_ptr)));
     }
 
     template <typename team_t, typename value_t>
     __device__ __forceinline__ void clear_completion_tail(
-        value_t* direct_ptr, int /*channel_idx*/, int /*sender_rank*/) const {
-        // Every NCCL backend resets a VA signal by storing zero to its local
-        // window address. The tail protocol guarantees that remote writers are
-        // quiescent before this cleanup.
-        *direct_ptr = 0;
+        value_t* direct_ptr, int /*channel_idx*/, int sender_rank) const {
+        if (sender_rank == gin.railRank()) {
+            *direct_ptr = 0;
+            return;
+        }
+        gin.resetSignal(reinterpret_cast<uint64_t*>(direct_ptr));
     }
 
     template <typename team_t, typename value_t>

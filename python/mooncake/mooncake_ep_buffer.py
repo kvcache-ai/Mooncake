@@ -7,7 +7,14 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
 import torch
 import torch.distributed as dist
 
-from .mooncake_ep_tcpstore import fetch_peer_metadata
+from .mooncake_ep_tcpstore import (
+    MaskConsensusDecision,
+    MaskFaultReport,
+    TCPStoreMaskConsensus,
+    clone_tcp_store,
+    fetch_peer_metadata,
+    project_1d_active_mask,
+)
 
 if TYPE_CHECKING:
     from mooncake import ep
@@ -218,6 +225,8 @@ class Buffer:
         self.num_rdma_bytes = None
         self._num_experts_per_rank = None
         self._destroyed = False
+        self._mask_consensus_epoch = 0
+        self._connected_ranks = {rank}
 
     @staticmethod
     def _wrap_hook_with_resources(
@@ -394,6 +403,7 @@ class Buffer:
                 if peer_hostname != local_hostname:
                     peer_metadata[6] = ()
                 self.runtime._stage_peer(rank, *peer_metadata)
+                self._connected_ranks.add(rank)
         if activate:
             for rank in ranks:
                 self.runtime._update_mask_buffer(
@@ -410,6 +420,7 @@ class Buffer:
         if any(rank < 0 or rank >= self.group_size for rank in ranks):
             raise ValueError("remote rank is outside the configured capacity.")
         self.runtime._disconnect_ranks(ranks)
+        self._connected_ranks.difference_update(ranks)
 
     def update_mask_buffer(self, rank_to_mask: int, mask: bool = False) -> None:
         self._require_elastic_runtime()
@@ -440,6 +451,7 @@ class Buffer:
     def clean_mask_buffer(self) -> None:
         self._require_elastic_runtime()
         self.runtime._clean_mask_buffer(_native_current_stream_ptr())
+        self._mask_consensus_epoch = 0
 
     def barrier(self) -> None:
         self._require_elastic_runtime()
@@ -453,6 +465,88 @@ class Buffer:
         self.runtime.destroy()
         self.runtime = None
         self._destroyed = True
+
+    def abort_and_destroy(self) -> None:
+        if self.runtime is not None:
+            abort = getattr(self.runtime, "abort", None)
+            destroy = getattr(self.runtime, "destroy", None)
+            if callable(abort):
+                abort()
+            elif callable(destroy):
+                destroy()
+            self.runtime = None
+        self._destroyed = True
+
+    def _mask_consensus(
+        self, namespace, timeout_secs=None, gather_window_secs=0.05, cancel_check=None
+    ):
+        self._require_elastic_runtime()
+        if self.tcp_store_group is None:
+            raise RuntimeError("mask consensus requires a TCPStore.")
+        return TCPStoreMaskConsensus(
+            clone_tcp_store(self.tcp_store_group),
+            namespace,
+            self.rank,
+            sorted(self._connected_ranks),
+            timeout_secs=self.metadata_timeout_ms / 1000
+            if timeout_secs is None
+            else timeout_secs,
+            gather_window_secs=gather_window_secs,
+            cancel_check=cancel_check,
+        )
+
+    def _consensus_active_mask(self) -> Tuple[int, ...]:
+        mask = torch.empty(
+            self.group_size, dtype=torch.int32, device=self._active_ranks.device
+        )
+        self.query_mask_buffer(mask)
+        return tuple(1 - int(bit) for bit in mask.cpu().tolist())
+
+    def consensus_update_mask(
+        self,
+        store_namespace: str,
+        *,
+        gather_window_secs: float = 0.05,
+        timeout_secs: Optional[float] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> MaskConsensusDecision:
+        consensus = self._mask_consensus(
+            store_namespace, timeout_secs, gather_window_secs, cancel_check
+        )
+        active = self._consensus_active_mask()
+
+        def compute(epoch, reports):
+            alive, agreed = project_1d_active_mask(consensus.members, active, reports)
+            return MaskConsensusDecision(epoch, alive, agreed)
+
+        decision = consensus.propose_and_commit(
+            MaskFaultReport(rank=self.rank, local_active_mask=active),
+            current_epoch=self._mask_consensus_epoch,
+            compute_proposal=compute,
+        )
+        if decision.fenced_out or not decision.active_mask[self.rank]:
+            self.abort_and_destroy()
+            raise RuntimeError("Buffer rank was fenced out by mask consensus")
+        for rank, bit in enumerate(decision.active_mask):
+            if not bit and rank != self.rank:
+                self.update_mask_buffer(rank, True)
+        self._mask_consensus_epoch = decision.epoch
+        return decision
+
+    def verify_mask_consensus(
+        self, store_namespace: str, epoch: int
+    ) -> MaskConsensusDecision:
+        consensus = self._mask_consensus(store_namespace)
+        decision = consensus.read_decision(epoch)
+        if decision is None:
+            raise RuntimeError("mask consensus decision is missing")
+        if self.rank not in decision.alive_members:
+            raise RuntimeError(
+                "mask consensus view does not match the committed decision"
+            )
+        return consensus.verify_consensus_view(
+            epoch, decision.alive_members, self._consensus_active_mask()
+        )
 
     @staticmethod
     def capture() -> EventOverlap:
