@@ -53,7 +53,8 @@ size_t ComputeEventMapSize(bool is_stored, bool is_cleared, bool emit_legacy,
         map_size += 1;  // object_key
     }
     if (is_stored) {
-        map_size += 4;  // base_block_idx, parent_hash, token_ids, session_id
+        map_size += 5;  // base_block_idx, parent_hash, token_ids, session_id,
+                        // part_count
         if (emit_legacy) {
             map_size += 1;  // parent_block_hash
         }
@@ -152,12 +153,10 @@ KvEventPublisher::~KvEventPublisher() {
     }
 }
 
-void KvEventPublisher::PublishTransition(std::string_view object_key,
-                                         std::string_view tenant_id,
-                                         std::string_view group_id,
-                                         std::string_view session_id,
-                                         uint8_t removed_mask,
-                                         uint8_t stored_mask) {
+void KvEventPublisher::PublishTransition(
+    std::string_view object_key, std::string_view tenant_id,
+    std::string_view group_id, std::string_view session_id,
+    uint8_t removed_mask, uint8_t stored_mask, uint32_t part_count) {
     if (!config_.enabled || (removed_mask | stored_mask) == 0) {
         return;
     }
@@ -182,13 +181,13 @@ void KvEventPublisher::PublishTransition(std::string_view object_key,
             PushEventLocked(
                 PendingEvent{EventKind::kStored, std::string(object_key), "cpu",
                              normalized_tenant, std::string(group_id),
-                             std::string(session_id)});
+                             std::string(session_id), part_count});
         }
         if ((stored_mask & kMediumDisk) != 0) {
             PushEventLocked(
                 PendingEvent{EventKind::kStored, std::string(object_key),
                              "disk", normalized_tenant, std::string(group_id),
-                             std::string(session_id)});
+                             std::string(session_id), part_count});
         }
         notify = notify || (previous_size < kMaxBatchSize &&
                             queue_.size() >= kMaxBatchSize);
@@ -404,6 +403,8 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
         if (is_stored) {
             packer.pack("session_id");
             PackOptionalString(packer, item.pending.session_id);
+            packer.pack("part_count");
+            packer.pack(item.pending.part_count);
             packer.pack("base_block_idx");
             packer.pack_nil();
             packer.pack("parent_hash");

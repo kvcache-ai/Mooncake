@@ -961,9 +961,9 @@ class MasterServiceHATest : public ::testing::Test {
             return {};
         }
         std::vector<Replica::Descriptor> descriptors;
-        for (const auto& replica : accessor.Get().GetAllReplicas()) {
+        accessor.Get().VisitReplicas([&descriptors](const Replica& replica) {
             descriptors.push_back(replica.get_descriptor());
-        }
+        });
         return descriptors;
     }
 
@@ -984,12 +984,14 @@ class MasterServiceHATest : public ::testing::Test {
         if (!accessor.Exists()) {
             return true;
         }
-        for (const auto& replica : accessor.Get().GetAllReplicas()) {
-            if (replica.has_invalid_mem_handle()) {
-                return true;
-            }
-        }
-        return false;
+        bool has_invalid_handle = false;
+        accessor.Get().VisitReplicas(
+            [&has_invalid_handle](const Replica& replica) {
+                if (replica.has_invalid_mem_handle()) {
+                    has_invalid_handle = true;
+                }
+            });
+        return has_invalid_handle;
     }
 
     static bool HasReadableReplicaForTesting(MasterService& service,
@@ -998,9 +1000,8 @@ class MasterServiceHATest : public ::testing::Test {
         MasterServiceTestPeer::MetadataAccessorRO accessor(
             &service, MasterServiceTestPeer::ObjectIdentity{tenant_id, key});
         return accessor.Exists() &&
-               accessor.Get().HasReplica([&service](const Replica& replica) {
-                   return MasterServiceTestPeer(service).IsReplicaReadable(
-                       replica);
+               accessor.Get().HasReplica([](const Replica& replica) {
+                   return replica.is_readable();
                });
     }
 
@@ -1407,9 +1408,10 @@ TEST_F(MasterServiceHATest, PromotionRestoresObjectChecksum) {
         &legacy_service, MasterServiceTestPeer::ObjectIdentity{
                              kDefaultTenant, legacy_object.key});
     ASSERT_TRUE(legacy_accessor.Exists());
-    EXPECT_EQ(legacy_accessor.Get().GetPart(0).checksum(),
-              std::optional<uint64_t>(0x1234));
-    EXPECT_EQ("legacy-session", legacy_accessor.Get().session_id);
+    const ObjectPart* legacy_part = legacy_accessor.Get().GetPart(0);
+    ASSERT_NE(legacy_part, nullptr);
+    EXPECT_EQ(legacy_part->checksum(), std::optional<uint64_t>(0x1234));
+    EXPECT_EQ("legacy-session", legacy_accessor.Get().WriteSessionId());
     EXPECT_EQ("legacy-affinity", legacy_accessor.Get().residency_affinity_id);
 
     auto source = std::make_unique<StandbyMetadataStore>();
@@ -1429,9 +1431,10 @@ TEST_F(MasterServiceHATest, PromotionRestoresObjectChecksum) {
         &batch_service, MasterServiceTestPeer::ObjectIdentity{
                             kDefaultTenant, batch_object.key});
     ASSERT_TRUE(batch_accessor.Exists());
-    EXPECT_EQ(batch_accessor.Get().GetPart(0).checksum(),
-              std::optional<uint64_t>(0));
-    EXPECT_EQ("batch-session", batch_accessor.Get().session_id);
+    const ObjectPart* batch_part = batch_accessor.Get().GetPart(0);
+    ASSERT_NE(batch_part, nullptr);
+    EXPECT_EQ(batch_part->checksum(), std::optional<uint64_t>(0));
+    EXPECT_EQ("batch-session", batch_accessor.Get().WriteSessionId());
     EXPECT_EQ("batch-affinity", batch_accessor.Get().residency_affinity_id);
 }
 
@@ -5519,6 +5522,8 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                 replicas.emplace_back(
                     std::make_unique<AllocatedBuffer>(allocator, nullptr, 1024),
                     ReplicaStatus::PROCESSING, ReplicaType::NOF_SSD);
+                guard->metadata().MutableAttempt(0)->replica_ids.push_back(
+                    replicas.front().id());
                 guard->metadata().AddReplicas(std::move(replicas));
             }
             ASSERT_TRUE(service.PutEnd(mounted.client_id, key, kDefaultTenant,
@@ -5560,7 +5565,8 @@ TEST_F(MasterServiceBatchRecordE2ETest,
             ASSERT_TRUE(guard);
             ASSERT_EQ(guard->metadata().CountReplicas(), 1u);
             EXPECT_TRUE(guard->metadata()
-                            .GetAllReplicas()
+                            .GetPart(0)
+                            ->replicas()
                             .front()
                             .is_local_disk_replica());
             EXPECT_EQ(guard->state().announced_kv_media,

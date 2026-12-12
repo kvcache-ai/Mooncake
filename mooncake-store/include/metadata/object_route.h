@@ -813,7 +813,8 @@ class ObjectRoute::Cursor {
     // the cursor then advances or the loop is left early.
     void AssertInFlightUnchanged() const {
         assert((!kWrite || current_ == nullptr ||
-                current_->record_->state.HasWorkInFlight() ==
+                (current_->record_->state.HasWorkInFlight() ||
+                 current_->record_->metadata.HasWriteInFlight()) ==
                     visited_in_flight_) &&
                "a write cursor's loop body changed in-flight work");
     }
@@ -821,7 +822,8 @@ class ObjectRoute::Cursor {
     void Stand(KeySlot& slot, Lock lock) {
         slot_lock_ = std::move(lock);
         current_ = &slot;
-        visited_in_flight_ = slot.record_->state.HasWorkInFlight();
+        visited_in_flight_ = slot.record_->state.HasWorkInFlight() ||
+                             slot.record_->metadata.HasWriteInFlight();
     }
 
     void UnlockSlot() {

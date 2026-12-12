@@ -63,9 +63,13 @@ class LeaseEvictionIndexTest : public ::testing::Test {
         for (int i = 0; i < count; ++i) {
             replicas.emplace_back(allocator_->allocate(128), status);
         }
-        (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
-                            std::move(replicas), std::nullopt, hard_pinned,
-                            ObjectDataType::UNKNOWN, group_id);
+        (void)guard.Publish(/*part_count=*/1, group_id, ObjectDataType::UNKNOWN,
+                            hard_pinned, std::nullopt);
+        // The part keeps the status the caller asked for.
+        auto begin_write = guard.metadata().BeginWrite(
+            /*index=*/0, /*length=*/128, std::move(replicas), UUID{1, 2},
+            /*session_id=*/"", Clock::time_point{});
+        ASSERT_TRUE(begin_write.has_value());
     }
 
     static void SetDeadline(const ObjectMetadata& metadata,
@@ -90,9 +94,9 @@ class LeaseEvictionIndexTest : public ::testing::Test {
         auto guard = ns_.objects.Write(key);
         ASSERT_TRUE(guard.has_value());
         ObjectMetadata& metadata = guard->metadata();
-        ASSERT_LT(index, metadata.GetAllReplicas().size());
-        Replica* replica =
-            metadata.GetReplicaByID(metadata.GetAllReplicas()[index].id());
+        ASSERT_LT(index, metadata.GetPart(0)->replicas().size());
+        Replica* replica = metadata.GetReplicaByID(
+            metadata.GetPart(0)->replicas()[index].id());
         ASSERT_NE(replica, nullptr);
         pins_[{key, index}].push_back(replica->Pin());
     }

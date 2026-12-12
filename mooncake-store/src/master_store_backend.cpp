@@ -111,18 +111,19 @@ MasterStoreBackend::SnapshotWeightGroup(
             .residency_affinity_id = metadata.residency_affinity_id,
             .size = metadata.TotalLength(),
             .data_type = metadata.data_type,
-            .readable = master_.HasReadableReplica(metadata),
-            .has_memory = metadata.HasReplica([this](const Replica& replica) {
-                return replica.is_memory_replica() &&
-                       master_.IsReplicaReadable(replica);
+            .readable = metadata.IsReadable(),
+            .has_memory = metadata.HasReplica([](const Replica& replica) {
+                return replica.is_memory_replica() && replica.is_readable();
             }),
-            .has_cold = metadata.HasReplica([this](const Replica& replica) {
-                return !replica.is_memory_replica() &&
-                       master_.IsReplicaReadable(replica);
+            .has_cold = metadata.HasReplica([](const Replica& replica) {
+                return !replica.is_memory_replica() && replica.is_readable();
             }),
             .cold_replicas = {},
         });
-        for (const auto& replica : metadata.GetAllReplicas()) {
+        const auto* part0 = metadata.GetPart(0);
+        const auto* part_write = metadata.GetAttempt(0);
+        if (part0 != nullptr)
+        for (const auto& replica : part0->replicas()) {
             if (metadata.data_type != ObjectDataType::WEIGHT ||
                 !replica.is_local_disk_replica() || !replica.is_completed())
                 continue;
@@ -130,10 +131,10 @@ MasterStoreBackend::SnapshotWeightGroup(
             members.back().cold_replicas.push_back(WeightColdReplicaToken{
                 .key = key,
                 .size = metadata.TotalLength(),
-                .writer = metadata.client_id,
+                .writer = part_write ? part_write->writer : UUID{},
                 .original_owner = owner,
                 .reservation = replica.id(),
-                .checksum = metadata.GetPart(0).checksum(),
+                .checksum = part0 ? part0->checksum() : std::nullopt,
                 .affinity_id = metadata.residency_affinity_id,
                 .current_owner = owner,
             });
