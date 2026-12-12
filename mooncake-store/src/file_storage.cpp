@@ -2009,12 +2009,18 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
         // reaper TTL (~10 min default), turning transient DRAM
         // pressure into a sustained outage of promotion_queue_limit_.
         // Notify is idempotent and handles alloc_id == 0 correctly.
-        VLOG(1) << "PromotionAllocStart failed for key=" << key
+        if (alloc_result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
+            if (dram_pressure != nullptr) {
+                *dram_pressure = true;
+            }
+            VLOG(1) << "PromotionAllocStart hit DRAM pressure for key=" << key
+                    << ", error=" << alloc_result.error()
+                    << "; releasing master slot";
+        } else {
+            LOG_EVERY_N(WARNING, 100)
+                << "PromotionAllocStart failed for key=" << key
                 << ", error=" << alloc_result.error()
-                << " (likely no free DRAM); releasing master slot";
-        if (dram_pressure != nullptr &&
-            alloc_result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
-            *dram_pressure = true;
+                << "; releasing master slot";
         }
         auto release = client_->NotifyPromotionFailure(key, tenant_id);
         if (!release) {
@@ -2138,6 +2144,13 @@ tl::expected<void, ErrorCode> FileStorage::PrefetchKeys(
         }
     }
     return {};
+}
+
+void FileStorage::RecordPrefetchFailure() {
+    if (ssd_metric_ != nullptr) {
+        ssd_metric_->prefetch_fail_total.fetch_add(1,
+                                                   std::memory_order_relaxed);
+    }
 }
 
 std::optional<int64_t> FileStorage::LookupLocalObjectSize(

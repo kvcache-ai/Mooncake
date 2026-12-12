@@ -10246,12 +10246,26 @@ auto MasterService::PromotionAllocStart(
     if (!preferred_segments.empty()) {
         request.placement.preferred_segment_names = preferred_segments;
     }
-    auto allocation_result = AllocateMemoryReplicas(request);
+    PlacementDiagnostics diagnostics;
+    auto allocation_result = AllocateMemoryReplicas(request, &diagnostics);
+    auto request_memory_eviction_if_helpful = [&]() {
+        if (diagnostics.has_sufficient_active_entry_count &&
+            diagnostics.has_serving_capacity_for_size) {
+            need_mem_eviction_ = true;
+            if (eviction_ratio_ > 0.0) {
+                memory_eviction_->coordinator.NotifyMemoryAllocFailure();
+            }
+        }
+    };
     if (!allocation_result) {
+        if (allocation_result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
+            request_memory_eviction_if_helpful();
+        }
         return tl::make_unexpected(allocation_result.error());
     }
     staged_replicas = std::move(allocation_result.value());
     if (staged_replicas.empty()) {
+        request_memory_eviction_if_helpful();
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
 
@@ -10283,6 +10297,10 @@ auto MasterService::PromotionAllocStart(
     // during which the reaper's erase-by-allocation branch is a no-op.
     promotion_task->alloc_id = new_id;
     promotion_task->start_time = std::chrono::system_clock::now();
+    if (segment_pool_.GetMemoryUsage().used_ratio() >
+        eviction_high_watermark_ratio_) {
+        memory_eviction_->coordinator.NotifyMemoryHighWatermark();
+    }
     return PromotionAllocStartResponse{std::move(desc)};
 }
 

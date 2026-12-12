@@ -10,8 +10,10 @@
 #include <set>
 #include <thread>
 
+#include "client_metric.h"
 #include "client_service.h"
 #include "file_storage.h"
+#include "ssd_prefetcher.h"
 #include "storage_backend.h"
 
 namespace mooncake {
@@ -157,7 +159,8 @@ class FileStoragePromotionTest : public ::testing::Test {
    protected:
     std::string data_path;
     std::shared_ptr<fs_test::FakeClient> fake;
-    std::unique_ptr<FileStorage> file_storage;
+    std::unique_ptr<SsdMetric> ssd_metric;
+    std::shared_ptr<FileStorage> file_storage;
 
     void SetUp() override {
         google::InitGoogleLogging("FileStoragePromotionTest");
@@ -175,8 +178,10 @@ class FileStoragePromotionTest : public ::testing::Test {
         cfg.storage_filepath = data_path;
         cfg.local_buffer_size = 4 * 1024 * 1024;
         fake = std::make_shared<fs_test::FakeClient>();
-        file_storage =
-            std::make_unique<FileStorage>(cfg, fake, "localhost:9003");
+        ssd_metric =
+            std::make_unique<SsdMetric>(std::map<std::string, std::string>{});
+        file_storage = std::make_shared<FileStorage>(
+            cfg, fake, "localhost:9003", ssd_metric.get());
     }
 
     void TearDown() override {
@@ -431,6 +436,30 @@ TEST_F(FileStoragePromotionTest, PrefetchKeysStopsBatchOnDramPressure) {
     EXPECT_EQ(attempted, std::vector<std::string>({"pk1"}));
     EXPECT_EQ(fake->notify_failure_calls.load(), 1);
     EXPECT_EQ(fake->notify_failure_keys, std::vector<std::string>({"pk1"}));
+}
+
+TEST_F(FileStoragePromotionTest,
+       PrefetchFailureCountsPreExecutionAndUnexpectedAllocErrors) {
+    const uint64_t before =
+        ssd_metric->prefetch_fail_total.load(std::memory_order_relaxed);
+    fake->alloc_overrides["pf_alloc_err"] = ErrorCode::REPLICA_IS_NOT_READY;
+
+    bool dram_pressure = false;
+    auto res =
+        file_storage->PrefetchKeys({"pf_alloc_err"}, {1024}, &dram_pressure);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_FALSE(dram_pressure);
+
+    SsdPrefetcher prefetcher;
+    prefetcher.Init(fake, file_storage, {}, "localhost:9003");
+    prefetcher.RunLocalPrefetch({"pf_missing_local"}, {1024}, "default");
+    prefetcher.Shutdown();
+
+    EXPECT_EQ(ssd_metric->prefetch_fail_total.load(std::memory_order_relaxed),
+              before + 2);
+    EXPECT_EQ(
+        ssd_metric->prefetch_complete_total.load(std::memory_order_relaxed),
+        0u);
 }
 
 }  // namespace mooncake
