@@ -38,9 +38,15 @@ function(add_ha_test name)
 endfunction()
 
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
+add_store_test(engram_coordinator_test engram_coordinator_test.cpp)
+add_store_test(
+  master_rpc_contract_and_siblings_test
+  master_rpc_contract_and_siblings_test.cpp
+  master_rpc_contract_isolation_test.cpp)
 add_store_test(weight_management_contract_test
                weight_management_contract_test.cpp)
 add_store_test(weight_metadata_store_test weight_metadata_store_test.cpp)
+add_store_test(weight_residency_planner_test weight_residency_planner_test.cpp)
 add_store_test(weight_revision_lease_test weight_revision_lease_test.cpp)
 add_store_test(region_driver_test region_driver_test.cpp)
 add_store_test(replica_allocator_test replica_allocator_test.cpp)
@@ -67,22 +73,41 @@ if(USE_MLU)
     add_test(NAME ${mlu_test} COMMAND ${mlu_test})
   endforeach()
 endif()
+add_store_test(real_client_shutdown_test real_client_shutdown_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+  target_compile_definitions(real_client_shutdown_test
+                             PRIVATE MOONCAKE_TEST_WRAP_UNREGISTER)
+  target_link_options(
+    real_client_shutdown_test PRIVATE
+    "-Wl,--wrap=_ZN8mooncake6Client21unregisterLocalMemoryEPvb")
+endif()
 add_store_test(batch_read_fanout_test batch_read_fanout_test.cpp)
+add_store_test(offload_read_scheduler_test offload_read_scheduler_test.cpp)
+add_store_test(offload_read_chunk_config_test
+               offload_read_chunk_config_test.cpp)
 add_store_test(read_singleflight_test read_singleflight_test.cpp)
+add_store_test(real_client_heartbeat_test real_client_heartbeat_test.cpp)
+add_store_test(real_client_heartbeat_progress_test
+               real_client_heartbeat_progress_test.cpp)
 add_store_test(real_client_direct_read_test real_client_direct_read_test.cpp)
 add_store_test(local_shm_conflict_test local_shm_conflict_test.cpp)
 add_store_test(ranged_disk_lease_test ranged_disk_lease_test.cpp)
 add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
 add_store_test(egm_store_pool_test egm_store_pool_test.cpp)
-add_store_test(allocation_strategy_test allocation_strategy_test.cpp)
 add_store_test(client_liveness_test client_liveness_test.cpp)
 add_store_test(client_session_registry_test client_session_registry_test.cpp)
 add_store_test(client_session_event_dispatcher_test
                client_session_event_dispatcher_test.cpp)
 add_store_test(client_session_expiry_test client_session_expiry_test.cpp)
-add_store_test(master_config_test master_config_test.cpp)
-add_store_test(replica_selection_test replica_selection_test.cpp)
-add_store_test(replica_selection_config_test replica_selection_config_test.cpp)
+add_store_test(replica_selection_test replica_selection_test.cpp
+               replica_selection_config_test.cpp)
+add_store_test(shared_nvme_kv_master_test shared_nvme_kv_master_test.cpp)
+add_store_test(shared_nvme_kv_id_allocator_test
+               shared_nvme_kv_id_allocator_test.cpp)
+add_store_test(shared_nvme_kv_config_test shared_nvme_kv_config_test.cpp)
+add_store_test(shared_nvme_kv_client_test shared_nvme_kv_client_test.cpp)
+add_store_test(shared_nvme_kv_object_store_test
+               shared_nvme_kv_object_store_test.cpp)
 set_tests_properties(replica_selection_test
                      PROPERTIES ENVIRONMENT "MC_STORE_REPLICA_SCORING=0")
 add_test(
@@ -93,7 +118,6 @@ add_test(
 )
 set_tests_properties(replica_selection_env_opt_in_test
                      PROPERTIES ENVIRONMENT "MC_STORE_REPLICA_SCORING=1")
-add_store_test(eviction_strategy_test eviction_strategy_test.cpp)
 add_store_test(deadline_scheduler_test deadline_scheduler_test.cpp)
 add_store_test(background_worker_test background_worker_test.cpp)
 add_store_test(session_tag_test session_tag_test.cpp)
@@ -111,11 +135,12 @@ add_store_test(master_service_restore_lifecycle_test
                master_service_restore_lifecycle_test.cpp)
 add_store_test(master_service_probe_policy_test
                master_service_probe_policy_test.cpp)
-add_store_test(master_metadata_config_test master_metadata_config_test.cpp)
-add_store_test(dfs_enablement_config_test dfs_enablement_config_test.cpp)
 add_store_test(master_service_weight_management_test
                master_service_weight_management_test.cpp)
 add_store_test(weight_group_lifecycle_test weight_group_lifecycle_test.cpp)
+add_store_test(weight_manual_residency_e2e_test
+               weight_manual_residency_e2e_test.cpp)
+set_tests_properties(weight_manual_residency_e2e_test PROPERTIES TIMEOUT 420)
 add_store_test(weight_reconciliation_test weight_reconciliation_test.cpp)
 add_store_test(weight_management_rpc_test weight_management_rpc_test.cpp)
 add_store_test(master_service_group_test master_service_group_test.cpp)
@@ -125,6 +150,7 @@ add_store_test(master_service_tenant_iteration_test
                master_service_tenant_iteration_test.cpp)
 add_store_test(master_service_batch_read_test
                master_service_batch_read_test.cpp)
+add_store_test(eviction_coordinator_test eviction_coordinator_test.cpp)
 add_ha_test(master_service_evict_scenario_test
             master_service_evict_scenario_test.cpp)
 target_link_libraries(master_service_evict_scenario_test
@@ -173,7 +199,19 @@ add_store_test(master_service_concurrent_scenario_test
 target_link_libraries(master_service_concurrent_scenario_test
                       PRIVATE master_service_test_dsl)
 add_store_test(config_helper_test config_helper_test.cpp)
-add_store_test(master_service_config_test master_service_config_test.cpp)
+add_store_test(master_service_config_test master_service_config_test.cpp
+               master_config_test.cpp)
+add_store_test(
+  store_config_test
+  master_metadata_config_test.cpp
+  dfs_enablement_config_test.cpp
+  cxl_segment_config_test.cpp
+  client_numa_config_test.cpp
+  nof_debug_config_test.cpp
+  nof_register_config_test.cpp
+  nof_worker_pool_config_test.cpp
+  transfer_submitter_config_test.cpp
+  file_per_key_config_test.cpp)
 add_store_test(master_service_processing_key_double_erase_test
                master_service_processing_key_double_erase_test.cpp)
 add_store_test(master_service_tenant_quota_test
@@ -181,6 +219,7 @@ add_store_test(master_service_tenant_quota_test
 add_store_test(batch_remove_test batch_remove_test.cpp)
 add_store_test(master_service_ssd_test master_service_ssd_test.cpp)
 add_store_test(offload_on_evict_test offload_on_evict_test.cpp)
+add_store_test(offload_on_evict_async_test offload_on_evict_async_test.cpp)
 add_store_test(promotion_on_hit_test promotion_on_hit_test.cpp)
 add_store_test(dynamic_replication_test dynamic_replication_test.cpp)
 add_store_test(file_storage_promotion_test file_storage_promotion_test.cpp)
@@ -188,8 +227,6 @@ if(USE_NOF)
   add_store_test(nof_heartbeat_test nof_heartbeat_test.cpp)
   add_store_test(nof_env_reacquire_test nof_env_reacquire_test.cpp)
 endif()
-add_store_test(nof_register_config_test nof_register_config_test.cpp)
-add_store_test(spdk_controller_config_test spdk_controller_config_test.cpp)
 add_store_test(client_integration_test client_integration_test.cpp)
 add_store_test(variadic_serialization_test variadic_serialization_test.cpp)
 add_test(NAME client_hca_affinity_test
@@ -213,13 +250,13 @@ add_test(
   NAME object_checksum_client_test
   COMMAND
     client_integration_test
-    "--gtest_filter=ObjectChecksumTest.*:ClientIntegrationTest.ObjectChecksumRejectsCorruptedObject:ClientIntegrationTest.BatchPutPreservesObjectChecksumPairing:ClientIntegrationTest.TaggedBatchWritesSkipChecksumFailures"
+    "--gtest_filter=ObjectChecksumTest.*:ClientIntegrationTest.ObjectChecksumRejectsCorruptedObject:ClientIntegrationTest.BatchPutPreservesObjectChecksumPairing:ClientIntegrationTest.*BatchWritesSkipChecksumFailures"
 )
 set_tests_properties(object_checksum_client_test
                      PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
-add_store_test(rpc_timeout_test rpc_timeout_test.cpp)
-add_store_test(rpc_timeout_config_test rpc_timeout_config_test.cpp)
-add_store_test(rpc_protocol_config_test rpc_protocol_config_test.cpp)
+add_store_test(rpc_timeout_test rpc_timeout_test.cpp
+               rpc_timeout_config_test.cpp)
+add_store_test(rpc_error_mapping_test rpc_error_mapping_test.cpp)
 if(USE_CXL)
   add_store_test(cxl_client_integration_test cxl_client_integration_test.cpp)
 endif()
@@ -249,8 +286,6 @@ if(USE_TENT)
   set_tests_properties(transfer_task_tent_shared_segment_test
                        PROPERTIES ENVIRONMENT "MC_USE_TENT=1" TIMEOUT 30)
 endif()
-add_store_test(transfer_submitter_config_test
-               transfer_submitter_config_test.cpp)
 find_package(CUDAToolkit QUIET)
 if(CUDAToolkit_FOUND)
   target_compile_definitions(transfer_task_test PRIVATE MOONCAKE_TEST_CUDA_H2D)
@@ -290,6 +325,7 @@ add_store_test(tenant_id_test tenant_id_test.cpp)
 add_store_test(object_part_test object_part_test.cpp)
 add_store_test(object_route_test object_route_test.cpp)
 add_store_test(heap_optional_test heap_optional_test.cpp)
+add_store_test(replica_pin_test replica_pin_test.cpp)
 add_store_test(dynamic_replication_controller_test
                dynamic_replication_controller_test.cpp)
 add_store_test(promotion_candidate_tracker_test
@@ -313,7 +349,6 @@ add_store_test(client_readonly_query_test client_readonly_query_test.cpp)
 add_store_test(prefetch_throttle_test prefetch_throttle_test.cpp)
 add_store_test(prefetch_task_master_test prefetch_task_master_test.cpp)
 add_store_test(prefetch_teardown_test prefetch_teardown_test.cpp)
-add_store_test(segment_test segment_test.cpp)
 add_executable(local_ssd_test local_ssd/local_ssd_test.cpp)
 target_include_directories(local_ssd_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(local_ssd_test PRIVATE mooncake_local_ssd gtest
@@ -323,19 +358,13 @@ add_store_test(offset_allocator_test offset_allocator_test.cpp)
 add_store_test(crc32c_test crc32c_test.cpp)
 add_store_test(byte_size_test byte_size_test.cpp)
 add_store_test(network_test network_test.cpp)
-add_store_test(hugepage_config_test hugepage_config_test.cpp)
-add_store_test(shm_spdk_registration_config_test
-               shm_spdk_registration_config_test.cpp)
-add_store_test(hugepage_size_env_test hugepage_size_env_test.cpp)
+add_store_test(hugepage_config_test hugepage_config_test.cpp
+               hugepage_size_env_test.cpp)
 add_store_test(random_test random_test.cpp)
 add_store_test(client_buffer_test client_buffer_test.cpp)
 add_store_test(client_auto_port_config_test client_auto_port_config_test.cpp)
 add_store_test(client_auto_discovery_config_test
                client_auto_discovery_config_test.cpp)
-add_store_test(client_object_checksum_config_test
-               client_object_checksum_config_test.cpp)
-add_store_test(cxl_segment_config_test cxl_segment_config_test.cpp)
-add_store_test(client_numa_config_test client_numa_config_test.cpp)
 add_store_test(numa_allowed_nodes_test numa_allowed_nodes_test.cpp)
 add_store_test(local_hot_cache_config_test local_hot_cache_config_test.cpp)
 add_store_test(client_local_hot_cache_test client_local_hot_cache_test.cpp)
@@ -350,12 +379,30 @@ add_store_test(real_client_uninitialized_test
 add_store_test(client_tcp_local_memcpy_test client_tcp_local_memcpy_test.cpp)
 add_store_test(pybind_client_test pybind_client_test.cpp)
 add_store_test(standalone_client_test standalone_client_test.cpp)
+add_store_test(client_rdma_notify_test client_rdma_notify_test.cpp)
 add_store_test(embedded_master_test embedded_master_test.cpp)
 if(USE_TENT)
   add_test(NAME standalone_client_tent_test
            COMMAND standalone_client_test --gtest_filter=MetadataModes/*)
   set_tests_properties(standalone_client_tent_test
                        PROPERTIES ENVIRONMENT "MC_USE_TENT=1;MC_FORCE_TCP=1")
+endif()
+# Store over TENT UB without hardware. Keep UB-only assertions separate from
+# the general Store integration and hugepage regression suites.
+if(USE_TENT AND USE_UB_MOCK)
+  add_store_test(store_tent_ub_mock_test store_tent_ub_mock_test.cpp)
+  target_link_libraries(store_tent_ub_mock_test PRIVATE tent)
+  target_include_directories(
+    store_tent_ub_mock_test
+    PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/tent/tests/ub_mock
+  )
+  set(STORE_UB_MOCK_ENV
+      "MC_USE_TENT=1;MC_TENT_UB_MOCK=1;MC_TENT_CONF={\"transports\":{\"tcp\":{\"enable\":false},\"rdma\":{\"enable\":false},\"hp_tcp\":{\"enable\":false},\"shm\":{\"enable\":false},\"io_uring\":{\"enable\":false},\"ub\":{\"enable\":true}}}"
+  )
+  set_tests_properties(
+    store_tent_ub_mock_test PROPERTIES ENVIRONMENT "${STORE_UB_MOCK_ENV}"
+                                       TIMEOUT 300)
 endif()
 if(USE_CUDA)
   target_compile_definitions(pybind_client_test PRIVATE MOONCAKE_TEST_CUDA_H2D)
@@ -365,7 +412,6 @@ elseif(USE_XPU)
   target_compile_definitions(pybind_client_test PRIVATE MOONCAKE_TEST_XPU_H2D)
 endif()
 add_store_test(ipv6_client_test ipv6_client_test.cpp)
-add_store_test(host_port_fix_test host_port_fix_test.cpp)
 add_store_test(client_metrics_test client_metrics_test.cpp)
 if(USE_NOF)
   add_store_test(nof_metrics_test nof_metrics_test.cpp)
@@ -404,9 +450,6 @@ if(USE_3FS)
   add_store_test(dfs_hf3fs_test dfs_hf3fs_test.cpp)
 endif()
 add_store_test(zstd_util_test zstd_util_test.cpp)
-add_store_test(local_file_snapshot_config_test
-               local_file_snapshot_config_test.cpp)
-add_store_test(s3_client_config_test s3_client_config_test.cpp)
 add_store_test(
   local_file_snapshot_object_store_test
   ha/snapshot/object/backends/local/local_file_snapshot_object_store_test.cpp)
@@ -419,6 +462,14 @@ add_ha_test(batch_oplog_snapshot_writer_test
             ha/snapshot/batch_oplog/writer_test.cpp)
 add_ha_test(batch_oplog_snapshot_provider_test
             ha/snapshot/batch_oplog/provider_test.cpp)
+find_package(AWSSDK QUIET COMPONENTS s3)
+if(AWSSDK_FOUND)
+  add_ha_test(s3_snapshot_object_store_test
+              ha/snapshot/object/backends/s3/s3_snapshot_object_store_test.cpp)
+  target_compile_definitions(s3_snapshot_object_store_test PRIVATE HAVE_AWS_SDK)
+  target_link_libraries(s3_snapshot_object_store_test
+                        PRIVATE ${AWSSDK_LINK_LIBRARIES})
+endif()
 add_ha_test(batch_oplog_snapshot_publisher_test
             ha/snapshot/batch_oplog/publisher_test.cpp)
 add_ha_test(batch_oplog_pruning_coordinator_test
@@ -433,21 +484,20 @@ add_ha_test(batch_oplog_snapshot_rebootstrap_test
 add_store_test(non_ha_reconnect_test non_ha_reconnect_test.cpp)
 add_store_test(nvme_kv_connector_config_test nvme_kv/connector_config_test.cpp)
 add_store_test(nvme_kv_executor_config_test nvme_kv/executor_config_test.cpp)
-add_store_test(ha_cluster_namespace_config_test
-               ha_cluster_namespace_config_test.cpp)
 add_store_test(redis_connection_config_test redis_connection_config_test.cpp)
 add_store_test(nvme_kv_io_concurrency_config_test
                nvme_kv/io_concurrency_config_test.cpp)
 add_store_test(nvme_kv_storage_backend_test nvme_kv/storage_backend_test.cpp)
 add_store_test(nvme_kv_object_store_test nvme_kv/object_store_test.cpp)
+add_store_test(shared_nvme_kv_key_test shared_nvme_kv_key_test.cpp)
 add_store_test(storage_backend_test storage_backend_test.cpp)
 add_store_test(sharded_map_test sharded_map_test.cpp)
 add_store_test(bucket_direct_write_test bucket_direct_write_test.cpp)
 if(TARGET Mooncake::liburing)
   target_compile_definitions(bucket_direct_write_test PRIVATE USE_URING)
 endif()
+add_store_test(bucket_reclaim_test bucket_reclaim_test.cpp)
 add_store_test(bucket_backend_config_test bucket_backend_config_test.cpp)
-add_store_test(file_per_key_config_test file_per_key_config_test.cpp)
 add_store_test(offset_allocator_backend_config_test
                offset_allocator_backend_config_test.cpp)
 add_store_test(client_storage_backend_test client_storage_backend_test.cpp)
@@ -465,16 +515,13 @@ endif()
 add_store_test(mutex_test mutex_test.cpp)
 add_store_test(file_storage_test file_storage_test.cpp)
 add_store_test(file_storage_config_test file_storage_config_test.cpp)
-add_store_test(fileread_worker_pool_config_test
+add_store_test(fileread_worker_pool_test fileread_worker_pool_test.cpp
                fileread_worker_pool_config_test.cpp)
-add_store_test(nof_worker_pool_config_test nof_worker_pool_config_test.cpp)
-add_store_test(nof_debug_config_test nof_debug_config_test.cpp)
-add_store_test(fileread_worker_pool_test fileread_worker_pool_test.cpp)
+add_store_test(nof_slice_coalescing_test nof_slice_coalescing_test.cpp)
 if(MOONCAKE_OSS_ADAPTER_ENABLED)
   target_compile_definitions(file_storage_test PRIVATE HAVE_OSS_ADAPTER)
 endif()
 add_store_test(task_manager_test task_manager_test.cpp)
-add_store_test(task_executor_test task_executor_test.cpp)
 add_store_test(task_integration_test task_integration_test.cpp)
 add_store_test(dummy_client_teardown_test dummy_client_teardown_test.cpp)
 add_store_test(dummy_client_get_buffer_test dummy_client_get_buffer_test.cpp)
@@ -505,6 +552,11 @@ add_store_test(mmap_arena_test mmap_arena_test.cpp)
 add_store_test(mmap_arena_config_test mmap_arena_config_test.cpp)
 add_store_test(mmap_arena_fallback_test mmap_arena_fallback_test.cpp)
 add_store_test(object_data_type_test object_data_type_test.cpp)
+add_test(
+  NAME kv_cache_kind_cli_test
+  COMMAND
+    ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/kv_cache_kind_cli_test.py
+    $<TARGET_FILE:mooncake_master>)
 add_subdirectory(e2e)
 
 add_executable(high_availability_test ha/leadership/high_availability_test.cpp)
@@ -611,6 +663,8 @@ add_ha_test(oplog_types_test ha/oplog/oplog_types_test.cpp)
 add_ha_test(oplog_batch_codec_test ha/oplog/oplog_batch_codec_test.cpp)
 add_ha_test(oplog_batch_standby_reader_test
             ha/oplog/oplog_batch_standby_reader_test.cpp)
+add_ha_test(batch_oplog_pruning_worker_test
+            ha/oplog/batch_oplog_pruning_worker_test.cpp)
 add_ha_test(ordered_oplog_writer_test ha/oplog/ordered_oplog_writer_test.cpp)
 if(MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(ha_metric_manager_test
@@ -659,3 +713,13 @@ target_include_directories(hf3fs_resource_manager_test BEFORE
 target_link_libraries(hf3fs_resource_manager_test PRIVATE gtest gtest_main
                                                           pthread)
 add_test(NAME hf3fs_resource_manager_test COMMAND hf3fs_resource_manager_test)
+
+add_store_test(weight_cold_import_e2e_test weight_cold_import_e2e_test.cpp)
+target_link_options(weight_cold_import_e2e_test PRIVATE
+                    "-Wl,--wrap=posix_memalign" "-Wl,--wrap=pread")
+add_store_test(weight_cold_process_e2e_test weight_cold_process_e2e_test.cpp)
+set_tests_properties(weight_cold_process_e2e_test PROPERTIES TIMEOUT 300)
+set_tests_properties(weight_cold_import_e2e_test PROPERTIES TIMEOUT 420)
+add_store_test(cold_write_journal_test cold_write_journal_test.cpp)
+add_store_test(weight_cold_write_test weight_cold_write_test.cpp)
+target_link_options(weight_cold_write_test PRIVATE "-Wl,--wrap=pwrite")

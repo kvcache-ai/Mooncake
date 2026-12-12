@@ -74,6 +74,13 @@ class RdmaTransport : public Transport {
     int sendNativeNotify(const std::string &peer_server_name,
                          const TransferMetadata::NotifyDesc &notify);
 
+    // The engine's setRdmaNotifyEnabled() value, set by MultiTransport before
+    // install(); unset follows MC_RDMA_NOTIFY_ENABLED.
+    void setNotifyEnabled(std::optional<bool> enabled) {
+        notify_enabled_ = enabled;
+    }
+    bool notifyEnabled() const;
+
     // HugeTLB host memory is tried over the caller's own range first; only an
     // EINVAL from ibv_reg_mr (a hugetlb VMA cannot be split for the
     // MADV_DONTFORK ibv_fork_init installs) retries it over the enclosing huge
@@ -186,6 +193,15 @@ class RdmaTransport : public Transport {
     void notifyWorkerThread();
 
    public:
+    // MC_RDMA_WRITE_PREFER_DEST_NIC: selectDevice() on the peer for a WRITE's
+    // destination range. `nic` names the HCA the peer's topology picks when
+    // the range lies in one of its GPU buffers, and is empty otherwise; it
+    // points into the peer's HCA list.
+    static int selectDestinationNic(SegmentDesc *peer, uint64_t offset,
+                                    size_t length, std::string_view &nic,
+                                    int &buffer_id, int &device_id,
+                                    int hint_buffer_id = -1,
+                                    int hint_device_id = -1);
     static int selectDevice(SegmentDesc *desc, uint64_t offset, size_t length,
                             int &buffer_id, int &device_id, int retry_cnt = 0,
                             int hint_buffer_id = -1, int hint_device_id = -1);
@@ -218,10 +234,13 @@ class RdmaTransport : public Transport {
         return context_list_;
     }
 
+    bool supportsParallelBatchSubmit() const override { return true; }
+
    private:
     std::vector<std::shared_ptr<RdmaContext>> context_list_;
     std::atomic<bool> notify_running_{false};
     std::thread notify_worker_;
+    std::optional<bool> notify_enabled_;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
     enum class ClassicCongestionControlMode {
         kUninitialized = -1,

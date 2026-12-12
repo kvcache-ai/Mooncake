@@ -48,12 +48,18 @@
 #include "transport/rdma_transport/rdma_batch_cache.h"
 #include "transport/rdma_transport/rdma_context.h"
 #include "transport/rdma_transport/rdma_endpoint.h"
+#include "transport/rdma_transport/rdma_slice_pool.h"
 
 #if defined(USE_HYLINK) && defined(ENABLE_MULTI_PROTOCOL)
 #include "transport/hylink_transport/hylink_transport.h"
 #endif
 
 namespace mooncake {
+
+RdmaSlicePool &RdmaSlicePool::get() {
+    thread_local RdmaSlicePool pool;
+    return pool;
+}
 
 namespace {
 
@@ -83,6 +89,22 @@ static std::string resolveBufferLocation(
                                            offset - buffer.addr);
     }
     return location;
+}
+
+int RdmaTransport::selectDestinationNic(SegmentDesc *peer, uint64_t offset,
+                                        size_t length, std::string_view &nic,
+                                        int &buffer_id, int &device_id,
+                                        int hint_buffer_id,
+                                        int hint_device_id) {
+    nic = {};
+    const int rc = selectDevice(peer, offset, length, buffer_id, device_id, 0,
+                                hint_buffer_id, hint_device_id);
+    if (rc) return rc;
+    const auto &hcas = peer->topology.getHcaList();
+    if (peer->buffers[buffer_id].name.starts_with(GPU_PREFIX) &&
+        static_cast<size_t>(device_id) < hcas.size())
+        nic = hcas[device_id];
+    return 0;
 }
 
 // The last-hit shortcut and the index lookup both assume the MR covering an
@@ -155,17 +177,22 @@ struct SliceLengthCalculator {
     // across the consecutive requests that share an MR.
     int *src_buffer_idx;
     int *tgt_buffer_idx;
+    // True when the caller already verified a single local MR covers the
+    // entire request range, so source-side MR boundary clamping is redundant.
+    bool src_range_covered = false;
 
     inline size_t calculate(uint64_t offset) {
         const size_t remaining = request.length - offset;
         size_t slice_length =
             remaining <= block_size + fragment_size ? remaining : block_size;
 
-        const uint64_t src_rem = bytesUntilBufferEnd(
-            local_desc, reinterpret_cast<uint64_t>(request.source) + offset,
-            false, src_buffer_idx);
-        if (src_rem > 0)
-            slice_length = std::min<uint64_t>(slice_length, src_rem);
+        if (!src_range_covered) {
+            const uint64_t src_rem = bytesUntilBufferEnd(
+                local_desc, reinterpret_cast<uint64_t>(request.source) + offset,
+                false, src_buffer_idx);
+            if (src_rem > 0)
+                slice_length = std::min<uint64_t>(slice_length, src_rem);
+        }
 
         const uint64_t tgt_rem = bytesUntilBufferEnd(
             target_desc, request.target_offset + offset, true, tgt_buffer_idx);
@@ -1815,10 +1842,7 @@ Status RdmaTransport::submitTransfer(
 
 Status RdmaTransport::submitTransferTaskWithSeal(
     const std::vector<TransferTask *> &task_list) {
-    for (auto *task : task_list) Slice::unsealTaskSubmission(task);
-    auto status = submitTransferTask(task_list);
-    for (auto *task : task_list) Slice::sealTaskSubmission(task);
-    return status;
+    return submitTransferTask(task_list);
 }
 
 Status RdmaTransport::submitTransferTask(
@@ -1847,8 +1871,7 @@ Status RdmaTransport::submitTransferTask(
         }
     }
 #endif
-    std::unordered_map<std::shared_ptr<RdmaContext>, std::vector<Slice *>>
-        slices_to_post;
+    std::vector<std::vector<Slice *>> slices_by_device(context_list_.size());
     std::unordered_map<SegmentID, std::shared_ptr<SegmentDesc>>
         target_segment_descs;
     auto local_segment_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
@@ -1868,27 +1891,32 @@ Status RdmaTransport::submitTransferTask(
         globalConfig().max_wr * globalConfig().num_qp_per_ep;
     size_t pending_slice_count = 0;
     auto flush_pending_slices = [&]() {
-        for (auto &entry : slices_to_post) {
-            if (entry.second.empty()) continue;
-            entry.first->submitPostSend(entry.second);
-            entry.second.clear();
+        for (size_t dev = 0; dev < slices_by_device.size(); ++dev) {
+            auto &bucket = slices_by_device[dev];
+            if (bucket.empty()) continue;
+            context_list_[dev]->submitPostSend(bucket);
+            bucket.clear();
         }
         pending_slice_count = 0;
     };
     auto fail_unposted_slices = [&]() {
-        for (auto &entry : slices_to_post)
-            for (auto *slice : entry.second) slice->markFailed();
-        slices_to_post.clear();
+        for (auto &bucket : slices_by_device) {
+            for (auto *slice : bucket) slice->markFailed();
+            bucket.clear();
+        }
+        pending_slice_count = 0;
     };
 
     // Fabricate a zero-length failed slice for unstarted tasks so that the
     // existing success + failed == slice_count terminal check can drive the
     // task to FAILED without special-casing, and ~TransferTask reclaims the
     // slice.
+    auto &slice_pool = RdmaSlicePool::get();
+    auto &fallback_slice_cache = getSliceCache();
     auto fail_unstarted_tasks = [&](size_t first_task_index) {
         for (size_t i = first_task_index; i < task_list.size(); ++i) {
             auto &task = *task_list[i];
-            Slice *slice = getSliceCache().allocate();
+            Slice *slice = slice_pool.allocate(&fallback_slice_cache);
             assert(slice);
             slice->source_addr = nullptr;
             slice->length = 0;
@@ -1898,16 +1926,28 @@ Status RdmaTransport::submitTransferTask(
             slice->rdma_congestion_control_slice_ordinal =
                 task.slice_list.size();
 #endif
+            slice_pool.acquireSliceList(task.slice_list);
             task.slice_list.push_back(slice);
-            __sync_fetch_and_add(&task.slice_count, 1);
+            __atomic_store_n(&task.slice_count, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&task.completion_state, Slice::kCompletionSealBit,
+                             __ATOMIC_RELEASE);
             slice->markFailed();
         }
     };
+    bool current_task_unsealed = false;
     auto fail_task_and_cleanup = [&](TransferTask &task, Slice *slice,
                                      size_t task_index) {
         task.total_bytes += slice->length;
         __sync_fetch_and_add(&task.slice_count, 1);
+        if (!current_task_unsealed) {
+            __atomic_store_n(&task.completion_state, Slice::kCompletionSealBit,
+                             __ATOMIC_RELEASE);
+        }
         slice->markFailed();
+        if (current_task_unsealed) {
+            Slice::sealTaskSubmission(&task);
+            current_task_unsealed = false;
+        }
         fail_unposted_slices();
         fail_unstarted_tasks(task_index + 1);
     };
@@ -1917,44 +1957,88 @@ Status RdmaTransport::submitTransferTask(
     int last_local_device_id = -1;
     int last_local_device_buffer_id = -1;
     int last_remote_buffer_id = -1;
-    SegmentID last_remote_target_id = static_cast<SegmentID>(-1);
+    int last_remote_device_id = -1;
+    int last_remote_device_buffer_id = -1;
+    bool has_last_remote_target = false;
+    SegmentID last_remote_target_id = 0;
+    SegmentDesc *last_target_desc = nullptr;
+    const bool prefer_dest_nic = globalConfig().rdma_write_prefer_dest_nic;
     while (task_index < task_list.size()) {
         assert(task_list[task_index]);
         auto &task = *task_list[task_index];
         const size_t current_task_index = task_index;
         assert(task.request);
+        const bool is_first_request = (request_index == 0);
         auto &request = task.request[request_index++];
-        if (request_index == task.request_count) {
+        const bool is_last_request = (request_index == task.request_count);
+        if (is_last_request) {
             ++task_index;
             request_index = 0;
         }
-        auto target_desc_it = target_segment_descs.find(request.target_id);
-        if (target_desc_it == target_segment_descs.end()) {
-            target_desc_it =
-                target_segment_descs
-                    .emplace(request.target_id,
-                             metadata_->getSegmentDescByID(request.target_id))
-                    .first;
-        }
-        const auto &target_segment_desc = target_desc_it->second;
-        if (request.target_id != last_remote_target_id) {
+        if (!has_last_remote_target ||
+            request.target_id != last_remote_target_id) {
+            auto target_desc_it = target_segment_descs.find(request.target_id);
+            if (target_desc_it == target_segment_descs.end()) {
+                target_desc_it =
+                    target_segment_descs
+                        .emplace(
+                            request.target_id,
+                            metadata_->getSegmentDescByID(request.target_id))
+                        .first;
+            }
+            last_target_desc = target_desc_it->second.get();
             last_remote_buffer_id = -1;
+            last_remote_device_id = -1;
+            last_remote_device_buffer_id = -1;
             last_remote_target_id = request.target_id;
+            has_last_remote_target = true;
         }
+        SegmentDesc *target_segment_desc_ptr = last_target_desc;
+        // MC_RDMA_WRITE_PREFER_DEST_NIC: a WRITE into the peer's GPU memory
+        // starts from the HCA the peer's topology picks for that GPU.
+        const bool write_dest_nic =
+            prefer_dest_nic && request.opcode == TransferRequest::WRITE;
+        auto destination_nic = [&](uint64_t offset, size_t length,
+                                   std::string_view &nic) {
+            int buffer_id = -1, device_id = -1;
+            const int hint_device_id =
+                last_remote_device_buffer_id == last_remote_buffer_id
+                    ? last_remote_device_id
+                    : -1;
+            const int rc = selectDestinationNic(
+                target_segment_desc_ptr, offset, length, nic, buffer_id,
+                device_id, last_remote_buffer_id, hint_device_id);
+            if (rc == 0) {
+                last_remote_buffer_id = buffer_id;
+                last_remote_device_id = device_id;
+                last_remote_device_buffer_id = buffer_id;
+            }
+            return rc;
+        };
 
         // Select once per request so all of its slices normally use the same
         // local RNIC. The advisory hint affects initial submission only;
         // submit-level retries keep the existing topology policy.
         auto request_buffer_id = -1, request_device_id = -1;
-        const std::string_view request_hint =
-            request.advise_retry_cnt == 0 ? nic_hint_name(request.nic_hint)
-                                          : std::string_view{};
+        std::string_view request_hint;
+        bool select_per_slice = false;
+        if (request.advise_retry_cnt == 0) {
+            request_hint = nic_hint_name(request.nic_hint);
+            // A destination range that no single remote MR covers may span
+            // two GPUs; its slices end at remote MR boundaries, so each one
+            // selects with its own destination.
+            if (request_hint.empty() && write_dest_nic)
+                select_per_slice =
+                    destination_nic(request.target_offset, request.length,
+                                    request_hint) != 0;
+        }
         const int local_hint_device_id =
             request_hint.empty() &&
                     last_local_device_buffer_id == last_local_buffer_id
                 ? last_local_device_id
                 : -1;
-        if (local_device_cache.select(
+        if (select_per_slice ||
+            local_device_cache.select(
                 local_segment_desc, (uint64_t)request.source, request.length,
                 request_buffer_id, request_device_id, [&] {
                     return selectDevice(
@@ -1967,21 +2051,38 @@ Status RdmaTransport::submitTransferTask(
             request_device_id = -1;
         } else {
             last_local_buffer_id = request_buffer_id;
-            last_local_device_id = request_device_id;
-            last_local_device_buffer_id = request_buffer_id;
+            // A hinted pick follows the hint, not the source buffer, so
+            // unhinted requests must not reuse it.
+            if (request_hint.empty()) {
+                last_local_device_id = request_device_id;
+                last_local_device_buffer_id = request_buffer_id;
+            }
         }
 
         SliceLengthCalculator slice_calc{request,
                                          kBlockSize,
                                          kFragmentSize,
                                          local_segment_desc.get(),
-                                         target_segment_desc.get(),
+                                         target_segment_desc_ptr,
                                          &last_local_buffer_id,
-                                         &last_remote_buffer_id};
+                                         &last_remote_buffer_id,
+                                         request_buffer_id >= 0};
+        if (is_first_request) current_task_unsealed = false;
+        if (request.length == 0 && is_last_request) {
+            Slice::sealTaskSubmission(&task);
+            current_task_unsealed = false;
+        }
         for (uint64_t offset = 0; offset < request.length;) {
             size_t slice_length = slice_calc.calculate(offset);
+            const bool single_slice_task = is_first_request &&
+                                           is_last_request && offset == 0 &&
+                                           slice_length == request.length;
+            if (!single_slice_task && !current_task_unsealed) {
+                Slice::unsealTaskSubmission(&task);
+                current_task_unsealed = true;
+            }
 
-            Slice *slice = getSliceCache().allocate();
+            Slice *slice = slice_pool.allocate(&fallback_slice_cache);
             assert(slice);
             slice->source_addr = (char *)request.source + offset;
             slice->length = slice_length;
@@ -1998,6 +2099,7 @@ Status RdmaTransport::submitTransferTask(
             slice->rdma_congestion_control_slice_ordinal =
                 task.slice_list.size();
 #endif
+            slice_pool.acquireSliceList(task.slice_list);
             task.slice_list.push_back(slice);
 
             int buffer_id = -1, device_id = -1,
@@ -2020,9 +2122,13 @@ Status RdmaTransport::submitTransferTask(
                 // registered-memory boundaries even though each slice is
                 // valid. Honor the hint for the initial per-slice attempt too,
                 // then drop it so retries can fail over to another RNIC.
-                const std::string_view slice_hint =
-                    retry_cnt == 0 ? nic_hint_name(request.nic_hint)
-                                   : std::string_view{};
+                std::string_view slice_hint;
+                if (retry_cnt == 0) {
+                    slice_hint = nic_hint_name(request.nic_hint);
+                    if (slice_hint.empty() && write_dest_nic)
+                        destination_nic(slice->rdma.dest_addr, slice->length,
+                                        slice_hint);
+                }
                 const int slice_hint_device_id =
                     slice_hint.empty() &&
                             last_local_device_buffer_id == last_local_buffer_id
@@ -2048,8 +2154,10 @@ Status RdmaTransport::submitTransferTask(
                        context_list_.size());
                 found_device = true;
                 last_local_buffer_id = buffer_id;
-                last_local_device_id = device_id;
-                last_local_device_buffer_id = buffer_id;
+                if (slice_hint.empty()) {
+                    last_local_device_id = device_id;
+                    last_local_device_buffer_id = buffer_id;
+                }
                 break;
             }
             if (!found_device) {
@@ -2093,17 +2201,37 @@ Status RdmaTransport::submitTransferTask(
                         local_segment_desc->buffers[buffer_id],
                         reinterpret_cast<uint64_t>(slice->source_addr));
                 }
-                slices_to_post[context].push_back(slice);
-                task.total_bytes += slice->length;
-                __sync_fetch_and_add(&task.slice_count, 1);
+                auto &dev_bucket =
+                    slices_by_device[static_cast<size_t>(device_id)];
+                if (dev_bucket.empty()) {
+                    dev_bucket.reserve(
+                        std::min<size_t>(kSubmitWatermark, task_list.size()));
+                }
+                if (single_slice_task) {
+                    task.total_bytes = slice->length;
+                    __atomic_store_n(&task.slice_count, 1, __ATOMIC_RELAXED);
+                    // Seal while task is exclusive to this thread (no RFO).
+                    __atomic_store_n(&task.completion_state,
+                                     Slice::kCompletionSealBit,
+                                     __ATOMIC_RELEASE);
+                } else {
+                    task.total_bytes += slice->length;
+                    __sync_fetch_and_add(&task.slice_count, 1);
+                }
+                dev_bucket.push_back(slice);
+            }
+
+            offset += slice->length;
+            if (is_last_request && offset >= request.length &&
+                current_task_unsealed) {
+                Slice::sealTaskSubmission(&task);
+                current_task_unsealed = false;
             }
 
             // Flush prepared slices so TE worker post can overlap with slice
             // preparation
             if (++pending_slice_count >= kSubmitWatermark)
                 flush_pending_slices();
-
-            offset += slice->length;
         }
     }
 
@@ -2171,6 +2299,10 @@ Status RdmaTransport::getTransferStatus(BatchID batch_id, size_t task_id,
 RdmaTransport::SegmentID RdmaTransport::getSegmentID(
     const std::string &segment_name) {
     return metadata_->getSegmentID(segment_name);
+}
+
+bool RdmaTransport::notifyEnabled() const {
+    return notify_enabled_.value_or(globalConfig().rdma_notify_enabled);
 }
 
 int RdmaTransport::sendNativeNotify(

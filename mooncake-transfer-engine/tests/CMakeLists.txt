@@ -1,5 +1,13 @@
 set(WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}")
 
+add_executable(batch_submit_test ${WORKSPACE}/batch_submit_test.cpp)
+target_link_libraries(batch_submit_test PRIVATE transfer_engine gtest
+                                                gtest_main pthread)
+if(USE_TENT)
+  target_compile_definitions(batch_submit_test PRIVATE USE_TENT)
+endif()
+add_test(NAME batch_submit_test COMMAND batch_submit_test)
+
 if(MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL)
   add_executable(task_congestion_observation_test
                  ${WORKSPACE}/task_congestion_observation_test.cpp)
@@ -254,13 +262,12 @@ set_tests_properties(rdma_native_notify_test PROPERTIES LABELS "rdma" TIMEOUT
 
 # Real CQ completions through the eventfd. Self-skips without an RDMA device
 # or when MC_SLICE_TIMEOUT disables the notification path.
-add_executable(rdma_completion_fd_test
-               ${WORKSPACE}/rdma_completion_fd_test.cpp)
+add_executable(rdma_completion_fd_test ${WORKSPACE}/rdma_completion_fd_test.cpp)
 target_link_libraries(rdma_completion_fd_test PUBLIC transfer_engine gtest
                                                      gtest_main)
 add_test(NAME rdma_completion_fd_test COMMAND rdma_completion_fd_test)
 set_tests_properties(rdma_completion_fd_test PROPERTIES LABELS "rdma" TIMEOUT
-                                                       120)
+                                                        120)
 
 # CtrlChannel RDMA notify correctness. Self-skips without RDMA.
 add_executable(rdma_notify_test ${WORKSPACE}/rdma_notify_test.cpp)
@@ -374,11 +381,6 @@ if(USE_TCP)
   endif()
 endif()
 
-add_executable(tcp_address_validation_test
-               ${WORKSPACE}/tcp_address_validation_test.cpp)
-target_link_libraries(tcp_address_validation_test PUBLIC gtest gtest_main)
-add_test(NAME tcp_address_validation_test COMMAND tcp_address_validation_test)
-
 # Hardware-free unit test for the active-connect circuit-breaker state
 # (ConnectPauseTracker is header-only and clock-injectable), runs on every CI
 # runner.
@@ -404,6 +406,19 @@ if(USE_CUDA AND NOT USE_HIP)
   target_link_libraries(dmabuf_export_test PUBLIC CUDA::cudart)
   set_tests_properties(dmabuf_export_test PROPERTIES ENVIRONMENT
                                                      "WITH_NVIDIA_PEERMEM=0")
+endif()
+
+if(USE_CUDA
+   AND USE_INTRA_NVLINK
+   AND NOT USE_HIP)
+  add_executable(intranode_nvlink_local_registration_test
+                 ${WORKSPACE}/intranode_nvlink_local_registration_test.cpp)
+  target_compile_options(intranode_nvlink_local_registration_test
+                         PRIVATE -UNDEBUG)
+  target_link_libraries(intranode_nvlink_local_registration_test
+                        PRIVATE transfer_engine CUDA::cuda_driver CUDA::cudart)
+  add_test(NAME intranode_nvlink_local_registration_test
+           COMMAND intranode_nvlink_local_registration_test)
 endif()
 
 if(USE_MNNVL)
@@ -433,7 +448,57 @@ if(USE_MNNVL)
              COMMAND nvlink_host_numa_allocation_test)
     set_tests_properties(nvlink_host_numa_allocation_test
                          PROPERTIES LABELS "nvlink_vmm_unit")
+
+    # --wrap only rewrites references linked into the executable, so the test
+    # needs a static transfer_engine.
+    if(UNIX
+       AND NOT APPLE
+       AND NOT BUILD_SHARED_LIBS)
+      # GPU-free: the CUDA calls on the submit path are wrapped at link time
+      # and IPC opens and batch copies go through a fake policy.
+      add_executable(nvlink_submit_atomicity_test
+                     ${WORKSPACE}/nvlink_submit_atomicity_test.cpp)
+      target_link_libraries(nvlink_submit_atomicity_test
+                            PUBLIC transfer_engine gtest gtest_main)
+      foreach(
+        cuda_symbol
+        cudaGetDevice
+        cudaSetDevice
+        cudaPointerGetAttributes
+        cudaEventCreateWithFlags
+        cudaEventRecord
+        cudaEventSynchronize
+        cudaEventDestroy
+        cudaStreamCreateWithFlags
+        cudaStreamDestroy
+        cudaStreamQuery)
+        target_link_options(nvlink_submit_atomicity_test PRIVATE
+                            "-Wl,--wrap=${cuda_symbol}")
+      endforeach()
+      add_test(NAME nvlink_submit_atomicity_test
+               COMMAND nvlink_submit_atomicity_test)
+    endif()
   endif()
+endif()
+
+# IntraNode NVLink has its own build switch; do not tie this GPU-free regression
+# to classic NvlinkTransport's USE_MNNVL setting.
+if(USE_INTRA_NVLINK
+   AND USE_CUDA
+   AND NOT USE_HIP
+   AND UNIX
+   AND NOT APPLE
+   AND NOT BUILD_SHARED_LIBS)
+  add_executable(intranode_nvlink_remap_test
+                 ${WORKSPACE}/intranode_nvlink_remap_test.cpp)
+  target_link_libraries(intranode_nvlink_remap_test PUBLIC transfer_engine
+                                                           gtest gtest_main)
+  foreach(cuda_symbol cudaGetDevice cudaSetDevice cudaIpcOpenMemHandle
+                      cudaIpcCloseMemHandle)
+    target_link_options(intranode_nvlink_remap_test PRIVATE
+                        "-Wl,--wrap=${cuda_symbol}")
+  endforeach()
+  add_test(NAME intranode_nvlink_remap_test COMMAND intranode_nvlink_remap_test)
 endif()
 
 if(USE_HIP)
@@ -584,6 +649,28 @@ if(USE_UB)
   # conditions and other stability issues, so keep it out of CI for now. Run
   # manually with ./ub_transport_test. add_test(NAME ub_transport_test COMMAND
   # ub_transport_test)
+
+  # Hardware-free unit tests for #3503 (auto-chunking registrations larger than
+  # max_seg_size and splitting cross-BufferDesc transfers).
+  add_executable(ub_large_seg_unit_test ${WORKSPACE}/ub_large_seg_unit_test.cpp)
+  target_link_libraries(
+    ub_large_seg_unit_test PUBLIC transfer_engine gtest gtest_main glog::glog
+                                  pthread)
+  target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
+  add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
+
+  # Device identity when a UB device fails to initialize (#6053). The end-to-end
+  # case needs the mock URMA device, so skip it when linking real liburma.
+  if(NOT URMA_LIBRARY)
+    add_executable(ub_device_identity_test
+                   ${WORKSPACE}/ub_device_identity_test.cpp)
+    target_link_libraries(
+      ub_device_identity_test PUBLIC transfer_engine gtest gtest_main
+                                     glog::glog pthread)
+    target_include_directories(ub_device_identity_test
+                               PRIVATE ${urma_INCLUDE_DIR})
+    add_test(NAME ub_device_identity_test COMMAND ub_device_identity_test)
+  endif()
 endif()
 
 if(USE_SUNRISE)
@@ -771,9 +858,10 @@ if(USE_ASCEND_DIRECT)
   # implementations are included in the test file via anonymous namespace
   add_executable(ascend_direct_transport_test
                  ${WORKSPACE}/ascend_direct_transport_test.cpp)
-  target_link_libraries(ascend_direct_transport_test
-                        PUBLIC transfer_engine gtest gtest_main metadef)
-  # Allow shared library undefined symbols (Ascend libraries have circular deps)
+  target_link_libraries(
+    ascend_direct_transport_test PUBLIC transfer_engine gtest gtest_main
+                                        metadef glog::glog)
+  # Allow shared library undefined symbols (Ascend libraries have circular deps).
   set_target_properties(ascend_direct_transport_test
                         PROPERTIES LINK_FLAGS "-Wl,--allow-shlib-undefined")
 
@@ -837,6 +925,12 @@ add_executable(batch_counter_wait_test ${WORKSPACE}/batch_counter_wait_test.cpp)
 target_link_libraries(batch_counter_wait_test PUBLIC transfer_engine gtest
                                                      gtest_main)
 add_test(NAME batch_counter_wait_test COMMAND batch_counter_wait_test)
+
+add_executable(rdma_destination_local_test
+               ${WORKSPACE}/rdma_destination_local_test.cpp)
+target_link_libraries(rdma_destination_local_test PUBLIC transfer_engine gtest
+                                                         gtest_main)
+add_test(NAME rdma_destination_local_test COMMAND rdma_destination_local_test)
 
 # MC_RDMA_NIC_SELECTION: hardware-free map, knob and sparse-MR routing tests.
 add_executable(rdma_nic_selection_test ${WORKSPACE}/rdma_nic_selection_test.cpp)

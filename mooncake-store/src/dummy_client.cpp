@@ -8,6 +8,7 @@
 #include <fcntl.h>     // For O_CREAT, O_RDWR
 #include <unistd.h>    // For ftruncate, close, shm_unlink
 #include <chrono>
+#include <cctype>
 #include <cstdlib>
 #include <algorithm>
 #include <limits>
@@ -18,6 +19,7 @@
 #include "uds_transport.h"
 #include "common/result.h"
 #include "common/scoped_vlog_timer.h"
+#include "rpc_helper.h"
 #include "rpc_types.h"
 #include "types.h"
 #include "default_config.h"
@@ -210,8 +212,11 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
-                LOG(ERROR) << "RPC call failed: " << result.error().msg;
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                const ErrorCode err_code =
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "RPC call failed: error=" << toString(err_code)
+                           << ", detail=" << result.error().msg;
+                co_return tl::make_unexpected(err_code);
             }
             co_return result->result();
         }());
@@ -253,12 +258,15 @@ std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
-                LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
+                const ErrorCode err_code =
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "Batch RPC call failed: error="
+                           << toString(err_code)
+                           << ", detail=" << result.error().msg;
                 std::vector<tl::expected<ResultType, ErrorCode>> error_results;
                 error_results.reserve(input_size);
                 for (size_t i = 0; i < input_size; ++i) {
-                    error_results.emplace_back(
-                        tl::make_unexpected(ErrorCode::RPC_FAIL));
+                    error_results.emplace_back(tl::make_unexpected(err_code));
                 }
                 co_return error_results;
             }
@@ -496,10 +504,15 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
 int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
                              const std::string& server_address,
                              const std::string& ipc_socket_path) {
-    const char* use_fabric_mem_env =
-        std::getenv("ASCEND_ENABLE_USE_FABRIC_MEM");
-    if (use_fabric_mem_env && std::string(use_fabric_mem_env) == "1") {
-        globalConfig().ascend_use_fabric_mem = true;
+    const char* use_fabric_mem_env = getEnvWithFallback(
+        "MC_ASCEND_ENABLE_USE_FABRIC_MEM", "ASCEND_ENABLE_USE_FABRIC_MEM");
+    if (use_fabric_mem_env) {
+        std::string val(use_fabric_mem_env);
+        std::transform(val.begin(), val.end(), val.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+        if (val == "1" || val == "true") {
+            globalConfig().ascend_use_fabric_mem = true;
+        }
     }
 
     void* base_addr = nullptr;
@@ -572,6 +585,22 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
             LOG(INFO)
                 << "Hot cache shm not available (real client may not have it)";
         }
+    } else {
+        // Zero-buffer startup has no control SHM registration. A fresh UUID
+        // can be asked to remount, and there are no buffers to replay yet.
+        auto initial_ping =
+            invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
+        if (initial_ping &&
+            initial_ping->client_status == ClientStatus::NEED_REMOUNT) {
+            initial_ping =
+                invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
+        }
+        if (!initial_ping || initial_ping->client_status != ClientStatus::OK) {
+            connected_.store(false);
+            LOG(ERROR) << "Initial dummy client heartbeat failed";
+            return -1;
+        }
+        last_ping_healthy_.store(true);
     }
 
     ping_running_ = true;
@@ -1304,11 +1333,18 @@ int DummyClient::isExist(const std::string& key) {
 }
 
 int DummyClient::isExist(const std::string& key, const ExistOptions& options) {
-    if (options.prefetch_to_memory) {
-        VLOG(1) << "SSD prefetch is not supported via DummyClient; "
-                << "prefetch_to_memory ignored for key=" << key;
+    if (!options.prefetch_to_memory) {
+        return isExist(key);
     }
-    return isExist(key);
+    auto result = invoke_rpc<&RealClient::isExistWithOptions_internal, bool>(
+        key, options);
+    // Prefetch is best-effort, including during a rolling upgrade to a
+    // server that does not yet expose the additive options RPC.
+    if (!result && (result.error() == ErrorCode::RPC_NOT_SUPPORTED ||
+                    result.error() == ErrorCode::RPC_INCOMPATIBLE)) {
+        return isExist(key);
+    }
+    return result ? (*result ? 1 : 0) : toInt(result.error());
 }
 
 std::vector<int> DummyClient::batchIsExist(
@@ -1324,7 +1360,7 @@ std::vector<int> DummyClient::batchIsExist(
             results.push_back(result.value() ? 1 : 0);
         } else {
             LOG(ERROR) << "Batch isExist failed: " << toString(result.error());
-            results.push_back(-1);
+            results.push_back(toInt(result.error()));
         }
     }
 
@@ -1354,7 +1390,7 @@ std::vector<int> DummyClient::batchProbeKey(
             results.push_back(result.value() ? 1 : 0);
         } else {
             LOG(ERROR) << "Batch probeKey failed: " << toString(result.error());
-            results.push_back(-1);
+            results.push_back(toInt(result.error()));
         }
     }
 
@@ -1363,11 +1399,27 @@ std::vector<int> DummyClient::batchProbeKey(
 
 std::vector<int> DummyClient::batchIsExist(const std::vector<std::string>& keys,
                                            const ExistOptions& options) {
-    if (options.prefetch_to_memory) {
-        VLOG(1) << "SSD prefetch is not supported via DummyClient; "
-                << "prefetch_to_memory ignored";
+    if (!options.prefetch_to_memory || keys.empty()) {
+        return batchIsExist(keys);
     }
-    return batchIsExist(keys);
+    auto internal_results =
+        invoke_batch_rpc<&RealClient::batchIsExistWithOptions_internal, bool>(
+            keys.size(), keys, options);
+    if (std::all_of(internal_results.begin(), internal_results.end(),
+                    [](const auto& result) {
+                        return !result &&
+                               (result.error() ==
+                                    ErrorCode::RPC_NOT_SUPPORTED ||
+                                result.error() == ErrorCode::RPC_INCOMPATIBLE);
+                    })) {
+        return batchIsExist(keys);
+    }
+    std::vector<int> results;
+    results.reserve(internal_results.size());
+    for (const auto& result : internal_results) {
+        results.push_back(result ? (*result ? 1 : 0) : toInt(result.error()));
+    }
+    return results;
 }
 
 int64_t DummyClient::getSize(const std::string& key) {

@@ -32,6 +32,10 @@
  *   - 4KB-aligned buffer pools (for potential future O_DIRECT support)
  *   - Reusable containers (no allocation in timed region)
  *   - Data integrity verification via deterministic patterns
+ *   - Throughput = bytes / wall clock of the measured phase, across all
+ *     threads; busy rate = bytes / sum of per-op latencies
+ *   - Read verification re-reads sampled batches after the measured phase,
+ *     so it never counts toward throughput
  *
  * CACHE MODE STATUS:
  *   - buffered: default, uses OS page cache (may measure RAM, not SSD)
@@ -413,14 +417,17 @@ class BenchmarkStats {
         double p99 = GetPercentile(99);
         double p999 = GetPercentile(99.9);
 
-        // THROUGHPUT: computed from backend time only (sum of latencies)
-        // This ensures throughput and latency measure the same thing
-        double throughput_mbps =
-            (backend_time_sec > 0)
-                ? (static_cast<double>(total_bytes_) / MB) / backend_time_sec
-                : 0;
+        // THROUGHPUT: bytes delivered per wall-clock second of the measured
+        // phase. With N threads the per-op latencies overlap, so dividing by
+        // their sum would report roughly one thread's rate, and the number
+        // would fall as threads are added even when the device delivers more.
+        double throughput_mbps = GetThroughputMBps();
         double ops_per_sec =
-            (backend_time_sec > 0) ? total_operations_ / backend_time_sec : 0;
+            (wall_clock_sec > 0) ? total_operations_ / wall_clock_sec : 0;
+        // BUSY RATE: bytes per second spent inside backend calls, averaged
+        // over threads. For one thread it excludes harness work between ops;
+        // with several threads it is not an aggregate rate.
+        double busy_rate_mbps = GetBusyRateMBps();
 
         // Harness overhead = wall clock - backend time (for single-threaded
         // tests)
@@ -429,10 +436,11 @@ class BenchmarkStats {
                 ? ((wall_clock_sec - backend_time_sec) / wall_clock_sec) * 100.0
                 : 0;
 
-        std::cout << std::fixed << std::setprecision(2);
+        std::cout << std::fixed << std::setprecision(3);
         std::cout << "\n  Wall clock:     " << wall_clock_sec << " s\n";
         std::cout << "  Backend time:   " << backend_time_sec
                   << " s (sum of latencies)\n";
+        std::cout << std::setprecision(2);
 
         // Interpretation notes:
         // - Single-threaded: backend_time should be close to wall_clock
@@ -461,12 +469,14 @@ class BenchmarkStats {
                   << std::setw(2) << std::setfill('0')
                   << ((total_bytes_ % GB) * 100 / GB) << " GB\n";
         std::cout << "  Throughput:     " << throughput_mbps
-                  << " MB/s (backend time)";
+                  << " MB/s (wall clock)";
         if (throughput_mbps > 1024) {
             std::cout << " (" << (throughput_mbps / 1024) << " GB/s)";
         }
         std::cout << "\n";
-        std::cout << "  Ops/sec:        " << ops_per_sec << " (backend time)\n";
+        std::cout << "  Ops/sec:        " << ops_per_sec << " (wall clock)\n";
+        std::cout << "  Busy rate:      " << busy_rate_mbps
+                  << " MB/s (bytes / sum of latencies, per thread)\n";
         std::cout << "\n  Latency (ms):   [n=" << n << "]\n";
         std::cout << "    Min:    " << std::setw(8) << min_lat << "\n";
         std::cout << "    Mean:   " << std::setw(8) << mean_lat << "\n";
@@ -481,13 +491,24 @@ class BenchmarkStats {
         std::cout << "    Max:    " << std::setw(8) << max_lat << "\n";
     }
 
-    // Getters for summary table (also use backend time)
+    // Bytes per wall-clock second of the measured phase, across all threads.
+    // This is the number the summary table reports.
     double GetThroughputMBps() const {
+        double wall_clock_sec = GetElapsedSeconds();
+        return (wall_clock_sec > 0)
+                   ? (static_cast<double>(total_bytes_) / MB) / wall_clock_sec
+                   : 0;
+    }
+
+    // Bytes per second spent inside backend calls (sum of latencies).
+    double GetBusyRateMBps() const {
         double backend_time_sec = total_backend_time_ms_ / 1000.0;
         return (backend_time_sec > 0)
                    ? (static_cast<double>(total_bytes_) / MB) / backend_time_sec
                    : 0;
     }
+
+    size_t GetTotalChecksumFailures() const { return total_checksum_failures_; }
 
     double GetP99Latency() const {
         if (merged_latencies_.empty()) return 0;
@@ -991,6 +1012,54 @@ inline bool ShouldVerify(size_t measured_op_index, bool is_warmup) {
     return (measured_op_index % FLAGS_verify_rate) == 0;
 }
 
+// Re-read the measured batches that ShouldVerify() selects and check their
+// content. Callers run this after the wall clock has stopped, so verification
+// never counts toward throughput. Batch `op` covers keys
+// [first_key + op * batch_size, first_key + (op + 1) * batch_size). Data is
+// checked through the slice pointers left in the load map, since a backend may
+// redirect them. Returns the number of keys whose content did not match.
+size_t VerifyReadback(mooncake::StorageBackendInterface& backend,
+                      const KeySet& keys, DataGenerator& gen,
+                      BufferPool& buffers, size_t first_key, size_t num_ops,
+                      size_t batch_size, size_t value_size,
+                      const std::string& context) {
+    std::unordered_map<std::string, mooncake::Slice> load_batch;
+    load_batch.reserve(batch_size);
+    size_t failures = 0;
+
+    for (size_t op = 0; op < num_ops; ++op) {
+        if (!ShouldVerify(op, /*is_warmup=*/false)) {
+            continue;
+        }
+        size_t base_key = first_key + op * batch_size;
+
+        load_batch.clear();
+        for (size_t i = 0; i < batch_size; ++i) {
+            load_batch.emplace(keys.Get(base_key + i),
+                               mooncake::Slice{buffers.Get(i), value_size});
+        }
+
+        auto result = backend.BatchLoad(load_batch);
+        if (!result) {
+            LOG(WARNING) << context
+                         << ": readback failed for batch starting at key "
+                         << base_key;
+            continue;
+        }
+
+        for (size_t i = 0; i < batch_size; ++i) {
+            const auto& slice = load_batch.at(keys.Get(base_key + i));
+            if (!gen.VerifyBuffer(static_cast<const char*>(slice.ptr),
+                                  value_size, base_key + i)) {
+                LOG(ERROR) << context << ": checksum mismatch for key "
+                           << (base_key + i);
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 // ============================================================================
 // Benchmark: Init
 // ============================================================================
@@ -1358,37 +1427,21 @@ void BenchBatchLoad(BackendType type, const std::string& storage_path,
 
         key_index += batch_size;
 
-        // === VERIFICATION OUTSIDE TIMED REGION ===
         if (!is_warmup) {
             double latency_ms =
                 std::chrono::duration<double, std::milli>(end - start).count();
             thread_stats.RecordLatency(latency_ms);
             thread_stats.RecordOperation();
 
+            // Measured ops are verified after StopTimer() (see below), so the
+            // check does not count toward wall-clock throughput.
             if (result) {
                 thread_stats.RecordBytes(batch_size * value_size);
-
-                // Verify based on rate (use measured op index, not total op
-                // index)
-                size_t measured_op = op - warmup_operations;
-                if (ShouldVerify(measured_op, is_warmup)) {
-                    for (size_t i = 0; i < batch_size; ++i) {
-                        if (!gen.VerifyBuffer(read_buffers.Get(i), value_size,
-                                              batch.key_indices[i])) {
-                            thread_stats.RecordChecksumFailure();
-                            LOG(ERROR) << "Checksum mismatch for key "
-                                       << batch.key_indices[i];
-                            if (FLAGS_fail_fast) {
-                                CheckVerification(1, "BatchLoad");
-                            }
-                        }
-                    }
-                }
             } else {
                 thread_stats.RecordError();
             }
         } else if (FLAGS_verify_warmup_all && FLAGS_verify) {
-            // Verify all warmup ops
+            // Verify all warmup ops inline: they run before the timer starts.
             if (result) {
                 for (size_t i = 0; i < batch_size; ++i) {
                     if (!gen.VerifyBuffer(read_buffers.Get(i), value_size,
@@ -1405,6 +1458,11 @@ void BenchBatchLoad(BackendType type, const std::string& storage_path,
     }
 
     stats.StopTimer();
+
+    // === VERIFICATION AFTER THE MEASURED PHASE ===
+    thread_stats.checksum_failures += VerifyReadback(
+        *backend, keys, gen, read_buffers, warmup_operations * batch_size,
+        num_operations, batch_size, value_size, "BatchLoad");
     stats.Finalize();
 
     // Final verification check
@@ -1502,6 +1560,10 @@ void BenchConcurrentLoad(BackendType type, const std::string& storage_path,
 
     std::latch start_latch(num_threads + 1);
     std::latch end_latch(num_threads);
+    // Released once the wall clock has stopped. Threads wait on it before
+    // verifying, so an early thread's readback cannot compete with threads
+    // still in the measured phase.
+    std::latch timer_stopped(1);
     std::vector<std::thread> threads;
 
     for (size_t t = 0; t < num_threads; ++t) {
@@ -1520,7 +1582,6 @@ void BenchConcurrentLoad(BackendType type, const std::string& storage_path,
             // ===
             std::unordered_map<std::string, mooncake::Slice> load_slices;
             load_slices.reserve(batch_size);
-            std::vector<size_t> batch_key_indices(batch_size);
 
             start_latch.arrive_and_wait();
 
@@ -1531,7 +1592,6 @@ void BenchConcurrentLoad(BackendType type, const std::string& storage_path,
 
                 for (size_t i = 0; i < batch_size; ++i) {
                     size_t key_idx = base_key_idx + op * batch_size + i;
-                    batch_key_indices[i] = key_idx;
                     load_slices.emplace(
                         keys.Get(key_idx),
                         mooncake::Slice{local_buffers.Get(i), value_size});
@@ -1551,21 +1611,18 @@ void BenchConcurrentLoad(BackendType type, const std::string& storage_path,
 
                 if (result) {
                     my_stats.RecordBytes(batch_size * value_size);
-
-                    // Verify data integrity
-                    for (size_t i = 0; i < batch_size; ++i) {
-                        if (!local_gen.VerifyBuffer(local_buffers.Get(i),
-                                                    value_size,
-                                                    batch_key_indices[i])) {
-                            my_stats.RecordChecksumFailure();
-                        }
-                    }
                 } else {
                     my_stats.RecordError();
                 }
             }
 
             end_latch.count_down();
+
+            // === VERIFICATION AFTER THE MEASURED PHASE ===
+            timer_stopped.wait();
+            my_stats.checksum_failures += VerifyReadback(
+                *backend, keys, local_gen, local_buffers, base_key_idx,
+                ops_per_thread, batch_size, value_size, "ConcurrentLoad");
         });
     }
 
@@ -1573,12 +1630,14 @@ void BenchConcurrentLoad(BackendType type, const std::string& storage_path,
     start_latch.arrive_and_wait();
     end_latch.wait();
     stats.StopTimer();
+    timer_stopped.count_down();
 
     for (auto& t : threads) {
         t.join();
     }
 
     stats.Finalize();
+    CheckVerification(stats.GetTotalChecksumFailures(), "ConcurrentLoad");
     stats.PrintStatistics("CONCURRENT_LOAD");
 }
 
@@ -2106,8 +2165,9 @@ void BenchChurn(BackendType type, const std::string& storage_path,
             }
         }
 
-        // Time-series reporting (wall-clock for progress; final stats use
-        // backend time)
+        // Time-series reporting: wall clock for progress, and the busy rate
+        // (bytes / sum of latencies) for the backend. The final stats report
+        // wall-clock throughput.
         if (FLAGS_time_series && (op + 1) % FLAGS_report_interval == 0) {
             double wall_elapsed =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() -
@@ -2351,7 +2411,7 @@ void RunAllBenchmarks(const std::string& storage_path, size_t capacity) {
     std::cout << std::left << std::setw(18) << "Backend" << std::setw(18)
               << "Test" << std::setw(12) << "Value(KB)" << std::setw(10)
               << "Batch" << std::setw(10) << "Threads" << std::setw(15)
-              << "MB/s" << std::setw(12) << "P99(ms)" << "\n";
+              << "MB/s (wall)" << std::setw(12) << "P99(ms)" << "\n";
     std::cout << std::string(100, '-') << "\n";
 
     for (const auto& r : results) {
