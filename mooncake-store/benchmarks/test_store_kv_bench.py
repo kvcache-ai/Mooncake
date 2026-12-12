@@ -215,6 +215,23 @@ class MetadataWorkloadModelTest(unittest.TestCase):
 
 
 class OutputTest(unittest.TestCase):
+    def test_summary_preserves_numeric_and_named_errors(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.json"
+            args = bench.build_parser().parse_args(
+                ["--scenario=mixed_metadata", "--summary-json", str(path)]
+            )
+            phase = bench.PhaseStats(name="mixed_metadata", failed_kvs=3)
+            phase.error_counts.update({-1: 2, "PRESENCE_MISMATCH": 1})
+            bench.BenchmarkRunner(args).write_outputs([phase])
+
+            summary = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(summary["result"], "FAIL")
+            for stats in (summary["phases"][phase.name], summary["overall"]):
+                self.assertEqual(
+                    stats["error_counts"], {"-1": 2, "PRESENCE_MISMATCH": 1}
+                )
+
     def test_journal_replay_summary_and_sampling(self):
         root = Path(f"/tmp/mooncake-kv-bench-test-{os.getpid()}")
         root.mkdir(parents=True, exist_ok=True)
