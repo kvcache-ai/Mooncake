@@ -493,7 +493,20 @@ FileStorage::LoadBatch(const std::vector<std::string>& keys,
     const bool use_pinned = prefer_pinned && pinned_restore_arena_allocator_;
     auto& allocator = use_pinned ? *pinned_restore_arena_allocator_
                                  : *client_buffer_allocator_;
-    auto allocate_res = AllocateBatch(keys, sizes, allocator);
+    bool gc_triggered = false;
+#ifdef USE_URING
+    if (config_.use_uring && !use_pinned && !keys.empty()) {
+        if (auto* bucket =
+                dynamic_cast<BucketStorageBackend*>(storage_backend_.get())) {
+            auto coalesced =
+                LoadCoalescedBatch(keys, sizes, *bucket, gc_triggered);
+            if (coalesced || coalesced.error() != ErrorCode::BUFFER_OVERFLOW) {
+                return coalesced;
+            }
+        }
+    }
+#endif
+    auto allocate_res = AllocateBatch(keys, sizes, allocator, gc_triggered);
     if (!allocate_res && use_pinned &&
         allocate_res.error() == ErrorCode::BUFFER_OVERFLOW) {
         VLOG(1) << "Pinned SSD restore arena exhausted; using default arena";
@@ -522,6 +535,58 @@ FileStorage::LoadBatch(const std::vector<std::string>& keys,
     }
 
     return allocated_batch;
+}
+
+tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
+FileStorage::LoadCoalescedBatch(const std::vector<std::string>& keys,
+                                const std::vector<int64_t>& sizes,
+                                BucketStorageBackend& bucket,
+                                bool& gc_triggered) {
+    if (keys.size() != sizes.size()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto result = std::make_shared<AllocatedBatch>();
+    result->batch_id = next_batch_id_.fetch_add(1, std::memory_order_relaxed);
+    result->slices.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (sizes[i] < 0 || sizes[i] > config_.local_buffer_size) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        if (!result->slices
+                 .emplace(keys[i],
+                          Slice{nullptr, static_cast<size_t>(sizes[i])})
+                 .second) {
+            // The legacy path supplies ordered pointers for duplicate keys.
+            return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+        }
+        result->total_size += sizes[i];
+    }
+    const auto reserve = [&](size_t bytes) -> void* {
+        constexpr size_t kDirectIOAlignment = 4096;
+        auto handle = client_buffer_allocator_->allocateExact(bytes);
+        if (!handle && bytes <= client_buffer_allocator_->size() &&
+            !gc_triggered) {
+            gc_triggered = true;
+            ReclaimExpiredClientBuffers();
+            handle = client_buffer_allocator_->allocateExact(bytes);
+        }
+        if (!handle ||
+            reinterpret_cast<uintptr_t>(handle->ptr()) % kDirectIOAlignment !=
+                0) {
+            return nullptr;
+        }
+        void* ptr = handle->ptr();
+        result->handles.emplace_back(std::move(*handle));
+        return ptr;
+    };
+    auto loaded = BatchLoad(result->slices, &bucket, reserve);
+    if (!loaded) return tl::make_unexpected(loaded.error());
+    result->pointers.reserve(keys.size());
+    for (const auto& key : keys) {
+        result->pointers.push_back(
+            reinterpret_cast<uintptr_t>(result->slices.at(key).ptr));
+    }
+    return result;
 }
 
 tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
@@ -2206,10 +2271,13 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
 }
 
 tl::expected<void, ErrorCode> FileStorage::BatchLoad(
-    std::unordered_map<std::string, Slice>& batch_object) {
+    std::unordered_map<std::string, Slice>& batch_object,
+    BucketStorageBackend* bucket,
+    const BucketStorageBackend::ReserveReadStaging& reserve) {
     if (disk_fenced_) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     auto start_time = std::chrono::steady_clock::now();
-    auto result = storage_backend_->BatchLoad(batch_object);
+    auto result = bucket ? bucket->BatchLoadWithStaging(batch_object, reserve)
+                         : storage_backend_->BatchLoad(batch_object);
     auto end_time = std::chrono::steady_clock::now();
     auto elapsed_time = std::chrono::duration_cast<std::chrono::microseconds>(
                             end_time - start_time)
@@ -2217,7 +2285,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
     VLOG(1) << "Time taken for BatchStore: " << elapsed_time
             << "us,with keys count: " << batch_object.size();
     if (!result) {
-        LOG(ERROR) << "Batch load object failed,err_code = " << result.error();
+        if (!bucket || result.error() != ErrorCode::BUFFER_OVERFLOW) {
+            LOG(ERROR) << "Batch load object failed,err_code = "
+                       << result.error();
+        }
     } else if (ssd_metric_) {
         int64_t total_bytes = 0;
         for (const auto& [key, slice] : batch_object) {
@@ -2316,18 +2387,97 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
 tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::AllocateBatch(const std::vector<std::string>& keys,
                            const std::vector<int64_t>& sizes,
-                           ClientBufferAllocator& allocator) {
+                           ClientBufferAllocator& allocator,
+                           bool gc_triggered) {
     if (keys.size() != sizes.size()) {
         LOG(ERROR) << "Mismatched keys and sizes count: keys=" << keys.size()
                    << ", sizes=" << sizes.size();
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    static constexpr size_t kDirectIOAlignment = 4096;
+    const bool try_page_aligned =
+        config_.use_uring && &allocator == client_buffer_allocator_.get() &&
+        dynamic_cast<const BucketStorageBackend*>(storage_backend_.get());
+    std::unique_lock<std::mutex> staging_lock(bucket_uring_staging_mutex_,
+                                              std::defer_lock);
     auto result = std::make_shared<AllocatedBatch>();
     result->batch_id = next_batch_id_.fetch_add(1, std::memory_order_relaxed);
-    static constexpr size_t kDirectIOAlignment = 4096;
+    const auto reclaim_expired = [&] {
+        gc_triggered = true;
+        ReclaimExpiredClientBuffers();
+    };
+    const auto page_padded = [](size_t size) {
+        // A page-aligned destination only needs the file-offset padding.
+        return align_up(size, kDirectIOAlignment) + kDirectIOAlignment;
+    };
+    if (try_page_aligned && !keys.empty()) {
+        size_t staging_bytes = 0;
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            if (sizes[i] < 0 || sizes[i] > config_.local_buffer_size) {
+                LOG(ERROR) << "Invalid size for key " << keys[i] << ": "
+                           << sizes[i];
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            const size_t extent = page_padded(sizes[i]);
+            if (extent > allocator.size() - staging_bytes) {
+                return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+            }
+            staging_bytes += extent;
+        }
+
+        const auto pack_staging = [&] {
+            auto span = allocator.allocateExact(staging_bytes);
+            if (!span ||
+                reinterpret_cast<uintptr_t>(span->ptr()) % kDirectIOAlignment !=
+                    0) {
+                return false;
+            }
+            result->slices.reserve(keys.size());
+            result->pointers.reserve(keys.size());
+            char* data = static_cast<char*>(span->ptr());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const size_t size = sizes[i];
+                result->slices.emplace(keys[i], Slice{data, size});
+                result->pointers.push_back(reinterpret_cast<uintptr_t>(data));
+                result->total_size += size;
+                data += page_padded(size);
+            }
+            result->handles.emplace_back(std::move(*span));
+            return true;
+        };
+        if (pack_staging()) {
+            return result;
+        }
+        if (allocator.totalFreeSpace() < staging_bytes) {
+            if (!gc_triggered) {
+                reclaim_expired();
+                if (pack_staging()) {
+                    return result;
+                }
+            }
+            if (allocator.totalFreeSpace() < staging_bytes) {
+                return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+            }
+        }
+
+        // The arena has enough bytes but may lack a suitable contiguous span.
+        // Serialize the per-object fallback and any partial rollback.
+        staging_lock.lock();
+    }
+
+    const auto allocate_staging = [&](size_t padded_size) {
+        if (try_page_aligned) {
+            auto handle = allocator.allocate(padded_size - kDirectIOAlignment);
+            if (!handle || reinterpret_cast<uintptr_t>(handle->ptr()) %
+                                   kDirectIOAlignment ==
+                               0) {
+                return handle;
+            }
+        }
+        return allocator.allocate(padded_size);
+    };
 
     u_int64_t total_size = 0;
-    bool gc_triggered = false;
     for (size_t i = 0; i < keys.size(); ++i) {
         if (sizes[i] < 0 || sizes[i] > config_.local_buffer_size) {
             LOG(ERROR) << "Invalid size for key " << keys[i] << ": " << sizes[i]
@@ -2344,25 +2494,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
                          2 * kDirectIOAlignment;
         }
 
-        auto alloc_result = allocator.allocate(alloc_size);
+        auto alloc_result = allocate_staging(alloc_size);
         if (!alloc_result && !gc_triggered &&
             &allocator == client_buffer_allocator_.get()) {
-            gc_triggered = true;
-            {
-                auto gc_now = std::chrono::steady_clock::now();
-                for (auto& shard : client_buffer_shards_) {
-                    MutexLocker locker(&shard.mutex);
-                    for (auto it = shard.batches.begin();
-                         it != shard.batches.end();) {
-                        if (gc_now >= it->second.lease_timeout) {
-                            it = shard.batches.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
-                }
-            }
-            alloc_result = allocator.allocate(alloc_size);
+            reclaim_expired();
+            alloc_result = allocate_staging(alloc_size);
         }
         if (!alloc_result) {
             return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
@@ -2387,25 +2523,26 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
     return result;
 }
 
+void FileStorage::ReclaimExpiredClientBuffers() {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& shard : client_buffer_shards_) {
+        MutexLocker locker(&shard.mutex);
+        for (auto it = shard.batches.begin(); it != shard.batches.end();) {
+            if (now >= it->second.lease_timeout) {
+                VLOG(1) << "GC releasing batch_id: " << it->first
+                        << " (lease expired)";
+                it = shard.batches.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
 void FileStorage::ClientBufferGCThreadFunc() {
     LOG(INFO) << "action=client_buffer_gc_thread_started";
     while (client_buffer_gc_running_) {
-        {
-            auto now = std::chrono::steady_clock::now();
-            for (auto& shard : client_buffer_shards_) {
-                MutexLocker locker(&shard.mutex);
-                for (auto it = shard.batches.begin();
-                     it != shard.batches.end();) {
-                    if (now >= it->second.lease_timeout) {
-                        VLOG(1) << "GC releasing batch_id: " << it->first
-                                << " (lease expired)";
-                        it = shard.batches.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-        }
+        ReclaimExpiredClientBuffers();
         std::unique_lock wait_lock(worker_wait_mutex_);
         worker_wait_cv_.wait_for(
             wait_lock,

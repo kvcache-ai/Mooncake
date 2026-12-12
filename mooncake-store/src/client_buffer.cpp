@@ -140,6 +140,22 @@ std::optional<BufferHandle> ClientBufferAllocator::allocate(size_t size) {
                                             std::move(*handle));
 }
 
+std::optional<BufferHandle> ClientBufferAllocator::allocateExact(size_t size) {
+    if (!allocator_) {
+        return std::nullopt;
+    }
+    auto handle = allocator_->allocateExact(size);
+    if (!handle) {
+        return std::nullopt;
+    }
+    return std::make_optional<BufferHandle>(shared_from_this(),
+                                            std::move(*handle));
+}
+
+uint64_t ClientBufferAllocator::totalFreeSpace() const {
+    return allocator_ ? allocator_->storageReport().totalFreeSpace : 0;
+}
+
 BufferHandle::BufferHandle(
     std::shared_ptr<ClientBufferAllocator> allocator,
     mooncake::offset_allocator::OffsetAllocationHandle handle)

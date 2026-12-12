@@ -2097,12 +2097,18 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchQuery(
 
 tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
     std::unordered_map<std::string, Slice>& batch_object) {
+    return BatchLoadWithStaging(batch_object, {});
+}
+
+tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoadWithStaging(
+    std::unordered_map<std::string, Slice>& batch_object,
+    const ReserveReadStaging& reserve) {
     std::unordered_map<std::string, StorageValueSpan> spans;
     spans.reserve(batch_object.size());
     for (const auto& [key, slice] : batch_object) {
         spans.emplace(key, StorageValueSpan{0, slice.size, slice});
     }
-    auto loaded = ReadBucketValues(spans, true);
+    auto loaded = ReadBucketValues(spans, true, reserve);
     if (!loaded) return loaded;
     for (const auto& [key, span] : spans) {
         batch_object.at(key).ptr = span.slice.ptr;
@@ -2117,7 +2123,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoadSpans(
 
 tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     std::unordered_map<std::string, StorageValueSpan>& spans,
-    bool require_exact_size) {
+    bool require_exact_size, const ReserveReadStaging& reserve) {
     // Step 1: Build read plan by copying metadata under lock
     // BucketReadGuard increments inflight_reads_ to prevent deletion during IO.
     // When the guard goes out of scope, it decrements the counter.
@@ -2130,6 +2136,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
         int64_t value_offset;
         Slice dest_slice;
         int disk_index;
+        size_t staged_offset = 0;
     };
 
     // Group by bucket for efficient file access
@@ -2225,6 +2232,67 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     // which remain alive until this function returns (~line bucket_guards
     // destructor), keeping inflight_reads_ > 0 throughout the I/O phase.
 
+    struct PackedRead {
+        uint64_t file_start;
+        uint64_t file_end;
+        uint64_t payload_end;
+        size_t arena_offset;
+    };
+    std::unordered_map<int64_t, std::vector<PackedRead>> packed_reads;
+    char* staging = nullptr;
+    if (reserve) {
+        size_t staging_bytes = 0;
+        for (auto& [bucket_id, plans] : bucket_read_plans) {
+            auto& reads = packed_reads[bucket_id];
+            for (auto& plan : plans) {
+                if (plan.offset < 0 || plan.key_size < 0) {
+                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                }
+                const uint64_t start =
+                    static_cast<uint64_t>(plan.offset) + plan.key_size;
+                constexpr uint64_t max_offset =
+                    std::numeric_limits<int64_t>::max() - kDirectIOAlignment;
+                if (start > max_offset ||
+                    plan.dest_slice.size > max_offset - start) {
+                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                }
+                plan.staged_offset = start;
+            }
+            std::sort(plans.begin(), plans.end(),
+                      [](const ReadPlan& a, const ReadPlan& b) {
+                          return a.staged_offset < b.staged_offset;
+                      });
+            for (auto& plan : plans) {
+                const uint64_t start = plan.staged_offset;
+                const uint64_t payload_end = start + plan.dest_slice.size;
+                const uint64_t begin = align_down(start, kDirectIOAlignment);
+                const uint64_t end = align_up(payload_end, kDirectIOAlignment);
+                if (begin == end || end - begin > kMaxSliceSize) {
+                    return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+                }
+                if (reads.empty() || begin > reads.back().file_end ||
+                    end - reads.back().file_start > kMaxSliceSize) {
+                    reads.push_back({begin, begin, payload_end, staging_bytes});
+                }
+                auto& read = reads.back();
+                if (end > read.file_end) {
+                    const auto extra = end - read.file_end;
+                    if (extra >
+                        std::numeric_limits<size_t>::max() - staging_bytes) {
+                        return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+                    }
+                    staging_bytes += extra;
+                    read.file_end = end;
+                }
+                read.payload_end = std::max(read.payload_end, payload_end);
+                plan.staged_offset =
+                    read.arena_offset + (start - read.file_start);
+            }
+        }
+        staging = static_cast<char*>(reserve(staging_bytes));
+        if (!staging) return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+    }
+
     // Step 2: Perform IO without holding any locks
     for (auto& [bucket_id, read_plans] : bucket_read_plans) {
         // Open file for this bucket (cheap syscall, no lock needed).
@@ -2246,6 +2314,85 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             return tl::make_unexpected(file_res.error());
         }
         auto& file = file_res.value();
+
+        if (staging) {
+            const auto& reads = packed_reads.at(bucket_id);
+            const auto required_bytes = [](const PackedRead& read) {
+                return read.payload_end - read.file_start;
+            };
+            const auto log_incomplete_read =
+                [&](const PackedRead& read, size_t bytes, bool completed) {
+                    LOG(ERROR)
+                        << "Coalesced Bucket read incomplete, bucket_id="
+                        << bucket_id << ", file_offset=" << read.file_start
+                        << ", aligned_bytes=" << read.file_end - read.file_start
+                        << ", required_bytes=" << required_bytes(read)
+                        << ", bytes_read=" << bytes
+                        << ", completed=" << completed;
+                };
+#ifdef USE_URING
+            if (auto* uring_file = dynamic_cast<UringFile*>(file.get())) {
+                std::vector<UringFile::ReadDesc> descs;
+                descs.reserve(reads.size());
+                for (const auto& read : reads) {
+                    descs.push_back({staging + read.arena_offset,
+                                     read.file_end - read.file_start,
+                                     static_cast<off_t>(read.file_start)});
+                }
+                auto result = uring_file->batch_read(
+                    descs.data(), static_cast<int>(descs.size()));
+                if (!result) {
+                    const int err = uring_file->sys_errno();
+                    NotifyDiskError(err, "read");
+                    LOG(ERROR)
+                        << "Coalesced Bucket batch_read failed, bucket_id="
+                        << bucket_id << ", error=" << result.error()
+                        << ErrnoSuffix(err);
+                    for (size_t i = 0; i < descs.size(); ++i) {
+                        if (descs[i].error != ErrorCode::OK) {
+                            log_incomplete_read(reads[i], descs[i].bytes_read,
+                                                descs[i].completed);
+                            break;
+                        }
+                    }
+                    return tl::make_unexpected(result.error());
+                }
+                for (size_t i = 0; i < descs.size(); ++i) {
+                    if (!descs[i].completed ||
+                        descs[i].bytes_read < required_bytes(reads[i])) {
+                        log_incomplete_read(reads[i], descs[i].bytes_read,
+                                            descs[i].completed);
+                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                    }
+                }
+            } else
+#endif
+            {
+                for (const auto& read : reads) {
+                    iovec iov{staging + read.arena_offset,
+                              read.file_end - read.file_start};
+                    auto result = file->vector_read(&iov, 1, read.file_start);
+                    if (!result) {
+                        const int err = file->sys_errno();
+                        NotifyDiskError(err, "preadv");
+                        LOG(ERROR)
+                            << "Coalesced Bucket preadv failed, bucket_id="
+                            << bucket_id << ", file_offset=" << read.file_start
+                            << ", aligned_bytes=" << iov.iov_len
+                            << ", error=" << result.error() << ErrnoSuffix(err);
+                        return tl::make_unexpected(result.error());
+                    }
+                    if (*result < required_bytes(read)) {
+                        log_incomplete_read(read, *result, true);
+                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                    }
+                }
+            }
+            for (const auto& plan : read_plans) {
+                spans.at(plan.key).slice.ptr = staging + plan.staged_offset;
+            }
+            continue;
+        }
 
 #ifdef USE_URING
         UringFile* uring_file = dynamic_cast<UringFile*>(file.get());

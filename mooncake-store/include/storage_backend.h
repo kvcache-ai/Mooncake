@@ -1004,6 +1004,13 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) override;
 
+    // Reserve an aligned span for the guarded read plan and return object
+    // views into it. The caller owns the span for the lifetime of the views.
+    using ReserveReadStaging = std::function<void*(size_t)>;
+    tl::expected<void, ErrorCode> BatchLoadWithStaging(
+        std::unordered_map<std::string, Slice>& batch_object,
+        const ReserveReadStaging& reserve);
+
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans) override;
 
@@ -1203,7 +1210,7 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     tl::expected<void, ErrorCode> ReadBucketValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
-        bool require_exact_size);
+        bool require_exact_size, const ReserveReadStaging& reserve = {});
 
     tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode> BuildBucket(
         int64_t bucket_id,

@@ -1692,6 +1692,15 @@ class FileStorageTest : public ::testing::Test {
                                          *fileStorage.client_buffer_allocator_);
     }
 
+    std::optional<BufferHandle> AllocateRawStaging(FileStorage& storage,
+                                                   size_t size) {
+        return storage.client_buffer_allocator_->allocate(size);
+    }
+
+    StorageBackendInterface& FileStorageBackend(FileStorage& storage) {
+        return *storage.storage_backend_;
+    }
+
     size_t ClientBufferBatchCount(FileStorage& fileStorage) {
         size_t total = 0;
         for (auto& shard : fileStorage.client_buffer_shards_) {
@@ -3045,6 +3054,216 @@ TEST_F(FileStorageTest, AllocateBatchAvoidsDirectIoPaddingForPosixReads) {
         EXPECT_EQ(handle.size(), 4 * 1024);
     }
 }
+
+#ifdef USE_URING
+TEST_F(FileStorageTest, BucketUringStagingSavesAlignmentPage) {
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 8 * 1024 * 1024;
+    config.use_uring = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+
+    const auto staged = FileStorageAllocateBatch(
+        storage, {"small", "one-page", "over-page"}, {1, 4096, 4097});
+    ASSERT_TRUE(staged);
+    const auto& handles = (*staged)->handles;
+    const auto& pointers = (*staged)->pointers;
+    ASSERT_EQ(handles.size(), 1u);
+    ASSERT_EQ(pointers.size(), 3u);
+    EXPECT_EQ(handles[0].size(), 28672u);
+    EXPECT_EQ(pointers[0], reinterpret_cast<uintptr_t>(handles[0].ptr()));
+    EXPECT_EQ(pointers[0] % 4096, 0u);
+    EXPECT_EQ(pointers[1] - pointers[0], 8192u);
+    EXPECT_EQ(pointers[2] - pointers[1], 8192u);
+    EXPECT_EQ((*staged)->total_size, 8194u);
+}
+
+TEST_F(FileStorageTest, BucketUringStagingFallsBackInMisalignedHole) {
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend");
+    SetEnv("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "0");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 8 * 1024 * 1024;
+    config.use_uring = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto& backend = FileStorageBackend(storage);
+    ASSERT_TRUE(backend.Init());
+
+    const std::string key = "unaligned-file-offset";
+    std::string value(4096, '\0');
+    for (size_t i = 0; i < value.size(); ++i) {
+        value[i] = static_cast<char>((i * 17 + i / 11) & 255);
+    }
+    const auto written = backend.BatchOffload(
+        {{key, {{value.data(), value.size()}}}},
+        [](const auto&, const auto&) { return ErrorCode::OK; });
+    ASSERT_TRUE(written);
+
+    // Force the only 12 KiB free extent to start at a non-page-aligned offset.
+    auto prefix = AllocateRawStaging(storage, 1);
+    auto hole = AllocateRawStaging(storage, 12288);
+    auto tail = AllocateRawStaging(storage, 1024 * 1024);
+    ASSERT_TRUE(prefix);
+    ASSERT_TRUE(hole);
+    ASSERT_TRUE(tail);
+    ASSERT_NE(reinterpret_cast<uintptr_t>(hole->ptr()) % 4096, 0u);
+    const auto hole_start = hole->ptr();
+    hole.reset();
+
+    const auto result = storage.BatchGet({key}, {4096});
+    ASSERT_TRUE(result);
+    const auto batch = ClientBufferBatch(storage, result->batch_id);
+    ASSERT_TRUE(batch);
+    ASSERT_EQ(batch->handles.size(), 1u);
+    EXPECT_EQ(batch->handles.front().ptr(), hole_start);
+    EXPECT_EQ(batch->handles.front().size(), 12288u);
+    ASSERT_EQ(result->pointers.size(), 1u);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(result->pointers[0]),
+                          value.size()),
+              value);
+    EXPECT_TRUE(storage.ReleaseBuffer(result->batch_id));
+}
+
+TEST_F(FileStorageTest, BucketUringStagingUsesDisjointFreeExtents) {
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 64 * 1024;
+    config.use_uring = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+
+    auto first = AllocateRawStaging(storage, 16 * 1024);
+    auto separator = AllocateRawStaging(storage, 4 * 1024);
+    auto second = AllocateRawStaging(storage, 16 * 1024);
+    auto tail = AllocateRawStaging(storage, 28 * 1024);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(separator);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(tail);
+    const auto first_start = reinterpret_cast<uintptr_t>(first->ptr());
+    const auto second_start = reinterpret_cast<uintptr_t>(second->ptr());
+    first.reset();
+    second.reset();
+
+    // Neither hole can hold the combined staging span.
+    auto staged =
+        FileStorageAllocateBatch(storage, {"first", "second"}, {8193, 8193});
+    ASSERT_TRUE(staged);
+    ASSERT_EQ((*staged)->handles.size(), 2u);
+    const std::array expected{first_start, second_start};
+    EXPECT_TRUE(std::is_permutation((*staged)->pointers.begin(),
+                                    (*staged)->pointers.end(), expected.begin(),
+                                    expected.end()));
+}
+
+TEST_F(FileStorageTest, BucketUringCoalescesOverlappingReadWindows) {
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend");
+    SetEnv("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "0");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 3 * 4096;
+    config.use_uring = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto& backend = FileStorageBackend(storage);
+    ASSERT_TRUE(backend.Init());
+
+    std::string first(4096, 'a'), second(4096, 'b');
+    auto written = backend.BatchOffload(
+        {{"first", {{first.data(), first.size()}}},
+         {"second", {{second.data(), second.size()}}}},
+        [](const auto&, const auto&) { return ErrorCode::OK; });
+    ASSERT_TRUE(written);
+
+    auto read = storage.BatchGet({"second", "first"}, {4096, 4096});
+    ASSERT_TRUE(read);
+    ASSERT_EQ(read->pointers.size(), 2u);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(read->pointers[0]), 4096),
+        second);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(read->pointers[1]), 4096),
+        first);
+    auto batch = ClientBufferBatch(storage, read->batch_id);
+    ASSERT_TRUE(batch);
+    ASSERT_EQ(batch->handles.size(), 1u);
+    EXPECT_EQ(batch->handles.front().size(), 3u * 4096u);
+    batch.reset();
+
+    auto blocked = storage.BatchGet({"first", "second"}, {4096, 4096});
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(blocked.error(), ErrorCode::BUFFER_OVERFLOW);
+
+    // Only the on-demand reclaim can free this lease, since this test
+    // initialized the backend without starting FileStorage's background GC.
+    ASSERT_TRUE(ExpireClientBufferBatch(storage, read->batch_id));
+    auto reread = storage.BatchGet({"first", "second"}, {4096, 4096});
+    ASSERT_TRUE(reread) << reread.error();
+    EXPECT_EQ(ClientBufferBatch(storage, read->batch_id), nullptr);
+    ASSERT_EQ(reread->pointers.size(), 2u);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(reread->pointers[0]), 4096),
+        first);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(reread->pointers[1]), 4096),
+        second);
+    EXPECT_TRUE(storage.ReleaseBuffer(reread->batch_id));
+}
+
+TEST_F(FileStorageTest, BucketUringReusesExactSizeHole) {
+    constexpr int64_t kKiB = 1024;
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend");
+    SetEnv("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "0");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 128 * kKiB;
+    config.use_uring = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto& backend = FileStorageBackend(storage);
+    ASSERT_TRUE(backend.Init());
+
+    std::string large(64 * kKiB, 'a'), small(4 * kKiB, 'b');
+    auto written = backend.BatchOffload(
+        {{"a", {{large.data(), large.size()}}},
+         {"b", {{small.data(), small.size()}}}},
+        [](const auto&, const auto&) { return ErrorCode::OK; });
+    ASSERT_TRUE(written);
+
+    auto first = storage.BatchGet({"a"}, {64 * kKiB});
+    ASSERT_TRUE(first);
+    auto second = storage.BatchGet({"b"}, {4 * kKiB});
+    ASSERT_TRUE(second);
+    {
+        const auto large_batch = ClientBufferBatch(storage, first->batch_id);
+        const auto small_batch = ClientBufferBatch(storage, second->batch_id);
+        ASSERT_TRUE(large_batch);
+        ASSERT_TRUE(small_batch);
+        ASSERT_EQ(large_batch->handles.size(), 1u);
+        ASSERT_EQ(small_batch->handles.size(), 1u);
+        ASSERT_EQ(large_batch->handles.front().size(), 68u * kKiB);
+        ASSERT_EQ(small_batch->handles.front().size(), 8u * kKiB);
+    }
+
+    // Keep B live so releasing A leaves separate 68 KiB and 52 KiB holes.
+    ASSERT_TRUE(storage.ReleaseBuffer(first->batch_id));
+    auto reread = storage.BatchGet({"a"}, {64 * kKiB});
+    ASSERT_TRUE(reread) << reread.error();
+    EXPECT_EQ(reread->pointers, first->pointers);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(reread->pointers.at(0)),
+                          large.size()),
+              large);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(second->pointers.at(0)),
+                          small.size()),
+              small);
+    EXPECT_TRUE(storage.ReleaseBuffer(reread->batch_id));
+    EXPECT_TRUE(storage.ReleaseBuffer(second->batch_id));
+}
+#endif
 
 TEST_F(FileStorageTest, GroupOffloadingKeysByBucket_bucket_keys_limit) {
     std::unordered_map<std::string, int64_t> offloading_objects;
