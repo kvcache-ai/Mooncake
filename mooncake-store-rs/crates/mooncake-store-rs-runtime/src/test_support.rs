@@ -432,6 +432,7 @@ pub struct BlockingHealthMetadata {
     block_state_update: Arc<AtomicBool>,
     block_route_cas: Arc<AtomicBool>,
     block_route_lookup: Arc<AtomicBool>,
+    fail_route_lookup: Arc<AtomicBool>,
     block_publish_segment: Arc<AtomicBool>,
     release: Arc<AtomicBool>,
     entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -478,10 +479,16 @@ impl BlockingHealthMetadata {
             block_state_update,
             block_route_cas,
             block_route_lookup,
+            fail_route_lookup: Arc::new(AtomicBool::new(false)),
             block_publish_segment,
             release,
             entered: std::sync::Mutex::new(Some(entered)),
         }
+    }
+
+    pub fn with_fail_route_lookup(mut self, fail_route_lookup: Arc<AtomicBool>) -> Self {
+        self.fail_route_lookup = fail_route_lookup;
+        self
     }
 
     #[cfg(test)]
@@ -638,6 +645,11 @@ impl MetadataBackend for BlockingHealthMetadata {
         key: &ObjectKey,
     ) -> mooncake_store_core::Result<Option<ObjectRoute>> {
         self.maybe_block(&self.block_route_lookup);
+        if self.fail_route_lookup.load(Ordering::SeqCst) {
+            return Err(StoreError::Metadata(
+                "injected route lookup failure".to_string(),
+            ));
+        }
         self.inner.get_object_route(key)
     }
 

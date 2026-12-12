@@ -36,7 +36,6 @@ _CACHE_STATUS = "status"
 _CACHE_STATUS_LIST = "status_list"
 _CACHE_BYTES = "bytes"
 _CACHE_BYTES_LIST = "bytes_list"
-_CACHE_BOOL = "bool"
 
 # Python compatibility policy: cache data-plane failures degrade to misses or
 # failed cache operations. Non-cache control-plane methods stay strict.
@@ -57,7 +56,7 @@ _CACHE_COMPAT_POLICY = {
     "batch_get_into_multi_buffers": _CACHE_STATUS_LIST,
     "get": _CACHE_BYTES,
     "get_into": _CACHE_STATUS,
-    "is_exist": _CACHE_BOOL,
+    "is_exist": _CACHE_STATUS,
     "batch_is_exist": _CACHE_STATUS_LIST,
     "get_size": _CACHE_STATUS,
     "remove": _CACHE_STATUS,
@@ -72,8 +71,6 @@ def _cache_compat_fallback(name: str, count: int | None = None):
         return -1
     if kind == _CACHE_BYTES:
         return b""
-    if kind == _CACHE_BOOL:
-        return False
     if count is None:
         raise ValueError(f"{name} soft-fail fallback requires an item count")
     if kind == _CACHE_STATUS_LIST:
@@ -1044,17 +1041,72 @@ class MooncakeDistributedStore:
 
     # ─── End Tensor API ───────────────────────────────────────────────────
 
-    def is_exist(self, key: str, *, tenant: str | None = None) -> bool:
-        return bool(self._invoke_cache("is_exist", key, tenant=tenant))
+    def is_exist(self, key: str, *, tenant: str | None = None) -> int:
+        result = self._invoke_cache("is_exist", key, tenant=tenant)
+        if type(result) is int:
+            if result <= 1:
+                return result
+            _logger.error(
+                "MooncakeDistributedStore.is_exist returned invalid status %r; "
+                "returning compat fallback status code",
+                result,
+            )
+            return -1
+        if type(result) is bool:
+            if result:
+                return 1
+            # Legacy native extensions collapsed dummy errors and empty replies
+            # into False; recheck once via batch_is_exist to distinguish a true
+            # miss (0) from a failure (<0) or malformed reply.
+            statuses = self._invoke_cache(
+                "batch_is_exist",
+                [key],
+                fallback_count=1,
+                tenant=tenant,
+            )
+            if (
+                isinstance(statuses, Sequence)
+                and not isinstance(statuses, (str, bytes, bytearray))
+                and len(statuses) == 1
+                and type(statuses[0]) is int
+                and statuses[0] <= 1
+            ):
+                return statuses[0]
+            _logger.error(
+                "MooncakeDistributedStore.batch_is_exist fallback for legacy False "
+                "returned invalid statuses %r; returning compat fallback status code",
+                statuses,
+            )
+            return -1
+        _logger.error(
+            "MooncakeDistributedStore.is_exist returned invalid status %r; "
+            "returning compat fallback status code",
+            result,
+        )
+        return -1
 
     def batch_is_exist(self, keys: Sequence[str], *, tenant: str | None = None):
         key_list = list(keys)
-        return self._invoke_cache(
+        result = self._invoke_cache(
             "batch_is_exist",
             key_list,
             fallback_count=len(key_list),
             tenant=tenant,
         )
+        if (
+            isinstance(result, Sequence)
+            and not isinstance(result, (str, bytes, bytearray))
+            and len(result) == len(key_list)
+            and all(type(item) is int and item <= 1 for item in result)
+        ):
+            return list(result)
+        _logger.error(
+            "MooncakeDistributedStore.batch_is_exist returned invalid statuses %r "
+            "for %d keys; returning compat fallback status codes",
+            result,
+            len(key_list),
+        )
+        return [-1] * len(key_list)
 
     def get_hostname(self) -> str:
         return self._invoke("get_hostname")
