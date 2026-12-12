@@ -810,6 +810,26 @@ void MemcpyWorkerPool::workerThread() {
                 bool ok = true;
                 auto runtime_accelerator =
                     device::GetAcceleratorRegistry().RuntimeAccelerators();
+                // Consecutive device copies with the same accelerator, device
+                // and direction go out as one CopyBatch, in task order.
+                const device::AcceleratorDevice* batch_accelerator = nullptr;
+                int32_t batch_device_id = -1;
+                device::CopyDirection batch_direction =
+                    device::CopyDirection::kAuto;
+                std::vector<device::CopyRange> batch;
+                auto flush_batch = [&]() {
+                    if (batch.empty()) return true;
+                    batch_accelerator->SetContext(batch_device_id);
+                    const bool copied =
+                        batch_accelerator->CopyBatch(batch, batch_direction);
+                    if (!copied) {
+                        LOG(ERROR)
+                            << "GPU memcpy failed: dev=" << batch_device_id
+                            << " ranges=" << batch.size();
+                    }
+                    batch.clear();
+                    return copied;
+                };
                 for (const auto& op : task.operations) {
                     device::PointerInfo src_info;
                     device::PointerInfo dst_info;
@@ -819,6 +839,10 @@ void MemcpyWorkerPool::workerThread() {
                         op.dest, &dst_info);
 
                     if (!src_device && !dst_device) {
+                        if (!flush_batch()) {
+                            ok = false;
+                            break;
+                        }
                         std::memcpy(op.dest, op.src, op.size);
                     } else {
                         if (src_device && dst_device &&
@@ -848,17 +872,22 @@ void MemcpyWorkerPool::workerThread() {
                             device_id = dst_info.device_id;
                             direction = device::CopyDirection::kHostToDevice;
                         }
-                        accelerator->SetContext(device_id);
-                        if (!accelerator->Copy(op.dest, op.src, op.size,
-                                               direction)) {
-                            LOG(ERROR) << "GPU memcpy failed: src_dev="
-                                       << src_info.device_id
-                                       << " dst_dev=" << dst_info.device_id
-                                       << " size=" << op.size;
+                        if (!batch.empty() &&
+                            (accelerator != batch_accelerator ||
+                             device_id != batch_device_id ||
+                             direction != batch_direction) &&
+                            !flush_batch()) {
                             ok = false;
                             break;
                         }
+                        batch_accelerator = accelerator;
+                        batch_device_id = device_id;
+                        batch_direction = direction;
+                        batch.push_back({op.dest, op.src, op.size});
                     }
+                }
+                if (ok && !flush_batch()) {
+                    ok = false;
                 }
 
                 VLOG(2) << "Memcpy task completed with "
