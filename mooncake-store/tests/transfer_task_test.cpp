@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <limits>
@@ -721,6 +722,173 @@ TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {
     EXPECT_EQ(client.unregisterLocalMemory(local.data()), 0);
     EXPECT_EQ(server.unregisterLocalMemory(remote.data()), 0);
 }
+
+#ifndef USE_EVENT_DRIVEN_COMPLETION
+struct PendingBatch {
+    explicit PendingBatch(TransferEngine& engine)
+        : batch_id(engine.allocateBatchID(1)),
+          desc(Transport::toBatchDesc(batch_id)),
+          task(desc.task_list.emplace_back()) {
+        task.batch_id = batch_id;
+        task.slice_count = 1;
+    }
+
+    void finish(bool success) {
+        if (success) {
+            __atomic_fetch_add(&task.success_slice_count, 1, __ATOMIC_ACQ_REL);
+        } else {
+            __atomic_fetch_add(&task.failed_slice_count, 1, __ATOMIC_ACQ_REL);
+        }
+    }
+
+    std::thread finishAfterCancel(bool success, int64_t delay_ms,
+                                  std::atomic<int64_t>& finished_at) {
+        return std::thread([this, success, delay_ms, &finished_at] {
+            const int64_t give_up = getCurrentTimeInMilli() + 5000;
+            while (!desc.cancelled.load() && getCurrentTimeInMilli() < give_up)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            finished_at = getCurrentTimeInMilli();
+            finish(success);
+        });
+    }
+
+    Transport::BatchID batch_id;
+    Transport::BatchDesc& desc;
+    Transport::TransferTask& task;
+};
+
+TEST_F(TransferTaskTest, TimeoutCancelsBatchAndWaitsForInFlightSlices) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:17945"), 0);
+    if (engine.isUsingTent()) GTEST_SKIP() << "cancelBatch needs legacy TE";
+    PendingBatch batch(engine);
+    std::atomic<int64_t> finished_at{0};
+    {
+        TransferEngineOperationState state(engine, batch.batch_id, 1, 50,
+                                           10000);
+        auto finisher = batch.finishAfterCancel(false, 200, finished_at);
+        state.wait_for_completion();
+        const int64_t returned_at = getCurrentTimeInMilli();
+        finisher.join();
+        EXPECT_TRUE(batch.desc.cancelled.load());
+        EXPECT_EQ(state.get_result(), ErrorCode::TRANSFER_FAIL);
+        ASSERT_NE(finished_at.load(), 0);
+        EXPECT_GE(returned_at, finished_at.load());
+    }
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, SlicesFinishingDuringDrainKeepTheirResult) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:17946"), 0);
+    if (engine.isUsingTent()) GTEST_SKIP() << "cancelBatch needs legacy TE";
+    PendingBatch batch(engine);
+    std::atomic<int64_t> finished_at{0};
+    {
+        TransferEngineOperationState state(engine, batch.batch_id, 1, 50,
+                                           10000);
+        auto finisher = batch.finishAfterCancel(true, 50, finished_at);
+        state.wait_for_completion();
+        finisher.join();
+        EXPECT_EQ(state.get_result(), ErrorCode::OK);
+    }
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, DrainTimeoutBoundsTheWait) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:17947"), 0);
+    if (engine.isUsingTent()) GTEST_SKIP() << "cancelBatch needs legacy TE";
+    PendingBatch batch(engine);
+    {
+        TransferEngineOperationState state(engine, batch.batch_id, 1, 50, 200);
+        const int64_t start = getCurrentTimeInMilli();
+        state.wait_for_completion();
+        const int64_t elapsed = getCurrentTimeInMilli() - start;
+        EXPECT_GE(elapsed, 250);
+        EXPECT_LT(elapsed, 5000);
+        EXPECT_TRUE(batch.desc.cancelled.load());
+        EXPECT_EQ(state.get_result(), ErrorCode::TRANSFER_FAIL);
+        batch.finish(false);
+        batch.task.is_finished = true;
+    }
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, DroppedFutureCancelsBeforeItsBatchIsFreed) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:17949"), 0);
+    if (engine.isUsingTent()) GTEST_SKIP() << "cancelBatch needs legacy TE";
+    PendingBatch batch(engine);
+    {
+        auto state = std::make_shared<TransferEngineOperationState>(
+            engine, batch.batch_id, 1);
+        TransferFuture future(state);
+        state.reset();
+        EXPECT_FALSE(batch.desc.cancelled.load());
+    }
+    EXPECT_TRUE(batch.desc.cancelled.load());
+    batch.finish(false);
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, SubmitFailureDrainWaitsForPostedSlicesBeforeFree) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:17950"), 0);
+    if (engine.isUsingTent()) GTEST_SKIP() << "cancelBatch needs legacy TE";
+    PendingBatch batch(engine);
+    std::atomic<int64_t> finished_at{0};
+    {
+        TransferEngineOperationState drain(engine, batch.batch_id, 1, 0);
+        auto finisher = batch.finishAfterCancel(false, 200, finished_at);
+        drain.wait_for_completion();
+        const int64_t returned_at = getCurrentTimeInMilli();
+        finisher.join();
+        EXPECT_TRUE(batch.desc.cancelled.load());
+        EXPECT_EQ(drain.get_result(), ErrorCode::TRANSFER_FAIL);
+        ASSERT_NE(finished_at.load(), 0);
+        EXPECT_GE(returned_at, finished_at.load());
+    }
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, FailedResultWithPendingTaskStillCancelsOnDestroy) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:17951"), 0);
+    if (engine.isUsingTent()) GTEST_SKIP() << "cancelBatch needs legacy TE";
+    PendingBatch batch(engine);
+    {
+        TransferEngineOperationState state(engine, batch.batch_id, 2);
+        state.wait_for_completion();
+        EXPECT_EQ(state.get_result(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_FALSE(batch.desc.cancelled.load());
+    }
+    EXPECT_TRUE(batch.desc.cancelled.load());
+    batch.finish(false);
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, CompletionBeforeTimeoutDoesNotCancel) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:17948"), 0);
+    if (engine.isUsingTent()) GTEST_SKIP() << "cancelBatch needs legacy TE";
+    PendingBatch batch(engine);
+    {
+        TransferEngineOperationState state(engine, batch.batch_id, 1, 5000,
+                                           10000);
+        std::thread finisher([&batch] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            batch.finish(true);
+        });
+        state.wait_for_completion();
+        finisher.join();
+        EXPECT_FALSE(batch.desc.cancelled.load());
+        EXPECT_EQ(state.get_result(), ErrorCode::OK);
+    }
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+#endif
 
 // Test TransferStrategy enum and stream operator
 TEST_F(TransferTaskTest, TransferStrategyEnum) {
