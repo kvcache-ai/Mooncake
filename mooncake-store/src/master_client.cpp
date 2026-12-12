@@ -288,6 +288,11 @@ struct RpcNameTraits<&MasterRpcContract::ReportSsdCapacity> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::ReportNoFTargetUnreachable> {
+    static constexpr const char* value = "ReportNoFTargetUnreachable";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::NotifyOffloadSuccess> {
     static constexpr const char* value = "NotifyOffloadSuccess";
 };
@@ -1411,6 +1416,15 @@ tl::expected<void, ErrorCode> MasterClient::ReportSsdCapacity(
                      ", ssd_total_capacity_bytes=", ssd_total_capacity_bytes);
     return invoke_rpc<&MasterRpcContract::ReportSsdCapacity, void>(
         client_id, ssd_total_capacity_bytes);
+}
+
+tl::expected<void, ErrorCode> MasterClient::ReportNoFTargetUnreachable(
+    const UUID& client_id, const std::vector<std::string>& te_endpoints) {
+    ScopedVLogTimer timer(1, "MasterClient::ReportNoFTargetUnreachable");
+    timer.LogRequest("client_id=", client_id,
+                     ", endpoints=", te_endpoints.size());
+    return invoke_rpc<&MasterRpcContract::ReportNoFTargetUnreachable, void>(
+        client_id, te_endpoints);
 }
 
 tl::expected<void, ErrorCode> MasterClient::NotifyOffloadSuccess(

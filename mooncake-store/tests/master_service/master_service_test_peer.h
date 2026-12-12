@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <utility>
@@ -240,6 +241,9 @@ class MasterServiceTestPeer {
 
     std::optional<uint32_t> GetNoFHeartbeatFailureCountForTesting(
         const UUID& segment_id);
+
+    std::set<std::string> GetNoFExcludedSegmentsForTesting(
+        const UUID& client_id);
 
     size_t RunPromotionCandidateRetryForTesting();
 

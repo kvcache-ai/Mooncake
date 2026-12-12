@@ -1896,6 +1896,17 @@ tl::expected<bool, ErrorCode> WrappedMasterService::PollRemoveAll(
     return result;
 }
 
+tl::expected<void, ErrorCode> WrappedMasterService::ReportNoFTargetUnreachable(
+    const UUID& client_id, const std::vector<std::string>& te_endpoints) {
+    ScopedVLogTimer timer(1, "ReportNoFTargetUnreachable");
+    timer.LogRequest("client_id=", client_id,
+                     ", endpoints=", te_endpoints.size());
+    auto result =
+        master_service_.ReportNoFTargetUnreachable(client_id, te_endpoints);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
 tl::expected<void, ErrorCode> WrappedMasterService::ReportSsdCapacity(
     const UUID& client_id, int64_t ssd_total_capacity_bytes) {
     ScopedVLogTimer timer(1, "ReportSsdCapacity");
@@ -2316,6 +2327,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(UnmountLocalDiskSegment);
     MOONCAKE_REGISTER_POOLED_RPC(OffloadObjectHeartbeat);
     MOONCAKE_REGISTER_POOLED_RPC(ReportSsdCapacity);
+    MOONCAKE_REGISTER_POOLED_RPC(ReportNoFTargetUnreachable);
     MOONCAKE_REGISTER_POOLED_RPC(NotifyOffloadSuccess);
     MOONCAKE_REGISTER_POOLED_RPC(PromotionObjectHeartbeat);
     MOONCAKE_REGISTER_POOLED_RPC(PromotionAllocStart);
