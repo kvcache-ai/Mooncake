@@ -382,9 +382,21 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
 
     native_notify_enabled_ =
         engine_.notifyEnabled() && std::string(engine_.getName()) == "rdma";
+    if (engine_.notifyEnabled()) {
+        notify_channel_ = ibv_create_comp_channel(context_);
+        const int flags =
+            notify_channel_ ? fcntl(notify_channel_->fd, F_GETFL) : -1;
+        if (flags == -1 ||
+            fcntl(notify_channel_->fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+            PLOG(WARNING) << "No notification completion channel on "
+                          << device_name_ << ", the notification workers poll";
+            if (notify_channel_) ibv_destroy_comp_channel(notify_channel_);
+            notify_channel_ = nullptr;
+        }
+    }
     if (native_notify_enabled_) {
         notify_cq_ = ibv_create_cq(context_, globalConfig().max_cqe, nullptr,
-                                   nullptr, 0);
+                                   notify_channel_, 0);
         if (!notify_cq_) {
             PLOG(ERROR) << "Failed to create notification completion queue";
             return ERR_CONTEXT;
@@ -449,6 +461,19 @@ int RdmaContext::pollNotificationCq() {
     return count;
 }
 
+void RdmaContext::ackNotifyEvents() {
+    ibv_cq *cq = nullptr;
+    void *cq_context = nullptr;
+    // An event that is read and not acknowledged blocks ibv_destroy_cq().
+    while (ibv_get_cq_event(notify_channel_, &cq, &cq_context) == 0)
+        ibv_ack_cq_events(cq, 1);
+}
+
+bool RdmaContext::armNotificationCq() {
+    ackNotifyEvents();
+    return ibv_req_notify_cq(notify_cq_, 0) == 0;
+}
+
 int RdmaContext::socketId() {
     std::string path =
         "/sys/class/infiniband/" + device_name_ + "/device/numa_node";
@@ -496,6 +521,11 @@ int RdmaContext::deconstruct() {
         } else {
             notify_cq_ = nullptr;
         }
+    }
+    if (notify_channel_) {
+        if (ibv_destroy_comp_channel(notify_channel_))
+            LOG(ERROR) << "Failed to destroy notification completion channel";
+        notify_channel_ = nullptr;
     }
     notify_endpoints_.clear();
 

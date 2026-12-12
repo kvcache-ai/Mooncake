@@ -85,6 +85,9 @@ class CtrlChannel {
     // Returns number of WC processed.
     int pollCompletions(int max_entries = 16);
 
+    // Requests one completion-channel event for the next completion.
+    bool armCq();
+
     void disconnect();
 
    private:

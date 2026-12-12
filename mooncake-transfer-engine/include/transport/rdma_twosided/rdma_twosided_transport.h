@@ -114,6 +114,8 @@ class RdmaTwoSidedTransport : public RdmaTransport {
     bool ctrl_stopping_ = false;
     std::thread ctrl_worker_;
     std::atomic<bool> ctrl_worker_running_{false};
+    // Written by stopCtrlWorker() to end the worker's wait.
+    int ctrl_wakeup_fd_ = -1;
     uint64_t local_ctrl_session_id_ = 0;
 };
 

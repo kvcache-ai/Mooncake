@@ -87,12 +87,17 @@ int CtrlChannel::createResources() {
     }
 
     cq_ = ibv_create_cq(context_.context(), static_cast<int>(cfg.max_cqe),
-                        nullptr, nullptr, 0);
+                        nullptr, context_.notifyChannel(), 0);
     if (!cq_) {
         PLOG(ERROR) << "CtrlChannel: failed to create CQ for peer "
                     << peer_server_name_;
         return ERR_ENDPOINT;
     }
+    // Armed at creation: the ctrl worker can already be asleep. If this
+    // fails, the worker still polls the CQ within 100 ms.
+    if (context_.notifyChannel() && ibv_req_notify_cq(cq_, 0))
+        PLOG(WARNING) << "CtrlChannel: failed to arm CQ for peer "
+                      << peer_server_name_;
 
     ibv_qp_init_attr attr{};
     attr.send_cq = cq_;
@@ -593,6 +598,11 @@ int CtrlChannel::drainCompletions(int max_entries, bool log_poll_error) {
         }
     }
     return handled;
+}
+
+bool CtrlChannel::armCq() {
+    std::lock_guard<std::mutex> lock(resource_mutex_);
+    return !cq_ || ibv_req_notify_cq(cq_, 0) == 0;
 }
 
 int CtrlChannel::pollSendCompletions(int max_entries) {
