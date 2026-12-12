@@ -1556,6 +1556,19 @@ impl LocalAllocatorState {
         Ok(())
     }
 
+    /// Whether `owner` already released `identity` and the physical release is
+    /// only waiting for the last borrower to unpin. Releasing it again is a
+    /// no-op, so callers must not count it as a new reclaim.
+    fn release_deferred_until_unpin(
+        &self,
+        owner: &ClientRuntimeId,
+        identity: &AllocationIdentity,
+    ) -> bool {
+        self.allocation_pins.get(identity).is_some_and(|pin| {
+            pin.refs != 0 && pin.deferred_release_owner.as_ref() == Some(owner)
+        })
+    }
+
     #[cfg(test)]
     fn allocation_is_pinned(&self, identity: &AllocationIdentity) -> bool {
         self.allocation_pins
