@@ -1364,7 +1364,6 @@ int TransferEnginePy::getBatchTransferStatus(
     }
     const bool use_tent = engine_->isUsingTent();
     const auto call_start_ts = getCurrentTimeInNano();
-    TransferStatus status;
     std::unordered_map<batch_id_t, int64_t> timeout_table{};
     for (auto& batch_id : batch_ids) {
         int64_t total_length = 0;
@@ -1391,22 +1390,20 @@ int TransferEnginePy::getBatchTransferStatus(
                 use_tent ? call_start_ts
                          : reinterpret_cast<BatchDesc*>(entry.first)
                                ->start_timestamp;
-            Status s = engine_->getBatchTransferStatus(entry.first, status);
-            if (!s.ok()) {
+            const int result = pollBatch(entry.first);
+            if (result == -3) {
                 failed_or_timeout = true;
                 break;
             }
-            if (status.s == TransferStatusEnum::COMPLETED) {
+            if (result == 1) {
+                forgetBatch(entry.first);
                 engine_->freeBatchID(entry.first);
                 LOG(INFO) << "Batch Transfer completed!";
                 remove_ids.insert(entry.first);
-            } else if (status.s == TransferStatusEnum::FAILED) {
-                failed_or_timeout = true;
-            } else if (status.s == TransferStatusEnum::TIMEOUT) {
+            } else if (result == -2) {
                 LOG(INFO) << "Sync data transfer timeout";
                 failed_or_timeout = true;
-            } else if (status.s != TransferStatusEnum::WAITING &&
-                       status.s != TransferStatusEnum::PENDING) {
+            } else if (result < 0) {
                 failed_or_timeout = true;
             }
             auto current_ts = getCurrentTimeInNano();
@@ -1426,6 +1423,7 @@ int TransferEnginePy::getBatchTransferStatus(
 
     if (failed_or_timeout) {
         for (auto& entry : timeout_table) {
+            forgetBatch(entry.first);
             engine_->freeBatchID(entry.first);
         }
     }
@@ -1478,27 +1476,67 @@ batch_id_t TransferEnginePy::transferSubmitWrite(
     return batch_id;
 }
 
-int TransferEnginePy::checkSingleBatchStatus(batch_id_t batch_id) {
-    if (!engine_ || !Transport::isValidBatchID(batch_id)) {
-        return -1;
+int TransferEnginePy::pollBatch(batch_id_t batch_id) {
+    // Each poll resumes at the first task not yet seen complete, so polling
+    // a large batch checks about one task per call instead of all of them.
+    size_t task_id = 0;
+    {
+        std::lock_guard<std::mutex> guard(poll_mutex_);
+        auto it = poll_next_task_.find(batch_id);
+        if (it != poll_next_task_.end()) task_id = it->second;
     }
+    for (;; ++task_id) {
+        TransferStatus task_status;
+        // The engine rejects a task id past the last task.
+        if (!engine_->getTransferStatus(batch_id, task_id, task_status).ok())
+            break;
+        if (task_status.s == TransferStatusEnum::COMPLETED) continue;
+        if (task_status.s == TransferStatusEnum::FAILED) return -1;
+        if (task_status.s == TransferStatusEnum::TIMEOUT) return -2;
+        std::lock_guard<std::mutex> guard(poll_mutex_);
+        poll_next_task_[batch_id] = task_id;
+        return 0;
+    }
+    // Every task completed. One batch-level check marks the batch finished
+    // and sends its notifications.
     TransferStatus status;
     Status s = engine_->getBatchTransferStatus(batch_id, status);
-    if (!s.ok()) {
-        Status free_s = engine_->freeBatchID(batch_id);
-        return (free_s.ok() || free_s.IsBatchCleanupDeferred()) ? -2 : -1;
-    }
+    if (!s.ok()) return -3;
+    if (status.s == TransferStatusEnum::COMPLETED) return 1;
+    if (status.s == TransferStatusEnum::TIMEOUT) return -2;
+    if (status.s == TransferStatusEnum::FAILED) return -1;
     if (status.s == TransferStatusEnum::WAITING ||
         status.s == TransferStatusEnum::PENDING) {
         return 0;
     }
-    if (status.s == TransferStatusEnum::COMPLETED) {
+    return -1;
+}
+
+void TransferEnginePy::forgetBatch(batch_id_t batch_id) {
+    std::lock_guard<std::mutex> guard(poll_mutex_);
+    poll_next_task_.erase(batch_id);
+}
+
+int TransferEnginePy::checkSingleBatchStatus(batch_id_t batch_id) {
+    if (!engine_ || !Transport::isValidBatchID(batch_id)) {
+        return -1;
+    }
+    const int result = pollBatch(batch_id);
+    if (result == 0) {
+        return 0;
+    }
+    forgetBatch(batch_id);
+    if (result == 1) {
         engine_->freeBatchID(batch_id);
         return 1;
     }
-    if (status.s == TransferStatusEnum::TIMEOUT) {
+    if (result == -2) {
         engine_->freeBatchID(batch_id);
         return -2;
+    }
+    if (result == -3) {
+        Status free_s = engine_->freeBatchID(batch_id);
+        return (free_s.ok() || free_s.IsBatchCleanupDeferred()) ? -2 : -1;
     }
 
     // Classic MultiTransport::getBatchTransferStatus folds per-task TIMEOUT
