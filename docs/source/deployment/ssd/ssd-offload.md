@@ -346,8 +346,12 @@ about 8 KiB more disk space (measured: 3% with 128 KiB values; about 12% with
 64 KiB + 100 B values by the layout), and the bucket size limit and the total
 size of written buckets count only keys and values, so it suits large values.
 Offloaded data is not left in the page cache. Where the filesystem refuses
-`O_DIRECT`, the same aligned writes go through the page cache. Buckets written
-this way remain readable with the option off.
+`O_DIRECT`, the same aligned writes go through the page cache. Where the kernel
+cannot pin the value buffers for `O_DIRECT` (for example Ascend segments
+allocated with `aclrtMallocHost`), the first write fails with `EFAULT`; that
+bucket is copied and written again, a warning is logged once, and from then on
+every value is copied into the per-thread buffer before it is written. Buckets
+written this way remain readable with the option off.
 
 (ssd-offload-ordered-buckets)=
 
