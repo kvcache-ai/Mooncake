@@ -391,11 +391,7 @@ bool Group::Leave(route::KeySlot& slot) {
 }
 
 const Lease* GroupLeaseOf(const ObjectMetadata& metadata) {
-    if (!metadata.IsGrouped()) {
-        return nullptr;
-    }
-    SpinLocker locker(&metadata.lock);
-    return metadata.lease_.get();
+    return metadata.GroupLeaseRaw();
 }
 
 // Per-WorkUnit snapshot sequence recorded when a worker copies the bucket, used
@@ -480,11 +476,8 @@ struct alignas(128) LeaseEvictionIndex::Shard {
         ++size;
         auto it = groups.find(group_lease);
         if (it == groups.end()) {
-            std::shared_ptr<const Lease> held_lease;
-            {
-                SpinLocker locker(&metadata.lock);
-                held_lease = metadata.lease_;
-            }
+            std::shared_ptr<const Lease> held_lease =
+                metadata.GroupLeaseShared();
             const uint64_t identity =
                 EntryIdentity::ForGroup(shard_id, ++groups_created);
             const uint64_t born = ++seq;
@@ -1026,6 +1019,10 @@ void LeaseEvictionIndex::OnWrite(const route::WriteGuard& guard) {
     }
 
     if (group_lease == nullptr) {
+        // Ungrouped objects (and grouped objects before RebuildGroupState
+        // attaches a shared group lease) file as standalone; once a group lease
+        // attaches, the subsequent OnWrite unfiles the standalone entry above
+        // and refiles it under FileInGroup.
         LockedShard target = LockAnyShardForStandalone();
         target.shard.FileStandalone(target.id, guard.slot(), state, rank,
                                     standalone_id);
