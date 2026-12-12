@@ -4,6 +4,7 @@
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct ExtentStoreStorageBackend {
     engine: ExtentStoreEngine,
+    manifest_log: ExtentStoreManifestLog,
     pinned_access_tracker: Mutex<ExtentStorePinnedAccessTracker>,
     pinned_buffer_pool: std::sync::Arc<ExtentStoreBufferPool>,
 }
@@ -18,65 +19,103 @@ impl ExtentStoreStorageBackend {
         Self::new_with_segment_size(root, DEFAULT_EXTENT_STORE_SEGMENT_SIZE)
     }
 
-    fn from_engine(engine: ExtentStoreEngine) -> Self {
+    fn from_engine(engine: ExtentStoreEngine) -> Result<Self> {
         let pinned_buffer_pool = std::sync::Arc::new(ExtentStoreBufferPool::new(
             engine.io_counters.clone(),
         ));
-        Self {
+        let manifest_log = ExtentStoreManifestLog::open(&engine.root)?;
+        Ok(Self {
             engine,
+            manifest_log,
             pinned_access_tracker: Mutex::new(ExtentStorePinnedAccessTracker::default()),
             pinned_buffer_pool,
-        }
+        })
     }
 
     fn new_with_segment_size(
         root: impl Into<std::path::PathBuf>,
         segment_size: u64,
     ) -> Result<Self> {
-        Ok(Self::from_engine(ExtentStoreEngine::new_with_segment_size(
+        Self::from_engine(ExtentStoreEngine::new_with_segment_size(
             root,
             segment_size,
-        )?))
+        )?)
     }
 }
 
 impl ExtentStoreStorageBackend {
-    fn manifest_path(&self, object_locator: &str) -> std::path::PathBuf {
-        self.engine
-            .root
-            .join("manifests")
-            .join(format!("{}.bin", encode_backend_component(object_locator)))
-    }
-
-    fn ensure_manifest_dir(&self) -> Result<()> {
-        let directory = self.engine.root.join("manifests");
-        std::fs::create_dir_all(&directory).map_err(|error| {
-            StoreError::Transport(format!(
-                "failed to create extent store manifest directory {}: {error}",
-                directory.display()
-            ))
-        })
-    }
-
     fn write_manifest(&self, manifest: &ColdObjectManifest) -> Result<()> {
-        self.ensure_manifest_dir()?;
-        let encoded = encode_cold_object_manifest(manifest)?;
-        write_backend_payload_atomically(
-            &self.manifest_path(&manifest.object_locator),
-            &encoded,
-            "extent store manifest",
-        )
+        self.manifest_log.append(manifest, false)
+    }
+
+    fn write_manifests(&self, manifests: &[ColdObjectManifest]) -> Result<()> {
+        self.manifest_log.append_all(manifests, false)
     }
 
     fn remove_manifest(&self, object_locator: &str) -> Result<bool> {
-        remove_file_optional(&self.manifest_path(object_locator), "extent store manifest")
+        self.manifest_log.mark_deleted(object_locator)?;
+        Ok(true)
     }
 
-    pub(super) fn scan_recovered_objects(&self, device: &ResolvedColdTierTarget) -> Result<Vec<RecoveredColdObject>> {
+    /// Recovered manifests plus whether the manifest could be read completely.
+    /// A lossy result means the caller must not recreate routes from it: a
+    /// tombstone may be missing, and promoting from that state would bring a
+    /// deleted object back. Payloads stay on disk until the orphan sweep in the
+    /// GC design decides their fate.
+    pub(super) fn scan_recovered_objects(
+        &self,
+        device: &ResolvedColdTierTarget,
+    ) -> Result<(Vec<RecoveredColdObject>, bool)> {
+        let mut recovered = Vec::new();
+        let scan = self.manifest_log.scan_with_integrity(&device.cold_tier_id)?;
+        let mut clean = scan.integrity == ManifestScanIntegrity::Clean;
+        for manifest in scan.manifests {
+            self.push_recovered_manifest(
+                &mut recovered,
+                manifest,
+                self.engine.root.join("meta").join("manifest-log"),
+            )?;
+        }
+        clean &= self.recover_legacy_manifests(device, &mut recovered)?;
+        Ok((recovered, clean))
+    }
+
+    fn push_recovered_manifest(
+        &self,
+        recovered: &mut Vec<RecoveredColdObject>,
+        manifest: ColdObjectManifest,
+        path: std::path::PathBuf,
+    ) -> Result<()> {
+        if !ExtentStoreEngine::is_extent_store_locator(&manifest.object_locator) {
+            return Ok(());
+        }
+        match self.engine.contains(&manifest.object_locator, manifest.length) {
+            Ok(true) => {}
+            Ok(false) | Err(StoreError::NotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        recovered.push(RecoveredColdObject {
+            metadata: ColdPayloadMetadata {
+                length: manifest.length,
+                checksum: manifest.checksum,
+            },
+            manifest,
+            path,
+        });
+        Ok(())
+    }
+
+    /// Stores created before the append-only log keep one file per object.
+    /// A locator already present in the log, including a tombstone, wins.
+    fn recover_legacy_manifests(
+        &self,
+        device: &ResolvedColdTierTarget,
+        recovered: &mut Vec<RecoveredColdObject>,
+    ) -> Result<bool> {
         let directory = self.engine.root.join("manifests");
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
             Err(error) => {
                 return Err(StoreError::Transport(format!(
                     "failed to scan extent store manifest directory {}: {error}",
@@ -84,7 +123,8 @@ impl ExtentStoreStorageBackend {
                 )))
             }
         };
-        let mut recovered = Vec::new();
+        let mut clean = true;
+        let covered = self.manifest_log.recorded_locators()?;
         for entry in entries {
             let entry = entry.map_err(|error| {
                 StoreError::Transport(format!(
@@ -96,38 +136,52 @@ impl ExtentStoreStorageBackend {
             if path.extension().and_then(|ext| ext.to_str()) != Some("bin") {
                 continue;
             }
-            let Some(encoded) = read_file_optional(&path, "extent store manifest")? else {
-                continue;
+            let encoded = match std::fs::read(&path) {
+                Ok(encoded) => encoded,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(StoreError::Transport(format!(
+                        "failed to read extent store manifest {}: {error}",
+                        path.display()
+                    )))
+                }
             };
-            let manifest = decode_cold_object_manifest(&encoded)?;
-            if manifest.cold_tier_id != device.cold_tier_id {
+            let manifest = match decode_cold_object_manifest(&encoded) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    // One unreadable legacy file must not take the device down.
+                    // It is treated like a missing record: the payload stays
+                    // until the orphan sweep, and promotion is skipped.
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "extent store startup recovery: skipping unreadable legacy manifest"
+                    );
+                    clean = false;
+                    continue;
+                }
+            };
+            if manifest.cold_tier_id != device.cold_tier_id
+                || covered.contains(&manifest.object_locator)
+            {
                 continue;
             }
-            if !ExtentStoreEngine::is_extent_store_locator(&manifest.object_locator) {
+            let expected_file_name = format!(
+                "{}.bin",
+                encode_backend_component(&manifest.object_locator)
+            );
+            if path.file_name().and_then(|name| name.to_str()) != Some(expected_file_name.as_str())
+            {
+                tracing::warn!(
+                    path = %path.display(),
+                    "extent store startup recovery: legacy manifest locator does not match file name"
+                );
+                clean = false;
                 continue;
             }
-            let expected_file_name = format!("{}.bin", encode_backend_component(&manifest.object_locator));
-            if path.file_name().and_then(|name| name.to_str()) != Some(expected_file_name.as_str()) {
-                return Err(StoreError::InvalidState(format!(
-                    "extent store manifest {} locator does not match file name",
-                    path.display()
-                )));
-            }
-            match self.engine.contains(&manifest.object_locator, manifest.length) {
-                Ok(true) => {}
-                Ok(false) | Err(StoreError::NotFound(_)) => continue,
-                Err(error) => return Err(error),
-            }
-            recovered.push(RecoveredColdObject {
-                metadata: ColdPayloadMetadata {
-                    length: manifest.length,
-                    checksum: manifest.checksum,
-                },
-                manifest,
-                path,
-            });
+            self.push_recovered_manifest(recovered, manifest, path)?;
         }
-        Ok(recovered)
+        Ok(clean)
     }
 
     pub(super) fn contains_materialized(
@@ -326,22 +380,38 @@ impl PersistentStorageBackend for ExtentStoreStorageBackend {
             .into_iter()
             .zip(writes.iter())
             .map(|(result, write)| {
-                let materialized = result.map(|locator| mooncake_store_core::ColdBackingRoute {
+                result.map(|locator| mooncake_store_core::ColdBackingRoute {
                     object_locator: locator,
                     state: mooncake_store_core::ColdBackingState::Materialized,
                     replicas: Vec::new(),
                     ..write.cold_backing.clone()
-                })?;
-                if let Some(route) = write.route {
-                    let manifest = manifest_from_route(route, &materialized);
-                    if let Err(error) = self.write_manifest(&manifest) {
-                        let _ = self.engine.delete(&materialized.object_locator);
-                        return Err(error);
-                    }
-                }
-                Ok(materialized)
+                })
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let manifests = materialized
+            .iter()
+            .zip(writes.iter())
+            .filter_map(|(result, write)| match (result, write.route) {
+                (Ok(materialized), Some(route)) => Some(manifest_from_route(route, materialized)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if let Err(error) = self.write_manifests(&manifests) {
+            for (result, write) in materialized.iter().zip(writes.iter()) {
+                if let (Ok(materialized), Some(_)) = (result, write.route) {
+                    let _ = self.engine.delete(&materialized.object_locator);
+                }
+            }
+            return materialized
+                .into_iter()
+                .zip(writes.iter())
+                .map(|(result, write)| match (result, write.route) {
+                    (Ok(_), Some(_)) => Err(error.clone()),
+                    (result, _) => result,
+                })
+                .collect();
+        }
+        let materialized: Vec<_> = materialized.into_iter().collect();
         record_stage("backend_materialize_routes", merge_started.elapsed());
         materialized
     }
