@@ -1277,6 +1277,8 @@ void WorkerPool::performPostSend(int thread_id) {
     SliceList failed_slice_list;
     for (auto &entry : local_slice_queue) {
         if (entry.second.empty()) continue;
+        failCancelledSlices(entry.second);
+        if (entry.second.empty()) continue;
 
 #ifdef USE_FAKE_POST_SEND
         for (auto &slice : entry.second) slice->markSuccess();
@@ -1447,6 +1449,8 @@ void WorkerPool::performPostSend(int thread_id) {
             }
             continue;
         }
+        failCancelledSlices(entry.second);
+        if (entry.second.empty()) continue;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         if (adaptive_congestion_control_.enabled()) {
             adaptive_congestion_control_.prepare(entry.second, entry.first);
@@ -2035,7 +2039,8 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
     }
 
     for (auto &slice : slice_list) {
-        if (slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt) {
+        if (slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt ||
+            Transport::isSliceCancelled(slice)) {
             slice->markFailed();
             processed_slice_count_++;
         } else {
@@ -2792,7 +2797,29 @@ bool WorkerPool::isRailAvailable(const std::string &peer_nic_path,
 // allowed
 bool WorkerPool::shouldRetrySlice(Transport::Slice *slice) {
     slice->rdma.retry_cnt++;
+    if (Transport::isSliceCancelled(slice)) return false;
     return slice->rdma.retry_cnt < slice->rdma.max_retry_cnt;
+}
+
+size_t WorkerPool::failCancelledSlices(SliceList &slice_list) {
+    size_t kept = 0;
+    size_t dropped = 0;
+    for (size_t i = 0; i < slice_list.size(); ++i) {
+        auto *slice = slice_list[i];
+        if (Transport::isSliceCancelled(slice)) {
+            slice->markFailed();
+            ++dropped;
+        } else {
+            slice_list[kept++] = slice;
+        }
+    }
+    if (!dropped) return 0;
+    slice_list.resize(kept);
+    processed_slice_count_.fetch_add(dropped);
+    LOG(WARNING) << "Worker: dropped " << dropped
+                 << " not-yet-posted slice(s) of cancelled batches on "
+                 << context_.deviceName();
+    return dropped;
 }
 
 bool WorkerPool::isLocalWcFailure(const ibv_wc &wc) {

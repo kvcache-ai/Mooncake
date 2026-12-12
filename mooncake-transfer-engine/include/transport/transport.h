@@ -179,6 +179,9 @@ class Transport {
         return *reinterpret_cast<BatchDesc *>(id);
     }
 
+    struct Slice;
+    static inline bool isSliceCancelled(const Slice *slice);
+
     // Slice must be allocated on heap, as it will delete self on markSuccess
     // or markFailed.
     struct Slice {
@@ -656,6 +659,7 @@ class Transport {
         std::atomic<bool> status_cached{false};
         std::atomic<uint64_t> finished_transfer_bytes{0};
         std::atomic<uint64_t> finished_task_count{0};
+        std::atomic<bool> cancelled{false};
 
         // Set before dispatch; true only if every submitted task uses a
         // transport that publishes completion without foreground polling.
@@ -863,6 +867,15 @@ class Transport {
 
     virtual const char *getName() const = 0;
 };
+
+inline bool Transport::isSliceCancelled(const Slice *slice) {
+    if (!slice) return false;
+    const TransferTask *task = slice->task.load(std::memory_order_acquire);
+    if (!task || !task->batch_id) return false;
+    return toBatchDesc(task->batch_id)
+        .cancelled.load(std::memory_order_acquire);
+}
+
 }  // namespace mooncake
 
 #endif  // TRANSPORT_H_
