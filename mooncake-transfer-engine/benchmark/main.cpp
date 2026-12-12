@@ -18,6 +18,7 @@
 #include "bench_config.h"
 
 #include "bench_runner.h"
+#include "pacing.h"
 #include "qos_metrics_adapter.h"
 #include "target_metrics.h"
 #include "te_backend.h"
@@ -60,6 +61,9 @@ int processBatchSizes(
     const bool read_verify = op_mode.read_verify;
     const OpCode opcode = op_mode.opcode;
     const bool random_access = op_mode.random_access;
+    const PacingMode pacing_mode = op_mode.pacing_mode;
+    const uint64_t pacing_interval_ns =
+        XferBenchConfig::request_interval_us * 1000ull;
     const uint64_t warmup_ns = XferBenchConfig::warmup_ms * 1000000ull;
 
     XferBenchStats stats;
@@ -81,15 +85,6 @@ int processBatchSizes(
     std::mutex mutex;
     std::atomic<int> measurement_ready{0};
     std::atomic<bool> measurement_started{false};
-    auto paceRequest = [&]() {
-        if (XferBenchConfig::request_interval_us == 0) return;
-        const uint64_t interval_ns =
-            XferBenchConfig::request_interval_us * 1000ull;
-        const uint64_t target_ns = steadyClockNs() + interval_ns;
-        while (steadyClockNs() < target_ns) {
-            std::this_thread::yield();
-        }
-    };
     size_t address_stride_bytes =
         checkedMul(XferBenchConfig::max_block_size,
                    XferBenchConfig::max_batch_size, "address stride");
@@ -208,6 +203,8 @@ int processBatchSizes(
             }
         }
         timer.reset();
+        RequestPacer pacer(pacing_mode, pacing_interval_ns, steadyClockNs);
+        pacer.reset(steadyClockNs());
         std::vector<double> transfer_duration;
         std::vector<double> thread_instant_bandwidth;
         if (mixed_opcode) {
@@ -218,27 +215,37 @@ int processBatchSizes(
                     pattern = fillData((void*)local_addr, op_bytes);
                 // Read back from where this iteration wrote.
                 const uint64_t op_target_addr = nextTargetAddr();
-                paceRequest();
+                const uint64_t write_scheduled_ns = pacer.waitForNextSlot();
                 auto val = runner.runSingleTransfer(
                     local_addr, target_id, op_target_addr, thread_block_size,
                     thread_batch_size, WRITE, deadlineNs(), intent_type);
                 if (val < 0) return failTask();
+                const double write_lat_us =
+                    pacing_mode == PacingMode::OPEN
+                        ? openLoopLatencyUs(write_scheduled_ns, steadyClockNs(),
+                                            val)
+                        : val;
                 thread_instant_bandwidth.push_back(gbPerSecond(op_bytes, val));
-                transfer_duration.push_back(val);
+                transfer_duration.push_back(write_lat_us);
                 // Clobber the local copy so the READ must bring the data
                 // back; a value distinct from pattern keeps a no-op READ
                 // from passing verification.
                 if (XferBenchConfig::check_consistency)
                     fillData((void*)local_addr, op_bytes, pattern ^ 0xFF);
-                paceRequest();
+                const uint64_t read_scheduled_ns = pacer.waitForNextSlot();
                 val = runner.runSingleTransfer(
                     local_addr, target_id, op_target_addr, thread_block_size,
                     thread_batch_size, READ, deadlineNs(), intent_type);
                 if (val < 0) return failTask();
+                const double read_lat_us =
+                    pacing_mode == PacingMode::OPEN
+                        ? openLoopLatencyUs(read_scheduled_ns, steadyClockNs(),
+                                            val)
+                        : val;
                 thread_instant_bandwidth.push_back(gbPerSecond(op_bytes, val));
                 if (XferBenchConfig::check_consistency)
                     verifyData((void*)local_addr, op_bytes, pattern);
-                transfer_duration.push_back(val);
+                transfer_duration.push_back(read_lat_us);
             }
         } else {
             while (timer.lap_us(false) <
@@ -247,17 +254,21 @@ int processBatchSizes(
                     fillData((void*)local_addr, op_bytes,
                              stableDataSeed(target_addr));
                 }
-                paceRequest();
+                const uint64_t scheduled_ns = pacer.waitForNextSlot();
                 auto val = runner.runSingleTransfer(
                     local_addr, target_id, nextTargetAddr(), thread_block_size,
                     thread_batch_size, opcode, deadlineNs(), intent_type);
                 if (val < 0) return failTask();
+                const double lat_us =
+                    pacing_mode == PacingMode::OPEN
+                        ? openLoopLatencyUs(scheduled_ns, steadyClockNs(), val)
+                        : val;
                 thread_instant_bandwidth.push_back(gbPerSecond(op_bytes, val));
                 if (read_verify) {
                     verifyData((void*)local_addr, op_bytes,
                                stableDataSeed(target_addr));
                 }
-                transfer_duration.push_back(val);
+                transfer_duration.push_back(lat_us);
             }
         }
         auto total_duration = timer.lap_us();
