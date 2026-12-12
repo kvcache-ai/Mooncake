@@ -632,6 +632,9 @@ class WrappedMasterServiceConfig {
     double nof_eviction_high_watermark_ratio =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
     ViewVersionId view_version = 0;
+    // Captured with the serving producer claim; never adopt a reset namespace
+    // while constructing the primary after standby promotion.
+    std::string oplog_namespace_marker;
     int64_t client_active_ttl_sec = DEFAULT_CLIENT_LIVE_TTL_SEC;
     int64_t client_suspicion_ttl_sec = DEFAULT_CLIENT_SUSPICION_TTL_SEC;
     int64_t nof_heartbeat_interval_sec = DEFAULT_NOF_HEARTBEAT_INTERVAL_SEC;
@@ -1411,6 +1414,7 @@ class MasterServiceConfig {
     // Zero denotes a directly constructed, supervisor-unmanaged service;
     // HA supervisor serving paths always inject the acquired non-zero view.
     ViewVersionId view_version = 0;
+    std::string oplog_namespace_marker;
     int64_t client_active_ttl_sec = DEFAULT_CLIENT_LIVE_TTL_SEC;
     int64_t client_suspicion_ttl_sec = DEFAULT_CLIENT_SUSPICION_TTL_SEC;
     int64_t nof_heartbeat_interval_sec = DEFAULT_NOF_HEARTBEAT_INTERVAL_SEC;
@@ -1510,6 +1514,7 @@ class MasterServiceConfig {
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
         view_version = config.view_version;
+        oplog_namespace_marker = config.oplog_namespace_marker;
         client_active_ttl_sec = config.client_active_ttl_sec;
         client_suspicion_ttl_sec = config.client_suspicion_ttl_sec;
         nof_heartbeat_interval_sec = config.nof_heartbeat_interval_sec;

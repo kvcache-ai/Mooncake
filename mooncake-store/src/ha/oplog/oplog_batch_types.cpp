@@ -1,7 +1,14 @@
 #include "ha/oplog/oplog_batch_types.h"
 
 #include <iomanip>
+#include <memory>
 #include <sstream>
+
+#if __has_include(<jsoncpp/json/json.h>)
+#include <jsoncpp/json/json.h>
+#else
+#include <json/json.h>
+#endif
 
 namespace mooncake {
 
@@ -30,6 +37,82 @@ std::string BatchPrefix(const std::string& cluster_id) {
 }
 
 }  // namespace
+
+std::string EncodeNamespaceMarker(const NamespaceMarker& marker) {
+    Json::Value root;
+    root["schema_version"] = static_cast<Json::UInt>(marker.schema_version);
+    root["cluster_id"] = marker.cluster_id;
+    root["initialized"] = marker.initialized;
+    root["incarnation"] = marker.incarnation;
+    Json::StreamWriterBuilder builder;
+    builder["indentation"] = "";
+    return Json::writeString(builder, root);
+}
+
+bool DecodeNamespaceMarker(std::string_view value, NamespaceMarker* marker,
+                           std::string* reason) {
+    if (reason != nullptr) reason->clear();
+    if (marker == nullptr) {
+        SetReason(reason, "namespace marker output is null");
+        return false;
+    }
+    Json::CharReaderBuilder builder;
+    builder["allowComments"] = false;
+    builder["collectComments"] = false;
+    builder["failIfExtra"] = true;
+    builder["rejectDupKeys"] = true;
+    builder["strictRoot"] = true;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    Json::Value root;
+    std::string errors;
+    if (!reader->parse(value.data(), value.data() + value.size(), &root,
+                       &errors)) {
+        SetReason(reason, errors);
+        return false;
+    }
+    if (!root.isObject() || root.size() != 4 ||
+        !root["schema_version"].isUInt() ||
+        root["schema_version"].asUInt() != kNamespaceMarkerSchemaVersion ||
+        !root["cluster_id"].isString() || !root["initialized"].isBool() ||
+        !root["initialized"].asBool() || !root["incarnation"].isString()) {
+        SetReason(reason, "invalid namespace marker schema or state");
+        return false;
+    }
+    NamespaceMarker decoded;
+    decoded.cluster_id = root["cluster_id"].asString();
+    std::string normalized = decoded.cluster_id;
+    if (!NormalizeAndValidateClusterId(normalized) || normalized.empty() ||
+        normalized != decoded.cluster_id) {
+        SetReason(reason, "namespace marker cluster_id is not normalized");
+        return false;
+    }
+    decoded.incarnation = root["incarnation"].asString();
+    if (decoded.incarnation.empty() || decoded.incarnation.size() > 128 ||
+        decoded.incarnation.find_first_not_of(
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-"
+            "_") != std::string::npos) {
+        SetReason(reason, "invalid namespace incarnation");
+        return false;
+    }
+    *marker = std::move(decoded);
+    return true;
+}
+
+std::string BuildNamespaceMarkerKey(const std::string& cluster_id) {
+    std::string normalized = cluster_id;
+    if (!NormalizeAndValidateClusterId(normalized) || normalized.empty()) {
+        return {};
+    }
+    return "/oplog/" + normalized + "/namespace-marker";
+}
+
+std::string BuildNamespaceResetKey(const std::string& cluster_id) {
+    std::string normalized = cluster_id;
+    if (!NormalizeAndValidateClusterId(normalized) || normalized.empty()) {
+        return {};
+    }
+    return "/oplog/" + normalized + "/namespace-reset";
+}
 
 bool ValidateOpLogBatchRecordShape(const OpLogBatchRecord& batch,
                                    std::string* reason) {

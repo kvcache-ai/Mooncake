@@ -803,6 +803,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
       nof_eviction_high_watermark_ratio_(
           config.nof_eviction_high_watermark_ratio),
       view_version_(config.view_version),
+      oplog_namespace_marker_(config.oplog_namespace_marker),
       client_offboarding_worker_([this](ClientOffboardingJob& job) {
           return ProcessClientOffboardingJob(job);
       }),
@@ -13017,6 +13018,11 @@ ErrorCode MasterService::InitializeBatchOpLogWriter(
     }
 
     auto storage = std::make_unique<OpLogBatchStorage>(cluster_id_, *backend);
+    if (backend->RequiresNamespaceGate() && !oplog_namespace_marker_.empty()) {
+        const auto error =
+            storage->BindNamespaceMarker(oplog_namespace_marker_);
+        if (error != ErrorCode::OK) return error;
+    }
     DurablePrefix durable_prefix;
     ErrorCode err = storage->InitDurablePrefix(durable_prefix);
     if (err != ErrorCode::OK) {

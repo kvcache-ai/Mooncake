@@ -2102,6 +2102,7 @@ class MasterService {
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
 
     ViewVersionId view_version_;
+    const std::string oplog_namespace_marker_;
 
     // Client session plane, declared in dependency order so the registry is
     // destroyed before the offboarding worker its listener feeds. Resource

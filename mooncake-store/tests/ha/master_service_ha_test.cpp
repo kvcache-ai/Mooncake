@@ -4849,6 +4849,45 @@ TEST_F(MasterServiceHATest, FencedWriterRejectsContendedProducerViewClaim) {
     EXPECT_FALSE(HasOpLogWriter(service));
 }
 
+TEST_F(MasterServiceHATest, FencedWriterRejectsResetAfterServingClaim) {
+    class NamespaceBackend final : public FakeBatchHaKvBackend {
+       public:
+        bool RequiresNamespaceGate() const override { return true; }
+    };
+    const std::string cluster = "writer_namespace_handoff";
+    auto backend = std::make_shared<NamespaceBackend>();
+    NamespaceMarker old_marker;
+    old_marker.cluster_id = cluster;
+    old_marker.initialized = true;
+    old_marker.incarnation = "old-incarnation";
+    auto new_marker = old_marker;
+    new_marker.incarnation = "new-incarnation";
+    ASSERT_EQ(ErrorCode::OK, backend->Put(BuildNamespaceMarkerKey(cluster),
+                                          EncodeNamespaceMarker(new_marker)));
+    ASSERT_EQ(ErrorCode::OK,
+              backend->Put(BuildNamespaceResetKey(cluster), "initialized"));
+    ASSERT_EQ(ErrorCode::OK, backend->Put(BuildDurablePrefixKey(cluster),
+                                          EncodeDurablePrefix({})));
+    ASSERT_EQ(ErrorCode::OK, backend->Put(BuildProducerViewKey(cluster), "0"));
+    // Exercise the Wrapped -> Master conversion used by the supervisor, not
+    // just storage binding in isolation.
+    WrappedMasterServiceConfig wrapped;
+    wrapped.default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
+    wrapped.cluster_id = cluster;
+    wrapped.enable_ha = true;
+    wrapped.enable_oplog = true;
+    wrapped.view_version = 7;
+    wrapped.oplog_namespace_marker = EncodeNamespaceMarker(old_marker);
+    MasterService service{MasterServiceConfig(wrapped)};
+    EXPECT_EQ(
+        ErrorCode::ETCD_TRANSACTION_FAIL,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    EXPECT_FALSE(HasOpLogWriter(service));
+    std::string view;
+    ASSERT_EQ(ErrorCode::OK, backend->Get(BuildProducerViewKey(cluster), view));
+    EXPECT_EQ("0", view);
+}
+
 TEST_F(MasterServiceHATest, OplogDoesNotStartWithUnsupportedHABackend) {
     auto config = MasterServiceConfig::builder()
                       .set_enable_ha(true)

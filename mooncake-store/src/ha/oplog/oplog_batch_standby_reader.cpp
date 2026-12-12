@@ -27,7 +27,11 @@ void SetPollError(OpLogBatchStandbyPollResult& result, ErrorCode error,
 OpLogBatchStandbyReader::OpLogBatchStandbyReader(std::string cluster_id,
                                                  HaKvBackend& backend,
                                                  OpLogApplier& applier)
-    : storage_(std::move(cluster_id), backend), applier_(applier) {}
+    : storage_(std::move(cluster_id), backend),
+      applier_(applier),
+      namespace_gate_required_(backend.RequiresNamespaceGate()),
+      batch_format_seen_(namespace_gate_required_),
+      require_complete_history_(namespace_gate_required_) {}
 
 ErrorCode OpLogBatchStandbyReader::SetBaselineCursor(
     const DurablePrefix& cursor) {
@@ -54,9 +58,25 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollOnce(
     OpLogBatchStandbyPollResult result;
     uint64_t floor = 0;
     ErrorCode err = storage_.ReadCompactionFloor(floor);
+    if (namespace_gate_required_ && err == ErrorCode::ETCD_KEY_NOT_EXIST) {
+        SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, false);
+        return result;
+    }
     if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST) {
         SetPollError(result, err, IsRetryableBackendError(err));
         return result;
+    }
+    if (namespace_gate_required_) {
+        ViewVersionId producer_view = 0;
+        const auto view_error = storage_.ReadProducerView(producer_view);
+        if (view_error != ErrorCode::OK) {
+            SetPollError(result,
+                         view_error == ErrorCode::ETCD_KEY_NOT_EXIST
+                             ? ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
+                             : view_error,
+                         IsRetryableBackendError(view_error));
+            return result;
+        }
     }
     if (err == ErrorCode::OK && last_applied_batch_id_ < floor) {
         result.compaction_floor = floor;
@@ -82,7 +102,8 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollOnce(
             result = PollBatches(max_batches, current_floor, read_mode);
             result.applied_batches += applied_batches;
         } else if (err != ErrorCode::OK &&
-                   err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+                   (namespace_gate_required_ ||
+                    err != ErrorCode::ETCD_KEY_NOT_EXIST)) {
             SetPollError(result, err, IsRetryableBackendError(err));
         }
     }
