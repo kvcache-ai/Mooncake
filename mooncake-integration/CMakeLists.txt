@@ -194,6 +194,10 @@ if(WITH_STORE)
     store/store_py.cpp
     store/buffer_pool.cpp
     integration_utils.h)
+  target_include_directories(
+    store
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-reshard/python/mooncake/reshard")
   set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
                                                               "$ORIGIN")
   # transfer_engine provides TENT through tent_link_group. Linking tent
@@ -226,7 +230,7 @@ if(WITH_STORE)
     # Py_Initialize so nanobind internals are set up (otherwise SEGFAULT).
     nanobind_build_library(store_key_py_nanobind-static)
     target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
-                                                     Python3::Python)
+                                                    Python3::Python)
     add_test(NAME store_key_py_test COMMAND store_key_py_test)
   endif()
 endif()
