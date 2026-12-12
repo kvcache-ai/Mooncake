@@ -8004,6 +8004,9 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         const auto* target =
             metadata.GetReplicaByID(*task.existing_move_target);
         if (target == nullptr || !IsReplicaReadable(*target)) {
+            if (!task.durable_cleanup_pending) {
+                accessor.EraseReplicationTask();
+            }
             return tl::make_unexpected(ErrorCode::REPLICA_IS_GONE);
         }
     }
