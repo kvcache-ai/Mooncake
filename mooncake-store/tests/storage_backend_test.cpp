@@ -5,6 +5,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -15,6 +16,8 @@
 #include <new>
 #include <optional>
 #include <ranges>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -27,6 +30,9 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <unistd.h>
 #include <ylt/util/tl/expected.hpp>
 
@@ -1012,6 +1018,100 @@ TEST_F(BucketRecoveryOwnershipTest, EvictionAndRemovalLeaveNestedFilesIntact) {
         BucketStorageBackend child(child_config, bucket_config);
         ASSERT_TRUE(child.Init());
         ExpectValue(child, "foreign", value);
+    }
+}
+
+TEST_F(StorageBackendTest, BucketNotificationPendingBlocksEviction) {
+    for (auto policy :
+         {BucketEvictionPolicy::FIFO, BucketEvictionPolicy::LRU}) {
+        FileStorageConfig config;
+        config.storage_filepath = data_path;
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 3;
+        bucket_config.bucket_size_limit = 64 * 1024;
+        bucket_config.max_total_size = 48 * 1024;
+        bucket_config.eviction_policy = policy;
+        BucketStorageBackend backend(config, bucket_config);
+        ASSERT_TRUE(backend.Init());
+
+        std::string pending_value(32 * 1024, 'P');
+        std::string small_value(8 * 1024, 'S');
+        auto batch = [](const std::string& key, std::string& value) {
+            return std::unordered_map<std::string, std::vector<Slice>>{
+                {key, {{value.data(), value.size()}}}};
+        };
+        auto result = backend.BatchOffload(
+            batch("pending", pending_value), [&](const auto&, auto&) {
+                // Fix the interleaving inside the unlocked notification
+                // window; no sleeps or extra worker threads are needed.
+                auto blocked = backend.BatchOffload(
+                    batch("blocked", pending_value), nullptr);
+                EXPECT_FALSE(blocked);
+                EXPECT_TRUE(
+                    backend.BatchOffload(batch("ready", small_value), nullptr));
+
+                // Reading is allowed before the ACK and makes the LRU
+                // timestamp stale while the pending index entry is skipped.
+                std::string loaded(pending_value.size(), '\0');
+                std::unordered_map<std::string, Slice> reads{
+                    {"pending", {loaded.data(), loaded.size()}}};
+                EXPECT_TRUE(backend.BatchLoad(reads));
+                EXPECT_EQ(loaded, pending_value);
+
+                EXPECT_TRUE(
+                    backend.BatchOffload(batch("next", small_value), nullptr));
+                auto pending = backend.IsExist("pending");
+                auto ready = backend.IsExist("ready");
+                EXPECT_TRUE(pending && *pending);
+                EXPECT_TRUE(ready && !*ready);
+                return ErrorCode::OK;
+            });
+        ASSERT_TRUE(result);
+
+        // After the ACK, both retained entries must remain reachable by the
+        // eviction indexes, including the previously skipped pending entry.
+        std::string final_value(40 * 1024, 'F');
+        ASSERT_TRUE(backend.BatchOffload(batch("final", final_value), nullptr));
+        auto pending = backend.IsExist("pending");
+        auto next = backend.IsExist("next");
+        auto final = backend.IsExist("final");
+        EXPECT_TRUE(pending && !*pending);
+        EXPECT_TRUE(next && !*next);
+        EXPECT_TRUE(final && *final);
+        backend.RemoveAll();
+    }
+}
+
+TEST_F(StorageBackendTest, BucketNotificationFailureRollsBack) {
+    for (auto policy :
+         {BucketEvictionPolicy::FIFO, BucketEvictionPolicy::LRU}) {
+        for (int failure : {0, 1, 2}) {
+            FileStorageConfig config;
+            config.storage_filepath = data_path;
+            BucketBackendConfig bucket_config;
+            bucket_config.max_total_size = 48 * 1024;
+            bucket_config.eviction_policy = policy;
+            BucketStorageBackend backend(config, bucket_config);
+            ASSERT_TRUE(backend.Init());
+            std::string value(32 * 1024, 'P');
+            std::unordered_map<std::string, std::vector<Slice>> batch{
+                {"failed", {{value.data(), value.size()}}}};
+            auto result = backend.BatchOffload(
+                batch, [failure](const auto&, auto&) -> ErrorCode {
+                    if (failure == 1) {
+                        throw std::runtime_error("notification failed");
+                    }
+                    if (failure == 2) throw ErrorCode::INTERNAL_ERROR;
+                    return ErrorCode::INTERNAL_ERROR;
+                });
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
+            auto exists = backend.IsExist("failed");
+            EXPECT_TRUE(exists && !*exists);
+            EXPECT_EQ(CountDataFiles(data_path), 0);
+            EXPECT_TRUE(backend.BatchOffload(batch, nullptr));
+            backend.RemoveAll();
+        }
     }
 }
 
@@ -2460,6 +2560,257 @@ TEST_F(StorageBackendTest, BucketStorageBackend_PartialFlushRespectsLimits) {
     }
 }
 
+// With a key order (FileStorage passes the delivery order), consecutive keys
+// share a bucket. Order entries that are not objects, and repeated entries,
+// are ignored; objects the order does not list follow it.
+TEST_F(StorageBackendTest, BucketStorageBackend_OrderedPackingFollowsKeyOrder) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 4;
+    bucket_config.bucket_size_limit = 1024 * 1024;
+    bucket_config.flush_partial_buckets = true;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    // Request order req7, req2, req9, ... is neither name nor hash order.
+    std::unordered_map<std::string, int64_t> objects;
+    std::vector<std::string> order;
+    for (int i = 0; i < 12; ++i) {
+        order.push_back("req" + std::to_string((i * 7 + 7) % 12));
+        objects.emplace(order.back(), 1000);
+    }
+    std::vector<std::string> key_order = order;
+    key_order.insert(key_order.begin() + 5, "not_an_object");
+    key_order.push_back(order[0]);
+    objects.emplace("unlisted", 1000);
+
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    ASSERT_TRUE(backend.AllocateOffloadingBuckets(objects, buckets, &deferred,
+                                                  &key_order));
+    EXPECT_TRUE(deferred.empty());
+    ASSERT_EQ(buckets.size(), 4u);
+    for (size_t b = 0; b < 3; ++b) {
+        EXPECT_EQ(buckets[b],
+                  std::vector<std::string>(order.begin() + 4 * b,
+                                           order.begin() + 4 * (b + 1)))
+            << "bucket " << b;
+    }
+    EXPECT_EQ(buckets[3], std::vector<std::string>{"unlisted"});
+}
+
+// The tail of one call is deferred and opens the next call's first bucket,
+// ahead of that call's keys, which keep their order.
+TEST_F(StorageBackendTest,
+       BucketStorageBackend_OrderedPackingCarriesTailAcrossCalls) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 4;
+    bucket_config.bucket_size_limit = 1024 * 1024;
+    ASSERT_FALSE(bucket_config.flush_partial_buckets);
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    auto key = [](int i) { return "req" + std::to_string((i * 5) % 16); };
+    auto allocate = [&](int begin, int end,
+                        std::vector<std::vector<std::string>>& buckets,
+                        std::vector<std::string>& deferred) {
+        std::unordered_map<std::string, int64_t> objects;
+        std::vector<std::string> order;
+        for (int i = begin; i < end; ++i) {
+            objects.emplace(key(i), 1000);
+            order.push_back(key(i));
+        }
+        return backend.AllocateOffloadingBuckets(objects, buckets, &deferred,
+                                                 &order);
+    };
+
+    // First heartbeat: one full bucket, a deferred tail of two.
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    ASSERT_TRUE(allocate(0, 6, buckets, deferred));
+    ASSERT_EQ(buckets.size(), 1u);
+    EXPECT_EQ(buckets[0],
+              (std::vector<std::string>{key(0), key(1), key(2), key(3)}));
+    EXPECT_EQ(std::set<std::string>(deferred.begin(), deferred.end()),
+              (std::set<std::string>{key(4), key(5)}));
+    EXPECT_EQ(backend.UngroupedOffloadingObjectsSize(), 2u);
+
+    // Second heartbeat: the tail and the first two new keys share a bucket.
+    buckets.clear();
+    deferred.clear();
+    ASSERT_TRUE(allocate(6, 14, buckets, deferred));
+    ASSERT_EQ(buckets.size(), 2u);
+    ASSERT_EQ(buckets[0].size(), 4u);
+    EXPECT_EQ(std::set<std::string>(buckets[0].begin(), buckets[0].begin() + 2),
+              (std::set<std::string>{key(4), key(5)}));
+    EXPECT_EQ(
+        std::vector<std::string>(buckets[0].begin() + 2, buckets[0].end()),
+        (std::vector<std::string>{key(6), key(7)}));
+    EXPECT_EQ(buckets[1],
+              (std::vector<std::string>{key(8), key(9), key(10), key(11)}));
+    EXPECT_EQ(std::set<std::string>(deferred.begin(), deferred.end()),
+              (std::set<std::string>{key(12), key(13)}));
+    EXPECT_EQ(backend.UngroupedOffloadingObjectsSize(), 2u);
+}
+
+// A bucket closes when the next key in the order does not fit by size, or
+// once it is exactly full; that key opens the next bucket. An object over
+// bucket_size_limit is skipped without breaking the order.
+TEST_F(StorageBackendTest, BucketStorageBackend_OrderedPackingTruncatesBySize) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 8;
+    bucket_config.bucket_size_limit = 1000;
+    bucket_config.flush_partial_buckets = true;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    const std::vector<std::pair<std::string, int64_t>> queued{
+        {"q7", 400}, {"q2", 400}, {"q9", 300}, {"q0", 2000},
+        {"q5", 700}, {"q1", 200}, {"q8", 100},
+    };
+    std::unordered_map<std::string, int64_t> objects;
+    std::vector<std::string> order;
+    for (const auto& [key, size] : queued) {
+        objects.emplace(key, size);
+        order.push_back(key);
+    }
+
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    ASSERT_TRUE(
+        backend.AllocateOffloadingBuckets(objects, buckets, &deferred, &order));
+    EXPECT_EQ(buckets, (std::vector<std::vector<std::string>>{
+                           {"q7", "q2"}, {"q9", "q5"}, {"q1", "q8"}}));
+    EXPECT_TRUE(deferred.empty());
+}
+
+// Keys already persisted on this backend are skipped; the others keep their
+// order and fill the buckets.
+TEST_F(StorageBackendTest,
+       BucketStorageBackend_OrderedPackingSkipsPersistedKeys) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 3;
+    bucket_config.bucket_size_limit = 1024 * 1024;
+    bucket_config.flush_partial_buckets = true;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    const std::string value(64, 'p');
+    std::unordered_map<std::string, std::vector<Slice>> persisted;
+    for (const char* key : {"p1", "p2"}) {
+        persisted.emplace(
+            key, std::vector<Slice>{
+                     Slice{const_cast<char*>(value.data()), value.size()}});
+    }
+    ASSERT_TRUE(backend.BatchOffload(
+        persisted,
+        [](const std::vector<std::string>&,
+           std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; }));
+    ASSERT_TRUE(backend.IsExist("p1").value_or(false));
+    ASSERT_TRUE(backend.IsExist("p2").value_or(false));
+
+    const std::vector<std::string> order{"n5", "p1", "n3", "n0",
+                                         "p2", "n4", "n1"};
+    std::unordered_map<std::string, int64_t> objects;
+    for (const auto& key : order) objects.emplace(key, 64);
+
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    ASSERT_TRUE(
+        backend.AllocateOffloadingBuckets(objects, buckets, &deferred, &order));
+    EXPECT_EQ(buckets, (std::vector<std::vector<std::string>>{
+                           {"n5", "n3", "n0"}, {"n4", "n1"}}));
+    EXPECT_TRUE(deferred.empty());
+}
+
+// A carried key that the next heartbeat delivers again (re-put while
+// deferred): FileStorage drops its pooled copy and passes it with the new
+// keys, but not the other carried keys. The carried keys open the first
+// bucket and the re-delivered key takes its new place in the order.
+TEST_F(StorageBackendTest,
+       BucketStorageBackend_OrderedPackingRedrainedCarriedKey) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 4;
+    bucket_config.bucket_size_limit = 1024 * 1024;
+    ASSERT_FALSE(bucket_config.flush_partial_buckets);
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    auto key = [](int i) { return "req" + std::to_string((i * 7) % 16); };
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    {
+        std::unordered_map<std::string, int64_t> objects;
+        std::vector<std::string> order;
+        for (int i = 0; i < 6; ++i) {
+            objects.emplace(key(i), 1000);
+            order.push_back(key(i));
+        }
+        ASSERT_TRUE(backend.AllocateOffloadingBuckets(objects, buckets,
+                                                      &deferred, &order));
+    }
+    ASSERT_EQ(buckets.size(), 1u);
+    ASSERT_EQ(std::set<std::string>(deferred.begin(), deferred.end()),
+              (std::set<std::string>{key(4), key(5)}));
+
+    // Next heartbeat: key(5) comes again, between key(6) and key(7).
+    ASSERT_TRUE(backend.RemoveUngroupedOffloadingObject(key(5)));
+    const std::vector<std::string> order{key(6), key(5),  key(7), key(8),
+                                         key(9), key(10), key(11)};
+    std::unordered_map<std::string, int64_t> objects{{key(4), 1000}};
+    for (const auto& k : order) objects.emplace(k, 1000);
+    buckets.clear();
+    deferred.clear();
+    ASSERT_TRUE(
+        backend.AllocateOffloadingBuckets(objects, buckets, &deferred, &order));
+    EXPECT_EQ(buckets, (std::vector<std::vector<std::string>>{
+                           {key(4), key(6), key(5), key(7)},
+                           {key(8), key(9), key(10), key(11)}}));
+    EXPECT_TRUE(deferred.empty());
+    EXPECT_EQ(backend.UngroupedOffloadingObjectsSize(), 0u);
+}
+
+// Without a key order, the buckets are consecutive runs of the map's
+// iteration order, as before.
+TEST_F(StorageBackendTest,
+       BucketStorageBackend_UnorderedPackingKeepsHashOrder) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 4;
+    bucket_config.bucket_size_limit = 1024 * 1024;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    std::unordered_map<std::string, int64_t> objects;
+    for (int i = 0; i < 14; ++i) objects.emplace("req" + std::to_string(i), 1);
+    std::vector<std::string> iteration_order;
+    for (const auto& [key, _] : objects) iteration_order.push_back(key);
+
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    ASSERT_TRUE(backend.AllocateOffloadingBuckets(objects, buckets, &deferred));
+    ASSERT_EQ(buckets.size(), 3u);
+    for (size_t b = 0; b < 3; ++b) {
+        EXPECT_EQ(buckets[b], std::vector<std::string>(
+                                  iteration_order.begin() + 4 * b,
+                                  iteration_order.begin() + 4 * (b + 1)))
+            << "bucket " << b;
+    }
+    EXPECT_EQ(std::set<std::string>(deferred.begin(), deferred.end()),
+              std::set<std::string>(iteration_order.begin() + 12,
+                                    iteration_order.end()));
+}
+
 TEST_F(StorageBackendTest, BucketStorageBackend_DuplicateKeyIdempotentSkip) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
@@ -2736,6 +3087,330 @@ TEST_F(StorageBackendTest, BucketEvictionDoesNotReportSkippedDuplicateKeys) {
     auto existB = storage_backend.IsExist(keyB);
     ASSERT_TRUE(existB.has_value());
     EXPECT_FALSE(existB.value());
+}
+
+//-----------------------------------------------------------------------------
+
+// ScanMeta is what a store re-registers with the master at startup and after
+// a master restart or failover, and the master then sends readers here for
+// those keys. A key skipped as a duplicate is still listed by the newer bucket
+// it was written into; once its own (older) bucket is evicted, re-reporting it
+// from the newer bucket advertises a key BatchLoad rejects with INVALID_KEY,
+// which fails the reader's whole batch.
+TEST_F(StorageBackendTest, ScanMetaReportsOnlyKeysTheBucketOwns) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 10;
+    bucket_config.bucket_size_limit = 8 * 1024;
+    bucket_config.max_total_size = 30 * 1024;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init());
+    auto complete = [](const std::vector<std::string>&,
+                       std::vector<StorageObjectMetadata>&) {
+        return ErrorCode::OK;
+    };
+
+    // keyA goes to the older bucket. Offloading it again with keyB skips it
+    // as a duplicate, but the newer bucket's key list still carries it.
+    const std::string keyA = "keyA";
+    const std::string keyB = "keyB";
+    std::string valueA(6 * 1024, 'A');
+    std::string valueB(6 * 1024, 'B');
+    std::unordered_map<std::string, std::vector<Slice>> batch1{
+        {keyA, {Slice{valueA.data(), valueA.size()}}}};
+    auto older = storage_backend.BatchOffload(batch1, complete);
+    ASSERT_TRUE(older.has_value());
+    std::unordered_map<std::string, std::vector<Slice>> batch2{
+        {keyA, {Slice{valueA.data(), valueA.size()}}},
+        {keyB, {Slice{valueB.data(), valueB.size()}}}};
+    auto newer = storage_backend.BatchOffload(batch2, complete);
+    ASSERT_TRUE(newer.has_value());
+    ASSERT_NE(older.value(), newer.value());
+
+    // What the store would re-register, as key -> bucket.
+    auto rescan = [&storage_backend] {
+        std::vector<std::pair<std::string, int64_t>> reported;
+        storage_backend.ResetScanIterator();
+        auto result = storage_backend.ScanMeta(
+            [&reported](const std::vector<std::string>& keys,
+                        std::vector<StorageObjectMetadata>& metadatas) {
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    reported.emplace_back(keys[i], metadatas[i].bucket_id);
+                }
+                return ErrorCode::OK;
+            });
+        EXPECT_TRUE(result.has_value());
+        std::sort(reported.begin(), reported.end());
+        return reported;
+    };
+    using Reported = std::vector<std::pair<std::string, int64_t>>;
+    // Each key once, from the bucket that owns it.
+    EXPECT_EQ(rescan(),
+              (Reported{{keyA, older.value()}, {keyB, newer.value()}}));
+
+    // A call always takes its first bucket unless that bucket owns more keys
+    // than the limit: the newer bucket lists two keys but owns one, so a
+    // one-key limit scans it on its own rather than failing.
+    {
+        Reported scanned;
+        int64_t next_bucket = 0;
+        do {
+            std::vector<std::string> keys;
+            std::vector<StorageObjectMetadata> metadatas;
+            std::vector<int64_t> buckets;
+            auto next = storage_backend.BucketScan(next_bucket, keys, metadatas,
+                                                   buckets, /*limit=*/1);
+            if (!next) {
+                ADD_FAILURE() << "BucketScan with limit 1: " << next.error();
+                break;
+            }
+            EXPECT_LE(keys.size(), 1u);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                scanned.emplace_back(keys[i], metadatas[i].bucket_id);
+            }
+            next_bucket = next.value();
+        } while (next_bucket != 0);
+        EXPECT_EQ(scanned,
+                  (Reported{{keyA, older.value()}, {keyB, newer.value()}}));
+    }
+
+    // FIFO eviction takes the older bucket, and with it keyA.
+    std::vector<std::string> evicted;
+    auto evict_result = storage_backend.EvictAboveDiskWatermark(
+        /*high_watermark_ratio=*/0.30, /*low_watermark_ratio=*/0.30,
+        [&evicted](const std::vector<std::string>& keys) {
+            evicted.insert(evicted.end(), keys.begin(), keys.end());
+            return tl::expected<void, ErrorCode>{};
+        });
+    ASSERT_TRUE(evict_result.has_value());
+    ASSERT_EQ(evicted, std::vector<std::string>{keyA});
+    auto existA = storage_backend.IsExist(keyA);
+    ASSERT_TRUE(existA.has_value());
+    ASSERT_FALSE(existA.value());
+
+    auto reported = rescan();
+    EXPECT_EQ(reported, (Reported{{keyB, newer.value()}}))
+        << "keyA is still listed by the newer bucket but is no longer stored";
+
+    // A reader routed here for every reported key gets all of them.
+    std::vector<std::string> buffers(reported.size(),
+                                     std::string(6 * 1024, '\0'));
+    std::unordered_map<std::string, Slice> load;
+    for (size_t i = 0; i < reported.size(); ++i) {
+        load.emplace(reported[i].first,
+                     Slice{buffers[i].data(), buffers[i].size()});
+    }
+    auto load_result = storage_backend.BatchLoad(load);
+    EXPECT_TRUE(load_result.has_value()) << load_result.error();
+}
+
+// After a restart the index is rebuilt from the .meta files, where a key
+// skipped as a duplicate is listed by two buckets. The index maps it to one
+// of them, and the startup scan reports it once, from that bucket.
+TEST_F(StorageBackendTest, ScanMetaAfterRestartReportsEachKeyOnce) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 10;
+    bucket_config.bucket_size_limit = 8 * 1024;
+    auto complete = [](const std::vector<std::string>&,
+                       std::vector<StorageObjectMetadata>&) {
+        return ErrorCode::OK;
+    };
+    const std::string keyA = "keyA";
+    const std::string keyB = "keyB";
+    std::string valueA(6 * 1024, 'A');
+    std::string valueB(6 * 1024, 'B');
+    {
+        BucketStorageBackend storage_backend(config, bucket_config);
+        ASSERT_TRUE(storage_backend.Init());
+        std::unordered_map<std::string, std::vector<Slice>> batch1{
+            {keyA, {Slice{valueA.data(), valueA.size()}}}};
+        ASSERT_TRUE(storage_backend.BatchOffload(batch1, complete));
+        std::unordered_map<std::string, std::vector<Slice>> batch2{
+            {keyA, {Slice{valueA.data(), valueA.size()}}},
+            {keyB, {Slice{valueB.data(), valueB.size()}}}};
+        ASSERT_TRUE(storage_backend.BatchOffload(batch2, complete));
+    }
+
+    // Restart: a new backend on the same directory.
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init());
+    std::vector<std::pair<std::string, int64_t>> reported;
+    auto result = storage_backend.ScanMeta(
+        [&reported](const std::vector<std::string>& keys,
+                    std::vector<StorageObjectMetadata>& metadatas) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+                reported.emplace_back(keys[i], metadatas[i].bucket_id);
+            }
+            return ErrorCode::OK;
+        });
+    ASSERT_TRUE(result.has_value());
+    std::sort(reported.begin(), reported.end());
+    ASSERT_EQ(reported.size(), 2u) << "each key must be reported exactly once";
+    EXPECT_EQ(reported[0].first, keyA);
+    EXPECT_EQ(reported[1].first, keyB);
+
+    // Each key is reported from the bucket its index entry points at, and a
+    // reader routed here for both gets their values.
+    std::unordered_map<std::string, StorageObjectMetadata> indexed;
+    ASSERT_TRUE(storage_backend.BatchQuery({keyA, keyB}, indexed));
+    EXPECT_EQ(reported[0].second, indexed.at(keyA).bucket_id);
+    EXPECT_EQ(reported[1].second, indexed.at(keyB).bucket_id);
+    std::string loadedA(valueA.size(), '\0');
+    std::string loadedB(valueB.size(), '\0');
+    std::unordered_map<std::string, Slice> load{
+        {keyA, Slice{loadedA.data(), loadedA.size()}},
+        {keyB, Slice{loadedB.data(), loadedB.size()}}};
+    auto load_result = storage_backend.BatchLoad(load);
+    ASSERT_TRUE(load_result.has_value()) << load_result.error();
+    EXPECT_EQ(loadedA, valueA);
+    EXPECT_EQ(loadedB, valueB);
+}
+
+// After a restart a key listed by two buckets is indexed at the newer one, so
+// an older bucket whose keys were all offloaded again owns none of them. One
+// BucketScan call must not walk (and pin) every such bucket: its limit bounds
+// the keys the visited buckets list, not only the keys they report.
+TEST_F(StorageBackendTest, BucketScanLimitCountsKeysVisitedBucketsList) {
+    constexpr int64_t kLimit = 4;
+    constexpr int kOlder = 6;
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.scanmeta_iterator_keys_limit = kLimit;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 10;
+    bucket_config.bucket_size_limit = 64 * 1024;
+    auto complete = [](const std::vector<std::string>&,
+                       std::vector<StorageObjectMetadata>&) {
+        return ErrorCode::OK;
+    };
+    auto dup_key = [](int i) { return "dup_" + std::to_string(i); };
+    auto own_key = [](int i) { return "own_" + std::to_string(i); };
+    std::string value(1024, 'v');
+
+    // older[i] lists dup_<2i> and dup_<2i+1>. newer[i] lists both again,
+    // skipped as duplicates, and its own key own_<i>.
+    std::vector<int64_t> older;
+    std::vector<int64_t> newer;
+    {
+        BucketStorageBackend storage_backend(config, bucket_config);
+        ASSERT_TRUE(storage_backend.Init());
+        auto offload = [&](const std::vector<std::string>& keys) {
+            std::unordered_map<std::string, std::vector<Slice>> batch;
+            for (const auto& key : keys) {
+                batch.emplace(
+                    key, std::vector<Slice>{Slice{value.data(), value.size()}});
+            }
+            auto result = storage_backend.BatchOffload(batch, complete);
+            EXPECT_TRUE(result.has_value());
+            return result.value_or(0);
+        };
+        for (int i = 0; i < kOlder; ++i) {
+            older.push_back(offload({dup_key(2 * i), dup_key(2 * i + 1)}));
+        }
+        for (int i = 0; i < kOlder; ++i) {
+            newer.push_back(
+                offload({dup_key(2 * i), dup_key(2 * i + 1), own_key(i)}));
+        }
+    }
+
+    // Restart: every dup_ key is now indexed at the newer bucket listing it,
+    // so none of the older buckets owns a key.
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init());
+    using Reported = std::vector<std::pair<std::string, int64_t>>;
+    Reported expected;
+    for (int i = 0; i < kOlder; ++i) {
+        expected.emplace_back(dup_key(2 * i), newer.at(i));
+        expected.emplace_back(dup_key(2 * i + 1), newer.at(i));
+        expected.emplace_back(own_key(i), newer.at(i));
+    }
+    std::sort(expected.begin(), expected.end());
+    {
+        std::vector<std::string> keys;
+        for (const auto& entry : expected) keys.push_back(entry.first);
+        std::unordered_map<std::string, StorageObjectMetadata> indexed;
+        ASSERT_TRUE(storage_backend.BatchQuery(keys, indexed));
+        for (const auto& [key, bucket_id] : expected) {
+            ASSERT_EQ(indexed.at(key).bucket_id, bucket_id) << key;
+        }
+    }
+
+    // The first call visits older[0] and older[1] (two listed keys each) and
+    // stops before older[2]. Neither owns a key, so the call returns no key
+    // and pins nothing.
+    {
+        std::vector<std::string> keys;
+        std::vector<StorageObjectMetadata> metadatas;
+        std::vector<int64_t> buckets;
+        std::vector<BucketScanPin> pins;
+        int64_t skipped = 0;
+        auto next = storage_backend.BucketScan(0, keys, metadatas, buckets,
+                                               kLimit, &pins, &skipped);
+        ASSERT_TRUE(next.has_value()) << next.error();
+        EXPECT_EQ(next.value(), older.at(2));
+        EXPECT_TRUE(keys.empty());
+        EXPECT_TRUE(buckets.empty());
+        EXPECT_TRUE(pins.empty());
+        EXPECT_EQ(skipped, 4);
+    }
+
+    // Every call lists at most kLimit keys (returned plus skipped), pins only
+    // the buckets it returns keys from, and the calls together report every
+    // key once, from the bucket that owns it.
+    {
+        Reported scanned;
+        int64_t total_skipped = 0;
+        int64_t next_bucket = 0;
+        int calls = 0;
+        do {
+            ASSERT_LT(++calls, 100) << "BucketScan does not advance";
+            std::vector<std::string> keys;
+            std::vector<StorageObjectMetadata> metadatas;
+            std::vector<int64_t> buckets;
+            std::vector<BucketScanPin> pins;
+            int64_t skipped = 0;
+            auto next = storage_backend.BucketScan(
+                next_bucket, keys, metadatas, buckets, kLimit, &pins, &skipped);
+            ASSERT_TRUE(next.has_value()) << next.error();
+            EXPECT_LE(static_cast<int64_t>(keys.size()) + skipped, kLimit);
+            EXPECT_EQ(pins.size(), buckets.size());
+            for (int64_t bucket_id : buckets) {
+                EXPECT_NE(std::find(newer.begin(), newer.end(), bucket_id),
+                          newer.end())
+                    << "bucket " << bucket_id << " owns no key";
+            }
+            for (size_t i = 0; i < keys.size(); ++i) {
+                scanned.emplace_back(keys[i], metadatas[i].bucket_id);
+            }
+            total_skipped += skipped;
+            next_bucket = next.value();
+        } while (next_bucket != 0);
+        std::sort(scanned.begin(), scanned.end());
+        EXPECT_EQ(scanned, expected);
+        // Both keys of every older bucket; a newer bucket owns all it lists.
+        EXPECT_EQ(total_skipped, 2 * kOlder);
+    }
+
+    // The startup scan, batched by scanmeta_iterator_keys_limit, reports the
+    // same keys, including through batches that carry none.
+    Reported reported;
+    storage_backend.ResetScanIterator();
+    auto result = storage_backend.ScanMeta(
+        [&](const std::vector<std::string>& keys,
+            std::vector<StorageObjectMetadata>& metadatas) {
+            EXPECT_LE(static_cast<int64_t>(keys.size()), kLimit);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                reported.emplace_back(keys[i], metadatas[i].bucket_id);
+            }
+            return ErrorCode::OK;
+        });
+    ASSERT_TRUE(result.has_value()) << result.error();
+    std::sort(reported.begin(), reported.end());
+    EXPECT_EQ(reported, expected);
 }
 
 //-----------------------------------------------------------------------------
@@ -3891,6 +4566,110 @@ TEST_F(StorageBackendTest, BucketWatermarkEvictionUsesHandlerAndKeepsNewest) {
     EXPECT_TRUE(newest_exists.value());
 }
 
+namespace {
+
+// Drives the rescan-vs-eviction race deterministically:
+//  1. write four one-key buckets;
+//  2. copy (and pin) the oldest bucket exactly as ScanMeta does before it
+//     sends NotifyOffloadSuccess;
+//  3. run watermark eviction and assert the pinned bucket is skipped;
+//  4. drop the pin and assert the bucket becomes evictable again.
+void RunPinnedScanEvictionScenario(BucketEvictionPolicy policy,
+                                   const std::string& data_path) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 1;  // one key per bucket
+    bucket_config.bucket_size_limit = 8 * 1024;
+    bucket_config.max_total_size = 40 * 1024;
+    bucket_config.eviction_policy = policy;
+
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init());
+
+    std::vector<std::unique_ptr<char[]>> buffers;
+    std::vector<int64_t> bucket_ids;
+    for (int i = 0; i < 4; ++i) {
+        const std::string key = "pinned_key_" + std::to_string(i);
+        auto buffer = std::make_unique<char[]>(6 * 1024);
+        std::memset(buffer.get(), static_cast<int>('A' + i), 6 * 1024);
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        batch.emplace(key, std::vector<Slice>{Slice{buffer.get(), 6 * 1024}});
+        buffers.push_back(std::move(buffer));
+
+        auto result = storage_backend.BatchOffload(
+            batch,
+            [](const std::vector<std::string>&,
+               std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; });
+        ASSERT_TRUE(result.has_value());
+        bucket_ids.push_back(result.value());
+    }
+
+    // Copy and pin the oldest bucket, as the failover rescan does before the
+    // registration RPC is sent.
+    std::vector<std::string> scan_keys;
+    std::vector<StorageObjectMetadata> scan_metadatas;
+    std::vector<int64_t> scan_buckets;
+    std::vector<BucketScanPin> pins;
+    auto scan_res = storage_backend.BucketScan(0, scan_keys, scan_metadatas,
+                                               scan_buckets, 1, &pins);
+    ASSERT_TRUE(scan_res.has_value());
+    ASSERT_EQ(scan_buckets.size(), 1u);
+    ASSERT_EQ(scan_buckets.at(0), bucket_ids.at(0));
+    ASSERT_EQ(pins.size(), 1u);
+
+    std::vector<std::string> notified;
+    auto evict_res = storage_backend.EvictAboveDiskWatermark(
+        0.50, 0.25, [&](const std::vector<std::string>& keys) {
+            notified.insert(notified.end(), keys.begin(), keys.end());
+            return tl::expected<void, ErrorCode>{};
+        });
+    ASSERT_TRUE(evict_res.has_value());
+    ASSERT_EQ(notified.size(), 3u);
+    EXPECT_EQ(std::find(notified.begin(), notified.end(), "pinned_key_0"),
+              notified.end())
+        << "pinned bucket must not be evicted";
+
+    auto pinned_exists = storage_backend.IsExist("pinned_key_0");
+    ASSERT_TRUE(pinned_exists.has_value());
+    EXPECT_TRUE(pinned_exists.value());
+    for (int i = 1; i < 4; ++i) {
+        auto exists =
+            storage_backend.IsExist("pinned_key_" + std::to_string(i));
+        ASSERT_TRUE(exists.has_value());
+        EXPECT_FALSE(exists.value());
+    }
+
+    // Once the registration batch returns, the pin is dropped and the bucket
+    // is an eviction candidate again.
+    pins.clear();
+    notified.clear();
+    auto evict_res2 = storage_backend.EvictAboveDiskWatermark(
+        0.10, 0.01, [&](const std::vector<std::string>& keys) {
+            notified.insert(notified.end(), keys.begin(), keys.end());
+            return tl::expected<void, ErrorCode>{};
+        });
+    ASSERT_TRUE(evict_res2.has_value());
+    EXPECT_NE(std::find(notified.begin(), notified.end(), "pinned_key_0"),
+              notified.end())
+        << "unpinned bucket must be evictable again";
+
+    auto gone = storage_backend.IsExist("pinned_key_0");
+    ASSERT_TRUE(gone.has_value());
+    EXPECT_FALSE(gone.value());
+}
+
+}  // namespace
+
+TEST_F(StorageBackendTest, BucketWatermarkEvictionSkipsPinnedScanBucketFifo) {
+    RunPinnedScanEvictionScenario(BucketEvictionPolicy::FIFO, data_path);
+}
+
+TEST_F(StorageBackendTest, BucketWatermarkEvictionSkipsPinnedScanBucketLru) {
+    RunPinnedScanEvictionScenario(BucketEvictionPolicy::LRU, data_path);
+}
+
 TEST_F(StorageBackendTest,
        BucketWatermarkEvictionDoesNotOverEvictForSharedDisk) {
     std::error_code ec;
@@ -4358,6 +5137,281 @@ TEST_F(StorageBackendTest,
     oldest_exists = storage_backend.IsExist("rollback_bucket_key_0");
     ASSERT_TRUE(oldest_exists.has_value());
     EXPECT_FALSE(oldest_exists.value());
+}
+
+// A reader the master directed to this store before it answered an eviction
+// must be served. PrepareEviction takes the victims' keys out of the index
+// before the eviction handler tells the master; until the master answers,
+// those keys must still load instead of failing with INVALID_KEY, including
+// keys whose eviction then fails and is rolled back. These tests read from
+// inside the handler, which is where such a reader arrives.
+namespace {
+
+constexpr size_t kEvictReadValueSize = 6 * 1024;
+constexpr std::string_view kEvictReadKeyPrefix = "evict_read_key_";
+
+// Key -> whether loading it returned its value.
+using EvictReads = std::map<std::string, bool>;
+
+std::string EvictReadKey(int i) {
+    return std::string(kEvictReadKeyPrefix) + std::to_string(i);
+}
+
+std::string EvictReadValue(int i) {
+    return std::string(kEvictReadValueSize, static_cast<char>('a' + i));
+}
+
+// Room for three single-key buckets: writing a fourth evicts the oldest.
+BucketBackendConfig EvictReadBucketConfig() {
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 10;
+    bucket_config.bucket_size_limit = 8 * 1024;
+    bucket_config.max_total_size = 20 * 1024;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    return bucket_config;
+}
+
+// Offloads keys `ids` as one bucket.
+tl::expected<int64_t, ErrorCode> OffloadEvictReadKeys(
+    BucketStorageBackend& backend, const std::vector<int>& ids,
+    StorageBackendInterface::EvictionHandler eviction_handler) {
+    std::vector<std::string> values;
+    values.reserve(ids.size());
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+    for (int i : ids) {
+        std::string& value = values.emplace_back(EvictReadValue(i));
+        batch.emplace(EvictReadKey(i),
+                      std::vector<Slice>{Slice{value.data(), value.size()}});
+    }
+    return backend.BatchOffload(
+        batch,
+        [](const std::vector<std::string>&,
+           std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; },
+        std::move(eviction_handler));
+}
+
+tl::expected<int64_t, ErrorCode> OffloadEvictReadKey(
+    BucketStorageBackend& backend, int i,
+    StorageBackendInterface::EvictionHandler eviction_handler) {
+    return OffloadEvictReadKeys(backend, {i}, std::move(eviction_handler));
+}
+
+// BatchLoad of key i: its bytes, or the error.
+tl::expected<std::string, ErrorCode> LoadEvictReadKey(
+    BucketStorageBackend& backend, int i) {
+    std::string buffer(kEvictReadValueSize, '\0');
+    std::unordered_map<std::string, Slice> load;
+    load.emplace(EvictReadKey(i), Slice{buffer.data(), buffer.size()});
+    auto loaded = backend.BatchLoad(load);
+    if (!loaded) return tl::make_unexpected(loaded.error());
+    return buffer;
+}
+
+bool ReadsBack(BucketStorageBackend& backend, int i) {
+    auto loaded = LoadEvictReadKey(backend, i);
+    return loaded.has_value() && loaded.value() == EvictReadValue(i);
+}
+
+// What BatchLoad of key i fails with; OK when it loads.
+ErrorCode LoadError(BucketStorageBackend& backend, int i) {
+    auto loaded = LoadEvictReadKey(backend, i);
+    return loaded.has_value() ? ErrorCode::OK : loaded.error();
+}
+
+// Loads every key it is asked to evict, recording the outcome in `reads`,
+// then answers `answer`.
+StorageBackendInterface::EvictionHandler ReadingEvictionHandler(
+    BucketStorageBackend& backend, EvictReads* reads,
+    ErrorCode answer = ErrorCode::OK) {
+    return [&backend, reads, answer](const std::vector<std::string>& keys)
+               -> tl::expected<void, ErrorCode> {
+        for (const auto& key : keys) {
+            const int i = std::stoi(key.substr(kEvictReadKeyPrefix.size()));
+            (*reads)[key] = ReadsBack(backend, i);
+        }
+        if (answer != ErrorCode::OK) return tl::make_unexpected(answer);
+        return {};
+    };
+}
+
+}  // namespace
+
+TEST_F(StorageBackendTest, BucketEvictionServesReadsUntilMasterAnswers) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value()) << i;
+    }
+
+    EvictReads reads;
+    ASSERT_TRUE(
+        OffloadEvictReadKey(backend, 3, ReadingEvictionHandler(backend, &reads))
+            .has_value());
+    // Served while the master was being told...
+    EXPECT_EQ(reads, (EvictReads{{EvictReadKey(0), true}}));
+    // ...and gone once it answered.
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    EXPECT_FALSE(backend.IsExist(EvictReadKey(0)).value_or(true));
+    for (int i = 1; i < 4; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i)) << i;
+    }
+}
+
+TEST_F(StorageBackendTest, BucketEvictionServesReadsWhenNotificationFails) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    std::vector<int64_t> bucket_ids;
+    for (int i = 0; i < 3; ++i) {
+        auto bucket_id = OffloadEvictReadKey(backend, i, nullptr);
+        ASSERT_TRUE(bucket_id.has_value()) << i;
+        bucket_ids.push_back(bucket_id.value());
+    }
+
+    // The master cannot be told: the write is refused and the eviction rolled
+    // back.
+    EvictReads reads;
+    auto refused = OffloadEvictReadKey(
+        backend, 3,
+        ReadingEvictionHandler(backend, &reads, ErrorCode::RPC_FAIL));
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(reads, (EvictReads{{EvictReadKey(0), true}}));
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i)) << i;
+    }
+    EXPECT_EQ(LoadError(backend, 3), ErrorCode::INVALID_KEY);
+
+    // The rollback left nothing behind on the read path: once key 0 leaves
+    // the index another way, it is not found.
+    ASSERT_TRUE(backend.DeleteBucket(bucket_ids[0]).has_value());
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+}
+
+TEST_F(StorageBackendTest,
+       BucketWatermarkEvictionServesReadsUntilMasterAnswers) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value()) << i;
+    }
+    // Draining from above 50% to 40% of the quota takes the two oldest
+    // buckets.
+    const EvictReads served{{EvictReadKey(0), true}, {EvictReadKey(1), true}};
+
+    // Notification fails: served, then rolled back and still readable.
+    EvictReads reads;
+    auto failed = backend.EvictAboveDiskWatermark(
+        /*high_watermark_ratio=*/0.5, /*low_watermark_ratio=*/0.4,
+        ReadingEvictionHandler(backend, &reads, ErrorCode::RPC_FAIL));
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(reads, served);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i)) << i;
+    }
+
+    // The retry evicts the restored buckets: served, then gone.
+    reads.clear();
+    auto evicted = backend.EvictAboveDiskWatermark(
+        /*high_watermark_ratio=*/0.5, /*low_watermark_ratio=*/0.4,
+        ReadingEvictionHandler(backend, &reads));
+    ASSERT_TRUE(evicted.has_value());
+    EXPECT_EQ(evicted.value(),
+              (std::vector<std::string>{EvictReadKey(0), EvictReadKey(1)}));
+    EXPECT_EQ(reads, served);
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    EXPECT_EQ(LoadError(backend, 1), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 2));
+}
+
+// Two evictions can hold the same key at once. Eviction A takes the key's
+// bucket; an offload that had skipped the key as a duplicate just before then
+// writes it again, into a new bucket, which eviction C takes before A's master
+// has answered. A's answer must leave C's entry for the key: it is served
+// until C's master answers.
+TEST_F(StorageBackendTest,
+       BucketOverlappingEvictionsKeepEachOthersReadableKeys) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config = EvictReadBucketConfig();
+    // B's two-key bucket fits next to two single-key buckets but not three, so
+    // writing it evicts only bucket 0. C's single-key write evicts B's bucket
+    // only because A's buckets still count against the quota until A commits.
+    bucket_config.max_total_size = 28 * 1024;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value()) << i;
+    }
+
+    // Eviction A drains the watermark on its own thread and waits in its
+    // handler until `answer_a` is set. `a_in_window` is declared before
+    // `evict_a`, which waits for A, because A's thread uses it by reference.
+    // `answer_a` is declared after it, so it is destroyed first and a test
+    // that fails before answering A does not hang.
+    std::promise<void> a_in_window;
+    std::future<tl::expected<std::vector<std::string>, ErrorCode>> evict_a;
+    std::promise<void> answer_a;
+    StorageBackendInterface::EvictionHandler hold_a =
+        [&a_in_window, answered = answer_a.get_future().share()](
+            const std::vector<std::string>&) -> tl::expected<void, ErrorCode> {
+        a_in_window.set_value();
+        answered.wait();
+        return {};
+    };
+
+    // Offload B writes keys 1 and 3. Key 1 is still in bucket 1, so B skips
+    // it as a duplicate. B's write evicts bucket 0, and while B tells the
+    // master, A takes buckets 1 and 2. Key 1 has then left the index, so B
+    // writes it after all.
+    auto offload_b = OffloadEvictReadKeys(
+        backend, {1, 3},
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            EXPECT_EQ(keys, std::vector<std::string>{EvictReadKey(0)});
+            auto a_reached_handler = a_in_window.get_future();
+            evict_a = std::async(std::launch::async, [&backend, hold_a] {
+                return backend.EvictAboveDiskWatermark(
+                    /*high_watermark_ratio=*/0.3,
+                    /*low_watermark_ratio=*/0.1, hold_a);
+            });
+            EXPECT_TRUE(a_reached_handler.wait_for(std::chrono::seconds(10)) ==
+                        std::future_status::ready)
+                << "A never reached its handler";
+            return {};
+        });
+    EXPECT_TRUE(offload_b.has_value());
+    ASSERT_TRUE(evict_a.valid()) << "B's eviction handler never ran";
+
+    // Eviction C, for key 4, takes B's bucket. While C tells the master, A's
+    // master answers.
+    EvictReads reads;
+    auto read_c_keys = ReadingEvictionHandler(backend, &reads);
+    auto offload_c = OffloadEvictReadKey(
+        backend, 4,
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            answer_a.set_value();
+            EXPECT_EQ(
+                evict_a.get().value_or(std::vector<std::string>{}),
+                (std::vector<std::string>{EvictReadKey(1), EvictReadKey(2)}));
+            EXPECT_EQ(LoadError(backend, 2), ErrorCode::INVALID_KEY);
+            return read_c_keys(keys);
+        });
+    EXPECT_TRUE(offload_c.has_value());
+    // Key 1 was still served after A's master answered...
+    EXPECT_EQ(reads,
+              (EvictReads{{EvictReadKey(1), true}, {EvictReadKey(3), true}}));
+    // ...and is gone once C's has.
+    EXPECT_EQ(LoadError(backend, 1), ErrorCode::INVALID_KEY);
+    EXPECT_EQ(LoadError(backend, 3), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 4));
 }
 
 TEST_F(StorageBackendTest, BucketWatermarkEvictionNoopsWhenPolicyIsNone) {
@@ -5738,6 +6792,596 @@ TEST_F(StorageBackendTest, BucketBackendReportsUringReadErrno) {
 
 #endif
 
+//-----------------------------------------------------------------------------
+// OffsetAllocatorStorageBackend read path
+//-----------------------------------------------------------------------------
+
+namespace {
+
+using OffsetRecordHeader = OffsetAllocatorStorageBackend::RecordHeader;
+
+// A read buffer with the room FileStorage::AllocateBatch guarantees a backend
+// for an O_DIRECT read and no more: it starts on a 4 KiB boundary and holds
+// the value rounded up to 4 KiB plus one page. A backend may read whole pages
+// into it and move Slice::ptr to where the value starts. The page after it
+// cannot be accessed, so a read that goes past the room fails.
+class OffsetReadBuffer {
+   public:
+    explicit OffsetReadBuffer(size_t size)
+        : size_(size), room_((size + kPage - 1) / kPage * kPage + kPage) {
+        void* mem = mmap(nullptr, room_ + kPage, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) throw std::bad_alloc();
+        data_ = static_cast<char*>(mem);
+        std::memset(data_, 0x5a, room_);
+        if (mprotect(data_ + room_, kPage, PROT_NONE) != 0) {
+            munmap(data_, room_ + kPage);
+            throw std::bad_alloc();
+        }
+    }
+    OffsetReadBuffer(OffsetReadBuffer&& other) noexcept
+        : data_(std::exchange(other.data_, nullptr)),
+          size_(other.size_),
+          room_(other.room_) {}
+    OffsetReadBuffer(const OffsetReadBuffer&) = delete;
+    OffsetReadBuffer& operator=(const OffsetReadBuffer&) = delete;
+    ~OffsetReadBuffer() {
+        if (data_ != nullptr) munmap(data_, room_ + kPage);
+    }
+
+    Slice slice() const { return Slice{data_, size_}; }
+
+   private:
+    static constexpr size_t kPage = 4096;
+    char* data_ = nullptr;
+    size_t size_;
+    size_t room_;
+};
+
+// Value bytes that depend on the key and on the position, including the page
+// the position is in, so bytes of another record, or of the right record
+// read at a shifted position, do not compare equal.
+std::string OffsetReadPathValue(size_t key_index, size_t size) {
+    std::string value(size, '\0');
+    for (size_t i = 0; i < size; ++i) {
+        value[i] =
+            static_cast<char>((i * 31 + (i >> 12) + key_index * 131) & 0xff);
+    }
+    return value;
+}
+
+struct OffsetReadPathRecord {
+    std::string key;
+    std::string value;
+    int64_t offset = -1;  // where the record starts in kv_cache.data
+};
+
+FileStorageConfig MakeOffsetReadPathConfig(const std::string& data_path,
+                                           bool use_uring) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.total_size_limit = 16 * 1024 * 1024;
+    config.total_keys_limit = 1000;
+    config.use_uring = use_uring;
+    return config;
+}
+
+// Offloads the records one batch each, in order, so the file offsets they get
+// do not depend on map iteration order, and notes each offset.
+void OffloadInOrder(OffsetAllocatorStorageBackend& backend,
+                    std::vector<OffsetReadPathRecord>& records) {
+    for (auto& record : records) {
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        batch.emplace(record.key,
+                      std::vector<Slice>{
+                          Slice{record.value.data(), record.value.size()}});
+        auto stored = backend.BatchOffload(
+            batch, [&record](const std::vector<std::string>&,
+                             std::vector<StorageObjectMetadata>& metadatas) {
+                record.offset = metadatas.front().offset;
+                return ErrorCode::OK;
+            });
+        ASSERT_TRUE(stored.has_value()) << stored.error();
+        ASSERT_EQ(stored.value(), 1);
+    }
+}
+
+bool SliceHolds(const Slice& slice, std::string_view expected) {
+    return slice.size == expected.size() &&
+           std::string_view(static_cast<const char*>(slice.ptr), slice.size) ==
+               expected;
+}
+
+// Values of several sizes read back in one batch.
+void OffsetReadPathMixedSizes(const std::string& data_path, bool use_uring) {
+    OffsetAllocatorStorageBackend backend(
+        MakeOffsetReadPathConfig(data_path, use_uring));
+    ASSERT_TRUE(backend.Init());
+
+    // 1000, 1500 and 777 are the value sizes of the persistence tests above,
+    // 56960 is the KV page size reported in issue #5272 and 131072 is the
+    // default of storage_backend_bench.  The small records get extents whose
+    // size is not a multiple of 4 KiB, so the records after them do not
+    // start on a page boundary.
+    constexpr size_t kSizes[] = {1000, 131072, 1500, 56960, 777};
+    constexpr size_t kKeyCount = 40;  // more than one io_uring group of 32
+    std::vector<OffsetReadPathRecord> records(kKeyCount);
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        records[i].key = "read_path_key_" + std::to_string(i);
+        records[i].value =
+            OffsetReadPathValue(i, kSizes[i % std::size(kSizes)]);
+    }
+    ASSERT_NO_FATAL_FAILURE(OffloadInOrder(backend, records));
+    ASSERT_TRUE(std::ranges::any_of(records, [](const auto& record) {
+        return record.offset % 4096 != 0;
+    })) << "no record starts off the page grid";
+
+    std::vector<OffsetReadBuffer> buffers;
+    buffers.reserve(kKeyCount);
+    std::unordered_map<std::string, Slice> load;
+    for (const auto& record : records) {
+        buffers.emplace_back(record.value.size());
+        load.emplace(record.key, buffers.back().slice());
+    }
+    auto loaded = backend.BatchLoad(load);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    for (const auto& record : records) {
+        EXPECT_TRUE(SliceHolds(load.at(record.key), record.value))
+            << "key=" << record.key << " offset=" << record.offset
+            << " size=" << record.value.size();
+    }
+}
+
+// Keys long enough that the header and key do not fit in the page the
+// record starts in.
+void OffsetReadPathLongKeys(const std::string& data_path, bool use_uring) {
+    OffsetAllocatorStorageBackend backend(
+        MakeOffsetReadPathConfig(data_path, use_uring));
+    ASSERT_TRUE(backend.Init());
+
+    std::vector<OffsetReadPathRecord> records(4);
+    // Moves the records after it off the page grid.
+    records[0].key = "short_key";
+    records[0].value = OffsetReadPathValue(0, 1500);
+    // Header and key take 3024 bytes, less than a page, but the record does
+    // not start on a page boundary: the key ends in the page the value
+    // starts in.
+    records[1].key = std::string(3000, 'k');
+    records[1].value = OffsetReadPathValue(1, 56960);
+    // Header and key take more than a page, so the value starts 8 KiB into
+    // the record.
+    records[2].key = std::string(5000, 'm');
+    records[2].value = OffsetReadPathValue(2, 1000);
+    // Header and key fill a page exactly: no padding before the value.
+    records[3].key = std::string(
+        OffsetRecordHeader::kValueAlignment - OffsetRecordHeader::SIZE, 'n');
+    records[3].value = OffsetReadPathValue(3, 131072);
+    ASSERT_NO_FATAL_FAILURE(OffloadInOrder(backend, records));
+
+    const auto& crossing = records[1];
+    ASSERT_GT(
+        crossing.offset % 4096 + OffsetRecordHeader::SIZE + crossing.key.size(),
+        OffsetRecordHeader::ValueOffsetInRecord(crossing.key.size()))
+        << "the key does not cross into the page of the value, offset="
+        << crossing.offset;
+
+    std::vector<OffsetReadBuffer> buffers;
+    buffers.reserve(records.size());
+    std::unordered_map<std::string, Slice> load;
+    for (const auto& record : records) {
+        buffers.emplace_back(record.value.size());
+        load.emplace(record.key, buffers.back().slice());
+    }
+    auto loaded = backend.BatchLoad(load);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    for (const auto& record : records) {
+        EXPECT_TRUE(SliceHolds(load.at(record.key), record.value))
+            << "key size=" << record.key.size() << " offset=" << record.offset;
+    }
+
+    // A window that starts past the page the key ends in.
+    constexpr uint64_t kOffset = 8000;
+    constexpr size_t kLength = 100;
+    OffsetReadBuffer window(kLength);
+    std::unordered_map<std::string, StorageValueSpan> spans;
+    spans.emplace(crossing.key, StorageValueSpan{kOffset, crossing.value.size(),
+                                                 window.slice()});
+    auto span_loaded = backend.BatchLoadSpans(spans);
+    ASSERT_TRUE(span_loaded.has_value()) << span_loaded.error();
+    EXPECT_TRUE(
+        SliceHolds(spans.at(crossing.key).slice,
+                   std::string_view(crossing.value).substr(kOffset, kLength)));
+}
+
+// Windows of a value, several keys in one batch.
+void OffsetReadPathSpans(const std::string& data_path, bool use_uring) {
+    OffsetAllocatorStorageBackend backend(
+        MakeOffsetReadPathConfig(data_path, use_uring));
+    ASSERT_TRUE(backend.Init());
+
+    struct Window {
+        uint64_t offset;
+        size_t length;
+    };
+    constexpr size_t kValueSize = 131072;
+    // {1000, 144} is the window of the bucket span test above.  The others
+    // start at the value's first byte, on a page boundary inside it, and
+    // run to its last byte; the last one is empty.
+    constexpr Window kWindows[] = {{0, 100},
+                                   {1000, 144},
+                                   {4096, 8192},
+                                   {70000, kValueSize - 70000},
+                                   {kValueSize, 0}};
+
+    std::vector<OffsetReadPathRecord> records(1 + std::size(kWindows));
+    // Moves the records after it off the page grid.
+    records[0].key = "short_key";
+    records[0].value = OffsetReadPathValue(0, 1500);
+    for (size_t i = 1; i < records.size(); ++i) {
+        records[i].key = "span_key_" + std::to_string(i);
+        records[i].value = OffsetReadPathValue(i, kValueSize);
+    }
+    ASSERT_NO_FATAL_FAILURE(OffloadInOrder(backend, records));
+
+    std::vector<OffsetReadBuffer> buffers;
+    buffers.reserve(std::size(kWindows));
+    std::unordered_map<std::string, StorageValueSpan> spans;
+    for (size_t i = 0; i < std::size(kWindows); ++i) {
+        buffers.emplace_back(kWindows[i].length);
+        spans.emplace(records[i + 1].key,
+                      StorageValueSpan{kWindows[i].offset, kValueSize,
+                                       buffers.back().slice()});
+    }
+    auto loaded = backend.BatchLoadSpans(spans);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    for (size_t i = 0; i < std::size(kWindows); ++i) {
+        const auto& record = records[i + 1];
+        EXPECT_TRUE(
+            SliceHolds(spans.at(record.key).slice,
+                       std::string_view(record.value)
+                           .substr(kWindows[i].offset, kWindows[i].length)))
+            << "window offset=" << kWindows[i].offset
+            << " length=" << kWindows[i].length;
+    }
+
+    OffsetReadBuffer past_end(8);
+    std::unordered_map<std::string, StorageValueSpan> overflow;
+    overflow.emplace(
+        records[1].key,
+        StorageValueSpan{kValueSize - 4, kValueSize, past_end.slice()});
+    auto rejected = backend.BatchLoadSpans(overflow);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
+}
+
+// A record whose key on disk is not the key the index has for it is not
+// returned.
+void OffsetReadPathRejectsOtherKey(const std::string& data_path,
+                                   bool use_uring) {
+    OffsetAllocatorStorageBackend backend(
+        MakeOffsetReadPathConfig(data_path, use_uring));
+    ASSERT_TRUE(backend.Init());
+
+    std::vector<OffsetReadPathRecord> records(1);
+    records[0].key = "expected_key";
+    records[0].value = OffsetReadPathValue(0, 56960);
+    ASSERT_NO_FATAL_FAILURE(OffloadInOrder(backend, records));
+
+    {
+        const std::string data_file =
+            (fs::path(data_path) / "kv_cache.data").string();
+        int fd = open(data_file.c_str(), O_WRONLY);
+        ASSERT_GE(fd, 0);
+        const char other = 'E';  // the key on disk becomes "Expected_key"
+        const ssize_t written =
+            pwrite(fd, &other, 1, records[0].offset + OffsetRecordHeader::SIZE);
+        const int synced = fsync(fd);
+        close(fd);
+        ASSERT_EQ(written, 1);
+        ASSERT_EQ(synced, 0);
+    }
+
+    OffsetReadBuffer buffer(records[0].value.size());
+    std::unordered_map<std::string, Slice> load;
+    load.emplace(records[0].key, buffer.slice());
+    auto loaded = backend.BatchLoad(load);
+    ASSERT_FALSE(loaded.has_value());
+    EXPECT_EQ(loaded.error(), ErrorCode::FILE_READ_FAIL);
+}
+
+// The windows of a value of `size` bytes that start at its first byte, next
+// to it, on either side of the first page boundary inside it and at its
+// last byte, each one byte long, one page long and running to the end.
+std::vector<std::pair<uint64_t, size_t>> OffsetReadPathWindows(size_t size) {
+    constexpr size_t kPage = OffsetRecordHeader::kValueAlignment;
+    std::vector<std::pair<uint64_t, size_t>> windows;
+    for (const uint64_t start : {uint64_t{0}, uint64_t{1}, uint64_t{kPage - 1},
+                                 uint64_t{kPage}, uint64_t{size - 1}}) {
+        if (start >= size) continue;
+        for (const size_t wanted : {size_t{1}, kPage, size}) {
+            const std::pair<uint64_t, size_t> window{
+                start, std::min<size_t>(wanted, size - start)};
+            if (std::ranges::find(windows, window) == windows.end()) {
+                windows.push_back(window);
+            }
+        }
+    }
+    return windows;
+}
+
+// Every pairing of a key length and a value size around the page boundaries,
+// read whole and through every window of OffsetReadPathWindows.
+void OffsetReadPathBoundaries(const std::string& data_path, bool use_uring) {
+    OffsetAllocatorStorageBackend backend(
+        MakeOffsetReadPathConfig(data_path, use_uring));
+    ASSERT_TRUE(backend.Init());
+
+    constexpr size_t kPage = OffsetRecordHeader::kValueAlignment;
+    // Header and key together end one byte before a page boundary, on it and
+    // one byte past it, for the first and for the second page of a record.
+    constexpr size_t kOnePage = kPage - OffsetRecordHeader::SIZE;
+    constexpr size_t kTwoPages = 2 * kPage - OffsetRecordHeader::SIZE;
+    constexpr size_t kKeyLengths[] = {
+        1, 20, kOnePage - 1, kOnePage, kOnePage + 1, kTwoPages, kTwoPages + 1};
+    constexpr size_t kValueSizes[] = {1,         kPage - 1, kPage,
+                                      kPage + 1, 2 * kPage, 12345};
+    std::vector<OffsetReadPathRecord> records;
+    for (const size_t key_length : kKeyLengths) {
+        for (size_t v = 0; v < std::size(kValueSizes); ++v) {
+            const size_t index = records.size();
+            OffsetReadPathRecord record;
+            if (key_length == 1) {
+                record.key = std::string(1, static_cast<char>('A' + v));
+            } else {
+                record.key = "k" + std::to_string(index) + "_";
+                record.key.resize(key_length,
+                                  static_cast<char>('a' + index % 26));
+            }
+            record.value = OffsetReadPathValue(index, kValueSizes[v]);
+            records.push_back(std::move(record));
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(OffloadInOrder(backend, records));
+
+    // The sizes differ, so the records start at several places in a page.
+    std::map<int64_t, int> page_shifts;
+    for (const auto& record : records) ++page_shifts[record.offset % kPage];
+    ASSERT_GE(page_shifts.size(), 4u);
+    ASSERT_TRUE(page_shifts.contains(0));
+
+    {
+        std::vector<OffsetReadBuffer> buffers;
+        buffers.reserve(records.size());
+        std::unordered_map<std::string, Slice> load;
+        for (const auto& record : records) {
+            buffers.emplace_back(record.value.size());
+            load.emplace(record.key, buffers.back().slice());
+        }
+        auto loaded = backend.BatchLoad(load);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error();
+        for (const auto& record : records) {
+            EXPECT_TRUE(SliceHolds(load.at(record.key), record.value))
+                << "key size=" << record.key.size()
+                << " value size=" << record.value.size()
+                << " offset=" << record.offset;
+        }
+    }
+
+    // One window per record in a call; a record with fewer windows than
+    // the call number repeats one of its own.
+    size_t calls = 0;
+    for (const auto& record : records) {
+        calls =
+            std::max(calls, OffsetReadPathWindows(record.value.size()).size());
+    }
+    for (size_t call = 0; call < calls; ++call) {
+        std::vector<OffsetReadBuffer> buffers;
+        buffers.reserve(records.size());
+        std::vector<std::pair<uint64_t, size_t>> wanted;
+        std::unordered_map<std::string, StorageValueSpan> spans;
+        for (const auto& record : records) {
+            const auto windows = OffsetReadPathWindows(record.value.size());
+            wanted.push_back(windows[call % windows.size()]);
+            buffers.emplace_back(wanted.back().second);
+            spans.emplace(record.key, StorageValueSpan{wanted.back().first,
+                                                       record.value.size(),
+                                                       buffers.back().slice()});
+        }
+        auto loaded = backend.BatchLoadSpans(spans);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error() << " call=" << call;
+        for (size_t i = 0; i < records.size(); ++i) {
+            const auto& record = records[i];
+            EXPECT_TRUE(
+                SliceHolds(spans.at(record.key).slice,
+                           std::string_view(record.value)
+                               .substr(wanted[i].first, wanted[i].second)))
+                << "key size=" << record.key.size()
+                << " value size=" << record.value.size()
+                << " offset=" << record.offset << " window=" << wanted[i].first
+                << "+" << wanted[i].second;
+        }
+    }
+}
+
+}  // namespace
+
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_MixedSizes) {
+    OffsetReadPathMixedSizes(data_path, /*use_uring=*/false);
+}
+
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_LongKeys) {
+    OffsetReadPathLongKeys(data_path, /*use_uring=*/false);
+}
+
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_Spans) {
+    OffsetReadPathSpans(data_path, /*use_uring=*/false);
+}
+
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_RejectsOtherKey) {
+    OffsetReadPathRejectsOtherKey(data_path, /*use_uring=*/false);
+}
+
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_Boundaries) {
+    OffsetReadPathBoundaries(data_path, /*use_uring=*/false);
+}
+
+#ifdef USE_URING
+
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_MixedSizes_Uring) {
+    OffsetReadPathMixedSizes(data_path, /*use_uring=*/true);
+}
+
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_LongKeys_Uring) {
+    OffsetReadPathLongKeys(data_path, /*use_uring=*/true);
+}
+
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_Spans_Uring) {
+    OffsetReadPathSpans(data_path, /*use_uring=*/true);
+}
+
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_RejectsOtherKey_Uring) {
+    OffsetReadPathRejectsOtherKey(data_path, /*use_uring=*/true);
+}
+
+// A buffer that does not start on a page boundary promises no spare room:
+// exactly the value is written to it, and its pointer stays where it was.
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_UnalignedBuffer_Uring) {
+    OffsetAllocatorStorageBackend backend(
+        MakeOffsetReadPathConfig(data_path, /*use_uring=*/true));
+    ASSERT_TRUE(backend.Init());
+
+    constexpr size_t kSizes[] = {1500, 56960, 131072};
+    std::vector<OffsetReadPathRecord> records(std::size(kSizes));
+    for (size_t i = 0; i < records.size(); ++i) {
+        records[i].key = "unaligned_key_" + std::to_string(i);
+        records[i].value = OffsetReadPathValue(i, kSizes[i]);
+    }
+    ASSERT_NO_FATAL_FAILURE(OffloadInOrder(backend, records));
+
+    constexpr char kGuard = 0x5a;
+    std::vector<std::unique_ptr<char[]>> buffers;
+    std::unordered_map<std::string, Slice> load;
+    for (const auto& record : records) {
+        // One byte in front puts the value off the page grid, one byte
+        // behind shows a write past its end.
+        buffers.push_back(std::make_unique<char[]>(record.value.size() + 2));
+        std::memset(buffers.back().get(), kGuard, record.value.size() + 2);
+        load.emplace(record.key,
+                     Slice{buffers.back().get() + 1, record.value.size()});
+    }
+    auto loaded = backend.BatchLoad(load);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    for (size_t i = 0; i < records.size(); ++i) {
+        const Slice& slice = load.at(records[i].key);
+        EXPECT_EQ(slice.ptr, buffers[i].get() + 1);
+        EXPECT_TRUE(SliceHolds(slice, records[i].value))
+            << "size=" << kSizes[i];
+        EXPECT_EQ(buffers[i][0], kGuard);
+        EXPECT_EQ(buffers[i][records[i].value.size() + 1], kGuard);
+    }
+}
+
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_Boundaries_Uring) {
+    OffsetReadPathBoundaries(data_path, /*use_uring=*/true);
+}
+
+// Readers on the O_DIRECT path while the writer evicts keys and hands their
+// extents to new ones: a read returns the bytes of its keys or fails because
+// a key is gone, and never returns the bytes of another record.
+TEST_F(StorageBackendTest, OffsetAllocatorReadPath_ConcurrentEviction_Uring) {
+    auto config = MakeOffsetReadPathConfig(data_path, /*use_uring=*/true);
+    config.total_size_limit = 512 * 1024;  // room for some forty records
+    OffsetAllocatorBackendConfig backend_cfg;
+    backend_cfg.eviction_policy = OffsetEvictionPolicy::FIFO;
+    OffsetAllocatorStorageBackend backend(config, backend_cfg);
+    ASSERT_TRUE(backend.Init());
+
+    // Sizes whose extents are not multiples of 4 KiB, so records start all
+    // over the page and both the one-read and the two-read form are used.
+    constexpr size_t kSizes[] = {1500, 5000, 11000};
+    constexpr size_t kKeys = 2000;
+    constexpr size_t kBatch = 6;
+    const auto key_of = [](size_t i) { return "ckey_" + std::to_string(i); };
+    const auto value_of = [&](size_t i) {
+        return OffsetReadPathValue(i, kSizes[i % std::size(kSizes)]);
+    };
+    const auto write = [&](size_t i) {
+        std::string value = value_of(i);
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        batch.emplace(key_of(i),
+                      std::vector<Slice>{Slice{value.data(), value.size()}});
+        return backend.BatchOffload(batch, NoopCompleteHandler(),
+                                    AcceptAllEvictionHandler());
+    };
+
+    std::atomic<size_t> written{0};
+    for (size_t i = 0; i < 2 * kBatch; ++i) {
+        ASSERT_TRUE(write(i).has_value());
+        written.store(i + 1);
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> hits{0};
+    std::atomic<size_t> gone{0};
+    std::atomic<size_t> wrong_bytes{0};
+    std::atomic<size_t> other_errors{0};
+    const auto reader = [&](size_t lag) {
+        while (!stop.load()) {
+            // `lag` batches behind the newest key: the newest are there,
+            // older ones are being evicted.
+            const size_t newest = written.load();
+            if (newest < (lag + 1) * kBatch) continue;
+            const size_t first = newest - (lag + 1) * kBatch;
+            std::vector<OffsetReadBuffer> buffers;
+            buffers.reserve(kBatch);
+            std::vector<std::string> values;
+            std::unordered_map<std::string, Slice> load;
+            for (size_t i = first; i < first + kBatch; ++i) {
+                values.push_back(value_of(i));
+                buffers.emplace_back(values.back().size());
+                load.emplace(key_of(i), buffers.back().slice());
+            }
+            auto loaded = backend.BatchLoad(load);
+            if (!loaded) {
+                (loaded.error() == ErrorCode::OBJECT_NOT_FOUND ? gone
+                                                               : other_errors)
+                    .fetch_add(1);
+                continue;
+            }
+            hits.fetch_add(1);
+            for (size_t i = 0; i < kBatch; ++i) {
+                if (!SliceHolds(load.at(key_of(first + i)), values[i])) {
+                    wrong_bytes.fetch_add(1);
+                }
+            }
+        }
+    };
+    std::vector<std::thread> readers;
+    for (const size_t lag : {size_t{0}, size_t{0}, size_t{3}, size_t{6}}) {
+        readers.emplace_back(reader, lag);
+    }
+
+    size_t failed_writes = 0;
+    for (size_t i = written.load(); i < kKeys && failed_writes == 0; ++i) {
+        if (!write(i).has_value()) ++failed_writes;
+        written.store(i + 1);
+        // Write a key that is still there again: its old extent is freed
+        // as soon as no reader holds it.
+        if (i % 7 == 0 && !write(i - 1).has_value()) ++failed_writes;
+    }
+    stop.store(true);
+    for (auto& thread : readers) thread.join();
+
+    EXPECT_EQ(failed_writes, 0u);
+    EXPECT_EQ(wrong_bytes.load(), 0u);
+    EXPECT_EQ(other_errors.load(), 0u);
+    EXPECT_GT(hits.load(), 0u);
+    EXPECT_GT(gone.load(), 0u) << "no read met an evicted key";
+}
+
+#endif
+
 TEST_F(StorageBackendTest, DatasyncFailureRemovesOrphanBucketFile) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
@@ -5794,6 +7438,277 @@ TEST_F(StorageBackendTest, DatasyncFailureRemovesOrphanBucketFile) {
     ASSERT_TRUE(exists.has_value());
     EXPECT_FALSE(exists.value());
 }
+
+namespace {
+
+// One bucket of long keys and one-byte values, so that its .meta file is
+// larger than its data file.
+struct SmallValueBatch {
+    std::string value = "v";
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+
+    SmallValueBatch(const std::string& prefix, int count) {
+        for (int i = 0; i < count; ++i) {
+            batch.emplace(prefix + std::string(100, 'k') + std::to_string(i),
+                          std::vector<Slice>{Slice{value.data(), 1}});
+        }
+    }
+};
+
+// Sizes of the bucket data and .meta files in a directory.
+struct BucketFileSizes {
+    int64_t data = 0;
+    int64_t meta = 0;
+};
+
+BucketFileSizes MeasureBucketFiles(const std::string& dir) {
+    BucketFileSizes sizes;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (!entry.is_regular_file()) continue;
+        const auto size = static_cast<int64_t>(entry.file_size());
+        if (entry.path().extension() == ".bucket") sizes.data += size;
+        if (entry.path().extension() == ".meta") sizes.meta += size;
+    }
+    return sizes;
+}
+
+// Caps the size of any file this process writes (RLIMIT_FSIZE), the way a
+// full disk stops a write partway: a write past the cap fails with EFBIG.
+class FileSizeLimitForTest {
+   public:
+    explicit FileSizeLimitForTest(rlim_t limit) {
+        EXPECT_EQ(getrlimit(RLIMIT_FSIZE, &saved_limit_), 0);
+        struct sigaction ignore{};
+        ignore.sa_handler = SIG_IGN;
+        EXPECT_EQ(sigaction(SIGXFSZ, &ignore, &saved_action_), 0);
+        struct rlimit limited = saved_limit_;
+        limited.rlim_cur = limit;
+        EXPECT_EQ(setrlimit(RLIMIT_FSIZE, &limited), 0);
+    }
+    ~FileSizeLimitForTest() {
+        setrlimit(RLIMIT_FSIZE, &saved_limit_);
+        sigaction(SIGXFSZ, &saved_action_, nullptr);
+    }
+
+   private:
+    struct rlimit saved_limit_{};
+    struct sigaction saved_action_{};
+};
+
+ErrorCode AcceptOffload(const std::vector<std::string>&,
+                        std::vector<StorageObjectMetadata>&) {
+    return ErrorCode::OK;
+}
+
+}  // namespace
+
+// The .meta file is part of a bucket's footprint: admission must reserve its
+// encoded size along with the data, against both the logical quota and the
+// physical cap. Reserving the data alone lets every bucket overshoot both caps
+// by the size of its metadata.
+TEST_F(StorageBackendTest, BucketAdmissionReservesMetadataSize) {
+    SmallValueBatch bucket("reserve_", 64);
+    struct Outcome {
+        bool admitted = false;
+        int completions = 0;
+        int64_t total_size = 0;
+        int64_t total_keys = 0;
+        int files = 0;
+    };
+    auto offload = [&](const std::string& name, int64_t max_total_size,
+                       int64_t max_physical_bytes) {
+        FileStorageConfig config;
+        config.storage_filepath = data_path + "/" + name;
+        fs::create_directories(config.storage_filepath);
+        BucketBackendConfig bucket_config;
+        bucket_config.eviction_policy = BucketEvictionPolicy::LRU;
+        bucket_config.max_total_size = max_total_size;
+        bucket_config.max_physical_bytes = max_physical_bytes;
+        BucketStorageBackend backend(config, bucket_config);
+        Outcome outcome;
+        EXPECT_TRUE(backend.Init());
+        outcome.admitted =
+            backend
+                .BatchOffload(bucket.batch,
+                              [&outcome](const std::vector<std::string>&,
+                                         std::vector<StorageObjectMetadata>&) {
+                                  ++outcome.completions;
+                                  return ErrorCode::OK;
+                              })
+                .has_value();
+        auto state = backend.GetStoreMetadata();
+        EXPECT_TRUE(state.has_value());
+        if (state) {
+            outcome.total_size = state->total_size;
+            outcome.total_keys = state->total_keys;
+        }
+        outcome.files = CountDataFiles(config.storage_filepath);
+        return outcome;
+    };
+
+    // With room to spare, the committed size is the bucket's footprint: its
+    // data plus its .meta file.
+    const auto loose = offload("loose", 1LL << 30, 0);
+    ASSERT_TRUE(loose.admitted);
+    const int64_t footprint = loose.total_size;
+    const auto files = MeasureBucketFiles(data_path + "/loose");
+    ASSERT_GT(files.meta, 0);
+    ASSERT_EQ(footprint, files.data + files.meta);
+
+    struct Case {
+        const char* name;
+        int64_t max_total_size;
+        int64_t max_physical_bytes;
+        bool admitted;
+    };
+    for (const auto& c :
+         {Case{"quota_short", footprint - 1, 0, false},
+          Case{"quota_exact", footprint, 0, true},
+          Case{"physical_short", 4 * footprint, footprint - 1, false}}) {
+        SCOPED_TRACE(c.name);
+        const auto outcome =
+            offload(c.name, c.max_total_size, c.max_physical_bytes);
+        if (c.admitted) {
+            ASSERT_TRUE(outcome.admitted);
+            EXPECT_EQ(outcome.completions, 1);
+            EXPECT_EQ(outcome.total_size, footprint);
+        } else {
+            EXPECT_FALSE(outcome.admitted)
+                << "the bucket's metadata does not fit under the cap";
+            EXPECT_EQ(outcome.completions, 0);
+            EXPECT_EQ(outcome.total_size, 0);
+            EXPECT_EQ(outcome.total_keys, 0);
+            EXPECT_EQ(outcome.files, 0);
+        }
+    }
+}
+
+// A bucket write that fails partway must not leave its data or .meta file
+// behind. Nothing indexes such a file, so eviction never reclaims it: it holds
+// disk space and counts against the physical cap until the next restart.
+TEST_F(StorageBackendTest, BucketWriteFailureRemovesPartialFiles) {
+    SmallValueBatch bucket("partial_", 64);
+    BucketFileSizes sizes;
+    {
+        FileStorageConfig config;
+        config.storage_filepath = data_path + "/measure";
+        fs::create_directories(config.storage_filepath);
+        BucketStorageBackend backend(config, BucketBackendConfig{});
+        ASSERT_TRUE(backend.Init());
+        ASSERT_TRUE(backend.BatchOffload(bucket.batch, AcceptOffload));
+        sizes = MeasureBucketFiles(config.storage_filepath);
+    }
+    ASSERT_GT(sizes.meta, sizes.data + 64);
+    struct Case {
+        const char* name;
+        rlim_t file_size_limit;
+    };
+    // Below the data size, the data file is cut short. Between the two sizes,
+    // the data file is complete and the .meta file is cut short.
+    for (const auto& c :
+         {Case{"data_cut_short", static_cast<rlim_t>(sizes.data / 2)},
+          Case{"meta_cut_short",
+               static_cast<rlim_t>((sizes.data + sizes.meta) / 2)}}) {
+        SCOPED_TRACE(c.name);
+        FileStorageConfig config;
+        config.storage_filepath = data_path + "/" + c.name;
+        fs::create_directories(config.storage_filepath);
+        BucketStorageBackend backend(config, BucketBackendConfig{});
+        ASSERT_TRUE(backend.Init());
+
+        tl::expected<int64_t, ErrorCode> result;
+        {
+            FileSizeLimitForTest limit(c.file_size_limit);
+            result = backend.BatchOffload(bucket.batch, AcceptOffload);
+        }
+        EXPECT_FALSE(result.has_value());
+        EXPECT_EQ(CountDataFiles(config.storage_filepath), 0)
+            << "a failed bucket write left a partial file behind";
+        auto state = backend.GetStoreMetadata();
+        ASSERT_TRUE(state.has_value());
+        EXPECT_EQ(state->total_size, 0);
+        EXPECT_EQ(state->total_keys, 0);
+
+        // The reservation was released: the same keys go through on retry.
+        ASSERT_TRUE(backend.BatchOffload(bucket.batch, AcceptOffload));
+        EXPECT_EQ(CountDataFiles(config.storage_filepath), 2);
+    }
+}
+
+#ifdef USE_URING
+// Packed direct writes go through UringFile::write_aligned, which does not
+// remove the data file when the ring reports a write error. BatchOffload must
+// remove it, or the partial file stays on disk with nothing indexing it.
+TEST_F(StorageBackendTest, UringPackedBucketWriteFailureRemovesPartialFile) {
+    {
+        struct io_uring ring;
+        if (io_uring_queue_init(2, &ring, 0) < 0)
+            GTEST_SKIP() << "io_uring is unavailable";
+        io_uring_queue_exit(&ring);
+    }
+    const char* kDirectWrite = "MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE";
+    std::optional<std::string> saved_direct_write;
+    if (const char* value = std::getenv(kDirectWrite)) {
+        saved_direct_write = value;
+    }
+    setenv(kDirectWrite, "packed", 1);
+    struct RestoreEnv {
+        const char* name;
+        const std::optional<std::string>& saved;
+        ~RestoreEnv() {
+            if (saved) {
+                setenv(name, saved->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    } restore_env{kDirectWrite, saved_direct_write};
+
+    // Eight 64 KiB values: a 512 KiB bucket, cut short at 128 KiB.
+    const std::string value(64 * 1024, 'x');
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+    for (int i = 0; i < 8; ++i) {
+        batch.emplace("uring_partial_" + std::to_string(i),
+                      std::vector<Slice>{Slice{const_cast<char*>(value.data()),
+                                               value.size()}});
+    }
+    FileStorageConfig config;
+    config.storage_filepath = data_path + "/target";
+    fs::create_directories(config.storage_filepath);
+    config.use_uring = true;
+    {
+        // The packed path must work here at all for the failure to mean
+        // anything.
+        FileStorageConfig probe_config = config;
+        probe_config.storage_filepath = data_path + "/probe";
+        fs::create_directories(probe_config.storage_filepath);
+        BucketStorageBackend probe(probe_config, BucketBackendConfig{});
+        ASSERT_TRUE(probe.Init());
+        if (!probe.BatchOffload(batch, AcceptOffload)) {
+            GTEST_SKIP() << "packed direct bucket writes are unavailable here";
+        }
+    }
+    BucketStorageBackend backend(config, BucketBackendConfig{});
+    ASSERT_TRUE(backend.Init());
+
+    tl::expected<int64_t, ErrorCode> result;
+    {
+        FileSizeLimitForTest limit(128 * 1024);
+        result = backend.BatchOffload(batch, AcceptOffload);
+    }
+    EXPECT_FALSE(result.has_value());
+    EXPECT_EQ(CountDataFiles(config.storage_filepath), 0)
+        << "a failed io_uring bucket write left a partial file behind";
+    auto state = backend.GetStoreMetadata();
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->total_size, 0);
+    EXPECT_EQ(state->total_keys, 0);
+
+    // The reservation was released: the same keys go through on retry.
+    ASSERT_TRUE(backend.BatchOffload(batch, AcceptOffload));
+    EXPECT_EQ(CountDataFiles(config.storage_filepath), 2);
+}
+#endif
 
 // A failed disk syscall reaches the disk-error observer with its errno and
 // name; a logical failure (no errno) does not.
@@ -6879,5 +8794,447 @@ TEST_F(StorageBackendTest, AlignedDirectBucketBatchLoadWithUring) {
     }
 }
 #endif
+
+TEST_F(StorageBackendTest, BucketIndexGrowthPreservesRollbackAndRecovery) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    std::string value(64, 'v');
+    constexpr int keys_per_bucket = 500;
+    constexpr int bucket_count = 160;
+    auto make_batch = [&](int first) {
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        for (int i = first; i < first + keys_per_bucket; ++i) {
+            batch.emplace("grow" + std::to_string(i),
+                          std::vector<Slice>{{value.data(), value.size()}});
+        }
+        return batch;
+    };
+    {
+        BucketStorageBackend backend(config, bucket_config);
+        ASSERT_TRUE(backend.Init());
+        std::vector<int64_t> buckets;
+        for (int i = 0; i < bucket_count; ++i) {
+            auto result =
+                backend.BatchOffload(make_batch(i * keys_per_bucket), nullptr);
+            ASSERT_TRUE(result.has_value());
+            buckets.push_back(*result);
+        }
+        auto failed = backend.BatchOffload(
+            make_batch(bucket_count * keys_per_bucket),
+            [](const auto&, auto&) { return ErrorCode::INTERNAL_ERROR; });
+        ASSERT_FALSE(failed.has_value());
+        EXPECT_EQ(backend.GetStoreMetadata()->total_keys,
+                  bucket_count * keys_per_bucket);
+        EXPECT_FALSE(*backend.IsExist(
+            "grow" + std::to_string(bucket_count * keys_per_bucket)));
+        ASSERT_TRUE(backend.DeleteBucket(buckets.front()));
+        EXPECT_FALSE(*backend.IsExist("grow0"));
+        // Reoffloading an existing bucket must not add duplicate entries.
+        ASSERT_TRUE(backend.BatchOffload(make_batch(keys_per_bucket), nullptr));
+        EXPECT_EQ(backend.GetStoreMetadata()->total_keys,
+                  (bucket_count - 1) * keys_per_bucket);
+    }
+    BucketStorageBackend recovered(config, bucket_config);
+    ASSERT_TRUE(recovered.Init());
+    ASSERT_EQ(recovered.GetStoreMetadata()->total_keys,
+              (bucket_count - 1) * keys_per_bucket);
+    for (int i = keys_per_bucket; i < bucket_count * keys_per_bucket; ++i) {
+        std::string output(value.size(), '\0');
+        std::unordered_map<std::string, Slice> reads{
+            {"grow" + std::to_string(i), {output.data(), output.size()}}};
+        ASSERT_TRUE(recovered.BatchLoad(reads)) << i;
+        ASSERT_EQ(output, value) << i;
+    }
+    recovered.RemoveAll();
+    EXPECT_EQ(recovered.GetStoreMetadata()->total_keys, 0);
+    ASSERT_TRUE(recovered.BatchOffload(make_batch(0), nullptr));
+    EXPECT_EQ(recovered.GetStoreMetadata()->total_keys, keys_per_bucket);
+}
+
+TEST_F(StorageBackendTest, StreamRollbackKeepsAccountingWhenUnlinkFails) {
+    auto root = fs::path(data_path) / "rollback-permissions";
+    fs::create_directory(root);
+    fs::permissions(root, fs::perms::all);
+    ASSERT_EXIT(
+        ([&] {
+            // Drop root privileges so directory permissions cause real EACCES.
+            if (geteuid() == 0 && seteuid(65534) != 0) _exit(2);
+            for (bool key_limit : {false, true}) {
+                FileStorageConfig config;
+                config.storage_filepath = root.string();
+                config.total_keys_limit = key_limit ? 0 : 100;
+                config.total_size_limit = key_limit ? 1024 * 1024 : 1;
+                FilePerKeyConfig file_config;
+                file_config.fsdir = key_limit ? "key-limit" : "byte-limit";
+                file_config.enable_eviction = false;
+                StorageBackendAdaptor backend(config, file_config);
+                if (!backend.Init() || !backend.ScanMeta(NoopCompleteHandler()))
+                    _exit(3);
+                const std::string key = "rejected-stream";
+                const std::string payload(4096, 'r');
+                auto path = FileUtil::ResolvePathFromKey(
+                    key, config.storage_filepath, file_config.fsdir);
+                auto result = backend.OffloadStream(
+                    key, payload.size(),
+                    [&](int fd, uint64_t offset,
+                        uint64_t) -> tl::expected<void, ErrorCode> {
+                        if (pwrite(fd, payload.data(), payload.size(),
+                                   offset) !=
+                            static_cast<ssize_t>(payload.size()))
+                            return tl::make_unexpected(
+                                ErrorCode::FILE_WRITE_FAIL);
+                        return {};
+                    },
+                    [&](const auto&, auto&) {
+                        fs::permissions(
+                            fs::path(path).parent_path(),
+                            fs::perms::owner_read | fs::perms::owner_exec);
+                        return ErrorCode::INVALID_PARAMS;
+                    });
+                fs::permissions(fs::path(path).parent_path(),
+                                fs::perms::owner_all);
+                if (result || result.error() != ErrorCode::INVALID_PARAMS ||
+                    !backend.IsExist(key).value_or(false) ||
+                    backend.IsEnableOffloading().value_or(true)) {
+                    fprintf(stderr, "rollback lost %s accounting\n",
+                            key_limit ? "object count" : "byte count");
+                    _exit(4);
+                }
+            }
+            _exit(0);
+        }()),
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StorageBackendTest, StreamFailureCheckpointsCommittedEvictions) {
+    auto config = MakeOffsetPersistConfig(data_path, 64 * 1024);
+    OffsetAllocatorBackendConfig backend_config;
+    backend_config.eviction_policy = OffsetEvictionPolicy::FIFO;
+    backend_config.persist_mode = OffsetPersistMode::kStrict;
+    std::vector<std::string> evicted;
+    {
+        OffsetAllocatorStorageBackend backend(config, backend_config);
+        ASSERT_TRUE(backend.Init());
+        std::vector<std::unique_ptr<char[]>> buffers;
+        for (const auto& key : {"victim-a", "victim-b", "victim-c"}) {
+            auto batch =
+                MakeSingleKeyBatch(key, std::string(4096, 'v'), buffers);
+            ASSERT_TRUE(backend.BatchOffload(batch, NoopCompleteHandler(),
+                                             AcceptAllEvictionHandler()));
+        }
+        backend.SetSkipFinalCheckpointForTest();
+        bool published = false;
+        auto result = backend.OffloadStream(
+            "failed-stream", 48 * 1024,
+            [](int, uint64_t, uint64_t) -> tl::expected<void, ErrorCode> {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            },
+            [&](const auto&, auto&) {
+                published = true;
+                return ErrorCode::OK;
+            },
+            [&](const std::vector<std::string>& keys)
+                -> tl::expected<void, ErrorCode> {
+                evicted.insert(evicted.end(), keys.begin(), keys.end());
+                return {};
+            });
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        EXPECT_FALSE(published);
+        ASSERT_EQ(evicted.size(), 3U);
+        for (const auto& key : evicted) EXPECT_FALSE(*backend.IsExist(key));
+    }
+    OffsetAllocatorStorageBackend recovered(config, backend_config);
+    ASSERT_TRUE(recovered.Init());
+    for (const auto& key : evicted)
+        EXPECT_FALSE(*recovered.IsExist(key)) << key;
+    EXPECT_FALSE(*recovered.IsExist("failed-stream"));
+}
+
+TEST_F(StorageBackendTest, StreamRecoveryCleansOrphansWithoutEviction) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    FilePerKeyConfig backend_config;
+    backend_config.fsdir = "stream-recovery";
+    backend_config.enable_eviction = false;
+    const std::string value = "committed-value";
+    {
+        StorageBackendAdaptor backend(config, backend_config);
+        ASSERT_TRUE(backend.Init());
+        ASSERT_TRUE(backend.ScanMeta(NoopCompleteHandler()));
+        ASSERT_TRUE(backend.OffloadStream(
+            "committed", value.size(),
+            [&](int fd, uint64_t offset,
+                uint64_t size) -> tl::expected<void, ErrorCode> {
+                if (pwrite(fd, value.data(), size, offset) !=
+                    static_cast<ssize_t>(size))
+                    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                return {};
+            },
+            NoopCompleteHandler()));
+    }
+    const auto temporary = fs::path(data_path) / backend_config.fsdir /
+                           ".streaming" / "interrupted";
+    fs::create_directories(temporary.parent_path());
+    std::ofstream(temporary) << "partial-payload";
+    StorageBackendAdaptor recovered(config, backend_config);
+    ASSERT_TRUE(recovered.Init());
+    ASSERT_TRUE(recovered.ScanMeta(NoopCompleteHandler()));
+    EXPECT_FALSE(fs::exists(temporary));
+    EXPECT_FALSE(*recovered.IsExist("interrupted"));
+    std::string output(value.size(), '\0');
+    std::unordered_map<std::string, Slice> reads{
+        {"committed", {output.data(), output.size()}}};
+    ASSERT_TRUE(recovered.BatchLoad(reads));
+    EXPECT_EQ(output, value);
+}
+
+TEST_F(StorageBackendTest, StreamReportsWriteErrnoToDiskObserver) {
+    ASSERT_EXIT(
+        ([&] {
+            FileStorageConfig config;
+            config.storage_filepath = data_path;
+            BucketStorageBackend backend(config, BucketBackendConfig{});
+            if (!backend.Init()) _exit(1);
+            std::vector<std::pair<int, std::string>> reported;
+            backend.SetDiskErrorObserver([&](int err, const char* op) {
+                reported.emplace_back(err, op);
+            });
+            struct rlimit limit;
+            if (getrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
+            limit.rlim_cur = 0;
+            signal(SIGXFSZ, SIG_IGN);
+            if (setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(3);
+            bool writer_called = false;
+            auto result = backend.OffloadStream(
+                "write-failure", 4096,
+                [&](int, uint64_t, uint64_t) -> tl::expected<void, ErrorCode> {
+                    writer_called = true;
+                    return {};
+                },
+                NoopCompleteHandler());
+            const bool observed = reported.size() == 1 &&
+                                  reported[0].first == EFBIG &&
+                                  reported[0].second == "pwrite";
+            _exit(!result && !writer_called && observed ? 0 : 4);
+        }()),
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(StorageBackendTest, StreamReportsSyncErrnoButNotWriterCancellation) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, BucketBackendConfig{});
+    ASSERT_TRUE(backend.Init());
+    std::vector<std::pair<int, std::string>> reported;
+    backend.SetDiskErrorObserver(
+        [&](int err, const char* op) { reported.emplace_back(err, op); });
+    auto result = backend.OffloadStream(
+        "sync-failure", 4096,
+        [](int fd, uint64_t, uint64_t) -> tl::expected<void, ErrorCode> {
+            EXPECT_EQ(close(fd), 0);
+            return {};
+        },
+        NoopCompleteHandler());
+    ASSERT_FALSE(result);
+    EXPECT_EQ(reported.size(), 1U);
+    if (reported.size() == 1) {
+        EXPECT_EQ(reported[0], std::make_pair(EBADF, std::string("fdatasync")));
+    }
+    reported.clear();
+    auto cancelled = backend.OffloadStream(
+        "cancelled-stream", 4096,
+        [](int, uint64_t, uint64_t) -> tl::expected<void, ErrorCode> {
+            errno = EIO;
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        },
+        NoopCompleteHandler());
+    ASSERT_FALSE(cancelled);
+    EXPECT_TRUE(reported.empty());
+}
+
+TEST_F(StorageBackendTest, StreamWriteNativeFormatsRecoveryAndCancellation) {
+    constexpr uint64_t size = 5 * 1024 * 1024 + 37;
+    for (int kind = 0; kind != 4; ++kind) {
+        SCOPED_TRACE(kind);
+        FileStorageConfig cfg;
+        cfg.storage_filepath = data_path + "/stream-" + std::to_string(kind);
+        cfg.total_size_limit = 32 * 1024 * 1024;
+        cfg.total_keys_limit = 100;
+        FilePerKeyConfig per_key;
+        per_key.fsdir = "stream";
+        per_key.enable_eviction = true;
+        OffsetAllocatorBackendConfig offset_cfg;
+        offset_cfg.persist_mode = OffsetPersistMode::kStrict;
+        offset_cfg.enable_record_crc = true;
+        auto make = [&]() -> std::unique_ptr<StorageBackendInterface> {
+            if (kind == 0)
+                return std::make_unique<StorageBackendAdaptor>(cfg, per_key);
+            if (kind == 1 || kind == 3) {
+                BucketBackendConfig bucket_cfg;
+                bucket_cfg.aligned_direct_write = kind == 3;
+                return std::make_unique<BucketStorageBackend>(cfg, bucket_cfg);
+            }
+            return std::make_unique<OffsetAllocatorStorageBackend>(cfg,
+                                                                   offset_cfg);
+        };
+        auto complete = [](const auto&, auto&) { return ErrorCode::OK; };
+        auto scan = [&](StorageBackendInterface& backend) {
+            return backend.ScanMeta(complete);
+        };
+        auto backend = make();
+        ASSERT_TRUE(backend->Init());
+        ASSERT_TRUE(scan(*backend));
+        size_t calls = 0;
+        auto writer = [&](int fd, uint64_t offset,
+                          uint64_t count) -> tl::expected<void, ErrorCode> {
+            ++calls;
+            EXPECT_EQ(count, size);
+            std::array<char, 64 * 1024> chunk;
+            chunk.fill('q');
+            for (uint64_t done = 0; done < count;) {
+                size_t n = std::min<uint64_t>(chunk.size(), count - done);
+                if (pwrite(fd, chunk.data(), n, offset + done) !=
+                    static_cast<ssize_t>(n)) {
+                    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                }
+                done += n;
+            }
+            return {};
+        };
+        ASSERT_TRUE(
+            backend->OffloadStream("stream-key", size, writer, complete));
+        ASSERT_EQ(calls, 1);
+        auto check = [&](StorageBackendInterface& b,
+                         const std::string& key = "stream-key") {
+            std::string value(size, '\0');
+            std::unordered_map<std::string, Slice> output{
+                {key, {value.data(), value.size()}}};
+            auto loaded = b.BatchLoad(output);
+            EXPECT_TRUE(loaded);
+            if (loaded) {
+                EXPECT_EQ(value, std::string(size, 'q'));
+            }
+        };
+        check(*backend);
+        auto duplicate =
+            backend->OffloadStream("stream-key", size, writer, complete);
+        EXPECT_FALSE(duplicate);
+        EXPECT_EQ(calls, 1);
+        auto rejected = backend->OffloadStream(
+            "rejected-key", size, writer,
+            [](const auto&, auto&) { return ErrorCode::INVALID_PARAMS; });
+        EXPECT_FALSE(rejected);
+        EXPECT_FALSE(*backend->IsExist("rejected-key"));
+        auto unknown = backend->OffloadStream(
+            "unknown-key", size, writer,
+            [](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+        EXPECT_FALSE(unknown);
+        EXPECT_TRUE(*backend->IsExist("unknown-key"));
+        check(*backend, "unknown-key");
+        bool completed = false;
+        auto cancelled = backend->OffloadStream(
+            "cancelled-key", size,
+            [](int fd, uint64_t offset,
+               uint64_t) -> tl::expected<void, ErrorCode> {
+                char byte = 'x';
+                EXPECT_EQ(pwrite(fd, &byte, 1, offset), 1);
+                return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+            },
+            [&](const auto&, auto&) {
+                completed = true;
+                return ErrorCode::OK;
+            });
+        EXPECT_FALSE(cancelled);
+        EXPECT_FALSE(completed);
+        ASSERT_TRUE(backend->IsExist("cancelled-key"));
+        EXPECT_FALSE(*backend->IsExist("cancelled-key"));
+        backend.reset();
+        backend = make();
+        ASSERT_TRUE(backend->Init());
+        ASSERT_TRUE(scan(*backend));
+        check(*backend);
+        EXPECT_FALSE(*backend->IsExist("cancelled-key"));
+        EXPECT_FALSE(*backend->IsExist("rejected-key"));
+        EXPECT_TRUE(*backend->IsExist("unknown-key"));
+        check(*backend, "unknown-key");
+        backend->RemoveAll();
+        EXPECT_FALSE(*backend->IsExist("stream-key"));
+        backend.reset();
+        backend = make();
+        ASSERT_TRUE(backend->Init());
+        ASSERT_TRUE(scan(*backend));
+        EXPECT_FALSE(*backend->IsExist("stream-key"));
+    }
+}
+
+TEST_F(StorageBackendTest, StreamWriteLargePayloadsAcrossNativeFormats) {
+    const char* size_override = std::getenv("MC_TEST_STREAM_BYTES");
+    const uint64_t size =
+        size_override ? std::stoull(size_override) : 128 * 1024 * 1024;
+    const char* backend_override = std::getenv("MC_TEST_STREAM_BACKEND");
+    ASSERT_GT(size, 0);
+    for (int kind = 0; kind != 3; ++kind) {
+        if (backend_override && kind != std::stoi(backend_override)) continue;
+        SCOPED_TRACE(kind);
+        FileStorageConfig cfg;
+        cfg.storage_filepath = data_path + "/bounded-" + std::to_string(kind);
+        cfg.total_size_limit = 512 * 1024 * 1024;
+        cfg.total_keys_limit = 100;
+        FilePerKeyConfig per_key;
+        per_key.fsdir = "bounded-stream";
+        std::unique_ptr<StorageBackendInterface> backend;
+        if (kind == 0) {
+            backend = std::make_unique<StorageBackendAdaptor>(cfg, per_key);
+        } else if (kind == 1) {
+            backend = std::make_unique<BucketStorageBackend>(
+                cfg, BucketBackendConfig{});
+        } else {
+            OffsetAllocatorBackendConfig offset_cfg;
+            offset_cfg.persist_mode = OffsetPersistMode::kStrict;
+            offset_cfg.enable_record_crc = true;
+            backend = std::make_unique<OffsetAllocatorStorageBackend>(
+                cfg, offset_cfg);
+        }
+        ASSERT_TRUE(backend->Init());
+        ASSERT_TRUE(backend->ScanMeta(
+            [](const auto&, auto&) { return ErrorCode::OK; }));
+        // Warm allocator/checkpoint metadata before measuring payload
+        // scratch. The source buffer belongs to the caller.
+        if (kind == 2) {
+            char seed = 's';
+            ASSERT_TRUE(
+                backend->BatchOffload({{"seed", {{&seed, 1}}}}, nullptr));
+        }
+        std::string source(size, 'b');
+        rusage before{}, after{};
+        ASSERT_EQ(getrusage(RUSAGE_SELF, &before), 0);
+        auto result = backend->OffloadStream(
+            "bounded", size,
+            [&](int fd, uint64_t offset,
+                uint64_t count) -> tl::expected<void, ErrorCode> {
+                for (uint64_t done = 0; done < count;) {
+                    size_t n = std::min<uint64_t>(64 * 1024, count - done);
+                    auto written =
+                        pwrite(fd, source.data() + done, n, offset + done);
+                    if (written != static_cast<ssize_t>(n)) {
+                        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                    }
+                    done += n;
+                }
+                return {};
+            },
+            nullptr);
+        ASSERT_TRUE(result);
+        ASSERT_EQ(getrusage(RUSAGE_SELF, &after), 0);
+        const long scratch_kib = after.ru_maxrss - before.ru_maxrss;
+        std::cout << "stream backend=" << kind << " payload_bytes=" << size
+                  << " incremental_peak_kib=" << scratch_kib << std::endl;
+        backend->RemoveAll();
+    }
+}
 
 }  // namespace mooncake::test

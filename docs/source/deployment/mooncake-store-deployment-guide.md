@@ -82,7 +82,7 @@ Configure the script with command-line flags (run with `--help` for the full lis
 - `--local-hostname`: the local machine's reachable IP address or hostname.
 - `--metadata-server`: the Transfer Engine metadata service, e.g. `P2PHANDSHAKE`, `http://127.0.0.1:8080/metadata`, or an etcd address.
 - `--master-server`: the Mooncake Store master address. Use `IP:Port` in default mode, or `etcd://IP:Port;IP:Port;...;IP:Port` in etcd-backed HA mode.
-- `--protocol`: transport, `tcp` / `rdma` / `cxl` / `ascend` (defaults to `rdma`).
+- `--protocol`: transport, `tcp` / `rdma` / `cxi` / `cxl` / `ascend` (defaults to `rdma`).
 
 Then start the roles:
 
@@ -135,6 +135,7 @@ Limitation: the master is a single point of failure. If it crashes, cluster oper
 
 ---
 
+(store-ha-etcd-deployment)=
 ### High-Availability (etcd) — Production HA
 
 Runs a cluster of master instances coordinated through etcd. If the leader fails, the remaining instances elect a new leader automatically.
@@ -145,6 +146,7 @@ mooncake_master \
   --enable_ha=true \
   --ha_backend_type=etcd \
   --ha_backend_connstring="10.0.0.1:2379;10.0.0.2:2379;10.0.0.3:2379" \
+  --cluster_id=mooncake_cluster \
   --enable_oplog=true \
   --rpc_address=10.0.0.1
 ```
@@ -152,6 +154,15 @@ mooncake_master \
 Each instance must specify its own reachable `--rpc_address`. `--etcd_endpoints` is still accepted as a backward-compatible alias for the etcd HA backend connection string when `--ha_backend_connstring` is empty. The etcd cluster used for HA can be shared with or separate from the Transfer Engine's metadata etcd.
 
 **Client addressing:** to reach an HA cluster, clients must use the `etcd://` master-address form (so they can discover the current leader) instead of a single `IP:Port` — set `master_server_addr` (Method A) / `MOONCAKE_MASTER` (Method B) / `--master_server_address` (Method C) to `etcd://10.0.0.1:2379;10.0.0.2:2379;...`.
+
+Set `MC_STORE_CLUSTER_ID` in every client process, including storage-owning clients, to match the masters' `--cluster_id`. This variable selects the HA leader-discovery namespace as well as labeling client metrics. Unset or empty values use `mooncake_cluster` for discovery. A mismatch can leave clients without a leader or direct them to another cluster on the same etcd service. For the master example above, Method B clients use:
+
+```bash
+export MC_STORE_CLUSTER_ID=mooncake_cluster
+export MOONCAKE_MASTER='etcd://10.0.0.1:2379;10.0.0.2:2379;10.0.0.3:2379'
+```
+
+For a custom cluster ID, change both the master flag and the client variable before starting their processes. The same namespace requirement applies to Methods A and C. See {ref}`Client failover <store-ha-client-failover>` for discovery, reconnection, and automatic remount behavior.
 
 **etcd TLS and mutual TLS:** the Go etcd wrapper accepts the following environment
 variables. They apply to the Store HA, snapshot, and dedicated lease keepalive
@@ -216,54 +227,169 @@ if those checks fail.
 Redis-backed HA is experimental. It still needs further verification and hardening. It is not a Primary-Standby deployment and it is not a strict-durability failover path.
 ```
 
-Redis is an ephemeral coordination store. A successful Redis write means Redis accepted the record. It does not mean the record is durably committed, and failover does not recover cluster metadata from Redis. `appendfsync everysec` can remain the default operational setting because correctness does not depend on replaying acknowledged Redis records after a restart. If the Redis namespace is missing, empty, or fails validation, treat that state as lost and rebuild by starting a new empty cluster so applications can repopulate metadata from the authoritative source. See **Recovery from Unusable HA State**. Batch OpLog snapshots require `ha_backend_type=etcd`. Redis OpLog remains experimental and uses the replica acknowledgment policy below.
+Redis HA offers explicit `memory` and `persistent` durability profiles. Neither is a consensus guarantee across arbitrary hardware failures or Redis Cluster failover. If the namespace is missing, empty, or fails validation, treat that state as lost and rebuild an empty cluster so applications can repopulate metadata from the authoritative source. See **Recovery from Unusable HA State**. Batch OpLog snapshots require `ha_backend_type=etcd`; Redis OpLog remains experimental.
 
 ```bash
+export MC_REDIS_DURABILITY_PROFILE=memory
 mooncake_master \
   --enable_ha=true \
   --ha_backend_type=redis \
   --ha_backend_connstring="redis://127.0.0.1:6379" \
+  --ha_redis_expected_replicas_per_shard=2 \
   --rpc_address=10.0.0.1
 ```
 
+This example expects each Redis shard to have two replicas in addition to its
+primary. Configure the Redis replication topology to match
+`--ha_redis_expected_replicas_per_shard`; the value must be positive and the
+replica count must match on every shard.
+
 **Client addressing:** clients reach a Redis-backed HA cluster with the `redis://connstring` master-address form (e.g. `redis://127.0.0.1:6379`) for `master_server_addr` / `MOONCAKE_MASTER` / `--master_server_address`, instead of a single `IP:Port`. The build must include `STORE_USE_REDIS`.
 
-**Redis OpLog replica acknowledgments:** with `--enable_oplog=true`, the HA KV
-backend factory uses a fixed policy requiring exactly one replica acknowledgment.
-This changes the earlier behavior that accepted a successful Lua reply without
-waiting for replicas. It applies to `Put`, `Txn`, and `DeleteRange`, including
-their legacy `ErrorCode` interfaces. The supported deployment for this factory
-path is one primary with exactly one replica; Redis leadership without OpLog is
-unaffected by this KV policy.
+**Redis replica acknowledgments:** configure
+`--ha_redis_expected_replicas_per_shard=N` explicitly (range **1..INT_MAX**;
+the default 0 means unconfigured and is rejected for Redis HA writes).
+This applies to KV writes and leader acquire, renew, and release operations.
+Confirmation follows the configured durability profile: `memory` uses `WAIT N`
+on the same connection as the write, and `persistent` adds `WAITAOF 1 N` (see
+**Durability profiles** below). Missing or excess acknowledgments return an
+unknown outcome; the backend never replays an uncertain write. Unconfirmed
+leadership writes cannot acquire or renew service, even if reading back the
+owner token shows that the write took effect.
 
-The count is neither discovered automatically nor interpreted as a minimum.
-With no replica, a write can execute but remains unknown after the confirmation
-timeout. With two or more replicas, `WAIT 1` can return `2` or more, which is a
-valid Redis response but does not match the fixed policy. Such a write returns
-unknown (`ETCD_OPERATION_ERROR` through the legacy interface), even if every
-replica received it. It can instead succeed when only one ACK has arrived, so
-multi-replica deployments through this factory are unsupported and their results
-can depend on ACK timing. An unknown result does not prove that no write occurred;
-the backend does not automatically replay it.
+**Durability profiles:** `MC_REDIS_DURABILITY_PROFILE` accepts exactly `memory`
+or `persistent`. An unset variable explicitly defaults to `memory` for backward
+compatibility, including standalone deployments. Set it explicitly in production
+HA. Empty and unknown values are configuration errors; the profile is never
+inferred from the server's AOF setting.
 
-Master configuration cannot yet change this count, and the factory does not
-validate replica membership. Component callers can construct `RedisHaKvBackend`
-with an explicit policy matching their deployment, but this does not configure
-the Master factory path. Explicit replica-count configuration and topology
-validation remain follow-up work. These backend acknowledgments also do not
-establish end-to-end OpLog durability: existing readback reconciliation can still
-report success for a visible batch without proving the replica policy was met.
+- `memory`: AOF may be disabled. A write is confirmed only when `WAIT N` returns
+  exactly N acknowledgments from its owner shard. Total Redis data loss is an
+  accepted deployment risk; recovery may start from an empty namespace.
+- `persistent`: run Redis **7.2 or newer** and enable AOF on **every primary and
+  replica**, including replacement nodes. Grant the connection user the required
+  `INFO`, `WAITAOF`, replication/topology, and application-command permissions.
+  Mooncake probes capabilities and AOF configuration without modifying server
+  configuration. Unsupported commands, old/unknown versions, disabled AOF or ACL
+  denial fail closed; there is **no downgrade to memory**. Topology changes
+  require validation of new nodes, not reuse of another shard's capability.
+  Cluster deployments probe every shard member. Standalone deployments
+  discover replicas from the primary's `INFO replication` and probe each
+  listed replica at startup, so a replica without AOF or `WAITAOF` is rejected
+  before the first business write.
+
+For persistent writes the sequence on the physical write connection is Lua/write,
+`WAIT N timeout`, then `WAITAOF 1 N timeout`. Success requires exactly N memory
+acknowledgments, exactly one local AOF fsync and exactly N replica AOF fsyncs.
+For three primaries with two replicas each, N is **2**, not 6. Insufficient or
+excess counts, lost replies, or elapsed deadlines mean **unknown**, not committed
+or rolled back: the write may already have happened. Reconcile using the
+operation identity/owner token instead of blindly replaying it. An owner-token
+read alone never substitutes for leadership write acknowledgments. This policy
+also covers namespace/baseline, snapshot/control state, maintenance leases,
+index-affecting deletes, and leader acquire/renew/release writes; reads do not
+wait. The guarantee is the fsync status reported by Redis, not arbitrary
+hardware-failure durability.
+
+`MC_REDIS_REPLICATION_ACK_TIMEOUT_MS` and `MC_REDIS_AOF_ACK_TIMEOUT_MS` each
+default to **1000 ms** and accept decimal integers in **[1, 60000]**. Empty,
+zero, negative, malformed and overflowing values fail configuration parsing;
+zero never means an infinite wait. These are individual wait budgets, not an
+extension of the operation deadline. The leader's effective acknowledgment
+budget (replication timeout, plus AOF timeout for persistent) must be **strictly
+less than half** `--ha_leader_lease_ttl_sec` (default **5 seconds**). The default
+persistent budget is 2000 ms and fits this bound. Leader operations also retain
+a 2-second deadline capped by half the lease TTL, so shared-deadline exhaustion
+can cut a wait short. Increase the independent lease TTL when configuring larger
+acknowledgment budgets; unconfirmed renewals stop leader service.
+
+The `ha_redis_replica_acks`, `ha_redis_local_aof_acks`, and
+`ha_redis_replica_aof_acks` histograms report observed WAIT and WAITAOF counts,
+including insufficient acknowledgments. They contain no payload labels.
+
+**Redis Cluster routing:** use
+`--ha_backend_connstring="redis+cluster://host1:6379,host2:6379"`.
+Any known node can be a seed; IPv6 addresses use `[address]:port`.
+Clients use the same `redis+cluster://host1:6379,host2:6379` master address.
+Discovery uses a read-only coordinator and does not impose the Master's write
+replica policy.
+Alternatively, set `MC_REDIS_CLUSTER_ENABLED=1` with the existing endpoint
+format. Cluster mode requires DB 0 (`MC_REDIS_DB_INDEX`); credentials continue
+to use `MC_REDIS_USERNAME` and `MC_REDIS_PASSWORD`, never URI userinfo.
+Plain `redis://host:port` keeps standalone behavior; operators must ensure its
+replica membership matches N.
+
+The client prefers `CLUSTER SHARDS` (Redis 7 or newer), requires all 16384 slots
+and complete node identities, and checks that every shard has exactly N replicas.
+SHARDS snapshots include primaries without slots and validate node identity and
+address uniqueness across shards. Only an explicit unknown-subcommand response
+enables the `CLUSTER SLOTS` compatibility path (Redis 4 or newer) for that endpoint.
+Permission errors, malformed SHARDS replies, and connection failures do not
+trigger that fallback.
+The SLOTS path checks node IDs, addresses, primary/replica roles and replica
+ownership across all slot ranges. Repeated ranges for the same primary must
+describe identical membership; conflicting metadata is rejected. SLOTS itself
+does not report node health, so it does not provide SHARDS health metadata.
+Unreachable replicas still count toward N and must satisfy the same WAIT policy.
+
+Redis KV and leadership startup logs include a `routing_error` classification:
+`invalid-configuration`, `transport`, `server-error`, `invalid-topology`, or
+`replica-count-mismatch`.
+The internal `ConnectDetailed` result preserves that classification alongside
+the existing error code and returns `unsupported` when Redis support is not
+compiled in. Later unreachable seeds do not overwrite a previously
+observed topology or replica-count failure. Connection strings and credentials
+are not included in these startup diagnostics.
+For three primaries with two replicas each, configure N=2, not 6.
+Topology is cached for `MC_REDIS_TOPOLOGY_REFRESH_MS` milliseconds (default
+1000; 0 refreshes before every operation). Redirects, transport failures, and
+expired caches trigger refresh; write confirmation always forces a refresh.
+ASK targets with no owned slots use the same SHARDS snapshot and confirmation
+refresh. Only in the SLOTS compatibility path does `CLUSTER NODES` verify such
+a target's primary identity and replica membership before and after the write.
+Missing membership, unavailable topology, or a detected membership change fails
+closed. Commands follow bounded `MOVED`/`ASK` redirects; `ASKING`, the
+command, and confirmation retain exclusive ownership of the target connection.
+`MC_REDIS_CONNECT_TIMEOUT_MS` and `MC_REDIS_COMMAND_TIMEOUT_MS` default to
+3000 (accepted range 1–60000). `MC_REDIS_MAX_REDIRECTS` defaults to 5
+(range 0–64, in addition to the initial attempt). The topology refresh interval
+accepts 0–60000. Invalid values fail configuration parsing.
+Leadership confirmation waits one second; routing and reconciliation socket
+timeouts are additionally bounded by a shared two-second deadline within the
+five-second lease. DNS resolution and waiting for the client mutex are not
+bounded by hiredis socket timeouts. Ownership reconciliation distinguishes
+matching-but-unconfirmed, lost, and unknown; none grants leadership without
+replica confirmation.
+
+These checks do not make Redis a consensus system or detect every transient
+topology change. They provide neither AOF fsync confirmation nor protection
+against arbitrary failover data loss. End-to-end OpLog durability remains
+follow-up work: existing readback reconciliation can still report success for a
+visible batch without proving the replica policy was met.
+
+To validate routing locally, build the Redis-enabled `redis_ha_kv_backend_test`,
+`high_availability_test`, `mooncake_master`, and `oplog_ha_client` targets, then run
+`bash mooncake-store/tests/e2e/run_oplog_batch_cluster_test.sh --redis-cluster <build-dir>`.
+The script starts three primaries with two replicas each and a standalone pair,
+checks shard routes, real slot migration, replica pause, controlled failover,
+and two Masters with OpLog enabled. It verifies put/get and serving shutdown
+when renewal acknowledgments are missing, and stops its processes on exit.
+It requires Python 3 and a `redis-cli` supporting `--json`;
+it was validated with Redis 8.0.5. Use `REDIS_SERVER`, `REDIS_CLI`, and
+`REDIS_TEST_BASE_PORT` to select binaries and unused local ports.
+Without `--redis-cluster`, the entry point runs its existing offline OpLog script
+tests instead of starting Redis or Master processes.
 
 
 ---
 
 ### Snapshot & Restore
 
-The legacy Master-generated snapshot and restore path has been removed. HA
-recovery uses the standby-generated batch OpLog snapshot path described below.
+The legacy Master-generated snapshot and restore path has been removed. HA recovery uses the standby-generated batch OpLog snapshot path. For its capture, verification, fallback, suffix replay, and pruning design, see [High Availability Design](../design/store/high-availability.md#snapshot-and-restore).
 
 ---
 
+(batch-oplog-snapshot-metrics)=
 ### Batch OpLog Snapshot Metrics
 
 The master Prometheus endpoint exposes `ha_snapshot_*` metrics for
@@ -285,7 +411,7 @@ All names in the table have the `ha_snapshot_` prefix:
 | `catch_up_target_batch`, `catch_up_target_sequence` | Durable cursor observed when capture was released; zero after local apply reaches it. |
 | `applied_batch`, `latest_batch`, `fallback_batch` | Local applied cursor and last observed pointer cursors; compare with the catch-up target and durable batch. |
 | `durable_batch`, `compaction_floor`, `candidate_floor` | Last observed durable batch, reader-visible retention floor, and latest pruning candidate. The floor updates immediately after its CAS, before batch deletion. |
-| `uncompacted_batches` | `max(durable_batch - compaction_floor, 0)`: the logical retained suffix, not a physical etcd key count or database size. Failed deletion can retain additional keys below the floor. |
+| `uncompacted_batches` | `max(durable_batch - compaction_floor, 0)`: the logical retained suffix, not a physical etcd key count or database size. Asynchronous deletion can leave additional keys below the floor. |
 | `floor_advances_total`, `lease_lost_total` | Successful floor advances and acquired maintenance leases observed lost before release. A failed publish CAS alone does not prove lease loss. |
 | `gc_orphan_prefixes`, `gc_deleted_prefixes` | Unprotected attempt prefixes found by the last completed GC listing, and how many that sweep deleted. A failure before listing leaves the previous observation. |
 | `operations_total{operation}`, `errors_total{operation}`, `duration_us_total{operation}` | Completed calls, failed calls (including exceptions), and total elapsed microseconds. Operations are `schedule`, `upload`, `bootstrap`, `replay`, `publish`, `gc`, `prune`, and `rebootstrap`. Scheduling decisions past the interval/lifecycle gates and no-op pruning calls are included in completed calls; inspect skip reasons and floor advances for its effect. |
@@ -309,8 +435,25 @@ have independent error counters: a GC failure does not turn a committed publicat
 into a failure. Pointer observations may lag changes made by another standby until
 the next scheduler/bootstrap read.
 
+The snapshot `prune` operation covers snapshot validation and floor publication.
+Physical deletion runs asynchronously on the leader and reports these metrics,
+all with the `mooncake_ha_batch_oplog_pruner_` prefix:
+
+| Metric suffix | Meaning |
+| --- | --- |
+| `active` | Whether the pruning worker is active. Check errors and floor lag to assess progress. |
+| `cursor_batch_id` | Recovered or successfully deleted-through batch ID. |
+| `floor_lag_batch_ids` | `max(observed_floor - cursor_batch_id, 0)`: pending batch ID positions through the last observed floor, not a physical key count. |
+| `chunks_deleted_total` | Successful bounded delete requests, including requests covering already absent keys. |
+| `batch_ids_advanced_total` | Batch ID positions advanced through successful deletion, including already absent keys. |
+| `errors_total` | Failed floor reads, cursor recovery, or deletion attempts. |
+
+Pruner counters reset whenever the worker starts, including when the same master
+becomes leader again. Values remain exposed after the worker stops.
+
 ---
 
+(batch-oplog-capacity-operations)=
 ### Batch OpLog Capacity Operations
 
 Batch pruning removes keys, but etcd MVCC history and backend files require
@@ -331,9 +474,14 @@ is an example; choose retention for all watch/revision consumers and keep member
 configuration consistent. Monitor each member's `dbSize`, `dbSizeInUse`, quota
 utilization and free disk space. Increasing quota does not replace cleanup.
 
-For Mooncake alerts, use `ha_snapshot_active=1` and the metrics described above.
-Snapshot storage outages stall new baselines and pruning; GC failures retain
-orphan artifacts. These failures retain recovery data safely but grow storage
+For snapshot alerts, use `ha_snapshot_active=1` and the metrics described above.
+Snapshot storage outages stall new baselines and floor advancement; the leader
+can continue deleting through an already published floor. GC failures retain
+orphan artifacts. Deletion failures or a pruning rate below the rate at which
+batch IDs become eligible for deletion grow the backlog below the floor. Monitor
+`mooncake_ha_batch_oplog_pruner_floor_lag_batch_ids` on the leader while
+`mooncake_ha_batch_oplog_pruner_active=1` and tune the pruning limits for measured
+backend capacity. These delays retain recovery data safely but grow storage
 until availability is at risk. The logical retained suffix does not include
 undeleted keys below the floor. Never lower the floor or manually delete batch
 keys/pointers to clear a capacity alarm.
@@ -424,36 +572,27 @@ The master resolves the current IPv4 address of `eth0` at startup and uses it as
 
 ## High Availability (HA)
 
-With `ha_backend_type=etcd`, Mooncake Store supports a Primary-Standby HA model with batch-record OpLog replication. The active Primary serves traffic and writes ordered batches to etcd. Standby nodes poll the durable batch prefix and apply each entry in strict sequence order. `ha_backend_type=redis` is experimental: it coordinates and stores state for simple testing, and is not suitable for production deployments.
-
-### HA Architecture
-
-```
-+------------------+     etcd batch records     +---------------+
-| Primary          | --------------------------> | Standby       |
-| OrderedOpLogWriter|     durable_prefix         | OpLogApplier  |
-| MasterService    |                              | MetadataStore |
-+------------------+                              +---------------+
-       ^                                                 |
-       |         Leadership Election                      |
-       +---------------- etcd/redis/k8s ------------------+
-```
+With `ha_backend_type=etcd`, Mooncake Store supports a Primary-Standby HA model. The active Primary serves traffic; enabling `--enable_oplog=true` makes Standby masters track its metadata changes so a candidate can catch up and be promoted after leadership changes. The [HA design document](../design/store/high-availability.md) describes the role lifecycle, batch OpLog, promotion, snapshot recovery, and cache-loss semantics. `ha_backend_type=redis` is experimental and is not suitable for production deployments.
 
 ### HA Configuration
 
 HA leadership and metadata replication are configured separately:
 
 - The HA coordinator elects the active master. Configure it with `--enable_ha`, `--ha_backend_type`, `--ha_backend_connstring`, and `--cluster_id`. For `ha_backend_type=etcd`, legacy `--etcd_endpoints` is used only when `--ha_backend_connstring` is empty.
-- The optional batch-record OpLog records metadata mutations so standby masters can catch up and later be promoted. It is the etcd Primary-Standby path. Enable it explicitly with `--enable_oplog=true`; it is disabled by default. `ha_backend_type=etcd` requires a build with `STORE_USE_ETCD`. On etcd, acknowledged batches form the durable prefix used for promotion. `ha_backend_type=redis` requires a build with `STORE_USE_REDIS` and is an experimental HA log storage method. A successful Redis write only means Redis accepted the record. Do not treat Redis persistence, including AOF `appendfsync everysec`, as a strict durability guarantee.
+- The optional batch-record OpLog records metadata mutations so standby masters can catch up and later be promoted. It is the etcd Primary-Standby path. Enable it explicitly with `--enable_oplog=true`; it is disabled by default. `ha_backend_type=etcd` requires a build with `STORE_USE_ETCD`. On etcd, acknowledged batches form the durable prefix used for promotion. `ha_backend_type=redis` requires a build with `STORE_USE_REDIS` and is an experimental HA log storage method. Write success follows the configured Redis durability profile: `memory` requires only replica memory acknowledgments, and `persistent` additionally requires local and replica AOF fsync acknowledgments. Neither is a strict hardware-failure durability guarantee, including with AOF `appendfsync everysec`.
 - The optional standby-generated batch OpLog snapshot path is enabled with `--enable_oplog_snapshot=true` together with `--enable_oplog=true`. It uses the batch snapshot provider/coordinator and does not use the legacy catalog snapshot manager. Startup fails when the required etcd, cluster ID, object-store, or chunk configuration is invalid; a temporary upload failure leaves OpLog apply running for a later attempt.
 
+For metadata-preserving failover, enable OpLog on every master that can be elected, with a matching cluster ID and backend. A master with OpLog disabled can be elected with an empty promotion context. Once logs have been pruned, every candidate also needs batch snapshot bootstrap enabled and access to the retained snapshot artifacts.
 
 - `--enable_oplog`: Enable the primary OpLog writer and standby reader. Defaults to `false`.
 - `--etcd_max_send_message_bytes`: Outgoing gRPC message limit for the HA store etcd client, in bytes. Defaults to `2097152` (2 MiB) and must be positive. For a server configured with `--max-request-bytes=16777216`, use `--etcd_max_send_message_bytes=16777216` and keep serialized batches below that request budget. The setting is applied before the first connection and reused by reset and keepalive clients; it does not change the server limit, receive limit, Transfer Engine client, or snapshot client. The YAML/JSON configuration key is also `etcd_max_send_message_bytes`; an explicitly supplied CLI flag overrides it.
 - `--enable_oplog_snapshot`: Enable standby-generated snapshots for batch OpLog recovery. Defaults to `false`; requires `enable_oplog=true`, HA with etcd, a valid snapshot object store, and a persistent `MOONCAKE_SNAPSHOT_LOCAL_PATH` when using `local`.
-- With `enable_oplog_snapshot=true`, each successful publication also attempts batch OpLog pruning under the same maintenance lease. Pruning requires two independently validated snapshots: it publishes a monotonic `compaction_floor` at the fallback snapshot's batch ID before deleting covered batches. The first snapshot does not prune. GC or pruning failures keep the published snapshot successful; failed deletions can be retried after a later successful publication.
-- Before enabling this mode, every standby that may be promoted must support compaction-floor rebootstrap. Once pruning has started, rollback requires a binary that understands the batch snapshot and floor protocol. This maintenance does not perform etcd MVCC compaction/defragmentation or delete legacy snapshot/OpLog data.
+- With `enable_oplog_snapshot=true`, each successful publication also attempts to advance a monotonic `compaction_floor` under the same maintenance lease. This requires two independently validated snapshots and sets the floor to the fallback snapshot's batch ID. The first snapshot does not publish a floor. GC or floor-publication failures keep the published snapshot successful.
+- The leader runs a separate background worker that deletes batches through the published floor in bounded, paced chunks. It recovers its cursor from the oldest remaining batch on startup, polls for floor changes every 10 seconds while idle, and retries backend errors without waiting for another snapshot publication. Physical deletion does not hold the snapshot maintenance lease. Leadership loss requests worker shutdown; the next leader resumes cleanup.
+- Before pruning begins, deploy compaction-floor rebootstrap support to every electable Standby. Once pruning starts, rollback binaries must understand the batch snapshot and floor protocol; older versions cannot recover already-pruned history. See [Snapshot and Restore](../design/store/high-availability.md#snapshot-and-restore) for the recovery and pruning design. This maintenance does not perform etcd MVCC compaction/defragmentation or delete legacy snapshot/OpLog data.
 - `--snapshot_chunk_object_count`: Maximum objects written to one batch OpLog snapshot chunk. Defaults to `1000000`; must be greater than zero when `enable_oplog_snapshot=true`.
+- `--oplog_prune_chunk_batch_count`: Maximum batch ID positions covered by one delete request. Defaults to `10`; must be greater than zero when `enable_oplog_snapshot=true`.
+- `--oplog_prune_max_batches_per_second`: Average pruning rate limit in batch ID positions per second. Defaults to `50`; must be greater than zero when `enable_oplog_snapshot=true`. This limits ID advancement rather than deleted bytes.
 - `--oplog_poll_interval_ms`: Base polling and retry delay for the batch standby, in milliseconds.
 - `--oplog_batch_max_entries`: Maximum number of entries admitted to an ordered batch. Defaults to `1024`.
 - `--batch_oplog_retry_timeout_sec`: Maximum consecutive retryable batch-standby failure window in seconds (default `180`).
@@ -466,98 +605,29 @@ ha_backend_type: "etcd"
 enable_oplog: true
 enable_oplog_snapshot: true
 snapshot_chunk_object_count: 1000000
+oplog_prune_chunk_batch_count: 10
+oplog_prune_max_batches_per_second: 50
 snapshot_interval_seconds: 600
 snapshot_object_store_type: "local"
 ```
 
-The new path stores immutable artifacts below a cluster-specific batch OpLog
-snapshot root. It restores `latest`, then `fallback`, then a proven complete
-OpLog and replays only the suffix after the snapshot cursor. It remains
-non-serving if recovery cannot prove a complete state.
+The snapshot configuration above enables a Standby-produced baseline and OpLog suffix replay. The bootstrap and promotion sequences are covered in [High Availability Design](../design/store/high-availability.md#role-and-serving-lifecycle).
 
-### Standby Bootstrap
+For multi-host deployments using `local`, every recovery candidate must access the **same persistent snapshot data** through `MOONCAKE_SNAPSHOT_LOCAL_PATH`. Identically named directories on separate local disks do not satisfy this requirement; use shared durable storage or a shared snapshot object store.
 
-When a Standby starts, it follows this sequence:
+### Verify a Kubernetes Lease-enabled wheel
 
-1. **Snapshot Bootstrap** (if `enable_oplog_snapshot=true`):
-   - Batch OpLog mode loads the latest/fallback descriptor and manifest directly from the batch snapshot control keys.
-   - Rebuild object metadata and segment state from the snapshot baseline.
-2. **OpLog Catch-up**:
-   - Start from the snapshot's `last_included_seq` (or from 1 if no snapshot).
-   - Poll `durable_prefix`, read batch records up to that boundary, and apply entries in strict sequence order.
-
-Supported OpLog entry types:
-- `PUT_END`: Object write completion
-- `REMOVE`: Object removal
-- `PUT_REVOKE`: Object revocation
-- `SEGMENT_MOUNT`: Segment mount event
-- `SEGMENT_UNMOUNT`: Segment unmount event
-- `SEGMENT_UPDATE`: Segment update event
-
-### Promotion and Failover
-
-When the Primary fails, the Standby is promoted through the following steps:
-
-1. **Leadership Lease**: The supervisor must acquire and retain the leadership lease before promotion begins.
-2. **Final Prefix Read and Catch-up**: The Standby stops its polling loop, reads `durable_prefix` again, and applies all durable batches. A missing prefix is accepted only when the local applied sequence is zero; otherwise promotion fails closed.
-3. **Export Context**: The Standby exports its current state as a `PromotionContext`, including:
-   - `applied_seq_id`: The latest applied OpLog sequence ID.
-   - `objects`: All object metadata from the in-memory store.
-   - `segments`: All segment registry entries.
-4. **State Restoration**: The new Primary restores and validates the complete `PromotionContext`, populating metadata shards and the segment manager. A context with zero objects and segments still passes through restoration so that unsupported recovery modes cannot bypass validation.
-5. **Serving Gate**: The supervisor revalidates leadership and exposes the RPC service only after restoration succeeds. Promotion, restoration, or leadership validation failure leaves `service_ready=false`, keeps data endpoints unavailable, and releases leadership. Failure to release leadership does not make the candidate serviceable.
-6. **Invalid Endpoint Filtering**: During restoration, any replica endpoints that correspond to segments no longer in the registry are automatically filtered out from `GetReplicaList` results.
-
-This fail-closed behavior is intentional. Older versions could log a restoration error and continue serving from empty or partially restored metadata. That behavior was a correctness bug, not a supported availability fallback: the serving state could disagree with the durable OpLog and poison later recovery attempts. Mooncake does not automatically discard snapshots, OpLog records, or metadata after a recovery error.
+Run the **K8s Lease wheel smoke test** workflow with the published wheel's HTTPS
+URL and SHA256. Use a Linux x86_64 wheel compatible with Python 3.12 and built
+with `STORE_USE_K8S_LEASE=ON`. The workflow installs it into a fresh environment
+and starts a private Kubernetes API server. It checks that the packaged master
+renews its Lease, a standby takes over after the leader is killed, and fresh
+clients discover the leader and exchange a new object on both sides of the
+switch. The test runs over TCP with OpLog disabled.
 
 ### Graceful Shutdown
 
-An HA master (`--enable_ha=true`) handles SIGTERM and SIGINT with an ordered drain. The steps and timings below are for the etcd backend, which the tests cover.
-
-On the first signal the master:
-
-1. Stops accepting RPCs: readiness goes off, removal of the leader label is scheduled, and the RPC listener stops.
-2. Waits for the RPC handlers that were already admitted.
-3. Stops the leadership monitor.
-4. Stops the batch OpLog writer after it commits the entries already queued. A writer that is already retrying leaves its batch, as it does on lease loss.
-5. Stops the admin HTTP server and standby replication, and stops the remote metadata cleanup worker (its in-flight request finishes or times out) before the lease is released.
-6. Releases the leadership lease once.
-7. Exits.
-
-A standby or candidate skips the steps for resources it does not have, and it holds no lease to release.
-
-The whole shutdown, including the release, is bounded to 15 seconds from the first observation of the request. When the bound expires the process exits with status 1 without logging, and a lease that was not yet released expires by TTL. A second SIGTERM or SIGINT exits at once with status 143 or 130 and skips the remaining steps, including the release.
-
-| Exit status | Meaning |
-| --- | --- |
-| 0 | The selected drain completed and the release succeeded or was not needed (released, already released, or no lease held). It does not claim that all work is durable or that every task in the process was drained. |
-| 2 | The drain completed but the release was not confirmed. If the lease remains, it expires by TTL. A timeout can also mean that the lease had already expired, or that the release reached etcd and its reply was lost, so a nonzero status does not prove that the lease is still held. |
-| 1 | The 15 second bound expired. |
-| 130, 143 | A second SIGINT or SIGTERM arrived during the shutdown. |
-| 255 | A request was seen only after a fatal backend error made the supervisor return. |
-
-The confirmed-release semantics and the exit statuses 0 and 2 above describe the etcd backend; the Kubernetes backend reports only that the cancel request was accepted.
-
-With `T` the lease TTL and `W` the successor's warmup (`W = T`), a planned stop changes how long the old key lives:
-
-| Leader stop | Old key removed | Successor serves after about |
-| --- | --- | --- |
-| SIGKILL or crash | When the lease expires: up to `T` after the last successful keepalive, with no fixed minimum after the kill. | remaining TTL + acquisition + OpLog takeover + `W` + serve start |
-| SIGTERM without the release step (earlier versions) | After the drain, then as for SIGKILL. | drain + remaining TTL + acquisition + OpLog takeover + `W` + serve start |
-| SIGTERM with a confirmed release | During the shutdown, after the drain and before the process exits. | drain + release + acquisition + OpLog takeover + `W` + serve start |
-
-`T` is `--ha_leader_lease_ttl_sec` (default 5, range 2 to 60). Acquisition is the standby noticing the deletion through its watch, then granting a lease and creating the key; its retry loop uses a one-second watch timeout, and in local tests, with the standby already watching, the whole step took 4 to 20 ms. OpLog takeover applies when the OpLog is enabled: it is the producer claim, catch-up and promotion that run before warmup, and it is zero without the OpLog. Serve start is restore, preflight and serving activation. With `T` = 5 s in a healthy local setup, a confirmed release saves roughly the remaining TTL, typically 3 to 5 seconds per planned leader restart, minus the drain and release time; an unconfirmed release falls back to TTL expiry. This is an estimate, not a guarantee: with a slow drain or a slow release the saving is smaller, and it can be negative compared with a kill.
-
-On Kubernetes, keep `terminationGracePeriodSeconds` greater than any preStop time plus the 15 second bound plus a few seconds. The default of 30 seconds leaves room for a preStop of about 10 seconds, and the master needs no preStop hook. If the grace period is shorter, the kubelet's SIGKILL can arrive during the shutdown: a kill before the release is confirmed can leave the lease to TTL expiry, as in the crash row above, while a kill after the release does not. The leader-label removal is only scheduled, so the process can exit before it is applied. `/health` and metrics stop answering during the shutdown, because the admin server stops before the release.
-
-Limits:
-
-- Independent lease loss, external revocation and keepalive failure keep their earlier behavior.
-- A client can lose the response to a request that completed during the drain.
-- The successor still warms up for `T` after a clean release.
-- With the OpLog off there is no producer-view fence.
-- The Kubernetes backend's release runs on SIGTERM but has no test coverage, and it reports only that the cancel request was accepted: the wrapper returns no release result, and when no election monitor thread is running it does not wait for the election goroutine. A status of 0 therefore does not confirm a Kubernetes release.
-- The timings above were measured on etcd only.
+An HA master handles SIGTERM and SIGINT with an ordered drain. The etcd path has a 15-second overall shutdown bound; set Kubernetes `terminationGracePeriodSeconds` long enough to cover any preStop delay plus this bound and a few seconds. See [Graceful Shutdown](../design/store/high-availability.md#graceful-shutdown) for the shutdown ordering, lease release behavior, exit status, and backend-specific caveats.
 
 ### Example: HA Deployment with etcd
 
@@ -617,9 +687,10 @@ First repair temporary backend, configuration, or snapshot-access failures and r
 
 1. Stop every Primary and Standby process that uses the old `cluster_id`.
 2. Confirm that losing the old cache metadata and snapshots is acceptable.
-3. Change every node to a new, previously unused `cluster_id`.
-4. Start the new cluster and allow applications to repopulate the cache.
-5. Keep the old namespace for diagnosis, then remove it separately after confirming that no old process can reconnect.
+3. Change every master to a new, previously unused `cluster_id`.
+4. Start the new master cluster.
+5. Set `MC_STORE_CLUSTER_ID` to that new ID for every client and storage-owning process, then restart those processes to recreate leader discovery in the new namespace. Allow applications to repopulate the cache.
+6. Keep the old namespace for diagnosis, then remove it separately after confirming that no old process can reconnect.
 
 Using a new `cluster_id` isolates the new cluster from the old OpLog, durable prefix, producer view, and snapshot namespace. Do not delete individual recovery keys or reuse the old `cluster_id` while any old process may still run. There is no automatic reset-on-restore-failure option.
 
@@ -666,6 +737,20 @@ With `--metrics_key_groups="kv:suffix:_k,state:prefix:state_"`, `/metrics` also
 reports `master_key_count_by_group{group}` and `master_value_bytes_by_group{group}`.
 Rules are `group:prefix|suffix|contains:pattern`; the first match wins and other
 keys count as `other`. Value bytes are logical, once per key.
+
+(store-master-health-readiness)=
+### Master Health and Serving Readiness
+
+Use the master's admin port (`--metrics_port`, default `9003`) for `/health`:
+
+```bash
+curl -fsS http://<master_host>:9003/health
+
+# With jq installed, succeed only when this master is ready for business RPCs.
+curl -fsS http://<master_host>:9003/health | jq -e '.service_ready == true'
+```
+
+HTTP 200 and `status="ok"` indicate that the admin server responds; a Standby or recovering master also returns them. `role="leader"` includes warmup, so it is insufficient for routing traffic. Require `service_ready=true` for serving readiness. This still does not guarantee that every payload replica has completed remount or disk metadata recovery; see {ref}`HA readiness semantics <store-ha-process-readiness>`.
 
 ---
 
@@ -863,6 +948,7 @@ mooncake_master \
 | `--allow_evict_soft_pinned_objects` | `true` | Allow evicting soft-pinned objects |
 | `--eviction_ratio` | `0.05` | Fraction evicted at high watermark |
 | `--eviction_high_watermark_ratio` | `0.90` | Usage ratio triggering eviction |
+| `--eviction_worker_threads` | `0` | Threads per memory eviction pass; `0` picks one per 16M keys (1–64), `1`–`64` sets the count. No effect with `--offload_on_evict` (async or not) or `--enable_oplog`: those passes stay serial |
 | `--client_ttl` | `10` s | Seconds before a silent client is considered disconnected |
 
 ### Tenant Quota
@@ -885,10 +971,12 @@ mooncake_master \
 | `--etcd_endpoints` | empty | Backward-compatible etcd HA endpoints, used only for `ha_backend_type=etcd` when `--ha_backend_connstring` is empty |
 | `--etcd_max_send_message_bytes` | `2097152` | Positive outgoing gRPC message limit in bytes for the HA store etcd client; configure before connection and keep requests within the etcd server byte limit |
 | `--cluster_id` | `mooncake_cluster` | Cluster ID for HA persistence |
-| `--ha_leader_lease_ttl_sec` | `5` | Leadership lease TTL in seconds for `ha_backend_type=etcd` (range `2`-`60`; the JSON config key `ha_leader_lease_ttl_sec` is also accepted). Raise it to ride out etcd apply stalls longer than the default. A longer TTL delays failover: a new leader waits one full TTL before serving, and a standby waits for a crashed leader's lease to expire. Ignored by the Redis and k8s backends |
-| `--enable_oplog` | `false` | Enable the batch OpLog writer and reader; requires `enable_ha=true` and `ha_backend_type=etcd` or `redis`. etcd uses it for Primary-Standby promotion. Redis uses it as an experimental HA log store: a successful write only means Redis accepted the record |
+| `--ha_leader_lease_ttl_sec` | `5` | Leadership lease TTL in seconds for `ha_backend_type=etcd` and `redis` (range `2`-`60`; the JSON config key `ha_leader_lease_ttl_sec` is also accepted). With etcd, raise it to ride out apply stalls longer than the default. With Redis, the leader lease uses this TTL, and the effective replication (plus AOF under the `persistent` profile) acknowledgment budget must be strictly less than half of it. A longer TTL delays failover: a new leader waits one full TTL before serving, and a standby waits for a crashed leader's lease to expire. Ignored by the k8s backend |
+| `--enable_oplog` | `false` | Enable the batch OpLog writer and reader; requires `enable_ha=true` and `ha_backend_type=etcd` or `redis`. etcd uses it for Primary-Standby promotion. Redis uses it as an experimental HA log store; write success follows the configured Redis durability profile |
 | `--enable_oplog_snapshot` | `false` | Enable standby-generated batch OpLog snapshots; requires batch OpLog, HA/etcd, valid object-store configuration, and persistent local snapshot storage when applicable |
 | `--snapshot_chunk_object_count` | `1000000` | Maximum objects per batch OpLog snapshot chunk; must be positive when the new snapshot path is enabled |
+| `--oplog_prune_chunk_batch_count` | `10` | Maximum batch ID positions per delete request; must be positive when batch snapshots are enabled |
+| `--oplog_prune_max_batches_per_second` | `50` | Average pruning rate limit in batch ID positions per second; must be positive when batch snapshots are enabled |
 | `--oplog_poll_interval_ms` | `1000` | Base polling and retry delay for the batch standby, in milliseconds |
 | `--oplog_batch_max_entries` | `1024` | Maximum number of entries admitted to an ordered batch |
 | `--batch_oplog_retry_timeout_sec` | `180` | Maximum consecutive retryable batch-standby failure window in seconds |
@@ -900,6 +988,8 @@ mooncake_master \
 | `--enable_oplog` | `false` | Enable the primary batch OpLog writer and standby reader |
 | `--enable_oplog_snapshot` | `false` | Enable standby-generated batch OpLog snapshots |
 | `--snapshot_chunk_object_count` | `1000000` | Maximum objects per batch snapshot chunk |
+| `--oplog_prune_chunk_batch_count` | `10` | Maximum batch ID positions per delete request; must be positive |
+| `--oplog_prune_max_batches_per_second` | `50` | Average pruning rate limit in batch ID positions per second; must be positive |
 | `--snapshot_interval_seconds` | `600` (10 min) | Interval between standby batch snapshots |
 | `--snapshot_object_store_type` | required | Object store: `local` or `s3` |
 
@@ -931,6 +1021,10 @@ Flags for controlling data movement between DRAM and SSD.
 | `--offload_force_evict` | `false` | Force-evict objects exceeding capacity without offload |
 | `--offloading_queue_limit` | `50000` | Max number of objects allowed in the offloading queue per local disk segment. Increase to allow more objects to be offloaded to SSD before force-eviction kicks in |
 | `--offload_cap_ratio` | `0.5` | Per-cycle offload cap as a fraction of `offloading_queue_limit` (range `[0.0, 1.0]`). Controls how many objects can be queued for offload in a single eviction cycle before falling back to force-evict |
+| `--offload_on_evict_async` | `false` | Asynchronous offload-on-evict (needs `--offload_on_evict=true`, no OpLog): queued offloads count toward each eviction cycle, each store has at most `offloading_queue_limit * offload_cap_ratio` copies in flight, and memory is freed as its copy lands. See the SSD offload guide |
+| `--offload_on_evict_stall_ms` | `30000` | Async offload-on-evict: a store that has reported none of its copies in flight (landed or failed) for this long is stalled and gets no new copies. Keep it at least 3x the stores' heartbeat interval |
+| `--offload_on_evict_backoff_ms` | `200` | Async offload-on-evict: how long a cycle that queued and freed nothing holds back the next one, unless a copy ends sooner |
+| `--offload_ordered_buckets` | `false` | Hand each client its offload tasks in the order they were queued instead of hash order, so that objects queued together share a bucket; see {ref}`Ordered bucket packing <ssd-offload-ordered-buckets>` |
 | `--promotion_on_hit` | `false` | Promote SSD-resident keys to DRAM on read hit |
 | `--promotion_admission_threshold` | `2` | Min CountMinSketch count to allow promotion (`1` = disable gating) |
 | `--promotion_max_per_heartbeat` | `1` | Max promotion tasks handed to a single client per heartbeat. Each task is a synchronous SSD-read + RDMA-write on the client; serializing them avoids blocking past the client-liveness window |
@@ -971,6 +1065,7 @@ not combine `--root_fs_dir` with `--enable_offload=true`; configure real-client
 SSD offload with `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` instead.
 
 (dfs-storage)=
+(store-descriptor-dfs)=
 ### Descriptor-based DFS Storage
 
 ```{warning}
@@ -1276,6 +1371,12 @@ The Method A arguments and the `MOONCAKE_*` variables are the **same logical fie
 
 ### Method A — Programmatic (`setup()` arguments)
 
+For HPE Slingshot, use `protocol="cxi"` with a `USE_CXI=ON` build containing
+the Store fixes from [PR #5454](https://github.com/kvcache-ai/Mooncake/pull/5454).
+Pass `rdma_devices=""` to discover all CXI NICs, or names such as `"cxi0,cxi1"`
+to restrict discovery. See {ref}`HPE Slingshot (CXI) <hpe-slingshot-cxi>`
+for prerequisites and the classic Transfer Engine requirement.
+
 Arguments of `MooncakeDistributedStore.setup(...)`:
 
 | Argument | Type | Default | Description |
@@ -1284,8 +1385,8 @@ Arguments of `MooncakeDistributedStore.setup(...)`:
 | `metadata_server` | str | required | `P2PHANDSHAKE` / `http://…:8080/metadata` / etcd address |
 | `global_segment_size` | int (bytes) | required | DRAM contributed to the cluster (the sample uses 3.2 GB) |
 | `local_buffer_size` | int (bytes) | required | Transfer Engine buffer |
-| `protocol` | str | required | `tcp` / `rdma` / `efa` / `cxl` / `ascend` |
-| `rdma_devices` | str | required | RDMA NIC(s), comma-separated (pass `""` for non-RDMA). **Keyword is `rdma_devices`, not `device_name`** |
+| `protocol` | str | required | `tcp` / `rdma` / `efa` / `cxi` / `cxl` / `ascend` |
+| `rdma_devices` | str | required | RDMA/EFA/CXI NIC(s), comma-separated. Use `""` for CXI discovery or transports without NIC selection. **Keyword is `rdma_devices`, not `device_name`** |
 | `master_server_addr` | str | required | Master `host:port`. **Keyword is `master_server_addr`, not `master_server_address`** |
 | `engine` | TransferEngine | `None` | *(advanced)* Reuse an existing Transfer Engine instance instead of creating one |
 | `enable_ssd_offload` | bool | `false` | *(advanced)* Initialize client-side `FileStorage`; required for SSD offload and descriptor-based DFS |
@@ -1314,8 +1415,8 @@ The store service CLI only accepts `--config`, `-D/--define`, `--port`, and `--m
 |----------|-------------------------|---------|-------------|
 | `MOONCAKE_MASTER` | `master_server_addr` | — (required unless `MOONCAKE_CONFIG_PATH`) | Master `host:port` |
 | `MOONCAKE_TE_META_DATA_SERVER` | `metadata_server` | `P2PHANDSHAKE` | `P2PHANDSHAKE` / `http://…:8080/metadata` / etcd address |
-| `MOONCAKE_PROTOCOL` | `protocol` | `tcp` | `tcp` / `rdma` / `efa` / `cxl` / `ascend` |
-| `MOONCAKE_DEVICE` | `rdma_devices` | empty | RDMA/EFA device(s), comma-separated; `auto-discovery` supported |
+| `MOONCAKE_PROTOCOL` | `protocol` | `tcp` | `tcp` / `rdma` / `efa` / `cxi` / `cxl` / `ascend` |
+| `MOONCAKE_DEVICE` | `rdma_devices` | empty | RDMA/EFA/CXI device(s), comma-separated; `auto-discovery` supported. For CXI, use an empty value for discovery or names such as `cxi0` |
 | `MOONCAKE_GLOBAL_SEGMENT_SIZE` | `global_segment_size` | `3355443200` (3.125 GiB) | DRAM contributed; accepts byte integer **or** suffixed form like `500gb` |
 | `MOONCAKE_LOCAL_BUFFER_SIZE` | `local_buffer_size` | `1073741824` (1 GiB) | Transfer Engine buffer; same parsing as above |
 | `MOONCAKE_LOCAL_HOSTNAME` | `local_hostname` | `localhost` | |
@@ -1370,6 +1471,18 @@ python -m mooncake.mooncake_store_service --config=<config_path> -Dtenant_id=ten
 
 Run the `mooncake_client` binary as a standalone RPC process that owns storage resources; application processes (vLLM / SGLang) use lightweight **dummy clients** to forward requests to it. It connects to the master and listens on port `50052` by default.
 
+The heartbeat handler does not wait for the shared-memory lock. A registration
+protects its own client while it is in progress, and a newly installed mapping
+renews that client's expiration deadline. After expiration, the next heartbeat
+requests a full remount using the existing `NEED_REMOUNT` status, and the dummy
+client resends its registered shared-memory descriptors automatically.
+
+Use `--threads=2` or more when running concurrent dummy requests during
+registration. With the default single RPC worker, an RPC waiting for the
+shared-memory lock can occupy the only worker and delay heartbeats. Ascend
+registration also runs on an RPC worker. Configure enough workers for the
+concurrent blocking RPCs because heartbeats share the worker pool.
+
 ```bash
 mooncake_client \
   --global_segment_size="4GB" \
@@ -1393,6 +1506,14 @@ mooncake_client \
 | `--start_offload_rpc_server` | `true` | Start the offload RPC server for dummy clients |
 | `--enable_http_server` | `false` | Enable client-side `/health`, `/metrics`, `/metrics/summary`, and `/version` endpoints |
 | `--http_port` | `9300` | Client-side HTTP endpoint port |
+
+The real client queues shared-memory registration connections while serving
+another client. It reads `MOONCAKE_UDS_LISTEN_BACKLOG` to configure its UDS
+acceptor's pending connection backlog
+(default `128`, replacing the previous fixed value `5`). It accepts a positive
+integer; an empty, invalid, or nonpositive value logs a warning and uses `128`.
+The kernel may cap this value at `net.core.somaxconn`. This setting does not
+change connection or receive timeouts.
 
 `mooncake_client --version` prints the release version plus the short git hash,
 and the same value is logged at startup.
@@ -1451,7 +1572,7 @@ The following `MC_*` variables are read directly by the engine/client at runtime
 | `MC_STORE_RPC_CLIENT_IO_THREADS` | `MC_RPC_CLIENT_IO_THREADS` | Store/Master client RPC I/O pool size. This pool is isolated from Transfer Engine traffic. Invalid values and `0` use the fallback |
 | `MC_TE_RPC_CLIENT_IO_THREADS` | `MC_RPC_CLIENT_IO_THREADS` | Transfer Engine and TENT client RPC I/O pool size. This pool is isolated from Store/Master traffic. Invalid values and `0` use the fallback |
 | `MC_USE_TENT` / `MC_USE_TEV1` | unset | Set to any value to enable the TENT (next-gen) transfer engine. Required for Intel XPU deployments (`USE_XPU=ON`): the classic engine has no XPU support |
-| `MC_STORE_CLUSTER_ID` | unset | Cluster ID label attached to client metrics |
+| `MC_STORE_CLUSTER_ID` | unset (HA discovery: `mooncake_cluster`) | HA leader-discovery namespace; must match the masters' `--cluster_id`. Also labels client metrics. Set before client startup, and update it when rebuilding with a new cluster ID |
 
 RPC client I/O pool settings are read and resolved once when the process-wide
 `Environ` singleton is initialized. Changes therefore require a process
@@ -1519,6 +1640,19 @@ Do not run binaries from before and after checksum support was introduced in the
 | `MC_MMAP_ARENA_POOL_SIZE` | unset | Pre-allocated arena pool size (e.g., `8gb`). Explicitly set to enable the arena |
 | `MC_DISABLE_MMAP_ARENA` | unset | Disable arena, fall back to per-call `mmap()`. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`) |
 | `MC_STORE_REGISTER_SPDK` | unset | Set `1` to register `ShmHelper`-allocated shared memory (host pool, dummy local buffer) with SPDK for NoF zero-copy transfers. Forces HugeTLB backing for those allocations, defaulting to 2MB hugepages when `MC_STORE_USE_HUGEPAGE` is unset. Must be set on BOTH the dummy and the real process (SPDK registration is per-process) |
+| `MC_STORE_MADV_HUGEPAGE` | unset (off) | Set `1` to back the RDMA client (local) buffer with transparent huge pages (`madvise(MADV_HUGEPAGE)`), like the RDMA global segment. Ignored when `MC_STORE_USE_HUGEPAGE` is set. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`) |
+| `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` | unset (off) | Set `1` to also allocate the SSD offload staging buffer (`MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES`) from HugeTLB pages of `MC_STORE_HUGEPAGE_SIZE`, in addition to the global segment and the client buffer. Requires `MC_STORE_USE_HUGEPAGE` and is ignored with a warning without it. When the hugepage pool is too small, client setup fails instead of falling back to base pages. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`). See the [SSD Offload guide](ssd/ssd-offload) for sizing and the mmap arena |
+
+Without `MC_STORE_USE_HUGEPAGE`, the RDMA global segment is an anonymous
+mapping advised with `madvise(MADV_HUGEPAGE)`, so it is backed by transparent
+huge pages when the host THP mode is `always` or `madvise`. Set
+`MC_STORE_MADV_HUGEPAGE=1` to back the RDMA client (local) buffer the same way;
+it is off by default. THP keeps the NIC memory-registration footprint 512x
+smaller than 4KB-backed memory, which some NICs (e.g. Pensando ionic) need to
+register more than a few GiB. THP backing is best effort: under memory
+fragmentation part of the mapping may stay base-page backed; use
+`MC_STORE_USE_HUGEPAGE` to guarantee huge pages. Dummy-client shared-memory
+buffers are not covered.
 
 RDMA Store segments backed by HugeTLB are populated in parallel immediately
 before transfer-engine registration. No additional population-mode setting is

@@ -8,11 +8,15 @@ from types import ModuleType
 
 _CPP_EXPORTS = frozenset(
     {
+        "NOF_ENABLED",
         "RangedReadSnapshot",
+        "KeyProber",
         "ObjectDataType",
+        "KVCacheKind",
         "SoftPinAction",
         "ReplicateConfig",
         "ExistOptions",
+        "PhysicalPlacement",
         "ReplicaStatus",
         "MemoryDescriptor",
         "DiskDescriptor",
@@ -21,6 +25,11 @@ _CPP_EXPORTS = frozenset(
         "TaskType",
         "TaskStatus",
         "QueryTaskResponse",
+        "JobType",
+        "JobStatus",
+        "QueryJobResponse",
+        "ListTasksResponse",
+        "ListDrainJobsResponse",
         "BufferHandle",
         "BufferLeaseView",
         "BufferLease",
@@ -55,6 +64,7 @@ _CPP_EXPORTS = frozenset(
         "REPLICA_MOVE",
         "PENDING",
         "SUCCESS",
+        "CANCELED",
     }
 )
 
@@ -68,6 +78,7 @@ _CPP_INTERNAL_EXPORTS = frozenset(
 
 _RS_EXPORTS = frozenset(
     {
+        "NOF_ENABLED",
         "MooncakeDistributedStore",
         "MooncakeHostMemAllocator",
         "BufferPool",

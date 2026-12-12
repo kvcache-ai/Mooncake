@@ -32,8 +32,6 @@ class MasterMetricManager {
     MasterMetricManager& operator=(MasterMetricManager&&) = delete;
 
     // Memory Storage Metrics(global & segment)
-    void inc_allocated_mem_size(const std::string& segment, int64_t val = 1);
-    void dec_allocated_mem_size(const std::string& segment, int64_t val = 1);
     void reset_allocated_mem_size();
     void inc_total_mem_capacity(const std::string& segment, int64_t val = 1);
     void dec_total_mem_capacity(const std::string& segment, int64_t val = 1);
@@ -57,8 +55,6 @@ class MasterMetricManager {
     void inc_total_get_nums(int64_t val = 1);
 
     // NoF segment Metrics
-    void inc_allocated_nof_size(const std::string& segment, int64_t val = 1);
-    void dec_allocated_nof_size(const std::string& segment, int64_t val = 1);
     void reset_allocated_nof_size();
     void inc_total_nof_capacity(const std::string& segment, int64_t val = 1);
     void dec_total_nof_capacity(const std::string& segment, int64_t val = 1);
@@ -68,7 +64,10 @@ class MasterMetricManager {
      * @brief Refresh storage gauges from authoritative allocator snapshots.
      *
      * This is an observability projection. Business code must use the domain
-     * snapshots directly and must not read the resulting gauges.
+     * snapshots directly and must not read the resulting gauges. Allocation
+     * and deallocation no longer write the allocated gauges, so allocated
+     * bytes (including standby-restored segments) become visible only after
+     * this projection runs.
      */
     void project_storage_usage(const TieredStorageUsageSnapshot& snapshot);
 
@@ -104,10 +103,11 @@ class MasterMetricManager {
     int64_t get_segment_total_mem_capacity(const std::string& segment);
 
     // Remove per-segment memory labels only when both usage and capacity are
-    // zero. Allocator destruction and capacity release retry cleanup when
-    // retained resources are released. Cleanup is best-effort: the zero check
-    // and removal are not atomic with concurrent updates, avoiding a global
-    // lock on the allocation hot path.
+    // zero. Capacity release retries cleanup after the last mounted reference
+    // goes away. Allocated bytes are owned by project_storage_usage(), which
+    // removes labels for segments absent from the projected snapshot; the
+    // allocation path never writes them. The zero check and removal are
+    // best-effort and not atomic with concurrent projection.
     void remove_segment_metrics(const std::string& segment);
 
     // NoF segment Metrics
@@ -164,7 +164,6 @@ class MasterMetricManager {
     void client_liveness_recovered();
     void client_liveness_became_offline();
     void on_client_liveness_record_removed(ClientLivenessState state);
-    void reset_client_liveness_metrics(int64_t active_records = 0);
     void inc_client_offboarding_queue_depth(int64_t jobs = 1);
     void dec_client_offboarding_queue_depth(int64_t jobs = 1);
     void inc_client_offboarding_retry();
@@ -189,6 +188,8 @@ class MasterMetricManager {
     void inc_exist_key_failures(int64_t val = 1);
     void inc_remove_requests(int64_t val = 1);
     void inc_remove_failures(int64_t val = 1);
+    void inc_remove_by_prefixes_requests(int64_t val = 1);
+    void inc_remove_by_prefixes_failures(int64_t val = 1);
     void inc_remove_by_regex_requests(int64_t val = 1);
     void inc_remove_by_regex_failures(int64_t val = 1);
     void inc_remove_all_requests(int64_t val = 1);
@@ -389,6 +390,53 @@ class MasterMetricManager {
     void inc_offload_cancelled(const std::string& client_id, int64_t val = 1);
     void inc_offload_enqueue_rejected(const std::string& client_id,
                                       int64_t val = 1);
+    // Async offload-on-evict (--offload_on_evict_async); never touched with
+    // it off.
+    // Memory queued for offload by eviction whose copy has not ended yet.
+    void set_offload_evict_pending(int64_t bytes, int64_t objects);
+    int64_t get_offload_evict_pending_bytes();
+    int64_t get_offload_evict_pending_objects();
+    // Of those, the bytes queued to owners that have stalled
+    // (--offload_on_evict_stall_ms without reporting a copy).
+    void set_offload_evict_stalled_bytes(int64_t bytes);
+    int64_t get_offload_evict_stalled_bytes();
+    // Eviction pushes refused because an owner had as many offloads in
+    // flight as offloading_queue_limit x offload_cap_ratio allows, had
+    // stalled, or had its queue full.
+    void inc_offload_evict_no_room(int64_t val = 1);
+    int64_t get_offload_evict_no_room();
+    // Memory freed as an eviction offload landed.
+    void inc_offload_evict_freed(int64_t bytes);
+    int64_t get_offload_evict_freed();
+    int64_t get_offload_evict_freed_bytes();
+    // Landed offloads whose memory stayed: read_again (a lease was granted
+    // since eviction queued it), pinned or busy (another task holds it).
+    void inc_offload_evict_kept(const std::string& reason);
+    int64_t get_offload_evict_kept(const std::string& reason);
+    // Eviction ticks that held a round back: no_room, wait_for_landings.
+    void inc_offload_evict_round_skipped(const std::string& reason);
+    int64_t get_offload_evict_round_skipped(const std::string& reason);
+    // Copy reports whose token no task carries any more: not registered.
+    void inc_offload_evict_stale_landing(int64_t val = 1);
+    int64_t get_offload_evict_stale_landing();
+    // Sources of copies a store had taken, held by those copies when their
+    // object went.
+    void inc_offload_evict_detached(int64_t val = 1);
+    int64_t get_offload_evict_detached();
+    // Ticks that waited for the landings in flight instead of queueing
+    // another round (round_skipped{reason="wait_for_landings"}).
+    void inc_offload_evict_waited_for_frees(int64_t val = 1);
+    int64_t get_offload_evict_waited_for_frees();
+    // Eviction queued the offload -> its copy registered, and -> its memory
+    // freed as the copy landed, in microseconds (exported in ms); landed
+    // copies whose memory stayed because a read lease was live
+    // (kept{reason="read_again"}).
+    void observe_offload_evict_write_latency(int64_t us);
+    void observe_offload_evict_free_latency(int64_t us);
+    int64_t get_offload_evict_write_latency_count();
+    int64_t get_offload_evict_free_latency_count();
+    void inc_offload_evict_lease_wait(int64_t val = 1);
+    int64_t get_offload_evict_lease_wait();
 
     // Promotion-on-hit Metrics Getters
     int64_t get_promotion_in_flight();
@@ -681,6 +729,8 @@ class MasterMetricManager {
     ylt::metric::counter_t exist_key_failures_;
     ylt::metric::counter_t remove_requests_;
     ylt::metric::counter_t remove_failures_;
+    ylt::metric::counter_t remove_by_prefixes_requests_;
+    ylt::metric::counter_t remove_by_prefixes_failures_;
     ylt::metric::counter_t remove_by_regex_requests_;
     ylt::metric::counter_t remove_by_regex_failures_;
     ylt::metric::counter_t remove_all_requests_;
@@ -817,6 +867,20 @@ class MasterMetricManager {
     ylt::metric::dynamic_counter_1t offload_failed_total_;
     ylt::metric::dynamic_counter_1t offload_cancelled_total_;
     ylt::metric::dynamic_counter_1t offload_enqueue_rejected_total_;
+    ylt::metric::gauge_t offload_evict_pending_bytes_;
+    ylt::metric::gauge_t offload_evict_pending_objects_;
+    ylt::metric::gauge_t offload_evict_stalled_bytes_;
+    ylt::metric::counter_t offload_evict_no_room_total_;
+    ylt::metric::counter_t offload_evict_freed_total_;
+    ylt::metric::counter_t offload_evict_freed_bytes_total_;
+    ylt::metric::dynamic_counter_1t offload_evict_kept_total_;
+    ylt::metric::dynamic_counter_1t offload_evict_round_skipped_total_;
+    ylt::metric::counter_t offload_evict_stale_landings_total_;
+    ylt::metric::counter_t offload_evict_detached_total_;
+    ylt::metric::counter_t offload_evict_waited_for_frees_total_;
+    ylt::metric::histogram_t offload_evict_write_latency_ms_;
+    ylt::metric::histogram_t offload_evict_free_latency_ms_;
+    ylt::metric::counter_t offload_evict_lease_wait_total_;
 
     // CopyStart, CopyEnd, CopyRevoke, MoveStart, MoveEnd, MoveRevoke Metrics
     ylt::metric::counter_t copy_start_requests_;

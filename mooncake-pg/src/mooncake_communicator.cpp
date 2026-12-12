@@ -13,7 +13,9 @@
 #include <glog/logging.h>
 
 #include "common.h"
+#include "config.h"
 #include "error_types.h"
+#include "control_plane/collective_algorithm_policy.h"
 #include "gpu_runtime.h"
 #include "memory_location.h"
 #include "pg_host_ip_resolve.h"
@@ -79,19 +81,8 @@ PGResult<DeviceRouteConfig> loadDeviceRouteConfigFromEnvironment() {
 PGResult<std::optional<DeviceAllReduceAlgorithm>>
 loadCollectiveAlgorithmFromEnvironment() {
     const char* raw_value = std::getenv("MOONCAKE_PG_COLLECTIVE_ALGORITHM");
-    if (!raw_value || std::string_view(raw_value) == "auto") {
-        return std::optional<DeviceAllReduceAlgorithm>{};
-    }
-    const std::string_view value(raw_value);
-    if (value == "ring") {
-        return std::optional{DeviceAllReduceAlgorithm::Ring};
-    }
-    if (value == "oneshot") {
-        return std::optional{DeviceAllReduceAlgorithm::OneShot};
-    }
-    return makePGError(PGErrorCode::InvalidArgument,
-                       "MOONCAKE_PG_COLLECTIVE_ALGORITHM must be 'auto', "
-                       "'ring', or 'oneshot'");
+    return parseCollectiveAlgorithm(raw_value ? std::string_view(raw_value)
+                                              : std::string_view("auto"));
 }
 
 void copyDeviceToDevice(void* dst, const void* src, size_t bytes,
@@ -243,8 +234,8 @@ PGResult<void> MooncakePGContext::initialize(int rank, int world_size) {
     // initialized before connectCoordinator starts the AgentHost.
     if (!engine_initialized) {
 #ifdef USE_MACA
-        PG_VALIDATE_ARG(std::getenv("MC_MACA_HOST_TRANSPORT") != nullptr,
-                        "MACA PG requires MC_MACA_HOST_TRANSPORT=1");
+        PG_VALIDATE_ARG(globalConfig().maca_host_transport,
+                        "MACA PG requires MC_MACA_HOST_TRANSPORT=1|true");
 #endif
         // P2PHANDSHAKE publishes host_ip:<rpc_port> as the segment name. The
         // default host_ip is 127.0.0.1, which hangs multi-node jobs that forget
@@ -621,14 +612,28 @@ PGResult<void> MooncakeCommunicator::initialize(
         PG_TRY_TE(context_.engine->registerLocalMemory(recv_buffer_[index],
                                                        kBufferSize, location));
 
-        // Register CPU synchronization regions.
-        cpu_sync_send_region_[index] = new int32_t[kMaxNumRanks]{};
-        cpu_sync_recv_region_[index] = new int32_t[kMaxNumRanks]{};
+        // Register CPU synchronization regions (see HalfSendSync and
+        // HalfRecvSync). A half receives into two sets of flags, used by its
+        // consecutive runs in turn: a rank clears a run's flags when it
+        // finishes that run, and a faster peer may already have written its
+        // flag for the next run. A GPU communicator's send region is mapped
+        // into the device, which counts this rank's reads there.
+        if (is_cpu_) {
+            cpu_sync_send_region_[index] =
+                new int32_t[sizeof(HalfSendSync) / sizeof(int32_t)]{};
+        } else {
+            PG_TRY_CUDA(cudaHostAlloc(
+                reinterpret_cast<void**>(&cpu_sync_send_region_[index]),
+                sizeof(HalfSendSync), cudaHostAllocMapped));
+            std::memset(cpu_sync_send_region_[index], 0, sizeof(HalfSendSync));
+        }
+        cpu_sync_recv_region_[index] =
+            new int32_t[sizeof(HalfRecvSync) / sizeof(int32_t)]{};
         PG_TRY_TE(context_.engine->registerLocalMemory(
-            cpu_sync_send_region_[index], kMaxNumRanks * sizeof(int32_t),
+            cpu_sync_send_region_[index], sizeof(HalfSendSync),
             kWildcardLocation));
         PG_TRY_TE(context_.engine->registerLocalMemory(
-            cpu_sync_recv_region_[index], kMaxNumRanks * sizeof(int32_t),
+            cpu_sync_recv_region_[index], sizeof(HalfRecvSync),
             kWildcardLocation));
     }
 
@@ -691,6 +696,14 @@ PGResult<void> MooncakeCommunicator::initialize(
         PG_TRY_CUDA(cudaHostGetDevicePointer(&meta_->activeRanksDevice,
                                              meta_->activeRanks, 0));
         std::fill_n(meta_->activeRanks, max_group_size_, false);
+    }
+    meta_->halfReads = reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])
+                           ->readCounts.halfReads;
+    if (is_cpu_) {
+        meta_->halfReadsDevice = meta_->halfReads;
+    } else {
+        PG_TRY_CUDA(cudaHostGetDevicePointer(&meta_->halfReadsDevice,
+                                             meta_->halfReads, 0));
     }
 
     // Initial local endpoint info.
@@ -1554,7 +1567,11 @@ PGResult<void> MooncakeCommunicator::shutdown() {
                 cpu_sync_recv_region_[index]);
             context_.engine->unregisterLocalMemory(send_buffer_[index]);
             context_.engine->unregisterLocalMemory(recv_buffer_[index]);
-            delete[] cpu_sync_send_region_[index];
+            if (is_cpu_) {
+                delete[] cpu_sync_send_region_[index];
+            } else {
+                cudaFreeHost(cpu_sync_send_region_[index]);
+            }
             delete[] cpu_sync_recv_region_[index];
             if (is_cpu_) {
                 std::free(send_buffer_[index]);
@@ -1621,7 +1638,7 @@ PGResult<void> MooncakeCommunicator::syncActiveRanksMirror() const {
             cudaMemcpyHostToDevice, active_ranks_mirror_stream_.value().get()));
         // Outside same-device kernel recovery, complete this independent
         // mirror stream before publishing the new GroupView epoch.
-        PG_TRY(active_ranks_mirror_stream_.value().synchronize());
+        PG_TRY(active_ranks_mirror_stream_.value().synchronizeIndependent());
     } else {
         auto active_ranks = getActiveRanks();
         std::memcpy(active_ranks_mirror_, active_ranks.data(), bytes);
@@ -1835,6 +1852,46 @@ void MooncakeCommunicator::applyGroupState(
         previous_active_ranks[local_rank] = meta_->activeRanks[local_rank];
     }
 
+    // A rank being admitted counts a half's runs from zero, so every rank
+    // restarts the counts at this view. A view that only removes ranks does not
+    // restart them: it lands between chunks, the ranks that stay can be one run
+    // apart when they apply it, and they must not pick different flag sets.
+    if (next_mode == CollectiveExtensionState::Normal) {
+        const bool self_admitted =
+            self_active && (mode != CollectiveExtensionState::Normal ||
+                            !previous_active_ranks[rank_]);
+        bool any_admitted = self_admitted;
+        for (size_t local_rank = 0; local_rank < view.rank_order.size();
+             ++local_rank) {
+            const auto global_rank = view.rank_order[local_rank];
+            any_admitted |= view.members[global_rank].isActive() &&
+                            !previous_active_ranks[local_rank];
+        }
+        if (any_admitted) {
+            // A rank admitted here took no part in the runs before, and a peer
+            // may still be reading some of them. It learns how many reads the
+            // peer must reach first from the runs the peer had started when
+            // it applied this view, which the restart of the counts hands
+            // over. A view's epoch is never 0.
+            const uint32_t tag = static_cast<uint32_t>(view.epoch);
+            auto& counts =
+                reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])
+                    ->readCounts;
+            for (int half = 0; half < 2; ++half) {
+                admission_half_runs_[half] +=
+                    meta_->bufferHalfRuns[half].exchange(
+                        0, std::memory_order_relaxed);
+                std::atomic_ref<uint64_t>(counts.admissionHalfRuns[half])
+                    .store(syncFlagWord(tag, admission_half_runs_[half]),
+                           std::memory_order_release);
+            }
+            // The founding members of a group take part in all its runs.
+            if (self_admitted && mode != CollectiveExtensionState::Isolated) {
+                meta_->admissionTag.store(tag, std::memory_order_release);
+            }
+        }
+    }
+
     // The execution mode determines the effective active ranks consumed by
     // kernels. Isolated and Quiescing use a local-only mask; Normal follows the
     // Coordinator's committed membership view.
@@ -1905,7 +1962,7 @@ void MooncakeCommunicator::applyGroupState(
         switch (next_mode) {
             case CollectiveExtensionState::Isolated:
             case CollectiveExtensionState::Quiescing:
-                PG_ASSERT_OK(device_collective_->useLocalOnly(view.epoch));
+                PG_ASSERT_OK(device_collective_->useLocalOnly(view));
                 break;
             case CollectiveExtensionState::Normal:
                 PG_ASSERT_OK(device_collective_->applyGroupView(view));

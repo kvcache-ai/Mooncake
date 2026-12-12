@@ -14,6 +14,10 @@
 
 #include "transport/rdma_transport/worker_pool.h"
 
+#ifdef WITH_METRICS
+#include "rail_metrics.h"
+#endif
+
 #include <sys/epoll.h>
 
 #include <algorithm>
@@ -496,6 +500,14 @@ static bool isHandshakeRpcFailure(int ret) {
 // Shared by all local RNICs; pruned alongside the existing connection pauses.
 static ConnectPauseTracker active_endpoint_connect_pause(getCurrentTimeInNano);
 
+// Host part of a handshake server name ("host:port" -> "host"), stripped the
+// same way as normalizeNicPath(). Engines on one machine share the host and
+// differ only in their handshake port.
+static std::string setupHostOf(const std::string &server) {
+    const size_t colon = server.rfind(':');
+    return colon == std::string::npos ? server : server.substr(0, colon);
+}
+
 class ActiveEndpointSetupExecutor {
    public:
     explicit ActiveEndpointSetupExecutor(size_t thread_count) : running_(true) {
@@ -534,7 +546,8 @@ class ActiveEndpointSetupExecutor {
         }
         // One RPC per server; an invalid future defers admission without
         // queuing.
-        if (in_flight_.size() >= workers_.size() || in_flight_.count(server))
+        if (in_flight_.size() >= workers_.size() || in_flight_.count(server) ||
+            !hostAdmits(server))
             return {};
         std::packaged_task<int()> task([this, operation = std::move(operation),
                                         server, exception_error]() mutable {
@@ -551,7 +564,7 @@ class ActiveEndpointSetupExecutor {
             return ret;
         });
         auto future = task.get_future();
-        in_flight_.insert(server);
+        in_flight_.emplace(server, std::chrono::steady_clock::now());
         try {
             tasks_.emplace(std::move(task));
         } catch (...) {
@@ -563,6 +576,28 @@ class ActiveEndpointSetupExecutor {
     }
 
    private:
+    // Engines on one machine are separate servers, so without a host limit
+    // one hung machine (process stopped, kernel still accepting TCP) can hold
+    // every slot for the full handshake read timeout and starve new
+    // connections to healthy hosts. A host may hold at most half of the
+    // slots. Once every RPC it holds has been running longer than
+    // kStalledRpcThreshold, it may also use one extra slot, so that healthy
+    // engines on a partially hung machine are still reached one at a time.
+    // Caller holds mutex_.
+    bool hostAdmits(const std::string &server) const {
+        constexpr auto kStalledRpcThreshold = std::chrono::seconds(1);
+        const size_t limit = std::max<size_t>(1, workers_.size() / 2);
+        const auto host = setupHostOf(server);
+        const auto now = std::chrono::steady_clock::now();
+        size_t held = 0, recent = 0;
+        for (const auto &[in_flight_server, started] : in_flight_) {
+            if (setupHostOf(in_flight_server) != host) continue;
+            ++held;
+            if (now - started < kStalledRpcThreshold) ++recent;
+        }
+        return held < limit || (held == limit && recent == 0);
+    }
+
     void complete(const std::string &server, int ret) {
         std::lock_guard<std::mutex> lock(mutex_);
         in_flight_.erase(server);
@@ -593,7 +628,9 @@ class ActiveEndpointSetupExecutor {
     std::mutex mutex_;
     std::condition_variable cv_;
     bool running_;
-    std::unordered_set<std::string> in_flight_;
+    // Server -> submit time of its in-flight RPC.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        in_flight_;
 };
 
 static ActiveEndpointSetupExecutor &activeEndpointSetupExecutor() {
@@ -743,15 +780,19 @@ void WorkerPool::enqueueSlicesToOwner(int owner_thread,
     if (slices.empty()) return;
     std::lock_guard<std::mutex> lock(worker_slice_queue_lock_[owner_thread]);
     auto &queues = worker_slice_queue_[owner_thread];
-    const std::string *last_path = nullptr;
-    SliceList *dst = nullptr;
-    for (auto *slice : slices) {
-        const std::string &path = slice->peerNicPath();
-        if (dst == nullptr || *last_path != path) {
-            last_path = &path;
-            dst = &queues[path];
+    auto it = slices.begin();
+    const auto end = slices.end();
+    while (it != end) {
+        const std::string *run_path = &(*it)->peerNicPath();
+        auto run_end = it + 1;
+        while (run_end != end) {
+            const std::string *next_path = &(*run_end)->peerNicPath();
+            if (next_path != run_path && *next_path != *run_path) break;
+            ++run_end;
         }
-        dst->push_back(slice);
+        auto &dst = queues[*run_path];
+        dst.insert(dst.end(), it, run_end);
+        it = run_end;
     }
 }
 
@@ -801,8 +842,11 @@ int WorkerPool::submitPostSend(
         tl_last_cache_ts = current_ts;
     }
 
+    SegmentID pre_last_target_id = static_cast<SegmentID>(-1);
     for (auto &slice : slice_list) {
         auto target_id = slice->target_id;
+        if (target_id == pre_last_target_id) continue;
+        pre_last_target_id = target_id;
         if (!segment_desc_map.count(target_id)) {
             segment_desc_map[target_id] =
                 context_.engine().meta()->getSegmentDescByID(target_id);
@@ -817,38 +861,45 @@ int WorkerPool::submitPostSend(
 #else
     std::unordered_map<SegmentID, std::shared_ptr<RdmaTransport::SegmentDesc>>
         segment_desc_map;
-    for (auto &slice : slice_list) {
-        auto target_id = slice->target_id;
-        if (!segment_desc_map.count(target_id))
-            segment_desc_map[target_id] =
-                context_.engine().meta()->getSegmentDescByID(target_id);
-    }
 #endif  // CONFIG_CACHE_SEGMENT_DESC
 
     SliceList prepared_slice_list;
+    prepared_slice_list.reserve(slice_list.size());
     uint64_t submitted_slice_count = 0;
     thread_local std::unordered_map<int, uint64_t> failed_target_ids;
     BatchRdmaDeviceCache peer_device_cache;
     int last_buffer_id = -1;
     int last_device_id = -1;
     SegmentID last_target_id = static_cast<SegmentID>(-1);
+    std::shared_ptr<RdmaTransport::SegmentDesc> *last_peer_desc_slot = nullptr;
     for (auto &slice : slice_list) {
-        if (failed_target_ids.count(slice->target_id)) {
-            auto ts = failed_target_ids[slice->target_id];
-            if (getCurrentTimeInNano() - ts < 100000000ull) {
-                slice->markFailed();
-                continue;
-            } else {
-                failed_target_ids.erase(slice->target_id);
+        if (!failed_target_ids.empty()) {
+            auto failed_it = failed_target_ids.find(slice->target_id);
+            if (failed_it != failed_target_ids.end()) {
+                if (getCurrentTimeInNano() - failed_it->second < 100000000ull) {
+                    slice->markFailed();
+                    continue;
+                } else {
+                    failed_target_ids.erase(failed_it);
+                }
             }
         }
-        auto &peer_segment_desc = segment_desc_map[slice->target_id];
         int buffer_id, device_id;
-        if (slice->target_id != last_target_id) {
+        if (!last_peer_desc_slot || slice->target_id != last_target_id) {
+            auto it = segment_desc_map.find(slice->target_id);
+            if (it == segment_desc_map.end()) {
+                it = segment_desc_map
+                         .emplace(slice->target_id,
+                                  context_.engine().meta()->getSegmentDescByID(
+                                      slice->target_id))
+                         .first;
+            }
+            last_peer_desc_slot = &it->second;
             last_buffer_id = -1;
             last_device_id = -1;
             last_target_id = slice->target_id;
         }
+        auto &peer_segment_desc = *last_peer_desc_slot;
         if (peer_device_cache.select(
                 peer_segment_desc, slice->rdma.dest_addr, slice->length,
                 buffer_id, device_id, [&] {
@@ -953,21 +1004,54 @@ int WorkerPool::submitPostSend(
 
 void WorkerPool::enqueuePreparedSlices(const SliceList &slice_list,
                                        uint64_t submitted_slice_count) {
-    std::vector<SliceList> by_owner(static_cast<size_t>(worker_count_));
-    for (auto *slice : slice_list) {
-        const int owner_thread = postingThreadForPeer(slice->peerNicPath());
-        if (owner_thread < 0 || owner_thread >= worker_count_) {
-            LOG(ERROR) << "Invalid RDMA worker owner " << owner_thread
-                       << " for peer " << slice->peerNicPath();
-            slice->markFailed();
-            processed_slice_count_.fetch_add(1);
-            continue;
+    if (!slice_list.empty()) {
+        // Fast path: most batches target one peer NIC (one owner worker).
+        // Cache owner lookup by interned path pointer to avoid rehashing the
+        // peer NIC string on every slice and skip intermediate vector copies.
+        const std::string *last_path = &slice_list[0]->peerNicPath();
+        int last_owner = postingThreadForPeer(*last_path);
+        bool single_owner = (last_owner >= 0 && last_owner < worker_count_);
+        if (single_owner) {
+            for (size_t i = 1; i < slice_list.size(); ++i) {
+                const std::string *path = &slice_list[i]->peerNicPath();
+                if (path == last_path) continue;
+                int owner = postingThreadForPeer(*path);
+                if (owner != last_owner) {
+                    single_owner = false;
+                    break;
+                }
+                last_path = path;
+            }
         }
-        by_owner[static_cast<size_t>(owner_thread)].push_back(slice);
-    }
-    for (int owner_thread = 0; owner_thread < worker_count_; ++owner_thread) {
-        enqueueSlicesToOwner(owner_thread,
-                             by_owner[static_cast<size_t>(owner_thread)]);
+        if (single_owner) {
+            enqueueSlicesToOwner(last_owner, slice_list);
+        } else {
+            std::vector<SliceList> by_owner(static_cast<size_t>(worker_count_));
+            const std::string *cached_path = nullptr;
+            int cached_owner = -1;
+            for (auto *slice : slice_list) {
+                const std::string *path = &slice->peerNicPath();
+                int owner_thread = cached_owner;
+                if (path != cached_path) {
+                    owner_thread = postingThreadForPeer(*path);
+                    cached_path = path;
+                    cached_owner = owner_thread;
+                }
+                if (owner_thread < 0 || owner_thread >= worker_count_) {
+                    LOG(ERROR) << "Invalid RDMA worker owner " << owner_thread
+                               << " for peer " << *path;
+                    slice->markFailed();
+                    processed_slice_count_.fetch_add(1);
+                    continue;
+                }
+                by_owner[static_cast<size_t>(owner_thread)].push_back(slice);
+            }
+            for (int owner_thread = 0; owner_thread < worker_count_;
+                 ++owner_thread) {
+                enqueueSlicesToOwner(
+                    owner_thread, by_owner[static_cast<size_t>(owner_thread)]);
+            }
+        }
     }
 
     submitted_slice_count_.fetch_add(submitted_slice_count);
@@ -1371,11 +1455,6 @@ void WorkerPool::performPostSend(int thread_id) {
             const size_t admitted_count =
                 adaptive_congestion_control_.gate(entry.second);
             if (admitted_count != 0) {
-                auto auto_gid_token = endpoint->autoGidCompletionToken();
-                for (size_t i = 0; i < admitted_count; ++i) {
-                    entry.second[i]->rdma.endpoint = endpoint.get();
-                    entry.second[i]->rdma.auto_gid_token = auto_gid_token;
-                }
                 const size_t failed_before = failed_slice_list.size();
                 const size_t queued_before = entry.second.size();
                 endpoint->submitPostSendLimited(entry.second, failed_slice_list,
@@ -1392,11 +1471,6 @@ void WorkerPool::performPostSend(int thread_id) {
             }
         } else {
 #endif
-            auto auto_gid_token = endpoint->autoGidCompletionToken();
-            for (auto *slice : entry.second) {
-                slice->rdma.endpoint = endpoint.get();
-                slice->rdma.auto_gid_token = auto_gid_token;
-            }
             endpoint->submitPostSend(entry.second, failed_slice_list);
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         }
@@ -1454,8 +1528,7 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
         }
     }
 
-    const static size_t kPollCount = 64;
-    std::vector<ibv_wc> wc_list;
+    constexpr size_t kPollCount = 256;
     const int cq_index = cqIndexForPostingThread(thread_id);
     if (cq_index < 0) return 0;
     if (!context_.cq(cq_index)) return 0;
@@ -1469,13 +1542,118 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
 
     int wr_retired = 0;
     const bool use_fifo = globalConfig().rdma_signal_interval > 1;
+    const bool track_posted = globalConfig().track_rdma_posted_slices;
+
+    std::atomic<int> *last_qp_depth = nullptr;
+    int qp_depth_batch = 0;
+    auto flush_qp_depth = [&]() {
+        if (last_qp_depth && qp_depth_batch) {
+            last_qp_depth->fetch_sub(qp_depth_batch, std::memory_order_acq_rel);
+        }
+        last_qp_depth = nullptr;
+        qp_depth_batch = 0;
+    };
+
+#ifdef WITH_METRICS
+    RailCounters *last_rail = nullptr;
+    uint64_t rail_bytes = 0;
+    uint64_t rail_latency_ns = 0;
+    uint64_t rail_completions = 0;
+    uint64_t rail_errors = 0;
+    auto flush_rail_metrics = [&]() {
+        if (!last_rail) return;
+        if (rail_bytes)
+            last_rail->bytes.fetch_add(rail_bytes, std::memory_order_relaxed);
+        if (rail_latency_ns)
+            last_rail->latency_ns.fetch_add(rail_latency_ns,
+                                            std::memory_order_relaxed);
+        if (rail_errors)
+            last_rail->errors.fetch_add(rail_errors, std::memory_order_relaxed);
+        if (rail_completions)
+            last_rail->completions.fetch_add(rail_completions,
+                                             std::memory_order_relaxed);
+        last_rail = nullptr;
+        rail_bytes = 0;
+        rail_latency_ns = 0;
+        rail_completions = 0;
+        rail_errors = 0;
+    };
+#endif
+
+    if (!use_fifo) {
+        size_t valid_count = 0;
+        for (int i = 0; i < nr_poll; ++i) {
+            Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
+            if (!completed) continue;
+            assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
+            if (completed->rdma.qp_depth) {
+                if (completed->rdma.qp_depth != last_qp_depth) {
+                    flush_qp_depth();
+                    last_qp_depth = completed->rdma.qp_depth;
+                }
+                ++qp_depth_batch;
+            }
+            ++wr_retired;
+#ifdef WITH_METRICS
+            // Registry entries remain valid after endpoint reclamation, so
+            // batching RailCounters updates across CQEs is lifetime-safe.
+            auto *rail = completed->rdma.endpoint
+                             ? completed->rdma.endpoint->railCounters()
+                             : nullptr;
+            if (rail) {
+                if (rail != last_rail) {
+                    flush_rail_metrics();
+                    last_rail = rail;
+                }
+                rail_bytes += completed->length;
+                const auto post_ts = completed->ts;
+                if (post_ts > 0 && static_cast<uint64_t>(post_ts) < poll_ts) {
+                    rail_latency_ns += (poll_ts - post_ts);
+                }
+                if (wc[i].status != IBV_WC_SUCCESS &&
+                    wc[i].status != IBV_WC_WR_FLUSH_ERR) {
+                    ++rail_errors;
+                }
+                ++rail_completions;
+            }
+#endif
+            if (valid_count != static_cast<size_t>(i)) wc[valid_count] = wc[i];
+            ++valid_count;
+        }
+        flush_qp_depth();
+#ifdef WITH_METRICS
+        flush_rail_metrics();
+#endif
+        if (track_posted && valid_count > 0) {
+            std::lock_guard<std::mutex> lock(posted_slices_mutex_);
+            for (size_t i = 0; i < valid_count; ++i) {
+                posted_slices_.erase(
+                    reinterpret_cast<Transport::Slice *>(wc[i].wr_id));
+            }
+        }
+        if (wr_retired)
+            context_.cqOutstandingCount(cq_index)->fetch_sub(
+                wr_retired, std::memory_order_acq_rel);
+        if (valid_count > 0)
+            processCompletions(thread_id, wc, valid_count,
+                               defer_local_redispatch);
+        return nr_poll;
+    }
+
+    std::vector<ibv_wc> wc_list;
+    wc_list.reserve(static_cast<size_t>(nr_poll));
     std::vector<Transport::Slice *> drained;
     for (int i = 0; i < nr_poll; ++i) {
         Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
         if (!completed) continue;
         assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
+#ifdef WITH_METRICS
+        auto *rail = completed->rdma.endpoint
+                         ? completed->rdma.endpoint->railCounters()
+                         : nullptr;
+#endif
         drained.clear();
-        if (use_fifo && completed->rdma.endpoint) {
+        if (completed->rdma.endpoint) {
             const size_t n = completed->rdma.endpoint->collectPostedCompletions(
                 completed, drained);
             // Stale CQE for a WR already retired by an earlier CQE. Do not
@@ -1484,12 +1662,34 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
             if (n == 0) continue;
         } else {
             drained.push_back(completed);
-            if (completed->rdma.qp_depth)
-                completed->rdma.qp_depth->fetch_sub(1,
-                                                    std::memory_order_acq_rel);
+            if (completed->rdma.qp_depth) {
+                if (completed->rdma.qp_depth != last_qp_depth) {
+                    flush_qp_depth();
+                    last_qp_depth = completed->rdma.qp_depth;
+                }
+                ++qp_depth_batch;
+            }
         }
         wr_retired += static_cast<int>(drained.size());
-        if (globalConfig().track_rdma_posted_slices) {
+#ifdef WITH_METRICS
+        if (rail) {
+            if (rail != last_rail) {
+                flush_rail_metrics();
+                last_rail = rail;
+            }
+            for (const auto *slice : drained) rail_bytes += slice->length;
+            const auto post_ts = completed->ts;
+            if (post_ts > 0 && static_cast<uint64_t>(post_ts) < poll_ts) {
+                rail_latency_ns += (poll_ts - post_ts) * drained.size();
+            }
+            if (wc[i].status != IBV_WC_SUCCESS &&
+                wc[i].status != IBV_WC_WR_FLUSH_ERR) {
+                ++rail_errors;
+            }
+            rail_completions += drained.size();
+        }
+#endif
+        if (track_posted) {
             std::lock_guard<std::mutex> lock(posted_slices_mutex_);
             for (auto *slice : drained) posted_slices_.erase(slice);
         }
@@ -1503,18 +1703,105 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
             wc_list.push_back(expanded);
         }
     }
+    flush_qp_depth();
+#ifdef WITH_METRICS
+    flush_rail_metrics();
+#endif
     if (wr_retired)
         context_.cqOutstandingCount(cq_index)->fetch_sub(
             wr_retired, std::memory_order_acq_rel);
 
     if (!wc_list.empty())
-        processCompletions(thread_id, wc_list, defer_local_redispatch);
+        processCompletions(thread_id, wc_list.data(), wc_list.size(),
+                           defer_local_redispatch);
     return nr_poll;
 }
 
 void WorkerPool::processCompletions(int thread_id,
                                     const std::vector<ibv_wc> &wc_list,
                                     bool defer_local_redispatch) {
+    processCompletions(thread_id, wc_list.data(), wc_list.size(),
+                       defer_local_redispatch);
+}
+
+void WorkerPool::processCompletions(int thread_id, const ibv_wc *wc_arr,
+                                    size_t wc_count,
+                                    bool defer_local_redispatch) {
+    if (wc_count == 0) return;
+    bool all_success = true;
+    for (size_t i = 0; i < wc_count; ++i) {
+        if (wc_arr[i].status != IBV_WC_SUCCESS) {
+            all_success = false;
+            break;
+        }
+    }
+    if (all_success) {
+#ifndef USE_EVENT_DRIVEN_COMPLETION
+        Transport::BatchID pinned_batch_id = 0;
+        uint64_t batch_completed = 0;
+        auto flush_pinned_batch = [&]() {
+            if (!pinned_batch_id) return;
+            auto &bd = Transport::toBatchDesc(pinned_batch_id);
+            if (batch_completed) {
+                bd.finished_task_count.fetch_add(batch_completed,
+                                                 std::memory_order_acq_rel);
+            }
+            bd.active_completion_callbacks.fetch_sub(1,
+                                                     std::memory_order_acq_rel);
+            pinned_batch_id = 0;
+            batch_completed = 0;
+        };
+#endif
+        for (size_t i = 0; i < wc_count; ++i) {
+            const auto &wc = wc_arr[i];
+            Transport::Slice *slice = (Transport::Slice *)wc.wr_id;
+            assert(slice);
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+            if (adaptive_congestion_control_.enabled())
+                adaptive_congestion_control_.complete(slice, wc.status,
+                                                      wc.vendor_err);
+#endif
+            if (slice->rdma.auto_gid_token.observe_success) {
+                recordAutoGidDataPathSuccess(slice);
+            }
+#ifndef USE_EVENT_DRIVEN_COMPLETION
+            Transport::TransferTask *t =
+                slice->task.load(std::memory_order_acquire);
+            const Transport::BatchID bid = t ? t->batch_id : 0;
+            if (bid && !Transport::toBatchDesc(bid).event_enabled &&
+                __atomic_load_n(&t->slice_count, __ATOMIC_ACQUIRE) == 1 &&
+                __atomic_load_n(&t->completion_state, __ATOMIC_ACQUIRE) ==
+                    Transport::Slice::kCompletionSealBit) {
+                if (bid != pinned_batch_id) {
+                    flush_pinned_batch();
+                    Transport::toBatchDesc(bid)
+                        .active_completion_callbacks.fetch_add(
+                            1, std::memory_order_acq_rel);
+                    pinned_batch_id = bid;
+                }
+                slice->status = Transport::Slice::SUCCESS;
+                __atomic_store_n(&t->transferred_bytes, slice->length,
+                                 __ATOMIC_RELAXED);
+                __atomic_store_n(&t->success_slice_count, 1, __ATOMIC_RELEASE);
+                __atomic_store_n(&t->completion_published, true,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&t->completion_state,
+                                 Transport::Slice::kCompletionSealBit | 1,
+                                 __ATOMIC_RELEASE);
+                ++batch_completed;
+                continue;
+            }
+            flush_pinned_batch();
+#endif
+            slice->markSuccess();
+        }
+#ifndef USE_EVENT_DRIVEN_COMPLETION
+        flush_pinned_batch();
+#endif
+        processed_slice_count_.fetch_add(static_cast<int>(wc_count));
+        markContextSuccess();
+        return;
+    }
     // Slices this call drove to a terminal state, successes and
     // retry-exhausted failures alike; folded into processed_slice_count_,
     // which gates worker parking. Every terminal outcome below goes through
@@ -1544,7 +1831,8 @@ void WorkerPool::processCompletions(int thread_id,
     SliceList failed_slice_list;
     SliceList local_failed_slice_list;
 
-    for (const auto &wc : wc_list) {
+    for (size_t wc_idx = 0; wc_idx < wc_count; ++wc_idx) {
+        const auto &wc = wc_arr[wc_idx];
         Transport::Slice *slice = (Transport::Slice *)wc.wr_id;
         assert(slice);
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cold_write.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -147,6 +149,15 @@ class ClientRequester {
     // Drains in-flight offload RPCs before the pools member is released
     // (#3909).
     ~ClientRequester();
+
+    tl::expected<void, ErrorCode> cold_write_begin(
+        const std::string &endpoint, const ColdWriteRequest &request);
+    tl::expected<void, ErrorCode> cold_write_chunk(const std::string &endpoint,
+                                                   const ColdWriteChunk &chunk);
+    tl::expected<void, ErrorCode> cold_write_cancel(
+        const std::string &endpoint, const ColdWriteRequest &request);
+    tl::expected<void, ErrorCode> cold_write_finish(
+        const std::string &endpoint, const ColdWriteRequest &request);
 
     /**
      * @brief Retrieves multiple objects from a remote Transfer Engine (TE)
@@ -649,6 +660,26 @@ class PyClient {
     virtual tl::expected<UUID, ErrorCode> create_move_task(
         const std::string &key, const std::string &source,
         const std::string &target) = 0;
+
+    virtual tl::expected<UUID, ErrorCode> create_drain_job(
+        const CreateDrainJobRequest &request) = 0;
+
+    virtual tl::expected<UUID, ErrorCode> create_timed_drain_job(
+        const CreateDrainJobRequest &request, uint64_t timeout_ms) = 0;
+
+    virtual tl::expected<QueryJobResponse, ErrorCode> query_drain_job(
+        const UUID &job_id) = 0;
+
+    virtual tl::expected<void, ErrorCode> cancel_drain_job(
+        const UUID &job_id) = 0;
+
+    virtual tl::expected<ListDrainJobsResponse, ErrorCode> list_drain_jobs(
+        const DrainJobListRequest &request) = 0;
+
+    virtual tl::expected<ListTasksResponse, ErrorCode> list_tasks(
+        const TaskListRequest &request) = 0;
+
+    virtual tl::expected<void, ErrorCode> cancel_task(const UUID &task_id) = 0;
 
     virtual tl::expected<QueryTaskResponse, ErrorCode> query_task(
         const UUID &task_id) = 0;

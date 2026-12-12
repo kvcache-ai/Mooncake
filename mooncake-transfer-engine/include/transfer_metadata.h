@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "buffer_range_index.h"
 #include "common.h"
@@ -59,7 +60,7 @@ class TransferMetadata {
    public:
     struct DeviceDesc {
         std::string name;
-        uint32_t lid;
+        uint32_t lid{0};
         std::string gid;
         std::string eid;  // for ub
 
@@ -68,8 +69,8 @@ class TransferMetadata {
 
     struct BufferDesc {
         std::string name;
-        uint64_t addr;
-        uint64_t length;
+        uint64_t addr{0};
+        uint64_t length{0};
         int32_t device_id = -1;  // CUDA device (NCCL) or Ascend engine index
 #ifdef ENABLE_MULTI_PROTOCOL
         std::string protocol;  // for multi-protocol mode (cxl/tcp/rdma)
@@ -85,7 +86,7 @@ class TransferMetadata {
         std::vector<mr_key_t> lkey;  // for rdma/efa
         std::vector<mr_key_t> rkey;  // for rdma/efa
         std::string shm_name;  // nvlink/hip IPC blob, or POSIX shm object name
-        uint64_t offset;       // for cxl
+        uint64_t offset{0};    // for cxl
         std::vector<std::string> tseg;      // for ub/urma
         std::vector<uint32_t> l_seg_index;  // for ub/urma
 
@@ -94,7 +95,7 @@ class TransferMetadata {
 
     struct NVMeoFBufferDesc {
         std::string file_path;
-        uint64_t length;
+        uint64_t length{0};
         std::unordered_map<std::string, std::string> local_path_map;
 
         bool operator==(const NVMeoFBufferDesc &other) const = default;
@@ -103,13 +104,13 @@ class TransferMetadata {
     struct RankInfoDesc {
         uint64_t rankId = 0xFFFFFFFF;  // rank id, user rank
         std::string hostIp;
-        uint64_t hostPort;
-        uint64_t deviceLogicId;
-        uint64_t devicePhyId;
+        uint64_t hostPort{0};
+        uint64_t deviceLogicId{0};
+        uint64_t devicePhyId{0};
         uint64_t deviceType = 5;  // default
         std::string deviceIp;
-        uint64_t devicePort;
-        uint64_t pid;
+        uint64_t devicePort{0};
+        uint64_t pid{0};
         std::vector<std::string> endpoints;
 
         bool operator==(const RankInfoDesc &other) const = default;
@@ -147,7 +148,7 @@ class TransferMetadata {
         std::vector<NVMeoFBufferDesc> nvmeof_buffers;
         // this is for cxl.
         std::string cxl_name;
-        uint64_t cxl_base_addr;
+        uint64_t cxl_base_addr{0};
         // TODO : make these two a union or a std::variant
         std::string timestamp;
         // this is for ascend
@@ -186,12 +187,12 @@ class TransferMetadata {
 
     struct RpcMetaDesc {
         std::string ip_or_host_name;
-        uint16_t rpc_port;
+        uint16_t rpc_port{0};
         uint64_t metadata_version{0};
 #ifdef USE_BAREX
-        uint16_t barex_port;
+        uint16_t barex_port{0};
 #endif
-        int sockfd;  // local cache
+        int sockfd{-1};  // Local reservation; transferred by addRpcMetaEntry().
     };
 
     struct HandShakeDesc {
@@ -204,7 +205,7 @@ class TransferMetadata {
         std::vector<uint32_t> jetty_num;  // for ub/urma
 #endif
 #ifdef USE_BAREX
-        uint16_t barex_port;
+        uint16_t barex_port = 0;
 #endif
         std::vector<uint32_t> qp_num;
         bool ready_ack = false;
@@ -276,9 +277,23 @@ class TransferMetadata {
 
     SegmentID getSegmentID(const std::string &segment_name);
 
+    // Unlike getSegmentID, a cache miss must not fetch remote metadata.
+    SegmentID getCachedSegmentID(const std::string &segment_name) {
+        RWSpinlock::ReadGuard guard(segment_lock_);
+        auto it = segment_name_to_id_map_.find(segment_name);
+        return it == segment_name_to_id_map_.end() ? static_cast<SegmentID>(-1)
+                                                   : it->second;
+    }
+
     int syncSegmentCache(const std::string &segment_name);
 
+    // Strict refresh of one cached remote segment; unchanged metadata succeeds.
+    int refreshCachedSegment(const std::string &segment_name);
+
     int removeSegmentDesc(const std::string &segment_name);
+    // Drop only the local remote-descriptor cache; preserve authoritative data
+    // and reject LOCAL_SEGMENT_ID. Caller must quiesce users of cached handles.
+    int invalidateRemoteSegmentCache(const std::string &segment_name);
 
     int addLocalMemoryBuffer(const BufferDesc &buffer_desc,
                              bool update_metadata);
@@ -304,8 +319,11 @@ class TransferMetadata {
 
     int removeLocalSegment(const std::string &segment_name);
 
+    // Takes ownership of desc.sockfd on success, clearing the caller's fd.
+    // P2P hands the fd to the daemon even if daemon startup fails.
     int addRpcMetaEntry(const std::string &server_name, RpcMetaDesc &desc);
 
+    // Only removes this object's acknowledged local publication.
     int removeRpcMetaEntry(const std::string &server_name);
 
     // Re-publish the local RPC meta entry to the HTTP metadata server.
@@ -343,6 +361,8 @@ class TransferMetadata {
     void dumpMetadataContentUnlocked();
 
    private:
+    int syncSegmentCacheImpl(const std::string &segment_name, bool strict);
+
     std::shared_ptr<SegmentDesc> getSegmentDescInternal(
         const std::string &segment_name, bool force_rpc_update,
         GetResult *status = nullptr);
@@ -381,7 +401,13 @@ class TransferMetadata {
     std::vector<NotifyDesc> notifys;
     RWSpinlock rpc_meta_lock_;
     std::unordered_map<std::string, RpcMetaDesc> rpc_meta_map_;
+    // Owns sockfd until startHandshakeDaemon() transfers it to the plugin.
     RpcMetaDesc local_rpc_meta_;
+    // Nonempty only for an acknowledged publication not yet removed.
+    // This is local cleanup eligibility, not a fence against another writer.
+    std::string published_rpc_meta_key_;
+    // Keep cleanup eligibility for earlier acknowledged keys as well.
+    std::unordered_set<std::string> published_rpc_meta_keys_;
 
     std::atomic<SegmentID> next_segment_id_;
 

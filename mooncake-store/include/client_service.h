@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cold_write.h"
+
 #include <atomic>
 #include <boost/functional/hash.hpp>
 #include <condition_variable>
@@ -32,6 +34,10 @@
 
 namespace mooncake {
 
+class NvmeKvObjectStore;
+class SharedNvmeKvBackend;
+struct SharedKvIORequest;
+
 class PutOperation;
 class DistributedStorageBackend;
 
@@ -53,16 +59,20 @@ class QueryResult {
     /** @brief Tenant scope the master resolved the query to, when the master
      * reports it; readers forward it to disk-replica verify requests */
     const std::optional<std::string> resolved_tenant_id;
+    /** @brief Local cache state before fetching these replica descriptors. */
+    const HotCachePutToken hot_cache_token;
 
     QueryResult(
         std::vector<Replica::Descriptor>&& replicas_param,
         std::chrono::steady_clock::time_point lease_timeout_param,
         std::optional<uint64_t> object_checksum_param = std::nullopt,
-        std::optional<std::string> resolved_tenant_id_param = std::nullopt)
+        std::optional<std::string> resolved_tenant_id_param = std::nullopt,
+        HotCachePutToken hot_cache_token_param = {})
         : replicas(std::move(replicas_param)),
           lease_timeout(lease_timeout_param),
           object_checksum(object_checksum_param),
-          resolved_tenant_id(std::move(resolved_tenant_id_param)) {}
+          resolved_tenant_id(std::move(resolved_tenant_id_param)),
+          hot_cache_token(hot_cache_token_param) {}
 
     bool IsLeaseExpired() const {
         return std::chrono::steady_clock::now() >= lease_timeout;
@@ -109,9 +119,37 @@ class Client {
         return ReadReplicaSelector(this);
     }
 
+    ErrorCode ReadColdStagingChunk(const std::string& endpoint,
+                                   uint64_t address, void* destination,
+                                   size_t size);
+    using ColdWriteHandler = std::function<tl::expected<void, ErrorCode>(
+        const std::string&, const Replica::Descriptor&,
+        const std::vector<Slice>&, std::optional<uint64_t>)>;
+    void SetColdWriteHandler(ColdWriteHandler handler) {
+        cold_write_handler_ = std::move(handler);
+    }
+    tl::expected<std::string, ErrorCode> ValidateColdWrite(
+        const ColdWriteRequest& request) {
+        return master_client_.ValidateColdWrite(request);
+    }
+    tl::expected<void, ErrorCode> FinishColdWrite(
+        const ColdWriteRequest& request) {
+        return master_client_.FinishColdWrite(request);
+    }
+
+    tl::expected<void, ErrorCode> ReattachColdWrite(
+        const ColdWriteRequest& request) {
+        return master_client_.ReattachColdWrite(client_id_, request);
+    }
+
     using WriteBufferStager =
         std::function<tl::expected<std::vector<Slice>, ErrorCode>(
             const std::vector<Slice>&)>;
+
+    // Configure once before IO; every host must use the same ordered NS list.
+    // Each object resides entirely in one namespace, selected by its key hash.
+    void SetSharedKvBackends(
+        std::vector<std::shared_ptr<NvmeKvObjectStore>> backends);
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
@@ -312,9 +350,10 @@ class Client {
      * @param config Replication configuration
      * @return ErrorCode indicating success/failure
      */
-    tl::expected<void, ErrorCode> Put(const ObjectKey& key,
-                                      std::vector<Slice>& slices,
-                                      const ReplicateConfig& config);
+    tl::expected<void, ErrorCode> Put(
+        const ObjectKey& key, std::vector<Slice>& slices,
+        const ReplicateConfig& config,
+        const WriteBufferStager& prepare_memory = {});
 
     /**
      * @brief Batch put data with replication
@@ -340,9 +379,10 @@ class Client {
     /**
      * @brief Write slices into a memory replica at an object-byte offset.
      */
-    ErrorCode TransferWriteRange(const Replica::Descriptor& replica_descriptor,
-                                 std::vector<Slice>& slices,
-                                 uint64_t dst_offset);
+    ErrorCode TransferWriteRange(
+        const Replica::Descriptor& replica_descriptor,
+        std::vector<Slice>& slices, uint64_t dst_offset,
+        TransferIntent intent = TransferIntent::kUnspecified);
 
     /**
      * @brief Batch ranged read against cached replicas. Fragments from all
@@ -424,6 +464,10 @@ class Client {
      */
     tl::expected<void, ErrorCode> Remove(const ObjectKey& key,
                                          bool force = false);
+
+    // Literal prefix union; empty prefixes are invalid.
+    tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false);
 
     /**
      * @brief Removes objects from the store whose keys match a regex pattern.
@@ -629,6 +673,24 @@ class Client {
      */
     tl::expected<QueryTaskResponse, ErrorCode> QueryTask(const UUID& task_id);
 
+    tl::expected<UUID, ErrorCode> CreateDrainJob(
+        const CreateDrainJobRequest& request);
+
+    tl::expected<UUID, ErrorCode> CreateTimedDrainJob(
+        const CreateDrainJobRequest& request, uint64_t timeout_ms);
+
+    tl::expected<QueryJobResponse, ErrorCode> QueryDrainJob(const UUID& job_id);
+
+    tl::expected<void, ErrorCode> CancelDrainJob(const UUID& job_id);
+
+    tl::expected<ListDrainJobsResponse, ErrorCode> ListDrainJobs(
+        const DrainJobListRequest& request);
+
+    tl::expected<ListTasksResponse, ErrorCode> ListTasks(
+        const TaskListRequest& request);
+
+    tl::expected<void, ErrorCode> CancelTask(const UUID& task_id);
+
     /**
      * @brief Get global segment base address for cxl protocol
      * @return Global segment base address
@@ -639,7 +701,8 @@ class Client {
      * @brief Mounts a local disk segment into the master.
      * @param enable_offloading If true, enables offloading (write-to-file).
      */
-    tl::expected<void, ErrorCode> MountLocalDiskSegment(bool enable_offloading);
+    tl::expected<void, ErrorCode> MountLocalDiskSegment(
+        bool enable_offloading, const std::string& write_endpoint = "");
 
     /**
      * @brief Deregisters this client's local disk segment from the master.
@@ -834,6 +897,9 @@ class Client {
     [[nodiscard]] std::string GetTransportEndpoint() {
         return transfer_engine_->getLocalIpAndPort();
     }
+
+    std::function<tl::expected<void, ErrorCode>()> WeightMemoryRelease(
+        void* address) const;
 
     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
 
@@ -1055,7 +1121,8 @@ class Client {
         std::vector<Slice>& slices, uint64_t src_offset);
     std::optional<TransferFuture> SubmitRangeWrite(
         const Replica::Descriptor& replica_descriptor,
-        std::vector<Slice>& slices, uint64_t dst_offset);
+        std::vector<Slice>& slices, uint64_t dst_offset,
+        TransferIntent intent = TransferIntent::kUnspecified);
     ErrorCode TransferWrite(
         const Replica::Descriptor& replica_descriptor,
         std::vector<Slice>& slices,
@@ -1117,7 +1184,8 @@ class Client {
      */
     void ProcessSlicesAsync(const std::string& key,
                             const std::vector<Slice>& slices,
-                            const Replica::Descriptor& replica);
+                            const Replica::Descriptor& replica,
+                            HotCachePutToken token);
 
     /**
      * @brief Find the first complete replica from a replica list
@@ -1164,6 +1232,17 @@ class Client {
         const ReplicateConfig& config, const std::vector<PutOperation>& ops,
         const std::vector<size_t>& indices) const;
 
+    // Shared NVMe KV IO helpers.
+    tl::expected<void, ErrorCode> InitSharedNvmeKv();
+
+    void SubmitSharedKvWrites(std::vector<PutOperation>& ops);
+
+    std::vector<tl::expected<void, ErrorCode>> ReadSharedKvReplicas(
+        const std::vector<SharedKvIORequest>& requests);
+
+    std::vector<tl::expected<void, ErrorCode>> WriteSharedKvReplicas(
+        const std::vector<SharedKvIORequest>& requests);
+
     // Client identification
     const UUID client_id_;
 
@@ -1173,6 +1252,8 @@ class Client {
     // Core components
     std::shared_ptr<TransferEngine> transfer_engine_;
     std::unique_ptr<store::GatherReadService> gather_service_;
+    // Protects only gather_endpoint_; never held across an RPC.
+    std::mutex gather_endpoint_mutex_;
     std::string gather_endpoint_;
     std::mutex gather_clients_mutex_;
     struct GatherPeer {
@@ -1184,6 +1265,7 @@ class Client {
     std::unordered_map<std::string, std::shared_ptr<GatherPeer>>
         gather_clients_;
     MasterClient master_client_;
+    ColdWriteHandler cold_write_handler_;
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
@@ -1218,6 +1300,7 @@ class Client {
     // Configuration
     const std::string local_hostname_;
     const std::string host_id_;
+    const std::optional<PhysicalPlacement> physical_placement_;
     const std::string metadata_connstring_;
     const std::string protocol_;
     const bool object_checksum_enabled_;
@@ -1229,6 +1312,7 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    std::shared_ptr<SharedNvmeKvBackend> shared_kv_backend_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of
@@ -1277,7 +1361,9 @@ class Client {
         std::function<tl::expected<void, ErrorCode>()> end_fn,
         std::function<tl::expected<void, ErrorCode>()> revoke_fn,
         const Replica::Descriptor& source,
-        const std::vector<Replica::Descriptor>& targets);
+        const std::vector<Replica::Descriptor>& targets, const UUID* task_id);
+
+    bool IsTaskCancellationRequested(const UUID* task_id);
 
     /**
      * @brief Copy an object's replica to target segments
@@ -1297,7 +1383,8 @@ class Client {
         const std::string& key, const std::string& tenant_id,
         const std::string& source, const std::vector<std::string>& targets,
         const UUID& dynamic_replication_lease_id,
-        uint64_t dynamic_replication_version_epoch);
+        uint64_t dynamic_replication_version_epoch,
+        const UUID* task_id = nullptr);
 
     /**
      * @brief Move an object's replica from source segment to target segment
@@ -1309,10 +1396,11 @@ class Client {
     tl::expected<void, ErrorCode> Move(const std::string& key,
                                        const std::string& source,
                                        const std::string& target);
-    tl::expected<void, ErrorCode> Move(const std::string& key,
-                                       const std::string& tenant_id,
-                                       const std::string& source,
-                                       const std::string& target);
+    tl::expected<void, ErrorCode> Move(
+        const std::string& key, const std::string& tenant_id,
+        const std::string& source, const std::string& target,
+        const UUID* task_id = nullptr,
+        bool* target_allocation_failed = nullptr);
 
     // Task thread pool for async task execution
     ThreadPool task_thread_pool_;

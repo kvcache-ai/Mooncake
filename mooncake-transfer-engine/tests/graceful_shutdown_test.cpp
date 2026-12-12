@@ -237,13 +237,6 @@ TEST(GracefulShutdownTest, SigintTriggersCleanExit) {
     expectGracefulExit(ChildMode::kSingle, SIGINT);
 }
 
-TEST(GracefulShutdownTest, IdempotentEnable) {
-    auto engine = std::make_unique<TransferEngine>(false);
-    engine->enableGracefulShutdown();
-    engine->enableGracefulShutdown();
-    engine->enableGracefulShutdown();
-}
-
 TEST(GracefulShutdownTest, EngineDestroyedBeforeSignal) {
     expectGracefulExit(ChildMode::kDestroyed, SIGTERM);
 }

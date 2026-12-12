@@ -25,6 +25,12 @@
 
 #include <gtest/gtest.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1824,6 +1830,102 @@ TEST(ProgressLockShard, BatchesSpreadAcrossShards) {
     for (BatchID batch_id : batches) {
         EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     }
+}
+
+// A frozen peer still completes TCP handshakes, so a descriptor fetch from it
+// waits for the RPC timeout. That wait must not hold the lock that other
+// batches in the same shard need.
+TEST(ProgressLockShard, SubmitToSilentPeerDoesNotBlockItsShard) {
+    int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(listener, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(::bind(listener, reinterpret_cast<sockaddr*>(&addr), addr_len),
+              0);
+    ASSERT_EQ(::listen(listener, 8), 0);
+    ASSERT_EQ(
+        ::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &addr_len),
+        0);
+    const std::string silent_peer =
+        "127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+
+    auto cfg = makeMinimalP2PConfig();
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake_rdma = std::make_shared<FakeTransport>(RDMA);
+    auto fake_tcp = std::make_shared<FakeTransport>(TCP);
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+    constexpr size_t kBufLen = 4096;
+    std::vector<uint8_t> buf(kBufLen, 0x5A);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kBufLen).ok());
+
+    SegmentID peer = 0;
+    ASSERT_TRUE(engine.openSegment(peer, silent_peer).ok());
+    const BatchID stuck_batch = engine.allocateBatch(2);
+    ASSERT_NE(stuck_batch, (BatchID)0);
+    const size_t stuck_shard =
+        TransferEngineImplTestPeer::batchShardIndex(engine, stuck_batch);
+    Request stuck_req = makeLocalWriteReq(buf.data(), kBufLen);
+    stuck_req.target_id = peer;
+    auto stuck = std::async(std::launch::async, [&] {
+        return engine.submitTransfer(
+            stuck_batch, {stuck_req, makeLocalWriteReq(buf.data(), kBufLen)});
+    });
+    // The submit has connected and is waiting for the reply.
+    pollfd pfd{listener, POLLIN, 0};
+    EXPECT_EQ(::poll(&pfd, 1, 5000), 1);
+
+    // Keep misses allocated so that each allocation returns a new address.
+    std::vector<BatchID> others;
+    auto same_shard = std::async(std::launch::async, [&] {
+        BatchID batch_id = 0;
+        while (!batch_id) {
+            BatchID b = engine.allocateBatch(1);
+            if (!b) return false;
+            if (TransferEngineImplTestPeer::batchShardIndex(engine, b) ==
+                stuck_shard)
+                batch_id = b;
+            else
+                others.push_back(b);
+        }
+        TransferStatus status{};
+        bool ok = engine
+                      .submitTransfer(batch_id,
+                                      {makeLocalWriteReq(buf.data(), kBufLen)})
+                      .ok() &&
+                  engine.getTransferStatus(batch_id, status).ok() &&
+                  status.s == TransferStatusEnum::COMPLETED;
+        return engine.freeBatch(batch_id).ok() && ok;
+    });
+    EXPECT_EQ(same_shard.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready)
+        << "a batch in the same shard waited for the silent peer";
+    EXPECT_EQ(stuck.wait_for(std::chrono::seconds(0)),
+              std::future_status::timeout);
+
+    // Fail the fetch by dropping what the peer has accepted, but keep
+    // listening: a second fetch from the same submit would hang here.
+    for (int i = 0; i < 2 && ::poll(&pfd, 1, 5000) == 1; ++i)
+        ::close(::accept(listener, nullptr, nullptr));
+    EXPECT_EQ(stuck.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready)
+        << "the failed fetch was repeated";
+    ::close(listener);
+    ASSERT_EQ(stuck.wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
+    // Only the request to the silent peer fails; the submit itself succeeds.
+    EXPECT_TRUE(stuck.get().ok());
+    TransferStatus stuck_status{};
+    EXPECT_TRUE(engine.getTransferStatus(stuck_batch, 0, stuck_status).ok());
+    EXPECT_EQ(stuck_status.s, TransferStatusEnum::FAILED);
+    EXPECT_TRUE(engine.getTransferStatus(stuck_batch, 1, stuck_status).ok());
+    EXPECT_EQ(stuck_status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(same_shard.get());
+    for (BatchID b : others) EXPECT_TRUE(engine.freeBatch(b).ok());
+    EXPECT_TRUE(engine.freeBatch(stuck_batch).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
 }
 
 TEST(ProgressLockShard, PollRacesWithFreeSameBatch) {
