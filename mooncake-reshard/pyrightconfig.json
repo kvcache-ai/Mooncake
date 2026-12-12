@@ -1,5 +1,6 @@
 {
   "include": [
+    "python/mooncake/reshard/weight/dense_bindings.py",
     "python/mooncake/reshard/weight/tiled_coo.py",
     "python/mooncake/reshard/contracts",
     "python/mooncake/reshard/weight/types.py",

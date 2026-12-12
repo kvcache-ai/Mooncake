@@ -99,8 +99,7 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        return accessor.Exists() &&
-               accessor.GetState().promotion_task.has_value();
+        return accessor.Exists() && accessor.GetState().promotion_task();
     }
 
     static bool IsLeaseAliveForTesting(MasterService* service,
@@ -122,11 +121,10 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        if (!accessor.Exists() ||
-            !accessor.GetState().promotion_candidate.has_value()) {
+        if (!accessor.Exists() || !accessor.GetState().promotion_candidate()) {
             return std::nullopt;
         }
-        return accessor.GetState().promotion_candidate->execution_failures;
+        return accessor.GetState().promotion_candidate()->execution_failures;
     }
 
     // The in-flight task's execution-failure count if a task exists.
@@ -136,11 +134,10 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        if (!accessor.Exists() ||
-            !accessor.GetState().promotion_task.has_value()) {
+        if (!accessor.Exists() || !accessor.GetState().promotion_task()) {
             return std::nullopt;
         }
-        return accessor.GetState().promotion_task->execution_failures;
+        return accessor.GetState().promotion_task()->execution_failures;
     }
 
     // Seed an on-hit candidate carrying a prior execution-failure history,

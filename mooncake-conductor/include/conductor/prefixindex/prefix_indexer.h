@@ -59,6 +59,9 @@ struct ContextState {
     // this mutex must never reacquire the global mutex.
     mutable std::shared_mutex mutex;
     const HashProfile profile;
+    // Set by the first engine registration with a detected version; queries
+    // use kUntagged until then.
+    std::optional<VllmExtraKeyFormat> extra_key_format;
     std::map<std::string, std::set<int64_t>> instance_ranks;
     std::map<std::string, std::map<int64_t, common::PublisherKind>>
         instance_publishers;
