@@ -47,6 +47,46 @@ namespace py = nanobind;
 namespace mooncake {
 namespace {
 
+constexpr const char *kTentEngineCapsuleName =
+    "mooncake.tent.TransferEngine.shared_ptr";
+
+StoreTransferEngine extract_store_transfer_engine(const py::object &engine) {
+    if (engine.is_none()) {
+        return StoreTransferEngine{};
+    }
+    if (py::isinstance<TransferEngine>(engine)) {
+        return StoreTransferEngine::FromClassic(
+            py::cast<std::shared_ptr<TransferEngine>>(engine));
+    }
+    if (py::hasattr(engine, "__mooncake_tent_engine_capsule__")) {
+#if defined(USE_TENT) && defined(MOONCAKE_TENT_SHARED_RUNTIME)
+        py::object cap = engine.attr("__mooncake_tent_engine_capsule__")();
+        if (!PyCapsule_IsValid(cap.ptr(), kTentEngineCapsuleName)) {
+            throw py::type_error(
+                "engine.__mooncake_tent_engine_capsule__() did not return a "
+                "valid mooncake.tent.TransferEngine capsule");
+        }
+        auto *holder = static_cast<std::shared_ptr<tent::TransferEngine> *>(
+            PyCapsule_GetPointer(cap.ptr(), kTentEngineCapsuleName));
+        if (!holder || !*holder) {
+            throw py::value_error("TENT TransferEngine handle is empty");
+        }
+        return StoreTransferEngine::FromTent(*holder);
+#elif defined(USE_TENT)
+        throw py::type_error(
+            "Passing a TENT TransferEngine to Python MooncakeDistributedStore "
+            "requires the shared TENT runtime (libtent_shared.so)");
+#else
+        throw py::type_error(
+            "Passing a TENT TransferEngine requires Mooncake Store to be "
+            "built with USE_TENT=ON");
+#endif
+    }
+    throw py::type_error(
+        "engine must be None, a Mooncake TransferEngine "
+        "(TransferEngine.get_engine()), or a TENT TransferEngine");
+}
+
 // A serialized tensor object is laid out as [metadata][payload].  The raw
 // *_tensor_from APIs accept host, pinned-host, and device addresses.  Reading
 // metadata through a C++ pointer is invalid for device addresses, and a
@@ -3006,19 +3046,15 @@ NB_MODULE(_store, m) {
                int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
                bool enable_embedded_master = false) {
                 auto real_client = self.init_real_client();
-                std::shared_ptr<mooncake::TransferEngine> transfer_engine =
-                    nullptr;
-                if (!engine.is_none()) {
-                    transfer_engine =
-                        py::cast<std::shared_ptr<TransferEngine>>(engine);
-                }
+                StoreTransferEngine store_engine =
+                    extract_store_transfer_engine(engine);
                 int ret;
                 {
                     py::gil_scoped_release release;
                     auto result = real_client->setup_internal(
                         local_hostname, metadata_server, global_segment_size,
                         local_buffer_size, protocol, rdma_devices,
-                        master_server_addr, transfer_engine, "", 50052,
+                        master_server_addr, std::move(store_engine), "", 50052,
                         enable_ssd_offload, true, ssd_offload_path, tenant_id,
                         enable_client_http_server, client_http_port,
                         enable_embedded_master);
@@ -3039,8 +3075,11 @@ NB_MODULE(_store, m) {
             py::arg("enable_embedded_master") = false)
         .def(
             "setup",
-            [](MooncakeStorePyWrapper &self, const py::dict &config_dict) {
+            [](MooncakeStorePyWrapper &self, const py::dict &config_dict,
+               const py::object &engine = py::none()) {
                 auto real_client = self.init_real_client();
+                StoreTransferEngine store_engine =
+                    extract_store_transfer_engine(engine);
 
                 // Convert py::dict to ConfigDict (all values as strings)
                 ConfigDict config;
@@ -3055,13 +3094,14 @@ NB_MODULE(_store, m) {
                 int ret;
                 {
                     py::gil_scoped_release release;
-                    auto result = real_client->setup_internal(config);
+                    auto result = real_client->setup_internal(
+                        config, std::move(store_engine));
                     ret = result.has_value() ? 0
                                              : static_cast<int>(result.error());
                 }
                 return ret;
             },
-            py::arg("config"),
+            py::arg("config"), py::arg("engine").none() = py::none(),
             "Setup the store with a configuration dictionary.\n"
             "Supported keys:\n"
             "  local_hostname (required): Local hostname.\n"

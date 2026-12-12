@@ -160,6 +160,19 @@ static bool AllTerminal(const std::vector<TransferStatus>& statuses,
 
 constexpr uint64_t kSettleTimeoutMs = 600;
 
+constexpr const char* kTentEngineCapsuleName =
+    "mooncake.tent.TransferEngine.shared_ptr";
+
+static void DestroyTentEngineCapsule(PyObject* capsule) {
+    auto* ptr = static_cast<std::shared_ptr<TransferEngine>*>(
+        PyCapsule_GetPointer(capsule, kTentEngineCapsuleName));
+    if (!ptr) {
+        PyErr_Clear();
+        return;
+    }
+    delete ptr;
+}
+
 // =============================================================================
 // RAII Wrappers
 // =============================================================================
@@ -477,12 +490,30 @@ PYBIND11_MODULE(tent, m) {
     // -------------------------------------------------------------------------
     // TransferEngine Class
     // -------------------------------------------------------------------------
-    py::class_<TransferEngine>(m, "TransferEngine")
+    py::class_<TransferEngine, std::shared_ptr<TransferEngine>>(
+        m, "TransferEngine")
         // ctors
         .def(py::init<>())
         .def(py::init<const std::string>(), py::arg("config_path"))
 
         .def("available", &TransferEngine::available)
+        .def(
+            "__mooncake_tent_engine_capsule__",
+            [](std::shared_ptr<TransferEngine> self) -> py::object {
+                auto holder = std::make_unique<std::shared_ptr<TransferEngine>>(
+                    std::move(self));
+                PyObject* raw =
+                    PyCapsule_New(holder.get(), kTentEngineCapsuleName,
+                                  DestroyTentEngineCapsule);
+                if (!raw) {
+                    throw py::error_already_set();
+                }
+                (void)holder.release();
+                return py::reinterpret_steal<py::object>(raw);
+            },
+            "Internal protocol exposing the underlying "
+            "std::shared_ptr<mooncake::tent::TransferEngine> as a PyCapsule "
+            "for cross-extension reuse (e.g. Mooncake Store).")
 
         .def("get_segment_name", &TransferEngine::getSegmentName)
         .def("get_rpc_server_address", &TransferEngine::getRpcServerAddress)

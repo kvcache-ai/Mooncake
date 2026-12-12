@@ -208,15 +208,7 @@ endif()
 
 file(GLOB TENT_ENGINE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 
-add_library(tent STATIC ${TENT_ENGINE_SOURCES})
-target_link_libraries(tent PUBLIC tent_runtime tent_interface)
-
-add_library(tent_shared SHARED ${TENT_ENGINE_SOURCES})
-target_link_libraries(tent_shared PUBLIC tent_runtime tent_interface)
-set_target_properties(tent_shared PROPERTIES INSTALL_RPATH "$ORIGIN")
-
-add_library(tent_link_group INTERFACE)
-target_link_libraries(tent_link_group INTERFACE "-Wl,--start-group" tent)
+set(_TENT_LINK_GROUP_TARGETS)
 foreach(
   tgt
   metastore_redis
@@ -252,9 +244,49 @@ foreach(
   tent_xport_memfabric
   tent_metrics)
   if(TARGET ${tgt})
-    target_link_libraries(tent_link_group INTERFACE ${tgt})
+    list(APPEND _TENT_LINK_GROUP_TARGETS ${tgt})
   endif()
 endforeach()
+
+add_library(tent STATIC ${TENT_ENGINE_SOURCES})
+target_link_libraries(tent PUBLIC tent_runtime tent_interface)
+
+add_library(tent_shared SHARED ${TENT_ENGINE_SOURCES})
+# Wrap the TENT static archives in --start-group/--end-group just like
+# tent_link_group: platform plugins (e.g. platform_xpu) inherit from
+# CpuPlatform in tent_platform_all while tent_platform_all links them,
+# creating a circular static-archive dependency.
+target_link_libraries(
+  tent_shared
+  PRIVATE "-Wl,--start-group" tent_runtime tent_common tent_rpc
+          ${_TENT_LINK_GROUP_TARGETS})
+if(TARGET mooncake_common)
+  target_link_libraries(tent_shared PRIVATE "$<TARGET_FILE:mooncake_common>")
+endif()
+target_link_libraries(tent_shared PRIVATE "-Wl,--end-group"
+                                  PUBLIC tent_interface)
+# Propagate TENT_METRICS_ENABLED to every consumer of tent_interface /
+# tent_shared so structs guarded by `#if TENT_METRICS_ENABLED` (e.g. TaskInfo
+# in transfer_engine_impl.h) keep identical ABI layout across DSOs.
+target_compile_definitions(
+  tent_interface INTERFACE TENT_METRICS_ENABLED=$<BOOL:${TENT_METRICS_ENABLED}>)
+set_target_properties(tent_shared PROPERTIES INSTALL_RPATH "$ORIGIN")
+if(USE_XPU)
+  # Propagate SYCL flags from platform_xpu (linked PRIVATE into tent_shared) to
+  # C++ consumers without leaking -fsycl into C targets (tent_c_status_test) or
+  # tent_metrics.
+  target_compile_options(tent_shared
+                         INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-fsycl>)
+  target_link_options(tent_shared INTERFACE -fsycl)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(tent_shared PRIVATE
+                      "LINKER:--exclude-libs,libtent_xport_ascend_direct.a")
+endif()
+
+add_library(tent_link_group INTERFACE)
+target_link_libraries(tent_link_group INTERFACE "-Wl,--start-group" tent
+                                                ${_TENT_LINK_GROUP_TARGETS})
 if(TARGET mooncake_common)
   # Use the archive path so CMake does not de-duplicate mooncake_common against
   # an earlier transitive occurrence. TENT RPC objects reference the Transfer

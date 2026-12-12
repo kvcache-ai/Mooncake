@@ -130,7 +130,7 @@ if(WITH_TE)
         ${CMAKE_COMMAND} -E env MC_USE_TENT=1 MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
         "MC_TENT_CONF={\"transports\":{\"rdma\":{\"enable\":false},\"tcp\":{\"enable\":true},\"gds\":{\"enable\":false},\"shm\":{\"enable\":false}}}"
         PYTHONPATH=$<TARGET_FILE_DIR:engine>
-        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}
+        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_shared>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$<TARGET_FILE_DIR:mooncake_common>:$ENV{LD_LIBRARY_PATH}
         ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tent_send_probe.py)
     add_test(
@@ -139,7 +139,7 @@ if(WITH_TE)
         ${CMAKE_COMMAND} -E env MC_USE_TENT=1 MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
         "MC_TENT_CONF={\"transports\":{\"rdma\":{\"enable\":false},\"tcp\":{\"enable\":true},\"gds\":{\"enable\":false},\"shm\":{\"enable\":false}}}"
         PYTHONPATH=$<TARGET_FILE_DIR:engine>
-        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}
+        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_shared>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$<TARGET_FILE_DIR:mooncake_common>:$ENV{LD_LIBRARY_PATH}
         ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tent_first_buffer.py)
     set_tests_properties(tent_python_first_buffer_test PROPERTIES TIMEOUT 60)
@@ -196,8 +196,14 @@ if(WITH_STORE)
     integration_utils.h)
   set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
                                                               "$ORIGIN")
-  # transfer_engine provides TENT through tent_link_group. Linking tent
-  # directly would move its dependencies outside that archive rescan group.
+  if(USE_TENT)
+    target_compile_definitions(store PRIVATE USE_TENT)
+    if(NOT WITH_STORE_C_SHARED AND NOT (USE_MEMFABRIC AND BUILD_UNIT_TESTS))
+      target_compile_definitions(store PRIVATE MOONCAKE_TENT_SHARED_RUNTIME)
+    endif()
+  endif()
+  # transfer_engine provides TENT (tent_shared or tent_link_group). Linking
+  # static tent directly here would duplicate TENT singletons across DSOs.
   if(USE_ASCEND_DIRECT)
     target_link_libraries(
       store PUBLIC ascendcl transfer_engine glog::glog gflags::gflags
@@ -228,6 +234,21 @@ if(WITH_STORE)
     target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
                                                      Python3::Python)
     add_test(NAME store_key_py_test COMMAND store_key_py_test)
+
+    if(USE_TENT
+       AND TARGET tentpy
+       AND NOT WITH_STORE_C_SHARED
+       AND NOT (USE_MEMFABRIC AND BUILD_UNIT_TESTS))
+      add_test(
+        NAME store_tent_engine_reuse_test
+        COMMAND
+          ${CMAKE_COMMAND} -E env
+          "PYTHONPATH=$<TARGET_FILE_DIR:store>:$<TARGET_FILE_DIR:engine>:$<TARGET_FILE_DIR:tentpy>"
+          "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:mooncake_store>:$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_shared>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$<TARGET_FILE_DIR:mooncake_common>:$ENV{LD_LIBRARY_PATH}"
+          ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_store_tent_engine_reuse.py)
+      set_tests_properties(store_tent_engine_reuse_test PROPERTIES TIMEOUT 60)
+    endif()
   endif()
 endif()
 
@@ -361,12 +382,18 @@ endif()
 if(WITH_TE)
   install(TARGETS engine LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
                                  COMPONENT python)
-  # Co-locate libtent_metrics.so with the Python C extensions so engine.so and
-  # _store.so resolve it via $ORIGIN RPATH. The shared TentMetrics singleton
-  # must be loadable wherever the extensions are installed; otherwise `import
-  # mooncake.engine` / `mooncake.store` fails with a missing library.
+endif()
+
+if(WITH_TE OR WITH_STORE)
+  # Co-locate libtent_metrics.so and libtent_shared.so with the Python C
+  # extensions so engine.so and _store.so resolve them via $ORIGIN RPATH and
+  # share one process-wide TENT runtime and metrics singleton.
   if(TARGET tent_metrics)
     install(TARGETS tent_metrics
+            LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR} COMPONENT python)
+  endif()
+  if(TARGET tent_shared)
+    install(TARGETS tent_shared
             LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR} COMPONENT python)
   endif()
 endif()

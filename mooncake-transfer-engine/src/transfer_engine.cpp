@@ -1325,51 +1325,57 @@ int TransferEngine::numContexts() const {
         return impl_->numContexts();
 }
 
+std::shared_ptr<Topology> convertTentTopologyToClassic(
+    const tent::Topology& tent_topo) {
+    auto classic = std::make_shared<Topology>();
+    Json::Value root(Json::objectValue);
+    for (size_t mi = 0; mi < tent_topo.getMemCount(); ++mi) {
+        const auto* mem =
+            tent_topo.getMemEntry(static_cast<tent::Topology::MemID>(mi));
+        if (!mem) continue;
+        if (mem->name.empty() || mem->name == tent::kWildcardLocation) {
+            continue;
+        }
+        Json::Value preferred(Json::arrayValue);
+        Json::Value avail(Json::arrayValue);
+        for (auto id : mem->device_list[0]) {
+            preferred.append(tent_topo.getNicName(id));
+        }
+        for (size_t rank = 1; rank < tent::Topology::DevicePriorityRanks;
+             ++rank) {
+            for (auto id : mem->device_list[rank]) {
+                avail.append(tent_topo.getNicName(id));
+            }
+        }
+        Json::Value entry(Json::arrayValue);
+        entry.append(preferred);
+        entry.append(avail);
+        root[mem->name] = entry;
+    }
+
+    Json::StreamWriterBuilder builder;
+    builder["indentation"] = "";
+    const std::string json = Json::writeString(builder, root);
+    if (classic->parse(json)) {
+        LOG(WARNING) << "Failed to translate TENT topology to classic "
+                        "priority matrix";
+        classic->clear();
+    }
+    return classic;
+}
+
 std::shared_ptr<Topology> TransferEngine::getLocalTopology() {
     if (use_tent_) {
         // Classic Topology only supports a 2-tier priority matrix. Prefer
         // getLocalTopologyString() for the full TENT nics/mems (rank0/1/2)
         // representation. This method still projects into the classic format
         // for existing C++ callers.
-        auto classic = std::make_shared<Topology>();
-        if (!impl_tent_ || !impl_tent_->available()) return classic;
+        if (!impl_tent_ || !impl_tent_->available()) {
+            return std::make_shared<Topology>();
+        }
         auto tent_topo = impl_tent_->getLocalTopology();
-        if (!tent_topo) return classic;
-
-        Json::Value root(Json::objectValue);
-        for (size_t mi = 0; mi < tent_topo->getMemCount(); ++mi) {
-            const auto* mem =
-                tent_topo->getMemEntry(static_cast<tent::Topology::MemID>(mi));
-            if (!mem) continue;
-            if (mem->name.empty() || mem->name == tent::kWildcardLocation) {
-                continue;
-            }
-            Json::Value preferred(Json::arrayValue);
-            Json::Value avail(Json::arrayValue);
-            for (auto id : mem->device_list[0]) {
-                preferred.append(tent_topo->getNicName(id));
-            }
-            for (size_t rank = 1; rank < tent::Topology::DevicePriorityRanks;
-                 ++rank) {
-                for (auto id : mem->device_list[rank]) {
-                    avail.append(tent_topo->getNicName(id));
-                }
-            }
-            Json::Value entry(Json::arrayValue);
-            entry.append(preferred);
-            entry.append(avail);
-            root[mem->name] = entry;
-        }
-
-        Json::StreamWriterBuilder builder;
-        builder["indentation"] = "";
-        const std::string json = Json::writeString(builder, root);
-        if (classic->parse(json)) {
-            LOG(WARNING) << "Failed to translate TENT topology to classic "
-                            "priority matrix";
-            classic->clear();
-        }
-        return classic;
+        if (!tent_topo) return std::make_shared<Topology>();
+        return convertTentTopologyToClassic(*tent_topo);
     } else {
         return impl_->getLocalTopology();
     }

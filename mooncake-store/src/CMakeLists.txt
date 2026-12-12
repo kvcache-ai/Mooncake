@@ -134,6 +134,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     nvme_kv/object_layout.cpp
     nvme_kv/object_store.cpp
     config/shared_nvme_kv_config.cpp
+    store_transfer_engine.cpp
     transfer_task.cpp
     config/nof_debug_config.cpp
     config/fileread_worker_pool_config.cpp
@@ -710,7 +711,7 @@ if(USE_ASCEND
 endif()
 if(USE_TENT)
   target_compile_definitions(mooncake_store_client_objects PRIVATE USE_TENT)
-  target_link_libraries(mooncake_store_client_objects PRIVATE tent)
+  target_link_libraries(mooncake_store_client_objects PRIVATE tent_interface)
 endif()
 
 # Reduced Store library linked by mooncake_master.
