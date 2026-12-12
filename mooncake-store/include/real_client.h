@@ -757,7 +757,7 @@ class RealClient : public PyClient {
         const QueryResultCache *query_result_cache = nullptr,
         bool allow_query_refresh = true);
 
-    tl::expected<int64_t, ErrorCode> execute_ranged_read(
+    virtual tl::expected<int64_t, ErrorCode> execute_ranged_read(
         const std::string &key, void *buffer, size_t dst_offset,
         size_t src_offset, size_t size, const RangedReadMetadata &metadata,
         bool size_is_buffer_capacity, bool verify_checksum);
@@ -1636,6 +1636,22 @@ class RealClient : public PyClient {
         bool enable_client_http_server, int client_http_port,
         bool enable_embedded_master, bool enable_ssd_prefetch,
         int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec);
+
+    enum class RangedReadMetadataMode {
+        kRefreshable,
+        kSnapshot,
+    };
+
+    struct ResolvedRangedReadMetadata {
+        tl::expected<RangedReadMetadata, ErrorCode> metadata;
+        bool from_caller_cache = false;
+    };
+
+    std::unordered_map<std::string, ResolvedRangedReadMetadata>
+    resolve_ranged_read_metadata_batch(
+        const std::vector<std::string> &keys,
+        const QueryResultCache *query_result_cache,
+        RangedReadMetadataMode mode);
 
     friend class DirectGpuReadTest;
     friend class test::PrefetchTeardownTest;

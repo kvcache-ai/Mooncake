@@ -5152,6 +5152,54 @@ bool RealClient::can_use_direct_dfs_read(
     return true;
 }
 
+namespace {
+
+bool MatchesReplicaIdentity(const Replica::Descriptor &candidate,
+                            const Replica::Descriptor &expected) {
+    if (candidate.id != expected.id ||
+        candidate.descriptor_variant.index() !=
+            expected.descriptor_variant.index()) {
+        return false;
+    }
+    if (candidate.is_memory_replica()) {
+        const auto &a = candidate.get_memory_descriptor().buffer_descriptor;
+        const auto &b = expected.get_memory_descriptor().buffer_descriptor;
+        return a.buffer_address_ == b.buffer_address_ &&
+               a.transport_endpoint_ == b.transport_endpoint_ &&
+               a.size_ == b.size_ && a.protocol_ == b.protocol_;
+    }
+    if (candidate.is_disk_replica()) {
+        const auto &a = candidate.get_disk_descriptor();
+        const auto &b = expected.get_disk_descriptor();
+        return a.file_path == b.file_path && a.object_size == b.object_size;
+    }
+    if (candidate.is_local_disk_replica()) {
+        const auto &a = candidate.get_local_disk_descriptor();
+        const auto &b = expected.get_local_disk_descriptor();
+        return a.client_id == b.client_id && a.object_size == b.object_size &&
+               a.transport_endpoint == b.transport_endpoint;
+    }
+    if (candidate.is_dfs_replica()) {
+        const auto &a = candidate.get_dfs_descriptor();
+        const auto &b = expected.get_dfs_descriptor();
+        return a.file_path == b.file_path && a.offset == b.offset &&
+               a.object_size == b.object_size &&
+               a.aligned_size == b.aligned_size && a.shard_idx == b.shard_idx;
+    }
+    return true;
+}
+
+std::chrono::steady_clock::time_point ComputeLeaseRefreshAt(
+    std::chrono::steady_clock::time_point lease_timeout,
+    std::chrono::steady_clock::time_point now) {
+    if (lease_timeout <= now) {
+        return now;
+    }
+    return now + (lease_timeout - now) / 2;
+}
+
+}  // namespace
+
 tl::expected<RealClient::RangedReadMetadata, ErrorCode>
 RealClient::resolve_ranged_read_metadata(
     const std::string &key, const QueryResultCache *query_result_cache,
@@ -5179,6 +5227,88 @@ RealClient::resolve_ranged_read_metadata(
     }
     return build_ranged_read_metadata_from_query_result(key,
                                                         client_->Query(key));
+}
+
+std::unordered_map<std::string, RealClient::ResolvedRangedReadMetadata>
+RealClient::resolve_ranged_read_metadata_batch(
+    const std::vector<std::string> &keys,
+    const QueryResultCache *query_result_cache, RangedReadMetadataMode mode) {
+    std::unordered_map<std::string, ResolvedRangedReadMetadata> resolved;
+    resolved.reserve(keys.size());
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        for (const auto &key : keys) {
+            resolved.try_emplace(
+                key, ResolvedRangedReadMetadata{
+                         .metadata = tl::unexpected(ErrorCode::INVALID_PARAMS),
+                         .from_caller_cache = false});
+        }
+        return resolved;
+    }
+
+    std::vector<std::string> miss_keys;
+    miss_keys.reserve(keys.size());
+    std::unordered_set<std::string_view> seen;
+    seen.reserve(keys.size());
+
+    for (const auto &key : keys) {
+        if (!seen.insert(key).second) {
+            continue;
+        }
+        if (query_result_cache) {
+            auto cached = query_result_cache->find(key);
+            if (cached != query_result_cache->end() &&
+                (!cached->second || !cached->second->IsLeaseExpired())) {
+                resolved.emplace(
+                    key, ResolvedRangedReadMetadata{
+                             .metadata =
+                                 build_ranged_read_metadata_from_query_result(
+                                     key, cached->second),
+                             .from_caller_cache = true});
+                continue;
+            }
+            if (mode == RangedReadMetadataMode::kSnapshot) {
+                resolved.emplace(key,
+                                 ResolvedRangedReadMetadata{
+                                     .metadata = tl::unexpected(
+                                         cached == query_result_cache->end()
+                                             ? ErrorCode::INVALID_PARAMS
+                                             : ErrorCode::LEASE_EXPIRED),
+                                     .from_caller_cache = false});
+                continue;
+            }
+        } else if (mode == RangedReadMetadataMode::kSnapshot) {
+            resolved.emplace(
+                key, ResolvedRangedReadMetadata{
+                         .metadata = tl::unexpected(ErrorCode::INVALID_PARAMS),
+                         .from_caller_cache = false});
+            continue;
+        }
+        miss_keys.push_back(key);
+    }
+
+    if (miss_keys.empty()) {
+        return resolved;
+    }
+
+    auto batch_results = client_->BatchQuery(miss_keys);
+    for (size_t i = 0; i < miss_keys.size(); ++i) {
+        if (i >= batch_results.size()) {
+            resolved.emplace(
+                miss_keys[i],
+                ResolvedRangedReadMetadata{
+                    .metadata = tl::unexpected(ErrorCode::INTERNAL_ERROR),
+                    .from_caller_cache = false});
+            continue;
+        }
+        resolved.emplace(
+            miss_keys[i],
+            ResolvedRangedReadMetadata{
+                .metadata = build_ranged_read_metadata_from_query_result(
+                    miss_keys[i], std::move(batch_results[i])),
+                .from_caller_cache = false});
+    }
+    return resolved;
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
@@ -5547,21 +5677,124 @@ RealClient::get_into_ranges_internal(
         }
     }
 
-    std::unordered_map<std::string, tl::expected<RangedReadMetadata, ErrorCode>>
-        metadata_cache;
+    std::vector<std::string> planning_keys;
+    for (size_t i = 0; i < buffer_count; ++i) {
+        if (!buffers[i] || (!buffer_capacities && capacities[i] == 0)) {
+            continue;
+        }
+        const auto &keys = all_keys[i];
+        const auto &dst_groups = all_dst_offsets[i];
+        const auto &src_groups = all_src_offsets[i];
+        const auto &size_groups = all_sizes[i];
+        if (keys.size() != dst_groups.size() ||
+            keys.size() != src_groups.size() ||
+            keys.size() != size_groups.size()) {
+            continue;
+        }
+        for (size_t j = 0; j < keys.size(); ++j) {
+            if (dst_groups[j].size() != src_groups[j].size() ||
+                dst_groups[j].size() != size_groups[j].size()) {
+                continue;
+            }
+            planning_keys.push_back(keys[j]);
+        }
+    }
+
+    const auto metadata_mode = allow_query_refresh
+                                   ? RangedReadMetadataMode::kRefreshable
+                                   : RangedReadMetadataMode::kSnapshot;
+    const auto planning_started_at = std::chrono::steady_clock::now();
+    auto metadata_cache = resolve_ranged_read_metadata_batch(
+        planning_keys, query_result_cache, metadata_mode);
+    const auto planning_finished_at = std::chrono::steady_clock::now();
     auto metadata_for = [&](const std::string &key) -> auto & {
         auto found = metadata_cache.find(key);
         if (found != metadata_cache.end()) return found->second;
         return metadata_cache
-            .emplace(key, resolve_ranged_read_metadata(key, query_result_cache,
-                                                       allow_query_refresh))
+            .emplace(key,
+                     ResolvedRangedReadMetadata{
+                         .metadata = resolve_ranged_read_metadata(
+                             key, query_result_cache, allow_query_refresh),
+                         .from_caller_cache = false})
             .first->second;
+    };
+
+    // Preserve a still-valid caller-cached descriptor during lease renewal:
+    // only extend lease_timeout when the master still advertises the same
+    // replica identity; never silently swap to a concurrently upserted version.
+    auto try_renew_same_replica_lease =
+        [&](const std::string &key,
+            std::optional<RangedReadMetadata> &active) -> bool {
+        auto refreshed = client_->Query(key);
+        if (!refreshed) {
+            return false;
+        }
+        const bool same_replica = std::ranges::any_of(
+            refreshed->replicas, [&](const Replica::Descriptor &candidate) {
+                return MatchesReplicaIdentity(candidate, active->replica);
+            });
+        if (!same_replica) {
+            return false;
+        }
+        auto replicas_copy = active->query_result.replicas;
+        auto replica_copy = active->replica;
+        const uint64_t total_size = active->total_size;
+        auto object_checksum = active->query_result.object_checksum;
+        auto resolved_tenant_id = active->query_result.resolved_tenant_id;
+        active.emplace(RangedReadMetadata{
+            .query_result =
+                QueryResult(std::move(replicas_copy), refreshed->lease_timeout,
+                            object_checksum, std::move(resolved_tenant_id)),
+            .replica = std::move(replica_copy),
+            .total_size = total_size,
+        });
+        return true;
+    };
+
+    struct BlockingReadLeaseState {
+        std::optional<RangedReadMetadata> metadata;
+        bool keep_caller_descriptor = false;
+        bool caller_descriptor_renewable = false;
+        std::chrono::steady_clock::time_point refresh_at;
+    };
+    auto refresh_blocking_read_lease =
+        [&](const std::string &key, BlockingReadLeaseState &state,
+            bool force_refresh) -> tl::expected<void, ErrorCode> {
+        const auto now = std::chrono::steady_clock::now();
+        if (!force_refresh && now < state.refresh_at) {
+            return {};
+        }
+        if (state.keep_caller_descriptor &&
+            !state.metadata->query_result.IsLeaseExpired()) {
+            if (state.caller_descriptor_renewable) {
+                if (try_renew_same_replica_lease(key, state.metadata)) {
+                    state.refresh_at = ComputeLeaseRefreshAt(
+                        state.metadata->query_result.lease_timeout,
+                        std::chrono::steady_clock::now());
+                } else {
+                    state.caller_descriptor_renewable = false;
+                }
+            }
+            return {};
+        }
+        auto refreshed = resolve_ranged_read_metadata(key);
+        if (!refreshed) {
+            return tl::unexpected(refreshed.error());
+        }
+        state.metadata.emplace(std::move(*refreshed));
+        state.keep_caller_descriptor = false;
+        state.caller_descriptor_renewable = false;
+        state.refresh_at =
+            ComputeLeaseRefreshAt(state.metadata->query_result.lease_timeout,
+                                  std::chrono::steady_clock::now());
+        return {};
     };
 
     auto runtime_accelerator =
         device::GetAcceleratorRegistry().RuntimeAccelerators();
     struct ScatterLease {
         std::chrono::steady_clock::time_point expires_at;
+        std::chrono::steady_clock::time_point refresh_at;
         std::unordered_map<ReplicaID, AllocatedBuffer::Descriptor> sources;
         std::optional<ErrorCode> error;
         bool renewable = true;
@@ -5570,6 +5803,8 @@ RealClient::get_into_ranges_internal(
     std::vector<TransferEngine::ScatterTransferRange> memory_transfers;
     std::vector<std::string> gather_endpoints;
     std::vector<const ScatterLease *> transfer_leases;
+    bool had_prior_blocking_read = false;
+    bool had_prior_key_work = false;
     auto append_memory_transfer =
         [&](TransferEngine::ScatterTransferRange transfer,
             const Replica::Descriptor &replica, ScatterLease &lease) {
@@ -5587,6 +5822,7 @@ RealClient::get_into_ranges_internal(
         };
     for (size_t i = 0; i < buffer_count; ++i) {
         if (!buffers[i] || (!buffer_capacities && capacities[i] == 0)) {
+            had_prior_key_work = true;
             continue;
         }
         const auto &keys = all_keys[i];
@@ -5596,10 +5832,16 @@ RealClient::get_into_ranges_internal(
         if (keys.size() != dst_groups.size() ||
             keys.size() != src_groups.size() ||
             keys.size() != size_groups.size()) {
+            had_prior_key_work = true;
             continue;
         }
 
         for (size_t j = 0; j < keys.size(); ++j) {
+            struct MarkPriorKeyWork {
+                bool &flag;
+                ~MarkPriorKeyWork() { flag = true; }
+            } mark_prior_key_work{had_prior_key_work};
+
             const auto &dst_offsets = dst_groups[j];
             const auto &src_offsets = src_groups[j];
             const auto &sizes = size_groups[j];
@@ -5608,7 +5850,9 @@ RealClient::get_into_ranges_internal(
                 dst_offsets.size() != sizes.size()) {
                 continue;
             }
-            auto &metadata_result = metadata_for(keys[j]);
+            auto &resolved_entry = metadata_for(keys[j]);
+            auto &metadata_result = resolved_entry.metadata;
+            const bool from_caller_cache = resolved_entry.from_caller_cache;
             if (!metadata_result) {
                 std::fill(range_results.begin(), range_results.end(),
                           tl::unexpected(metadata_result.error()));
@@ -5651,57 +5895,56 @@ RealClient::get_into_ranges_internal(
                         }
                         continue;
                     }
-                    // Planning cache entries may be close to expiry. Renew and
-                    // reselect the replica before copying into device memory.
-                    auto refresh_result = resolve_ranged_read_metadata(keys[j]);
-                    if (!refresh_result) {
-                        std::fill(range_results.begin(), range_results.end(),
-                                  tl::unexpected(refresh_result.error()));
-                        continue;
-                    }
-                    std::optional<RangedReadMetadata> refreshed_metadata;
-                    refreshed_metadata.emplace(std::move(*refresh_result));
-                    auto lease_refresh_at =
-                        [](const RangedReadMetadata &value) {
-                            const auto now = std::chrono::steady_clock::now();
-                            return now +
-                                   (value.query_result.lease_timeout - now) / 2;
-                        };
-                    auto refresh_at = lease_refresh_at(*refreshed_metadata);
+                    // Planning cache entries may be close to expiry. Renew
+                    // before copying into device memory while preserving a
+                    // still-valid caller-cached descriptor across upserts.
+                    BlockingReadLeaseState lease_state{
+                        .metadata = metadata,
+                        .keep_caller_descriptor = from_caller_cache,
+                        .caller_descriptor_renewable = from_caller_cache,
+                        .refresh_at = ComputeLeaseRefreshAt(
+                            metadata.query_result.lease_timeout,
+                            from_caller_cache ? planning_finished_at
+                                              : planning_started_at),
+                    };
+                    bool key_read_started = false;
                     for (size_t k = 0; k < range_results.size(); ++k) {
-                        // Renew halfway through the remaining lease in long
-                        // batches.
+                        // Renew before the first range when delayed, and
+                        // halfway through the remaining lease in long batches.
                         const size_t dst_offset = dst_offsets[k];
                         if (dst_offset > capacities[i] ||
                             sizes[k] > capacities[i] - dst_offset) {
                             continue;
                         }
-                        if (std::chrono::steady_clock::now() >= refresh_at) {
-                            auto next_refresh_result =
-                                resolve_ranged_read_metadata(keys[j]);
-                            if (!next_refresh_result) {
-                                std::fill(range_results.begin() + k,
-                                          range_results.end(),
-                                          tl::unexpected(
-                                              next_refresh_result.error()));
-                                break;
-                            }
-                            refreshed_metadata.emplace(
-                                std::move(*next_refresh_result));
-                            refresh_at = lease_refresh_at(*refreshed_metadata);
+                        const bool force_refresh =
+                            !key_read_started && had_prior_blocking_read;
+                        if (auto r = refresh_blocking_read_lease(
+                                keys[j], lease_state, force_refresh);
+                            !r) {
+                            std::fill(range_results.begin() + k,
+                                      range_results.end(),
+                                      tl::unexpected(r.error()));
+                            break;
                         }
                         range_results[k] = execute_ranged_read(
                             keys[j], buffers[i], dst_offset, src_offsets[k],
-                            sizes[k], *refreshed_metadata, false, false);
+                            sizes[k], *lease_state.metadata, false, false);
+                        key_read_started = true;
+                        had_prior_blocking_read = true;
                     }
                     continue;
                 }
                 const auto &handle =
                     metadata.replica.get_memory_descriptor().buffer_descriptor;
                 auto [lease_it, inserted] = scatter_leases.try_emplace(keys[j]);
-                if (inserted)
+                if (inserted) {
                     lease_it->second.expires_at =
                         metadata.query_result.lease_timeout;
+                    lease_it->second.refresh_at = ComputeLeaseRefreshAt(
+                        metadata.query_result.lease_timeout,
+                        from_caller_cache ? planning_finished_at
+                                          : planning_started_at);
+                }
                 auto transfer = TransferEngine::ScatterTransferRange{
                     .opcode = TransferRequest::READ,
                     .remote_segment = handle.transport_endpoint_,
@@ -5783,6 +6026,17 @@ RealClient::get_into_ranges_internal(
                 continue;
             }
 
+            BlockingReadLeaseState lease_state{
+                .metadata = metadata,
+                .keep_caller_descriptor = from_caller_cache,
+                .caller_descriptor_renewable = from_caller_cache,
+                .refresh_at = ComputeLeaseRefreshAt(
+                    metadata.query_result.lease_timeout,
+                    from_caller_cache ? planning_finished_at
+                                      : planning_started_at),
+            };
+            bool key_read_started = false;
+
             for (size_t k = 0; k < range_results.size(); ++k) {
                 const size_t dst_offset = dst_offsets[k];
                 if (dst_offset > capacities[i] ||
@@ -5790,13 +6044,42 @@ RealClient::get_into_ranges_internal(
                     continue;
                 }
 
+                if (allow_query_refresh) {
+                    // Refresh a file-backed key before its first range whenever
+                    // its lease was not just acquired immediately for this read
+                    // (e.g., caller cache, any prior key planning/I/O, or slow
+                    // planning RPC). Memory keys keep using the single planning
+                    // BatchQuery.
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto lease_ttl =
+                        lease_state.metadata->query_result.lease_timeout -
+                        planning_started_at;
+                    const bool lease_just_acquired_for_read =
+                        !lease_state.keep_caller_descriptor &&
+                        !had_prior_key_work &&
+                        (now - planning_started_at) < lease_ttl / 8 &&
+                        now < lease_state.refresh_at;
+                    const bool force_refresh =
+                        !key_read_started && !lease_just_acquired_for_read;
+                    if (auto r = refresh_blocking_read_lease(
+                            keys[j], lease_state, force_refresh);
+                        !r) {
+                        std::fill(range_results.begin() + k,
+                                  range_results.end(),
+                                  tl::unexpected(r.error()));
+                        break;
+                    }
+                }
+
                 range_results[k] = execute_ranged_read(
                     keys[j], buffers[i], dst_offset, src_offsets[k], sizes[k],
-                    metadata, false, false);
+                    *lease_state.metadata, false, false);
                 if (!allow_query_refresh && range_results[k] &&
-                    metadata.query_result.IsLeaseExpired()) {
+                    lease_state.metadata->query_result.IsLeaseExpired()) {
                     range_results[k] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
                 }
+                key_read_started = true;
+                had_prior_blocking_read = true;
             }
         }
     }
@@ -5864,8 +6147,23 @@ RealClient::get_into_ranges_internal(
         }
     };
 
-    // Planning may consume most of a short lease; renew before submission.
-    if (allow_query_refresh && !scatter_leases.empty()) refresh_leases();
+    // Renew before submission only when planning may have consumed a
+    // meaningful share of a short lease (e.g., after blocking reads or past a
+    // lease's midpoint), avoiding an unconditional duplicate BatchQuery on the
+    // fast memory-only path.
+    if (allow_query_refresh && !scatter_leases.empty()) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool needs_presubmit_refresh =
+            had_prior_blocking_read ||
+            std::ranges::any_of(scatter_leases, [&](const auto &entry) {
+                const auto &lease = entry.second;
+                return lease.renewable && !lease.error &&
+                       now >= lease.refresh_at;
+            });
+        if (needs_presubmit_refresh) {
+            refresh_leases();
+        }
+    }
     // Choose only compatible contiguous-output groups. Both ordinary and
     // snapshot reads share this planner and preserve their lease semantics.
     auto plans =
