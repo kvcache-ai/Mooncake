@@ -39,6 +39,9 @@
 #include "tent/transport/rdma/workers.h"
 #include "tent/common/utils/string_builder.h"
 #include "tent/runtime/platform.h"
+#ifdef USE_CUDA
+#include "tent/platform/cuda_utils.h"
+#endif
 #include "tent/runtime/topology.h"
 #include "tent/common/utils/random.h"
 #include "tent/thirdparty/nlohmann/json.h"
@@ -283,6 +286,12 @@ static bool isGpuDirectRdmaSupported(std::shared_ptr<Config> conf) {
             return true;
         }
     }
+#ifdef USE_CUDA
+    // Without DMA-BUF verbs, CUDA device memory needs the same peer-memory
+    // path that RdmaContext::registerMemReg uses for this buffer.
+    if (platform_type == "cuda")
+        return useCudaPeerMemoryModule(/*dmabuf_unavailable=*/true);
+#endif
     // Detect vendor GPUDirect/peer-memory drivers from /proc/modules.
     // NVIDIA: nvidia_peermem. AMD: peermem is built into amdgpu (linked with
     // ib_core), so the amdgpu module itself is the presence signal.
