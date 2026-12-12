@@ -1792,6 +1792,13 @@ class MasterService {
     bool CancelQueuedOffloadTask(route::ObjectState& state,
                                  const ObjectIdentity& object_id);
 
+    struct GracefulUnmountRecord {
+        UUID segment_id;
+        UUID client_id;
+        uint64_t generation{0};
+        uint32_t retry_attempt{0};
+    };
+
     auto UnmountSegmentImpl(
         const UUID& segment_id, const UUID& client_id,
         std::optional<uint64_t> expected_graceful_generation)
@@ -1799,12 +1806,7 @@ class MasterService {
     auto CompleteGracefulUnmount(const UUID& segment_id, const UUID& client_id,
                                  uint64_t generation)
         -> tl::expected<void, ErrorCode>;
-
-    struct GracefulUnmountRecord {
-        UUID segment_id;
-        UUID client_id;
-        uint64_t generation{0};
-    };
+    void HandleGracefulUnmountDeadline(const GracefulUnmountRecord& record);
 
     void StartReplicaCleanupWorker();
     void StopReplicaCleanupWorker();
