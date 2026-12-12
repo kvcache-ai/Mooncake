@@ -1961,7 +1961,14 @@ int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
     rpcMetaJSON["metadata_version"] =
         static_cast<Json::UInt64>(desc.metadata_version);
     const std::string key = rpc_meta_prefix_ + server_name;
-    if (!storage_plugin_->set(key, rpcMetaJSON)) {
+    const auto set_result = storage_plugin_->setWithStatus(key, rpcMetaJSON);
+    if (set_result == MetadataSetResult::kRpcMetaConflict) {
+        LOG(WARNING) << "RPC metadata key already exists with a different "
+                        "value for "
+                     << server_name;
+        return ERR_RPC_META_CONFLICT;
+    }
+    if (set_result != MetadataSetResult::kSuccess) {
         LOG(ERROR) << "Failed to set location of " << server_name;
         return ERR_METADATA;
     }
