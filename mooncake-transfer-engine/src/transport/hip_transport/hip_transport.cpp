@@ -473,9 +473,15 @@ HipTransport::~HipTransport() {
         for (auto& entry : remap_entries_) {
             freePinnedLocalMemory(entry.second.shm_addr);
         }
+        for (void* shm_addr : retired_shm_addrs_) {
+            freePinnedLocalMemory(shm_addr);
+        }
     } else {
         for (auto& entry : remap_entries_) {
             (void)hipIpcCloseMemHandle(entry.second.shm_addr);
+        }
+        for (void* shm_addr : retired_shm_addrs_) {
+            (void)hipIpcCloseMemHandle(shm_addr);
         }
     }
     remap_entries_.clear();
@@ -1009,10 +1015,11 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
             dest_addr + length <= entry.addr + entry.length) {
             // Check if already remapped (shared lock)
             remap_lock_.lockShared();
-            if (remap_entries_.count(std::make_pair(target_id, entry.addr))) {
-                auto shm_addr =
-                    remap_entries_[std::make_pair(target_id, entry.addr)]
-                        .shm_addr;
+            auto it =
+                remap_entries_.find(std::make_pair(target_id, entry.addr));
+            if (it != remap_entries_.end() &&
+                it->second.shm_name == entry.shm_name) {
+                auto shm_addr = it->second.shm_addr;
                 remap_lock_.unlockShared();
                 dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
                 return 0;
@@ -1028,7 +1035,9 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
             }
 
             RWSpinlock::WriteGuard lock_guard(remap_lock_);
-            if (!remap_entries_.count(std::make_pair(target_id, entry.addr))) {
+            it = remap_entries_.find(std::make_pair(target_id, entry.addr));
+            if (it == remap_entries_.end() ||
+                it->second.shm_name != entry.shm_name) {
                 std::vector<unsigned char> output_buffer;
                 deserializeBinaryData(entry.shm_name, output_buffer);
 
@@ -1051,11 +1060,16 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                     return -1;
                 }
 
+                // The target registered a new allocation at this address.
+                if (it != remap_entries_.end()) {
+                    retired_shm_addrs_.push_back(it->second.shm_addr);
+                }
                 OpenedShmEntry shm_entry;
                 shm_entry.shm_addr = shm_addr;
                 shm_entry.length = entry.length;
+                shm_entry.shm_name = entry.shm_name;
                 remap_entries_[std::make_pair(target_id, entry.addr)] =
-                    shm_entry;
+                    std::move(shm_entry);
             }
 
             // Calculate relocated address
