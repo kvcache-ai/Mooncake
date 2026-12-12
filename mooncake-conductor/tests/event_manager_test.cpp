@@ -494,6 +494,24 @@ TEST(SubscribeToService, InvalidRegistrationCreatesNoState) {
     EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 0);
 }
 
+// A registration whose ZMQ client fails to start must not leave its context
+// behind, or a corrected retry with another hash profile is rejected (#6140).
+TEST(SubscribeToService, FailedClientStartCreatesNoState) {
+    EventManager manager({}, 0);
+    auto unreachable = VllmService();
+    unreachable.endpoint = "x";
+    const auto failed = EventManagerTestPeer::Subscribe(manager, unreachable);
+    ASSERT_FALSE(failed.first);
+    EXPECT_NE(failed.second.find("ZMQ client"), std::string::npos);
+    EXPECT_EQ(EventManagerTestPeer::SubscriberCount(manager), 0u);
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 0);
+
+    auto retry = VllmService();
+    retry.hash_profile = TestProfile("1");
+    EXPECT_TRUE(EventManagerTestPeer::Subscribe(manager, retry).first);
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 1);
+}
+
 TEST(SubscribeToService, ForgedResolvedProfileCreatesNoState) {
     EventManager manager({}, 0);
     auto service = VllmService();

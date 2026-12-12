@@ -489,7 +489,7 @@ RegistrationResult PrefixCacheTable::Register(
         auto [it, inserted] =
             contexts_.try_emplace(registration.context, std::move(candidate));
         if (inserted) {
-            return {.inserted = true, .error = ""};
+            return {.inserted = true, .created_context = true, .error = ""};
         }
         state = it->second;
     }
@@ -541,7 +541,7 @@ RegistrationResult PrefixCacheTable::Register(
 
 std::string PrefixCacheTable::BindLayout(
     const ContextKey& context, const HashProfile& profile,
-    std::shared_ptr<const CacheLayout> layout) {
+    std::shared_ptr<const CacheLayout> layout, bool* created_context) {
     if (auto error = ValidateContext(context); !error.empty()) return error;
     if (auto error = ValidateHashProfile(profile); !error.empty()) return error;
     if (layout) {
@@ -558,7 +558,10 @@ std::string PrefixCacheTable::BindLayout(
         std::unique_lock lock(context_map_mutex_);
         auto [it, inserted] =
             contexts_.try_emplace(context, std::move(candidate));
-        if (inserted) return "";
+        if (inserted) {
+            if (created_context) *created_context = true;
+            return "";
+        }
         state = it->second;
     }
     std::shared_lock lock(state->mutex);
@@ -691,6 +694,23 @@ std::string PrefixCacheTable::Unregister(const ContextKey& context,
     }
     EraseEmptyBlocks(*state);
     return "";
+}
+
+void PrefixCacheTable::DiscardUnusedContext(const ContextKey& context) {
+    std::unique_lock map_lock(context_map_mutex_);
+    auto it = contexts_.find(context);
+    if (it == contexts_.end()) {
+        return;
+    }
+    std::shared_lock state_lock(it->second->mutex);
+    const auto& hybrid = it->second->hybrid;
+    if (it->second->instance_ranks.empty() &&
+        it->second->instance_publishers.empty() && it->second->blocks.empty() &&
+        (!hybrid ||
+         (hybrid->PrefixCount() == 0 && hybrid->RecordCount() == 0))) {
+        state_lock.unlock();
+        contexts_.erase(it);
+    }
 }
 
 std::string PrefixCacheTable::StoreEngine(const EngineMutation& mutation) {

@@ -929,6 +929,43 @@ TEST_P(SpecialKVDeploymentFormats,
             .empty());
 }
 
+// Registration rollback may discard only a context nothing else uses: grouped
+// shared entries live in the context's HybridIndex, not in its blocks.
+TEST(SpecialKVDeployment, DiscardUnusedContextKeepsGroupedSharedEntries) {
+    PrefixCacheTable table;
+    bool created = false;
+    ASSERT_EQ(table.BindLayout(Context(), Profile(), Layout(), &created), "");
+    EXPECT_TRUE(created);
+    created = false;
+    ASSERT_EQ(table.BindLayout(Context(), Profile(), Layout(), &created), "");
+    EXPECT_FALSE(created);
+
+    ASSERT_EQ(table.StoreGrouped(Shared(1, 128, 0, "checkpoint")), "");
+    table.DiscardUnusedContext(Context());
+    EXPECT_EQ(table.GetGlobalView().context_count, 1);
+}
+
+// A store whose ZMQ client fails to start must not leave the context its layout
+// binding created, or a retry with another hash profile is rejected (#6140).
+TEST(SpecialKVDeployment, FailedStoreStartCreatesNoState) {
+    EventManager manager({}, 0);
+    auto store = Service(PublisherKind::kMooncake);
+    store.model_name = "GLM-5.3-Flash";
+    store.endpoint = "x";
+    const auto [inserted, error] =
+        kvevent::EventManagerTestPeer::Subscribe(manager, store);
+    ASSERT_FALSE(inserted);
+    EXPECT_NE(error.find("ZMQ client"), std::string::npos);
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 0);
+
+    auto retry = Service(PublisherKind::kMooncake);
+    retry.model_name = "GLM-5.3-Flash";
+    common::HashProfileConfig seeded{"vllm_v1", "sha256_cbor", "1", "low64_be"};
+    ASSERT_EQ(ResolveHashProfile(seeded, &retry.hash_profile), "");
+    EXPECT_TRUE(kvevent::EventManagerTestPeer::Subscribe(manager, retry).first);
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 1);
+}
+
 TEST(SpecialKVDeployment, UnrelatedStoreCannotInheritAnotherPoolsReadDomain) {
     EventManager manager({}, 0);
     auto store = Service(PublisherKind::kMooncake);
