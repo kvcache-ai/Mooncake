@@ -10,6 +10,9 @@ from pg_test_utils import (
     MooncakePGCUDABackendTestCase,
     MooncakePGWorkerContext,
     native_stderr,
+    find_free_local_port,
+    resolve_spawn_timeout,
+    wait_until,
 )
 
 
@@ -130,10 +133,48 @@ def _destroy_and_reinit_worker(ctx: MooncakePGWorkerContext, destroyed) -> None:
     dist.all_reduce(tensor1, op=dist.ReduceOp.SUM)
     sum1 = int(tensor1.cpu().item())
 
+    # Quiesce the old group's data plane before any rank starts releasing
+    # RDMA-registered buffers.
+    dist.barrier()
+
     # Destroy WORLD group
     dist.destroy_process_group(dist.group.WORLD)
     # Reinitialization should start after every old communicator unregisters.
     destroyed.wait(timeout=10)
+
+    # PyTorch requires an out-of-band synchronization after destroying a
+    # process group and before reinitializing it. RDMA teardown takes longer
+    # than TCP teardown, which otherwise lets fast ranks connect to the old
+    # TCPStore while rank 0 is still replacing it.
+    barrier_prefix = "_destroy_and_reinit_destroyed_"
+    ctx.result_map[f"{barrier_prefix}{ctx.rank}"] = True
+    reinit_timeout_s = resolve_spawn_timeout(30.0)
+    wait_until(
+        lambda: all(
+            ctx.result_map.get(f"{barrier_prefix}{rank}", False)
+            for rank in range(ctx.world_size)
+        ),
+        timeout_s=reinit_timeout_s,
+        description="all ranks to destroy the first process group",
+    )
+
+    # Use a fresh rendezvous endpoint for the new process group. Reusing the
+    # previous MASTER_PORT is racy because the old rank-0 TCPStore may still
+    # be shutting down even after all destroy calls have returned.
+    reinit_port_key = "_destroy_and_reinit_master_port"
+    if ctx.rank == 0:
+        old_master_port = os.environ.get("MASTER_PORT")
+        new_master_port = find_free_local_port()
+        while new_master_port == old_master_port:
+            new_master_port = find_free_local_port()
+        ctx.result_map[reinit_port_key] = new_master_port
+
+    reinit_master_port = wait_until(
+        lambda: ctx.result_map.get(reinit_port_key),
+        timeout_s=reinit_timeout_s,
+        description="rank 0 to publish the re-init rendezvous port",
+    )
+    os.environ["MASTER_PORT"] = str(reinit_master_port)
 
     # Re-init
     device = ctx.init_group()
