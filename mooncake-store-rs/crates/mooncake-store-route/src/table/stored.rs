@@ -1,3 +1,4 @@
+use mooncake_store_core::{parse_legacy_scoped_key, LogicalObjectId, Result, ReuseIdentity};
 use std::sync::Arc;
 
 use mooncake_store_core::{
@@ -46,6 +47,29 @@ impl StoredRoute {
             cold_backing: route.cold_backing.clone(),
             nof_backing: route.nof_backing.clone(),
         }
+    }
+
+    // Match route_reuse_identity without cloning an entire public route while
+    // deriving index links under a key-slot lock.
+    pub(super) fn reuse_identity(&self) -> Result<ReuseIdentity> {
+        let object = match (&self.namespace, &self.logical_key) {
+            (Some(namespace), Some(logical_key)) => {
+                LogicalObjectId::new(namespace.clone(), logical_key.clone())
+            }
+            _ => parse_legacy_scoped_key(&ObjectKey::new(self.key.to_string()))?,
+        };
+        let canonical = self
+            .canonical_key
+            .clone()
+            .unwrap_or_else(|| object.canonical_key());
+        Ok(ReuseIdentity::new(
+            object.scope.tenant,
+            object.scope.domain,
+            self.sharing_scope
+                .clone()
+                .unwrap_or(object.scope.object_set),
+            canonical,
+        ))
     }
 
     pub(super) fn to_route(&self) -> ObjectRoute {

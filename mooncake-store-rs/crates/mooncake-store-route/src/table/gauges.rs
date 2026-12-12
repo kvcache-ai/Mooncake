@@ -1,6 +1,7 @@
+use super::stored::StoredRoute;
 use std::collections::BTreeMap;
 
-use mooncake_store_core::{ClientRuntimeId, ObjectKey, ObjectRoute, ReplicaTier};
+use mooncake_store_core::{ClientRuntimeId, ObjectKey, ReplicaTier};
 
 /// Aggregate counts of locally retained authority entries, including mirrors.
 ///
@@ -15,11 +16,11 @@ pub struct RouteGaugeSnapshot {
 }
 
 impl RouteGaugeSnapshot {
-    pub(crate) fn update(
+    pub(super) fn update(
         &mut self,
         key: &ObjectKey,
-        old: Option<&ObjectRoute>,
-        next: Option<&ObjectRoute>,
+        old: Option<&StoredRoute>,
+        next: Option<&StoredRoute>,
     ) {
         match (old.is_some(), next.is_some()) {
             (false, true) => {

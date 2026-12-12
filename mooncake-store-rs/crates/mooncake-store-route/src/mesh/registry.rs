@@ -7,7 +7,7 @@ use mooncake_store_core::{
     ClientRuntimeId, ClientStableId, ColdBackingState, NamespaceScope, ObjectKey, ObjectRoute,
     Result, ReuseIdentity, RouteCasRequest, RouteVersion, StoreError,
 };
-use parking_lot::Mutex as ParkingMutex;
+use parking_lot::{Mutex as ParkingMutex, RwLock};
 
 use crate::metrics::record_delete_marker_state;
 use crate::shim::RouteAuthorityService;
@@ -33,15 +33,7 @@ pub(crate) fn authority_get(
     authority: &ClientStableId,
     key: &ObjectKey,
 ) -> Result<Option<ObjectRoute>> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.get(key))
+    with_table(namespace, authority, |table| Ok(table.get(key)))
 }
 
 pub(crate) fn authority_get_many(
@@ -49,15 +41,7 @@ pub(crate) fn authority_get_many(
     authority: &ClientStableId,
     keys: &[ObjectKey],
 ) -> Result<Vec<Option<ObjectRoute>>> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.get_many(keys))
+    with_table(namespace, authority, |table| Ok(table.get_many(keys)))
 }
 
 pub(crate) fn authority_get_record(
@@ -65,15 +49,7 @@ pub(crate) fn authority_get_record(
     authority: &ClientStableId,
     key: &ObjectKey,
 ) -> Result<RouteAuthorityRecord> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.get_record(key))
+    with_table(namespace, authority, |table| Ok(table.get_record(key)))
 }
 
 pub(crate) fn authority_get_records(
@@ -81,15 +57,7 @@ pub(crate) fn authority_get_records(
     authority: &ClientStableId,
     keys: &[ObjectKey],
 ) -> Result<Vec<RouteAuthorityRecord>> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.get_records(keys))
+    with_table(namespace, authority, |table| Ok(table.get_records(keys)))
 }
 
 pub(crate) fn authority_get_presence_many(
@@ -97,15 +65,9 @@ pub(crate) fn authority_get_presence_many(
     authority: &ClientStableId,
     keys: &[ObjectKey],
 ) -> Result<Vec<RouteAuthorityPresence>> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.get_presence_many(keys))
+    with_table(namespace, authority, |table| {
+        Ok(table.get_presence_many(keys))
+    })
 }
 
 pub(crate) fn authority_contains_many(
@@ -115,38 +77,12 @@ pub(crate) fn authority_contains_many(
 ) -> Result<Vec<bool>> {
     let mesh = route_mesh(namespace);
     let filter = mesh.readable_filter.lock().clone();
-    match filter {
-        None => {
-            let slot = mesh
-                .authorities
-                .get(&authority.0)
-                .ok_or_else(|| not_attached(authority))?;
-            if slot.ref_count == 0 {
-                return Err(not_attached(authority));
-            }
-            Ok(slot.table.contains_many(keys))
-        }
-        Some(readable) => {
-            let mut slot = mesh
-                .authorities
-                .get_mut(&authority.0)
-                .ok_or_else(|| not_attached(authority))?;
-            if slot.ref_count == 0 {
-                return Err(not_attached(authority));
-            }
-            let results = slot.table.contains_readable_many(keys, &readable);
-            if results.iter().any(|r| !r) {
-                let evict_keys: Vec<_> = keys
-                    .iter()
-                    .zip(results.iter())
-                    .filter(|(_, &r)| !r)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                slot.table.evict_unreadable_routes(&evict_keys, &readable);
-            }
-            Ok(results)
-        }
-    }
+    mesh.with_table(authority, |t| {
+        Ok(match filter.as_deref() {
+            Some(owners) => t.contains_readable_many(keys, owners),
+            None => t.contains_many(keys),
+        })
+    })
 }
 
 pub(crate) fn authority_get_delete_marker(
@@ -154,10 +90,9 @@ pub(crate) fn authority_get_delete_marker(
     authority: &ClientStableId,
     key: &ObjectKey,
 ) -> Option<RouteVersion> {
-    let mesh = route_mesh(namespace);
-    mesh.authorities
-        .get(&authority.0)
-        .and_then(|slot| slot.table.delete_marker(key))
+    with_table(namespace, authority, |t| Ok(t.delete_marker(key)))
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn authority_get_delete_markers(
@@ -165,11 +100,8 @@ pub(crate) fn authority_get_delete_markers(
     authority: &ClientStableId,
     keys: &[ObjectKey],
 ) -> Vec<Option<RouteVersion>> {
-    let mesh = route_mesh(namespace);
-    mesh.authorities
-        .get(&authority.0)
-        .map(|slot| slot.table.delete_markers(keys))
-        .unwrap_or_else(|| vec![None; keys.len()])
+    with_table(namespace, authority, |t| Ok(t.delete_markers(keys)))
+        .unwrap_or_else(|_| vec![None; keys.len()])
 }
 
 pub(crate) fn authority_list_routes_by_replica_owner(
@@ -177,17 +109,9 @@ pub(crate) fn authority_list_routes_by_replica_owner(
     authority: &ClientStableId,
     owner: &ClientRuntimeId,
 ) -> Result<Vec<ObjectRoute>> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    let page = slot
-        .table
-        .list_by_replica_owner_page(owner, None, DEFAULT_ROUTE_OWNER_PAGE_SIZE);
+    let page = with_table(namespace, authority, |t| {
+        Ok(t.list_by_replica_owner_page(owner, None, DEFAULT_ROUTE_OWNER_PAGE_SIZE))
+    })?;
     if page.next_cursor.is_some() {
         return Err(StoreError::Unsupported(
             "complete owner-route listing exceeds the bounded compatibility page".to_string(),
@@ -201,15 +125,9 @@ pub(crate) fn authority_get_allocation_route_references(
     authority: &ClientStableId,
     identities: &[AllocationRouteIdentity],
 ) -> Result<Vec<AllocationRouteReferenceState>> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    slot.table.allocation_route_references(identities)
+    with_table(namespace, authority, |table| {
+        table.allocation_route_references(identities)
+    })
 }
 
 pub(crate) fn authority_get_allocation_route_reference_keys(
@@ -217,15 +135,9 @@ pub(crate) fn authority_get_allocation_route_reference_keys(
     authority: &ClientStableId,
     identities: &[AllocationRouteIdentity],
 ) -> Result<Vec<AllocationRouteReference>> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    slot.table.allocation_route_reference_keys(identities)
+    with_table(namespace, authority, |table| {
+        table.allocation_route_reference_keys(identities)
+    })
 }
 
 pub(crate) fn authority_list_routes_by_replica_owner_page(
@@ -236,31 +148,16 @@ pub(crate) fn authority_list_routes_by_replica_owner_page(
     snapshot_epoch: Option<u64>,
     limit: usize,
 ) -> Result<RouteOwnerPage> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    slot.table
-        .list_by_replica_owner_page_at_epoch(owner, cursor, limit, snapshot_epoch)
+    with_table(namespace, authority, |table| {
+        table.list_by_replica_owner_page_at_epoch(owner, cursor, limit, snapshot_epoch)
+    })
 }
 
 pub(crate) fn authority_list_routes(
     namespace: &str,
     authority: &ClientStableId,
 ) -> Result<Vec<ObjectRoute>> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.list_routes())
+    with_table(namespace, authority, |table| Ok(table.list_routes()))
 }
 
 pub(crate) fn authority_list_routes_in_scope(
@@ -268,15 +165,7 @@ pub(crate) fn authority_list_routes_in_scope(
     authority: &ClientStableId,
     scope: &NamespaceScope,
 ) -> Result<Vec<ObjectRoute>> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.list_in_scope(scope))
+    with_table(namespace, authority, |table| Ok(table.list_in_scope(scope)))
 }
 
 pub(crate) fn authority_list_reuse_candidates(
@@ -284,15 +173,9 @@ pub(crate) fn authority_list_reuse_candidates(
     authority: &ClientStableId,
     reuse: &ReuseIdentity,
 ) -> Result<Vec<ObjectRoute>> {
-    let mesh = route_mesh(namespace);
-    let slot = mesh
-        .authorities
-        .get(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.list_reuse_candidates(reuse))
+    with_table(namespace, authority, |table| {
+        Ok(table.list_reuse_candidates(reuse))
+    })
 }
 
 pub(crate) fn authority_compare_and_swap(
@@ -302,15 +185,9 @@ pub(crate) fn authority_compare_and_swap(
     expected: Option<RouteVersion>,
     next: Option<&ObjectRoute>,
 ) -> Result<CasResult> {
-    let mesh = route_mesh(namespace);
-    let mut slot = mesh
-        .authorities
-        .get_mut(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.compare_and_swap(key, expected, next))
+    with_table(namespace, authority, |table| {
+        Ok(table.compare_and_swap(key, expected, next))
+    })
 }
 
 pub(crate) fn authority_compare_and_swap_many(
@@ -318,15 +195,9 @@ pub(crate) fn authority_compare_and_swap_many(
     authority: &ClientStableId,
     requests: &[RouteCasRequest],
 ) -> Result<Vec<CasResult>> {
-    let mesh = route_mesh(namespace);
-    let mut slot = mesh
-        .authorities
-        .get_mut(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.compare_and_swap_many(requests))
+    with_table(namespace, authority, |table| {
+        Ok(table.compare_and_swap_many(requests))
+    })
 }
 
 pub(crate) fn authority_replace(
@@ -335,16 +206,10 @@ pub(crate) fn authority_replace(
     key: &ObjectKey,
     next: Option<&ObjectRoute>,
 ) -> Result<()> {
-    let mesh = route_mesh(namespace);
-    let mut slot = mesh
-        .authorities
-        .get_mut(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    slot.table.replace(key, next);
-    Ok(())
+    with_table(namespace, authority, |table| {
+        table.replace(key, next);
+        Ok(())
+    })
 }
 
 pub(crate) fn authority_replace_many(
@@ -352,16 +217,18 @@ pub(crate) fn authority_replace_many(
     authority: &ClientStableId,
     requests: &[RouteCasRequest],
 ) -> Result<()> {
-    let mesh = route_mesh(namespace);
-    let mut slot = mesh
-        .authorities
-        .get_mut(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    slot.table.replace_many(requests);
-    Ok(())
+    with_table(namespace, authority, |table| {
+        table.replace_many(requests);
+        Ok(())
+    })
+}
+
+fn with_table<T>(
+    namespace: &str,
+    authority: &ClientStableId,
+    operation: impl FnOnce(&LocalRouteTable) -> Result<T>,
+) -> Result<T> {
+    route_mesh(namespace).with_table(authority, operation)
 }
 
 struct ClusterRouteMesh {
@@ -370,6 +237,23 @@ struct ClusterRouteMesh {
 }
 
 impl ClusterRouteMesh {
+    fn with_table<T>(
+        &self,
+        authority: &ClientStableId,
+        operation: impl FnOnce(&LocalRouteTable) -> Result<T>,
+    ) -> Result<T> {
+        let handle = self
+            .authorities
+            .get(&authority.0)
+            .ok_or_else(|| not_attached(authority))?
+            .table
+            .clone();
+        // The registry guard has been dropped. The last unregister takes this
+        // gate exclusively to drain operations and invalidate outstanding handles.
+        let active = handle.read();
+        operation(active.as_ref().ok_or_else(|| not_attached(authority))?)
+    }
+
     fn new() -> Self {
         Self {
             authorities: DashMap::new(),
@@ -404,10 +288,9 @@ pub fn route_has_readable_replicas(namespace: &str, route: &ObjectRoute) -> bool
     }
 }
 
-#[derive(Default)]
 struct AuthoritySlot {
     ref_count: usize,
-    table: LocalRouteTable,
+    table: Arc<RwLock<Option<LocalRouteTable>>>,
     service: Option<Arc<dyn RouteAuthorityService>>,
 }
 
@@ -421,16 +304,16 @@ pub(crate) fn register_local_authority(
         .authorities
         .entry(authority.0.clone())
         .or_insert_with(|| AuthoritySlot {
-            table: LocalRouteTable::with_delete_marker_budget(delete_marker_budget_bytes),
-            ..AuthoritySlot::default()
+            table: Arc::new(RwLock::new(Some(
+                LocalRouteTable::with_delete_marker_budget(delete_marker_budget_bytes),
+            ))),
+            ref_count: 0,
+            service: None,
         });
     slot.ref_count += 1;
-    let snapshot = slot.table.delete_marker_snapshot();
-    record_delete_marker_state(
-        snapshot.entries as u64,
-        snapshot.accounted_bytes as u64,
-        snapshot.budget_bytes as u64,
-    );
+    if let Some(table) = slot.table.read().as_ref() {
+        table.report_marker_state();
+    };
 }
 
 pub(crate) fn unregister_local_authority(namespace: &str, authority: &ClientStableId) {
@@ -441,8 +324,10 @@ pub(crate) fn unregister_local_authority(namespace: &str, authority: &ClientStab
             if slot.ref_count > 1 {
                 slot.ref_count -= 1;
             } else {
-                occ.remove();
+                let retired = slot.table.write().take();
                 record_delete_marker_state(0, 0, 0);
+                occ.remove();
+                drop(retired);
             }
         }
         dashmap::mapref::entry::Entry::Vacant(_) => {}
@@ -472,6 +357,9 @@ fn route_meshes() -> &'static DashMap<String, Arc<ClusterRouteMesh>> {
 }
 
 fn route_mesh(namespace: &str) -> Arc<ClusterRouteMesh> {
+    if let Some(mesh) = route_meshes().get(namespace) {
+        return mesh.clone();
+    }
     route_meshes()
         .entry(namespace.to_string())
         .or_insert_with(|| Arc::new(ClusterRouteMesh::new()))
@@ -485,7 +373,7 @@ fn route_mesh(namespace: &str) -> Arc<ClusterRouteMesh> {
 /// table is read consistently, but the process-wide snapshot is not atomic.
 ///
 /// Callers must not hold a metrics sink lock: route mutations may invoke that
-/// sink while holding an authority write lock.
+/// sink while holding route publication locks.
 pub fn snapshot_route_gauges() -> RouteGaugeSnapshot {
     // Release the namespace registry before acquiring any authority locks.
     let meshes: Vec<_> = route_meshes()
@@ -500,8 +388,17 @@ pub fn snapshot_route_gauges() -> RouteGaugeSnapshot {
 }
 
 fn collect_mesh_gauges(mesh: &ClusterRouteMesh, snapshot: &mut RouteGaugeSnapshot) {
-    for slot in &mesh.authorities {
-        snapshot.merge(slot.table.gauge_snapshot());
+    // Copy lifecycle handles before waiting on tables, so a scrape does not
+    // retain a registry shard guard while gathering authority snapshots.
+    let tables: Vec<_> = mesh
+        .authorities
+        .iter()
+        .map(|slot| slot.table.clone())
+        .collect();
+    for table in tables {
+        if let Some(table) = table.read().as_ref() {
+            snapshot.merge(&table.gauge_snapshot());
+        }
     }
 }
 
@@ -510,6 +407,49 @@ fn not_attached(authority: &ClientStableId) -> StoreError {
         "route authority {} is not attached locally",
         authority
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn final_unregister_drains_readers_and_invalidates_old_handles() {
+        let ns = "registry-drain-test";
+        let id = ClientStableId::new("router");
+        register_local_authority(ns, &id, 512);
+        register_local_authority(ns, &id, 512);
+        let mesh = route_mesh(ns);
+        let old = mesh.authorities.get(&id.0).unwrap().table.clone();
+        unregister_local_authority(ns, &id);
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let active_id = &id;
+            scope.spawn(move || {
+                with_table(ns, active_id, |_| {
+                    entered.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap()
+            });
+            started.recv().unwrap();
+            assert!(old.try_write().is_none());
+            let retire = scope.spawn(|| unregister_local_authority(ns, &id));
+            release.send(()).unwrap();
+            retire.join().unwrap();
+        });
+        assert!(matches!(
+            authority_get_many(ns, &id, &[]),
+            Err(StoreError::NotFound(_))
+        ));
+        register_local_authority(ns, &id, 512);
+        assert!(old.read().is_none());
+        assert!(authority_get_many(ns, &id, &[]).unwrap().is_empty());
+        unregister_local_authority(ns, &id);
+    }
 }
 
 #[cfg(test)]

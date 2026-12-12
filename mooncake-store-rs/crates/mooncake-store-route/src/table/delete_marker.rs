@@ -98,6 +98,15 @@ impl DeleteMarkerStore {
         false
     }
 
+    pub(crate) fn report_state(&self) {
+        let snapshot = self.snapshot();
+        crate::metrics::record_delete_marker_state(
+            snapshot.entries as u64,
+            snapshot.accounted_bytes as u64,
+            snapshot.budget_bytes as u64,
+        );
+    }
+
     pub(crate) fn snapshot(&self) -> DeleteMarkerSnapshot {
         DeleteMarkerSnapshot {
             entries: self.entries.len(),
