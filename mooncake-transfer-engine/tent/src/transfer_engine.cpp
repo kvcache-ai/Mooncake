@@ -319,6 +319,16 @@ Status TransferEngine::progressBatch(BatchID batch_id,
     return impl_->progressBatch(batch_id, overall_status);
 }
 
+int TransferEngine::completionFd() const { return impl_->completionFd(); }
+
+Status TransferEngine::enableBatchCompletionNotification(BatchID batch_id) {
+    return impl_->enableBatchCompletionNotification(batch_id);
+}
+
+Status TransferEngine::drainCompletions(std::vector<BatchCompletion>& out) {
+    return impl_->drainCompletions(out);
+}
+
 Status TransferEngine::getNicLoadStats(std::vector<NicLoadStats>& stats) const {
     return impl_->getNicLoadStats(stats);
 }

@@ -302,6 +302,7 @@ Status TcpTransport::submitTransferTasks(
         task.request = request;
         task.progress_batch_id = batch->progress_batch_id;
         task.notify_progress = batch->notify_progress;
+        task.on_task_complete = batch->on_task_complete;
         task.status_word.store(TransferStatusEnum::PENDING,
                                std::memory_order_release);
     }
@@ -382,7 +383,9 @@ void TcpTransport::startTransfer(TcpTask *task) {
     // Terminal publication allows freeBatch() to destroy task immediately.
     // The worker must own the callback and keep no task accesses after it.
     auto notify_progress = std::move(task->notify_progress);
+    auto on_task_complete = std::move(task->on_task_complete);
     const auto progress_batch_id = task->progress_batch_id;
+    const size_t task_length = task->request.length;
     bool completed = false;
     try {
         if (task->request.target_id == LOCAL_SEGMENT_ID &&
@@ -412,13 +415,17 @@ void TcpTransport::startTransfer(TcpTask *task) {
     if (completed) {
         // Store bytes before status: a reader who acquires COMPLETED will
         // also see the final transferred_bytes value.
-        task->transferred_bytes.store(task->request.length,
-                                      std::memory_order_release);
+        task->transferred_bytes.store(task_length, std::memory_order_release);
         task->status_word.store(TransferStatusEnum::COMPLETED,
                                 std::memory_order_release);
     } else {
         task->status_word.store(TransferStatusEnum::FAILED,
                                 std::memory_order_release);
+    }
+    if (on_task_complete) {
+        on_task_complete(completed ? TransferStatusEnum::COMPLETED
+                                   : TransferStatusEnum::FAILED,
+                         completed ? task_length : 0);
     }
     if (notify_progress) notify_progress(progress_batch_id);
 }

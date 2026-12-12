@@ -51,6 +51,8 @@ class SegmentTracker;
 class Platform;
 class ProxyManager;
 class ProgressWorker;
+struct BatchCompletionRecord;
+struct BatchCompletionLatch;
 
 // How long a poll loop should pause before polling again. Zero means poll
 // immediately.
@@ -369,6 +371,12 @@ class TransferEngineImpl {
 
     Status progressBatch(BatchID batch_id, TransferStatus& overall_status);
 
+    int completionFd() const { return completion_fd_; }
+
+    Status enableBatchCompletionNotification(BatchID batch_id);
+
+    Status drainCompletions(std::vector<BatchCompletion>& out);
+
     Status getNicLoadStats(std::vector<NicLoadStats>& stats) const;
 
     Status waitTransferCompletion(BatchID batch_id);
@@ -448,7 +456,8 @@ class TransferEngineImpl {
 
     Status setupLocalSegment();
 
-    Status lazyFreeBatch();
+    Status lazyFreeBatch(Batch* target = nullptr,
+                         bool* target_still_deferred = nullptr);
 
     SelectionResult getTransportType(const Request& request,
                                      int transport_index = 0);
@@ -526,6 +535,14 @@ class TransferEngineImpl {
                                 QueueOwnerKind owner_kind);
 
     void attachProgressNotifier(Batch* batch, Transport::SubBatchRef sub_batch);
+
+    void initCompletionNotification();
+
+    void destroyCompletionNotification();
+
+    void enqueueTerminal(BatchCompletionLatch& latch, TransferStatus status);
+
+    friend struct BatchCompletionLatch;
 
     uint64_t nextBatchToken();
 
@@ -814,6 +831,19 @@ class TransferEngineImpl {
     // fast path cannot free inline (tasks still in flight, runtime refs,
     // or runtime queue enabled).
     std::vector<Batch*> batch_freelist_;
+    // Lock-free hint so allocateBatch()/freeBatch() can opportunistically sweep
+    // batch_freelist_ when enable_progress_worker_ is false without taking
+    // progress_mutex_ on the empty common case.
+    std::atomic<bool> has_deferred_frees_{false};
+
+    // Unbounded lock-free Treiber completion stack (RFC #5164). Transport
+    // worker threads push terminal BatchCompletionRecords via CAS; a single
+    // consumer detaches the entire ready chain wait-free via exchange(nullptr)
+    // in drainCompletions() and reverses it to preserve FIFO order. The eventfd
+    // is written only on the empty -> non-empty (nullptr -> node) transition.
+    std::atomic<BatchCompletionRecord*> completion_head_{nullptr};
+    std::atomic<bool> drain_in_progress_{false};
+    int completion_fd_{-1};
 };
 }  // namespace tent
 }  // namespace mooncake

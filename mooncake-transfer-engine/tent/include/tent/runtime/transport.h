@@ -47,6 +47,8 @@ struct Capabilities {
 class Transport {
    public:
     struct SubBatch {
+        using TaskCompleteCallback = tent::TaskCompleteCallback;
+
         SubBatch() : device_mask(~0ULL) {}
         virtual ~SubBatch() {}
         virtual size_t size() const = 0;
@@ -54,6 +56,13 @@ class Transport {
         virtual bool needsProgressPolling() const { return false; }
         void notifyProgress() {
             if (notify_progress) notify_progress(progress_batch_id);
+        }
+        void notifyTaskComplete(TransferStatusEnum status,
+                                size_t transferred_bytes) {
+            if (on_task_complete) {
+                on_task_complete(status, transferred_bytes);
+            }
+            notifyProgress();
         }
 
         uint64_t device_mask;  // Device mask for transport selection
@@ -63,6 +72,7 @@ class Transport {
         std::string qp_pool;
         BatchID progress_batch_id{0};
         std::function<void(BatchID)> notify_progress;
+        TaskCompleteCallback on_task_complete;
     };
 
     using SubBatchRef = SubBatch*;
@@ -212,6 +222,11 @@ class Transport {
     // Worker submission must preserve caller-thread context and execution
     // dependencies. Ordinary failure/timeout and cleanup semantics still apply.
     virtual bool supportsParallelBatchSubmit() const { return false; }
+
+    // True when every task submitted to this transport invokes
+    // SubBatch::on_task_complete upon reaching a terminal state without
+    // requiring foreground getTransferStatus() polling.
+    virtual bool supportsCompletionNotification() const { return false; }
 
    protected:
     Capabilities caps;

@@ -926,6 +926,17 @@ target_link_libraries(batch_counter_wait_test PUBLIC transfer_engine gtest
                                                      gtest_main)
 add_test(NAME batch_counter_wait_test COMMAND batch_counter_wait_test)
 
+if(USE_TENT)
+  add_executable(tent_facade_completion_fd_test
+                 ${WORKSPACE}/tent_facade_completion_fd_test.cpp)
+  target_compile_definitions(tent_facade_completion_fd_test PRIVATE USE_TENT)
+  target_link_libraries(tent_facade_completion_fd_test PUBLIC transfer_engine
+                                                              gtest gtest_main)
+  add_test(NAME tent_facade_completion_fd_test
+           COMMAND tent_facade_completion_fd_test)
+  set_tests_properties(tent_facade_completion_fd_test PROPERTIES TIMEOUT 120)
+endif()
+
 add_executable(rdma_destination_local_test
                ${WORKSPACE}/rdma_destination_local_test.cpp)
 target_link_libraries(rdma_destination_local_test PUBLIC transfer_engine gtest

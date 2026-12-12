@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -223,6 +224,15 @@ struct TransferStatus {
     TransferStatusEnum s;
     size_t transferred_bytes;
 };
+
+// Snapshot of a batch that reached a terminal state. drainCompletions()
+// copies this out of the ready queue without looking the batch up again.
+struct BatchCompletion {
+    BatchID batch_id = 0;
+    TransferStatus status{};
+};
+
+using TaskCompleteCallback = std::function<void(TransferStatusEnum, size_t)>;
 
 // One RDMA NIC's load snapshot. Only NICs currently able to carry traffic
 // are reported: a NIC whose context failed to construct or whose port is

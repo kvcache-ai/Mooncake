@@ -501,6 +501,30 @@ int tentToClassicError(tent::Status::Code code) {
     }
 }
 
+Status tentStatusToClassicStatus(const tent::Status& status) {
+    using Code = tent::Status::Code;
+    switch (status.code()) {
+        case Code::kOk:
+            return Status::OK();
+        case Code::kInvalidArgument:
+            return Status::InvalidArgument(status.message());
+        case Code::kTooManyRequests:
+            return Status::TooManyRequests(status.message());
+        case Code::kAddressNotRegistered:
+            return Status::AddressNotRegistered(status.message());
+        case Code::kDeviceNotFound:
+            return Status::DeviceNotFound(status.message());
+        case Code::kNotImplemented:
+            return Status::NotImplemented(status.message());
+        case Code::kCompletionNotificationUnsupported:
+            return Status::CompletionNotificationUnsupported(status.message());
+        case Code::kBatchCleanupDeferred:
+            return Status::BatchCleanupDeferred(status.message());
+        default:
+            return Status::Context(status.ToString());
+    }
+}
+
 class TentCompatibilityTransport final : public Transport {
    public:
     BatchID allocateBatchID(size_t) override { return INVALID_BATCH_ID; }
@@ -1001,11 +1025,10 @@ BatchID TransferEngine::allocateBatchID(size_t batch_size) {
 
 Status TransferEngine::freeBatchID(BatchID batch_id) {
     if (use_tent_) {
-        auto status = impl_tent_->freeBatch(batch_id);
-        if (!status.ok())
-            return Status::Context(status.ToString());
-        else
-            return Status::OK();
+        if (!impl_tent_) {
+            return Status::InvalidArgument("TENT engine is not initialized");
+        }
+        return tentStatusToClassicStatus(impl_tent_->freeBatch(batch_id));
     } else {
         return impl_->freeBatchID(batch_id);
     }
@@ -1014,6 +1037,9 @@ Status TransferEngine::freeBatchID(BatchID batch_id) {
 Status TransferEngine::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
     if (use_tent_) {
+        if (!impl_tent_) {
+            return Status::InvalidArgument("TENT engine is not initialized");
+        }
         std::vector<mooncake::tent::Request> requests;
         for (auto& item : entries) {
             mooncake::tent::Request req;
@@ -1033,11 +1059,8 @@ Status TransferEngine::submitTransfer(
             req.producer_event = item.producer_event;
             requests.push_back(req);
         }
-        auto status = impl_tent_->submitTransfer(batch_id, requests);
-        if (!status.ok())
-            return Status::Context(status.ToString());
-        else
-            return Status::OK();
+        return tentStatusToClassicStatus(
+            impl_tent_->submitTransfer(batch_id, requests));
     } else {
         if (hasProducerEvent(entries))
             return Status::NotImplemented("producer_event requires TENT");
@@ -1049,6 +1072,9 @@ Status TransferEngine::submitTransferWithNotify(
     BatchID batch_id, const std::vector<TransferRequest>& entries,
     TransferMetadata::NotifyDesc notify_msg) {
     if (use_tent_) {
+        if (!impl_tent_) {
+            return Status::InvalidArgument("TENT engine is not initialized");
+        }
         std::vector<mooncake::tent::Request> requests;
         for (auto& item : entries) {
             mooncake::tent::Request req;
@@ -1071,11 +1097,8 @@ Status TransferEngine::submitTransferWithNotify(
         mooncake::tent::Notification notifi;
         notifi.name = notify_msg.name;
         notifi.msg = notify_msg.notify_msg;
-        auto status = impl_tent_->submitTransfer(batch_id, requests, notifi);
-        if (!status.ok())
-            return Status::Context(status.ToString());
-        else
-            return Status::OK();
+        return tentStatusToClassicStatus(
+            impl_tent_->submitTransfer(batch_id, requests, notifi));
     } else {
         if (hasProducerEvent(entries))
             return Status::NotImplemented("producer_event requires TENT");
@@ -1196,16 +1219,23 @@ Status TransferEngine::getBatchTransferStatus(BatchID batch_id,
 }
 
 int TransferEngine::completionFd() const {
-    // TENT batches do not use classic BatchDesc, so the eventfd stays off
-    // until that runtime publishes through its own progress path.
-    if (use_tent_) return -1;
+    if (use_tent_) {
+        return impl_tent_ ? impl_tent_->completionFd() : -1;
+    }
     return impl_->completionFd();
 }
 
 Status TransferEngine::enableBatchCompletionNotification(BatchID batch_id) {
     if (use_tent_) {
-        return Status::CompletionNotificationUnsupported(
-            "completion notification is not available for the TENT runtime");
+        if (batch_id == 0 || batch_id == INVALID_BATCH_ID) {
+            return Status::InvalidArgument("Invalid batch ID");
+        }
+        if (!impl_tent_) {
+            return Status::CompletionNotificationUnsupported(
+                "TENT engine is not initialized");
+        }
+        return tentStatusToClassicStatus(
+            impl_tent_->enableBatchCompletionNotification(batch_id));
     }
     return impl_->enableBatchCompletionNotification(batch_id);
 }
@@ -1213,8 +1243,25 @@ Status TransferEngine::enableBatchCompletionNotification(BatchID batch_id) {
 Status TransferEngine::drainCompletions(std::vector<BatchCompletion>& out) {
     if (use_tent_) {
         out.clear();
-        return Status::CompletionNotificationUnsupported(
-            "completion eventfd is not available for the TENT runtime");
+        if (!impl_tent_) {
+            return Status::CompletionNotificationUnsupported(
+                "TENT engine is not initialized");
+        }
+        std::vector<mooncake::tent::BatchCompletion> tent_done;
+        auto status = impl_tent_->drainCompletions(tent_done);
+        if (!status.ok()) {
+            return tentStatusToClassicStatus(status);
+        }
+        out.reserve(tent_done.size());
+        for (const auto& item : tent_done) {
+            BatchCompletion row;
+            row.batch_id = item.batch_id;
+            row.status.s = static_cast<TransferStatusEnum>(
+                static_cast<int>(item.status.s));
+            row.status.transferred_bytes = item.status.transferred_bytes;
+            out.push_back(row);
+        }
+        return Status::OK();
     }
     return impl_->drainCompletions(out);
 }

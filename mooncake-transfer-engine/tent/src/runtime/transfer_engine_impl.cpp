@@ -16,6 +16,7 @@
 #include "tent/runtime/control_plane.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -26,6 +27,10 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
+#ifdef __linux__
+#include <sys/eventfd.h>
+#include <unistd.h>
+#endif
 
 #include "tent/common/config.h"
 #include "tent/common/status.h"
@@ -70,6 +75,103 @@ constexpr size_t kMaxReclaimAttempts = 4096;
 constexpr int kMaxHpTcpMetadataRefreshRetries = 1;
 }  // namespace
 
+struct BatchCompletionRecord {
+    BatchCompletionRecord* next{nullptr};
+    BatchID batch_id{0};
+    TransferStatus status{INITIAL, 0};
+    static constexpr uint32_t kOpen = 0;
+    static constexpr uint32_t kDelivered = 1;
+    static constexpr uint32_t kSuppressed = 2;
+    std::atomic<uint32_t> claim{kOpen};
+    // Queue holds one ref; owning BatchCompletionLatch holds one ref.
+    std::atomic<uint32_t> refs{2};
+
+    void suppress() {
+        uint32_t expected = kOpen;
+        claim.compare_exchange_strong(expected, kSuppressed,
+                                      std::memory_order_acq_rel,
+                                      std::memory_order_acquire);
+    }
+
+    static void release(BatchCompletionRecord* record) {
+        if (record &&
+            record->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete record;
+        }
+    }
+};
+
+struct BatchCompletionLatch {
+    static constexpr uint32_t kIdle = 0;
+    static constexpr uint32_t kQueued = 1;
+    static constexpr uint32_t kSuppressed = 2;
+
+    TransferEngineImpl* engine{nullptr};
+    BatchID batch_id{0};
+    std::atomic<size_t> pending{0};
+    std::atomic<size_t> succeeded_bytes{0};
+    std::atomic<bool> failed{false};
+    std::atomic<uint32_t> queue_state{kIdle};
+    std::atomic<BatchCompletionRecord*> record{nullptr};
+
+    BatchCompletionLatch(TransferEngineImpl* eng, BatchID id)
+        : engine(eng), batch_id(id) {}
+
+    ~BatchCompletionLatch() { suppress(); }
+
+    void arm(size_t count) {
+        succeeded_bytes.store(0, std::memory_order_relaxed);
+        failed.store(false, std::memory_order_relaxed);
+        pending.store(count, std::memory_order_release);
+    }
+
+    void disarmUnpublished() { pending.store(0, std::memory_order_release); }
+
+    void onTaskComplete(TransferStatusEnum status, size_t bytes) {
+        if (status == COMPLETED) {
+            if (bytes > 0) {
+                succeeded_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            }
+        } else {
+            failed.store(true, std::memory_order_release);
+        }
+        releaseToken();
+    }
+
+    void releaseSubmitToken() { releaseToken(); }
+
+    void releaseToken() {
+        if (pending.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        if (queue_state.load(std::memory_order_acquire) == kSuppressed) return;
+        TransferStatus status{};
+        status.s = failed.load(std::memory_order_acquire) ? FAILED : COMPLETED;
+        status.transferred_bytes =
+            succeeded_bytes.load(std::memory_order_relaxed);
+        engine->enqueueTerminal(*this, status);
+    }
+
+    void suppress() {
+        uint32_t expected = kIdle;
+        if (queue_state.compare_exchange_strong(expected, kSuppressed,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire) ||
+            expected == kSuppressed) {
+            return;
+        }
+        BatchCompletionRecord* rec = nullptr;
+        while ((rec = record.exchange(nullptr, std::memory_order_acq_rel)) ==
+               nullptr) {
+            if (queue_state.load(std::memory_order_acquire) != kQueued) {
+                return;
+            }
+            std::this_thread::yield();
+        }
+        rec->suppress();
+        queue_state.store(kSuppressed, std::memory_order_release);
+        BatchCompletionRecord::release(rec);
+    }
+};
+
 struct Batch {
     Batch() : max_size(0) { sub_batch.fill(nullptr); }
 
@@ -80,7 +182,16 @@ struct Batch {
     size_t max_size;
     size_t runtime_refs{0};
     bool free_requested{false};
+    enum FreeState : uint8_t {
+        kFreeNone = 0,
+        kFreeInProgress = 1,
+        kFreeDeferredEnqueued = 2,
+    };
+    std::atomic<uint8_t> free_state{kFreeNone};
     uint64_t queue_token{0};
+    bool event_enabled{false};
+    bool event_submitted{false};
+    std::shared_ptr<BatchCompletionLatch> completion_latch;
     // Consecutive lazyFreeBatch passes that failed to reclaim this batch
     // (poll error or queue retire error). Reset when a pass observes the
     // batch healthy (PENDING). At kMaxReclaimAttempts the batch is marked
@@ -645,6 +756,8 @@ Status TransferEngineImpl::construct() {
         LOG(INFO) << "Metrics system disabled by configuration";
     }
 
+    initCompletionNotification();
+
     if (conf_->get("verbose", false)) {
         LOG(INFO) << "========== Transfer Engine Parameters ==========";
         LOG(INFO) << " - Segment Name:       " << local_segment_name_;
@@ -714,6 +827,9 @@ Status TransferEngineImpl::deconstruct() {
         std::unordered_set<Batch*> released_batches;
         auto release_batch = [&](Batch* batch) {
             if (!released_batches.insert(batch).second) return;
+            if (batch->completion_latch) {
+                batch->completion_latch->suppress();
+            }
             for (size_t type = 0; type < kSupportedTransportTypes; ++type) {
                 auto& transport = transport_list_[type];
                 auto& sub_batch = batch->sub_batch[type];
@@ -733,6 +849,7 @@ Status TransferEngineImpl::deconstruct() {
         }
         for (auto* batch : batch_freelist_) release_batch(batch);
         batch_freelist_.clear();
+        has_deferred_frees_.store(false, std::memory_order_relaxed);
     }
 
     // Now safe to destroy transports (workers join here)
@@ -772,6 +889,9 @@ Status TransferEngineImpl::deconstruct() {
     }
 
     progress_worker_.reset();
+    // All transports and staging workers have joined above; no completion
+    // callback can push onto the queue or write completion_fd_ now.
+    destroyCompletionNotification();
     local_segment_tracker_.reset();
     if (metadata_) {
         // The in-process notify callback registered by construct() captures
@@ -1441,6 +1561,10 @@ Status TransferEngineImpl::deregisterRemovedBuffer(BufferDesc& desc) {
 }
 
 BatchID TransferEngineImpl::allocateBatch(size_t batch_size) {
+    if (!enable_progress_worker_ &&
+        has_deferred_frees_.load(std::memory_order_acquire)) {
+        (void)lazyFreeBatch();
+    }
     Batch* batch = Slab<Batch>::Get().allocate();
     if (!batch) return (BatchID)0;
     batch->max_size = batch_size;
@@ -1497,11 +1621,19 @@ Status TransferEngineImpl::freeBatch(BatchID batch_id) {
     // the deferred path takes progress_mutex_ (lock-order safety).
     bool already_requested = false;
     bool deferred = false;
+    bool event_enabled = false;
+    uint8_t free_state_snapshot = Batch::kFreeNone;
     {
         std::lock_guard<std::recursive_mutex> shard_lk(
             progressLockFor(batch_id));
         if (!isBatchAlive(batch_id))
             return Status::InvalidArgument("Batch is not alive" LOC_MARK);
+        event_enabled = batch->event_enabled;
+        // Suppress any queued or future completion record as soon as the
+        // caller releases ownership of batch_id.
+        if (batch->completion_latch) {
+            batch->completion_latch->suppress();
+        }
         if (!runtime_queue_config_.enabled && batch->runtime_refs == 0 &&
             !batch->free_requested) {
             // Only free inline when the final poll succeeds and reports a
@@ -1525,15 +1657,54 @@ Status TransferEngineImpl::freeBatch(BatchID batch_id) {
                     shard.alive_batches.erase(batch_id);
                 }
                 Slab<Batch>::Get().deallocate(batch);
-                return Status::OK();
+                deferred = false;
+            } else {
+                already_requested = batch->free_requested;
+                if (!already_requested) {
+                    batch->free_requested = true;
+                    batch->free_state.store(Batch::kFreeInProgress,
+                                            std::memory_order_release);
+                } else {
+                    free_state_snapshot =
+                        batch->free_state.load(std::memory_order_acquire);
+                }
+                deferred = true;
             }
+        } else {
+            already_requested = batch->free_requested;
+            if (!already_requested) {
+                batch->free_requested = true;
+                batch->free_state.store(Batch::kFreeInProgress,
+                                        std::memory_order_release);
+            } else {
+                free_state_snapshot =
+                    batch->free_state.load(std::memory_order_acquire);
+            }
+            deferred = true;
         }
-        already_requested = batch->free_requested;
-        batch->free_requested = true;
-        deferred = true;
+    }
+
+    if (!deferred) {
+        if (!enable_progress_worker_ &&
+            has_deferred_frees_.load(std::memory_order_acquire)) {
+            (void)lazyFreeBatch();
+        }
+        return Status::OK();
     }
 
     if (deferred) {
+        if (already_requested &&
+            free_state_snapshot != Batch::kFreeDeferredEnqueued) {
+            // The first freeBatch() caller has marked free_requested but has
+            // not yet inserted this batch into batch_freelist_ under
+            // progress_mutex_. Never sweep and mistake absence from the
+            // freelist for completed reclamation.
+            if (event_enabled) {
+                return Status::BatchCleanupDeferred(
+                    "batch has in-flight tasks; cleanup deferred" LOC_MARK);
+            }
+            return Status::OK();
+        }
         std::lock_guard<std::recursive_mutex> lk(progress_mutex_);
         // The shard lock was released before taking progress_mutex_ to keep
         // the lock order one-way. In the default queue-off mode,
@@ -1541,15 +1712,15 @@ Status TransferEngineImpl::freeBatch(BatchID batch_id) {
         // reacquire that shard before reading alive_batches_. Queue mode
         // already makes progress_mutex_ the caller's lock and isBatchAlive()
         // takes the shard for this check.
-        bool batch_alive = false;
-        if (runtime_queue_config_.enabled) {
-            batch_alive = isBatchAlive(batch_id);
-        } else {
+        auto check_alive = [&]() {
+            if (runtime_queue_config_.enabled) {
+                return isBatchAlive(batch_id);
+            }
             std::lock_guard<std::recursive_mutex> shard_lk(
                 batchShardMutex(batch_id));
-            batch_alive = isBatchAlive(batch_id);
-        }
-        if (!batch_alive) {
+            return isBatchAlive(batch_id);
+        };
+        if (!check_alive()) {
             // We marked free_requested; another thread already reaped it.
             return Status::OK();
         }
@@ -1563,20 +1734,35 @@ Status TransferEngineImpl::freeBatch(BatchID batch_id) {
             // First free request: accepted unconditionally; the lazy sweep
             // result is dropped (retry/quarantine happens in background).
             batch_freelist_.push_back(batch);
-            lazyFreeBatch();
+            batch->free_state.store(Batch::kFreeDeferredEnqueued,
+                                    std::memory_order_release);
+            has_deferred_frees_.store(true, std::memory_order_release);
+            bool still_deferred = false;
+            (void)lazyFreeBatch(batch, &still_deferred);
+            if (event_enabled && still_deferred) {
+                return Status::BatchCleanupDeferred(
+                    "batch has in-flight tasks; cleanup deferred" LOC_MARK);
+            }
             return Status::OK();
         }
         // Re-free of an already-requested batch: surface the sweep status —
         // callers polling a stuck batch observe the reclaim error until the
         // batch is quarantined or reclaimed.
-        CHECK_STATUS(lazyFreeBatch());
+        bool still_deferred = false;
+        CHECK_STATUS(lazyFreeBatch(batch, &still_deferred));
+        if (event_enabled && still_deferred) {
+            return Status::BatchCleanupDeferred(
+                "batch has in-flight tasks; cleanup deferred" LOC_MARK);
+        }
         return Status::OK();
     }
     return Status::OK();
 }
 
-Status TransferEngineImpl::lazyFreeBatch() {
+Status TransferEngineImpl::lazyFreeBatch(Batch* target,
+                                         bool* target_still_deferred) {
     std::lock_guard<std::recursive_mutex> lk(progress_mutex_);
+    if (target_still_deferred) *target_still_deferred = false;
     // freelist is insertion-ordered. A batch that cannot be reclaimed on this
     // pass (poll error, queue owners not yet terminal) must not stop the sweep:
     // returning early would strand every batch queued behind it, and a
@@ -1586,9 +1772,13 @@ Status TransferEngineImpl::lazyFreeBatch() {
     // also logged here, rate-limited, or a permanently stuck batch would be
     // re-polled forever without a trace.
     Status first_error = Status::OK();
+    bool has_reclaimable = false;
     for (auto it = batch_freelist_.begin(); it != batch_freelist_.end();) {
         auto& batch = *it;
         if (batch->reclaim_abandoned) {
+            if (batch == target && target_still_deferred) {
+                *target_still_deferred = true;
+            }
             it++;
             continue;
         }
@@ -1605,6 +1795,10 @@ Status TransferEngineImpl::lazyFreeBatch() {
                 continue;
             }
             if (batch->runtime_refs > 0) {
+                has_reclaimable = true;
+                if (batch == target && target_still_deferred) {
+                    *target_still_deferred = true;
+                }
                 it++;
                 continue;
             }
@@ -1612,6 +1806,10 @@ Status TransferEngineImpl::lazyFreeBatch() {
             auto status = getTransferStatus(batch_id, overall_status);
             if (status.ok() && overall_status.s == PENDING) {
                 batch->reclaim_failures = 0;
+                has_reclaimable = true;
+                if (batch == target && target_still_deferred) {
+                    *target_still_deferred = true;
+                }
                 it++;
                 continue;
             }
@@ -1652,10 +1850,14 @@ Status TransferEngineImpl::lazyFreeBatch() {
                                   "unconditionally. Last error: "
                                << status.ToString();
                 } else {
+                    has_reclaimable = true;
                     LOG_EVERY_N(WARNING, 100)
                         << "lazyFreeBatch: batch " << batch
                         << " cannot be reclaimed yet, left in freelist: "
                         << status.ToString();
+                }
+                if (batch == target && target_still_deferred) {
+                    *target_still_deferred = true;
                 }
                 if (first_error.ok()) first_error = status;
                 it++;
@@ -1676,6 +1878,7 @@ Status TransferEngineImpl::lazyFreeBatch() {
         }
         it = batch_freelist_.erase(it);
     }
+    has_deferred_frees_.store(has_reclaimable, std::memory_order_release);
     return first_error;
 }
 
@@ -1751,6 +1954,10 @@ void TransferEngineImpl::adoptDeferredStageTeardown(
         auto it =
             std::find(batch_freelist_.begin(), batch_freelist_.end(), batch);
         if (it != batch_freelist_.end()) batch_freelist_.erase(it);
+        const bool has_reclaimable = std::any_of(
+            batch_freelist_.begin(), batch_freelist_.end(),
+            [](const Batch* entry) { return !entry->reclaim_abandoned; });
+        has_deferred_frees_.store(has_reclaimable, std::memory_order_release);
         deferred_stage_teardown_.batches.push_back(batch_id);
     }
     deferred_stage_teardown_.stage_buffers.insert(
@@ -2743,6 +2950,12 @@ Status TransferEngineImpl::prepareSubmit(
         prepared.runtime_policy.max_failover_attempts = 0;
         prepared.runtime_policy.enable_auto_failover_on_poll = false;
     }
+    if (batch->event_enabled) {
+        // An event-enabled batch publishes its terminal snapshot directly from
+        // the transport completion path; poll-time failover must not revive an
+        // already-settled task after drainCompletions().
+        prepared.runtime_policy.enable_auto_failover_on_poll = false;
+    }
     const size_t start_task_id = batch->task_list.size();
     prepared.submit_time = std::chrono::steady_clock::now();
     auto merge_boundaries =
@@ -2813,6 +3026,26 @@ Status TransferEngineImpl::prepareSubmit(
             findStagingPolicy(owner.request, owner.staging_params);
         }
         owner.staging = !owner.staging_params.empty() && staging_proxy_;
+        if (batch->event_enabled) {
+            if (owner.staging) {
+                return Status::CompletionNotificationUnsupported(
+                    "event-enabled batch does not support staged "
+                    "routes" LOC_MARK);
+            }
+            if (owner.route.transport != UNSPEC) {
+                const auto type = owner.route.transport;
+                if (type < 0 ||
+                    type >=
+                        static_cast<TransportType>(kSupportedTransportTypes) ||
+                    !transport_list_[type] ||
+                    !transport_list_[type]->supportsCompletionNotification()) {
+                    return Status::CompletionNotificationUnsupported(
+                        "event-enabled batch requires a transport that "
+                        "publishes completion without foreground "
+                        "polling" LOC_MARK);
+                }
+            }
+        }
         if (require_post_submit_cancellation && owner.staging) {
             return Status::NotImplemented(
                 "scatter transfer does not support staged TENT "
@@ -2851,11 +3084,21 @@ uint64_t TransferEngineImpl::nextBatchToken() { return next_batch_token_++; }
 void TransferEngineImpl::attachProgressNotifier(
     Batch* batch, Transport::SubBatchRef sub_batch) {
     if (!batch || !sub_batch) return;
-    sub_batch->progress_batch_id = (BatchID)batch;
-    sub_batch->notify_progress =
-        [this, poll = sub_batch->needsProgressPolling()](BatchID batch_id) {
-            notifyBatchMaybeReady(batch_id, poll);
+    if (enable_progress_worker_) {
+        sub_batch->progress_batch_id = (BatchID)batch;
+        sub_batch->notify_progress =
+            [this, poll = sub_batch->needsProgressPolling()](BatchID batch_id) {
+                notifyBatchMaybeReady(batch_id, poll);
+            };
+    }
+    if (batch->event_enabled && batch->completion_latch) {
+        auto latch = batch->completion_latch;
+        sub_batch->on_task_complete = [latch = std::move(latch)](
+                                          TransferStatusEnum status,
+                                          size_t transferred_bytes) {
+            latch->onTaskComplete(status, transferred_bytes);
         };
+    }
 }
 
 Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
@@ -2916,6 +3159,9 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
         if (task.type == UNSPEC) {
             LOG(WARNING) << "Unable to find registered buffer for request: "
                          << printRequest(merged_request);
+            if (batch->event_enabled && batch->completion_latch) {
+                batch->completion_latch->onTaskComplete(FAILED, 0);
+            }
             merged_task_id_map[merged_task_id] = task;
             continue;
         }
@@ -2932,6 +3178,9 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
             if (!status.ok()) {
                 task.staging = false;
                 task.type = UNSPEC;
+                if (batch->event_enabled && batch->completion_latch) {
+                    batch->completion_latch->onTaskComplete(FAILED, 0);
+                }
             } else {
                 task.post_time = std::chrono::steady_clock::now();
             }
@@ -2953,6 +3202,9 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                 task.status = FAILED;
                 task.failure_stage = 0;
                 task.suppress_failover = true;
+                if (batch->event_enabled && batch->completion_latch) {
+                    batch->completion_latch->onTaskComplete(FAILED, 0);
+                }
                 merged_task_id_map[merged_task_id] = task;
                 continue;
             }
@@ -3065,7 +3317,10 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                 // public alias would re-post the merged transfer (see
                 // docs/source/design/tent/failover.md, hazard 1).
                 for (const auto physical_task_id : group) {
-                    attemptSubmitStageFailover(batch, physical_task_id);
+                    if (!attemptSubmitStageFailover(batch, physical_task_id) &&
+                        batch->event_enabled && batch->completion_latch) {
+                        batch->completion_latch->onTaskComplete(FAILED, 0);
+                    }
                 }
                 // Public aliases mirror their owner's recovered (or
                 // terminally failed) route so per-task status queries observe
@@ -3185,6 +3440,8 @@ Status TransferEngineImpl::finishQueuedOwner(
         return Status::InvalidEntry("queued owner not found" LOC_MARK);
     }
     auto& queued = queued_it->second;
+    const bool was_in_dispatch_window = queued.in_dispatch_window;
+    Batch* owner_batch = queued.batch;
     if (queued.in_dispatch_window) {
         if (dispatch_inflight_owners_ == 0 ||
             dispatch_inflight_bytes_ < queued.byte_charge) {
@@ -3206,6 +3463,10 @@ Status TransferEngineImpl::finishQueuedOwner(
                                     terminal_status);
     }
     queued_owners_.erase(queued_it);
+    if (!was_in_dispatch_window && owner_batch && owner_batch->event_enabled &&
+        owner_batch->completion_latch) {
+        owner_batch->completion_latch->onTaskComplete(terminal_status, 0);
+    }
     return Status::OK();
 }
 
@@ -3219,6 +3480,7 @@ Status TransferEngineImpl::cancelQueuedOwner(QueueOwnerId owner_id) {
             "queued owner is already dispatching" LOC_MARK);
     }
     CHECK_STATUS(runtime_queue_->cancel(owner_id));
+    Batch* owner_batch = queued_it->second.batch;
     for (const auto task_id : queued_it->second.public_task_ids) {
         auto& task = queued_it->second.batch->task_list[task_id];
         task.cancel_requested = true;
@@ -3229,6 +3491,10 @@ Status TransferEngineImpl::cancelQueuedOwner(QueueOwnerId owner_id) {
                                     PENDING, CANCELED);
     }
     queued_owners_.erase(queued_it);
+    if (owner_batch && owner_batch->event_enabled &&
+        owner_batch->completion_latch) {
+        owner_batch->completion_latch->onTaskComplete(CANCELED, 0);
+    }
     return Status::OK();
 }
 
@@ -3244,6 +3510,7 @@ Status TransferEngineImpl::finishDroppedOwner(QueueOwnerId owner_id) {
     }
     // No complete(): the queue turned the owner terminal when it dropped it,
     // and complete() only accepts a dispatching owner.
+    Batch* owner_batch = queued.batch;
     for (const auto task_id : queued.public_task_ids) {
         queued.batch->task_list[task_id].status = CANCELED;
     }
@@ -3252,6 +3519,10 @@ Status TransferEngineImpl::finishDroppedOwner(QueueOwnerId owner_id) {
                                     CANCELED);
     }
     queued_owners_.erase(queued_it);
+    if (owner_batch && owner_batch->event_enabled &&
+        owner_batch->completion_latch) {
+        owner_batch->completion_latch->onTaskComplete(CANCELED, 0);
+    }
     return Status::OK();
 }
 
@@ -3344,6 +3615,9 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
             staging_params.empty())
             findStagingPolicy(task.request, staging_params);
         if (!staging_params.empty() && staging_proxy_) {
+            if (batch->event_enabled) {
+                return finishQueuedOwner(owner_id, FAILED);
+            }
             if (!producerEventHonored(task.request, task.type, true))
                 return finishQueuedOwner(owner_id, FAILED);
             task.staging = true;
@@ -3355,6 +3629,13 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
             if (!status.ok()) return finishQueuedOwner(owner_id, FAILED);
             task.post_time = std::chrono::steady_clock::now();
             return markQueuedOwnerSubmitted(owner_id);
+        }
+    }
+
+    if (batch->event_enabled) {
+        auto& candidate = transport_list_[task.type];
+        if (!candidate || !candidate->supportsCompletionNotification()) {
+            return finishQueuedOwner(owner_id, FAILED);
         }
     }
 
@@ -3489,8 +3770,9 @@ Status TransferEngineImpl::progressRuntimeQueue() {
 
         TransferStatus task_status;
         CHECK_STATUS(pollTaskStatus(batch, queued.owner_task_id, task_status));
-        updateTaskStatusAfterPoll(batch, queued.owner_task_id, task_status,
-                                  true);
+        updateTaskStatusAfterPoll(
+            batch, queued.owner_task_id, task_status,
+            !batch->event_enabled && !batch->free_requested);
 
         if (task_status.s == PENDING) continue;
 
@@ -3542,20 +3824,65 @@ Status TransferEngineImpl::submitTransfer(
         if (!metadata_->segmentManager().getRemoteCached(desc, target).ok())
             unreachable.insert(target);
     }
+    std::shared_ptr<BatchCompletionLatch> submit_latch;
     {
         // Publish the task list, sub-batch IDs and submit hook together with
         // respect to polling, cancellation and other submits on this batch.
         // Queue mode uses the global progress lock; direct mode uses its shard.
         std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
-        const size_t start_task_id = batch_ref.get()->task_list.size();
+        auto* locked_batch = batch_ref.get();
+        if (locked_batch->event_enabled) {
+            if (notifi != nullptr) {
+                return Status::InvalidArgument(
+                    "submitTransferWithNotify is not supported on an "
+                    "event-enabled batch" LOC_MARK);
+            }
+            if (locked_batch->event_submitted ||
+                !locked_batch->task_list.empty()) {
+                return Status::InvalidArgument(
+                    "event-enabled batch allows only one submitTransfer; "
+                    "freeBatch and allocateBatch again" LOC_MARK);
+            }
+            if (request_list.empty()) {
+                return Status::InvalidArgument(
+                    "event-enabled batch rejects an empty submit" LOC_MARK);
+            }
+            if (request_list.size() > locked_batch->max_size) {
+                return Status::TooManyRequests(
+                    "batch public task capacity exceeded" LOC_MARK);
+            }
+        }
+        const size_t start_task_id = locked_batch->task_list.size();
         PreparedSubmit prepared;
-        CHECK_STATUS(prepareSubmit(batch_ref.get(), request_list, prepared,
+        CHECK_STATUS(prepareSubmit(locked_batch, request_list, prepared,
                                    unreachable,
                                    require_post_submit_cancellation));
+        if (locked_batch->event_enabled &&
+            (locked_batch->task_list.size() > locked_batch->max_size ||
+             prepared.tasks.size() >
+                 locked_batch->max_size - locked_batch->task_list.size())) {
+            return Status::TooManyRequests(
+                "batch public task capacity exceeded" LOC_MARK);
+        }
+        if (locked_batch->event_enabled && locked_batch->completion_latch) {
+            // Arm the latch to (physical owners + 1) before any transport
+            // dispatch. Synchronous or fast async completions may release
+            // their tokens during submit; the extra +1 token ensures
+            // publication happens only after this submit succeeds.
+            locked_batch->completion_latch->arm(prepared.owners.size() + 1);
+        }
 
         if (shouldQueueSubmit(prepared, owner_kind)) {
-            CHECK_STATUS(
-                enqueuePreparedSubmit(batch_ref.get(), prepared, owner_kind));
+            Status enqueue_status =
+                enqueuePreparedSubmit(locked_batch, prepared, owner_kind);
+            if (!enqueue_status.ok()) {
+                if (locked_batch->event_enabled &&
+                    locked_batch->completion_latch &&
+                    locked_batch->task_list.empty()) {
+                    locked_batch->completion_latch->disarmUnpublished();
+                }
+                return enqueue_status;
+            }
             auto dispatch_status = refillDispatchWindow();
             if (!dispatch_status.ok()) {
                 LOG(WARNING)
@@ -3564,18 +3891,34 @@ Status TransferEngineImpl::submitTransfer(
             }
             notifyRuntimeQueueReady();
         } else {
-            CHECK_STATUS(
-                commitPreparedSubmit(batch_ref.get(), prepared, owner_kind));
+            Status commit_status =
+                commitPreparedSubmit(locked_batch, prepared, owner_kind);
+            if (!commit_status.ok()) {
+                if (locked_batch->event_enabled &&
+                    locked_batch->completion_latch &&
+                    locked_batch->task_list.empty()) {
+                    locked_batch->completion_latch->disarmUnpublished();
+                }
+                return commit_status;
+            }
+        }
+
+        if (locked_batch->event_enabled) {
+            locked_batch->event_submitted = true;
+            submit_latch = locked_batch->completion_latch;
         }
 
         if (notifi) {
-            addSubmitHook(batch_ref.get(), start_task_id, request_list,
-                          *notifi);
+            addSubmitHook(locked_batch, start_task_id, request_list, *notifi);
         }
     }
     // releaseBatch may sweep deferred frees under progress_mutex_. Drop the
     // shard first so this path preserves the global -> shard lock order.
-    return batch_ref.release();
+    Status release_status = batch_ref.release();
+    if (submit_latch) {
+        submit_latch->releaseSubmitToken();
+    }
+    return release_status;
 }
 
 Status TransferEngineImpl::submitTransfer(
@@ -3796,6 +4139,11 @@ Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {
     // A failed device staging operation must never fall through to submitting
     // the original VRAM addresses to a host-only network transport.
     if (!result.staging_params.empty()) {
+        if (batch->event_enabled) {
+            return Status::CompletionNotificationUnsupported(
+                "fallback staged route does not support completion "
+                "notification" LOC_MARK);
+        }
         task.type = type;
         task.device_mask = result.device_mask;
         task.qp_pool = result.qp_pool.value_or("");
@@ -3805,6 +4153,12 @@ Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {
     }
 
     auto& transport = transport_list_[type];
+    if (batch->event_enabled &&
+        (!transport || !transport->supportsCompletionNotification())) {
+        return Status::CompletionNotificationUnsupported(
+            "fallback transport does not support completion "
+            "notification" LOC_MARK);
+    }
     if (!batch->sub_batch[type]) {
         CHECK_STATUS(transport->allocateSubBatch(batch->sub_batch[type],
                                                  batch->max_size));
@@ -3903,8 +4257,9 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
 
     if (result.IsNeedsRefreshCache()) {
         finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
-        if (task.metadata_refresh_retry_count >=
-            kMaxHpTcpMetadataRefreshRetries) {
+        if (batch->event_enabled || batch->free_requested ||
+            task.metadata_refresh_retry_count >=
+                kMaxHpTcpMetadataRefreshRetries) {
             task.suppress_failover = true;
             return Status::OK();
         }
@@ -3960,7 +4315,8 @@ void TransferEngineImpl::updateTaskStatusAfterPoll(Batch* batch, size_t task_id,
         task_status.s == CANCELED) {
         if (task.failure_stage < 0) task.failure_stage = 1;
     }
-    if (!allow_failover || task.cancel_requested || task.suppress_failover ||
+    if (!allow_failover || batch->event_enabled || batch->free_requested ||
+        task.cancel_requested || task.suppress_failover ||
         task_status.s != FAILED || task.type == UNSPEC)
         return;
 
@@ -4187,8 +4543,10 @@ Status TransferEngineImpl::getTransferStatus(BatchID batch_id, size_t task_id,
     auto& task = batch->task_list[poll_task_id];
     auto prev_status = task.status;
     CHECK_STATUS(pollTaskStatus(batch, poll_task_id, task_status));
-    updateTaskStatusAfterPoll(batch, poll_task_id, task_status,
-                              task.runtime_policy.enable_auto_failover_on_poll);
+    updateTaskStatusAfterPoll(
+        batch, poll_task_id, task_status,
+        !batch->event_enabled && !batch->free_requested &&
+            task.runtime_policy.enable_auto_failover_on_poll);
     bool settled_queued_owner = false;
     if (runtime_queue_config_.enabled && batch->queue_token != 0 &&
         task_status.s != PENDING) {
@@ -4298,7 +4656,9 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
         CHECK_STATUS(pollTaskStatus(batch, task_id, task_status));
         updateTaskStatusAfterPoll(
             batch, task_id, task_status,
-            force_failover || task.runtime_policy.enable_auto_failover_on_poll);
+            !batch->event_enabled && !batch->free_requested &&
+                (force_failover ||
+                 task.runtime_policy.enable_auto_failover_on_poll));
         bool settled_queued_owner = false;
         if (runtime_queue_config_.enabled && batch->queue_token != 0 &&
             task_status.s != PENDING) {
@@ -4350,6 +4710,151 @@ Status TransferEngineImpl::getTransferStatus(BatchID batch_id,
 Status TransferEngineImpl::progressBatch(BatchID batch_id,
                                          TransferStatus& overall_status) {
     return getBatchStatus(batch_id, overall_status, true);
+}
+
+void TransferEngineImpl::initCompletionNotification() {
+    completion_head_.store(nullptr, std::memory_order_relaxed);
+#ifdef __linux__
+    if (completion_fd_ < 0) {
+        // Counter mode (not EFD_SEMAPHORE). drainCompletions() reads the sum
+        // once and drains all queued records.
+        completion_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (completion_fd_ < 0) {
+            PLOG(WARNING) << "TENT completion eventfd creation failed";
+        }
+    }
+#endif
+}
+
+void TransferEngineImpl::destroyCompletionNotification() {
+    BatchCompletionRecord* list =
+        completion_head_.exchange(nullptr, std::memory_order_acq_rel);
+    while (list != nullptr) {
+        BatchCompletionRecord* next = list->next;
+        BatchCompletionRecord::release(list);
+        list = next;
+    }
+#ifdef __linux__
+    if (completion_fd_ >= 0) {
+        const uint64_t one = 1;
+        // close() alone does not reliably wake poll/epoll already blocked on
+        // this fd or a dup. Write the counter before closing as the shutdown
+        // wake (RFC #5164).
+        const ssize_t n = ::write(completion_fd_, &one, sizeof(one));
+        (void)n;
+        ::close(completion_fd_);
+        completion_fd_ = -1;
+    }
+#endif
+}
+
+void TransferEngineImpl::enqueueTerminal(BatchCompletionLatch& latch,
+                                         TransferStatus status) {
+    auto* record = new BatchCompletionRecord;
+    record->batch_id = latch.batch_id;
+    record->status = status;
+    uint32_t expected = BatchCompletionLatch::kIdle;
+    if (!latch.queue_state.compare_exchange_strong(
+            expected, BatchCompletionLatch::kQueued, std::memory_order_release,
+            std::memory_order_acquire)) {
+        delete record;
+        return;
+    }
+    latch.record.store(record, std::memory_order_release);
+    // Wait-free consumer Treiber stack push: record->next is populated before
+    // the release CAS publishes record, so drainCompletions()'s single
+    // exchange(nullptr) always detaches a fully linked chain without spinning.
+    BatchCompletionRecord* old_head =
+        completion_head_.load(std::memory_order_relaxed);
+    do {
+        record->next = old_head;
+    } while (!completion_head_.compare_exchange_weak(
+        old_head, record, std::memory_order_release,
+        std::memory_order_relaxed));
+    // Write the eventfd only on the empty -> non-empty transition.
+    if (old_head != nullptr) {
+        return;
+    }
+#ifdef __linux__
+    if (completion_fd_ < 0) return;
+    const uint64_t one = 1;
+    const ssize_t n = ::write(completion_fd_, &one, sizeof(one));
+    (void)n;
+#endif
+}
+
+Status TransferEngineImpl::enableBatchCompletionNotification(BatchID batch_id) {
+    if (!batch_id) return Status::InvalidArgument("Invalid batch ID" LOC_MARK);
+    std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
+    if (!isBatchAlive(batch_id)) {
+        return Status::InvalidArgument("Batch is not alive" LOC_MARK);
+    }
+    if (completion_fd_ < 0) {
+        return Status::CompletionNotificationUnsupported(
+            "completion eventfd is not available" LOC_MARK);
+    }
+    auto* batch = reinterpret_cast<Batch*>(batch_id);
+    if (batch->free_requested) {
+        return Status::InvalidArgument("Batch is being freed" LOC_MARK);
+    }
+    if (!batch->task_list.empty() || batch->event_submitted) {
+        return Status::InvalidArgument(
+            "enableBatchCompletionNotification must be called before "
+            "submitTransfer" LOC_MARK);
+    }
+    if (batch->event_enabled) {
+        return Status::OK();
+    }
+    batch->event_enabled = true;
+    batch->completion_latch =
+        std::make_shared<BatchCompletionLatch>(this, batch_id);
+    return Status::OK();
+}
+
+Status TransferEngineImpl::drainCompletions(std::vector<BatchCompletion>& out) {
+    out.clear();
+    if (completion_fd_ < 0) {
+        return Status::CompletionNotificationUnsupported(
+            "completion eventfd is not available" LOC_MARK);
+    }
+    const bool already_draining =
+        drain_in_progress_.exchange(true, std::memory_order_acquire);
+    DCHECK(!already_draining)
+        << "drainCompletions() requires a single consumer at a time";
+    (void)already_draining;
+    struct DrainGuard {
+        std::atomic<bool>& flag;
+        ~DrainGuard() { flag.store(false, std::memory_order_release); }
+    } drain_guard{drain_in_progress_};
+#ifdef __linux__
+    uint64_t value = 0;
+    const ssize_t n = ::read(completion_fd_, &value, sizeof(value));
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        PLOG(WARNING) << "TENT completion eventfd read failed";
+    }
+#endif
+    BatchCompletionRecord* list =
+        completion_head_.exchange(nullptr, std::memory_order_acq_rel);
+    // Reverse the LIFO stack to deliver completions in FIFO order.
+    BatchCompletionRecord* reversed = nullptr;
+    while (list != nullptr) {
+        BatchCompletionRecord* next = list->next;
+        list->next = reversed;
+        reversed = list;
+        list = next;
+    }
+    for (BatchCompletionRecord* cur = reversed; cur != nullptr;) {
+        BatchCompletionRecord* next = cur->next;
+        uint32_t expected = BatchCompletionRecord::kOpen;
+        if (cur->claim.compare_exchange_strong(
+                expected, BatchCompletionRecord::kDelivered,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            out.push_back(BatchCompletion{cur->batch_id, cur->status});
+        }
+        BatchCompletionRecord::release(cur);
+        cur = next;
+    }
+    return Status::OK();
 }
 
 Status TransferEngineImpl::getNicLoadStats(
