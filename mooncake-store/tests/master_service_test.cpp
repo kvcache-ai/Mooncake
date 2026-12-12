@@ -2,9 +2,14 @@
 #include "common/shrink_buckets.h"
 #include "config/replica_selection_config.h"
 #include "master_service/master_service_test_peer.h"
+#include "placement/replica_allocator.h"
 #include "rpc_service.h"
+#include "segment/pool.h"
+#include "segment/pool_read_access.h"
+#include "segment/pool_write_access.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
+#include "weight_store_backend.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -25,6 +30,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -38,6 +44,7 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <shared_mutex>
 
 #include "tenant/quota_policy_store.h"
 #include "random.h"
@@ -78,9 +85,38 @@ class ScopedEnvVar {
     std::optional<std::string> previous_value_;
 };
 
+class ScopedTempDir {
+   public:
+    explicit ScopedTempDir(std::string_view prefix) {
+        static std::atomic<uint64_t> counter{0};
+        path_ =
+            std::filesystem::temp_directory_path() /
+            (std::string(prefix) + "_" + std::to_string(::getpid()) + "_" +
+             std::to_string(counter.fetch_add(1, std::memory_order_relaxed)));
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+        std::filesystem::create_directories(path_);
+    }
+
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+
+    std::string string() const { return path_.string(); }
+
+   private:
+    std::filesystem::path path_;
+};
+
 struct KvcsWatermarkDriverState {
     std::vector<ObjectKey> deleted_keys;
     bool fail_delete{false};
+    int stat_calls{0};
+    std::function<void()> on_get_stats;
 };
 
 class KvcsWatermarkDriver final : public KvcsDriver {
@@ -93,6 +129,10 @@ class KvcsWatermarkDriver final : public KvcsDriver {
     uint64_t MaxValueSize() const override { return 4 * 1024 * 1024; }
     tl::expected<std::vector<KvcsMountpointStat>, ErrorCode>
     GetMountpointStats() override {
+        ++state_->stat_calls;
+        if (state_->on_get_stats) {
+            state_->on_get_stats();
+        }
         return std::vector<KvcsMountpointStat>{{.index = 1,
                                                 .id = "target-mp",
                                                 .total_bytes = 100,
@@ -148,15 +188,12 @@ TEST_F(MasterServiceTest,
     ScopedEnvVar clear_adapter("MOONCAKE_DFS_FS_ADAPTER");
 
     MasterServiceConfig config;
-    config.default_kv_lease_ttl = 1;
-    config.default_kv_soft_pin_ttl = 1;
+    config.default_kv_lease_ttl = 0;
+    config.default_kv_soft_pin_ttl = 0;
     MasterService service(config);
     const auto context = PrepareSimpleSegment(service);
     MasterServiceTestPeer peer(service);
-    peer.EvictionRunning(service).store(false, std::memory_order_relaxed);
-    if (peer.EvictionThread(service).joinable()) {
-        peer.EvictionThread(service).join();
-    }
+    MasterServiceTestPeer::StopEvictionForTesting(service);
 
     auto driver_state = std::make_shared<KvcsWatermarkDriverState>();
     peer.ConfigureKvcsCapacityForTesting(
@@ -173,7 +210,26 @@ TEST_F(MasterServiceTest,
                                  TenantId::Default(), 64, replicate));
     ASSERT_TRUE(service.PutEnd(context.client_id, std::string(key),
                                TenantId::Default(), ReplicaType::ALL));
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // Skip refresh when workers are disallowed at entry or mid-stat.
+    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
+        service, MasterService::RestoreLifecycleState::kRecovering);
+    peer.RefreshKvcsDfsUsageForTesting();
+    EXPECT_EQ(driver_state->stat_calls, 0);
+    EXPECT_TRUE(driver_state->deleted_keys.empty());
+
+    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
+        service, MasterService::RestoreLifecycleState::kConstructed);
+    driver_state->on_get_stats = [&] {
+        MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
+            service, MasterService::RestoreLifecycleState::kFailed);
+    };
+    peer.RefreshKvcsDfsUsageForTesting();
+    EXPECT_EQ(driver_state->stat_calls, 1);
+    EXPECT_TRUE(driver_state->deleted_keys.empty());
+    driver_state->on_get_stats = nullptr;
+    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
+        service, MasterService::RestoreLifecycleState::kConstructed);
 
     driver_state->fail_delete = true;
     peer.RefreshKvcsDfsUsageForTesting();
@@ -184,7 +240,6 @@ TEST_F(MasterServiceTest,
     ASSERT_EQ(driver_state->deleted_keys.size(), 1u);
 
     driver_state->fail_delete = false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     peer.RefreshKvcsDfsUsageForTesting();
 
     auto remaining =
@@ -201,16 +256,214 @@ TEST_F(MasterServiceTest,
     EXPECT_EQ(usage.capacity_bytes, 100u);
 }
 
+TEST_F(MasterServiceTest, MasterStoreBackendRespectsMasterStateLock) {
+    MasterService service(MasterServiceConfig{});
+    const auto context = PrepareSimpleSegment(service);
+    MasterServiceTestPeer::StopEvictionForTesting(service);
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    replicate.group_ids = std::vector<std::string>{"g"};
+    ASSERT_TRUE(service.PutStart(context.client_id, "k", TenantId::Default(),
+                                 64, replicate));
+    ASSERT_TRUE(service.PutEnd(context.client_id, "k", TenantId::Default(),
+                               ReplicaType::MEMORY));
+
+    MasterStoreBackend backend(service);
+    WeightRevisionIdentity default_id;
+    default_id.tenant_id = "default";
+    // Unregistered tenant ensures Lookup() itself waits on the shared lock.
+    WeightRevisionMetadata missing_tenant_rev;
+    missing_tenant_rev.identity.tenant_id = "missing-tenant";
+    auto& state_mutex = MasterServiceTestPeer::MasterStateMutex(service);
+    auto run_while = [](const char* label, auto&& fn, auto&& while_blocked) {
+        SCOPED_TRACE(label);
+        std::promise<void> started;
+        std::promise<void> done;
+        auto done_future = done.get_future();
+        std::thread worker([&] {
+            started.set_value();
+            fn();
+            done.set_value();
+        });
+        started.get_future().wait();
+        while_blocked(done_future);
+        if (done_future.wait_for(std::chrono::seconds(5)) !=
+            std::future_status::ready) {
+            LOG(FATAL) << label << " did not finish after unlock";
+        }
+        worker.join();
+    };
+    auto wait_lockable = [&](bool want, std::chrono::milliseconds limit) {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (std::unique_lock probe(state_mutex, std::try_to_lock);
+                probe.owns_lock() == want) {
+                return true;
+            }
+            std::this_thread::yield();
+        }
+        return false;
+    };
+
+    const std::pair<const char*, std::function<void()>> ops[] = {
+        {"GetGroupMemberKeys",
+         [&] { (void)backend.GetGroupMemberKeys(TenantId::Default(), "g"); }},
+        {"SnapshotWeightGroup",
+         [&] { (void)backend.SnapshotWeightGroup(default_id, "g"); }},
+        {"PromoteWeightObject",
+         [&] { (void)backend.PromoteWeightObject(TenantId::Default(), "k"); }},
+        {"EvictManagedWeightMembersToCold",
+         [&] {
+             backend.EvictManagedWeightMembersToCold(missing_tenant_rev, {"k"});
+         }},
+    };
+    for (const auto& [name, fn] : ops) {
+        std::unique_lock<std::shared_mutex> lock(state_mutex);
+        run_while(name, fn, [&](auto& done_future) {
+            EXPECT_EQ(done_future.wait_for(std::chrono::milliseconds(100)),
+                      std::future_status::timeout);
+            lock.unlock();
+        });
+    }
+
+    // Stall SnapshotWeightGroup on "k" to confirm master_state_mutex_ stays
+    // shared-locked after GroupMembers() returns.
+    std::optional<MasterServiceTestPeer::MetadataAccessorRW> member_lock(
+        std::in_place, &service,
+        MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), "k"});
+    ASSERT_TRUE(member_lock->Exists());
+    WeightMetadataStore::Result<std::vector<WeightGroupMemberSnapshot>>
+        snapshot;
+    run_while(
+        "SnapshotWeightGroup(member read)",
+        [&] { snapshot = backend.SnapshotWeightGroup(default_id, "g"); },
+        [&](auto& done_future) {
+            const bool locked = wait_lockable(false, std::chrono::seconds(5));
+            const bool released =
+                locked && wait_lockable(true, std::chrono::milliseconds(50));
+            EXPECT_EQ(done_future.wait_for(std::chrono::milliseconds(0)),
+                      std::future_status::timeout);
+            EXPECT_TRUE(locked);
+            EXPECT_FALSE(released);
+            member_lock.reset();
+        });
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_EQ(snapshot->size(), 1u);
+}
+
+// The KVCS DFS watermark evictor walks the eviction index memory eviction
+// walks. A memory-only key has nothing for it to release; skipping it must
+// not hide the key from the memory eviction that comes next.
+TEST_F(MasterServiceTest,
+       KvcsWatermarkRunLeavesMemoryOnlyKeysToMemoryEviction) {
+    ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
+    ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
+    ScopedEnvVar clear_adapter("MOONCAKE_DFS_FS_ADAPTER");
+
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 1;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    MasterServiceTestPeer peer(service);
+    peer.EvictionRunning(service).store(false, std::memory_order_relaxed);
+    if (peer.EvictionThread(service).joinable()) {
+        peer.EvictionThread(service).join();
+    }
+    auto driver_state = std::make_shared<KvcsWatermarkDriverState>();
+    peer.ConfigureKvcsCapacityForTesting(
+        std::make_unique<KvcsCapacityProvider>(
+            1, "target-mp",
+            std::make_unique<KvcsWatermarkDriver>(driver_state)),
+        true, 0.9, 0.7);
+
+    constexpr size_t kKeys = 16;
+    std::vector<std::string> keys;
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;  // memory only, no DFS replica
+    for (size_t i = 0; i < kKeys; ++i) {
+        keys.push_back("memory-only-" + std::to_string(i));
+        ASSERT_TRUE(service.PutStart(context.client_id, keys.back(),
+                                     TenantId::Default(), 1024, replicate));
+        ASSERT_TRUE(service.PutEnd(context.client_id, keys.back(),
+                                   TenantId::Default(), ReplicaType::MEMORY));
+    }
+    // Read without a lease.
+    const auto memory_replicas = [&] {
+        size_t count = 0;
+        for (const auto& listed :
+             service.BatchGetReplicaListForAdmin(keys, TenantId::Default())) {
+            if (listed) {
+                for (const auto& replica : listed->replicas) {
+                    count += replica.is_memory_replica();
+                }
+            }
+        }
+        return count;
+    };
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_EQ(memory_replicas(), kKeys);
+
+    // DFS usage 95% is over the 90% watermark: a KVCS run walks the keys and
+    // finds no DFS replica to delete.
+    peer.RefreshKvcsDfsUsageForTesting();
+    EXPECT_TRUE(driver_state->deleted_keys.empty());
+
+    // Memory eviction right after it still meets, and takes, every key.
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    EXPECT_EQ(memory_replicas(), 0u);
+}
+
+// When soft-pinned objects may not be evicted, a namespace's eviction index
+// files a soft-pinned key at its soft pin rather than its lease, so memory
+// eviction does not lock and skip it until the soft pin runs out; when they
+// may be (taken only to make up a round's minimum), by its lease.
+TEST_F(MasterServiceTest, ASoftPinnedKeyIsDueAtItsSoftPinOnlyIfSoftPinsStay) {
+    for (const bool allow : {false, true}) {
+        SCOPED_TRACE(allow);
+        MasterServiceConfig config;
+        config.default_kv_lease_ttl = 0;
+        config.allow_evict_soft_pinned_objects = allow;
+        MasterService service(config);
+        const auto context = PrepareSimpleSegment(service);
+        MasterServiceTestPeer peer(service);
+        peer.EvictionRunning(service).store(false, std::memory_order_relaxed);
+        if (peer.EvictionThread(service).joinable()) {
+            peer.EvictionThread(service).join();
+        }
+        for (const std::string key : {"pinned", "plain"}) {
+            ReplicateConfig replicate;
+            replicate.replica_num = 1;
+            if (key == "pinned") {
+                replicate.soft_pin_action = SoftPinAction::ENABLE;
+                replicate.soft_pin_ttl_ms = 60'000;
+            }
+            ASSERT_TRUE(service.PutStart(context.client_id, key,
+                                         TenantId::Default(), 1024, replicate));
+            ASSERT_TRUE(service.PutEnd(context.client_id, key,
+                                       TenantId::Default(),
+                                       ReplicaType::MEMORY));
+        }
+        const auto due = [&](std::chrono::system_clock::time_point at) {
+            auto keys = peer.DueEvictionKeysForTesting(TenantId::Default(), at);
+            std::sort(keys.begin(), keys.end());
+            return keys;
+        };
+        const auto now = std::chrono::system_clock::now();
+        EXPECT_EQ(due(now + std::chrono::seconds(1)),
+                  allow ? (std::vector<std::string>{"pinned", "plain"})
+                        : (std::vector<std::string>{"plain"}));
+        EXPECT_EQ(due(now + std::chrono::minutes(2)),
+                  (std::vector<std::string>{"pinned", "plain"}));
+    }
+}
+
 TEST_F(MasterServiceTest,
        FilesystemStorageModeRetainsAllocatorRecoveryRestriction) {
     ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
     ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
 
-    const auto dfs_root =
-        (std::filesystem::temp_directory_path() /
-         ("master_dfs_recovery_restriction_" + std::to_string(::getpid())))
-            .string();
-    std::filesystem::create_directories(dfs_root);
+    ScopedTempDir dfs_dir("master_dfs_recovery_restriction");
+    const auto dfs_root = dfs_dir.string();
     ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
     ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
     ScopedEnvVar root_dir("MOONCAKE_DFS_ROOT_DIR", dfs_root.c_str());
@@ -224,7 +477,6 @@ TEST_F(MasterServiceTest,
     config.enable_oplog = true;
     config.ha_backend_type = "etcd";
     EXPECT_THROW({ MasterService service(config); }, std::invalid_argument);
-    std::filesystem::remove_all(dfs_root);
 }
 
 TEST_F(MasterServiceTest, KvcsStandbyRestoreAcceptsObjectStorageDfsReplica) {
@@ -626,10 +878,10 @@ TEST(MasterFabricPlacementTest, PutUpsertCopyMoveRespectFabricBoundary) {
                                   ReplicaType::MEMORY));
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
         ASSERT_EQ(access.SetSegmentStatusByName("a", SegmentStatus::DRAINING),
                   ErrorCode::OK);
-        EXPECT_FALSE(access.IsSegmentAllocatable("a"));
+        EXPECT_FALSE(access.IsMemorySegmentAllocatable("a"));
     }
     auto copy = service.CopyStart(client_id, "fabric-key", TenantId::Default(),
                                   "a", {"b"});
@@ -1178,10 +1430,8 @@ TEST_F(MasterServiceTest, PutStartOnePlusOneAllowsSingleAllocatedReplica) {
 #endif
 
 TEST_F(MasterServiceTest, DfsPutEndAllAndUpsertTopologyAreAtomic) {
-    const auto dfs_root = (std::filesystem::temp_directory_path() /
-                           ("master_dfs_sync_" + std::to_string(::getpid())))
-                              .string();
-    std::filesystem::create_directories(dfs_root);
+    ScopedTempDir dfs_dir("master_dfs_sync");
+    const auto dfs_root = dfs_dir.string();
     ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
     ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
     ScopedEnvVar root_dir("MOONCAKE_DFS_ROOT_DIR", dfs_root.c_str());
@@ -1272,8 +1522,6 @@ TEST_F(MasterServiceTest, DfsPutEndAllAndUpsertTopologyAreAtomic) {
                                    TenantId::Default(), ReplicaType::ALL)
                         .has_value());
     }
-    std::error_code ec;
-    std::filesystem::remove_all(dfs_root, ec);
 }
 
 // A one-object shard allocator: any DFS extent leaked by a lifecycle path makes
@@ -1306,17 +1554,15 @@ ReplicateConfig DfsOnlyConfig() {
 }
 
 TEST_F(MasterServiceTest, DfsOnlyLifecyclePathsReleaseTheExtent) {
-    const auto dfs_root = (std::filesystem::temp_directory_path() /
-                           ("master_dfs_only_" + std::to_string(::getpid())))
-                              .string();
-    std::filesystem::create_directories(dfs_root);
-    OneSlotDfsShardEnv env(dfs_root);
+    ScopedTempDir dfs_dir("master_dfs_only");
+    OneSlotDfsShardEnv env(dfs_dir.string());
     constexpr uint64_t kSize = OneSlotDfsShardEnv::kObjectSize;
 
     MasterServiceConfig master_config;
     master_config.put_start_discard_timeout_sec = 1;
     master_config.put_start_release_timeout_sec = 2;
     MasterService service(master_config);
+    MasterServiceTestPeer::StopEvictionForTesting(service);
     const UUID writer = generate_uuid();
     const UUID other = generate_uuid();
 
@@ -1365,29 +1611,27 @@ TEST_F(MasterServiceTest, DfsOnlyLifecyclePathsReleaseTheExtent) {
     // An abandoned write is reaped after the release timeout.
     ASSERT_TRUE(service.PutStart(writer, "c", TenantId::Default(), kSize,
                                  DfsOnlyConfig()));
-    std::this_thread::sleep_for(std::chrono::seconds(4));
+    MasterServiceTestPeer(service).DiscardExpiredProcessingReplicas(
+        TenantId::Default(),
+        std::chrono::system_clock::now() +
+            std::chrono::seconds(master_config.put_start_release_timeout_sec +
+                                 1));
     auto reaped = service.GetReplicaList("c", TenantId::Default());
     ASSERT_FALSE(reaped.has_value());
     EXPECT_EQ(reaped.error(), ErrorCode::OBJECT_NOT_FOUND);
     auto reuse = service.PutStart(other, "d", TenantId::Default(), kSize,
                                   DfsOnlyConfig());
     ASSERT_TRUE(reuse.has_value()) << toString(reuse.error());
-
-    std::error_code ec;
-    std::filesystem::remove_all(dfs_root, ec);
 }
 
 TEST_F(MasterServiceTest, DfsOnlyObjectsIgnoreMemoryEvictionAndSegmentLoss) {
-    const auto dfs_root =
-        (std::filesystem::temp_directory_path() /
-         ("master_dfs_only_eviction_" + std::to_string(::getpid())))
-            .string();
-    std::filesystem::create_directories(dfs_root);
-    OneSlotDfsShardEnv env(dfs_root);
+    ScopedTempDir dfs_dir("master_dfs_only_eviction");
+    OneSlotDfsShardEnv env(dfs_dir.string());
 
     MasterServiceConfig master_config;
-    master_config.default_kv_lease_ttl = 1;
+    master_config.default_kv_lease_ttl = 0;
     MasterService service(master_config);
+    MasterServiceTestPeer::StopEvictionForTesting(service);
     const auto context = PrepareSimpleSegment(service);
     const UUID writer = generate_uuid();
 
@@ -1405,7 +1649,6 @@ TEST_F(MasterServiceTest, DfsOnlyObjectsIgnoreMemoryEvictionAndSegmentLoss) {
         ASSERT_TRUE(service.PutEnd(writer, key, TenantId::Default(),
                                    ReplicaType::MEMORY));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     MasterServiceTestPeer(service).RunBatchEvictForTesting(1.0, 1.0);
 
     auto query = service.GetReplicaList("dfs_only", TenantId::Default());
@@ -1415,17 +1658,11 @@ TEST_F(MasterServiceTest, DfsOnlyObjectsIgnoreMemoryEvictionAndSegmentLoss) {
     ASSERT_TRUE(service.UnmountSegment(context.segment_id, context.client_id));
     EXPECT_TRUE(
         service.GetReplicaList("dfs_only", TenantId::Default()).has_value());
-
-    std::error_code ec;
-    std::filesystem::remove_all(dfs_root, ec);
 }
 
 TEST_F(MasterServiceTest, DfsBucketMemoryAllocationFailurePreservesBuckets) {
-    const auto dfs_root =
-        (std::filesystem::temp_directory_path() /
-         ("master_dfs_bucket_memory_failure_" + std::to_string(::getpid())))
-            .string();
-    std::filesystem::create_directories(dfs_root);
+    ScopedTempDir dfs_dir("master_dfs_bucket_memory_failure");
+    const auto dfs_root = dfs_dir.string();
     ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
     ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
     ScopedEnvVar root_dir("MOONCAKE_DFS_ROOT_DIR", dfs_root.c_str());
@@ -1473,17 +1710,11 @@ TEST_F(MasterServiceTest, DfsBucketMemoryAllocationFailurePreservesBuckets) {
             EXPECT_TRUE(query->replicas.front().is_dfs_replica());
         }
     }
-
-    std::error_code ec;
-    std::filesystem::remove_all(dfs_root, ec);
 }
 
 TEST_F(MasterServiceTest, DfsBucketUpsertRestoresEvictedReplica) {
-    const auto dfs_root =
-        (std::filesystem::temp_directory_path() /
-         ("master_dfs_bucket_upsert_restore_" + std::to_string(::getpid())))
-            .string();
-    std::filesystem::create_directories(dfs_root);
+    ScopedTempDir dfs_dir("master_dfs_bucket_upsert_restore");
+    const auto dfs_root = dfs_dir.string();
     ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
     ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
     ScopedEnvVar root_dir("MOONCAKE_DFS_ROOT_DIR", dfs_root.c_str());
@@ -1501,6 +1732,7 @@ TEST_F(MasterServiceTest, DfsBucketUpsertRestoresEvictedReplica) {
 
     {
         MasterService service;
+        MasterServiceTestPeer::StopEvictionForTesting(service);
         const auto context = PrepareSimpleSegment(service);
         ReplicateConfig config;
         config.replica_num = 1;
@@ -1584,19 +1816,13 @@ TEST_F(MasterServiceTest, DfsBucketUpsertRestoresEvictedReplica) {
                           }),
             1);
     }
-
-    std::error_code ec;
-    std::filesystem::remove_all(dfs_root, ec);
 }
 
 // A bucket goes as a whole: one member under a live lease keeps every
 // member's replica in it.
 TEST_F(MasterServiceTest, DfsBucketEvictionKeepsBucketWithLeasedMember) {
-    const auto dfs_root =
-        (std::filesystem::temp_directory_path() /
-         ("master_dfs_bucket_leased_member_" + std::to_string(::getpid())))
-            .string();
-    std::filesystem::create_directories(dfs_root);
+    ScopedTempDir dfs_dir("master_dfs_bucket_leased_member");
+    const auto dfs_root = dfs_dir.string();
     ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
     ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
     ScopedEnvVar root_dir("MOONCAKE_DFS_ROOT_DIR", dfs_root.c_str());
@@ -1614,6 +1840,7 @@ TEST_F(MasterServiceTest, DfsBucketEvictionKeepsBucketWithLeasedMember) {
 
     {
         MasterService service;
+        MasterServiceTestPeer::StopEvictionForTesting(service);
         const auto context = PrepareSimpleSegment(service);
         ReplicateConfig config;
         config.replica_num = 1;
@@ -1648,18 +1875,12 @@ TEST_F(MasterServiceTest, DfsBucketEvictionKeepsBucketWithLeasedMember) {
                 << key;
         }
     }
-
-    std::error_code ec;
-    std::filesystem::remove_all(dfs_root, ec);
 }
 
 TEST_F(MasterServiceTest,
        DfsBucketConcurrentPutAndUpsertShareSingleRecoveryBucket) {
-    const auto dfs_root =
-        (std::filesystem::temp_directory_path() /
-         ("master_dfs_bucket_single_flight_" + std::to_string(::getpid())))
-            .string();
-    std::filesystem::create_directories(dfs_root);
+    ScopedTempDir dfs_dir("master_dfs_bucket_single_flight");
+    const auto dfs_root = dfs_dir.string();
     ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
     ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
     ScopedEnvVar root_dir("MOONCAKE_DFS_ROOT_DIR", dfs_root.c_str());
@@ -1677,6 +1898,7 @@ TEST_F(MasterServiceTest,
 
     {
         MasterService service;
+        MasterServiceTestPeer::StopEvictionForTesting(service);
         const auto context = PrepareSimpleSegment(service);
         ReplicateConfig config;
         config.replica_num = 1;
@@ -1747,10 +1969,14 @@ TEST_F(MasterServiceTest,
         }
 
         start_barrier.arrive_and_wait();
-        // Keep eviction validation blocked long enough for all writers to
-        // encounter the full allocator. Without single-flight recovery they
-        // freeze different LRU buckets while waiting on these keys.
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        // Keep eviction validation blocked until every writer has hit the full
+        // allocator and entered recovery serialization. Without single-flight
+        // recovery they freeze different LRU buckets while waiting on these
+        // keys.
+        WaitUntil([&] {
+            return MasterServiceTestPeer::DfsBucketRecoveryWaiters(service) ==
+                   kConcurrentWrites;
+        });
         old_key_holds.clear();
         for (auto& writer : writers) writer.join();
 
@@ -1773,9 +1999,6 @@ TEST_F(MasterServiceTest,
         }
         EXPECT_EQ(old_dfs_replicas, kOldKeyCount - kConcurrentWrites);
     }
-
-    std::error_code ec;
-    std::filesystem::remove_all(dfs_root, ec);
 }
 
 TEST_F(MasterServiceTest, LeasedUpsertAllocationFailurePreservesObject) {
@@ -1824,11 +2047,8 @@ TEST_F(MasterServiceTest, LeasedUpsertAllocationFailurePreservesObject) {
 // match them. KV subscribers still expect one logical tier per storage class,
 // which is what these assertions pin down.
 TEST_F(MasterServiceTest, DfsReplicaNormalizesToDiskMediumForKvEvents) {
-    const auto dfs_root =
-        (std::filesystem::temp_directory_path() /
-         ("master_dfs_kv_media_" + std::to_string(::getpid())))
-            .string();
-    std::filesystem::create_directories(dfs_root);
+    ScopedTempDir dfs_dir("master_dfs_kv_media");
+    const auto dfs_root = dfs_dir.string();
     ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
     ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
     ScopedEnvVar root_dir("MOONCAKE_DFS_ROOT_DIR", dfs_root.c_str());
@@ -1862,9 +2082,6 @@ TEST_F(MasterServiceTest, DfsReplicaNormalizesToDiskMediumForKvEvents) {
         EXPECT_EQ(KvEventPublisher::kMediumCpu | KvEventPublisher::kMediumDisk,
                   *media);
     }
-
-    std::error_code ec;
-    std::filesystem::remove_all(dfs_root, ec);
 }
 
 // PutStart without PutEnd leaves the replica PROCESSING; the route observer
@@ -2324,19 +2541,27 @@ TEST_F(MasterServiceTest, MasterConfigParsesLocalFirstStrategy) {
 }
 
 namespace {
-class PreferredSequenceRecorder final : public RandomAllocationStrategy {
-   public:
-    tl::expected<std::vector<Replica>, ErrorCode> Allocate(
-        const AllocatorManager& manager, size_t length, size_t replicas,
-        const std::vector<std::string>& preferred,
-        const std::set<std::string>& excluded, ReplicaType type) override {
-        names = preferred;
-        return RandomAllocationStrategy::Allocate(manager, length, replicas,
-                                                  preferred, excluded, type);
-    }
+std::vector<std::string> CollectHostOrderedNames(
+    const MasterService& service, std::string_view writer_host_id,
+    std::string_view key) {
+    std::vector<std::string> visited;
+    auto access =
+        MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
+    access.Placement().VisitHostOrderedSegmentNames(
+        writer_host_id, key, [&](std::string_view name) {
+            visited.emplace_back(name);
+            return false;
+        });
+    return visited;
+}
 
-    std::vector<std::string> names;
-};
+std::string AllocatedEndpoint(
+    const std::vector<Replica::Descriptor>& replicas) {
+    if (replicas.empty()) return {};
+    return replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.transport_endpoint_;
+}
 }  // namespace
 
 TEST_F(MasterServiceTest,
@@ -2349,8 +2574,6 @@ TEST_F(MasterServiceTest,
             use_hint ? AllocationStrategyType::RANDOM
                      : AllocationStrategyType::LOCAL_FIRST;
         MasterService service(config);
-        auto recorder = std::make_shared<PreferredSequenceRecorder>();
-        MasterServiceTestPeer::AllocationStrategy(service) = recorder;
         const UUID owner{1, 1};
         size_t index = 0;
         for (const auto& [name, host] :
@@ -2364,36 +2587,64 @@ TEST_F(MasterServiceTest,
             segment.host_id = host;
             ASSERT_TRUE(service.MountSegment(segment, owner));
         }
+
+        // Explicit preferences are honored before host affinity: C beats A
+        // and B even though host-b owns B locally.
         ReplicateConfig incoming;
         incoming.host_id = "host-b";
         incoming.prefer_alloc_in_same_node = use_hint;
         incoming.preferred_segments = {"", "C", "C", "A", ""};
-        ASSERT_TRUE(service.PutStart(owner, "array", TenantId::Default(), 4096,
-                                     incoming));
-        EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "A", "B"}));
-        ASSERT_TRUE(service.PutRevoke(owner, "array", TenantId::Default(),
+        auto put_c = service.PutStart(owner, "array-c", TenantId::Default(),
+                                      4096, incoming);
+        ASSERT_TRUE(put_c);
+        EXPECT_EQ(AllocatedEndpoint(*put_c), "C");
+        ASSERT_TRUE(service.PutRevoke(owner, "array-c", TenantId::Default(),
                                       ReplicaType::MEMORY));
 
-        // The singular preference takes precedence over the array, and its
-        // remote host stays ahead of the automatically preferred local host.
+        // Draining C falls through to the second explicit preference A.
+        {
+            auto access = MasterServiceTestPeer::GetSegmentPool(service)
+                              .AcquireWriteAccess();
+            ASSERT_EQ(
+                access.SetSegmentStatusByName("C", SegmentStatus::DRAINING),
+                ErrorCode::OK);
+        }
+        auto put_a = service.PutStart(owner, "array-a", TenantId::Default(),
+                                      4096, incoming);
+        ASSERT_TRUE(put_a);
+        EXPECT_EQ(AllocatedEndpoint(*put_a), "A");
+        ASSERT_TRUE(service.PutRevoke(owner, "array-a", TenantId::Default(),
+                                      ReplicaType::MEMORY));
+        {
+            auto access = MasterServiceTestPeer::GetSegmentPool(service)
+                              .AcquireWriteAccess();
+            ASSERT_EQ(access.SetSegmentStatusByName("C", SegmentStatus::OK),
+                      ErrorCode::OK);
+        }
+
+        // The singular preference takes precedence and falls back to local B
+        // before C when C is full/draining.
         incoming.preferred_segment = "C";
-        ASSERT_TRUE(service.PutStart(owner, "single", TenantId::Default(), 4096,
-                                     incoming));
-        EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "B", "A"}));
+        auto single = service.PutStart(owner, "single", TenantId::Default(),
+                                       4096, incoming);
+        ASSERT_TRUE(single);
+        EXPECT_EQ(AllocatedEndpoint(*single), "C");
         ASSERT_TRUE(service.PutRevoke(owner, "single", TenantId::Default(),
                                       ReplicaType::MEMORY));
 
         incoming.preferred_segment.clear();
         incoming.preferred_segments.clear();
         const std::string key = "cross-host-duplicate";
-        ASSERT_TRUE(
-            service.PutStart(owner, key, TenantId::Default(), 4096, incoming));
         // host-b comes first, then host-c's rotated A/C, then host-a's A.
-        // The final A must not be appended again.
+        // The final A must not be visited again.
         const bool c_first = std::hash<std::string>{}(key) % 2 != 0;
-        EXPECT_EQ(recorder->names,
+        EXPECT_EQ(CollectHostOrderedNames(service, "host-b", key),
                   (c_first ? std::vector<std::string>{"B", "C", "A"}
                            : std::vector<std::string>{"B", "A", "C"}));
+        auto local =
+            service.PutStart(owner, key, TenantId::Default(), 4096, incoming);
+        ASSERT_TRUE(local);
+        EXPECT_EQ(AllocatedEndpoint(*local), "B");
         ASSERT_TRUE(service.PutRevoke(owner, key, TenantId::Default(),
                                       ReplicaType::MEMORY));
     }
@@ -2411,12 +2662,10 @@ TEST_F(MasterServiceTest,
                 use_hint ? AllocationStrategyType::RANDOM
                          : AllocationStrategyType::LOCAL_FIRST;
             MasterService service(config);
-            auto recorder = std::make_shared<PreferredSequenceRecorder>();
-            MasterServiceTestPeer::AllocationStrategy(service) = recorder;
             const UUID owner{1, 1};
             const std::string prefix(prefix_length, 'x');
             const std::string explicit_name = prefix + "preferred";
-            std::vector<std::string> expected{explicit_name};
+            std::vector<std::string> expected;
             size_t index = 0;
             auto mount = [&](const std::string& name, const std::string& host) {
                 auto segment = MakeSegment(
@@ -2429,11 +2678,12 @@ TEST_F(MasterServiceTest,
                 ASSERT_TRUE(mount(name, "host-" + std::to_string(100 + i)));
                 expected.push_back(name);
             }
-            // These duplicates arrive after enough appends to relocate an
-            // unreserved vector. Short explicit names exercise SSO storage;
-            // the automatic duplicate has equal content in another string.
+            // These duplicates arrive on later hosts. Short names exercise SSO;
+            // duplicate content across hosts must still deduplicate cleanly.
             ASSERT_TRUE(mount(explicit_name, "host-z"));
-            ASSERT_TRUE(mount(expected[1], "host-zz"));
+            ASSERT_TRUE(mount(expected[0], "host-zz"));
+            expected.push_back(explicit_name);
+
             ReplicateConfig incoming;
             incoming.host_id = "host-100";
             incoming.prefer_alloc_in_same_node = use_hint;
@@ -2441,9 +2691,12 @@ TEST_F(MasterServiceTest,
                                            ""};
             for (size_t request = 0; request < 2; ++request) {
                 const auto key = "many-appends-" + std::to_string(request);
-                ASSERT_TRUE(service.PutStart(owner, key, TenantId::Default(),
-                                             4096, incoming));
-                EXPECT_EQ(recorder->names, expected);
+                EXPECT_EQ(CollectHostOrderedNames(service, "host-100", key),
+                          expected);
+                auto allocated = service.PutStart(
+                    owner, key, TenantId::Default(), 4096, incoming);
+                ASSERT_TRUE(allocated);
+                EXPECT_EQ(AllocatedEndpoint(*allocated), explicit_name);
                 ASSERT_TRUE(service.PutRevoke(owner, key, TenantId::Default(),
                                               ReplicaType::MEMORY));
             }
@@ -2457,8 +2710,6 @@ TEST_F(MasterServiceTest,
     config.memory_allocator = BufferAllocatorType::OFFSET;
     config.allocation_strategy_type = AllocationStrategyType::LOCAL_FIRST;
     MasterService service(config);
-    auto recorder = std::make_shared<PreferredSequenceRecorder>();
-    MasterServiceTestPeer::AllocationStrategy(service) = recorder;
     const UUID owner{1, 1};
     std::vector<Segment> segments;
     for (size_t i = 0; i < 3; ++i) {
@@ -2470,36 +2721,46 @@ TEST_F(MasterServiceTest,
     }
     ReplicateConfig incoming;
     incoming.host_id = "host-bb";
-    ASSERT_TRUE(service.PutStart(owner, "unknown", TenantId::Default(), 4096,
-                                 incoming));
-    EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "A", "B"}));
+    EXPECT_EQ(CollectHostOrderedNames(service, incoming.host_id, "unknown"),
+              (std::vector<std::string>{"C", "A", "B"}));
+    auto unknown =
+        service.PutStart(owner, "unknown", TenantId::Default(), 4096, incoming);
+    ASSERT_TRUE(unknown);
+    EXPECT_EQ(AllocatedEndpoint(*unknown), "C");
     ASSERT_TRUE(service.PutRevoke(owner, "unknown", TenantId::Default(),
                                   ReplicaType::MEMORY));
 
     incoming.host_id = "host-z";
-    ASSERT_TRUE(
-        service.PutStart(owner, "wrap", TenantId::Default(), 4096, incoming));
-    EXPECT_EQ(recorder->names, (std::vector<std::string>{"A", "B", "C"}));
+    EXPECT_EQ(CollectHostOrderedNames(service, incoming.host_id, "wrap"),
+              (std::vector<std::string>{"A", "B", "C"}));
+    auto wrap =
+        service.PutStart(owner, "wrap", TenantId::Default(), 4096, incoming);
+    ASSERT_TRUE(wrap);
+    EXPECT_EQ(AllocatedEndpoint(*wrap), "A");
     ASSERT_TRUE(service.PutRevoke(owner, "wrap", TenantId::Default(),
                                   ReplicaType::MEMORY));
 
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
         ASSERT_EQ(access.SetSegmentStatusByName("B", SegmentStatus::DRAINING),
                   ErrorCode::OK);
     }
     incoming.host_id = "host-b";
-    ASSERT_TRUE(service.PutStart(owner, "draining", TenantId::Default(), 4096,
-                                 incoming));
-    EXPECT_EQ(recorder->names, (std::vector<std::string>{"C", "A"}));
+    auto draining = service.PutStart(owner, "draining", TenantId::Default(),
+                                     4096, incoming);
+    ASSERT_TRUE(draining);
+    EXPECT_EQ(AllocatedEndpoint(*draining), "C");
     ASSERT_TRUE(service.PutRevoke(owner, "draining", TenantId::Default(),
                                   ReplicaType::MEMORY));
 
     ASSERT_TRUE(service.UnmountSegment(segments[2].id, owner));
-    ASSERT_TRUE(service.PutStart(owner, "unmounted", TenantId::Default(), 4096,
-                                 incoming));
-    EXPECT_EQ(recorder->names, (std::vector<std::string>{"A"}));
+    EXPECT_EQ(CollectHostOrderedNames(service, incoming.host_id, "unmounted"),
+              (std::vector<std::string>{"A"}));
+    auto unmounted = service.PutStart(owner, "unmounted", TenantId::Default(),
+                                      4096, incoming);
+    ASSERT_TRUE(unmounted);
+    EXPECT_EQ(AllocatedEndpoint(*unmounted), "A");
 }
 
 TEST_F(MasterServiceTest,
@@ -2512,29 +2773,31 @@ TEST_F(MasterServiceTest,
             local_first ? AllocationStrategyType::LOCAL_FIRST
                         : AllocationStrategyType::RANDOM;
         MasterService service(config);
-        auto recorder = std::make_shared<PreferredSequenceRecorder>();
-        MasterServiceTestPeer::AllocationStrategy(service) = recorder;
         const UUID owner{1, 1};
         // No host identity is registered, so local-first has no automatic
         // candidates; ordinary placement must not add any either.
         ASSERT_TRUE(service.MountSegment(MakeSegment("A"), owner));
+        EXPECT_TRUE(
+            CollectHostOrderedNames(service, "unknown", "no-host").empty());
         ReplicateConfig incoming;
         incoming.host_id = "unknown";
         incoming.preferred_segments = {"", "A", "A", ""};
-        ASSERT_TRUE(service.PutStart(owner, "no-host", TenantId::Default(),
-                                     4096, incoming));
-        EXPECT_EQ(recorder->names, (std::vector<std::string>{"A"}));
+        auto put = service.PutStart(owner, "no-host", TenantId::Default(), 4096,
+                                    incoming);
+        ASSERT_TRUE(put);
+        EXPECT_EQ(AllocatedEndpoint(*put), "A");
     }
 }
 
 TEST_F(MasterServiceTest, ProtectCopyMoveSourceFromEviction) {
-    const uint64_t kv_lease_ttl = 100;
+    const uint64_t kv_lease_ttl = 0;
     const uint64_t client_live_ttl = 600;
     auto service_config = MasterServiceConfig::builder()
                               .set_default_kv_lease_ttl(kv_lease_ttl)
                               .set_client_live_ttl_sec(client_live_ttl)
                               .build();
     std::unique_ptr<MasterService> service_(new MasterService(service_config));
+    MasterServiceTestPeer::StopEvictionForTesting(*service_);
 
     // Mount 2 segments (segment_1, segment_2) with PrepareSimpleSegment, each
     // 16 MB
@@ -2578,26 +2841,35 @@ TEST_F(MasterServiceTest, ProtectCopyMoveSourceFromEviction) {
         client_id, move_key, TenantId::Default(), "segment_1", "segment_2");
     ASSERT_TRUE(move_start_result.has_value());
 
-    // Put more objects to trigger eviction. Do not prefer any segments.
+    // Put filler objects and trigger full batch eviction synchronously; copy
+    // and move sources must survive while unprotected objects are evicted.
     config.preferred_segment = "";
-    for (size_t i = 0; i < 128 * (kSegmentSize * 2 / slice_length); ++i) {
+    constexpr size_t kFillerCount = 20;
+    for (size_t i = 0; i < kFillerCount; ++i) {
         std::string key = "test_key_" + std::to_string(i);
-        auto put_start_result = service_->PutStart(
+        auto filler_start = service_->PutStart(
             client_id, key, TenantId::Default(), slice_length, config);
-        if (put_start_result.has_value()) {
-            auto put_end_result = service_->PutEnd(
-                client_id, key, TenantId::Default(), ReplicaType::MEMORY);
-            ASSERT_TRUE(put_end_result.has_value());
-        } else {
-            // wait for eviction to work
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+        ASSERT_TRUE(filler_start.has_value());
+        auto filler_end = service_->PutEnd(client_id, key, TenantId::Default(),
+                                           ReplicaType::MEMORY);
+        ASSERT_TRUE(filler_end.has_value());
     }
 
-    // Wait all objects lease expiring and then remove them.
-    std::this_thread::sleep_for(std::chrono::milliseconds(kv_lease_ttl * 2));
+    MasterServiceTestPeer(*service_).RunBatchEvictForTesting(1.0, 1.0);
+    EXPECT_EQ(service_->GetKeyCount(), 2u);
+
+    // Put one unprotected object and verify RemoveAll removes it without
+    // touching the active copy/move sources.
+    auto probe_start =
+        service_->PutStart(client_id, "remove_all_probe", TenantId::Default(),
+                           slice_length, config);
+    ASSERT_TRUE(probe_start.has_value());
+    ASSERT_TRUE(service_
+                    ->PutEnd(client_id, "remove_all_probe", TenantId::Default(),
+                             ReplicaType::MEMORY)
+                    .has_value());
     auto remove_all_result = service_->RemoveAll();
-    ASSERT_TRUE(remove_all_result > 0);
+    EXPECT_EQ(remove_all_result, 1u);
 
     // Try end copy and move operations, should success.
     auto copy_end_result =
@@ -2610,7 +2882,7 @@ TEST_F(MasterServiceTest, ProtectCopyMoveSourceFromEviction) {
 }
 
 TEST_F(MasterServiceTest, DiscardTimeoutCopyMove) {
-    const uint64_t kv_lease_ttl = 100;
+    const uint64_t kv_lease_ttl = 0;
     const uint64_t client_live_ttl = 600;
     const uint64_t put_discard_timeout = 1;
     const uint64_t put_release_timeout = 2;
@@ -2622,6 +2894,7 @@ TEST_F(MasterServiceTest, DiscardTimeoutCopyMove) {
             .set_put_start_release_timeout_sec(put_release_timeout)
             .build();
     std::unique_ptr<MasterService> service_(new MasterService(service_config));
+    MasterServiceTestPeer::StopEvictionForTesting(*service_);
 
     // Mount 2 segments (segment_1, segment_2) with PrepareSimpleSegment, each
     // 16 MB
@@ -2665,24 +2938,14 @@ TEST_F(MasterServiceTest, DiscardTimeoutCopyMove) {
         client_id, move_key, TenantId::Default(), "segment_1", "segment_2");
     ASSERT_TRUE(move_start_result.has_value());
 
-    // Wait for the operations timeout.
-    std::this_thread::sleep_for(std::chrono::seconds(put_release_timeout));
-
-    // Put more objects to trigger eviction. Do not prefer any segments.
-    config.preferred_segment = "";
-    for (size_t i = 0; i < 128 * (kSegmentSize * 2 / slice_length); ++i) {
-        std::string key = "test_key_" + std::to_string(i);
-        auto put_start_result = service_->PutStart(
-            client_id, key, TenantId::Default(), slice_length, config);
-        if (put_start_result.has_value()) {
-            auto put_end_result = service_->PutEnd(
-                client_id, key, TenantId::Default(), ReplicaType::MEMORY);
-            ASSERT_TRUE(put_end_result.has_value());
-        } else {
-            // wait for eviction to work
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
+    // Advance past the replication task timeout, discard and release the
+    // expired tasks, then evict the unpinned source objects deterministically.
+    MasterServiceTestPeer peer(*service_);
+    const auto expired_now = std::chrono::system_clock::now() +
+                             std::chrono::seconds(put_release_timeout + 1);
+    peer.DiscardExpiredProcessingReplicas(TenantId::Default(), expired_now);
+    peer.ReleaseExpiredDiscardedReplicas(expired_now);
+    peer.RunBatchEvictForTesting(1.0, 1.0);
 
     // Try end copy and move operations, should fail because the objects are
     // evicted.
@@ -2883,9 +3146,7 @@ TEST_F(MasterServiceTest, UnmountSegmentHidesReplicasBeforeAsyncCleanup) {
     // The worker eventually removes the old physical metadata, after which
     // the same key can be inserted again.
     ResumeReplicaCleanup(*service_);
-    for (size_t i = 0; i < 100 && service_->GetKeyCount() != 1; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    WaitUntil([&] { return service_->GetKeyCount() == 1; });
     ASSERT_EQ(1u, service_->GetKeyCount());
 
     // Verify put key1 will put into segment2 rather than segment1
@@ -3167,8 +3428,11 @@ TEST_F(MasterServiceTest, PutStartPartialMemoryAllocationDoesNotArmEviction) {
     ASSERT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
-        EXPECT_TRUE(access.getAllocatorManager().hasEnoughServingNames(2));
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
+        EXPECT_GE(access.Placement()
+                      .active_entries(AllocationCandidateKind::NATIVE)
+                      .size(),
+                  2u);
     }
 
     ReplicateConfig config;
@@ -3178,6 +3442,66 @@ TEST_F(MasterServiceTest, PutStartPartialMemoryAllocationDoesNotArmEviction) {
     ASSERT_TRUE(result);
     ASSERT_EQ(result->size(), 1u);
     EXPECT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
+}
+
+TEST_F(MasterServiceTest, PutStartLargerThanAnySegmentDoesNotArmEviction) {
+    MasterServiceConfig service_config;
+    service_config.memory_allocator = BufferAllocatorType::OFFSET;
+    service_config.eviction_ratio = 0;
+    service_config.eviction_high_watermark_ratio = 1;
+    MasterService service(service_config);
+    const auto segment = PrepareSimpleSegment(service, "segment");
+    ReplicateConfig config;
+    config.replica_num = 1;
+
+    // Eviction cannot make room for a value larger than the segment.
+    auto oversized =
+        service.PutStart(segment.client_id, "oversized", TenantId::Default(),
+                         kDefaultSegmentSize + 1, config);
+    ASSERT_FALSE(oversized);
+    EXPECT_EQ(ErrorCode::NO_AVAILABLE_HANDLE, oversized.error());
+    EXPECT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
+
+    // A value that fits the segment still arms eviction when it is full.
+    ASSERT_TRUE(service.PutStart(segment.client_id, "fill", TenantId::Default(),
+                                 kDefaultSegmentSize, config));
+    ASSERT_TRUE(service.PutEnd(segment.client_id, "fill", TenantId::Default(),
+                               ReplicaType::MEMORY));
+    auto blocked = service.PutStart(segment.client_id, "blocked",
+                                    TenantId::Default(), 1024, config);
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(ErrorCode::NO_AVAILABLE_HANDLE, blocked.error());
+    EXPECT_TRUE(MasterServiceTestPeer::NeedMemEviction(service));
+}
+
+TEST_F(MasterServiceTest, PutStartThatFitsOneFullSegmentArmsEviction) {
+    MasterServiceConfig service_config;
+    service_config.memory_allocator = BufferAllocatorType::OFFSET;
+    service_config.eviction_ratio = 0;
+    service_config.eviction_high_watermark_ratio = 1;
+    MasterService service(service_config);
+    const auto large = PrepareSimpleSegment(service, "large");
+    PrepareSimpleSegment(service, "small",
+                         kDefaultSegmentBase + kDefaultSegmentSize,
+                         kDefaultSegmentSize / 2);
+    ReplicateConfig fill;
+    fill.replica_num = 1;
+    fill.preferred_segment = "large";
+    ASSERT_TRUE(service.PutStart(large.client_id, "fill", TenantId::Default(),
+                                 kDefaultSegmentSize, fill));
+    ASSERT_TRUE(service.PutEnd(large.client_id, "fill", TenantId::Default(),
+                               ReplicaType::MEMORY));
+
+    // Only the large segment can hold the value, and it is full. Evicting
+    // from it lets the put through with one replica.
+    ReplicateConfig config;
+    config.replica_num = 2;
+    auto result =
+        service.PutStart(large.client_id, "blocked", TenantId::Default(),
+                         kDefaultSegmentSize * 3 / 4, config);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(ErrorCode::NO_AVAILABLE_HANDLE, result.error());
+    EXPECT_TRUE(MasterServiceTestPeer::NeedMemEviction(service));
 }
 
 TEST_F(MasterServiceTest, PutStartPartialAllocationIsObservable) {
@@ -3245,7 +3569,9 @@ TEST_F(MasterServiceTest, UnmountSegmentPerformance) {
 
     auto create_end = std::chrono::steady_clock::now();
 
-    // Execute unmount operation and record operation time
+    // Pause async metadata cleanup to verify UnmountSegment hides all keys
+    // immediately without blocking on O(N) physical metadata erasure.
+    PauseReplicaCleanup(*service_);
     auto unmount_start = std::chrono::steady_clock::now();
     auto unmount_result = service_->UnmountSegment(segment.id, client_id);
     EXPECT_TRUE(unmount_result.has_value());
@@ -3255,17 +3581,19 @@ TEST_F(MasterServiceTest, UnmountSegmentPerformance) {
         std::chrono::duration_cast<std::chrono::milliseconds>(unmount_end -
                                                               unmount_start);
 
-    // Unmount operation should be very fast, so we set 1s limit
-    EXPECT_LE(unmount_duration.count(), 1000)
-        << "Unmount operation took " << unmount_duration.count()
-        << "ms which exceeds 1 second limit";
+    // Physical metadata cleanup is deferred to the background worker.
+    EXPECT_EQ(static_cast<size_t>(kNumKeys), service_->GetKeyCount());
 
-    // Verify all keys are gone
+    // Verify all keys are immediately hidden from lookups.
     for (const auto& key : keys) {
         auto get_result = service_->GetReplicaList(key, TenantId::Default());
         EXPECT_FALSE(get_result.has_value());
         EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_result.error());
     }
+
+    ResumeReplicaCleanup(*service_);
+    WaitUntil([&] { return service_->GetKeyCount() == 0; });
+    EXPECT_EQ(0u, service_->GetKeyCount());
 
     // Output performance report
     auto total_create_duration =
@@ -3571,12 +3899,13 @@ TEST_F(MasterServiceTest, SoftPinActionsCommitOnFirstReadableUpsert) {
                     ->PutEnd(client_id, "action_key", TenantId::Default(),
                              ReplicaType::MEMORY)
                     .has_value());
+    const auto after_first_completion = std::chrono::system_clock::now();
     const auto initial_deadline = GetSoftPinDeadline(*service, "action_key");
     ASSERT_TRUE(initial_deadline.has_value());
-    EXPECT_GT(*initial_deadline,
-              before_first_completion + std::chrono::seconds(4));
-    EXPECT_LT(*initial_deadline,
-              before_first_completion + std::chrono::seconds(9));
+    EXPECT_GE(*initial_deadline,
+              before_first_completion + std::chrono::milliseconds(5000));
+    EXPECT_LE(*initial_deadline,
+              after_first_completion + std::chrono::milliseconds(5000));
     EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
               baseline + 1);
 
@@ -3622,13 +3951,14 @@ TEST_F(MasterServiceTest, SoftPinActionsCommitOnFirstReadableUpsert) {
                     ->UpsertEnd(client_id, "action_key", TenantId::Default(),
                                 ReplicaType::MEMORY)
                     .has_value());
+    const auto after_enable_again = std::chrono::system_clock::now();
     const auto enabled_again_deadline =
         GetSoftPinDeadline(*service, "action_key");
     ASSERT_TRUE(enabled_again_deadline.has_value());
-    EXPECT_GT(*enabled_again_deadline,
-              before_enable_again + std::chrono::seconds(2));
-    EXPECT_LT(*enabled_again_deadline,
-              before_enable_again + std::chrono::seconds(5));
+    EXPECT_GE(*enabled_again_deadline,
+              before_enable_again + std::chrono::milliseconds(3000));
+    EXPECT_LE(*enabled_again_deadline,
+              after_enable_again + std::chrono::milliseconds(3000));
     EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
               baseline + 1);
 }
@@ -3975,7 +4305,7 @@ TEST_F(MasterServiceTest,
 TEST_F(MasterServiceTest, ExistKeyLeasesPinSegmentButProbeKeyDoesNot) {
     // Set a long lease TTL so leases granted by ExistKey will not expire
     // during the test.
-    const uint64_t kv_lease_ttl = 2000;
+    const uint64_t kv_lease_ttl = 60000;
     auto service_config = MasterServiceConfig::builder()
                               .set_default_kv_lease_ttl(kv_lease_ttl)
                               .build();
@@ -3988,6 +4318,7 @@ TEST_F(MasterServiceTest, ExistKeyLeasesPinSegmentButProbeKeyDoesNot) {
     {
         std::unique_ptr<MasterService> service_(
             new MasterService(service_config));
+        MasterServiceTestPeer::StopEvictionForTesting(*service_);
         [[maybe_unused]] const auto context =
             PrepareSimpleSegment(*service_, "exist_lease_segment",
                                  kDefaultSegmentBase, kSegmentSize);
@@ -4002,6 +4333,8 @@ TEST_F(MasterServiceTest, ExistKeyLeasesPinSegmentButProbeKeyDoesNot) {
             ASSERT_TRUE(exists.value());
         }
 
+        MasterServiceTestPeer(*service_).RunBatchEvictForTesting(1.0, 1.0);
+
         ReplicateConfig trigger_config;
         trigger_config.replica_num = 1;
         auto trigger_result = service_->PutStart(
@@ -4012,11 +4345,12 @@ TEST_F(MasterServiceTest, ExistKeyLeasesPinSegmentButProbeKeyDoesNot) {
     }
 
     // ProbeKey shares the lookup path but grants no lease, so the probed
-    // objects stay evictable and the allocation eventually succeeds by
-    // evicting them.
+    // objects stay evictable and batch eviction reclaims them for new
+    // allocations.
     {
         std::unique_ptr<MasterService> service_(
             new MasterService(service_config));
+        MasterServiceTestPeer::StopEvictionForTesting(*service_);
         [[maybe_unused]] const auto context = PrepareSimpleSegment(
             *service_, "probe_segment", kDefaultSegmentBase, kSegmentSize);
         const UUID client_id = generate_uuid();
@@ -4036,19 +4370,14 @@ TEST_F(MasterServiceTest, ExistKeyLeasesPinSegmentButProbeKeyDoesNot) {
         ASSERT_TRUE(missing.has_value());
         EXPECT_FALSE(missing.value());
 
+        MasterServiceTestPeer(*service_).RunBatchEvictForTesting(1.0, 1.0);
+
         ReplicateConfig trigger_config;
         trigger_config.replica_num = 1;
-        bool allocated = false;
-        for (int i = 0; i < 40 && !allocated; ++i) {
-            auto trigger_result = service_->PutStart(
-                client_id, "trigger_probe_eviction_" + std::to_string(i),
-                TenantId::Default(), kObjectSize, trigger_config);
-            allocated = trigger_result.has_value();
-            if (!allocated) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
-        }
-        EXPECT_TRUE(allocated);
+        auto trigger_result = service_->PutStart(
+            client_id, "trigger_probe_eviction", TenantId::Default(),
+            kObjectSize, trigger_config);
+        EXPECT_TRUE(trigger_result.has_value());
     }
 }
 
@@ -4221,9 +4550,16 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
     MasterMetricManager::instance().reset_total_mem_capacity();
 
     MasterServiceConfig master_config;
-    master_config.put_start_discard_timeout_sec = 3;
-    master_config.put_start_release_timeout_sec = 5;
+    master_config.default_kv_lease_ttl = 60000;
+    master_config.client_active_ttl_sec = 600;
+    master_config.put_start_discard_timeout_sec = 30;
+    master_config.put_start_release_timeout_sec = 60;
     std::unique_ptr<MasterService> service_(new MasterService(master_config));
+    MasterServiceTestPeer peer(*service_);
+    // Drive setup deterministically without background eviction races; restart
+    // the eviction thread below for the async allocation-pressure trigger
+    // check.
+    MasterServiceTestPeer::StopEvictionForTesting(*service_);
 
     constexpr size_t kReplicaCnt = 3;
     constexpr size_t kBaseAddr = 0x300000000;
@@ -4263,14 +4599,13 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
     EXPECT_FALSE(put_start_result.has_value());
     EXPECT_EQ(put_start_result.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
 
-    // Wait for a while until the put-start expired.
-    for (size_t i = 0; i <= master_config.put_start_discard_timeout_sec; i++) {
-        for (auto& context : contexts) {
-            auto result = service_->Ping(context.client_id);
-            EXPECT_TRUE(result.has_value());
-        }
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-    }
+    // Backdate key_1 past the discard timeout while keeping it before the
+    // release timeout.
+    ASSERT_TRUE(peer.SetPutStartTimeForTesting(
+        TenantId::Default(), key_1,
+        std::chrono::system_clock::now() -
+            std::chrono::seconds(master_config.put_start_discard_timeout_sec +
+                                 5)));
 
     // Put key_1 again, should success because the old one has expired and will
     // be discarded by this put.
@@ -4292,26 +4627,25 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
     auto get_result = service_->GetReplicaList(key_1, TenantId::Default());
     EXPECT_TRUE(get_result.has_value());
 
-    // Put key_2, should fail because the key_1 occupied 12MB (6MB processing,
-    // 6MB discarded but not yet released) on each segment.
+    // Put key_2, should fail because key_1 occupies 12MB (6MB completed, 6MB
+    // discarded but not yet released) on each segment. Even a BatchEvict pass
+    // cannot release the discarded replicas before their release timeout.
+    put_start_result = service_->PutStart(client_id, key_2, TenantId::Default(),
+                                          slice_length, config);
+    EXPECT_FALSE(put_start_result.has_value());
+    EXPECT_EQ(put_start_result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    peer.RunBatchEvictForTesting(0.05, 0.025);
     put_start_result = service_->PutStart(client_id, key_2, TenantId::Default(),
                                           slice_length, config);
     EXPECT_FALSE(put_start_result.has_value());
     EXPECT_EQ(put_start_result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 
-    // Wait for a while until the discarded replicas are released.
-    for (size_t i = 0; i <= master_config.put_start_release_timeout_sec -
-                                master_config.put_start_discard_timeout_sec;
-         i++) {
-        for (auto& context : contexts) {
-            auto result = service_->Ping(context.client_id);
-            EXPECT_TRUE(result.has_value());
-        }
-        // Protect key_1 from eviction.
-        auto get_result = service_->GetReplicaList(key_1, TenantId::Default());
-        EXPECT_TRUE(get_result.has_value());
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-    }
+    // Advance past the release timeout and release the discarded replicas.
+    EXPECT_GT(peer.ReleaseExpiredDiscardedReplicas(
+                  std::chrono::system_clock::now() +
+                  std::chrono::seconds(
+                      master_config.put_start_release_timeout_sec + 5)),
+              0u);
 
     // Put key_2 again, should success because the discarded replica has been
     // released.
@@ -4324,17 +4658,17 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
         EXPECT_EQ(ReplicaStatus::PROCESSING, replica_list[i].status);
     }
 
-    // Wait for a while until key_2 can be discarded and released.
-    for (size_t i = 0; i <= master_config.put_start_release_timeout_sec; i++) {
-        for (auto& context : contexts) {
-            auto result = service_->Ping(context.client_id);
-            EXPECT_TRUE(result.has_value());
-        }
-        // Protect key_1 from eviction.
-        auto get_result = service_->GetReplicaList(key_1, TenantId::Default());
-        EXPECT_TRUE(get_result.has_value());
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-    }
+    // Backdate key_2 past the release timeout, then restart the eviction thread
+    // so the failing PutStart below exercises the asynchronous BatchEvict path
+    // without racing the periodic DiscardExpiredProcessingReplicas pass.
+    ASSERT_TRUE(peer.SetPutStartTimeForTesting(
+        TenantId::Default(), key_2,
+        std::chrono::system_clock::now() -
+            std::chrono::seconds(master_config.put_start_release_timeout_sec +
+                                 5)));
+    MasterServiceTestPeer::NeedMemEviction(*service_).store(
+        false, std::memory_order_relaxed);
+    MasterServiceTestPeer::StartEvictionForTesting(*service_);
 
     // Put key_2 again, should fail because eviction has not been triggered. And
     // this PutStart should trigger the eviction. Only BatchEvict moves the
@@ -4350,12 +4684,9 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
     EXPECT_EQ(put_start_result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 
     // The failed PutStart above sets need_mem_eviction_, and the eviction
-    // thread answers with an asynchronous BatchEvict. Polling PutStart for up
-    // to put_start_release_timeout_sec cannot tell that path apart from the
-    // periodic DiscardExpiredProcessingReplicas fallback, which releases the
-    // same replicas on the same 5 s scale and would pass the test without
-    // exercising the immediate eviction, and the periodic path never touches
-    // the attempt counter.
+    // thread answers with an asynchronous BatchEvict. Polling PutStart alone
+    // cannot distinguish that path from the periodic fallback, whereas the
+    // periodic path never touches the attempt counter.
     WaitUntil([&] {
         return MasterMetricManager::instance().get_mem_eviction_attempts() >
                eviction_attempts_before;
@@ -4691,14 +5022,14 @@ TEST_F(MasterServiceTest, DrainJobRechecksCandidatesAndDiscoversLateReplica) {
     // Model a source replica published after the discovery walk.
     {
         auto segments =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
         ASSERT_EQ(segments.SetSegmentStatusByName("source", SegmentStatus::OK),
                   ErrorCode::OK);
     }
     const auto late = PutObjectOnSegment(service, source.client_id, "source");
     {
         auto segments =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
         ASSERT_EQ(
             segments.SetSegmentStatusByName("source", SegmentStatus::DRAINING),
             ErrorCode::OK);
@@ -4872,12 +5203,14 @@ TEST_F(MasterServiceTest,
     ASSERT_TRUE(job);
     EXPECT_EQ(job->status, JobStatus::SUCCEEDED);
     EXPECT_EQ(job->succeeded_units, 2u);
-    auto segments =
-        MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-    for (const auto& id : {first.segment_id, second.segment_id}) {
-        SegmentStatus status = SegmentStatus::UNDEFINED;
-        ASSERT_EQ(segments.GetSegmentStatusById(id, status), ErrorCode::OK);
-        EXPECT_EQ(status, SegmentStatus::DRAINED);
+    {
+        auto segments =
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
+        for (const auto& id : {first.segment_id, second.segment_id}) {
+            const auto* mounted = segments.Catalog().Find(id);
+            ASSERT_NE(mounted, nullptr);
+            EXPECT_EQ(mounted->status, SegmentStatus::DRAINED);
+        }
     }
 }
 
@@ -4892,7 +5225,7 @@ TEST_F(MasterServiceTest, DrainJobWaitsForReclamationOnEarlierRegistration) {
     std::unique_ptr<AllocatedBuffer> buffer;
     {
         auto segments =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
         auto allocator = segments.GetAllocator(first.segment_id);
         ASSERT_TRUE(allocator);
         buffer = allocator->allocate(1024);
@@ -5211,9 +5544,9 @@ TEST_F(MasterServiceTest, MnnvlDrainSelectsOnlySameFabricAndConverges) {
         auto job_id = service.CreateDrainJob(request);
         ASSERT_TRUE(job_id);
         {
-            auto access = MasterServiceTestPeer::SegmentManager(service)
-                              .getSegmentAccess();
-            EXPECT_FALSE(access.IsSegmentAllocatable("source"));
+            auto access = MasterServiceTestPeer::GetSegmentPool(service)
+                              .AcquireReadAccess();
+            EXPECT_FALSE(access.IsMemorySegmentAllocatable("source"));
         }
 
         auto fetched = service.FetchTasks(client_id, 16);
@@ -5299,6 +5632,7 @@ TEST_F(MasterServiceTest, DrainJobTimeoutWaitsForMoveAndCanResume) {
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(*service_);
     const auto source = PrepareSimpleSegment(*service_, "segment_0",
                                              0x300000000, kDefaultSegmentSize);
     [[maybe_unused]] const auto target = PrepareSimpleSegment(
@@ -5312,13 +5646,13 @@ TEST_F(MasterServiceTest, DrainJobTimeoutWaitsForMoveAndCanResume) {
     request.segments = {"segment_0"};
     request.target_segments = {"segment_1"};
     request.max_concurrency = 2;
-    auto first = service_->CreateTimedDrainJob(request, 3000);
+    auto first = service_->CreateTimedDrainJob(request, 60000);
     ASSERT_TRUE(first);
 
-    WaitUntil([&] {
-        auto job = service_->QueryDrainJob(*first);
-        return job && job->active_units == 2;
-    });
+    MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+    auto job = service_->QueryDrainJob(*first);
+    ASSERT_TRUE(job);
+    ASSERT_EQ(job->active_units, 2u);
     auto fetched = service_->FetchTasks(source.client_id, 1);
     ASSERT_TRUE(fetched);
     ASSERT_EQ(fetched->size(), 1u);
@@ -5329,14 +5663,10 @@ TEST_F(MasterServiceTest, DrainJobTimeoutWaitsForMoveAndCanResume) {
                                     TenantId(payload.tenant_id), payload.source,
                                     payload.target));
 
-    WaitUntil(
-        [&] {
-            auto job = service_->QueryDrainJob(*first);
-            return job && job->status == JobStatus::CANCELING;
-        },
-        std::chrono::seconds(8));
-    auto job = service_->QueryDrainJob(*first);
+    MasterServiceTestPeer::TriggerDrainJobTimeoutForTesting(*service_, *first);
+    job = service_->QueryDrainJob(*first);
     ASSERT_TRUE(job);
+    EXPECT_EQ(job->status, JobStatus::CANCELING);
     EXPECT_EQ(job->active_units, 1u);  // The other pending task was canceled.
     EXPECT_EQ(service_->QuerySegmentStatus("segment_0").value(),
               SegmentStatus::DRAINING);
@@ -5357,14 +5687,10 @@ TEST_F(MasterServiceTest, DrainJobTimeoutWaitsForMoveAndCanResume) {
     completion.id = assignment.id;
     completion.status = TaskStatus::SUCCESS;
     ASSERT_TRUE(service_->MarkTaskToComplete(source.client_id, completion));
-    WaitUntil(
-        [&] {
-            auto result = service_->QueryDrainJob(*first);
-            return result && result->status == JobStatus::TIMED_OUT;
-        },
-        std::chrono::seconds(8));
+    MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
     job = service_->QueryDrainJob(*first);
     ASSERT_TRUE(job);
+    EXPECT_EQ(job->status, JobStatus::TIMED_OUT);
     EXPECT_EQ(job->active_units, 0u);
     EXPECT_EQ(job->succeeded_units, 1u);
     EXPECT_EQ(service_->QuerySegmentStatus("segment_0").value(),
@@ -5379,13 +5705,15 @@ TEST_F(MasterServiceTest, DrainJobTimeoutWaitsForMoveAndCanResume) {
     auto retry = service_->CreateDrainJob(request);
     ASSERT_TRUE(retry);
     EXPECT_NE(*retry, *first);
-    WaitUntil(
-        [&] {
-            (void)ExecutePendingMoveTasks(*service_, source.client_id);
-            auto result = service_->QueryDrainJob(*retry);
-            return result && result->status == JobStatus::SUCCEEDED;
-        },
-        std::chrono::seconds(10));
+    for (int round = 0; round < 8; ++round) {
+        MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+        auto result = service_->QueryDrainJob(*retry);
+        if (result && result->status == JobStatus::SUCCEEDED) {
+            break;
+        }
+        (void)ExecutePendingMoveTasks(*service_, source.client_id);
+    }
+    EXPECT_EQ(service_->QueryDrainJob(*retry)->status, JobStatus::SUCCEEDED);
     EXPECT_EQ(service_->QueryDrainJob(*first)->status, JobStatus::TIMED_OUT);
     EXPECT_EQ(service_->QueryDrainJob(*retry)->succeeded_units, 2u);
     EXPECT_EQ(service_->QuerySegmentStatus("segment_0").value(),
@@ -5405,6 +5733,7 @@ TEST_F(MasterServiceTest, DrainJobTimeoutPreservesPartiallyDrainedSources) {
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(*service_);
     [[maybe_unused]] const auto source_a = PrepareSimpleSegment(
         *service_, "segment_0", 0x300000000, kDefaultSegmentSize);
     [[maybe_unused]] const auto source_b = PrepareSimpleSegment(
@@ -5416,14 +5745,11 @@ TEST_F(MasterServiceTest, DrainJobTimeoutPreservesPartiallyDrainedSources) {
     CreateDrainJobRequest request;
     request.segments = {"segment_0", "segment_1"};
     request.target_segments = {"segment_2"};
-    auto job_id = service_->CreateTimedDrainJob(request, 1500);
+    auto job_id = service_->CreateTimedDrainJob(request, 60000);
     ASSERT_TRUE(job_id);
-    WaitUntil(
-        [&] {
-            auto job = service_->QueryDrainJob(*job_id);
-            return job && job->status == JobStatus::TIMED_OUT;
-        },
-        std::chrono::seconds(6));
+    MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+    MasterServiceTestPeer::TriggerDrainJobTimeoutForTesting(*service_, *job_id);
+    EXPECT_EQ(service_->QueryDrainJob(*job_id)->status, JobStatus::TIMED_OUT);
     EXPECT_EQ(service_->QuerySegmentStatus("segment_0").value(),
               SegmentStatus::DRAINED);
     EXPECT_EQ(service_->QuerySegmentStatus("segment_1").value(),
@@ -5443,6 +5769,7 @@ TEST_F(MasterServiceTest, DrainJobUserCancelBeforeDeadlineRemainsCanceled) {
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(*service_);
     const auto source = PrepareSimpleSegment(*service_, "segment_0",
                                              0x300000000, kDefaultSegmentSize);
     [[maybe_unused]] const auto target = PrepareSimpleSegment(
@@ -5451,28 +5778,21 @@ TEST_F(MasterServiceTest, DrainJobUserCancelBeforeDeadlineRemainsCanceled) {
     CreateDrainJobRequest request;
     request.segments = {"segment_0"};
     request.target_segments = {"segment_1"};
-    auto job_id = service_->CreateTimedDrainJob(request, 2000);
+    auto job_id = service_->CreateTimedDrainJob(request, 60000);
     ASSERT_TRUE(job_id);
-    std::vector<TaskAssignment> assignments;
-    WaitUntil([&] {
-        auto tasks = service_->FetchTasks(source.client_id, 1);
-        if (!tasks || tasks->empty()) return false;
-        assignments = std::move(*tasks);
-        return true;
-    });
-    ASSERT_EQ(assignments.size(), 1u);
+    MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+    auto tasks = service_->FetchTasks(source.client_id, 1);
+    ASSERT_TRUE(tasks);
+    ASSERT_EQ(tasks->size(), 1u);
     ASSERT_TRUE(service_->CancelDrainJob(*job_id));
     EXPECT_EQ(service_->QueryDrainJob(*job_id)->status, JobStatus::CANCELING);
-    std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+    MasterServiceTestPeer::TriggerDrainJobTimeoutForTesting(*service_, *job_id);
     EXPECT_EQ(service_->QueryDrainJob(*job_id)->status, JobStatus::CANCELING);
     TaskCompleteRequest completion;
-    completion.id = assignments.front().id;
+    completion.id = tasks->front().id;
     completion.status = TaskStatus::CANCELED;
     ASSERT_TRUE(service_->MarkTaskToComplete(source.client_id, completion));
-    WaitUntil([&] {
-        auto job = service_->QueryDrainJob(*job_id);
-        return job && job->status == JobStatus::CANCELED;
-    });
+    MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
     EXPECT_EQ(service_->QueryDrainJob(*job_id)->status, JobStatus::CANCELED);
     EXPECT_EQ(service_->QuerySegmentStatus("segment_0").value(),
               SegmentStatus::OK);
@@ -5502,13 +5822,18 @@ TEST_F(MasterServiceTest, DrainJobDeadlineDoesNotWaitForAnotherJobLock) {
     CreateDrainJobRequest second_request;
     second_request.segments = {"segment_1"};
     second_request.target_segments = {"segment_2"};
-    auto first = service_->CreateTimedDrainJob(first_request, 300);
-    auto second = service_->CreateTimedDrainJob(second_request, 500);
+    auto first = service_->CreateTimedDrainJob(first_request, 60000);
+    auto second = service_->CreateTimedDrainJob(second_request, 60000);
     ASSERT_TRUE(first);
     ASSERT_TRUE(second);
     auto held =
         MasterServiceTestPeer::LockDrainJobForTesting(*service_, *first);
     ASSERT_TRUE(held.owns_lock());
+    const auto now = std::chrono::steady_clock::now();
+    MasterServiceTestPeer::RescheduleDrainJobDeadlineForTesting(*service_,
+                                                                *first, now);
+    MasterServiceTestPeer::RescheduleDrainJobDeadlineForTesting(
+        *service_, *second, now + std::chrono::milliseconds(10));
     WaitUntil(
         [&] {
             auto job = service_->QueryDrainJob(*second);
@@ -5526,6 +5851,7 @@ TEST_F(MasterServiceTest, DrainJobDeadlineDoesNotWaitForAnotherJobLock) {
 
 TEST_F(MasterServiceTest, DrainJobDeadlineDoesNotOverwriteSuccess) {
     auto service_ = std::make_unique<MasterService>();
+    MasterServiceTestPeer::StopDrainDispatchForTesting(*service_);
     [[maybe_unused]] const auto source = PrepareSimpleSegment(
         *service_, "segment_0", 0x300000000, kDefaultSegmentSize);
     [[maybe_unused]] const auto target = PrepareSimpleSegment(
@@ -5533,13 +5859,11 @@ TEST_F(MasterServiceTest, DrainJobDeadlineDoesNotOverwriteSuccess) {
     CreateDrainJobRequest request;
     request.segments = {"segment_0"};
     request.target_segments = {"segment_1"};
-    auto job_id = service_->CreateTimedDrainJob(request, 1500);
+    auto job_id = service_->CreateTimedDrainJob(request, 60000);
     ASSERT_TRUE(job_id);
-    WaitUntil([&] {
-        auto job = service_->QueryDrainJob(*job_id);
-        return job && job->status == JobStatus::SUCCEEDED;
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(1700));
+    MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+    ASSERT_EQ(service_->QueryDrainJob(*job_id)->status, JobStatus::SUCCEEDED);
+    MasterServiceTestPeer::TriggerDrainJobTimeoutForTesting(*service_, *job_id);
     EXPECT_EQ(service_->QueryDrainJob(*job_id)->status, JobStatus::SUCCEEDED);
     EXPECT_EQ(service_->QuerySegmentStatus("segment_0").value(),
               SegmentStatus::DRAINED);
@@ -5657,6 +5981,7 @@ TEST_F(MasterServiceTest, CancelDrainJobWaitsForProcessingTaskAndCleanup) {
     auto service_config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
     auto service_ = std::make_unique<MasterService>(service_config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(*service_);
 
     const auto ctx0 = PrepareSimpleSegment(*service_, "segment_0", 0x300000000,
                                            kDefaultSegmentSize);
@@ -5676,10 +6001,10 @@ TEST_F(MasterServiceTest, CancelDrainJobWaitsForProcessingTaskAndCleanup) {
     auto job_id = service_->CreateDrainJob(request);
     ASSERT_TRUE(job_id.has_value());
 
-    WaitUntil([&] {
-        auto job = service_->QueryDrainJob(*job_id);
-        return job && job->active_units == 2;
-    });
+    MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+    auto job = service_->QueryDrainJob(*job_id);
+    ASSERT_TRUE(job);
+    ASSERT_EQ(job->active_units, 2u);
     auto fetched = service_->FetchTasks(ctx0.client_id, 1);
     ASSERT_TRUE(fetched);
     ASSERT_EQ(fetched->size(), 1u);
@@ -5692,7 +6017,7 @@ TEST_F(MasterServiceTest, CancelDrainJobWaitsForProcessingTaskAndCleanup) {
 
     ASSERT_TRUE(service_->CancelDrainJob(*job_id));
     ASSERT_TRUE(service_->CancelDrainJob(*job_id));
-    auto job = service_->QueryDrainJob(*job_id);
+    job = service_->QueryDrainJob(*job_id);
     ASSERT_TRUE(job);
     EXPECT_EQ(job->status, JobStatus::CANCELING);
     EXPECT_EQ(job->active_units, 1u);
@@ -5717,7 +6042,8 @@ TEST_F(MasterServiceTest, CancelDrainJobWaitsForProcessingTaskAndCleanup) {
     completion.status = TaskStatus::FAILED;
     completion.message = "revoke failed";
     ASSERT_TRUE(service_->MarkTaskToComplete(ctx0.client_id, completion));
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+    MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
     EXPECT_EQ(service_->QueryDrainJob(*job_id)->status, JobStatus::CANCELING);
     EXPECT_EQ(service_->QuerySegmentStatus("segment_0").value(),
               SegmentStatus::DRAINING);
@@ -5725,10 +6051,8 @@ TEST_F(MasterServiceTest, CancelDrainJobWaitsForProcessingTaskAndCleanup) {
 
     ASSERT_TRUE(service_->MoveRevoke(ctx0.client_id, payload.key,
                                      TenantId(payload.tenant_id)));
-    WaitUntil([&] {
-        auto result = service_->QueryDrainJob(*job_id);
-        return result && result->status == JobStatus::CANCELED;
-    });
+    MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+    EXPECT_EQ(service_->QueryDrainJob(*job_id)->status, JobStatus::CANCELED);
     EXPECT_EQ(service_->QuerySegmentStatus("segment_0").value(),
               SegmentStatus::OK);
     auto replicas = service_->GetReplicaList(payload.key, TenantId::Default());
@@ -5798,6 +6122,7 @@ TEST_F(MasterServiceTest, DrainJobRetriesTimedOutMovesAfterAcknowledgment) {
                       .set_processing_task_timeout_sec(1)
                       .build();
     auto service_ = std::make_unique<MasterService>(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(*service_);
     const auto source = PrepareSimpleSegment(*service_, "segment_0",
                                              0x300000000, kDefaultSegmentSize);
     [[maybe_unused]] const auto target = PrepareSimpleSegment(
@@ -5811,33 +6136,27 @@ TEST_F(MasterServiceTest, DrainJobRetriesTimedOutMovesAfterAcknowledgment) {
     ASSERT_TRUE(job_id);
 
     for (int attempt = 0; attempt < 3; ++attempt) {
-        std::vector<TaskAssignment> assignments;
-        WaitUntil([&] {
-            auto tasks = service_->FetchTasks(source.client_id, 1);
-            if (!tasks || tasks->empty()) return false;
-            assignments = std::move(*tasks);
-            return true;
-        });
-        ASSERT_EQ(assignments.size(), 1u);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+        auto tasks = service_->FetchTasks(source.client_id, 1);
+        ASSERT_TRUE(tasks);
+        ASSERT_EQ(tasks->size(), 1u);
         MasterServiceTestPeer::TaskManager(*service_)
             .get_write_access()
-            .prune_expired_tasks();
+            .prune_expired_tasks(std::chrono::system_clock::now() +
+                                 std::chrono::seconds(2));
         auto cancellation = service_->IsTaskCancellationRequested(
-            source.client_id, assignments.front().id);
+            source.client_id, tasks->front().id);
         ASSERT_TRUE(cancellation);
         EXPECT_TRUE(*cancellation);
-        EXPECT_EQ(service_->QueryTask(assignments.front().id)->status,
+        EXPECT_EQ(service_->QueryTask(tasks->front().id)->status,
                   TaskStatus::PROCESSING);
         TaskCompleteRequest completion;
-        completion.id = assignments.front().id;
+        completion.id = tasks->front().id;
         completion.status = TaskStatus::CANCELED;
         ASSERT_TRUE(service_->MarkTaskToComplete(source.client_id, completion));
     }
-    WaitUntil([&] {
-        auto job = service_->QueryDrainJob(*job_id);
-        return job && job->status == JobStatus::FAILED;
-    });
+    MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+    EXPECT_EQ(service_->QueryDrainJob(*job_id)->status, JobStatus::FAILED);
     EXPECT_EQ(service_->QueryDrainJob(*job_id)->failed_units, 3u);
     EXPECT_EQ(service_->QuerySegmentStatus("segment_0").value(),
               SegmentStatus::OK);
@@ -6159,51 +6478,57 @@ TEST_F(MasterServiceTest,
     ASSERT_TRUE(service.MountSegment(survivor, owner));
     PauseReplicaCleanup(service);
 
-    std::shared_ptr<BufferAllocatorBase> retired_allocator;
+    std::unique_ptr<AllocatedBuffer> old_buffer;
     {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-        retired_allocator = access.GetAllocator(retired.id);
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
+        auto retired_allocator = access.GetAllocator(retired.id);
+        ASSERT_NE(retired_allocator, nullptr);
+        const auto* entry = access.Placement().Find(
+            retired.name, AllocationCandidateKind::NATIVE);
+        ASSERT_NE(entry, nullptr);
+        EXPECT_EQ(entry->candidates.size(), 2u);
+        const auto found = std::find_if(
+            entry->candidates.begin(), entry->candidates.end(),
+            [&](const AllocationCandidate* candidate) {
+                return candidate->allocator_handle() == retired_allocator;
+            });
+        ASSERT_NE(found, entry->candidates.end());
+        old_buffer = (*found)->Allocate(1024);
     }
-    AllocatorManager retained;
-    {
-        auto access =
-            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
-        retained = access.SnapshotAllocatorManager();
-    }
-    const auto* registrations = retained.getAllocators(retired.name);
-    ASSERT_NE(registrations, nullptr);
-    ASSERT_EQ(registrations->size(), 2u);
-    const auto found = std::find_if(
-        registrations->begin(), registrations->end(),
-        [&](const auto& registration) {
-            return registration->GetAllocator() == retired_allocator;
-        });
-    ASSERT_NE(found, registrations->end());
-    const auto retired_registration = *found;
-    auto old_buffer = retired_registration->Allocate(1024);
     ASSERT_NE(old_buffer, nullptr);
     ASSERT_TRUE(old_buffer->isAvailable());
     ASSERT_TRUE(service.UnmountSegment(retired.id, owner));
-    // Retirement invalidates old snapshots before metadata cleanup.
+    // Retirement invalidates allocated buffers immediately before metadata
+    // cleanup.
     EXPECT_EQ(service.GetKeyCount(), keys.size());
-    EXPECT_FALSE(retired_registration->IsAllocatable());
-    EXPECT_EQ(retired_registration->Allocate(1024), nullptr);
     EXPECT_FALSE(old_buffer->isAvailable());
+    EXPECT_FALSE(old_buffer->isAllocatorValid());
     for (const auto& key : keys) {
         const auto read = service.GetReplicaList(key, TenantId::Default());
         ASSERT_FALSE(read);
         EXPECT_EQ(read.error(), ErrorCode::OBJECT_NOT_FOUND);
     }
-    RandomAllocationStrategy strategy;
-    const auto allocated = strategy.AllocateFrom(retained, 1024, retired.name);
+    auto& pool = MasterServiceTestPeer::GetSegmentPool(service);
+    const auto allocated = pool.AllocateInSegment(
+        retired.name, AllocationCandidateKind::NATIVE, 1024);
     ASSERT_TRUE(allocated);
     const auto descriptor = allocated->get_descriptor();
     const auto& buffer = descriptor.get_memory_descriptor().buffer_descriptor;
     EXPECT_GE(buffer.buffer_address_, survivor.base);
     EXPECT_LE(buffer.buffer_address_ + buffer.size_,
               survivor.base + survivor.size);
-    EXPECT_EQ(retained.getServingNames().size(), 1u);
+    {
+        auto access = pool.AcquireReadAccess();
+        const auto* entry = access.Placement().Find(
+            retired.name, AllocationCandidateKind::NATIVE);
+        ASSERT_NE(entry, nullptr);
+        EXPECT_EQ(entry->candidates.size(), 1u);
+        EXPECT_EQ(access.Placement()
+                      .active_entries(AllocationCandidateKind::NATIVE)
+                      .size(),
+                  1u);
+    }
     const auto new_key = PutObjectOnSegment(service, owner, survivor.name);
     const auto read = service.GetReplicaList(new_key, TenantId::Default());
     ASSERT_TRUE(read);
@@ -6215,7 +6540,15 @@ TEST_F(MasterServiceTest,
               survivor.base + survivor.size);
 
     ASSERT_TRUE(service.UnmountSegment(survivor.id, owner));
-    EXPECT_TRUE(retained.getServingNames().empty());
+    {
+        auto access = pool.AcquireReadAccess();
+        EXPECT_EQ(access.Placement().Find(retired.name,
+                                          AllocationCandidateKind::NATIVE),
+                  nullptr);
+        EXPECT_TRUE(access.Placement()
+                        .active_entries(AllocationCandidateKind::NATIVE)
+                        .empty());
+    }
 }
 
 TEST_F(MasterServiceTest, ReMountDoesNotRecoverSuspectedClient) {
@@ -6357,16 +6690,13 @@ TEST_F(MasterServiceTest,
     ASSERT_EQ(job.prepared_segments.size(), 1u);
     EXPECT_EQ(job.prepared_segments.front().segment_id, prepared_segment.id);
     EXPECT_FALSE(job.metadata_cleanup_accepted);
-    const auto retained_capacity =
-        job.prepared_segments.front().metrics_dec_capacity;
+    const auto retained_segment_id = job.prepared_segments.front().segment_id;
 
     // Its own prepared segment is still mounted, but must not be prepared, or
     // mistaken for another unmount's, a second time.
     ASSERT_FALSE(ProcessClientOffboardingForTest(service, job));
     ASSERT_EQ(job.prepared_segments.size(), 1u);
-    EXPECT_EQ(job.prepared_segments.front().segment_id, prepared_segment.id);
-    EXPECT_EQ(job.prepared_segments.front().metrics_dec_capacity,
-              retained_capacity);
+    EXPECT_EQ(job.prepared_segments.front().segment_id, retained_segment_id);
 
     ASSERT_EQ(ErrorCode::OK, CommitUnmountSegmentForTest(
                                  service, blocked_segment.id, client_id,
@@ -6765,6 +7095,223 @@ TEST_F(MasterServiceTest,
     std::set<UUID> unique_popped(all_popped.begin(), all_popped.end());
     EXPECT_EQ(unique_popped, expected_ids);
 }
+
+TEST_F(MasterServiceTest,
+       GracefulUnmountStaleTimerDoesNotUnmountRemountedSegment) {
+    auto service_config =
+        MasterServiceConfig::builder().set_client_live_ttl_sec(600).build();
+    auto service = std::make_unique<MasterService>(service_config);
+    const UUID client_id = generate_uuid();
+
+    const Segment seg_a =
+        MakeSegment("graceful_remount_a", kDefaultSegmentBase);
+    const Segment seg_sentinel1 = MakeSegment(
+        "graceful_sentinel_1", kDefaultSegmentBase + kDefaultSegmentSize);
+    const Segment seg_sentinel2 = MakeSegment(
+        "graceful_sentinel_2", kDefaultSegmentBase + 2 * kDefaultSegmentSize);
+
+    ASSERT_TRUE(service->MountSegment(seg_a, client_id).has_value());
+    ASSERT_TRUE(service->MountSegment(seg_sentinel1, client_id).has_value());
+    ASSERT_TRUE(service->MountSegment(seg_sentinel2, client_id).has_value());
+
+    auto wait_until_unmounted = [&](const UUID& target_id) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                auto read = MasterServiceTestPeer::GetSegmentPool(*service)
+                                .AcquireReadAccess();
+                if (read.Catalog().Find(target_id) == nullptr) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    };
+
+    // Case 1: Graceful unmount scheduled -> explicitly unmounted -> remounted
+    // with the same segment ID. The stale deadline must not unmount the new
+    // mount.
+    ASSERT_TRUE(
+        service->GracefulUnmountSegment(seg_a.id, client_id, 150).has_value());
+    ASSERT_TRUE(service->UnmountSegment(seg_a.id, client_id).has_value());
+    ASSERT_TRUE(service->MountSegment(seg_a, client_id).has_value());
+
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.preferred_segment = seg_a.name;
+    PutCompletedObject(*service, client_id, "key_after_remount_1", config);
+
+    ASSERT_TRUE(
+        service->GracefulUnmountSegment(seg_sentinel1.id, client_id, 250)
+            .has_value());
+    ASSERT_TRUE(wait_until_unmounted(seg_sentinel1.id));
+
+    {
+        auto read =
+            MasterServiceTestPeer::GetSegmentPool(*service).AcquireReadAccess();
+        const auto* mounted = read.Catalog().Find(seg_a.id);
+        ASSERT_NE(mounted, nullptr);
+        EXPECT_EQ(mounted->status, SegmentStatus::OK);
+    }
+    EXPECT_TRUE(
+        service->GetReplicaList("key_after_remount_1", TenantId::Default())
+            .has_value());
+    PutCompletedObject(*service, client_id, "key_after_stale_timer", config);
+
+    // Case 2: Graceful unmount scheduled -> explicitly unmounted -> remounted
+    // with the same segment ID -> new graceful unmount scheduled with a long
+    // deadline. The stale timer must not unmount the new graceful generation.
+    ASSERT_TRUE(
+        service->GracefulUnmountSegment(seg_a.id, client_id, 150).has_value());
+    ASSERT_TRUE(service->UnmountSegment(seg_a.id, client_id).has_value());
+    ASSERT_TRUE(service->MountSegment(seg_a, client_id).has_value());
+    PutCompletedObject(*service, client_id, "key_before_second_graceful",
+                       config);
+
+    ASSERT_TRUE(service->GracefulUnmountSegment(seg_a.id, client_id, 30000)
+                    .has_value());
+    ASSERT_TRUE(
+        service->GracefulUnmountSegment(seg_sentinel2.id, client_id, 250)
+            .has_value());
+    ASSERT_TRUE(wait_until_unmounted(seg_sentinel2.id));
+
+    {
+        auto read =
+            MasterServiceTestPeer::GetSegmentPool(*service).AcquireReadAccess();
+        const auto* mounted = read.Catalog().Find(seg_a.id);
+        ASSERT_NE(mounted, nullptr);
+        EXPECT_EQ(mounted->status, SegmentStatus::GRACEFULLY_UNMOUNTING);
+    }
+    EXPECT_TRUE(
+        service
+            ->GetReplicaList("key_before_second_graceful", TenantId::Default())
+            .has_value());
+
+    ASSERT_TRUE(service->UnmountSegment(seg_a.id, client_id).has_value());
+}
+
+TEST_F(MasterServiceTest, SameSizeInPlaceUpsertSucceedsOnCxlReplica) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_cxl(true)
+                              .set_cxl_path("cxl-upsert-test")
+                              .set_cxl_size(16 * 1024 * 1024)
+                              .build());
+    const UUID client_id = generate_uuid();
+    Segment cxl_seg;
+    cxl_seg.id = generate_uuid();
+    cxl_seg.name = "cxl-client-node";
+    cxl_seg.base = DEFAULT_CXL_BASE;
+    cxl_seg.size = 16 * 1024 * 1024;
+    cxl_seg.te_endpoint = cxl_seg.name;
+    cxl_seg.protocol = "cxl";
+    ASSERT_TRUE(service.MountSegment(cxl_seg, client_id));
+
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.preferred_segment = cxl_seg.name;
+    auto put_start = service.PutStart(client_id, "cxl-upsert-key",
+                                      TenantId::Default(), 4096, config);
+    ASSERT_TRUE(put_start.has_value());
+    ASSERT_EQ(put_start->size(), 1U);
+    const auto& put_desc = (*put_start)[0].get_memory_descriptor();
+    EXPECT_EQ(put_desc.buffer_descriptor.protocol_, "cxl");
+    EXPECT_EQ(put_desc.buffer_descriptor.transport_endpoint_, cxl_seg.name);
+    const auto original_address = put_desc.buffer_descriptor.buffer_address_;
+    ASSERT_TRUE(service.PutEnd(client_id, "cxl-upsert-key", TenantId::Default(),
+                               ReplicaType::MEMORY));
+
+    ReplicateConfig foreign;
+    foreign.replica_num = 1;
+    foreign.preferred_segment = cxl_seg.name;
+    foreign.fabric_domain = "fabric-a";
+    auto rejected = service.UpsertStart(client_id, "cxl-upsert-key",
+                                        TenantId::Default(), 4096, foreign);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
+
+    // Same-size in-place upsert must accept the CXL replica whose
+    // getSegmentName() resolves to config.cxl_path rather than cxl_seg.name.
+    auto reused = service.UpsertStart(client_id, "cxl-upsert-key",
+                                      TenantId::Default(), 4096, config);
+    ASSERT_TRUE(reused.has_value());
+    ASSERT_EQ(reused->size(), 1U);
+    EXPECT_EQ(
+        (*reused)[0].get_memory_descriptor().buffer_descriptor.buffer_address_,
+        original_address);
+    ASSERT_TRUE(service.UpsertEnd(client_id, "cxl-upsert-key",
+                                  TenantId::Default(), ReplicaType::MEMORY));
+
+    ASSERT_TRUE(service.UnmountSegment(cxl_seg.id, client_id));
+    auto after_unmount_get =
+        service.GetReplicaList("cxl-upsert-key", TenantId::Default());
+    ASSERT_FALSE(after_unmount_get.has_value());
+    EXPECT_EQ(after_unmount_get.error(), ErrorCode::OBJECT_NOT_FOUND);
+    auto after_unmount = service.UpsertStart(client_id, "cxl-upsert-key",
+                                             TenantId::Default(), 4096, config);
+    ASSERT_FALSE(after_unmount.has_value());
+    EXPECT_EQ(after_unmount.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+}
+
+#ifdef USE_NOF
+TEST_F(MasterServiceTest, CrossMediaUnmountLeavesOtherTierIntact) {
+    auto service_config =
+        MasterServiceConfig::builder().set_client_live_ttl_sec(600).build();
+    auto service = std::make_unique<MasterService>(service_config);
+    const UUID client_id = generate_uuid();
+
+    const Segment mem_seg = MakeSegment("cross_media_mem", kDefaultSegmentBase);
+    const NoFSegment nof_seg =
+        MakeNoFSegment("cross_media_nof", "cross_media_nof_endpoint");
+    ASSERT_TRUE(service->MountSegment(mem_seg, client_id).has_value());
+    ASSERT_TRUE(service->MountNoFSegment(nof_seg, client_id).has_value());
+
+    ReplicateConfig mem_cfg;
+    mem_cfg.replica_num = 1;
+    mem_cfg.preferred_segment = mem_seg.name;
+    PutCompletedObject(*service, client_id, "cross_media_mem_key", mem_cfg);
+
+    // Passing a memory segment ID to UnmountNoFSegment must be a no-op.
+    ASSERT_TRUE(service->UnmountNoFSegment(mem_seg.id, client_id).has_value());
+    {
+        auto read =
+            MasterServiceTestPeer::GetSegmentPool(*service).AcquireReadAccess();
+        const auto* mounted_mem = read.Catalog().Find(mem_seg.id);
+        ASSERT_NE(mounted_mem, nullptr);
+        EXPECT_EQ(mounted_mem->status, SegmentStatus::OK);
+    }
+    EXPECT_TRUE(
+        service->GetReplicaList("cross_media_mem_key", TenantId::Default())
+            .has_value());
+
+    // Passing an NoF segment ID to memory unmount RPCs must be a no-op.
+    ASSERT_TRUE(service->UnmountSegment(nof_seg.id, client_id).has_value());
+    ASSERT_TRUE(
+        service->GracefulUnmountSegment(nof_seg.id, client_id, 50).has_value());
+    {
+        auto read =
+            MasterServiceTestPeer::GetSegmentPool(*service).AcquireReadAccess();
+        const auto* mounted_nof = read.Catalog().Find(nof_seg.id);
+        ASSERT_NE(mounted_nof, nullptr);
+        EXPECT_EQ(mounted_nof->status, SegmentStatus::OK);
+    }
+
+    ReplicateConfig nof_cfg;
+    nof_cfg.replica_num = 0;
+    nof_cfg.nof_replica_num = 1;
+    auto put_start = service->PutStart(client_id, "cross_media_nof_key",
+                                       TenantId::Default(), 1024, nof_cfg);
+    ASSERT_TRUE(put_start.has_value());
+    ASSERT_TRUE(service
+                    ->PutEnd(client_id, "cross_media_nof_key",
+                             TenantId::Default(), ReplicaType::NOF_SSD)
+                    .has_value());
+
+    ASSERT_TRUE(service->UnmountSegment(mem_seg.id, client_id).has_value());
+    ASSERT_TRUE(service->UnmountNoFSegment(nof_seg.id, client_id).has_value());
+}
+#endif
 
 }  // namespace mooncake::test
 

@@ -23,6 +23,9 @@ std::unique_ptr<RegionDriver> CreateTestDriver(RegionKind kind) {
     if (kind == RegionKind::CXL) {
         config.cxl = CxlRegionDriverConfig{"cxl-test", kRegionSize};
     }
+    if (kind == RegionKind::NOF) {
+        config.enable_nof = true;
+    }
     auto drivers = CreateRegionDrivers(config);
     if (!drivers) {
         return nullptr;
@@ -31,69 +34,21 @@ std::unique_ptr<RegionDriver> CreateTestDriver(RegionKind kind) {
     return driver.empty() ? nullptr : std::move(driver.mapped());
 }
 
-TEST(RegionDriverTest, PreparedResourceRollsBackUntilCommitted) {
+TEST(RegionDriverTest, OpenInsertsResourceAndRejectsDuplicateId) {
     auto driver = CreateTestDriver(RegionKind::HOST_MEMORY);
     ASSERT_NE(driver, nullptr);
     const auto spec = MakeSpec();
 
-    {
-        auto prepared = driver->PrepareOpen(spec, {});
-        ASSERT_TRUE(prepared.has_value());
-        EXPECT_EQ(driver->GetResource(spec.id), nullptr);
-    }
-    EXPECT_EQ(driver->GetResource(spec.id), nullptr);
-
-    auto prepared = driver->PrepareOpen(spec, {});
-    ASSERT_TRUE(prepared.has_value());
-    prepared->Commit();
+    auto opened = driver->Open(spec);
+    ASSERT_TRUE(opened.has_value());
     auto* resource = driver->GetResource(spec.id);
     ASSERT_NE(resource, nullptr);
-    EXPECT_TRUE(resource->active);
-}
+    EXPECT_EQ(*opened, resource);
 
-TEST(RegionDriverTest, ReplacementRollbackKeepsCommittedResource) {
-    auto driver = CreateTestDriver(RegionKind::HOST_MEMORY);
-    ASSERT_NE(driver, nullptr);
-    const auto spec = MakeSpec();
-    auto first = driver->PrepareOpen(spec, {});
-    ASSERT_TRUE(first.has_value());
-    first->Commit();
-    auto* committed = driver->GetResource(spec.id);
-    ASSERT_NE(committed, nullptr);
-
-    {
-        auto replacement = driver->PrepareOpen(spec, {});
-        ASSERT_TRUE(replacement.has_value());
-        EXPECT_NE(&replacement->resource(), committed);
-    }
-    EXPECT_EQ(driver->GetResource(spec.id), committed);
-}
-
-TEST(RegionDriverTest,
-     CommitRetainsReplacedResourceUntilPreparationIsReleased) {
-    auto driver = CreateTestDriver(RegionKind::HOST_MEMORY);
-    ASSERT_NE(driver, nullptr);
-    const auto spec = MakeSpec();
-    auto first = driver->PrepareOpen(spec, {});
-    ASSERT_TRUE(first.has_value());
-    std::weak_ptr<BufferAllocatorBase> old_allocator =
-        first->resource().allocator();
-    first->Commit();
-
-    {
-        auto replacement = driver->PrepareOpen(spec, {});
-        ASSERT_TRUE(replacement.has_value());
-        auto& resource = replacement->resource();
-        replacement->Commit();
-        EXPECT_EQ(driver->GetResource(spec.id), &resource);
-        EXPECT_TRUE(resource.active);
-        EXPECT_FALSE(old_allocator.expired());
-        replacement->Commit();
-        EXPECT_FALSE(old_allocator.expired());
-    }
-    EXPECT_TRUE(old_allocator.expired());
-    ASSERT_NE(driver->GetResource(spec.id), nullptr);
-    EXPECT_TRUE(driver->GetResource(spec.id)->active);
+    auto duplicate = driver->Open(spec);
+    ASSERT_FALSE(duplicate.has_value());
+    EXPECT_EQ(duplicate.error(), ErrorCode::SEGMENT_ALREADY_EXISTS);
+    EXPECT_EQ(driver->GetResource(spec.id), resource);
 }
 
 TEST(RegionDriverTest, RestoreInputValidatesEndpointBoundsAndPreservesOrder) {
@@ -121,54 +76,40 @@ TEST(RegionDriverTest, RestoreInputValidatesEndpointBoundsAndPreservesOrder) {
               ErrorCode::INVALID_PARAMS);
 }
 
-TEST(RegionDriverTest, OffsetImportPreservesInputOrder) {
-    auto driver = CreateTestDriver(RegionKind::HOST_MEMORY);
-    ASSERT_NE(driver, nullptr);
-    const auto spec = MakeSpec(0x300000000ULL);
-    std::vector<LiveAllocation> allocations{{8192, 4096}, {0, 4096}};
-    auto prepared = driver->PrepareOpen(spec, allocations);
-    ASSERT_TRUE(prepared.has_value());
-    ASSERT_EQ(prepared->imported_buffers().size(), 2U);
-    EXPECT_EQ(
-        reinterpret_cast<uintptr_t>(prepared->imported_buffers()[0]->data()),
-        spec.base + 8192);
-    EXPECT_EQ(
-        reinterpret_cast<uintptr_t>(prepared->imported_buffers()[1]->data()),
-        spec.base);
-}
-
-TEST(RegionDriverTest, FailedRestoreDoesNotPublishResource) {
-    auto driver = CreateTestDriver(RegionKind::HOST_MEMORY);
-    ASSERT_NE(driver, nullptr);
-    const auto spec = MakeSpec(0x400000000ULL);
-    auto prepared = driver->PrepareOpen(spec, {{{0, 4096}, {0, 4096}}});
-    EXPECT_FALSE(prepared.has_value());
-    EXPECT_EQ(prepared.error(), ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(driver->GetResource(spec.id), nullptr);
-}
-
 TEST(RegionDriverTest, OpenedRegionAllocatesBuffersWithItsProtocol) {
     auto driver = CreateTestDriver(RegionKind::HOST_MEMORY);
     ASSERT_NE(driver, nullptr);
     auto spec = MakeSpec();
     spec.transport_protocol = "nvlink";
-    auto prepared = driver->PrepareOpen(spec, {});
-    ASSERT_TRUE(prepared.has_value());
+    auto opened = driver->Open(spec);
+    ASSERT_TRUE(opened.has_value());
 
-    auto buffer = prepared->resource().candidate->Allocate(4096);
+    auto buffer = (*opened)->candidate->Allocate(4096);
     ASSERT_NE(buffer, nullptr);
     EXPECT_EQ(buffer->get_descriptor().protocol_, "nvlink");
 }
 
-TEST(RegionDriverTest, CxlRejectsLiveRestoreInput) {
-    auto driver = CreateTestDriver(RegionKind::CXL);
-    ASSERT_NE(driver, nullptr);
-    RegionResourceSpec spec{generate_uuid(), "binding",   0,
-                            kRegionSize,     "transport", "cxl"};
-    auto prepared = driver->PrepareOpen(spec, {{{0, 4096}}});
-    EXPECT_FALSE(prepared.has_value());
-    EXPECT_EQ(prepared.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    EXPECT_EQ(driver->GetResource(spec.id), nullptr);
+TEST(RegionDriverTest, MemoryOpenSetsLocalityWhileCxlLeavesSharedUntouched) {
+    SegmentLocality locality{3, {"mlx5_0"}};
+    {
+        auto driver = CreateTestDriver(RegionKind::HOST_MEMORY);
+        ASSERT_NE(driver, nullptr);
+        auto spec = MakeSpec();
+        spec.locality = locality;
+        auto opened = driver->Open(spec);
+        ASSERT_TRUE(opened.has_value());
+        EXPECT_EQ((*opened)->allocator()->GetLocality(), locality);
+    }
+    {
+        auto driver = CreateTestDriver(RegionKind::CXL);
+        ASSERT_NE(driver, nullptr);
+        RegionResourceSpec spec{generate_uuid(), "binding",   0,
+                                kRegionSize,     "transport", "cxl",
+                                nullptr,         locality};
+        auto opened = driver->Open(spec);
+        ASSERT_TRUE(opened.has_value());
+        EXPECT_EQ(driver->GetSharedAllocator()->GetLocality(), std::nullopt);
+    }
 }
 
 TEST(RegionDriverTest, CxlCandidateProducesCxlDescriptors) {
@@ -176,10 +117,10 @@ TEST(RegionDriverTest, CxlCandidateProducesCxlDescriptors) {
     ASSERT_NE(driver, nullptr);
     RegionResourceSpec spec{generate_uuid(), "binding",   0,
                             kRegionSize,     "transport", "cxl"};
-    auto prepared = driver->PrepareOpen(spec, {});
-    ASSERT_TRUE(prepared.has_value());
+    auto opened = driver->Open(spec);
+    ASSERT_TRUE(opened.has_value());
 
-    auto buffer = prepared->resource().candidate->Allocate(4096);
+    auto buffer = (*opened)->candidate->Allocate(4096);
     ASSERT_NE(buffer, nullptr);
     const auto descriptor = buffer->get_descriptor();
     EXPECT_EQ(descriptor.protocol_, "cxl");
@@ -216,6 +157,48 @@ TEST(RegionDriverTest, InvalidCxlConfigIsReturnedExplicitly) {
     auto drivers = CreateRegionDrivers(config);
     ASSERT_FALSE(drivers.has_value());
     EXPECT_EQ(drivers.error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST(RegionDriverTest, NoFDriverSupportsZeroBaseAndProducesNoFDescriptors) {
+    auto driver = CreateTestDriver(RegionKind::NOF);
+    ASSERT_NE(driver, nullptr);
+    EXPECT_EQ(driver->GetSharedAllocator(), nullptr);
+
+    RegionResourceSpec spec{generate_uuid(), "nof-region",   0,
+                            kRegionSize,     "nvmeof://ns0", "nvmeof"};
+    auto opened = driver->Open(spec);
+    ASSERT_TRUE(opened.has_value());
+    EXPECT_EQ((*opened)->candidate->Kind(), AllocationCandidateKind::NOF);
+
+    auto* resource = driver->GetResource(spec.id);
+    ASSERT_NE(resource, nullptr);
+    EXPECT_EQ(*opened, resource);
+    auto buffer = resource->candidate->Allocate(4096);
+    ASSERT_NE(buffer, nullptr);
+    EXPECT_TRUE(buffer->isAllocatorValid());
+    EXPECT_TRUE(buffer->isAvailable());
+    const auto descriptor = buffer->get_descriptor();
+    EXPECT_EQ(descriptor.protocol_, "nvmeof");
+    EXPECT_EQ(descriptor.transport_endpoint_, spec.transport_endpoint);
+
+    RegionResourceSpec invalid_spec{generate_uuid(), "",      0, kRegionSize,
+                                    "nvmeof://ns1",  "nvmeof"};
+    auto invalid = driver->Open(invalid_spec);
+    EXPECT_FALSE(invalid.has_value());
+    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+
+    ASSERT_TRUE(driver->Erase(spec.id));
+    EXPECT_FALSE(buffer->isAllocatorValid());
+    EXPECT_FALSE(buffer->isAvailable());
+}
+
+TEST(RegionDriverTest, CxlDriverProvidesSharedAllocator) {
+    auto host_driver = CreateTestDriver(RegionKind::HOST_MEMORY);
+    auto cxl_driver = CreateTestDriver(RegionKind::CXL);
+    ASSERT_NE(host_driver, nullptr);
+    ASSERT_NE(cxl_driver, nullptr);
+    EXPECT_EQ(host_driver->GetSharedAllocator(), nullptr);
+    EXPECT_NE(cxl_driver->GetSharedAllocator(), nullptr);
 }
 
 }  // namespace

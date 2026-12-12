@@ -171,19 +171,6 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         desc.ip_or_host_name = host_name;
         desc.rpc_port = port;
         desc.sockfd = -1;
-#ifdef USE_BAREX
-        if (use_barex_) {
-            int tmp_fd = -1;
-            desc.barex_port = findAvailableTcpPort(tmp_fd, true);
-            if (desc.barex_port == 0) {
-                LOG(ERROR)
-                    << "Barex: No valid port found for local barex service.";
-                return -1;
-            }
-            close(tmp_fd);
-            tmp_fd = -1;
-        }
-#endif
         if (metadata_conn_string == P2PHANDSHAKE) {
             rpc_binding_method = "P2P handshake";
             desc.rpc_port = findAvailableTcpPort(desc.sockfd);
@@ -220,6 +207,23 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         }
     }
 
+#ifdef USE_BAREX
+    if (use_barex_) {
+        // Allocate Barex listener port across both legacy/P2P and default
+        // new RPC mapping paths. Running after desc.rpc_port reservation
+        // avoids colliding with desc.rpc_port whenever desc.sockfd is held.
+        int tmp_fd = -1;
+        desc.barex_port = findAvailableTcpPort(tmp_fd, true);
+        if (desc.barex_port == 0) {
+            if (tmp_fd >= 0) close(tmp_fd);
+            LOG(ERROR) << "Barex: No valid port found for local barex service.";
+            return -1;
+        }
+        if (tmp_fd >= 0) close(tmp_fd);
+        tmp_fd = -1;
+    }
+#endif
+
     LOG(INFO) << "Transfer Engine RPC using " << rpc_binding_method
               << ", listening on " << desc.ip_or_host_name << ":"
               << desc.rpc_port
@@ -233,6 +237,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
     multi_transports_ =
         std::make_unique<MultiTransport>(metadata_, local_server_name_);
+    multi_transports_->setRdmaNotifyEnabled(rdma_notify_enabled_);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) return ret;
 
@@ -382,7 +387,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         }
 #elif defined(USE_MACA)
 
-        if (getenv("MC_MACA_HOST_TRANSPORT")) {
+        if (globalConfig().maca_host_transport) {
             if ((local_topology_->getHcaList().size() > 0 &&
                  !getenv("MC_FORCE_TCP")) ||
                 getenv("MC_FORCE_HCA")) {
@@ -719,7 +724,7 @@ int TransferEngineImpl::sendNotifyByID(
 
 int TransferEngineImpl::sendNotifyByName(
     std::string remote_agent, TransferMetadata::NotifyDesc notify_msg) {
-    if (globalConfig().rdma_notify_enabled) {
+    if (rdmaNotifyEnabled()) {
         Transport* transport = getTransport("rdma_twosided");
         if (!transport) transport = getTransport("rdma");
         auto* rdma_twosided = dynamic_cast<RdmaTwoSidedTransport*>(transport);
@@ -944,10 +949,21 @@ int TransferEngineImpl::releaseReusableRegions(
     return 0;
 }
 
+void TransferEngineImpl::releaseFailedRegistrationBuffer(
+    TransferEngine::OwnedBuffer buffer) {
+    std::lock_guard<std::mutex> transaction(registration_reuse_mutex_);
+    if (std::find(failed_rollbacks_.begin(), failed_rollbacks_.end(),
+                  buffer.get()) != failed_rollbacks_.end()) {
+        failed_rollback_buffers_.push_back(std::move(buffer));
+    }
+}
+
 void TransferEngineImpl::retryFailedRollbacks() {
     if (failed_rollbacks_.empty()) return;
-    if (releaseReusableRegions(failed_rollbacks_) == 0)
+    if (releaseReusableRegions(failed_rollbacks_) == 0) {
         failed_rollbacks_.clear();
+        failed_rollback_buffers_.clear();
+    }
 }
 
 int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
