@@ -335,6 +335,10 @@ std::string RestObjectStorageAdapter::PhysicalPrefix() const {
     return key_prefix_.empty() ? std::string() : key_prefix_ + "/";
 }
 
+std::string RestObjectStorageAdapter::CuObjectProbePrefix() const {
+    return PhysicalPrefix() + ".mooncake-cuobject-probes/";
+}
+
 std::string RestObjectStorageAdapter::LogicalToPhysicalKey(
     const std::string& logical_key) const {
     return PhysicalPrefix() + UriEncode(logical_key);
@@ -919,6 +923,7 @@ tl::expected<size_t, ErrorCode> RestObjectStorageAdapter::GetSize(
 tl::expected<std::vector<KeyInfo>, ErrorCode>
 RestObjectStorageAdapter::ListKeys() {
     const std::string prefix = PhysicalPrefix();
+    const std::string probe_prefix = CuObjectProbePrefix();
     std::vector<KeyInfo> keys;
     std::string token;
     do {
@@ -943,7 +948,9 @@ RestObjectStorageAdapter::ListKeys() {
             return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
         }
         for (auto& object : page->objects) {
-            auto logical_key = PhysicalToLogicalKey(UriDecode(object.key));
+            auto physical_key = UriDecode(object.key);
+            if (physical_key.starts_with(probe_prefix)) continue;
+            auto logical_key = PhysicalToLogicalKey(physical_key);
             if (!logical_key) return tl::make_unexpected(logical_key.error());
             keys.push_back({std::move(*logical_key), object.size});
         }

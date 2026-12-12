@@ -306,6 +306,18 @@ else()
       CACHE INTERNAL "Whether the S3-compatible adapter is built")
 endif()
 
+option(STORE_USE_NIXL_OBJ "Build the NIXL cuObject S3 offload transport" OFF)
+if(STORE_USE_NIXL_OBJ)
+  if(NOT MOONCAKE_S3_ADAPTER_ENABLED)
+    message(FATAL_ERROR "NIXL object offload requires the S3 adapter")
+  endif()
+  find_path(NIXL_INCLUDE_DIR nixl.h PATH_SUFFIXES nixl REQUIRED)
+  find_library(NIXL_LIBRARY NAMES nixl REQUIRED)
+  find_library(NIXL_DESCRIPTORS_LIBRARY NAMES nixl_build REQUIRED)
+  list(APPEND MOONCAKE_STORE_CLIENT_SOURCES
+       storage/distributed/nixl_s3_adapter.cpp)
+endif()
+
 # Find AWS SDK
 find_package(AWSSDK QUIET COMPONENTS s3)
 if(AWSSDK_FOUND)
@@ -672,6 +684,12 @@ target_link_libraries(
           $<$<PLATFORM_ID:Linux>:numa>
           asio_shared
           yalantinglibs::yalantinglibs)
+if(STORE_USE_NIXL_OBJ)
+  target_compile_definitions(mooncake_store_client_objects
+                             PRIVATE MOONCAKE_USE_NIXL_OBJ)
+  target_include_directories(mooncake_store_client_objects SYSTEM
+                             PRIVATE ${NIXL_INCLUDE_DIR})
+endif()
 if(BUILD_UNIT_TESTS)
   target_compile_definitions(mooncake_store_client_objects
                              PRIVATE MOONCAKE_ENABLE_NVME_KV_TEST_STUB=1)
@@ -762,6 +780,10 @@ add_library(
   $<TARGET_OBJECTS:mooncake_store_shared_objects>
   $<TARGET_OBJECTS:mooncake_store_master_objects>
   $<TARGET_OBJECTS:mooncake_store_client_objects>)
+if(STORE_USE_NIXL_OBJ)
+  target_link_libraries(mooncake_store PUBLIC ${NIXL_LIBRARY}
+                                              ${NIXL_DESCRIPTORS_LIBRARY})
+endif()
 target_include_directories(mooncake_store PUBLIC ${MOONCAKE_STORE_INCLUDE_DIRS})
 target_link_libraries(
   mooncake_store

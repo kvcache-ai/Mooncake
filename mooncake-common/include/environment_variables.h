@@ -207,6 +207,7 @@ struct OssAdapterEnvironmentVariables {
 };
 
 struct S3AdapterEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_S3_TRANSPORT);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_S3_ENDPOINT);
     MC_DEFINE_ENV_VAR(std::string, AWS_ENDPOINT_URL);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_S3_BUCKET);
