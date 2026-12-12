@@ -118,6 +118,13 @@ class Transport {
             "getTransferStatus not implemented" LOC_MARK);
     }
 
+    virtual bool supportsStreamWait() const { return false; }
+
+    virtual Status waitSubBatchOnStream(SubBatchRef batch, void* stream) {
+        return Status::NotImplemented(
+            "waitSubBatchOnStream not implemented" LOC_MARK);
+    }
+
     virtual Status retryTransferTask(SubBatchRef batch, int task_id,
                                      const Request& request) {
         return Status::NotImplemented(
