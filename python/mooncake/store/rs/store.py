@@ -29,6 +29,7 @@ except ModuleNotFoundError as exc:
 _logger = logging.getLogger("mooncake.store.rs.store")
 BufferPool = _native.BufferPool
 RegisteredBufferPool = BufferPool
+NOF_ENABLED = getattr(_native, "NOF_ENABLED", False)
 
 _CONFIG_UNSET = object()
 _CACHE_STATUS = "status"
@@ -1651,6 +1652,7 @@ READ_MODE_SHARD = _native.READ_MODE_SHARD()
 READ_MODE_FULL = _native.READ_MODE_FULL()
 
 __all__ = [
+    "NOF_ENABLED",
     "MooncakeDistributedStore",
     "MooncakeHostMemAllocator",
     "BufferPool",

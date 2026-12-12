@@ -992,6 +992,33 @@ tl::expected<void, ErrorCode> WrappedMasterService::Remove(
         [] { MasterMetricManager::instance().inc_remove_failures(); });
 }
 
+tl::expected<long, ErrorCode> WrappedMasterService::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force,
+    const std::string& tenant_id) {
+    return execute_rpc(
+        "RemoveByPrefixes",
+        [&] {
+            return WithRequestTenant(
+                master_service_.IsTenantQuotaEnabled()
+                    ? std::string_view(tenant_id)
+                    : TenantId::kDefaultValue,
+                [&](const TenantId& resolved_tenant_id) {
+                    return master_service_.RemoveByPrefixes(
+                        prefixes, resolved_tenant_id, force);
+                });
+        },
+        [&](auto& timer) {
+            timer.LogRequest("prefix_count=", prefixes.size(),
+                             ", force=", force);
+        },
+        [] {
+            MasterMetricManager::instance().inc_remove_by_prefixes_requests();
+        },
+        [] {
+            MasterMetricManager::instance().inc_remove_by_prefixes_failures();
+        });
+}
+
 tl::expected<long, ErrorCode> WrappedMasterService::RemoveByRegex(
     const std::string& str, bool force, const std::string& tenant_id) {
     return execute_rpc(
@@ -2265,6 +2292,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(BatchUpsertEnd);
     MOONCAKE_REGISTER_POOLED_RPC(BatchUpsertRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(Remove);
+    MOONCAKE_REGISTER_POOLED_RPC(RemoveByPrefixes);
     MOONCAKE_REGISTER_POOLED_RPC(RemoveByRegex);
     MOONCAKE_REGISTER_POOLED_RPC(RemoveAll);
     MOONCAKE_REGISTER_POOLED_RPC(BatchUpdateSoftPin);

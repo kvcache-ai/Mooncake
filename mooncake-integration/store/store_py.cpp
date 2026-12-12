@@ -2529,6 +2529,12 @@ void BindEngramControl(py::module_ &module) {
 }  // namespace
 
 NB_MODULE(_store, m) {
+#ifdef USE_NOF
+    m.attr("NOF_ENABLED") = py::bool_(true);
+#else
+    m.attr("NOF_ENABLED") = py::bool_(false);
+#endif
+
     m.def("_serialize_tensor", &serialize_tensor_metadata,
           "Inspect a torch tensor as Mooncake tensor metadata, data pointer, "
           "size, and owner.");
@@ -2742,6 +2748,9 @@ NB_MODULE(_store, m) {
         .def("is_local_disk_replica",
              static_cast<bool (Replica::Descriptor::*)() const noexcept>(
                  &Replica::Descriptor::is_local_disk_replica))
+        .def("is_nof_replica",
+             static_cast<bool (Replica::Descriptor::*)() const noexcept>(
+                 &Replica::Descriptor::is_nof_replica))
         .def(
             "get_memory_descriptor",
             static_cast<const MemoryDescriptor &(Replica::Descriptor::*)()
@@ -3179,6 +3188,28 @@ NB_MODULE(_store, m) {
             "Removes objects from the store whose keys match the given "
             "regular expression. If force=True, skip lease and replication "
             "task checks.")
+        .def(
+            "remove_by_prefixes",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &prefixes, bool force) {
+                if (!self.is_client_initialized()) {
+                    return static_cast<long>(
+                        to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
+                auto client = self.real_client_;
+                if (!client) {
+                    return static_cast<long>(
+                        to_py_ret(ErrorCode::NOT_SUPPORTED));
+                }
+                py::gil_scoped_release release;
+                return client->removeByPrefixes(prefixes, force);
+            },
+            py::arg("prefixes"), py::arg("force") = false,
+            "Remove objects matching any literal prefix in one scan. Empty "
+            "lists remove nothing. Empty prefixes, more than 4096 prefixes, "
+            "or more than 1 MiB of prefix bytes are invalid. Returns the "
+            "removed object count or a negative error code. On failure some "
+            "matches may already have been removed. Direct clients only.")
         .def(
             "remove_all",
             [](MooncakeStorePyWrapper &self, bool force) {

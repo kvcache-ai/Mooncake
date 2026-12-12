@@ -199,6 +199,16 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                          std::shared_ptr<Client> client,
                          const std::string& local_rpc_addr,
                          SsdMetric* ssd_metric)
+#ifdef USE_URING
+    : FileStorage(config, std::move(client), local_rpc_addr, ssd_metric,
+                  UringFile::is_supported) {
+}
+
+FileStorage::FileStorage(const FileStorageConfig& config,
+                         std::shared_ptr<Client> client,
+                         const std::string& local_rpc_addr,
+                         SsdMetric* ssd_metric, bool (*uring_supported)())
+#endif
     : config_(config),
       client_(client),
       ssd_metric_(ssd_metric),
@@ -210,8 +220,16 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         throw std::invalid_argument("Invalid FileStorage configuration");
     }
 
+#ifdef USE_URING
+    if (config_.use_uring && !uring_supported()) {
+        LOG(ERROR) << "MOONCAKE_OFFLOAD_USE_URING is set but io_uring is "
+                      "unavailable; using POSIX file I/O";
+        config_.use_uring = false;
+    }
+#endif
+
     if (config.pinned_restore_arena_size > 0) {
-        if (config.use_uring) {
+        if (config_.use_uring) {
             LOG(WARNING) << "Pinned SSD restore is disabled with io_uring";
         } else if (!client ||
                    !client->CanUseLocalMemcpy(client->GetSegmentEndpoint())) {
@@ -265,7 +283,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     // mechanism. This must happen before any I/O threads start so that they
     // can lazily pick up the registration on their first I/O call.
 #ifdef USE_URING
-    if (config.use_uring) {
+    if (config_.use_uring) {
         auto aligned_allocator =
             std::static_pointer_cast<AlignedClientBufferAllocator>(
                 client_buffer_allocator_);
@@ -851,20 +869,31 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             auto ignored = client_->NotifyOffloadSuccess({task}, {metadata});
         }
     }
+    auto bucket_backend =
+        std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
     std::unordered_map<std::string, int64_t> storage_object_sizes;
     std::unordered_map<std::string, OffloadTaskItem> task_by_storage_key;
+    // Bucket backend: this call's storage keys in delivery order, which the
+    // buckets follow: enqueue order with the master's
+    // --offload_ordered_buckets, its queue's hash order otherwise. Keys
+    // carried from an earlier call are not listed; the backend's ungrouped
+    // pool opens the first bucket with them.
+    std::vector<std::string> storage_key_order;
     storage_object_sizes.reserve(offloading_objects.size());
     task_by_storage_key.reserve(offloading_objects.size());
+    if (bucket_backend) {
+        storage_key_order.reserve(offloading_objects.size());
+    }
     for (const auto& task : offloading_objects) {
         if (task.managed_weight) continue;
         const auto storage_key =
             TenantId(task.tenant_id).MakeScopedKey(task.key);
         storage_object_sizes.emplace(storage_key, task.size);
         task_by_storage_key.emplace(storage_key, task);
+        if (bucket_backend) {
+            storage_key_order.push_back(storage_key);
+        }
     }
-
-    auto bucket_backend =
-        std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
 
     // Merge in tasks carried across a bucket deferral (see
     // deferred_task_by_storage_key_): the backend's ungrouped pool will
@@ -899,7 +928,8 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     if (bucket_backend) {
         DropStaleCopiesOfOffloadTargets(*bucket_backend, storage_object_sizes);
         auto allocate_res = bucket_backend->AllocateOffloadingBuckets(
-            storage_object_sizes, buckets_keys, &deferred_keys);
+            storage_object_sizes, buckets_keys, &deferred_keys,
+            &storage_key_order);
         if (!allocate_res) {
             LOG(ERROR) << "AllocateOffloadingBuckets failed with error: "
                        << allocate_res.error();

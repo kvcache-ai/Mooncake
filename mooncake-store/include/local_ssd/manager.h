@@ -48,7 +48,11 @@ struct OffloadEnqueueOptions {
 
 class LocalSsdTaskMailbox {
    public:
-    explicit LocalSsdTaskMailbox(bool enable_offloading);
+    // @p ordered_offloads: SetOffloadingAndTakePending returns offload tasks
+    // in enqueue order (master flag offload_ordered_buckets) instead of the
+    // map's iteration order.
+    explicit LocalSsdTaskMailbox(bool enable_offloading,
+                                 bool ordered_offloads = false);
 
     // Queues an untracked offload.
     ErrorCode EnqueueOffload(OffloadTaskItem task, size_t limit);
@@ -77,6 +81,8 @@ class LocalSsdTaskMailbox {
         bool tracked = false;
         bool counted = false;
         std::chrono::system_clock::time_point expires_at{};
+        // Enqueue order (offload_seq_), for ordered_offloads_.
+        uint64_t seq = 0;
     };
     // Tracked only.
     struct InFlightOffload {
@@ -128,6 +134,13 @@ class LocalSsdTaskMailbox {
     // When the store last reported a counted copy, or the first counted
     // offload came while none was queued.
     SteadyClock::time_point last_progress_ GUARDED_BY(mutex_){};
+    // offload_ordered_buckets: deliver offload tasks in enqueue order, so
+    // that keys put together stay adjacent and the store packs them into the
+    // same bucket. Every accepted enqueue takes the next offload_seq_, and the
+    // take sorts by it. A key removed before the take is gone; one removed and
+    // enqueued again is a new enqueue and goes after the others.
+    const bool ordered_offloads_;
+    uint64_t offload_seq_ GUARDED_BY(mutex_){0};
     // Dedup map + recency order. seq is monotone; enqueue, a duplicate
     // enqueue, and TouchPromotion all re-mark the entry with a fresh seq, so
     // TakePromotions can deliver the most-recently-touched key first instead
@@ -212,7 +225,11 @@ class LocalSsdManager {
         size_t dropped = 0;
     };
 
-    LocalSsdManager();
+    // @p ordered_offloads: every client's mailbox delivers offload tasks in
+    // enqueue order (see LocalSsdTaskMailbox).
+    explicit LocalSsdManager(bool ordered_offloads = false);
+
+    bool ordered_offloads() const { return ordered_offloads_; }
 
     ErrorCode RegisterClient(const UUID& client_id, bool enable_offloading);
     // The client's offloads end with it; a detached source only they held is
@@ -287,8 +304,8 @@ class LocalSsdManager {
 
    private:
     struct ClientRecord {
-        explicit ClientRecord(bool enable_offloading)
-            : mailbox(enable_offloading) {}
+        ClientRecord(bool enable_offloading, bool ordered_offloads)
+            : mailbox(enable_offloading, ordered_offloads) {}
 
         // Unregistration removes the record from clients_ first, then takes
         // this lock exclusively to wait for operations that already found it.
@@ -333,6 +350,7 @@ class LocalSsdManager {
         std::span<const UUID> client_ids, bool require_all) const;
     static void WaitForOperations(const ClientMap& clients);
 
+    const bool ordered_offloads_;
     mutable std::shared_mutex mutex_;
     ClientMap clients_;
     // The next tracked offload's token, never 0. Seeded at random, so a copy

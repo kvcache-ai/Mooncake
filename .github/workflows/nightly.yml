@@ -133,9 +133,10 @@ jobs:
       architecture: ${{ matrix.architecture }}
       artifact-prefix: ${{ matrix.artifact-prefix }}
       version-override: ${{ needs.version-stamp.outputs.nightly_version }}
-      # Same dual-engine wheel as PR CI cu13: T-One classic stays the default
-      # facade; the TENT job below activates via MC_USE_TENT=1.
-      use-tent: ${{ matrix.variant == 'cuda13' && matrix.architecture == 'x86_64' }}
+      # Match the release/pre-release wheel matrix (classic stays the default
+      # facade unless MC_USE_TENT=1 is set).
+      use-tent: true
+      tent-metrics: ${{ matrix.variant == 'cuda13' && matrix.architecture == 'x86_64' }}
 
   tone-sglang-integration:
     needs: build-wheel-store-rs-tone

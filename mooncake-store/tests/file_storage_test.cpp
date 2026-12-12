@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -165,6 +166,27 @@ class FailingReadBackend : public BucketStorageBackend {
    private:
     int read_errno_;
     DiskErrorObserver observer_;
+};
+
+// Records the keys of every bucket written.
+class RecordingBucketBackend : public BucketStorageBackend {
+   public:
+    using BucketStorageBackend::BucketStorageBackend;
+
+    tl::expected<int64_t, ErrorCode> BatchOffload(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch,
+        std::function<ErrorCode(const std::vector<std::string>&,
+                                std::vector<StorageObjectMetadata>&)>
+            complete,
+        EvictionHandler eviction = nullptr) override {
+        std::set<std::string> keys;
+        for (const auto& [key, _] : batch) keys.insert(key);
+        buckets.push_back(std::move(keys));
+        return BucketStorageBackend::BatchOffload(batch, std::move(complete),
+                                                  std::move(eviction));
+    }
+
+    std::vector<std::set<std::string>> buckets;
 };
 
 class DelayedReadBackend : public BucketStorageBackend {
@@ -1365,6 +1387,115 @@ class FileStorageTest : public ::testing::Test {
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
 
+    // Two heartbeats of six puts each, packed into four-key buckets. The
+    // store packs buckets in the order the master delivers the tasks: put
+    // order with --offload_ordered_buckets, the master queue's hash order
+    // without it.
+    void RunOrderedBucketsScenario(bool ordered) {
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_offload_ordered_buckets(ordered)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = created.value();
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+        config.storage_backend_type = StorageBackendType::kBucket;
+        config.storage_filepath = data_path + "/ordered_buckets";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 4;
+        bucket_config.flush_partial_buckets = false;
+        auto backend =
+            std::make_shared<RecordingBucketBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        storage.enable_offloading_ = true;
+        ASSERT_TRUE(backend->Init());
+
+        constexpr size_t kValueSize = 128;
+        void* buffer = allocator.allocate(kValueSize);
+        ASSERT_NE(buffer, nullptr);
+        std::memset(buffer, 'o', kValueSize);
+        std::vector<Slice> slices{{buffer, kValueSize}};
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        // Put order block_0, block_5, block_10, block_3, ...: neither name
+        // nor hash order.
+        auto key = [](size_t i) {
+            return "block_" + std::to_string(i * 5 % 12);
+        };
+        // Storage keys in the order the two heartbeats delivered them.
+        std::vector<std::string> delivered;
+        auto put_and_offload = [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                ASSERT_TRUE(client->Put(key(i), slices, replicate));
+            }
+            std::vector<OffloadTaskItem> tasks;
+            ASSERT_TRUE(client->OffloadObjectHeartbeat(true, tasks));
+            ASSERT_EQ(tasks.size(), end - begin);
+            for (size_t i = begin; i < end; ++i) {
+                const auto& task = tasks[i - begin];
+                if (ordered) {
+                    EXPECT_EQ(task.key, key(i));
+                }
+                delivered.push_back(
+                    TenantId(task.tenant_id).MakeScopedKey(task.key));
+            }
+            ASSERT_TRUE(storage.OffloadObjects(tasks));
+        };
+        // One bucket; the tail of two waits for the next heartbeat.
+        put_and_offload(0, 6);
+        EXPECT_EQ(backend->buckets.size(), 1u);
+        EXPECT_EQ(storage.deferred_task_by_storage_key_.size(), 2u);
+        // The tail and the first two new keys, then the next four.
+        put_and_offload(6, 12);
+        EXPECT_TRUE(storage.deferred_task_by_storage_key_.empty());
+
+        // Either way, the buckets are consecutive runs of the delivery order.
+        ASSERT_EQ(delivered.size(), 12u);
+        const std::set<std::string> distinct(delivered.begin(),
+                                             delivered.end());
+        EXPECT_EQ(distinct.size(), 12u);
+        ASSERT_EQ(backend->buckets.size(), 3u);
+        for (size_t b = 0; b < backend->buckets.size(); ++b) {
+            EXPECT_EQ(backend->buckets[b],
+                      std::set<std::string>(delivered.begin() + 4 * b,
+                                            delivered.begin() + 4 * (b + 1)))
+                << "bucket " << b;
+        }
+        for (size_t i = 0; i < 12; ++i) {
+            auto query = client->Query(key(i));
+            ASSERT_TRUE(query) << key(i);
+            EXPECT_TRUE(std::any_of(query->replicas.begin(),
+                                    query->replicas.end(),
+                                    [](const auto& replica) {
+                                        return replica.is_local_disk_replica();
+                                    }))
+                << key(i);
+        }
+        allocator.deallocate(buffer, kValueSize);
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
     void RunSkippedOffloadScenario(
         size_t duplicate_count, bool fail_write,
         StorageBackendType backend_type = StorageBackendType::kBucket,
@@ -1728,6 +1859,39 @@ class FileStorageTest : public ::testing::Test {
         FileStorage& fileStorage) {
         return fileStorage.IsEnableOffloading();
     }
+
+#ifdef USE_URING
+    void RunUringFallbackScenario(StorageBackendType backend_type) {
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_backend_type = backend_type;
+        config.storage_filepath = data_path;
+        config.local_buffer_size = 1024 * 1024;
+        config.total_size_limit = 64 * 1024 * 1024;
+        config.use_uring = true;
+
+        ::testing::internal::CaptureStderr();
+        FileStorage storage(config, nullptr, "localhost:9003", nullptr,
+                            [] { return false; });
+        const auto log = ::testing::internal::GetCapturedStderr();
+        EXPECT_NE(log.find("unavailable; using POSIX file I/O"),
+                  std::string::npos);
+        EXPECT_TRUE(config.use_uring);
+        EXPECT_FALSE(storage.config_.use_uring);
+        ASSERT_NE(storage.storage_backend_, nullptr);
+        EXPECT_FALSE(storage.storage_backend_->file_storage_config_.use_uring);
+        ASSERT_TRUE(storage.storage_backend_->Init());
+
+        std::string value(8193, 'x');
+        std::unordered_map<std::string, std::vector<Slice>> writes{
+            {"fallback-key", {{value.data(), value.size()}}}};
+        ASSERT_TRUE(storage.storage_backend_->BatchOffload(writes, nullptr));
+        std::string actual(value.size(), '\0');
+        std::unordered_map<std::string, Slice> reads{
+            {"fallback-key", {actual.data(), actual.size()}}};
+        ASSERT_TRUE(storage.storage_backend_->BatchLoad(reads));
+        EXPECT_EQ(actual, value);
+    }
+#endif
 
     bool FileStorageUsesDfsControlPlane(const FileStorage& file_storage) {
         return file_storage.config_.enable_dfs;
@@ -2859,6 +3023,18 @@ TEST_F(FileStorageTest, StagingHugepageNeedsStoreHugepage) {
 }
 
 #ifdef USE_URING
+TEST_F(FileStorageTest, UringUnavailableFallsBackToPosixBucket) {
+    RunUringFallbackScenario(StorageBackendType::kBucket);
+}
+
+TEST_F(FileStorageTest, UringUnavailableFallsBackToPosixFilePerKey) {
+    RunUringFallbackScenario(StorageBackendType::kFilePerKey);
+}
+
+TEST_F(FileStorageTest, UringUnavailableFallsBackToPosixOffsetAllocator) {
+    RunUringFallbackScenario(StorageBackendType::kOffsetAllocator);
+}
+
 // Pages this process has pinned, in KiB (VmPin).
 static long PinnedKib() {
     std::ifstream status("/proc/self/status");
@@ -3172,6 +3348,14 @@ TEST_F(FileStorageTest, EmptyHeartbeatFlushesDeferredTail) {
 
 TEST_F(FileStorageTest, ParallelEmptyHeartbeatFlushesDeferredTail) {
     RunDeferredHeartbeatTailScenario(4);
+}
+
+TEST_F(FileStorageTest, OrderedBucketsPackPutsInOrderAcrossHeartbeats) {
+    RunOrderedBucketsScenario(/*ordered=*/true);
+}
+
+TEST_F(FileStorageTest, UnorderedBucketsFollowDeliveryOrder) {
+    RunOrderedBucketsScenario(/*ordered=*/false);
 }
 
 TEST_F(FileStorageTest, OffloadObjects_capacity_limit_releases_deferred_tasks) {

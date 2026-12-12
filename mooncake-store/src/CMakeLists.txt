@@ -23,7 +23,6 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     nof/nof_runtime.cpp)
 
 set(MOONCAKE_STORE_MASTER_SOURCES
-    allocation_strategy.cpp
     allocator.cpp
     config/dfs_enablement_config.cpp
     config/ha_cluster_namespace_config.cpp
@@ -32,7 +31,6 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     config/metrics_bootstrap_config_loader.cpp
     config/redis_connection_config.cpp
     config/s3_client_config.cpp
-    segment_allocator_registration.cpp
     client_offboarding.cpp
     client_session_registry.cpp
     client_session_event_dispatcher.cpp
@@ -57,7 +55,6 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     segment/pool_mount.cpp
     segment/pool_write_access.cpp
     segment/pool_read_access.cpp
-    segment.cpp
     tenant/quota.cpp
     tenant/quota_manager.cpp
     tenant/quota_policy.cpp
@@ -140,6 +137,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     transfer_task.cpp
     config/nof_debug_config.cpp
     config/fileread_worker_pool_config.cpp
+    config/offload_read_chunk_config.cpp
     config/nof_worker_pool_config.cpp
     posix_file.cpp
     client_buffer.cpp

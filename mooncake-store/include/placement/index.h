@@ -23,6 +23,20 @@
 
 namespace mooncake {
 
+struct PlacementFabricMetadata final {
+    bool is_mnnvl{false};
+    std::optional<PhysicalPlacement> physical_placement;
+};
+
+inline bool IsFabricEligible(const PlacementFabricMetadata& fabric,
+                             std::string_view domain) noexcept {
+    return domain.empty()
+               ? !fabric.is_mnnvl
+               : fabric.is_mnnvl && fabric.physical_placement &&
+                     fabric.physical_placement->Valid() &&
+                     fabric.physical_placement->fabric_domain == domain;
+}
+
 class PlacementIndex final {
    public:
     // One (segment_name, kind) entry. Candidates are interchangeable for one
@@ -31,6 +45,7 @@ class PlacementIndex final {
         std::string segment_name;
         const AllocationCandidateKind kind;
         boost::container::flat_set<const AllocationCandidate*> candidates;
+        PlacementFabricMetadata fabric;
     };
 
     PlacementIndex() = default;
@@ -42,14 +57,11 @@ class PlacementIndex final {
     // A candidate keeps the same segment name and host identity until removed.
     bool AddCandidate(std::string_view segment_name,
                       const AllocationCandidate& candidate,
-                      std::string_view host_id);
+                      std::string_view host_id,
+                      PlacementFabricMetadata fabric = {});
     bool RemoveCandidate(std::string_view segment_name,
                          const AllocationCandidate& candidate,
                          std::string_view host_id);
-    bool ReplaceCandidate(std::string_view segment_name,
-                          const AllocationCandidate& expected,
-                          const AllocationCandidate& replacement,
-                          std::string_view host_id);
     void Clear();
 
     // Visit unique names in host/key order under the read lock. Returning
@@ -63,8 +75,6 @@ class PlacementIndex final {
                   AllocationCandidateKind kind) const {
         return Find(segment_name, kind) != nullptr;
     }
-    void GetActiveSegmentNames(AllocationCandidateKind kind,
-                               std::vector<std::string>& names) const;
     std::span<const Entry* const> active_entries(
         AllocationCandidateKind kind) const {
         return entries_by_kind_[KindIndex(kind)].ActiveEntries();
@@ -107,26 +117,20 @@ class PlacementIndex final {
     std::array<EntryMap, kAllocationCandidateKindCount> entries_by_kind_;
 };
 
-class RegionCatalog;
-
 // Borrows the indexes and holds their shared lock. The owner of the indexes
 // and mutex must outlive this access object.
 class ScopedPlacementReadAccess final {
    public:
     ScopedPlacementReadAccess(const PlacementIndex& placement,
-                              const RegionCatalog& catalog,
                               std::shared_mutex& mutex)
-        : placement_(placement), catalog_(catalog), lock_(mutex) {}
+        : placement_(placement), lock_(mutex) {}
 
     // The view and entries borrowed from it must only be used while this
     // access object retains its lock.
     const PlacementIndex& GetView() const { return placement_; }
 
-    std::optional<UUID> GetOwnerClientId(std::string_view segment_name) const;
-
    private:
     const PlacementIndex& placement_;
-    const RegionCatalog& catalog_;
     std::shared_lock<std::shared_mutex> lock_;
 };
 
