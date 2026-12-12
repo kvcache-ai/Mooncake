@@ -4809,19 +4809,19 @@ class _MooncakePayloadTransport:
         config: Any = None,
     ) -> list[str]:
         def fallback_to_direct_put() -> list[str]:
-            chunks = [memoryview(b"".join(group)) for group in chunk_groups]
+            chunks = [
+                group[0] if len(group) == 1 else memoryview(b"".join(group))
+                for group in chunk_groups
+            ]
             return self._put_chunks_direct(chunk_keys, chunks, config)
 
         if transfer_policy.copy_mode == "zero_copy":
             raise RuntimeError("zero-copy put requires tensor-object buffers")
-        if transfer_policy.copy_mode == "copy" or self._ensure_buffer_pool() is None:
-            return fallback_to_direct_put()
-        if all(len(group) == 1 for group in chunk_groups):
-            self.batch_put_buffer_groups_from(
-                chunk_keys, [[group[0]] for group in chunk_groups], config
-            )
-            return list(chunk_keys)
-        if not callable(self._batch_put_from):
+        if (
+            transfer_policy.copy_mode == "copy"
+            or not callable(self._batch_put_from)
+            or self._ensure_buffer_pool() is None
+        ):
             return fallback_to_direct_put()
         put_mode = self._resolve_buffer_group_put_mode(chunk_groups, transfer_policy)
         if put_mode == "batch":
@@ -5155,25 +5155,36 @@ class _MooncakePayloadTransport:
             raise RuntimeError("batch_put_from is unavailable")
         if not chunk_keys:
             return
+        pool = self._ensure_buffer_pool()
+        if pool is None:
+            raise RuntimeError("BufferPool is unavailable")
         sizes = [_buffer_group_nbytes(group) for group in chunk_groups]
-        pool = self._buffer_pool
+        written_keys: list[str] = []
         # Stream one chunk at a time: acquire -> memcpy -> put -> release.
         # This keeps pool pressure minimal and allows RDMA transfers to pipeline.
-        for chunk_key, group, size in zip(chunk_keys, chunk_groups, sizes):
-            # Each pool lease maps to one physical key, so a single logical group id
-            # stays length-1 for each batch_put_from call in this path.
-            lease = pool.acquire(size)
-            try:
-                _copy_memoryviews_to_lease(group, lease)
-                results = _batch_put_from_with_optional_config(
-                    batch_put_from, [chunk_key], [lease.ptr], [size], config
-                )
-                self._check_batch_put_results(results, [chunk_key], "batch_put_from")
-            except Exception:
-                _cleanup_keys(self._store, chunk_keys, strict=False)
-                raise
-            finally:
-                lease.release()
+        try:
+            for chunk_key, group, size in zip(chunk_keys, chunk_groups, sizes):
+                # Each pool lease maps to one physical key, so a single logical group id
+                # stays length-1 for each batch_put_from call in this path.
+                lease = pool.acquire(size)
+                if lease is None:
+                    raise RuntimeError(
+                        f"BufferPool failed to acquire {size} bytes for {chunk_key}"
+                    )
+                try:
+                    _copy_memoryviews_to_lease(group, lease)
+                    written_keys.append(chunk_key)
+                    results = _batch_put_from_with_optional_config(
+                        batch_put_from, [chunk_key], [lease.ptr], [size], config
+                    )
+                    self._check_batch_put_results(
+                        results, [chunk_key], "batch_put_from"
+                    )
+                finally:
+                    lease.release()
+        except Exception:
+            _cleanup_keys(self._store, written_keys, strict=False)
+            raise
 
     @staticmethod
     def _check_batch_put_results(
