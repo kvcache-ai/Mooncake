@@ -39,6 +39,13 @@ endif()
 include(GoogleTest)
 gtest_discover_tests(pg_tree_host_test)
 
+add_executable(pg_all_gather_pipeline_test all_gather_pipeline_test.cpp)
+target_compile_features(pg_all_gather_pipeline_test PRIVATE cxx_std_20)
+target_include_directories(pg_all_gather_pipeline_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(pg_all_gather_pipeline_test PRIVATE gtest_main)
+gtest_discover_tests(pg_all_gather_pipeline_test)
+
 if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_CUDA)
   add_executable(pg_tree_runtime_host_test tree_coordinator_test.cpp
                                            gpu_stream_capture_test.cpp)
