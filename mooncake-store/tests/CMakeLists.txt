@@ -270,7 +270,7 @@ add_store_test(nof_page_registry_test nof_page_registry_test.cpp)
 add_store_test(nof_probe_context_pool_test nof_probe_context_pool_test.cpp)
 if(USE_TENT)
   target_compile_definitions(transfer_task_test PRIVATE USE_TENT)
-  target_link_libraries(transfer_task_test PRIVATE tent)
+  target_link_libraries(transfer_task_test PRIVATE tent_interface)
   add_test(
     NAME transfer_task_tent_completion_test
     COMMAND transfer_task_test
@@ -391,7 +391,7 @@ endif()
 # the general Store integration and hugepage regression suites.
 if(USE_TENT AND USE_UB_MOCK)
   add_store_test(store_tent_ub_mock_test store_tent_ub_mock_test.cpp)
-  target_link_libraries(store_tent_ub_mock_test PRIVATE tent)
+  target_link_libraries(store_tent_ub_mock_test PRIVATE tent_interface)
   target_include_directories(
     store_tent_ub_mock_test
     PRIVATE
