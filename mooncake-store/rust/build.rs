@@ -84,6 +84,12 @@ fn push_cmake_cache_library_dirs(search_dirs: &mut Vec<PathBuf>, build_dir: &Pat
     }
 }
 
+/// Debian and Ubuntu keep distro libraries in a per-architecture directory.
+fn multiarch_dir() -> String {
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    format!("{arch}-linux-gnu")
+}
+
 fn has_library(search_dirs: &[PathBuf], candidates: &[&str]) -> bool {
     search_dirs.iter().any(|dir| {
         candidates.iter().any(|candidate| {
@@ -325,8 +331,8 @@ fn main() {
         default_build_dir.join("mooncake-common"),
         default_build_dir.join("mooncake-common/etcd"),
         PathBuf::from("/usr/local/lib"),
-        PathBuf::from("/usr/lib/x86_64-linux-gnu"),
-        PathBuf::from("/lib/x86_64-linux-gnu"),
+        PathBuf::from("/usr/lib").join(multiarch_dir()),
+        PathBuf::from("/lib").join(multiarch_dir()),
     ] {
         push_existing_dir(&mut search_dirs, dir);
     }
