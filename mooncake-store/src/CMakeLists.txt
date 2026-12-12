@@ -33,7 +33,6 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     config/s3_client_config.cpp
     client_offboarding.cpp
     client_session_registry.cpp
-    client_session_event_dispatcher.cpp
     dynamic_replication_controller.cpp
     eviction/coordinator.cpp
     eviction/evictor.cpp

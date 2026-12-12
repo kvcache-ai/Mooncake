@@ -3,6 +3,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <new>
 
 #include "master_metric_manager.h"
 
@@ -11,6 +12,13 @@ namespace {
 
 // Passes a busy slot may be skipped before expiry closes its admission gate.
 constexpr unsigned kBusyExpiryPassesBeforeWaiting = 3;
+
+void LogSessionTransition(const UUID& client_id, ClientLivenessState previous,
+                          ClientLivenessState current) {
+    LOG(INFO) << "client_id=" << client_id
+              << ", action=client_session_transition, previous="
+              << toString(previous) << ", current=" << toString(current);
+}
 
 }  // namespace
 
@@ -26,14 +34,59 @@ ClientSessionRegistry::~ClientSessionRegistry() {
     Reset();
 }
 
-bool ClientSessionRegistry::AddListener(
-    ClientSessionEventDispatcher::Listener listener) {
-    return events_.AddListener(std::move(listener));
+std::optional<RetiredSession> ClientSessionRegistry::PopExpired() {
+    std::lock_guard lock(retirement_mutex_);
+    if (retired_.empty()) {
+        return std::nullopt;
+    }
+    const auto& slot = retired_.front();
+    RetiredSession retirement{slot->liveness->ClientId(), slot->liveness,
+                              slot->retirement_published_at};
+    slot->retired_it.reset();
+    retired_.pop_front();
+    return retirement;
+}
+
+ClientSessionRegistry::WaitResult ClientSessionRegistry::WaitForExpired(
+    std::stop_token stop) {
+    std::unique_lock lock(retirement_mutex_);
+    if (!retired_.empty()) {
+        return WaitResult::Ready;
+    }
+    if (retirement_closed_) {
+        return WaitResult::Closed;
+    }
+    if (!retirement_cv_.wait(lock, stop, [this] {
+            return retirement_closed_ || !retired_.empty();
+        })) {
+        return WaitResult::TimedOut;
+    }
+    return retired_.empty() ? WaitResult::Closed : WaitResult::Ready;
+}
+
+ClientSessionRegistry::WaitResult ClientSessionRegistry::WaitForExpiredUntil(
+    Clock::time_point deadline, std::stop_token stop) {
+    std::unique_lock lock(retirement_mutex_);
+    if (!retired_.empty()) {
+        return WaitResult::Ready;
+    }
+    if (retirement_closed_) {
+        return WaitResult::Closed;
+    }
+    if (!retirement_cv_.wait_until(lock, stop, deadline, [this] {
+            return retirement_closed_ || !retired_.empty();
+        })) {
+        return WaitResult::TimedOut;
+    }
+    return retired_.empty() ? WaitResult::Closed : WaitResult::Ready;
 }
 
 void ClientSessionRegistry::Start() {
     CHECK(!expiry_thread_.joinable());
-    events_.Start();
+    {
+        std::lock_guard lock(retirement_mutex_);
+        retirement_closed_ = false;
+    }
     {
         std::lock_guard lock(expiry_mutex_);
         expiry_stopping_ = false;
@@ -43,7 +96,7 @@ void ClientSessionRegistry::Start() {
 }
 
 void ClientSessionRegistry::Stop() {
-    // Stop publishing before draining, so no transition loses its listeners.
+    // Let the final expiry pass publish before closing the queue.
     {
         std::lock_guard lock(expiry_mutex_);
         expiry_stopping_ = true;
@@ -52,26 +105,11 @@ void ClientSessionRegistry::Stop() {
     if (expiry_thread_.joinable()) {
         expiry_thread_.join();
     }
-    events_.Stop();
-}
-
-void ClientSessionRegistry::PublishTransition(const UUID& client_id,
-                                              const Slot& slot,
-                                              ClientLivenessState previous,
-                                              ClientLivenessState current) {
-    auto& metrics = MasterMetricManager::instance();
-    switch (current) {
-        case ClientLivenessState::ACTIVE:
-            metrics.client_liveness_recovered();
-            break;
-        case ClientLivenessState::SUSPECTED:
-            metrics.client_liveness_became_suspected();
-            break;
-        case ClientLivenessState::OFFLINE:
-            metrics.client_liveness_became_offline();
-            break;
+    {
+        std::lock_guard lock(retirement_mutex_);
+        retirement_closed_ = true;
     }
-    events_.Publish({client_id, slot->liveness, previous, current});
+    retirement_cv_.notify_all();
 }
 
 void ClientSessionRegistry::UpdateHostId(const UUID& client_id,
@@ -259,8 +297,17 @@ ClientSessionRegistry::Registration::Registration(
 
 ClientSessionRegistry::Registration::~Registration() {
     // A moved-from scope no longer owns the operation.
-    if (operation_.owns_lock() && provisional_ && !committed_) {
+    if (!operation_.owns_lock()) {
+        return;
+    }
+    if (provisional_ && !committed_) {
         registry_.EraseSlot(client_id_, slot_, operation_);
+    }
+    if (recovered_) {
+        operation_.unlock();
+        lifecycle_lock_.unlock();
+        LogSessionTransition(client_id_, ClientLivenessState::SUSPECTED,
+                             ClientLivenessState::ACTIVE);
     }
 }
 
@@ -291,8 +338,9 @@ void ClientSessionRegistry::Registration::Commit() {
         // Sample after lock acquisition and resource installation so neither
         // consumes the successfully registered client's active TTL. Keep an
         // explicit timestamp only for deterministic tests.
-        (void)registry_.ObserveSlot(client_id_, slot_,
-                                    observed_at_.value_or(Clock::now()));
+        recovered_ =
+            registry_.ObserveSlot(slot_, observed_at_.value_or(Clock::now())) ==
+            ClientLivenessObservation::RECOVERED_ACTIVE;
     }
     if (kind_ == RegistrationKind::Remount || pending_host_id_) {
         std::unique_lock lock(registry_.mutex_);
@@ -343,21 +391,16 @@ ClientStatus ClientSessionRegistry::Ping(const UUID& client_id) {
     return Observe(client_id, Clock::now());
 }
 
-bool ClientSessionRegistry::ObserveSlot(const UUID& client_id, const Slot& slot,
-                                        Clock::time_point now) {
-    switch (slot->liveness->Observe(now)) {
-        case ClientLivenessObservation::REJECTED_OFFLINE:
-            return false;
-        case ClientLivenessObservation::RECOVERED_ACTIVE:
-            slot->CancelExpiryDrain();
-            PublishTransition(client_id, slot, ClientLivenessState::SUSPECTED,
-                              ClientLivenessState::ACTIVE);
-            return true;
-        case ClientLivenessObservation::REFRESHED_ACTIVE:
-            slot->CancelExpiryDrain();
-            return true;
+ClientLivenessObservation ClientSessionRegistry::ObserveSlot(
+    const Slot& slot, Clock::time_point now) {
+    const auto observation = slot->liveness->Observe(now);
+    if (observation != ClientLivenessObservation::REJECTED_OFFLINE) {
+        slot->CancelExpiryDrain();
     }
-    return false;
+    if (observation == ClientLivenessObservation::RECOVERED_ACTIVE) {
+        MasterMetricManager::instance().client_liveness_recovered();
+    }
+    return observation;
 }
 
 ClientStatus ClientSessionRegistry::Observe(const UUID& client_id,
@@ -367,11 +410,21 @@ ClientStatus ClientSessionRegistry::Observe(const UUID& client_id,
     // or not at all.
     std::shared_lock lock(mutex_);
     const auto slot = FindSlotLocked(client_id);
-    if (!slot || !ObserveSlot(client_id, slot, now)) {
+    if (!slot) {
         return ClientStatus::NEED_REMOUNT;
     }
-    return slot->remount_completed ? ClientStatus::OK
-                                   : ClientStatus::NEED_REMOUNT;
+    const auto observation = ObserveSlot(slot, now);
+    const auto status =
+        observation != ClientLivenessObservation::REJECTED_OFFLINE &&
+                slot->remount_completed
+            ? ClientStatus::OK
+            : ClientStatus::NEED_REMOUNT;
+    lock.unlock();
+    if (observation == ClientLivenessObservation::RECOVERED_ACTIVE) {
+        LogSessionTransition(client_id, ClientLivenessState::SUSPECTED,
+                             ClientLivenessState::ACTIVE);
+    }
+    return status;
 }
 
 bool ClientSessionRegistry::HasRetiredSession() const {
@@ -432,14 +485,28 @@ void ClientSessionRegistry::EraseSlot(const UUID& client_id, const Slot& slot,
     // gauges last counted. Waiters cannot enter this slot once erased is set.
     std::unique_lock lock(mutex_);
     CHECK(FindSlotLocked(client_id) == slot);
-    MasterMetricManager::instance().on_client_liveness_record_removed(
-        slot->liveness->state());
+    const auto state = slot->liveness->state();
+    MasterMetricManager::instance().on_client_liveness_record_removed(state);
     ClearSlotStateLocked(slot);
+    if (state == ClientLivenessState::OFFLINE) {
+        std::lock_guard retirement_lock(retirement_mutex_);
+        if (slot->retired_it) {
+            retired_.erase(*slot->retired_it);
+            slot->retired_it.reset();
+        }
+    }
     slots_.erase(client_id);
 }
 
 void ClientSessionRegistry::Reset() {
     std::unique_lock lifecycle_lock(lifecycle_mutex_);
+    {
+        std::lock_guard retirement_lock(retirement_mutex_);
+        for (const auto& slot : retired_) {
+            slot->retired_it.reset();
+        }
+        retired_.clear();
+    }
     for (const auto& [client_id, slot] : SnapshotSlots()) {
         if (auto operation = slot->AcquireExclusive()) {
             EraseSlot(client_id, slot, *operation);
@@ -463,11 +530,12 @@ void ClientSessionRegistry::ExpireSessions(Clock::time_point now) {
         return;
     }
     // Restore/reset freeze expiry, but not heartbeats. Do not wait here:
-    // event delivery must remain independent of restore work.
+    // retirement delivery must remain independent of restore work.
     std::shared_lock lifecycle_lock(lifecycle_mutex_, std::try_to_lock);
     if (!lifecycle_lock.owns_lock()) {
         return;
     }
+    std::vector<std::pair<UUID, ClientLivenessState>> transitions;
     for (const auto& [client_id, slot] : SnapshotSlots()) {
         if (!slot->liveness->IsExpiredAt(now, active_ttl_, suspicion_ttl_)) {
             slot->CancelExpiryDrain();
@@ -494,8 +562,10 @@ void ClientSessionRegistry::ExpireSessions(Clock::time_point now) {
             case ClientLivenessTransition::NONE:
                 break;
             case ClientLivenessTransition::BECAME_SUSPECTED:
-                PublishTransition(client_id, slot, ClientLivenessState::ACTIVE,
-                                  ClientLivenessState::SUSPECTED);
+                MasterMetricManager::instance()
+                    .client_liveness_became_suspected();
+                transitions.emplace_back(client_id,
+                                         ClientLivenessState::SUSPECTED);
                 break;
             case ClientLivenessTransition::BECAME_OFFLINE: {
                 // Drop this registry's own state for the terminal incarnation
@@ -505,12 +575,31 @@ void ClientSessionRegistry::ExpireSessions(Clock::time_point now) {
                     std::unique_lock lock(mutex_);
                     ClearSlotStateLocked(slot);
                 }
-                PublishTransition(client_id, slot,
-                                  ClientLivenessState::SUSPECTED,
-                                  ClientLivenessState::OFFLINE);
+                MasterMetricManager::instance()
+                    .client_liveness_became_offline();
+                // OFFLINE is terminal, so each incarnation publishes once.
+                try {
+                    std::lock_guard lock(retirement_mutex_);
+                    slot->retired_it = retired_.insert(retired_.end(), slot);
+                    slot->retirement_published_at = Clock::now();
+                } catch (const std::bad_alloc&) {
+                    LOG(FATAL)
+                        << "Out of memory queuing retirement for client_id="
+                        << slot->liveness->ClientId();
+                }
+                retirement_cv_.notify_one();
+                transitions.emplace_back(client_id,
+                                         ClientLivenessState::OFFLINE);
                 break;
             }
         }
+    }
+    lifecycle_lock.unlock();
+    for (const auto& [client_id, current] : transitions) {
+        const auto previous = current == ClientLivenessState::OFFLINE
+                                  ? ClientLivenessState::SUSPECTED
+                                  : ClientLivenessState::ACTIVE;
+        LogSessionTransition(client_id, previous, current);
     }
 }
 

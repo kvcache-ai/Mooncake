@@ -1,11 +1,13 @@
 #include "client_offboarding.h"
 
 #include <algorithm>
+#include <deque>
 #include <iterator>
 #include <utility>
 
 #include <glog/logging.h>
 
+#include "client_session_registry.h"
 #include "master_metric_manager.h"
 
 namespace mooncake {
@@ -13,41 +15,22 @@ namespace mooncake {
 ClientOffboardingWorker::~ClientOffboardingWorker() { Stop(); }
 
 void ClientOffboardingWorker::Start() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (running_) {
-        return;
-    }
-    running_ = true;
-    try {
-        thread_ = std::thread(&ClientOffboardingWorker::ThreadFunc, this);
-    } catch (...) {
-        running_ = false;
-        throw;
+    if (!thread_.joinable()) {
+        thread_ =
+            std::jthread([this](std::stop_token stop) { ThreadFunc(stop); });
     }
 }
 
 void ClientOffboardingWorker::Stop() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!running_ && !thread_.joinable()) {
-            return;
-        }
-        running_ = false;
-    }
-    cv_.notify_all();
     if (thread_.joinable()) {
+        thread_.request_stop();
         thread_.join();
     }
-}
-
-void ClientOffboardingWorker::Schedule(ClientOffboardingJob job) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        CHECK(running_);
-        jobs_.push_back(std::move(job));
-        MasterMetricManager::instance().inc_client_offboarding_queue_depth();
+    while (auto retired = sessions_.PopExpired()) {
+        LOG(ERROR) << "client_id=" << retired->client_id
+                   << ", action=client_offboarding_dropped"
+                   << ", reason=master_stopping, retry_count=0";
     }
-    cv_.notify_one();
 }
 
 std::chrono::seconds ClientOffboardingWorker::RetryDelay(uint64_t retry_count) {
@@ -79,38 +62,55 @@ void ClientOffboardingWorker::DropJob(const ClientOffboardingJob& job,
                << ", reason=" << reason << ", retry_count=" << job.retry_count;
 }
 
-void ClientOffboardingWorker::ThreadFunc() {
+void ClientOffboardingWorker::ThreadFunc(std::stop_token stop) {
+    using Registry = ClientSessionRegistry;
     LOG(INFO) << "Client offboarding worker started";
-    while (true) {
-        ClientOffboardingJob job;
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            while (running_ && jobs_.empty()) {
-                cv_.wait(lock);
-            }
-            if (!running_) {
-                auto dropped = std::move(jobs_);
-                jobs_.clear();
-                lock.unlock();
-                for (const auto& queued : dropped) {
-                    DropJob(queued, "master_stopping");
-                }
+    std::deque<ClientOffboardingJob> jobs;
+    bool retirement_closed = false;
+    while (!stop.stop_requested()) {
+        while (auto retired = sessions_.PopExpired()) {
+            auto& job = jobs.emplace_back();
+            job.client_id = retired->client_id;
+            job.retired_session = std::move(retired->incarnation);
+            job.enqueued_at = retired->published_at;
+            MasterMetricManager::instance()
+                .inc_client_offboarding_queue_depth();
+            if (stop.stop_requested()) {
                 break;
             }
-
-            const auto next = std::min_element(
-                jobs_.begin(), jobs_.end(),
-                [](const auto& lhs, const auto& rhs) {
-                    return lhs.next_attempt_at < rhs.next_attempt_at;
-                });
-            const auto now = std::chrono::steady_clock::now();
-            if (next->next_attempt_at > now) {
-                cv_.wait_until(lock, next->next_attempt_at);
-                continue;
-            }
-            job = std::move(*next);
-            jobs_.erase(next);
         }
+        if (stop.stop_requested()) {
+            break;
+        }
+
+        const auto next = std::min_element(
+            jobs.begin(), jobs.end(), [](const auto& lhs, const auto& rhs) {
+                return lhs.next_attempt_at < rhs.next_attempt_at;
+            });
+        if (next == jobs.end()) {
+            if (retirement_closed) {
+                break;
+            }
+            retirement_closed =
+                sessions_.WaitForExpired(stop) == Registry::WaitResult::Closed;
+            continue;
+        }
+        if (next->next_attempt_at > Registry::Clock::now()) {
+            if (retirement_closed) {
+                // A closed registry wakes immediately. Pending retries still
+                // need to wait for their backoff or a worker stop.
+                std::unique_lock lock(stop_mutex_);
+                stop_cv_.wait_until(lock, stop, next->next_attempt_at,
+                                    [] { return false; });
+            } else {
+                retirement_closed = sessions_.WaitForExpiredUntil(
+                                        next->next_attempt_at, stop) ==
+                                    Registry::WaitResult::Closed;
+            }
+            continue;
+        }
+        auto job = std::move(*next);
+        jobs.erase(next);
 
         if (process_(job)) {
             CompleteJob(job);
@@ -131,21 +131,16 @@ void ClientOffboardingWorker::ThreadFunc() {
                    << ", metadata_cleanup_accepted="
                    << (job.metadata_cleanup_accepted ? "true" : "false");
 
-        bool requeued = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (running_) {
-                job.next_attempt_at = std::chrono::steady_clock::now() +
-                                      RetryDelay(job.retry_count);
-                jobs_.push_back(std::move(job));
-                requeued = true;
-            }
-        }
-        if (requeued) {
-            cv_.notify_one();
-        } else {
+        if (stop.stop_requested()) {
             DropJob(job, "master_stopping_after_attempt");
+        } else {
+            job.next_attempt_at =
+                Registry::Clock::now() + RetryDelay(job.retry_count);
+            jobs.push_back(std::move(job));
         }
+    }
+    for (const auto& job : jobs) {
+        DropJob(job, "master_stopping");
     }
     LOG(INFO) << "Client offboarding worker stopped";
 }

@@ -718,10 +718,7 @@ TEST_F(ClientSessionRegistryTest, RestoreWaitsWithoutBlockingRemountCommit) {
 }
 
 TEST_F(ClientSessionRegistryTest, RestorePublishesOnlyCommittedStagedRecords) {
-    std::vector<ClientSessionEvent> events;
     ClientSessionRegistry registry;
-    ASSERT_TRUE(registry.AddListener(
-        [&](const ClientSessionEvent& event) { events.push_back(event); }));
     auto existing = Register(registry);
     const UUID other{3, 4};
     {
@@ -741,8 +738,7 @@ TEST_F(ClientSessionRegistryTest, RestorePublishesOnlyCommittedStagedRecords) {
     const auto restored = Find(registry, other);
     ASSERT_TRUE(restored);
     EXPECT_EQ(restored->ClientId(), other);
-    Drain(registry);
-    EXPECT_TRUE(events.empty());
+    EXPECT_FALSE(registry.PopExpired());
     EXPECT_EQ(registry.Ping(other), ClientStatus::NEED_REMOUNT);
 }
 
@@ -794,10 +790,7 @@ TEST_F(ClientSessionRegistryTest,
 }
 
 TEST_F(ClientSessionRegistryTest, RemovalDoesNotAddALivenessState) {
-    std::vector<ClientSessionEvent> events;
     ClientSessionRegistry registry;
-    ASSERT_TRUE(registry.AddListener(
-        [&](const ClientSessionEvent& event) { events.push_back(event); }));
     auto old = Register(registry);
     {
         auto remount = registry.BeginRemount(kClient);
@@ -816,8 +809,7 @@ TEST_F(ClientSessionRegistryTest, RemovalDoesNotAddALivenessState) {
     EXPECT_EQ(old->Observe(kInitial + 13s), Observation::RECOVERED_ACTIVE);
     auto current = Register(registry);
     EXPECT_NE(old, current);
-    Drain(registry);
-    EXPECT_TRUE(events.empty());
+    EXPECT_FALSE(registry.PopExpired());
     EXPECT_EQ(registry.TryAcquireServingSession(kClient)->Session(), current);
     EXPECT_EQ(registry.Ping(kClient), ClientStatus::NEED_REMOUNT);
 }
@@ -995,29 +987,10 @@ TEST_F(ClientSessionRegistryTest,
 }
 
 TEST_F(ClientSessionRegistryTest,
-       ExpireSessionsClearsMetadataBeforeOfflineListener) {
-    bool retired = false;
-    ClientSessionSharedPtr retired_session;
-    Record record;
-    Slot slot;
+       ExpireSessionsClearsMetadataBeforeRetirementDelivery) {
     ClientSessionRegistry registry(10s, 20s);
-    ASSERT_TRUE(registry.AddListener([&](const ClientSessionEvent& event) {
-        if (event.current != State::OFFLINE) return;
-        const auto& id = event.client_id;
-        const auto& session = event.session;
-        EXPECT_EQ(id, kClient);
-        EXPECT_EQ(session, record);
-        EXPECT_EQ(session->state(), State::OFFLINE);
-        EXPECT_TRUE(registry.GetHostId(kClient).empty());
-        EXPECT_EQ(registry.Ping(kClient), ClientStatus::NEED_REMOUNT);
-        // Retirement runs after releasing the slot operation lock.
-        EXPECT_TRUE(AcquireExclusiveOperation(slot, /*try_lock=*/true));
-        retired_session = std::move(session);
-        retired = true;
-    }));
-
-    record = Register(registry);
-    slot = FindSlot(registry, kClient);
+    auto record = Register(registry);
+    auto slot = FindSlot(registry, kClient);
     {
         auto remount = registry.BeginRemount(kClient);
         ASSERT_TRUE(remount);
@@ -1029,15 +1002,19 @@ TEST_F(ClientSessionRegistryTest,
     // First expiry pass moves ACTIVE -> SUSPECTED without retiring resources.
     ExpireSessions(registry, kInitial + 10s);
     EXPECT_EQ(record->state(), State::SUSPECTED);
-    EXPECT_FALSE(retired);
+    EXPECT_FALSE(registry.PopExpired());
     EXPECT_EQ(registry.GetHostId(kClient), "host-a");
 
     // Delivery observes cleared readiness and host hints.
     ExpireSessions(registry, kInitial + 30s);
-    EXPECT_FALSE(retired);
-    Drain(registry);
-    EXPECT_TRUE(retired);
-    EXPECT_EQ(retired_session, record);
+    auto retired = registry.PopExpired();
+    ASSERT_TRUE(retired);
+    EXPECT_EQ(retired->client_id, kClient);
+    EXPECT_EQ(retired->incarnation, record);
+    EXPECT_EQ(record->state(), State::OFFLINE);
+    EXPECT_TRUE(registry.GetHostId(kClient).empty());
+    EXPECT_EQ(registry.Ping(kClient), ClientStatus::NEED_REMOUNT);
+    EXPECT_TRUE(AcquireExclusiveOperation(slot, /*try_lock=*/true));
     EXPECT_TRUE(registry.HasRetiredSession());
     EXPECT_EQ(Find(registry, kClient), record);
     EXPECT_TRUE(registry.Remove(kClient, record));
