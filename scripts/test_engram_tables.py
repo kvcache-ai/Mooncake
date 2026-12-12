@@ -102,7 +102,7 @@ def test_memfabric_gva_config_and_bm_layout(monkeypatch):
         str(Path(__file__).resolve().parents[1] / "mooncake-store" / "src")
     )
     from engram.remote.memfabric_gva.layout import BmLayout
-    from engram.remote.memfabric_gva.jit import architecture_for_soc
+    from engram.remote.memfabric_gva import jit
 
     config = remote_config(
         backend="memfabric_gva",
@@ -121,11 +121,22 @@ def test_memfabric_gva_config_and_bm_layout(monkeypatch):
             replace(config, **change)
     with pytest.raises(ValueError):
         replace(remote_config(), memfabric_bm_id=3)
-    assert architecture_for_soc("Ascend910_93") == "a3"
-    assert architecture_for_soc("Ascend910_95") == "a5"
-    assert architecture_for_soc("Ascend950") == "a5"
+
+    def get_soc_name():
+        return soc_name
+
+    monkeypatch.setattr(
+        jit.ctypes, "CDLL", lambda _: SimpleNamespace(aclrtGetSocName=get_soc_name)
+    )
+    for soc_name, target_arch in (
+        (b"Ascend910_93", "dav-c220"),
+        (b"Ascend910_95", "dav-c310"),
+        (b"Ascend950", "dav-c310"),
+    ):
+        assert jit.detect_architecture() == target_arch
+    soc_name = b"Ascend910B"
     with pytest.raises(RuntimeError, match="Unsupported"):
-        architecture_for_soc("Ascend910B")
+        jit.detect_architecture()
 
     tables = {name: {"num_rows": 3, "row_bytes": 264} for name in "abc"}
     layout = BmLayout(tables, {"a": 0, "b": 0, "c": 1}, 2, 2)

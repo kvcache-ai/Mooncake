@@ -11,24 +11,20 @@ import tempfile
 from pathlib import Path
 
 
-def architecture_for_soc(soc_name):
-    """Map the SoC names recognized by MemFabric to AscendC targets."""
-    if "Ascend910_93" in soc_name:
-        return "a3"
-    if "Ascend910_95" in soc_name or "Ascend950" in soc_name:
-        return "a5"
-    raise RuntimeError(f"Unsupported MemFabric Engram SoC: {soc_name!r}")
-
-
 def detect_architecture():
-    """Read the current NPU's SoC after the caller selects its device."""
+    """Select the AscendC target for the current NPU."""
     library = ctypes.CDLL("libascendcl.so")
     library.aclrtGetSocName.argtypes = ()
     library.aclrtGetSocName.restype = ctypes.c_char_p
     name = library.aclrtGetSocName()
     if not name:
         raise RuntimeError("Cannot detect the current Ascend NPU SoC")
-    return architecture_for_soc(name.decode("ascii"))
+    soc_name = name.decode("ascii")
+    if "Ascend910_93" in soc_name:
+        return "dav-c220"
+    if "Ascend910_95" in soc_name or "Ascend950" in soc_name:
+        return "dav-c310"
+    raise RuntimeError(f"Unsupported MemFabric Engram SoC: {soc_name!r}")
 
 
 class GvaGatherKernel:
@@ -58,7 +54,7 @@ class GvaGatherKernel:
 
 
 @functools.lru_cache(maxsize=2)
-def load_kernel(arch):
+def load_kernel(target_arch):
     compiler = shutil.which("bisheng")
     root = Path(os.environ.get("MEMFABRIC_HYBRID_HOME_PATH", ""))
     if not compiler:
@@ -74,7 +70,6 @@ def load_kernel(arch):
     if include is None:
         raise RuntimeError("MemFabric SHM AICore headers are unavailable")
     source = Path(__file__).with_name("gather.cpp")
-    target_arch = {"a3": "dav-c220", "a5": "dav-c310"}[arch]
     key = hashlib.sha256(
         source.read_bytes() + target_arch.encode() + str(include).encode()
     ).hexdigest()[:20]
