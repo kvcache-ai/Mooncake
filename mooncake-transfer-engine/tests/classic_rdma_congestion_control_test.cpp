@@ -33,11 +33,11 @@ TEST(ClassicRdmaCongestionControlTest, RuntimeOffLeavesQueueUnchanged) {
         .mode = adaptive_congestion_control::Mode::kOff});
     Transport::Slice slice{};
     slice.length = 64;
-    std::vector<Transport::Slice *> queued{&slice};
+    RdmaPendingSlices queued{&slice};
 
     EXPECT_EQ(adapter.gate(queued), 1u);
 
-    EXPECT_EQ(queued, std::vector<Transport::Slice *>({&slice}));
+    EXPECT_EQ(queued, RdmaPendingSlices({&slice}));
 }
 
 TEST(ClassicRdmaCongestionControlTest, ObserveModeAdmitsBeyondByteWindow) {
@@ -48,7 +48,7 @@ TEST(ClassicRdmaCongestionControlTest, ObserveModeAdmitsBeyondByteWindow) {
     ClassicRdmaCongestionControl adapter(config);
     Transport::Slice first{}, second{}, third{};
     first.length = second.length = third.length = 64;
-    std::vector<Transport::Slice *> queued{&first, &second, &third};
+    RdmaPendingSlices queued{&first, &second, &third};
     adapter.prepare(queued, "peer@nic");
 
     EXPECT_EQ(adapter.gate(queued), 3u);
@@ -68,7 +68,7 @@ TEST(ClassicRdmaCongestionControlTest, SuccessfulCompletionReopensByteWindow) {
     Transport::Slice first{}, second{};
     first.length = second.length = 64;
     auto *endpoint = reinterpret_cast<RdmaEndPoint *>(uintptr_t{1});
-    std::vector<Transport::Slice *> first_queue{&first}, next_queue{&second};
+    RdmaPendingSlices first_queue{&first}, next_queue{&second};
     adapter.prepare(&first, "peer@nic");
     adapter.prepare(&second, "peer@nic");
     adapter.bindEndpoint(&first, endpoint);
@@ -95,8 +95,8 @@ TEST(ClassicRdmaCongestionControlTest,
     adapter.prepare(&old, "peer@nic");
     adapter.prepare(&next, "peer@nic");
     adapter.prepare(&other_route, "other-peer@nic");
-    std::vector<Transport::Slice *> old_queue{&old}, next_queue{&next};
-    std::vector<Transport::Slice *> other_queue{&other_route};
+    RdmaPendingSlices old_queue{&old}, next_queue{&next};
+    RdmaPendingSlices other_queue{&other_route};
     ASSERT_EQ(adapter.gate(old_queue), 1u);
 
     adapter.resetDevice();
@@ -132,7 +132,7 @@ TEST(ClassicRdmaCongestionControlTest,
         adapter.prepare(slice, "peer@nic");
         adapter.bindEndpoint(slice, endpoint);
     }
-    std::vector<Transport::Slice *> queued{&stale};
+    RdmaPendingSlices queued{&stale};
     ASSERT_EQ(adapter.gate(queued), 1u);
     adapter.resetDevice();
     adapter.complete(&stale, IBV_WC_SUCCESS);
@@ -159,7 +159,7 @@ TEST(ClassicRdmaCongestionControlTest, CleanSuccessGrowsWindowOnNextTick) {
     probe.length = 16;
     for (auto *slice : {&completed, &outstanding, &probe})
         adapter.prepare(slice, "peer@nic");
-    std::vector<Transport::Slice *> queued{&completed};
+    RdmaPendingSlices queued{&completed};
     ASSERT_EQ(adapter.gate(queued), 1u);
     adapter.complete(&completed, IBV_WC_SUCCESS);
     adapter.tick(1);
@@ -182,8 +182,8 @@ TEST(ClassicRdmaCongestionControlTest, DeferredSliceStaysOnOwnerPathQueue) {
     first.length = 64;
     Transport::Slice deferred{};
     deferred.length = 64;
-    std::vector<Transport::Slice *> first_queue{&first};
-    std::vector<Transport::Slice *> second_queue{&deferred};
+    RdmaPendingSlices first_queue{&first};
+    RdmaPendingSlices second_queue{&deferred};
 
     adapter.prepare(&first, "peer@nic");
     adapter.prepare(&deferred, "peer@nic");
@@ -205,7 +205,7 @@ TEST(ClassicRdmaCongestionControlTest, BatchPrepareSharesOneRouteWindow) {
     first.length = 64;
     Transport::Slice second{};
     second.length = 64;
-    std::vector<Transport::Slice *> queued{&first, &second};
+    RdmaPendingSlices queued{&first, &second};
 
     adapter.prepare(queued, "peer@nic");
 
@@ -222,7 +222,7 @@ TEST(ClassicRdmaCongestionControlTest,
     ClassicRdmaCongestionControl adapter(config);
     Transport::Slice active{};
     active.length = 48;
-    std::vector<Transport::Slice *> initial{&active};
+    RdmaPendingSlices initial{&active};
     adapter.prepare(initial, "peer@nic");
     ASSERT_EQ(adapter.gate(initial), 1u);
 
@@ -231,7 +231,7 @@ TEST(ClassicRdmaCongestionControlTest,
     task.slice_count = 1;
     first.task = &task;
     first.length = second.length = 16;
-    std::vector<Transport::Slice *> queued{&first, &second};
+    RdmaPendingSlices queued{&first, &second};
     adapter.prepare(queued, "peer@nic");
     for (int retry = 0; retry < 3; ++retry) {
         EXPECT_EQ(adapter.gate(queued), 0u);
@@ -255,7 +255,7 @@ TEST(ClassicRdmaCongestionControlTest, ActiveRouteAdmitsCompleteShortTail) {
     Transport::Slice active{}, tail{};
     active.length = 48;
     tail.length = 16;
-    std::vector<Transport::Slice *> initial{&active}, queued{&tail};
+    RdmaPendingSlices initial{&active}, queued{&tail};
     adapter.prepare(initial, "peer@nic");
     adapter.prepare(queued, "peer@nic");
     ASSERT_EQ(adapter.gate(initial), 1u);
@@ -273,7 +273,7 @@ TEST(ClassicRdmaCongestionControlTest,
     ClassicRdmaCongestionControl adapter(config);
     Transport::Slice completed{};
     completed.length = 16;
-    std::vector<Transport::Slice *> growth{&completed};
+    RdmaPendingSlices growth{&completed};
     adapter.prepare(growth, "peer@nic");
     for (uint64_t epoch = 1; epoch <= 4; ++epoch) {
         ASSERT_EQ(adapter.gate(growth), 1u);
@@ -282,11 +282,11 @@ TEST(ClassicRdmaCongestionControlTest,
     }
     Transport::Slice active{};
     active.length = 48;
-    std::vector<Transport::Slice *> initial{&active};
+    RdmaPendingSlices initial{&active};
     adapter.prepare(initial, "peer@nic");
     ASSERT_EQ(adapter.gate(initial), 1u);
     Transport::Slice slices[6]{};
-    std::vector<Transport::Slice *> queued;
+    RdmaPendingSlices queued;
     for (auto &slice : slices) {
         slice.length = 16;
         queued.push_back(&slice);
@@ -311,7 +311,7 @@ TEST(ClassicRdmaCongestionControlTest,
     active.length = 32;
     first.length = 16;
     second.length = 32;
-    std::vector<Transport::Slice *> initial{&active}, queued{&first, &second};
+    RdmaPendingSlices initial{&active}, queued{&first, &second};
     adapter.prepare(initial, "peer@nic");
     adapter.prepare(&first, "peer@nic");
     adapter.prepare(&second, "other@nic");
@@ -329,7 +329,7 @@ TEST(ClassicRdmaCongestionControlTest,
     ClassicRdmaCongestionControl adapter(config);
     Transport::Slice active{}, slices[3]{};
     active.length = 16;
-    std::vector<Transport::Slice *> initial{&active}, queued;
+    RdmaPendingSlices initial{&active}, queued;
     adapter.prepare(initial, "peer@nic");
     ASSERT_EQ(adapter.gate(initial), 1u);
     for (auto &slice : slices) {
@@ -352,8 +352,8 @@ TEST(ClassicRdmaCongestionControlTest, OffAndObserveDoNotGroupReplenishment) {
         Transport::Slice active{}, first{}, second{};
         active.length = 48;
         first.length = second.length = 16;
-        std::vector<Transport::Slice *> empty, initial{&active};
-        std::vector<Transport::Slice *> queued{&first, &second};
+        RdmaPendingSlices empty, initial{&active};
+        RdmaPendingSlices queued{&first, &second};
         EXPECT_EQ(adapter.gate(empty), 0u);
         adapter.prepare(initial, "peer@nic");
         adapter.prepare(queued, "peer@nic");
@@ -373,7 +373,7 @@ TEST(ClassicRdmaCongestionControlTest, CompletionLetsRetryReacquire) {
     ClassicRdmaCongestionControl adapter(config);
     Transport::Slice slice{};
     slice.length = 64;
-    std::vector<Transport::Slice *> queued{&slice};
+    RdmaPendingSlices queued{&slice};
     adapter.prepare(&slice, "peer@nic");
     ASSERT_EQ(adapter.gate(queued), 1u);
 
@@ -392,7 +392,7 @@ TEST(ClassicRdmaCongestionControlTest, LocalHandoffRebindsRouteOwner) {
         Transport::Slice slice{};
         slice.length = 64;
         failed_adapter.prepare(&slice, path);
-        std::vector<Transport::Slice *> queued{&slice};
+        RdmaPendingSlices queued{&slice};
         ASSERT_EQ(failed_adapter.gate(queued), 1u);
         ASSERT_TRUE(slice.rdma_congestion_control_permit.active());
         // Local failover retains the remote NIC path on the same slice.
@@ -419,7 +419,7 @@ TEST(ClassicRdmaCongestionControlTest,
     Transport::Slice next{};
     next.length = 64;
     auto *endpoint = reinterpret_cast<RdmaEndPoint *>(uintptr_t{1});
-    std::vector<Transport::Slice *> queued{&failed};
+    RdmaPendingSlices queued{&failed};
 
     adapter.prepare(&failed, "peer@nic");
     adapter.bindEndpoint(&failed, endpoint);
@@ -445,7 +445,7 @@ TEST(ClassicRdmaCongestionControlTest, StaleEndpointFailureIsIgnored) {
     next.length = 64;
     auto *old_endpoint = reinterpret_cast<RdmaEndPoint *>(uintptr_t{1});
     auto *new_endpoint = reinterpret_cast<RdmaEndPoint *>(uintptr_t{2});
-    std::vector<Transport::Slice *> queued{&stale};
+    RdmaPendingSlices queued{&stale};
 
     adapter.prepare(&stale, "peer@nic");
     adapter.bindEndpoint(&stale, old_endpoint);
@@ -473,7 +473,7 @@ TEST(ClassicRdmaCongestionControlTest,
     Transport::Slice next{};
     next.length = 64;
     auto *reused_endpoint = reinterpret_cast<RdmaEndPoint *>(uintptr_t{1});
-    std::vector<Transport::Slice *> queued{&stale};
+    RdmaPendingSlices queued{&stale};
 
     adapter.prepare(&stale, "peer@nic");
     adapter.bindEndpoint(&stale, reused_endpoint);
@@ -510,8 +510,8 @@ TEST(ClassicRdmaCongestionControlTest,
     task.slice_count = 1;
     Transport::Slice first{};
     first.length = 64;
-    std::vector<Transport::Slice *> first_queue{&first};
-    std::vector<Transport::Slice *> target_queue{deferred};
+    RdmaPendingSlices first_queue{&first};
+    RdmaPendingSlices target_queue{deferred};
     adapter.prepare(&first, "peer@nic");
     adapter.prepare(deferred, "peer@nic");
     ASSERT_EQ(adapter.gate(first_queue), 1u);
@@ -603,8 +603,8 @@ TEST(ClassicRdmaCongestionControlTest,
     blocker_a.length = blocker_b.length = 64;
     first.prepare(&blocker_a, "path-a");
     second.prepare(&blocker_b, "path-b");
-    std::vector<Transport::Slice *> queue_a{&blocker_a}, queue_b{&blocker_b};
-    std::vector<Transport::Slice *> queued{slice};
+    RdmaPendingSlices queue_a{&blocker_a}, queue_b{&blocker_b};
+    RdmaPendingSlices queued{slice};
     ASSERT_EQ(first.gate(queue_a), 1u);
     ASSERT_EQ(second.gate(queue_b), 1u);
     first.prepare(slice, "path-a");
@@ -659,7 +659,7 @@ TEST(ClassicRdmaCongestionControlTest,
     tail.length = 32;
     other_route.length = 32;
     second.prepare(&tail, "path-b");
-    std::vector<Transport::Slice *> partial{slice, &tail};
+    RdmaPendingSlices partial{slice, &tail};
     // The 16-byte admission leaves 16 bytes free, so the 32-byte tail defers.
     // Together they are below one 64-byte replenishment group and roll back.
     ASSERT_EQ(second.gate(partial), 0u);
@@ -667,7 +667,7 @@ TEST(ClassicRdmaCongestionControlTest,
     EXPECT_EQ(detail.failure_scope.value, TaskCongestionFailureScope::kRoute);
     previous = detail;
     second.prepare(&other_route, "path-c");
-    std::vector<Transport::Slice *> other_queue{&other_route};
+    RdmaPendingSlices other_queue{&other_route};
     ASSERT_EQ(second.gate(other_queue), 1u);
     ASSERT_EQ(second.gate(queued), 0u);
     ASSERT_TRUE(transports.getTaskCongestionDetail(batch_id, 0, detail).ok());
@@ -704,7 +704,7 @@ TEST(ClassicRdmaCongestionControlTest,
     blocker.length = 64;
     adapter.prepare(&blocker, "peer@nic");
     adapter.prepare(slice, "peer@nic");
-    std::vector<Transport::Slice *> blocking{&blocker}, queued{slice};
+    RdmaPendingSlices blocking{&blocker}, queued{slice};
     ASSERT_EQ(adapter.gate(blocking), 1u);
     ASSERT_EQ(adapter.gate(queued), 0u);
     TaskCongestionDetail before, after;
@@ -764,8 +764,8 @@ TEST(ClassicRdmaCongestionControlTest,
     blocker.length = 64;
     adapter.prepare(&blocker, "peer@nic");
     adapter.prepare(deferred, "peer@nic");
-    std::vector<Transport::Slice *> blocker_queue{&blocker};
-    std::vector<Transport::Slice *> deferred_queue{deferred};
+    RdmaPendingSlices blocker_queue{&blocker};
+    RdmaPendingSlices deferred_queue{deferred};
     ASSERT_EQ(adapter.gate(blocker_queue), 1u);
     EXPECT_EQ(adapter.gate(deferred_queue), 0u);
 
@@ -809,7 +809,7 @@ TEST(ClassicRdmaCongestionControlTest,
     auto *endpoint = reinterpret_cast<RdmaEndPoint *>(uintptr_t{1});
     adapter.prepare(slice, "peer@nic");
     adapter.bindEndpoint(slice, endpoint);
-    std::vector<Transport::Slice *> queued{slice};
+    RdmaPendingSlices queued{slice};
     ASSERT_EQ(adapter.gate(queued), 1u);
     EXPECT_FALSE(slice->rdma_congestion_control_observed_blocked.load());
     adapter.complete(slice, IBV_WC_RNR_RETRY_EXC_ERR);
@@ -847,7 +847,7 @@ TEST(ClassicRdmaCongestionControlTest,
     auto *endpoint = reinterpret_cast<RdmaEndPoint *>(uintptr_t{1});
     adapter.prepare(slice, "peer@nic");
     adapter.bindEndpoint(slice, endpoint);
-    std::vector<Transport::Slice *> queued{slice};
+    RdmaPendingSlices queued{slice};
     ASSERT_EQ(adapter.gate(queued), 1u);
     adapter.complete(slice, IBV_WC_RETRY_EXC_ERR);
 
@@ -908,7 +908,7 @@ TEST(ClassicRdmaCongestionControlTest,
     adapter.prepare(slice, path);
     adapter.observeUnavailable(slice, path, TaskCongestionFailureScope::kRoute,
                                1000);
-    std::vector<Transport::Slice *> queued{slice};
+    RdmaPendingSlices queued{slice};
     EXPECT_TRUE(slice->rdma_congestion_control_observed_blocked.load());
 
     TaskCongestionDetail detail;
@@ -965,7 +965,7 @@ TEST(ClassicRdmaCongestionControlTest,
     const std::string unavailable_path = "peer-b@nic";
     adapter.observeUnavailable(unavailable, unavailable_path,
                                TaskCongestionFailureScope::kRoute, 1000);
-    std::vector<Transport::Slice *> first_queue{&first}, queued{deferred};
+    RdmaPendingSlices first_queue{&first}, queued{deferred};
     ASSERT_EQ(adapter.gate(first_queue), 1u);
     ASSERT_EQ(adapter.gate(queued), 0u);
 
@@ -1134,7 +1134,7 @@ TEST(ClassicRdmaCongestionControlTest,
     auto *endpoint = reinterpret_cast<RdmaEndPoint *>(uintptr_t{1});
     adapter.prepare(slice, "peer@nic");
     adapter.bindEndpoint(slice, endpoint);
-    std::vector<Transport::Slice *> queued{slice};
+    RdmaPendingSlices queued{slice};
     ASSERT_EQ(adapter.gate(queued), 1u);
     adapter.resetDevice();
     adapter.complete(slice, IBV_WC_RNR_RETRY_EXC_ERR);
@@ -1169,7 +1169,7 @@ TEST(ClassicRdmaCongestionControlTest,
     failed_adapter.prepare(slice, path);
     failed_adapter.observeUnavailable(slice, path,
                                       TaskCongestionFailureScope::kDevice);
-    std::vector<Transport::Slice *> queued{slice};
+    RdmaPendingSlices queued{slice};
     TaskCongestionState state;
     ASSERT_TRUE(transports.getTaskCongestionState(batch_id, 0, state).ok());
     ASSERT_EQ(state, TaskCongestionState::kLongUnavailable);
@@ -1210,7 +1210,7 @@ TEST(ClassicRdmaCongestionControlTest,
     first_adapter.prepare(slice, path);
     first_adapter.observeUnavailable(slice, path,
                                      TaskCongestionFailureScope::kRoute);
-    std::vector<Transport::Slice *> queued{slice};
+    RdmaPendingSlices queued{slice};
     TaskCongestionState state;
     ASSERT_TRUE(transports.getTaskCongestionState(batch_id, 0, state).ok());
     ASSERT_EQ(state, TaskCongestionState::kLongUnavailable);
@@ -1253,7 +1253,7 @@ TEST(ClassicRdmaCongestionControlTest,
     first.length = 64;
     adapter.prepare(&first, "peer@nic");
     adapter.prepare(deferred, "peer@nic");
-    std::vector<Transport::Slice *> first_queue{&first};
+    RdmaPendingSlices first_queue{&first};
     ASSERT_EQ(adapter.gate(first_queue), 1u);
 
     std::atomic<bool> writing{false};
@@ -1271,7 +1271,7 @@ TEST(ClassicRdmaCongestionControlTest,
         done.store(true, std::memory_order_release);
     });
     while (!writing.load(std::memory_order_acquire)) std::this_thread::yield();
-    std::vector<Transport::Slice *> deferred_queue{deferred};
+    RdmaPendingSlices deferred_queue{deferred};
     do {
         adapter.gate(deferred_queue);
     } while (!done.load(std::memory_order_acquire));
