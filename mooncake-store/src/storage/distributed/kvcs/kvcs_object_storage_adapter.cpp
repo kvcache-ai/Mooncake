@@ -162,24 +162,33 @@ std::vector<tl::expected<void, ErrorCode>> KvcsObjectStorageAdapter::PutBatch(
         put_indices.push_back(i);
     }
 
-    std::vector<ObjectKey> encoded_keys;
-    encoded_keys.reserve(puts.size());
-    for (const auto& put : puts) encoded_keys.push_back(put.logical_key);
-    auto deleted = driver_->BatchDelete(encoded_keys);
-    if (deleted.size() != puts.size())
-        return Errors<void>(requests.size(), ErrorCode::INTERNAL_ERROR);
-
+    // EFC rejects duplicate writes, so probe existence first: keys the
+    // provider reports as stored are skipped (idempotent re-offload) and
+    // only absent keys reach the write path.
+    std::vector<ObjectKey> probe_keys;
+    probe_keys.reserve(puts.size());
+    for (const auto& put : puts) probe_keys.push_back(put.logical_key);
+    auto stored = driver_->BatchQuery(probe_keys);
     std::vector<KvcsIoRequest> pending;
     std::vector<size_t> pending_indices;
-    pending.reserve(puts.size());
-    pending_indices.reserve(put_indices.size());
-    for (size_t i = 0; i < deleted.size(); ++i) {
-        if (!deleted[i]) {
-            results[put_indices[i]] = tl::make_unexpected(deleted[i].error());
-            continue;
+    if (stored.size() == puts.size()) {
+        pending.reserve(puts.size());
+        pending_indices.reserve(put_indices.size());
+        for (size_t i = 0; i < stored.size(); ++i) {
+            if (stored[i]) {
+                VLOG(1) << "KVCS duplicate write for stored key; "
+                           "treating as stored: "
+                        << puts[i].logical_key;
+                results[put_indices[i]] = stored[i];
+                continue;
+            }
+            pending.push_back(std::move(puts[i]));
+            pending_indices.push_back(put_indices[i]);
         }
-        pending.push_back(std::move(puts[i]));
-        pending_indices.push_back(put_indices[i]);
+    } else {
+        // The probe failed wholesale: attempt every key.
+        pending = std::move(puts);
+        pending_indices = put_indices;
     }
 
     RunKvcsBatch<void>(

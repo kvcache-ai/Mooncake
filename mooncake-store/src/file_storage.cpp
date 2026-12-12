@@ -364,7 +364,15 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
                    << init_storage_backend_result.error();
         return init_storage_backend_result;
     }
-    if (config_.enable_dfs) {
+    // KVCS needs the segment mount and offload heartbeat; other DFS
+    // backends keep the write-through early return.
+    bool uses_kvcs = false;
+    if (auto distributed_backend =
+            std::dynamic_pointer_cast<DistributedStorageBackend>(
+                storage_backend_)) {
+        uses_kvcs = distributed_backend->UsesKvcs();
+    }
+    if (config_.enable_dfs && !uses_kvcs) {
         client_buffer_gc_running_.store(true);
         client_buffer_gc_thread_ =
             std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
