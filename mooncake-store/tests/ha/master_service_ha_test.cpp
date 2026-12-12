@@ -1,6 +1,9 @@
 #include "master_service.h"
 #include "master_service/master_service_test_peer.h"
+#include "kvcs_watermark_test_driver.h"
 #include "object_test_helpers.h"
+#include "storage/distributed/kvcs/kvcs_capacity_provider.h"
+#include "storage/distributed/kvcs/kvcs_storage_key.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -40,11 +43,16 @@ namespace mooncake::test {
 
 class FakeBatchHaKvBackend : public HaKvBackend {
    public:
-    ErrorCode DeleteRange(std::string_view, std::string_view) override {
-        return ErrorCode::INVALID_PARAMS;
+    ErrorCode DeleteRange(std::string_view begin_key,
+                          std::string_view end_key) override {
+        std::lock_guard lock(kvs_mutex_);
+        kvs_.erase(kvs_.lower_bound(std::string(begin_key)),
+                   kvs_.lower_bound(std::string(end_key)));
+        return ErrorCode::OK;
     }
 
     ErrorCode Get(std::string_view key, std::string& value) override {
+        std::lock_guard lock(kvs_mutex_);
         auto it = kvs_.find(std::string(key));
         if (it == kvs_.end()) {
             return ErrorCode::ETCD_KEY_NOT_EXIST;
@@ -54,12 +62,14 @@ class FakeBatchHaKvBackend : public HaKvBackend {
     }
 
     ErrorCode Put(std::string_view key, std::string_view value) override {
+        std::lock_guard lock(kvs_mutex_);
         kvs_[std::string(key)] = std::string(value);
         return ErrorCode::OK;
     }
 
     ErrorCode Range(std::string_view begin_key, std::string_view end_key,
                     size_t limit, std::vector<KvPair>& kvs) override {
+        std::lock_guard lock(kvs_mutex_);
         kvs.clear();
         for (auto it = kvs_.lower_bound(std::string(begin_key));
              it != kvs_.end() && it->first < end_key; ++it) {
@@ -74,6 +84,7 @@ class FakeBatchHaKvBackend : public HaKvBackend {
     bool SupportsTxn() const override { return true; }
 
     ErrorCode Txn(const KvTxn& txn) override {
+        std::lock_guard lock(kvs_mutex_);
         for (const auto& compare : txn.compares) {
             auto it = kvs_.find(compare.key);
             if (compare.kind == KvCompareKind::kKeyNotExists) {
@@ -92,6 +103,7 @@ class FakeBatchHaKvBackend : public HaKvBackend {
     }
 
    private:
+    std::mutex kvs_mutex_;
     std::map<std::string, std::string> kvs_;
 };
 
@@ -5947,6 +5959,188 @@ TEST_F(MasterServiceHATest,
                   ->GetSnapshot(kDefaultTenant)
                   ->charged_bytes,
               object_size);
+}
+
+TEST_F(MasterServiceBatchRecordE2ETest,
+       EagerOffloadCompletionRestoresLocalDiskReplica) {
+    const std::string cluster_id = "test_batch_eager_offload";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_enable_offload(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService primary(config);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(primary).SetBatchOpLogBackendForTesting(backend));
+    const std::string segment = "eager_offload_segment";
+    const auto mounted = PrepareSimpleSegment(primary, segment);
+    ASSERT_TRUE(
+        primary.MountLocalDiskSegment(mounted.client_id, true).has_value());
+    const std::string key = "eager_offload_key";
+    PutObjectOnSegment(primary, mounted.client_id, key, segment);
+
+    const auto tasks = primary.OffloadObjectHeartbeat(mounted.client_id, true);
+    ASSERT_TRUE(tasks.has_value()) << toString(tasks.error());
+    ASSERT_EQ(1u, tasks->size());
+    ASSERT_EQ(key, tasks->front().key);
+    StorageObjectMetadata metadata;
+    metadata.data_size = tasks->front().size;
+    metadata.transport_endpoint = "eager_offload_disk";
+    ASSERT_TRUE(
+        primary.NotifyOffloadSuccess(mounted.client_id, *tasks, {metadata}));
+
+    const auto replicas = primary.GetReplicaList(key, kDefaultTenant);
+    ASSERT_TRUE(replicas.has_value());
+    ASSERT_EQ(2u, replicas->replicas.size());
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 3, batch);
+    MockMetadataStore standby_metadata;
+    OpLogApplier applier(&standby_metadata, cluster_id);
+    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    ASSERT_EQ(ErrorCode::OK, reader.PollOnce().error);
+    const auto restored =
+        standby_metadata.GetMetadata(kDefaultTenant.value(), key);
+    ASSERT_TRUE(restored.has_value());
+    ASSERT_EQ(2u, restored->replicas.size());
+    const auto disk = std::find_if(
+        restored->replicas.begin(), restored->replicas.end(),
+        [](const auto& replica) { return replica.is_local_disk_replica(); });
+    ASSERT_NE(restored->replicas.end(), disk);
+    EXPECT_EQ(metadata.transport_endpoint,
+              disk->get_local_disk_descriptor().transport_endpoint);
+}
+
+TEST_F(MasterServiceBatchRecordE2ETest,
+       KvcsWatermarkRetriesAfterPromotionWithoutDeletingNewVersion) {
+    const std::string cluster = "test_kvcs_watermark_promotion";
+    const std::string key = "offloaded_key";
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    auto provider = std::make_shared<KvcsWatermarkDriverState>();
+    auto configure = [&](MasterServiceTestPeer& peer, bool evict) {
+        peer.ConfigureKvcsCapacityForTesting(
+            std::make_unique<KvcsCapacityProvider>(
+                1, "target-mp",
+                std::make_unique<KvcsWatermarkDriver>(provider)),
+            evict, 0.9, 0.7);
+    };
+    const auto config = MasterServiceConfig::builder()
+                            .set_default_kv_lease_ttl(1)
+                            .set_enable_ha(true)
+                            .set_enable_oplog(true)
+                            .set_enable_offload(true)
+                            .set_cluster_id(cluster)
+                            .set_oplog_batch_max_entries(1)
+                            .build();
+    OpLogBatchStorage storage(cluster, *backend);
+    OpLogBatchRecord batch;
+    std::string old_provider_key;
+    {
+        MasterService primary(config);
+        MasterServiceTestPeer peer(primary);
+        ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+        configure(peer, true);
+        const std::string segment = "kvcs_watermark_primary";
+        const auto mounted = PrepareSimpleSegment(primary, segment);
+        ASSERT_TRUE(primary.MountLocalDiskSegment(mounted.client_id, true));
+        PutObjectOnSegment(primary, mounted.client_id, key, segment);
+        const auto tasks =
+            primary.OffloadObjectHeartbeat(mounted.client_id, true);
+        ASSERT_TRUE(tasks);
+        ASSERT_EQ(1u, tasks->size());
+        ASSERT_TRUE(tasks->front().kvcs_storage_key);
+        const auto& old_storage_key = *tasks->front().kvcs_storage_key;
+        ASSERT_TRUE(IsVersionedKvcsStorageKey(old_storage_key));
+        old_provider_key = EncodeKvcsKey(old_storage_key);
+        provider->objects.insert(old_provider_key);
+        StorageObjectMetadata stored{};
+        stored.data_size = tasks->front().size;
+        ASSERT_TRUE(
+            primary.NotifyOffloadSuccess(mounted.client_id, *tasks, {stored}));
+        ReadBatchEventually(storage, 3, batch);
+        MockMetadataStore follower;
+        OpLogApplier applier(&follower, cluster);
+        OpLogBatchStandbyReader reader(cluster, *backend, applier);
+        ASSERT_EQ(ErrorCode::OK, reader.PollOnce().error);
+        const auto replica_state = follower.GetMetadata(key);
+        ASSERT_TRUE(replica_state);
+        ASSERT_EQ(2u, replica_state->replicas.size());
+        const auto disk = std::find_if(
+            replica_state->replicas.begin(), replica_state->replicas.end(),
+            [](const auto& replica) { return replica.is_dfs_replica(); });
+        ASSERT_NE(replica_state->replicas.end(), disk);
+        EXPECT_EQ(old_storage_key, disk->get_dfs_descriptor().file_path);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        peer.RunBatchEvictForTesting(1.0, 1.0);
+        ReadBatchEventually(storage, 4, batch);
+
+        backend->BlockTxn();
+        peer.RefreshKvcsDfsUsageForTesting();
+        EXPECT_TRUE(backend->WaitForBlockedTxn());
+        peer.RefreshKvcsDfsUsageForTesting();
+        EXPECT_TRUE(provider->deleted_keys.empty());
+        backend->AllowTxn();
+        ReadBatchEventually(storage, 5, batch);
+        ASSERT_EQ(1u, batch.entries.size());
+        EXPECT_EQ(OpType::REMOVE, batch.entries.front().op_type);
+        EXPECT_EQ(old_storage_key, batch.entries.front().kvcs_delete_key);
+
+        provider->fail_delete = true;
+        peer.RefreshKvcsDfsUsageForTesting();
+        EXPECT_TRUE(provider->objects.contains(old_provider_key));
+        std::vector<KvcsDeleteBatch> pending;
+        ASSERT_EQ(ErrorCode::OK, storage.ReadKvcsDeletes(1, pending));
+        ASSERT_EQ(1u, pending.size());
+        EXPECT_EQ(std::vector<std::string>{old_storage_key},
+                  pending.front().storage_keys);
+    }
+
+    HotStandbyConfig standby_config;
+    standby_config.enable_verification = false;
+    standby_config.enable_snapshot_bootstrap = false;
+    HotStandbyService standby(standby_config);
+    standby.SetCatchUpBatchKvBackendForTesting(backend);
+    ASSERT_EQ(ErrorCode::OK, standby.Start("", "", cluster));
+    StandbySnapshot snapshot;
+    ASSERT_EQ(ErrorCode::OK, standby.PromoteAndExportSnapshot(snapshot));
+    ASSERT_EQ(5u, snapshot.oplog_sequence_id);
+    ASSERT_TRUE(snapshot.objects.empty());
+
+    MasterService promoted(config);
+    MasterServiceTestPeer peer(promoted);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    configure(peer, false);
+    const auto mounted = PrepareSimpleSegment(promoted, "kvcs_watermark_new");
+    ReplicateConfig replicate;
+    replicate.dfs_replica_num = 1;
+    const auto created = promoted.PutStart(mounted.client_id, key,
+                                           kDefaultTenant, 1024, replicate);
+    ASSERT_TRUE(created);
+    const auto disk = std::find_if(
+        created->begin(), created->end(),
+        [](const auto& replica) { return replica.is_dfs_replica(); });
+    ASSERT_NE(created->end(), disk);
+    const auto new_provider_key =
+        EncodeKvcsKey(disk->get_dfs_descriptor().file_path);
+    ASSERT_NE(old_provider_key, new_provider_key);
+    provider->objects.insert(new_provider_key);
+    ASSERT_TRUE(promoted.PutEnd(mounted.client_id, key, kDefaultTenant,
+                                ReplicaType::ALL));
+    ReadBatchEventually(storage, 7, batch);
+
+    provider->fail_delete = false;
+    peer.RefreshKvcsDfsUsageForTesting();
+    EXPECT_FALSE(provider->objects.contains(old_provider_key));
+    EXPECT_TRUE(provider->objects.contains(new_provider_key));
+    std::vector<KvcsDeleteBatch> pending;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadKvcsDeletes(1, pending));
+    EXPECT_TRUE(pending.empty());
 }
 
 TEST_F(MasterServiceHATest,

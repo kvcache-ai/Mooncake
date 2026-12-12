@@ -1169,6 +1169,10 @@ class MasterService {
                                      const TenantId& tenant_id,
                                      Replica& replica)
         -> tl::expected<bool, ErrorCode>;
+    // Caller holds the metadata write lock and has checked disk registration.
+    auto RegisterLocalDiskReplica(ObjectMetadata& metadata,
+                                  const UUID& client_id, Replica& replica)
+        -> tl::expected<bool, ErrorCode>;
     // Caller must hold client_mutex_.
     std::unordered_set<UUID, boost::hash<UUID>> GetRetainingClientIdsLocked()
         const;
@@ -1539,6 +1543,7 @@ class MasterService {
     void InitKvcsDfsEviction();
     void RefreshKvcsDfsUsage();
     void RunKvcsDfsEviction(const DfsUsageSnapshot& usage);
+    bool ReclaimDurableKvcsDeletes();
     bool RunBucketDfsEvictionInternal(bool force_one);
     bool TryRecoverDfsSpaceAfterAllocationFailure();
     void InitDfsAllocatorFromEnvironment(const MasterServiceConfig& config);
@@ -1563,7 +1568,11 @@ class MasterService {
     // appended to it on success.
     tl::expected<void, ErrorCode> PushOffloadingQueue(
         const ObjectIdentity& object_id, Replica& replica,
-        std::vector<UUID>* mirror_clients = nullptr);
+        std::vector<UUID>* mirror_clients = nullptr,
+        const std::string& kvcs_storage_key = {});
+    tl::expected<void, ErrorCode> CompleteKvcsOffload(
+        const UUID& client_id, const ObjectIdentity& object_id,
+        const OffloadTaskItem& task, int64_t data_size);
 
     // Cancels the offload task on `object_id`, releasing the source refcnt
     // and dropping the task marker along with its mirrors. Returns false
@@ -2337,7 +2346,8 @@ class MasterService {
         const std::string& payload);
     tl::expected<OpLogEntry, ErrorCode> AppendOpLogWithDurableFinalize(
         OpType type, const std::string& tenant_id, const std::string& key,
-        const std::string& payload, DurableFinalizeCallback callback);
+        const std::string& payload, DurableFinalizeCallback callback,
+        const std::string& kvcs_delete_key = {});
     // Commit a set of entries as one indivisible batch record, so a durable
     // prefix either covers the whole set or none of it. Returns the last
     // assigned sequence id on success.
@@ -2348,7 +2358,8 @@ class MasterService {
     tl::expected<OpLogEntry, ErrorCode> AppendReservedOpLogWithDurableFinalize(
         OrderedOpLogWriter::Reservation&& reservation, OpType type,
         const std::string& tenant_id, const std::string& key,
-        const std::string& payload, DurableFinalizeCallback callback);
+        const std::string& payload, DurableFinalizeCallback callback,
+        const std::string& kvcs_delete_key = {});
 
     // Standby-restored memory endpoints remain unreadable until the owning
     // Client has successfully remounted them.

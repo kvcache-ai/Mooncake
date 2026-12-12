@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "storage/distributed/distributed_storage_backend.h"
+#include "storage/distributed/kvcs/kvcs_storage_key.h"
 
 namespace mooncake {
 namespace {
@@ -243,6 +244,41 @@ TEST_F(ObjectStorageAdapterTest, ObjectStorageModeValidatesDfsRequests) {
     ASSERT_EQ(read_results.size(), 1);
     ASSERT_FALSE(read_results.front());
     EXPECT_EQ(read_results.front().error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST_F(ObjectStorageAdapterTest, KvcsUsesVersionedKeyForDfsWritesAndReads) {
+    DistributedStorageConfig config;
+    config.fs_adapter_type = "kvcs-lowlevel";
+    auto adapter = std::make_unique<FakeObjectStorageAdapter>();
+    auto* provider = adapter.get();
+    DistributedStorageBackend backend({}, config, nullptr, std::move(adapter));
+    ASSERT_TRUE(backend.Init());
+
+    const std::string storage_key = NewKvcsStorageKey();
+    std::string payload = "versioned value";
+    DistributedFSDescriptor descriptor{.file_path = storage_key,
+                                       .object_size = payload.size()};
+    const auto write = backend.BatchWrite(
+        {{"user-key", descriptor, {{payload.data(), payload.size()}}}});
+    ASSERT_EQ(1u, write.size());
+    ASSERT_TRUE(write.front());
+    EXPECT_EQ(payload, provider->objects.at(storage_key));
+    EXPECT_FALSE(provider->objects.contains("user-key"));
+
+    std::string received(payload.size(), '\0');
+    const auto read = backend.BatchRead(
+        {{"user-key", descriptor, {{received.data(), received.size()}}}});
+    ASSERT_EQ(1u, read.size());
+    ASSERT_TRUE(read.front());
+    EXPECT_EQ(payload, received);
+
+    std::array<char, 5> window{};
+    const auto partial = backend.BatchRead(
+        {{"user-key", descriptor, {{window.data(), window.size()}}, 3, true}});
+    ASSERT_EQ(1u, partial.size());
+    ASSERT_TRUE(partial.front());
+    EXPECT_EQ(payload.substr(3, window.size()),
+              std::string(window.data(), window.size()));
 }
 
 TEST_F(ObjectStorageAdapterTest, ObjectStorageModeRunsEnabledHealthCheck) {

@@ -466,8 +466,8 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     storage_object_sizes.reserve(offloading_objects.size());
     task_by_storage_key.reserve(offloading_objects.size());
     for (const auto& task : offloading_objects) {
-        const auto storage_key =
-            TenantId(task.tenant_id).MakeScopedKey(task.key);
+        const auto storage_key = task.kvcs_storage_key.value_or(
+            TenantId(task.tenant_id).MakeScopedKey(task.key));
         storage_object_sizes.emplace(storage_key, task.size);
         task_by_storage_key.emplace(storage_key, task);
     }

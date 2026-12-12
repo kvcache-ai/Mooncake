@@ -51,17 +51,19 @@ single mountpoint, and Standard addresses one provider namespace.
 The value must be nonempty and no larger than `MOONCAKE_KVCS_MAX_VALUE_SIZE`
 (4 MiB by default). The adapter returns `INVALID_PARAMS` for oversized values
 before provider I/O. Mooncake requires single-tenant mode and encodes the
-tenant-scoped key as `mc1:` followed by hex. `MOONCAKE_KVCS_MAX_KEY_SIZE`
+storage key as `mc1:` followed by hex. `MOONCAKE_KVCS_MAX_KEY_SIZE`
 applies to the encoded key, including the prefix.
 
-Put and Upsert share the KVCS write path. The adapter checks for existing keys
-before writing and treats a key reported as present as a successful write.
-An Upsert can therefore leave the previous provider value in place.
+Put and Upsert share the KVCS write path. The adapter treats an existing
+storage key as a successful write. With OpLog enabled, each new KVCS replica
+uses a unique storage key, so an Upsert writes a fresh version. With OpLog
+disabled, an Upsert can leave the previous provider value in place.
 
 Remove and BatchRemove first use the existing Master metadata removal, then
-delete only the keys whose metadata removal succeeded. A provider delete
-failure is returned after metadata removal and can leave the value in KVCS.
-RemoveByRegex and RemoveAll return `NOT_SUPPORTED`.
+delete the legacy storage keys whose metadata removal succeeded. For versioned
+replicas, Master deletes the value asynchronously from the durable OpLog
+delete intent and retries provider failures. RemoveByRegex and RemoveAll
+return `NOT_SUPPORTED`.
 
 Reads use the object size stored in Master metadata and reject a shorter or
 longer KVCS value. An explicit KVCS `OBJECT_NOT_FOUND` conditionally removes
@@ -176,11 +178,13 @@ scans `DfsEvictionIndex` from the coldest entries and targets enough bytes to
 reach `MOONCAKE_DFS_EVICTION_LOW_WATERMARK`. Completed `DFS` and `LOCAL_DISK`
 replicas remain eligible after their memory replicas are evicted. Master skips
 hard-pinned objects.
-For each eligible object, Master deletes the provider value before removing
-the replica metadata, with both steps under the same key lock. A failed
-provider delete leaves metadata in place for a later retry. The next capacity
-refresh measures actual usage, which can remain above the low watermark if
-too little Mooncake data is eligible.
+With OpLog disabled, Master deletes the provider value under the key lock
+before removing the replica metadata. With OpLog enabled, Master evicts
+versioned DFS replicas after their read leases expire. It records the metadata
+change and the delete intent in the same durable transaction. The serving
+Master retries outstanding intents after failover. Legacy replicas remain
+readable and are excluded from OpLog watermark eviction.
 
-Automatic KVCS watermark eviction is disabled when OpLog durability is enabled
-because provider deletion is not yet tied to the durable metadata finalizer.
+With OpLog enabled, eager offload publishes a shared DFS replica. Upgrade all
+masters and clients together before resuming writes on an OpLog-enabled KVCS
+deployment.
