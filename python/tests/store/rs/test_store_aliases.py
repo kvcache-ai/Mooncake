@@ -47,6 +47,65 @@ def store_module(monkeypatch: pytest.MonkeyPatch):
     return importlib.import_module("mooncake.store.rs.store")
 
 
+@pytest.mark.parametrize("madv_hugepage", [None, False, True])
+def test_host_allocator_passes_thp_option(
+    store_module, monkeypatch: pytest.MonkeyPatch, madv_hugepage
+) -> None:
+    calls = []
+    monkeypatch.setattr(
+        store_module._native,
+        "MooncakeHostMemAllocator",
+        lambda **kwargs: calls.append(kwargs),
+    )
+
+    store_module.MooncakeHostMemAllocator(False, "2MB", madv_hugepage=madv_hugepage)
+
+    assert calls == [
+        {
+            "use_hugepage": False,
+            "hugepage_size": 2 * 1024 * 1024,
+            "madv_hugepage": madv_hugepage,
+        }
+    ]
+
+
+@pytest.mark.parametrize("hugepage_size", ["512MB", " 512m ", "536870912", 536870912])
+def test_host_allocator_passes_512_mib_hugetlb_size(
+    store_module, monkeypatch: pytest.MonkeyPatch, hugepage_size
+) -> None:
+    calls = []
+    monkeypatch.setattr(
+        store_module._native,
+        "MooncakeHostMemAllocator",
+        lambda **kwargs: calls.append(kwargs),
+    )
+
+    store_module.MooncakeHostMemAllocator(True, hugepage_size)
+
+    assert calls[0]["hugepage_size"] == 512 * 1024 * 1024
+
+
+def test_setup_preserves_explicit_thp_disable(store_module, monkeypatch) -> None:
+    monkeypatch.setenv("MC_STORE_MADV_HUGEPAGE", "1")
+    store = store_module.MooncakeDistributedStore()
+    calls = []
+    store._invoke = lambda name, *args, **kwargs: calls.append((name, kwargs))
+
+    store.setup("127.0.0.1", "http://metadata", 4096, 4096, madv_hugepage=False)
+    store.setup(
+        {
+            "local_hostname": "127.0.0.1",
+            "metadata_url": "redis://localhost:6379/0",
+            "madv_hugepage": "off",
+        }
+    )
+
+    assert len(calls) == 2
+    for name, kwargs in calls:
+        assert name == "setup"
+        assert kwargs["madv_hugepage"] is False
+
+
 def test_rs_source_module_exports_native_buffer_pool(store_module) -> None:
     assert store_module.BufferPool is not None
     assert store_module.RegisteredBufferPool is store_module.BufferPool

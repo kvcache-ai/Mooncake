@@ -303,12 +303,15 @@ Allocation is split by storage ownership.
 - remote allocations use control-plane RPC to the owning client
 - remote allocator capacity errors remain owner-local results; transport or protocol failures quarantine that owner and let placement move on
 
-Local memory supports two backing strategies:
+Local storage and scratch memory support three allocation modes:
 
 - transport-managed memory through the TE/TENT transport
-- hugepage-backed native memory allocated directly by store-rs and then registered into the transport
+- native HugeTLB mappings allocated from the host's reserved pool
+- ordinary native mappings with `MADV_HUGEPAGE` advice
 
-The Python host allocator uses shared `memfd` + `mmap`, and can also request hugepage-backed shm regions when the host kernel is configured for hugepages.
+The Python host allocator uses shared `memfd` mappings. HugeTLB uses a
+hugetlb-backed fd. THP uses an ordinary fd and passes the advice request to
+the dummy server so it can align and advise its own mapping of the same fd.
 
 Reclaim is explicit and route-aware.
 

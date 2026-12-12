@@ -1243,6 +1243,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
             return result;
         }
         let primary = self.segment_name()?;
+        let page_mode = self.local_memory.page_mode()?;
         let mut announcements = Vec::new();
         for plan in self.storage_segment_plans(storage_bytes)? {
             let attach_primary = {
@@ -1274,8 +1275,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
                         tags: self.local_memory.tags.clone(),
                         location: plan.location,
                         alignment: self.local_memory.alignment,
-                        hugepage_enabled: self.local_memory.hugepage_enabled,
-                        hugepage_size_bytes: self.local_memory.hugepage_size_bytes,
+                        page_mode,
                     },
                 )?;
                 if !attach_primary {

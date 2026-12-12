@@ -94,6 +94,9 @@ def _normalize_hugepage_size(value) -> int | None:
             "2m": 2 * 1024 * 1024,
             "2mb": 2 * 1024 * 1024,
             "2097152": 2 * 1024 * 1024,
+            "512m": 512 * 1024 * 1024,
+            "512mb": 512 * 1024 * 1024,
+            "536870912": 512 * 1024 * 1024,
             "1g": 1024 * 1024 * 1024,
             "1gb": 1024 * 1024 * 1024,
             "1073741824": 1024 * 1024 * 1024,
@@ -101,7 +104,7 @@ def _normalize_hugepage_size(value) -> int | None:
         if normalized in mapping:
             return mapping[normalized]
     raise ValueError(
-        f"unsupported hugepage size {value!r}; supported values are 2MB and 1GB"
+        f"unsupported hugepage size {value!r}; supported values are 2MB, 512MB and 1GB"
     )
 
 
@@ -162,12 +165,15 @@ class MooncakeHostMemAllocator:
         self,
         use_hugepage: bool | None = None,
         hugepage_size: int | str | None = None,
+        *,
+        madv_hugepage: bool | None = None,
     ) -> None:
         self._use_hugepage = use_hugepage
         self._hugepage_size = _normalize_hugepage_size(hugepage_size)
         self._native_allocator = _native.MooncakeHostMemAllocator(
             use_hugepage=self._use_hugepage,
             hugepage_size=self._hugepage_size,
+            madv_hugepage=madv_hugepage,
         )
 
     def alloc(self, size: int) -> int:
@@ -308,7 +314,7 @@ class MooncakeDistributedStore:
                 "replica_count=%s route_topk=%s transport_rpc_port=%s "
                 "transport_backend=%s domain=%s object_set=%s "
                 "local_segment_name=%s expires_at_ms=%s use_hugepage=%s "
-                "hugepage_size=%s route_control=%s",
+                "hugepage_size=%s madv_hugepage=%s route_control=%s",
                 local_hostname,
                 metadata_url,
                 transport_metadata_url,
@@ -331,6 +337,7 @@ class MooncakeDistributedStore:
                 setup_kwargs.get("expires_at_ms"),
                 setup_kwargs.get("use_hugepage"),
                 setup_kwargs.get("hugepage_size"),
+                setup_kwargs.get("madv_hugepage"),
                 setup_kwargs.get("route_control"),
             )
             keyspace = setup_kwargs.get("keyspace")
@@ -1187,6 +1194,7 @@ class MooncakeDistributedStore:
             expires_at_ms=_coerce_optional_int(config.get("expires_at_ms")),
             use_hugepage=_coerce_optional_bool(config.get("use_hugepage")),
             hugepage_size=_normalize_hugepage_size(config.get("hugepage_size")),
+            madv_hugepage=_coerce_optional_bool(config.get("madv_hugepage")),
             eviction_high_watermark_percent=_coerce_optional_int(
                 config.get("eviction_high_watermark_percent")
             ),
