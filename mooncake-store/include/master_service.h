@@ -455,6 +455,12 @@ class MasterService {
                   const ReplicateConfig& config)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+    BatchPutStart(const UUID& client_id, const std::vector<std::string>& keys,
+                  const TenantId& tenant_id,
+                  const std::vector<uint64_t>& slice_lengths,
+                  const ReplicateConfig& config);
+
     tl::expected<std::string, ErrorCode> ValidateColdWrite(
         const ColdWriteRequest& request);
     tl::expected<void, ErrorCode> FinishColdWrite(
@@ -1570,6 +1576,12 @@ class MasterService {
         std::optional<std::chrono::system_clock::time_point>
             committed_soft_pin_timeout = std::nullopt,
         bool* dfs_allocation_failed = nullptr)
+        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+
+    auto PutStartWithBuffer(const UUID& client_id, const std::string& key,
+                            const TenantId& tenant_id, uint64_t slice_length,
+                            const ReplicateConfig& config,
+                            std::unique_ptr<AllocatedBuffer> prepared_buffer)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
     // What PutStart and UpsertStart settle before they take the key.

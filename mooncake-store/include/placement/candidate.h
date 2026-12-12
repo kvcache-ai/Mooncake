@@ -2,7 +2,9 @@
 
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <utility>
+#include <vector>
 
 #include "allocator.h"
 
@@ -33,6 +35,17 @@ class AllocationCandidate {
         }
         buffer->bindSegmentLifetime(lifetime_);
         return buffer;
+    }
+
+    std::vector<std::unique_ptr<AllocatedBuffer>> AllocateBatch(
+        std::span<const size_t> sizes) const {
+        if (!IsServing()) return {};
+        auto buffers = DoAllocateBatch(sizes);
+        if (buffers.size() != sizes.size() || !IsServing()) return {};
+        for (auto& buffer : buffers) {
+            if (buffer) buffer->bindSegmentLifetime(lifetime_);
+        }
+        return buffers;
     }
 
     virtual AllocationCandidateKind Kind() const noexcept = 0;
@@ -69,6 +82,13 @@ class AllocationCandidate {
         : allocator_(std::move(allocator)), lifetime_(std::move(lifetime)) {}
 
     virtual std::unique_ptr<AllocatedBuffer> DoAllocate(size_t size) const = 0;
+    virtual std::vector<std::unique_ptr<AllocatedBuffer>> DoAllocateBatch(
+        std::span<const size_t> sizes) const {
+        std::vector<std::unique_ptr<AllocatedBuffer>> result;
+        result.reserve(sizes.size());
+        for (size_t size : sizes) result.push_back(DoAllocate(size));
+        return result;
+    }
 
     BufferAllocatorBase& allocator() const noexcept { return *allocator_; }
 

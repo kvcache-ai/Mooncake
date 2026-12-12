@@ -3,6 +3,7 @@
 
 #include "offset_allocator/offset_allocator.h"
 
+#include <array>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -623,6 +624,50 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::allocate(size_t size) {
     // and dropping a strong one.
     return OffsetAllocationHandle(weak_from_this(), allocation, real_base,
                                   size);
+}
+
+std::vector<std::optional<OffsetAllocationHandle>>
+OffsetAllocator::allocateBatch(std::span<const size_t> sizes) {
+    std::vector<std::optional<OffsetAllocationHandle>> result(sizes.size());
+    constexpr size_t kChunk = 32;
+    const auto owner = weak_from_this();
+    const uint64_t quantum = uint64_t{1} << m_multiplier_bits;
+    for (size_t begin = 0; begin < sizes.size(); begin += kChunk) {
+        const size_t count = std::min(kChunk, sizes.size() - begin);
+        std::array<uint32_t, kChunk> units{};
+        std::array<std::optional<OffsetAllocation>, kChunk> allocations;
+        for (size_t i = 0; i < count; ++i) {
+            const auto size = sizes[begin + i];
+            if (normalizedAllocationSize(size) != 0) {
+                units[i] = (size + quantum - 1) >> m_multiplier_bits;
+            }
+        }
+        {
+            MutexLocker guard(&m_mutex);
+            if (!m_allocator) continue;
+            for (size_t i = 0; i < count; ++i) {
+                if (units[i] == 0) continue;
+                auto allocation = m_allocator->allocate(units[i]);
+                if (allocation.isNoSpace()) {
+                    refreshLargestFreeRegion();
+                    continue;
+                }
+                allocations[i] = allocation;
+                m_allocated_size += sizes[begin + i];
+                ++m_allocated_num;
+            }
+        }
+        // No handle allocation or reference counting under the allocator lock.
+        for (size_t i = 0; i < count; ++i) {
+            if (allocations[i]) {
+                result[begin + i].emplace(
+                    owner, *allocations[i],
+                    m_base + (allocations[i]->getOffset() << m_multiplier_bits),
+                    sizes[begin + i]);
+            }
+        }
+    }
+    return result;
 }
 
 uint64_t OffsetAllocator::normalizedAllocationSize(size_t size) const {
