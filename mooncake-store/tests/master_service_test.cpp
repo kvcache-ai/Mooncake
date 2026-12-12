@@ -4929,6 +4929,174 @@ TEST_F(MasterServiceTest, DrainJobMovesHardPinnedObjectAndConvergesToDrained) {
     EXPECT_TRUE(accessor.Get().IsHardPinned());
 }
 
+TEST_F(MasterServiceTest, DrainJobMovesObjectsReadSinceWrittenFirst) {
+    constexpr uint64_t kLeaseTtlMs = 100;
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(kLeaseTtlMs)
+                      .build();
+    auto service = std::make_unique<MasterService>(config);
+    const auto source = PrepareSimpleSegment(*service, "segment_0", 0x300000000,
+                                             kDefaultSegmentSize);
+    PrepareSimpleSegment(*service, "segment_1", 0x400000000,
+                         kDefaultSegmentSize);
+    const auto put = [&] {
+        return PutObjectOnSegment(*service, generate_uuid(), "segment_0");
+    };
+    const auto read = [&](const std::string& key) {
+        ASSERT_TRUE(service->GetReplicaList(key, TenantId::Default()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    };
+
+    std::vector<std::string> unread;
+    for (int i = 0; i < 5; ++i) {
+        unread.push_back(put());
+    }
+    const auto recent_read = put();
+    const auto old_read = put();
+    read(old_read);
+    read(recent_read);
+    // Let the read leases lapse so the newest object has the latest deadline.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2 * kLeaseTtlMs));
+    unread.push_back(put());
+
+    CreateDrainJobRequest request;
+    request.segments = {"segment_0"};
+    request.target_segments = {"segment_1"};
+    request.max_concurrency = 2;
+    ASSERT_TRUE(service->CreateDrainJob(request));
+
+    std::vector<std::string> moved;
+    WaitUntil(
+        [&] {
+            (void)ExecutePendingMoveTasks(*service, source.client_id, &moved);
+            return moved.size() == 8;
+        },
+        std::chrono::seconds(10));
+    std::vector<std::string> expected{recent_read, old_read};
+    expected.insert(expected.end(), unread.rbegin(), unread.rend());
+    EXPECT_EQ(moved, expected);
+}
+
+TEST_F(MasterServiceTest, DrainPrefersReadObjectOverSlowUnreadWrite) {
+    constexpr uint64_t kLeaseTtlMs = 100;
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(kLeaseTtlMs)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    const auto source = PrepareSimpleSegment(service, "segment_0", 0x300000000);
+    PrepareSimpleSegment(service, "segment_1", 0x400000000);
+
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    replicate.preferred_segment = "segment_0";
+    const std::string slow_unread = "slow_unread_key";
+    const auto write_started = std::chrono::system_clock::now();
+    ASSERT_TRUE(service.PutStart(source.client_id, slow_unread,
+                                 TenantId::Default(), 1024, replicate));
+    const auto read =
+        PutObjectOnSegment(service, source.client_id, "segment_0");
+    ASSERT_TRUE(service.GetReplicaList(read, TenantId::Default()));
+    // The slow write ends past its own read TTL and the other read's lease.
+    WaitUntil([&] {
+        return std::chrono::system_clock::now() >=
+               write_started + std::chrono::milliseconds(2 * kLeaseTtlMs);
+    });
+    ASSERT_TRUE(service.PutEnd(source.client_id, slow_unread,
+                               TenantId::Default(), ReplicaType::MEMORY));
+
+    CreateDrainJobRequest request;
+    request.segments = {"segment_0"};
+    request.target_segments = {"segment_1"};
+    request.max_concurrency = 1;
+    ASSERT_TRUE(service.CreateDrainJob(request));
+    std::vector<std::string> moved;
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    ASSERT_TRUE(ExecutePendingMoveTasks(service, source.client_id, &moved));
+    EXPECT_EQ(moved, std::vector<std::string>{read});
+}
+
+TEST_F(MasterServiceTest, DrainRetargetsReadObjectFirstAndDelaysFailedMove) {
+    auto config =
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(1000).build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    const auto source = PrepareSimpleSegment(service, "segment_0", 0x300000000);
+    PrepareSimpleSegment(service, "segment_1", 0x400000000);
+    PrepareSimpleSegment(service, "segment_2", 0x500000000);
+    for (int i = 0; i < 4; ++i) {
+        PutObjectOnSegment(service, generate_uuid(), "segment_0");
+    }
+    const auto read_key =
+        PutObjectOnSegment(service, generate_uuid(), "segment_0");
+    ASSERT_TRUE(service.GetReplicaList(read_key, TenantId::Default()));
+
+    CreateDrainJobRequest request;
+    request.segments = {"segment_0"};
+    request.max_concurrency = 1;
+    ASSERT_TRUE(service.CreateDrainJob(request));
+    // The first move fails to allocate and tries the other target at once;
+    // the second one fails and waits behind the unread objects.
+    std::vector<std::string> keys;
+    for (int round = 0; round < 3; ++round) {
+        MasterServiceTestPeer::RunDrainRoundForTesting(service);
+        auto assignments = service.FetchTasks(source.client_id, 1);
+        ASSERT_TRUE(assignments);
+        ASSERT_EQ(assignments->size(), 1u);
+        ReplicaMovePayload payload;
+        struct_json::from_json(payload, assignments->front().payload);
+        keys.push_back(payload.key);
+        TaskCompleteRequest completion;
+        completion.id = assignments->front().id;
+        completion.status = TaskStatus::FAILED;
+        completion.target_allocation_failed = round == 0;
+        ASSERT_TRUE(service.MarkTaskToComplete(source.client_id, completion));
+    }
+    EXPECT_EQ(keys[0], read_key);
+    EXPECT_EQ(keys[1], read_key);
+    EXPECT_NE(keys[2], read_key);
+}
+
+TEST_F(MasterServiceTest, DrainKeepsDueRetriesBehindReadyQueue) {
+    auto config =
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(1000).build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+
+    constexpr size_t kTargetCapacity = 4 * 1024 * 1024;
+    const auto source = PrepareSimpleSegment(service, "source", 0x300000000);
+    const auto target =
+        PrepareSimpleSegment(service, "target", 0x400000000, kTargetCapacity);
+    const auto filler = PutObjectOnSegment(service, target.client_id, "target",
+                                           kTargetCapacity - 1024 * 1024);
+    const auto cold_old =
+        PutObjectOnSegment(service, source.client_id, "source");
+    const auto cold_new =
+        PutObjectOnSegment(service, source.client_id, "source");
+    // Too large for the room left on the target, so it waits as a retry.
+    const auto hot = PutObjectOnSegment(service, source.client_id, "source",
+                                        2 * 1024 * 1024);
+    ASSERT_TRUE(service.GetReplicaList(hot, TenantId::Default()));
+
+    CreateDrainJobRequest request;
+    request.segments = {"source"};
+    request.target_segments = {"target"};
+    request.max_concurrency = 1;
+    ASSERT_TRUE(service.CreateDrainJob(request));
+
+    std::vector<std::string> moved;
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
+    ASSERT_TRUE(ExecutePendingMoveTasks(service, source.client_id, &moved));
+    ASSERT_TRUE(service.Remove(filler, TenantId::Default(), /*force=*/true));
+    // Past the retry delay, the hot object is due and fits on the target.
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    for (int round = 0; round < 2; ++round) {
+        MasterServiceTestPeer::RunDrainRoundForTesting(service);
+        ASSERT_TRUE(ExecutePendingMoveTasks(service, source.client_id, &moved));
+    }
+    EXPECT_EQ(moved, (std::vector<std::string>{cold_new, cold_old, hot}));
+}
+
 TEST_F(MasterServiceTest, FailedMoveKeepsTheSourceAndSerializesUpsert) {
     auto config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(10000).build();
@@ -6136,22 +6304,29 @@ TEST_F(MasterServiceTest, DrainJobRetriesTimedOutMovesAfterAcknowledgment) {
     ASSERT_TRUE(job_id);
 
     for (int attempt = 0; attempt < 3; ++attempt) {
-        MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
-        auto tasks = service_->FetchTasks(source.client_id, 1);
-        ASSERT_TRUE(tasks);
-        ASSERT_EQ(tasks->size(), 1u);
+        std::vector<TaskAssignment> tasks;
+        WaitUntil([&] {
+            MasterServiceTestPeer::RunDrainRoundForTesting(*service_);
+            auto fetched = service_->FetchTasks(source.client_id, 1);
+            if (!fetched || fetched->empty()) {
+                return false;
+            }
+            tasks = std::move(*fetched);
+            return true;
+        });
+        ASSERT_EQ(tasks.size(), 1u);
         MasterServiceTestPeer::TaskManager(*service_)
             .get_write_access()
             .prune_expired_tasks(std::chrono::system_clock::now() +
                                  std::chrono::seconds(2));
         auto cancellation = service_->IsTaskCancellationRequested(
-            source.client_id, tasks->front().id);
+            source.client_id, tasks.front().id);
         ASSERT_TRUE(cancellation);
         EXPECT_TRUE(*cancellation);
-        EXPECT_EQ(service_->QueryTask(tasks->front().id)->status,
+        EXPECT_EQ(service_->QueryTask(tasks.front().id)->status,
                   TaskStatus::PROCESSING);
         TaskCompleteRequest completion;
-        completion.id = tasks->front().id;
+        completion.id = tasks.front().id;
         completion.status = TaskStatus::CANCELED;
         ASSERT_TRUE(service_->MarkTaskToComplete(source.client_id, completion));
     }
@@ -6221,11 +6396,13 @@ TEST_F(MasterServiceTest, DrainJobRechecksExhaustedSourceOnFinalScan) {
     request.max_concurrency = 2;
     auto job_id = service.CreateDrainJob(request);
     ASSERT_TRUE(job_id);
-    MasterServiceTestPeer::RunDrainRoundForTesting(service);
     for (int attempt = 0; attempt < 3; ++attempt) {
-        ASSERT_TRUE(FailPendingMoveTasks(service, source_a.client_id));
-        MasterServiceTestPeer::RunDrainRoundForTesting(service);
+        WaitUntil([&] {
+            MasterServiceTestPeer::RunDrainRoundForTesting(service);
+            return FailPendingMoveTasks(service, source_a.client_id);
+        });
     }
+    MasterServiceTestPeer::RunDrainRoundForTesting(service);
     auto job = service.QueryDrainJob(*job_id);
     ASSERT_TRUE(job);
     ASSERT_EQ(job->status, JobStatus::RUNNING);
@@ -6268,8 +6445,10 @@ TEST_F(MasterServiceTest, DrainJobWaitsForBusyKeyWhenConfirmingFailure) {
     auto job_id = service.CreateDrainJob(request);
     ASSERT_TRUE(job_id);
     for (int attempt = 0; attempt < 3; ++attempt) {
-        MasterServiceTestPeer::RunDrainRoundForTesting(service);
-        ASSERT_TRUE(FailPendingMoveTasks(service, source.client_id));
+        WaitUntil([&] {
+            MasterServiceTestPeer::RunDrainRoundForTesting(service);
+            return FailPendingMoveTasks(service, source.client_id);
+        });
     }
 
     std::promise<void> round_started;
