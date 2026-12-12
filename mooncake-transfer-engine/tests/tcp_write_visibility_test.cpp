@@ -46,6 +46,7 @@
 #include <cstring>
 #include <functional>
 #include <future>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -53,12 +54,14 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common.h"
 #include "config.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
+#include "transport/tcp_transport/tcp_transport.h"
 
 #ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
 namespace mooncake {
@@ -78,6 +81,8 @@ void tcpTransportSetSessionProgressHookForTest(
     int (*hook)(int, bool) noexcept) noexcept;
 void tcpTransportSetStartTransferMetadataHookForTest(
     void (*hook)() noexcept) noexcept;
+void tcpTransportSetWindowPollHookForTest(
+    void (*hook)(Transport::BatchID, TransferStatusEnum)) noexcept;
 bool tcpTransportLaneTypesAreMoveOnlyForTest() noexcept;
 }  // namespace mooncake
 #endif
@@ -4642,6 +4647,202 @@ TEST(TcpWriteVisibilityTest, RpcMetadataRefreshInvalidatesCachedHost) {
         << "RED: segment metadata refreshed, but getRpcMetaEntry() retained "
            "the independently cached host "
         << initial_rpc.ip_or_host_name;
+}
+
+TEST(TcpWriteVisibilityTest, WindowedBatchSharesCreditsAndSplitsOversizedWork) {
+    ScopedEnvVar lanes("MC_TCP_LANES_PER_PEER", "1");
+    ScopedEnvVar queue("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", "2");
+    ScopedEnvVar pending("MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER", "1");
+    ScopedEnvVar bytes("MC_TCP_MAX_QUEUED_BYTES_PER_PEER", "256");
+    ScopedLaneHooks hooks;
+    constexpr size_t kCallers = 4, kDescriptors = 16, kLength = 512;
+    constexpr size_t kRegion = kDescriptors * kLength;
+    EngineHandle h;
+    h.init(P2PHANDSHAKE, "127.0.0.2:17967", 2 * kCallers * kRegion);
+    ASSERT_TRUE(h.ok);
+    auto* tcp = dynamic_cast<TcpTransport*>(h.engine->getTransport("tcp"));
+    ASSERT_NE(tcp, nullptr);
+    // This descriptor cannot fit the native byte admission limit.
+    EXPECT_EQ(runOne(h.engine.get(), makeWriteRequest(h, kLength)),
+              TransferStatusEnum::FAILED);
+    const auto rejected = queue_rejection_count.load();
+    auto* base = static_cast<char*>(h.pool);
+    std::vector<std::future<Status>> calls;
+    for (size_t caller = 0; caller < kCallers; ++caller) {
+        char* source = base + caller * kRegion;
+        for (size_t i = 0; i < kRegion; ++i)
+            source[i] = static_cast<char>((i + caller * 37) % 251);
+        calls.push_back(std::async(std::launch::async, [&, caller, source] {
+            std::vector<TransferRequest> requests;
+            for (size_t i = 0; i < kDescriptors; ++i) {
+                auto request = makeWriteRequest(
+                    h, kLength,
+                    h.remote_base + (kCallers + caller) * kRegion +
+                        i * kLength);
+                request.source = source + i * kLength;
+                requests.push_back(request);
+            }
+            return tcp->transferBatchSync(
+                *h.engine, requests,
+                std::chrono::steady_clock::now() + std::chrono::seconds(10));
+        }));
+    }
+    for (auto& call : calls) EXPECT_TRUE(call.get().ok());
+    EXPECT_EQ(queue_rejection_count.load(), rejected);
+    for (size_t caller = 0; caller < kCallers; ++caller)
+        EXPECT_EQ(memcmp(base + caller * kRegion,
+                         base + (kCallers + caller) * kRegion, kRegion),
+                  0);
+}
+
+TEST(TcpWriteVisibilityTest, WindowAdmissionExpiresWithoutPublishingWork) {
+    ScopedEnvVar lanes("MC_TCP_LANES_PER_PEER", "1");
+    ScopedEnvVar queue("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", "1");
+    ReusingWriteServer peer(/*hold_first_ack=*/true);
+    ASSERT_TRUE(peer.ok());
+    EngineHandle h;
+    h.init(P2PHANDSHAKE, "127.0.0.2:17968", 4096);
+    ASSERT_TRUE(h.ok);
+    pointTcpSegmentAt(h, peer.port());
+    auto* tcp = dynamic_cast<TcpTransport*>(h.engine->getTransport("tcp"));
+    ASSERT_NE(tcp, nullptr);
+    auto first = std::async(std::launch::async, [&] {
+        return tcp->transferBatchSync(
+            *h.engine, {makeWriteRequest(h, 16)},
+            std::chrono::steady_clock::now() + std::chrono::seconds(10));
+    });
+    const bool started = peer.waitForFirstRequest(std::chrono::seconds(5));
+    if (!started) {
+        peer.releaseFirstAck();
+        first.wait();
+        FAIL() << "First window never reached the TCP peer";
+    }
+    auto expired = tcp->transferBatchSync(
+        *h.engine, {makeWriteRequest(h, 16)},
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(30));
+    EXPECT_TRUE(expired.IsClock());
+    EXPECT_EQ(peer.requestAddresses().size(), 1u);
+    peer.releaseFirstAck();
+    EXPECT_TRUE(first.get().ok());
+    EXPECT_TRUE(tcp->transferBatchSync(*h.engine, {makeWriteRequest(h, 16)},
+                                       std::chrono::steady_clock::now() +
+                                           std::chrono::seconds(5))
+                    .ok());
+    EXPECT_EQ(peer.requestAddresses().size(), 2u);
+}
+
+TEST(TcpWriteVisibilityTest, WindowDeadlineDrainsAcceptedWorkBeforeReturning) {
+    ScopedEnvVar lanes("MC_TCP_LANES_PER_PEER", "1");
+    ReusingWriteServer peer(/*hold_first_ack=*/true);
+    ASSERT_TRUE(peer.ok());
+    EngineHandle h;
+    h.init(P2PHANDSHAKE, "127.0.0.2:17969", 4096);
+    ASSERT_TRUE(h.ok);
+    pointTcpSegmentAt(h, peer.port());
+    auto* tcp = dynamic_cast<TcpTransport*>(h.engine->getTransport("tcp"));
+    ASSERT_NE(tcp, nullptr);
+    auto call = std::async(std::launch::async, [&] {
+        return tcp->transferBatchSync(
+            *h.engine, {makeWriteRequest(h, 16)},
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(200));
+    });
+    const bool started = peer.waitForFirstRequest(std::chrono::seconds(5));
+    // Release even on assertion failure so the async future can always join.
+    const auto state = call.wait_for(std::chrono::milliseconds(250));
+    peer.releaseFirstAck();
+    EXPECT_TRUE(started);
+    EXPECT_EQ(state, std::future_status::timeout);
+    EXPECT_TRUE(call.get().IsClock());
+}
+
+namespace {
+std::function<void(Transport::BatchID, TransferStatusEnum)> window_poll_action;
+
+class ScopedWindowPollHook {
+   public:
+    explicit ScopedWindowPollHook(
+        std::function<void(Transport::BatchID, TransferStatusEnum)> action) {
+        window_poll_action = std::move(action);
+        tcpTransportSetWindowPollHookForTest(
+            [](Transport::BatchID id, TransferStatusEnum status) {
+                window_poll_action(id, status);
+            });
+    }
+    ~ScopedWindowPollHook() {
+        tcpTransportSetWindowPollHookForTest(nullptr);
+        window_poll_action = {};
+    }
+};
+}  // namespace
+
+TEST(TcpWriteVisibilityTest, WindowChecksFailurePublishedAfterStatusPoll) {
+    ScopedEnvVar lanes("MC_TCP_LANES_PER_PEER", "1");
+    ScopedEnvVar window_size("MC_TCP_SUBMIT_WINDOW_DESCRIPTORS", "1");
+    ScopedEnvVar credits("MC_TCP_SUBMIT_MAX_DESCRIPTORS", "1");
+    for (const auto [fail, descriptors] :
+         {std::pair{false, 1u}, {true, 1u}, {false, 2u}, {true, 2u}}) {
+        SCOPED_TRACE(fail ? "late failure" : "late success");
+        SCOPED_TRACE(descriptors);
+        ReusingWriteServer peer(/*hold_first_ack=*/true);
+        ASSERT_TRUE(peer.ok());
+        EngineHandle h;
+        h.init(P2PHANDSHAKE, "127.0.0.2:17970", 4096);
+        ASSERT_TRUE(h.ok);
+        pointTcpSegmentAt(h, peer.port());
+        auto* tcp = dynamic_cast<TcpTransport*>(h.engine->getTransport("tcp"));
+        ASSERT_NE(tcp, nullptr);
+        bool hook_ran = false;
+        size_t poll_count = 0;
+        ScopedWindowPollHook hook(
+            [&](Transport::BatchID id, TransferStatusEnum status) {
+                ++poll_count;
+                if (hook_ran) return;
+                hook_ran = true;
+                EXPECT_EQ(status, TransferStatusEnum::WAITING);
+                EXPECT_TRUE(peer.waitForFirstRequest(std::chrono::seconds(5)));
+                if (fail)
+                    peer.closeClientConnections();
+                else
+                    peer.releaseFirstAck();
+                // Let the real network callback settle after the WAITING
+                // snapshot and before the window caller checks whether the
+                // batch drained.
+                auto& batch = Transport::toBatchDesc(id);
+                EXPECT_TRUE(waitForPredicate(
+                    [&] {
+                        const auto& task = batch.task_list.front();
+                        const auto success = __atomic_load_n(
+                            &task.success_slice_count, __ATOMIC_ACQUIRE);
+                        const auto failed = __atomic_load_n(
+                            &task.failed_slice_count, __ATOMIC_ACQUIRE);
+                        return success + failed == task.slice_count &&
+                               batch.active_completion_callbacks.load(
+                                   std::memory_order_acquire) == 0;
+                    },
+                    std::chrono::seconds(5)));
+            });
+        std::vector<TransferRequest> requests{makeWriteRequest(h, 16)};
+        if (descriptors == 2)
+            requests.push_back(makeWriteRequest(h, 16, h.remote_base + 32));
+        auto result = tcp->transferBatchSync(
+            *h.engine, requests,
+            std::chrono::steady_clock::now() + std::chrono::seconds(15));
+        EXPECT_TRUE(hook_ran);
+        EXPECT_EQ(result.ok(), !fail);
+        // A failed first window must not publish the second one.
+        EXPECT_EQ(peer.requestAddresses().size(), fail ? 1u : descriptors);
+        if (fail) EXPECT_EQ(poll_count, 1u);
+        peer.releaseFirstAck();
+        // Refresh the same segment's endpoint to bypass the old connection's
+        // failure cooldown. Its single window credit must be reusable.
+        ReusingWriteServer recovered_peer;
+        ASSERT_TRUE(recovered_peer.ok());
+        pointTcpSegmentAt(h, recovered_peer.port());
+        EXPECT_TRUE(tcp->transferBatchSync(*h.engine, {makeWriteRequest(h, 16)},
+                                           std::chrono::steady_clock::now() +
+                                               std::chrono::seconds(5))
+                        .ok());
+    }
 }
 
 #endif

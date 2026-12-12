@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #include "transfer_engine_py.h"
+#ifdef USE_TCP
+#include "transport/tcp_transport/tcp_transport.h"
+#endif
 #include "batch_submit.h"
 
 #include <algorithm>
@@ -526,6 +529,10 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
 #endif
 
     free_list_.resize(kSlabSizeKBTabLen);
+    const char* window_setting = std::getenv("MC_TCP_WINDOWED_SUBMIT");
+    tcp_window_enabled_ =
+        (proto == "tcp" || std::getenv("MC_FORCE_TCP")) &&
+        (!window_setting || std::strcmp(window_setting, "0") != 0);
     return 0;
 }
 
@@ -1172,6 +1179,39 @@ int TransferEnginePy::batchTransferSync(
             }
             return requests;
         };
+        // Explicit classic TCP uses shared per-peer credits across Python
+        // callers. Parallel preparation alone can publish an entire large
+        // batch into the bounded lane queue and trigger admission failures.
+#ifdef USE_TCP
+        auto* tcp =
+            tcp_window_enabled_ && batch_size != 0
+                ? dynamic_cast<TcpTransport*>(engine_->getTransport("tcp"))
+                : nullptr;
+        if (tcp) {
+            if (entries.empty())
+                entries = build_requests(0, batch_size);
+            else
+                for (auto& entry : entries) entry.nic_hint = attempt_nic_hint;
+            bool submit_failed = false;
+            auto result = tcp->transferBatchSync(*engine_, entries, deadline,
+                                                 &submit_failed);
+            if (result.ok()) {
+                // The logical request owns its notification. Intermediate
+                // windows must never release the peer's KV blocks early.
+                if (notify) {
+                    const auto rc = engine_->sendNotifyByID(
+                        handle, {notify->name, notify->msg});
+                    if (rc) LOG(ERROR) << "Failed to send batch notify: " << rc;
+                }
+                return 0;
+            }
+            LOG(ERROR) << "Windowed TCP batch failed: " << result.ToString();
+            if (submit_failed) evictStaleSegment(target_hostname, handle);
+            if (submit_failed || result.IsClock() || result.IsInvalidArgument())
+                return -1;
+            continue;
+        }
+#endif
         if (try_parallel_batch) {
             TransferEngine::ParallelBatchTransferFailureInfo failure;
             auto result = engine_->tryParallelBatchTransfer(

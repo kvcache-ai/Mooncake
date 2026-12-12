@@ -149,6 +149,9 @@ class TcpIoPool {
     std::atomic<bool> stopping_{false};
 };
 
+class TransferEngine;
+class TcpTransferWindow;
+
 class TcpTransport : public Transport {
    public:
     using BufferDesc = TransferMetadata::BufferDesc;
@@ -175,6 +178,14 @@ class TcpTransport : public Transport {
                              TransferStatus &status) override;
 
     bool supportsParallelBatchSubmit() const override { return true; }
+
+    // Submit a logical batch in fair, per-peer windows. The deadline includes
+    // admission and transfer. On failure, drain accepted work before returning
+    // so callers can reuse their payload buffers (drain can exceed deadline).
+    Status transferBatchSync(TransferEngine &engine,
+                             const std::vector<TransferRequest> &entries,
+                             std::chrono::steady_clock::time_point deadline,
+                             bool *submit_failed = nullptr);
 
    private:
     int install(std::string &local_server_name,
@@ -420,6 +431,7 @@ class TcpTransport : public Transport {
 
     std::shared_ptr<ConnectionLaneRuntime> lane_runtime_;
     std::shared_ptr<ConnectionLaneState> lane_state_;
+    std::unique_ptr<TcpTransferWindow> transfer_window_;
 
     // TODO(#2930): The byte bound is opt-in. Select a workload-informed
     // default after sustained slow/stalled-peer measurements.
