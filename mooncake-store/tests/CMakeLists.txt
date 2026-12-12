@@ -428,6 +428,8 @@ set_tests_properties(client_metric_cluster_id_test
                      PROPERTIES ENVIRONMENT "MC_STORE_CLUSTER_ID=test-cluster")
 add_store_test(ssd_metrics_test ssd_metrics_test.cpp)
 add_store_test(allocator_metric_test allocator_metric_test.cpp)
+add_store_test(dfs_manager_test dfs_manager_test.cpp)
+add_store_test(kvcs_manager_test kvcs_manager_test.cpp)
 add_store_test(dfs_posix_test dfs_posix_test.cpp)
 add_store_test(dfs_immutable_bucket_allocator_test
                dfs_immutable_bucket_allocator_test.cpp)

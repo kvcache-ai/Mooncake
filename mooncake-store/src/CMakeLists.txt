@@ -65,6 +65,8 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     offset_allocator.cpp
     http_metadata_server.cpp
     embedded_master.cpp
+    storage/dfs_manager.cpp
+    storage/kvcs_manager.cpp
     storage/distributed/shard_allocator.cpp
     storage/distributed/immutable_bucket_allocator.cpp
     storage/distributed/kvcs/kvcs_capacity_provider.cpp

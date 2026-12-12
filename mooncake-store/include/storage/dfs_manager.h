@@ -1,0 +1,111 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <thread>
+
+#include <ylt/util/tl/expected.hpp>
+
+#include "replica.h"
+#include "rpc_types.h"
+#include "segment/usage.h"
+#include "storage/storage_eviction_host.h"
+#include "types.h"
+
+namespace mooncake {
+
+struct DistributedStorageConfig;
+class DfsAllocatorInterface;
+class ImmutableBucketAllocator;
+class ShardAllocator;
+
+// Owns filesystem DFS allocators (shard / immutable-bucket), closed-loop
+// periodic eviction, and single-flight bucket exhaustion recovery. Holds zero
+// KVCS state and stops its maintenance thread on Stop().
+class DfsManager final {
+   public:
+    DfsManager();
+    ~DfsManager();
+
+    DfsManager(const DfsManager&) = delete;
+    DfsManager& operator=(const DfsManager&) = delete;
+
+    [[nodiscard]] tl::expected<void, ErrorCode> Init(
+        const DistributedStorageConfig& config, StorageEvictionHost host);
+
+    void Start();
+    void Stop();
+
+    [[nodiscard]] bool IsEnabled() const noexcept { return enabled_; }
+    [[nodiscard]] bool SupportsInPlaceOverwrite() const noexcept {
+        return bucket_allocator_ == nullptr;
+    }
+
+    // Mode-agnostic allocation/lifecycle primitives. In bucket mode, populates
+    // `exhaustion_epoch` on NO_AVAILABLE_HANDLE so the caller can release key
+    // locks and invoke TryReclaimOnExhaustion().
+    [[nodiscard]] tl::expected<DistributedFSDescriptor, ErrorCode> Allocate(
+        const std::string& key, uint64_t size,
+        std::optional<uint64_t>* exhaustion_epoch = nullptr);
+    [[nodiscard]] tl::expected<void, ErrorCode> CommitPendingReplicas(
+        const std::string& key, std::span<const Replica> replicas);
+    void FreeReplicas(const std::string& key,
+                      std::span<const Replica> replicas);
+    void TouchReplicas(const std::string& key,
+                       std::span<const Replica::Descriptor> replicas);
+    void Touch(const std::string& key, const DistributedFSDescriptor& desc);
+    [[nodiscard]] DfsUsageSnapshot Usage() const;
+
+    // Called ONLY after releasing key locks on bucket NO_AVAILABLE_HANDLE.
+    // Uses recovery_mutex_ + reclaim_epoch_ single-flight so concurrent writers
+    // share one evicted bucket without serializing Allocate retries under
+    // recovery_mutex_.
+    [[nodiscard]] bool TryReclaimOnExhaustion(uint64_t observed_epoch);
+
+    // Admin RPCs (return UNAVAILABLE_IN_CURRENT_MODE outside shard mode).
+    [[nodiscard]] tl::expected<int, ErrorCode> GetShardCount() const;
+    [[nodiscard]] tl::expected<int, ErrorCode> ExpandShards(int target_count);
+
+    // Test-only helpers.
+    void RunEvictionForTesting();
+    void EnableForTesting();
+    [[nodiscard]] const DfsAllocatorInterface* AllocatorForTesting()
+        const noexcept {
+        return allocator_.get();
+    }
+    [[nodiscard]] size_t BucketRecoveryWaitersForTesting() const noexcept {
+        return bucket_recovery_waiters_.load(std::memory_order_relaxed);
+    }
+
+   private:
+    void Reset() noexcept;
+    void RunEviction();
+    void RunShardEviction();
+    bool RunBucketEvictionInternal(bool force_one);
+    void ThreadFunc();
+
+    bool enabled_{false};
+    StorageEvictionHost host_;
+    std::unique_ptr<DfsAllocatorInterface> allocator_;
+    ShardAllocator* shard_allocator_{nullptr};
+    ImmutableBucketAllocator* bucket_allocator_{nullptr};
+
+    // Serializes whole-bucket exhaustion recovery across concurrent writers.
+    std::mutex recovery_mutex_;
+    std::atomic<uint64_t> reclaim_epoch_{0};
+    std::atomic<size_t> bucket_recovery_waiters_{0};
+
+    std::mutex thread_mutex_;
+    std::condition_variable thread_cv_;
+    std::thread maintenance_thread_;
+    bool running_{false};
+};
+
+}  // namespace mooncake
