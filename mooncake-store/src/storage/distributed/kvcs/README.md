@@ -56,8 +56,9 @@ applies to the encoded key, including the prefix.
 
 Put and Upsert share the KVCS write path. The adapter treats an existing
 storage key as a successful write. With OpLog enabled, each new KVCS replica
-uses a unique storage key, so an Upsert writes a fresh version. With OpLog
-disabled, an Upsert can leave the previous provider value in place.
+uses a storage key derived from the cluster ID, Master view version, and DFS
+replica ID. An Upsert writes a fresh version. With OpLog disabled, an Upsert
+can leave the previous provider value in place.
 
 Remove and BatchRemove first use the existing Master metadata removal, then
 delete the legacy storage keys whose metadata removal succeeded. For versioned
@@ -183,7 +184,8 @@ before removing the replica metadata. With OpLog enabled, Master evicts
 versioned DFS replicas after their read leases expire. It records the metadata
 change and the delete intent in the same durable transaction. The serving
 Master retries outstanding intents after failover. Legacy replicas remain
-readable and are excluded from OpLog watermark eviction.
+readable and are excluded from OpLog watermark eviction. Existing
+UUID-based versioned replicas and their pending deletes are still supported.
 
 With OpLog enabled, eager offload publishes a shared DFS replica. Upgrade all
 masters and clients together before resuming writes on an OpLog-enabled KVCS

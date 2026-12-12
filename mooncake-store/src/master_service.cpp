@@ -5150,9 +5150,17 @@ auto MasterService::AllocateReplicas(const std::string& key,
             descriptor.object_size = value_length;
             descriptor.aligned_size = value_length;
             descriptor.shard_idx = -1;
-            if (enable_oplog_) descriptor.file_path = NewKvcsStorageKey();
+            if (enable_oplog_ && view_version_ <= 0) {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
             replicas.emplace_back(std::move(descriptor),
                                   ReplicaStatus::PROCESSING);
+            if (enable_oplog_) {
+                auto& replica = replicas.back();
+                replica.get_dfs_descriptor().file_path = MakeKvcsStorageKey(
+                    cluster_id_, view_version_, replica.id());
+            }
         } else if (!dfs_allocator_ || !dfs_allocator_->IsInitialized()) {
             LOG(ERROR) << "Failed to allocate DFS replica for key=" << key
                        << ", error=dfs_allocator_not_initialized";
@@ -5671,8 +5679,14 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         std::optional<ReplicaID> source_id;
         std::vector<UUID> mirror_clients;
         const bool versioned = use_kvcs_ && enable_oplog_;
-        const std::string kvcs_storage_key =
-            versioned && !state.offloading_task ? NewKvcsStorageKey() : "";
+        std::string kvcs_storage_key;
+        if (versioned && !state.offloading_task && view_version_ > 0) {
+            // Reserve the DFS replica's ID before handing out its write task.
+            const auto id =
+                Replica::next_id_.fetch_add(1, std::memory_order_relaxed);
+            kvcs_storage_key =
+                MakeKvcsStorageKey(cluster_id_, view_version_, id);
+        }
         metadata.VisitReplicas(
             [](const Replica& replica) {
                 return replica.is_completed() && replica.is_memory_replica();
@@ -8646,8 +8660,10 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
 tl::expected<void, ErrorCode> MasterService::CompleteKvcsOffload(
     const UUID& client_id, const ObjectIdentity& object_id,
     const OffloadTaskItem& task, int64_t data_size) {
-    if (!task.kvcs_storage_key ||
-        !IsVersionedKvcsStorageKey(*task.kvcs_storage_key)) {
+    const auto replica_id =
+        task.kvcs_storage_key ? KvcsStorageKeyReplicaId(*task.kvcs_storage_key)
+                              : std::nullopt;
+    if (!replica_id) {
         return tl::make_unexpected(ErrorCode::INVALID_VERSION);
     }
     const auto& storage_key = *task.kvcs_storage_key;
@@ -8680,12 +8696,13 @@ tl::expected<void, ErrorCode> MasterService::CompleteKvcsOffload(
         // KVCS is a shared pool. The completed replica remains readable even
         // if the client that wrote it has gone away.
         std::vector<Replica> added;
-        added.emplace_back(
+        added.push_back(Replica(
+            *replica_id,
             DistributedFSDescriptor{.file_path = storage_key,
                                     .object_size = metadata.TotalLength(),
                                     .aligned_size = metadata.TotalLength(),
                                     .shard_idx = -1},
-            ReplicaStatus::COMPLETE);
+            ReplicaStatus::COMPLETE));
         auto post = BuildRemainingReplicaDescriptors(
             metadata, [](const Replica&) { return false; });
         post.push_back(added.front().get_descriptor());

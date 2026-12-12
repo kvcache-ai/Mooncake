@@ -5976,12 +5976,16 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     ASSERT_EQ(
         ErrorCode::OK,
         MasterServiceTestPeer(primary).SetBatchOpLogBackendForTesting(backend));
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
     const std::string segment = "eager_offload_segment";
     const auto mounted = PrepareSimpleSegment(primary, segment);
+    ReadBatchEventually(storage, 1, batch);
     ASSERT_TRUE(
         primary.MountLocalDiskSegment(mounted.client_id, true).has_value());
     const std::string key = "eager_offload_key";
     PutObjectOnSegment(primary, mounted.client_id, key, segment);
+    ReadBatchEventually(storage, 2, batch);
 
     const auto tasks = primary.OffloadObjectHeartbeat(mounted.client_id, true);
     ASSERT_TRUE(tasks.has_value()) << toString(tasks.error());
@@ -5997,8 +6001,6 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     ASSERT_TRUE(replicas.has_value());
     ASSERT_EQ(2u, replicas->replicas.size());
 
-    OpLogBatchStorage storage(cluster_id, *backend);
-    OpLogBatchRecord batch;
     ReadBatchEventually(storage, 3, batch);
     MockMetadataStore standby_metadata;
     OpLogApplier applier(&standby_metadata, cluster_id);
@@ -6035,6 +6037,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                             .set_enable_oplog(true)
                             .set_enable_offload(true)
                             .set_cluster_id(cluster)
+                            .set_view_version(7)
                             .set_oplog_batch_max_entries(1)
                             .build();
     OpLogBatchStorage storage(cluster, *backend);
@@ -6047,8 +6050,10 @@ TEST_F(MasterServiceBatchRecordE2ETest,
         configure(peer, true);
         const std::string segment = "kvcs_watermark_primary";
         const auto mounted = PrepareSimpleSegment(primary, segment);
+        ReadBatchEventually(storage, 1, batch);
         ASSERT_TRUE(primary.MountLocalDiskSegment(mounted.client_id, true));
         PutObjectOnSegment(primary, mounted.client_id, key, segment);
+        ReadBatchEventually(storage, 2, batch);
         const auto tasks =
             primary.OffloadObjectHeartbeat(mounted.client_id, true);
         ASSERT_TRUE(tasks);
@@ -6060,8 +6065,9 @@ TEST_F(MasterServiceBatchRecordE2ETest,
         provider->objects.insert(old_provider_key);
         StorageObjectMetadata stored{};
         stored.data_size = tasks->front().size;
-        ASSERT_TRUE(
-            primary.NotifyOffloadSuccess(mounted.client_id, *tasks, {stored}));
+        const auto completed =
+            primary.NotifyOffloadSuccess(mounted.client_id, *tasks, {stored});
+        ASSERT_TRUE(completed) << toString(completed.error());
         ReadBatchEventually(storage, 3, batch);
         MockMetadataStore follower;
         OpLogApplier applier(&follower, cluster);
@@ -6074,6 +6080,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
             replica_state->replicas.begin(), replica_state->replicas.end(),
             [](const auto& replica) { return replica.is_dfs_replica(); });
         ASSERT_NE(replica_state->replicas.end(), disk);
+        EXPECT_EQ(MakeKvcsStorageKey(cluster, 7, disk->id), old_storage_key);
         EXPECT_EQ(old_storage_key, disk->get_dfs_descriptor().file_path);
 
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -6112,11 +6119,14 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     ASSERT_EQ(5u, snapshot.oplog_sequence_id);
     ASSERT_TRUE(snapshot.objects.empty());
 
-    MasterService promoted(config);
+    auto promoted_config = config;
+    promoted_config.view_version = 8;
+    MasterService promoted(promoted_config);
     MasterServiceTestPeer peer(promoted);
     ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
     configure(peer, false);
     const auto mounted = PrepareSimpleSegment(promoted, "kvcs_watermark_new");
+    ReadBatchEventually(storage, 6, batch);
     ReplicateConfig replicate;
     replicate.dfs_replica_num = 1;
     const auto created = promoted.PutStart(mounted.client_id, key,
@@ -6126,6 +6136,8 @@ TEST_F(MasterServiceBatchRecordE2ETest,
         created->begin(), created->end(),
         [](const auto& replica) { return replica.is_dfs_replica(); });
     ASSERT_NE(created->end(), disk);
+    EXPECT_EQ(MakeKvcsStorageKey(cluster, 8, disk->id),
+              disk->get_dfs_descriptor().file_path);
     const auto new_provider_key =
         EncodeKvcsKey(disk->get_dfs_descriptor().file_path);
     ASSERT_NE(old_provider_key, new_provider_key);

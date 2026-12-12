@@ -254,7 +254,14 @@ TEST_F(ObjectStorageAdapterTest, KvcsUsesVersionedKeyForDfsWritesAndReads) {
     DistributedStorageBackend backend({}, config, nullptr, std::move(adapter));
     ASSERT_TRUE(backend.Init());
 
-    const std::string storage_key = NewKvcsStorageKey();
+    const auto storage_key = MakeKvcsStorageKey("test_cluster", 7, 42);
+    EXPECT_EQ(storage_key, "_kvcs/test_cluster/7/42");
+    EXPECT_NE(storage_key, MakeKvcsStorageKey("test_cluster", 8, 42));
+    const auto longest_key = MakeKvcsStorageKey(
+        std::string(128, 'x'), std::numeric_limits<ViewVersionId>::max(),
+        std::numeric_limits<uint64_t>::max());
+    EXPECT_TRUE(IsVersionedKvcsStorageKey(longest_key));
+    EXPECT_EQ(175u, longest_key.size());
     std::string payload = "versioned value";
     DistributedFSDescriptor descriptor{.file_path = storage_key,
                                        .object_size = payload.size()};
