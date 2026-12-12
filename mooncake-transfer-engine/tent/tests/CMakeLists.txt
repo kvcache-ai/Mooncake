@@ -413,7 +413,6 @@ if(USE_CUDA)
       PRIVATE
       "-Wl,--wrap=cudaEventRecord"
       "-Wl,--wrap=cudaEventQuery"
-      "-Wl,--wrap=cuDeviceGetAttribute"
       "-Wl,--wrap=dlsym"
       "-Wl,--wrap=cudaMemcpyAsync"
       "-Wl,--wrap=cudaStreamSynchronize")
@@ -997,9 +996,8 @@ if(USE_CUDA
     "-Wl,--wrap=cudaGetDeviceCount"
     "-Wl,--wrap=cudaDeviceCanAccessPeer"
     "-Wl,--wrap=cudaDeviceEnablePeerAccess"
-    "-Wl,--wrap=cuMemRetainAllocationHandle"
-    "-Wl,--wrap=cuMemRelease"
-    "-Wl,--wrap=cuMemGetAddressRange_v2"
+    "-Wl,--wrap=dlopen"
+    "-Wl,--wrap=dlsym"
     "-Wl,--wrap=cudaIpcGetMemHandle"
     "-Wl,--wrap=cudaIpcOpenMemHandle"
     "-Wl,--wrap=cudaIpcCloseMemHandle")

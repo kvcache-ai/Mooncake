@@ -14,6 +14,7 @@
 
 #include "tent/platform/cuda.h"
 
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 #include <glog/logging.h>
 #include <sys/syscall.h>
@@ -40,7 +41,7 @@ namespace {
 Status cudaStatus(CUresult result, const char* operation) {
     if (result == CUDA_SUCCESS) return Status::OK();
     const char* reason = nullptr;
-    cuGetErrorString(result, &reason);
+    MOONCAKE_CUDA_SYMBOL(cuGetErrorString)(result, &reason);
     if (result == CUDA_ERROR_NOT_SUPPORTED)
         return Status::NotImplemented(
             std::string(operation) + ": " +
@@ -61,8 +62,8 @@ struct UniqueFd {
 Status CudaSharedMemory::setSize(size_t size,
                                  const CUmemAllocationProp& properties) {
     CHECK_STATUS(cudaStatus(
-        cuMemGetAllocationGranularity(&granularity_, &properties,
-                                      CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+        MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationGranularity)(
+            &granularity_, &properties, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
         "cuMemGetAllocationGranularity"));
     auto granularity = granularity_;
     if (size > std::numeric_limits<size_t>::max() - (granularity - 1))
@@ -81,9 +82,10 @@ Status CudaSharedMemory::create(const CUmemAllocationProp& properties,
             "Invalid CUDA allocation arguments" LOC_MARK);
     auto memory = std::unique_ptr<CudaSharedMemory>(new CudaSharedMemory);
     CHECK_STATUS(memory->setSize(size, properties));
-    CHECK_STATUS(cudaStatus(
-        cuMemCreate(&memory->handle_, memory->mapped_size_, &properties, 0),
-        "cuMemCreate"));
+    CHECK_STATUS(
+        cudaStatus(MOONCAKE_CUDA_SYMBOL(cuMemCreate)(
+                       &memory->handle_, memory->mapped_size_, &properties, 0),
+                   "cuMemCreate"));
     *out = std::move(memory);
     return Status::OK();
 }
@@ -121,7 +123,7 @@ Status CudaSharedMemory::importHandle(const std::string& handle,
             return Status::InternalError(std::string("pidfd_getfd: ") +
                                          strerror(errno));
         CHECK_STATUS(cudaStatus(
-            cuMemImportFromShareableHandle(
+            MOONCAKE_CUDA_SYMBOL(cuMemImportFromShareableHandle)(
                 &memory->handle_, (void*)(uintptr_t)imported.value, type),
             "cuMemImportFromShareableHandle"));
     } else if (type == CU_MEM_HANDLE_TYPE_FABRIC) {
@@ -140,17 +142,19 @@ Status CudaSharedMemory::importHandle(const std::string& handle,
                 "Invalid CUDA fabric handle" LOC_MARK);
         CUmemFabricHandle fabric;
         memcpy(&fabric, decoded.data(), sizeof(fabric));
-        CHECK_STATUS(cudaStatus(
-            cuMemImportFromShareableHandle(&memory->handle_, &fabric, type),
-            "cuMemImportFromShareableHandle"));
+        CHECK_STATUS(
+            cudaStatus(MOONCAKE_CUDA_SYMBOL(cuMemImportFromShareableHandle)(
+                           &memory->handle_, &fabric, type),
+                       "cuMemImportFromShareableHandle"));
     } else {
         return Status::NotImplemented(
             "Unsupported CUDA shared handle type" LOC_MARK);
     }
     CUmemAllocationProp properties{};
-    CHECK_STATUS(cudaStatus(
-        cuMemGetAllocationPropertiesFromHandle(&properties, memory->handle_),
-        "cuMemGetAllocationPropertiesFromHandle"));
+    CHECK_STATUS(
+        cudaStatus(MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationPropertiesFromHandle)(
+                       &properties, memory->handle_),
+                   "cuMemGetAllocationPropertiesFromHandle"));
     CHECK_STATUS(memory->setSize(size, properties));
     *out = std::move(memory);
     return Status::OK();
@@ -161,14 +165,16 @@ Status CudaSharedMemory::exportHandle(CUmemAllocationHandleType type,
     if (!out) return Status::InvalidArgument("Handle output is null" LOC_MARK);
     if (type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
         if (export_fd_ < 0)
-            CHECK_STATUS(cudaStatus(
-                cuMemExportToShareableHandle(&export_fd_, handle_, type, 0),
-                "cuMemExportToShareableHandle"));
+            CHECK_STATUS(
+                cudaStatus(MOONCAKE_CUDA_SYMBOL(cuMemExportToShareableHandle)(
+                               &export_fd_, handle_, type, 0),
+                           "cuMemExportToShareableHandle"));
         *out = std::to_string(getpid()) + "-" + std::to_string(export_fd_);
     } else if (type == CU_MEM_HANDLE_TYPE_FABRIC) {
         CUmemFabricHandle handle;
         CHECK_STATUS(
-            cudaStatus(cuMemExportToShareableHandle(&handle, handle_, type, 0),
+            cudaStatus(MOONCAKE_CUDA_SYMBOL(cuMemExportToShareableHandle)(
+                           &handle, handle_, type, 0),
                        "cuMemExportToShareableHandle"));
         *out = serializeBinaryData(&handle, sizeof(handle));
     } else
@@ -184,17 +190,18 @@ Status CudaSharedMemory::map(const std::vector<CUmemAccessDesc>& access,
         mapped_size_ > UINT64_MAX - requested_address)
         return Status::InvalidArgument(
             "Invalid CUDA mapping arguments" LOC_MARK);
-    CHECK_STATUS(
-        cudaStatus(cuMemAddressReserve(&address_, mapped_size_, granularity_,
-                                       (CUdeviceptr)requested_address, 0),
-                   "cuMemAddressReserve"));
+    CHECK_STATUS(cudaStatus(MOONCAKE_CUDA_SYMBOL(cuMemAddressReserve)(
+                                &address_, mapped_size_, granularity_,
+                                (CUdeviceptr)requested_address, 0),
+                            "cuMemAddressReserve"));
     reserved_ = true;
     Status status;
     if (requested_address && address() != requested_address) {
         status = Status::InvalidArgument(
             "CUDA could not reserve the requested global address" LOC_MARK);
     } else {
-        status = cudaStatus(cuMemMap(address_, mapped_size_, 0, handle_, 0),
+        status = cudaStatus(MOONCAKE_CUDA_SYMBOL(cuMemMap)(
+                                address_, mapped_size_, 0, handle_, 0),
                             "cuMemMap");
         if (status.ok()) {
             mapped_ = true;
@@ -211,20 +218,22 @@ Status CudaSharedMemory::map(const std::vector<CUmemAccessDesc>& access,
 Status CudaSharedMemory::setAccess(const std::vector<CUmemAccessDesc>& access) {
     if (!mapped_ || access.empty())
         return Status::InvalidArgument("CUDA region is not mapped" LOC_MARK);
-    return cudaStatus(
-        cuMemSetAccess(address_, mapped_size_, access.data(), access.size()),
-        "cuMemSetAccess");
+    return cudaStatus(MOONCAKE_CUDA_SYMBOL(cuMemSetAccess)(
+                          address_, mapped_size_, access.data(), access.size()),
+                      "cuMemSetAccess");
 }
 
 Status CudaSharedMemory::unmap() {
     if (mapped_) {
         CHECK_STATUS(
-            cudaStatus(cuMemUnmap(address_, mapped_size_), "cuMemUnmap"));
+            cudaStatus(MOONCAKE_CUDA_SYMBOL(cuMemUnmap)(address_, mapped_size_),
+                       "cuMemUnmap"));
         mapped_ = false;
     }
     if (reserved_) {
-        CHECK_STATUS(cudaStatus(cuMemAddressFree(address_, mapped_size_),
-                                "cuMemAddressFree"));
+        CHECK_STATUS(cudaStatus(
+            MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(address_, mapped_size_),
+            "cuMemAddressFree"));
         reserved_ = false;
         address_ = 0;
     }
@@ -236,7 +245,8 @@ Status CudaSharedMemory::release() {
     // the generic handle and closing the exported fd are independent of it.
     Status first = unmap();
     if (handle_) {
-        auto status = cudaStatus(cuMemRelease(handle_), "cuMemRelease");
+        auto status = cudaStatus(MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle_),
+                                 "cuMemRelease");
         if (status.ok())
             handle_ = 0;
         else if (first.ok())

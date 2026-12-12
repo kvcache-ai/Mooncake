@@ -9,7 +9,12 @@ using CUfunction = CUfunc_st*;
 using CUcontext = CUctx_st*;
 using CUstream = CUstream_st*;
 
-enum CUresult { CUDA_SUCCESS = 0, CUDA_ERROR_UNKNOWN = 999 };
+enum CUresult {
+    CUDA_SUCCESS = 0,
+    CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND = 302,
+    CUDA_ERROR_SHARED_OBJECT_INIT_FAILED = 303,
+    CUDA_ERROR_UNKNOWN = 999
+};
 using CUjit_option = int;
 using CUlaunchAttributeID = int;
 

@@ -225,14 +225,15 @@ if(USE_CUDA)
     mooncake_ep_device
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
             ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-common/include
             ${MOONCAKE_EP_JIT_GENERATED_DIR})
   target_compile_options(
     mooncake_ep_device
     PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3>
             $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-g0>
             $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  target_link_libraries(mooncake_ep_device
-                        PRIVATE CUDA::cudart CUDA::cuda_driver ${CMAKE_DL_LIBS})
+  target_link_libraries(mooncake_ep_device PRIVATE CUDA::cudart
+                                                   ${CMAKE_DL_LIBS})
   if(USE_NCCL_DEVICE)
     target_link_libraries(mooncake_ep_device PRIVATE NCCL::nccl)
   endif()

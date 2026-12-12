@@ -411,14 +411,26 @@ endif()
 if(USE_CUDA
    AND USE_INTRA_NVLINK
    AND NOT USE_HIP)
+  add_library(intranode_nvlink_fake_cuda SHARED
+              ${WORKSPACE}/intranode_nvlink_fake_cuda.cpp)
+  target_include_directories(intranode_nvlink_fake_cuda
+                             PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  set_target_properties(intranode_nvlink_fake_cuda PROPERTIES OUTPUT_NAME cuda
+                                                               SOVERSION 1)
   add_executable(intranode_nvlink_local_registration_test
                  ${WORKSPACE}/intranode_nvlink_local_registration_test.cpp)
   target_compile_options(intranode_nvlink_local_registration_test
                          PRIVATE -UNDEBUG)
   target_link_libraries(intranode_nvlink_local_registration_test
-                        PRIVATE transfer_engine CUDA::cuda_driver CUDA::cudart)
-  add_test(NAME intranode_nvlink_local_registration_test
-           COMMAND intranode_nvlink_local_registration_test)
+                        PRIVATE transfer_engine intranode_nvlink_fake_cuda
+                                CUDA::cudart)
+  add_test(
+    NAME intranode_nvlink_local_registration_test
+    COMMAND
+      bash -c
+      "export LD_LIBRARY_PATH=\"$1\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"; exec \"$2\""
+      -- $<TARGET_FILE_DIR:intranode_nvlink_fake_cuda>
+      $<TARGET_FILE:intranode_nvlink_local_registration_test>)
 endif()
 
 if(USE_MNNVL)

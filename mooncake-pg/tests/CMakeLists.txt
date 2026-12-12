@@ -50,6 +50,6 @@ if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_CUDA)
   target_link_libraries(
     pg_tree_runtime_host_test
     PRIVATE mooncake_pg gtest_main asio_shared yalantinglibs::yalantinglibs
-            CUDA::cudart CUDA::cuda_driver)
+            CUDA::cudart ${CMAKE_DL_LIBS})
   gtest_discover_tests(pg_tree_runtime_host_test)
 endif()

@@ -6,7 +6,6 @@
 #include "transfer_engine.h"
 
 namespace {
-int range_calls = 0;
 int ipc_calls = 0;
 bool device_pointer = true;
 bool ipc_supported = false;
@@ -22,23 +21,12 @@ extern "C" cudaError_t cudaPointerGetAttributes(
     return cudaSuccess;
 }
 
-extern "C" CUresult cuMemGetAddressRange_v2(CUdeviceptr* base, size_t* size,
-                                            CUdeviceptr address) {
-    ++range_calls;
-    *base = address == 0x101000 ? 0x100000 : address;
-    *size = 8192;
-    return CUDA_SUCCESS;
-}
+extern "C" int range_calls;
 
 extern "C" cudaError_t cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle, void*) {
     ++ipc_calls;
     *handle = {};
     return ipc_supported ? cudaSuccess : cudaErrorInvalidValue;
-}
-
-extern "C" CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle*,
-                                                void*) {
-    return CUDA_ERROR_INVALID_VALUE;
 }
 
 int main(int argc, char** argv) {
