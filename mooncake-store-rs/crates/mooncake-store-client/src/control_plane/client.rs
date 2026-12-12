@@ -1,9 +1,24 @@
 use super::codec::*;
 use super::*;
+use mooncake_store_core::RouteState;
 use mooncake_store_route::{
     RouteAuthorityPresence, RouteAuthorityRecord, RouteControlRequest, RouteControlResponse,
     RouteControlTransport, RouteOwnerPageQuery,
 };
+use prost::{encoding, Message};
+
+const CONTROL_GRPC_MESSAGE_LIMIT: usize = 4 * 1024 * 1024;
+const GRPC_MESSAGE_HEADER_BYTES: usize = 5;
+
+fn route_contains_body_limit() -> usize {
+    // The stream wraps RouteContains (field 12) with a varint request ID (field 1).
+    // Bound the full message for both the streaming and unary RPCs.
+    CONTROL_GRPC_MESSAGE_LIMIT
+        - GRPC_MESSAGE_HEADER_BYTES
+        - encoding::uint64::encoded_len(1, &u64::MAX)
+        - encoding::key_len(12)
+        - prost::length_delimiter_len(CONTROL_GRPC_MESSAGE_LIMIT)
+}
 
 impl RouteControlTransport for ControlPlaneClient {
     fn send_route_control_batch(
@@ -109,15 +124,15 @@ fn decode_route_batch_get_reply(reply: pb::BatchGetRoutesReply) -> Result<RouteC
 }
 
 fn decode_route_batch_contains_reply(
-    reply: pb::BatchContainsRoutesReply,
+    replies: impl IntoIterator<Item = Result<pb::ContainsRouteReply>>,
     include_presence: bool,
-) -> Result<RouteControlResponse> {
+) -> RouteControlResponse {
     if include_presence {
-        return Ok(RouteControlResponse::BatchGetPresence(
-            reply
-                .replies
+        return RouteControlResponse::BatchGetPresence(
+            replies
                 .into_iter()
                 .map(|entry| {
+                    let entry = entry?;
                     decode_error(entry.error)?;
                     let presence = entry.presence.ok_or_else(|| {
                         StoreError::Unsupported(
@@ -131,34 +146,54 @@ fn decode_route_batch_contains_reply(
                     })
                 })
                 .collect(),
-        ));
+        );
     }
-    Ok(RouteControlResponse::BatchContains(
-        reply
-            .replies
+    RouteControlResponse::BatchContains(
+        replies
             .into_iter()
             .map(|entry| {
+                let entry = entry?;
                 decode_error(entry.error)?;
                 Ok(entry.exists)
             })
             .collect(),
-    ))
+    )
 }
 
 fn decode_route_batch_cas_reply(
     reply: pb::BatchCompareAndSwapRoutesReply,
     context: &str,
+    requests: &[RouteCasRequest],
 ) -> Result<RouteControlResponse> {
+    ensure_batch_len(context, requests.len(), reply.replies.len())?;
     Ok(RouteControlResponse::BatchCompareAndSwap(
         reply
             .replies
             .into_iter()
-            .map(|entry| {
+            .zip(requests)
+            .map(|(entry, request)| {
                 decode_error(entry.error)?;
                 let result = entry.result.ok_or_else(|| {
                     StoreError::Transport(format!("{context} reply is missing result"))
                 })?;
-                try_cas_result(result)
+                let mut result = try_cas_result(result)?;
+                // A stream retry can observe the route committed by its first attempt.
+                // Match the whole route and its reservation identities before acknowledging it.
+                if !result.applied
+                    && request.expected.is_none()
+                    && request.next.as_ref().is_some_and(|route| {
+                        route.state == RouteState::Active
+                            && !route.replicas.is_empty()
+                            && route
+                                .replicas
+                                .iter()
+                                .all(|replica| replica.allocation_id.is_some_and(|id| id != 0))
+                            && result.current.as_ref() == Some(route)
+                    })
+                {
+                    result.applied = true;
+                }
+                Ok(result)
             })
             .collect(),
     ))
@@ -370,12 +405,66 @@ impl ControlPlaneClient {
         keys: Vec<ObjectKey>,
         include_presence: bool,
     ) -> Result<RouteControlResponse> {
-        let request = pb::BatchContainsRoutesRequest {
+        let template = pb::BatchContainsRoutesRequest {
             namespace,
-            authority: authority.0.clone(),
-            keys: keys.iter().map(|key| key.0.clone()).collect(),
+            authority: authority.0,
+            keys: Vec::new(),
             include_presence,
         };
+        let max_body_len = route_contains_body_limit();
+        let base_len = template.encoded_len();
+        let max_reply_entry_len = pb::BatchContainsRoutesReply {
+            replies: vec![pb::ContainsRouteReply {
+                exists: true,
+                error: None,
+                presence: include_presence.then_some(pb::RoutePresenceSummary {
+                    live_version: Some(u64::MAX),
+                    delete_version: Some(u64::MAX),
+                }),
+            }],
+        }
+        .encoded_len();
+        let max_reply_items = max_body_len / max_reply_entry_len;
+        let mut replies = Vec::with_capacity(keys.len());
+        let mut keys = keys.into_iter().peekable();
+        while let Some(key) = keys.next() {
+            let mut request = template.clone();
+            let mut body_len = base_len + encoding::string::encoded_len(3, &key.0);
+            if body_len > max_body_len {
+                replies.push(Err(StoreError::Backpressure(format!(
+                    "route contains key of {} bytes exceeds the control RPC size limit",
+                    key.0.len()
+                ))));
+                continue;
+            }
+            request.keys.push(key.0);
+            while request.keys.len() < max_reply_items {
+                let Some(key) = keys.next_if(|key| {
+                    body_len + encoding::string::encoded_len(3, &key.0) <= max_body_len
+                }) else {
+                    break;
+                };
+                body_len += encoding::string::encoded_len(3, &key.0);
+                request.keys.push(key.0);
+            }
+            let request_len = request.keys.len();
+            match self.send_route_contains_chunk(lease, request).await {
+                Ok(reply) => {
+                    replies.extend(reply.replies.into_iter().map(Ok));
+                }
+                Err(error) if replies.is_empty() && keys.peek().is_none() => return Err(error),
+                Err(error) => replies.extend((0..request_len).map(|_| Err(error.clone()))),
+            }
+        }
+        Ok(decode_route_batch_contains_reply(replies, include_presence))
+    }
+
+    async fn send_route_contains_chunk(
+        &self,
+        lease: &ClientLease,
+        request: pb::BatchContainsRoutesRequest,
+    ) -> Result<pb::BatchContainsRoutesReply> {
+        let items = request.keys.len();
         match self
             .stream_request_async(lease, |request_id| pb::ControlStreamRequest {
                 request_id,
@@ -399,12 +488,13 @@ impl ControlPlaneClient {
                         "control stream batch_contains_routes reply type mismatch".to_string(),
                     ));
                 };
-                return decode_route_batch_contains_reply(reply, include_presence);
+                ensure_batch_len("control stream batch contains", items, reply.replies.len())?;
+                return Ok(reply);
             }
             Err(error) => {
                 warn!(
-                    authority = %authority,
-                    items = keys.len(),
+                    authority = %request.authority,
+                    items,
                     error = %error,
                     "control stream batch_contains_routes failed; falling back to unary batch rpc"
                 );
@@ -415,7 +505,8 @@ impl ControlPlaneClient {
                 client.batch_contains_routes(Request::new(request)).await
             })
             .await?;
-        decode_route_batch_contains_reply(reply, include_presence)
+        ensure_batch_len("control plane batch contains", items, reply.replies.len())?;
+        Ok(reply)
     }
 
     fn send_route_batch_get(
@@ -517,7 +608,7 @@ impl ControlPlaneClient {
                             .to_string(),
                     ));
                 };
-                return decode_route_batch_cas_reply(reply, "control stream batch cas");
+                return decode_route_batch_cas_reply(reply, "control stream batch cas", &requests);
             }
             Err(error) => {
                 warn!(
@@ -533,7 +624,7 @@ impl ControlPlaneClient {
                 .batch_compare_and_swap_routes(Request::new(request))
                 .await
         })?;
-        decode_route_batch_cas_reply(reply, "control plane batch cas")
+        decode_route_batch_cas_reply(reply, "control plane batch cas", &requests)
     }
 
     fn send_route_list_by_replica_owner(
@@ -1837,16 +1928,13 @@ mod contains_decode_tests {
     #[test]
     fn presence_decode_distinguishes_empty_snapshot_from_legacy_reply() {
         let empty = decode_route_batch_contains_reply(
-            pb::BatchContainsRoutesReply {
-                replies: vec![pb::ContainsRouteReply {
-                    exists: false,
-                    error: None,
-                    presence: Some(pb::RoutePresenceSummary::default()),
-                }],
-            },
+            [Ok(pb::ContainsRouteReply {
+                exists: false,
+                error: None,
+                presence: Some(pb::RoutePresenceSummary::default()),
+            })],
             true,
-        )
-        .expect("empty presence should decode");
+        );
         let RouteControlResponse::BatchGetPresence(mut records) = empty else {
             panic!("expected presence response");
         };
@@ -1856,16 +1944,13 @@ mod contains_decode_tests {
         );
 
         let legacy = decode_route_batch_contains_reply(
-            pb::BatchContainsRoutesReply {
-                replies: vec![pb::ContainsRouteReply {
-                    exists: true,
-                    error: None,
-                    presence: None,
-                }],
-            },
+            [Ok(pb::ContainsRouteReply {
+                exists: true,
+                error: None,
+                presence: None,
+            })],
             true,
-        )
-        .expect("legacy response should decode as an unsupported item");
+        );
         let RouteControlResponse::BatchGetPresence(mut records) = legacy else {
             panic!("expected presence response");
         };

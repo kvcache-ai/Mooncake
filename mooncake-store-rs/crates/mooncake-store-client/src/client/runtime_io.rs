@@ -605,9 +605,13 @@ impl StoreClient {
                 .attribute_str("mooncake.tenant", tenant)
                 .attribute_u64("mooncake.item_count", 1);
             let publish_started = Instant::now();
-            let cas_result = self
-                .route_ops()
-                .publish_route(&route.key, expected_version, &route);
+            let mut not_dispatched = false;
+            let cas_result = self.route_ops().publish_route_with_dispatch(
+                &route.key,
+                expected_version,
+                &route,
+                &mut not_dispatched,
+            );
             let publish_elapsed = publish_started.elapsed();
             registry::record_replication_publish(
                 match &cas_result {
@@ -632,8 +636,9 @@ impl StoreClient {
             let mut cas = match cas_result {
                 Ok(cas) => cas,
                 Err(error) => {
-                    self.release_only_legacy_reservations_after_unknown_route_publish(
+                    self.release_reservations_after_failed_route_publish(
                         &reservations,
+                        not_dispatched,
                         "put_stage_route_compare_and_swap_outcome_unknown",
                     );
                     let _ = self.abort_tenant_quota_reservation(
@@ -655,9 +660,12 @@ impl StoreClient {
                 if retry_version > route.version {
                     route.version = retry_version;
                     let retry_started = Instant::now();
-                    let retry_result =
-                        self.route_ops()
-                            .publish_route(&route.key, expected_version, &route);
+                    let retry_result = self.route_ops().publish_route_with_dispatch(
+                        &route.key,
+                        expected_version,
+                        &route,
+                        &mut not_dispatched,
+                    );
                     registry::record_replication_publish(
                         match &retry_result {
                             Ok(cas) if cas.applied => "ok",
@@ -670,8 +678,9 @@ impl StoreClient {
                     cas = match retry_result {
                         Ok(cas) => cas,
                         Err(error) => {
-                            self.release_only_legacy_reservations_after_unknown_route_publish(
+                            self.release_reservations_after_failed_route_publish(
                                 &reservations,
+                                not_dispatched,
                                 "put_stage_route_floor_retry_outcome_unknown",
                             );
                             let _ = self.abort_tenant_quota_reservation(
@@ -1244,20 +1253,23 @@ impl StoreClient {
             }
         };
 
-        let cas =
-            match self
-                .route_ops()
-                .repair_route(&current.key, Some(current.version), &next_route)
-            {
-                Ok(cas) => cas,
-                Err(error) => {
-                    self.release_only_legacy_reservations_after_unknown_route_publish(
-                        &reservations,
-                        "explicit_migration_route_cas_outcome_unknown",
-                    );
-                    return Err(error);
-                }
-            };
+        let mut not_dispatched = false;
+        let cas = match self.route_ops().publish_route_with_dispatch(
+            &current.key,
+            Some(current.version),
+            &next_route,
+            &mut not_dispatched,
+        ) {
+            Ok(cas) => cas,
+            Err(error) => {
+                self.release_reservations_after_failed_route_publish(
+                    &reservations,
+                    not_dispatched,
+                    "explicit_migration_route_cas_outcome_unknown",
+                );
+                return Err(error);
+            }
+        };
         if !cas.applied {
             self.best_effort_release_reserved_allocations(
                 &targets,

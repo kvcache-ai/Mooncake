@@ -783,18 +783,23 @@ fn execute_restore_promotion(client: &StoreClient, task: &RestorePromotionTask) 
     next.qos_tier = task.qos_tier.clone();
 
     let cas_tracker = OperationTracker::new("restore_promote_route_cas");
-    let cas_result = client.route_directory.compare_and_swap_object_route(
-        &client.lease,
-        &task.current.key,
-        Some(task.current.version),
-        Some(&next),
-    );
+    let mut not_dispatched = false;
+    let cas_result = client
+        .route_directory
+        .compare_and_swap_object_route_with_dispatch(
+            &client.lease,
+            &task.current.key,
+            Some(task.current.version),
+            Some(&next),
+            &mut not_dispatched,
+        );
     cas_tracker.finish(&cas_result, 0);
     let cas = match cas_result {
         Ok(cas) => cas,
         Err(error) => {
-            client.release_only_legacy_reservations_after_unknown_route_publish(
+            client.release_reservations_after_failed_route_publish(
                 &reservations,
+                not_dispatched,
                 "restore_promote_route_cas_outcome_unknown",
             );
             return Err(error);

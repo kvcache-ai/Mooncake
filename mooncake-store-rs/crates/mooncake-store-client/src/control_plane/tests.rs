@@ -275,6 +275,7 @@ impl mooncake_store_route::RouteAuthorityService for TestAuthority {
             }
             self.route_epoch.fetch_add(1, Ordering::SeqCst);
         }
+        drop(routes);
         Ok(CasResult {
             applied,
             current,
@@ -1486,6 +1487,149 @@ fn assert_metric_delta_at_least(before: &str, after: &str, sample: &str, expecte
         current >= previous.saturating_add(expected),
         "expected {sample} to increase by at least {expected}, before={previous}, after={current}"
     );
+}
+
+#[test]
+fn create_cas_replay_acknowledges_only_the_committed_allocation() {
+    let authority = Arc::new(TestAuthority::default());
+    let mut handle = ControlPlaneHandle::spawn(
+        "127.0.0.1",
+        authority.clone(),
+        Arc::new(TestAllocator::default()),
+        Arc::new(TestEviction::default()),
+    )
+    .expect("control plane server should start");
+    let lease = sample_lease(handle.address());
+    let client = ControlPlaneClient::with_request_timeout(Duration::from_secs(1))
+        .expect("control plane client should start");
+    let authority_id = ClientStableId::new("authority");
+    let key = ObjectKey::new("single-writer-key");
+    let mut next = sample_route(&key.0, 1, &sample_owner());
+    next.replicas[0].allocation_id = Some(913);
+    let sent = [RouteCasRequest {
+        key: key.clone(),
+        expected: None,
+        next: Some(next.clone()),
+    }];
+    for replay in [false, true] {
+        let replies = client
+            .batch_compare_and_swap_routes(&lease, "ns-a", &authority_id, &sent)
+            .expect("batch CAS transport should complete");
+        let reply = replies[0]
+            .as_ref()
+            .expect("per-key batch CAS should decode");
+        assert!(reply.applied);
+        if replay {
+            assert_eq!(reply.current.as_ref(), Some(&next));
+        }
+    }
+    let mut competing = next.clone();
+    competing.replicas[0].allocation_id = Some(914);
+    let conflicts = client
+        .batch_compare_and_swap_routes(
+            &lease,
+            "ns-a",
+            &authority_id,
+            &[
+                RouteCasRequest {
+                    key: key.clone(),
+                    expected: None,
+                    next: Some(competing),
+                },
+                RouteCasRequest {
+                    key: key.clone(),
+                    expected: Some(RouteVersion(2)),
+                    next: None,
+                },
+            ],
+        )
+        .expect("conflicting requests should complete");
+    assert!(conflicts
+        .iter()
+        .all(|result| !result.as_ref().unwrap().applied));
+    assert_eq!(authority.route_epoch.load(Ordering::SeqCst), 1);
+    assert_eq!(authority.routes.lock().get(&key.0), Some(&next));
+    handle.shutdown();
+}
+
+#[test]
+fn control_plane_large_contains_preserves_order_and_presence() {
+    use mooncake_store_route::{RouteControlRequest, RouteControlResponse, RouteControlTransport};
+
+    let authority = Arc::new(TestAuthority::default());
+    let owner = sample_owner();
+    let prefix = "键".repeat(45);
+    let keys = (0..32_010)
+        .map(|index| ObjectKey::new(format!("{prefix}{index}")))
+        .collect::<Vec<_>>();
+    let present_indices = [0, 16_000, keys.len() - 1];
+    for index in present_indices {
+        authority.insert(sample_route(&keys[index].0, index as u64 + 1, &owner));
+    }
+    let mut handle = ControlPlaneHandle::spawn(
+        "127.0.0.1",
+        authority,
+        Arc::new(TestAllocator::default()),
+        Arc::new(TestEviction::default()),
+    )
+    .expect("control plane server should start");
+    let lease = sample_lease(handle.address());
+    let client = ControlPlaneClient::new().expect("control plane client should start");
+    let authority_id = ClientStableId::new("authority");
+
+    let send_contains = |include_presence| {
+        client
+            .send_route_control(
+                &lease,
+                RouteControlRequest::BatchContains {
+                    namespace: "ns-a".into(),
+                    authority: authority_id.clone(),
+                    keys: keys.clone(),
+                    include_presence,
+                },
+            )
+            .expect("split contains request should succeed")
+    };
+    let RouteControlResponse::BatchContains(contains) = send_contains(false) else {
+        panic!("expected contains replies");
+    };
+    let RouteControlResponse::BatchGetPresence(presence) = send_contains(true) else {
+        panic!("expected presence replies");
+    };
+    assert_eq!(contains.len(), keys.len());
+    assert_eq!(presence.len(), keys.len());
+    for (index, (contains, presence)) in contains.into_iter().zip(presence).enumerate() {
+        let expected = present_indices.contains(&index);
+        assert_eq!(contains.unwrap(), expected);
+        assert_eq!(
+            presence.unwrap().live_version,
+            expected.then_some(RouteVersion(index as u64 + 1))
+        );
+    }
+    let result = client
+        .send_route_control(
+            &lease,
+            RouteControlRequest::BatchContains {
+                namespace: "ns-a".into(),
+                authority: authority_id,
+                keys: vec![
+                    keys[0].clone(),
+                    ObjectKey::new("x".repeat(4 * 1024 * 1024)),
+                    keys[1].clone(),
+                ],
+                include_presence: false,
+            },
+        )
+        .expect("oversized key should be rejected per item");
+    let RouteControlResponse::BatchContains(entries) = result else {
+        panic!("expected contains replies");
+    };
+    assert!(matches!(
+        entries.as_slice(),
+        [Ok(true), Err(StoreError::Backpressure(_)), Ok(false)]
+    ));
+    assert_eq!(client.active_stream_sessions(), 1);
+    handle.shutdown();
 }
 
 #[test]

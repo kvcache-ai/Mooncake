@@ -568,6 +568,31 @@ pub trait RouteDirectory: Send + Sync {
             .collect())
     }
 
+    /// Like the ordinary CAS, with a notification when no authority received it.
+    /// A caller may release a write reservation early only after notification.
+    fn compare_and_swap_object_route_with_dispatch(
+        &self,
+        observer: &ClientLease,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: Option<&ObjectRoute>,
+        not_dispatched: &mut bool,
+    ) -> Result<CasResult> {
+        *not_dispatched = false;
+        self.compare_and_swap_object_route(observer, key, expected, next)
+    }
+
+    /// Reports the input index of each CAS that was never sent to an authority.
+    /// Errors without this evidence retain the normal conservative semantics.
+    fn compare_and_swap_object_routes_with_dispatch(
+        &self,
+        observer: &ClientLease,
+        requests: &[RouteCasRequest],
+        _not_dispatched: &mut dyn FnMut(usize),
+    ) -> Result<Vec<Result<CasResult>>> {
+        self.compare_and_swap_object_routes(observer, requests)
+    }
+
     /// Compare-and-swap a single route using only the local authority,
     /// bypassing distributed mesh authority selection.
     ///
