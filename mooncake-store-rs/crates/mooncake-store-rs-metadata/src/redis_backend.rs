@@ -862,6 +862,7 @@ const MAX_REDIS_CONNECTION_POOL_SIZE: usize = 256;
 const MAX_REDIS_LIST_ITEMS: usize = 4096;
 const MAX_REDIS_SCAN_PAGES: usize = 64;
 const REDIS_SCAN_COUNT: usize = 256;
+const ROUTE_READ_PIPELINE_SIZE: usize = 256;
 const DEFAULT_TENANT_QUOTA_TERMINAL_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Debug)]
@@ -2083,6 +2084,38 @@ impl MetadataBackend for RedisMetadataBackend {
         payload
             .map(|payload| serde_json::from_str(&payload).map_err(json_error))
             .transpose()
+    }
+
+    fn get_object_routes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<ObjectRoute>>> {
+        let mut routes = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(ROUTE_READ_PIPELINE_SIZE) {
+            let mut pipeline = redis::pipe();
+            for key in chunk {
+                pipeline
+                    .cmd("HGET")
+                    .arg(self.keyspace.object(key))
+                    .arg("payload");
+            }
+            let payloads: Vec<Option<String>> = self
+                .query_readonly("redis hget route payloads", |connection| {
+                    pipeline.query(connection)
+                })?;
+            if payloads.len() != chunk.len() {
+                return Err(StoreError::Metadata(format!(
+                    "Redis route pipeline returned {} replies for {} keys",
+                    payloads.len(),
+                    chunk.len()
+                )));
+            }
+            for payload in payloads {
+                routes.push(
+                    payload
+                        .map(|value| serde_json::from_str(&value).map_err(json_error))
+                        .transpose()?,
+                );
+            }
+        }
+        Ok(routes)
     }
 
     fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
@@ -3414,6 +3447,130 @@ mod tests {
             cold_backing: None,
             nof_backing: None,
         }
+    }
+
+    #[test]
+    fn redis_backing_scan_fallback_returns_empty_without_recursion() {
+        use mooncake_store_core::{ColdBackingRouteFilter, NofBackingRouteFilter};
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url()))
+            .expect("redis backend");
+        for with_hot_route in [false, true] {
+            if with_hot_route {
+                let route = sample_route(1);
+                assert!(
+                    backend
+                        .compare_and_swap_object_route(&route.key, None, Some(&route))
+                        .unwrap()
+                        .applied
+                );
+            }
+            assert!(backend
+                .list_object_routes_by_cold_backing(&ColdBackingRouteFilter::default())
+                .unwrap()
+                .is_empty());
+            for target_id in [None, Some("missing".to_string())] {
+                assert!(backend
+                    .list_object_routes_by_nof_backing(&NofBackingRouteFilter {
+                        target_id,
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn redis_backing_scan_fallback_filters_routes_and_honors_limits() {
+        use mooncake_store_core::{
+            ColdBackingRoute, ColdBackingRouteFilter, ColdBackingState, NofBackingReplica,
+            NofBackingRoute, NofBackingRouteFilter,
+        };
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url()))
+            .expect("redis backend");
+        let backing = ColdBackingRoute {
+            owner: sample_runtime(),
+            cold_tier_id: "ssd".to_string(),
+            object_locator: "locator".to_string(),
+            length: 12,
+            checksum: Some(7),
+            state: ColdBackingState::Materialized,
+            replicas: Vec::new(),
+        };
+        let mut cold = sample_route(1);
+        cold.key = ObjectKey::new("cold");
+        cold.cold_backing = Some(backing.clone());
+        let mut nof = sample_route(1);
+        nof.key = ObjectKey::new("nof");
+        let mut nof_backing = NofBackingRoute::from_cold(&backing);
+        nof_backing.target_id = "nof-a".to_string();
+        nof_backing.replicas = vec![NofBackingReplica {
+            target_id: "nof-b".to_string(),
+            owner: sample_runtime(),
+            object_locator: "replica".to_string(),
+        }];
+        nof.nof_backing = Some(nof_backing);
+        for route in [&cold, &nof, &sample_route(1)] {
+            assert!(
+                backend
+                    .compare_and_swap_object_route(&route.key, None, Some(route))
+                    .unwrap()
+                    .applied
+            );
+        }
+        assert_eq!(
+            backend
+                .list_object_routes_by_cold_backing(&ColdBackingRouteFilter::default())
+                .unwrap(),
+            vec![cold]
+        );
+        assert_eq!(
+            backend
+                .list_object_routes_by_nof_backing(&NofBackingRouteFilter::default())
+                .unwrap(),
+            vec![nof.clone()]
+        );
+        // Force the indexed query through the legacy/missing-index fallback.
+        backend
+            .connection("test remove NoF index")
+            .unwrap()
+            .del::<_, ()>(backend.keyspace.object_nof_target_index("nof-b"))
+            .unwrap();
+        let filter = NofBackingRouteFilter {
+            target_id: Some("nof-b".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            backend.list_object_routes_by_nof_backing(&filter).unwrap(),
+            vec![nof]
+        );
+        assert!(backend
+            .list_object_routes_by_nof_backing(&NofBackingRouteFilter {
+                state: Some(ColdBackingState::PendingOffload),
+                ..filter
+            })
+            .unwrap()
+            .is_empty());
+        assert!(backend
+            .list_object_routes_by_cold_backing(&ColdBackingRouteFilter {
+                limit: Some(0),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+        assert!(backend
+            .list_object_routes_by_nof_backing(&NofBackingRouteFilter {
+                limit: Some(0),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
     }
 
     struct EnvLockGuard;
@@ -6064,6 +6221,44 @@ mod tests {
     // -----------------------------------------------------------------------
     // Adversarial: Redis integration (skipped if redis-server unavailable)
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn redis_batch_route_lookup_preserves_order_duplicates_and_misses() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url())).unwrap();
+        let mut inputs = vec![ObjectKey::new("missing"); super::ROUTE_READ_PIPELINE_SIZE + 2];
+        for (index, name) in [(0, "first"), (1, "second")] {
+            let key = ObjectKey::new(name);
+            let mut route = sample_route(1);
+            route.key = key.clone();
+            assert!(
+                backend
+                    .compare_and_swap_object_route(&key, None, Some(&route))
+                    .unwrap()
+                    .applied
+            );
+            inputs[index] = key;
+        }
+        *inputs.last_mut().unwrap() = inputs[0].clone();
+        assert!(backend.get_object_routes(&[]).unwrap().is_empty());
+        let other = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url()).keyspace(MetadataKeyspace::new("other")),
+        )
+        .unwrap();
+        assert_eq!(
+            other.get_object_routes(&inputs[..2]).unwrap(),
+            vec![None, None]
+        );
+        for keys in [&inputs[..1], inputs.as_slice()] {
+            let expected: Vec<_> = keys
+                .iter()
+                .map(|key| backend.get_object_route(key).unwrap())
+                .collect();
+            assert_eq!(backend.get_object_routes(keys).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn redis_backend_concurrent_route_cas_only_one_wins() {

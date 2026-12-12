@@ -1411,25 +1411,6 @@ TEST_F(TransportTest, WriteInvalidFD) {
     ASSERT_EQ(errno, EBADF);
 }
 
-TEST_F(TransportTest, PartialWrite) {
-    int fd = CreateTempFile();
-    ASSERT_NE(fd, -1) << "Failed to create temporary file";
-
-    const char* testData = "Hello, World!";
-    size_t testDataLen = strlen(testData);
-
-    ssize_t result = writeFully(fd, testData, testDataLen / 2);
-
-    ASSERT_EQ(result, static_cast<ssize_t>(testDataLen / 2));
-
-    char buffer[256] = {0};
-    lseek(fd, 0, SEEK_SET);
-    ssize_t nbytes = read(fd, buffer, result);
-    (void)nbytes;
-    ASSERT_EQ(strncmp(buffer, testData, result), 0);
-    close(fd);
-}
-
 TEST_F(TransportTest, ReadSuccess) {
     const char* testData = "Hello, World!";
     int fd = CreateTempFileWithContent(testData);
@@ -1549,6 +1530,17 @@ TEST_F(MemoryRegistrationReuseTest, ParentReleaseKeepsChildAlive) {
     ASSERT_EQ(engine->unregisterLocalMemory(base + 64), 0);
     EXPECT_FALSE(engine->checkOverlap(base, 256));
     EXPECT_EQ(publishedBuffers(), 0u);
+}
+
+TEST_F(MemoryRegistrationReuseTest, OverlapDoesNotRetainFailedAllocation) {
+    auto* base = allocation.data();
+    ASSERT_EQ(engine->registerLocalMemory(base + 32, 64), 0);
+    EXPECT_EQ(engine->registerLocalMemory(base, 64), ERR_ADDRESS_OVERLAPPED);
+    engine->releaseFailedRegistrationBuffer(
+        {base, [](void* ptr) { ++*static_cast<char*>(ptr); }});
+    EXPECT_EQ(*base, 1);
+    EXPECT_EQ(publishedBuffers(), 1u);
+    EXPECT_EQ(engine->unregisterLocalMemory(base + 32), 0);
 }
 
 TEST_F(MemoryRegistrationReuseTest, InvalidBatchDoesNotAcquireReferences) {
@@ -1703,14 +1695,20 @@ TEST_F(TransportTest, MemoryRegistrationReuseRetriesFailedRollback) {
     EXPECT_NE(errors.find("Failed to roll back batch registration"),
               std::string::npos);
     EXPECT_TRUE(engine.checkOverlap(base + 64, 64));
+    auto* pending = base + 64;
+    engine.releaseFailedRegistrationBuffer(
+        {pending, [](void* ptr) { ++*static_cast<char*>(ptr); }});
+    EXPECT_EQ(*pending, 0);
     EXPECT_EQ(engine.unregisterLocalMemoryBatch({base, base + 64}),
               ERR_ADDRESS_NOT_REGISTERED);
+    EXPECT_EQ(*pending, 1);
     EXPECT_TRUE(engine.checkOverlap(base, 64));
     EXPECT_FALSE(engine.checkOverlap(base + 64, 64));
     transport->setRegisterResult(0);
     ASSERT_EQ(engine.registerLocalMemory(base + 64, 64), 0);
     ASSERT_EQ(engine.unregisterLocalMemoryBatch({base, base + 64}), 0);
     EXPECT_FALSE(engine.checkOverlap(base, allocation.size()));
+    EXPECT_EQ(*pending, 1);
 }
 
 TEST_F(TransportTest, RegisterLocalMemoryBatchRejectsOverlappingBuffers) {

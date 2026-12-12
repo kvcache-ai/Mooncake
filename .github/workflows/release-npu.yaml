@@ -138,6 +138,7 @@ jobs:
           cmake_args=(
             -DWITH_CONDUCTOR=ON
             -DUSE_ASCEND_DIRECT=ON
+            -DUSE_TENT=ON
             -DUSE_ETCD=ON
             -DSTORE_USE_ETCD=ON
             -DBUILD_UNIT_TESTS=OFF

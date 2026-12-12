@@ -258,6 +258,7 @@ WeightMetadataStore::PrepareBeginImport(const BeginWeightImportRequest& request,
         .created_at_ms = now_ms,
         .updated_at_ms = now_ms,
         .import_layout = request.payload_layout,
+        .committed_cold_replicas = {},
     };
     return WeightMetadataMutation{
         .kind = WeightMetadataMutationKind::UPSERT,
@@ -499,6 +500,83 @@ WeightMetadataStore::Publish(const WeightMetadataMutation& mutation) {
     return next;
 }
 
+WeightMetadataStore::Result<WeightColdReplicaRecovery>
+WeightMetadataStore::GetColdReplica(const std::string& group_id,
+                                    const std::string& key,
+                                    uint64_t reservation) const {
+    std::lock_guard lock(mutex_);
+    const auto group = group_index_.find(group_id);
+    if (group == group_index_.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    const auto revision = revisions_.find(group->second);
+    if (revision == revisions_.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    const auto& metadata = revision->second;
+    const auto token = std::find_if(
+        metadata.committed_cold_replicas.begin(),
+        metadata.committed_cold_replicas.end(), [&](const auto& entry) {
+            return entry.key == key && entry.reservation == reservation;
+        });
+    if (token == metadata.committed_cold_replicas.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    return WeightColdReplicaRecovery{
+        .identity = metadata.identity,
+        .availability = metadata.availability,
+        .has_operation = metadata.operation_id.has_value(),
+        .token = *token,
+    };
+}
+
+WeightMetadataStore::Result<WeightMetadataMutation>
+WeightMetadataStore::PrepareReattachColdReplica(
+    const WeightRevisionIdentity& identity, uint64_t reservation,
+    const std::pair<uint64_t, uint64_t>& expected_current_owner,
+    const std::pair<uint64_t, uint64_t>& new_owner, uint64_t now_ms) const {
+    if (reservation == 0 || new_owner == std::pair<uint64_t, uint64_t>{}) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    std::lock_guard lock(mutex_);
+    const auto revision = revisions_.find(identity);
+    if (revision == revisions_.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    const auto& current = revision->second;
+    if ((current.availability != WeightAvailabilityState::READY &&
+         current.availability != WeightAvailabilityState::DEGRADED) ||
+        current.operation_id.has_value()) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    auto next = current;
+    auto token = std::find_if(next.committed_cold_replicas.begin(),
+                              next.committed_cold_replicas.end(),
+                              [reservation](const auto& entry) {
+                                  return entry.reservation == reservation;
+                              });
+    if (token == next.committed_cold_replicas.end()) {
+        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+    }
+    if (token->current_owner != expected_current_owner) {
+        return tl::make_unexpected(WeightManagementError::CONFLICT);
+    }
+    if (token->current_owner == new_owner) {
+        return WeightMetadataMutation{.identity = identity,
+                                      .previous = current,
+                                      .next = current,
+                                      .no_op = true};
+    }
+    if (!CanAdvanceWeightMetadataGeneration(current.metadata_generation)) {
+        return tl::make_unexpected(WeightManagementError::GENERATION_EXHAUSTED);
+    }
+    token->current_owner = new_owner;
+    ++next.metadata_generation;
+    next.updated_at_ms = std::max(next.updated_at_ms, now_ms);
+    return WeightMetadataMutation{
+        .identity = identity, .previous = current, .next = std::move(next)};
+}
+
 WeightMetadataStore::Result<WeightMetadataMutation>
 WeightMetadataStore::PrepareUpdatePolicy(
     const UpdateWeightPolicyRequest& request, uint64_t now_ms) {
@@ -513,7 +591,22 @@ WeightMetadataStore::PrepareUpdatePolicy(
         return tl::make_unexpected(WeightManagementError::NOT_FOUND);
     }
     if (revision->second.operation_id.has_value()) {
-        return tl::make_unexpected(WeightManagementError::BUSY);
+        const auto operation = operations_.find(*revision->second.operation_id);
+        const auto target_hot_ratio =
+            request.policy.preferred_residency == WeightResidencyState::MIXED
+                ? std::optional<double>(request.policy.mixed_hot_ratio)
+                : std::nullopt;
+        if (revision->second.policy != request.policy ||
+            request.policy.migration_mode != WeightMigrationMode::PINNED ||
+            operation == operations_.end() ||
+            operation->second.kind != WeightOperationKind::MIGRATING ||
+            operation->second.fenced_metadata_generation !=
+                revision->second.metadata_generation ||
+            operation->second.target_residency !=
+                request.policy.preferred_residency ||
+            operation->second.target_hot_ratio != target_hot_ratio) {
+            return tl::make_unexpected(WeightManagementError::BUSY);
+        }
     }
     if (revision->second.policy == request.policy) {
         if (!MatchesIdempotentRetryGeneration(
@@ -547,7 +640,7 @@ WeightMetadataStore::PrepareUpdatePolicy(
     auto next = revision->second;
     next.policy = request.policy;
     ++next.metadata_generation;
-    next.updated_at_ms = now_ms;
+    next.updated_at_ms = std::max(next.updated_at_ms, now_ms);
     std::optional<WeightResidencyOperation> operation;
     if (next.policy.migration_mode == WeightMigrationMode::PINNED &&
         (next.availability != WeightAvailabilityState::READY ||
@@ -570,8 +663,8 @@ WeightMetadataStore::PrepareUpdatePolicy(
                     ? std::optional<double>(next.policy.mixed_hot_ratio)
                     : std::nullopt,
             .fenced_metadata_generation = next.metadata_generation,
-            .started_at_ms = now_ms,
-            .updated_at_ms = now_ms,
+            .started_at_ms = next.updated_at_ms,
+            .updated_at_ms = next.updated_at_ms,
             .processed_units = 0,
             .total_units = next.affinity_count,
             .processed_bytes = 0,
@@ -1386,6 +1479,7 @@ WeightMetadataStore::PrepareFinishDelete(const WeightRevisionIdentity& identity,
     }
     auto next = revision->second;
     next.availability = WeightAvailabilityState::DELETED;
+    next.committed_cold_replicas.clear();
     next.residency = WeightResidencyState::ABSENT;
     next.observed_hot_ratio = 0.0;
     next.operation_id.reset();

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,7 +35,12 @@ class ShardedLeaseIndexTest : public ::testing::Test {
         std::make_shared<OffsetBufferAllocator>("sharded-test", 0x100000000ULL,
                                                 64 * 1024 * 1024,
                                                 "sharded-test", "tcp");
-    metadata::Namespace ns_;
+    // Soft pins stay, as when soft-pinned objects may not be evicted: a
+    // writer that sets or drops one moves its key between buckets.
+    metadata::Namespace ns_{TenantId(), nullptr, nullptr,
+                            std::make_unique<metadata::LeaseEvictionIndex>(
+                                metadata::LeaseEvictionIndex::Options{
+                                    .defer_until_soft_pin_expiry = true})};
     const Clock::time_point now_{std::chrono::seconds(1000)};
 
     void Publish(const std::string& key, const std::string& group = "",
@@ -50,9 +56,23 @@ class ShardedLeaseIndexTest : public ::testing::Test {
                               ReplicaStatus::COMPLETE);
         (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                             std::move(replicas), std::nullopt, hard_pin,
-                            ObjectDataType::UNKNOWN, group, TenantId{}, key);
+                            ObjectDataType::UNKNOWN, group);
         SpinLocker locker(&guard.metadata().lock);
         guard.metadata().lease_->SetDeadline(deadline);
+    }
+
+    // Under `key`'s write lock: soft pins it until `deadline`, or, without
+    // one, drops its soft pin.
+    void SoftPin(const std::string& key,
+                 std::optional<Clock::time_point> deadline) {
+        auto guard = ns_.objects.Write(key);
+        ASSERT_TRUE(guard);
+        constexpr auto kTtl = std::chrono::hours(1);
+        (void)guard->metadata().ApplySoftPin(
+            ResolvedSoftPinRequest{.action = deadline ? SoftPinAction::ENABLE
+                                                      : SoftPinAction::DISABLE,
+                                   .ttl = kTtl},
+            deadline ? *deadline - kTtl : now_);
     }
 };
 
@@ -89,7 +109,7 @@ TEST_F(ShardedLeaseIndexTest,
                               ReplicaStatus::COMPLETE);
         (void)guard->Publish(UUID{1, 2}, Clock::time_point{}, 128,
                              std::move(replicas), std::nullopt, false,
-                             ObjectDataType::UNKNOWN, "", TenantId{}, "a");
+                             ObjectDataType::UNKNOWN, "");
         SpinLocker locker(&guard->metadata().lock);
         guard->metadata().lease_->SetDeadline(now_ - std::chrono::seconds(10));
     }
@@ -173,6 +193,117 @@ TEST_F(ShardedLeaseIndexTest,
             } while (cursor->Widen());
         }
         EXPECT_EQ(visits, 2u);
+        auto guard = ns_.objects.Write(key);
+        guard->TearDown();
+    }
+}
+
+// A serial walk reads each bucket as it reaches it, oldest first across the
+// shards, so a key refiled ahead of where the walk stands is met in its turn:
+// a read renewal rejected at its stale rank comes back before the newer
+// bucket, not after the walk.
+TEST_F(ShardedLeaseIndexTest, ASerialWalkMeetsARefiledKeyInItsTurn) {
+    const auto w = metadata::LeaseEvictionIndex::kBucketWidth;
+    PublishAt("renewed", now_ - 10 * w);
+    PublishAt("older", now_ - 8 * w);
+    PublishAt("newer", now_ - 4 * w);
+    {
+        auto guard = ns_.objects.Read("renewed");
+        guard->metadata().lease_->ExtendTo(now_ - 6 * w);
+    }
+    // Keys written from other threads land in other shards.
+    for (int t = 0; t < 4; ++t) {
+        std::thread([&, t] {
+            PublishAt("other" + std::to_string(t), now_ - (9 - 2 * t) * w);
+        }).join();
+    }
+
+    auto cursor = ns_.eviction_index().Scan(now_);
+    std::vector<std::string> walk;
+    std::vector<int64_t> ranks;
+    while (auto entry = cursor->Next()) {
+        const std::string key(entry->keys.front());
+        auto guard = ns_.objects.Write(key);
+        ASSERT_TRUE(guard);
+        // Rejected at its stale rank, refiled as the lock is let go.
+        EXPECT_EQ(cursor->StillAt(*guard, *entry),
+                  key != "renewed" || walk.size() > 1)
+            << key;
+        walk.push_back(key);
+        ranks.push_back(entry->rank);
+    }
+    EXPECT_EQ(walk, (std::vector<std::string>{"renewed", "other0", "older",
+                                              "other1", "renewed", "other2",
+                                              "newer", "other3"}));
+    EXPECT_TRUE(std::is_sorted(ranks.begin(), ranks.end()));
+}
+
+// The other side of moving only forward: a key refiled behind where its
+// shard's walk stands waits for the next walk. A key whose soft pin a writer
+// drops is filed by its lease, behind the walk, and is not met twice.
+TEST_F(ShardedLeaseIndexTest, ASerialWalkDoesNotMeetAKeyRefiledBehindItTwice) {
+    const auto w = metadata::LeaseEvictionIndex::kBucketWidth;
+    PublishAt("pinned", now_ - 6 * w);
+    SoftPin("pinned", now_ - 4 * w);
+    PublishAt("next", now_ - 2 * w);
+    auto cursor = ns_.eviction_index().Scan(now_);
+    std::vector<std::string> walk;
+    while (auto entry = cursor->Next()) {
+        const std::string key(entry->keys.front());
+        walk.push_back(key);
+        ASSERT_LT(walk.size(), 10u);
+        if (key == "pinned") {
+            // Filed by its lease, behind the walk.
+            SoftPin(key, std::nullopt);
+        }
+    }
+    EXPECT_EQ(walk, (std::vector<std::string>{"pinned", "next"}));
+    // The next walk meets it.
+    auto next_walk = ns_.eviction_index().Scan(now_);
+    const auto next = next_walk->Next();
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->keys.front(), "pinned");
+}
+
+// On the range cursor, keys refiled into buckets a wave already read are
+// revisited by one more wave at most once every due rank is scheduled, so a
+// writer that keeps refiling a key into its due bucket cannot keep the walk
+// going: here, each time the walk meets the key, a writer soft pins it and
+// drops the soft pin again, which files it at its soft pin and back at its
+// lease.
+TEST_F(ShardedLeaseIndexTest, RangeWalkRevisitsRefiledKeysInOneWaveAtMost) {
+    for (const bool serial : {false, true}) {
+        const std::string key = serial ? "serial" : "range";
+        Publish(key);
+        auto cursor = ns_.eviction_index().ScanRanges(now_, 0);
+        size_t visits = 0;
+        auto visit = [&](const auto& entry) {
+            if (entry.keys.front() != key) {
+                return true;
+            }
+            ++visits;
+            {
+                auto guard = ns_.objects.Write(key);
+                EXPECT_TRUE(cursor->StillAt(*guard, entry));
+            }
+            SoftPin(key, now_ + std::chrono::hours(1));
+            SoftPin(key, std::nullopt);
+            return true;
+        };
+        size_t waves = 0;
+        if (serial) {
+            while (auto entry = cursor->Next()) {
+                visit(*entry);
+                ASSERT_LT(visits, 10u);
+            }
+        } else {
+            do {
+                ++waves;
+                cursor->VisitRange(0, cursor->Limit(), visit);
+            } while (waves < 10 && cursor->Widen());
+            EXPECT_EQ(waves, 2u);
+        }
+        EXPECT_EQ(visits, 2u) << key;
         auto guard = ns_.objects.Write(key);
         guard->TearDown();
     }
@@ -303,6 +434,17 @@ TEST_F(ShardedLeaseIndexTest,
             });
         }
     });
+    std::thread serial_scanner([&] {
+        while (!done.load(std::memory_order_relaxed)) {
+            auto cursor = ns_.eviction_index().Scan(now_);
+            while (auto entry = cursor->Next()) {
+                auto guard = ns_.objects.Write(entry->keys.front());
+                if (guard) {
+                    (void)cursor->StillAt(*guard, *entry);
+                }
+            }
+        }
+    });
 
     std::vector<std::thread> writers;
     for (int t = 0; t < 4; ++t) {
@@ -325,7 +467,122 @@ TEST_F(ShardedLeaseIndexTest,
     }
     done.store(true, std::memory_order_relaxed);
     scanner.join();
+    serial_scanner.join();
     EXPECT_EQ(ns_.objects.ObjectCount(), 64u);
+}
+
+// Once the heap first runs dry, a serial walk looks once more for buckets
+// filed ahead of where each shard's walk stands, and no more: a writer that
+// keeps filing a key ahead of the walk, into due buckets, cannot hold it.
+TEST_F(ShardedLeaseIndexTest, ASerialWalkLooksAheadOnceMoreAtMost) {
+    const auto w = metadata::LeaseEvictionIndex::kBucketWidth;
+    PublishAt("moving", now_ - 20 * w);
+    auto cursor = ns_.eviction_index().Scan(now_);
+    int visits = 0;
+    while (auto entry = cursor->Next()) {
+        ASSERT_EQ(entry->keys.front(), "moving");
+        ++visits;
+        ASSERT_LT(visits, 10);
+        // Filed ahead of the walk: two buckets later, still due.
+        auto guard = ns_.objects.Write("moving");
+        ASSERT_TRUE(guard);
+        SpinLocker locker(&guard->metadata().lock);
+        guard->metadata().lease_->SetDeadline(now_ - (20 - 2 * visits) * w);
+    }
+    EXPECT_EQ(visits, 2);
+}
+
+// A bucket a serial walk queued that is gone when the walk gets to it is
+// passed over: a key filed into it again once the walk is past is behind the
+// walk, and waits for the next one.
+TEST_F(ShardedLeaseIndexTest, ASerialWalkMovesPastABucketThatWent) {
+    const auto w = metadata::LeaseEvictionIndex::kBucketWidth;
+    PublishAt("first", now_ - 10 * w);
+    PublishAt("last", now_ - 4 * w);
+    // Written from another thread, so filed in another shard.
+    std::thread([&] { PublishAt("moved", now_ - 8 * w); }).join();
+    const auto file_moved_at = [&](Clock::time_point deadline) {
+        auto guard = ns_.objects.Write("moved");
+        ASSERT_TRUE(guard);
+        SpinLocker locker(&guard->metadata().lock);
+        guard->metadata().lease_->SetDeadline(deadline);
+    };
+    const auto walk = [&](const auto& after_each) {
+        std::vector<std::string> keys;
+        auto cursor = ns_.eviction_index().Scan(now_);
+        while (auto entry = cursor->Next()) {
+            keys.emplace_back(entry->keys.front());
+            after_each(keys.back());
+            if (keys.size() >= 10) {
+                break;
+            }
+        }
+        return keys;
+    };
+    EXPECT_EQ(walk([&](const std::string& key) {
+                  if (key == "first") {
+                      // Its bucket goes before the walk gets to it, ...
+                      file_moved_at(now_ + std::chrono::seconds(10));
+                  } else if (key == "last") {
+                      // ... and comes back once the walk is past it.
+                      file_moved_at(now_ - 8 * w);
+                  }
+              }),
+              (std::vector<std::string>{"first", "last"}));
+    EXPECT_EQ(walk([](const std::string&) {}),
+              (std::vector<std::string>{"first", "moved", "last"}));
+}
+
+// Writers that keep moving keys between due buckets and later ones, and that
+// tear keys down and publish them again, make buckets go and come back as a
+// serial walk reaches them. Every walk still ends, and meets each key once at
+// most: a key published again after the walk began is left out.
+TEST_F(ShardedLeaseIndexTest, ASerialWalkEndsWhileWritersMoveItsBuckets) {
+    constexpr int kKeys = 256;
+    constexpr int kWriters = 4;
+    const auto w = metadata::LeaseEvictionIndex::kBucketWidth;
+    const auto due_at = [&](int i) { return now_ - (1 + i % 32) * w; };
+    for (int i = 0; i < kKeys; ++i) {
+        PublishAt("k" + std::to_string(i), due_at(i));
+    }
+    std::atomic<bool> done{false};
+    std::vector<std::thread> writers;
+    for (int t = 0; t < kWriters; ++t) {
+        writers.emplace_back([&, t] {
+            // Each writer owns the keys k(t), k(t + kWriters), ...
+            for (uint64_t n = 0; !done.load(std::memory_order_relaxed); ++n) {
+                const int i = static_cast<int>((n * kWriters + t) % kKeys);
+                const std::string key = "k" + std::to_string(i);
+                if (n % 8 == 0) {
+                    {
+                        auto guard = ns_.objects.Write(key);
+                        ASSERT_TRUE(guard);
+                        guard->TearDown();
+                    }
+                    PublishAt(key, due_at(i));
+                    continue;
+                }
+                auto guard = ns_.objects.Write(key);
+                ASSERT_TRUE(guard);
+                SpinLocker locker(&guard->metadata().lock);
+                guard->metadata().lease_->SetDeadline(
+                    n % 2 == 0 ? due_at(i) : now_ + std::chrono::seconds(10));
+            }
+        });
+    }
+    for (int walk = 0; walk < 200; ++walk) {
+        std::set<std::string> met;
+        auto cursor = ns_.eviction_index().Scan(now_);
+        while (auto entry = cursor->Next()) {
+            EXPECT_TRUE(met.emplace(entry->keys.front()).second)
+                << entry->keys.front();
+        }
+    }
+    done.store(true, std::memory_order_relaxed);
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    EXPECT_EQ(ns_.objects.ObjectCount(), static_cast<size_t>(kKeys));
 }
 
 // A mock live range cursor: first wave exposes only 20 slots; after widening
@@ -459,11 +716,16 @@ class ParallelPolicy final : public eviction::EvictionPolicy {
 
     tl::expected<eviction::Plan, eviction::SkipReason> Decide(
         const eviction::Candidate& c) const override {
-        if (c.key.starts_with("soft") && !c.fallback) {
+        if (c.key().starts_with("soft") && !c.fallback) {
             return tl::make_unexpected(eviction::SkipReason::kDeferred);
         }
+        // Left to their own manager, as a managed weight's members are:
+        // skipped, and still filed where they are.
+        if (c.key().starts_with("skip")) {
+            return tl::make_unexpected(eviction::SkipReason::kExternalEvict);
+        }
         eviction::Plan plan;
-        for (const auto& replica : c.metadata.GetAllReplicas()) {
+        for (const auto& replica : c.metadata().GetAllReplicas()) {
             plan.release.push_back(replica.id());
         }
         return plan;
@@ -499,6 +761,38 @@ class ParallelReclaimer final : public eviction::Reclaimer {
     }
 };
 
+// Queues every object for offload and releases nothing, as the
+// OffloadingReclaimer does with an object's one memory replica, but on the
+// range walk; with `keep`, it keeps every object instead (Outcome::kKept). From
+// the `exhaust_at`-th Apply on, counting from one, it says nothing more can be
+// taken (Effect::exhausted), as a full set of destinations does until a copy
+// lands.
+class QueueingReclaimer final : public eviction::Reclaimer {
+   public:
+    bool SupportsParallel() const override { return true; }
+
+    tl::expected<eviction::Effect, ErrorCode> Apply(
+        metadata::Namespace&, const route::WriteGuard& hold,
+        const eviction::Plan&, const eviction::Report&) override {
+        const uint64_t n = applies.fetch_add(1, std::memory_order_relaxed) + 1;
+        eviction::Effect effect;
+        effect.exhausted = exhaust_at != 0 && n >= exhaust_at;
+        if (keep) {
+            effect.outcome = eviction::Outcome::kKept;
+            return effect;
+        }
+        effect.outcome = eviction::Outcome::kOffloadQueued;
+        effect.offload_bytes = hold.metadata().TotalLength();
+        return effect;
+    }
+
+    void TearDown(metadata::Namespace&, const route::WriteGuard&) override {}
+
+    uint64_t exhaust_at = 0;
+    bool keep = false;
+    std::atomic<uint64_t> applies{0};
+};
+
 class ParallelEvictorNativeTest : public ::testing::Test {
    protected:
     std::shared_ptr<OffsetBufferAllocator> allocator_ =
@@ -519,10 +813,19 @@ class ParallelEvictorNativeTest : public ::testing::Test {
                               ReplicaStatus::COMPLETE);
         (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                             std::move(replicas), std::nullopt, false,
-                            ObjectDataType::UNKNOWN, group, TenantId{}, key);
+                            ObjectDataType::UNKNOWN, group);
         SpinLocker locker(&guard.metadata().lock);
         guard.metadata().lease_->SetDeadline(
             live ? Clock::now() + std::chrono::hours(1) : Clock::time_point{});
+    }
+
+    // How many (rank, shard) work units the first wave of a range walk now
+    // has, for a run whose namespace goal is `target` keys.
+    uint64_t FirstWaveUnits(size_t target) {
+        return namespaces_.GetOrCreate(TenantId{})
+            .eviction_index()
+            .ScanRanges(Clock::now(), target)
+            ->Limit();
     }
 };
 
@@ -629,8 +932,7 @@ TEST_F(ParallelEvictorNativeTest, GroupIsNotSplitByGoal) {
                               ReplicaStatus::COMPLETE);
         (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                             std::move(replicas), std::nullopt, false,
-                            ObjectDataType::UNKNOWN, "", TenantId{},
-                            "k" + std::to_string(i));
+                            ObjectDataType::UNKNOWN, "");
         SpinLocker locker(&guard.metadata().lock);
         guard.metadata().lease_->SetDeadline(
             Clock::time_point{metadata::LeaseEvictionIndex::kBucketWidth});
@@ -656,7 +958,7 @@ TEST_F(ParallelEvictorNativeTest,
                               ReplicaStatus::COMPLETE);
         (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                             std::move(replicas), std::nullopt, false,
-                            ObjectDataType::UNKNOWN, "", TenantId{}, key);
+                            ObjectDataType::UNKNOWN, "");
         SpinLocker locker(&guard.metadata().lock);
         guard.metadata().lease_->SetDeadline(deadline);
     };
@@ -766,6 +1068,340 @@ TEST_F(ParallelEvictorNativeTest,
     EXPECT_EQ(report.visited, 0u);
     EXPECT_EQ(report.evicted_objects, 0u);
     EXPECT_LE(report.scan_waves, 1u);
+}
+
+// On the range walk too, a key whose memory is held, and a soft-pinned key
+// when soft pins stay (an index that defers them), are left out: the workers
+// neither lock nor judge them. The soft-pinned keys stay counted among the
+// filed keys, the held ones do not; letting go of one and unpinning another,
+// each under its write lock, hands both to the next run.
+TEST_F(ParallelEvictorNativeTest, HeldAndSoftPinnedKeysAreLeftOutOfTheRange) {
+    metadata::NamespaceTable namespaces{[](const TenantId& id) {
+        return std::make_unique<metadata::Namespace>(
+            id, nullptr, nullptr,
+            std::make_unique<metadata::LeaseEvictionIndex>(
+                metadata::LeaseEvictionIndex::Options{
+                    .defer_until_soft_pin_expiry = true}));
+    }};
+    auto& ns = namespaces.GetOrCreate(TenantId{});
+    constexpr size_t kPlain = 2000;
+    constexpr size_t kEach = 100;
+    const auto soft_pin = [&](const std::string& key, SoftPinAction action) {
+        auto guard = ns.objects.Write(key);
+        ASSERT_TRUE(guard);
+        (void)guard->metadata().ApplySoftPin(
+            ResolvedSoftPinRequest{.action = action,
+                                   .ttl = std::chrono::hours(1)},
+            Clock::now());
+    };
+    std::map<std::string, ReplicaPin> pins;
+    const auto refcount = [&](const std::string& key, bool hold) {
+        auto guard = ns.objects.Write(key);
+        ASSERT_TRUE(guard);
+        Replica* replica = guard->metadata().GetReplicaByID(
+            guard->metadata().GetAllReplicas()[0].id());
+        if (hold) {
+            pins[key] = replica->Pin();
+        } else {
+            pins.erase(key);  // under the guard, whose release refiles the key
+        }
+    };
+    const auto publish = [&](const std::string& key) {
+        auto guard = ns.objects.WriteKey(key);
+        std::vector<Replica> replicas;
+        replicas.emplace_back(allocator_->allocate(128),
+                              ReplicaStatus::COMPLETE);
+        (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
+                            std::move(replicas), std::nullopt, false,
+                            ObjectDataType::UNKNOWN, "");
+        SpinLocker locker(&guard.metadata().lock);
+        guard.metadata().lease_->SetDeadline(Clock::time_point{});
+    };
+    for (size_t i = 0; i < kPlain; ++i) {
+        publish(std::to_string(i));
+    }
+    for (size_t i = 0; i < kEach; ++i) {
+        publish("pinned" + std::to_string(i));
+        soft_pin("pinned" + std::to_string(i), SoftPinAction::ENABLE);
+        publish("held" + std::to_string(i));
+        refcount("held" + std::to_string(i), /*hold=*/true);
+    }
+    eviction::Evictor evictor(namespaces, policy_, reclaimer_, {}, 4);
+    const eviction::ObjectGoal all{.target_ratio = 1.0, .min_ratio = 1.0};
+
+    auto report = evictor.Run(eviction::Scope::All(), all);
+    EXPECT_EQ(report.workers, 4u);
+    EXPECT_EQ(report.filed, kPlain + kEach);
+    EXPECT_EQ(report.visited, kPlain);
+    EXPECT_EQ(report.evicted_objects, kPlain);
+
+    soft_pin("pinned0", SoftPinAction::DISABLE);
+    refcount("held0", /*hold=*/false);
+    report = evictor.Run(eviction::Scope::All(), all);
+    EXPECT_EQ(report.filed, kEach + 1);
+    EXPECT_EQ(report.visited, 2u);
+    EXPECT_EQ(report.evicted_objects, 2u);
+    EXPECT_FALSE(ns.objects.Read("pinned0").has_value());
+    EXPECT_FALSE(ns.objects.Read("held0").has_value());
+    for (size_t i = 1; i < kEach; ++i) {
+        EXPECT_TRUE(ns.objects.Read("pinned" + std::to_string(i)).has_value());
+        EXPECT_TRUE(ns.objects.Read("held" + std::to_string(i)).has_value());
+    }
+}
+
+// With count_queued, a queued offload counts toward the goal on the range walk
+// as Met() counts it on the serial walk, so the workers stop at the share
+// instead of queueing every key they meet.
+TEST_F(ParallelEvictorNativeTest,
+       QueuedOffloadsCountTowardTheGoalOnTheRangeWalk) {
+    // One thread files a run of keys in one shard before it moves to the
+    // next: enough keys to spread over more shards than there are workers.
+    for (int i = 0; i < 4000; ++i) {
+        Publish(std::to_string(i));
+    }
+    QueueingReclaimer queueing;
+    eviction::Evictor evictor(namespaces_, policy_, queueing, {}, 4);
+    constexpr auto kQueued = eviction::Outcome::kOffloadQueued;
+    // Enough work units for every worker to take part.
+    EXPECT_GE(FirstWaveUnits(400), 4u);
+
+    auto report = evictor.Run(eviction::Scope::All(),
+                              {.target_ratio = .1, .count_queued = true});
+    EXPECT_EQ(report.workers, 4u);
+    EXPECT_GE(report.scan_waves, 1u);
+    // At most one entry in flight per other worker past the goal.
+    EXPECT_GE(report.Count(kQueued), 400u);
+    EXPECT_LE(report.Count(kQueued), 403u);
+    EXPECT_EQ(report.evicted_objects, 0u);
+    EXPECT_EQ(report.offload_bytes, report.Count(kQueued) * 128);
+
+    // Not counted, the walk goes on through every key.
+    report = evictor.Run(eviction::Scope::All(), {.target_ratio = .1});
+    EXPECT_EQ(report.Count(kQueued), 4000u);
+
+    // A byte goal counts the bytes pinned for offload.
+    report = evictor.Run(
+        TenantId{},
+        eviction::ByteGoal{.target_bytes = 50 * 128, .count_queued = true});
+    EXPECT_GE(report.offload_bytes, 50u * 128);
+    EXPECT_LE(report.offload_bytes, 53u * 128);
+    EXPECT_EQ(report.released_bytes, 0u);
+}
+
+// A reclaimer that can take nothing more ends the range walk, as it ends the
+// serial one: each other worker applies at most once more, and that Apply
+// tells it too, and no worker reads further buckets. So does an object it
+// keeps, which makes no progress (an object kept because every destination
+// is full).
+TEST_F(ParallelEvictorNativeTest, AnExhaustedReclaimerEndsTheRangeWalk) {
+    for (int i = 0; i < 4000; ++i) {
+        Publish(std::to_string(i));
+    }
+    EXPECT_GE(FirstWaveUnits(4000), 4u);
+    for (const bool keep : {false, true}) {
+        SCOPED_TRACE(keep ? "kept" : "queued");
+        QueueingReclaimer queueing;
+        queueing.exhaust_at = 10;
+        queueing.keep = keep;
+        eviction::Evictor evictor(namespaces_, policy_, queueing, {}, 4);
+
+        const auto report =
+            evictor.Run(eviction::Scope::All(),
+                        {.target_ratio = 1.0, .count_queued = true});
+
+        EXPECT_EQ(report.workers, 4u);
+        EXPECT_TRUE(report.exhausted);
+        EXPECT_LE(queueing.applies.load(), 10u + 3u);
+        // The bucket each worker had in hand when it stopped, not the rest.
+        EXPECT_LT(report.scanned_slots, 4000u);
+        EXPECT_EQ(report.Count(keep ? eviction::Outcome::kKept
+                                    : eviction::Outcome::kOffloadQueued),
+                  queueing.applies.load());
+    }
+}
+
+// An exhausted range walk leaves the namespaces after its own to the next run,
+// which starts one namespace further on, as a serial walk does: the workers
+// of the next namespace start with reports of their own.
+TEST_F(ParallelEvictorNativeTest,
+       AnExhaustedRangeWalkLeavesTheRestToTheNextRun) {
+    struct AppliedIn final : eviction::EvictionObserver {
+        bool SupportsParallel() const override { return true; }
+        void OnApplied(const eviction::ObjectView& view,
+                       const eviction::Effect&) override {
+            std::lock_guard lock(mutex);
+            tenants.insert(view.tenant_id().value());
+        }
+        std::set<std::string> Take() {
+            std::lock_guard lock(mutex);
+            return std::exchange(tenants, {});
+        }
+        std::mutex mutex;
+        std::set<std::string> tenants;
+    } applied_in;
+    for (const std::string tenant : {"a", "b"}) {
+        auto& ns = namespaces_.GetOrCreate(TenantId(tenant));
+        for (int i = 0; i < 2000; ++i) {
+            const std::string key = tenant + std::to_string(i);
+            auto guard = ns.objects.WriteKey(key);
+            std::vector<Replica> replicas;
+            replicas.emplace_back(allocator_->allocate(128),
+                                  ReplicaStatus::COMPLETE);
+            (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
+                                std::move(replicas), std::nullopt, false,
+                                ObjectDataType::UNKNOWN, "");
+            SpinLocker locker(&guard.metadata().lock);
+            guard.metadata().lease_->SetDeadline(Clock::time_point{});
+        }
+    }
+    // Every Apply says nothing more can be taken.
+    QueueingReclaimer queueing;
+    queueing.exhaust_at = 1;
+    eviction::Evictor evictor(namespaces_, policy_, queueing, {&applied_in}, 4);
+    const eviction::ObjectGoal all{.target_ratio = 1.0, .count_queued = true};
+
+    auto report = evictor.Run(eviction::Scope::All(), all);
+    EXPECT_EQ(report.workers, 4u);
+    EXPECT_TRUE(report.exhausted);
+    EXPECT_LE(queueing.applies.load(), 4u);
+    const auto first = applied_in.Take();
+    ASSERT_EQ(first.size(), 1u);
+
+    report = evictor.Run(eviction::Scope::All(), all);
+    EXPECT_TRUE(report.exhausted);
+    const auto second = applied_in.Take();
+    ASSERT_EQ(second.size(), 1u);
+    EXPECT_NE(*second.begin(), *first.begin());
+}
+
+// What a worker's pass queued without releasing memory is not in its report;
+// the pass the fallback runs in takes it over (TakeFrom), so a minimum the
+// workers' queued offloads met takes no deferred key.
+TEST_F(ParallelEvictorNativeTest, TheFallbackCountsWhatTheWorkersQueued) {
+    struct DeferredApplies final : eviction::EvictionObserver {
+        bool SupportsParallel() const override { return true; }
+        void OnApplied(const eviction::ObjectView& view,
+                       const eviction::Effect&) override {
+            if (view.key().starts_with("soft")) {
+                n.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        std::atomic<uint64_t> n{0};
+    } deferred;
+    // The walk meets the deferred keys first, then those it queues.
+    for (int i = 0; i < 100; ++i) {
+        Publish("soft" + std::to_string(i));
+    }
+    for (int i = 0; i < 100; ++i) {
+        Publish(std::to_string(i));
+    }
+    QueueingReclaimer queueing;
+    eviction::Evictor evictor(namespaces_, policy_, queueing, {&deferred}, 4);
+
+    // Target and minimum are both half of the 200 keys: the 100 the workers
+    // queue meet the minimum.
+    const auto report = evictor.Run(
+        eviction::Scope::All(),
+        {.target_ratio = .5, .min_ratio = .5, .count_queued = true});
+    EXPECT_EQ(report.workers, 4u);
+    EXPECT_EQ(deferred.n.load(), 0u);
+    EXPECT_EQ(report.Count(eviction::Outcome::kOffloadQueued), 100u);
+}
+
+// A writer that keeps refiling keys into the due buckets a walk has read: it
+// soft pins each key the policy skips and drops the soft pin again, which
+// files the key back at its lease. A walk still ends. On the range cursor,
+// whose first wave takes every due rank for a tenant's byte goal, a walk
+// revisits refiled keys in one more wave at most, on one worker or several.
+// A serial walk (a reclaimer that cannot run concurrently) reads the index as
+// it goes, only moves forward and meets each key once at most.
+TEST_F(ParallelEvictorNativeTest, WritesThatRefileDueKeysDoNotHoldTheWalk) {
+    constexpr int kSkipped = 2000;
+    struct Case {
+        const char* name;
+        bool parallel_safe;
+        // 0 sizes the run by its filed keys: one worker here.
+        uint32_t workers;
+    };
+    // Soft pins stay, so setting or dropping one moves its key.
+    metadata::NamespaceTable namespaces{[](const TenantId& id) {
+        return std::make_unique<metadata::Namespace>(
+            id, nullptr, nullptr,
+            std::make_unique<metadata::LeaseEvictionIndex>(
+                metadata::LeaseEvictionIndex::Options{
+                    .defer_until_soft_pin_expiry = true}));
+    }};
+    for (const Case& c :
+         {Case{"serial", false, 4}, Case{"serial, automatic workers", false, 0},
+          Case{"one worker", true, 1}, Case{"automatic workers", true, 0},
+          Case{"four workers", true, 4}}) {
+        SCOPED_TRACE(c.name);
+        const TenantId tenant(std::string("t-") + c.name);
+        auto& ns = namespaces.GetOrCreate(tenant);
+        for (int i = 0; i < kSkipped; ++i) {
+            auto guard = ns.objects.WriteKey("skip" + std::to_string(i));
+            std::vector<Replica> replicas;
+            replicas.emplace_back(allocator_->allocate(128),
+                                  ReplicaStatus::COMPLETE);
+            (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
+                                std::move(replicas), std::nullopt, false,
+                                ObjectDataType::UNKNOWN, "");
+            SpinLocker locker(&guard.metadata().lock);
+            guard.metadata().lease_->SetDeadline(
+                Clock::now() - std::chrono::milliseconds(100 * (i % 50)));
+        }
+        reclaimer_.parallel_safe = c.parallel_safe;
+        eviction::Evictor evictor(namespaces, policy_, reclaimer_, {},
+                                  c.workers);
+
+        std::atomic<bool> done{false};
+        std::thread writer([&] {
+            const auto soft_pin = [&](const std::string& key,
+                                      SoftPinAction action) {
+                auto guard = ns.objects.Write(key);
+                ASSERT_TRUE(guard);
+                (void)guard->metadata().ApplySoftPin(
+                    ResolvedSoftPinRequest{.action = action,
+                                           .ttl = std::chrono::hours(1)},
+                    Clock::now());
+            };
+            // Bounded, so a walk that keeps meeting the keys ends too.
+            const auto until =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            for (int i = 0; !done.load(std::memory_order_relaxed) &&
+                            std::chrono::steady_clock::now() < until;
+                 i = (i + 1) % kSkipped) {
+                const std::string key = "skip" + std::to_string(i);
+                soft_pin(key, SoftPinAction::ENABLE);
+                soft_pin(key, SoftPinAction::DISABLE);
+            }
+        });
+        // More than the keys hold: the walk goes through them all.
+        const auto report = evictor.Run(
+            tenant, eviction::ByteGoal{.target_bytes = 2 * kSkipped * 128});
+        done = true;
+        writer.join();
+
+        EXPECT_EQ(report.evicted_objects, 0u);
+        EXPECT_GT(report.visited, 0u);
+        if (!c.parallel_safe) {
+            // The serial cursor, with key locks that wait for the writer. A
+            // key soft pinned as the walk passes its bucket is not met.
+            EXPECT_EQ(report.workers, 1u);
+            EXPECT_EQ(report.scan_waves, 0u);
+            EXPECT_EQ(report.busy, 0u);
+            EXPECT_LE(report.visited, static_cast<uint64_t>(kSkipped));
+            continue;
+        }
+        // The first wave, and one that revisits what was refiled.
+        EXPECT_EQ(report.workers, std::max(c.workers, 1u));
+        EXPECT_GE(report.scan_waves, 1u);
+        EXPECT_LE(report.scan_waves, 2u);
+        // A worker's key lock does not wait: a key the writer holds is busy
+        // instead of visited. A key is filed in one due bucket, so each wave
+        // meets it once at most.
+        EXPECT_LE(report.visited + report.busy, 2u * kSkipped);
+    }
 }
 
 TEST_F(ParallelEvictorNativeTest, ReclaimFailureCancelsWorkers) {
