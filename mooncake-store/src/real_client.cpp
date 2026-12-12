@@ -5138,18 +5138,26 @@ bool RealClient::can_use_direct_memory_read(const Replica::Descriptor &replica,
 bool RealClient::can_use_direct_dfs_read(
     const Replica::Descriptor &replica,
     const std::vector<void *> &buffers) const {
-    if (!client_ || !client_->CanReadDfsReplicaIntoHostMemory(replica)) {
-        return false;
-    }
+    if (!client_ || !replica.is_dfs_replica()) return false;
     // Each destination becomes one iovec, and preadv() rejects more than
     // IOV_MAX of them; the contiguous staging buffer has no such limit.
     if (buffers.size() > static_cast<size_t>(IOV_MAX)) return false;
     auto runtime_accelerator =
         device::GetAcceleratorRegistry().RuntimeAccelerators();
+    bool has_host = false;
+    bool has_device = false;
     for (void *buffer : buffers) {
-        if (runtime_accelerator.FindDeviceForPointer(buffer)) return false;
+        if (runtime_accelerator.FindDeviceForPointer(buffer)) {
+            has_device = true;
+        } else {
+            has_host = true;
+        }
     }
-    return true;
+    if (has_device) {
+        return client_->CanReadDfsReplicaIntoDeviceMemory(replica) &&
+               (!has_host || client_->CanReadDfsReplicaIntoHostMemory(replica));
+    }
+    return client_->CanReadDfsReplicaIntoHostMemory(replica);
 }
 
 tl::expected<RealClient::RangedReadMetadata, ErrorCode>

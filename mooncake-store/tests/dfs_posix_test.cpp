@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "replica.h"
@@ -340,6 +341,21 @@ TEST(ShardAllocatorTest, AllocateFreeAndFormatShardIdx) {
     EXPECT_EQ(ShardAllocator::FormatShardIdx(10, 64), "10");
     EXPECT_EQ(ShardAllocator::FormatShardIdx(63, 64), "63");
     EXPECT_EQ(ShardAllocator::FormatShardIdx(100, 1000), "100");
+}
+
+TEST(ShardAllocatorTest, CufileLayoutUsesPosixShardFiles) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    TempDir tmp("dfs_cufile_layout");
+
+    // The master never reads through cuFile, so it needs no CUDA support.
+    auto config = MakeAllocatorConfig(tmp.path(), 2, 1024 * 1024, 4096);
+    config.fs_adapter_type = "cufile";
+    ShardAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    EXPECT_EQ(std::filesystem::file_size(tmp.file("dfs_shard_00.data")),
+              1024 * 1024);
+    EXPECT_TRUE(alloc.Allocate("key", 100).has_value());
 }
 
 TEST(ShardAllocatorTest, InitReturnsSpecificErrors) {
@@ -1486,7 +1502,7 @@ class DfsSharedReadTest : public DfsBackendTest {
    protected:
     void SetUp() override {
         DfsBackendTest::SetUp();
-        auto adapter = std::make_unique<SharedReadFsAdapter>();
+        auto adapter = MakeAdapter();
         controlled_ = adapter.get();
         ControlledPosixFsAdapter* unused = nullptr;
         backend_ =
@@ -1501,6 +1517,9 @@ class DfsSharedReadTest : public DfsBackendTest {
                   {{const_cast<char*>(values[i].data()), values[i].size()}}}});
             ASSERT_TRUE(write[0]);
         }
+    }
+    virtual std::unique_ptr<SharedReadFsAdapter> MakeAdapter() {
+        return std::make_unique<SharedReadFsAdapter>();
     }
     DistributedFSDescriptor Describe(uint64_t offset = 0) const {
         return {.file_path = ShardPath(0),
@@ -1695,6 +1714,54 @@ TEST_F(DfsSharedReadTest, SourceIdAndWindowSeparateConcurrentReads) {
     controlled_->Release();
     EXPECT_TRUE(reads.front().get()[0]);
     EXPECT_EQ(controlled_->read_calls, 5U);
+}
+
+// Models an adapter that reads into device memory: destinations passed to
+// MarkDevice() are reported as device buffers.
+class DeviceReadFsAdapter : public SharedReadFsAdapter {
+   public:
+    void MarkDevice(const void* ptr) { device_buffers_.insert(ptr); }
+    bool SupportsDeviceReadBuffers() const override { return true; }
+    bool IsDeviceReadBuffer(const void* ptr) const override {
+        return device_buffers_.contains(ptr);
+    }
+
+   private:
+    std::unordered_set<const void*> device_buffers_;
+};
+
+class DfsDeviceReadTest : public DfsSharedReadTest {
+   protected:
+    std::unique_ptr<SharedReadFsAdapter> MakeAdapter() override {
+        auto adapter = std::make_unique<DeviceReadFsAdapter>();
+        device_adapter_ = adapter.get();
+        return adapter;
+    }
+    DeviceReadFsAdapter* device_adapter_ = nullptr;
+};
+
+TEST_F(DfsDeviceReadTest, DeviceDestinationsDoNotShareReads) {
+    controlled_->Release();
+    EXPECT_TRUE(backend_->SupportsDeviceReadBuffers());
+    std::array<char, 16> host{}, other_host{};
+    auto reads =
+        backend_->BatchRead({Request("a", 0, {{host.data(), 16}}),
+                             Request("a", 0, {{other_host.data(), 16}})});
+    ASSERT_TRUE(reads[0]);
+    ASSERT_TRUE(reads[1]);
+    EXPECT_EQ(controlled_->read_calls, 1U);  // host duplicates share a read
+
+    // Copying a shared read into or out of device memory with memcpy would
+    // fault, so each device destination is read by the adapter.
+    std::array<char, 16> device{};
+    device_adapter_->MarkDevice(device.data());
+    reads = backend_->BatchRead({Request("a", 0, {{host.data(), 16}}),
+                                 Request("a", 0, {{device.data(), 16}})});
+    ASSERT_TRUE(reads[0]);
+    ASSERT_TRUE(reads[1]);
+    EXPECT_EQ(controlled_->read_calls, 3U);
+    EXPECT_EQ(std::string(host.data(), host.size()), "abcdefghijklmnop");
+    EXPECT_EQ(std::string(device.data(), device.size()), "abcdefghijklmnop");
 }
 
 TEST_F(DfsSharedReadTest, MutationDetachesTheOldInFlightSource) {

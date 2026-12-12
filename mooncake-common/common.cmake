@@ -236,6 +236,10 @@ option(WITH_RUST_EXAMPLE
        "build the Transfer Engine Rust library and sample code" OFF)
 option(WITH_METRICS "enable metrics and metrics reporting thread" ON)
 option(USE_3FS "option for using 3FS storage backend" OFF)
+option(
+  USE_DFS_CUFILE
+  "option for reading DFS replicas into NVIDIA GPU memory through cuFile (GPUDirect Storage)"
+  OFF)
 option(USE_EVENT_DRIVEN_COMPLETION
        "option for using event-driven completion (store & transfer engine)" OFF)
 
@@ -268,6 +272,12 @@ if(USE_NVMEOF)
   set(USE_CUDA ON)
   add_compile_definitions(USE_NVMEOF)
   message(STATUS "NVMe-oF support is enabled")
+endif()
+
+if(USE_DFS_CUFILE)
+  set(USE_CUDA ON)
+  add_compile_definitions(USE_DFS_CUFILE)
+  message(STATUS "DFS cuFile adapter is enabled")
 endif()
 
 if(USE_MNNVL)

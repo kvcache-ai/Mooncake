@@ -429,6 +429,25 @@ set_tests_properties(client_metric_cluster_id_test
 add_store_test(ssd_metrics_test ssd_metrics_test.cpp)
 add_store_test(allocator_metric_test allocator_metric_test.cpp)
 add_store_test(dfs_posix_test dfs_posix_test.cpp)
+if(USE_DFS_CUFILE)
+  add_store_test(dfs_cufile_test dfs_cufile_test.cpp)
+  target_link_libraries(dfs_cufile_test PRIVATE CUDA::cudart)
+  # Benchmark, not a test: built like the tests for the in-process master.
+  add_executable(dfs_device_read_bench dfs_device_read_bench.cpp)
+  target_include_directories(dfs_device_read_bench
+                             PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
+  target_link_libraries(
+    dfs_device_read_bench
+    PRIVATE mooncake_store
+            master_service_test_peer
+            transfer_engine
+            cachelib_memory_allocator
+            ${ETCD_WRAPPER_LIB}
+            gflags::gflags
+            glog::glog
+            CUDA::cudart
+            pthread)
+endif()
 add_store_test(dfs_immutable_bucket_allocator_test
                dfs_immutable_bucket_allocator_test.cpp)
 add_store_test(dfs_immutable_bucket_backend_test

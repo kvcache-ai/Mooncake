@@ -1117,7 +1117,9 @@ reserved immediately depends on the selected filesystem adapter.
 
 The `hf3fs` adapter requires Mooncake to be built with `USE_3FS=ON`. Use
 `MOONCAKE_DFS_FS_ADAPTER=posix` for development and integration testing on a
-regular shared filesystem.
+regular shared filesystem. `MOONCAKE_DFS_FS_ADAPTER=cufile` uses the same files
+as `posix` and additionally reads into GPU memory through GPUDirect Storage;
+see [GPUDirect Storage reads](#dfs-cufile-reads).
 
 #### Client configuration
 
@@ -1165,7 +1167,7 @@ is required.
 |----------|-------|---------|-------------|
 | `MOONCAKE_ENABLE_DFS` | Master | `false` | Enable master-side DFS allocation. `MOONCAKE_DFS_ENABLED` is accepted as a compatibility fallback. |
 | `MOONCAKE_DFS_ROOT_DIR` | Master and clients | `/mnt/3fs/mooncake` | Absolute shared shard root; use the same path string in every process. Falls back to `MOONCAKE_DISTRIBUTED_ROOT_DIR`. |
-| `MOONCAKE_DFS_FS_ADAPTER` | Master and clients | `hf3fs` | Filesystem adapter: `hf3fs` or `posix`. Falls back to `MOONCAKE_DISTRIBUTED_FS_TYPE`. |
+| `MOONCAKE_DFS_FS_ADAPTER` | Master and clients | `hf3fs` | Filesystem adapter: `hf3fs`, `posix` or `cufile`. Falls back to `MOONCAKE_DISTRIBUTED_FS_TYPE`. |
 | `MOONCAKE_DFS_SHARD_COUNT` | Master and clients | `64` | Initial shard count. The master also discovers existing contiguous shard files at startup; running clients open added shards on demand. |
 | `MOONCAKE_DFS_SHARD_CAPACITY` | Master and clients | `4294967296` (4 GiB) | Logical file capacity of each shard in bytes. Each object is allocated wholly within one shard. |
 | `MOONCAKE_DFS_ALIGNMENT` | Master and clients | `4096` | Allocation alignment in bytes; must be a power of two and divide the shard capacity. |
@@ -1175,6 +1177,45 @@ is required.
 | `MOONCAKE_DFS_EVICTION_LOW_WATERMARK` | Master | `0.7` | Usage ratio targeted by an eviction cycle. |
 | `MOONCAKE_DFS_DEFERRED_FREE_SECONDS` | Master | `30` | Delay before a freed shard range may be reused. |
 | `MOONCAKE_DFS_EVICTION_CHECK_INTERVAL` | Master | `5` | Eviction check interval in seconds. |
+| `MOONCAKE_DFS_CUFILE_IO_THREADS` | Clients using `cufile` | `16` | Read threads that the `cufile` adapter shares across batches, `0`–`1024`; `0` reads each batch in order on the calling thread. See [GPUDirect Storage reads](#dfs-cufile-reads). |
+
+(dfs-cufile-reads)=
+#### GPUDirect Storage reads (`cufile` adapter)
+
+With `MOONCAKE_DFS_FS_ADAPTER=cufile`, a client reads a DFS replica whose
+destination is CUDA device memory with cuFile: `get_into`, `batch_get_into`,
+`batch_get_into_multi_buffers` and `get_into_ranges` read from the shard file
+into the destination buffers without allocating a staging buffer or issuing a
+host-to-device copy. Host destinations are read exactly as with `posix`, and
+writes still go through host memory. The shard files are plain files, so the
+master and clients that do not read into GPU memory can keep using `posix` with
+the same root.
+
+The adapter has no filesystem-specific code. Whether a read moves data straight
+from storage to the GPU is decided by the cuFile library and its `cufile.json`:
+
+- On a filesystem that supports GPUDirect Storage (for example ext4 or XFS on
+  local NVMe, or a supported shared filesystem), the data does not pass
+  through host memory.
+- Otherwise cuFile falls back to compatibility mode if `allow_compat_mode` is
+  enabled, which reads through host memory, or fails the read if it is not.
+  The client logs the detected GPUDirect Storage backends and compatibility
+  setting when the adapter starts, and warns when no backend is available or
+  `CUFILE_FORCE_COMPAT_MODE` is set.
+
+Build Mooncake with `-DUSE_DFS_CUFILE=ON`, which implies `USE_CUDA=ON` and
+links `libcufile`. Each process opens every shard it reads a second time with
+`O_DIRECT` and registers it with cuFile, so the DFS root must be on a
+filesystem that accepts `O_DIRECT`. Run `gdscheck -p` from the GDS tools to
+check what the platform supports.
+
+A cuFile read is synchronous and `O_DIRECT` reads get no readahead, so the
+adapter reads the objects of one batch concurrently on a pool of threads that
+all batches of the process share; the calling thread also reads.
+`MOONCAKE_DFS_CUFILE_IO_THREADS` sets the pool size (default `16`, range
+`0`–`1024`; `0` reads each batch in order on the calling thread). With this
+adapter, I/O on a shard is not serialized per shard, and a failed read or
+write on a shard is not retried through a reopened descriptor.
 
 #### Growing DFS capacity online
 

@@ -954,6 +954,14 @@ class Client {
         const Replica::Descriptor& replica) const;
 
     /**
+     * @brief Whether a DFS replica is served by an fs adapter that reads into
+     * accelerator device memory, so a device destination can be read into
+     * directly without a host staging buffer.
+     */
+    bool CanReadDfsReplicaIntoDeviceMemory(
+        const Replica::Descriptor& replica) const;
+
+    /**
      * @brief Check if local hot cache is enabled
      * @return true if hot cache is enabled, false otherwise
      */

@@ -79,7 +79,9 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
     }
 
     std::unique_ptr<FileSystemAdapter> adapter;
-    if (config.fs_adapter_type == "posix") {
+    // cufile buckets are plain files; only clients read them through cuFile.
+    if (config.fs_adapter_type == "posix" ||
+        config.fs_adapter_type == "cufile") {
         adapter = std::make_unique<PosixFsAdapter>();
     } else if (config.fs_adapter_type == "hf3fs") {
 #ifdef USE_3FS
