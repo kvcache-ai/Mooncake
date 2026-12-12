@@ -802,10 +802,11 @@ TEST(RuntimeQueueDispatch, EarlierDeadlineStillCancelsWhenAnotherWaitIsArmed) {
     TransferEngineImpl engine(cfg);
     ASSERT_TRUE(engine.available());
 
-    // The poll runs under the queue lock, so the first poll must return
-    // quickly. Otherwise the second waitTransfer cannot link its own
-    // deadline. Once both threads have polled, the next poll sleeps past the
-    // shorter deadline and completes the in-window request.
+    // waitTransfer links its deadline before polling. Count only polls from
+    // the two waiter threads, since ProgressWorker can also poll this batch.
+    // Return PENDING until both waiters have polled so the first poll releases
+    // the queue lock and lets the other waiter link its deadline.
+    static thread_local bool is_waiter = false;
     struct SeenWaiters {
         std::mutex mu;
         std::thread::id ids[2]{};
@@ -824,7 +825,7 @@ TEST(RuntimeQueueDispatch, EarlierDeadlineStillCancelsWhenAnotherWaitIsArmed) {
     } seen;
     auto fake_rdma = std::make_shared<FakeTransport>(
         RDMA, [&seen](const Request& request, int) {
-            seen.note();
+            if (is_waiter) seen.note();
             if (!seen.both.load())
                 return TransferStatus{TransferStatusEnum::PENDING, 0};
             if (!seen.slow_started.exchange(true))
@@ -852,9 +853,11 @@ TEST(RuntimeQueueDispatch, EarlierDeadlineStillCancelsWhenAnotherWaitIsArmed) {
     Status short_status;
     Status long_status;
     std::thread short_wait([&] {
+        is_waiter = true;
         short_status = engine.waitTransfer(batch, &short_statuses, 500);
     });
     std::thread long_wait([&] {
+        is_waiter = true;
         long_status = engine.waitTransfer(batch, &long_statuses, 5000);
     });
     short_wait.join();
