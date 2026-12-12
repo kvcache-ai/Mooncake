@@ -1052,21 +1052,43 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                     continue;
                 }
 
-                // old protocol equals Connection type
-                if (type == HandShakeRequestType::Connection ||
-                    type == HandShakeRequestType::OldProtocol) {
-                    if (on_connection_callback_)
-                        on_connection_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Metadata) {
-                    if (on_metadata_callback_)
-                        on_metadata_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Notify) {
-                    if (on_notify_callback_) on_notify_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Probe) {
-                    if (on_probe_callback_) on_probe_callback_(peer, local);
-                } else {
-                    LOG(ERROR) << "SocketHandShakePlugin: unexpected handshake "
-                                  "message type";
+                // The callbacks decode peer-supplied JSON with jsoncpp
+                // accessors, which throw Json::LogicError on a type mismatch
+                // (an array root, an object where a string is expected, a
+                // negative qp_num). An exception escaping this thread calls
+                // std::terminate, so one well-framed but malformed message
+                // from any host that can reach the port would abort the
+                // process. Drop that connection and keep serving instead.
+                try {
+                    // old protocol equals Connection type
+                    if (type == HandShakeRequestType::Connection ||
+                        type == HandShakeRequestType::OldProtocol) {
+                        if (on_connection_callback_)
+                            on_connection_callback_(peer, local);
+                    } else if (type == HandShakeRequestType::Metadata) {
+                        if (on_metadata_callback_)
+                            on_metadata_callback_(peer, local);
+                    } else if (type == HandShakeRequestType::Notify) {
+                        if (on_notify_callback_)
+                            on_notify_callback_(peer, local);
+                    } else if (type == HandShakeRequestType::Probe) {
+                        if (on_probe_callback_) on_probe_callback_(peer, local);
+                    } else {
+                        LOG(ERROR) << "SocketHandShakePlugin: unexpected "
+                                      "handshake message type";
+                        close(conn_fd);
+                        continue;
+                    }
+                } catch (const std::exception &e) {
+                    LOG(ERROR) << "SocketHandShakePlugin: dropping malformed "
+                                  "handshake message from "
+                               << peer_hostname << ": " << e.what();
+                    close(conn_fd);
+                    continue;
+                } catch (...) {
+                    LOG(ERROR) << "SocketHandShakePlugin: dropping malformed "
+                                  "handshake message from "
+                               << peer_hostname << ": unknown exception";
                     close(conn_fd);
                     continue;
                 }
