@@ -375,7 +375,149 @@ class Workers {
         // lane are handed over here and erased on this lane's next pass.
         // Empty unless queue pairs are shared (qp_pools), so the mutex is
         // cold.
-        std::unordered_set<RdmaSlice*> inflight_slice_set;
+        // Flat open-addressed pointer set with backward-shift deletion:
+        // avoids per-slice node malloc/free while keeping std::unordered_set
+        // API compatibility (separate per-lane sets allow stale retry entries
+        // across lanes; callers must not call insert() during iteration).
+        class InflightSliceSet {
+           public:
+            InflightSliceSet() = default;
+
+            bool empty() const noexcept { return size_ == 0; }
+            size_t size() const noexcept { return size_; }
+
+            size_t count(RdmaSlice* key) const noexcept {
+                if (!key || slots_.empty()) return 0;
+                const size_t mask = slots_.size() - 1;
+                size_t idx = hashPtr(key) & mask;
+                while (RdmaSlice* cur = slots_[idx]) {
+                    if (cur == key) return 1;
+                    idx = (idx + 1) & mask;
+                }
+                return 0;
+            }
+
+            void insert(RdmaSlice* key) {
+                if (!key) return;
+                if (slots_.empty()) {
+                    slots_.assign(kInitialCapacity, nullptr);
+                } else {
+                    const size_t mask = slots_.size() - 1;
+                    size_t idx = hashPtr(key) & mask;
+                    while (RdmaSlice* cur = slots_[idx]) {
+                        if (cur == key) return;
+                        idx = (idx + 1) & mask;
+                    }
+                    if ((size_ + 1) * 10 < slots_.size() * 7) {
+                        slots_[idx] = key;
+                        ++size_;
+                        return;
+                    }
+                    rehash(slots_.size() * 2);
+                }
+                const size_t mask = slots_.size() - 1;
+                size_t idx = hashPtr(key) & mask;
+                while (slots_[idx] != nullptr) idx = (idx + 1) & mask;
+                slots_[idx] = key;
+                ++size_;
+            }
+
+            size_t erase(RdmaSlice* key) noexcept {
+                if (!key || slots_.empty()) return 0;
+                const size_t mask = slots_.size() - 1;
+                size_t idx = hashPtr(key) & mask;
+                while (RdmaSlice* cur = slots_[idx]) {
+                    if (cur == key) {
+                        // Knuth backward-shift deletion: zero tombstones.
+                        size_t hole = idx;
+                        size_t scan = (hole + 1) & mask;
+                        while (RdmaSlice* moved = slots_[scan]) {
+                            const size_t home = hashPtr(moved) & mask;
+                            const bool wraps =
+                                (hole < scan) ? (home <= hole || home > scan)
+                                              : (home <= hole && home > scan);
+                            if (wraps) {
+                                slots_[hole] = moved;
+                                hole = scan;
+                            }
+                            scan = (scan + 1) & mask;
+                        }
+                        slots_[hole] = nullptr;
+                        --size_;
+                        return 1;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                return 0;
+            }
+
+            void clear() noexcept {
+                std::fill(slots_.begin(), slots_.end(), nullptr);
+                size_ = 0;
+            }
+
+            class Iterator {
+               public:
+                Iterator(const std::vector<RdmaSlice*>* slots, size_t idx)
+                    : slots_(slots), idx_(idx) {
+                    advanceToOccupied();
+                }
+                RdmaSlice* const& operator*() const noexcept {
+                    return (*slots_)[idx_];
+                }
+                Iterator& operator++() noexcept {
+                    ++idx_;
+                    advanceToOccupied();
+                    return *this;
+                }
+                bool operator!=(const Iterator& other) const noexcept {
+                    return idx_ != other.idx_;
+                }
+                bool operator==(const Iterator& other) const noexcept {
+                    return idx_ == other.idx_;
+                }
+
+               private:
+                void advanceToOccupied() noexcept {
+                    if (!slots_) return;
+                    const size_t n = slots_->size();
+                    while (idx_ < n && (*slots_)[idx_] == nullptr) ++idx_;
+                }
+                const std::vector<RdmaSlice*>* slots_;
+                size_t idx_;
+            };
+
+            Iterator begin() const noexcept { return Iterator(&slots_, 0); }
+            Iterator end() const noexcept {
+                return Iterator(&slots_, slots_.size());
+            }
+
+           private:
+            static constexpr size_t kInitialCapacity = 1024;
+            static size_t hashPtr(RdmaSlice* p) noexcept {
+                uint64_t x = reinterpret_cast<uintptr_t>(p);
+                x ^= x >> 33;
+                x *= 0xff51afd7ed558ccdULL;
+                x ^= x >> 33;
+                return static_cast<size_t>(x);
+            }
+            void rehash(size_t new_cap) {
+                std::vector<RdmaSlice*> next(new_cap, nullptr);
+                const size_t mask = new_cap - 1;
+                for (RdmaSlice* cur : slots_) {
+                    if (!cur) continue;
+                    size_t idx = hashPtr(cur) & mask;
+                    while (next[idx] != nullptr) idx = (idx + 1) & mask;
+                    next[idx] = cur;
+                }
+                slots_.swap(next);
+            }
+
+            std::vector<RdmaSlice*> slots_;
+            size_t size_ = 0;
+        };
+
+        InflightSliceSet inflight_slice_set;
         std::mutex reclaim_mutex;
         std::vector<RdmaSlice*> reclaimed;
         std::atomic<int64_t> inflight_slices = 0;
