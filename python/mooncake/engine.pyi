@@ -133,6 +133,7 @@ class TransferEngine:
         lengths: Sequence[int],
         transport_hint: str = "",
         nic_hint: str = "",
+        source_ready: bool = False,
     ) -> int: ...
     def batch_transfer_sync_read(
         self,
@@ -284,6 +285,7 @@ class TransferEngine:
         notify: TransferNotify | None = None,
         transport_hint: str = "",
         nic_hint: str = "",
+        source_ready: bool = False,
     ) -> int: ...
     def batch_transfer_async(
         self,

@@ -103,7 +103,8 @@ class TransferEnginePy {
                                std::vector<uintptr_t> peer_buffer_addresses,
                                std::vector<size_t> lengths,
                                const std::string &transport_hint = "",
-                               const std::string &nic_hint = "");
+                               const std::string &nic_hint = "",
+                               bool source_ready = false);
 
     int batchTransferSyncRead(const char *target_hostname,
                               std::vector<uintptr_t> buffers,
@@ -219,7 +220,8 @@ class TransferEnginePy {
                           std::vector<size_t> lengths, TransferOpcode opcode,
                           TransferNotify *notify = nullptr,
                           const std::string &transport_hint = "",
-                          const std::string &nic_hint = "");
+                          const std::string &nic_hint = "",
+                          bool source_ready = false);
 
     batch_id_t batchTransferAsync(
         const char *target_hostname, const std::vector<uintptr_t> &buffers,

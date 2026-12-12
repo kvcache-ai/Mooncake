@@ -215,6 +215,13 @@ class TransferEngine {
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest>& entries);
 
+    // source_ready asserts that WRITE producers have completed before this
+    // call. TENT CUDA transports may skip the implicit caller-stream barrier.
+    // Source ownership and transfer-completion requirements are unchanged.
+    Status submitTransfer(BatchID batch_id,
+                          const std::vector<TransferRequest>& entries,
+                          bool source_ready);
+
     using SubBatchRequestBuilder =
         std::function<std::vector<TransferRequest>(size_t begin, size_t end)>;
 
@@ -235,6 +242,11 @@ class TransferEngine {
         SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
         std::chrono::nanoseconds timeout,
         ParallelBatchTransferFailureInfo* failure_info = nullptr);
+
+    std::optional<Status> tryParallelBatchTransfer(
+        SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
+        std::chrono::nanoseconds timeout,
+        ParallelBatchTransferFailureInfo* failure_info, bool source_ready);
 
     struct ScatterTransferRange {
         TransferRequest::OpCode opcode;
@@ -289,6 +301,11 @@ class TransferEngine {
     Status submitTransferWithNotify(BatchID batch_id,
                                     const std::vector<TransferRequest>& entries,
                                     TransferMetadata::NotifyDesc notify_msg);
+
+    Status submitTransferWithNotify(BatchID batch_id,
+                                    const std::vector<TransferRequest>& entries,
+                                    TransferMetadata::NotifyDesc notify_msg,
+                                    bool source_ready);
 
 #ifdef ENABLE_MULTI_PROTOCOL
     // Multi-protocol API
