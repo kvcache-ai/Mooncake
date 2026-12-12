@@ -1676,9 +1676,18 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                         return -1;
                     }
 
-                    int device_count;
-                    cudaGetDeviceCount(&device_count);
-                    CUmemAccessDesc accessDesc[device_count];
+                    int device_count = 0;
+                    cudaError_t cuda_ret =
+                        cudaGetDeviceCount(&device_count);
+                    if (cuda_ret != cudaSuccess || device_count <= 0) {
+                        LOG(ERROR)
+                            << "NvlinkTransport: cudaGetDeviceCount failed: "
+                            << cudaGetErrorString(cuda_ret);
+                        cuMemUnmap((CUdeviceptr)shm_addr, entry.length);
+                        cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
+                        return -1;
+                    }
+                    std::vector<CUmemAccessDesc> accessDesc(device_count);
                     for (int device_id = 0; device_id < device_count;
                          ++device_id) {
                         accessDesc[device_id].location.type =
@@ -1688,7 +1697,7 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                             CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
                     }
                     result = cuMemSetAccess((CUdeviceptr)shm_addr, entry.length,
-                                            accessDesc, device_count);
+                                            accessDesc.data(), device_count);
                     if (result != CUDA_SUCCESS) {
                         LOG(ERROR) << "NvlinkTransport: cuMemSetAccess failed: "
                                    << result;
@@ -1834,15 +1843,24 @@ void *NvlinkTransport::allocatePinnedLocalMemory(size_t size) {
         cuMemRelease(handle);
         return nullptr;
     }
-    int device_count;
-    cudaGetDeviceCount(&device_count);
-    CUmemAccessDesc accessDesc[device_count];
+    int device_count = 0;
+    cudaError_t cuda_ret = cudaGetDeviceCount(&device_count);
+    if (cuda_ret != cudaSuccess || device_count <= 0) {
+        LOG(ERROR) << "NvlinkTransport: cudaGetDeviceCount failed: "
+                   << cudaGetErrorString(cuda_ret);
+        cuMemUnmap((CUdeviceptr)ptr, size);
+        cuMemAddressFree((CUdeviceptr)ptr, size);
+        cuMemRelease(handle);
+        return nullptr;
+    }
+    std::vector<CUmemAccessDesc> accessDesc(device_count);
     for (int idx = 0; idx < device_count; ++idx) {
         accessDesc[idx].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         accessDesc[idx].location.id = idx;
         accessDesc[idx].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     }
-    result = cuMemSetAccess((CUdeviceptr)ptr, size, accessDesc, device_count);
+    result = cuMemSetAccess((CUdeviceptr)ptr, size, accessDesc.data(),
+                            device_count);
     if (result != CUDA_SUCCESS) {
         LOG(ERROR) << "NvlinkTransport: cuMemSetAccess failed: " << result;
         cuMemUnmap((CUdeviceptr)ptr, size);
