@@ -6,14 +6,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
 #include <cuda_alike.h>
 #include <glog/logging.h>
-#ifdef USE_NCCL_DEVICE
-#include <transport/device/nccl_device_transport.h>
-#endif
 
 namespace mooncake {
 namespace {
@@ -162,6 +160,12 @@ int nccl_gin_context_count(int requested_count, bool allow_hybrid_mode) {
 
 struct NcclElasticState {
 #ifdef USE_NCCL_DEVICE
+    enum class InplaceStatus {
+        kReady,
+        kPendingJoin,
+        kUnconfirmed,
+    };
+
     std::unique_ptr<device::NcclTransport> transport;
     device::NcclBufferRegistration registration;
     device::NcclDeviceContext device_context;
@@ -172,13 +176,16 @@ struct NcclElasticState {
     int device_id = -1;
     int gin_context_count = 0;
     int clock_rate_khz = 0;
+    std::optional<InplaceStatus> inplace_status;
     NcclCommStream comm_stream;
 
     NcclElasticState(int rank, int num_ranks, size_t bytes,
                      int requested_gin_context_count, bool use_rail_gin,
                      int gin_traffic_class,
                      const std::vector<int32_t>& nccl_unique_id,
-                     std::weak_ptr<std::function<bool(bool)>> status_callback)
+                     std::weak_ptr<std::function<bool(bool)>> status_callback,
+                     std::optional<device::NcclInplaceConfig> inplace_config =
+                         std::nullopt)
         : transport(status_callback.expired()
                         ? device::createNcclDeviceTransport()
                         : device::createNcclDeviceTransportWithStatusCallback(
@@ -209,6 +216,15 @@ struct NcclElasticState {
         config.gin_traffic_class = gin_traffic_class;
         config.lsa_barrier_count = 0;
         config.require_lsa_multimem = false;
+        config.inplace = inplace_config;
+        if (inplace_config) {
+            inplace_status = inplace_config->is_nccl_inplace_joiner
+                                 ? InplaceStatus::kPendingJoin
+                                 : InplaceStatus::kReady;
+        }
+        LOG(WARNING) << "[EP] NCCL NcclElasticState() rank = " << config.rank
+                     << " num_ranks = " << config.num_ranks;
+
         if (transport->initialize(config, nccl_unique_id) != 0) {
             throw std::runtime_error(
                 "failed to initialize the NCCL ElasticBuffer transport");
@@ -248,7 +264,12 @@ struct NcclElasticState {
         if (allocation != nullptr && !registration.valid()) {
             if (transport->freeBuffer(allocation) != 0) status = -1;
         }
-        if (transport->shutdown() != 0) status = -1;
+        // Cancel a pending join or abandon a failed membership transition.
+        const bool abort_membership =
+            inplace_status && *inplace_status != InplaceStatus::kReady;
+        const int teardown_status =
+            abort_membership ? transport->abort() : transport->shutdown();
+        if (teardown_status != 0) status = -1;
         if (comm_stream.reset() != cudaSuccess) status = -1;
 
         allocation = nullptr;
@@ -285,6 +306,14 @@ struct NcclElasticState {
             status = -1;
         }
         return status;
+    }
+
+    void confirm_inplace_membership() {
+        if (transport->activeRankCount() <= 0) {
+            throw std::runtime_error(
+                "failed to query the active NCCL membership");
+        }
+        inplace_status = InplaceStatus::kReady;
     }
 #endif
 
@@ -471,7 +500,8 @@ MooncakeElasticBuffer::MooncakeElasticBuffer(
     int num_allocated_qps, int num_cpu_timeout_secs, int num_gpu_timeout_secs,
     const std::string& transport, const std::vector<int32_t>& nccl_unique_id,
     const std::vector<int32_t>& logical_to_transport_slots,
-    std::function<bool(bool)> init_status_callback)
+    std::function<bool(bool)> init_status_callback,
+    std::optional<device::NcclInplaceConfig> inplace_config)
     : transport_(transport),
       transport_rank_(transport_rank),
       capacity_ranks_(capacity_ranks),
@@ -507,6 +537,13 @@ MooncakeElasticBuffer::MooncakeElasticBuffer(
     if (init_status_callback && transport_ != "nccl") {
         throw std::invalid_argument(
             "NCCL init status callbacks require transport='nccl'");
+    }
+    if (inplace_config &&
+        (transport_ != "nccl" || inplace_config->lsa_size <= 0 ||
+         logical_num_ranks != capacity_ranks_ ||
+         logical_to_transport_slots_host_ !=
+             identity_rank_map(capacity_ranks_))) {
+        throw std::invalid_argument("in-place NCCL requires fixed world slots");
     }
 
     CUDA_CHECK(cudaGetDevice(&device_id_));
@@ -556,7 +593,8 @@ MooncakeElasticBuffer::MooncakeElasticBuffer(
         nccl_state_ = std::make_unique<NcclElasticState>(
             logical_rank, logical_num_ranks,
             static_cast<size_t>(num_buffer_bytes), context_count,
-            allow_hybrid_mode, sl_idx, nccl_unique_id, status_callback_holder);
+            allow_hybrid_mode, sl_idx, nccl_unique_id, status_callback_holder,
+            inplace_config);
         topology_ = make_nccl_topology(*nccl_state_, logical_rank,
                                        logical_num_ranks, allow_hybrid_mode);
 #else
@@ -687,6 +725,85 @@ void MooncakeElasticBuffer::reconfigure_nccl(
                                 logical_to_transport_slots_host_);
 }
 
+void MooncakeElasticBuffer::require_inplace_nccl_state() const {
+#ifdef USE_NCCL_DEVICE
+    if (!destroyed_ && nccl_state_ && nccl_state_->inplace_status) {
+        return;
+    }
+#endif
+    throw std::runtime_error("operation requires an in-place NCCL buffer");
+}
+
+std::vector<int32_t> MooncakeElasticBuffer::create_nccl_admission_id() {
+    require_inplace_nccl_state();
+#ifdef USE_NCCL_DEVICE
+    const ScopedCudaDevice device_guard(device_id_);
+    auto id = nccl_state_->transport->createAdmissionId();
+    if (id.empty())
+        throw std::runtime_error("NCCL admission ID creation failed");
+    return id;
+#else
+    return {};
+#endif
+}
+
+void MooncakeElasticBuffer::shrink_nccl_inplace(const std::vector<int>& ranks) {
+    require_inplace_nccl_state();
+#ifdef USE_NCCL_DEVICE
+    auto& state = *nccl_state_;
+    const ScopedCudaDevice device_guard(device_id_);
+    CUDA_CHECK(cudaStreamSynchronize(state.comm_stream.stream()));
+    state.inplace_status = NcclElasticState::InplaceStatus::kUnconfirmed;
+    if (state.transport->shrinkInplace(ranks) != 0) {
+        throw std::runtime_error("NCCL in-place shrink failed");
+    }
+    state.confirm_inplace_membership();
+#else
+    (void)ranks;
+#endif
+}
+
+void MooncakeElasticBuffer::grow_nccl_inplace(
+    const std::vector<int32_t>& admission_id,
+    const std::vector<int>& joining_ranks) {
+    require_inplace_nccl_state();
+#ifdef USE_NCCL_DEVICE
+    auto& state = *nccl_state_;
+    const ScopedCudaDevice device_guard(device_id_);
+    CUDA_CHECK(cudaStreamSynchronize(state.comm_stream.stream()));
+    state.inplace_status = NcclElasticState::InplaceStatus::kUnconfirmed;
+    if (state.transport->growInplace(admission_id, joining_ranks) != 0) {
+        throw std::runtime_error("NCCL in-place grow failed");
+    }
+    // A fresh joiner starts at phase zero. Reset the surviving EP LSA
+    // barrier scratch, which is separate from GIN VA signals.
+    CUDA_CHECK(
+        cudaMemset(state.allocation, 0,
+                   elastic::layout::WorkspaceLayout::kNumBarrierSignalBytes));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::memset(host_workspace_, 0, host_workspace_bytes_);
+    state.confirm_inplace_membership();
+#else
+    (void)admission_id;
+    (void)joining_ranks;
+#endif
+}
+
+void MooncakeElasticBuffer::nccl_joiner_ready() {
+    require_inplace_nccl_state();
+#ifdef USE_NCCL_DEVICE
+    auto& state = *nccl_state_;
+    const ScopedCudaDevice device_guard(device_id_);
+    if (*state.inplace_status !=
+            NcclElasticState::InplaceStatus::kPendingJoin ||
+        state.transport->joinerReady() != 0) {
+        throw std::runtime_error("NCCL in-place join failed");
+    }
+    state.inplace_status = NcclElasticState::InplaceStatus::kUnconfirmed;
+    state.confirm_inplace_membership();
+#endif
+}
+
 void MooncakeElasticBuffer::reconfigure_nccl_membership(
     const std::vector<int32_t>& nccl_unique_id, int logical_rank,
     int logical_num_ranks,
@@ -695,6 +812,11 @@ void MooncakeElasticBuffer::reconfigure_nccl_membership(
         throw std::runtime_error(
             "NCCL ElasticBuffer reconfiguration requires a live NCCL buffer");
     }
+#ifdef USE_NCCL_DEVICE
+    if (nccl_state_->inplace_status) {
+        throw std::runtime_error("in-place NCCL buffers use shrink and grow");
+    }
+#endif
     if (logical_num_ranks <= 0 || logical_rank < 0 ||
         logical_rank >= logical_num_ranks ||
         logical_to_transport_slots.size() !=
