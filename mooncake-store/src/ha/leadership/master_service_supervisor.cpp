@@ -413,7 +413,7 @@ void ApplyCurrentView(MasterAdminServer& admin_server,
 
 ErrorCode ClaimProducerViewForServing(
     const HABackendSpec& spec, const MasterServiceSupervisorConfig& config,
-    ViewVersionId view_version) {
+    ViewVersionId view_version, std::string& namespace_marker) {
     if (!config.enable_oplog || config.cluster_id.empty()) {
         return ErrorCode::OK;
     }
@@ -432,7 +432,9 @@ ErrorCode ClaimProducerViewForServing(
         return backend.error();
     }
     OpLogBatchStorage storage(config.cluster_id, *backend.value());
-    return storage.ClaimProducerView(view_version);
+    const auto error = storage.ClaimProducerView(view_version);
+    if (error == ErrorCode::OK) namespace_marker = storage.namespace_marker();
+    return error;
 }
 
 void EnterStandbyMode(MasterAdminServer& admin_server,
@@ -636,8 +638,10 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         LeadershipRenewalGuard renewal(leader_coordinator, *leadership_session);
         term_lease.renewal = &renewal;
 
+        std::string serving_namespace_marker;
         auto claim_error = ClaimProducerViewForServing(
-            spec, config, leadership_session->view.view_version);
+            spec, config, leadership_session->view.view_version,
+            serving_namespace_marker);
         if (ShutdownObserved(shutdown_requested)) {
             return shutdown_exit("claim", term_lease);
         }
@@ -748,6 +752,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         mooncake::WrappedMasterServiceConfig wrapped_config(
             config, leadership_session->view.view_version);
+        wrapped_config.oplog_namespace_marker =
+            std::move(serving_namespace_marker);
         // The serving primary handles heartbeats/unmounts, so forward the
         // metadata cleanup config here like the non-HA path does.
         // Keep the gate alive until after the service is destroyed because the

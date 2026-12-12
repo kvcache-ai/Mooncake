@@ -3,16 +3,20 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <barrier>
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
 #include "ha/kv/ha_kv_backend_factory.h"
+#include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/oplog/oplog_types.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
 
 #ifdef STORE_USE_REDIS
 #include <gflags/gflags.h>
@@ -76,15 +80,36 @@ TEST(RedisHaKvBackendTest, CrossClusterTransactionIsRejectedBeforeConnecting) {
     EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error);
 }
 
+TEST(RedisHaKvBackendTest, ResetRejectsInvalidNamespaceBeforeConnecting) {
+    RedisHaKvBackend backend;
+    for (const auto* cluster : {"", "a/b", "a{b}", "a*"}) {
+        EXPECT_EQ(KvWriteStatus::kRejected,
+                  backend.ResetNamespace(cluster, {}, "new").status);
+    }
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS,
+              backend.ResetNamespace("valid", {}, "").error);
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS,
+              backend.ResetNamespace("valid", {}, "resetting:x").error);
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS,
+              backend
+                  .ResetNamespace("valid",
+                                  {.kind = NamespaceMarkerCompare::Kind::kValue,
+                                   .value = "same"},
+                                  "same")
+                  .error);
+}
+
 #ifndef STORE_USE_REDIS
 TEST(RedisHaKvBackendTest, WritesRemainUnavailableWithoutRedisSupport) {
     RedisHaKvBackend backend;
     const std::string key = "/oplog/clusterA/key";
     KvTxn txn;
     txn.puts.push_back({.key = key, .value = "value"});
-    for (const auto& result : {backend.PutWithResult(key, "value"),
-                               backend.DeleteRangeWithResult(key, key + "0"),
-                               backend.TxnWithResult(txn)}) {
+    for (const auto& result :
+         {backend.PutWithResult(key, "value"),
+          backend.DeleteRangeWithResult(key, key + "0"),
+          backend.TxnWithResult(txn),
+          backend.ResetNamespace("clusterA", {}, "initialized-marker")}) {
         EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE, result.error);
         EXPECT_EQ(KvWriteStatus::kRejected, result.status);
     }
@@ -104,6 +129,43 @@ std::string MakeClusterId() {
     static std::atomic<int> sequence{0};
     return "redisop" + std::to_string(::getpid()) + "n" +
            std::to_string(sequence.fetch_add(1));
+}
+
+testing::RedisReplyPtr RunRedisCommand(
+    redisContext* context, const std::vector<std::string>& command) {
+    std::vector<const char*> argv;
+    std::vector<size_t> lengths;
+    for (const auto& arg : command) {
+        argv.push_back(arg.data());
+        lengths.push_back(arg.size());
+    }
+    return testing::RedisReplyPtr(static_cast<redisReply*>(redisCommandArgv(
+        context, static_cast<int>(argv.size()), argv.data(), lengths.data())));
+}
+
+// Capture the real backend protocol, then replay its mutation commands against
+// Redis to stop deterministically between pages. This exercises Lua ownership
+// and TTL checks, not a second implementation of the reset state machine.
+std::vector<std::vector<std::string>> CaptureResetMutations(
+    const std::string& cluster, const std::string& physical_key,
+    const std::string& initialized_marker = "old-ready") {
+    const auto bulk = [](const std::string& value) {
+        return "$" + std::to_string(value.size()) + "\r\n" + value + "\r\n";
+    };
+    testing::ScriptedRedisPeer peer(
+        {"*1\r\n:1\r\n", ":1\r\n",
+         "*2\r\n" + bulk("0") + "*1\r\n" + bulk(physical_key), "*1\r\n:1\r\n",
+         ":1\r\n", "*1\r\n:1\r\n", ":1\r\n", "*1\r\n:1\r\n", ":1\r\n"});
+    RedisHaKvBackend backend;
+    EXPECT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
+    EXPECT_EQ(KvWriteStatus::kCommitted,
+              backend.ResetNamespace(cluster, {}, initialized_marker).status);
+    peer.Join();
+    std::vector<std::vector<std::string>> commands;
+    for (size_t i : {0u, 3u, 5u, 7u}) {
+        if (i < peer.commands().size()) commands.push_back(peer.commands()[i]);
+    }
+    return commands;
 }
 
 class RedisOpLogBackendTest : public ::testing::Test {
@@ -259,6 +321,7 @@ TEST_F(RedisOpLogBackendTest, InvalidIndexIsDetectedBeforeAnyWrite) {
           backend_->DeleteRangeWithResult(key, key + "0")}) {
         EXPECT_EQ(KvWriteStatus::kFailedBeforeCommit, result.status);
         EXPECT_EQ(0u, result.replicas_acked);
+        EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, result.error);
     }
     std::string value;
     EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST, backend_->Get(key, value));
@@ -308,6 +371,7 @@ TEST_F(RedisOpLogBackendTest, DeleteRangeRemovesCoveredBatches) {
 
 TEST_F(RedisOpLogBackendTest, StorageWritesAndReadsContiguousBatches) {
     OpLogBatchStorage storage(cluster_id_, *backend_);
+    ASSERT_EQ(ErrorCode::OK, storage.EnsureNamespaceReady().error);
     DurablePrefix prefix;
     ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
     ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(7));
@@ -332,6 +396,591 @@ TEST_F(RedisOpLogBackendTest, StorageWritesAndReadsContiguousBatches) {
     ASSERT_EQ(2u, batches.size());
     EXPECT_EQ(2u, batches[1].batch_id);
     EXPECT_EQ(3u, batches[1].last_seq);
+}
+
+TEST_F(RedisOpLogBackendTest,
+       ResetScansUnindexedKeysAndPreservesOtherNamespaces) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const auto physical = "mooncake-store/{" + cluster_id_ + "}/oplog/";
+    const auto other_cluster = cluster_id_ + "other";
+    const auto other_key = "/oplog/" + other_cluster + "/live";
+    const auto leadership =
+        "mooncake-store/{" + cluster_id_ + "}/master_view_version";
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(other_key, "other-live"));
+    ASSERT_NE(nullptr,
+              RunRedisCommand(context->get(), {"SET", leadership, "91"}));
+    // More than one delete page, with no sorted-set entries for any orphan.
+    std::vector<std::string> orphans;
+    for (size_t i = 0; i < 300; ++i) {
+        orphans.push_back(physical + "orphan/" + std::to_string(i));
+        auto reply =
+            RunRedisCommand(context->get(), {"SET", orphans.back(), "old"});
+        ASSERT_NE(nullptr, reply);
+        ASSERT_EQ(REDIS_REPLY_STATUS, reply->type);
+    }
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Put(ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_),
+                            "old"));
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Put(ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_),
+                            "old"));
+    const auto index = "mooncake-store/{" + cluster_id_ + "}/oplog-index";
+    // Recovery must not depend on the index even when it has the wrong type.
+    ASSERT_NE(nullptr,
+              RunRedisCommand(context->get(), {"SET", index, "corrupt"}));
+    const auto result = backend_->ResetNamespace(cluster_id_, {}, "new-ready");
+    ASSERT_EQ(KvWriteStatus::kCommitted, result.status);
+    EXPECT_EQ(1u, result.replicas_acked);
+    for (const auto& orphan : orphans) {
+        auto reply = RunRedisCommand(context->get(), {"EXISTS", orphan});
+        ASSERT_NE(nullptr, reply);
+        ASSERT_EQ(REDIS_REPLY_INTEGER, reply->type);
+        EXPECT_EQ(0, reply->integer);
+    }
+    std::string value;
+    ASSERT_EQ(ErrorCode::OK, backend_->Get(other_key, value));
+    EXPECT_EQ("other-live", value);
+    std::vector<KvPair> other;
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Range(other_key, other_key + "0", 0, other));
+    ASSERT_EQ(1u, other.size());
+    EXPECT_EQ("other-live", other[0].value);
+    auto leader = RunRedisCommand(context->get(), {"GET", leadership});
+    ASSERT_NE(nullptr, leader);
+    ASSERT_EQ(REDIS_REPLY_STRING, leader->type);
+    EXPECT_EQ("91", std::string(leader->str, leader->len));
+    for (const auto& key :
+         {ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_),
+          ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_)}) {
+        EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST, backend_->Get(key, value));
+    }
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Get(BuildDurablePrefixKey(cluster_id_), value));
+    EXPECT_EQ(EncodeDurablePrefix({0, 0}), value);
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Get(BuildProducerViewKey(cluster_id_), value));
+    EXPECT_EQ("0", value);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend_->Get(
+            ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_), value));
+    EXPECT_EQ("0", value);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend_->Get("/oplog/" + cluster_id_ + "/namespace-reset", value));
+    EXPECT_EQ("initialized", value);
+    EXPECT_EQ(ErrorCode::OK, backend_->DeleteRange(other_key, other_key + "0"));
+    EXPECT_NE(nullptr, RunRedisCommand(context->get(),
+                                       {"DEL", leadership,
+                                        "mooncake-store/{" + other_cluster +
+                                            "}/oplog-index"}));
+}
+
+TEST_F(RedisOpLogBackendTest,
+       ConcurrentResetAndStaleObservationCannotDeleteWinner) {
+    RedisHaKvBackend contender;
+    ASSERT_EQ(ErrorCode::OK, contender.Connect(FLAGS_redis_endpoint));
+    std::barrier start(2);
+    KvWriteResult other;
+    std::thread reset([&] {
+        start.arrive_and_wait();
+        other = contender.ResetNamespace(cluster_id_, {}, "second-ready");
+    });
+    start.arrive_and_wait();
+    const auto first = backend_->ResetNamespace(cluster_id_, {}, "first-ready");
+    reset.join();
+    EXPECT_TRUE((first.status == KvWriteStatus::kCommitted &&
+                 other.status == KvWriteStatus::kCompareFailed) ||
+                (other.status == KvWriteStatus::kCommitted &&
+                 first.status == KvWriteStatus::kCompareFailed));
+    const auto key = "/oplog/" + cluster_id_ + "/live";
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(key, "live"));
+    EXPECT_EQ(KvWriteStatus::kCompareFailed,
+              contender.ResetNamespace(cluster_id_, {}, "stale-ready").status);
+    EXPECT_EQ(KvWriteStatus::kCompareFailed,
+              contender
+                  .ResetNamespace(cluster_id_,
+                                  {.kind = NamespaceMarkerCompare::Kind::kValue,
+                                   .value = "unsafe-old"},
+                                  "stale-ready")
+                  .status);
+    std::string value;
+    ASSERT_EQ(ErrorCode::OK, backend_->Get(key, value));
+    EXPECT_EQ("live", value);
+}
+
+TEST_F(RedisOpLogBackendTest, InterruptedResetTakeoverFencesExpiredOwner) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const auto physical = "mooncake-store/{" + cluster_id_ + "}/oplog/";
+    const auto logical = "/oplog/" + cluster_id_ + "/";
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(logical + "first", "old-first"));
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Put(logical + "remaining", "old-remaining"));
+    const auto commands =
+        CaptureResetMutations(cluster_id_, physical + "first");
+    ASSERT_EQ(4u, commands.size());
+    auto claim = RunRedisCommand(context->get(), commands[0]);
+    ASSERT_NE(nullptr, claim);
+    ASSERT_EQ(REDIS_REPLY_ARRAY, claim->type);
+    ASSERT_EQ(1u, claim->elements);
+    ASSERT_EQ(1, claim->element[0]->integer);
+    auto ttl =
+        RunRedisCommand(context->get(), {"PTTL", physical + "namespace-reset"});
+    ASSERT_NE(nullptr, ttl);
+    ASSERT_EQ(REDIS_REPLY_INTEGER, ttl->type);
+    EXPECT_GT(ttl->integer, 0);
+    std::string sentinel;
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Get(logical + "namespace-marker", sentinel));
+    EXPECT_EQ(
+        KvWriteStatus::kCompareFailed,
+        backend_
+            ->ResetNamespace(cluster_id_,
+                             {.kind = NamespaceMarkerCompare::Kind::kValue,
+                              .value = sentinel},
+                             "contender-ready")
+            .status);
+    EXPECT_EQ(
+        KvWriteStatus::kCompareFailed,
+        backend_->PutWithResult(logical + "writer", "must-not-write").status);
+    KvTxn txn;
+    txn.puts.push_back({logical + "writer", "must-not-write"});
+    EXPECT_EQ(KvWriteStatus::kCompareFailed,
+              backend_->TxnWithResult(txn).status);
+    EXPECT_EQ(KvWriteStatus::kCompareFailed,
+              backend_
+                  ->DeleteRangeWithResult(logical + "remaining",
+                                          logical + "remaining0")
+                  .status);
+    auto page = RunRedisCommand(context->get(), commands[1]);
+    ASSERT_NE(nullptr, page);
+    ASSERT_EQ(REDIS_REPLY_ARRAY, page->type);
+    ASSERT_EQ(1, page->element[0]->integer);
+    std::string value;
+    EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
+              backend_->Get(logical + "first", value));
+    ASSERT_EQ(ErrorCode::OK, backend_->Get(logical + "remaining", value));
+    // Expire using the server, without a sleep or a client clock assumption.
+    auto expired = RunRedisCommand(
+        context->get(), {"PEXPIRE", physical + "namespace-reset", "-1"});
+    ASSERT_NE(nullptr, expired);
+    ASSERT_EQ(REDIS_REPLY_INTEGER, expired->type);
+    ASSERT_EQ(1, expired->integer);
+    EXPECT_EQ(
+        KvWriteStatus::kCompareFailed,
+        backend_->PutWithResult(logical + "writer", "still-fenced").status);
+    ASSERT_EQ(
+        KvWriteStatus::kCommitted,
+        backend_
+            ->ResetNamespace(cluster_id_,
+                             {.kind = NamespaceMarkerCompare::Kind::kValue,
+                              .value = sentinel},
+                             "new-ready")
+            .status);
+    EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
+              backend_->Get(logical + "remaining", value));
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(logical + "first", "new-live"));
+    // The resumed old owner may neither delete a new key nor replace baseline.
+    for (size_t i : {1u, 2u, 3u}) {
+        auto stale = RunRedisCommand(context->get(), commands[i]);
+        ASSERT_NE(nullptr, stale);
+        ASSERT_EQ(REDIS_REPLY_ARRAY, stale->type);
+        ASSERT_EQ(1u, stale->elements);
+        EXPECT_EQ(0, stale->element[0]->integer);
+    }
+    ASSERT_EQ(ErrorCode::OK, backend_->Get(logical + "first", value));
+    EXPECT_EQ("new-live", value);
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Get(logical + "namespace-marker", value));
+    EXPECT_EQ("new-ready", value);
+}
+
+TEST_F(RedisOpLogBackendTest,
+       ResetCannotFinishWithOwnerFromAnotherServerLifetime) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const auto physical = "mooncake-store/{" + cluster_id_ + "}/oplog/";
+    const auto logical = "/oplog/" + cluster_id_ + "/";
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(logical + "first", "old"));
+    const auto commands =
+        CaptureResetMutations(cluster_id_, physical + "first");
+    ASSERT_EQ(4u, commands.size());
+    for (size_t i : {0u, 1u}) {
+        auto reply = RunRedisCommand(context->get(), commands[i]);
+        ASSERT_NE(nullptr, reply);
+        ASSERT_EQ(REDIS_REPLY_ARRAY, reply->type);
+        ASSERT_EQ(1u, reply->elements);
+        ASSERT_EQ(1, reply->element[0]->integer);
+    }
+    // Simulate a failover, migration or same-address restart after the final
+    // scan: owner token and live TTL survive, but the server run_id differs.
+    auto owner =
+        RunRedisCommand(context->get(), {"GET", physical + "namespace-reset"});
+    ASSERT_NE(nullptr, owner);
+    ASSERT_EQ(REDIS_REPLY_STRING, owner->type);
+    std::string copied_owner(owner->str, owner->len);
+    const auto separator = copied_owner.rfind(':');
+    ASSERT_NE(std::string::npos, separator);
+    copied_owner.replace(separator + 1, std::string::npos,
+                         "other-server-run-id");
+    auto moved = RunRedisCommand(
+        context->get(),
+        {"SET", physical + "namespace-reset", copied_owner, "KEEPTTL"});
+    ASSERT_NE(nullptr, moved);
+    ASSERT_EQ(REDIS_REPLY_STATUS, moved->type);
+    ASSERT_NE(nullptr,
+              RunRedisCommand(context->get(),
+                              {"SET", physical + "first", "unscanned"}));
+    for (size_t i : {1u, 2u, 3u}) {
+        auto reply = RunRedisCommand(context->get(), commands[i]);
+        ASSERT_NE(nullptr, reply);
+        ASSERT_EQ(REDIS_REPLY_ARRAY, reply->type);
+        ASSERT_EQ(1u, reply->elements);
+        EXPECT_EQ(0, reply->element[0]->integer);
+    }
+    std::string sentinel;
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Get(logical + "namespace-marker", sentinel));
+    EXPECT_TRUE(sentinel.starts_with("resetting:"));
+    std::string value;
+    ASSERT_EQ(ErrorCode::OK, backend_->Get(logical + "first", value));
+    EXPECT_EQ("unscanned", value);
+    auto expired = RunRedisCommand(
+        context->get(), {"PEXPIRE", physical + "namespace-reset", "-1"});
+    ASSERT_NE(nullptr, expired);
+    ASSERT_EQ(REDIS_REPLY_INTEGER, expired->type);
+    ASSERT_EQ(1, expired->integer);
+    ASSERT_EQ(
+        KvWriteStatus::kCommitted,
+        backend_
+            ->ResetNamespace(cluster_id_,
+                             {.kind = NamespaceMarkerCompare::Kind::kValue,
+                              .value = sentinel},
+                             "new-ready")
+            .status);
+    EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
+              backend_->Get(logical + "first", value));
+}
+
+TEST_F(RedisOpLogBackendTest, ResetDoesNotReadmitCachedProducerView) {
+    OpLogBatchStorage old_storage(cluster_id_, *backend_);
+    ASSERT_EQ(ErrorCode::OK, old_storage.EnsureNamespaceReady().error);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, old_storage.InitDurablePrefix(prefix));
+    ASSERT_EQ(ErrorCode::OK, old_storage.ClaimProducerView(7));
+    ASSERT_EQ(ErrorCode::OK, old_storage.WriteBatchAndAdvancePrefix(
+                                 MakeBatch(1, 1, 1), prefix, 7));
+    const auto marker_key = "/oplog/" + cluster_id_ + "/namespace-marker";
+    std::string old_marker;
+    ASSERT_EQ(ErrorCode::OK, backend_->Get(marker_key, old_marker));
+    // Marker loss must trigger whole-history reset, never reuse numeric view 7
+    // as proof that a writer from the previous incarnation is still admitted.
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->DeleteRange(marker_key, marker_key + "0"));
+    OpLogBatchStorage fresh_storage(cluster_id_, *backend_);
+    ASSERT_EQ(ErrorCode::OK, fresh_storage.EnsureNamespaceReady().error);
+    ASSERT_EQ(ErrorCode::OK, fresh_storage.ClaimProducerView(7));
+    EXPECT_EQ(
+        KvWriteStatus::kCompareFailed,
+        backend_
+            ->ResetNamespace(cluster_id_,
+                             {.kind = NamespaceMarkerCompare::Kind::kValue,
+                              .value = old_marker},
+                             "stale-ready")
+            .status);
+    EXPECT_NE(ErrorCode::OK, old_storage.WriteBatchAndAdvancePrefix(
+                                 MakeBatch(1, 1, 1), {}, 7));
+    EXPECT_NE(ErrorCode::OK, old_storage.ClaimProducerView(8));
+    ASSERT_EQ(ErrorCode::OK, fresh_storage.ReadDurablePrefix(prefix));
+    EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+    EXPECT_EQ(ErrorCode::OK, fresh_storage.WriteBatchAndAdvancePrefix(
+                                 MakeBatch(1, 1, 1), prefix, 7));
+}
+
+TEST_F(RedisOpLogBackendTest,
+       PreparedBaselineCannotPublishFromAnotherServerLifetime) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const auto physical = "mooncake-store/{" + cluster_id_ + "}/oplog/";
+    const auto prepared = EncodeNamespaceMarker(
+        {.cluster_id = cluster_id_, .incarnation = "previous-server"});
+    const auto commands =
+        CaptureResetMutations(cluster_id_, physical + "first", prepared);
+    ASSERT_EQ(4u, commands.size());
+    for (size_t phase : {0u, 1u, 2u}) {
+        auto reply = RunRedisCommand(context->get(), commands[phase]);
+        ASSERT_NE(nullptr, reply);
+        ASSERT_EQ(REDIS_REPLY_ARRAY, reply->type);
+        ASSERT_EQ(1, reply->element[0]->integer);
+    }
+    auto ack = RunRedisCommand(context->get(), {"WAIT", "1", "1000"});
+    ASSERT_NE(nullptr, ack);
+    ASSERT_EQ(1, ack->integer);
+    auto owner =
+        RunRedisCommand(context->get(), {"GET", physical + "namespace-reset"});
+    ASSERT_NE(nullptr, owner);
+    ASSERT_EQ(REDIS_REPLY_STRING, owner->type);
+    std::string copied_owner(owner->str, owner->len);
+    const auto separator = copied_owner.rfind(':');
+    ASSERT_NE(std::string::npos, separator);
+    copied_owner.replace(separator + 1, std::string::npos,
+                         "other-server-run-id");
+    auto moved = RunRedisCommand(
+        context->get(),
+        {"SET", physical + "namespace-reset", copied_owner, "KEEPTTL"});
+    ASSERT_NE(nullptr, moved);
+    ASSERT_EQ(REDIS_REPLY_STATUS, moved->type);
+    auto publish = RunRedisCommand(context->get(), commands[3]);
+    ASSERT_NE(nullptr, publish);
+    ASSERT_EQ(REDIS_REPLY_ARRAY, publish->type);
+    EXPECT_EQ(0, publish->element[0]->integer);
+    OpLogBatchStorage storage(cluster_id_, *backend_);
+    EXPECT_NE(ErrorCode::OK, storage.EnsureNamespaceReady().error);
+    auto expired = RunRedisCommand(
+        context->get(), {"PEXPIRE", physical + "namespace-reset", "-1"});
+    ASSERT_NE(nullptr, expired);
+    ASSERT_EQ(1, expired->integer);
+    ASSERT_EQ(ErrorCode::OK, storage.EnsureNamespaceReady().error);
+    std::string marker;
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Get(BuildNamespaceMarkerKey(cluster_id_), marker));
+    EXPECT_NE(prepared, marker);
+}
+
+TEST_F(RedisOpLogBackendTest,
+       UnconfirmedBaselineFencesContendersEvenAfterOwnerExpires) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const auto physical = "mooncake-store/{" + cluster_id_ + "}/oplog/";
+    const auto logical = "/oplog/" + cluster_id_ + "/";
+    const auto prepared = EncodeNamespaceMarker(
+        {.cluster_id = cluster_id_, .incarnation = "unconfirmed-baseline"});
+    const auto commands =
+        CaptureResetMutations(cluster_id_, physical + "first", prepared);
+    ASSERT_EQ(4u, commands.size());
+    for (size_t phase : {0u, 1u, 2u}) {
+        auto reply = RunRedisCommand(context->get(), commands[phase]);
+        ASSERT_NE(nullptr, reply);
+        ASSERT_EQ(REDIS_REPLY_ARRAY, reply->type);
+        ASSERT_EQ(1, reply->element[0]->integer);
+    }
+    // Exactly one replica is available. A short baseline WAIT must not expose
+    // the prepared marker as a ready namespace, even though its bytes exist.
+    auto ack = RunRedisCommand(context->get(), {"WAIT", "2", "10"});
+    ASSERT_NE(nullptr, ack);
+    ASSERT_EQ(REDIS_REPLY_INTEGER, ack->type);
+    ASSERT_LT(ack->integer, 2);
+    RedisHaKvBackend contender;
+    ASSERT_EQ(ErrorCode::OK, contender.Connect(FLAGS_redis_endpoint));
+    OpLogBatchStorage storage(cluster_id_, contender);
+    EXPECT_NE(ErrorCode::OK, storage.EnsureNamespaceReady().error);
+    std::string marker;
+    ASSERT_EQ(ErrorCode::OK,
+              contender.Get(BuildNamespaceMarkerKey(cluster_id_), marker));
+    EXPECT_EQ(prepared, marker);
+    KvTxn txn;
+    txn.puts.push_back({logical + "writer", "must-not-write"});
+    for (bool expired : {false, true}) {
+        if (expired) {
+            auto reply = RunRedisCommand(
+                context->get(),
+                {"PEXPIRE", physical + "namespace-reset", "-1"});
+            ASSERT_NE(nullptr, reply);
+            ASSERT_EQ(1, reply->integer);
+        }
+        EXPECT_EQ(
+            KvWriteStatus::kCompareFailed,
+            contender.PutWithResult(logical + "writer", "blocked").status);
+        EXPECT_EQ(KvWriteStatus::kCompareFailed,
+                  contender.TxnWithResult(txn).status);
+        EXPECT_EQ(
+            KvWriteStatus::kCompareFailed,
+            contender
+                .DeleteRangeWithResult(logical + "writer", logical + "writer0")
+                .status);
+    }
+    ASSERT_EQ(ErrorCode::OK, storage.EnsureNamespaceReady().error);
+    ASSERT_EQ(ErrorCode::OK,
+              contender.Get(BuildNamespaceMarkerKey(cluster_id_), marker));
+    EXPECT_NE(prepared, marker);
+    EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
+              contender.Get(logical + "writer", marker));
+}
+
+TEST_F(RedisOpLogBackendTest,
+       LostPublicationAckStillExposesOnlyAnAckedBaseline) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const auto physical = "mooncake-store/{" + cluster_id_ + "}/oplog/";
+    const auto prepared = EncodeNamespaceMarker(
+        {.cluster_id = cluster_id_, .incarnation = "acked-baseline"});
+    const auto commands =
+        CaptureResetMutations(cluster_id_, physical + "first", prepared);
+    ASSERT_EQ(4u, commands.size());
+    for (size_t phase : {0u, 1u, 2u}) {
+        auto reply = RunRedisCommand(context->get(), commands[phase]);
+        ASSERT_NE(nullptr, reply);
+        ASSERT_EQ(REDIS_REPLY_ARRAY, reply->type);
+        ASSERT_EQ(1, reply->element[0]->integer);
+    }
+    auto baseline_ack = RunRedisCommand(context->get(), {"WAIT", "1", "1000"});
+    ASSERT_NE(nullptr, baseline_ack);
+    ASSERT_EQ(REDIS_REPLY_INTEGER, baseline_ack->type);
+    ASSERT_EQ(1, baseline_ack->integer);
+    auto publish = RunRedisCommand(context->get(), commands[3]);
+    ASSERT_NE(nullptr, publish);
+    ASSERT_EQ(REDIS_REPLY_ARRAY, publish->type);
+    ASSERT_EQ(1, publish->element[0]->integer);
+    auto publication_ack = RunRedisCommand(context->get(), {"WAIT", "2", "10"});
+    ASSERT_NE(nullptr, publication_ack);
+    ASSERT_EQ(REDIS_REPLY_INTEGER, publication_ack->type);
+    ASSERT_LT(publication_ack->integer, 2);
+    RedisHaKvBackend restarted;
+    ASSERT_EQ(ErrorCode::OK, restarted.Connect(FLAGS_redis_endpoint));
+    OpLogBatchStorage storage(cluster_id_, restarted);
+    ASSERT_EQ(ErrorCode::OK, storage.EnsureNamespaceReady().error);
+    std::string marker;
+    ASSERT_EQ(ErrorCode::OK,
+              restarted.Get(BuildNamespaceMarkerKey(cluster_id_), marker));
+    EXPECT_EQ(prepared, marker);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+    EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+    ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(7));
+    EXPECT_EQ(ErrorCode::OK, storage.WriteBatchAndAdvancePrefix(
+                                 MakeBatch(1, 1, 1), prefix, 7));
+}
+
+TEST_F(RedisOpLogBackendTest, RestartAfterEachResetPhaseRecoversOrValidates) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const auto physical = "mooncake-store/{" + cluster_id_ + "}/oplog/";
+    const auto logical = "/oplog/" + cluster_id_ + "/";
+    for (size_t stopped_phase : {0u, 1u, 2u, 3u}) {
+        SCOPED_TRACE(stopped_phase);
+        const auto prepared = EncodeNamespaceMarker(
+            {.cluster_id = cluster_id_,
+             .incarnation = "interrupted-" + std::to_string(stopped_phase)});
+        const auto commands =
+            CaptureResetMutations(cluster_id_, physical + "first", prepared);
+        ASSERT_EQ(4u, commands.size());
+        ASSERT_EQ(ErrorCode::OK, backend_->Put(logical + "first", "old"));
+        for (size_t phase = 0; phase <= stopped_phase; ++phase) {
+            auto reply = RunRedisCommand(context->get(), commands[phase]);
+            ASSERT_NE(nullptr, reply);
+            ASSERT_EQ(REDIS_REPLY_ARRAY, reply->type);
+            ASSERT_EQ(1, reply->element[0]->integer);
+            auto ack = RunRedisCommand(context->get(), {"WAIT", "1", "1000"});
+            ASSERT_NE(nullptr, ack);
+            ASSERT_EQ(1, ack->integer);
+        }
+        RedisHaKvBackend restarted;
+        ASSERT_EQ(ErrorCode::OK, restarted.Connect(FLAGS_redis_endpoint));
+        OpLogBatchStorage storage(cluster_id_, restarted);
+        if (stopped_phase < 3) {
+            EXPECT_NE(ErrorCode::OK, storage.EnsureNamespaceReady().error);
+            auto expired = RunRedisCommand(
+                context->get(),
+                {"PEXPIRE", physical + "namespace-reset", "-1"});
+            ASSERT_NE(nullptr, expired);
+            ASSERT_EQ(1, expired->integer);
+        }
+        ASSERT_EQ(ErrorCode::OK, storage.EnsureNamespaceReady().error);
+        std::string marker;
+        ASSERT_EQ(ErrorCode::OK,
+                  restarted.Get(BuildNamespaceMarkerKey(cluster_id_), marker));
+        if (stopped_phase == 3) {
+            EXPECT_EQ(prepared, marker);
+        } else {
+            EXPECT_NE(prepared, marker);
+        }
+        EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
+                  restarted.Get(logical + "first", marker));
+        DurablePrefix prefix;
+        ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+        EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+        ASSERT_EQ(ErrorCode::OK, backend_->Put(logical + "first", "new"));
+        for (size_t phase : {1u, 2u, 3u}) {
+            auto stale = RunRedisCommand(context->get(), commands[phase]);
+            ASSERT_NE(nullptr, stale);
+            ASSERT_EQ(REDIS_REPLY_ARRAY, stale->type);
+            EXPECT_EQ(0, stale->element[0]->integer);
+        }
+        ASSERT_EQ(ErrorCode::OK, restarted.Get(logical + "first", marker));
+        EXPECT_EQ("new", marker);
+        ASSERT_EQ(ErrorCode::OK,
+                  backend_->DeleteRange(logical + "\x01", logical + "~"));
+    }
+}
+
+TEST_F(RedisOpLogBackendTest, WrongTypedNamespaceControlsResetThroughStorage) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const auto logical = "/oplog/" + cluster_id_ + "/";
+    const auto physical = "mooncake-store/{" + cluster_id_ + "}/oplog/";
+    const auto marker_key = BuildNamespaceMarkerKey(cluster_id_);
+    for (bool marker_absent : {false, true}) {
+        SCOPED_TRACE(marker_absent);
+        for (const auto& key :
+             {marker_key, BuildNamespaceResetKey(cluster_id_),
+              BuildDurablePrefixKey(cluster_id_),
+              BuildProducerViewKey(cluster_id_),
+              ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_),
+              ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_),
+              ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_),
+              std::string()}) {
+            SCOPED_TRACE(key.empty() ? "index" : key);
+            if (marker_absent && key == marker_key) continue;
+            OpLogBatchStorage old_storage(cluster_id_, *backend_);
+            ASSERT_EQ(ErrorCode::OK, old_storage.EnsureNamespaceReady().error);
+            ASSERT_EQ(ErrorCode::OK, old_storage.ClaimProducerView(7));
+            ASSERT_EQ(ErrorCode::OK, old_storage.WriteBatchAndAdvancePrefix(
+                                         MakeBatch(1, 1, 1), {}, 7));
+            std::string old_marker;
+            ASSERT_EQ(ErrorCode::OK, backend_->Get(marker_key, old_marker));
+            if (marker_absent) {
+                ASSERT_EQ(ErrorCode::OK,
+                          backend_->DeleteRange(marker_key, marker_key + "0"));
+            }
+            const auto corrupt =
+                key.empty() ? "mooncake-store/{" + cluster_id_ + "}/oplog-index"
+                            : physical + key.substr(logical.size());
+            auto removed = RunRedisCommand(context->get(), {"DEL", corrupt});
+            ASSERT_NE(nullptr, removed);
+            ASSERT_EQ(REDIS_REPLY_INTEGER, removed->type);
+            auto wrong_type =
+                RunRedisCommand(context->get(), {"RPUSH", corrupt, "bad"});
+            ASSERT_NE(nullptr, wrong_type);
+            ASSERT_EQ(1, wrong_type->integer);
+            std::string value;
+            std::vector<KvPair> records;
+            EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+                      key.empty() ? backend_->Range(logical + "a",
+                                                    logical + "z", 1, records)
+                                  : backend_->Get(key, value));
+            OpLogBatchStorage recovered(cluster_id_, *backend_);
+            ASSERT_EQ(ErrorCode::OK, recovered.EnsureNamespaceReady().error);
+            EXPECT_TRUE(recovered.cold_start_required());
+            ASSERT_EQ(
+                ErrorCode::OK,
+                backend_->Get(BuildNamespaceMarkerKey(cluster_id_), value));
+            EXPECT_NE(old_marker, value);
+            DurablePrefix prefix;
+            ASSERT_EQ(ErrorCode::OK, recovered.ReadDurablePrefix(prefix));
+            EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+            EXPECT_NE(ErrorCode::OK, old_storage.ClaimProducerView(8));
+            EXPECT_EQ(
+                KvWriteStatus::kCompareFailed,
+                backend_
+                    ->ResetNamespace(
+                        cluster_id_,
+                        {.kind = NamespaceMarkerCompare::Kind::kWrongType},
+                        "stale-wrong-type")
+                    .status);
+        }
+    }
 }
 
 #endif

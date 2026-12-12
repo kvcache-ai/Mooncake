@@ -1,5 +1,6 @@
 #include "ha/kv/redis_ha_kv_backend.h"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -9,6 +10,8 @@
 
 #include "config/redis_connection_config.h"
 #include "ha/kv/redis_write_ack.h"
+#include "ha/oplog/oplog_batch_codec.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
 #include "types.h"
 
 #ifdef STORE_USE_REDIS
@@ -19,7 +22,11 @@ namespace mooncake {
 namespace {
 
 constexpr char kPutScript[] = R"LUA(
-if #KEYS ~= 2 or #ARGV ~= 2 then return {-1} end
+if #KEYS ~= 4 or #ARGV ~= 2 then return {-1} end
+local reset = redis.call('GET', KEYS[3])
+local marker = redis.call('GET', KEYS[4])
+if (reset ~= 'initialized' and (reset or marker)) or
+   (marker and string.sub(marker, 1, 10) == 'resetting:') then return {0} end
 local index_type = redis.call('TYPE', KEYS[1]).ok
 if index_type ~= 'none' and index_type ~= 'zset' then return {-2} end
 redis.call('SET', KEYS[2], ARGV[1])
@@ -48,6 +55,10 @@ for j = 3, #ARGV, 3 do
 end
 local index_type = redis.call('TYPE', KEYS[1]).ok
 if index_type ~= 'none' and index_type ~= 'zset' then return {-2} end
+local reset = redis.call('GET', KEYS[#KEYS - 1])
+local marker = redis.call('GET', KEYS[#KEYS])
+if (reset ~= 'initialized' and (reset or marker)) or
+   (marker and string.sub(marker, 1, 10) == 'resetting:') then return {0} end
 local i = 3
 for _ = 1, ncomp do
   local slot = tonumber(ARGV[i])
@@ -107,8 +118,8 @@ end
 return out
 )LUA";
 
-// Declares only the index key and derives the record keys from its contents
-// (redis_prefix .. rest). Declaring every record key instead would follow the
+// Declares the index and namespace gate keys, deriving the record keys from the
+// index (redis_prefix .. rest). Declaring every record key would follow the
 // scripting guidance, but a script cannot be redirected, so a derived key that
 // is mid-migration aborts the EVAL mid-way and Lua cannot roll back what the
 // delete already removed.
@@ -116,10 +127,14 @@ return out
 // The alternative costs one extra round trip (scan members, then EVAL with the
 // index plus every record key), adds ~70 B of request and ~27 B of reply per
 // record with the extra cost dominated by client side key construction, and
-// caps one call at 16383 records because RedisClusterClient::Execute bounds an
+// caps one call at 16381 records because RedisClusterClient::Execute bounds an
 // EVAL to 16384 declared keys.
 constexpr char kDeleteRangeScript[] = R"LUA(
-if #KEYS ~= 1 or #ARGV ~= 4 then return {-1} end
+if #KEYS ~= 3 or #ARGV ~= 4 then return {-1} end
+local reset = redis.call('GET', KEYS[2])
+local marker = redis.call('GET', KEYS[3])
+if (reset ~= 'initialized' and (reset or marker)) or
+   (marker and string.sub(marker, 1, 10) == 'resetting:') then return {0} end
 local index_type = redis.call('TYPE', KEYS[1]).ok
 if index_type ~= 'none' and index_type ~= 'zset' then return {-2} end
 local members = redis.call('ZRANGEBYLEX', KEYS[1], ARGV[1], ARGV[2])
@@ -139,6 +154,107 @@ for _, logical in ipairs(members) do
 end
 return {1}
 )LUA";
+
+// The sentinel invalidates every cached initialized marker before any delete.
+// Expiration is entirely server-side: a new owner must freshly CAS the marker,
+// and an old owner cannot renew or finish after its lease has expired.
+// A SCAN cursor belongs to one Redis server lifetime, not just an endpoint.
+// Binding the owner to run_id also fences the last delete/finalization if its
+// command redirects after the final scan. A copied owner on another server (or
+// after restart at the same address) must expire before a fresh full scan.
+constexpr char kResetClaimScript[] = R"LUA(
+if #KEYS ~= 2 or #ARGV ~= 5 then return {-1} end
+local marker_type = redis.call('TYPE', KEYS[2]).ok
+if ARGV[1] == 'absent' then
+  if marker_type ~= 'none' then return {0} end
+elseif ARGV[1] == 'wrong_type' then
+  if marker_type == 'none' or marker_type == 'string' then return {0} end
+elseif ARGV[1] == 'value' then
+  if marker_type ~= 'string' or redis.call('GET', KEYS[2]) ~= ARGV[2] then
+    return {0}
+  end
+else return {-1} end
+local owner_type = redis.call('TYPE', KEYS[1]).ok
+local owner = owner_type == 'string' and redis.call('GET', KEYS[1])
+if owner and owner ~= 'initialized' and redis.call('PTTL', KEYS[1]) > 0 then
+  return {0}
+end
+local run_id = string.match(redis.call('INFO', 'server'), '\r\nrun_id:([^\r\n]+)')
+if not run_id then return {-3} end
+redis.call('SET', KEYS[1], ARGV[3] .. ':' .. run_id, 'PX', ARGV[5])
+redis.call('SET', KEYS[2], ARGV[4])
+return {1}
+)LUA";
+
+// SCAN, not the sorted-set index, is authoritative during recovery from partial
+// Redis loss. Routing this read through the owner key keeps it on the namespace
+// slot's primary. Declare returned keys in the delete script so migrated keys
+// are subject to Redis's normal multi-key routing checks.
+constexpr char kResetScanScript[] = R"LUA(
+if #KEYS ~= 2 or #ARGV ~= 5 then return {-1} end
+local run_id = string.match(redis.call('INFO', 'server'), '\r\nrun_id:([^\r\n]+)')
+if not run_id then return {-3} end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] .. ':' .. run_id or
+   redis.call('PTTL', KEYS[1]) <= 0 or
+   redis.call('GET', KEYS[2]) ~= ARGV[2] then return {0} end
+return redis.call('SCAN', ARGV[3], 'MATCH', ARGV[4], 'COUNT', ARGV[5])
+)LUA";
+
+constexpr char kResetDeleteScript[] = R"LUA(
+if #KEYS < 2 or #ARGV ~= 4 then return {-1} end
+local run_id = string.match(redis.call('INFO', 'server'), '\r\nrun_id:([^\r\n]+)')
+if not run_id then return {-3} end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] .. ':' .. run_id or
+   redis.call('PTTL', KEYS[1]) <= 0 or
+   redis.call('GET', KEYS[2]) ~= ARGV[2] then return {0} end
+for i = 3, #KEYS do
+  if KEYS[i] == KEYS[1] or KEYS[i] == KEYS[2] or
+     string.sub(KEYS[i], 1, #ARGV[4]) ~= ARGV[4] then return {-1} end
+end
+for i = 3, #KEYS do redis.call('DEL', KEYS[i]) end
+redis.call('PEXPIRE', KEYS[1], ARGV[3])
+return {1}
+)LUA";
+
+// Preparation includes the final marker bytes, but never opens admission.
+// Even after owner expiry a marker without an initialized gate stays closed.
+constexpr char kResetPrepareScript[] = R"LUA(
+if #KEYS ~= 6 or #ARGV ~= 10 then return {-1} end
+local run_id = string.match(redis.call('INFO', 'server'), '\r\nrun_id:([^\r\n]+)')
+if not run_id then return {-3} end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] .. ':' .. run_id or
+   redis.call('PTTL', KEYS[1]) <= 0 or
+   redis.call('GET', KEYS[2]) ~= ARGV[2] then return {0} end
+-- Rebuild even an absent/corrupt index. Latest and fallback remain absent.
+redis.call('DEL', KEYS[3])
+redis.call('SET', KEYS[4], ARGV[4])
+redis.call('SET', KEYS[5], '0')
+redis.call('SET', KEYS[6], '0')
+redis.call('ZADD', KEYS[3], 0, ARGV[5], 0, ARGV[6], 0, ARGV[7],
+           0, ARGV[8], 0, ARGV[9])
+redis.call('SET', KEYS[2], ARGV[3])
+redis.call('PEXPIRE', KEYS[1], ARGV[10])
+return {1}
+)LUA";
+
+// Issued ONLY after the entire baseline, including final marker incarnation,
+// meets WAIT/WAITAOF policy. Observing marker + initialized gate proves that
+// prior ACK, even if this gate publication's own ACK was lost. Losing the gate
+// conservatively requires a new full reset; the initiating caller still
+// reports an unknown publication ACK rather than reconciling it into success.
+constexpr char kResetPublishScript[] = R"LUA(
+if #KEYS ~= 2 or #ARGV ~= 2 then return {-1} end
+local run_id = string.match(redis.call('INFO', 'server'), '\r\nrun_id:([^\r\n]+)')
+if not run_id then return {-3} end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] .. ':' .. run_id or
+   redis.call('PTTL', KEYS[1]) <= 0 or
+   redis.call('GET', KEYS[2]) ~= ARGV[2] then return {0} end
+redis.call('SET', KEYS[1], 'initialized')
+return {1}
+)LUA";
+
+constexpr size_t kResetPageSize = 128;
+constexpr char kResetLeaseMs[] = "30000";
 
 struct MappedOpLogKey {
     std::string cluster_id;
@@ -197,6 +313,12 @@ std::string ReplyBytes(const redisReply* reply) {
         return {};
     }
     return std::string(reply->str, static_cast<size_t>(reply->len));
+}
+
+ErrorCode RedisReadError(const redisReply* reply) {
+    return std::string_view(reply->str, reply->len).starts_with("WRONGTYPE ")
+               ? ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
+               : ErrorCode::ETCD_OPERATION_ERROR;
 }
 
 bool ScriptWasNotExecuted(std::string_view error) {
@@ -269,10 +391,17 @@ KvWriteResult RedisHaKvBackend::ExecuteWriteLocked(
                     ErrorCode::ETCD_OPERATION_ERROR);
             }
             if (reply->type == REDIS_REPLY_ERROR) {
-                return {.status = ScriptWasNotExecuted(ReplyBytes(reply.get()))
-                                      ? KvWriteStatus::kFailedBeforeCommit
-                                      : KvWriteStatus::kOutcomeUnknown,
-                        .error = ErrorCode::ETCD_OPERATION_ERROR};
+                const auto error = RedisReadError(reply.get());
+                // All write scripts perform their GET/type checks before the
+                // first mutation. WRONGTYPE therefore proves no write occurred,
+                // unlike arbitrary Lua runtime errors after partial mutation.
+                return {
+                    .status = error == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP ||
+                                      ScriptWasNotExecuted(std::string_view(
+                                          reply->str, reply->len))
+                                  ? KvWriteStatus::kFailedBeforeCommit
+                                  : KvWriteStatus::kOutcomeUnknown,
+                    .error = error};
             }
             if (reply->type != REDIS_REPLY_ARRAY || reply->elements != 1 ||
                 reply->element == nullptr || reply->element[0] == nullptr ||
@@ -290,7 +419,7 @@ KvWriteResult RedisHaKvBackend::ExecuteWriteLocked(
                     return KvWriteResult::FromError(ErrorCode::INVALID_PARAMS);
                 case -2:
                     return {.status = KvWriteStatus::kFailedBeforeCommit,
-                            .error = ErrorCode::ETCD_OPERATION_ERROR};
+                            .error = ErrorCode::INCOMPLETE_OPLOG_CATCH_UP};
                 default:
                     return KvWriteResult::FromError(
                         ErrorCode::ETCD_OPERATION_ERROR);
@@ -388,7 +517,7 @@ ErrorCode RedisHaKvBackend::Get(std::string_view key, std::string& value) {
     }
     if (reply->type == REDIS_REPLY_ERROR) {
         LOG(WARNING) << "Redis GET returned an error";
-        return ErrorCode::ETCD_OPERATION_ERROR;
+        return RedisReadError(reply.get());
     }
     if (reply->type != REDIS_REPLY_STRING || reply->str == nullptr) {
         return ErrorCode::ETCD_OPERATION_ERROR;
@@ -413,8 +542,10 @@ KvWriteResult RedisHaKvBackend::PutWithResult(std::string_view key,
     }
     std::lock_guard<std::mutex> lock(mu_);
     return ExecuteWriteLocked(
-        {"EVAL", kPutScript, "2", mapped->index_key, mapped->redis_key,
-         std::string(value), std::string(key)},
+        {"EVAL", kPutScript, "4", mapped->index_key, mapped->redis_key,
+         mapped->redis_prefix + "namespace-reset",
+         mapped->redis_prefix + "namespace-marker", std::string(value),
+         std::string(key)},
         "PUT", mapped->cluster_id);
 }
 
@@ -456,7 +587,7 @@ ErrorCode RedisHaKvBackend::Range(std::string_view begin_key,
     }
     if (reply->type == REDIS_REPLY_ERROR) {
         LOG(WARNING) << "Redis RANGE script failed";
-        return ErrorCode::ETCD_OPERATION_ERROR;
+        return RedisReadError(reply.get());
     }
     if (reply->type != REDIS_REPLY_ARRAY || (reply->elements % 2) != 0) {
         return ErrorCode::ETCD_OPERATION_ERROR;
@@ -502,7 +633,9 @@ KvWriteResult RedisHaKvBackend::DeleteRangeWithResult(
     }
     std::lock_guard<std::mutex> lock(mu_);
     return ExecuteWriteLocked(
-        {"EVAL", kDeleteRangeScript, "1", begin->index_key,
+        {"EVAL", kDeleteRangeScript, "3", begin->index_key,
+         begin->redis_prefix + "namespace-reset",
+         begin->redis_prefix + "namespace-marker",
          std::string("[") + std::string(begin_key),
          std::string("(") + std::string(end_key), begin->logical_prefix,
          begin->redis_prefix},
@@ -576,6 +709,11 @@ KvWriteResult RedisHaKvBackend::TxnWithResult(const KvTxn& txn) {
         args.push_back(put.key);
     }
 
+    const auto control =
+        MapOpLogKey("/oplog/" + cluster_id + "/namespace-reset");
+    keys.push_back(control->redis_key);
+    keys.push_back(control->redis_prefix + "namespace-marker");
+
     std::vector<std::string> command;
     command.reserve(3 + keys.size() + args.size());
     command.emplace_back("EVAL");
@@ -585,6 +723,141 @@ KvWriteResult RedisHaKvBackend::TxnWithResult(const KvTxn& txn) {
     command.insert(command.end(), args.begin(), args.end());
     std::lock_guard<std::mutex> lock(mu_);
     return ExecuteWriteLocked(command, "TXN", cluster_id);
+}
+
+KvWriteResult RedisHaKvBackend::ResetNamespace(
+    std::string_view cluster_id, const NamespaceMarkerCompare& expected_marker,
+    const std::string& initialized_marker) {
+    if (!IsValidClusterIdComponent(std::string(cluster_id))) {
+        return KvWriteResult::FromError(ErrorCode::INVALID_PARAMS);
+    }
+    const auto marker =
+        MapOpLogKey("/oplog/" + std::string(cluster_id) + "/namespace-marker");
+    if (!marker || initialized_marker.empty() ||
+        initialized_marker.starts_with("resetting:") ||
+        (expected_marker.kind == NamespaceMarkerCompare::Kind::kValue &&
+         expected_marker.value == initialized_marker)) {
+        return KvWriteResult::FromError(ErrorCode::INVALID_PARAMS);
+    }
+    const char* compare_kind;
+    switch (expected_marker.kind) {
+        case NamespaceMarkerCompare::Kind::kAbsent:
+            compare_kind = "absent";
+            break;
+        case NamespaceMarkerCompare::Kind::kValue:
+            compare_kind = "value";
+            break;
+        case NamespaceMarkerCompare::Kind::kWrongType:
+            compare_kind = "wrong_type";
+            break;
+        default:
+            return KvWriteResult::FromError(ErrorCode::INVALID_PARAMS);
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto owner = UuidToString(generate_uuid());
+    const auto sentinel = "resetting:" + owner;
+    const auto control_key = marker->redis_prefix + "namespace-reset";
+    auto result = ExecuteWriteLocked(
+        {"EVAL", kResetClaimScript, "2", control_key, marker->redis_key,
+         compare_kind, expected_marker.value, owner, sentinel, kResetLeaseMs},
+        "RESET_CLAIM", marker->cluster_id);
+    if (result.status != KvWriteStatus::kCommitted) return result;
+#ifdef STORE_USE_REDIS
+    std::string cursor = "0";
+    std::string scan_endpoint;
+    do {
+        std::vector<std::string> keys{control_key, marker->redis_key};
+        {
+            auto lease = client_->Execute(
+                {"EVAL", kResetScanScript, "2", control_key, marker->redis_key,
+                 owner, sentinel, cursor, marker->redis_prefix + "*",
+                 std::to_string(kResetPageSize)},
+                control_key, false);
+            const auto* reply = lease.reply.get();
+            if (lease.error != ErrorCode::OK || !reply ||
+                reply->type != REDIS_REPLY_ARRAY || !reply->element ||
+                (!scan_endpoint.empty() && scan_endpoint != lease.endpoint)) {
+                return KvWriteResult::FromError(
+                    ErrorCode::ETCD_OPERATION_ERROR);
+            }
+            scan_endpoint = lease.endpoint;
+            if (reply->elements == 1 && reply->element[0] &&
+                reply->element[0]->type == REDIS_REPLY_INTEGER &&
+                reply->element[0]->integer == 0) {
+                return KvWriteResult::FromError(
+                    ErrorCode::ETCD_TRANSACTION_FAIL);
+            }
+            if (reply->elements != 2 || !reply->element[0] ||
+                reply->element[0]->type != REDIS_REPLY_STRING ||
+                !reply->element[1] ||
+                reply->element[1]->type != REDIS_REPLY_ARRAY) {
+                return KvWriteResult::FromError(
+                    ErrorCode::ETCD_OPERATION_ERROR);
+            }
+            cursor = ReplyBytes(reply->element[0]);
+            if (cursor.empty() ||
+                cursor.find_first_not_of("0123456789") != std::string::npos) {
+                return KvWriteResult::FromError(
+                    ErrorCode::ETCD_OPERATION_ERROR);
+            }
+            const auto* page = reply->element[1];
+            for (size_t i = 0; i < page->elements; ++i) {
+                if (!page->element || !page->element[i] ||
+                    page->element[i]->type != REDIS_REPLY_STRING) {
+                    return KvWriteResult::FromError(
+                        ErrorCode::ETCD_OPERATION_ERROR);
+                }
+                auto key = ReplyBytes(page->element[i]);
+                // Redis glob matching is not an authorization boundary. Check
+                // the exact physical prefix/hash tag before declaring a key.
+                if (!key.starts_with(marker->redis_prefix)) {
+                    return KvWriteResult::FromError(
+                        ErrorCode::ETCD_OPERATION_ERROR);
+                }
+                if (key != control_key && key != marker->redis_key) {
+                    keys.push_back(std::move(key));
+                }
+            }
+        }
+        // COUNT is only a hint. Bound each mutation even for an oversized SCAN
+        // reply, and renew/ACK the owner on empty pages as well.
+        size_t offset = 2;
+        do {
+            const size_t count = std::min(kResetPageSize, keys.size() - offset);
+            std::vector<std::string> command{"EVAL", kResetDeleteScript,
+                                             std::to_string(2 + count),
+                                             control_key, marker->redis_key};
+            command.insert(command.end(), keys.begin() + offset,
+                           keys.begin() + offset + count);
+            command.insert(command.end(), {owner, sentinel, kResetLeaseMs,
+                                           marker->redis_prefix});
+            result =
+                ExecuteWriteLocked(command, "RESET_DELETE", marker->cluster_id);
+            if (result.status != KvWriteStatus::kCommitted) return result;
+            offset += count;
+        } while (offset < keys.size());
+    } while (cursor != "0");
+
+    const auto prefix_key = BuildDurablePrefixKey(marker->cluster_id);
+    const auto view_key = BuildProducerViewKey(marker->cluster_id);
+    const auto floor_key =
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey(marker->cluster_id);
+    result = ExecuteWriteLocked(
+        {"EVAL", kResetPrepareScript, "6", control_key, marker->redis_key,
+         marker->index_key, MapOpLogKey(prefix_key)->redis_key,
+         MapOpLogKey(view_key)->redis_key, MapOpLogKey(floor_key)->redis_key,
+         owner, sentinel, initialized_marker, EncodeDurablePrefix({0, 0}),
+         marker->logical_prefix + "namespace-reset",
+         marker->logical_prefix + "namespace-marker", prefix_key, view_key,
+         floor_key, kResetLeaseMs},
+        "RESET_PREPARE", marker->cluster_id);
+    if (result.status != KvWriteStatus::kCommitted) return result;
+    return ExecuteWriteLocked({"EVAL", kResetPublishScript, "2", control_key,
+                               marker->redis_key, owner, initialized_marker},
+                              "RESET_PUBLISH", marker->cluster_id);
+#else
+    return result;
+#endif
 }
 
 }  // namespace mooncake

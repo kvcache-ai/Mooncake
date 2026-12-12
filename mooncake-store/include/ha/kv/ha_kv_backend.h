@@ -98,9 +98,30 @@ struct KvWriteResult {
     }
 };
 
+// A destructive reset compares the actual observed marker state. WrongType
+// means a persistent non-string Redis value, never a transient read failure.
+struct NamespaceMarkerCompare {
+    enum class Kind { kAbsent, kValue, kWrongType };
+    Kind kind{Kind::kAbsent};
+    std::string value;
+};
+
 class HaKvBackend {
    public:
     virtual ~HaKvBackend() = default;
+
+    virtual bool RequiresNamespaceGate() const { return false; }
+    // Destructive reset is conditional on the marker observed by the caller.
+    // A backend must fence writers, lease one reset owner and guard every
+    // delete. Publish readiness only after the complete baseline has met the
+    // durability policy; an unknown publication ACK need not invalidate that
+    // prior proof, but does not let the initiating caller report success.
+    virtual KvWriteResult ResetNamespace(
+        std::string_view /*cluster_id*/,
+        const NamespaceMarkerCompare& /*expected_marker*/,
+        const std::string& /*initialized_marker*/) {
+        return KvWriteResult::FromError(ErrorCode::NOT_SUPPORTED);
+    }
 
     virtual ErrorCode Get(std::string_view key, std::string& value) = 0;
     virtual ErrorCode Put(std::string_view key, std::string_view value) = 0;

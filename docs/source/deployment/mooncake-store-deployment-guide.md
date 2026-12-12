@@ -227,7 +227,37 @@ if those checks fail.
 Redis-backed HA is experimental. It still needs further verification and hardening. It is not a Primary-Standby deployment and it is not a strict-durability failover path.
 ```
 
-Redis HA offers explicit `memory` and `persistent` durability profiles. Neither is a consensus guarantee across arbitrary hardware failures or Redis Cluster failover. If the namespace is missing, empty, or fails validation, treat that state as lost and rebuild an empty cluster so applications can repopulate metadata from the authoritative source. See **Recovery from Unusable HA State**. Batch OpLog snapshots require `ha_backend_type=etcd`; Redis OpLog remains experimental.
+Redis HA offers explicit `memory` and `persistent` durability profiles. Neither is a consensus guarantee across arbitrary hardware failures or Redis Cluster failover. Before restoring metadata, the standby validates the Redis namespace marker and its OpLog history. A missing marker or unsafe history triggers an automatic, cluster-scoped reset and restart from batch zero; applications must repopulate metadata from the authoritative source. Redis connection errors instead block recovery without deleting data. See **Recovery from Unusable HA State**. Batch OpLog snapshots require `ha_backend_type=etcd`; Redis OpLog remains experimental.
+
+Reset discards local standby metadata and replay cursors and does not load old
+snapshot artifacts. Concurrent standbys serialize reset through an expiring
+owner lease; an interrupted reset resumes before promotion is allowed. Other
+cluster namespaces and leadership keys are preserved. A new namespace identity
+fences producers from before the reset, even if their numeric view is reused.
+An intact namespace is validated without rewriting its control records.
+The replacement marker and empty baseline must satisfy the configured replica
+and AOF acknowledgments before producer admission is published. A failed
+baseline acknowledgment leaves the namespace closed, including after owner
+lease expiry; recovery claims a new owner before rebuilding. A lost admission
+publication acknowledgment remains retryable for its caller, while the published
+state still refers only to an already-confirmed baseline.
+
+Cold bootstrap remains snapshot-free across initialization retries, even if a
+new producer starts appending before that standby finishes startup. A valid
+namespace can be checked while the producer continues writing. Missing required
+control records block replay/promotion; Redis type corruption triggers a full
+namespace reset rather than being retried as a connection failure.
+
+Reset requires `SCAN` and `INFO server` permissions in addition to the normal
+OpLog read/write and Lua permissions. The reset owner is bound to the Redis
+server process; failover or slot migration requires a new owner and a full
+rescan rather than continuing a cursor from another server.
+
+**Upgrade warning:** Redis OpLog data written by versions without a namespace
+marker is treated as untrusted history and reset on the first standby startup.
+Do not mix old writers without namespace fencing with this version. Stop all
+old Masters before upgrading, and plan to repopulate the cache; do not rely on
+old snapshot artifacts to preserve it.
 
 ```bash
 export MC_REDIS_DURABILITY_PROFILE=memory
