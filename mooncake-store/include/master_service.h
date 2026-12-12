@@ -133,6 +133,55 @@ class MasterService {
     MasterService(const MasterServiceConfig& config);
     ~MasterService();
 
+    /**
+     * @brief Unified startup, restore, and shutdown lifecycle state.
+     *
+     *   kInit --Restore()--> kRestoring --ok--> kInit (retryable Restore)
+     *     ^                     |
+     *     |                     +--err--> kRestoreFailed (blocks Start)
+     *     +-------Restore()---------------------+
+     *
+     *   kInit --Start()--> kRunning (one-way gate; blocks Restore)
+     *   {kInit, kRestoring, kRestoreFailed, kRunning}
+     *         --RequestStop()--> kStopping (monotonic; wakes AwaitDurable)
+     *         --Stop()---------> kStopped  (all workers & publisher joined)
+     */
+    enum class LifecycleState {
+        kInit,           // constructed or cleanly restored; ready to Start()
+        kRestoring,      // HA restore in flight; Start() & Restore() refused
+        kRestoreFailed,  // restore failed; retry must succeed before Start()
+        kRunning,        // Start() committed; workers active; Restore() refused
+        kStopping,       // RequestStop() latched; Start() & Restore() refused
+        kStopped,        // Stop() completed; workers & publisher joined
+    };
+
+    enum class StopMode {
+        kImmediate,      // Close OpLog writer admission & fail waits now
+        kGracefulDrain,  // Stop workers/pruner; let healthy admitted RPCs
+                         // persist, but abort OpLog retry waits immediately
+    };
+
+    // Call after the last restore and before opening ingress. Returns OK iff
+    // background workers started (IsStarted() == true) and non-OK iff startup
+    // was refused or rolled back (IsStarted() == false). If only the KV event
+    // publisher fails to start, Start() logs the error, continues serving with
+    // publishing disabled, returns OK, and writes the publisher error to
+    // `kv_event_error` when non-null.
+    ErrorCode Start(ErrorCode* kv_event_error = nullptr);
+    // Signal producers, timers, and the journal without joining threads. Once
+    // requested, shutdown permanently excludes startup and restore.
+    void RequestStop(StopMode mode = StopMode::kImmediate);
+    // Quiesces background workers and drains the KV event publisher before
+    // destruction. Idempotent.
+    void Stop();
+    LifecycleState GetLifecycleState() const noexcept {
+        return state_.load(std::memory_order_acquire);
+    }
+    bool IsStarted() const noexcept {
+        return state_.load(std::memory_order_acquire) ==
+               LifecycleState::kRunning;
+    }
+
     [[nodiscard]] KVCacheEvictControl EvictControlForKind(
         KVCacheKind kind) const {
         return kv_cache_kind_policy_.ControlFor(kind);
@@ -180,11 +229,6 @@ class MasterService {
 
     void SetBatchOpLogTerminalCallback(
         OrderedOpLogWriter::TerminalCallback callback);
-    ErrorCode StartBatchOpLogPruningWorker(uint64_t chunk_batch_count,
-                                           uint64_t max_batches_per_second);
-    void RequestStopBatchOpLogPruningWorker();
-    void StopBatchOpLogPruningWorker();
-    void StopBatchOpLogWriter();
 
     /**
      * @brief Mount a memory segment for buffer allocation. This function is
@@ -1021,75 +1065,6 @@ class MasterService {
         size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
 
     /**
-     * @brief Restore lifecycle state machine (RFC #4700, slice 1).
-     *
-     * The machine below is the one proposed by the RFC:
-     *
-     *   Constructed -> Recovering -> Ready -> Serving
-     *        |              |           (non-HA: Constructed -> Ready)
-     *        +----------> Failed
-     *
-     * The absence of a Serving -> Recovering edge is a proposed constraint,
-     * not an established API guarantee. Slice 1 wires the transitions that
-     * exist today and uses the state to pause business workers while a
-     * promotion restore is in flight; the master_state_mutex_ stays in
-     * place, so this slice changes no locking behavior. The Stopping state
-     * and the RPC-level admission gate land with the follow-up slices that
-     * actually remove the global lock from ordinary paths.
-     *
-     * Serving is a commitment about restore, not an observation about
-     * reachability. It marks the point after which this instance refuses
-     * restore; it does NOT mean the RPC endpoint is already accepting
-     * requests. Each entry point commits at the moment its instance stops
-     * needing restore, which lands on both sides of the publish boundary:
-     *
-     *   non-HA master    Constructed -> Ready -> Serving, then register RPC.
-     *                    There is no restore path, so committing early is free.
-     *   EmbeddedMaster   Constructed -> Ready -> Serving, then register RPC.
-     *                    Same reasoning, aligned with the non-HA path so that
-     *                    the contract does not depend on the entry point.
-     *   HA supervisor    promotion restore -> Ready, publish readiness, then
-     *                    Ready -> Serving. The commit is last because the term
-     *                    is only committed once readiness is out; a failed
-     *                    publication destroys the instance (release_service)
-     *                    rather than reusing it, so the retry builds a fresh
-     *                    service and no Serving -> Recovering edge is needed.
-     *
-     * The invariant the follow-up admission work can rely on is the same on
-     * every path: once Serving is observed, restore cannot happen for this
-     * instance, so an admission decision taken in that state needs no
-     * restore-window reasoning. Callers that need "is it reachable yet" must
-     * consult the transport, not this state machine.
-     */
-    enum class RestoreLifecycleState {
-        kConstructed,  // components built; workers admitted (see below)
-        kRecovering,   // HA promotion restore in flight; workers paused
-        kReady,        // restore + durable repair done; serving not activated
-        kServing,      // committed to normal operation; restore refused
-        kFailed,       // restore failed; the candidate must be destroyed
-    };
-
-    /// Current lifecycle state; safe to call from any thread.
-    RestoreLifecycleState GetRestoreLifecycleState() const;
-
-    /**
-     * @brief Non-HA initialization step: Constructed -> Ready.
-     * The non-HA and embedded paths have no restore, so they open the
-     * lifecycle directly. Refuses (logs) any other source state.
-     */
-    void MarkReadyForServing();
-
-    /**
-     * @brief Activate serving: Ready -> Serving.
-     * The commit point: after this, restore is refused for the lifetime of
-     * this instance. Whether it runs before or after the transport starts
-     * accepting requests depends on the entry point -- see the contract
-     * above. Refuses (logs) any other source state: serving must never be
-     * activated on a service whose restore did not succeed.
-     */
-    void ActivateServing();
-
-    /**
      * @brief Query the status of a task
      * @return Task basic info
      */
@@ -1137,25 +1112,11 @@ class MasterService {
      */
     void setHttpMetadataRemoteUrl(const std::string& metadata_connstring);
 
-    /**
-     * @brief Stop the remote HTTP metadata cleanup worker: drop queued work,
-     * skip the rest of a running batch and join. Returns after at most one
-     * in-flight DELETE completes or times out: the wait is the HTTP client's
-     * connect and request timeouts (name resolution included), and the
-     * shutdown watchdog bounds the process. Later cleanup requests are
-     * ignored. Safe when the worker never started. Call from one thread;
-     * sequential calls are safe.
-     */
-    void StopHttpMetadataCleanup();
-
    private:
     // Lifecycle wrapper around the restore implementation: performs the
-    // {Constructed, Ready, Failed} -> Recovering -> {Ready, Failed}
-    // transitions so a promotion restore has an explicit lifecycle
-    // bookkeeping point (RFC #4700, slice 1). Entry from Serving is
-    // refused per the RFC's proposed no-cycles constraint; the existing
-    // restore retry semantics (replacement restore from Ready or Failed)
-    // are unchanged and remain covered by the HA tests.
+    // {kInit, kRestoreFailed} -> kRestoring -> {kInit, kRestoreFailed}
+    // transitions while refusing entry once Start() or RequestStop() has run.
+    // Concurrent RequestStop() monotonically latches kStopping.
     tl::expected<void, ErrorCode> RestoreFromStandbyState(
         const std::vector<StandbyObjectEntry>* legacy_objects,
         const StandbyMetadataStore* metadata_store,
@@ -1313,24 +1274,9 @@ class MasterService {
     // the namespaces so that it outlives them.
     NamespacePolicy* policy_ = nullptr;
 
-    // Subscribes KV event state transitions to every namespace's object route.
+    // Owns the KV event publisher, tenant clear epochs, and clear counters.
     // Declared before `namespaces_` so it outlives every namespace.
-    class KvRouteObserver final : public metadata::NamespaceObserver {
-       public:
-        explicit KvRouteObserver(MasterService& service) : service_(service) {}
-        void OnBeforeTearDown(const TenantId& tenant_id,
-                              const route::WriteGuard& guard) override {
-            service_.OnKvBeforeTearDown(tenant_id, guard);
-        }
-        void OnWriteRelease(const TenantId& tenant_id,
-                            const route::WriteGuard& guard) override {
-            service_.OnKvWriteRelease(tenant_id, guard);
-        }
-
-       private:
-        MasterService& service_;
-    };
-    KvRouteObserver kv_route_observer_{*this};
+    KvEventPublisher kv_event_publisher_;
 
     // One namespace per tenant id written to, each owning that tenant's object
     // route; a namespace stays put once created (see NamespaceTable). When
@@ -1347,7 +1293,7 @@ class MasterService {
                 metadata::LeaseEvictionIndex::Options{
                     .defer_until_soft_pin_expiry =
                         !allow_evict_soft_pinned_objects_}),
-            &kv_route_observer_);
+            &kv_event_publisher_);
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
@@ -2286,6 +2232,9 @@ class MasterService {
         const std::vector<std::string>& target_segments);
 
     const bool enable_oplog_;
+    const bool enable_oplog_snapshot_;
+    const uint64_t oplog_prune_chunk_batch_count_;
+    const uint64_t oplog_prune_max_batches_per_second_;
     const bool weight_management_mutations_enabled_;
     const uint64_t restore_repair_durable_timeout_ms_;
 
@@ -2356,23 +2305,14 @@ class MasterService {
 
     mutable std::shared_mutex master_state_mutex_;
 
-    // Restore lifecycle state (RFC #4700, slice 1). Declared next to
-    // master_state_mutex_ because the follow-up slices replace that lock's
-    // restore-window protection with this state machine. kConstructed keeps
-    // business workers admitted so direct construction in tests keeps the
-    // constructor-starts-workers behavior; tightening that to "paused until
-    // activation" is part of the later slices once callers carry explicit
-    // activation. The embedded master no longer relies on this: it commits
-    // Constructed -> Ready -> Serving before it serves RPCs.
-    std::atomic<RestoreLifecycleState> lifecycle_state_{
-        RestoreLifecycleState::kConstructed};
+    // Restore admission, worker launch, and final joins are serialized by
+    // lifecycle_control_mutex_. RequestStop() latches kStopping without that
+    // lock and is never overwritten by Start() or Restore().
+    std::atomic<LifecycleState> state_{LifecycleState::kInit};
+    std::mutex lifecycle_control_mutex_;
 
-    // True in every lifecycle state except the restore windows
-    // (kRecovering / kFailed). Background workers that mutate business
-    // metadata consult this at the top of each loop iteration so a
-    // promotion restore never races them, independent of
-    // master_state_mutex_.
-    bool AdmitsBusinessWorkers() const;
+    void StopHttpMetadataCleanupLocked();
+    void StopWorkersAndPublisherLocked();
 
     // Discarded replicas management
     const std::chrono::seconds put_start_discard_timeout_sec_;
@@ -2520,7 +2460,6 @@ class MasterService {
         const std::string& source_segment, const CreateDrainJobRequest& request,
         const std::unordered_set<std::string>* failed_targets);
 
-    std::atomic<bool> job_dispatch_active_{false};
     TimerScheduler::TimerPtr job_dispatch_timer_;
     static constexpr uint64_t kJobDispatchThreadSleepMs = 500;
     std::mutex job_mutex_;
@@ -2528,80 +2467,11 @@ class MasterService {
         GUARDED_BY(job_mutex_);
     DeadlineQueue<std::weak_ptr<DrainJob>> drain_job_deadlines_;
 
-    std::unique_ptr<KvEventPublisher> kv_event_publisher_;
-    bool kv_events_enabled_{false};
-
-    // RemoveAll holds no lock across its walk, so a concurrent commit can land
-    // in a tenant or stripe it already passed. Publishing `cleared` from the
-    // scan's own bookkeeping would then order it after that commit's `stored`
-    // and tell subscribers to drop a live object. Every announcement of a new
-    // or recovered tier bumps its tenant's atomic epoch before taking the
-    // publisher's queue lock, and `cleared` re-checks that epoch under the same
-    // queue lock before enqueuing.
-    //
-    // Slots are a fixed hashed array rather than a per-tenant map so the
-    // structure cannot grow with tenant churn. A hash collision makes two
-    // tenants share an epoch, which can only suppress a clear that was safe to
-    // send — never publish one that was not.
-    static constexpr size_t kKvTenantEpochSlots = 1024;
-    std::array<std::atomic<uint64_t>, kKvTenantEpochSlots> kv_tenant_epochs_{};
-    // Set from KvEventsEnabled() at construction. Kept separate so tests can
-    // exercise the ordering rule without a live ZMQ publisher.
-    bool kv_track_tenant_epochs_{false};
-    std::atomic<uint64_t> kv_cleared_published_{0};
-    std::atomic<uint64_t> kv_cleared_suppressed_by_epoch_{0};
     // Fires once per tenant whose objects a RemoveAll has finished removing,
     // so a test can commit into a tenant the walk already passed.
     std::function<void(const TenantId&)> kv_remove_all_tenant_hook_;
 
-    static size_t KvTenantEpochSlot(const std::string& tenant) {
-        return std::hash<std::string>{}(tenant) % kKvTenantEpochSlots;
-    }
-    void BumpKvTenantEpoch(const std::string& tenant) {
-        if (!kv_track_tenant_epochs_) {
-            return;
-        }
-        kv_tenant_epochs_[KvTenantEpochSlot(tenant)].fetch_add(
-            1, std::memory_order_acq_rel);
-    }
-    uint64_t ReadKvTenantEpoch(const std::string& tenant) const {
-        if (!kv_track_tenant_epochs_) {
-            return 0;
-        }
-        return kv_tenant_epochs_[KvTenantEpochSlot(tenant)].load(
-            std::memory_order_acquire);
-    }
-    std::array<uint64_t, kKvTenantEpochSlots> SnapshotKvTenantEpochs(
-        bool needed) const {
-        std::array<uint64_t, kKvTenantEpochSlots> snapshot{};
-        if (!needed || !kv_track_tenant_epochs_) {
-            return snapshot;
-        }
-        for (size_t i = 0; i < kKvTenantEpochSlots; ++i) {
-            snapshot[i] = kv_tenant_epochs_[i].load(std::memory_order_acquire);
-        }
-        return snapshot;
-    }
-    void PublishKvClearedIfEpochUnchanged(const TenantId& tenant_id,
-                                          uint64_t expected_epoch);
-
-    struct KvMediaMasks {
-        // COMPLETE replicas whose handles are still valid (eligible to be
-        // announced as `stored`).
-        uint8_t live{0};
-        // COMPLETE and pending REMOVED replicas still resident in `metadata`.
-        // Keep already-announced tiers until cleanup or durable finalization
-        // erases their records; REMOVED replicas cannot announce new tiers.
-        uint8_t retained{0};
-    };
-
     static KvEventConfig BuildKvEventConfig(const MasterServiceConfig& config);
-    static KvMediaMasks KvMediaMasksForMetadata(const ObjectMetadata& metadata);
-    void OnKvBeforeTearDown(const TenantId& tenant_id,
-                            const route::WriteGuard& guard);
-    void OnKvWriteRelease(const TenantId& tenant_id,
-                          const route::WriteGuard& guard);
-    void PublishKvCleared(const TenantId& tenant_id);
 
     // OpLog publishing substrate (Layer 0)
     HaJournal ha_journal_;
@@ -2708,7 +2578,7 @@ class MasterService {
 
     // Declared last so exception unwinding in MasterService's ctor destroys
     // and joins these background-thread managers before any host member
-    // (namespaces_, memory_eviction_, master_state_mutex_, lifecycle_state_,
+    // (namespaces_, memory_eviction_, master_state_mutex_, state_,
     // kv_event_publisher_, etc.) is torn down.
     DfsManager dfs_manager_;
     KvcsManager kvcs_manager_;

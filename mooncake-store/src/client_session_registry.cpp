@@ -27,7 +27,12 @@ ClientSessionRegistry::ClientSessionRegistry(
     std::function<bool()> admits_expiry)
     : active_ttl_(active_ttl),
       suspicion_ttl_(suspicion_ttl),
-      admits_expiry_(std::move(admits_expiry)) {}
+      admits_expiry_(std::move(admits_expiry)),
+      expiry_timer_(
+          expiry_scheduler_.CreateTimer([this](TimerScheduler::Timer& self) {
+              ExpireSessions(Clock::now());
+              self.Enable(kExpiryScanInterval);
+          })) {}
 
 ClientSessionRegistry::~ClientSessionRegistry() {
     Stop();
@@ -87,19 +92,16 @@ void ClientSessionRegistry::Start() {
         std::lock_guard lock(retirement_mutex_);
         retirement_closed_ = false;
     }
-    expiry_timer_ =
-        expiry_scheduler_.CreateTimer([this](TimerScheduler::Timer& self) {
-            ExpireSessions(Clock::now());
-            self.Enable(kExpiryScanInterval);
-        });
     expiry_timer_->Enable();
     expiry_scheduler_.Start();
 }
 
+void ClientSessionRegistry::RequestStop() { expiry_scheduler_.RequestStop(); }
+
 void ClientSessionRegistry::Stop() {
-    // Let the final expiry pass publish before closing the queue.
+    // Let the final expiry pass publish before closing the retirement queue.
+    RequestStop();
     expiry_scheduler_.Stop();
-    expiry_timer_.reset();
     {
         std::lock_guard lock(retirement_mutex_);
         retirement_closed_ = true;

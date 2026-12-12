@@ -143,6 +143,9 @@ class ClientSessionRegistry {
     // Stop joins expiry before closing publication and waking consumers.
     // Start reopens publication. Lifecycle calls must be serialized.
     void Start();
+    // Signal expiry without joining or closing the queue. Stop() lets the
+    // final pass publish, then consumers can drain it with PopExpired().
+    void RequestStop();
     void Stop();
 
    private:
