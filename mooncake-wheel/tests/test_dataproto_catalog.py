@@ -467,6 +467,26 @@ def test_catalog_transfer_read_merges_non_tensor_fields() -> None:
     assert list(result["non_tensor_batch"]["text"][:, 0]) == ["a", "bb", "ccc", "dddd"]
 
 
+@pytest.mark.parametrize("keys", [["a"], ["a", "b"], ["b", "a"], ["c", "a", "b"]])
+def test_catalog_read_preserves_ragged_row_arrays(keys: list[str]) -> None:
+    rows = np.empty(3, dtype=object)
+    rows[:] = [np.arange(n, dtype=np.int32) + i for i, n in enumerate((2, 2, 3))]
+    transfer = ShardTransfer(
+        {"manifest/t": {"batch": {}, "non_tensor_batch": {"tokens": rows}}}
+    )
+    _, client = catalog_client(transfer)
+    names = ["a", "b", "c"]
+    client.register("train", names, handle("t", ["tokens"], batch_size=3))
+
+    result = client.read("train", keys)["non_tensor_batch"]["tokens"]
+    assert result.shape == (len(keys),)
+    for key, row in zip(keys, result):
+        original = rows[names.index(key)]
+        assert row.dtype == original.dtype
+        np.testing.assert_array_equal(row, original)
+        assert not np.shares_memory(row, original)
+
+
 def test_catalog_transfer_read_rejects_incomplete_fields() -> None:
     transfer = ShardTransfer(sharded_fragments(np.zeros((4, 1), np.float32), 2))
     _catalog, client = catalog_client(transfer)
