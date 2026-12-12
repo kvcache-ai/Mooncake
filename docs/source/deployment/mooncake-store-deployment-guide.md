@@ -1608,6 +1608,8 @@ When `MC_MS_AUTO_DISC=0`, pass `rdma_devices` (comma-separated) to the Python `s
 
 Local hot cache provides a DRAM read cache on top of SSD-resident objects for faster access.
 
+After a `RemoveAll` RPC, the calling client invalidates its local hot cache even if the master reports zero removals or the RPC fails. Other clients keep their own caches.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MC_STORE_LOCAL_HOT_CACHE_SIZE` | unset | Size of the local hot cache **in raw bytes** (decimal integer, e.g., `8589934592` for 8 GB). Suffixed forms like `"8gb"` are **not** parsed. Set to a positive value to enable the hot cache |

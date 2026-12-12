@@ -4213,7 +4213,9 @@ tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
     auto result = master_client_.RemoveAll(force);
     // The master can retain protected objects. Local disk cleanup must use
     // per-object eviction, not an unconditional wipe of this client's files.
-    if (result && result.value() > 0 && hot_cache_) {
+    if (hot_cache_) {
+        // A peer may have removed the last key, or the RPC may have failed
+        // after the master applied the deletion.
         hot_cache_->RemoveAllHotKeys();
     }
     return result;
