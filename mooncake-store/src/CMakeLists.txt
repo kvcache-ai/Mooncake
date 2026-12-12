@@ -23,7 +23,6 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     nof/nof_runtime.cpp)
 
 set(MOONCAKE_STORE_MASTER_SOURCES
-    allocation_strategy.cpp
     allocator.cpp
     config/dfs_enablement_config.cpp
     config/ha_cluster_namespace_config.cpp
@@ -32,11 +31,11 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     config/metrics_bootstrap_config_loader.cpp
     config/redis_connection_config.cpp
     config/s3_client_config.cpp
-    segment_allocator_registration.cpp
     client_offboarding.cpp
     client_session_registry.cpp
     client_session_event_dispatcher.cpp
     dynamic_replication_controller.cpp
+    eviction/coordinator.cpp
     eviction/evictor.cpp
     eviction/offloading_reclaimer.cpp
     eviction/report_observers.cpp
@@ -45,6 +44,8 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     promotion_candidate_tracker.cpp
     master_store_backend.cpp
     weight_store_manager.cpp
+    weight_residency_planner.cpp
+    shared_nvme_kv_id_allocator.cpp
     master_metric_manager.cpp
     segment/region_driver.cpp
     placement/index.cpp
@@ -54,7 +55,6 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     segment/pool_mount.cpp
     segment/pool_write_access.cpp
     segment/pool_read_access.cpp
-    segment.cpp
     tenant/quota.cpp
     tenant/quota_manager.cpp
     tenant/quota_policy.cpp
@@ -115,6 +115,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     common/mmap_buffer.cpp
     client_service.cpp
     gather_read.cpp
+    shared_nvme_kv_backend.cpp
     client_metric.cpp
     master_client.cpp
     storage_backend.cpp
@@ -132,9 +133,11 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     nvme_kv/key_conflict_policy.cpp
     nvme_kv/object_layout.cpp
     nvme_kv/object_store.cpp
+    config/shared_nvme_kv_config.cpp
     transfer_task.cpp
     config/nof_debug_config.cpp
     config/fileread_worker_pool_config.cpp
+    config/offload_read_chunk_config.cpp
     config/nof_worker_pool_config.cpp
     posix_file.cpp
     client_buffer.cpp
@@ -145,6 +148,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     dummy_client.cpp
     shm_helper.cpp
     config/shm_spdk_registration_config.cpp
+    cold_write_journal.cpp
     file_storage.cpp
     config/client_host_identity_config.cpp
     ssd_prefetcher.cpp

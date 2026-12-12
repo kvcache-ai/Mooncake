@@ -1,4 +1,5 @@
 #include "http_metadata_server.h"
+#include "http_body_limit.h"
 
 #include <csignal>
 #include <ylt/coro_http/coro_http_server.hpp>
@@ -14,6 +15,8 @@ HttpMetadataServer::HttpMetadataServer(uint16_t port, const std::string& host)
       host_(host),
       server_(std::make_unique<coro_http::coro_http_server>(4, port, host_)),
       running_(false) {
+    // Copied onto each connection at accept time.
+    server_->set_max_http_body_size(kMaxHttpBodyBytes);
     init_server();
 }
 

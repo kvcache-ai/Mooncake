@@ -14,19 +14,28 @@ from ...contracts import (
 from ...geometry import boxes_exactly_cover
 from ..placement import WeightPlacementManifest
 from ..storage_manifest import StoredFragmentSnapshot, StoredWeightManifest
-from ..types import ParallelRank, PlacementFragment, TensorDescriptor
+from ..topology import ParallelTopology
+from ..validation import _replica_coordinates
+from ..types import (
+    FlatSplitAxis,
+    ParallelRank,
+    PlacementFragment,
+    ReplicatedAxis,
+    SplitAxis,
+    TensorDescriptor,
+)
 from . import geometry
 from .contracts import (
     LogicalTransferPlan,
     LogicalTransferOperation,
     PlacementExecutorPlan,
     PlanningLimits,
+    RuntimeTensorOwner,
     TransferRegion,
 )
 from .fragments import LogicalSourceFragment, LogicalTargetFragment
 from .ownership import (
     _validate_local_target_inventory,
-    _validate_target_coverage,
     complete_dp_owned_source_owners,
     complete_parallel_source_replicas,
     has_dp_ownership,
@@ -151,6 +160,8 @@ def _plan_transfer(
     target_tensors: dict[TensorId, TensorDescriptor],
     target_fragments: Sequence[LogicalTargetFragment],
     *,
+    source_topology: Optional[ParallelTopology] = None,
+    target_topology: ParallelTopology,
     local_target: bool = False,
     planning_limits: Optional[PlanningLimits] = None,
 ) -> _PlannedTransfer:
@@ -160,7 +171,6 @@ def _plan_transfer(
         _validate_local_target_inventory(target_tensors, target_fragments)
     else:
         _validate_tensor_sets(source_tensors, target_tensors)
-        _validate_target_coverage(target_tensors, target_fragments)
     placement_source_fragments = tuple(
         fragment
         for fragment in source_fragments
@@ -180,25 +190,29 @@ def _plan_transfer(
     if placement_source_fragments and stored_source_fragments:
         raise ValueError("source fragments mix placement and stored locations")
     parallel_sources = bool(placement_source_fragments)
-    source_replicas = (
-        complete_parallel_source_replicas(source_tensors, placement_source_fragments)
-        if parallel_sources
-        else {}
-    )
+    if parallel_sources:
+        if source_topology is None:
+            raise ValueError("parallel sources require authoritative topology")
+        source_replicas = complete_parallel_source_replicas(
+            source_tensors, placement_source_fragments, topology=source_topology
+        )
+    else:
+        source_replicas = {}
     source_dp_owners = (
         complete_dp_owned_source_owners(source_tensors, placement_source_fragments)
         if parallel_sources
         else {}
     )
-    source_dp_ranks = sorted(source_replicas)
-    source_dp_by_target_dp = (
-        {
-            target_dp: source_dp_ranks[target_dp % len(source_dp_ranks)]
-            for target_dp in {fragment.rank.dp for fragment in target_fragments}
-        }
-        if parallel_sources and source_dp_ranks
-        else {}
+    replica_sources: dict[TensorId, dict[RuntimeTensorOwner, frozenset[str]]] = {}
+    replicated_tensors = sorted(
+        (t for t in source_tensors.values() if not has_dp_ownership(t)),
+        key=lambda t: t.tensor_id,
     )
+    for coordinates, fragment_ids in sorted(source_replicas.items()):
+        for tensor, coordinate in zip(replicated_tensors, coordinates):
+            replica_sources.setdefault(tensor.tensor_id, {}).setdefault(
+                coordinate, fragment_ids
+            )
     candidates: dict[
         TensorId,
         dict[geometry.GeometryKey, list[LogicalSourceFragment]],
@@ -226,6 +240,27 @@ def _plan_transfer(
             raise ValueError(f"missing source tensor: {target.tensor_id}")
         _validate_tensor_compatibility(source_tensor, target_tensor)
 
+        source_fragment_ids: frozenset[str] = frozenset()
+        if parallel_sources and not has_dp_ownership(source_tensor):
+            target_replica = dict(
+                _replica_coordinates(target_tensor, target.rank, target_topology)
+            )
+            source_coordinates: list[tuple[str, int]] = []
+            for axis in source_tensor.parallel_axes:
+                if isinstance(axis, ReplicatedAxis):
+                    count = getattr(source_topology, f"{axis.kind}_size")
+                elif isinstance(axis, (SplitAxis, FlatSplitAxis)) and axis.replicas > 1:
+                    count = axis.replicas
+                else:
+                    continue
+                source_coordinates.append(
+                    (axis.kind, target_replica.get(axis.kind, 0) % count)
+                )
+            available = replica_sources[target.tensor_id]
+            source_fragment_ids = available.get(
+                tuple(sorted(source_coordinates)), next(iter(available.values()))
+            )
+
         overlaps: list[
             tuple[tuple[int, ...], tuple[int, ...], LogicalSourceFragment]
         ] = []
@@ -245,15 +280,11 @@ def _plan_transfer(
                         == source_owner
                     ]
                 else:
-                    source_dp = source_dp_by_target_dp[target.rank.dp]
-                    source_owner = source_replicas[source_dp][target.tensor_id]
                     eligible = [
                         fragment
                         for fragment in group
                         if isinstance(fragment, PlacementFragment)
-                        and fragment.rank.dp == source_dp
-                        and parallel_tensor_owner(source_tensor, fragment)
-                        == source_owner
+                        and fragment.fragment_id in source_fragment_ids
                     ]
                 if not eligible:
                     continue

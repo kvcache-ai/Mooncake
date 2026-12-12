@@ -99,8 +99,7 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        return accessor.Exists() &&
-               accessor.GetState().promotion_task.has_value();
+        return accessor.Exists() && accessor.GetState().promotion_task();
     }
 
     static bool IsLeaseAliveForTesting(MasterService* service,
@@ -122,11 +121,10 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        if (!accessor.Exists() ||
-            !accessor.GetState().promotion_candidate.has_value()) {
+        if (!accessor.Exists() || !accessor.GetState().promotion_candidate()) {
             return std::nullopt;
         }
-        return accessor.GetState().promotion_candidate->execution_failures;
+        return accessor.GetState().promotion_candidate()->execution_failures;
     }
 
     // The in-flight task's execution-failure count if a task exists.
@@ -136,11 +134,10 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        if (!accessor.Exists() ||
-            !accessor.GetState().promotion_task.has_value()) {
+        if (!accessor.Exists() || !accessor.GetState().promotion_task()) {
             return std::nullopt;
         }
-        return accessor.GetState().promotion_task->execution_failures;
+        return accessor.GetState().promotion_task()->execution_failures;
     }
 
     // Seed an on-hit candidate carrying a prior execution-failure history,
@@ -164,7 +161,7 @@ class PrefetchTaskMasterTest : public ::testing::Test {
 
 TEST_F(PrefetchTaskMasterTest, RegisterSuccessThenDuplicateSkips) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 2000;
     auto service = std::make_unique<MasterService>(config);
 
@@ -197,7 +194,7 @@ TEST_F(PrefetchTaskMasterTest, RegisterSuccessThenDuplicateSkips) {
 
 TEST_F(PrefetchTaskMasterTest, MissingKeyNotFound) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     auto service = std::make_unique<MasterService>(config);
 
     UUID holder = PrepareHolderClient(*service, "prefetch_seg_2");
@@ -211,7 +208,7 @@ TEST_F(PrefetchTaskMasterTest, MissingKeyNotFound) {
 
 TEST_F(PrefetchTaskMasterTest, NonHolderRejected) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     auto service = std::make_unique<MasterService>(config);
 
     UUID holder = PrepareHolderClient(*service, "prefetch_seg_3");
@@ -230,7 +227,7 @@ TEST_F(PrefetchTaskMasterTest, NonHolderRejected) {
 
 TEST_F(PrefetchTaskMasterTest, MemoryReplicaPresentSkips) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     auto service = std::make_unique<MasterService>(config);
 
     UUID holder = PrepareHolderClient(*service, "prefetch_seg_4");
@@ -246,7 +243,7 @@ TEST_F(PrefetchTaskMasterTest, MemoryReplicaPresentSkips) {
 
 TEST_F(PrefetchTaskMasterTest, NotifyPromotionSuccessGrantsLeaseForPrefetch) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 2000;  // ms
     auto service = std::make_unique<MasterService>(config);
 
@@ -289,7 +286,7 @@ TEST_F(PrefetchTaskMasterTest, NotifyPromotionSuccessGrantsLeaseForPrefetch) {
 
 TEST_F(PrefetchTaskMasterTest, PrefetchFailureDoesNotRecordCandidate) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     auto service = std::make_unique<MasterService>(config);
 
     UUID holder = PrepareHolderClient(*service, "prefetch_seg_leak");
@@ -314,7 +311,7 @@ TEST_F(PrefetchTaskMasterTest, PrefetchFailureDoesNotRecordCandidate) {
 
 TEST_F(PrefetchTaskMasterTest, RegisterPropagatesCandidateFailureCount) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     auto service = std::make_unique<MasterService>(config);
 
     UUID holder = PrepareHolderClient(*service, "prefetch_seg_prop");

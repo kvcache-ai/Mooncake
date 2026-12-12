@@ -190,7 +190,7 @@ std::unique_ptr<WorkCompletion> MooncakeWorker::putTaskCpu(
     const std::function<void(void* src, size_t pos, size_t realSize)>&
         copyFromRecvBuffer) {
     PG_ASSERT(failed_ranks_hint, "failed-ranks hint is null");
-    size_t chunkSize = ((kBufferSize - 1) / meta->maxGroupSize) & ~(size_t)7;
+    size_t chunkSize = (kBufferSize / meta->maxGroupSize) & ~(size_t)255;
     auto completion = std::make_shared<std::promise<void>>();
     auto future = completion->get_future().share();
     auto result = std::make_unique<WorkCompletion>(std::move(future));
@@ -264,7 +264,7 @@ void MooncakeWorker::putTaskCuda(
                              cudaStream_t)>& copyToSendBuffer,
     const std::function<void(void* src, size_t pos, size_t realSize,
                              cudaStream_t)>& copyFromRecvBuffer) {
-    size_t chunkSize = ((kBufferSize - 1) / meta->maxGroupSize) & ~(size_t)7;
+    size_t chunkSize = (kBufferSize / meta->maxGroupSize) & ~(size_t)255;
 
     auto guard_result = GpuDeviceGuard::create(cuda_device_index_);
     PG_ASSERT(guard_result.has_value(), "select CUDA worker device failed: ",

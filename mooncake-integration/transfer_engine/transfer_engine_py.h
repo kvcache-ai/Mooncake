@@ -285,9 +285,9 @@ class TransferEnginePy {
             length);
     }
 
-    // FOR EXPERIMENT ONLY
     int enableMemoryRegistrationReuse();
 
+    // FOR EXPERIMENT ONLY
     int registerMemory(uintptr_t buffer_addr, size_t capacity,
                        const std::string &location = kWildcardLocation,
                        bool remote_accessible = true);
@@ -308,6 +308,8 @@ class TransferEnginePy {
     std::vector<TransferNotify> getNotifies();
 
     int sendProbe(const std::string &peer_server_name);
+
+    int refreshSession(const std::string &peer_server_name);
 
     std::shared_ptr<TransferEngine> getEngine() const { return engine_; }
 
