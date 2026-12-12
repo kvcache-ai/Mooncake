@@ -7313,6 +7313,81 @@ TEST_F(MasterServiceTest, CrossMediaUnmountLeavesOtherTierIntact) {
 }
 #endif
 
+TEST_F(MasterServiceTest, BatchPutStartAndEndAmortizedMatchesPointWrites) {
+    std::unique_ptr<MasterService> service(new MasterService());
+    const UUID client_id = generate_uuid();
+    for (int i = 0; i < 3; ++i) {
+        Segment seg;
+        seg.id = generate_uuid();
+        seg.name = "batch_put_seg_" + std::to_string(i);
+        seg.base = 0x100000000ULL + static_cast<uintptr_t>(i) * (64ULL << 20);
+        seg.size = 64ULL << 20;
+        seg.te_endpoint = seg.name;
+        ASSERT_TRUE(service->MountSegment(seg, client_id).has_value());
+    }
+
+    const int64_t initial_mem_cache_nums =
+        MasterMetricManager::instance().get_mem_cache_nums();
+
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.prefer_alloc_in_same_node = true;
+    config.session_ids =
+        std::vector<std::string>{"sess-0", "", "sess-2", "", ""};
+    config.group_ids = std::vector<std::string>{"grp-a", "", "grp-a", "", ""};
+
+    const std::vector<std::string> keys = {"bp_0", "bp_1", "bp_2", "bp_1", ""};
+    const std::vector<uint64_t> lengths = {1024, 2048, 4096, 2048, 1024};
+
+    auto start_res = service->BatchPutStart(
+        client_id, keys, TenantId::Default(), lengths, config);
+    ASSERT_EQ(start_res.size(), keys.size());
+    ASSERT_TRUE(start_res[0].has_value());
+    ASSERT_TRUE(start_res[1].has_value());
+    ASSERT_TRUE(start_res[2].has_value());
+    ASSERT_FALSE(start_res[3].has_value());
+    EXPECT_EQ(start_res[3].error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+    ASSERT_FALSE(start_res[4].has_value());
+    EXPECT_EQ(start_res[4].error(), ErrorCode::INVALID_PARAMS);
+
+    // prefer_alloc_in_same_node pins subsequent keys to key 0's segment.
+    const std::string seg0 = start_res[0]
+                                 ->at(0)
+                                 .get_memory_descriptor()
+                                 .buffer_descriptor.transport_endpoint_;
+    EXPECT_EQ(start_res[1]
+                  ->at(0)
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              seg0);
+    EXPECT_EQ(start_res[2]
+                  ->at(0)
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              seg0);
+
+    std::vector<ObjectMeta> metas;
+    metas.push_back(ObjectMeta{"bp_0", 111u});
+    metas.push_back(ObjectMeta{"bp_1", 222u});
+    metas.push_back(ObjectMeta{"bp_2", std::nullopt});
+    metas.push_back(ObjectMeta{"bp_missing", std::nullopt});
+
+    auto end_res = service->BatchPutEnd(client_id, metas, TenantId::Default());
+    ASSERT_EQ(end_res.size(), metas.size());
+    EXPECT_TRUE(end_res[0].has_value());
+    EXPECT_TRUE(end_res[1].has_value());
+    EXPECT_TRUE(end_res[2].has_value());
+    ASSERT_FALSE(end_res[3].has_value());
+    EXPECT_EQ(end_res[3].error(), ErrorCode::OBJECT_NOT_FOUND);
+
+    EXPECT_EQ(MasterMetricManager::instance().get_mem_cache_nums(),
+              initial_mem_cache_nums + 3);
+
+    auto get0 = service->GetReplicaList("bp_0", TenantId::Default());
+    ASSERT_TRUE(get0.has_value());
+    EXPECT_EQ(get0->object_checksum, 111u);
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

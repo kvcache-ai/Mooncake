@@ -888,12 +888,17 @@ inline SlotHandle ObjectRoute::FindSlot(std::string_view key) const {
 }
 
 inline SlotHandle ObjectRoute::FindOrCreateSlot(std::string_view key) {
-    if (SlotHandle slot = FindSlot(key)) {
-        return slot;
-    }
-    Stripe& stripe = StripeOf(key);
+    AssertNotInCursor();
+    const size_t hash = TransparentStringHash{}(key);
+    Stripe& stripe = stripes_[StripeIndexFromHash(hash)];
     std::unique_lock<std::shared_mutex> lock(stripe.lock);
-    const auto [it, created] = stripe.slots.try_emplace(std::string(key));
+    if (const auto it = stripe.slots.find(PrehashedStringView{key, hash});
+        it != stripe.slots.end()) {
+        return SlotHandle(stripe, it->second);
+    }
+    const auto [it, created] = stripe.slots.emplace(std::piecewise_construct,
+                                                    std::forward_as_tuple(key),
+                                                    std::forward_as_tuple());
     if (created) {
         it->second.key_ = &it->first;
     }
