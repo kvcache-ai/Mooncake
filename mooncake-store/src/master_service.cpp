@@ -10818,6 +10818,12 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         LOG(WARNING) << "Offloading task expired for key: " << key
                      << " tenant=" << tenant_id;
         accessor.GetState().ClearOffloadingTask();
+
+        // Drop the mailbox entry too: with the task gone the pending copy is
+        // untracked, and draining it later would deliver the key back to the
+        // client with no task behind it (or publish a stale copy), the same
+        // cleanup EraseMetadata performs for a task-less offloading entry.
+        local_ssd_manager_.RemoveOffloadFromAll(tenant_id, key);
     }
 
     for (const auto& key : keys) {
