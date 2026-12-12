@@ -450,6 +450,41 @@ MasterMetricManager::MasterMetricManager()
           "master_promotion_rejected_cap_total",
           "Promotion attempts rejected because promotion_in_flight was at "
           "promotion_queue_limit"),
+      prefetch_promoted_("master_prefetch_promoted_total",
+                         "Total SSD prefetch promotions committed to MEMORY"),
+      prefetch_promoted_bytes_(
+          "master_prefetch_promoted_bytes_total",
+          "Total bytes promoted to MEMORY by SSD prefetch"),
+      prefetch_served_by_get_(
+          "master_prefetch_served_by_get_total",
+          "Total prefetched MEMORY replicas served by a subsequent Get within "
+          "the usefulness tracking window"),
+      prefetch_served_by_get_bytes_(
+          "master_prefetch_served_by_get_bytes_total",
+          "Total prefetched bytes served by a subsequent Get within the "
+          "usefulness tracking window"),
+      prefetch_evicted_before_use_(
+          "master_prefetch_evicted_before_use_total",
+          "Total prefetched MEMORY replicas evicted before any Get used them"),
+      prefetch_evicted_before_use_bytes_(
+          "master_prefetch_evicted_before_use_bytes_total",
+          "Total prefetched bytes evicted from MEMORY before any Get used "
+          "them"),
+      prefetch_expired_unconsumed_(
+          "master_prefetch_expired_unconsumed_total",
+          "Total prefetched MEMORY replicas whose tracking window elapsed "
+          "without a Get"),
+      prefetch_expired_unconsumed_bytes_(
+          "master_prefetch_expired_unconsumed_bytes_total",
+          "Total prefetched bytes whose tracking window elapsed without a Get"),
+      prefetch_dropped_under_pressure_(
+          "master_prefetch_dropped_under_pressure_total",
+          "Total SSD prefetch tasks dropped on master under queue/DRAM "
+          "pressure"),
+      prefetch_dropped_under_pressure_bytes_(
+          "master_prefetch_dropped_under_pressure_bytes_total",
+          "Total SSD prefetch bytes dropped on master under queue/DRAM "
+          "pressure"),
       promotion_candidate_recorded_(
           "master_promotion_candidate_recorded_total",
           "New promotion retry candidate entries created"),
@@ -699,6 +734,16 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     promotion_rejected_frequency_.inc(0);
     promotion_rejected_watermark_.inc(0);
     promotion_rejected_cap_.inc(0);
+    prefetch_promoted_.inc(0);
+    prefetch_promoted_bytes_.inc(0);
+    prefetch_served_by_get_.inc(0);
+    prefetch_served_by_get_bytes_.inc(0);
+    prefetch_evicted_before_use_.inc(0);
+    prefetch_evicted_before_use_bytes_.inc(0);
+    prefetch_expired_unconsumed_.inc(0);
+    prefetch_expired_unconsumed_bytes_.inc(0);
+    prefetch_dropped_under_pressure_.inc(0);
+    prefetch_dropped_under_pressure_bytes_.inc(0);
     promotion_candidate_recorded_.inc(0);
     promotion_candidate_admitted_.inc(0);
     promotion_candidate_admission_rejected_.inc(0);
@@ -1560,6 +1605,37 @@ void MasterMetricManager::inc_promotion_rejected_watermark(int64_t val) {
 void MasterMetricManager::inc_promotion_rejected_cap(int64_t val) {
     promotion_rejected_cap_.inc(val);
 }
+void MasterMetricManager::inc_prefetch_promoted(int64_t val) {
+    prefetch_promoted_.inc(val);
+}
+void MasterMetricManager::inc_prefetch_promoted_bytes(int64_t bytes) {
+    prefetch_promoted_bytes_.inc(bytes);
+}
+void MasterMetricManager::inc_prefetch_served_by_get(int64_t val) {
+    prefetch_served_by_get_.inc(val);
+}
+void MasterMetricManager::inc_prefetch_served_by_get_bytes(int64_t bytes) {
+    prefetch_served_by_get_bytes_.inc(bytes);
+}
+void MasterMetricManager::inc_prefetch_evicted_before_use(int64_t val) {
+    prefetch_evicted_before_use_.inc(val);
+}
+void MasterMetricManager::inc_prefetch_evicted_before_use_bytes(int64_t bytes) {
+    prefetch_evicted_before_use_bytes_.inc(bytes);
+}
+void MasterMetricManager::inc_prefetch_expired_unconsumed(int64_t val) {
+    prefetch_expired_unconsumed_.inc(val);
+}
+void MasterMetricManager::inc_prefetch_expired_unconsumed_bytes(int64_t bytes) {
+    prefetch_expired_unconsumed_bytes_.inc(bytes);
+}
+void MasterMetricManager::inc_prefetch_dropped_under_pressure(int64_t val) {
+    prefetch_dropped_under_pressure_.inc(val);
+}
+void MasterMetricManager::inc_prefetch_dropped_under_pressure_bytes(
+    int64_t bytes) {
+    prefetch_dropped_under_pressure_bytes_.inc(bytes);
+}
 void MasterMetricManager::inc_promotion_candidate_recorded(int64_t val) {
     promotion_candidate_recorded_.inc(val);
 }
@@ -2131,6 +2207,36 @@ int64_t MasterMetricManager::get_promotion_rejected_watermark() {
 int64_t MasterMetricManager::get_promotion_rejected_cap() {
     return promotion_rejected_cap_.value();
 }
+int64_t MasterMetricManager::get_prefetch_promoted() {
+    return prefetch_promoted_.value();
+}
+int64_t MasterMetricManager::get_prefetch_promoted_bytes() {
+    return prefetch_promoted_bytes_.value();
+}
+int64_t MasterMetricManager::get_prefetch_served_by_get() {
+    return prefetch_served_by_get_.value();
+}
+int64_t MasterMetricManager::get_prefetch_served_by_get_bytes() {
+    return prefetch_served_by_get_bytes_.value();
+}
+int64_t MasterMetricManager::get_prefetch_evicted_before_use() {
+    return prefetch_evicted_before_use_.value();
+}
+int64_t MasterMetricManager::get_prefetch_evicted_before_use_bytes() {
+    return prefetch_evicted_before_use_bytes_.value();
+}
+int64_t MasterMetricManager::get_prefetch_expired_unconsumed() {
+    return prefetch_expired_unconsumed_.value();
+}
+int64_t MasterMetricManager::get_prefetch_expired_unconsumed_bytes() {
+    return prefetch_expired_unconsumed_bytes_.value();
+}
+int64_t MasterMetricManager::get_prefetch_dropped_under_pressure() {
+    return prefetch_dropped_under_pressure_.value();
+}
+int64_t MasterMetricManager::get_prefetch_dropped_under_pressure_bytes() {
+    return prefetch_dropped_under_pressure_bytes_.value();
+}
 int64_t MasterMetricManager::get_promotion_candidate_recorded() {
     return promotion_candidate_recorded_.value();
 }
@@ -2597,6 +2703,16 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(promotion_rejected_frequency_);
     serialize_metric(promotion_rejected_watermark_);
     serialize_metric(promotion_rejected_cap_);
+    serialize_metric(prefetch_promoted_);
+    serialize_metric(prefetch_promoted_bytes_);
+    serialize_metric(prefetch_served_by_get_);
+    serialize_metric(prefetch_served_by_get_bytes_);
+    serialize_metric(prefetch_evicted_before_use_);
+    serialize_metric(prefetch_evicted_before_use_bytes_);
+    serialize_metric(prefetch_expired_unconsumed_);
+    serialize_metric(prefetch_expired_unconsumed_bytes_);
+    serialize_metric(prefetch_dropped_under_pressure_);
+    serialize_metric(prefetch_dropped_under_pressure_bytes_);
     serialize_metric(promotion_candidate_recorded_);
     serialize_metric(promotion_candidate_admitted_);
     serialize_metric(promotion_candidate_admission_rejected_);

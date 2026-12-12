@@ -7076,6 +7076,21 @@ tl::expected<bool, ErrorCode> OffsetAllocatorStorageBackend::IsExist(
     return shard.map.find(key) != shard.map.end();
 }
 
+std::optional<int64_t> OffsetAllocatorStorageBackend::GetObjectDataSize(
+    const std::string& key) const {
+    if (!initialized_.load(std::memory_order_acquire)) {
+        return std::nullopt;
+    }
+    size_t shard_idx = ShardForKey(key);
+    const auto& shard = shards_[shard_idx];
+    SharedMutexLocker lock(&shard.mutex, /*shared_mode=*/shared_lock);
+    auto it = shard.map.find(key);
+    if (it == shard.map.end() || it->second.value_size == 0) {
+        return std::nullopt;
+    }
+    return static_cast<int64_t>(it->second.value_size);
+}
+
 //-----------------------------------------------------------------------------
 
 tl::expected<bool, ErrorCode>

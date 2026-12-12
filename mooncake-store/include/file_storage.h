@@ -195,6 +195,8 @@ class FileStorage {
     std::optional<int64_t> LookupLocalObjectSize(
         const std::string& key, const std::string& tenant_id = "") const;
 
+    void RecordPrefetchDroppedUnderPressure(int64_t count, int64_t bytes = 0);
+
     /**
      * @brief Releases buffer associated with a specific batch_id.
      * Called by remote client after transfer completion.

@@ -368,6 +368,18 @@ class MasterMetricManager {
     void inc_promotion_rejected_watermark(int64_t val = 1);
     void inc_promotion_rejected_cap(int64_t val = 1);
 
+    // SSD Prefetch Usefulness Metrics (#5458)
+    void inc_prefetch_promoted(int64_t val = 1);
+    void inc_prefetch_promoted_bytes(int64_t bytes);
+    void inc_prefetch_served_by_get(int64_t val = 1);
+    void inc_prefetch_served_by_get_bytes(int64_t bytes);
+    void inc_prefetch_evicted_before_use(int64_t val = 1);
+    void inc_prefetch_evicted_before_use_bytes(int64_t bytes);
+    void inc_prefetch_expired_unconsumed(int64_t val = 1);
+    void inc_prefetch_expired_unconsumed_bytes(int64_t bytes);
+    void inc_prefetch_dropped_under_pressure(int64_t val = 1);
+    void inc_prefetch_dropped_under_pressure_bytes(int64_t bytes);
+
     // Tenant quota metrics
     void inc_tenant_quota_reject(const std::string& tenant_id,
                                  const std::string& reason, int64_t val = 1);
@@ -450,6 +462,16 @@ class MasterMetricManager {
     int64_t get_promotion_rejected_frequency();
     int64_t get_promotion_rejected_watermark();
     int64_t get_promotion_rejected_cap();
+    int64_t get_prefetch_promoted();
+    int64_t get_prefetch_promoted_bytes();
+    int64_t get_prefetch_served_by_get();
+    int64_t get_prefetch_served_by_get_bytes();
+    int64_t get_prefetch_evicted_before_use();
+    int64_t get_prefetch_evicted_before_use_bytes();
+    int64_t get_prefetch_expired_unconsumed();
+    int64_t get_prefetch_expired_unconsumed_bytes();
+    int64_t get_prefetch_dropped_under_pressure();
+    int64_t get_prefetch_dropped_under_pressure_bytes();
     int64_t get_promotion_candidate_recorded();
     int64_t get_promotion_candidate_admitted();
     int64_t get_promotion_candidate_admission_rejected();
@@ -849,6 +871,18 @@ class MasterMetricManager {
     ylt::metric::counter_t promotion_rejected_frequency_;
     ylt::metric::counter_t promotion_rejected_watermark_;
     ylt::metric::counter_t promotion_rejected_cap_;
+
+    // SSD Prefetch Usefulness Metrics (#5458)
+    ylt::metric::counter_t prefetch_promoted_;
+    ylt::metric::counter_t prefetch_promoted_bytes_;
+    ylt::metric::counter_t prefetch_served_by_get_;
+    ylt::metric::counter_t prefetch_served_by_get_bytes_;
+    ylt::metric::counter_t prefetch_evicted_before_use_;
+    ylt::metric::counter_t prefetch_evicted_before_use_bytes_;
+    ylt::metric::counter_t prefetch_expired_unconsumed_;
+    ylt::metric::counter_t prefetch_expired_unconsumed_bytes_;
+    ylt::metric::counter_t prefetch_dropped_under_pressure_;
+    ylt::metric::counter_t prefetch_dropped_under_pressure_bytes_;
     // Promotion retry candidate metrics
     ylt::metric::counter_t promotion_candidate_recorded_;
     ylt::metric::counter_t promotion_candidate_admitted_;
