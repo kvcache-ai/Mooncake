@@ -35,6 +35,11 @@ class NativeAllocationCandidate final : public AllocationCandidate {
     std::unique_ptr<AllocatedBuffer> DoAllocate(size_t size) const override {
         return allocator().allocate(size);
     }
+
+    std::vector<std::unique_ptr<AllocatedBuffer>> DoAllocateBatch(
+        std::span<const size_t> sizes) const override {
+        return allocator().allocateBatch(sizes);
+    }
 };
 
 class CxlAllocationCandidate final : public AllocationCandidate {

@@ -38,6 +38,7 @@ function(add_ha_test name)
 endfunction()
 
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
+add_store_test(batch_allocation_test batch_allocation_test.cpp)
 add_store_test(engram_coordinator_test engram_coordinator_test.cpp)
 add_store_test(
   master_rpc_contract_and_siblings_test

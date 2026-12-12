@@ -5876,6 +5876,90 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                              const uint64_t slice_length,
                              const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    return PutStartWithBuffer(client_id, key, tenant_id, slice_length, config,
+                              nullptr);
+}
+
+std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+MasterService::BatchPutStart(const UUID& client_id,
+                             const std::vector<std::string>& keys,
+                             const TenantId& tenant_id,
+                             const std::vector<uint64_t>& slice_lengths,
+                             const ReplicateConfig& config) {
+    using Result = tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+    if (keys.size() != slice_lengths.size() ||
+        !config.ValidSessionIds(keys.size()) ||
+        !config.HasValidKeyHints(keys.size())) {
+        return std::vector<Result>(
+            keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    std::vector<Result> results;
+    results.reserve(keys.size());
+    const bool eligible =
+        !enable_multi_tenants_ && !enable_oplog_ && !use_disk_replica_ &&
+        memory_allocator_type_ == BufferAllocatorType::OFFSET &&
+        allocation_strategy_type_ == AllocationStrategyType::RANDOM &&
+        config.replica_num == 1 && config.nof_replica_num == 0 &&
+        config.dfs_replica_num == 0 && config.shared_nvme_kv_replica_num == 0 &&
+        !config.HasPerKeyHints() && !config.prefer_alloc_in_same_node &&
+        config.preferred_segments.empty() && config.preferred_segment.empty() &&
+        !config.preferred_hca_names && !config.fabric_domain &&
+        !config.requester_placement && !config.requester_self_id;
+    if (!eligible) {
+        ReplicateConfig key_config = config;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            key_config.SetKeyIds(config, i);
+            auto result = PutStart(client_id, keys[i], tenant_id,
+                                   slice_lengths[i], key_config);
+            if (i == 0 && config.prefer_alloc_in_same_node && result) {
+                for (const auto& replica : *result) {
+                    if (replica.is_memory_replica()) {
+                        const auto& endpoint =
+                            replica.get_memory_descriptor()
+                                .buffer_descriptor.transport_endpoint_;
+                        if (!endpoint.empty())
+                            key_config.preferred_segment = endpoint;
+                    }
+                }
+            }
+            results.push_back(std::move(result));
+        }
+        return results;
+    }
+    constexpr size_t kMaxKeys = 32;
+    constexpr uint64_t kMaxBytes = 8 * 1024 * 1024;
+    for (size_t begin = 0; begin < keys.size();) {
+        size_t end = begin;
+        uint64_t bytes = 0;
+        std::vector<size_t> sizes;
+        while (end < keys.size() && end - begin < kMaxKeys &&
+               slice_lengths[end] != 0 &&
+               slice_lengths[end] <= kMaxBytes - bytes && !keys[end].empty()) {
+            bytes += slice_lengths[end];
+            sizes.push_back(slice_lengths[end++]);
+        }
+        if (end - begin < 2) {
+            results.push_back(PutStart(client_id, keys[begin], tenant_id,
+                                       slice_lengths[begin], config));
+            ++begin;
+            continue;
+        }
+        auto buffers = segment_pool_.TryAllocateBatchSingle(sizes);
+        for (size_t i = begin; i < end; ++i) {
+            results.push_back(PutStartWithBuffer(
+                client_id, keys[i], tenant_id, slice_lengths[i], config,
+                buffers.empty() ? nullptr : std::move(buffers[i - begin])));
+        }
+        begin = end;
+    }
+    return results;
+}
+
+auto MasterService::PutStartWithBuffer(
+    const UUID& client_id, const std::string& key, const TenantId& tenant_id,
+    uint64_t slice_length, const ReplicateConfig& config,
+    std::unique_ptr<AllocatedBuffer> prepared_buffer)
+    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "put_start");
@@ -5994,6 +6078,25 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                     std::move(replicas), std::nullopt);
             }
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
+        if (prepared_buffer && !prepared_buffer->isAvailable()) {
+            prepared_buffer.reset();
+        }
+        if (prepared_buffer) {
+            auto grown = accessor.Grow(
+                SaturatingMultiply(slice_length, config.replica_num));
+            if (!grown) return tl::make_unexpected(grown.error());
+            std::vector<Replica> replicas;
+            replicas.emplace_back(std::move(prepared_buffer),
+                                  ReplicaStatus::PROCESSING);
+            if (segment_pool_.GetMemoryUsage().used_ratio() >
+                eviction_high_watermark_ratio_) {
+                memory_eviction_->coordinator.NotifyMemoryHighWatermark();
+            }
+            return InsertMetadata(accessor, client_id, slice_length, config,
+                                  plan->group_id, plan->residency_affinity_id,
+                                  now, plan->soft_pin_request,
+                                  std::move(replicas), std::nullopt);
         }
         return AllocateAndInsertMetadata(
             accessor, client_id, slice_length, config, plan->writer_host_id,
