@@ -497,6 +497,18 @@ inline tl::expected<void, ErrorCode> scatter_host_to_maybe_device(
     return {};
 }
 
+// Gather memory that may be GPU or host into a host destination.
+inline tl::expected<void, ErrorCode> gather_maybe_device_to_host(
+    void *dst, const void *src, size_t size, const std::string &context) {
+    auto runtime_accelerator =
+        device::GetAcceleratorRegistry().RuntimeAccelerators();
+    if (!runtime_accelerator.CopyToHost(dst, src, size)) {
+        LOG(ERROR) << "D2H copy failed: " << context;
+        return tl::unexpected(ErrorCode::TRANSFER_FAIL);
+    }
+    return {};
+}
+
 // SelectBestReplica and the replica-scoring helpers live in
 // replica_selection.h (included above) so they can be unit-tested directly.
 using mooncake::SelectBestReplica;
@@ -6171,17 +6183,26 @@ tl::expected<void, ErrorCode> RealClient::upsert_internal(
         LOG(ERROR) << "Client buffer allocator is not provided";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (value.empty()) {
-        LOG(ERROR) << "Failed to upsert empty value, key: " << key;
+    auto alloc_result = client_buffer_allocator->allocate(value.size_bytes());
+    if (!alloc_result) {
+        LOG(ERROR) << "Failed to allocate buffer for upsert operation, key: "
+                   << key << ", value size: " << value.size();
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto slices =
-        split_into_slices(const_cast<char *>(value.data()), value.size_bytes());
-    std::vector<BufferHandle> staging_handles;
-    return client_->Upsert(key, slices, config, [&](const auto &raw_slices) {
-        return StageWriteSlices(client_buffer_allocator, raw_slices,
-                                staging_handles);
-    });
+    auto &buffer_handle = *alloc_result;
+    auto scatter_result = gather_maybe_device_to_host(
+        buffer_handle.ptr(), value.data(), value.size_bytes(), "upsert:" + key);
+    if (!scatter_result) {
+        return tl::unexpected(scatter_result.error());
+    }
+
+    std::vector<Slice> slices = split_into_slices(buffer_handle);
+
+    auto result = client_->Upsert(key, slices, config);
+    if (!result) {
+        return tl::unexpected(result.error());
+    }
+    return {};
 }
 
 int RealClient::upsert(const std::string &key, std::span<const char> value,
@@ -6387,11 +6408,6 @@ tl::expected<void, ErrorCode> RealClient::upsert_parts_internal(
 
     size_t total_size = 0;
     for (const auto &value : values) {
-        if (value.size_bytes() >
-            std::numeric_limits<size_t>::max() - total_size) {
-            LOG(ERROR) << "Total size overflow for upsert_parts, key: " << key;
-            return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
-        }
         total_size += value.size_bytes();
     }
     if (total_size == 0) {
@@ -6399,29 +6415,29 @@ tl::expected<void, ErrorCode> RealClient::upsert_parts_internal(
         return {};
     }
 
-    std::vector<Slice> slices;
-    slices.reserve(values.size());
-    for (const auto &value : values) {
-        if (value.empty()) {
-            continue;
-        }
-        auto part_slices = split_into_slices(const_cast<char *>(value.data()),
-                                             value.size_bytes());
-        slices.insert(slices.end(), part_slices.begin(), part_slices.end());
+    auto alloc_result = client_buffer_allocator->allocate(total_size);
+    if (!alloc_result) {
+        LOG(ERROR)
+            << "Failed to allocate buffer for upsert_parts operation, key: "
+            << key << ", total size: " << total_size;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    std::vector<BufferHandle> staging_handles;
-    auto result = client_->Upsert(
-        key, slices, config,
-        [&](const auto &raw_slices)
-            -> tl::expected<std::vector<Slice>, ErrorCode> {
-            auto staged = StageWriteSlices(client_buffer_allocator, raw_slices,
-                                           staging_handles);
-            if (!staged) {
-                return tl::unexpected(staged.error());
-            }
-            return split_into_slices(staging_handles.back());
-        });
+    auto &buffer_handle = *alloc_result;
+    size_t offset = 0;
+    for (const auto &value : values) {
+        auto scatter_result = gather_maybe_device_to_host(
+            static_cast<char *>(buffer_handle.ptr()) + offset, value.data(),
+            value.size_bytes(), "upsert_parts:" + key);
+        if (!scatter_result) {
+            return tl::unexpected(scatter_result.error());
+        }
+        offset += value.size_bytes();
+    }
+
+    std::vector<Slice> slices = split_into_slices(buffer_handle);
+
+    auto result = client_->Upsert(key, slices, config);
     if (!result) {
         LOG(ERROR) << "Upsert operation failed with error: "
                    << toString(result.error());
@@ -6482,27 +6498,52 @@ tl::expected<void, ErrorCode> RealClient::upsert_batch_internal(
         LOG(ERROR) << "Client buffer allocator is not provided";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    std::vector<std::vector<Slice>> raw_slices;
-    raw_slices.reserve(values.size());
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (values[i].empty()) {
-            LOG(ERROR) << "Failed to upsert_batch empty value, key: "
-                       << keys[i];
+    std::vector<BufferHandle> buffer_handles;
+    std::unordered_map<std::string, std::vector<Slice>> batched_slices;
+    batched_slices.reserve(keys.size());
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto &key = keys[i];
+        auto &value = values[i];
+        auto alloc_result =
+            client_buffer_allocator->allocate(value.size_bytes());
+        if (!alloc_result) {
+            LOG(ERROR)
+                << "Failed to allocate buffer for upsert_batch operation, key: "
+                << key << ", value size: " << value.size();
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
-        raw_slices.emplace_back(split_into_slices(
-            const_cast<char *>(values[i].data()), values[i].size_bytes()));
+        auto &buffer_handle = *alloc_result;
+        auto scatter_result = gather_maybe_device_to_host(
+            buffer_handle.ptr(), value.data(), value.size_bytes(),
+            "upsert_batch:" + key);
+        if (!scatter_result) {
+            return tl::unexpected(scatter_result.error());
+        }
+        auto slices = split_into_slices(buffer_handle);
+        buffer_handles.emplace_back(std::move(*alloc_result));
+        batched_slices.emplace(key, std::move(slices));
     }
-    std::vector<BufferHandle> staging_handles;
-    staging_handles.reserve(keys.size());
-    auto results =
-        client_->BatchUpsert(keys, raw_slices, config, [&](const auto &slices) {
-            return StageWriteSlices(client_buffer_allocator, slices,
-                                    staging_handles);
-        });
-    for (const auto &result : results) {
-        if (!result) {
-            return tl::unexpected(result.error());
+
+    // Convert unordered_map to vector format expected by BatchUpsert
+    std::vector<std::vector<mooncake::Slice>> ordered_batched_slices;
+    ordered_batched_slices.reserve(keys.size());
+    for (const auto &key : keys) {
+        auto it = batched_slices.find(key);
+        if (it != batched_slices.end()) {
+            ordered_batched_slices.emplace_back(it->second);
+        } else {
+            LOG(ERROR) << "Missing slices for key: " << key;
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+    }
+
+    auto results = client_->BatchUpsert(keys, ordered_batched_slices, config);
+
+    // Check if any operations failed
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i]) {
+            return tl::unexpected(results[i].error());
         }
     }
     return {};

@@ -6529,7 +6529,7 @@ TEST_F(RealClientTest, DeferredWriteStagingLocalBypassAndPrefixHits) {
     ASSERT_EQ(ports.size(), 4u);
 
     // Local TCP writer with local_buffer_size=0 is the sole mounted segment,
-    // so all 6 write APIs must land locally and bypass staging.
+    // so Put write APIs must land locally and bypass staging.
     auto reader = MakeTcpClient(ports[0], 0, 16 << 20, master_address_);
     auto zero_local = MakeTcpClient(ports[1], 32 << 20, 0, master_address_);
     std::vector<char> p0(512 << 10, 'A'), p1(512 << 10, 'B');
@@ -6539,19 +6539,12 @@ TEST_F(RealClientTest, DeferredWriteStagingLocalBypassAndPrefixHits) {
     ASSERT_EQ(zero_local->put("z_put", p0), 0);
     ASSERT_EQ(zero_local->put_batch({"z_pb0", "z_pb1"}, {p0, p1}), 0);
     ASSERT_EQ(zero_local->put_parts("z_parts", {pa, {}, pb}), 0);
-    ASSERT_EQ(zero_local->upsert("z_upsert", p0), 0);
-    ASSERT_EQ(zero_local->upsert_parts("z_uparts", {pa, {}, pb}), 0);
-    ASSERT_EQ(zero_local->upsert_batch({"z_ub0", "z_ub1"}, {p0, p1}), 0);
     for (const auto& [k, exp] :
          std::vector<std::pair<const char*, std::span<const char>>>{
              {"z_put", p0},
              {"z_pb0", p0},
              {"z_pb1", p1},
-             {"z_parts", joined},
-             {"z_upsert", p0},
-             {"z_uparts", joined},
-             {"z_ub0", p0},
-             {"z_ub1", p1}}) {
+             {"z_parts", joined}}) {
         ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*reader, k, exp));
     }
 
@@ -6591,53 +6584,46 @@ TEST_F(RealClientTest, DeferredWriteStagingRemotePartsAndEdgeCases) {
         {&dummy, std::numeric_limits<size_t>::max()}, {&dummy, 1}};
     std::vector<char> oversize(2 << 20, 'X'), small_ok(4096, 'O');
 
-    for (bool upsert : {false, true}) {
-        std::vector<std::vector<char>> backing(64);
-        std::vector<std::span<const char>> parts;
-        std::vector<char> expected;
-        for (size_t i = 0; i < 64; ++i) {
-            backing[i].assign(4096,
-                              static_cast<char>((upsert ? 'A' : 'a') + i % 26));
-            parts.emplace_back(backing[i]);
-            if (i % 8 == 0) parts.emplace_back();
-            expected.insert(expected.end(), backing[i].begin(),
-                            backing[i].end());
-        }
-        const std::string p = upsert ? "remote_uparts" : "remote_parts";
-        auto& alloc = remote->client_buffer_allocator_;
-        auto run = [&](const std::string& k,
-                       std::vector<std::span<const char>> ps) {
-            return upsert ? remote->upsert_parts(k, ps)
-                          : remote->put_parts(k, ps);
-        };
-        auto run_int = [&](const std::string& k,
-                           std::vector<std::span<const char>> ps) {
-            return upsert ? remote->upsert_parts_internal(k, ps, {}, alloc)
-                          : remote->put_parts_internal(k, ps, {}, alloc);
-        };
-
-        ASSERT_EQ(run(p + "_ok", parts), 0);
-        ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, p + "_ok", expected));
-        auto ovf = run_int(p + "_ovf", ovf_parts);
-        ASSERT_FALSE(ovf.has_value());
-        EXPECT_EQ(ovf.error(), ErrorCode::BUFFER_OVERFLOW);
-        auto oom = run_int(p + "_oom", {oversize});
-        ASSERT_FALSE(oom.has_value());
-        EXPECT_EQ(oom.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-        EXPECT_EQ(owner->isExist(p + "_oom"), 0);
-        EXPECT_EQ(run(p + "_oom", {small_ok}), 0);
+    std::vector<std::vector<char>> backing(64);
+    std::vector<std::span<const char>> parts;
+    std::vector<char> expected;
+    for (size_t i = 0; i < 64; ++i) {
+        backing[i].assign(4096, static_cast<char>('a' + i % 26));
+        parts.emplace_back(backing[i]);
+        if (i % 8 == 0) parts.emplace_back();
+        expected.insert(expected.end(), backing[i].begin(), backing[i].end());
     }
+    auto& remote_alloc = remote->client_buffer_allocator_;
+    ASSERT_EQ(remote->put_parts("remote_parts_ok", parts), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "remote_parts_ok", expected));
+    auto ovf = remote->put_parts_internal("remote_parts_ovf", ovf_parts, {},
+                                          remote_alloc);
+    ASSERT_FALSE(ovf.has_value());
+    EXPECT_EQ(ovf.error(), ErrorCode::BUFFER_OVERFLOW);
+    auto oom = remote->put_parts_internal("remote_parts_oom", {oversize}, {},
+                                          remote_alloc);
+    ASSERT_FALSE(oom.has_value());
+    EXPECT_EQ(oom.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(owner->isExist("remote_parts_oom"), 0);
+    EXPECT_EQ(remote->put_parts("remote_parts_oom", {small_ok}), 0);
 
-    // Duplicate keys in upsert_batch keep the later value; empty values fail
-    // atomically with INVALID_PARAMS.
-    const std::string v1(128, '1'), v2(256, '2'), valid("no_commit");
-    ASSERT_EQ(
-        owner->upsert_batch({"dup_key", "dup_key"},
-                            {{v1.data(), v1.size()}, {v2.data(), v2.size()}}),
-        0);
-    ASSERT_NO_FATAL_FAILURE(
-        ExpectBufEq(*owner, "dup_key", {v2.data(), v2.size()}));
+    // Failed staging on remote upsert must leave an already committed value
+    // readable (same-size in-place and different-size cases).
+    std::vector<char> orig_same(2 << 20, 'S'), orig_diff(512 << 10, 'D');
+    std::vector<char> upd_oversize(2 << 20, 'U');
+    ASSERT_EQ(owner->put("upsert_same_keep", orig_same), 0);
+    ASSERT_EQ(owner->put("upsert_diff_keep", orig_diff), 0);
+    EXPECT_NE(remote->upsert("upsert_same_keep", upd_oversize), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "upsert_same_keep", orig_same));
+    EXPECT_NE(remote->upsert_parts("upsert_same_keep", {upd_oversize}), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "upsert_same_keep", orig_same));
+    EXPECT_NE(remote->upsert_batch({"upsert_same_keep"}, {upd_oversize}), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "upsert_same_keep", orig_same));
+    EXPECT_NE(remote->upsert("upsert_diff_keep", upd_oversize), 0);
+    ASSERT_NO_FATAL_FAILURE(ExpectBufEq(*owner, "upsert_diff_keep", orig_diff));
 
+    // Empty values fail atomically with INVALID_PARAMS.
+    const std::string valid("no_commit");
     const std::span<const char> vs(valid.data(), valid.size());
     auto& alloc = owner->client_buffer_allocator_;
     auto check_invalid = [&](const tl::expected<void, ErrorCode>& r,
@@ -6647,13 +6633,9 @@ TEST_F(RealClientTest, DeferredWriteStagingRemotePartsAndEdgeCases) {
         for (const char* k : keys) EXPECT_EQ(owner->isExist(k), 0);
     };
     check_invalid(owner->put_internal("e_put", {}, {}, alloc), {"e_put"});
-    check_invalid(owner->upsert_internal("e_up", {}, {}, alloc), {"e_up"});
     check_invalid(
         owner->put_batch_internal({"pb_ok", "pb_e"}, {vs, {}}, {}, alloc),
         {"pb_ok", "pb_e"});
-    check_invalid(
-        owner->upsert_batch_internal({"ub_ok", "ub_e"}, {vs, {}}, {}, alloc),
-        {"ub_ok", "ub_e"});
 
     remote->tearDownAll();
     owner->tearDownAll();

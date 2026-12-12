@@ -2489,9 +2489,9 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
     return DiskReplicaHealResult::kEvicted;
 }
 
-tl::expected<void, ErrorCode> Client::Upsert(
-    const ObjectKey& key, std::vector<Slice>& slices,
-    const ReplicateConfig& config, const WriteBufferStager& prepare_memory) {
+tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
+                                             std::vector<Slice>& slices,
+                                             const ReplicateConfig& config) {
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -2531,19 +2531,6 @@ tl::expected<void, ErrorCode> Client::Upsert(
                        << ": " << toString(err);
         }
         return tl::unexpected(err);
-    }
-
-    if (prepare_memory && !start_result->empty() &&
-        !std::all_of(start_result->begin(), start_result->end(),
-                     [this](const Replica::Descriptor& replica) {
-                         return CanUseLocalMemcpy(replica);
-                     })) {
-        auto prepared = prepare_memory(slices);
-        if (!prepared) {
-            auto ignored = master_client_.UpsertRevoke(key, ReplicaType::ALL);
-            return tl::make_unexpected(prepared.error());
-        }
-        slices = std::move(*prepared);
     }
 
     ReplicaTransferSummary transfer_summary;
