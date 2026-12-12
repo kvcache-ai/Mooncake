@@ -372,6 +372,11 @@ void loadGlobalConfig(GlobalConfig& config) {
                 << "Ignore value from environment variable MC_MIN_REG_SIZE";
     }
 
+    if (const char* value = std::getenv("MC_MANAGED_BUFFER_CAPACITY")) {
+        config.managed_buffer_capacity =
+            TryParseInteger<size_t>(value).value_or(0);
+    }
+
     const char* max_mr_size_env = std::getenv("MC_MAX_MR_SIZE");
     if (max_mr_size_env) {
         uint64_t val = atoll(max_mr_size_env);

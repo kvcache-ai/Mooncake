@@ -270,6 +270,8 @@ struct GlobalConfig {
     uint64_t max_seg_size = 0x10000000000;
     size_t max_jfc_e = 4096;  // urma is temporarily using this default value.
     size_t num_jetty_per_ep = 1;
+    // Bytes per Python managed-buffer pool refill; zero denotes invalid input.
+    size_t managed_buffer_capacity = 2ull * 1024 * 1024 * 1024;
 };
 
 struct RpcCommunicatorConfig {

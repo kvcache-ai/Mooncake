@@ -14,6 +14,7 @@
 
 #include "transfer_engine_py.h"
 #include "batch_submit.h"
+#include "config.h"
 
 #include <algorithm>
 #include <cassert>
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -405,6 +407,17 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
                                     const char* protocol,
                                     const char* device_name,
                                     const char* metadata_type) {
+    const size_t capacity = globalConfig().managed_buffer_capacity;
+    const auto first = std::begin(kSlabSizeKB);
+    const auto end =
+        std::upper_bound(first, std::end(kSlabSizeKB), capacity / 1024);
+    // Each refill must contain whole blocks of its largest class.
+    if (end == first || capacity % (1024 * *(end - 1)) != 0) {
+        LOG(ERROR) << "MC_MANAGED_BUFFER_CAPACITY must be a power of two from "
+                      "8192 to 268435456 bytes or a positive multiple of "
+                      "268435456 bytes";
+        return ERR_INVALID_ARGUMENT;
+    }
     if (protocol != nullptr && strcmp(protocol, "xgmi") == 0) {
         LOG(ERROR) << "Protocol 'xgmi' is not exposed in the Python API. "
                    << "Use 'hip' instead.";
@@ -525,7 +538,8 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
     }
 #endif
 
-    free_list_.resize(kSlabSizeKBTabLen);
+    buffer_capacity_ = capacity;
+    free_list_.resize(end - first);
     return 0;
 }
 
@@ -547,20 +561,20 @@ char* TransferEnginePy::allocateRawBuffer(size_t capacity) {
 }
 
 int TransferEnginePy::findClassId(size_t size) {
-    if (size > 1024ull * kSlabSizeKB[kMaxClassId]) return -1;
-    for (int i = kMaxClassId - 1; i >= 0; --i)
-        if (size > 1024ull * kSlabSizeKB[i]) return i + 1;
-    return 0;
+    for (size_t i = 0; i < free_list_.size(); ++i) {
+        if (size <= 1024 * kSlabSizeKB[i]) return static_cast<int>(i);
+    }
+    return -1;
 }
 
 int TransferEnginePy::doBuddyAllocate(int class_id) {
-    if (class_id == kMaxClassId) {
-        auto buffer = allocateRawBuffer(kDefaultBufferCapacity);
+    if (class_id + 1 == static_cast<int>(free_list_.size())) {
+        auto buffer = allocateRawBuffer(buffer_capacity_);
         if (!buffer) return -1;
         buffer_list_.push_back(buffer);
-        for (size_t offset = 0; offset < kDefaultBufferCapacity;
-             offset += 1024ull * kSlabSizeKB[kMaxClassId])
-            free_list_[kMaxClassId].push(buffer + offset);
+        for (size_t offset = 0; offset < buffer_capacity_;
+             offset += 1024 * kSlabSizeKB[class_id])
+            free_list_[class_id].push(buffer + offset);
         return 0;
     }
     if (free_list_[class_id + 1].empty()) {
@@ -596,8 +610,11 @@ int TransferEnginePy::freeManagedBuffer(uintptr_t buffer_addr, size_t length) {
     auto buffer = (char*)buffer_addr;
     int class_id = findClassId(length);
     if (class_id < 0) {
-        large_buffer_list_.erase(buffer);
-        engine_->unregisterLocalMemory(buffer);
+        auto it = large_buffer_list_.find(buffer);
+        if (it == large_buffer_list_.end()) return ERR_ADDRESS_NOT_REGISTERED;
+        int ret = engine_->unregisterLocalMemory(buffer);
+        if (ret) return ret;
+        large_buffer_list_.erase(it);
         freeMemory(buffer);
         return 0;
     }
