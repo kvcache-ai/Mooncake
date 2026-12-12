@@ -538,6 +538,10 @@ if(USE_EFA)
                                                       gtest_main)
   add_test(NAME efa_select_device_test COMMAND efa_select_device_test)
 
+  add_executable(efa_mr_key_test ${WORKSPACE}/efa_mr_key_test.cpp)
+  target_link_libraries(efa_mr_key_test PUBLIC transfer_engine gtest gtest_main)
+  add_test(NAME efa_mr_key_test COMMAND efa_mr_key_test)
+
   add_executable(efa_discovery_test ${WORKSPACE}/efa_discovery_test.cpp)
   target_link_libraries(efa_discovery_test PUBLIC transfer_engine gtest
                                                   gtest_main)
