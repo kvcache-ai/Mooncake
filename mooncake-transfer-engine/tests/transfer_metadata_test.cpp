@@ -34,8 +34,10 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <new>
 #include <sstream>
@@ -1342,6 +1344,79 @@ TEST(HandshakeNotifyTest, BoundedQueueEvictsOldestUnderFlood) {
     // The oldest 64 frames were evicted; the survivors keep arrival order.
     EXPECT_EQ(drained.front().notify_msg, "m64");
     EXPECT_EQ(drained.back().notify_msg, "m" + std::to_string(total - 1));
+}
+
+// A passive handshake that is slow to finish (QP setup on a busy NIC, a peer
+// that is slow to close) used to hold the only listener thread, so every
+// other peer waited behind it and a burst of new endpoints timed out (#6024).
+// With the worker pool another handshake completes while the first one is
+// still inside its callback.
+TEST(HandshakeDaemonTest, SlowHandshakeDoesNotBlockOtherPeers) {
+    TransferMetadata server(P2PHANDSHAKE);
+    int sockfd = -1;
+    const uint16_t port = findAvailableTcpPort(sockfd);
+    ASSERT_NE(port, 0);
+    const std::string host = globalConfig().use_ipv6 ? "::1" : "127.0.0.1";
+    const std::string server_name =
+        maybeWrapIpV6(host) + ":" + std::to_string(port);
+
+    TransferMetadata::RpcMetaDesc rpc{};
+    rpc.ip_or_host_name = host;
+    rpc.rpc_port = port;
+    rpc.sockfd = sockfd;
+    ASSERT_EQ(server.addRpcMetaEntry("slow-handshake-test", rpc), 0);
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool slow_entered = false;
+    bool release_slow = false;
+    ASSERT_EQ(server.startHandshakeDaemon(
+                  [&](const TransferMetadata::HandShakeDesc &peer,
+                      TransferMetadata::HandShakeDesc &local) {
+                      if (peer.payload == "slow") {
+                          std::unique_lock<std::mutex> lock(mutex);
+                          slow_entered = true;
+                          cv.notify_all();
+                          cv.wait_for(lock, std::chrono::seconds(10),
+                                      [&]() { return release_slow; });
+                      }
+                      local.payload = "reply:" + peer.payload;
+                      return 0;
+                  },
+                  port, sockfd),
+              0);
+
+    TransferMetadata client(P2PHANDSHAKE);
+    auto handshake = [&](const std::string &payload) {
+        TransferMetadata::HandShakeDesc request, response;
+        request.payload = payload;
+        int rc = client.sendHandshake(server_name, request, response);
+        return std::make_pair(rc, response.payload);
+    };
+
+    auto slow = std::async(std::launch::async, handshake, "slow");
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10),
+                                [&]() { return slow_entered; }));
+    }
+
+    auto fast = std::async(std::launch::async, handshake, "fast");
+    const auto fast_status = fast.wait_for(std::chrono::seconds(5));
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        release_slow = true;
+    }
+    cv.notify_all();
+
+    EXPECT_EQ(fast_status, std::future_status::ready)
+        << "a slow passive handshake blocked an unrelated peer";
+    auto [fast_rc, fast_reply] = fast.get();
+    EXPECT_EQ(fast_rc, 0);
+    EXPECT_EQ(fast_reply, "reply:fast");
+    auto [slow_rc, slow_reply] = slow.get();
+    EXPECT_EQ(slow_rc, 0);
+    EXPECT_EQ(slow_reply, "reply:slow");
 }
 
 namespace {

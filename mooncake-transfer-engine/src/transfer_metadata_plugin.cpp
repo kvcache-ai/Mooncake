@@ -24,6 +24,9 @@
 #include <poll.h>
 #include <sys/socket.h>
 
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <random>
 
 #ifdef USE_REDIS
@@ -883,6 +886,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     SocketHandShakePlugin() : listener_running_(false), listen_fd_(-1) {
         auto &config = globalConfig();
         listen_backlog_ = config.handshake_listen_backlog;
+        worker_threads_ = config.handshake_worker_threads;
     }
 
     void closeListen() {
@@ -896,7 +900,18 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     virtual ~SocketHandShakePlugin() {
         if (listener_running_) {
             listener_running_ = false;
+            {
+                // Pairs with the predicate checks in the listener and
+                // workers so neither misses the stop signal.
+                std::lock_guard<std::mutex> lock(pending_conns_mutex_);
+            }
+            pending_conns_ready_cv_.notify_all();
+            pending_conns_space_cv_.notify_all();
             listener_.join();
+            for (auto &worker : workers_) worker.join();
+            workers_.clear();
+            for (auto &conn : pending_conns_) close(conn.fd);
+            pending_conns_.clear();
         }
         closeListen();
     }
@@ -993,6 +1008,12 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         }
 
         listener_running_ = true;
+        // Passive handshakes are served by a worker pool so that a slow
+        // callback or a peer that is slow to close does not stall every
+        // other peer behind it in the accept queue.
+        for (int i = 0; i < worker_threads_; ++i) {
+            workers_.emplace_back([this]() { serveConnections(); });
+        }
         listener_ = std::thread([this]() {
             while (listener_running_) {
                 sockaddr_in addr;
@@ -1029,84 +1050,117 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                     continue;
                 }
 
-                auto peer_hostname =
-                    getNetworkAddress((struct sockaddr *)&addr);
-
-                Json::Value local, peer;
-
-                auto [type, json_str] = readString(conn_fd);
-                if (type == HandShakeRequestType::Invalid) {
+                PendingConn conn{conn_fd, addr};
+                std::unique_lock<std::mutex> lock(pending_conns_mutex_);
+                // Bound accepted-but-unserved sockets so a burst cannot
+                // exhaust file descriptors; the kernel backlog absorbs the
+                // rest as it did before.
+                pending_conns_space_cv_.wait(lock, [this]() {
+                    return !listener_running_ ||
+                           pending_conns_.size() <
+                               static_cast<size_t>(listen_backlog_);
+                });
+                if (!listener_running_) {
                     close(conn_fd);
-                    continue;
+                    break;
                 }
-
-                std::string errs;
-                if (!parseJsonString(json_str, peer, &errs)) {
-                    LOG(ERROR)
-                        << "SocketHandShakePlugin: failed to receive "
-                           "handshake message, "
-                           "malformed json format: "
-                        << errs << ", json string length: " << json_str.size()
-                        << ", json string content: " << json_str;
-                    close(conn_fd);
-                    continue;
-                }
-
-                // old protocol equals Connection type
-                if (type == HandShakeRequestType::Connection ||
-                    type == HandShakeRequestType::OldProtocol) {
-                    if (on_connection_callback_)
-                        on_connection_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Metadata) {
-                    if (on_metadata_callback_)
-                        on_metadata_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Notify) {
-                    if (on_notify_callback_) on_notify_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Probe) {
-                    if (on_probe_callback_) on_probe_callback_(peer, local);
-                } else {
-                    LOG(ERROR) << "SocketHandShakePlugin: unexpected handshake "
-                                  "message type";
-                    close(conn_fd);
-                    continue;
-                }
-
-                int ret =
-                    writeString(conn_fd, type, Json::FastWriter{}.write(local));
-                if (ret) {
-                    LOG(ERROR) << "SocketHandShakePlugin: failed to send "
-                                  "message: "
-                                  "malformed json format, check tcp connection";
-                    close(conn_fd);
-                    continue;
-                }
-
-                ret = shutdown(conn_fd, SHUT_WR);
-                if (ret) {
-                    PLOG(ERROR) << "SocketHandShakePlugin: shutdown() failed, "
-                                   "connection may be incomplete";
-                    close(conn_fd);
-                    continue;
-                }
-
-                // Wait for the client to close the connection
-                char byte;
-                ssize_t rc = read(conn_fd, &byte, sizeof(byte));
-                if (rc > 0) {
-                    LOG(ERROR) << "Unexpected socket read result: " << rc
-                               << ", byte: " << int(byte);
-                } else if (rc < 0) {
-                    PLOG(ERROR)
-                        << "Socket read failed while waiting client to close";
-                }
-                // else rc == 0, client close the connection, safe to close.
-
-                close(conn_fd);
+                pending_conns_.push_back(conn);
+                lock.unlock();
+                pending_conns_ready_cv_.notify_one();
             }
             return;
         });
 
         return 0;
+    }
+
+    void serveConnections() {
+        while (true) {
+            PendingConn conn;
+            {
+                std::unique_lock<std::mutex> lock(pending_conns_mutex_);
+                pending_conns_ready_cv_.wait(lock, [this]() {
+                    return !listener_running_ || !pending_conns_.empty();
+                });
+                // Sockets still queued at shutdown are closed by the
+                // destructor.
+                if (!listener_running_) return;
+                conn = pending_conns_.front();
+                pending_conns_.pop_front();
+            }
+            pending_conns_space_cv_.notify_one();
+            handleConnection(conn.fd, conn.addr);
+        }
+    }
+
+    void handleConnection(int conn_fd, sockaddr_in addr) {
+        auto peer_hostname = getNetworkAddress((struct sockaddr *)&addr);
+
+        Json::Value local, peer;
+
+        auto [type, json_str] = readString(conn_fd);
+        if (type == HandShakeRequestType::Invalid) {
+            close(conn_fd);
+            return;
+        }
+
+        std::string errs;
+        if (!parseJsonString(json_str, peer, &errs)) {
+            LOG(ERROR) << "SocketHandShakePlugin: failed to receive "
+                          "handshake message, "
+                          "malformed json format: "
+                       << errs << ", json string length: " << json_str.size()
+                       << ", json string content: " << json_str;
+            close(conn_fd);
+            return;
+        }
+
+        // old protocol equals Connection type
+        if (type == HandShakeRequestType::Connection ||
+            type == HandShakeRequestType::OldProtocol) {
+            if (on_connection_callback_) on_connection_callback_(peer, local);
+        } else if (type == HandShakeRequestType::Metadata) {
+            if (on_metadata_callback_) on_metadata_callback_(peer, local);
+        } else if (type == HandShakeRequestType::Notify) {
+            if (on_notify_callback_) on_notify_callback_(peer, local);
+        } else if (type == HandShakeRequestType::Probe) {
+            if (on_probe_callback_) on_probe_callback_(peer, local);
+        } else {
+            LOG(ERROR) << "SocketHandShakePlugin: unexpected handshake "
+                          "message type";
+            close(conn_fd);
+            return;
+        }
+
+        int ret = writeString(conn_fd, type, Json::FastWriter{}.write(local));
+        if (ret) {
+            LOG(ERROR) << "SocketHandShakePlugin: failed to send "
+                          "message: "
+                          "malformed json format, check tcp connection";
+            close(conn_fd);
+            return;
+        }
+
+        ret = shutdown(conn_fd, SHUT_WR);
+        if (ret) {
+            PLOG(ERROR) << "SocketHandShakePlugin: shutdown() failed, "
+                           "connection may be incomplete";
+            close(conn_fd);
+            return;
+        }
+
+        // Wait for the client to close the connection
+        char byte;
+        ssize_t rc = read(conn_fd, &byte, sizeof(byte));
+        if (rc > 0) {
+            LOG(ERROR) << "Unexpected socket read result: " << rc
+                       << ", byte: " << int(byte);
+        } else if (rc < 0) {
+            PLOG(ERROR) << "Socket read failed while waiting client to close";
+        }
+        // else rc == 0, client close the connection, safe to close.
+
+        close(conn_fd);
     }
 
     virtual int sendNotify(std::string ip_or_host_name, uint16_t rpc_port,
@@ -1521,6 +1575,18 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     std::thread listener_;
     int listen_fd_;
     int listen_backlog_;
+    int worker_threads_;
+
+    struct PendingConn {
+        int fd = -1;
+        sockaddr_in addr{};
+    };
+    std::vector<std::thread> workers_;
+    // Accepted sockets waiting for a worker; guarded by pending_conns_mutex_.
+    std::mutex pending_conns_mutex_;
+    std::condition_variable pending_conns_ready_cv_;
+    std::condition_variable pending_conns_space_cv_;
+    std::deque<PendingConn> pending_conns_;
 
     OnReceiveCallBack on_connection_callback_;
     OnReceiveCallBack on_metadata_callback_;
