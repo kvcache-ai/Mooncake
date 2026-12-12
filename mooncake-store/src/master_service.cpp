@@ -3370,16 +3370,17 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
 
 auto MasterService::ExistKey(const std::string& key, const TenantId& tenant_id)
     -> tl::expected<bool, ErrorCode> {
-    return ExistKeyImpl(key, tenant_id, /*grant_lease=*/true);
+    return ExistKeyImpl(key, tenant_id, LeaseRefreshMode::kGrantLease);
 }
 
 auto MasterService::ProbeKey(const std::string& key, const TenantId& tenant_id)
     -> tl::expected<bool, ErrorCode> {
-    return ExistKeyImpl(key, tenant_id, /*grant_lease=*/false);
+    return ExistKeyImpl(key, tenant_id, LeaseRefreshMode::kNone);
 }
 
 auto MasterService::ExistKeyImpl(const std::string& key,
-                                 const TenantId& tenant_id, bool grant_lease)
+                                 const TenantId& tenant_id,
+                                 LeaseRefreshMode mode)
     -> tl::expected<bool, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRO accessor(this,
@@ -3389,16 +3390,15 @@ auto MasterService::ExistKeyImpl(const std::string& key,
         return false;
     }
 
-    return ReadExistence(accessor.Get(), MakeReadLeaseDeadline(grant_lease));
+    return ReadExistence(accessor.Get(), MakeReadLeaseDeadline(mode));
 }
 
 std::optional<std::chrono::system_clock::time_point>
-MasterService::MakeReadLeaseDeadline(bool grant_lease) const {
-    if (!grant_lease) {
-        return std::nullopt;
-    }
-    return std::chrono::system_clock::now() +
-           std::chrono::milliseconds(default_kv_lease_ttl_);
+MasterService::MakeReadLeaseDeadline(LeaseRefreshMode mode) const {
+    if (mode == LeaseRefreshMode::kNone) return std::nullopt;
+    const auto now = std::chrono::system_clock::now();
+    if (mode == LeaseRefreshMode::kTouchOnly) return now;
+    return now + std::chrono::milliseconds(default_kv_lease_ttl_);
 }
 
 bool MasterService::ReadExistence(
@@ -3409,8 +3409,8 @@ bool MasterService::ReadExistence(
     }
 
     if (lease_deadline.has_value()) {
-        // Protect the live object for a follow-up read. The boolean response
-        // carries no descriptor or client-side deadline.
+        // kGrantLease protects a follow-up read. kTouchOnly refreshes eviction
+        // recency to now with zero future TTL. Both preserve later deadlines.
         metadata.ExtendReadLeaseTo(*lease_deadline);
     }
     return true;
@@ -3418,23 +3418,27 @@ bool MasterService::ReadExistence(
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKey(
     const std::vector<std::string>& keys, const TenantId& tenant_id) {
-    return BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/true);
+    return BatchExistKeyImpl(keys, tenant_id, LeaseRefreshMode::kGrantLease);
 }
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
     const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
     const TenantId& tenant_id) {
     if (keys.empty()) return {};
+    if (policy.lease_mode == ProbeLeaseMode::None) {
+        return BatchExistKeyImpl(keys, tenant_id, LeaseRefreshMode::kNone);
+    }
+    if (policy.lease_mode == ProbeLeaseMode::Touch) {
+        return BatchExistKeyImpl(keys, tenant_id, LeaseRefreshMode::kTouchOnly);
+    }
+
     std::string_view invalid_reason;
-    if (policy.lease_mode != ProbeLeaseMode::None &&
-        policy.lease_mode != ProbeLeaseMode::LastHitOnly) {
+    if (policy.lease_mode != ProbeLeaseMode::LastHitOnly) {
         invalid_reason = "unknown lease mode";
-    } else if (policy.lease_mode == ProbeLeaseMode::LastHitOnly) {
-        if (policy.candidate_size == 0) {
-            invalid_reason = "candidate_size is zero";
-        } else if (keys.size() % policy.candidate_size != 0) {
-            invalid_reason = "key count is not divisible by candidate_size";
-        }
+    } else if (policy.candidate_size == 0) {
+        invalid_reason = "candidate_size is zero";
+    } else if (keys.size() % policy.candidate_size != 0) {
+        invalid_reason = "key count is not divisible by candidate_size";
     }
     if (!invalid_reason.empty()) {
         LOG(WARNING) << "BatchProbeKey: " << invalid_reason
@@ -3445,8 +3449,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
             keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
     }
 
-    auto results = BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/false);
-    if (policy.lease_mode == ProbeLeaseMode::None) return results;
+    auto results = BatchExistKeyImpl(keys, tenant_id, LeaseRefreshMode::kNone);
 
     const auto is_readable = [](const auto& result) {
         return result.has_value() && result.value();
@@ -3460,8 +3463,8 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
 
         const std::vector<std::string> candidate(keys.begin() + begin,
                                                  keys.begin() + end);
-        auto leased =
-            BatchExistKeyImpl(candidate, tenant_id, /*grant_lease=*/true);
+        auto leased = BatchExistKeyImpl(candidate, tenant_id,
+                                        LeaseRefreshMode::kGrantLease);
         // Recheck under each key's own lock. Publish the fresh
         // results so a candidate lost since probing cannot remain all-true.
         // Failed candidates may retain partial leases until their TTL expires.
@@ -3475,7 +3478,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
     const std::vector<std::string>& keys, const TenantId& tenant_id,
-    bool grant_lease) {
+    LeaseRefreshMode mode) {
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     std::vector<tl::expected<bool, ErrorCode>> results(
         keys.size(), tl::expected<bool, ErrorCode>(false));
@@ -3489,7 +3492,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
         return results;
     }
 
-    const auto lease_deadline = MakeReadLeaseDeadline(grant_lease);
+    const auto lease_deadline = MakeReadLeaseDeadline(mode);
     ns->objects.BatchRead(keys, [&](size_t i, const ObjectMetadata& metadata) {
         if (ReadExistence(metadata, lease_deadline)) {
             results[i] = true;

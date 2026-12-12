@@ -180,6 +180,20 @@ TEST_F(DummyClientProbeKeyTest, BatchProbeKeyOverRpcReportsExistence) {
     EXPECT_EQ(results[2], 1) << key_b << " should exist";
 }
 
+TEST_F(DummyClientProbeKeyTest, TouchAndUnknownModeSurviveBothRpcBoundaries) {
+    ASSERT_TRUE(SetupStack());
+    PutData("prefix", "state");
+    const std::vector<std::string> keys = {"prefix", "missing", "prefix"};
+    EXPECT_EQ(dummy_client_->batchProbeKey(keys, {ProbeLeaseMode::Touch, 0}),
+              (std::vector<int>{1, 0, 1}));
+    EXPECT_EQ(real_client_->remove("prefix", false), 0);
+
+    // A policy-aware master rejects an unfamiliar wire value per key.
+    EXPECT_EQ(
+        dummy_client_->batchProbeKey(keys, {static_cast<ProbeLeaseMode>(3), 1}),
+        std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS)));
+}
+
 TEST_F(DummyClientProbeKeyTest, LastHitOnlyPolicySurvivesBothRpcBoundaries) {
     ASSERT_TRUE(SetupStack());
     for (const auto &key : {"a", "b", "c"}) PutData(key, "state");

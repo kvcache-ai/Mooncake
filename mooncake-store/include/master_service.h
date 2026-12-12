@@ -1180,11 +1180,17 @@ class MasterService {
         const std::unordered_map<std::string, OrphanedSegment*>&
             orphan_by_alias);
 
-    // Shared lookup path for ExistKey/ProbeKey (and their batch variants).
-    // When grant_lease is false, the check acquires no read lease and is a
-    // point-in-time existence probe only.
+    // A readable hit leaves the deadline unchanged, grants a read lease,
+    // or refreshes eviction recency with zero TTL.
+    enum class LeaseRefreshMode : uint8_t {
+        kNone = 0,
+        kGrantLease = 1,
+        kTouchOnly = 2,
+    };
+
+    // Shared lookup path for ExistKey and ProbeKey.
     auto ExistKeyImpl(const std::string& key, const TenantId& tenant_id,
-                      bool grant_lease) -> tl::expected<bool, ErrorCode>;
+                      LeaseRefreshMode mode) -> tl::expected<bool, ErrorCode>;
 
     // Shared body for EvictDiskReplica and EvictDiskReplicaIfCurrent. When
     // expected_replica_id is set, the eviction runs only if a matching
@@ -1197,7 +1203,7 @@ class MasterService {
         -> tl::expected<bool, ErrorCode>;
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKeyImpl(
         const std::vector<std::string>& keys, const TenantId& tenant_id,
-        bool grant_lease);
+        LeaseRefreshMode mode);
 
     // One pool-wide round of memory eviction (see eviction::Evictor), after
     // the housekeeping that frees expired writes and deferred releases. Each
@@ -2089,7 +2095,7 @@ class MasterService {
                        std::optional<std::chrono::system_clock::time_point>
                            lease_deadline) const;
     std::optional<std::chrono::system_clock::time_point> MakeReadLeaseDeadline(
-        bool grant_lease) const;
+        LeaseRefreshMode mode) const;
     // A client read of an object: its readable replicas, after the read's
     // effects on it (the read lease, the DFS LRU, hit metrics). What is left
     // for when no key is held goes to `follow_ups`.
