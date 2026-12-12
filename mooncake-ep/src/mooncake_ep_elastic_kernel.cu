@@ -1029,8 +1029,8 @@ void* launch_mooncake_elastic_combine(
     (void)token_metadata_at_forward;
     (void)channel_linked_list;
 
-    // Neither the JIT nor the prebuilt path instantiates these modes.
-    if (use_expanded_layout || !allow_multiple_reduction)
+    // CUDA JIT supports both layouts with multiple reduction.
+    if (!allow_multiple_reduction)
         unsupported_elastic_config("combine", hidden, num_experts, num_topk,
                                    num_max_tokens_per_rank, num_sms,
                                    ctx.num_scaleup_ranks);
@@ -1088,7 +1088,7 @@ void* launch_mooncake_elastic_combine(
                 ctx.backend, hybrid_scaleup_warps, hybrid_forward_warps,
                 num_sms, ctx.num_scaleout_ranks, ctx.num_scaleup_ranks, hidden,
                 num_max_tokens_per_rank, num_experts, num_topk,
-                hybrid_smem_bytes, &args, stream);
+                use_expanded_layout, hybrid_smem_bytes, &args, stream);
             return reduce_buffer;
         }
 #endif
@@ -1112,8 +1112,8 @@ void* launch_mooncake_elastic_combine(
         jit::launch_elastic_hybrid_combine_jit(
             ctx.backend, hybrid_scaleup_warps, hybrid_forward_warps, num_sms,
             ctx.num_scaleout_ranks, ctx.num_scaleup_ranks, hidden,
-            num_max_tokens_per_rank, num_experts, num_topk, hybrid_smem_bytes,
-            &args, stream);
+            num_max_tokens_per_rank, num_experts, num_topk,
+            use_expanded_layout, hybrid_smem_bytes, &args, stream);
         return reduce_buffer;
 #else // !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
         // MACA builds have no NCCL backend.
@@ -1174,8 +1174,8 @@ void* launch_mooncake_elastic_combine(
         };
         jit::launch_elastic_combine_jit(
             ctx.backend, num_combine_warps, num_sms, ctx.num_scaleup_ranks,
-            hidden, num_max_tokens_per_rank, num_experts, num_topk, smem_bytes,
-            &args, stream);
+            hidden, num_max_tokens_per_rank, num_experts, num_topk,
+            use_expanded_layout, smem_bytes, &args, stream);
         return ctx.buffer;
     }
 #endif
@@ -1195,8 +1195,8 @@ void* launch_mooncake_elastic_combine(
 #if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
     jit::launch_elastic_combine_jit(
         ctx.backend, num_combine_warps, num_sms, ctx.num_scaleup_ranks, hidden,
-        num_max_tokens_per_rank, num_experts, num_topk, smem_bytes, &args,
-        stream);
+        num_max_tokens_per_rank, num_experts, num_topk, use_expanded_layout,
+        smem_bytes, &args, stream);
     return ctx.buffer;
 #else // !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
     // MUSA / MACA builds have no NCCL backend.
@@ -1258,8 +1258,8 @@ void launch_mooncake_elastic_combine_reduce_epilogue(
         num_smem_bytes,
         combine_epilogue_smem_bytes(hidden, num_epilogue_warps));
 
-    // Neither the JIT nor the prebuilt path instantiates these modes.
-    if (use_expanded_layout || !allow_multiple_reduction)
+    // CUDA JIT supports both layouts with multiple reduction.
+    if (!allow_multiple_reduction)
         unsupported_elastic_config("combine_reduce_epilogue", hidden,
                                    num_experts, num_topk,
                                    num_max_tokens_per_rank, num_sms,
@@ -1279,7 +1279,7 @@ void launch_mooncake_elastic_combine_reduce_epilogue(
     jit::launch_elastic_combine_reduce_epilogue_jit(
         num_epilogue_warps, num_epilogue_sms, ctx.num_scaleout_ranks,
         ctx.num_scaleup_ranks, hidden, num_max_tokens_per_rank, num_experts,
-        num_topk, smem_bytes, args, stream);
+        num_topk, use_expanded_layout, smem_bytes, args, stream);
 #else // !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
     // MUSA / MACA builds have no NCCL backend.
     constexpr int kNumEpilogueWarps = IbgdaOps::kNumCombineEpilogueWarps;
