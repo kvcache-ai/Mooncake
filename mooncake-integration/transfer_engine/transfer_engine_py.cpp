@@ -982,6 +982,7 @@ void TransferEnginePy::evictStaleSegment(
     const std::string& target_hostname,
     Transport::SegmentHandle failed_handle) {
     if (engine_->CheckSegmentStatus(failed_handle).ok()) return;
+    std::lock_guard<std::mutex> open_guard(open_mutex_);
     std::lock_guard<std::mutex> guard(mutex_);
     auto it = handle_map_.find(target_hostname);
     if (it == handle_map_.end() || it->second != failed_handle) return;
@@ -997,6 +998,33 @@ void TransferEnginePy::evictStaleSegment(
     handle_map_.erase(it);
 }
 
+// openSegment() can stall on a peer that stops responding. Calling it without
+// mutex_ keeps transfers to open peers going; open_mutex_ still serializes the
+// opens (BAREX and etcd opens are not thread-safe) and the failure cleanup.
+Transport::SegmentHandle TransferEnginePy::getOrOpenSegment(
+    const char* target_hostname, const char* caller) {
+    std::unique_lock<std::mutex> guard(mutex_);
+    auto it = handle_map_.find(target_hostname);
+    if (it != handle_map_.end()) return it->second;
+    guard.unlock();
+
+    std::lock_guard<std::mutex> open_guard(open_mutex_);
+    guard.lock();
+    it = handle_map_.find(target_hostname);
+    if (it != handle_map_.end()) return it->second;
+    guard.unlock();
+
+    if (caller) {
+        LOG(INFO) << caller << ", cache not found, openSegment with target "
+                  << target_hostname;
+    }
+    auto handle = engine_->openSegment(target_hostname);
+    if (handle == (Transport::SegmentHandle)-1) return handle;
+    guard.lock();
+    handle_map_[target_hostname] = handle;
+    return handle;
+}
+
 int TransferEnginePy::transferSync(const char* target_hostname,
                                    uintptr_t buffer,
                                    uintptr_t peer_buffer_address, size_t length,
@@ -1005,20 +1033,9 @@ int TransferEnginePy::transferSync(const char* target_hostname,
                                    const std::string& transport_hint,
                                    const std::string& nic_hint) {
     py::gil_scoped_release release;
-    Transport::SegmentHandle handle;
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (handle_map_.count(target_hostname)) {
-            handle = handle_map_[target_hostname];
-        } else {
-            LOG(INFO)
-                << "transferSync, cache not found, openSegment with target "
-                << target_hostname;
-            handle = engine_->openSegment(target_hostname);
-            if (handle == (Transport::SegmentHandle)-1) return -1;
-            handle_map_[target_hostname] = handle;
-        }
-    }
+    Transport::SegmentHandle handle =
+        getOrOpenSegment(target_hostname, "transferSync");
+    if (handle == (Transport::SegmentHandle)-1) return -1;
 
     // TODO this is just a workaround
     // When transfer engine submits one task, it will be dispatch to a worker
@@ -1101,20 +1118,11 @@ int TransferEnginePy::batchTransferSync(
     TransferOpcode opcode, TransferNotify* notify,
     const std::string& transport_hint, const std::string& nic_hint) {
     py::gil_scoped_release release;
-    Transport::SegmentHandle handle;
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (handle_map_.count(target_hostname)) {
-            handle = handle_map_[target_hostname];
-        } else {
-            handle = engine_->openSegment(target_hostname);
-            if (handle == (Transport::SegmentHandle)-1) {
-                LOG(ERROR) << "batchTransferSync: openSegment failed for "
-                           << target_hostname;
-                return -1;
-            }
-            handle_map_[target_hostname] = handle;
-        }
+    Transport::SegmentHandle handle = getOrOpenSegment(target_hostname);
+    if (handle == (Transport::SegmentHandle)-1) {
+        LOG(ERROR) << "batchTransferSync: openSegment failed for "
+                   << target_hostname;
+        return -1;
     }
 
     if (buffers.size() != peer_buffer_addresses.size() ||
@@ -1266,20 +1274,11 @@ batch_id_t TransferEnginePy::batchTransferAsync(
     const std::string& transport_hint, const std::string& nic_hint,
     bool enable_completion_notification) {
     py::gil_scoped_release release;
-    Transport::SegmentHandle handle;
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (handle_map_.count(target_hostname)) {
-            handle = handle_map_[target_hostname];
-        } else {
-            handle = engine_->openSegment(target_hostname);
-            // batch_id_t is unsigned; 0 is the documented failure sentinel
-            // (-1 would surface as 2^64 - 1 in Python).
-            if (handle == (Transport::SegmentHandle)-1) {
-                return 0;
-            }
-            handle_map_[target_hostname] = handle;
-        }
+    Transport::SegmentHandle handle = getOrOpenSegment(target_hostname);
+    // batch_id_t is unsigned; 0 is the documented failure sentinel
+    // (-1 would surface as 2^64 - 1 in Python).
+    if (handle == (Transport::SegmentHandle)-1) {
+        return 0;
     }
 
     if (buffers.size() != peer_buffer_addresses.size() ||
@@ -1438,19 +1437,10 @@ batch_id_t TransferEnginePy::transferSubmitWrite(
     uintptr_t peer_buffer_address, size_t length,
     const std::string& transport_hint, const std::string& nic_hint) {
     py::gil_scoped_release release;
-    Transport::SegmentHandle handle;
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (handle_map_.count(target_hostname)) {
-            handle = handle_map_[target_hostname];
-        } else {
-            handle = engine_->openSegment(target_hostname);
-            // batch_id_t is unsigned; 0 is the documented failure sentinel
-            // (-1 would surface as 2^64 - 1 in Python).
-            if (handle == (Transport::SegmentHandle)-1) return 0;
-            handle_map_[target_hostname] = handle;
-        }
-    }
+    Transport::SegmentHandle handle = getOrOpenSegment(target_hostname);
+    // batch_id_t is unsigned; 0 is the documented failure sentinel
+    // (-1 would surface as 2^64 - 1 in Python).
+    if (handle == (Transport::SegmentHandle)-1) return 0;
 
     auto batch_id = engine_->allocateBatchID(1);
     if (!Transport::isValidBatchID(batch_id)) {
@@ -1699,18 +1689,9 @@ void TransferEnginePy::batchTransferOnCuda(
     uintptr_t stream_ptr, const std::string& transport_hint,
     const std::string& nic_hint) {
     py::gil_scoped_release release;
-    Transport::SegmentHandle handle;
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (handle_map_.count(target_hostname)) {
-            handle = handle_map_[target_hostname];
-        } else {
-            handle = engine_->openSegment(target_hostname);
-            if (handle == (Transport::SegmentHandle)-1)
-                throw std::runtime_error("Failed to open segment");
-            handle_map_[target_hostname] = handle;
-        }
-    }
+    Transport::SegmentHandle handle = getOrOpenSegment(target_hostname);
+    if (handle == (Transport::SegmentHandle)-1)
+        throw std::runtime_error("Failed to open segment");
 
     if (buffers.size() != peer_buffer_addresses.size() ||
         buffers.size() != lengths.size()) {
