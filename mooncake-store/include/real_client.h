@@ -378,6 +378,12 @@ class RealClient : public PyClient {
 
     int tearDownAll();
 
+    // How long the master keeps this client's segments readable once
+    // teardown starts, if teardown never unmounts them; 0 stops nothing early.
+    void set_shutdown_unmount_grace_ms(uint64_t grace_ms) {
+        shutdown_unmount_grace_ms_ = grace_ms;
+    }
+
     // Test-only seam: when set, setup_internal() builds the NoF runtime from
     // this factory instead of CreateNofRuntime(). Not thread-safe; set before
     // setup and reset (pass nullptr) after the test.
@@ -1526,6 +1532,8 @@ class RealClient : public PyClient {
     // Register and unregister share this lock while using the backends.
     // Teardown takes it exclusively before destroying the client.
     std::shared_mutex teardown_mutex_;
+    std::atomic<uint64_t> shutdown_unmount_grace_ms_{
+        DEFAULT_SHUTDOWN_UNMOUNT_GRACE_MS};
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
     friend class RealClientShutdownTestPeer;

@@ -556,6 +556,16 @@ class Client {
         std::function<void(const UUID&)> cleanup_callback = {});
 
     /**
+     * @brief Stops the master from placing new replicas on every segment this
+     *        client has mounted. Existing replicas stay readable, the segments
+     *        stay mounted here, and UnmountSegment still unmounts them; the
+     *        master unmounts them itself after `grace_period_ms` otherwise.
+     * @return The first error; every segment is still attempted.
+     */
+    tl::expected<void, ErrorCode> StopAllocationOnMountedSegments(
+        uint64_t grace_period_ms);
+
+    /**
      * @brief Registers memory buffer with TransferEngine for data transfer
      * @param addr Memory address to register
      * @param length Size of the memory region
