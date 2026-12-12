@@ -79,6 +79,12 @@ fn push_cmake_cache_library_dirs(search_dirs: &mut Vec<PathBuf>, build_dir: &Pat
     }
 }
 
+/// Debian and Ubuntu keep distro libraries in a per-architecture directory.
+fn multiarch_dir() -> String {
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    format!("{arch}-linux-gnu")
+}
+
 fn has_library(search_dirs: &[PathBuf], candidates: &[&str]) -> bool {
     search_dirs.iter().any(|dir| {
         candidates.iter().any(|candidate| {
@@ -170,11 +176,11 @@ fn main() {
     // A standalone mooncake-conductor build keeps its cache next to the library.
     push_cmake_cache_library_dirs(&mut search_dirs, &lib_dir);
     for dir in [
-        "/usr/local/lib",
-        "/usr/lib/x86_64-linux-gnu",
-        "/lib/x86_64-linux-gnu",
+        PathBuf::from("/usr/local/lib"),
+        PathBuf::from("/usr/lib").join(multiarch_dir()),
+        PathBuf::from("/lib").join(multiarch_dir()),
     ] {
-        push_existing_dir(&mut search_dirs, PathBuf::from(dir));
+        push_existing_dir(&mut search_dirs, dir);
     }
     if let Ok(cmake_prefix_path) = env::var("CMAKE_PREFIX_PATH") {
         push_cmake_prefix_paths(&mut search_dirs, &cmake_prefix_path);
