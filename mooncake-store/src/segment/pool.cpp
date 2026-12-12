@@ -1,16 +1,52 @@
 #include "segment/pool.h"
 
-#include "segment/pool_write_access.h"
-#include "segment/pool_read_access.h"
+#include <unordered_set>
+#include <utility>
 
 #include "master_metric_manager.h"
-
-#include <utility>
-#include <unordered_set>
+#include "segment/pool_read_access.h"
+#include "segment/pool_write_access.h"
 
 namespace mooncake {
+namespace {
 
-SegmentPool::~SegmentPool() { ReleaseCapacityMetrics(); }
+void AddAllocatorUsage(
+    StorageUsageSnapshot& snapshot,
+    const std::shared_ptr<BufferAllocatorBase>& allocator,
+    std::unordered_set<const BufferAllocatorBase*>& counted) {
+    if (!allocator || !counted.insert(allocator.get()).second) {
+        return;
+    }
+    const size_t used = allocator->size();
+    const size_t capacity = allocator->capacity();
+    snapshot.used_bytes += used;
+    snapshot.capacity_bytes += capacity;
+
+    const std::string segment_name = allocator->getSegmentName();
+    if (!segment_name.empty()) {
+        auto& region = snapshot.segments[segment_name];
+        region.used_bytes += used;
+        region.capacity_bytes += capacity;
+    }
+}
+
+}  // namespace
+
+SegmentPool::SegmentPool(RegionDriverRegistry region_drivers)
+    : region_drivers_(std::move(region_drivers)) {
+    for (const auto& [kind, driver] : region_drivers_) {
+        if (!driver) {
+            continue;
+        }
+        if (auto shared = driver->GetSharedAllocator()) {
+            shared->AttachUsageTracker(IsMemoryRegionKind(kind)
+                                           ? memory_usage_tracker_
+                                           : nof_usage_tracker_);
+        }
+    }
+}
+
+SegmentPool::~SegmentPool() { ReleaseCapacityMetricsLocked(); }
 
 SegmentPool::WriteAccess SegmentPool::AcquireWriteAccess() {
     return WriteAccess(AccessKey{}, *this);
@@ -21,35 +57,58 @@ SegmentPool::ReadAccess SegmentPool::AcquireReadAccess() const {
 }
 
 ScopedPlacementReadAccess SegmentPool::AcquirePlacementAccess() const {
-    return ScopedPlacementReadAccess(placement_index_, catalog_, pool_mutex_);
+    return ScopedPlacementReadAccess(placement_index_, pool_mutex_);
 }
 
 tl::expected<Replica, ErrorCode> SegmentPool::AllocateInSegment(
     std::string_view segment_name, AllocationCandidateKind kind, size_t size,
-    ReplicaType replica_type) const {
+    ReplicaType replica_type,
+    std::span<const std::string> preferred_hca_names) const {
     auto access = AcquirePlacementAccess();
-    return ReplicaAllocator(PreferredOnlyPlacementPolicy(kind))
-        .AllocateFrom(access, size, segment_name, replica_type);
+    return ReplicaAllocator<PreferredOnlyPlacementPolicy>(
+               PreferredOnlyPlacementPolicy(kind))
+        .AllocateFrom(access, size, segment_name, replica_type,
+                      preferred_hca_names);
 }
 
 StorageUsageSnapshot SegmentPool::GetMemoryUsageSnapshot() const {
     std::shared_lock lock(pool_mutex_);
     StorageUsageSnapshot snapshot;
     std::unordered_set<const BufferAllocatorBase*> counted;
-    for (const auto& mounted : catalog_.Regions()) {
-        const auto* resource = GetResource(mounted);
-        if (!resource || !resource->allocator() ||
-            !counted.insert(resource->allocator().get()).second) {
+
+    for (const auto& [kind, driver] : region_drivers_) {
+        if (!IsMemoryRegionKind(kind) || !driver) {
             continue;
         }
-        const size_t used = resource->allocator()->size();
-        const size_t capacity = resource->allocator()->capacity();
-        snapshot.used_bytes += used;
-        snapshot.capacity_bytes += capacity;
-        auto& region =
-            snapshot.segments[resource->allocator()->getSegmentName()];
-        region.used_bytes += used;
-        region.capacity_bytes += capacity;
+        AddAllocatorUsage(snapshot, driver->GetSharedAllocator(), counted);
+    }
+
+    for (const auto& mounted : catalog_.Regions()) {
+        if (!IsMemoryRegionKind(mounted.kind) ||
+            mounted.status == SegmentStatus::UNMOUNTING) {
+            continue;
+        }
+        const auto* resource = GetResource(mounted);
+        if (resource) {
+            AddAllocatorUsage(snapshot, resource->allocator(), counted);
+        }
+    }
+    return snapshot;
+}
+
+StorageUsageSnapshot SegmentPool::GetNoFUsageSnapshot() const {
+    std::shared_lock lock(pool_mutex_);
+    StorageUsageSnapshot snapshot;
+    std::unordered_set<const BufferAllocatorBase*> counted;
+    for (const auto& mounted : catalog_.Regions()) {
+        if (mounted.kind != RegionKind::NOF ||
+            mounted.status == SegmentStatus::UNMOUNTING) {
+            continue;
+        }
+        const auto* resource = GetResource(mounted);
+        if (resource) {
+            AddAllocatorUsage(snapshot, resource->allocator(), counted);
+        }
     }
     return snapshot;
 }
@@ -74,20 +133,79 @@ const RegionResource* SegmentPool::GetResource(
     return driver ? driver->GetResource(mounted.segment.id) : nullptr;
 }
 
-void SegmentPool::ReleaseCapacityMetrics() {
-    std::unordered_set<std::string> segment_names;
+void SegmentPool::ReleaseCapacityMetrics() noexcept {
+    std::unique_lock lock(pool_mutex_);
+    ReleaseCapacityMetricsLocked();
+}
+
+void SegmentPool::ReleaseCapacityMetricsLocked() noexcept {
+    std::unordered_set<std::string> mem_segment_names;
+    std::unordered_set<std::string> nof_segment_names;
+    auto& metrics = MasterMetricManager::instance();
     for (const auto& id : capacity_accounted_region_ids_) {
-        auto mounted = catalog_.Find(id);
-        if (mounted != nullptr) {
-            MasterMetricManager::instance().dec_total_mem_capacity(
-                mounted->segment.name, mounted->segment.size);
-            segment_names.insert(mounted->segment.name);
+        const auto* mounted = catalog_.Find(id);
+        if (mounted == nullptr) {
+            continue;
+        }
+        if (mounted->kind == RegionKind::NOF) {
+            metrics.dec_total_nof_capacity(mounted->segment.name,
+                                           mounted->segment.size);
+            nof_segment_names.insert(mounted->segment.name);
+        } else if (mounted->kind == RegionKind::HOST_MEMORY) {
+            metrics.dec_total_mem_capacity(mounted->segment.name,
+                                           mounted->segment.size);
+            mem_segment_names.insert(mounted->segment.name);
         }
     }
-    for (const auto& name : segment_names) {
-        MasterMetricManager::instance().remove_segment_metrics(name);
+    for (const auto& name : mem_segment_names) {
+        metrics.remove_segment_metrics(name);
+    }
+    for (const auto& name : nof_segment_names) {
+        metrics.remove_nof_segment_metrics(name);
     }
     capacity_accounted_region_ids_.clear();
+}
+
+bool SegmentPool::ExistsMemorySegmentNameLocked(std::string_view name) const {
+    if (retained_unmounted_names_.contains(name)) {
+        return true;
+    }
+    for (const auto& mounted : catalog_.RegionsByName(name)) {
+        if (IsMemoryRegionKind(mounted.kind)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SegmentPool::IsMemorySegmentAllocatableLocked(
+    std::string_view name) const {
+    for (auto kind :
+         {AllocationCandidateKind::NATIVE, AllocationCandidateKind::CXL}) {
+        if (const auto* entry = placement_index_.Find(name, kind)) {
+            if (std::any_of(entry->candidates.begin(), entry->candidates.end(),
+                            [](const AllocationCandidate* candidate) {
+                                return candidate->IsServing();
+                            })) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool SegmentPool::HasAllocatedMemoryLocked(std::string_view name) const {
+    for (const auto& mounted : catalog_.RegionsByName(name)) {
+        if (!IsMemoryRegionKind(mounted.kind)) {
+            continue;
+        }
+        const auto* resource = GetResource(mounted);
+        if (resource && resource->allocator() &&
+            resource->allocator()->size() != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace mooncake

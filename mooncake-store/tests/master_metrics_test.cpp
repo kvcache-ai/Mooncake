@@ -14,7 +14,8 @@
 #include "common/network.h"
 #include "master_admin_service.h"
 #include "master_service.h"
-#include "segment.h"
+#include "segment/status.h"
+#include "segment/usage.h"
 #include "rpc_service.h"
 #include "types.h"
 #include "master_config.h"
@@ -1070,8 +1071,8 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
 
     // Step 2: Mount local disk segment and add LOCAL_DISK replica via
     // NotifyOffloadSuccess.
-    auto mount_disk_result =
-        service_.MountLocalDiskSegment(client_id, /*enable_offloading=*/true);
+    auto mount_disk_result = service_.MountLocalDiskSegment(
+        client_id, /*enable_offloading=*/true, "tcp://127.0.0.1:9999");
     ASSERT_TRUE(mount_disk_result.has_value());
 
     OffloadTaskItem task{.tenant_id = "default",

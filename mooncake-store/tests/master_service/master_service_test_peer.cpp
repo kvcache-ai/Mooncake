@@ -131,15 +131,15 @@ void MasterServiceTestPeer::SetNoFProbeReleaseFnForTesting(
 }
 
 size_t MasterServiceTestPeer::GetMountedNoFSegmentCountForTesting() {
-    std::vector<MountedNoFSegmentSnapshot> mounted_segments;
-    service_.nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
-    return mounted_segments.size();
+    return service_.segment_pool_.AcquireReadAccess()
+        .SnapshotNoFRegions()
+        .size();
 }
 
 bool MasterServiceTestPeer::IsNoFSegmentMountedForTesting(
     const UUID& segment_id) {
-    std::vector<MountedNoFSegmentSnapshot> mounted_segments;
-    service_.nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
+    const auto mounted_segments =
+        service_.segment_pool_.AcquireReadAccess().SnapshotNoFRegions();
     return std::any_of(
         mounted_segments.begin(), mounted_segments.end(),
         [&segment_id](const MountedNoFSegmentSnapshot& snapshot) {
