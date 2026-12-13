@@ -15,33 +15,64 @@
 #ifndef SLAB_H_
 #define SLAB_H_
 
-#include <list>
-#include <mutex>
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <list>
+#include <memory>
+#include <mutex>
 
 namespace mooncake {
 namespace tent {
 
 class SlabBase {
+   private:
+    struct SharedState {
+        std::mutex mutex;
+        std::list<void *> free_list;
+        std::atomic<bool> alive{true};
+    };
+
    public:
     SlabBase(size_t block_size);
 
-    ~SlabBase() {
-        for (auto entry : alloc_list_) free(entry);
-        alloc_list_.clear();
-        free_list_.clear();
-    }
+    ~SlabBase();
+
+    SlabBase(const SlabBase &) = delete;
+    SlabBase &operator=(const SlabBase &) = delete;
 
     void *allocate();
 
     void deallocate(void *object);
 
-    static const size_t kMaxFreeListSizeInThread = 128;
-    static const size_t kAllocateBatchSize = 128;
+    // constexpr so ODR-use (for example gtest binding a const reference) does
+    // not need an out-of-line definition.
+    static constexpr size_t kMaxFreeListSizeInThread = 128;
+    static constexpr size_t kAllocateBatchSize = 128;
 
     struct ThreadLocal {
        public:
+        ThreadLocal() = default;
+        ThreadLocal(const ThreadLocal &) = delete;
+        ThreadLocal &operator=(const ThreadLocal &) = delete;
+
+        // noexcept: push_back allocates a list node and can throw. Unreturned
+        // blocks remain in alloc_list_ and are freed with the owning SlabBase.
+        ~ThreadLocal() noexcept {
+            if (empty() || !state) return;
+            try {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (!state->alive.load(std::memory_order_acquire)) return;
+                while (!empty()) {
+                    void *item = nullptr;
+                    dequeue(item);
+                    state->free_list.push_back(item);
+                }
+            } catch (...) {
+            }
+        }
+
         bool enqueue(void *item) {
             if (full()) return false;
             buffer[tail] = item;
@@ -62,16 +93,19 @@ class SlabBase {
         bool full() const { return count == kMaxFreeListSizeInThread; }
         size_t size() const { return count; }
 
+        std::shared_ptr<SharedState> state;
+
        private:
         std::array<void *, kMaxFreeListSizeInThread> buffer;
         int head = 0, tail = 0, count = 0;
     };
 
    private:
+    ThreadLocal &getThreadLocal();
+
     const size_t block_size_;
-    int slab_index_;
-    std::mutex mutex_;
-    std::list<void *> free_list_;
+    uint64_t slab_index_;
+    std::shared_ptr<SharedState> state_;
     std::list<void *> alloc_list_;
 };
 

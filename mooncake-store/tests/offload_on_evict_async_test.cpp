@@ -1448,6 +1448,41 @@ TEST_F(OffloadOnEvictAsyncTest, OffboardingAnOwnerEndsItsCopies) {
     EXPECT_TRUE(Inspect(*service, "b0").offloading);
 }
 
+// With --offload_ordered_buckets a store takes its copies in the order
+// eviction queued them: round after round, and oldest first inside a round.
+// A copy cancelled before the heartbeat leaves no gap, and the copies count
+// toward the owner's room as they do without the flag.
+TEST_F(OffloadOnEvictAsyncTest, OrderedBucketsHandCopiesOverInQueueOrder) {
+    auto config = AsyncConfig();
+    config.offload_config.offload_ordered_buckets = true;
+    auto service = Start(config);
+    MasterServiceTestPeer peer(*service);
+    ASSERT_TRUE(peer.OffloadAsync());
+    const Owner owner = MountOwner(*service, "seg_a", 0x300000000);
+    // Oldest first; the names follow neither age nor hash order.
+    std::vector<std::string> keys;
+    for (int i = 0; i < 12; ++i) {
+        keys.push_back("blk_" + std::to_string(i * 7 % 12));
+        Put(*service, owner, keys.back(), seconds(10 * (12 - i)));
+    }
+
+    // Three rounds before the first heartbeat: 3, 3 and 6 copies.
+    peer.RunBatchEvictForTesting(0.25, 0.25);
+    peer.RunBatchEvictForTesting(0.25, 0.25);
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    ASSERT_EQ(peer.OffloadsInFlight().objects(owner.client_id), 12u);
+    ASSERT_TRUE(service->Remove(keys[4], TenantId::Default(), false));
+
+    auto expected = keys;
+    expected.erase(expected.begin() + 4);
+    const auto taken = Take(*service, owner);
+    EXPECT_EQ(taken, expected);
+    EXPECT_EQ(peer.OffloadsInFlight().objects(owner.client_id), 11u);
+    Land(*service, owner, taken);
+    EXPECT_EQ(peer.OffloadsInFlight().objects(), 0u);
+    EXPECT_EQ(Inspect(*service, keys[0]).disk, 1u);
+}
+
 TEST_F(OffloadOnEvictAsyncTest, TheKnobNeedsOffloadOnEvict) {
     {
         auto config = AsyncConfig();

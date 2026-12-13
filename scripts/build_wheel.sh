@@ -141,6 +141,7 @@ export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${BUILD_DIR_ABS}/mooncake-common:${BUILD
 echo "Cleaning wheel-build directory"
 rm -rf mooncake-wheel/mooncake_transfer_engine*
 rm -rf mooncake-wheel/build/
+rm -rf mooncake-wheel/tent
 rm -f mooncake-wheel/mooncake/*.so
 rm -rf mooncake-wheel/mooncake/_pg_jit
 
@@ -263,12 +264,41 @@ if [ -f ${BUILD_DIR}/mooncake-transfer-engine/src/libtransfer_engine.so ]; then
     cp ${BUILD_DIR}/mooncake-transfer-engine/src/libtransfer_engine.so mooncake-wheel/mooncake/libtransfer_engine.so
 fi
 
-# Copy TENT artifacts when the TENT transport was built (USE_TENT=ON or memfabric).
-if [ -f "${BUILD_DIR}/mooncake-transfer-engine/tent/src/libtent_shared.so" ]; then
-    echo "Copying TENT libraries and Python extension..."
-    cp "${BUILD_DIR}/mooncake-transfer-engine/tent/src/libtent_shared.so" mooncake-wheel/mooncake/
-    cp "${BUILD_DIR}/mooncake-transfer-engine/tent/src/metrics/libtent_metrics.so" mooncake-wheel/mooncake/
-    cp "${BUILD_DIR}"/mooncake-transfer-engine/tent/src/python/tent.cpython-*.so mooncake-wheel/mooncake/
+# Copy TENT artifacts when the TENT transport was built (USE_TENT=ON, the
+# Ascend NPU wheel, or memfabric). libtent_shared.so is the TENT C API, and
+# libtent_metrics.so is the process-wide metrics singleton the TENT modules
+# link against. With USE_TENT the Python extension must exist as well; the
+# wheel installs it as mooncake.tent and re-exports it from the staged
+# top-level tent package.
+TENT_LIB_DIR="${BUILD_DIR}/mooncake-transfer-engine/tent/src"
+if [ -f "${TENT_LIB_DIR}/libtent_shared.so" ]; then
+    TENT_METRICS_SO="${TENT_LIB_DIR}/metrics/libtent_metrics.so"
+    if [ ! -f "${TENT_METRICS_SO}" ]; then
+        echo "Error: TENT was built without libtent_metrics.so"
+        exit 1
+    fi
+    echo "Copying TENT libraries..."
+    cp "${TENT_LIB_DIR}/libtent_shared.so" mooncake-wheel/mooncake/
+    cp "${TENT_METRICS_SO}" mooncake-wheel/mooncake/
+    TENT_BUILD=1
+fi
+
+TENT_PYTHON_SOS=$(compgen -G "${TENT_LIB_DIR}/python/tent.cpython-*.so" || true)
+if [ -z "${TENT_PYTHON_SOS}" ] && [ "${USE_TENT:-false}" = "true" ]; then
+    echo "Error: USE_TENT is enabled but the build produced no TENT Python extension; initialize the pybind11 submodule and rebuild"
+    exit 1
+fi
+if [ -n "${TENT_PYTHON_SOS}" ]; then
+    if [ "$(printf '%s\n' "${TENT_PYTHON_SOS}" | wc -l)" -ne 1 ]; then
+        echo "Error: expected one TENT Python extension, found:"
+        echo "${TENT_PYTHON_SOS}"
+        exit 1
+    fi
+    echo "Copying TENT Python extension..."
+    cp "${TENT_PYTHON_SOS}" mooncake-wheel/mooncake/
+    mkdir -p mooncake-wheel/tent
+    cp python/tent_wheel/__init__.py mooncake-wheel/tent/__init__.py
+    TENT_BUILD=1
 fi
 
 # Copy ascend_transport.so to mooncake directory (only when USE_ASCEND_DIRECT or USE_ASCEND is set)
@@ -466,6 +496,7 @@ WHEEL_DIR="$(pwd)"
 cleanup_wheel_metadata_state() {
     [[ -f "${WHEEL_DIR}/pyproject.toml.backup" ]] && mv "${WHEEL_DIR}/pyproject.toml.backup" "${WHEEL_DIR}/pyproject.toml"
     rm -f "${WHEEL_DIR}/README.md"
+    rm -rf "${WHEEL_DIR}/tent"
     cleanup_migrated_python_staging
     cleanup_conductor_smoke
 }
@@ -638,15 +669,15 @@ fi
 if [ "$NPU_BUILD" = "1" ]; then
     echo "Pre-setting RPATH=\$ORIGIN on NPU ELF files..."
     find "$WHEEL_PACKAGE_DIR" -type f -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0 | xargs -0 patchelf --force-rpath --set-rpath '$ORIGIN'
-fi
-
-# Prioritize the package directory for sibling-library lookup while preserving
-# build-time dependency paths needed by auditwheel.
-if [ "${MEMFABRIC_BUILD:-0}" = "1" ]; then
-    echo "Prioritizing package-local RPATH for memfabric ELF files..."
+elif [ "${MEMFABRIC_BUILD:-0}" = "1" ] || [ "${TENT_BUILD:-0}" = "1" ]; then
+    # Prioritize the package directory for sibling-library lookup while preserving
+    # build-time dependency paths needed by auditwheel; TENT wheels rely on $ORIGIN
+    # to find libtent_metrics.so instead of a bundled second copy.
+    echo "Prioritizing package-local RPATH for staged ELF files..."
+    package_origin_rpath='$ORIGIN'
     while IFS= read -r -d '' elf_file; do
         existing_rpath=$(patchelf --print-rpath "$elf_file")
-        patchelf --set-rpath "\$ORIGIN${existing_rpath:+:$existing_rpath}" "$elf_file"
+        patchelf --set-rpath "${package_origin_rpath}${existing_rpath:+:$existing_rpath}" "$elf_file"
     done < <(find "$WHEEL_PACKAGE_DIR" -type f \
         -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0)
 fi
