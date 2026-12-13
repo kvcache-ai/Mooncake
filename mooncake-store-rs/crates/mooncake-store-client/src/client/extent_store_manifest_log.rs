@@ -648,9 +648,7 @@ fn find_next_manifest_frame(bytes: &[u8], from: usize) -> Result<Option<usize>> 
     let magic = MANIFEST_RECORD_MAGIC.to_le_bytes();
     let mut index = from;
     while index + MANIFEST_RECORD_MIN_LEN <= bytes.len() {
-        if bytes[index..index + 4] == magic
-            && accept_manifest_frame(bytes, index)?.is_some()
-        {
+        if bytes[index..index + 4] == magic && accept_manifest_frame(bytes, index)?.is_some() {
             return Ok(Some(index));
         }
         index += 1;
