@@ -1638,7 +1638,7 @@ PGResult<void> MooncakeCommunicator::syncActiveRanksMirror() const {
             cudaMemcpyHostToDevice, active_ranks_mirror_stream_.value().get()));
         // Outside same-device kernel recovery, complete this independent
         // mirror stream before publishing the new GroupView epoch.
-        PG_TRY(active_ranks_mirror_stream_.value().synchronize());
+        PG_TRY(active_ranks_mirror_stream_.value().synchronizeIndependent());
     } else {
         auto active_ranks = getActiveRanks();
         std::memcpy(active_ranks_mirror_, active_ranks.data(), bytes);

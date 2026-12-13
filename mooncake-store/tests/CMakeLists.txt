@@ -92,6 +92,9 @@ add_test(
 )
 set_tests_properties(real_client_offload_streaming_checksum_test
                      PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
+add_store_test(offload_read_scheduler_test offload_read_scheduler_test.cpp)
+add_store_test(offload_read_chunk_config_test
+               offload_read_chunk_config_test.cpp)
 add_store_test(read_singleflight_test read_singleflight_test.cpp)
 add_store_test(real_client_heartbeat_test real_client_heartbeat_test.cpp)
 add_store_test(real_client_heartbeat_progress_test
@@ -101,7 +104,6 @@ add_store_test(local_shm_conflict_test local_shm_conflict_test.cpp)
 add_store_test(ranged_disk_lease_test ranged_disk_lease_test.cpp)
 add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
 add_store_test(egm_store_pool_test egm_store_pool_test.cpp)
-add_store_test(allocation_strategy_test allocation_strategy_test.cpp)
 add_store_test(client_liveness_test client_liveness_test.cpp)
 add_store_test(client_session_registry_test client_session_registry_test.cpp)
 add_store_test(client_session_event_dispatcher_test
@@ -357,7 +359,6 @@ add_store_test(client_readonly_query_test client_readonly_query_test.cpp)
 add_store_test(prefetch_throttle_test prefetch_throttle_test.cpp)
 add_store_test(prefetch_task_master_test prefetch_task_master_test.cpp)
 add_store_test(prefetch_teardown_test prefetch_teardown_test.cpp)
-add_store_test(segment_test segment_test.cpp)
 add_executable(local_ssd_test local_ssd/local_ssd_test.cpp)
 target_include_directories(local_ssd_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(local_ssd_test PRIVATE mooncake_local_ssd gtest

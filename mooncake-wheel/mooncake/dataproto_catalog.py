@@ -117,6 +117,7 @@ class DataProtoCatalog:
         if (
             current is None
             or fragment_id not in self._managed_fragments
+            or self._fragment_refcounts.get(fragment_id, 0) <= 0
             or current != normalized_previous
         ):
             return self._reject_append(
