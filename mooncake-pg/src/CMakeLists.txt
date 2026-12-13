@@ -169,8 +169,16 @@ elseif(USE_XPU)
   target_compile_options(mooncake_pg_device PRIVATE ${_pg_xpu_sycl_flags})
   target_link_options(mooncake_pg_device PRIVATE ${_pg_xpu_sycl_flags})
   target_compile_features(mooncake_pg_device PRIVATE cxx_std_20)
+  # xpuMalloc and xpuFree call Level Zero directly.
+  find_library(MOONCAKE_PG_ZE_LOADER ze_loader)
+  if(NOT MOONCAKE_PG_ZE_LOADER)
+    message(FATAL_ERROR "Mooncake PG on XPU needs the Level Zero loader "
+                        "(libze_loader)")
+  endif()
+  target_link_libraries(mooncake_pg_device PRIVATE ${MOONCAKE_PG_ZE_LOADER})
   # Link no library that auditwheel bundles, such as glog: the wheel adds this
   # library after the repair, so it would keep the library's original name.
+  # The Level Zero loader is excluded from the repair, as for the XPU EP.
 endif()
 
 set_target_properties(

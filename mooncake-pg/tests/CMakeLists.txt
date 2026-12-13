@@ -63,7 +63,8 @@ if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_XPU)
   target_include_directories(
     pg_xpu_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
                                 ${CMAKE_CURRENT_SOURCE_DIR}/../src)
-  target_link_libraries(pg_xpu_runtime_test PRIVATE mooncake_pg_device
-                                                    gtest_main)
+  target_link_libraries(
+    pg_xpu_runtime_test PRIVATE mooncake_pg_device ${MOONCAKE_PG_ZE_LOADER}
+                                gtest_main)
   add_test(NAME pg_xpu_runtime_test COMMAND pg_xpu_runtime_test)
 endif()

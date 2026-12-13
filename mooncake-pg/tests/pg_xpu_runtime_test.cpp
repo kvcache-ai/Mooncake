@@ -4,12 +4,15 @@
 // throws produces one. Needs an Intel GPU, and skips without one.
 
 #include <gtest/gtest.h>
+#include <level_zero/ze_api.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include <sycl/sycl.hpp>
 #include <thread>
 
@@ -83,6 +86,95 @@ TEST_F(PgXpuRuntimeTest, DeviceSynchronizeReportsAFailureOnTheDefaultStream) {
     failAsynchronously(nullptr);
     EXPECT_EQ(xpuDeviceSynchronize(), xpuErrorUnknown);
     EXPECT_EQ(xpuDeviceSynchronize(), xpuSuccess);
+}
+
+// xpuMalloc allocates with Level Zero rather than through SYCL. The runtime
+// copies and fills with kernels only memory that SYCL reports as device memory
+// of the queue's device, and hands other memory to queue.memcpy, which can
+// hang (see copyOnStream). SYCL must therefore report this memory as device
+// memory of the current device, and copies and fills through it must work.
+TEST_F(PgXpuRuntimeTest, MallocReturnsDeviceMemoryOfTheCurrentDevice) {
+    constexpr size_t kBytes = 1 << 20;
+    void* a = nullptr;
+    void* b = nullptr;
+    uint8_t* host = nullptr;
+    ASSERT_EQ(xpuMalloc(&a, kBytes), xpuSuccess);
+    ASSERT_EQ(xpuMalloc(&b, kBytes), xpuSuccess);
+    ASSERT_EQ(xpuHostAlloc(reinterpret_cast<void**>(&host), kBytes, 0),
+              xpuSuccess);
+    const sycl::queue& queue = pgXpuQueue(stream_);
+    for (void* ptr : {a, b}) {
+        EXPECT_EQ(sycl::get_pointer_type(ptr, queue.get_context()),
+                  sycl::usm::alloc::device);
+        EXPECT_EQ(sycl::get_pointer_device(ptr, queue.get_context()),
+                  queue.get_device());
+    }
+
+    for (size_t i = 0; i < kBytes; ++i) host[i] = static_cast<uint8_t>(i * 7);
+    ASSERT_EQ(xpuMemcpyAsync(a, host, kBytes, xpuMemcpyHostToDevice, stream_),
+              xpuSuccess);
+    ASSERT_EQ(xpuMemcpyAsync(b, a, kBytes, xpuMemcpyDeviceToDevice, stream_),
+              xpuSuccess);
+    ASSERT_EQ(xpuMemsetAsync(b, 0x5a, 4096, stream_), xpuSuccess);
+    ASSERT_EQ(xpuMemsetAsync(host, 0, kBytes, stream_), xpuSuccess);
+    ASSERT_EQ(xpuMemcpyAsync(host, b, kBytes, xpuMemcpyDeviceToHost, stream_),
+              xpuSuccess);
+    ASSERT_EQ(xpuStreamSynchronize(stream_), xpuSuccess);
+    size_t wrong = 0;
+    for (size_t i = 0; i < kBytes; ++i) {
+        const uint8_t expected = i < 4096 ? 0x5a : static_cast<uint8_t>(i * 7);
+        if (host[i] != expected) ++wrong;
+    }
+    EXPECT_EQ(wrong, 0u);
+
+    EXPECT_EQ(xpuFree(a), xpuSuccess);
+    EXPECT_EQ(xpuFree(b), xpuSuccess);
+    EXPECT_EQ(xpuFree(nullptr), xpuSuccess);
+    EXPECT_EQ(xpuFreeHost(host), xpuSuccess);
+}
+
+// sycl::malloc_device allocates more than the device's maxMemAllocSize, so a
+// P2P pool set that large must still allocate. A B60 allows almost all of its
+// memory in one allocation, so there the test needs a lower limit from the
+// compute runtime: NEOReadDebugKeys=1 OverrideMaxMemAllocSizeMb=1024.
+TEST_F(PgXpuRuntimeTest, MallocAllocatesMoreThanTheDeviceAllocationLimit) {
+    const sycl::queue& queue = pgXpuQueue(stream_);
+    ze_device_properties_t properties{};
+    properties.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+    ASSERT_EQ(zeDeviceGetProperties(
+                  sycl::get_native<sycl::backend::ext_oneapi_level_zero>(
+                      queue.get_device()),
+                  &properties),
+              ZE_RESULT_SUCCESS);
+    constexpr size_t kTail = 4096;
+    const size_t bytes = properties.maxMemAllocSize + (2u << 20);
+    const uint64_t memory =
+        queue.get_device().get_info<sycl::info::device::global_mem_size>();
+    if (bytes > memory / 4 * 3) {
+        GTEST_SKIP() << "maxMemAllocSize " << properties.maxMemAllocSize
+                     << " is too close to the device memory " << memory
+                     << "; lower it with NEOReadDebugKeys=1 "
+                        "OverrideMaxMemAllocSizeMb=1024";
+    }
+    void* ptr = nullptr;
+    ASSERT_EQ(xpuMalloc(&ptr, bytes), xpuSuccess)
+        << "maxMemAllocSize " << properties.maxMemAllocSize;
+    uint8_t* host = nullptr;
+    ASSERT_EQ(xpuHostAlloc(reinterpret_cast<void**>(&host), kTail, 0),
+              xpuSuccess);
+    uint8_t* tail = static_cast<uint8_t*>(ptr) + bytes - kTail;
+    ASSERT_EQ(xpuMemsetAsync(tail, 0x3c, kTail, stream_), xpuSuccess);
+    ASSERT_EQ(xpuMemsetAsync(host, 0, kTail, stream_), xpuSuccess);
+    ASSERT_EQ(xpuMemcpyAsync(host, tail, kTail, xpuMemcpyDeviceToHost, stream_),
+              xpuSuccess);
+    ASSERT_EQ(xpuStreamSynchronize(stream_), xpuSuccess);
+    size_t wrong = 0;
+    for (size_t i = 0; i < kTail; ++i) {
+        if (host[i] != 0x3c) ++wrong;
+    }
+    EXPECT_EQ(wrong, 0u);
+    EXPECT_EQ(xpuFree(ptr), xpuSuccess);
+    EXPECT_EQ(xpuFreeHost(host), xpuSuccess);
 }
 
 // The worker would send the send buffer as soon as the gate publishes the

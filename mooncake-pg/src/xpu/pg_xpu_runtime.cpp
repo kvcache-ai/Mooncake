@@ -20,6 +20,9 @@
 #include <utility>
 #include <vector>
 
+#include <level_zero/ze_api.h>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
+
 #include "pg_xpu_queue.h"
 
 struct MooncakePgXpuEvent {
@@ -38,6 +41,12 @@ namespace {
 // name.
 void logToStderr(const std::string& message) {
     std::fprintf(stderr, "Mooncake PG (XPU): %s\n", message.c_str());
+}
+
+void logZeFailure(const std::string& call, ze_result_t result) {
+    char code[16];
+    std::snprintf(code, sizeof(code), "0x%x", static_cast<unsigned>(result));
+    logToStderr(call + " failed: Level Zero result " + code);
 }
 
 // The async_handler of the queues this runtime creates. SYCL reports a
@@ -60,6 +69,13 @@ std::unique_ptr<sycl::queue> newQueue(const sycl::context& context,
 struct XpuRuntime {
     std::vector<sycl::device> devices;
     sycl::context context;
+    // The Level Zero handles of context and devices, for xpuMalloc and
+    // xpuFree.
+    ze_context_handle_t ze_context = nullptr;
+    std::vector<ze_device_handle_t> ze_devices;
+    // Each device's maxMemAllocSize, the largest allocation it allows without
+    // relaxed limits; 0 if the query failed.
+    std::vector<uint64_t> ze_max_alloc_sizes;
     // One in-order queue per device for calls that pass no stream.
     std::vector<std::unique_ptr<sycl::queue>> default_queues;
 
@@ -83,8 +99,22 @@ struct XpuRuntime {
     XpuRuntime(std::vector<sycl::device> devs, sycl::context ctx)
         : devices(std::move(devs)),
           context(std::move(ctx)),
+          ze_context(
+              sycl::get_native<sycl::backend::ext_oneapi_level_zero>(context)),
           seen_queues(devices.size()) {
         for (const auto& device : devices) {
+            const ze_device_handle_t ze_device =
+                sycl::get_native<sycl::backend::ext_oneapi_level_zero>(device);
+            ze_devices.push_back(ze_device);
+            ze_device_properties_t properties{};
+            properties.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+            const ze_result_t result =
+                zeDeviceGetProperties(ze_device, &properties);
+            if (result != ZE_RESULT_SUCCESS) {
+                logZeFailure("zeDeviceGetProperties", result);
+            }
+            ze_max_alloc_sizes.push_back(
+                result == ZE_RESULT_SUCCESS ? properties.maxMemAllocSize : 0);
             default_queues.push_back(newQueue(context, device));
         }
     }
@@ -603,17 +633,48 @@ xpuError_t xpuDeviceSynchronize() {
     }
 }
 
+// The memory is allocated with zeMemAllocDevice, not sycl::malloc_device, so
+// that it is resident only on its own device. PG shares these buffers (the
+// collective buffers and the P2P pools) with the peer ranks' processes through
+// TENT's Level Zero IPC, and accesses them only from their own device. The
+// SYCL runtime's memory provider also makes each allocation resident on every
+// other device of the context (zeContextMakeMemoryResident). With the
+// out-of-tree xe driver on Linux 6.6, collectives over such buffers then fail
+// or return wrong data, and they do the same for a zeMemAllocDevice
+// allocation made resident on the peer device. The memory is still ordinary
+// USM in the context: SYCL reports it as device memory of its device, and
+// kernels and copies use it as usual. It must be freed with xpuFree. Like the
+// SYCL runtime's provider, an allocation larger than the device's
+// maxMemAllocSize asks for relaxed limits, so a P2P pool set larger than that
+// (MOONCAKE_P2P_POOL_SIZE) still allocates.
 xpuError_t xpuMalloc(void** ptr, size_t size) {
     if (!ptr) return fail(xpuErrorInvalidValue);
+    *ptr = nullptr;
     auto* rt = runtimeOrNull();
     if (!rt) return fail(xpuErrorNoDevice);
-    try {
-        *ptr = sycl::malloc_device(size, rt->devices[mooncake::current_device],
-                                   rt->context);
-    } catch (const std::exception& e) {
-        return failWith("xpuMalloc", e);
+    const int device = mooncake::current_device;
+    ze_device_mem_alloc_desc_t desc{};
+    desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+    ze_relaxed_allocation_limits_exp_desc_t relaxed{};
+    relaxed.stype = ZE_STRUCTURE_TYPE_RELAXED_ALLOCATION_LIMITS_EXP_DESC;
+    relaxed.flags = ZE_RELAXED_ALLOCATION_LIMITS_EXP_FLAG_MAX_SIZE;
+    const uint64_t limit = rt->ze_max_alloc_sizes[device];
+    if (limit > 0 && size > limit) desc.pNext = &relaxed;
+    void* allocated = nullptr;
+    const ze_result_t result =
+        zeMemAllocDevice(rt->ze_context, &desc, size, /*alignment=*/0,
+                         rt->ze_devices[device], &allocated);
+    if (result != ZE_RESULT_SUCCESS || !allocated) {
+        if (result != ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY &&
+            result != ZE_RESULT_ERROR_UNSUPPORTED_SIZE) {
+            mooncake::logZeFailure(
+                "zeMemAllocDevice of " + std::to_string(size) + " bytes",
+                result);
+        }
+        return fail(xpuErrorMemoryAllocation);
     }
-    return *ptr ? xpuSuccess : fail(xpuErrorMemoryAllocation);
+    *ptr = allocated;
+    return xpuSuccess;
 }
 
 xpuError_t xpuFree(void* ptr) {
@@ -624,11 +685,15 @@ xpuError_t xpuFree(void* ptr) {
         const int device = mooncake::deviceIndexOf(
             *rt, sycl::get_pointer_device(ptr, rt->context));
         if (device >= 0) mooncake::waitDevice(*rt, device);
-        sycl::free(ptr, rt->context);
-        return xpuSuccess;
     } catch (const std::exception& e) {
         return failWith("xpuFree", e);
     }
+    const ze_result_t result = zeMemFree(rt->ze_context, ptr);
+    if (result != ZE_RESULT_SUCCESS) {
+        mooncake::logZeFailure("zeMemFree", result);
+        return fail(xpuErrorInvalidValue);
+    }
+    return xpuSuccess;
 }
 
 xpuError_t xpuHostAlloc(void** ptr, size_t size, unsigned int /*flags*/) {
