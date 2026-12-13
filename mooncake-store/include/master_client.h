@@ -2,7 +2,9 @@
 
 #include "cold_write.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <memory>
 #include <string>
@@ -72,12 +74,10 @@ inline void ApplyRpcTimeoutOverrides(ClientConfig& client_config,
 }
 
 inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig(
-    bool ha_enabled = false) {
+    bool runtime_control = false) {
     RpcClientPool::PoolConfig config;
-    if (ha_enabled) {
-        // HA monitor and heartbeat loops own the retry schedule. Keep each
-        // attempt bounded so a deleted pod IP that silently drops SYNs cannot
-        // block failover on YLT's default 4 x 30-second retry budget.
+    if (runtime_control) {
+        // The heartbeat and leader monitor loops schedule their own retries.
         config.connect_retry_count = 0;
         config.reconnect_wait_time = std::chrono::milliseconds{0};
         config.client_config.connect_timeout_duration = std::chrono::seconds{1};
@@ -89,6 +89,12 @@ inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig(
 
     ApplyRpcTimeoutOverrides(config.client_config,
                              RpcTimeoutConfig::FromEnvironment());
+    if (runtime_control) {
+        // One stalled Ping or ServiceReady can otherwise consume the master's
+        // entire 30s liveness budget before the heartbeat loop can retry.
+        auto& timeout = config.client_config.request_timeout_duration;
+        timeout = std::min(timeout, std::chrono::milliseconds{2000});
+    }
     return config;
 }
 
@@ -105,10 +111,10 @@ class MasterClient {
                            detail::MakeMasterRpcClientPoolConfig()),
           ha_control_client_accessor_(
               GetStoreRpcClientIoContextPool(),
-              detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true)),
+              detail::MakeMasterRpcClientPoolConfig(/*runtime_control=*/true)),
           ha_probe_client_accessor_(
               GetStoreRpcClientIoContextPool(),
-              detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true)),
+              detail::MakeMasterRpcClientPoolConfig(/*runtime_control=*/true)),
           client_id_(client_id),
           tenant_id_(std::move(tenant_id)),
           metrics_(metrics) {}
