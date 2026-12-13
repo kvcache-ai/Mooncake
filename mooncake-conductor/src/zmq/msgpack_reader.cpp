@@ -44,19 +44,19 @@ MapReader::MapReader(const object& value,
                      " must be a string";
             return;
         }
-        const std::string key(item.key.via.str.ptr, item.key.via.str.size);
+        const std::string_view key(item.key.via.str.ptr, item.key.via.str.size);
         if (!recognized_fields.contains(key)) {
             continue;
         }
         if (!fields_.emplace(key, &item.val).second) {
-            error_ = "duplicate recognized key: " + key;
+            error_ = "duplicate recognized key: " + std::string(key);
             return;
         }
     }
 }
 
 const object* MapReader::Get(std::string_view name) const {
-    auto it = fields_.find(std::string(name));
+    auto it = fields_.find(name);
     return it == fields_.end() ? nullptr : it->second;
 }
 
