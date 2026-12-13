@@ -273,7 +273,8 @@ bool CustomTopologyConfigured() {
     return path != nullptr && path[0] != '\0';
 }
 
-// Private mmap on A5 only. Device RoCE and HCCS keep aclrtMallocHost.
+// Private mmap on A5 only. Device RoCE and HCCS keep aclrtMallocHost unless
+// HostThpRequested().
 bool HostMmapRequested() {
     if (!IsA5Soc()) {
         return false;
@@ -284,6 +285,28 @@ bool HostMmapRequested() {
     const char* config = GetEnvWithFallback("MC_ASCEND_GLOBAL_RESOURCE_CONFIG",
                                             "ASCEND_GLOBAL_RESOURCE_CONFIG");
     return HasRoceHostProtocolDesc(config);
+}
+
+// Opt-in THP backing for host Store segments on SoCs that otherwise use
+// aclrtMallocHost. That memory is a driver mapping of /dev/davinci_manager, so
+// the host THP policy never applies to it, even with THP set to "always".
+// With this set, the segment is a private anonymous mapping advised with
+// MADV_HUGEPAGE, the same one A5 host RoCE uses. Off by default because
+// registering such memory with device RoCE has not been validated everywhere
+// aclrtMallocHost works.
+bool HostThpRequested() {
+    const char* value = std::getenv("MC_ASCEND_USE_HOST_THP");
+    if (value == nullptr || value[0] == '\0') {
+        return false;
+    }
+    const auto parsed = ParseBoolValue(value);
+    if (!parsed.has_value()) {
+        LOG(WARNING) << "Invalid value '" << value
+                     << "' for MC_ASCEND_USE_HOST_THP, treating it as "
+                        "disabled";
+        return false;
+    }
+    return *parsed;
 }
 
 // Host segments backed by an mmap rather than aclrtMallocHost. The mapped
@@ -579,7 +602,7 @@ void* AllocateStoreMemoryImpl(size_t total_size, const std::string& protocol) {
     if (SharedHostMemRequested()) {
         return allocate_host_mapping(total_size, /*shared=*/true);
     }
-    if (HostMmapRequested()) {
+    if (HostMmapRequested() || HostThpRequested()) {
         return allocate_host_mapping(total_size, /*shared=*/false);
     }
 

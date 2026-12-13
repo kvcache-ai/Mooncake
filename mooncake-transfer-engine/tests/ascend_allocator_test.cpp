@@ -16,10 +16,15 @@
 
 #include <acl/acl.h>
 
+#include <cinttypes>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "ascend_affinity.h"
@@ -65,6 +70,35 @@ void ResetMocks() {
     unsetenv("ASCEND_ENABLE_USE_FABRIC_MEM");
     unsetenv("MC_ASCEND_USE_SHMEM");
     unsetenv("ASCEND_USE_SHMEM");
+    unsetenv("MC_ASCEND_USE_HOST_THP");
+}
+
+// True if the VmFlags of the /proc/self/smaps VMA containing addr carry "hg",
+// that is, the range was madvise(MADV_HUGEPAGE)'d.
+bool VmaHasHugepageAdvice(const void* addr) {
+    std::ifstream smaps("/proc/self/smaps");
+    const auto target = reinterpret_cast<uintptr_t>(addr);
+    std::string line;
+    bool in_vma = false;
+    while (std::getline(smaps, line)) {
+        uintptr_t start = 0;
+        uintptr_t end = 0;
+        // Only VMA header lines ("start-end perms ...") parse as two values.
+        if (std::sscanf(line.c_str(), "%" SCNxPTR "-%" SCNxPTR, &start, &end) ==
+            2) {
+            in_vma = target >= start && target < end;
+            continue;
+        }
+        if (in_vma && line.rfind("VmFlags:", 0) == 0) {
+            std::istringstream flags(line.substr(8));
+            std::string flag;
+            while (flags >> flag) {
+                if (flag == "hg") return true;
+            }
+            return false;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -144,6 +178,7 @@ class AscendAllocatorTest : public ::testing::Test {
         unsetenv("ASCEND_USE_SHMEM");
         unsetenv("MC_ASCEND_ENABLE_USE_FABRIC_MEM");
         unsetenv("ASCEND_ENABLE_USE_FABRIC_MEM");
+        unsetenv("MC_ASCEND_USE_HOST_THP");
     }
 };
 
@@ -258,6 +293,45 @@ TEST_F(AscendAllocatorTest, McAscendEnvTakesPrecedenceOverLegacy) {
     std::string handle;
     EXPECT_TRUE(ascend_get_shared_host_handle(ptr, &handle));
     ascend_free_memory("ascend", ptr);
+}
+
+// Without the opt-in, the default 910B host segment stays on aclrtMallocHost.
+// With it, the segment is a private THP-advised mapping, so the host THP
+// policy can back it (issue #6257).
+TEST_F(AscendAllocatorTest, HostThpOptInUsesThpAdvisedPrivateMapping) {
+    ascend_allocator_set_runtime_flags(false, false);
+    constexpr size_t kSize = 4096;
+
+    setenv("MC_ASCEND_USE_HOST_THP", "1", 1);
+    void* ptr = ascend_allocate_memory(kSize, "ascend");
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_EQ(g_malloc_host_calls, 0);
+    EXPECT_TRUE(ascend_is_store_memory(ptr, kSize));
+    // madvise(MADV_HUGEPAGE) needs a THP-enabled kernel.
+    if (access("/sys/kernel/mm/transparent_hugepage/enabled", F_OK) == 0) {
+        EXPECT_TRUE(VmaHasHugepageAdvice(ptr));
+    }
+    std::string handle;
+    EXPECT_FALSE(ascend_get_shared_host_handle(ptr, &handle))
+        << "a private mapping has nothing to share";
+
+    ascend_free_memory("ascend", ptr);
+    EXPECT_EQ(g_free_host_calls, 0) << "freed with munmap, not aclrtFreeHost";
+    EXPECT_FALSE(ascend_is_store_memory(ptr, kSize));
+}
+
+TEST_F(AscendAllocatorTest, HostThpDisabledOrInvalidKeepsMallocHost) {
+    ascend_allocator_set_runtime_flags(false, false);
+    for (const char* value : {"0", "off", "bogus"}) {
+        g_malloc_host_calls = 0;
+        g_free_host_calls = 0;
+        setenv("MC_ASCEND_USE_HOST_THP", value, 1);
+        void* ptr = ascend_allocate_memory(4096, "ascend");
+        ASSERT_NE(ptr, nullptr) << value;
+        EXPECT_EQ(g_malloc_host_calls, 1) << value;
+        ascend_free_memory("ascend", ptr);
+        EXPECT_EQ(g_free_host_calls, 1) << value;
+    }
 }
 
 }  // namespace
