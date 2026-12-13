@@ -5603,8 +5603,7 @@ bool MasterService::RunKvcsProbePass() {
     }
     std::optional<KvcsProbeNode> selected;
     const auto tenants = kvcs_index_.Tenants();
-    // Rotate pending batches and new scans alike, so an offline tenant keeps
-    // its round without blocking serving peers.
+    // Rotate pending batches so offline tenants cannot block serving peers.
     for (size_t i = 0; i < tenants.size(); ++i) {
         const auto& tenant = tenants[worker.next_tenant++ % tenants.size()];
         const auto backend = kvcs_index_.BackendForTenant(tenant);

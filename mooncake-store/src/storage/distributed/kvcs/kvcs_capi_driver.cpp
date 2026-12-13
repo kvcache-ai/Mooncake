@@ -2092,9 +2092,7 @@ class KvcsCapiDriver final : public KvcsDriver {
             return results;
         }
 
-        // Staging keys remain deterministic for retry compatibility. A
-        // committed manifest references only fresh private copies of this
-        // call's input.
+        // Commit private copies; staging keys remain shared by retries.
         std::vector<UUID> generations(groups.size());
         std::vector<RawPutRecord> private_records;
         std::vector<size_t> private_indices(requests.size());
