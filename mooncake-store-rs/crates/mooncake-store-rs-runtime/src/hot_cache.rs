@@ -339,6 +339,24 @@ impl LocalHotCache {
         }
         self.insert(key, &payload)
     }
+}
+
+#[allow(
+    dead_code,
+    reason = "invalidate_many cannot yet preserve in-flight pins"
+)]
+impl LocalHotCache {
+    pub(crate) fn clear(&self) {
+        let mut inner = self.inner.lock();
+        inner.key_to_block.clear();
+        for block in &mut inner.blocks {
+            block.key = None;
+            // In-flight readers still need the original generation and bytes.
+            if block.pins == 0 {
+                block.len = 0;
+            }
+        }
+    }
 
     pub(crate) fn invalidate(&self, key: &HotCacheKey) {
         let mut inner = self.inner.lock();
@@ -370,7 +388,9 @@ impl LocalHotCache {
     pub(crate) fn contains(&self, key: &HotCacheKey) -> bool {
         self.inner.lock().key_to_block.contains_key(key)
     }
+}
 
+impl LocalHotCache {
     fn block_offset(&self, block_id: usize) -> usize {
         block_id * self.block_size
     }

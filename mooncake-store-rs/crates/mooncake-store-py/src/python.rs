@@ -1204,7 +1204,7 @@ impl PyMooncakeDistributedStore {
                 let cache_keys = keys.clone();
                 let cache_tenant = tenant.clone();
                 let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
+                let result = run_without_gil(move || {
                     dispatcher.run(move |client| {
                         let objects = keys
                             .iter()
@@ -1222,9 +1222,10 @@ impl PyMooncakeDistributedStore {
                             .collect::<Vec<_>>();
                         client.batch_remove(&objects, force).map(|_| ())
                     })
-                })
-                .map_err(store_error_to_py)?;
+                });
+                // The client removes keys in order and can fail after deleting a prefix.
                 dispatcher.invalidate_keys(cache_keys, cache_tenant);
+                result.map_err(store_error_to_py)?;
                 Ok(vec![0; key_count])
             }
         }
@@ -1440,8 +1441,8 @@ impl PyMooncakeDistributedStore {
     /// this as a successful cold-tier handoff.
     fn debug_evict_all(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dispatcher = self.real_dispatcher()?;
-        let result = run_without_gil(move || dispatcher.run(|client| client.debug_evict_all()))
-            .map_err(store_error_to_py)?;
+        let result =
+            run_without_gil(move || dispatcher.debug_evict_all()).map_err(store_error_to_py)?;
         let dict = PyDict::new(py);
         dict.set_item("completed", result.completed)?;
         dict.set_item("remaining_hot_replicas", result.remaining_hot_replicas)?;
@@ -3848,6 +3849,33 @@ mod tests {
             .free(read_ptr)
             .expect("dummy read buffer should free");
         server.shutdown().expect("dummy server should stop");
+    }
+
+    #[test]
+    fn real_hot_cache_invalidates_on_partial_batch_remove_and_debug_eviction() {
+        let _guard = env_test_lock().lock();
+        let _cache_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_CACHE_SIZE", "4096");
+        let _block_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_BLOCK_SIZE", "1024");
+        let _use_shm = EnvVarGuard::unset("MC_STORE_LOCAL_HOT_CACHE_USE_SHM");
+        init_python();
+        let mut store = build_real_store("py-cache-invalidation");
+        let dispatcher = store.real_dispatcher().unwrap();
+        for key in ["first", "second"] {
+            dispatcher
+                .run(move |client| client.put(key, b"old"))
+                .unwrap();
+            assert_eq!(dispatcher.get_value(key.into(), None).unwrap(), b"old");
+            assert!(dispatcher.hot_cache_contains_for_test("default", key));
+        }
+        assert!(store
+            .batch_remove(vec!["first".into(), "missing".into()], false, None)
+            .is_err());
+        assert!(!dispatcher.hot_cache_contains_for_test("default", "first"));
+        assert!(dispatcher.get_value("first".into(), None).is_err());
+        assert!(dispatcher.hot_cache_contains_for_test("default", "second"));
+        Python::with_gil(|py| store.debug_evict_all(py)).unwrap();
+        assert!(!dispatcher.hot_cache_contains_for_test("default", "second"));
+        store.close();
     }
 
     #[test]
