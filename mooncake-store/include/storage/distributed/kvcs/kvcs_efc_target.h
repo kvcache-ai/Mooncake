@@ -10,11 +10,11 @@
 namespace mooncake {
 
 struct KvcsEfcTarget {
-    uint32_t mountpoint_index = 1;
+    uint32_t mountpoint_index = 0;
     std::string mountpoint_id;
 };
 
-// This stage accepts exactly one shared KVCacheStore mountpoint.
+// Resolve one mountpoint for the Low Level driver.
 tl::expected<KvcsEfcTarget, ErrorCode> LoadKvcsEfcTarget(
     const std::string& config_path);
 

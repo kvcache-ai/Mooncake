@@ -72,6 +72,10 @@ class QueryResult {
     }
 };
 
+namespace test {
+struct ClientDfsStorageKeyTestPeer;
+}  // namespace test
+
 /**
  * @brief Client for interacting with the mooncake distributed object store
  */
@@ -149,6 +153,15 @@ class Client {
     // Test-only accessor for the wiring above: the initiator this client
     // ended up with (nullptr = NoF unavailable in this process).
     std::shared_ptr<NVMeoFInitiator> GetNofInitiatorForTesting() const;
+
+    // Test-only seam: attaches a pre-built distributed storage backend so the
+    // KVCS object-storage paths can be exercised with a fake driver without
+    // connecting to a master. Not thread-safe; set before the client is used
+    // and reset (pass nullptr) afterwards.
+    void SetDfsStorageBackendForTesting(
+        std::shared_ptr<DistributedStorageBackend> backend) {
+        dfs_storage_backend_ = std::move(backend);
+    }
 
     /**
      * @brief Retrieves data for a given key
@@ -763,6 +776,11 @@ class Client {
         const std::vector<StorageObjectMetadata>& metadatas);
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
+    // DFS/object-storage data is addressed by the tenant-scoped storage key.
+    // The offload path scopes before it reaches the backend; the synchronous
+    // DFS path must use the same key or the two paths address different
+    // provider objects.
+    std::string StorageKey(const std::string& key) const;
 
     /**
      * @brief Fetch tasks assigned to a client
@@ -1188,6 +1206,12 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    // False: KVCS writes go through the offload pipeline. True: every put
+    // also carries a synchronous DFS replica. See
+    // MOONCAKE_KVCS_SYNC_WRITE.
+    bool kvcs_sync_write_ = false;
+
+    friend struct test::ClientDfsStorageKeyTestPeer;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of

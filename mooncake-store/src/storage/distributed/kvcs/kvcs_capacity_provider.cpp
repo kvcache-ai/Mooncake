@@ -12,23 +12,37 @@ namespace mooncake {
 KvcsCapacityProvider::KvcsCapacityProvider(uint32_t mountpoint_index,
                                            std::string mountpoint_id,
                                            std::unique_ptr<KvcsDriver> driver)
-    : mountpoint_index_(mountpoint_index),
+    : stat_index_(mountpoint_index),
       mountpoint_id_(std::move(mountpoint_id)),
       driver_(std::move(driver)) {}
+
+KvcsCapacityProvider::KvcsCapacityProvider(std::unique_ptr<KvcsDriver> driver)
+    : driver_(std::move(driver)) {}
 
 KvcsCapacityProvider::~KvcsCapacityProvider() = default;
 
 tl::expected<DfsUsageSnapshot, ErrorCode> KvcsCapacityProvider::GetCapacity() {
-    if (!driver_ || mountpoint_index_ == 0 || mountpoint_id_.empty())
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (!driver_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     auto initialized = driver_->Init();
     if (!initialized) return tl::make_unexpected(initialized.error());
+    if (!stat_index_) {
+        auto usage = driver_->GetNamespaceUsage();
+        if (!usage) return tl::make_unexpected(usage.error());
+        if (usage->capacity_bytes == 0 ||
+            usage->used_bytes > usage->capacity_bytes)
+            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        return DfsUsageSnapshot{.enabled = true,
+                                .used_bytes = usage->used_bytes,
+                                .capacity_bytes = usage->capacity_bytes,
+                                .file_count = 0};
+    }
     auto stats = driver_->GetMountpointStats();
     if (!stats) return tl::make_unexpected(stats.error());
 
     const KvcsMountpointStat* match = nullptr;
     for (const auto& stat : *stats) {
-        if (stat.index != mountpoint_index_ || stat.id != mountpoint_id_)
+        if (stat.index != *stat_index_ ||
+            (!mountpoint_id_.empty() && stat.id != mountpoint_id_))
             continue;
         if (match) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         match = &stat;
@@ -63,7 +77,16 @@ CreateKvcsCapacityProvider(const KvcsEfcTarget& target) {
     auto driver = CreateKvcsLowLevelDriver(target.mountpoint_index);
     if (!driver) return tl::make_unexpected(driver.error());
     return std::make_unique<KvcsCapacityProvider>(
-        target.mountpoint_index, target.mountpoint_id, std::move(*driver));
+        target.mountpoint_index,
+        target.mountpoint_index == 0 ? "total" : target.mountpoint_id,
+        std::move(*driver));
+}
+
+tl::expected<std::unique_ptr<KvcsCapacityProvider>, ErrorCode>
+CreateKvcsStandardCapacityProvider() {
+    auto driver = CreateKvcsStandardDriver();
+    if (!driver) return tl::make_unexpected(driver.error());
+    return std::make_unique<KvcsCapacityProvider>(std::move(*driver));
 }
 
 }  // namespace mooncake

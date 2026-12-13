@@ -46,6 +46,7 @@
 #include "master_config.h"
 #include "object_metadata.h"
 #include "object_runtime_state.h"
+#include "metadata/dfs_eviction_index.h"
 #include "metadata/namespace_table.h"
 #include "metadata/object_route.h"
 #include "metadata/object_state.h"
@@ -1168,6 +1169,10 @@ class MasterService {
                                      const TenantId& tenant_id,
                                      Replica& replica)
         -> tl::expected<bool, ErrorCode>;
+    // Caller holds the metadata write lock and has checked disk registration.
+    auto RegisterLocalDiskReplica(ObjectMetadata& metadata,
+                                  const UUID& client_id, Replica& replica)
+        -> tl::expected<bool, ErrorCode>;
     // Caller must hold client_mutex_.
     std::unordered_set<UUID, boost::hash<UUID>> GetRetainingClientIdsLocked()
         const;
@@ -1538,6 +1543,7 @@ class MasterService {
     void InitKvcsDfsEviction();
     void RefreshKvcsDfsUsage();
     void RunKvcsDfsEviction(const DfsUsageSnapshot& usage);
+    bool ReclaimDurableKvcsDeletes();
     bool RunBucketDfsEvictionInternal(bool force_one);
     bool TryRecoverDfsSpaceAfterAllocationFailure();
     void InitDfsAllocatorFromEnvironment(const MasterServiceConfig& config);
@@ -1562,7 +1568,11 @@ class MasterService {
     // appended to it on success.
     tl::expected<void, ErrorCode> PushOffloadingQueue(
         const ObjectIdentity& object_id, Replica& replica,
-        std::vector<UUID>* mirror_clients = nullptr);
+        std::vector<UUID>* mirror_clients = nullptr,
+        const std::string& kvcs_storage_key = {});
+    tl::expected<void, ErrorCode> CompleteKvcsOffload(
+        const UUID& client_id, const ObjectIdentity& object_id,
+        const OffloadTaskItem& task, int64_t data_size);
 
     // Cancels the offload task on `object_id`, releasing the source refcnt
     // and dropping the task marker along with its mirrors. Returns false
@@ -1635,9 +1645,9 @@ class MasterService {
         false};  // Set to trigger memory eviction when allocation fails
     std::atomic<bool> need_nof_eviction_{
         false};  // Set to trigger NoF eviction when allocation fails
-    const double eviction_ratio_;                 // in range [0.0, 1.0]
-    const double eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
-    const double nof_eviction_ratio_;             // in range [0.0, 1.0]
+    const double eviction_ratio_;                     // in range [0.0, 1.0]
+    const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
+    const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
@@ -1648,6 +1658,7 @@ class MasterService {
     std::unique_ptr<MemoryEviction> memory_eviction_;
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
+    metadata::DfsEvictionIndex dfs_eviction_index_;
 
     // Eviction thread related members
     std::thread eviction_thread_;
@@ -2335,7 +2346,8 @@ class MasterService {
         const std::string& payload);
     tl::expected<OpLogEntry, ErrorCode> AppendOpLogWithDurableFinalize(
         OpType type, const std::string& tenant_id, const std::string& key,
-        const std::string& payload, DurableFinalizeCallback callback);
+        const std::string& payload, DurableFinalizeCallback callback,
+        const std::string& kvcs_delete_key = {});
     // Commit a set of entries as one indivisible batch record, so a durable
     // prefix either covers the whole set or none of it. Returns the last
     // assigned sequence id on success.
@@ -2346,7 +2358,8 @@ class MasterService {
     tl::expected<OpLogEntry, ErrorCode> AppendReservedOpLogWithDurableFinalize(
         OrderedOpLogWriter::Reservation&& reservation, OpType type,
         const std::string& tenant_id, const std::string& key,
-        const std::string& payload, DurableFinalizeCallback callback);
+        const std::string& payload, DurableFinalizeCallback callback,
+        const std::string& kvcs_delete_key = {});
 
     // Standby-restored memory endpoints remain unreadable until the owning
     // Client has successfully remounted them.

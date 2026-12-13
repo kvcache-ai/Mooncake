@@ -50,6 +50,7 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar legacy_fs_adapter{"MOONCAKE_DISTRIBUTED_FS_TYPE"};
     ScopedEnvVar kvcs_efc_config{"MOONCAKE_KVCS_EFC_CONFIG"};
     ScopedEnvVar kvcs_socket{"MOONCAKE_KVCS_EFC_SOCKET"};
+    ScopedEnvVar kvcs_mode{"MOONCAKE_KVCS_MODE"};
     ScopedEnvVar health_check{"MOONCAKE_DISTRIBUTED_HEALTH_CHECK"};
     ScopedEnvVar shard_count{"MOONCAKE_DFS_SHARD_COUNT"};
     ScopedEnvVar shard_capacity{"MOONCAKE_DFS_SHARD_CAPACITY"};
@@ -186,6 +187,38 @@ TEST_F(DistributedStorageConfigTest, ExplicitKvcsAdapterSelectsLowLevel) {
     EXPECT_EQ(config.fs_adapter_type, "kvcs-lowlevel");
     EXPECT_EQ(config.object_storage_config_path, "/etc/kvcs/efc.yaml");
     EXPECT_FALSE(config.enable_health_check);
+}
+
+TEST_F(DistributedStorageConfigTest,
+       ExplicitKvcsStandardAdapterSelectsStandard) {
+    env.fs_adapter.Set("kvcs-standard");
+
+    const auto config = DistributedStorageConfig::FromEnvironment();
+
+    EXPECT_EQ(config.fs_adapter_type, "kvcs-standard");
+    EXPECT_TRUE(config.UsesKvcs());
+    EXPECT_TRUE(config.UsesKvcsStandard());
+    EXPECT_FALSE(config.UsesKvcsLowLevel());
+    EXPECT_TRUE(config.UsesObjectStorage());
+}
+
+TEST_F(DistributedStorageConfigTest, KvcsModeSelectsTheProviderMode) {
+    env.kvcs_mode.Set("standard");
+    EXPECT_TRUE(DistributedStorageConfig::FromEnvironment().UsesKvcsStandard());
+
+    env.kvcs_mode.Set("low-level");
+    const auto low_level = DistributedStorageConfig::FromEnvironment();
+    EXPECT_TRUE(low_level.UsesKvcsLowLevel());
+    EXPECT_FALSE(low_level.UsesKvcsStandard());
+}
+
+TEST_F(DistributedStorageConfigTest, KvcsModeOverridesTheAdapterName) {
+    env.fs_adapter.Set("hf3fs");
+    env.kvcs_mode.Set("kvcs-standard");
+
+    const auto config = DistributedStorageConfig::FromEnvironment();
+
+    EXPECT_EQ(config.fs_adapter_type, "kvcs-standard");
 }
 
 TEST_F(DistributedStorageConfigTest, EmptyPreferredRootOverridesAlias) {

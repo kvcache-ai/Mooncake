@@ -268,13 +268,14 @@ struct OffloadTaskItem {
     std::string tenant_id;
     std::string key;
     int64_t size;
+    struct_pack::compatible<std::string, 1> kvcs_storage_key{};
 
     bool operator==(const OffloadTaskItem& other) const {
         return tenant_id == other.tenant_id && key == other.key &&
-               size == other.size;
+               size == other.size && kvcs_storage_key == other.kvcs_storage_key;
     }
 };
-YLT_REFL(OffloadTaskItem, tenant_id, key, size);
+YLT_REFL(OffloadTaskItem, tenant_id, key, size, kvcs_storage_key);
 
 struct PromotionTaskItem {
     std::string tenant_id;

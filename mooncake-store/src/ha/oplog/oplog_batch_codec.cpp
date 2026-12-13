@@ -87,6 +87,9 @@ Json::Value BatchRecordToJson(const OpLogBatchRecord& batch,
         entry_root.append(entry.tenant_id);
         entry_root.append(entry.object_key);
         entry_root.append(base64::Encode(entry.payload));
+        if (!entry.kvcs_delete_key.empty()) {
+            entry_root.append(entry.kvcs_delete_key);
+        }
         entries.append(entry_root);
     }
     root.append(std::move(entries));
@@ -109,12 +112,12 @@ uint32_t ComputeBatchChecksum(const OpLogBatchRecord& batch) {
 
 bool JsonEntryToOpLogEntry(const Json::Value& root, uint64_t sequence_id,
                            OpLogEntry* entry, std::string* reason) {
-    if (!root.isArray() || root.size() != 4) {
-        SetReason(reason, "oplog entry must be a four-element array");
+    if (!root.isArray() || (root.size() != 4 && root.size() != 5)) {
+        SetReason(reason, "invalid oplog entry arity");
         return false;
     }
     if (!root[0].isUInt() || !root[1].isString() || !root[2].isString() ||
-        !root[3].isString()) {
+        !root[3].isString() || (root.size() == 5 && !root[4].isString())) {
         SetReason(reason, "oplog entry has invalid field types");
         return false;
     }
@@ -139,6 +142,9 @@ bool JsonEntryToOpLogEntry(const Json::Value& root, uint64_t sequence_id,
     entry->payload = std::move(payload);
     entry->checksum = ComputeOpLogChecksum(entry->payload);
     entry->prefix_hash = 0;
+    if (root.size() == 5) {
+        entry->kvcs_delete_key = root[4].asString();
+    }
     if (!ValidateOpLogBatchEntry(*entry, reason)) {
         return false;
     }

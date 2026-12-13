@@ -72,7 +72,7 @@ A `Replica` is a `std::variant` over the storage media, with a serializable
 | `MEMORY` / `NOF_SSD` | `AllocatedBuffer::Descriptor{buffer_address, size, protocol, transport_endpoint}` | Remote segment memory, read directly over RDMA |
 | `DISK` | `{file_path, object_size}` | A file on the Master's local filesystem (`ResolvePathFromKey`) |
 | `LOCAL_DISK` | `{client_id, object_size, transport_endpoint}` | A store node's local SSD, proxied by that node |
-| `DFS` | `{file_path, offset, object_size, aligned_size, shard_idx}` | Page offset in a distributed filesystem |
+| `DFS` | `{file_path, offset, object_size, aligned_size, shard_idx}` | Page offset in a distributed filesystem, or an object in KVCS when the `kvcs-lowlevel` or `kvcs-standard` adapter is selected |
 
 Replicas carry a status (`INITIALIZED -> PROCESSING -> COMPLETE | FAILED |
 REMOVED`); only readable replicas (`COMPLETE` with a valid handle) are
@@ -139,7 +139,10 @@ structures:
 For `LOCAL_DISK` replicas the Master only records *which node holds the
 object*; the key-to-on-disk-location mapping is maintained locally by that
 node's `FileStorage` through a pluggable `StorageBackendInterface`
-(`storage_backend.h`):
+(`storage_backend.h`). `FileStorage` scopes every key it hands to that
+backend with `TenantId::MakeScopedKey(key)`, including for the default tenant,
+so the master, watermark eviction, and client Remove address KVCS objects by
+the same storage key the backend uses:
 
 | Backend | On-disk layout | In-memory index |
 |---|---|---|

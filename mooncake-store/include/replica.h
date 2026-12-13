@@ -349,6 +349,7 @@ struct LocalDiskReplicaData {
 };
 
 struct DistributedFSDescriptor {
+    // For versioned KVCS replicas, this is the provider storage key.
     std::string file_path;
     uint64_t offset = 0;
     uint64_t object_size = 0;

@@ -11,6 +11,10 @@
 #include "allocator.h"
 #include "common/client_buffer_allocation.h"
 #include "client_service.h"
+#include "storage/distributed/distributed_storage_backend.h"
+#include "storage/distributed/kvcs/kvcs_driver.h"
+#include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
+#include "tenant_id.h"
 #include "test_server_helpers.h"
 #include "default_config.h"
 
@@ -328,6 +332,82 @@ TEST_F(BatchRemoveTest, LargeBatch) {
         << "s)";
     LOG(INFO) << "Removed " << count << " keys in " << elapsed.count() << "s ("
               << count / elapsed.count() << " ops/sec)";
+}
+
+// Records what the KVCS provider is asked to delete, through a fake driver
+// attached to a real adapter/backend pair.
+struct RecordingKvcsDeleteState {
+    std::vector<ObjectKey> deleted_keys;
+};
+
+class RecordingKvcsDriver final : public KvcsDriver {
+   public:
+    explicit RecordingKvcsDriver(
+        std::shared_ptr<RecordingKvcsDeleteState> state)
+        : state_(std::move(state)) {}
+
+    tl::expected<void, ErrorCode> Init() override { return {}; }
+    uint64_t MaxValueSize() const override { return 4 * 1024 * 1024; }
+    KvcsIoResults BatchPut(std::span<const KvcsIoRequest> requests) override {
+        return KvcsIoResults(requests.size(),
+                             tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) override {
+        return KvcsIoResults(requests.size(),
+                             tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+    KvcsIoResults BatchDelete(std::span<const ObjectKey> keys) override {
+        KvcsIoResults results;
+        results.reserve(keys.size());
+        for (const auto& key : keys) {
+            state_->deleted_keys.push_back(key);
+            results.emplace_back();
+        }
+        return results;
+    }
+
+   private:
+    std::shared_ptr<RecordingKvcsDeleteState> state_;
+};
+
+// Attaches a fake-backed KVCS backend for one test and detaches it after,
+// before any assertion can return early.
+class ScopedKvcsDfsBackend {
+   public:
+    ScopedKvcsDfsBackend(std::shared_ptr<Client> client,
+                         std::shared_ptr<RecordingKvcsDeleteState> state)
+        : client_(std::move(client)) {
+        FileStorageConfig file_config;
+        DistributedStorageConfig dfs_config;
+        dfs_config.fs_adapter_type = "kvcs-standard";
+        auto backend = std::make_shared<DistributedStorageBackend>(
+            file_config, dfs_config, nullptr,
+            std::make_unique<KvcsObjectStorageAdapter>(
+                std::make_unique<RecordingKvcsDriver>(std::move(state))));
+        EXPECT_TRUE(backend->Init().has_value());
+        client_->SetDfsStorageBackend(std::move(backend));
+    }
+    ~ScopedKvcsDfsBackend() { client_->SetDfsStorageBackend(nullptr); }
+
+   private:
+    std::shared_ptr<Client> client_;
+};
+
+// The provider stores objects under the tenant-scoped storage key (the write
+// path scopes every key, default tenant included). Remove must delete that
+// key: the provider treats a missing key as idempotent success, so deleting
+// the user key would leak the object and still report success.
+TEST_F(BatchRemoveTest, KvcsProviderDeleteUsesTenantScopedKey) {
+    auto state = std::make_shared<RecordingKvcsDeleteState>();
+    ScopedKvcsDfsBackend scoped_backend(test_client_, state);
+
+    const std::string key = "kvcs-delete-scoped-key";
+    PutKey(key, std::string(1024, 'x'));
+    ASSERT_TRUE(test_client_->Remove(key).has_value());
+
+    ASSERT_EQ(state->deleted_keys.size(), 1u);
+    const auto expected = EncodeKvcsKey(TenantId::Default().MakeScopedKey(key));
+    EXPECT_EQ(state->deleted_keys.front(), expected);
 }
 
 // Test #7: Keys with special characters

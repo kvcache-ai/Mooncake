@@ -1,6 +1,12 @@
 #include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
+#include <future>
+#include <limits>
+#include <mutex>
 #include <unordered_set>
 #include <utility>
 
@@ -8,6 +14,7 @@
 
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
+#include "thread_pool.h"
 
 namespace mooncake {
 namespace {
@@ -45,8 +52,9 @@ void RunKvcsBatch(const std::vector<size_t>& request_indices,
 
 }  // namespace
 
-KvcsObjectStorageAdapter::KvcsObjectStorageAdapter(std::string efc_config_path)
-    : efc_config_path_(std::move(efc_config_path)) {}
+KvcsObjectStorageAdapter::KvcsObjectStorageAdapter(std::string efc_config_path,
+                                                   KvcsAdapterMode mode)
+    : efc_config_path_(std::move(efc_config_path)), mode_(mode) {}
 
 KvcsObjectStorageAdapter::KvcsObjectStorageAdapter(
     std::unique_ptr<KvcsDriver> driver)
@@ -66,16 +74,26 @@ tl::expected<ObjectKey, ErrorCode> KvcsObjectStorageAdapter::EncodeKey(
 
 tl::expected<void, ErrorCode> KvcsObjectStorageAdapter::Init() {
     if (initialized_) return {};
-    uint32_t mountpoint_index = 1;
-    std::string mountpoint_id = "injected";
+    std::string target = "injected";
     if (!driver_) {
-        auto target = LoadKvcsEfcTarget(efc_config_path_);
-        if (!target) return tl::make_unexpected(target.error());
-        auto driver = CreateKvcsLowLevelDriver(target->mountpoint_index);
-        if (!driver) return tl::make_unexpected(driver.error());
-        mountpoint_id = std::move(target->mountpoint_id);
-        mountpoint_index = target->mountpoint_index;
-        driver_ = std::move(*driver);
+        if (mode_ == KvcsAdapterMode::kStandard) {
+            // Standard addresses a provider namespace, so there is no local
+            // mountpoint to resolve and no EFC target configuration to read.
+            auto driver = CreateKvcsStandardDriver();
+            if (!driver) return tl::make_unexpected(driver.error());
+            driver_ = std::move(*driver);
+        } else {
+            auto mountpoint = LoadKvcsEfcTarget(efc_config_path_);
+            if (!mountpoint) return tl::make_unexpected(mountpoint.error());
+            auto driver =
+                CreateKvcsLowLevelDriver(mountpoint->mountpoint_index);
+            if (!driver) return tl::make_unexpected(driver.error());
+            target = "mountpoint_index=" +
+                     std::to_string(mountpoint->mountpoint_index);
+            if (!mountpoint->mountpoint_id.empty())
+                target += ", mountpoint_id=" + mountpoint->mountpoint_id;
+            driver_ = std::move(*driver);
+        }
     }
     if (!driver_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
@@ -85,8 +103,10 @@ tl::expected<void, ErrorCode> KvcsObjectStorageAdapter::Init() {
         driver_->MaxKeySize() > kKvcsMaxKeySize)
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     initialized_ = true;
-    LOG(INFO) << "KVCS Low Level mountpoint_id=" << mountpoint_id
-              << ", mountpoint_index=" << mountpoint_index;
+    LOG(INFO) << "KVCS "
+              << (mode_ == KvcsAdapterMode::kStandard ? "Standard"
+                                                      : "Low Level")
+              << " target " << target;
     return {};
 }
 
@@ -149,24 +169,33 @@ std::vector<tl::expected<void, ErrorCode>> KvcsObjectStorageAdapter::PutBatch(
         put_indices.push_back(i);
     }
 
-    std::vector<ObjectKey> encoded_keys;
-    encoded_keys.reserve(puts.size());
-    for (const auto& put : puts) encoded_keys.push_back(put.logical_key);
-    auto deleted = driver_->BatchDelete(encoded_keys);
-    if (deleted.size() != puts.size())
-        return Errors<void>(requests.size(), ErrorCode::INTERNAL_ERROR);
-
+    // EFC rejects duplicate writes, so probe existence first: keys the
+    // provider reports as stored are skipped (idempotent re-offload) and
+    // only absent keys reach the write path.
+    std::vector<ObjectKey> probe_keys;
+    probe_keys.reserve(puts.size());
+    for (const auto& put : puts) probe_keys.push_back(put.logical_key);
+    auto stored = driver_->BatchQuery(probe_keys);
     std::vector<KvcsIoRequest> pending;
     std::vector<size_t> pending_indices;
-    pending.reserve(puts.size());
-    pending_indices.reserve(put_indices.size());
-    for (size_t i = 0; i < deleted.size(); ++i) {
-        if (!deleted[i]) {
-            results[put_indices[i]] = tl::make_unexpected(deleted[i].error());
-            continue;
+    if (stored.size() == puts.size()) {
+        pending.reserve(puts.size());
+        pending_indices.reserve(put_indices.size());
+        for (size_t i = 0; i < stored.size(); ++i) {
+            if (stored[i]) {
+                VLOG(1) << "KVCS duplicate write for stored key; "
+                           "treating as stored: "
+                        << puts[i].logical_key;
+                results[put_indices[i]] = stored[i];
+                continue;
+            }
+            pending.push_back(std::move(puts[i]));
+            pending_indices.push_back(put_indices[i]);
         }
-        pending.push_back(std::move(puts[i]));
-        pending_indices.push_back(put_indices[i]);
+    } else {
+        // The probe failed wholesale: attempt every key.
+        pending = std::move(puts);
+        pending_indices = put_indices;
     }
 
     RunKvcsBatch<void>(
@@ -183,33 +212,68 @@ tl::expected<size_t, ErrorCode> KvcsObjectStorageAdapter::Get(
 
 std::vector<tl::expected<size_t, ErrorCode>> KvcsObjectStorageAdapter::GetBatch(
     const std::vector<ObjectGetRequest>& requests) {
-    if (!initialized_)
-        return Errors<size_t>(requests.size(), ErrorCode::INTERNAL_ERROR);
-    std::vector<tl::expected<size_t, ErrorCode>> results(requests.size());
+    auto results = Errors<size_t>(requests.size(), ErrorCode::INTERNAL_ERROR);
+    if (!initialized_) {
+        return results;
+    }
+    const int64_t deadline_ns = driver_->ReadDeadlineNs();
     std::vector<KvcsIoRequest> gets;
-    std::vector<size_t> get_indices;
+    std::vector<size_t> indices;
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
     gets.reserve(requests.size());
-    get_indices.reserve(requests.size());
+    indices.reserve(requests.size());
+    ranges.reserve(requests.size());
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
         auto key = EncodeKey(request.logical_key);
+        const auto begin = reinterpret_cast<uintptr_t>(request.buffer);
         if (!key || !request.buffer || request.size == 0 ||
-            request.size > driver_->MaxValueSize()) {
+            request.size > driver_->MaxValueSize() ||
+            request.size > std::numeric_limits<uintptr_t>::max() - begin) {
             results[i] = tl::make_unexpected(key ? ErrorCode::INVALID_PARAMS
                                                  : key.error());
             continue;
         }
         gets.push_back(
             {std::move(*key), {{request.buffer, request.size}}, request.size});
-        get_indices.push_back(i);
+        indices.push_back(i);
+        ranges.emplace_back(begin, begin + request.size);
     }
-    RunKvcsBatch<size_t>(
-        get_indices, results, [&] { return driver_->BatchGet(gets); },
-        [&](auto result,
-            size_t request_index) -> tl::expected<size_t, ErrorCode> {
-            if (!result) return tl::make_unexpected(result.error());
-            return requests[request_index].size;
-        });
+    if (gets.empty()) return results;
+    // Keep ordinary ordered I/O for aliased destinations, including callers
+    // that bypass DFS singleflight because they have no published source ID.
+    std::sort(ranges.begin(), ranges.end());
+    bool aliased = false;
+    for (size_t i = 1; i < ranges.size(); ++i)
+        aliased |= ranges[i].first < ranges[i - 1].second;
+    const size_t cap = driver_->MaxBatchKeys();
+    const size_t limit = cap ? std::min(cap, gets.size()) : gets.size();
+    auto fetch = [&](size_t begin) {
+        const size_t count = std::min(limit, gets.size() - begin);
+        try {
+            const auto now =
+                std::chrono::steady_clock::now().time_since_epoch();
+            if (std::chrono::duration_cast<std::chrono::nanoseconds>(now)
+                    .count() >= deadline_ns)
+                return Errors<void>(count, ErrorCode::RPC_TIMEOUT);
+            auto read = driver_->BatchGetUntil(
+                std::span<const KvcsIoRequest>(gets).subspan(begin, count),
+                deadline_ns);
+            if (read.size() == count) return read;
+        } catch (...) {
+        }
+        return Errors<void>(count, ErrorCode::INTERNAL_ERROR);
+    };
+    auto finish = [&](size_t begin, const KvcsIoResults& read) {
+        for (size_t j = 0; j < read.size(); ++j) {
+            const size_t i = indices[begin + j];
+            results[i] = read[j]
+                             ? tl::expected<size_t, ErrorCode>(requests[i].size)
+                             : tl::make_unexpected(read[j].error());
+        }
+    };
+    for (size_t begin = 0; begin < gets.size(); begin += limit)
+        finish(begin, fetch(begin));
     return results;
 }
 

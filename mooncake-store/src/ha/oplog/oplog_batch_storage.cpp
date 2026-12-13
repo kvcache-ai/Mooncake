@@ -7,6 +7,7 @@
 
 #include <glog/logging.h>
 
+#include "common/base64.h"
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
@@ -16,6 +17,10 @@
 
 namespace mooncake {
 namespace {
+
+std::string KvcsDeletePrefix(const std::string& cluster_id) {
+    return "/oplog/" + cluster_id + "/kvcs_delete/";
+}
 
 bool SameBatchRecord(const OpLogBatchRecord& lhs, const OpLogBatchRecord& rhs) {
     if (lhs.schema_version != rhs.schema_version ||
@@ -29,7 +34,7 @@ bool SameBatchRecord(const OpLogBatchRecord& lhs, const OpLogBatchRecord& rhs) {
         const auto& b = rhs.entries[i];
         if (a.sequence_id != b.sequence_id || a.op_type != b.op_type ||
             a.tenant_id != b.tenant_id || a.object_key != b.object_key ||
-            a.payload != b.payload) {
+            a.payload != b.payload || a.kvcs_delete_key != b.kvcs_delete_key) {
             return false;
         }
     }
@@ -392,6 +397,19 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
                             .batch_id = batch.batch_id,
                             .last_seq = batch.last_seq,
                         })});
+    std::vector<std::string> kvcs_delete_keys;
+    for (const auto& entry : batch.entries) {
+        if (!entry.kvcs_delete_key.empty()) {
+            kvcs_delete_keys.push_back(entry.kvcs_delete_key);
+        }
+    }
+    if (!kvcs_delete_keys.empty()) {
+        const auto bytes = struct_pack::serialize(kvcs_delete_keys);
+        txn.puts.push_back(
+            {.key = KvcsDeletePrefix(cluster_id_) +
+                    FormatOpLogBatchId(batch.batch_id),
+             .value = base64::Encode(std::string(bytes.begin(), bytes.end()))});
+    }
     ErrorCode err = backend_.Txn(txn);
     if (err == ErrorCode::ETCD_TRANSACTION_FAIL) {
         std::string raw_prefix;
@@ -512,6 +530,37 @@ ErrorCode OpLogBatchStorage::DeleteBatchesThrough(uint64_t batch_id) {
     const auto suffix = BuildBatchRecordRange(cluster_id_, batch_id);
     return backend_.DeleteRange(BuildBatchRecordKey(cluster_id_, 0),
                                 suffix.begin_key);
+}
+
+ErrorCode OpLogBatchStorage::ReadKvcsDeletes(
+    size_t limit, std::vector<KvcsDeleteBatch>& deletes) {
+    if (!IsValidClusterId()) return ErrorCode::INVALID_PARAMS;
+    std::vector<KvPair> rows;
+    const auto error =
+        backend_.Range(KvcsDeletePrefix(cluster_id_),
+                       "/oplog/" + cluster_id_ + "/kvcs_delete0", limit, rows);
+    if (error != ErrorCode::OK) return error;
+    deletes.clear();
+    for (auto& row : rows) {
+        KvcsDeleteBatch pending;
+        const auto bytes = base64::Decode(row.value);
+        if (struct_pack::deserialize_to(pending.storage_keys, bytes) !=
+            struct_pack::errc::ok) {
+            LOG(ERROR) << "Corrupt KVCS delete intent at " << row.key;
+            continue;
+        }
+        pending.intent_key = std::move(row.key);
+        deletes.push_back(std::move(pending));
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode OpLogBatchStorage::CompleteKvcsDelete(std::string_view intent_key) {
+    if (!IsValidClusterId() ||
+        !intent_key.starts_with(KvcsDeletePrefix(cluster_id_))) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    return backend_.DeleteRange(intent_key, std::string(intent_key) + '\0');
 }
 
 bool OpLogBatchStorage::IsValidClusterId() const { return cluster_id_valid_; }

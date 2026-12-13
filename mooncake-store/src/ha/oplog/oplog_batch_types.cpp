@@ -3,6 +3,8 @@
 #include <iomanip>
 #include <sstream>
 
+#include "storage/distributed/kvcs/kvcs_storage_key.h"
+
 namespace mooncake {
 
 namespace {
@@ -89,6 +91,13 @@ bool ValidateOpLogBatchEntry(const OpLogEntry& entry, std::string* reason) {
     }
     if (!TenantId(entry.tenant_id).IsValid()) {
         SetReason(reason, "tenant_id is empty or invalid");
+        return false;
+    }
+    if (!entry.kvcs_delete_key.empty() &&
+        ((entry.op_type != OpType::PUT_END &&
+          entry.op_type != OpType::REMOVE) ||
+         !IsVersionedKvcsStorageKey(entry.kvcs_delete_key))) {
+        SetReason(reason, "invalid KVCS delete intent");
         return false;
     }
     return ValidateOpLogEntrySize(entry, reason);

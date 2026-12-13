@@ -1,26 +1,22 @@
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
 
-#include <cstdlib>
-#include <string_view>
-
 #include <glog/logging.h>
 #include <yaml-cpp/yaml.h>
+
+#include "environ.h"
+#include "environment_value_parser.h"
+#include "environment_variables.h"
 
 namespace mooncake {
 namespace {
 
 tl::expected<KvcsEfcTarget, ErrorCode> FromEnvironment() {
-    const char* json = std::getenv("KVCS_MOUNTPOINTS_JSON");
-    if (!json || !*json)
-        return KvcsEfcTarget{.mountpoint_index = 1,
-                             .mountpoint_id = "kvcachestore-default"};
-    const auto root = YAML::Load(json);
-    const auto mounts = root["mountPoints"];
-    if (!mounts || !mounts.IsSequence() || mounts.size() != 1)
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    const std::string id = mounts[0]["mountPointID"].as<std::string>();
-    if (id.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    return KvcsEfcTarget{.mountpoint_index = 1, .mountpoint_id = id};
+    const auto value = Environ::Process().Get(
+        KvcsEnvironmentVariables::MOONCAKE_KVCS_MOUNTPOINT_INDEX.name);
+    if (!value || value->empty()) return KvcsEfcTarget{};
+    const auto index = TryParseEnvironmentValue<uint32_t>(*value);
+    if (!index) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return KvcsEfcTarget{.mountpoint_index = *index, .mountpoint_id = {}};
 }
 
 tl::expected<KvcsEfcTarget, ErrorCode> FromYaml(const std::string& path) {
@@ -29,10 +25,10 @@ tl::expected<KvcsEfcTarget, ErrorCode> FromYaml(const std::string& path) {
     if (!mounts || !mounts.IsSequence() || mounts.size() != 1)
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     const auto mount = mounts[0];
-    const std::string id = mount["mountpoint_id"].as<std::string>();
     const uint32_t index = mount["mountpoint_index"].as<uint32_t>();
-    if (id.empty() || !index)
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (index == 0) return KvcsEfcTarget{};
+    const std::string id = mount["mountpoint_id"].as<std::string>();
+    if (id.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     return KvcsEfcTarget{.mountpoint_index = index, .mountpoint_id = id};
 }
 
