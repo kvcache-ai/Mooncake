@@ -147,6 +147,7 @@ ProviderReadContext MakeProviderReadContext(
     context.total_shard = provider_context.total_shard;
     context.total_size = provider_context.total_size;
     context.layout_known = provider_context.layout_known;
+    context.write_generation = provider_context.write_generation;
     context.shards.reserve(provider_context.shards.size());
     for (const auto& shard : provider_context.shards) {
         context.shards.push_back(ProviderShardReadContext{
@@ -164,6 +165,7 @@ ObjectStorageQueryContext MakeObjectStorageQueryContext(
     provider_context.total_shard = context.total_shard;
     provider_context.total_size = context.total_size;
     provider_context.layout_known = context.layout_known;
+    provider_context.write_generation = context.write_generation;
     provider_context.from_kvcs_index = context.kvcs_index_token.has_value();
     provider_context.shards.reserve(context.shards.size());
     for (const auto& shard : context.shards) {

@@ -87,6 +87,7 @@ struct KvcsIoRequest {
     uint64_t size = 0;
     ObjectStorageBufferFactory prepare;
     size_t* actual_size = nullptr;
+    UUID write_generation{};
 };
 
 using KvcsShardPutRequest = KvcsIoRequest;

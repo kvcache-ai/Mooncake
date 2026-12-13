@@ -27,6 +27,7 @@
 
 #include <glog/logging.h>
 
+#include "../object_storage_signing.h"
 #include "ascii_string.h"
 #include "integer_parser.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
@@ -73,8 +74,20 @@ uint32_t LowLevelLogicalKeyLimit(uint32_t physical_key_limit,
 }
 
 std::string LowLevelChunkKey(std::string_view logical_key, uint32_t shard_id,
-                             uint32_t total_shard) {
+                             uint32_t total_shard, UUID generation = {}) {
     if (total_shard <= 1) return std::string(logical_key);
+    if (generation != UUID{}) {
+        constexpr char kHexDigits[] = "0123456789abcdef";
+        std::string key =
+            "mc2:" + object_storage_signing::Sha256Hex(logical_key) + ".";
+        for (const uint64_t word : {generation.first, generation.second}) {
+            for (int shift = 60; shift >= 0; shift -= 4) {
+                key.push_back(kHexDigits[(word >> shift) & 0xf]);
+            }
+        }
+        return key + std::string(kLowLevelPartSuffixPrefix) +
+               std::to_string(shard_id);
+    }
     return std::string(logical_key) + std::string(kLowLevelPartSuffixPrefix) +
            std::to_string(shard_id);
 }
@@ -87,6 +100,7 @@ struct KvcsManifestPayload {
     uint32_t total_shard{1};
     uint64_t total_size{0};
     uint64_t chunk_size{0};
+    UUID write_generation{};
 };
 
 constexpr std::array<uint8_t, 4> kManifestMagic{'M', 'C', 'M', 'F'};
@@ -111,22 +125,36 @@ Integer LoadLittleEndian(const uint8_t* input) {
 }
 
 inline std::array<uint8_t, kManifestPayloadSize> EncodeManifest(
-    uint64_t total_size, uint64_t chunk_size, uint32_t total_shard) {
-    std::array<uint8_t, kManifestPayloadSize> bytes{};
-    std::copy(kManifestMagic.begin(), kManifestMagic.end(), bytes.begin());
-    StoreLittleEndian(bytes.data() + 4, kManifestVersion);
-    StoreLittleEndian(bytes.data() + 6, kManifestHeaderSize);
-    StoreLittleEndian(bytes.data() + 8, total_shard);
-    StoreLittleEndian(bytes.data() + 12, uint32_t{0});
-    StoreLittleEndian(bytes.data() + 16, total_size);
-    StoreLittleEndian(bytes.data() + 24, chunk_size);
+    uint64_t total_size, uint64_t chunk_size, UUID generation) {
+    std::array<uint8_t, kManifestPayloadSize> bytes{'M', 'C', 2, 32};
+    StoreLittleEndian(bytes.data() + 4, generation.first);
+    StoreLittleEndian(bytes.data() + 12, generation.second);
+    StoreLittleEndian(bytes.data() + 20, total_size);
+    // The SDK's inclusive 4 GiB maximum is encoded as zero.
+    StoreLittleEndian(bytes.data() + 28, static_cast<uint32_t>(chunk_size));
     return bytes;
 }
 
 inline std::optional<KvcsManifestPayload> DecodeManifest(
     std::span<const uint8_t> data) {
-    if (data.size() != kManifestPayloadSize ||
-        !std::equal(kManifestMagic.begin(), kManifestMagic.end(),
+    if (data.size() != kManifestPayloadSize) return std::nullopt;
+    if (data[0] == 'M' && data[1] == 'C' && data[2] == 2 && data[3] == 32) {
+        KvcsManifestPayload payload;
+        payload.write_generation = {
+            LoadLittleEndian<uint64_t>(data.data() + 4),
+            LoadLittleEndian<uint64_t>(data.data() + 12)};
+        payload.total_size = LoadLittleEndian<uint64_t>(data.data() + 20);
+        payload.chunk_size = LoadLittleEndian<uint32_t>(data.data() + 28);
+        if (payload.chunk_size == 0) payload.chunk_size = uint64_t{1} << 32;
+        if (payload.total_size == 0 || payload.write_generation == UUID{})
+            return std::nullopt;
+        const uint64_t count =
+            1 + (payload.total_size - 1) / payload.chunk_size;
+        if (count > kKvcsMaxMaterializedShards) return std::nullopt;
+        payload.total_shard = static_cast<uint32_t>(count);
+        return payload;
+    }
+    if (!std::equal(kManifestMagic.begin(), kManifestMagic.end(),
                     data.begin()) ||
         LoadLittleEndian<uint16_t>(data.data() + 4) != kManifestVersion ||
         LoadLittleEndian<uint16_t>(data.data() + 6) != kManifestHeaderSize ||
@@ -138,9 +166,7 @@ inline std::optional<KvcsManifestPayload> DecodeManifest(
         .total_size = LoadLittleEndian<uint64_t>(data.data() + 16),
         .chunk_size = LoadLittleEndian<uint64_t>(data.data() + 24),
     };
-    if (payload.total_shard == 0) {
-        return std::nullopt;
-    }
+    if (payload.total_shard == 0) return std::nullopt;
     return payload;
 }
 
@@ -1834,6 +1860,12 @@ class KvcsCapiDriver final : public KvcsDriver {
     }
     uint32_t MaxKeySize() const override { return max_key_size_; }
     uint32_t MaxKeySizeForShards(uint32_t total_shard) const override {
+        if (total_shard > 1 &&
+            (max_value_size_ > (uint64_t{1} << 32) ||
+             !IsKvcsKeyStringSafe(
+                 LowLevelChunkKey({}, total_shard - 1, total_shard, UUID{1, 1}),
+                 max_key_size_)))
+            return 0;
         return LowLevelLogicalKeyLimit(max_key_size_, total_shard);
     }
     size_t MaxBatchKeys() const override { return ring_batch_size_; }
@@ -2060,6 +2092,81 @@ class KvcsCapiDriver final : public KvcsDriver {
             return results;
         }
 
+        // Staging keys remain deterministic for retry compatibility. A
+        // committed manifest references only fresh private copies of this
+        // call's input.
+        std::vector<UUID> generations(groups.size());
+        std::vector<RawPutRecord> private_records;
+        std::vector<size_t> private_indices(requests.size());
+        private_records.reserve(requests.size());
+        for (size_t group_index : manifest_groups) {
+            const auto& group = groups[group_index];
+            generations[group_index] = generate_uuid();
+            for (size_t request_index : group.request_indices) {
+                const auto& request = requests[request_index];
+                private_indices[request_index] = private_records.size();
+                private_records.push_back(RawPutRecord{
+                    .logical_key = group.logical_key,
+                    .key = LowLevelChunkKey(group.logical_key, request.shard_id,
+                                            group.total_shard,
+                                            generations[group_index]),
+                    .slices = request.slices,
+                    .size = request.size,
+                });
+            }
+        }
+        auto private_put = PutRecords(private_records, deadline);
+        std::vector<size_t> publish_groups;
+        for (size_t group_index : manifest_groups) {
+            const auto& group = groups[group_index];
+            std::optional<ErrorCode> group_error;
+            bool rollback_safe = true;
+            for (size_t request_index : group.request_indices) {
+                const size_t index = private_indices[request_index];
+                rollback_safe =
+                    rollback_safe && private_put.outcome_known[index];
+                if (!private_put.results[index]) {
+                    const ErrorCode error = private_put.results[index].error();
+                    if (!group_error || (IsKvcsTransientError(*group_error) &&
+                                         !IsKvcsTransientError(error)))
+                        group_error = error;
+                }
+            }
+            if (!group_error) {
+                publish_groups.push_back(group_index);
+                continue;
+            }
+            ErrorCode put_error =
+                rollback_safe ? *group_error : ErrorCode::KVCS_INCOMPLETE;
+            if (rollback_safe) {
+                std::vector<std::string> rollback_keys;
+                for (size_t request_index : group.request_indices) {
+                    const size_t index = private_indices[request_index];
+                    if (private_put.inserted[index])
+                        rollback_keys.push_back(private_records[index].key);
+                    if (chunk_put.inserted[request_index])
+                        rollback_keys.push_back(records[request_index].key);
+                }
+                auto cleanup = DeletePhysicalRecords(
+                    rollback_keys, group.logical_key, deadline);
+                if (!cleanup) {
+                    put_error = ErrorCode::KVCS_INCOMPLETE;
+                    LOG(WARNING)
+                        << "KVCS Low Level private-copy rollback failed, key="
+                        << group.logical_key
+                        << ", cleanup_error=" << toString(cleanup.error());
+                }
+            } else {
+                LOG(WARNING) << "KVCS Low Level private-copy rollback skipped "
+                                "because a Put outcome is ambiguous, key="
+                             << group.logical_key;
+            }
+            for (size_t request_index : group.request_indices)
+                results[request_index] = tl::make_unexpected(put_error);
+        }
+        manifest_groups = std::move(publish_groups);
+        if (manifest_groups.empty()) return results;
+
         std::vector<std::array<uint8_t, kManifestPayloadSize>> manifest_values(
             manifest_groups.size());
         std::vector<Slice> manifest_slices(manifest_groups.size());
@@ -2067,8 +2174,9 @@ class KvcsCapiDriver final : public KvcsDriver {
         manifest_records.reserve(manifest_groups.size());
         for (size_t index = 0; index < manifest_groups.size(); ++index) {
             const auto& group = groups[manifest_groups[index]];
-            manifest_values[index] = EncodeManifest(
-                group.total_size, max_value_size_, group.total_shard);
+            manifest_values[index] =
+                EncodeManifest(group.total_size, max_value_size_,
+                               generations[manifest_groups[index]]);
             manifest_slices[index] = Slice{manifest_values[index].data(),
                                            manifest_values[index].size()};
             manifest_records.push_back(RawPutRecord{
@@ -2083,15 +2191,36 @@ class KvcsCapiDriver final : public KvcsDriver {
             PutRecords(manifest_records, deadline, {}, {}, SdkStage::kManifest);
         auto& manifest_results = manifest_put.results;
         for (size_t index = 0; index < manifest_results.size(); ++index) {
+            const auto& group = groups[manifest_groups[index]];
             if (manifest_results[index]) {
+                std::vector<std::string> staging_keys;
+                for (size_t request_index : group.request_indices) {
+                    if (chunk_put.inserted[request_index])
+                        staging_keys.push_back(records[request_index].key);
+                }
+                auto cleanup = DeletePhysicalRecords(
+                    staging_keys, group.logical_key, deadline);
+                if (!cleanup) {
+                    LOG(WARNING)
+                        << "KVCS Low Level committed staging cleanup failed, "
+                           "key="
+                        << group.logical_key
+                        << ", cleanup_error=" << toString(cleanup.error());
+                    for (size_t request_index : group.request_indices)
+                        results[request_index] =
+                            tl::make_unexpected(ErrorCode::KVCS_INCOMPLETE);
+                }
                 continue;
             }
-            const auto& group = groups[manifest_groups[index]];
             ErrorCode put_error = manifest_results[index].error();
             if (manifest_put.outcome_known[index]) {
                 std::vector<std::string> rollback_keys;
-                rollback_keys.reserve(group.request_indices.size());
+                rollback_keys.reserve(group.request_indices.size() * 2);
                 for (size_t request_index : group.request_indices) {
+                    const size_t private_index = private_indices[request_index];
+                    if (private_put.inserted[private_index])
+                        rollback_keys.push_back(
+                            private_records[private_index].key);
                     if (chunk_put.inserted[request_index]) {
                         rollback_keys.push_back(records[request_index].key);
                     }
@@ -2245,7 +2374,7 @@ class KvcsCapiDriver final : public KvcsDriver {
                 for (size_t j = 0; j < count; ++j)
                     physical.push_back(LowLevelChunkKey(
                         key[0], static_cast<uint32_t>(part + j),
-                        manifest.total_shard));
+                        manifest.total_shard, manifest.write_generation));
                 auto native = client_state_->ProbeQuery(
                     physical, deadline, batch_options_, SdkStage::kPhysical);
                 if (native.size() != count) {
@@ -2456,9 +2585,9 @@ class KvcsCapiDriver final : public KvcsDriver {
             std::min(deadline, OperationDeadline(operation_timeout_ms_)));
     }
 
-    KvcsGetShardResults GetUntil(
-        std::span<const KvcsShardGetRequest> requests,
-        std::chrono::steady_clock::time_point deadline) {
+    KvcsGetShardResults GetUntil(std::span<const KvcsShardGetRequest> requests,
+                                 std::chrono::steady_clock::time_point deadline,
+                                 bool resolve_generation = true) {
         if (client_ == nullptr) {
             return MakeErrors<KvcsGetShardResults>(requests.size(),
                                                    ErrorCode::INTERNAL_ERROR);
@@ -2467,6 +2596,55 @@ class KvcsCapiDriver final : public KvcsDriver {
         if (std::chrono::steady_clock::now() >= deadline)
             return MakeErrors<KvcsGetShardResults>(requests.size(),
                                                    ErrorCode::RPC_TIMEOUT);
+        if (resolve_generation) {
+            std::vector<ObjectKey> keys;
+            std::unordered_map<ObjectKey, size_t> key_indices;
+            for (const auto& request : requests) {
+                if (!ValidateGetRequest(request))
+                    return MakeErrors<KvcsGetShardResults>(
+                        requests.size(), ErrorCode::INVALID_PARAMS);
+                if (request.total_shard <= 1 ||
+                    request.write_generation != UUID{} ||
+                    IsLogicalKeyQuarantined(request.logical_key))
+                    continue;
+                auto [entry, inserted] =
+                    key_indices.emplace(request.logical_key, keys.size());
+                if (inserted) keys.push_back(request.logical_key);
+            }
+            if (!keys.empty()) {
+                std::vector<size_t> missing;
+                missing.reserve(keys.size());
+                for (size_t i = 0; i < keys.size(); ++i) missing.push_back(i);
+                auto manifests = MakeErrors<KvcsDriverQueryResults>(
+                    keys.size(), ErrorCode::INTERNAL_ERROR);
+                ResolveChunkManifests(keys, missing, manifests, deadline);
+                KvcsGetShardResults results(requests.size());
+                std::vector<KvcsShardGetRequest> resolved;
+                std::vector<size_t> owners;
+                resolved.reserve(requests.size());
+                owners.reserve(requests.size());
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    auto request = requests[i];
+                    auto entry = key_indices.find(request.logical_key);
+                    if (request.total_shard > 1 &&
+                        request.write_generation == UUID{} &&
+                        entry != key_indices.end()) {
+                        const auto& manifest = manifests[entry->second];
+                        if (!manifest) {
+                            results[i] = tl::unexpected(manifest.error());
+                            continue;
+                        }
+                        request.write_generation = manifest->write_generation;
+                    }
+                    resolved.push_back(std::move(request));
+                    owners.push_back(i);
+                }
+                auto read = GetUntil(resolved, deadline, false);
+                for (size_t i = 0; i < owners.size(); ++i)
+                    results[owners[i]] = std::move(read[i]);
+                return results;
+            }
+        }
         if (read_batch_size_ != 0 && requests.size() > read_batch_size_) {
             for (const auto& request : requests) {
                 if (!ValidateGetRequest(request))
@@ -2480,7 +2658,7 @@ class KvcsCapiDriver final : public KvcsDriver {
                 auto chunk = GetUntil(
                     requests.subspan(begin, std::min(read_batch_size_,
                                                      requests.size() - begin)),
-                    deadline);
+                    deadline, false);
                 for (auto& result : chunk)
                     combined.push_back(std::move(result));
             }
@@ -2549,7 +2727,8 @@ class KvcsCapiDriver final : public KvcsDriver {
         items.reserve(active_requests.size());
         for (const auto& request : active_requests) {
             keys.push_back(LowLevelChunkKey(
-                request.logical_key, request.shard_id, request.total_shard));
+                request.logical_key, request.shard_id, request.total_shard,
+                request.write_generation));
             if (!IsKvcsKeyStringSafe(keys.back(), max_key_size_)) {
                 return MakeErrors<KvcsGetShardResults>(
                     requests.size(), ErrorCode::INVALID_PARAMS);
@@ -2638,8 +2817,9 @@ class KvcsCapiDriver final : public KvcsDriver {
                 continue;
             }
             for (uint32_t shard = 0; shard < manifest.total_shard; ++shard) {
-                data_keys.push_back(LowLevelChunkKey(logical_keys[index], shard,
-                                                     manifest.total_shard));
+                data_keys.push_back(LowLevelChunkKey(
+                    logical_keys[index], shard, manifest.total_shard,
+                    manifest.write_generation));
                 data_owners.push_back(index);
             }
             manifest_keys.push_back(LowLevelManifestKey(logical_keys[index]));
@@ -2891,7 +3071,13 @@ class KvcsCapiDriver final : public KvcsDriver {
             }
             const uint32_t key_limit =
                 LowLevelLogicalKeyLimit(max_key_size_, request.total_shard);
-            if (!ValidateShardRequest(request, key_limit, max_value_size_)) {
+            if (!ValidateShardRequest(request, key_limit, max_value_size_) ||
+                (request.total_shard > 1 &&
+                 (max_value_size_ > (uint64_t{1} << 32) ||
+                  !IsKvcsKeyStringSafe(
+                      LowLevelChunkKey(request.logical_key, request.shard_id,
+                                       request.total_shard, UUID{1, 1}),
+                      max_key_size_)))) {
                 return false;
             }
             auto [position, inserted] =
@@ -3651,7 +3837,12 @@ class KvcsCapiDriver final : public KvcsDriver {
                 payload->total_shard > kKvcsMaxMaterializedShards ||
                 logical_keys[request_index].size() >
                     LowLevelLogicalKeyLimit(max_key_size_,
-                                            payload->total_shard)) {
+                                            payload->total_shard) ||
+                !IsKvcsKeyStringSafe(
+                    LowLevelChunkKey(
+                        logical_keys[request_index], payload->total_shard - 1,
+                        payload->total_shard, payload->write_generation),
+                    max_key_size_)) {
                 LOG(WARNING)
                     << "KVCS Low Level manifest metadata is invalid, key="
                     << keys[index] << ", total_size=" << payload->total_size
@@ -3672,12 +3863,13 @@ class KvcsCapiDriver final : public KvcsDriver {
                 } else {
                     // Probes only need the validated part count, not a vector
                     // of a million shard descriptors or any payload buffers.
-                    results[request_index] =
-                        KvcsManifest{.logical_key = logical_keys[request_index],
-                                     .total_shard = payload->total_shard,
-                                     .total_size = payload->total_size,
-                                     .shards = {},
-                                     .layout_known = false};
+                    results[request_index] = KvcsManifest{
+                        .logical_key = logical_keys[request_index],
+                        .total_shard = payload->total_shard,
+                        .total_size = payload->total_size,
+                        .shards = {},
+                        .layout_known = false,
+                        .write_generation = payload->write_generation};
                 }
                 continue;
             }
@@ -3695,6 +3887,7 @@ class KvcsCapiDriver final : public KvcsDriver {
                     tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
                 continue;
             }
+            manifest->write_generation = payload->write_generation;
             results[request_index] = std::move(*manifest);
         }
     }

@@ -1,5 +1,6 @@
 #include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
+#include "../src/storage/distributed/object_storage_signing.h"
 
 #include <algorithm>
 #include <array>
@@ -44,6 +45,7 @@ std::map<std::string, int> kvcs_forced_put_statuses;
 std::atomic<size_t> kvcs_wrapped_put_failures{0};
 std::atomic<size_t> kvcs_delete_failures_remaining{0};
 std::atomic<size_t> kvcs_wrapped_delete_failures{0};
+std::atomic<size_t> kvcs_delete_calls{0};
 std::atomic<bool> kvcs_fail_get{false};
 std::atomic<size_t> kvcs_get_calls{0};
 std::atomic<size_t> kvcs_get_into_calls{0};
@@ -53,10 +55,27 @@ std::atomic<bool> kvcs_get_multiple_callbacks{false};
 std::atomic<int> kvcs_query_completion_delay_ms{0};
 std::atomic<size_t> kvcs_query_calls{0};
 std::atomic<size_t> kvcs_query_calls_at_delay{0};
+std::mutex kvcs_put_gate_mutex;
+std::condition_variable kvcs_put_gate_changed;
+kvcs_ll_client_t* kvcs_put_gate_client = nullptr;
+std::string kvcs_put_gate_key;
+bool kvcs_put_gate_entered = false;
+bool kvcs_put_gate_released = true;
+std::atomic<bool> kvcs_share_mock_backend{false};
+std::atomic<kvcs_ll_client_t*> kvcs_shared_mock_client{nullptr};
+
+kvcs_ll_client_t* SharedKvcsMockBackend(kvcs_ll_client_t* client) {
+    if (!kvcs_share_mock_backend) return client;
+    kvcs_ll_client_t* expected = nullptr;
+    kvcs_shared_mock_client.compare_exchange_strong(expected, client);
+    return kvcs_shared_mock_client.load();
+}
 
 std::optional<int> ForcedKvcsLowLevelPutStatus(std::string_view key) {
     std::lock_guard lock(kvcs_forced_put_statuses_mutex);
     auto it = kvcs_forced_put_statuses.find(std::string(key));
+    if (it == kvcs_forced_put_statuses.end() && key.starts_with("mc2:"))
+        it = kvcs_forced_put_statuses.find("mc2:");
     if (it == kvcs_forced_put_statuses.end()) return std::nullopt;
     return it->second;
 }
@@ -81,6 +100,24 @@ extern "C" int __wrap_kvcs_ll_batch_put(kvcs_ll_client_t* client,
                                         deadline_ns, options);
     }
 
+    {
+        std::unique_lock lock(kvcs_put_gate_mutex);
+        for (int index = 0; index < count; ++index) {
+            if (!kvcs_put_gate_released && items[index].key != nullptr &&
+                kvcs_put_gate_key == items[index].key &&
+                (kvcs_put_gate_client == nullptr ||
+                 kvcs_put_gate_client == client)) {
+                kvcs_put_gate_client = client;
+                kvcs_put_gate_entered = true;
+                kvcs_put_gate_changed.notify_all();
+                kvcs_put_gate_changed.wait(
+                    lock, [] { return kvcs_put_gate_released; });
+                break;
+            }
+        }
+    }
+
+    client = SharedKvcsMockBackend(client);
     bool has_failure = false;
     for (int index = 0; index < count; ++index) {
         if (items[index].key != nullptr &&
@@ -121,6 +158,8 @@ extern "C" int __wrap_kvcs_ll_batch_delete(
     kvcs_ll_client_t* client, const char* const* keys, int count, int* statuses,
     int capacity, int64_t deadline_ns, const kvcs_ll_batch_opts_t* options) {
     if (__real_kvcs_ll_batch_delete == nullptr) return -ENOTSUP;
+    ++kvcs_delete_calls;
+    client = SharedKvcsMockBackend(client);
     size_t remaining =
         kvcs_delete_failures_remaining.load(std::memory_order_relaxed);
     while (remaining != 0 &&
@@ -147,6 +186,7 @@ extern "C" int __wrap_kvcs_ll_batch_query(kvcs_ll_client_t* client,
                                           const kvcs_ll_batch_opts_t* options) {
     ++kvcs_query_calls;
     if (!__real_kvcs_ll_batch_query) return -ENOTSUP;
+    client = SharedKvcsMockBackend(client);
     const auto result = __real_kvcs_ll_batch_query(client, keys, count, results,
                                                    capacity, deadline, options);
     const auto delay_ms = kvcs_query_completion_delay_ms.exchange(0);
@@ -170,6 +210,7 @@ extern "C" int __wrap_kvcs_ll_batch_get_into(
     size_t* lengths, int64_t deadline, const kvcs_ll_batch_opts_t* options) {
     ++kvcs_get_into_calls;
     if (!__real_kvcs_ll_batch_get_into) return -ENOTSUP;
+    client = SharedKvcsMockBackend(client);
     return __real_kvcs_ll_batch_get_into(client, items, count, buffers,
                                          capacities, statuses, lengths,
                                          deadline, options);
@@ -222,6 +263,7 @@ extern "C" int __wrap_kvcs_ll_batch_get(kvcs_ll_client_t* client,
         return 0;
     }
     if (!__real_kvcs_ll_batch_get) return -ENOTSUP;
+    client = SharedKvcsMockBackend(client);
     return __real_kvcs_ll_batch_get(client, items, count, construct, context,
                                     deadline, options);
 }
@@ -429,6 +471,36 @@ TEST(KvcsObjectStorageAdapterTest,
 }
 
 TEST(KvcsObjectStorageAdapterTest,
+     MultipartGenerationKeyBudgetRejectsReplacementBeforeDelete) {
+    KvcsLowLevelEnvironment environment;
+    environment.max_key_size.Set("42");
+    auto drivers = CreateKvcsLowLevelDrivers(std::array<uint32_t, 1>{0});
+    ASSERT_TRUE(drivers);
+    KvcsObjectStorageAdapter adapter(FileStorageConfig{},
+                                     KvcsAccessMode::kLowLevel,
+                                     std::move(drivers->front()));
+    ASSERT_TRUE(adapter.Init());
+    const ObjectKey key = "k";
+    const std::string old_value = "old";
+    ASSERT_TRUE(adapter.Put(key, std::span<const char>(old_value)));
+    std::string new_value(33, 'n');
+    const ObjectStoragePutRequest replacement{
+        .logical_key = key,
+        .slices = {{new_value.data(), new_value.size()}},
+        .replace_existing = true};
+    const auto before_delete = kvcs_delete_calls.load();
+    const auto results = adapter.BatchPutV({&replacement, 1});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(kvcs_delete_calls.load(), before_delete);
+    std::array<char, 3> output{};
+    EXPECT_TRUE(adapter.Get(key, output.data(), output.size()));
+    EXPECT_EQ(std::string(output.data(), output.size()), old_value);
+    EXPECT_TRUE(adapter.Delete(key));
+}
+
+TEST(KvcsObjectStorageAdapterTest,
      SinglePartOnlyOversizedReplacementPreservesOldValue) {
     KvcsLowLevelEnvironment environment;
     environment.single_part_only.Set("1");
@@ -502,8 +574,10 @@ TEST(KvcsObjectStorageAdapterTest, ExistenceNeverReadsInlineOrManifestPayload) {
     std::string sharded_value(70, 's');
     ASSERT_TRUE(
         adapter.Put("exists-inline", std::span<const char>(inline_value)));
-    ASSERT_TRUE(
-        adapter.Put("exists-sharded", std::span<const char>(sharded_value)));
+    const ObjectStoragePutRequest sharded_put{
+        .logical_key = "exists-sharded",
+        .slices = {{sharded_value.data(), sharded_value.size()}}};
+    ASSERT_TRUE(adapter.BatchPutV({&sharded_put, 1})[0]);
     const auto before_get = kvcs_get_calls.load();
     const auto before_into = kvcs_get_into_calls.load();
     const std::array<ObjectKey, 3> keys{"exists-inline", "exists-sharded",
@@ -697,7 +771,9 @@ TEST(KvcsObjectStorageAdapterTest, ShardedReadPreparesOnceAndKeepsNativeBatch) {
                                      std::move(drivers->front()));
     ASSERT_TRUE(adapter.Init());
     std::string value(70, 's');
-    ASSERT_TRUE(adapter.Put("dynamic-sharded", std::span<const char>(value)));
+    const ObjectStoragePutRequest put{.logical_key = "dynamic-sharded",
+                                      .slices = {{value.data(), value.size()}}};
+    ASSERT_TRUE(adapter.BatchPutV({&put, 1})[0]);
     std::string output;
     size_t actual_size = 0;
     size_t prepares = 0;
@@ -959,6 +1035,252 @@ TEST(KvcsDriverTest, LowLevelValidatesMaximumPartSuffix) {
     EXPECT_EQ(rejected_results[0].error(), ErrorCode::INVALID_PARAMS);
 }
 
+TEST(KvcsDriverTest, LowLevelPrivateGenerationCodecAndReadBatching) {
+    KvcsLowLevelEnvironment environment;
+    ScopedEnvVar read_batch("MOONCAKE_KVCS_READ_KEYS_PER_BATCH");
+    read_batch.Set("2");
+    auto drivers = CreateKvcsLowLevelDrivers(std::array<uint32_t, 1>{0});
+    ASSERT_TRUE(drivers);
+    auto& driver = *drivers->front();
+    ASSERT_TRUE(driver.Init());
+    const ObjectKey key = "private-generation";
+    std::string value(70, '\0');
+    for (size_t i = 0; i < value.size(); ++i) value[i] = static_cast<char>(i);
+    const std::array<Slice, 2> input{
+        {{value.data(), 19}, {value.data() + 19, value.size() - 19}}};
+    auto puts = BuildKvcsShardPutRequests(key, input, 32);
+    ASSERT_TRUE(puts);
+    auto written = driver.BatchPut(*puts);
+    ASSERT_EQ(written.size(), 3u);
+    for (const auto& result : written) ASSERT_TRUE(result);
+    const std::array<ObjectKey, 1> keys{key};
+    const auto query = driver.BatchQueryForRead(keys, std::nullopt);
+    ASSERT_TRUE(query[0]);
+    const UUID generation = query[0]->write_generation;
+    EXPECT_NE(generation, UUID{});
+    std::array<uint8_t, 32> bytes{};
+    const KvcsShardGetRequest raw{.logical_key = key + ".manifest",
+                                  .slices = {{bytes.data(), bytes.size()}},
+                                  .size = bytes.size()};
+    ASSERT_TRUE(driver.BatchGet({&raw, 1})[0]);
+    EXPECT_EQ(bytes[0], 'M');
+    EXPECT_EQ(bytes[1], 'C');
+    EXPECT_EQ(bytes[2], 2);
+    EXPECT_EQ(bytes[3], 32);
+    auto load = [&](size_t offset, size_t width) {
+        uint64_t word = 0;
+        for (size_t i = 0; i < width; ++i)
+            word |= static_cast<uint64_t>(bytes[offset + i]) << (i * 8);
+        return word;
+    };
+    EXPECT_EQ(load(4, 8), generation.first);
+    EXPECT_EQ(load(12, 8), generation.second);
+    EXPECT_EQ(load(20, 8), value.size());
+    EXPECT_EQ(load(28, 4), 32u);
+    const std::array<ObjectKey, 3> staging{key + ".part_0", key + ".part_1",
+                                           key + ".part_2"};
+    for (const auto& result : driver.BatchQuery(staging)) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
+    }
+    std::string output(value.size(), '!');
+    const Slice destination{output.data(), output.size()};
+    auto gets = BuildKvcsShardGetRequests(*query[0], {&destination, 1});
+    ASSERT_TRUE(gets);
+#ifdef MOONCAKE_KVCS_TEST_WRAP
+    auto before = kvcs_get_into_calls.load();
+#endif
+    for (const auto& result : driver.BatchGet(*gets)) ASSERT_TRUE(result);
+    EXPECT_EQ(output, value);
+#ifdef MOONCAKE_KVCS_TEST_WRAP
+    EXPECT_EQ(kvcs_get_into_calls.load(), before + 2);
+#endif
+    output.assign(value.size(), '!');
+    for (auto& get : *gets) get.write_generation = {};
+#ifdef MOONCAKE_KVCS_TEST_WRAP
+    before = kvcs_get_into_calls.load();
+#endif
+    for (const auto& result : driver.BatchGet(*gets)) ASSERT_TRUE(result);
+    EXPECT_EQ(output, value);
+#ifdef MOONCAKE_KVCS_TEST_WRAP
+    EXPECT_EQ(kvcs_get_into_calls.load(), before + 3);
+#endif
+    ASSERT_TRUE(driver.BatchDelete(keys)[0]);
+    const KvcsShardPutRequest borrowed{.logical_key = key + ".part_1",
+                                       .slices = (*puts)[1].slices,
+                                       .size = (*puts)[1].size};
+    ASSERT_TRUE(driver.BatchPut({&borrowed, 1})[0]);
+    for (const auto& result : driver.BatchPut(*puts)) ASSERT_TRUE(result);
+    const auto replacement = driver.BatchQueryForRead(keys, std::nullopt);
+    ASSERT_TRUE(replacement[0]);
+    EXPECT_NE(replacement[0]->write_generation, generation);
+    const std::array<ObjectKey, 1> borrowed_key{borrowed.logical_key};
+    EXPECT_TRUE(driver.BatchQuery(borrowed_key)[0]);
+    ASSERT_TRUE(driver.BatchDelete(keys)[0]);
+    EXPECT_TRUE(driver.BatchQuery(borrowed_key)[0]);
+    ASSERT_TRUE(driver.BatchDelete(borrowed_key)[0]);
+}
+
+TEST(KvcsDriverTest, MultipartReadDoesNotExposeUncommittedStaging) {
+    KvcsLowLevelEnvironment environment;
+    auto drivers = CreateKvcsLowLevelDrivers(std::array<uint32_t, 1>{0});
+    ASSERT_TRUE(drivers);
+    auto& driver = *drivers->front();
+    ASSERT_TRUE(driver.Init());
+    const ObjectKey key = "uncommitted-staging";
+    std::string first(32, 'a');
+    std::string second = "b";
+    const std::array<KvcsShardPutRequest, 2> staging{{
+        {.logical_key = key + ".part_0",
+         .slices = {{first.data(), first.size()}},
+         .size = first.size()},
+        {.logical_key = key + ".part_1",
+         .slices = {{second.data(), second.size()}},
+         .size = second.size()},
+    }};
+    const auto written = driver.BatchPut(staging);
+    ASSERT_TRUE(written[0]);
+    ASSERT_TRUE(written[1]);
+    std::string first_output(32, '!');
+    std::string second_output(1, '!');
+    const std::array<KvcsShardGetRequest, 2> gets{{
+        {.logical_key = key,
+         .total_shard = 2,
+         .shard_id = 0,
+         .slices = {{first_output.data(), first_output.size()}},
+         .size = first_output.size()},
+        {.logical_key = key,
+         .total_shard = 2,
+         .shard_id = 1,
+         .slices = {{second_output.data(), second_output.size()}},
+         .size = second_output.size()},
+    }};
+    const auto read = driver.BatchGet(gets);
+    for (const auto& result : read) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
+    }
+    EXPECT_EQ(first_output, std::string(32, '!'));
+    EXPECT_EQ(second_output, "!");
+    const std::array<ObjectKey, 2> cleanup{key + ".part_0", key + ".part_1"};
+    const auto deleted = driver.BatchDelete(cleanup);
+    EXPECT_TRUE(deleted[0]);
+    EXPECT_TRUE(deleted[1]);
+}
+
+TEST(KvcsDriverTest, PrivateGenerationIsBoundToTenantQualifiedLogicalKey) {
+    KvcsLowLevelEnvironment environment;
+    auto drivers = CreateKvcsLowLevelDrivers(std::array<uint32_t, 1>{0});
+    ASSERT_TRUE(drivers);
+    auto& driver = *drivers->front();
+    ASSERT_TRUE(driver.Init());
+    const ObjectKey stored_key = EncodeKvcsKey("tenant-b", "k");
+    const ObjectKey wrong_key = EncodeKvcsKey("tenant-a", "k");
+    std::string first(32, 'a');
+    std::string second = "b";
+    const std::array<KvcsShardPutRequest, 2> puts{{
+        {.logical_key = stored_key,
+         .total_shard = 2,
+         .shard_id = 0,
+         .slices = {{first.data(), first.size()}},
+         .size = first.size()},
+        {.logical_key = stored_key,
+         .total_shard = 2,
+         .shard_id = 1,
+         .slices = {{second.data(), second.size()}},
+         .size = second.size()},
+    }};
+    const auto written = driver.BatchPut(puts);
+    ASSERT_TRUE(written[0]);
+    ASSERT_TRUE(written[1]);
+    const std::array<ObjectKey, 1> keys{stored_key};
+    const auto query = driver.BatchQuery(keys);
+    ASSERT_TRUE(query[0]);
+    std::string output(33, '!');
+    auto gets = BuildKvcsShardGetRequests(
+        *query[0], std::vector<Slice>{{output.data(), output.size()}});
+    ASSERT_TRUE(gets);
+    for (auto& get : *gets) get.logical_key = wrong_key;
+    const auto wrong_read = driver.BatchGet(*gets);
+    for (const auto& result : wrong_read) {
+        EXPECT_FALSE(result);
+        if (!result) EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
+    }
+    EXPECT_EQ(output, std::string(33, '!'));
+    for (auto& get : *gets) get.logical_key = stored_key;
+    const auto correct_read = driver.BatchGet(*gets);
+    EXPECT_TRUE(correct_read[0]);
+    EXPECT_TRUE(correct_read[1]);
+    EXPECT_EQ(output, first + second);
+    EXPECT_TRUE(driver.BatchDelete(keys)[0]);
+}
+
+TEST(KvcsDriverTest, LowLevelReadsAndDeletesActualLegacyV1Manifest) {
+    KvcsLowLevelEnvironment environment;
+    auto drivers = CreateKvcsLowLevelDrivers(std::array<uint32_t, 1>{0});
+    ASSERT_TRUE(drivers);
+    auto& driver = *drivers->front();
+    ASSERT_TRUE(driver.Init());
+    const ObjectKey key = "legacy-v1";
+    std::string first(32, 'l');
+    std::string second = "z";
+    std::array<uint8_t, 32> manifest{'M', 'C', 'M', 'F', 1, 0, 32, 0, 2};
+    manifest[16] = 33;
+    manifest[24] = 32;
+    const std::array<KvcsShardPutRequest, 3> records{{
+        {.logical_key = key + ".part_0",
+         .slices = {{first.data(), first.size()}},
+         .size = first.size()},
+        {.logical_key = key + ".part_1",
+         .slices = {{second.data(), second.size()}},
+         .size = second.size()},
+        {.logical_key = key + ".manifest",
+         .slices = {{manifest.data(), manifest.size()}},
+         .size = manifest.size()},
+    }};
+    for (const auto& result : driver.BatchPut(records)) ASSERT_TRUE(result);
+    const std::array<ObjectKey, 1> keys{key};
+    const auto query = driver.BatchQueryForRead(keys, std::nullopt);
+    ASSERT_TRUE(query[0]);
+    EXPECT_EQ(query[0]->total_shard, 2u);
+    EXPECT_EQ(query[0]->write_generation, UUID{});
+    std::string output(33, '!');
+    const Slice destination{output.data(), output.size()};
+    auto gets = BuildKvcsShardGetRequests(*query[0], {&destination, 1});
+    ASSERT_TRUE(gets);
+    for (const auto& result : driver.BatchGet(*gets)) ASSERT_TRUE(result);
+    EXPECT_EQ(output, first + second);
+    ASSERT_TRUE(driver.BatchDelete(keys)[0]);
+    for (const auto& record : records) {
+        const std::array<ObjectKey, 1> physical{record.logical_key};
+        const auto absent = driver.BatchQuery(physical);
+        ASSERT_FALSE(absent[0]);
+        EXPECT_EQ(absent[0].error(), ErrorCode::OBJECT_NOT_FOUND);
+    }
+}
+
+TEST(KvcsDriverTest, LowLevelRejectsPrivateKeyBeyondPhysicalBudget) {
+    KvcsLowLevelEnvironment environment;
+    environment.max_key_size.Set("42");
+    auto drivers = CreateKvcsLowLevelDrivers(std::array<uint32_t, 1>{0});
+    ASSERT_TRUE(drivers);
+    auto& driver = *drivers->front();
+    ASSERT_TRUE(driver.Init());
+    std::string value(33, 'v');
+    const Slice input{value.data(), value.size()};
+    auto puts = BuildKvcsShardPutRequests("k", {&input, 1}, 32);
+    ASSERT_TRUE(puts);
+    for (const auto& result : driver.BatchPut(*puts)) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    }
+    const std::array<ObjectKey, 2> staging{"k.part_0", "k.part_1"};
+    for (const auto& result : driver.BatchQuery(staging)) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
+    }
+}
+
 TEST(KvcsDriverTest, LowLevelReusesMatchingInsertOnlyChunks) {
     KvcsLowLevelEnvironment environment;
     const std::array<uint32_t, 1> mountpoints{0};
@@ -1104,6 +1426,279 @@ TEST(KvcsDriverTest, LowLevelRollbackPreservesPreexistingPhysicalKeys) {
 }
 
 #ifdef MOONCAKE_KVCS_TEST_WRAP
+TEST(KvcsDriverTest, ConcurrentMultipartPutPreservesAcknowledgedBytes) {
+    KvcsLowLevelEnvironment environment;
+    const std::array<uint32_t, 1> mountpoints{0};
+    auto first_drivers = CreateKvcsLowLevelDrivers(mountpoints);
+    auto second_drivers = CreateKvcsLowLevelDrivers(mountpoints);
+    ASSERT_TRUE(first_drivers);
+    ASSERT_TRUE(second_drivers);
+    auto& first_driver = *first_drivers->front();
+    auto& second_driver = *second_drivers->front();
+    ASSERT_TRUE(first_driver.Init());
+    ASSERT_TRUE(second_driver.Init());
+
+    struct SharedBackend {
+        SharedBackend() {
+            kvcs_shared_mock_client = nullptr;
+            kvcs_share_mock_backend = true;
+        }
+        ~SharedBackend() {
+            kvcs_share_mock_backend = false;
+            kvcs_shared_mock_client = nullptr;
+        }
+    } shared_backend;
+    const ObjectKey key = "concurrent-multipart-ownership";
+    std::string first(32, 'a');
+    std::string second = "b";
+    const std::array<KvcsShardPutRequest, 2> puts{{
+        {.logical_key = key,
+         .total_shard = 2,
+         .shard_id = 0,
+         .slices = {{first.data(), first.size()}},
+         .size = first.size()},
+        {.logical_key = key,
+         .total_shard = 2,
+         .shard_id = 1,
+         .slices = {{second.data(), second.size()}},
+         .size = second.size()},
+    }};
+    struct ReleaseGate {
+        ~ReleaseGate() {
+            std::lock_guard lock(kvcs_put_gate_mutex);
+            kvcs_put_gate_released = true;
+            kvcs_put_gate_changed.notify_all();
+        }
+    };
+    auto gate = std::make_unique<ReleaseGate>();
+    {
+        std::lock_guard lock(kvcs_put_gate_mutex);
+        kvcs_put_gate_client = nullptr;
+        kvcs_put_gate_key = key + ".manifest";
+        kvcs_put_gate_entered = false;
+        kvcs_put_gate_released = false;
+    }
+    auto first_put = std::async(std::launch::async,
+                                [&] { return first_driver.BatchPut(puts); });
+    bool entered;
+    {
+        std::unique_lock lock(kvcs_put_gate_mutex);
+        entered = kvcs_put_gate_changed.wait_for(
+            lock, std::chrono::seconds(5),
+            [] { return kvcs_put_gate_entered; });
+    }
+    if (!entered) {
+        gate.reset();
+        first_put.get();
+        FAIL() << "first writer did not reach manifest publication";
+    }
+    const auto second_result = second_driver.BatchPut(puts);
+    std::unique_ptr<ScopedKvcsLowLevelPutFailures> conflict;
+    if (second_result[0] && second_result[1]) {
+        conflict = std::make_unique<ScopedKvcsLowLevelPutFailures>(
+            std::initializer_list<std::pair<const std::string, int>>{
+                {key + ".manifest", -EEXIST}});
+    }
+    gate.reset();
+    const auto first_result = first_put.get();
+    conflict.reset();
+    ASSERT_EQ(first_result.size(), 2u);
+    ASSERT_EQ(second_result.size(), 2u);
+    const bool first_ok = first_result[0] && first_result[1];
+    const bool second_ok = second_result[0] && second_result[1];
+    ASSERT_NE(first_ok, second_ok);
+    const std::array<ObjectKey, 1> keys{key};
+    const auto query = second_driver.BatchQuery(keys);
+    ASSERT_TRUE(query[0]);
+    EXPECT_EQ(query[0]->total_size, first.size() + second.size());
+    std::string first_output(first.size(), '\0');
+    std::string second_output(second.size(), '\0');
+    const std::array<KvcsShardGetRequest, 2> gets{{
+        {.logical_key = key,
+         .total_shard = 2,
+         .shard_id = 0,
+         .slices = {{first_output.data(), first_output.size()}},
+         .size = first_output.size()},
+        {.logical_key = key,
+         .total_shard = 2,
+         .shard_id = 1,
+         .slices = {{second_output.data(), second_output.size()}},
+         .size = second_output.size()},
+    }};
+    const auto read = second_driver.BatchGet(gets);
+    EXPECT_TRUE(read[0]);
+    EXPECT_TRUE(read[1]);
+    EXPECT_EQ(first_output, first);
+    EXPECT_EQ(second_output, second);
+    EXPECT_TRUE(second_driver.BatchDelete(keys)[0]);
+}
+
+TEST(KvcsDriverTest, CommittedStagingCleanupFailureIsNotAcknowledged) {
+    KvcsLowLevelEnvironment environment;
+    auto drivers = CreateKvcsLowLevelDrivers(std::array<uint32_t, 1>{0});
+    ASSERT_TRUE(drivers);
+    auto& driver = *drivers->front();
+    ASSERT_TRUE(driver.Init());
+    const ObjectKey key = "committed-staging-cleanup";
+    std::string value(33, 'v');
+    const Slice input{value.data(), value.size()};
+    auto puts = BuildKvcsShardPutRequests(key, {&input, 1}, 32);
+    ASSERT_TRUE(puts);
+    {
+        ScopedKvcsLowLevelDeleteFailures cleanup_failure(1);
+        const auto written = driver.BatchPut(*puts);
+        EXPECT_EQ(cleanup_failure.FailureCount(), 1u);
+        ASSERT_EQ(written.size(), 2u);
+        for (const auto& result : written) {
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::KVCS_INCOMPLETE);
+        }
+    }
+    const std::array<ObjectKey, 1> keys{key};
+    const auto quarantined = driver.BatchQuery(keys);
+    ASSERT_FALSE(quarantined[0]);
+    EXPECT_EQ(quarantined[0].error(), ErrorCode::KVCS_INCOMPLETE);
+    const std::array<ObjectKey, 3> physical{key + ".part_0", key + ".part_1",
+                                            key + ".manifest"};
+    for (const auto& result : driver.BatchQuery(physical)) ASSERT_TRUE(result);
+}
+
+TEST(KvcsDriverTest, PhysicalProbeDecodesV2FourGiBAndRejectsShardOverflow) {
+    KvcsLowLevelEnvironment environment;
+    auto drivers = CreateKvcsLowLevelDrivers(std::array<uint32_t, 1>{0});
+    ASSERT_TRUE(drivers);
+    auto& driver = *drivers->front();
+    ASSERT_TRUE(driver.Init());
+    struct SharedBackend {
+        SharedBackend() {
+            kvcs_shared_mock_client = nullptr;
+            kvcs_share_mock_backend = true;
+        }
+        ~SharedBackend() {
+            kvcs_share_mock_backend = false;
+            kvcs_shared_mock_client = nullptr;
+        }
+    } shared_backend;
+    const ObjectKey key = "v2-four-gib";
+    const std::string prefix = "mc2:" + object_storage_signing::Sha256Hex(key) +
+                               ".00000000000000010000000000000002.part_";
+    std::array<uint8_t, 32> manifest{'M', 'C', 2, 32};
+    manifest[4] = 1;
+    manifest[12] = 2;
+    manifest[20] = 1;
+    manifest[24] = 1;  // total size = 4 GiB + 1, chunk size zero = 4 GiB.
+    std::string part = "p";
+    const std::array<KvcsShardPutRequest, 3> records{{
+        {.logical_key = prefix + "0",
+         .slices = {{part.data(), part.size()}},
+         .size = part.size()},
+        {.logical_key = prefix + "1",
+         .slices = {{part.data(), part.size()}},
+         .size = part.size()},
+        {.logical_key = key + ".manifest",
+         .slices = {{manifest.data(), manifest.size()}},
+         .size = manifest.size()},
+    }};
+    for (const auto& result : driver.BatchPut(records)) ASSERT_TRUE(result);
+    const KvcsProbeObject object{.key = key};
+    auto probe = driver.BatchProbePhysical(
+        {&object, 1},
+        std::chrono::steady_clock::now() + std::chrono::seconds(5));
+    ASSERT_EQ(probe.size(), 1u);
+    ASSERT_TRUE(probe[0]);
+    EXPECT_TRUE(*probe[0]);
+    const std::array<ObjectKey, 1> manifest_key{key + ".manifest"};
+    ASSERT_TRUE(driver.BatchDelete(manifest_key)[0]);
+    manifest[28] = 1;  // More than the materialized shard cap, before casting.
+    const auto& raw = records.back();
+    ASSERT_TRUE(driver.BatchPut({&raw, 1})[0]);
+    probe = driver.BatchProbePhysical(
+        {&object, 1},
+        std::chrono::steady_clock::now() + std::chrono::seconds(5));
+    ASSERT_FALSE(probe[0]);
+    EXPECT_EQ(probe[0].error(), ErrorCode::INTERNAL_ERROR);
+    const std::array<ObjectKey, 3> cleanup{prefix + "0", prefix + "1",
+                                           key + ".manifest"};
+    for (const auto& result : driver.BatchDelete(cleanup)) ASSERT_TRUE(result);
+}
+
+TEST(KvcsDriverTest,
+     PrivateCopyFailureKeepsMixedInlineGroupAndRollbackSemantics) {
+    for (const int status : {-EINVAL, -ENOMEM}) {
+        KvcsLowLevelEnvironment environment;
+        auto drivers = CreateKvcsLowLevelDrivers(std::array<uint32_t, 1>{0});
+        ASSERT_TRUE(drivers);
+        auto& driver = *drivers->front();
+        ASSERT_TRUE(driver.Init());
+        const ObjectKey key = "private-copy-failure";
+        std::string value(33, 'v');
+        const Slice input{value.data(), value.size()};
+        auto puts = BuildKvcsShardPutRequests(key, {&input, 1}, 32);
+        ASSERT_TRUE(puts);
+        std::string inline_value = "safe";
+        puts->insert(puts->begin() + 1,
+                     KvcsShardPutRequest{
+                         .logical_key = "mixed-inline",
+                         .slices = {{inline_value.data(), inline_value.size()}},
+                         .size = inline_value.size()});
+        {
+            ScopedKvcsLowLevelPutFailures failures{{"mc2:", status}};
+            const auto written = driver.BatchPut(*puts);
+            EXPECT_EQ(failures.FailureCount(), 2u);
+            ASSERT_EQ(written.size(), 3u);
+            ASSERT_FALSE(written[0]);
+            ASSERT_TRUE(written[1]);
+            ASSERT_FALSE(written[2]);
+            const auto expected = status == -EINVAL
+                                      ? ErrorCode::INVALID_PARAMS
+                                      : ErrorCode::KVCS_INCOMPLETE;
+            EXPECT_EQ(written[0].error(), expected);
+            EXPECT_EQ(written[2].error(), expected);
+        }
+        const std::array<ObjectKey, 2> staging{key + ".part_0",
+                                               key + ".part_1"};
+        const auto physical = driver.BatchQuery(staging);
+        for (const auto& result : physical) {
+            if (status == -ENOMEM) {
+                ASSERT_TRUE(result);
+            } else {
+                ASSERT_FALSE(result);
+                EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
+            }
+        }
+        const std::array<ObjectKey, 1> keys{key};
+        const auto query = driver.BatchQuery(keys);
+        ASSERT_FALSE(query[0]);
+        EXPECT_EQ(query[0].error(), status == -ENOMEM
+                                        ? ErrorCode::KVCS_INCOMPLETE
+                                        : ErrorCode::OBJECT_NOT_FOUND);
+        std::string output(inline_value.size(), '!');
+        const KvcsShardGetRequest get{
+            .logical_key = "mixed-inline",
+            .slices = {{output.data(), output.size()}},
+            .size = output.size()};
+        ASSERT_TRUE(driver.BatchGet({&get, 1})[0]);
+        EXPECT_EQ(output, inline_value);
+        const std::array<ObjectKey, 1> inline_keys{"mixed-inline"};
+        ASSERT_TRUE(driver.BatchDelete(inline_keys)[0]);
+        puts->erase(puts->begin() + 1);
+        const auto retried = driver.BatchPut(*puts);
+        for (const auto& result : retried) {
+            if (status == -ENOMEM) {
+                ASSERT_FALSE(result);
+                EXPECT_EQ(result.error(), ErrorCode::KVCS_INCOMPLETE);
+            } else {
+                ASSERT_TRUE(result);
+            }
+        }
+        if (status == -EINVAL)
+            ASSERT_TRUE(driver.BatchDelete(keys)[0]);
+        else
+            for (const auto& result : driver.BatchDelete(staging))
+                ASSERT_TRUE(result);
+    }
+}
+
 TEST(KvcsDriverTest, LowLevelAmbiguousPutDoesNotRollbackKnownSibling) {
     KvcsLowLevelEnvironment environment;
     const std::array<uint32_t, 1> mountpoints{0};
@@ -1979,10 +2574,15 @@ TEST(KvcsObjectStorageAdapterTest, DuplicatePutMatchesMemorySemantics) {
 
         std::string original = "first";
         std::string replacement = "different-and-longer";
-        ASSERT_TRUE(adapter.Put("key", std::span<const char>(original)));
-        ASSERT_TRUE(adapter.Put("key", std::span<const char>(replacement)));
-        iovec iov{replacement.data(), replacement.size()};
-        ASSERT_TRUE(adapter.PutV("key", &iov, 1));
+        const ObjectStoragePutRequest original_put{
+            .logical_key = "key",
+            .slices = {{original.data(), original.size()}}};
+        const ObjectStoragePutRequest replacement_put{
+            .logical_key = "key",
+            .slices = {{replacement.data(), replacement.size()}}};
+        ASSERT_TRUE(adapter.BatchPutV({&original_put, 1})[0]);
+        ASSERT_TRUE(adapter.BatchPutV({&replacement_put, 1})[0]);
+        ASSERT_TRUE(adapter.BatchPutV({&replacement_put, 1})[0]);
         std::string duplicate_metrics;
         adapter.SerializeMetrics(duplicate_metrics);
         const std::string mode_name =
@@ -1992,7 +2592,12 @@ TEST(KvcsObjectStorageAdapterTest, DuplicatePutMatchesMemorySemantics) {
             "\",operation=\"put\",target=\"injected\",result=\"ok\"} " +
             std::to_string(original.size()) + "\n";
         EXPECT_NE(duplicate_metrics.find(expected_bytes), std::string::npos);
-        auto batch = adapter.PutBatch({{"key", &iov, 1}, {"new", &iov, 1}});
+        const std::array<ObjectStoragePutRequest, 2> batch_puts{
+            replacement_put,
+            ObjectStoragePutRequest{
+                .logical_key = "new",
+                .slices = {{replacement.data(), replacement.size()}}}};
+        auto batch = adapter.BatchPutV(batch_puts);
         ASSERT_EQ(batch.size(), 2u);
         EXPECT_TRUE(batch[0]);
         EXPECT_TRUE(batch[1]);

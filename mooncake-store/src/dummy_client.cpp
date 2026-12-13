@@ -1568,7 +1568,8 @@ std::shared_ptr<BufferHandle> DummyClient::get_buffer(const std::string& key) {
     // Fallback: allocator-backed buffer via shm. The receiver collapses read
     // failures (including TE timeout) into OBJECT_NOT_FOUND in this API. Only
     // a metadata miss before dispatch is a definite no-transfer result.
-    if (isExist(key) != 1) return nullptr;
+    auto query_results = batch_query({key});
+    if (!query_results[0].has_value()) return nullptr;
     auto result =
         invoke_rpc<&RealClient::acquire_buffer_dummy,
                    std::tuple<uint64_t, size_t>, true>(key, client_id_);
@@ -1644,11 +1645,11 @@ std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
 
     // As above, acquire's OBJECT_NOT_FOUND can hide a failed data transfer.
     // Filter definite metadata misses without ever sending their data RPC.
-    auto exists = batchIsExist(miss_keys);
+    auto query_results = batch_query(miss_keys);
     std::vector<std::string> existing_keys;
     std::vector<size_t> existing_indices;
     for (size_t i = 0; i < miss_keys.size(); ++i) {
-        if (exists[i] != 1) continue;
+        if (!query_results[i].has_value()) continue;
         existing_keys.push_back(miss_keys[i]);
         existing_indices.push_back(miss_indices[i]);
     }

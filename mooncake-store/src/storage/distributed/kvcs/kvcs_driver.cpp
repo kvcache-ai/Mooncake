@@ -300,6 +300,7 @@ KvcsGetResults BatchGetKvcsObjects(
                 .slices = requests[index].destination_slices,
                 .prepare = requests[index].prepare,
                 .actual_size = requests[index].actual_size,
+                .write_generation = manifests[index]->write_generation,
             });
             owners.push_back(index);
             continue;
@@ -489,6 +490,7 @@ BuildKvcsShardGetRequests(const KvcsManifest& manifest,
             .shard_id = location->shard_id,
             .slices = std::move(shard_slices.value()),
             .size = location->size,
+            .write_generation = manifest.write_generation,
         });
         offset += location->size;
     }

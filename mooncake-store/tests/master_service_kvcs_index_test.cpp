@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include "master_metric_manager.h"
 #include "master_client.h"
 #include "master_service.h"
+#include "pyclient.h"
 #include "rpc_service.h"
 
 namespace mooncake::test {
@@ -495,6 +497,62 @@ TEST_F(MasterKvcsIndexTest, OldSequenceAndForeignEpochCannotRevokeNewWrite) {
     EXPECT_EQ(*removed, 1u);
 }
 
+TEST_F(MasterKvcsIndexTest, CachedReadTokenCannotRevokeNewRegistration) {
+    const auto old = service->RegisterKvcsObjects(client_id, tenant, backend,
+                                                 {{"cached-token", 123}});
+    ASSERT_TRUE(old);
+    const auto current = service->RegisterKvcsObjects(client_id, tenant, backend,
+                                                     {{"cached-token", 456}});
+    ASSERT_TRUE(current);
+    auto foreign = current->front().token;
+    foreign.master_epoch.first ^= 1;
+    const std::array<KvcsIndexToken, 3> candidates{
+        old->front().token, foreign, current->front().token};
+    const auto now =
+        std::chrono::steady_clock::time_point(std::chrono::seconds(100));
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        SCOPED_TRACE(i);
+        const tl::expected<QueryResult, ErrorCode> query(
+            tl::in_place, std::vector<Replica::Descriptor>{},
+            now + std::chrono::milliseconds(1234), std::nullopt, tenant.value(),
+            HotCachePutToken{},
+            std::vector<ProviderReadContext>{{
+                .logical_key = "cached-token",
+                .total_size = 123,
+                .layout_known = false,
+                .kvcs_index_token = candidates[i]}});
+        const auto cached = to_cached_query_result_response(query, now);
+        ASSERT_TRUE(cached.success);
+        const auto wire = struct_pack::serialize(cached);
+        const auto decoded =
+            struct_pack::deserialize<CachedQueryResultResponse>(wire);
+        ASSERT_TRUE(decoded);
+        const auto restored = from_cached_query_result_response(*decoded, now);
+        ASSERT_TRUE(restored);
+        ASSERT_EQ(restored->provider_read_contexts.size(), 1u);
+        const auto& token =
+            restored->provider_read_contexts[0].kvcs_index_token;
+        ASSERT_TRUE(token);
+        EXPECT_EQ(token->master_epoch, candidates[i].master_epoch);
+        EXPECT_EQ(token->registration_seq, candidates[i].registration_seq);
+        const auto removed = service->UnregisterKvcsObjects(
+            client_id, tenant, backend, token->master_epoch,
+            {{"cached-token", token->registration_seq}});
+        ASSERT_TRUE(removed);
+        EXPECT_EQ(*removed, i == 2 ? 1u : 0u);
+        const auto remaining = service->GetReplicaListWithKvcsIndex(
+            "cached-token", tenant, backend);
+        if (i < 2) {
+            ASSERT_TRUE(remaining);
+            ASSERT_TRUE(remaining->kvcs_index);
+            EXPECT_EQ(remaining->kvcs_index->token.registration_seq,
+                      current->front().token.registration_seq);
+        } else {
+            EXPECT_FALSE(remaining);
+        }
+    }
+}
+
 TEST_F(MasterKvcsIndexTest, OrdinaryEvictionDoesNotTouchIndependentIndex) {
     WriteOrdinary("evicted");
     ASSERT_TRUE(service->RegisterKvcsObjects(client_id, tenant, backend,
@@ -713,6 +771,183 @@ TEST_F(MasterKvcsIndexTest, ClientLostDuringPhysicalMissDoesNotRemoveIndex) {
     EXPECT_TRUE(service->GetReplicaListWithKvcsIndex("warm", tenant, backend));
     server.stop();
 }
+
+class MasterKvcsTenantProbeTest : public MasterKvcsIndexTest,
+                                  public ::testing::WithParamInterface<bool> {};
+
+TEST_P(MasterKvcsTenantProbeTest, OfflinePendingTenantYieldsAndResumesCursor) {
+    struct PolicyFile {
+        std::filesystem::path path =
+            std::filesystem::temp_directory_path() /
+            ("kvcs-probe-" + std::to_string(generate_uuid().first) + ".yaml");
+        ~PolicyFile() {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    } policy_file;
+    TenantQuotaPolicySnapshot policy;
+    policy.tenant_quotas = {{"tenant-a", 64 * 1024 * 1024},
+                            {"tenant-b", 64 * 1024 * 1024}};
+    {
+        std::ofstream output(policy_file.path);
+        ASSERT_TRUE(output.is_open());
+        output << FormatTenantQuotaPolicyYaml(policy);
+        ASSERT_TRUE(output.good());
+    }
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = false;
+    config.client_active_ttl_sec = kClientActiveTtlSec;
+    config.enable_multi_tenants = true;
+    config.tenant_quota_connector_type = "file";
+    config.tenant_quota_connector_uri = policy_file.path.string();
+    config.kvcs_probe_batch_size = 1;
+    config.kvcs_probe_max_retries = 2;
+    service = std::make_unique<MasterService>(config);
+    MasterServiceKvcsIndexTestPeer::SuppressWorkerStart(*service);
+    const TenantId a("tenant-a"), b("tenant-b");
+    ASSERT_TRUE(service->RegisterKvcsObjects(client_id, a, backend,
+                                             {{"a-one", 11}, {"a-two", 11}}));
+
+    std::vector<std::string> a_keys;
+    size_t b_calls = 0;
+    KvcsProbeService probe(
+        [&] { return backend; },
+        [&](auto objects, auto) {
+            EXPECT_EQ(objects.size(), 1u);
+            std::vector<tl::expected<bool, ErrorCode>> results;
+            for (const auto& object : objects) {
+                if (object.key == "b-only") {
+                    ++b_calls;
+                    results.emplace_back(false);
+                    continue;
+                }
+                a_keys.push_back(object.key);
+                EXPECT_EQ(object.object_size, 11u);
+                if (a_keys.size() == 1) {
+                    const auto session =
+                        MasterServiceKvcsIndexTestPeer::Liveness(*service,
+                                                                 client_id);
+                    EXPECT_NE(session, nullptr);
+                    MasterServiceKvcsIndexTestPeer::RetireLiveness(*service,
+                                                                   session);
+                }
+                if (a_keys.size() == 2) {
+                    results.push_back(
+                        tl::make_unexpected(ErrorCode::RPC_TIMEOUT));
+                } else {
+                    results.emplace_back(a_keys.size() >= 4);
+                }
+            }
+            return results;
+        });
+    const auto port = getFreeTcpPort();
+    coro_rpc::coro_rpc_server server(1, port, "127.0.0.1");
+    server.register_handler<&KvcsProbeService::Probe>(&probe);
+    auto started = server.async_start();
+    ASSERT_FALSE(started.hasResult());
+    const KvcsProbeRegistration registration{
+        backend, "127.0.0.1:" + std::to_string(port)};
+    ASSERT_TRUE(service->RegisterKvcsProbeClient(client_id, a, registration));
+    MasterServiceKvcsIndexTestPeer::PauseProbeWorker(*service);
+    MasterServiceKvcsIndexTestPeer::Probe(*service);
+    ASSERT_EQ(a_keys.size(), 1u);
+    EXPECT_EQ(MasterServiceKvcsIndexTestPeer::NodeCount(*service), 0u);
+    const auto original =
+        service->GetReplicaListWithKvcsIndex(a_keys.front(), a, backend);
+    ASSERT_TRUE(original);
+    ASSERT_TRUE(original->kvcs_index);
+    for (size_t pass = 0; pass < 3; ++pass)
+        MasterServiceKvcsIndexTestPeer::Probe(*service);
+    auto metrics = service->GetKvcsProbeMetricsSnapshot();
+    EXPECT_EQ(metrics.scanned_keys, 1u);
+    EXPECT_EQ(metrics.dispatched_keys, 1u);
+    EXPECT_EQ(metrics.retry_keys, 0u);
+    EXPECT_EQ(metrics.unresolved_keys, 0u);
+    EXPECT_EQ(metrics.walk_completed_rounds, 0u);
+
+    // B is first registered after A is OFFLINE, so expiry cannot retire B.
+    const auto b_client = generate_uuid();
+    ASSERT_TRUE(
+        service->RegisterKvcsObjects(b_client, b, backend, {{"b-only", 7}}));
+    ASSERT_TRUE(service->RegisterKvcsProbeClient(b_client, b, registration));
+    for (size_t pass = 0;
+         pass < 3 &&
+         service->GetKvcsProbeMetricsSnapshot().walk_completed_rounds == 0;
+         ++pass)
+        MasterServiceKvcsIndexTestPeer::Probe(*service);
+    metrics = service->GetKvcsProbeMetricsSnapshot();
+    EXPECT_EQ(b_calls, 1u);
+    EXPECT_EQ(a_keys.size(), 1u);
+    EXPECT_EQ(metrics.scanned_keys, 2u);
+    EXPECT_EQ(metrics.dispatched_keys, 2u);
+    EXPECT_EQ(metrics.retry_keys, 0u);
+    EXPECT_EQ(metrics.unresolved_keys, 0u);
+    EXPECT_EQ(metrics.walk_completed_rounds, 1u);
+    EXPECT_EQ(metrics.successful_rounds, 1u);
+    EXPECT_TRUE(
+        service->GetReplicaListWithKvcsIndex(a_keys.front(), a, backend));
+    EXPECT_FALSE(service->GetReplicaListWithKvcsIndex("b-only", b, backend));
+
+    const auto fresh_a = generate_uuid();
+    ASSERT_NE(fresh_a, client_id);
+    KvcsIndexToken rewritten_token;
+    if (GetParam()) {
+        const auto rewritten = service->RegisterKvcsObjects(
+            fresh_a, a, backend, {{a_keys.front(), 22}});
+        ASSERT_TRUE(rewritten);
+        rewritten_token = rewritten->front().token;
+    }
+    ASSERT_TRUE(service->RegisterKvcsProbeClient(fresh_a, a, registration));
+    // At most three A slots (retained batch, tail, completion), interleaved
+    // with B even though B's now-empty index does not dispatch any more RPCs.
+    for (size_t pass = 0;
+         pass < 6 &&
+         service->GetKvcsProbeMetricsSnapshot().walk_completed_rounds < 2;
+         ++pass)
+        MasterServiceKvcsIndexTestPeer::Probe(*service);
+    ASSERT_EQ(a_keys.size(), 4u);
+    EXPECT_EQ(a_keys[0], a_keys[1]);
+    EXPECT_EQ(a_keys[1], a_keys[2]);
+    EXPECT_NE(a_keys[2], a_keys[3]);
+    metrics = service->GetKvcsProbeMetricsSnapshot();
+    EXPECT_EQ(b_calls, 1u);
+    EXPECT_EQ(metrics.scanned_keys, 3u);
+    EXPECT_EQ(metrics.dispatched_keys, 5u);
+    EXPECT_EQ(metrics.retry_keys, 2u);
+    EXPECT_EQ(metrics.verified_keys, GetParam() ? 2u : 3u);
+    EXPECT_EQ(metrics.unresolved_keys, GetParam() ? 1u : 0u);
+    EXPECT_EQ(metrics.missing_removed, GetParam() ? 1u : 2u);
+    EXPECT_EQ(metrics.walk_completed_rounds, 2u);
+    EXPECT_EQ(metrics.successful_rounds, GetParam() ? 1u : 2u);
+    EXPECT_EQ(metrics.last_round_success, !GetParam());
+    EXPECT_LE(metrics.dispatch_keys_per_second,
+              static_cast<double>(config.kvcs_probe_keys_per_second));
+    const auto retained =
+        service->GetReplicaListWithKvcsIndex(a_keys.front(), a, backend);
+    if (GetParam()) {
+        ASSERT_TRUE(retained);
+        ASSERT_TRUE(retained->kvcs_index);
+        EXPECT_EQ(retained->kvcs_index->object_size, 22u);
+        EXPECT_EQ(retained->kvcs_index->token.master_epoch,
+                  original->kvcs_index->token.master_epoch);
+        EXPECT_NE(retained->kvcs_index->token.registration_seq,
+                  original->kvcs_index->token.registration_seq);
+        EXPECT_EQ(retained->kvcs_index->token.registration_seq,
+                  rewritten_token.registration_seq);
+    } else {
+        EXPECT_FALSE(retained);
+    }
+    EXPECT_TRUE(
+        service->GetReplicaListWithKvcsIndex(a_keys.back(), a, backend));
+    server.stop();
+}
+
+INSTANTIATE_TEST_SUITE_P(RetainedBatch, MasterKvcsTenantProbeTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return info.param ? "RewrittenToken"
+                                               : "OriginalToken";
+                         });
 
 TEST_F(MasterKvcsIndexTest, ConnectionReusedAcrossBoundedBatches) {
     std::vector<KvcsIndexWrite> writes;

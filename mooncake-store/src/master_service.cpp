@@ -770,12 +770,6 @@ RegionDriverRegistry CreateMasterRegionDrivers(
 
 struct MasterService::KvcsProbeWorkerState {
     using Clock = std::chrono::steady_clock;
-    struct Round {
-        KvcsIndex::Cursor cursor;
-        Clock::time_point started{};
-        uint64_t scanned = 0;
-        uint64_t unresolved = 0;
-    };
     struct Batch {
         TenantId tenant;
         std::string backend;
@@ -783,8 +777,14 @@ struct MasterService::KvcsProbeWorkerState {
         std::vector<KvcsIndexItem> items;
         uint32_t attempts = 0;
     };
+    struct Round {
+        KvcsIndex::Cursor cursor;
+        Clock::time_point started{};
+        uint64_t scanned = 0;
+        uint64_t unresolved = 0;
+        std::optional<Batch> batch;
+    };
     std::unordered_map<TenantId, Round, TenantIdHash> rounds;
-    std::optional<Batch> batch;
     size_t next_tenant = 0;
     std::unordered_map<TenantId, size_t, TenantIdHash> next_node;
     std::unique_ptr<coro_rpc::coro_rpc_client> connection;
@@ -5580,7 +5580,7 @@ bool MasterService::RunKvcsProbePass() {
     };
     const auto finish_round = [&](const TenantId& tenant) {
         auto& round = worker.rounds[tenant];
-        if (round.cursor.shard < KvcsIndex::kShardCount || worker.batch) return;
+        if (round.cursor.shard < KvcsIndex::kShardCount || round.batch) return;
         if (round.scanned != 0) {
             const double seconds =
                 std::chrono::duration<double>(Clock::now() - round.started)
@@ -5602,49 +5602,46 @@ bool MasterService::RunKvcsProbePass() {
         return false;  // Retain cursor and current batch, not just index data.
     }
     std::optional<KvcsProbeNode> selected;
-    if (worker.batch) {
-        selected =
-            choose_node(nodes, worker.batch->tenant, worker.batch->backend);
-    } else {
-        const auto tenants = kvcs_index_.Tenants();
-        for (size_t i = 0; i < tenants.size(); ++i) {
-            const auto& tenant = tenants[worker.next_tenant++ % tenants.size()];
-            const auto backend = kvcs_index_.BackendForTenant(tenant);
-            if (!backend) continue;
-            selected = choose_node(nodes, tenant, *backend);
-            if (selected) break;
-        }
-        if (selected) {
-            auto& round = worker.rounds[selected->tenant_id];
-            if (round.scanned == 0) round.started = Clock::now();
-            auto items =
-                kvcs_index_.Scan(selected->tenant_id, selected->backend_id,
-                                 round.cursor, kvcs_probe_batch_size_);
-            round.scanned += items.size();
-            UpdateKvcsProbeMetrics(
-                [&](auto& metrics) { metrics.scanned_keys += items.size(); });
-            if (items.empty()) {
-                finish_round(selected->tenant_id);
-                return false;
-            }
-            worker.batch.emplace(KvcsProbeWorkerState::Batch{
-                selected->tenant_id, selected->backend_id, kvcs_index_.Epoch(),
-                std::move(items), 0});
-        }
+    const auto tenants = kvcs_index_.Tenants();
+    // Rotate pending batches and new scans alike, so an offline tenant keeps
+    // its round without blocking serving peers.
+    for (size_t i = 0; i < tenants.size(); ++i) {
+        const auto& tenant = tenants[worker.next_tenant++ % tenants.size()];
+        const auto backend = kvcs_index_.BackendForTenant(tenant);
+        if (!backend) continue;
+        selected = choose_node(nodes, tenant, *backend);
+        if (selected) break;
     }
     if (!selected) return false;
 
-    while (worker.batch) {
-        auto& batch = *worker.batch;
+    auto& round = worker.rounds[selected->tenant_id];
+    if (!round.batch) {
+        if (round.scanned == 0) round.started = Clock::now();
+        auto items = kvcs_index_.Scan(selected->tenant_id, selected->backend_id,
+                                      round.cursor, kvcs_probe_batch_size_);
+        round.scanned += items.size();
+        UpdateKvcsProbeMetrics(
+            [&](auto& metrics) { metrics.scanned_keys += items.size(); });
+        if (items.empty()) {
+            finish_round(selected->tenant_id);
+            return false;
+        }
+        round.batch.emplace(KvcsProbeWorkerState::Batch{
+            selected->tenant_id, selected->backend_id, kvcs_index_.Epoch(),
+            std::move(items), 0});
+    }
+
+    while (round.batch) {
+        auto& batch = *round.batch;
         if (batch.attempts > kvcs_probe_max_retries_) {
             // A stop or exception after the last dispatch must not grant an
             // extra attempt when this retained batch is resumed.
-            worker.rounds[batch.tenant].unresolved += batch.items.size();
+            round.unresolved += batch.items.size();
             UpdateKvcsProbeMetrics([&](auto& metrics) {
                 metrics.unresolved_keys += batch.items.size();
             });
             const auto tenant = batch.tenant;
-            worker.batch.reset();
+            round.batch.reset();
             finish_round(tenant);
             return true;
         }
@@ -5796,7 +5793,6 @@ bool MasterService::RunKvcsProbePass() {
                 verified -= missing.size() - removed;
             }
         }
-        auto& round = worker.rounds[batch.tenant];
         round.unresolved += stale;
         UpdateKvcsProbeMetrics([&](auto& metrics) {
             metrics.verified_keys += verified;
@@ -5821,7 +5817,7 @@ bool MasterService::RunKvcsProbePass() {
         });
         const auto tenant = batch.tenant;
         // Terminal, including retry exhaustion; no rollback.
-        worker.batch.reset();
+        round.batch.reset();
         finish_round(tenant);
     }
     return true;

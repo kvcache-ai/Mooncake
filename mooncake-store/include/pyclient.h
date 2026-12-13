@@ -746,7 +746,9 @@ inline CachedQueryResultResponse to_cached_query_result_response(
     if (query_result->resolved_tenant_id) {
         value.resolved_tenant_id = *query_result->resolved_tenant_id;
     }
-    return CachedQueryResultResponse(std::move(value));
+    return CachedQueryResultResponse(
+        std::move(value),
+        std::vector<ProviderReadContext>(query_result->provider_read_contexts));
 }
 
 inline tl::expected<QueryResult, ErrorCode> from_cached_query_result_response(
@@ -761,7 +763,8 @@ inline tl::expected<QueryResult, ErrorCode> from_cached_query_result_response(
                                          cached_result.value.replicas.end()),
         now + std::chrono::milliseconds(cached_result.value.lease_ttl_ms),
         cached_result.value.object_checksum,
-        cached_result.value.resolved_tenant_id);
+        cached_result.value.resolved_tenant_id, HotCachePutToken{},
+        cached_result.ProviderReadContexts());
 }
 
 inline PyClient::QueryResultCache build_query_result_cache_from_cached_results(

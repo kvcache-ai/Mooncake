@@ -171,9 +171,10 @@ struct ProviderReadContext {
     bool layout_known = true;
     // The outer envelope carries tokens; nested compatible fields are skipped.
     std::optional<KvcsIndexToken> kvcs_index_token;
+    UUID write_generation{};
 };
 YLT_REFL(ProviderReadContext, replica_id, logical_key, total_shard, total_size,
-         shards, layout_known);
+         shards, layout_known, write_generation);
 
 struct CachedQueryResultResponse {
     bool success;

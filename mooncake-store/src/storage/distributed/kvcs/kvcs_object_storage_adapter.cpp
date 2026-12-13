@@ -1337,6 +1337,8 @@ ObjectStorageIoResults KvcsObjectStorageAdapter::BatchPutV(
         auto key = EncodeKey(request.logical_key);
         bool valid = key.has_value() && !request.slices.empty();
         uint64_t request_size = 0;
+        std::vector<Slice> slices;
+        slices.reserve(request.slices.size());
         for (const auto& slice : request.slices) {
             if ((slice.ptr == nullptr && slice.size != 0) ||
                 slice.size >
@@ -1345,12 +1347,13 @@ ObjectStorageIoResults KvcsObjectStorageAdapter::BatchPutV(
                 break;
             }
             request_size += slice.size;
+            if (slice.size != 0) slices.push_back(slice);
         }
         valid = valid && request_size != 0;
         if (!valid) results[index] = tl::unexpected(ErrorCode::INVALID_PARAMS);
         kvcs_requests.push_back(
             {.logical_key = key ? std::move(*key) : std::string{},
-             .slices = request.slices});
+             .slices = std::move(slices)});
         request_sizes.push_back(request_size);
     }
 
@@ -3053,10 +3056,11 @@ ObjectStorageIoResults KvcsObjectStorageAdapter::BatchGetIntoWithQueryContexts(
                         contexts[i]->shards, [&](const auto& shard) {
                             return shard.size > indexed_chunk_limit;
                         }))) {
-            manifests.emplace_back(
-                KvcsManifest{.logical_key = contexts[i]->logical_key,
-                             .layout_known = false,
-                             .from_kvcs_index = true});
+            manifests.emplace_back(KvcsManifest{
+                .logical_key = contexts[i]->logical_key,
+                .layout_known = false,
+                .from_kvcs_index = true,
+                .write_generation = contexts[i]->write_generation});
         } else {
             manifests.emplace_back(*contexts[i]);
         }

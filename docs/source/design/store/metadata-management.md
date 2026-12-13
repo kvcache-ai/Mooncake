@@ -87,7 +87,14 @@ that token, so a stale miss cannot erase a newer registration. Ordinary
 complete replicas take precedence over index-only results.
 
 Provider query handles remain in request-scoped client read contexts, not
-serialized replica metadata. Registered key prefixes compress index keys;
+serialized replica metadata. Cached-query RPC envelopes preserve provider
+layouts, multipart write generations, and observed epoch/registration tokens
+in both directions. Published multipart manifests reference private write
+generations bound to the encoded tenant/logical key, so another writer's
+staging rollback cannot erase their payload or misassociate another key's data.
+Probe rounds retain pending batches per tenant and skip offline probe routes
+without consuming their cursors or retry state; dispatch pacing remains shared.
+Registered key prefixes compress index keys;
 clients retain their prefix set and re-register it after observing a new
 Master epoch. The index is not durable storage, and restarting the Master does
 not remove objects from KVCS.

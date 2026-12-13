@@ -20,8 +20,13 @@ deployed; Mooncake does not start it.
 The data adapter supports multiple configured routes and multipart objects.
 `MOONCAKE_KVCS_MAX_VALUE_SIZE` is a per-shard ceiling for `BatchPutV`, not a
 whole-object limit. The generic `Put`/`PutV`/`PutBatch` contract retains its
-single-value ceiling and overwrite semantics. Physical keys encode the
-resolved client tenant together with the logical key.
+single-value ceiling and overwrite semantics. Inline and manifest keys encode
+the resolved client tenant together with the logical key. Published multipart
+manifests refer to private UUID-tagged write generations bound to a SHA256
+of the encoded tenant/logical key, never shared staging parts. Multipart writes require an additional payload-copy batch before
+publication; this cost is not presented as a performance improvement. Definite
+failures clean only this call's inserted staging and private generation, while
+uncertain outcomes retain the existing fail-closed quarantine.
 The existing Master capacity provider still requires one mountpoint; data-path
 routing does not imply multi-target capacity or index-only watermark eviction.
 

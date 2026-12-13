@@ -73,6 +73,7 @@ struct ObjectStorageQueryContext {
     // SDK-local evidence, not inferred from a manifest existence hit.
     bool single_part_known = false;
     bool from_kvcs_index = false;
+    UUID write_generation{};
 };
 
 using ObjectStorageIoResults = std::vector<tl::expected<void, ErrorCode>>;
