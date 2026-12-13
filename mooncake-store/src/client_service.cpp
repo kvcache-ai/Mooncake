@@ -1938,7 +1938,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                     }
                     results[index] = tl::unexpected(dfs_results[i].error());
                     if (dfs_results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
-                        ReconcileMissingKvcsReplica(request.key,
+                        ReconcileMissingKvcsReplica(object_keys[index],
                                                     query_results[index],
                                                     dfs_read_replicas[i]);
                     }

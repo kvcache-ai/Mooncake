@@ -82,10 +82,8 @@ class RecordingKvcsDriver : public KvcsDriver {
     std::shared_ptr<RecordingKvcsState> state_;
 };
 
-// The synchronous DFS path must address provider objects by the same
-// tenant-scoped storage key the offload path writes. Otherwise an object
-// written synchronously lives under "key" while eviction and Remove delete
-// "default\0key", and the provider's idempotent miss hides the leak.
+// Without an explicit KVCS path, synchronous I/O and offload must use the
+// same tenant-scoped storage key.
 TEST(ClientDfsStorageKeyTest, SyncWriteAndReadUseTenantScopedKey) {
     FileStorageConfig file_config;
     DistributedStorageConfig dfs_config;
@@ -103,11 +101,11 @@ TEST(ClientDfsStorageKeyTest, SyncWriteAndReadUseTenantScopedKey) {
     const std::string key = "sync-dfs-key";
     std::string value(1024, 'v');
     std::vector<Slice> slices{{value.data(), value.size()}};
-    const DistributedFSDescriptor descriptor{.file_path = "kvcs",
+    const DistributedFSDescriptor descriptor{.file_path = {},
                                              .offset = 0,
                                              .object_size = value.size(),
                                              .aligned_size = value.size(),
-                                             .shard_idx = 0};
+                                             .shard_idx = -1};
 
     auto write_results = test::ClientDfsStorageKeyTestPeer::Write(
         client, {key}, {&slices}, {descriptor});

@@ -2,13 +2,19 @@
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
+#include "client_service.h"
+#include "common/client_buffer_allocation.h"
+#include "storage/distributed/distributed_storage_backend.h"
+#include "test_server_helpers.h"
 
 #include <array>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -150,6 +156,79 @@ class ScopedEnvironment {
 };
 KvcsObjectStorageAdapter MakeAdapter() {
     return KvcsObjectStorageAdapter(std::make_unique<MemoryDriver>());
+}
+
+TEST(KvcsClientTest, BatchGetEvictsMissingReplicasByUserKey) {
+    ScopedEnvironment environment(
+        {}, {{"MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel"},
+             {"MOONCAKE_KVCS_EFC_SOCKET", "/dev/null/kvcs-test.sock"}});
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    constexpr size_t capacity = 16 * 1024 * 1024;
+    std::unique_ptr<void, decltype(&std::free)> segment(
+        allocate_buffer_allocator_memory(capacity), &std::free);
+    ASSERT_NE(segment, nullptr);
+    auto created = Client::Create("127.0.0.1:0", "P2PHANDSHAKE", "tcp",
+                                  std::nullopt, master.master_address());
+    ASSERT_TRUE(created);
+    auto& client = **created;
+    ASSERT_TRUE(client.MountSegment(segment.get(), capacity, "tcp"));
+    DistributedStorageConfig config;
+    config.fs_adapter_type = "kvcs-lowlevel";
+    auto backend = std::make_shared<DistributedStorageBackend>(
+        FileStorageConfig{}, config, nullptr,
+        std::make_unique<KvcsObjectStorageAdapter>(
+            std::make_unique<MemoryDriver>()));
+    ASSERT_TRUE(backend->Init());
+    client.SetDfsStorageBackendForTesting(backend);
+
+    ReplicateConfig dfs;
+    dfs.replica_num = 0;
+    dfs.dfs_replica_num = 1;
+    const std::vector<std::string> keys{"first", "memory", "middle", "last"};
+    std::string value = "original";
+    std::vector<Slice> slices{{value.data(), value.size()}};
+    std::vector<std::string> output(keys.size(),
+                                    std::string(value.size(), '\0'));
+    std::unordered_map<std::string, std::vector<Slice>> destinations;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_TRUE(
+            client.Put(keys[i], slices, i == 1 ? ReplicateConfig{} : dfs));
+        destinations[keys[i]] = {{output[i].data(), output[i].size()}};
+    }
+
+    // Provider GC leaves the master unaware. The memory hit shifts the
+    // middle key's index in the DFS sub-batch.
+    for (size_t missing : {0, 2}) {
+        const auto& key = keys[missing];
+        SCOPED_TRACE(key);
+        auto before = client.Query(key);
+        ASSERT_TRUE(before);
+        ASSERT_EQ(before->replicas.size(), 1u);
+        const std::array storage_keys{TenantId::Default().MakeScopedKey(key)};
+        ASSERT_TRUE(backend->BatchDeleteObjects(storage_keys).at(0));
+        auto results = client.BatchGet(keys, destinations);
+        auto exists = client.BatchIsExist(keys);
+        ASSERT_EQ(results.size(), keys.size());
+        ASSERT_EQ(exists.size(), keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            EXPECT_EQ(results[i].has_value(), i != missing) << keys[i];
+            ASSERT_TRUE(exists[i]);
+            EXPECT_EQ(*exists[i], i != missing) << keys[i];
+        }
+        ASSERT_FALSE(results[missing]);
+        EXPECT_EQ(results[missing].error(), ErrorCode::OBJECT_NOT_FOUND);
+
+        std::string refill = "refilled";
+        std::vector<Slice> replacement{{refill.data(), refill.size()}};
+        ASSERT_TRUE(client.Put(key, replacement, dfs));
+        auto after = client.Query(key);
+        ASSERT_TRUE(after);
+        ASSERT_EQ(after->replicas.size(), 1u);
+        EXPECT_NE(after->replicas.front().id, before->replicas.front().id);
+        ASSERT_TRUE(client.BatchGet(keys, destinations).at(missing));
+        EXPECT_EQ(output[missing], refill);
+    }
 }
 
 TEST(KvcsCapacityProviderTest, SelectsConfiguredMountpoint) {
