@@ -1,5 +1,6 @@
 from datetime import timedelta
 import os
+import threading
 import unittest
 
 import torch
@@ -298,7 +299,21 @@ def _p2p_work_timeout_and_post_release_worker(
     assert not work.wait(timedelta(milliseconds=20))
     assert not (work.is_completed() or work.is_success() or pg.get_local_success(work))
     allow_send.set()
-    assert work.wait() and work.is_completed() and work.is_success() and work.wait()
+    barrier, results, errs = threading.Barrier(4), [], []
+
+    def _poll() -> None:
+        try:
+            barrier.wait(timeout=10.0)
+            results.append((work.wait(), work.is_completed(), work.is_success()))
+        except BaseException as exc:
+            errs.append(exc)
+
+    threads = [threading.Thread(target=_poll) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10.0)
+    assert not errs and results == [(True, True, True)] * 4
     assert pg.get_local_success(work)
     assert pg.get_failed_ranks_hint(work).cpu().tolist() == [0, 0]
     ctx.synchronize()

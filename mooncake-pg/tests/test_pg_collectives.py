@@ -1,3 +1,4 @@
+import threading
 import unittest
 
 import torch
@@ -446,6 +447,24 @@ def _cpu_work_post_release_worker(ctx: MooncakePGWorkerContext) -> None:
     wait_until(w2.is_completed, timeout_s=10.0, poll_interval_s=0.001)
     assert w2.is_completed() and w2.wait() and pg.get_local_success(w2)
     assert int(t.item()) == exp
+
+    view3 = torch.full((2, 2), ctx.rank + 1, dtype=torch.int32, device=dev)[:, 0]
+    w3 = dist.all_reduce(view3, async_op=True)
+    barrier, results, errs = threading.Barrier(4), [], []
+
+    def _poll() -> None:
+        try:
+            barrier.wait(timeout=10.0)
+            results.append((w3.wait(), w3.is_completed()))
+        except BaseException as exc:
+            errs.append(exc)
+
+    threads = [threading.Thread(target=_poll) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10.0)
+    assert not errs and results == [(True, True)] * 4 and view3.tolist() == [exp, exp]
     ctx.record_result({"value": exp})
 
 
@@ -483,6 +502,26 @@ def _cuda_work_release_and_cross_stream_reuse_worker(ctx: MooncakePGWorkerContex
         s_comp.synchronize()
         s_comm.synchronize()
         assert torch.equal(out, torch.full_like(out, exp + 1.0))
+
+    c_buf = torch.full((1 << 16,), float(ctx.rank + 1), device=dev)
+    w_conc = dist.all_reduce(c_buf, async_op=True)
+    barrier, c_res, c_errs = threading.Barrier(4), [], []
+
+    def _cuda_wait() -> None:
+        try:
+            torch.cuda.set_device(dev)
+            barrier.wait(timeout=10.0)
+            c_res.append(w_conc.wait())
+        except BaseException as exc:
+            c_errs.append(exc)
+
+    threads = [threading.Thread(target=_cuda_wait) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10.0)
+    torch.cuda.synchronize(dev)
+    assert not c_errs and c_res == [True] * 4 and float(c_buf[0].item()) == exp
     ctx.record_result({"live_after_del": live})
 
 

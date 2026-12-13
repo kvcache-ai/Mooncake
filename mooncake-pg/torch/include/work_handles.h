@@ -96,10 +96,11 @@ class MooncakeWorkCpu : public ::c10d::Work {
     std::shared_ptr<::mooncakePgCompletion> completion_;
     FailedRanksHint failed_ranks_hint_;
     std::shared_ptr<MooncakeWorkTracker> tracker_;
+    std::mutex mutex_;
     std::vector<at::Tensor> keep_alive_;
     // Idempotent wrapper around the optional callback.
     std::function<void()> post_completion_;
-    bool released_ = false;
+    std::atomic<bool> released_{false};
     void releaseCompleted();
 };
 
@@ -126,7 +127,9 @@ class MooncakeWorkCuda : public ::c10d::Work {
     bool is_captured_ = false;
     FailedRanksHint failed_ranks_hint_;
     std::shared_ptr<MooncakeWorkTracker> tracker_;
+    std::mutex mutex_;
     std::vector<at::Tensor> keep_alive_;
+    std::atomic<bool> keep_alive_released_{false};
 };
 
 class MooncakeBarrierWorkCuda : public MooncakeWorkCuda {
@@ -155,10 +158,11 @@ class MooncakeP2PWork : public ::c10d::Work {
     std::shared_ptr<::mooncakePgCompletion> completion_;
     FailedRanksHint failed_ranks_hint_;
     std::shared_ptr<MooncakeWorkTracker> tracker_;
+    std::mutex mutex_;
     std::vector<at::Tensor> keep_alive_;
     // Idempotent wrapper around the optional callback.
     std::function<void()> post_completion_;
-    bool released_ = false;
+    std::atomic<bool> released_{false};
     void releaseCompleted();
 };
 
