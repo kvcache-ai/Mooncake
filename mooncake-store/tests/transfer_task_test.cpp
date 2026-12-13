@@ -441,8 +441,9 @@ TEST_F(TransferTaskTest, MemcpyWorkerPoolBatchesCudaCopies) {
         char* source = host;
         char* destination = host + kTotal;
         char* stale = host + 2 * kTotal;
+        // Include the slice index so a misplaced 32 KiB slice is detectable.
         for (size_t i = 0; i < kTotal; ++i) {
-            source[i] = static_cast<char>(i * 31 + 7);
+            source[i] = static_cast<char>(i * 31 + 7 + i / kSliceSize);
         }
         std::memset(destination, 0, kTotal);
         std::memset(stale, 0x5a, kTotal);
