@@ -183,8 +183,47 @@ constexpr bool can_invoke_when_disconnected() {
                               decltype(&RealClient::ascend_ipc_shm_internal)>>;
 }
 
-template <auto ServiceMethod, typename ReturnType, typename... Args>
+void DummyClient::mark_remote_transfer_uncertain() {
+    remote_transfer_uncertain_.store(true);
+    // Stop new data access without blocking admitted cleanup or control RPCs.
+    operations_.stop();
+    ping_running_.store(false);
+    connected_.store(false);
+}
+
+template <typename T>
+bool DummyClient::transfer_result_uncertain(const T& result) {
+    if constexpr (std::is_same_v<T, ErrorCode>) {
+        return result == ErrorCode::TRANSFER_FAIL ||
+               result == ErrorCode::RPC_FAIL ||
+               result == ErrorCode::RPC_TIMEOUT;
+    } else if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
+        return result == toInt(ErrorCode::TRANSFER_FAIL) ||
+               result == toInt(ErrorCode::RPC_FAIL) ||
+               result == toInt(ErrorCode::RPC_TIMEOUT);
+    } else if constexpr (requires {
+                             result.has_value();
+                             result.error();
+                         }) {
+        if (!result.has_value())
+            return transfer_result_uncertain(result.error());
+        if constexpr (!std::is_void_v<typename T::value_type>)
+            return transfer_result_uncertain(result.value());
+    } else if constexpr (requires {
+                             result.begin();
+                             result.end();
+                         }) {
+        for (const auto& item : result)
+            if (transfer_result_uncertain(item)) return true;
+    }
+    return false;
+}
+
+template <auto ServiceMethod, typename ReturnType, bool UsesDummyShm,
+          typename... Args>
 tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok()) return tl::make_unexpected(ErrorCode::RPC_FAIL);
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok()) {
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -198,6 +237,31 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
         }
     }
 
+    // Failures before dispatch cannot leave a remote transfer in flight.
+    if (!pool) return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    if constexpr (UsesDummyShm) {
+        if (remote_transfer_uncertain_.load())
+            return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    }
+    try {
+        auto result = invoke_control_rpc<ServiceMethod, ReturnType>(
+            std::move(pool), std::forward<Args>(args)...);
+        if constexpr (UsesDummyShm) {
+            if (transfer_result_uncertain(result))
+                mark_remote_transfer_uncertain();
+        }
+        return result;
+    } catch (...) {
+        // Dispatch may already have happened; an exception is not cancellation.
+        if constexpr (UsesDummyShm) mark_remote_transfer_uncertain();
+        throw;
+    }
+}
+
+template <auto ServiceMethod, typename ReturnType, typename... Args>
+tl::expected<ReturnType, ErrorCode> DummyClient::invoke_control_rpc(
+    std::shared_ptr<RpcClientPool::ClientPool> pool, Args&&... args) {
+    if (!pool) return tl::make_unexpected(ErrorCode::RPC_FAIL);
     return async_simple::coro::syncAwait(
         [&]() -> async_simple::coro::Lazy<tl::expected<ReturnType, ErrorCode>> {
             auto ret = co_await pool->send_request(
@@ -222,56 +286,24 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
         }());
 }
 
-template <auto ServiceMethod, typename ResultType, typename... Args>
+template <auto ServiceMethod, typename ResultType, bool UsesDummyShm,
+          typename... Args>
 std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
     size_t input_size, Args&&... args) {
-    RpcDrainGuard::ScopedCall inflight(rpc_drain_);
-    if (!inflight.ok()) {
-        return std::vector<tl::expected<ResultType, ErrorCode>>(
-            input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
+    using Results = std::vector<tl::expected<ResultType, ErrorCode>>;
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok() || !connected_.load())
+        return Results(input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
+    auto result = invoke_rpc<ServiceMethod, Results, UsesDummyShm>(
+        std::forward<Args>(args)...);
+    if (!result)
+        return Results(input_size, tl::make_unexpected(result.error()));
+    if (result->size() != input_size) {
+        // Missing (or extra) replies do not certify completion of every item.
+        if constexpr (UsesDummyShm) mark_remote_transfer_uncertain();
+        return Results(input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
     }
-    auto pool = client_accessor_.GetClientPool();
-    if (!connected_.load()) {
-        LOG(ERROR) << "Dummy Client not connected";
-        std::vector<tl::expected<ResultType, ErrorCode>> error_results;
-        error_results.reserve(input_size);
-        for (size_t i = 0; i < input_size; ++i) {
-            error_results.emplace_back(
-                tl::make_unexpected(ErrorCode::RPC_FAIL));
-        }
-        return error_results;
-    }
-
-    return async_simple::coro::syncAwait(
-        [&]() -> async_simple::coro::Lazy<
-                  std::vector<tl::expected<ResultType, ErrorCode>>> {
-            auto ret = co_await pool->send_request(
-                [&](coro_io::client_reuse_hint,
-                    coro_rpc::coro_rpc_client& client) {
-                    return client.send_request<ServiceMethod>(
-                        std::forward<Args>(args)...);
-                });
-            if (!ret.has_value()) {
-                LOG(ERROR) << "Dummy Client not available";
-                co_return std::vector<tl::expected<ResultType, ErrorCode>>(
-                    input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
-            }
-            auto result = co_await std::move(ret.value());
-            if (!result) {
-                const ErrorCode err_code =
-                    map_coro_rpc_error(result.error().code);
-                LOG(ERROR) << "Batch RPC call failed: error="
-                           << toString(err_code)
-                           << ", detail=" << result.error().msg;
-                std::vector<tl::expected<ResultType, ErrorCode>> error_results;
-                error_results.reserve(input_size);
-                for (size_t i = 0; i < input_size; ++i) {
-                    error_results.emplace_back(tl::make_unexpected(err_code));
-                }
-                co_return error_results;
-            }
-            co_return result->result();
-        }());
+    return std::move(result.value());
 }
 
 DummyClient::DummyClient()
@@ -284,25 +316,17 @@ DummyClient::DummyClient()
 }
 
 DummyClient::~DummyClient() {
-    // Teardown-order invariant (review #3943): an in-flight RPC never touches
-    // the members tearDownAll() resets. The RPC path holds a ScopedCall
-    // across the whole round trip and otherwise touches only the client pool
-    // (kept alive process-wide by the registry), atomic flags like
-    // connected_, by-value arguments, and the drain's shared State.
-    // shm_helper_, the registered-buffer tables, the local/hot-cache mappings
-    // and the ping thread are only ever accessed synchronously on caller
-    // threads, outside the drain's scope; a caller racing ~DummyClient is a
-    // usage-level data race no teardown order can fix.
-    //
-    // The reverse order is impossible: unregister_shm() is itself an RPC and
-    // the ping thread is only joined inside tearDownAll(), so draining first
-    // would reject the unmap and spin the reconnection loop for the whole
-    // wait (#3943 review).
-    tearDownAll();
-    // Never release the pool under a suspended request coroutine (#3909).
-    if (!rpc_drain_.drain_for(std::chrono::seconds(30))) {
-        LOG(ERROR) << "DummyClient teardown: RPCs still in flight after 30s "
-                      "drain; releasing the pool regardless";
+    if (tearDownAll() != 0) {
+        // A timed-out operation can still access members after its RPC returns.
+        // Do not destroy those members until the entire operation has left.
+        operations_.drain();
+        rpc_drain_.drain();
+        // ShmHelper owns the memfds/mappings process-wide. These raw pointers
+        // and the hot-cache FD have no automatic deleter: deliberately retain
+        // them on failure. BufferHandle callbacks own a pool, never `this`.
+        LOG(ERROR) << "DummyClient close failed; quarantining SHM mappings and "
+                      "FDs until process exit (remote unmap not confirmed or "
+                      "buffer handles still held)";
     }
 }
 
@@ -331,6 +355,7 @@ void DummyClient::ObserveTransferMetric(TransferOperationKind kind,
 }
 
 ErrorCode DummyClient::connect(const std::string& server_address) {
+    if (remote_transfer_uncertain_.load()) return ErrorCode::RPC_FAIL;
     ScopedVLogTimer timer(1, "DummyClient::Connect");
     timer.LogRequest("real_client_addr=", server_address);
 
@@ -353,7 +378,9 @@ ErrorCode DummyClient::connect(const std::string& server_address) {
 
 int DummyClient::register_ascend_shm(const ShmHelper::ShmSegment* shm,
                                      bool is_local) {
+    if (remote_transfer_uncertain_.load()) return -1;
 #ifdef USE_ASCEND_DIRECT
+    remote_mapping_possible_.store(true);
     const auto dummy_base_addr = reinterpret_cast<uint64_t>(shm->base_addr);
     auto mapped_result = invoke_rpc<&RealClient::is_shm_mapped_internal, bool>(
         dummy_base_addr, client_id_);
@@ -447,6 +474,7 @@ int DummyClient::register_ascend_shm(const ShmHelper::ShmSegment* shm,
 
 int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
                                       bool is_local) {
+    if (remote_transfer_uncertain_.load()) return -1;
     if (shm->fd < 0) {
         LOG(ERROR) << "Invalid shm_fd during IPC registration";
         return -1;
@@ -479,18 +507,26 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
                                                      : kInvalidPhysicalDeviceId;
     req.is_local_buffer = is_local;
 
+    // The receiver can map the FD before the reply is lost. Mark even an
+    // ambiguous send as requiring positive teardown before local memory reuse.
+    remote_mapping_possible_.store(true);
     if (connection->sendFd(shm->fd, &req, sizeof(req)) < 0) {
+        remote_quarantined_.store(true);
         LOG(ERROR) << "Failed to send FD to RealClient: " << strerror(errno);
         return -1;
     }
 
     int status = -1;
     if (connection->recvRaw(&status, sizeof(status)) < 0) {
+        remote_quarantined_.store(true);
         LOG(ERROR) << "Failed to receive response from RealClient";
         return -1;
     }
 
     if (status != 0) {
+        // The IPC status discards the detailed registration/cleanup error.
+        // Bulk unmap does not certify registrations outside its active context.
+        remote_quarantined_.store(true);
         LOG(ERROR) << "RealClient failed to map shared memory, error code: "
                    << status;
         return -1;
@@ -504,6 +540,9 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
 int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
                              const std::string& server_address,
                              const std::string& ipc_socket_path) {
+    std::lock_guard<std::mutex> setup_lock(close_mutex_);
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok() || shm_helper_ != nullptr) return -1;
     const char* use_fabric_mem_env = getEnvWithFallback(
         "MC_ASCEND_ENABLE_USE_FABRIC_MEM", "ASCEND_ENABLE_USE_FABRIC_MEM");
     if (use_fabric_mem_env) {
@@ -563,17 +602,17 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
         if (globalConfig().ascend_agent_mode) {
             if (register_ascend_shm(local_buffer_shm.get(), true) != 0) {
                 LOG(ERROR) << "Failed to register SHM via IPC";
-                // Register failed, cleanup
-                shm_helper_->free(local_buffer_shm->base_addr);
-                local_buffer_base_ = nullptr;
+                // The receiver may have mapped before its response was lost.
+                // Retain the memfd/mapping for tearDownAll(), including
+                // failure.
                 return -1;
             }
         } else {
             if (register_shm_via_ipc(local_buffer_shm.get(), true) != 0) {
                 LOG(ERROR) << "Failed to register SHM via IPC";
-                // Register failed, cleanup
-                shm_helper_->free(local_buffer_shm->base_addr);
-                local_buffer_base_ = nullptr;
+                // The receiver may have mapped before its response was lost.
+                // Retain the memfd/mapping for tearDownAll(), including
+                // failure.
                 return -1;
             }
         }
@@ -609,37 +648,91 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
 }
 
 int DummyClient::tearDownAll() {
-    // Reconnection iterates the SHM registry. Join it before free() erases
-    // segments or releases their mappings and FDs.
-    ping_running_ = false;
-    if (ping_thread_.joinable()) {
-        ping_thread_.join();
+    std::lock_guard<std::mutex> close_lock(close_mutex_);
+    if (closed_) return 0;
+
+    operations_.stop();
+    ping_running_.store(false);
+    if (ping_thread_.joinable()) ping_thread_.join();
+    last_ping_healthy_.store(false);
+
+    // Drain whole operations and returned handles before remote teardown.
+    const auto timeout = std::chrono::seconds(30);
+    if (!operations_.drain_for(timeout) || !buffer_leases_.drain_for(timeout) ||
+        !rpc_drain_.drain_for(timeout)) {
+        return toInt(ErrorCode::RPC_FAIL);
     }
 
-    void* local_buffer_base = local_buffer_base_;
-    unregister_shm();
-    if (local_buffer_base && shm_helper_ &&
-        shm_helper_->get_shm(local_buffer_base) &&
-        shm_helper_->free(local_buffer_base) != 0) {
-        LOG(ERROR) << "Failed to free dummy local shared memory";
+    // Local drain does not certify remote DMA completion after an RPC failure.
+    if (remote_transfer_uncertain_.load()) return toInt(ErrorCode::RPC_FAIL);
+
+    if (!remote_unmapped_ && remote_mapping_possible_.load()) {
+        auto pool = client_accessor_.GetClientPool();
+        auto result =
+#if defined(USE_ASCEND_DIRECT)
+            globalConfig().ascend_agent_mode
+                ? invoke_control_rpc<&RealClient::ascend_unmap_shm_internal,
+                                     void>(pool, client_id_)
+                :
+#endif
+                invoke_control_rpc<&RealClient::unmap_shm_internal, void>(
+                    pool, client_id_);
+        if (!result.has_value()) {
+            // INVALID_PARAMS after a lost successful reply is not proof of
+            // safety: a prior INTERNAL_ERROR can leave receiver quarantine/DMA
+            // registrations alive even though its active context was erased.
+            if (result.error() == ErrorCode::INTERNAL_ERROR)
+                remote_quarantined_.store(true);
+            return toInt(result.error());
+        }
+        if (remote_quarantined_.load()) {
+            // This baseline cannot certify that earlier quarantined mappings
+            // are gone. Never turn a later reply into permission to reuse them.
+            return toInt(ErrorCode::RPC_FAIL);
+        }
+    }
+    remote_unmapped_ = true;
+    connected_.store(false);
+
+    if (local_buffer_base_ && shm_helper_) {
+        auto shm = shm_helper_->get_shm(local_buffer_base_);
+        if (shm) {
+            // ShmHelper::free closes its FD before attempting local unregister
+            // or munmap. Retain a duplicate so a local failure is retryable
+            // too.
+            const int retained_fd =
+                shm->fd >= 0 ? fcntl(shm->fd, F_DUPFD_CLOEXEC, 0) : -1;
+            if (shm->fd >= 0 && retained_fd < 0)
+                return toInt(ErrorCode::INTERNAL_ERROR);
+            if (shm_helper_->free(local_buffer_base_) != 0) {
+                if (retained_fd >= 0) {
+                    if (shm->fd >= 0) ::close(shm->fd);
+                    shm->fd = retained_fd;
+                }
+                LOG(ERROR) << "Failed to free dummy local shared memory";
+                return toInt(ErrorCode::INTERNAL_ERROR);
+            }
+            if (retained_fd >= 0) ::close(retained_fd);
+        }
     }
     local_buffer_base_ = nullptr;
 
-    // Cleanup hot cache shm mapping
     if (hot_cache_base_) {
-        munmap(hot_cache_base_, hot_cache_size_);
+        if (munmap(hot_cache_base_, hot_cache_size_) != 0)
+            return toInt(ErrorCode::INTERNAL_ERROR);
         hot_cache_base_ = nullptr;
         hot_cache_size_ = 0;
     }
     if (hot_cache_fd_ >= 0) {
-        close(hot_cache_fd_);
+        // Linux close releases the descriptor even on a reported error; do not
+        // retry the same integer, which another thread may already have reused.
+        const int fd = hot_cache_fd_;
         hot_cache_fd_ = -1;
+        if (::close(fd) != 0) return toInt(ErrorCode::INTERNAL_ERROR);
     }
-
-    connected_.store(false);
-    last_ping_healthy_.store(false);
     std::lock_guard<std::mutex> lock(registered_external_buffers_mutex_);
     registered_external_buffers_.clear();
+    closed_ = true;
 #if defined(USE_ASCEND_DIRECT)
     {
         std::lock_guard<std::mutex> lock(registered_device_buffers_mutex_);
@@ -650,6 +743,10 @@ int DummyClient::tearDownAll() {
 }
 
 std::optional<BufferHandle> DummyClient::allocate_client_buffer(size_t size) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok()) return std::nullopt;
+    auto lease = std::make_shared<RpcDrainGuard::ScopedCall>(buffer_leases_);
+    if (!lease->ok()) return std::nullopt;
     auto result = invoke_rpc<&RealClient::allocate_buffer_dummy,
                              std::tuple<uint64_t, size_t>>(size, client_id_);
     if (!result.has_value()) {
@@ -658,9 +755,10 @@ std::optional<BufferHandle> DummyClient::allocate_client_buffer(size_t size) {
 
     auto [dummy_addr, allocated_size] = result.value();
     void* local_ptr = reinterpret_cast<void*>(dummy_addr);
-    auto release = [this, dummy_addr]() {
-        (void)invoke_rpc<&RealClient::release_buffer_dummy, void>(dummy_addr,
-                                                                  client_id_);
+    auto release = [pool = client_accessor_.GetClientPool(),
+                    client_id = client_id_, dummy_addr, lease]() {
+        (void)invoke_control_rpc<&RealClient::release_buffer_dummy, void>(
+            pool, dummy_addr, client_id);
     };
     return std::make_optional<BufferHandle>(local_ptr, allocated_size,
                                             std::move(release));
@@ -928,16 +1026,8 @@ DummyClient::prepare_multi_buffers(
 }
 
 int64_t DummyClient::unregister_shm() {
-    LOG(INFO) << "[unregister_shm] client_id=" << client_id_;
-#if defined(USE_ASCEND_DIRECT)
-    if (globalConfig().ascend_agent_mode) {
-        return to_py_ret(
-            invoke_rpc<&RealClient::ascend_unmap_shm_internal, void>(
-                client_id_));
-    }
-#endif
-    return to_py_ret(
-        invoke_rpc<&RealClient::unmap_shm_internal, void>(client_id_));
+    // Public unmap must obey the same admission/drain ordering as close.
+    return tearDownAll();
 }
 
 #if defined(USE_ASCEND_DIRECT)
@@ -1028,6 +1118,8 @@ int DummyClient::reregister_device_buffers() {
 
 // Dummy only register buffer within the shared memory region
 int DummyClient::register_buffer(void* buffer, size_t size) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok()) return toInt(ErrorCode::RPC_FAIL);
     if (buffer == nullptr || size == 0) {
         LOG(ERROR) << "Invalid buffer pointer";
         return -1;
@@ -1115,6 +1207,8 @@ int DummyClient::register_buffer(void* buffer, size_t size) {
 }
 
 int DummyClient::unregister_buffer(void* buffer) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok()) return toInt(ErrorCode::RPC_FAIL);
     if (buffer == nullptr) {
         LOG(ERROR) << "Invalid buffer pointer";
         return -1;
@@ -1172,26 +1266,22 @@ int DummyClient::unregister_buffer(void* buffer) {
     }
     auto ret = invoke_rpc<&RealClient::unregister_shm_buffer_internal, void>(
         reinterpret_cast<uint64_t>(buffer), client_id_);
-    // INTERNAL_ERROR means the receiver still executed the teardown and removed
-    // the segment from its active mappings: it unmaps normally, or -- when the
-    // SPDK or transfer engine unregister fails -- quarantines the mapping
-    // (retained, never reused for new registrations). Either way the old
-    // mapping is no longer usable on the receiver, so drop the local flag for
-    // INTERNAL_ERROR and for INVALID_PARAMS (server has no such mapping). Keep
-    // it on RPC_FAIL / RPC_TIMEOUT: the RPC may never have reached the server,
-    // or the receiver may have refused before touching anything (Ascend context
-    // setup failure in unregister_shm_buffer_internal returns RPC_FAIL for
-    // exactly that reason), so the mapping can still be alive and a retry must
-    // reach the receiver.
-    if (ret.has_value() ||
-        (!ret.has_value() && (ret.error() == ErrorCode::INTERNAL_ERROR ||
-                              ret.error() == ErrorCode::INVALID_PARAMS))) {
+    // A missing active entry does not prove receiver quarantine/DMA teardown.
+    // Preserve the local registration on every failure; only a positive reply
+    // allows caller-owned host SHM to be freed/reused under this contract.
+    if (ret.has_value()) {
         shm->registered = false;
+    } else {
+        // A lost reply can hide INTERNAL_ERROR too. Bulk unmap cannot certify
+        // an earlier per-buffer quarantine, even if its own context succeeds.
+        remote_quarantined_.store(true);
     }
     return to_py_ret(ret);
 }
 
 uint64_t DummyClient::alloc_from_mem_pool(size_t size) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok() || !shm_helper_) return 0;
     try {
         void* addr = shm_helper_->allocate(size);
         return reinterpret_cast<uint64_t>(addr);
@@ -1233,6 +1323,8 @@ int DummyClient::upsert(const std::string& key, std::span<const char> value,
 
 int DummyClient::upsert_from(const std::string& key, void* buffer, size_t size,
                              const ReplicateConfig& config) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok()) return toInt(ErrorCode::RPC_FAIL);
     auto prepared = prepare_buffer(buffer, size, true);
     if (!prepared) return toInt(ErrorCode::INVALID_PARAMS);
     const uint64_t dummy_addr = reinterpret_cast<uint64_t>(prepared->dummy);
@@ -1244,6 +1336,9 @@ int DummyClient::upsert_from(const std::string& key, void* buffer, size_t size,
 std::vector<int> DummyClient::batch_upsert_from(
     const std::vector<std::string>& keys, const std::vector<void*>& buffer_ptrs,
     const std::vector<size_t>& sizes, const ReplicateConfig& config) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok())
+        return std::vector<int>(keys.size(), toInt(ErrorCode::RPC_FAIL));
     if (keys.size() != buffer_ptrs.size() || keys.size() != sizes.size()) {
         return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
     }
@@ -1262,8 +1357,9 @@ std::vector<int> DummyClient::batch_upsert_from(
     }
     const auto start_time = std::chrono::steady_clock::now();
     auto internal_results =
-        invoke_batch_rpc<&RealClient::batch_upsert_from_dummy_helper, void>(
-            keys.size(), keys, buffers, sizes, config, client_id_);
+        invoke_batch_rpc<&RealClient::batch_upsert_from_dummy_helper, void,
+                         true>(keys.size(), keys, buffers, sizes, config,
+                               client_id_);
     std::vector<int> results;
     results.reserve(internal_results.size());
     for (const auto& result : internal_results) {
@@ -1292,6 +1388,17 @@ int DummyClient::upsert_batch(const std::vector<std::string>& keys,
     return invoke_observed_void_rpc<&RealClient::upsert_batch_dummy_helper>(
         TransferOperationKind::kWrite, "upsert_batch", sum_value_sizes(values),
         true, keys, values, config, client_id_);
+}
+
+int DummyClient::register_key_prefixes(
+    const std::vector<std::string>& prefixes) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok()) return toInt(ErrorCode::RPC_FAIL);
+    if (!key_prefix_registration_within_budget(prefixes))
+        return toInt(ErrorCode::INVALID_PARAMS);
+    // Metadata RPC failures do not make SHM transfers uncertain.
+    auto result = invoke_rpc<&RealClient::register_key_prefixes, int>(prefixes);
+    return result ? *result : toInt(result.error());
 }
 
 int DummyClient::remove(const std::string& key, bool force) {
@@ -1427,6 +1534,10 @@ int64_t DummyClient::getSize(const std::string& key) {
 }
 
 std::shared_ptr<BufferHandle> DummyClient::get_buffer(const std::string& key) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok()) return nullptr;
+    auto lease = std::make_shared<RpcDrainGuard::ScopedCall>(buffer_leases_);
+    if (!lease->ok()) return nullptr;
     const auto start_time = std::chrono::steady_clock::now();
     // Try hot cache path if shm is mapped
     if (hot_cache_base_) {
@@ -1442,9 +1553,10 @@ std::shared_ptr<BufferHandle> DummyClient::get_buffer(const std::string& key) {
             }
             void* local_ptr = static_cast<uint8_t*>(hot_cache_base_) + offset;
             std::string key_copy = key;
-            auto release = [this, key_copy]() {
-                (void)invoke_rpc<&RealClient::release_hot_cache, void>(
-                    key_copy);
+            auto release = [pool = client_accessor_.GetClientPool(), key_copy,
+                            lease]() {
+                (void)invoke_control_rpc<&RealClient::release_hot_cache, void>(
+                    pool, key_copy);
             };
             ObserveTransferMetric(TransferOperationKind::kRead, "get_buffer",
                                   size, elapsed_us_since(start_time), false);
@@ -1453,18 +1565,25 @@ std::shared_ptr<BufferHandle> DummyClient::get_buffer(const std::string& key) {
         }
     }
 
-    // Fallback: allocator-backed buffer via shm
-    auto result = invoke_rpc<&RealClient::acquire_buffer_dummy,
-                             std::tuple<uint64_t, size_t>>(key, client_id_);
+    // Fallback: allocator-backed buffer via shm. The receiver collapses read
+    // failures (including TE timeout) into OBJECT_NOT_FOUND in this API. Only
+    // a metadata miss before dispatch is a definite no-transfer result.
+    if (isExist(key) != 1) return nullptr;
+    auto result =
+        invoke_rpc<&RealClient::acquire_buffer_dummy,
+                   std::tuple<uint64_t, size_t>, true>(key, client_id_);
     if (!result.has_value()) {
+        if (result.error() == ErrorCode::OBJECT_NOT_FOUND)
+            mark_remote_transfer_uncertain();
         return nullptr;
     }
 
     auto [dummy_addr, size] = result.value();
     void* local_ptr = reinterpret_cast<void*>(dummy_addr);
-    auto release = [this, dummy_addr]() {
-        (void)invoke_rpc<&RealClient::release_buffer_dummy, void>(dummy_addr,
-                                                                  client_id_);
+    auto release = [pool = client_accessor_.GetClientPool(),
+                    client_id = client_id_, dummy_addr, lease]() {
+        (void)invoke_control_rpc<&RealClient::release_buffer_dummy, void>(
+            pool, dummy_addr, client_id);
     };
     ObserveTransferMetric(TransferOperationKind::kRead, "get_buffer", size,
                           elapsed_us_since(start_time), false);
@@ -1473,6 +1592,10 @@ std::shared_ptr<BufferHandle> DummyClient::get_buffer(const std::string& key) {
 
 std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
     const std::vector<std::string>& keys) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok()) return {keys.size(), nullptr};
+    auto lease = std::make_shared<RpcDrainGuard::ScopedCall>(buffer_leases_);
+    if (!lease->ok()) return {keys.size(), nullptr};
     const auto start_time = std::chrono::steady_clock::now();
     std::vector<std::shared_ptr<BufferHandle>> results(keys.size(), nullptr);
     if (keys.empty()) return results;
@@ -1495,8 +1618,10 @@ std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
                     continue;
                 }
                 void* ptr = static_cast<uint8_t*>(hot_cache_base_) + offset;
-                auto release = [this, key = keys[i]]() {
-                    (void)invoke_rpc<&RealClient::release_hot_cache, void>(key);
+                auto release = [pool = client_accessor_.GetClientPool(),
+                                key = keys[i], lease]() {
+                    (void)invoke_control_rpc<&RealClient::release_hot_cache,
+                                             void>(pool, key);
                 };
                 results[i] = std::make_shared<BufferHandle>(ptr, size,
                                                             std::move(release));
@@ -1517,18 +1642,37 @@ std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
         miss_keys.push_back(keys[idx]);
     }
 
+    // As above, acquire's OBJECT_NOT_FOUND can hide a failed data transfer.
+    // Filter definite metadata misses without ever sending their data RPC.
+    auto exists = batchIsExist(miss_keys);
+    std::vector<std::string> existing_keys;
+    std::vector<size_t> existing_indices;
+    for (size_t i = 0; i < miss_keys.size(); ++i) {
+        if (exists[i] != 1) continue;
+        existing_keys.push_back(miss_keys[i]);
+        existing_indices.push_back(miss_indices[i]);
+    }
+    miss_keys = std::move(existing_keys);
+    miss_indices = std::move(existing_indices);
+    if (miss_keys.empty()) return results;
+
     auto alloc_results =
         invoke_batch_rpc<&RealClient::batch_acquire_buffer_dummy,
-                         std::tuple<uint64_t, size_t>>(miss_keys.size(),
-                                                       miss_keys, client_id_);
+                         std::tuple<uint64_t, size_t>, true>(
+            miss_keys.size(), miss_keys, client_id_);
 
     for (size_t i = 0; i < miss_indices.size(); ++i) {
-        if (!alloc_results[i].has_value()) continue;
+        if (!alloc_results[i].has_value()) {
+            if (alloc_results[i].error() == ErrorCode::OBJECT_NOT_FOUND)
+                mark_remote_transfer_uncertain();
+            continue;
+        }
         auto [dummy_addr, size] = alloc_results[i].value();
         void* ptr = reinterpret_cast<void*>(dummy_addr);
-        auto release = [this, dummy_addr]() {
-            (void)invoke_rpc<&RealClient::release_buffer_dummy, void>(
-                dummy_addr, client_id_);
+        auto release = [pool = client_accessor_.GetClientPool(),
+                        client_id = client_id_, dummy_addr, lease]() {
+            (void)invoke_control_rpc<&RealClient::release_buffer_dummy, void>(
+                pool, dummy_addr, client_id);
         };
         results[miss_indices[i]] =
             std::make_shared<BufferHandle>(ptr, size, std::move(release));
@@ -1550,6 +1694,8 @@ std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
 
 int64_t DummyClient::get_into(const std::string& key, void* buffer,
                               size_t size) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok()) return toInt(ErrorCode::RPC_FAIL);
     if (is_registered_buffer(buffer, size)) {
         if (auto dst_buffer = try_export_cuda_ipc_buffers({buffer}, {size})) {
             std::vector<CudaIpcReadRequest> requests{
@@ -1571,7 +1717,7 @@ int64_t DummyClient::get_into(const std::string& key, void* buffer,
     const uint64_t dummy_addr = reinterpret_cast<uint64_t>(prepared->dummy);
     const auto start_time = std::chrono::steady_clock::now();
     auto result = invoke_rpc<&RealClient::get_into_range_shm_helper,
-                             tl::expected<int64_t, ErrorCode>>(
+                             tl::expected<int64_t, ErrorCode>, true>(
         key, dummy_addr, 0, 0, size, true, true, client_id_);
     if (!result) return static_cast<int64_t>(toInt(result.error()));
 
@@ -1594,6 +1740,10 @@ std::vector<std::vector<std::vector<int64_t>>> DummyClient::get_into_ranges(
     const std::vector<std::vector<std::vector<size_t>>>& all_src_offsets,
     const std::vector<std::vector<std::vector<size_t>>>& all_sizes,
     const QueryResultCache* query_result_cache) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok())
+        return build_ranged_read_error_results(
+            buffers.size(), all_keys, all_dst_offsets, ErrorCode::RPC_FAIL);
     if (buffers.size() != all_keys.size() ||
         buffers.size() != all_dst_offsets.size() ||
         buffers.size() != all_src_offsets.size() ||
@@ -1649,12 +1799,12 @@ std::vector<std::vector<std::vector<int64_t>>> DummyClient::get_into_ranges(
     auto internal_results =
         requires_staging
             ? invoke_rpc<&RealClient::get_into_ranges_staged_shm_helper,
-                         RangedReadResults>(
+                         RangedReadResults, true>(
                   dummy_buffers, dummy_buffer_sizes, all_keys,
                   dummy_dst_offsets, all_src_offsets, all_sizes,
                   cached_query_results, device_id_, client_id_)
             : invoke_rpc<&RealClient::get_into_ranges_shm_helper,
-                         RangedReadResults>(
+                         RangedReadResults, true>(
                   dummy_buffers, all_keys, all_dst_offsets, all_src_offsets,
                   all_sizes, cached_query_results, device_id_, client_id_);
 
@@ -1666,6 +1816,7 @@ std::vector<std::vector<std::vector<int64_t>>> DummyClient::get_into_ranges(
     }
     auto results = convert_ranged_read_results(internal_results.value());
     if (results.size() != prepared.size()) {
+        mark_remote_transfer_uncertain();
         LOG(ERROR) << "get_into_ranges response size mismatch: expected "
                    << prepared.size() << ", got " << results.size();
         return build_ranged_read_error_results(buffers.size(), all_keys,
@@ -1674,6 +1825,7 @@ std::vector<std::vector<std::vector<int64_t>>> DummyClient::get_into_ranges(
     }
     for (size_t i = 0; i < results.size(); ++i) {
         if (results[i].size() != all_keys[i].size()) {
+            mark_remote_transfer_uncertain();
             LOG(ERROR) << "get_into_ranges response key count mismatch at " << i
                        << ": expected " << all_keys[i].size() << ", got "
                        << results[i].size();
@@ -1683,6 +1835,7 @@ std::vector<std::vector<std::vector<int64_t>>> DummyClient::get_into_ranges(
         }
         for (size_t j = 0; j < results[i].size(); ++j) {
             if (results[i][j].size() != all_sizes[i][j].size()) {
+                mark_remote_transfer_uncertain();
                 LOG(ERROR)
                     << "get_into_ranges response fragment count mismatch at ["
                     << i << "][" << j << "]: expected "
@@ -1763,6 +1916,9 @@ std::string DummyClient::get_hostname() const {
 std::vector<int> DummyClient::batch_put_from(
     const std::vector<std::string>& keys, const std::vector<void*>& buffer_ptrs,
     const std::vector<size_t>& sizes, const ReplicateConfig& config) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok())
+        return std::vector<int>(keys.size(), toInt(ErrorCode::RPC_FAIL));
     if (keys.size() != buffer_ptrs.size() || keys.size() != sizes.size()) {
         return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
     }
@@ -1808,7 +1964,7 @@ std::vector<int> DummyClient::batch_put_from(
     }
     const auto start_time = std::chrono::steady_clock::now();
     auto internal_results =
-        invoke_batch_rpc<&RealClient::batch_put_from_dummy_helper, void>(
+        invoke_batch_rpc<&RealClient::batch_put_from_dummy_helper, void, true>(
             keys.size(), keys, buffers, sizes, config, device_id_, client_id_);
     std::vector<int> results;
     results.reserve(internal_results.size());
@@ -1836,6 +1992,9 @@ int DummyClient::put_from(const std::string& key, void* buffer, size_t size,
 std::vector<int64_t> DummyClient::batch_get_into(
     const std::vector<std::string>& keys, const std::vector<void*>& buffer_ptrs,
     const std::vector<size_t>& sizes) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok())
+        return std::vector<int64_t>(keys.size(), toInt(ErrorCode::RPC_FAIL));
     if (keys.size() != buffer_ptrs.size() || keys.size() != sizes.size()) {
         return std::vector<int64_t>(keys.size(),
                                     toInt(ErrorCode::INVALID_PARAMS));
@@ -1881,8 +2040,9 @@ std::vector<int64_t> DummyClient::batch_get_into(
     }
     const auto start_time = std::chrono::steady_clock::now();
     auto internal_results =
-        invoke_batch_rpc<&RealClient::batch_get_into_dummy_helper, int64_t>(
-            keys.size(), keys, buffers, sizes, device_id_, client_id_);
+        invoke_batch_rpc<&RealClient::batch_get_into_dummy_helper, int64_t,
+                         true>(keys.size(), keys, buffers, sizes, device_id_,
+                               client_id_);
     auto results = expected_results_to_py(internal_results);
 
     for (size_t i = 0; i < results.size() && i < prepared.size(); ++i) {
@@ -1903,10 +2063,15 @@ std::vector<int64_t> DummyClient::batch_get_into(
 
 std::vector<int64_t> DummyClient::batch_get_into_cuda_ipc(
     const std::vector<mooncake::CudaIpcReadRequest>& requests) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok())
+        return std::vector<int64_t>(requests.size(),
+                                    toInt(ErrorCode::RPC_FAIL));
     const auto start_time = std::chrono::steady_clock::now();
+    // CUDA IPC reads target the exported device allocation, not Dummy SHM.
     auto internal_results =
         invoke_batch_rpc<&RealClient::batch_get_into_cuda_ipc_dummy_helper,
-                         int64_t>(requests.size(), requests, client_id_);
+                         int64_t, false>(requests.size(), requests, client_id_);
     auto results = expected_results_to_py(internal_results);
 
     const size_t total_bytes = sum_positive_results(results);
@@ -1938,6 +2103,9 @@ std::vector<int> DummyClient::batch_put_from_multi_buffers(
     const std::vector<std::vector<void*>>& all_buffer_ptrs,
     const std::vector<std::vector<size_t>>& all_sizes,
     const ReplicateConfig& config) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok())
+        return std::vector<int>(keys.size(), toInt(ErrorCode::RPC_FAIL));
     if (keys.size() != all_buffer_ptrs.size() ||
         keys.size() != all_sizes.size()) {
         return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
@@ -1949,8 +2117,8 @@ std::vector<int> DummyClient::batch_put_from_multi_buffers(
     const auto start_time = std::chrono::steady_clock::now();
     auto internal_results =
         invoke_batch_rpc<&RealClient::batch_put_from_multi_buffers_dummy_helper,
-                         void>(keys.size(), keys, prepared->dummy_buffers,
-                               all_sizes, config, device_id_, client_id_);
+                         void, true>(keys.size(), keys, prepared->dummy_buffers,
+                                     all_sizes, config, device_id_, client_id_);
     auto results = expected_results_to_py<int>(internal_results);
     const size_t successful_bytes =
         sum_successful_nested_sizes(results, all_sizes);
@@ -1965,10 +2133,21 @@ std::vector<int> DummyClient::batch_put_from_multi_buffers(
 std::vector<int> DummyClient::batch_put_from_cuda_ipc(
     const std::vector<mooncake::CudaIpcWriteRequest>& requests,
     const ReplicateConfig& config) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok())
+        return std::vector<int>(requests.size(), toInt(ErrorCode::RPC_FAIL));
     const auto start_time = std::chrono::steady_clock::now();
+    const bool uses_dummy_shm = std::any_of(
+        requests.begin(), requests.end(),
+        [](const auto& request) { return request.metadata.size != 0; });
     auto internal_results =
-        invoke_batch_rpc<&RealClient::batch_put_from_cuda_ipc_dummy_helper,
-                         void>(requests.size(), requests, config, client_id_);
+        uses_dummy_shm
+            ? invoke_batch_rpc<
+                  &RealClient::batch_put_from_cuda_ipc_dummy_helper, void,
+                  true>(requests.size(), requests, config, client_id_)
+            : invoke_batch_rpc<
+                  &RealClient::batch_put_from_cuda_ipc_dummy_helper, void,
+                  false>(requests.size(), requests, config, client_id_);
     auto results = expected_results_to_py<int>(internal_results);
     const size_t successful_bytes =
         sum_successful_cuda_ipc_sizes(results, requests);
@@ -1983,10 +2162,21 @@ std::vector<int> DummyClient::batch_put_from_cuda_ipc(
 std::vector<int> DummyClient::batch_upsert_from_cuda_ipc(
     const std::vector<mooncake::CudaIpcWriteRequest>& requests,
     const ReplicateConfig& config) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok())
+        return std::vector<int>(requests.size(), toInt(ErrorCode::RPC_FAIL));
     const auto start_time = std::chrono::steady_clock::now();
+    const bool uses_dummy_shm = std::any_of(
+        requests.begin(), requests.end(),
+        [](const auto& request) { return request.metadata.size != 0; });
     auto internal_results =
-        invoke_batch_rpc<&RealClient::batch_upsert_from_cuda_ipc_dummy_helper,
-                         void>(requests.size(), requests, config, client_id_);
+        uses_dummy_shm
+            ? invoke_batch_rpc<
+                  &RealClient::batch_upsert_from_cuda_ipc_dummy_helper, void,
+                  true>(requests.size(), requests, config, client_id_)
+            : invoke_batch_rpc<
+                  &RealClient::batch_upsert_from_cuda_ipc_dummy_helper, void,
+                  false>(requests.size(), requests, config, client_id_);
     auto results = expected_results_to_py<int>(internal_results);
     const size_t successful_bytes =
         sum_successful_cuda_ipc_sizes(results, requests);
@@ -2003,6 +2193,9 @@ std::vector<int> DummyClient::batch_upsert_from_multi_buffers(
     const std::vector<std::vector<void*>>& all_buffer_ptrs,
     const std::vector<std::vector<size_t>>& all_sizes,
     const ReplicateConfig& config) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok())
+        return std::vector<int>(keys.size(), toInt(ErrorCode::RPC_FAIL));
     if (keys.size() != all_buffer_ptrs.size() ||
         keys.size() != all_sizes.size()) {
         return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
@@ -2013,7 +2206,7 @@ std::vector<int> DummyClient::batch_upsert_from_multi_buffers(
     }
     const auto start_time = std::chrono::steady_clock::now();
     auto internal_results = invoke_batch_rpc<
-        &RealClient::batch_upsert_from_multi_buffers_dummy_helper, void>(
+        &RealClient::batch_upsert_from_multi_buffers_dummy_helper, void, true>(
         keys.size(), keys, prepared->dummy_buffers, all_sizes, config,
         device_id_, client_id_);
     std::vector<int> results;
@@ -2036,6 +2229,9 @@ std::vector<int> DummyClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<void*>>& all_buffer_ptrs,
     const std::vector<std::vector<size_t>>& all_sizes,
     bool prefer_alloc_in_same_node) {
+    RpcDrainGuard::ScopedOperation operation(operations_);
+    if (!operation.ok())
+        return std::vector<int>(keys.size(), toInt(ErrorCode::RPC_FAIL));
     if (keys.size() != all_buffer_ptrs.size() ||
         keys.size() != all_sizes.size()) {
         return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
@@ -2048,9 +2244,9 @@ std::vector<int> DummyClient::batch_get_into_multi_buffers(
     const auto start_time = std::chrono::steady_clock::now();
     auto internal_results =
         invoke_batch_rpc<&RealClient::batch_get_into_multi_buffers_dummy_helper,
-                         int64_t>(keys.size(), keys, prepared->dummy_buffers,
-                                  all_sizes, prefer_alloc_in_same_node,
-                                  device_id_, client_id_);
+                         int64_t, true>(
+            keys.size(), keys, prepared->dummy_buffers, all_sizes,
+            prefer_alloc_in_same_node, device_id_, client_id_);
     std::vector<int> results;
     results.reserve(internal_results.size());
     for (const auto& result : internal_results) {
@@ -2058,6 +2254,7 @@ std::vector<int> DummyClient::batch_get_into_multi_buffers(
     }
 
     if (internal_results.size() != all_sizes.size()) {
+        mark_remote_transfer_uncertain();
         LOG(ERROR) << "batch_get_into_multi_buffers response size mismatch: "
                    << "expected " << all_sizes.size() << ", got "
                    << internal_results.size();
@@ -2188,7 +2385,7 @@ void DummyClient::ping_thread_main() {
 
     int ping_fail_count = 0;
 
-    while (ping_running_) {
+    while (ping_running_ && !remote_transfer_uncertain_.load()) {
         auto ping_result =
             invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
 
@@ -2212,7 +2409,7 @@ void DummyClient::ping_thread_main() {
             LOG(ERROR) << "RealClient lost, entering reconnection loop...";
 
             // Reconnection Loop
-            while (ping_running_) {
+            while (ping_running_ && !remote_transfer_uncertain_.load()) {
                 // Re-register ALL shms
                 bool all_registered = true;
                 const auto& shms = shm_helper_->get_shms();
@@ -2265,6 +2462,8 @@ void DummyClient::ping_thread_main() {
                         invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
                     if (check_rpc.has_value() &&
                         check_rpc.value().client_status == ClientStatus::OK) {
+                        if (!ping_running_ || remote_transfer_uncertain_.load())
+                            return;
                         LOG(INFO) << "RPC connection restored";
                         ping_fail_count = 0;
                         connected_.store(true);

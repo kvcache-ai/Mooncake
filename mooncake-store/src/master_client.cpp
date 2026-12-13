@@ -95,6 +95,41 @@ struct RpcNameTraits<&MasterRpcContract::BatchGetReplicaList> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::GetReplicaListWithKvcsIndex> {
+    static constexpr const char* value = "GetReplicaListWithKvcsIndex";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::BatchGetReplicaListWithKvcsIndex> {
+    static constexpr const char* value = "BatchGetReplicaListWithKvcsIndex";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::RegisterKvcsObjects> {
+    static constexpr const char* value = "RegisterKvcsObjects";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::RegisterKvcsKeyPrefixes> {
+    static constexpr const char* value = "RegisterKvcsKeyPrefixes";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::RegisterKvcsProbeClient> {
+    static constexpr const char* value = "RegisterKvcsProbeClient";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::RemoveKvcsObjects> {
+    static constexpr const char* value = "RemoveKvcsObjects";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::ClearKvcsObjects> {
+    static constexpr const char* value = "ClearKvcsObjects";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::PutStart> {
     static constexpr const char* value = "PutStart";
 };
@@ -871,6 +906,103 @@ MasterClient::BatchGetReplicaListReadOnly(
                                                  object_keys, tenant_id);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
+}
+
+tl::expected<GetReplicaListResponse, ErrorCode>
+MasterClient::GetReplicaListWithKvcsIndex(const std::string& key,
+                                          const std::string& backend_id) {
+    return invoke_rpc<&MasterRpcContract::GetReplicaListWithKvcsIndex,
+                      GetReplicaListResponse>(key, tenant_id_.value(),
+                                              backend_id);
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+MasterClient::BatchGetReplicaListWithKvcsIndex(
+    const std::vector<std::string>& keys, const std::string& tenant_id,
+    const std::string& backend_id) {
+    return invoke_batch_rpc<
+        &MasterRpcContract::BatchGetReplicaListWithKvcsIndex,
+        GetReplicaListResponse>(keys.size(), keys, tenant_id, backend_id);
+}
+
+tl::expected<std::vector<KvcsIndexDescriptor>, ErrorCode>
+MasterClient::RegisterKvcsObjects(const std::string& backend_id,
+                                  const std::vector<KvcsIndexWrite>& objects) {
+    return invoke_rpc<&MasterRpcContract::RegisterKvcsObjects,
+                      std::vector<KvcsIndexDescriptor>>(
+        client_id_, tenant_id_.value(), backend_id, objects);
+}
+
+tl::expected<UUID, ErrorCode> MasterClient::RegisterKvcsKeyPrefixes(
+    const std::string& backend_id, const std::vector<std::string>& prefixes) {
+    return invoke_rpc<&MasterRpcContract::RegisterKvcsKeyPrefixes, UUID>(
+        client_id_, tenant_id_.value(), backend_id, prefixes);
+}
+
+tl::expected<UUID, ErrorCode> MasterClient::RegisterKvcsProbeClient(
+    const KvcsProbeRegistration& registration) {
+    return invoke_rpc<&MasterRpcContract::RegisterKvcsProbeClient, UUID>(
+        client_id_, tenant_id_.value(), registration);
+}
+
+namespace {
+
+async_simple::coro::Lazy<void> SendKvcsCleanup(
+    std::shared_ptr<RpcClientPool::ClientPool> pool,
+    std::shared_ptr<RpcDrainGuard::ScopedCall> guard,
+    std::shared_ptr<std::atomic<size_t>> counter, UUID client_id,
+    std::string tenant_id, std::string backend_id, UUID master_epoch,
+    std::vector<KvcsIndexRemoval> objects) {
+    struct Finish {
+        std::shared_ptr<RpcDrainGuard::ScopedCall> guard;
+        std::shared_ptr<std::atomic<size_t>> counter;
+        ~Finish() { counter->fetch_sub(1, std::memory_order_relaxed); }
+    } finish{std::move(guard), std::move(counter)};
+    auto submitted = co_await pool->send_request(
+        [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
+            return client
+                .send_request<&MasterRpcContract::UnregisterKvcsObjects>(
+                    client_id, tenant_id, backend_id, master_epoch, objects);
+        });
+    if (submitted) {
+        auto result = co_await std::move(*submitted);
+        (void)result;
+    }
+}
+
+}  // namespace
+
+bool MasterClient::UnregisterKvcsObjectsAsync(
+    const std::string& backend_id, const UUID& master_epoch,
+    std::vector<KvcsIndexRemoval> objects) {
+    if (objects.empty()) return true;
+    size_t inflight = kvcs_cleanup_inflight_->load(std::memory_order_relaxed);
+    do {
+        if (inflight >= 16) return false;
+    } while (!kvcs_cleanup_inflight_->compare_exchange_weak(
+        inflight, inflight + 1, std::memory_order_relaxed));
+    auto guard = std::make_shared<RpcDrainGuard::ScopedCall>(rpc_drain_);
+    if (!guard->ok()) {
+        kvcs_cleanup_inflight_->fetch_sub(1, std::memory_order_relaxed);
+        return false;
+    }
+    SendKvcsCleanup(client_accessor_.GetClientPool(), std::move(guard),
+                    kvcs_cleanup_inflight_, client_id_, tenant_id_.value(),
+                    backend_id, master_epoch, std::move(objects))
+        .start([](async_simple::Try<void>) {});
+    return true;
+}
+
+tl::expected<uint64_t, ErrorCode> MasterClient::RemoveKvcsObjects(
+    const std::string& backend_id, const std::vector<std::string>& keys) {
+    return invoke_rpc<&MasterRpcContract::RemoveKvcsObjects, uint64_t>(
+        client_id_, tenant_id_.value(), backend_id, keys);
+}
+
+tl::expected<uint64_t, ErrorCode> MasterClient::ClearKvcsObjects(
+    const std::string& backend_id) {
+    return invoke_rpc<&MasterRpcContract::ClearKvcsObjects, uint64_t>(
+        client_id_, tenant_id_.value(), backend_id);
 }
 
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>

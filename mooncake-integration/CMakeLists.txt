@@ -207,6 +207,11 @@ if(WITH_STORE)
       store PUBLIC transfer_engine glog::glog gflags::gflags mooncake_store
                    cachelib_memory_allocator)
   endif()
+  if(TARGET yaml-cpp::yaml-cpp)
+    target_link_libraries(store PRIVATE yaml-cpp::yaml-cpp)
+  else()
+    target_link_libraries(store PRIVATE yaml-cpp)
+  endif()
 
   if(BUILD_UNIT_TESTS)
     find_package(
@@ -226,7 +231,7 @@ if(WITH_STORE)
     # Py_Initialize so nanobind internals are set up (otherwise SEGFAULT).
     nanobind_build_library(store_key_py_nanobind-static)
     target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
-                                                     Python3::Python)
+                                                    Python3::Python)
     add_test(NAME store_key_py_test COMMAND store_key_py_test)
   endif()
 endif()

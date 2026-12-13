@@ -369,6 +369,82 @@ WrappedMasterService::GetReplicaListByRegex(const std::string& str,
 }
 
 tl::expected<GetReplicaListResponse, ErrorCode>
+WrappedMasterService::GetReplicaListWithKvcsIndex(
+    const std::string& key, const std::string& tenant_id,
+    const std::string& backend_id) {
+    return WithRequestTenant(tenant_id, [&](const TenantId& tenant) {
+        return master_service_.GetReplicaListWithKvcsIndex(key, tenant,
+                                                           backend_id);
+    });
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+WrappedMasterService::BatchGetReplicaListWithKvcsIndex(
+    const std::vector<std::string>& keys, const std::string& tenant_id,
+    const std::string& backend_id) {
+    return WithRequestTenantBatch(
+        tenant_id, keys.size(), [&](const TenantId& tenant) {
+            return master_service_.BatchGetReplicaListWithKvcsIndex(
+                keys, tenant, backend_id);
+        });
+}
+
+tl::expected<std::vector<KvcsIndexDescriptor>, ErrorCode>
+WrappedMasterService::RegisterKvcsObjects(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::string& backend_id, const std::vector<KvcsIndexWrite>& objects) {
+    return WithRequestTenant(tenant_id, [&](const TenantId& tenant) {
+        return master_service_.RegisterKvcsObjects(client_id, tenant,
+                                                   backend_id, objects);
+    });
+}
+
+tl::expected<uint64_t, ErrorCode> WrappedMasterService::UnregisterKvcsObjects(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::string& backend_id, const UUID& epoch,
+    const std::vector<KvcsIndexRemoval>& objects) {
+    return WithRequestTenant(tenant_id, [&](const TenantId& tenant) {
+        return master_service_.UnregisterKvcsObjects(
+            client_id, tenant, backend_id, epoch, objects);
+    });
+}
+
+tl::expected<UUID, ErrorCode> WrappedMasterService::RegisterKvcsKeyPrefixes(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::string& backend_id, const std::vector<std::string>& prefixes) {
+    return WithRequestTenant(tenant_id, [&](const TenantId& tenant) {
+        return master_service_.RegisterKvcsKeyPrefixes(client_id, tenant,
+                                                       backend_id, prefixes);
+    });
+}
+
+tl::expected<UUID, ErrorCode> WrappedMasterService::RegisterKvcsProbeClient(
+    const UUID& client_id, const std::string& tenant_id,
+    const KvcsProbeRegistration& registration) {
+    return WithRequestTenant(tenant_id, [&](const TenantId& tenant) {
+        return master_service_.RegisterKvcsProbeClient(client_id, tenant,
+                                                       registration);
+    });
+}
+
+tl::expected<uint64_t, ErrorCode> WrappedMasterService::RemoveKvcsObjects(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::string& backend_id, const std::vector<std::string>& keys) {
+    return WithRequestTenant(tenant_id, [&](const TenantId& tenant) {
+        return master_service_.RemoveKvcsObjects(client_id, tenant, backend_id,
+                                                 keys);
+    });
+}
+
+tl::expected<uint64_t, ErrorCode> WrappedMasterService::ClearKvcsObjects(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::string& backend_id) {
+    return WithRequestTenant(tenant_id, [&](const TenantId& tenant) {
+        return master_service_.ClearKvcsObjects(client_id, tenant, backend_id);
+    });
+}
+
+tl::expected<GetReplicaListResponse, ErrorCode>
 WrappedMasterService::GetReplicaList(const std::string& key,
                                      const std::string& tenant_id) {
     return execute_rpc(
@@ -2276,6 +2352,14 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(GetReplicaListByRegex);
     MOONCAKE_REGISTER_POOLED_RPC(GetReplicaList);
     MOONCAKE_REGISTER_POOLED_RPC(BatchGetReplicaList);
+    MOONCAKE_REGISTER_POOLED_RPC(GetReplicaListWithKvcsIndex);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchGetReplicaListWithKvcsIndex);
+    MOONCAKE_REGISTER_POOLED_RPC(RegisterKvcsObjects);
+    MOONCAKE_REGISTER_POOLED_RPC(RegisterKvcsKeyPrefixes);
+    MOONCAKE_REGISTER_POOLED_RPC(UnregisterKvcsObjects);
+    MOONCAKE_REGISTER_POOLED_RPC(RegisterKvcsProbeClient);
+    MOONCAKE_REGISTER_POOLED_RPC(RemoveKvcsObjects);
+    MOONCAKE_REGISTER_POOLED_RPC(ClearKvcsObjects);
     MOONCAKE_REGISTER_POOLED_RPC(PutStart);
     MOONCAKE_REGISTER_POOLED_RPC(ValidateColdWrite);
     MOONCAKE_REGISTER_POOLED_RPC(FinishColdWrite);

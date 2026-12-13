@@ -375,4 +375,114 @@ TEST(MasterServiceConfigTest,
     EXPECT_EQ(from_supervisor.http_port, UINT16_MAX);
 }
 
+TEST(MasterServiceConfigTest, KvcsProbeDefaultsAndAllServingPathsPropagate) {
+    MasterConfig master{};
+    EXPECT_EQ(master.kvcs_probe_batch_size, 4096);
+    EXPECT_EQ(master.kvcs_probe_keys_per_second, 10000);
+    EXPECT_EQ(master.kvcs_probe_timeout_ms, 5000);
+    EXPECT_EQ(master.kvcs_probe_max_retries, 2);
+    const auto defaults = MasterServiceConfig::builder().build();
+    EXPECT_EQ(defaults.kvcs_probe_batch_size, 4096);
+    EXPECT_EQ(defaults.kvcs_probe_keys_per_second, 10000);
+    EXPECT_EQ(defaults.kvcs_probe_timeout_ms, 5000);
+    EXPECT_EQ(defaults.kvcs_probe_max_retries, 2);
+    master.kvcs_probe_batch_size = 17;
+    master.kvcs_probe_keys_per_second = 12345;
+    master.kvcs_probe_timeout_ms = 2345;
+    master.kvcs_probe_max_retries = 3;
+    const MasterServiceSupervisorConfig supervisor(master);
+    const WrappedMasterServiceConfig direct(master, 1), ha(supervisor, 2);
+    const MasterServiceConfig direct_service(direct), ha_service(ha);
+    const auto built = MasterServiceConfig::builder()
+                           .set_kvcs_probe_batch_size(17)
+                           .set_kvcs_probe_keys_per_second(12345)
+                           .set_kvcs_probe_timeout_ms(2345)
+                           .set_kvcs_probe_max_retries(3)
+                           .build();
+    EXPECT_EQ(supervisor.kvcs_probe_batch_size, 17);
+    EXPECT_EQ(supervisor.kvcs_probe_keys_per_second, 12345);
+    EXPECT_EQ(supervisor.kvcs_probe_timeout_ms, 2345);
+    EXPECT_EQ(supervisor.kvcs_probe_max_retries, 3);
+    for (const auto* config : {&direct_service, &ha_service, &built}) {
+        EXPECT_EQ(config->kvcs_probe_batch_size, 17);
+        EXPECT_EQ(config->kvcs_probe_keys_per_second, 12345);
+        EXPECT_EQ(config->kvcs_probe_timeout_ms, 2345);
+        EXPECT_EQ(config->kvcs_probe_max_retries, 3);
+    }
+}
+
+TEST(MasterServiceConfigTest, KvcsProbeStrictBoundariesAndNegativeValues) {
+    EXPECT_NO_THROW(ValidateKvcsProbeConfig(1, 1, 1, 0));
+    EXPECT_NO_THROW(ValidateKvcsProbeConfig(4096, 1000000, 30000, 10));
+    for (const auto value :
+         {INT64_MIN, int64_t{-1}, int64_t{0}, int64_t{4097}, INT64_MAX}) {
+        EXPECT_THROW(MasterServiceConfig::builder()
+                         .set_kvcs_probe_batch_size(value)
+                         .build(),
+                     std::invalid_argument);
+    }
+    for (const auto value :
+         {INT64_MIN, int64_t{-1}, int64_t{0}, int64_t{1000001}, INT64_MAX}) {
+        EXPECT_THROW(MasterServiceConfig::builder()
+                         .set_kvcs_probe_keys_per_second(value)
+                         .build(),
+                     std::invalid_argument);
+    }
+    for (const auto value :
+         {INT64_MIN, int64_t{-1}, int64_t{0}, int64_t{30001}, INT64_MAX}) {
+        EXPECT_THROW(MasterServiceConfig::builder()
+                         .set_kvcs_probe_timeout_ms(value)
+                         .build(),
+                     std::invalid_argument);
+    }
+    for (const auto value : {INT64_MIN, int64_t{-1}, int64_t{11}, INT64_MAX}) {
+        EXPECT_THROW(MasterServiceConfig::builder()
+                         .set_kvcs_probe_max_retries(value)
+                         .build(),
+                     std::invalid_argument);
+    }
+    MasterConfig master{};
+    master.kvcs_probe_batch_size = 0;
+    EXPECT_THROW((MasterServiceSupervisorConfig(master)),
+                 std::invalid_argument);
+    EXPECT_THROW((WrappedMasterServiceConfig(master, 1)),
+                 std::invalid_argument);
+    WrappedMasterServiceConfig wrapped;
+    wrapped.default_kv_lease_ttl = 0;
+    wrapped.kvcs_probe_max_retries = 11;
+    EXPECT_THROW((MasterServiceConfig(wrapped)), std::invalid_argument);
+}
+
+TEST_F(MetricsBootstrapConfigTest, KvcsProbeFileValuesPropagateAndValidate) {
+    for (const auto& extension : {".yaml", ".json"}) {
+        const auto file = LoadConfig(
+            extension,
+            std::string(extension) == ".yaml"
+                ? "kvcs_probe_batch_size: 4096\nkvcs_probe_keys_per_second: "
+                  "12345\n"
+                  "kvcs_probe_timeout_ms: 30000\nkvcs_probe_max_retries: 0\n"
+                : R"({"kvcs_probe_batch_size":4096,"kvcs_probe_keys_per_second":12345,"kvcs_probe_timeout_ms":30000,"kvcs_probe_max_retries":0})");
+        MasterConfig master{};
+        file->GetInt64("kvcs_probe_batch_size", &master.kvcs_probe_batch_size);
+        file->GetInt64("kvcs_probe_keys_per_second",
+                       &master.kvcs_probe_keys_per_second);
+        file->GetInt64("kvcs_probe_timeout_ms", &master.kvcs_probe_timeout_ms);
+        file->GetInt64("kvcs_probe_max_retries",
+                       &master.kvcs_probe_max_retries);
+        const MasterServiceSupervisorConfig supervisor(master);
+        const MasterServiceConfig service(
+            WrappedMasterServiceConfig(supervisor, 1));
+        EXPECT_EQ(service.kvcs_probe_batch_size, 4096);
+        EXPECT_EQ(service.kvcs_probe_keys_per_second, 12345);
+        EXPECT_EQ(service.kvcs_probe_timeout_ms, 30000);
+        EXPECT_EQ(service.kvcs_probe_max_retries, 0);
+    }
+    const auto invalid =
+        LoadConfig(".yaml", "kvcs_probe_keys_per_second: -1\n");
+    MasterConfig master{};
+    invalid->GetInt64("kvcs_probe_keys_per_second",
+                      &master.kvcs_probe_keys_per_second);
+    EXPECT_THROW(ValidateKvcsProbeConfig(master), std::invalid_argument);
+}
+
 }  // namespace mooncake::test

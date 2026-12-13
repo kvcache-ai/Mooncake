@@ -267,6 +267,20 @@ class ClientRequester {
         const std::string &client_addr, Args &&...args);
 };
 
+// Registration-only budget; ordinary data keys are not restricted by it.
+inline bool key_prefix_registration_within_budget(
+    const std::vector<std::string> &prefixes) {
+    constexpr size_t kMaxPrefixes = 4096;
+    constexpr size_t kMaxPrefixBytes = 1024 * 1024;
+    if (prefixes.size() > kMaxPrefixes) return false;
+    size_t remaining = kMaxPrefixBytes;
+    for (const auto &prefix : prefixes) {
+        if (prefix.size() > remaining) return false;
+        remaining -= prefix.size();
+    }
+    return true;
+}
+
 // Python-specific wrapper class for client interface
 class PyClient {
    public:
@@ -373,6 +387,12 @@ class PyClient {
 
     virtual int put(const std::string &key, std::span<const char> value,
                     const ReplicateConfig &config = ReplicateConfig{}) = 0;
+
+    // Optional control-plane API; old clients and fixtures remain unsupported.
+    virtual int register_key_prefixes(
+        const std::vector<std::string> & /*prefixes*/) {
+        return toInt(ErrorCode::NOT_SUPPORTED);
+    }
 
     virtual int register_buffer(void *buffer, size_t size) = 0;
 

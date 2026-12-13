@@ -99,6 +99,41 @@ class WrappedMasterService {
     BatchGetReplicaList(const std::vector<std::string>& keys,
                         const std::string& tenant_id = "default");
 
+    size_t GetKvcsIndexSize() const {
+        return master_service_.GetKvcsIndexSize();
+    }
+    std::string SerializeKvcsProbeMetrics() const {
+        return master_service_.SerializeKvcsProbeMetrics();
+    }
+    tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListWithKvcsIndex(
+        const std::string& key, const std::string& tenant_id,
+        const std::string& backend_id);
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListWithKvcsIndex(const std::vector<std::string>& keys,
+                                     const std::string& tenant_id,
+                                     const std::string& backend_id);
+    tl::expected<std::vector<KvcsIndexDescriptor>, ErrorCode>
+    RegisterKvcsObjects(const UUID& client_id, const std::string& tenant_id,
+                        const std::string& backend_id,
+                        const std::vector<KvcsIndexWrite>& objects);
+    tl::expected<uint64_t, ErrorCode> UnregisterKvcsObjects(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::string& backend_id, const UUID& epoch,
+        const std::vector<KvcsIndexRemoval>& objects);
+    tl::expected<UUID, ErrorCode> RegisterKvcsKeyPrefixes(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::string& backend_id,
+        const std::vector<std::string>& prefixes);
+    tl::expected<UUID, ErrorCode> RegisterKvcsProbeClient(
+        const UUID& client_id, const std::string& tenant_id,
+        const KvcsProbeRegistration& registration);
+    tl::expected<uint64_t, ErrorCode> RemoveKvcsObjects(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::string& backend_id, const std::vector<std::string>& keys);
+    tl::expected<uint64_t, ErrorCode> ClearKvcsObjects(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::string& backend_id);
+
     // Read-only admin variants: no lease grants, no promotion, no metric
     // updates.
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>

@@ -68,6 +68,7 @@
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "allocator.h"
 #include "metadata_store.h"
+#include "kvcs_index.h"
 
 namespace mooncake {
 
@@ -90,6 +91,7 @@ class BatchOpLogPruningWorker;
 namespace test {
 class MasterServiceTestPeer;
 class PrefetchTaskMasterTest;
+class MasterServiceKvcsIndexTestPeer;
 }  // namespace test
 
 /*
@@ -119,6 +121,7 @@ class MasterService {
     friend class MasterStoreBackend;
     friend class test::MasterServiceTestPeer;
     friend class test::PrefetchTaskMasterTest;
+    friend class test::MasterServiceKvcsIndexTestPeer;
 
    public:
     using NoFProbeFn =
@@ -416,6 +419,36 @@ class MasterService {
      */
     auto GetReplicaList(const std::string& key, const TenantId& tenant_id)
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
+
+    // KVCS-only entries are independent of ordinary replicas and read leases.
+    tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListWithKvcsIndex(
+        const std::string& key, const TenantId& tenant_id,
+        const std::string& backend_id);
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListWithKvcsIndex(const std::vector<std::string>& keys,
+                                     const TenantId& tenant_id,
+                                     const std::string& backend_id);
+    tl::expected<std::vector<KvcsIndexDescriptor>, ErrorCode>
+    RegisterKvcsObjects(const UUID& client_id, const TenantId& tenant_id,
+                        const std::string& backend_id,
+                        const std::vector<KvcsIndexWrite>& objects);
+    tl::expected<uint64_t, ErrorCode> UnregisterKvcsObjects(
+        const UUID& client_id, const TenantId& tenant_id,
+        const std::string& backend_id, const UUID& epoch,
+        const std::vector<KvcsIndexRemoval>& objects);
+    tl::expected<UUID, ErrorCode> RegisterKvcsKeyPrefixes(
+        const UUID& client_id, const TenantId& tenant_id,
+        const std::string& backend_id,
+        const std::vector<std::string>& prefixes);
+    tl::expected<UUID, ErrorCode> RegisterKvcsProbeClient(
+        const UUID& client_id, const TenantId& tenant_id,
+        const KvcsProbeRegistration& registration);
+    tl::expected<uint64_t, ErrorCode> RemoveKvcsObjects(
+        const UUID& client_id, const TenantId& tenant_id,
+        const std::string& backend_id, const std::vector<std::string>& keys);
+    tl::expected<uint64_t, ErrorCode> ClearKvcsObjects(
+        const UUID& client_id, const TenantId& tenant_id,
+        const std::string& backend_id);
 
     /**
      * @brief Read-only single-key replica list query for admin use.
@@ -737,6 +770,24 @@ class MasterService {
      * @return The count of keys
      */
     size_t GetKeyCount() const;
+    size_t GetKvcsIndexSize() const { return kvcs_index_.Size(); }
+
+    struct KvcsProbeMetricsSnapshot {
+        uint64_t scanned_keys = 0;
+        uint64_t verified_keys = 0;
+        uint64_t dispatched_keys = 0;
+        uint64_t retry_keys = 0;
+        uint64_t unresolved_keys = 0;
+        uint64_t missing_removed = 0;
+        uint64_t connections = 0;
+        uint64_t walk_completed_rounds = 0;
+        uint64_t successful_rounds = 0;
+        double last_round_seconds = 0;
+        bool last_round_success = false;
+        double dispatch_keys_per_second = 0;
+    };
+    KvcsProbeMetricsSnapshot GetKvcsProbeMetricsSnapshot() const;
+    std::string SerializeKvcsProbeMetrics() const;
 
     /**
      * @brief Heartbeat from client
@@ -1128,6 +1179,24 @@ class MasterService {
     void StopHttpMetadataCleanup();
 
    private:
+    tl::expected<TenantId, ErrorCode> ValidateKvcsRequest(
+        const UUID& client_id, const TenantId& tenant_id,
+        const std::string& backend_id) const;
+    void KvcsProbeThreadFunc();
+    bool RunKvcsProbePass();
+    bool WaitForKvcsProbe(std::chrono::steady_clock::time_point deadline);
+    void UpdateKvcsProbeMetrics(
+        const std::function<void(KvcsProbeMetricsSnapshot&)>& update);
+    struct KvcsProbeWorkerState;
+
+    struct KvcsProbeNode {
+        UUID client_id;
+        TenantId tenant_id;
+        std::string backend_id;
+        std::string rpc_address;
+        ClientSessionSharedPtr liveness;
+        uint64_t registration_generation = 0;
+    };
     // Lifecycle wrapper around the restore implementation: performs the
     // {Constructed, Ready, Failed} -> Recovering -> {Ready, Failed}
     // transitions so a promotion restore has an explicit lifecycle
@@ -2647,6 +2716,23 @@ class MasterService {
     std::vector<Replica::Descriptor> BuildRemainingReplicaDescriptors(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& should_remove) const;
+
+    // No ordinary metadata, lease, quota charge, or HA snapshot state here.
+    KvcsIndex kvcs_index_;
+    std::mutex kvcs_probe_mutex_;
+    std::condition_variable kvcs_probe_cv_;
+    bool kvcs_probe_stopping_{false};
+    std::thread kvcs_probe_thread_;
+    std::vector<KvcsProbeNode> kvcs_probe_nodes_;
+    uint64_t kvcs_probe_registration_generation_{0};
+    const int64_t kvcs_probe_batch_size_;
+    const int64_t kvcs_probe_keys_per_second_;
+    const int64_t kvcs_probe_timeout_ms_;
+    const int64_t kvcs_probe_max_retries_;
+    // Only the single coordinator accesses batches, cursors and connection.
+    std::unique_ptr<KvcsProbeWorkerState> kvcs_probe_worker_;
+    mutable std::mutex kvcs_probe_metrics_mutex_;
+    KvcsProbeMetricsSnapshot kvcs_probe_metrics_;
 };
 
 }  // namespace mooncake

@@ -94,6 +94,25 @@ class MemoryDriver final : public KvcsDriver {
         return results;
     }
 
+    KvcsDriverQueryResults BatchQuery(
+        std::span<const ObjectKey> keys) override {
+        KvcsDriverQueryResults results;
+        for (const auto& key : keys) {
+            auto it = values_.find(key);
+            if (it == values_.end()) {
+                results.emplace_back(
+                    tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
+            } else {
+                results.emplace_back(
+                    KvcsManifest{.logical_key = key,
+                                 .total_shard = 1,
+                                 .total_size = it->second.size(),
+                                 .shards = {{0, it->second.size()}}});
+            }
+        }
+        return results;
+    }
+
     KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) override {
         KvcsIoResults results;
         for (const auto& request : requests) {
@@ -171,6 +190,14 @@ class GatedReadDriver final : public KvcsDriver {
         std::lock_guard lock(mutex_);
         return deadlines_.at(EncodeKvcsKey(key));
     }
+    KvcsIoResults BatchGetUntil(
+        std::span<const KvcsIoRequest> requests,
+        std::chrono::steady_clock::time_point deadline) override {
+        return BatchGetUntil(
+            requests, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          deadline.time_since_epoch())
+                          .count());
+    }
     KvcsIoResults BatchGetUntil(std::span<const KvcsIoRequest> requests,
                                 int64_t deadline_ns) override {
         {
@@ -221,6 +248,26 @@ class GatedReadDriver final : public KvcsDriver {
         std::lock_guard lock(mutex_);
         return max_active_;
     }
+    KvcsDriverQueryResults BatchQuery(
+        std::span<const ObjectKey> keys) override {
+        std::lock_guard lock(mutex_);
+        KvcsDriverQueryResults results;
+        for (const auto& key : keys) {
+            auto it = entries_.find(key);
+            if (it == entries_.end()) {
+                results.emplace_back(
+                    tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
+            } else {
+                results.emplace_back(
+                    KvcsManifest{.logical_key = key,
+                                 .total_shard = 1,
+                                 .total_size = it->second.value.size(),
+                                 .shards = {{0, it->second.value.size()}}});
+            }
+        }
+        return results;
+    }
+
     KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) override {
         struct Finish {
             GatedReadDriver& owner;
@@ -813,7 +860,9 @@ TEST(KvcsObjectStorageAdapterTest, DfsScatterAliasKeepsNativeBatchCopyOrder) {
 class ScopedEfcEnvironment {
    public:
     ScopedEfcEnvironment() {
-        for (const char* name : {"KVCS_MOUNTPOINTS_JSON"}) {
+        for (const char* name :
+             {"KVCS_MOUNTPOINTS_JSON", "MOONCAKE_KVCS_READ_WINDOW",
+              "MOONCAKE_KVCS_GET_WORKERS", "MOONCAKE_KVCS_MAX_KEY_SIZE"}) {
             const char* value = std::getenv(name);
             saved_.emplace_back(
                 name, value ? std::optional<std::string>(value) : std::nullopt);
@@ -835,6 +884,43 @@ class ScopedEfcEnvironment {
 
 KvcsObjectStorageAdapter MakeAdapter() {
     return KvcsObjectStorageAdapter(std::make_unique<MemoryDriver>());
+}
+
+TEST(KvcsDriverConfigurationTest, PreservesReadWindowAndRingDefaults) {
+#ifndef MOONCAKE_KVCS_TEST_SDK
+    GTEST_SKIP() << "Requires the public KVCS SDK";
+#else
+    ScopedEfcEnvironment environment;
+    auto driver = CreateKvcsLowLevelDriver(1);
+    ASSERT_TRUE(driver);
+    EXPECT_EQ((*driver)->ReadWindow(), 8u);
+    EXPECT_EQ((*driver)->ReadConcurrency(), 32u);
+    EXPECT_EQ((*driver)->MaxKeySize(), 1024u);
+    setenv("MOONCAKE_KVCS_READ_WINDOW", "0", 1);
+    auto serial = CreateKvcsLowLevelDriver(1);
+    ASSERT_TRUE(serial);
+    EXPECT_EQ((*serial)->ReadWindow(), 1u);
+    setenv("MOONCAKE_KVCS_GET_WORKERS", "0", 1);
+    auto disabled = CreateKvcsLowLevelDriver(1);
+    ASSERT_TRUE(disabled);
+    EXPECT_EQ((*disabled)->ReadWindow(), 0u);
+    EXPECT_EQ((*disabled)->ReadConcurrency(), 0u);
+#endif
+}
+
+TEST(KvcsDriverConfigurationTest, RejectsInvalidReadWindows) {
+#ifndef MOONCAKE_KVCS_TEST_SDK
+    GTEST_SKIP() << "Requires the public KVCS SDK";
+#else
+    ScopedEfcEnvironment environment;
+    for (const char* window : {"-1", "2147483648", "invalid"}) {
+        SCOPED_TRACE(window);
+        setenv("MOONCAKE_KVCS_READ_WINDOW", window, 1);
+        auto driver = CreateKvcsLowLevelDriver(1);
+        ASSERT_FALSE(driver);
+        EXPECT_EQ(driver.error(), ErrorCode::INVALID_PARAMS);
+    }
+#endif
 }
 
 TEST(KvcsCapacityProviderTest, SelectsConfiguredMountpoint) {

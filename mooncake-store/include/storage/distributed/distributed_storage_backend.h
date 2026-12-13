@@ -29,6 +29,8 @@ struct DfsWriteRequest {
     std::string key;
     DistributedFSDescriptor descriptor;
     std::vector<Slice> slices;
+    bool replace_existing = false;
+    ObjectStoragePutLayout* written_layout = nullptr;
 };
 
 struct DfsReadRequest {
@@ -97,6 +99,36 @@ class DistributedStorageBackend : public StorageBackendInterface {
 
     ObjectStorageIoResults BatchDeleteObjects(
         std::span<const std::string> logical_keys);
+
+    DistributedFSDescriptor ProviderDescriptor(uint64_t size) const {
+        DistributedFSDescriptor descriptor;
+        descriptor.object_size = size;
+        descriptor.aligned_size = size;
+        descriptor.shard_idx = -1;
+        descriptor.SetObjectStorageBackend(distributed_config_.fs_adapter_type);
+        return descriptor;
+    }
+
+    std::string PhysicalProbeBackendId() const;
+    std::vector<tl::expected<bool, ErrorCode>> BatchProbePhysical(
+        std::span<const KvcsProbeObject> logical_keys,
+        std::chrono::steady_clock::time_point deadline);
+    bool SupportsProviderQuery() const;
+    bool CanQueryProviderInParallel() const;
+    std::chrono::milliseconds ProviderQueryTimeout() const;
+    bool IsProviderReplica(const Replica::Descriptor& replica) const;
+    ObjectStorageQueryResults BatchQueryProvider(
+        std::span<const std::string> logical_keys,
+        std::optional<std::chrono::steady_clock::time_point> deadline =
+            std::nullopt,
+        ObjectStorageQueryMode mode = ObjectStorageQueryMode::kMetadata);
+    ObjectStorageIoResults BatchGetProviderWithQueryContexts(
+        std::span<const ObjectStorageGetRequest> requests,
+        std::span<const tl::expected<ObjectStorageQueryContext, ErrorCode>>
+            contexts);
+    ObjectStorageIoResults BatchDeleteProvider(
+        std::span<const std::string> logical_keys);
+    void SerializeProviderMetrics(std::string& output) const;
 
     // Key-only storage backend operations cannot safely address DFS objects;
     // callers must use BatchRead/BatchWrite with request-scoped descriptors.

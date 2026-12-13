@@ -1,46 +1,57 @@
 # KVCacheStore Low Level backend
 
-Select this backend with `MOONCAKE_DFS_FS_ADAPTER=kvcs-lowlevel`. Mooncake
-Master remains the sole authority for object existence, size, replica identity,
-and commit state. Clients read the COMPLETE DFS replica returned by Master and
-then access KVCS through the node-local EFC. Mooncake does not query KVCS to
-reconstruct metadata and does not keep a second client-side metadata cache.
+Select this backend with `MOONCAKE_DFS_FS_ADAPTER=kvcs-lowlevel`. The Master
+retains normal replica and client-session state, and KVCS writes additionally
+register a lightweight index with size, chunk size, backend identity, and an
+epoch/sequence token. Registered prefixes compress repeated index strings.
+Index-derived provider replicas have no Master data lease. Explicit physical
+misses conditionally remove the observed registration; transport errors do not
+establish absence.
 
-The data path reuses the existing DFS `BatchWrite` and `BatchRead` entry points
-and the shared `ObjectStorageAdapter` contract. EFC is deployed independently;
-Mooncake neither starts it nor infers enablement from the socket.
+The adapter supports multipart values, batched scatter I/O, configured EFC
+routes, and request-local query contexts reused by subsequent reads. RealClient
+provides isolated physical probes with a separate SDK context and concurrency
+budget. Clients retain prefixes and re-register them after a new Master epoch;
+this does not itself rebuild every object-index entry. EFC is independently
+deployed; Mooncake does not start it.
 
-## Initial scope
+## Scope and compatibility
 
-The initial implementation supports one configured KVCS target and one KVCS
-value per Mooncake object. Mooncake treats that target as one DFS replica and
-does not inspect its internal topology or replication. Multiple targets are
-rejected during initialization.
+The data adapter supports multiple configured routes and multipart objects.
+`MOONCAKE_KVCS_MAX_VALUE_SIZE` is a per-shard ceiling for `BatchPutV`, not a
+whole-object limit. The generic `Put`/`PutV`/`PutBatch` contract retains its
+single-value ceiling and overwrite semantics. Physical keys encode the
+resolved client tenant together with the logical key.
+The existing Master capacity provider still requires one mountpoint; data-path
+routing does not imply multi-target capacity or index-only watermark eviction.
 
-The value must be nonempty and no larger than
-`MOONCAKE_KVCS_MAX_VALUE_SIZE` (4 MiB by default). Oversize values are rejected
-before provider I/O. The initial configuration is single-tenant, and the
-adapter maps each logical key to one printable provider key.
+Put and Upsert retain the normal write state machine and also write KVCS.
+Replacement is not atomic across provider delete and insert: an insert failure
+after deletion does not restore the previous value. Remove and BatchRemove
+reconcile both Master and provider state. Nonempty prefix/regex deletion and
+RemoveAll remain unsupported because provider listing and atomic cross-system
+deletion are not implemented.
 
-Supported operations are Put, Get, Upsert, single-key Remove, and BatchRemove.
-Upsert reuses Mooncake's existing Master state machine; at the adapter boundary
-it is Delete followed by the insert-only KVCS Put. Replacement is not atomic:
-if Put fails after Delete, the previous provider value is not restored.
+This integration changes physical key encoding, RPC interfaces, and native
+layouts. Do not mix old and new writers in one provider namespace. Existing
+keys are not automatically migrated. Upgrade Master, RealClient, and native
+bindings together from one full source SHA, rebuild C++ callers, and use a fresh
+namespace or an explicitly reviewed migration. The wire/native change requires
+the project's RFC and maintainer review before upstream acceptance; this
+document does not assert that review is complete.
 
-Remove and BatchRemove first use the existing Master metadata removal, then
-delete only the keys whose metadata removal succeeded. A provider delete error
-is returned but does not recreate Master metadata, so an unreachable provider
-value can remain until a later write pre-deletes the same key or KVCS reclaims
-it. RemoveByRegex and RemoveAll return `NOT_SUPPORTED` because the Low Level
-interface does not provide the required listing and conditional bulk-delete
-contract.
+DummyClient exposes the readonly boolean `safe_close_supported` and
+`register_key_prefixes`. Close drains admitted operations and returned buffer
+leases before releasing shared memory. Uncertain remote transfers retain memory
+instead of treating timeout as cancellation; keep the native store alive if
+close fails. The external connector is maintained in the SDK integration
+repository, not duplicated in Mooncake or presented as a vLLM upstream change.
+Shared-store reset, sleep, and cache remapping are unsupported.
 
-Reads use the object size stored in Master metadata and reject a shorter or
-longer KVCS value. An explicit KVCS `OBJECT_NOT_FOUND` conditionally removes
-only the observed DFS `ReplicaID`; a timeout or other provider failure leaves
-metadata unchanged. Put and Upsert finalization use the existing Mooncake
-paths, with no KVCS-specific finalization retry or client-side uncertain-key
-index.
+Unit tests and native compilation do not establish real KVCS/GPU inference,
+community-engine startup, restart recovery, or manylinux compatibility. Those
+checks require matching artifacts and an authorized isolated environment,
+including physical GET and byte-counter increments.
 
 The SDK is optional at build time. Without it, other storage backends still
 build and explicit KVCS initialization returns `NOT_SUPPORTED`. KVCS-enabled
@@ -50,31 +61,38 @@ through `pkg-config`.
 
 ## Configuration
 
-The target comes from `MOONCAKE_KVCS_EFC_CONFIG` when set. The YAML file must
-contain exactly one entry:
+`MOONCAKE_KVCS_EFC_CONFIG` must describe the actual EFC topology. A single
+KVCacheStore route can use this YAML; IDs and indices must match EFC:
 
 ```yaml
+backend: kvcachestore
 mountpoints:
   - mountpoint_index: 1
     mountpoint_id: example-target
+    default: true
 ```
 
-Otherwise Mooncake uses the single target in `KVCS_MOUNTPOINTS_JSON`; when that
-deployment variable is absent, the defaults are index `1` and mountpoint ID
-`kvcachestore-default`.
+Without a YAML path, the adapter reads `KVCS_BACKEND`, `KVCS_EXTRA_BACKENDS`,
+and `KVCS_MOUNTPOINTS_JSON`. Absent deployment variables select the built-in
+KVCacheStore mountpoint at index `1`. Mixed local and KVCacheStore data routes
+are supported, but the Master capacity provider still requires one mountpoint.
 
 | Setting | Default |
 | --- | --- |
 | `MOONCAKE_KVCS_EFC_CONFIG` | unset |
 | `MOONCAKE_KVCS_EFC_SOCKET` | `/var/run/kvcs/efc-grpc.sock` |
 | `MOONCAKE_KVCS_MAX_VALUE_SIZE` | 4 MiB |
-| `MOONCAKE_KVCS_MAX_KEY_SIZE` | 1024 bytes |
+| `MOONCAKE_KVCS_MAX_KEY_SIZE` | 1024 bytes including encoded tenant and layout suffixes |
 | `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` | 8 |
 | `MOONCAKE_KVCS_GET_WORKERS` | 32 |
 | `MOONCAKE_KVCS_SET_WORKERS` | 4 |
 | `MOONCAKE_KVCS_SIMPLE_WORKERS` | 8 |
 | `MOONCAKE_KVCS_READ_WINDOW` | 8 |
 | `MOONCAKE_KVCS_OPERATION_TIMEOUT_MS` | 30000 ms |
+| `MOONCAKE_KVCS_ENABLE_PARALLEL_QUERY` | false |
+| `MOONCAKE_KVCS_QUERY_TIMEOUT_MS` | 50 ms; positive uint32 milliseconds |
+| `MOONCAKE_KVCS_IO_WORKERS` | Adapter I/O admission and worker limit |
+| `MOONCAKE_KVCS_WRITE_WORKERS` | Adapter write admission; cannot exceed I/O workers |
 
 The three worker settings size pools inside the KVCS low-level SDK client
 (EFC), not DFS and not the Mooncake store server: GET dispatches read ring
@@ -83,26 +101,12 @@ queries. The SDK itself defaults to 4/4/2; Mooncake overrides them, because
 the generated config always carries a value and leaving it at one serializes
 a client the SDK expects to overlap four reads on.
 
-The Mooncake adapter that owns the client keeps a read window apart from
-those workers, set by `MOONCAKE_KVCS_READ_WINDOW`: it dispatches that many
-sub-batches at a time, and each SDK call carries at most
-`MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` keys. The two layers therefore have two
-defaults, 32 ring Get workers and a window of eight. Cold 720 KiB
-reads from 16 processes measured 3259/3558/3366/2996 MiB/s on the bare SDK at
-16/32/64/128 Get workers, and 3177/3212/3046/2886 MiB/s through Mooncake, so
-32 is the knee and raising `MOONCAKE_KVCS_GET_WORKERS` further adds shm while
-losing bandwidth. The window keeps the ring fed while a completed sub-batch
-is delivered, and it reserves no shm. Retune the workers when the EFC exposes
-more or fewer rings; setting the Get worker count to zero retains the SDK's
-disabled GET behavior.
-
-One process should keep several reads in flight. The Python binding releases
-the GIL inside `batch_get_into`, so threads in one process are concurrent
-calls. On the same cold read, 16 processes with four threads of four keys
-each reached a higher median than 16 processes issuing one 16-key call
-(3417 MiB/s versus 3207 MiB/s); eight threads of two keys did not improve on
-four. That concurrency is the caller's. `MOONCAKE_KVCS_READ_WINDOW` stays 8
-because it counts SDK sub-batches inside one call, not application threads.
+The Mooncake adapter read window is separate from SDK ring workers. It bounds
+in-flight sub-batches and reserves no SDK ring memory. Zero retains one
+sub-batch; setting Get workers to zero retains the SDK's disabled Get behavior.
+Explicit settings override route defaults. The Python binding releases the GIL
+inside `batch_get_into`, allowing caller-owned concurrency. No throughput
+improvement is claimed without a same-machine upstream comparison.
 
 The defaults are sized for throughput, which costs IOV shm: every worker
 reserves `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` times
@@ -118,7 +122,7 @@ Completed sub-batches release matching in-flight DFS readers without waiting
 for unrelated sub-batches. Each consumer is validated and scatter destinations
 are filled before completion is published. A request that needs a slow object
 still waits for that object; this is not a completed-value cache. Overlapping
-destination buffers retain ordinary batch I/O. A read batch captures one
+destination buffers retain request-order writes. A read batch captures one
 absolute `MOONCAKE_KVCS_OPERATION_TIMEOUT_MS` deadline before dispatch; queueing
 and subsequent SDK sub-batches consume the same budget. Reads that expire
 before reaching the SDK return `RPC_TIMEOUT` without accessing their output

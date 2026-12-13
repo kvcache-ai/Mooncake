@@ -21,6 +21,7 @@
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
+#include "storage/distributed/object_storage_adapter.h"
 #include "thread_pool.h"
 #include "transfer_engine.h"
 #include "transfer_task.h"
@@ -61,18 +62,32 @@ class QueryResult {
     const std::optional<std::string> resolved_tenant_id;
     /** @brief Local cache state before fetching these replica descriptors. */
     const HotCachePutToken hot_cache_token;
+    const std::vector<ProviderReadContext> provider_read_contexts;
+    const bool allow_provider_fallback;
 
     QueryResult(
         std::vector<Replica::Descriptor>&& replicas_param,
         std::chrono::steady_clock::time_point lease_timeout_param,
         std::optional<uint64_t> object_checksum_param = std::nullopt,
         std::optional<std::string> resolved_tenant_id_param = std::nullopt,
-        HotCachePutToken hot_cache_token_param = {})
+        HotCachePutToken hot_cache_token_param = {},
+        std::vector<ProviderReadContext>&& provider_contexts_param = {},
+        bool allow_provider_fallback_param = false)
         : replicas(std::move(replicas_param)),
           lease_timeout(lease_timeout_param),
           object_checksum(object_checksum_param),
           resolved_tenant_id(std::move(resolved_tenant_id_param)),
-          hot_cache_token(hot_cache_token_param) {}
+          hot_cache_token(hot_cache_token_param),
+          provider_read_contexts(std::move(provider_contexts_param)),
+          allow_provider_fallback(allow_provider_fallback_param) {}
+
+    const ProviderReadContext* FindProviderReadContext(
+        ReplicaID replica_id) const {
+        for (const auto& context : provider_read_contexts) {
+            if (context.replica_id == replica_id) return &context;
+        }
+        return nullptr;
+    }
 
     bool IsLeaseExpired() const {
         return std::chrono::steady_clock::now() >= lease_timeout;
@@ -87,6 +102,8 @@ class QueryResult {
  * @brief Client for interacting with the mooncake distributed object store
  */
 class Client {
+    friend class RealClient;
+
    public:
     virtual ~Client();
 
@@ -224,7 +241,9 @@ class Client {
      * @return QueryResult containing replicas and lease timeout, or ErrorCode
      * indicating failure
      */
-    tl::expected<QueryResult, ErrorCode> Query(const std::string& object_key);
+    tl::expected<QueryResult, ErrorCode> Query(
+        const std::string& object_key,
+        ObjectStorageQueryMode mode = ObjectStorageQueryMode::kMetadata);
 
     /**
      * @brief Read-only variant of Query(): fetches replica metadata without
@@ -261,10 +280,13 @@ class Client {
      * timeouts
      */
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQuery(
-        const std::vector<std::string>& object_keys);
+        const std::vector<std::string>& object_keys,
+        ObjectStorageQueryMode mode = ObjectStorageQueryMode::kMetadata);
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQuery(
         const std::vector<std::string>& object_keys,
-        const std::string& tenant_id);
+        const std::string& tenant_id,
+        ObjectStorageQueryMode mode = ObjectStorageQueryMode::kMetadata);
+    bool SupportsProviderQuery() const;
 
     /**
      * @brief Read-only variant of BatchQuery(); see QueryReadOnly() for the
@@ -836,6 +858,13 @@ class Client {
         const std::vector<StorageObjectMetadata>& metadatas);
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
+    void SetKvcsProbeRpcAddress(std::string address);
+    std::string KvcsProbeBackendId() const;
+    tl::expected<UUID, ErrorCode> RegisterKvcsKeyPrefixes(
+        const std::vector<std::string>& prefixes);
+    std::vector<tl::expected<bool, ErrorCode>> ProbeKvcsObjects(
+        std::span<const KvcsProbeObject> objects,
+        std::chrono::steady_clock::time_point deadline);
 
     /**
      * @brief Fetch tasks assigned to a client
@@ -1140,9 +1169,10 @@ class Client {
     ErrorCode TransferReadRange(const Replica::Descriptor& replica_descriptor,
                                 std::vector<Slice>& slices,
                                 uint64_t src_offset);
-    ErrorCode ReadDfsReplica(const std::string& key,
-                             const Replica::Descriptor& replica_descriptor,
-                             std::vector<Slice>& slices);
+    ErrorCode ReadDfsReplica(
+        const std::string& key, const Replica::Descriptor& replica_descriptor,
+        std::vector<Slice>& slices,
+        const ProviderReadContext* provider_context = nullptr);
     void ReconcileMissingKvcsReplica(
         const std::string& key, const QueryResult& query_result,
         const Replica::Descriptor& replica_descriptor);
@@ -1211,6 +1241,26 @@ class Client {
                                             const WriteBufferStager& stager);
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
+    void CompleteKvcsWrites(const std::vector<ObjectKey>& keys,
+                            const std::vector<std::vector<Slice>>& slices,
+                            std::vector<tl::expected<void, ErrorCode>>& results,
+                            bool replace_existing);
+    ObjectStorageIoResults ReadKvcsObjects(
+        std::span<const ObjectStorageGetRequest> requests,
+        std::span<const ProviderReadContext* const> contexts);
+    tl::expected<void, ErrorCode> GetKvcs(
+        const std::string& key, std::vector<Slice>& slices,
+        uint64_t expected_size,
+        std::optional<uint64_t> checksum = std::nullopt);
+    tl::expected<void, ErrorCode> GetKvcsRange(const std::string& key,
+                                               uint64_t object_size,
+                                               std::vector<Slice>& slices,
+                                               uint64_t offset);
+    void FallbackKvcsReads(
+        const std::vector<std::string>& keys,
+        const std::vector<QueryResult>& queries,
+        std::unordered_map<std::string, std::vector<Slice>>& slices,
+        std::vector<tl::expected<void, ErrorCode>>& results);
     void SubmitDfsWrites(std::vector<PutOperation>& ops);
     void FinalizeBatchPut(std::vector<PutOperation>& ops);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
@@ -1222,7 +1272,9 @@ class Client {
     std::vector<ErrorCode> WriteDfsReplicas(
         const std::vector<std::string>& keys,
         const std::vector<const std::vector<Slice>*>& slice_lists,
-        const std::vector<DistributedFSDescriptor>& descriptors);
+        const std::vector<DistributedFSDescriptor>& descriptors,
+        bool replace_existing = false,
+        std::span<ObjectStoragePutLayout> written_layouts = {});
 
     ReplicateConfig AttachHostId(const ReplicateConfig& config) const;
     HcaAffinity MakeHcaAffinity() const;
@@ -1309,6 +1361,8 @@ class Client {
     // Pinned host memory pool for GPU D2H staging (must outlive
     // write_thread_pool_)
     std::unique_ptr<PinnedBufferPool> pinned_buffer_pool_;
+    std::atomic<size_t> provider_query_inflight_{0};
+    ThreadPool provider_query_thread_pool_;
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
@@ -1342,6 +1396,30 @@ class Client {
     void StorageHeartbeatThreadMain();
     void TaskPollThreadMain();
     void EnsureStorageControlPlaneStarted();
+    void ScheduleKvcsProbeRegistration(UUID master_epoch = {});
+    void ScheduleKvcsPrefixRegistration(UUID master_epoch);
+    tl::expected<void, ErrorCode> EnsureKvcsPrefixesRegistered();
+    // Hold only the RPC mutex across network calls.
+    tl::expected<UUID, ErrorCode> SendKvcsPrefixes(
+        const std::string& backend_id, const std::vector<std::string>& prefixes,
+        bool remember);
+    std::mutex kvcs_prefix_rpc_mutex_;
+    std::mutex kvcs_prefix_mutex_;
+    std::unordered_set<std::string> kvcs_key_prefixes_;
+    UUID kvcs_prefix_master_epoch_{};
+    UUID kvcs_prefix_registered_epoch_{};
+    uint64_t kvcs_prefix_epoch_generation_ = 0;
+    uint64_t kvcs_prefix_registered_generation_ = 0;
+    bool kvcs_prefix_registration_inflight_ = false;
+    void NotifyKvcsReadMisses(
+        std::span<const ObjectStorageGetRequest> requests,
+        std::span<const ProviderReadContext* const> contexts,
+        std::span<const tl::expected<void, ErrorCode>> results);
+    mutable std::mutex kvcs_probe_registration_mutex_;
+    std::string kvcs_probe_rpc_address_;
+    UUID kvcs_probe_master_epoch_{};
+    UUID kvcs_probe_registered_epoch_{};
+    std::atomic<bool> kvcs_probe_registration_inflight_{false};
     void PollAndDispatchTasks();
     void SubmitTask(const TaskAssignment& assignment);
 

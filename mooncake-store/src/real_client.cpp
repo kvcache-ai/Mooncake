@@ -58,6 +58,7 @@
 #include "common/network.h"
 #include "common/result.h"
 #include "rpc_types.h"
+#include "kvcs_probe_rpc.h"
 #include "file_storage.h"
 #include "device/accelerator_registry.h"
 #include "default_config.h"
@@ -523,7 +524,9 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
                                    StoreHcaAffinityEnabled()),
         qr.lease_timeout,
         include_object_checksum ? qr.object_checksum : std::nullopt,
-        qr.resolved_tenant_id, qr.hot_cache_token);
+        qr.resolved_tenant_id, qr.hot_cache_token,
+        std::vector<ProviderReadContext>(qr.provider_read_contexts),
+        qr.allow_provider_fallback);
 }
 
 bool IsLocalDiskMasterLeaseExpired(const QueryResult &query_result,
@@ -960,6 +963,29 @@ std::shared_ptr<RealClient> RealClient::create() {
     auto sp = std::shared_ptr<RealClient>(new RealClient());
     ResourceTracker::getInstance().registerInstance(sp);
     return sp;
+}
+
+int RealClient::register_key_prefixes(
+    const std::vector<std::string> &prefixes) {
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    if (closed_.load(std::memory_order_acquire) || !client_)
+        return toInt(ErrorCode::INTERNAL_ERROR);
+    const auto result = client_->RegisterKvcsKeyPrefixes(prefixes);
+    return result ? 0 : toInt(result.error());
+}
+
+void RealClient::register_kvcs_probe_rpc_service(
+    coro_rpc::coro_rpc_server &server) {
+    std::lock_guard lock(teardown_mutex_);
+    if (closed_.load(std::memory_order_acquire) || !kvcs_probe_service_ ||
+        !client_) {
+        return;
+    }
+    server.register_handler<&KvcsProbeService::Probe>(
+        kvcs_probe_service_.get());
+    if (!client_->KvcsProbeBackendId().empty()) {
+        client_->SetKvcsProbeRpcAddress(local_rpc_addr);
+    }
 }
 
 tl::expected<void, ErrorCode> RealClient::setup_ascend_internal(
@@ -1610,8 +1636,27 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         LOG(INFO) << "Starting IPC server at " << ipc_socket_path_;
     }
     InitColdWrites();
-    if (enable_ssd_offload && start_offload_rpc_server) {
-        // Start RPC server for offload operations (batch_get / release_buffer).
+    const auto distributed_config = DistributedStorageConfig::FromEnvironment();
+    const bool enable_kvcs = distributed_config.UsesKvcs();
+    if (enable_kvcs) {
+        std::weak_ptr<Client> weak_client = client_;
+        kvcs_probe_service_ = std::make_unique<KvcsProbeService>(
+            [weak_client]() -> std::string {
+                auto client = weak_client.lock();
+                return client ? client->KvcsProbeBackendId() : std::string{};
+            },
+            [weak_client](std::span<const KvcsProbeObject> objects,
+                          std::chrono::steady_clock::time_point deadline) {
+                auto client = weak_client.lock();
+                if (!client) {
+                    return std::vector<tl::expected<bool, ErrorCode>>(
+                        objects.size(),
+                        tl::unexpected(ErrorCode::INTERNAL_ERROR));
+                }
+                return client->ProbeKvcsObjects(objects, deadline);
+            });
+    }
+    if ((enable_ssd_offload || enable_kvcs) && start_offload_rpc_server) {
         // Use port 0 to let the OS auto-allocate an available port.
         offload_rpc_server_ =
             std::make_unique<coro_rpc::coro_rpc_server>(1, 0, "0.0.0.0");
@@ -1634,6 +1679,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             this);
         offload_rpc_server_
             ->register_handler<&RealClient::prefetch_offload_object>(this);
+        offload_rpc_server_
+            ->register_handler<&RealClient::register_key_prefixes>(this);
+        register_kvcs_probe_rpc_service(*offload_rpc_server_);
         offload_rpc_server_->async_start();
         auto err = offload_rpc_server_->get_errc();
         if (err) {
@@ -1649,13 +1697,12 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(this->local_hostname), offload_rpc_port_);
     }
-    const auto distributed_config = DistributedStorageConfig::FromEnvironment();
-    const bool enable_kvcs = distributed_config.UsesKvcs();
     if (enable_ssd_offload || enable_kvcs) {
         auto file_storage_config = FileStorageConfig::FromEnvironment();
         if (enable_kvcs) {
             file_storage_config.storage_backend_type =
                 StorageBackendType::kDistributed;
+            file_storage_config.kvcs_tenant_id = client_->tenant_id();
         }
         if (!ssd_offload_path.empty()) {
             file_storage_config.storage_filepath = ssd_offload_path;
@@ -1668,6 +1715,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             LOG(ERROR) << "file storage init failed with error: "
                        << init_result.error();
             return init_result;
+        }
+        if (enable_kvcs && offload_rpc_server_) {
+            client_->SetKvcsProbeRpcAddress(this->local_rpc_addr);
         }
     }
     if (enable_ssd_offload) {
@@ -1985,6 +2035,8 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
 
     if (client_) client_->SetColdWriteHandler({});
     StopColdWrites();
+    if (kvcs_probe_service_) kvcs_probe_service_->Drain();
+    if (auto server = rpc_server_.lock()) server->stop();
     if (offload_rpc_server_) {
         offload_rpc_server_->stop();
         offload_rpc_server_.reset();
@@ -4173,6 +4225,150 @@ RealClient::DiskReadHealResult RealClient::heal_disk_replica_for_read(
     return DiskReadHealResult::kEvicted;
 }
 
+std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
+RealClient::read_kvcs_buffers(
+    const std::vector<std::string> &keys,
+    const std::vector<tl::expected<QueryResult, ErrorCode>> &queries,
+    const std::shared_ptr<ClientBufferAllocator> &allocator,
+    const std::vector<std::vector<Slice>> *destinations,
+    std::vector<size_t> *actual_sizes, bool include_known) {
+    std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>> results(
+        keys.size());
+    if (!client_ || queries.size() != keys.size() ||
+        (destinations && destinations->size() != keys.size())) {
+        LOG(ERROR) << "Invalid KVCS read batch: keys=" << keys.size()
+                   << ", queries=" << queries.size();
+        return std::vector<
+            tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    std::vector<std::vector<char>> host_staging(keys.size());
+    std::vector<ObjectStorageGetRequest> requests;
+    std::vector<const ProviderReadContext *> contexts;
+    std::vector<size_t> indices;
+    std::unordered_map<std::string, size_t> primaries;
+    std::vector<std::pair<size_t, size_t>> duplicates;
+    std::unordered_map<std::string, size_t> occurrences;
+    for (const auto &key : keys) ++occurrences[key];
+    if (actual_sizes) actual_sizes->assign(keys.size(), 0);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!queries[i]) continue;
+        const auto &provider = queries[i]->provider_read_contexts;
+        if (provider.empty() ||
+            (!include_known && provider.front().layout_known &&
+             !provider.front().kvcs_index_token.has_value()))
+            continue;
+        if (queries[i]->IsLeaseExpired()) {
+            results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+            continue;
+        }
+        auto [primary, inserted] = primaries.emplace(keys[i], i);
+        if (!inserted) {
+            duplicates.emplace_back(i, primary->second);
+            continue;
+        }
+        const auto &context = provider.front();
+        uint64_t expected_size = context.total_size;
+        if (context.kvcs_index_token.has_value()) {
+            const auto &replicas = queries[i]->replicas;
+            auto replica = std::find_if(
+                replicas.begin(), replicas.end(), [&context](const auto &r) {
+                    return r.id == context.replica_id && r.is_dfs_replica();
+                });
+            if (replica == replicas.end() ||
+                replica->get_dfs_descriptor().object_size == 0) {
+                results[i] = tl::unexpected(ErrorCode::INVALID_REPLICA);
+                continue;
+            }
+            expected_size = replica->get_dfs_descriptor().object_size;
+        }
+        indices.push_back(i);
+        contexts.push_back(&context);
+        requests.push_back(ObjectStorageGetRequest{
+            .logical_key = keys[i],
+            .expected_size = expected_size,
+            .prepare = [&, i](size_t size)
+                -> tl::expected<std::vector<Slice>, ErrorCode> {
+                if (size == 0 ||
+                    size > static_cast<size_t>(
+                               std::numeric_limits<int64_t>::max()))
+                    return tl::unexpected(ErrorCode::INVALID_PARAMS);
+                if (destinations && occurrences.at(keys[i]) == 1) {
+                    std::vector<Slice> trimmed;
+                    size_t remaining = size;
+                    auto runtime =
+                        device::GetAcceleratorRegistry().RuntimeAccelerators();
+                    bool host = true;
+                    for (const auto &slice : (*destinations)[i]) {
+                        const size_t bytes = std::min(remaining, slice.size);
+                        if (!bytes) continue;
+                        if (!slice.ptr)
+                            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+                        host &= !runtime.FindDeviceForPointer(slice.ptr);
+                        trimmed.push_back({slice.ptr, bytes});
+                        remaining -= bytes;
+                    }
+                    if (remaining)
+                        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+                    if (host) return trimmed;
+                }
+                if (!allocator)
+                    return tl::unexpected(ErrorCode::INVALID_PARAMS);
+                auto allocated = allocator->allocate(size);
+                if (!allocated)
+                    return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                auto handle =
+                    std::make_shared<BufferHandle>(std::move(*allocated));
+                results[i] = handle;
+                auto runtime =
+                    device::GetAcceleratorRegistry().RuntimeAccelerators();
+                if (runtime.FindDeviceForPointer(handle->ptr())) {
+                    host_staging[i].resize(size);
+                    return std::vector<Slice>{{host_staging[i].data(), size}};
+                }
+                return std::vector<Slice>{{handle->ptr(), size}};
+            },
+            .actual_size = actual_sizes ? &(*actual_sizes)[i] : nullptr});
+    }
+    if (!requests.empty()) {
+        auto reads = client_->ReadKvcsObjects(requests, contexts);
+        for (size_t j = 0; j < indices.size(); ++j) {
+            if (reads.size() != indices.size())
+                results[indices[j]] = tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            else if (!reads[j])
+                results[indices[j]] = tl::unexpected(reads[j].error());
+            else if (queries[indices[j]]->IsLeaseExpired())
+                results[indices[j]] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+            else if (!host_staging[indices[j]].empty()) {
+                const size_t i = indices[j];
+                auto copied = CopyMaybeDevice(
+                    (*results[i])->ptr(), host_staging[i].data(),
+                    host_staging[i].size(), "KVCS read staging");
+                if (!copied) results[i] = tl::unexpected(copied.error());
+            }
+        }
+    }
+    for (const auto &[duplicate, primary] : duplicates) {
+        results[duplicate] = results[primary];
+        if (actual_sizes) (*actual_sizes)[duplicate] = (*actual_sizes)[primary];
+        if (!results[primary] || !*results[primary] || destinations) continue;
+        const auto &source = *results[primary];
+        auto allocated = allocator->allocate(source->size());
+        if (!allocated) {
+            results[duplicate] = tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            continue;
+        }
+        auto handle = std::make_shared<BufferHandle>(std::move(*allocated));
+        auto copied = CopyMaybeDevice(handle->ptr(), source->ptr(),
+                                      source->size(), "duplicate KVCS read");
+        results[duplicate] =
+            copied ? tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>(
+                         std::move(handle))
+                   : tl::unexpected(copied.error());
+    }
+    return results;
+}
+
 // Implementation of get_buffer_internal method
 std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     const std::string &key,
@@ -4187,8 +4383,7 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         return nullptr;
     }
 
-    // Query the object info
-    auto query_result = client_->Query(key);
+    auto query_result = client_->Query(key, ObjectStorageQueryMode::kRead);
     if (!query_result) {
         if (query_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
             query_result.error() == ErrorCode::REPLICA_IS_NOT_READY) {
@@ -4197,6 +4392,17 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         LOG(ERROR) << "Query failed for key: " << key
                    << " with error: " << toString(query_result.error());
         return nullptr;
+    }
+
+    if (!query_result->provider_read_contexts.empty()) {
+        auto buffers =
+            read_kvcs_buffers({key}, {query_result}, client_buffer_allocator);
+        if (!buffers[0]) {
+            LOG(ERROR) << "KVCS read failed for key: " << key
+                       << ", error=" << toString(buffers[0].error());
+            return nullptr;
+        }
+        if (*buffers[0]) return *buffers[0];
     }
 
     const std::vector<Replica::Descriptor> &replica_list =
@@ -4552,8 +4758,12 @@ RealClient::batch_get_buffer_internal(
         return final_results;
     }
 
-    // 1. Query metadata for all keys
-    auto query_results = client_->BatchQuery(keys);
+    auto query_results =
+        client_->BatchQuery(keys, ObjectStorageQueryMode::kRead);
+    auto provider_buffers =
+        read_kvcs_buffers(keys, query_results,
+                          client_buffer_allocator ? client_buffer_allocator
+                                                  : client_buffer_allocator_);
 
     // 2. Prepare for batch get: filter valid keys and prepare buffers
     struct KeyOp {
@@ -4578,6 +4788,12 @@ RealClient::batch_get_buffer_internal(
     auto local_endpoints = client_->GetLocalEndpoints();
     for (size_t i = 0; i < keys.size(); ++i) {
         const auto &key = keys[i];
+
+        if (!provider_buffers[i]) continue;
+        if (*provider_buffers[i]) {
+            final_results[i] = *provider_buffers[i];
+            continue;
+        }
 
         if (!query_results[i]) {
             if (query_results[i].error() != ErrorCode::OBJECT_NOT_FOUND &&
@@ -5177,8 +5393,8 @@ RealClient::resolve_ranged_read_metadata(
     if (!allow_query_refresh) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return build_ranged_read_metadata_from_query_result(key,
-                                                        client_->Query(key));
+    return build_ranged_read_metadata_from_query_result(
+        key, client_->Query(key, ObjectStorageQueryMode::kRead));
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
@@ -5188,6 +5404,35 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
     const auto &query_result = metadata.query_result;
     const auto &replica = metadata.replica;
     const uint64_t total_size = metadata.total_size;
+
+    if (!query_result.provider_read_contexts.empty()) {
+        std::vector<std::vector<Slice>> destinations{
+            {{static_cast<char *>(buffer) + dst_offset, size}}};
+        std::vector<size_t> actual_sizes;
+        auto buffers =
+            read_kvcs_buffers({key}, {query_result}, client_buffer_allocator_,
+                              size_is_buffer_capacity ? &destinations : nullptr,
+                              &actual_sizes, true);
+        if (!buffers[0]) return tl::unexpected(buffers[0].error());
+        if (actual_sizes[0] && !*buffers[0])
+            return static_cast<int64_t>(actual_sizes[0]);
+        if (const auto &handle = *buffers[0]) {
+            const size_t actual = handle->size();
+            if (size_is_buffer_capacity) {
+                if (size < actual)
+                    return tl::unexpected(ErrorCode::INVALID_PARAMS);
+                size = actual;
+            } else if (is_object_range_overflow(src_offset, size, actual)) {
+                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            auto copied =
+                CopyMaybeDevice(static_cast<char *>(buffer) + dst_offset,
+                                static_cast<char *>(handle->ptr()) + src_offset,
+                                size, "KVCS range read");
+            if (!copied) return tl::unexpected(copied.error());
+            return static_cast<int64_t>(size);
+        }
+    }
 
     if (size_is_buffer_capacity) {
         if (size < total_size) {
@@ -5567,6 +5812,9 @@ RealClient::get_into_ranges_internal(
         bool renewable = true;
     };
     std::unordered_map<std::string, ScatterLease> scatter_leases;
+    std::unordered_map<std::string,
+                       tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
+        provider_buffers;
     std::vector<TransferEngine::ScatterTransferRange> memory_transfers;
     std::vector<std::string> gather_endpoints;
     std::vector<const ScatterLease *> transfer_leases;
@@ -5616,6 +5864,46 @@ RealClient::get_into_ranges_internal(
             }
 
             const auto &metadata = metadata_result.value();
+            if (metadata.query_result.FindProviderReadContext(
+                    metadata.replica.id)) {
+                auto staged = provider_buffers.find(keys[j]);
+                if (staged == provider_buffers.end()) {
+                    auto read = read_kvcs_buffers(
+                        {keys[j]}, {metadata.query_result},
+                        client_buffer_allocator_, nullptr, nullptr, true);
+                    staged =
+                        provider_buffers.emplace(keys[j], std::move(read[0]))
+                            .first;
+                }
+                for (size_t k = 0; k < range_results.size(); ++k) {
+                    if (dst_offsets[k] > capacities[i] ||
+                        sizes[k] > capacities[i] - dst_offsets[k])
+                        continue;
+                    if (!staged->second) {
+                        range_results[k] =
+                            tl::unexpected(staged->second.error());
+                        continue;
+                    }
+                    if (metadata.query_result.IsLeaseExpired()) {
+                        range_results[k] =
+                            tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                        continue;
+                    }
+                    const auto &handle = *staged->second;
+                    if (!handle ||
+                        is_object_range_overflow(src_offsets[k], sizes[k],
+                                                 handle->size()))
+                        continue;
+                    auto copied = CopyMaybeDevice(
+                        static_cast<char *>(buffers[i]) + dst_offsets[k],
+                        static_cast<char *>(handle->ptr()) + src_offsets[k],
+                        sizes[k], "KVCS batch range read");
+                    range_results[k] =
+                        copied ? tl::expected<int64_t, ErrorCode>(sizes[k])
+                               : tl::unexpected(copied.error());
+                }
+                continue;
+            }
             if (metadata.replica.is_memory_replica()) {
                 if (client_->CanUseLocalMemcpy(metadata.replica) &&
                     runtime_accelerator.FindDeviceForPointer(buffers[i])) {
@@ -5827,7 +6115,8 @@ RealClient::get_into_ranges_internal(
             }
         }
         if (keys.empty()) return;
-        auto refreshed = client_->BatchQuery(keys);
+        auto refreshed =
+            client_->BatchQuery(keys, ObjectStorageQueryMode::kRead);
         for (size_t i = 0; i < refreshed.size(); ++i) {
             auto &lease = scatter_leases.at(keys[i]);
             if (!refreshed[i]) {
@@ -6033,7 +6322,7 @@ std::vector<tl::expected<QueryResult, ErrorCode>> RealClient::batch_query(
         return std::vector<tl::expected<QueryResult, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    return client_->BatchQuery(keys);
+    return client_->BatchQuery(keys, ObjectStorageQueryMode::kRead);
 }
 
 tl::expected<RealClient::RangedReadMetadata, ErrorCode>
@@ -7096,7 +7385,8 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
         return {};
     }
 
-    const auto query_results = client_->BatchQuery(keys);
+    const auto query_results =
+        client_->BatchQuery(keys, ObjectStorageQueryMode::kRead);
     return batch_get_into_internal(keys, buffers, sizes, query_results,
                                    LocalDiskOffloadReader{});
 }
@@ -7167,9 +7457,34 @@ RealClient::batch_get_into_internal(
     std::vector<DiskKeyInfo> disk_operations;
     valid_operations.reserve(num_keys);
 
+    std::vector<std::vector<Slice>> destinations(num_keys);
+    for (size_t i = 0; i < num_keys; ++i)
+        destinations[i].push_back({buffers[i], sizes[i]});
+    std::vector<size_t> provider_sizes;
+    auto provider_buffers =
+        read_kvcs_buffers(keys, query_results, client_buffer_allocator_,
+                          &destinations, &provider_sizes);
+
     auto local_endpoints = client_->GetLocalEndpoints();
     for (size_t i = 0; i < num_keys; ++i) {
         const auto &key = keys[i];
+        if (!provider_buffers[i]) {
+            results[i] = tl::unexpected(provider_buffers[i].error());
+            continue;
+        }
+        if (provider_sizes[i]) {
+            if (const auto &handle = *provider_buffers[i]) {
+                auto copied = CopySlicesMaybeDevice(
+                    destinations[i], {{handle->ptr(), handle->size()}},
+                    provider_sizes[i], "KVCS batch read");
+                if (!copied) {
+                    results[i] = tl::unexpected(copied.error());
+                    continue;
+                }
+            }
+            results[i] = static_cast<int64_t>(provider_sizes[i]);
+            continue;
+        }
 
         // Handle query failures
         if (!query_results[i]) {
@@ -7643,7 +7958,8 @@ std::vector<int> RealClient::batch_get_session_start(
         return {};
     }
 
-    const auto query_results = client_->BatchQuery(keys);
+    const auto query_results =
+        client_->BatchQuery(keys, ObjectStorageQueryMode::kRead);
     if (query_results.size() != keys.size()) {
         LOG(ERROR) << "Session query result size mismatch: expected="
                    << keys.size() << ", got=" << query_results.size();
@@ -7776,7 +8092,11 @@ RealClient::prepare_session_range_read_requests(
             continue;
         }
 
-        const size_t replica_limit = static_cast<size_t>(replica_size);
+        const auto *provider =
+            session->second.FindProviderReadContext(replica.id);
+        const size_t replica_limit = provider && !provider->layout_known
+                                         ? std::numeric_limits<size_t>::max()
+                                         : static_cast<size_t>(replica_size);
         size_t transferred_bytes = 0;
         bool valid_request = true;
         for (size_t range_index = 0; range_index < buffers.size();
@@ -8006,6 +8326,67 @@ void RealClient::execute_session_dfs_range_reads(
     const std::vector<SessionRangeReadRequest> &requests,
     std::vector<int> &results) {
     if (requests.empty()) return;
+
+    std::vector<std::string> provider_keys;
+    std::vector<tl::expected<QueryResult, ErrorCode>> provider_queries;
+    std::unordered_map<std::string, size_t> provider_indices;
+    std::vector<SessionRangeReadRequest> file_requests;
+    for (const auto &request : requests) {
+        if (!request.cached_query_result.FindProviderReadContext(
+                request.selected_replica.id)) {
+            file_requests.push_back(request);
+            continue;
+        }
+        if (provider_indices.emplace(request.object_key, provider_keys.size())
+                .second) {
+            provider_keys.push_back(request.object_key);
+            provider_queries.emplace_back(request.cached_query_result);
+        }
+    }
+    if (!provider_keys.empty()) {
+        auto buffers =
+            read_kvcs_buffers(provider_keys, provider_queries,
+                              client_buffer_allocator_, nullptr, nullptr, true);
+        for (const auto &request : requests) {
+            auto index = provider_indices.find(request.object_key);
+            if (index == provider_indices.end()) continue;
+            const auto &read = buffers[index->second];
+            if (!read || !*read) {
+                results[request.result_index] = static_cast<int>(
+                    toInt(read ? ErrorCode::INTERNAL_ERROR : read.error()));
+                continue;
+            }
+            bool valid = true;
+            for (size_t i = 0; i < request.range_sizes.size(); ++i)
+                valid &= !is_object_range_overflow(request.source_offsets[i],
+                                                   request.range_sizes[i],
+                                                   (*read)->size());
+            if (!valid) {
+                results[request.result_index] =
+                    static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
+                continue;
+            }
+            if (invalidate_expired_get_session(request, results)) continue;
+            for (size_t i = 0; i < request.range_sizes.size(); ++i) {
+                auto copied = CopyMaybeDevice(
+                    request.destination_buffers[i],
+                    static_cast<const char *>((*read)->ptr()) +
+                        request.source_offsets[i],
+                    request.range_sizes[i], "KVCS session range read");
+                if (!copied) {
+                    results[request.result_index] =
+                        static_cast<int>(toInt(copied.error()));
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid && !invalidate_expired_get_session(request, results))
+                results[request.result_index] =
+                    static_cast<int>(request.transferred_bytes);
+        }
+        execute_session_dfs_range_reads(file_requests, results);
+        return;
+    }
 
     auto staging_arena = build_dfs_session_staging_arena(requests, results);
     if (!staging_arena.staging_buffer) return;
@@ -9215,7 +9596,8 @@ RealClient::batch_get_into_multi_buffers_internal(
         return results;
     }
     // Query metadata for all keys
-    const auto query_results = client_->BatchQuery(keys);
+    const auto query_results =
+        client_->BatchQuery(keys, ObjectStorageQueryMode::kRead);
     // Process each key individually and prepare for batch transfer
     struct ValidKeyInfo {
         std::string key;
@@ -9251,10 +9633,41 @@ RealClient::batch_get_into_multi_buffers_internal(
     std::unordered_map<std::string, DiskKeyInfo> valid_local_disk_ops;
     std::vector<DuplicateDiskOp> duplicate_disk_ops;
     valid_operations.reserve(num_keys);
+    std::vector<std::vector<Slice>> destinations(num_keys);
+    for (size_t i = 0; i < num_keys; ++i) {
+        if (all_buffers[i].size() != all_sizes[i].size()) {
+            LOG(ERROR) << "KVCS batch buffer/size mismatch for key: "
+                       << keys[i];
+            return std::vector<tl::expected<int64_t, ErrorCode>>(
+                num_keys, tl::unexpected(ErrorCode::INVALID_PARAMS));
+        }
+        destinations[i] = SlicesFromBuffers(all_buffers[i], all_sizes[i]);
+    }
+    std::vector<size_t> provider_sizes;
+    auto provider_buffers =
+        read_kvcs_buffers(keys, query_results, client_buffer_allocator_,
+                          &destinations, &provider_sizes);
     auto local_endpoints = client_->GetLocalEndpoints();
     KickPrefetchForDiskHeadedKeys(keys, query_results, local_endpoints);
     for (size_t i = 0; i < num_keys; ++i) {
         const auto &key = keys[i];
+        if (!provider_buffers[i]) {
+            results.emplace_back(tl::unexpected(provider_buffers[i].error()));
+            continue;
+        }
+        if (provider_sizes[i]) {
+            if (const auto &handle = *provider_buffers[i]) {
+                auto copied = CopySlicesMaybeDevice(
+                    destinations[i], {{handle->ptr(), handle->size()}},
+                    provider_sizes[i], "KVCS batch scatter read");
+                if (!copied) {
+                    results.emplace_back(tl::unexpected(copied.error()));
+                    continue;
+                }
+            }
+            results.emplace_back(static_cast<int64_t>(provider_sizes[i]));
+            continue;
+        }
         // Handle query failures
         if (!query_results[i]) {
             const auto error = query_results[i].error();
@@ -9945,7 +10358,8 @@ std::vector<CachedQueryResultResponse> RealClient::batch_get_query_results(
         return std::vector<CachedQueryResultResponse>(
             keys.size(), CachedQueryResultResponse(ErrorCode::INVALID_PARAMS));
     }
-    auto query_results = client_->BatchQuery(keys);
+    auto query_results =
+        client_->BatchQuery(keys, ObjectStorageQueryMode::kRead);
     std::vector<CachedQueryResultResponse> cached_results;
     cached_results.reserve(keys.size());
     if (query_results.size() != keys.size()) {

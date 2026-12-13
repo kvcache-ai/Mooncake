@@ -75,13 +75,11 @@ class RpcDrainGuard {
 
        private:
         static bool try_enter(State& state) {
+            // Linearize admission against stop: independent acquire/release
+            // atomics cannot guarantee that a drain sees a concurrent entrant.
+            std::lock_guard lk(state.mutex);
             if (state.stopping.load(std::memory_order_acquire)) return false;
             state.inflight.fetch_add(1, std::memory_order_acq_rel);
-            // a drain that started between the two reads still sees this call
-            if (state.stopping.load(std::memory_order_acquire)) {
-                leave(state);
-                return false;
-            }
             return true;
         }
 
@@ -96,12 +94,53 @@ class RpcDrainGuard {
         bool ok_;
     };
 
+    // Nested synchronous work shares its outer admission and unwinds LIFO.
+    class ScopedOperation {
+       public:
+        explicit ScopedOperation(const RpcDrainGuard& guard)
+            : state_(guard.state_.get()), previous_(current_) {
+            for (auto* scope = current_; scope; scope = scope->previous_) {
+                if (scope->state_ == state_ && scope->ok()) {
+                    borrowed_ = true;
+                    break;
+                }
+            }
+            if (!borrowed_) call_ = std::make_unique<ScopedCall>(guard);
+            current_ = this;
+        }
+        ~ScopedOperation() { current_ = previous_; }
+        ScopedOperation(const ScopedOperation&) = delete;
+        ScopedOperation& operator=(const ScopedOperation&) = delete;
+        bool ok() const { return borrowed_ || call_->ok(); }
+
+       private:
+        const State* state_;
+        ScopedOperation* previous_;
+        bool borrowed_ = false;
+        std::unique_ptr<ScopedCall> call_;
+        inline static thread_local ScopedOperation* current_ = nullptr;
+    };
+
+    void stop() {
+        std::lock_guard lk(state_->mutex);
+        state_->stopping.store(true, std::memory_order_release);
+    }
+
+    // Destruction of members used by synchronous operations cannot time out.
+    void drain() {
+        stop();
+        std::unique_lock lk(state_->mutex);
+        state_->cv.wait(lk, [&] {
+            return state_->inflight.load(std::memory_order_acquire) == 0;
+        });
+    }
+
     // Bounded wait for in-flight calls; stops admitting new ones first.
     // Returns false on timeout: the caller must keep the shared pool alive
     // regardless (the registry already does), and the state itself stays
     // valid until the last ScopedCall lets go of it.
     bool drain_for(std::chrono::milliseconds timeout) {
-        state_->stopping.store(true, std::memory_order_release);
+        stop();
         std::unique_lock lk(state_->mutex);
         return state_->cv.wait_for(lk, timeout, [&] {
             return state_->inflight.load(std::memory_order_acquire) == 0;

@@ -830,11 +830,9 @@ DistributedStorageBackend::BatchWrite(
     ReadInvalidation mutation(*this, std::move(mutation_keys));
 
     if (UsesObjectStorage()) {
-        std::vector<ObjectPutRequest> object_requests;
-        std::vector<std::vector<iovec>> iov_storage;
+        std::vector<ObjectStoragePutRequest> object_requests;
         std::vector<size_t> request_indices;
         object_requests.reserve(requests.size());
-        iov_storage.reserve(requests.size());
         request_indices.reserve(requests.size());
         for (size_t index = 0; index < requests.size(); ++index) {
             const auto& request = requests[index];
@@ -847,17 +845,14 @@ DistributedStorageBackend::BatchWrite(
                 results[index] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
-            auto& iovs = iov_storage.emplace_back();
-            iovs.reserve(request.slices.size());
-            for (const auto& slice : request.slices)
-                iovs.push_back({slice.ptr, slice.size});
-            object_requests.push_back(
-                {request.key, iovs.data(), static_cast<int>(iovs.size())});
+            object_requests.push_back({request.key, request.slices,
+                                       request.replace_existing,
+                                       request.written_layout});
             request_indices.push_back(index);
         }
 
         auto object_results =
-            object_storage_adapter_->PutBatch(object_requests);
+            object_storage_adapter_->BatchPutV(object_requests);
         if (object_results.size() != object_requests.size()) {
             for (size_t index : request_indices) {
                 results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
@@ -946,6 +941,104 @@ DistributedStorageBackend::BatchWrite(
         ExecuteShardBatchIo(ops, results, true);
     }
     return results;
+}
+
+std::string DistributedStorageBackend::PhysicalProbeBackendId() const {
+    return initialized_ && UsesKvcs() && object_storage_adapter_
+               ? object_storage_adapter_->PhysicalProbeBackendId()
+               : std::string{};
+}
+
+std::vector<tl::expected<bool, ErrorCode>>
+DistributedStorageBackend::BatchProbePhysical(
+    std::span<const KvcsProbeObject> logical_keys,
+    std::chrono::steady_clock::time_point deadline) {
+    if (!UsesKvcs() || !object_storage_adapter_)
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            logical_keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED));
+    if (!initialized_)
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            logical_keys.size(),
+            tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+    return object_storage_adapter_->BatchProbePhysical(logical_keys, deadline);
+}
+
+bool DistributedStorageBackend::SupportsProviderQuery() const {
+    return UsesObjectStorage() && object_storage_adapter_ &&
+           object_storage_adapter_->SupportsProviderQuery();
+}
+
+bool DistributedStorageBackend::CanQueryProviderInParallel() const {
+    return distributed_config_.enable_parallel_query && UsesKvcs() &&
+           initialized_ && object_storage_adapter_ &&
+           object_storage_adapter_->SupportsProviderQueryInParallel();
+}
+
+std::chrono::milliseconds DistributedStorageBackend::ProviderQueryTimeout()
+    const {
+    return std::chrono::milliseconds(
+        distributed_config_.provider_query_timeout_ms);
+}
+
+bool DistributedStorageBackend::IsProviderReplica(
+    const Replica::Descriptor& replica) const {
+    return UsesObjectStorage() && object_storage_adapter_ &&
+           replica.is_dfs_replica() &&
+           replica.get_dfs_descriptor().IsObjectStorage() &&
+           replica.get_dfs_descriptor().ObjectStorageBackend() ==
+               object_storage_adapter_->GetName() &&
+           replica.get_dfs_descriptor().ObjectStorageBackend() ==
+               distributed_config_.fs_adapter_type &&
+           (UsesKvcs() || replica.get_dfs_descriptor().object_size != 0);
+}
+
+ObjectStorageQueryResults DistributedStorageBackend::BatchQueryProvider(
+    std::span<const std::string> logical_keys,
+    std::optional<std::chrono::steady_clock::time_point> deadline,
+    ObjectStorageQueryMode mode) {
+    if (!initialized_ || !SupportsProviderQuery()) {
+        return ObjectStorageQueryResults(
+            logical_keys.size(),
+            tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+    }
+    return deadline ? object_storage_adapter_->BatchQueryProviderUntil(
+                          logical_keys, *deadline, mode)
+                    : object_storage_adapter_->BatchQueryProvider(logical_keys,
+                                                                  mode);
+}
+
+ObjectStorageIoResults
+DistributedStorageBackend::BatchGetProviderWithQueryContexts(
+    std::span<const ObjectStorageGetRequest> requests,
+    std::span<const tl::expected<ObjectStorageQueryContext, ErrorCode>>
+        contexts) {
+    if (!initialized_ || !SupportsProviderQuery()) {
+        return ObjectStorageIoResults(
+            requests.size(),
+            tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+    }
+    return object_storage_adapter_->BatchGetIntoWithQueryContexts(requests,
+                                                                  contexts);
+}
+
+ObjectStorageIoResults DistributedStorageBackend::BatchDeleteProvider(
+    std::span<const std::string> logical_keys) {
+    if (!initialized_ || !UsesObjectStorage() || !object_storage_adapter_) {
+        return ObjectStorageIoResults(
+            logical_keys.size(),
+            tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE));
+    }
+    std::vector<std::string> mutation_keys(logical_keys.begin(),
+                                           logical_keys.end());
+    ReadInvalidation mutation(*this, std::move(mutation_keys));
+    return object_storage_adapter_->BatchDelete(logical_keys);
+}
+
+void DistributedStorageBackend::SerializeProviderMetrics(
+    std::string& output) const {
+    if (UsesObjectStorage() && object_storage_adapter_) {
+        object_storage_adapter_->SerializeMetrics(output);
+    }
 }
 
 tl::expected<DfsReadRequest, ErrorCode>

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <optional>
 
 #include <ylt/util/tl/expected.hpp>
@@ -71,6 +72,7 @@ YLT_REFL(ReplicaActionLease, proposal_id, lease_id, action, tenant_id, key,
 struct PingResponse {
     ViewVersionId view_version_id;
     ClientStatus client_status;
+    struct_pack::compatible<UUID, 1> kvcs_index_epoch;
 
     PingResponse() = default;
     PingResponse(ViewVersionId view_version, ClientStatus status)
@@ -83,7 +85,47 @@ struct PingResponse {
                   << ", client_status: " << response.client_status << " }";
     }
 };
-YLT_REFL(PingResponse, view_version_id, client_status);
+YLT_REFL(PingResponse, view_version_id, client_status, kvcs_index_epoch);
+
+struct KvcsIndexToken {
+    UUID master_epoch{};
+    uint64_t registration_seq = 0;
+};
+YLT_REFL(KvcsIndexToken, master_epoch, registration_seq);
+
+struct KvcsIndexDescriptor {
+    uint64_t object_size = 0;
+    KvcsIndexToken token;
+    uint64_t chunk_size =
+        0;  // Unknown if zero, inline if equal to object_size.
+};
+YLT_REFL(KvcsIndexDescriptor, object_size, token, chunk_size);
+
+struct KvcsIndexWrite {
+    std::string key;
+    uint64_t object_size = 0;
+    uint64_t chunk_size = 0;
+};
+YLT_REFL(KvcsIndexWrite, key, object_size, chunk_size);
+
+struct KvcsIndexRemoval {
+    std::string key;
+    uint64_t registration_seq = 0;
+};
+YLT_REFL(KvcsIndexRemoval, key, registration_seq);
+
+struct KvcsProbeObject {
+    std::string key;
+    uint64_t object_size = 0;
+    uint64_t chunk_size = 0;
+};
+YLT_REFL(KvcsProbeObject, key, object_size, chunk_size);
+
+struct KvcsProbeRegistration {
+    std::string backend_id;
+    std::string rpc_address;
+};
+YLT_REFL(KvcsProbeRegistration, backend_id, rpc_address);
 
 /**
  * @brief Response structure for GetReplicaList operation
@@ -98,6 +140,7 @@ struct GetReplicaListResponse {
     // the exact scope the write path used. Empty when the master predates
     // this field.
     struct_pack::compatible<std::string, 1> resolved_tenant_id;
+    struct_pack::compatible<KvcsIndexDescriptor, 2> kvcs_index;
 
     GetReplicaListResponse() : lease_ttl_ms(0) {}
     GetReplicaListResponse(
@@ -109,21 +152,73 @@ struct GetReplicaListResponse {
           object_checksum(object_checksum_param) {}
 };
 YLT_REFL(GetReplicaListResponse, replicas, lease_ttl_ms, object_checksum,
-         resolved_tenant_id);
+         resolved_tenant_id, kvcs_index);
+
+// Request-local provider metadata. It travels with client-side cached query
+// results and is never persisted by the Master.
+struct ProviderShardReadContext {
+    uint32_t shard_id = 0;
+    uint64_t size = 0;
+};
+YLT_REFL(ProviderShardReadContext, shard_id, size);
+
+struct ProviderReadContext {
+    ReplicaID replica_id = 0;
+    std::string logical_key;
+    uint32_t total_shard = 1;
+    uint64_t total_size = 0;
+    std::vector<ProviderShardReadContext> shards;
+    bool layout_known = true;
+    // The outer envelope carries tokens; nested compatible fields are skipped.
+    std::optional<KvcsIndexToken> kvcs_index_token;
+};
+YLT_REFL(ProviderReadContext, replica_id, logical_key, total_shard, total_size,
+         shards, layout_known);
 
 struct CachedQueryResultResponse {
     bool success;
     GetReplicaListResponse value;
     ErrorCode error;
+    struct_pack::compatible<std::vector<ProviderReadContext>, 1>
+        provider_read_contexts;
+    struct_pack::compatible<std::vector<std::optional<KvcsIndexToken>>, 3>
+        kvcs_index_tokens;
 
     CachedQueryResultResponse()
         : success(false), value(), error(ErrorCode::INVALID_PARAMS) {}
-    CachedQueryResultResponse(GetReplicaListResponse&& value_param)
-        : success(true), value(std::move(value_param)), error(ErrorCode::OK) {}
+    CachedQueryResultResponse(
+        GetReplicaListResponse&& value_param,
+        std::vector<ProviderReadContext>&& provider_contexts = {})
+        : success(true), value(std::move(value_param)), error(ErrorCode::OK) {
+        if (std::any_of(provider_contexts.begin(), provider_contexts.end(),
+                        [](const auto& context) {
+                            return context.kvcs_index_token.has_value();
+                        })) {
+            std::vector<std::optional<KvcsIndexToken>> tokens;
+            tokens.reserve(provider_contexts.size());
+            for (const auto& context : provider_contexts)
+                tokens.push_back(context.kvcs_index_token);
+            kvcs_index_tokens.emplace(std::move(tokens));
+        }
+        provider_read_contexts.emplace(std::move(provider_contexts));
+    }
     CachedQueryResultResponse(ErrorCode error_param)
         : success(false), value(), error(error_param) {}
+
+    std::vector<ProviderReadContext> ProviderReadContexts() const {
+        auto contexts = provider_read_contexts.has_value()
+                            ? provider_read_contexts.value()
+                            : std::vector<ProviderReadContext>{};
+        if (kvcs_index_tokens.has_value() &&
+            kvcs_index_tokens->size() == contexts.size()) {
+            for (size_t i = 0; i < contexts.size(); ++i)
+                contexts[i].kvcs_index_token = (*kvcs_index_tokens)[i];
+        }
+        return contexts;
+    }
 };
-YLT_REFL(CachedQueryResultResponse, success, value, error);
+YLT_REFL(CachedQueryResultResponse, success, value, error,
+         provider_read_contexts, kvcs_index_tokens);
 
 /**
  * @brief Response structure for GetStorageConfig operation

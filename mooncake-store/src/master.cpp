@@ -435,6 +435,14 @@ DEFINE_int64(client_suspicion_ttl_sec,
              "Seconds a suspected client may recover before going offline; "
              "defaults to 20 seconds, or to an explicitly configured active "
              "TTL when omitted");
+DEFINE_int64(kvcs_probe_batch_size, 4096,
+             "Logical keys per KVCS probe RPC (1..4096)");
+DEFINE_int64(kvcs_probe_keys_per_second, 10000,
+             "Global KVCS dispatch limit including retries (1..1000000)");
+DEFINE_int64(kvcs_probe_timeout_ms, 5000,
+             "KVCS connection and RPC timeout in milliseconds (1..30000)");
+DEFINE_int64(kvcs_probe_max_retries, 2,
+             "Retries per unresolved KVCS batch (0..10)");
 DEFINE_int64(nof_heartbeat_interval_sec,
              mooncake::DEFAULT_NOF_HEARTBEAT_INTERVAL_SEC,
              "How often master probes each mounted NoF segment");
@@ -676,6 +684,19 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetDouble("nof_eviction_high_watermark_ratio",
                              &master_config.nof_eviction_high_watermark_ratio,
                              FLAGS_nof_eviction_high_watermark_ratio);
+    default_config.GetInt64("kvcs_probe_batch_size",
+                            &master_config.kvcs_probe_batch_size,
+                            FLAGS_kvcs_probe_batch_size);
+    default_config.GetInt64("kvcs_probe_keys_per_second",
+                            &master_config.kvcs_probe_keys_per_second,
+                            FLAGS_kvcs_probe_keys_per_second);
+    default_config.GetInt64("kvcs_probe_timeout_ms",
+                            &master_config.kvcs_probe_timeout_ms,
+                            FLAGS_kvcs_probe_timeout_ms);
+    default_config.GetInt64("kvcs_probe_max_retries",
+                            &master_config.kvcs_probe_max_retries,
+                            FLAGS_kvcs_probe_max_retries);
+    mooncake::ValidateKvcsProbeConfig(master_config);
     default_config.GetInt64("nof_heartbeat_interval_sec",
                             &master_config.nof_heartbeat_interval_sec,
                             FLAGS_nof_heartbeat_interval_sec);
@@ -1325,6 +1346,28 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
     if (master_config.etcd_max_send_message_bytes <= 0) {
         LOG(FATAL) << "etcd_max_send_message_bytes must be positive";
     }
+    if ((google::GetCommandLineFlagInfo("kvcs_probe_batch_size", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.kvcs_probe_batch_size = FLAGS_kvcs_probe_batch_size;
+    }
+    if ((google::GetCommandLineFlagInfo("kvcs_probe_keys_per_second", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.kvcs_probe_keys_per_second =
+            FLAGS_kvcs_probe_keys_per_second;
+    }
+    if ((google::GetCommandLineFlagInfo("kvcs_probe_timeout_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.kvcs_probe_timeout_ms = FLAGS_kvcs_probe_timeout_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("kvcs_probe_max_retries", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.kvcs_probe_max_retries = FLAGS_kvcs_probe_max_retries;
+    }
+    mooncake::ValidateKvcsProbeConfig(master_config);
     if ((google::GetCommandLineFlagInfo("nof_heartbeat_interval_sec", &info) &&
          !info.is_default) ||
         !conf_set) {

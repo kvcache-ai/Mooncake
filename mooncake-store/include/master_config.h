@@ -83,6 +83,26 @@ inline ResolvedClientLivenessConfig ResolveClientLivenessConfig(
     };
 }
 
+// Shared validation also accepts signed file/CLI values before narrowing.
+inline void ValidateKvcsProbeConfig(int64_t batch_size, int64_t keys_per_second,
+                                    int64_t timeout_ms, int64_t max_retries) {
+    if (batch_size < 1 || batch_size > 4096 || keys_per_second < 1 ||
+        keys_per_second > 1000000 || timeout_ms < 1 || timeout_ms > 30000 ||
+        max_retries < 0 || max_retries > 10) {
+        throw std::invalid_argument(
+            "Invalid KVCS probe configuration: batch_size=1..4096, "
+            "keys_per_second=1..1000000, timeout_ms=1..30000, "
+            "max_retries=0..10");
+    }
+}
+
+template <typename Config>
+inline void ValidateKvcsProbeConfig(const Config& config) {
+    ValidateKvcsProbeConfig(
+        config.kvcs_probe_batch_size, config.kvcs_probe_keys_per_second,
+        config.kvcs_probe_timeout_ms, config.kvcs_probe_max_retries);
+}
+
 // Forwarded to the HA serve phase via MasterServiceSupervisorConfig.
 class HttpMetadataServer;
 
@@ -128,6 +148,11 @@ struct MasterConfig {
     int64_t nof_heartbeat_interval_sec;
     uint32_t nof_heartbeat_probe_timeout_ms;
     uint32_t nof_heartbeat_failures_threshold;
+
+    int64_t kvcs_probe_batch_size = 4096;
+    int64_t kvcs_probe_keys_per_second = 10000;
+    int64_t kvcs_probe_timeout_ms = 5000;
+    int64_t kvcs_probe_max_retries = 2;
 
     bool enable_ha;
     bool enable_offload;
@@ -290,6 +315,10 @@ class MasterServiceSupervisorConfig {
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
+    int64_t kvcs_probe_batch_size = 4096;
+    int64_t kvcs_probe_keys_per_second = 10000;
+    int64_t kvcs_probe_timeout_ms = 5000;
+    int64_t kvcs_probe_max_retries = 2;
     std::string rpc_address = "0.0.0.0";
     std::chrono::steady_clock::duration rpc_conn_timeout = std::chrono::seconds(
         0);  // Client connection timeout. 0 = no timeout (infinite)
@@ -409,6 +438,11 @@ class MasterServiceSupervisorConfig {
             config.nof_eviction_high_watermark_ratio;
         client_active_ttl_sec = config.client_active_ttl_sec;
         client_suspicion_ttl_sec = config.client_suspicion_ttl_sec;
+        ValidateKvcsProbeConfig(config);
+        kvcs_probe_batch_size = config.kvcs_probe_batch_size;
+        kvcs_probe_keys_per_second = config.kvcs_probe_keys_per_second;
+        kvcs_probe_timeout_ms = config.kvcs_probe_timeout_ms;
+        kvcs_probe_max_retries = config.kvcs_probe_max_retries;
         nof_heartbeat_interval_sec = config.nof_heartbeat_interval_sec;
         nof_heartbeat_probe_timeout_ms = config.nof_heartbeat_probe_timeout_ms;
         nof_heartbeat_failures_threshold =
@@ -540,6 +574,7 @@ class MasterServiceSupervisorConfig {
     // the future. So we need to validate them at the beginning of the program
     // to avoid unexpected errors in the future.
     void validate() const {
+        ValidateKvcsProbeConfig(*this);
         // Validate that all required parameters are set
         if (!metrics.IsSet()) {
             throw std::runtime_error("metrics is not set");
@@ -639,6 +674,10 @@ class WrappedMasterServiceConfig {
         DEFAULT_NOF_HEARTBEAT_PROBE_TIMEOUT_MS;
     uint32_t nof_heartbeat_failures_threshold =
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
+    int64_t kvcs_probe_batch_size = 4096;
+    int64_t kvcs_probe_keys_per_second = 10000;
+    int64_t kvcs_probe_timeout_ms = 5000;
+    int64_t kvcs_probe_max_retries = 2;
     bool enable_ha = false;
     bool enable_offload = false;
     bool offload_on_evict = false;
@@ -743,6 +782,11 @@ class WrappedMasterServiceConfig {
         view_version = view_version_param;
         client_active_ttl_sec = config.client_active_ttl_sec;
         client_suspicion_ttl_sec = config.client_suspicion_ttl_sec;
+        ValidateKvcsProbeConfig(config);
+        kvcs_probe_batch_size = config.kvcs_probe_batch_size;
+        kvcs_probe_keys_per_second = config.kvcs_probe_keys_per_second;
+        kvcs_probe_timeout_ms = config.kvcs_probe_timeout_ms;
+        kvcs_probe_max_retries = config.kvcs_probe_max_retries;
         nof_heartbeat_interval_sec = config.nof_heartbeat_interval_sec;
         nof_heartbeat_probe_timeout_ms = config.nof_heartbeat_probe_timeout_ms;
         nof_heartbeat_failures_threshold =
@@ -885,6 +929,11 @@ class WrappedMasterServiceConfig {
         view_version = view_version_param;
         client_active_ttl_sec = config.client_active_ttl_sec;
         client_suspicion_ttl_sec = config.client_suspicion_ttl_sec;
+        ValidateKvcsProbeConfig(config);
+        kvcs_probe_batch_size = config.kvcs_probe_batch_size;
+        kvcs_probe_keys_per_second = config.kvcs_probe_keys_per_second;
+        kvcs_probe_timeout_ms = config.kvcs_probe_timeout_ms;
+        kvcs_probe_max_retries = config.kvcs_probe_max_retries;
         nof_heartbeat_interval_sec = config.nof_heartbeat_interval_sec;
         nof_heartbeat_probe_timeout_ms = config.nof_heartbeat_probe_timeout_ms;
         nof_heartbeat_failures_threshold =
@@ -1004,6 +1053,10 @@ class MasterServiceConfigBuilder {
         DEFAULT_NOF_HEARTBEAT_PROBE_TIMEOUT_MS;
     uint32_t nof_heartbeat_failures_threshold_ =
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
+    int64_t kvcs_probe_batch_size_ = 4096;
+    int64_t kvcs_probe_keys_per_second_ = 10000;
+    int64_t kvcs_probe_timeout_ms_ = 5000;
+    int64_t kvcs_probe_max_retries_ = 2;
     bool enable_ha_ = false;
     bool enable_offload_ = false;
     std::string ha_backend_type_ = "etcd";
@@ -1160,6 +1213,26 @@ class MasterServiceConfigBuilder {
     MasterServiceConfigBuilder& set_nof_heartbeat_failures_threshold(
         uint32_t threshold) {
         nof_heartbeat_failures_threshold_ = threshold;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_kvcs_probe_batch_size(int64_t value) {
+        kvcs_probe_batch_size_ = value;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_kvcs_probe_keys_per_second(int64_t value) {
+        kvcs_probe_keys_per_second_ = value;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_kvcs_probe_timeout_ms(int64_t value) {
+        kvcs_probe_timeout_ms_ = value;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_kvcs_probe_max_retries(int64_t value) {
+        kvcs_probe_max_retries_ = value;
         return *this;
     }
 
@@ -1418,6 +1491,10 @@ class MasterServiceConfig {
         DEFAULT_NOF_HEARTBEAT_PROBE_TIMEOUT_MS;
     uint32_t nof_heartbeat_failures_threshold =
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
+    int64_t kvcs_probe_batch_size = 4096;
+    int64_t kvcs_probe_keys_per_second = 10000;
+    int64_t kvcs_probe_timeout_ms = 5000;
+    int64_t kvcs_probe_max_retries = 2;
     bool enable_ha = false;
     OffloadConfig offload_config;
     bool promotion_on_hit = false;
@@ -1512,6 +1589,11 @@ class MasterServiceConfig {
         view_version = config.view_version;
         client_active_ttl_sec = config.client_active_ttl_sec;
         client_suspicion_ttl_sec = config.client_suspicion_ttl_sec;
+        ValidateKvcsProbeConfig(config);
+        kvcs_probe_batch_size = config.kvcs_probe_batch_size;
+        kvcs_probe_keys_per_second = config.kvcs_probe_keys_per_second;
+        kvcs_probe_timeout_ms = config.kvcs_probe_timeout_ms;
+        kvcs_probe_max_retries = config.kvcs_probe_max_retries;
         nof_heartbeat_interval_sec = config.nof_heartbeat_interval_sec;
         nof_heartbeat_probe_timeout_ms = config.nof_heartbeat_probe_timeout_ms;
         nof_heartbeat_failures_threshold =
@@ -1637,6 +1719,11 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.view_version = view_version_;
     config.client_active_ttl_sec = client_active_ttl_sec_;
     config.client_suspicion_ttl_sec = suspicion_ttl;
+    config.kvcs_probe_batch_size = kvcs_probe_batch_size_;
+    config.kvcs_probe_keys_per_second = kvcs_probe_keys_per_second_;
+    config.kvcs_probe_timeout_ms = kvcs_probe_timeout_ms_;
+    config.kvcs_probe_max_retries = kvcs_probe_max_retries_;
+    ValidateKvcsProbeConfig(config);
     config.nof_heartbeat_interval_sec = nof_heartbeat_interval_sec_;
     config.nof_heartbeat_probe_timeout_ms = nof_heartbeat_probe_timeout_ms_;
     config.nof_heartbeat_failures_threshold = nof_heartbeat_failures_threshold_;

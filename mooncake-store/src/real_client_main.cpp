@@ -6,6 +6,7 @@
 #include "client_service.h"
 #include "common.h"
 #include "config.h"
+#include "config/distributed_storage_config.h"
 #include "common/byte_size.h"
 #include "glog_compat.h"
 #include "real_client.h"
@@ -108,6 +109,7 @@ void RegisterClientRpcService(coro_rpc::coro_rpc_server &server,
         &real_client);
     server.register_handler<&RealClient::service_ready_internal>(&real_client);
     server.register_handler<&RealClient::ping>(&real_client);
+    server.register_handler<&RealClient::register_key_prefixes>(&real_client);
     server.register_handler<&RealClient::acquire_hot_cache>(&real_client);
     server.register_handler<&RealClient::release_hot_cache>(&real_client);
     server.register_handler<&RealClient::batch_acquire_hot_cache>(&real_client);
@@ -132,7 +134,13 @@ void RegisterClientRpcService(coro_rpc::coro_rpc_server &server,
     server.register_handler<&RealClient::batch_get_offload_object_ranges>(
         &real_client);
     server.register_handler<&RealClient::release_offload_buffer>(&real_client);
+    server.register_handler<&RealClient::cold_write_begin>(&real_client);
+    server.register_handler<&RealClient::cold_write_chunk>(&real_client);
+    server.register_handler<&RealClient::cold_write_finish>(&real_client);
+    server.register_handler<&RealClient::cold_write_cancel>(&real_client);
+    server.register_handler<&RealClient::verify_disk_replica>(&real_client);
     server.register_handler<&RealClient::prefetch_offload_object>(&real_client);
+    real_client.register_kvcs_probe_rpc_service(server);
 }
 }  // namespace mooncake
 
@@ -164,15 +172,18 @@ int main(int argc, char *argv[]) {
 #endif
 
     auto client_inst = RealClient::create();
+    const bool start_offload_rpc_server =
+        FLAGS_start_offload_rpc_server &&
+        !DistributedStorageConfig::FromEnvironment().UsesKvcs();
     auto res = client_inst->setup_internal(
         FLAGS_host, FLAGS_metadata_server, global_segment_size,
         local_buffer_size, FLAGS_protocol, FLAGS_device_names,
         FLAGS_master_server_address, nullptr,
         "@mooncake_client_" + std::to_string(FLAGS_port) + ".sock", FLAGS_port,
-        FLAGS_enable_offload, FLAGS_start_offload_rpc_server, "",
-        FLAGS_tenant_id, FLAGS_enable_http_server, FLAGS_http_port,
-        /*enable_embedded_master=*/false, FLAGS_enable_ssd_prefetch,
-        FLAGS_ssd_prefetch_cooldown_sec, FLAGS_ssd_prefetch_dedup_ttl_sec);
+        FLAGS_enable_offload, start_offload_rpc_server, "", FLAGS_tenant_id,
+        FLAGS_enable_http_server, FLAGS_http_port, false,
+        FLAGS_enable_ssd_prefetch, FLAGS_ssd_prefetch_cooldown_sec,
+        FLAGS_ssd_prefetch_dedup_ttl_sec);
     if (!res) {
         LOG(FATAL) << "Failed to setup client: " << toString(res.error());
         return -1;
@@ -184,11 +195,13 @@ int main(int argc, char *argv[]) {
     }
 
     auto rpc_bind_host = getHostNameWithoutPort(FLAGS_host);
-    coro_rpc::coro_rpc_server server(FLAGS_threads, FLAGS_port, rpc_bind_host);
-    RegisterClientRpcService(server, *client_inst);
+    auto server = std::make_shared<coro_rpc::coro_rpc_server>(
+        FLAGS_threads, FLAGS_port, rpc_bind_host);
+    RegisterClientRpcService(*server, *client_inst);
+    client_inst->set_rpc_server(server);
 
     LOG(INFO) << "Starting real client service on " << rpc_bind_host << ":"
               << FLAGS_port;
 
-    return server.start();
+    return server->start();
 }
