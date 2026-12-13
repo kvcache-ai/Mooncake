@@ -3437,6 +3437,27 @@ TEST(ParseConfig, MissingPortFieldZeroesPort) {
     std::remove(path.c_str());
 }
 
+TEST(ParseConfigDeathTest, RejectsOutOfRangePorts) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ConfigEnvGuard guard;
+    const std::string path = ::testing::TempDir() + "conductor_cfg_port.json";
+    guard.SetPath(path);
+    for (const char* body :
+         {R"({"http_server_port": 70000})", R"({"http_server_port": -1})",
+          R"({"rpc_server_port": 70000})", R"({"rpc_server_port": -1})"}) {
+        SCOPED_TRACE(body);
+        {
+            std::ofstream out(path);
+            out << body;
+        }
+        int port = 0;
+        int rpc_port = 0;
+        EXPECT_EXIT(mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port),
+                    ::testing::ExitedWithCode(1), "");
+    }
+    std::remove(path.c_str());
+}
+
 TEST(ParseConfigDeathTest, MalformedJsonExits) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     ConfigEnvGuard guard;
