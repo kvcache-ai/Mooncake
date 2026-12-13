@@ -220,6 +220,9 @@ class EventManager {
     // Actual bound RPC port; 0 when the RPC server is not running.
     uint16_t RpcPort() const;
 
+    // Actual bound HTTP port; 0 when the HTTP server is not running.
+    uint16_t HttpPort() const;
+
     prefixindex::PrefixCacheTable* GetIndexer() { return &indexer_; }
 
     ConductorService& GetService() { return *service_; }

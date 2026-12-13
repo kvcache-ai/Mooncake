@@ -585,6 +585,16 @@ TEST(EventManager, StopWaitsForHttpServerShutdown) {
     EXPECT_TRUE(error);
 }
 
+TEST(EventManager, HttpPortReportsBoundPort) {
+    auto manager = std::make_unique<EventManager>(
+        std::vector<mooncake::conductor::common::ServiceConfig>{}, 0);
+    ASSERT_TRUE(manager->StartHTTPServer());
+    const uint16_t port = manager->HttpPort();
+    ASSERT_NE(port, 0);
+    EXPECT_EQ(port, EventManagerTestPeer::HttpPort(*manager));
+    manager->Stop();
+}
+
 class QueryHttpTest : public ::testing::Test {
    protected:
     void SetUp() override {
@@ -3416,6 +3426,27 @@ TEST(ParseConfig, MissingPortFieldZeroesPort) {
     int rpc_port = 0;
     mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
     EXPECT_EQ(port, 0);
+    std::remove(path.c_str());
+}
+
+TEST(ParseConfigDeathTest, RejectsOutOfRangePorts) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ConfigEnvGuard guard;
+    const std::string path = ::testing::TempDir() + "conductor_cfg_port.json";
+    guard.SetPath(path);
+    for (const char* body :
+         {R"({"http_server_port": 70000})", R"({"http_server_port": -1})",
+          R"({"rpc_server_port": 70000})", R"({"rpc_server_port": -1})"}) {
+        SCOPED_TRACE(body);
+        {
+            std::ofstream out(path);
+            out << body;
+        }
+        int port = 0;
+        int rpc_port = 0;
+        EXPECT_EXIT(mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port),
+                    ::testing::ExitedWithCode(1), "");
+    }
     std::remove(path.c_str());
 }
 
