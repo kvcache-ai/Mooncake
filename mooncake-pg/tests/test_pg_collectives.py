@@ -921,35 +921,40 @@ def _cpu_work_post_release_worker(ctx: MooncakePGWorkerContext) -> None:
     ctx.record_result({"value": exp})
 
 
-def _cuda_work_release_and_cross_stream_reuse_worker(ctx: MooncakePGWorkerContext):
+def _work_release_and_cross_stream_reuse_worker(ctx: MooncakePGWorkerContext):
     dev = ctx.init_group()
+    device_module = torch.get_device_module(dev)
     dist.all_reduce(torch.ones((64,), dtype=torch.float32, device=dev))
-    torch.cuda.synchronize(dev)
+    device_module.synchronize(dev)
     exp = float(ctx.world_size * (ctx.world_size + 1) // 2)
 
-    base = torch.cuda.memory_allocated(dev)
+    base = device_module.memory_allocated(dev)
     t = torch.full((4 << 20,), float(ctx.rank + 1), device=dev)
     nbytes = t.numel() * t.element_size()
     work = dist.all_reduce(t, async_op=True)
     work.wait()
-    torch.cuda.synchronize(dev)
+    device_module.synchronize(dev)
     assert float(t[0].item()) == exp
     del t
-    torch.cuda.synchronize(dev)
-    torch.cuda.empty_cache()
-    live = torch.cuda.memory_allocated(dev) - base
+    device_module.synchronize(dev)
+    device_module.empty_cache()
+    live = device_module.memory_allocated(dev) - base
     assert live < nbytes // 2 and work.is_completed()
 
-    s_comm, s_comp, numel = torch.cuda.Stream(dev), torch.cuda.Stream(dev), 2 << 20
+    s_comm, s_comp, numel = (
+        device_module.Stream(dev),
+        device_module.Stream(dev),
+        2 << 20,
+    )
     for _ in range(5):
-        with torch.cuda.stream(s_comm):
+        with device_module.stream(s_comm):
             buf = torch.full((numel,), float(ctx.rank + 1), device=dev)
             w = dist.all_reduce(buf, async_op=True)
-        with torch.cuda.stream(s_comp):
+        with device_module.stream(s_comp):
             w.wait()
             out = buf + 1.0
         del buf
-        with torch.cuda.stream(s_comm):
+        with device_module.stream(s_comm):
             del_buf = torch.full((numel,), -999.0, device=dev)
             del del_buf
         s_comp.synchronize()
@@ -960,20 +965,20 @@ def _cuda_work_release_and_cross_stream_reuse_worker(ctx: MooncakePGWorkerContex
     w_conc = dist.all_reduce(c_buf, async_op=True)
     barrier, c_res, c_errs = threading.Barrier(4), [], []
 
-    def _cuda_wait() -> None:
+    def _wait() -> None:
         try:
-            torch.cuda.set_device(dev)
+            device_module.set_device(dev)
             barrier.wait(timeout=10.0)
             c_res.append(w_conc.wait())
         except BaseException as exc:
             c_errs.append(exc)
 
-    threads = [threading.Thread(target=_cuda_wait) for _ in range(4)]
+    threads = [threading.Thread(target=_wait) for _ in range(4)]
     for th in threads:
         th.start()
     for th in threads:
         th.join(timeout=10.0)
-    torch.cuda.synchronize(dev)
+    device_module.synchronize(dev)
     assert not c_errs and c_res == [True] * 4 and float(c_buf[0].item()) == exp
     ctx.record_result({"live_after_del": live})
 
@@ -1114,6 +1119,11 @@ class _GpuStreamTestMixin:
             "rank 0 blocked before submitting both async operations",
         )
 
+    def test_work_release_and_cross_stream_reuse(self) -> None:
+        self.assert_all_ok(
+            self.spawn_backend_and_collect(_work_release_and_cross_stream_reuse_worker)
+        )
+
 
 class TestMooncakePGCollectivesCPU(_CollectiveTestMixin, MooncakePGCPUBackendTestCase):
     world_size = 4
@@ -1152,13 +1162,6 @@ class TestMooncakePGCollectivesCUDA(
         self.assert_all_ok(rows)
         for row in rows:
             self.assertEqual(row["replays"], 12)
-
-    def test_cuda_work_release_and_cross_stream_reuse(self) -> None:
-        self.assert_all_ok(
-            self.spawn_backend_and_collect(
-                _cuda_work_release_and_cross_stream_reuse_worker
-            )
-        )
 
 
 class TestMooncakePGCollectivesMUSA(
