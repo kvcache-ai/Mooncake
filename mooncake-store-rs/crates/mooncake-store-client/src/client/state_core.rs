@@ -630,6 +630,112 @@ mod state_core_tests {
     }
 
     #[test]
+    fn free_span_set_insert_matches_reference_coalescing() {
+        fn ref_insert(spans: &mut Vec<(u64, u64)>, offset: u64, len: u64) {
+            if len == 0 {
+                return;
+            }
+            spans.push((offset, len));
+            spans.sort_by_key(|&(o, _)| o);
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+            for (o, l) in spans.drain(..) {
+                if let Some(prev) = merged.last_mut() {
+                    let prev_end = prev.0.saturating_add(prev.1);
+                    if prev_end >= o {
+                        let end = o.saturating_add(l);
+                        prev.1 = prev_end.max(end) - prev.0;
+                        continue;
+                    }
+                }
+                merged.push((o, l));
+            }
+            *spans = merged;
+        }
+
+        fn ref_take_first_fit(spans: &mut Vec<(u64, u64)>, req: u64) -> Option<u64> {
+            let idx = spans.iter().position(|&(_, l)| l >= req)?;
+            let off = spans[idx].0;
+            spans[idx].0 += req;
+            spans[idx].1 -= req;
+            if spans[idx].1 == 0 {
+                spans.remove(idx);
+            }
+            Some(off)
+        }
+
+        let mut actual = FreeSpanSet::default();
+        let mut reference: Vec<(u64, u64)> = Vec::new();
+
+        for &(off, len) in &[
+            (100u64, 0u64),
+            (200, 50),
+            (100, 50),
+            (300, 50),
+            (150, 50),
+            (250, 50),
+            (120, 200),
+            (50, 400),
+            (500, 10),
+            (490, 10),
+            (510, 10),
+        ] {
+            actual.insert(off, len);
+            ref_insert(&mut reference, off, len);
+            let actual_vec: Vec<(u64, u64)> = actual
+                .spans
+                .iter()
+                .map(|s| (s.offset_bytes, s.length_bytes))
+                .collect();
+            assert_eq!(actual_vec, reference);
+        }
+
+        actual.clear();
+        reference.clear();
+        let mut rng: u64 = 0xd1b5_4a32_d192_ed03;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..1000 {
+            if next_u64() % 3 == 0 {
+                let req = (next_u64() % 64) + 1;
+                assert_eq!(
+                    actual.take_first_fit(req),
+                    ref_take_first_fit(&mut reference, req)
+                );
+            } else {
+                let off = (next_u64() % 512) * 8;
+                let len = (next_u64() % 16) * 8;
+                actual.insert(off, len);
+                ref_insert(&mut reference, off, len);
+            }
+            let actual_vec: Vec<(u64, u64)> = actual
+                .spans
+                .iter()
+                .map(|s| (s.offset_bytes, s.length_bytes))
+                .collect();
+            assert_eq!(actual_vec, reference);
+        }
+    }
+
+    #[test]
+    fn free_span_set_insert_preserves_overflowing_span_without_truncation() {
+        let mut near_max = FreeSpanSet::default();
+        near_max.insert(u64::MAX - 5, 10);
+        assert_eq!(near_max.spans.len(), 1);
+        assert_eq!(near_max.spans[0].offset_bytes, u64::MAX - 5);
+        assert_eq!(near_max.spans[0].length_bytes, 10);
+
+        let mut at_max = FreeSpanSet::default();
+        at_max.insert(u64::MAX, 10);
+        assert_eq!(at_max.spans.len(), 1);
+        assert_eq!(at_max.spans[0].offset_bytes, u64::MAX);
+        assert_eq!(at_max.spans[0].length_bytes, 10);
+    }
+
+    #[test]
     fn exact_publication_tracking_removes_all_pending_indexes() {
         let owner = ClientRuntimeId::new("finalize-owner", ClientEpoch(1));
         let segment_name = SegmentName::new("finalize-segment");
@@ -2219,24 +2325,49 @@ impl FreeSpanSet {
         if length_bytes == 0 {
             return;
         }
-        self.spans.push(FreeSpan {
-            offset_bytes,
-            length_bytes,
-        });
-        self.spans.sort_by_key(|span| span.offset_bytes);
-        let mut merged: Vec<FreeSpan> = Vec::with_capacity(self.spans.len());
-        for span in self.spans.drain(..) {
-            if let Some(previous) = merged.last_mut() {
-                let previous_end = previous.offset_bytes.saturating_add(previous.length_bytes);
-                if previous_end >= span.offset_bytes {
-                    let span_end = span.offset_bytes.saturating_add(span.length_bytes);
-                    previous.length_bytes = previous_end.max(span_end) - previous.offset_bytes;
-                    continue;
-                }
-            }
-            merged.push(span);
+        let mut merged_end = offset_bytes.saturating_add(length_bytes);
+        let idx = self
+            .spans
+            .partition_point(|span| span.offset_bytes < offset_bytes);
+
+        let merge_left = idx > 0 && {
+            let left = &self.spans[idx - 1];
+            left.offset_bytes.saturating_add(left.length_bytes) >= offset_bytes
+        };
+
+        let mut right_end_idx = idx;
+        while right_end_idx < self.spans.len()
+            && self.spans[right_end_idx].offset_bytes <= merged_end
+        {
+            let right = &self.spans[right_end_idx];
+            merged_end = merged_end.max(right.offset_bytes.saturating_add(right.length_bytes));
+            right_end_idx += 1;
         }
-        self.spans = merged;
+
+        if merge_left {
+            let left_offset = self.spans[idx - 1].offset_bytes;
+            let left_end = left_offset.saturating_add(self.spans[idx - 1].length_bytes);
+            self.spans[idx - 1].length_bytes = left_end.max(merged_end) - left_offset;
+            if right_end_idx > idx {
+                self.spans.drain(idx..right_end_idx);
+            }
+        } else if right_end_idx > idx {
+            self.spans[idx] = FreeSpan {
+                offset_bytes,
+                length_bytes: merged_end - offset_bytes,
+            };
+            if right_end_idx > idx + 1 {
+                self.spans.drain((idx + 1)..right_end_idx);
+            }
+        } else {
+            self.spans.insert(
+                idx,
+                FreeSpan {
+                    offset_bytes,
+                    length_bytes,
+                },
+            );
+        }
     }
 
     #[cfg(feature = "nof-spdk")]

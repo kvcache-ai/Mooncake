@@ -10811,6 +10811,172 @@ fn batch_get_chunks_remote_reads_when_scratch_window_is_small() {
 }
 
 #[test]
+fn batch_get_into_small_scratch_uses_full_window_and_falls_back_on_oversized() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let writer_transport = Arc::new(TestTransport::new("writer-get-chunk-size-seg"));
+    let reader_transport = Arc::new(writer_transport.peer("reader-get-chunk-size-seg"));
+    let remote_owner = publish_storage_node_with_capacity(
+        &metadata,
+        &writer_transport,
+        "storage-get-chunk-size",
+        "seg-get-chunk-size",
+        "pool-a",
+        8192,
+        64,
+    );
+    let writer = StoreClientBuilder::new(metadata.clone(), "writer-get-chunk-size")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(writer_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+    let reader = StoreClientBuilder::new(metadata, "reader-get-chunk-size")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(reader_transport.clone())
+        .local_memory(storage_config_with_layout(4096, 128, 64))
+        .build(test_future_expiry_ms())
+        .expect("reader build should succeed");
+    wait_for_membership_convergence(&[&writer, &reader]);
+
+    let policy = ReplicationPolicy::new()
+        .prefer_local(false)
+        .preferred_storage_owner(remote_owner.storage_key());
+    let p0 = vec![0x11u8; 64];
+    let p1 = vec![0x22u8; 64];
+    let p2 = vec![0x33u8; 64];
+    let p_big = vec![0x44u8; 256];
+    writer
+        .batch_put(&[
+            PutRequest::new("g-0", &p0).replication(policy.clone()),
+            PutRequest::new("g-1", &p1).replication(policy.clone()),
+            PutRequest::new("g-2", &p2).replication(policy.clone()),
+            PutRequest::new("g-big", &p_big).replication(policy),
+        ])
+        .expect("remote batch put should succeed");
+
+    // 128B scratch with 3 x 64B items uses 100% of scratch: [2, 1] chunks (128B then 64B).
+    let mut b0 = vec![0u8; 64];
+    let mut b1 = vec![0u8; 64];
+    let mut b2 = vec![0u8; 64];
+    let sizes = reader
+        .batch_get_into(&mut [
+            GetRequest::new("g-0", &mut b0),
+            GetRequest::new("g-1", &mut b1),
+            GetRequest::new("g-2", &mut b2),
+        ])
+        .expect("batch_get_into should chunk into 2 + 1");
+    assert_eq!(sizes, vec![64, 64, 64]);
+    assert_eq!(b0, p0);
+    assert_eq!(b1, p1);
+    assert_eq!(b2, p2);
+    let submitted_sizes = reader_transport.submitted_batch_sizes();
+    assert!(
+        submitted_sizes.windows(2).any(|w| w == [2, 1]),
+        "expected [2, 1] full-window chunking, got {submitted_sizes:?}"
+    );
+
+    // Mixed batch with an oversized 256B item (> 128B scratch) falls back cleanly.
+    let mut m0 = vec![0u8; 64];
+    let mut m_big = vec![0u8; 256];
+    let mut m2 = vec![0u8; 64];
+    let sizes = reader
+        .batch_get_into(&mut [
+            GetRequest::new("g-0", &mut m0),
+            GetRequest::new("g-big", &mut m_big),
+            GetRequest::new("g-2", &mut m2),
+        ])
+        .expect("mixed oversized batch_get_into should succeed");
+    assert_eq!(sizes, vec![64, 256, 64]);
+    assert_eq!(m0, p0);
+    assert_eq!(m_big, p_big);
+    assert_eq!(m2, p2);
+}
+
+#[test]
+fn routed_batch_put_constrained_scratch_multi_tenant_parity() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("writer-constrained-scratch-seg"));
+    let reader_transport = Arc::new(transport.peer("reader-constrained-scratch-seg"));
+    let remote_owner = publish_storage_node_with_capacity(
+        &metadata,
+        &transport,
+        "storage-constrained-scratch",
+        "seg-constrained-scratch",
+        "pool-a",
+        64 * 1024,
+        64,
+    );
+    let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
+    let writer = StoreClientBuilder::new(metadata.clone(), "writer-constrained-scratch")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(transport.clone())
+        .local_memory(storage_config_with_layout(4096, 64, 64))
+        .routed_writes(planner, 1)
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+    let reader = StoreClientBuilder::new(metadata, "reader-constrained-scratch")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(reader_transport)
+        .local_memory(storage_config_with_layout(4096, 256, 64))
+        .build(test_future_expiry_ms())
+        .expect("reader build should succeed");
+    wait_for_membership_convergence(&[&writer, &reader]);
+
+    let policy = ReplicationPolicy::new()
+        .prefer_local(false)
+        .preferred_storage_owner(remote_owner.storage_key());
+    let keys: Vec<String> = (0..16).map(|i| format!("cs-key-{i:02}")).collect();
+    let payloads: Vec<Vec<u8>> = (0..16)
+        .map(|i| (0..64).map(|j| ((i * 13 + j) & 0xff) as u8).collect())
+        .collect();
+    let reqs: Vec<PutRequest<'_>> = keys
+        .iter()
+        .zip(payloads.iter())
+        .enumerate()
+        .map(|(i, (k, p))| {
+            PutRequest::new(k.as_str(), p.as_slice())
+                .tenant(if i % 2 == 0 { "tenant-a" } else { "tenant-b" })
+                .replication(policy.clone())
+        })
+        .collect();
+    let routes = writer
+        .batch_put(&reqs)
+        .expect("constrained-scratch batch_put should succeed");
+    assert_eq!(routes.len(), 16);
+
+    let mut out: Vec<Vec<u8>> = (0..16).map(|_| vec![0u8; 64]).collect();
+    let mut greqs: Vec<GetRequest<'_>> = keys
+        .iter()
+        .zip(out.iter_mut())
+        .enumerate()
+        .map(|(i, (k, b))| {
+            GetRequest::new(k.as_str(), b.as_mut_slice()).tenant(if i % 2 == 0 {
+                "tenant-a"
+            } else {
+                "tenant-b"
+            })
+        })
+        .collect();
+    let lens = reader
+        .batch_get_into(&mut greqs)
+        .expect("batch_get_into should read all constrained-scratch writes");
+    assert_eq!(lens, vec![64; 16]);
+    assert_eq!(out, payloads);
+}
+
+#[test]
 fn batch_get_into_falls_back_to_direct_when_value_exceeds_scratch() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let writer_transport = Arc::new(TestTransport::new("writer-batch-direct-segment"));
