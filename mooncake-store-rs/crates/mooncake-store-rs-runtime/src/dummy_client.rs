@@ -31,6 +31,30 @@ pub struct DummySession {
     hot_cache_region: Mutex<Option<OwnedMappedRegion>>,
 }
 
+// A batch pins every hit before the first destination is validated. Keep
+// the full reply alive for cleanup, including hits we never reach.
+struct HotCachePins<F: FnOnce() -> Result<()>>(Option<F>);
+
+impl<F: FnOnce() -> Result<()>> HotCachePins<F> {
+    fn new(release: F) -> Self {
+        Self(Some(release))
+    }
+
+    fn release(mut self) -> Result<()> {
+        self.0.take().expect("pins have not been released")()
+    }
+}
+
+impl<F: FnOnce() -> Result<()>> Drop for HotCachePins<F> {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            if let Err(error) = release() {
+                tracing::warn!(%error, "failed to release dummy hot cache pins");
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RegisteredRegion {
     region_id: u64,
@@ -342,7 +366,7 @@ impl DummySession {
     ) -> Result<Vec<i64>> {
         let mut lengths = vec![-1; items.len()];
         let hot_replies = self.batch_acquire_hot_cache(items, tenant)?;
-        let mut hit_handles = Vec::new();
+        let pins = HotCachePins::new(|| self.release_hot_cache_hits(&hot_replies));
         let mut misses = Vec::new();
 
         for (index, ((key, ptr, size), reply)) in items.iter().zip(hot_replies.iter()).enumerate() {
@@ -351,15 +375,11 @@ impl DummySession {
                 self.ensure_region_registered(region.base)?;
                 let target = unsafe { std::slice::from_raw_parts_mut(*ptr as *mut u8, *size) };
                 lengths[index] = self.copy_hot_cache_reply_to_slice(reply, target)? as i64;
-                hit_handles.push(pb::HotCacheReleaseRequest {
-                    block_id: reply.block_id,
-                    generation: reply.generation,
-                });
             } else {
                 misses.push((index, key.clone(), *ptr, *size));
             }
         }
-        self.batch_release_hot_cache_handles(hit_handles)?;
+        pins.release()?;
 
         if misses.is_empty() {
             return Ok(lengths);
@@ -402,7 +422,7 @@ impl DummySession {
     ) -> Result<Vec<i64>> {
         let mut lengths = vec![-1; items.len()];
         let hot_replies = self.batch_acquire_hot_cache_multi(items, tenant)?;
-        let mut hit_handles = Vec::new();
+        let pins = HotCachePins::new(|| self.release_hot_cache_hits(&hot_replies));
         let mut misses = Vec::new();
 
         for (index, ((key, buffers), reply)) in items.iter().zip(hot_replies.iter()).enumerate() {
@@ -417,15 +437,11 @@ impl DummySession {
                     .collect::<Result<Vec<_>>>()?;
                 lengths[index] =
                     self.copy_hot_cache_reply_to_slices(reply, targets.as_mut_slice())? as i64;
-                hit_handles.push(pb::HotCacheReleaseRequest {
-                    block_id: reply.block_id,
-                    generation: reply.generation,
-                });
             } else {
                 misses.push((index, key.clone(), buffers.clone()));
             }
         }
-        self.batch_release_hot_cache_handles(hit_handles)?;
+        pins.release()?;
 
         if misses.is_empty() {
             return Ok(lengths);
@@ -633,8 +649,9 @@ impl DummySession {
         let Some(reply) = self.acquire_hot_cache(key, tenant)? else {
             return Ok(None);
         };
+        let pins = HotCachePins::new(|| self.release_hot_cache_handle(&reply));
         let value = self.copy_hot_cache_reply_to_vec(&reply)?;
-        self.release_hot_cache_handle(&reply)?;
+        pins.release()?;
         Ok(Some(value))
     }
 
@@ -723,8 +740,21 @@ impl DummySession {
             block_id: reply.block_id,
             generation: reply.generation,
         };
-        let _ = self.rpc(|mut client| async move { client.release_hot_cache(request).await })?;
-        Ok(())
+        let reply =
+            self.rpc(|mut client| async move { client.release_hot_cache(request).await })?;
+        Self::check_release_status(reply.into_inner())
+    }
+
+    fn release_hot_cache_hits(&self, replies: &[pb::HotCacheAcquireReply]) -> Result<()> {
+        let handles = replies
+            .iter()
+            .filter(|reply| reply.status == 0)
+            .map(|reply| pb::HotCacheReleaseRequest {
+                block_id: reply.block_id,
+                generation: reply.generation,
+            })
+            .collect();
+        self.batch_release_hot_cache_handles(handles)
     }
 
     fn batch_release_hot_cache_handles(
@@ -735,8 +765,18 @@ impl DummySession {
             return Ok(());
         }
         let request = pb::BatchHotCacheReleaseRequest { handles };
-        let _ =
+        let reply =
             self.rpc(|mut client| async move { client.batch_release_hot_cache(request).await })?;
+        Self::check_release_status(reply.into_inner())
+    }
+
+    fn check_release_status(reply: pb::StatusReply) -> Result<()> {
+        if reply.status != 0 {
+            return Err(StoreError::InvalidState(format!(
+                "dummy hot cache release failed with status {}",
+                reply.status
+            )));
+        }
         Ok(())
     }
 
@@ -871,5 +911,138 @@ fn replication_to_proto(policy: &ReplicationPolicy) -> pb::ReplicationPolicy {
         prefer_local: policy.prefer_local,
         prefer_alloc_in_same_node: policy.prefer_alloc_in_same_node,
         with_soft_pin: policy.with_soft_pin,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shm::map_registered_region;
+    use crate::test_support::{bind_addr, build_client};
+    use crate::{start_dummy_store_server, StoreDispatcher};
+
+    fn with_dummy(cache_enabled: bool, test: impl FnOnce(&DummySession)) {
+        // Both the SHM region registry and cache configuration are process-wide.
+        // A concurrent mapping can change the result of the SHM free/range tests.
+        const CHILD: &str = "MC_DUMMY_PIN_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let current = std::thread::current();
+            let name = current.name().expect("named test thread");
+            assert!(name.starts_with("dummy_client::tests::"));
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", name])
+                .env(CHILD, "1")
+                .env("MC_STORE_LOCAL_HOT_BLOCK_SIZE", "1024")
+                .env("MC_STORE_LOCAL_HOT_CACHE_USE_SHM", "1");
+            if cache_enabled {
+                command.env("MC_STORE_LOCAL_HOT_CACHE_SIZE", "3072");
+            } else {
+                command.env_remove("MC_STORE_LOCAL_HOT_CACHE_SIZE");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let dispatcher = StoreDispatcher::spawn(build_client("dummy-pins"), "dummy-pins").unwrap();
+        dispatcher.register_local_memory().unwrap();
+        let server =
+            start_dummy_store_server(Arc::new(dispatcher), &bind_addr(), "worker").unwrap();
+        let dummy = DummySession::connect(server.address(), "worker").unwrap();
+        assert_eq!(dummy.has_hot_cache_mapping(), cache_enabled);
+        test(&dummy);
+        dummy.close();
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn hot_cache_release_reports_server_rejection() {
+        with_dummy(false, |dummy| {
+            let single = dummy.release_hot_cache_handle(&pb::HotCacheAcquireReply::default());
+            let batch =
+                dummy.batch_release_hot_cache_handles(vec![pb::HotCacheReleaseRequest::default()]);
+            for result in [single, batch] {
+                assert!(
+                    matches!(result, Err(StoreError::InvalidState(message)) if message.contains("status -1"))
+                );
+            }
+        });
+    }
+
+    fn check_failed_copy(fail: impl FnOnce(&DummySession, usize) -> Result<()>) {
+        with_dummy(true, |dummy| {
+            let ptr = crate::allocate_shared_region(64).unwrap();
+            dummy.register_buffer(ptr, 64).unwrap();
+            let fill = |keys: [&str; 3]| {
+                for key in keys {
+                    assert_eq!(dummy.put(key, b"data", None, None).unwrap(), 0);
+                }
+                let items = keys.map(|key| (key.to_string(), ptr, 4));
+                assert_eq!(dummy.batch_get_into(&items, None).unwrap(), [4; 3]);
+            };
+            fill(["a", "b", "c"]);
+            assert!(matches!(fail(dummy, ptr), Err(StoreError::Allocator(_))));
+
+            // All three blocks must be reusable, including hits after the failed copy.
+            let replacements = ["x", "y", "z"];
+            fill(replacements);
+            for key in replacements {
+                let hit = dummy
+                    .acquire_hot_cache(key, None)
+                    .unwrap()
+                    .expect("replacement should be cached");
+                dummy.release_hot_cache_handle(&hit).unwrap();
+            }
+            dummy.unregister_buffer(ptr, None).unwrap();
+            crate::free_shared_region(ptr).unwrap();
+        });
+    }
+
+    #[test]
+    fn hot_cache_batch_copy_error_releases_all_hits() {
+        check_failed_copy(|dummy, ptr| {
+            let items = [
+                ("a".into(), ptr, 4),
+                ("b".into(), ptr + 4, 1),
+                ("c".into(), ptr + 8, 4),
+            ];
+            dummy.batch_get_into(&items, None).map(|_| ())
+        });
+    }
+
+    #[test]
+    fn hot_cache_validation_error_releases_all_hits() {
+        check_failed_copy(|dummy, ptr| {
+            let items = [("a".into(), usize::MAX, 1), ("b".into(), ptr, 4)];
+            dummy.batch_get_into(&items, None).map(|_| ())
+        });
+    }
+
+    #[test]
+    fn hot_cache_multi_buffer_copy_error_releases_all_hits() {
+        check_failed_copy(|dummy, ptr| {
+            let items = [
+                ("a".into(), vec![(ptr, 2), (ptr + 2, 2)]),
+                ("b".into(), vec![(ptr + 4, 1)]),
+                ("c".into(), vec![(ptr + 8, 4)]),
+            ];
+            dummy.batch_get_into_multi_buffers(&items, None).map(|_| ())
+        });
+    }
+
+    #[test]
+    fn hot_cache_single_copy_error_releases_hit() {
+        check_failed_copy(|dummy, ptr| {
+            let registration = shared_region_for_registration(ptr, 64)?;
+            let short = map_registered_region(registration.fd, 1)?;
+            let original = dummy.hot_cache_region.lock().replace(short);
+            let result = dummy.get("a", None);
+            *dummy.hot_cache_region.lock() = original;
+            result.map(|_| ())
+        });
     }
 }
