@@ -60,6 +60,48 @@ IncompatibleWirePayload StubWrongResultBatch(const std::vector<std::string>&,
     return IncompatibleWirePayload{3, 4};
 }
 
+GetReplicaListResponse MakeLongEndpointReplicaResponse(
+    const std::string& endpoint, uint64_t addr, uint64_t checksum,
+    const std::string& tenant) {
+    Replica::Descriptor desc;
+    desc.id = addr;
+    desc.status = ReplicaStatus::COMPLETE;
+    MemoryDescriptor mem;
+    mem.buffer_descriptor.size_ = 4096;
+    mem.buffer_descriptor.buffer_address_ = static_cast<uintptr_t>(addr);
+    mem.buffer_descriptor.protocol_ = "tcp";
+    mem.buffer_descriptor.transport_endpoint_ = endpoint;
+    desc.descriptor_variant = std::move(mem);
+
+    std::vector<Replica::Descriptor> replicas;
+    replicas.push_back(std::move(desc));
+    GetReplicaListResponse resp(std::move(replicas), /*lease_ttl_ms=*/5000,
+                                checksum);
+    resp.resolved_tenant_id = tenant;
+    return resp;
+}
+
+tl::expected<GetReplicaListResponse, ErrorCode> StubValidGetReplicaList(
+    const std::string& key, const std::string& tenant) {
+    if (key == "missing") {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    return MakeLongEndpointReplicaResponse(
+        "long_transport_endpoint_exceeding_sso_" + key, 0x1000, 0xCAFEBABE,
+        tenant);
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+StubValidBatchGetReplicaList(const std::vector<std::string>& keys,
+                             const std::string& tenant) {
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>> out;
+    out.reserve(keys.size());
+    for (const auto& key : keys) {
+        out.emplace_back(StubValidGetReplicaList(key, tenant));
+    }
+    return out;
+}
+
 // Minimal RealClient stubs for zero-buffer DummyClient startup.
 tl::expected<void, ErrorCode> StubDummyServiceReady() { return {}; }
 
@@ -232,6 +274,66 @@ TEST_F(TcpRpcEnvTest, MasterClientSurfacesNotSupportedAndIncompatibleErrors) {
         ASSERT_FALSE(entry.has_value());
         EXPECT_EQ(entry.error(), ErrorCode::RPC_INCOMPATIBLE);
     }
+}
+
+TEST_F(TcpRpcEnvTest, MasterClientMovesDecodedSingleAndBatchResponses) {
+    ScopedStubServer stub;
+    auto& server = stub.server();
+    server.register_handler<StubServiceReady>(
+        coro_rpc::func_id<&MasterRpcContract::ServiceReady>());
+    server.register_handler<StubValidGetReplicaList>(
+        coro_rpc::func_id<&MasterRpcContract::GetReplicaList>());
+    server.register_handler<StubValidBatchGetReplicaList>(
+        coro_rpc::func_id<&MasterRpcContract::BatchGetReplicaList>());
+
+    const std::string addr = stub.Start();
+    ASSERT_FALSE(server.get_errc());
+
+    MasterClient client(generate_uuid());
+    ASSERT_EQ(client.Connect(addr), ErrorCode::OK);
+
+    auto single = client.GetReplicaList("alpha");
+    auto batch = client.BatchGetReplicaList({"first", "missing", "third"});
+    // Issue another RPC to ensure prior responses own all buffers independently
+    // of coro_rpc receive frames.
+    auto follow_up = client.GetReplicaList("beta");
+
+    ASSERT_TRUE(single.has_value());
+    ASSERT_EQ(single->replicas.size(), 1u);
+    EXPECT_EQ(single->replicas[0]
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              "long_transport_endpoint_exceeding_sso_alpha");
+    EXPECT_EQ(single->object_checksum, 0xCAFEBABEULL);
+    ASSERT_TRUE(single->resolved_tenant_id.has_value());
+    EXPECT_EQ(single->resolved_tenant_id.value(), "default");
+
+    ASSERT_EQ(batch.size(), 3u);
+    ASSERT_TRUE(batch[0].has_value());
+    ASSERT_EQ(batch[0]->replicas.size(), 1u);
+    EXPECT_EQ(batch[0]
+                  ->replicas[0]
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              "long_transport_endpoint_exceeding_sso_first");
+    EXPECT_EQ(batch[0]->object_checksum, 0xCAFEBABEULL);
+    ASSERT_FALSE(batch[1].has_value());
+    EXPECT_EQ(batch[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+    ASSERT_TRUE(batch[2].has_value());
+    ASSERT_EQ(batch[2]->replicas.size(), 1u);
+    EXPECT_EQ(batch[2]
+                  ->replicas[0]
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              "long_transport_endpoint_exceeding_sso_third");
+    EXPECT_EQ(batch[2]->object_checksum, 0xCAFEBABEULL);
+
+    ASSERT_TRUE(follow_up.has_value());
+    ASSERT_EQ(follow_up->replicas.size(), 1u);
+    EXPECT_EQ(follow_up->replicas[0]
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              "long_transport_endpoint_exceeding_sso_beta");
 }
 
 TEST_F(TcpRpcEnvTest, DummyClientPreservesCompatibilityErrorsAndFallback) {
