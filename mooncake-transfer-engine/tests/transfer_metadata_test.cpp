@@ -35,7 +35,9 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -1856,6 +1858,29 @@ TEST_F(TransferMetadataStaleSegmentInvalidationTest,
 }
 
 TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       StrictRefreshAcceptsUnchangedCxlBuffer) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+    TransferMetadata::SegmentDesc desc{};
+    desc.name = "peer";
+    desc.protocol = "cxl";
+    desc.cxl_name = "test-cxl";
+    TransferMetadata::BufferDesc buffer{};
+    buffer.name = "buffer";
+    buffer.offset = 0x1000;
+    buffer.length = 1024;
+    desc.buffers.push_back(buffer);
+    ASSERT_EQ(client.updateSegmentDesc("peer", desc), 0);
+    auto cached = client.getSegmentDescByName("peer");
+    ASSERT_TRUE(cached);
+    ASSERT_EQ(cached->buffers.size(), 1U);
+    EXPECT_EQ(cached->buffers.front().addr, 0U);
+    EXPECT_EQ(cached->buffers.front().offset, buffer.offset);
+    EXPECT_EQ(client.refreshCachedSegment("peer"), 0);
+}
+
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
        StrictRefreshRejectsUnavailableAndMissingMetadata) {
     ScopedMetadataRefreshConfig restore(0, true);
     auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
@@ -2016,6 +2041,114 @@ TEST_F(TransferMetadataStaleSegmentInvalidationTest,
             << " opaque failures";
     }
 }
+
+#ifdef USE_BAREX
+namespace {
+
+class ScopedEnvVar {
+   public:
+    explicit ScopedEnvVar(const char *name) : name_(name) {
+        const char *val = std::getenv(name);
+        if (val != nullptr) {
+            original_ = std::string(val);
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (original_.has_value()) {
+            setenv(name_.c_str(), original_->c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+
+    void set(const std::string &val) { setenv(name_.c_str(), val.c_str(), 1); }
+
+    void unset() { unsetenv(name_.c_str()); }
+
+   private:
+    std::string name_;
+    std::optional<std::string> original_;
+};
+
+}  // namespace
+
+TEST(BarexMetadataDefaultsTest, BarexPortsAreZeroInitialized) {
+    // Regression guard: RpcMetaDesc::barex_port and HandShakeDesc::barex_port
+    // must be value-initialized to 0 so non-Barex runtime paths and default
+    // construction never read or serialize uninitialized stack bytes.
+    alignas(TransferMetadata::RpcMetaDesc) unsigned char
+        rpc_storage[sizeof(TransferMetadata::RpcMetaDesc)];
+    std::memset(rpc_storage, 0xA5, sizeof(rpc_storage));
+    auto *rpc_desc = new (rpc_storage) TransferMetadata::RpcMetaDesc;
+    EXPECT_EQ(rpc_desc->barex_port, 0u);
+    rpc_desc->~RpcMetaDesc();
+
+    alignas(TransferMetadata::HandShakeDesc) unsigned char
+        hs_storage[sizeof(TransferMetadata::HandShakeDesc)];
+    std::memset(hs_storage, 0x5A, sizeof(hs_storage));
+    auto *hs_desc = new (hs_storage) TransferMetadata::HandShakeDesc;
+    EXPECT_EQ(hs_desc->barex_port, 0u);
+    hs_desc->~HandShakeDesc();
+}
+
+TEST(BarexPortAllocationTest, ValidatesAccPortRangeBounds) {
+    ScopedEnvVar min_guard("ACCL_MIN_PORT");
+    ScopedEnvVar max_guard("ACCL_MAX_PORT");
+
+    // ACCL_MIN_PORT > default max (35000) with ACCL_MAX_PORT unset must return
+    // 0 cleanly instead of dividing by zero in range modulo arithmetic.
+    min_guard.set("35001");
+    max_guard.unset();
+    int sockfd = 42;
+    EXPECT_EQ(findAvailableTcpPort(sockfd, true), 0u);
+    EXPECT_EQ(sockfd, -1);
+
+    // Inverted explicit range [40000, 36000] must also fail cleanly.
+    min_guard.set("40000");
+    max_guard.set("36000");
+    sockfd = 42;
+    EXPECT_EQ(findAvailableTcpPort(sockfd, true), 0u);
+    EXPECT_EQ(sockfd, -1);
+
+    // ACCL_MAX_PORT below default min (17000) with ACCL_MIN_PORT unset must
+    // fail cleanly rather than silently widening to 35000.
+    min_guard.unset();
+    max_guard.set("16000");
+    sockfd = 42;
+    EXPECT_EQ(findAvailableTcpPort(sockfd, true), 0u);
+    EXPECT_EQ(sockfd, -1);
+
+    // Single-port range [p, p] must honor max_port == min_port strictly.
+    min_guard.unset();
+    max_guard.unset();
+    int blocker_fd = -1;
+    const uint16_t pinned_port = findAvailableTcpPort(blocker_fd, true);
+    ASSERT_NE(pinned_port, 0u);
+    ASSERT_GE(blocker_fd, 0);
+    EXPECT_GE(pinned_port, 17000u);
+    EXPECT_LE(pinned_port, 35000u);
+
+    const std::string pinned_str = std::to_string(pinned_port);
+    min_guard.set(pinned_str);
+    max_guard.set(pinned_str);
+
+    int busy_fd = 42;
+    EXPECT_EQ(findAvailableTcpPort(busy_fd, true), 0u);
+    EXPECT_EQ(busy_fd, -1);
+
+    close(blocker_fd);
+    int reopened_fd = -1;
+    const uint16_t reopened_port = findAvailableTcpPort(reopened_fd, true);
+    if (reopened_port != 0u) {
+        EXPECT_EQ(reopened_port, pinned_port);
+        EXPECT_GE(reopened_fd, 0);
+        close(reopened_fd);
+    } else {
+        EXPECT_EQ(reopened_fd, -1);
+    }
+}
+#endif
 
 }  // namespace mooncake
 

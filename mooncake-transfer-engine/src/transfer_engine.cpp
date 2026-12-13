@@ -412,6 +412,10 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
     impl_->setAutoDiscover(config);
 }
 
+void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
+    impl_->setRdmaNotifyEnabled(enabled);
+}
+
 void* TransferEngine::getBaseAddr() { return impl_->getBaseAddr(); }
 
 void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
@@ -1317,6 +1321,10 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
     if (!use_tent_) impl_->setAutoDiscover(config);
 }
 
+void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
+    if (!use_tent_) impl_->setRdmaNotifyEnabled(enabled);
+}
+
 void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
     if (!use_tent_) {
         impl_->setWhitelistFilters(std::move(filters));
@@ -1420,6 +1428,11 @@ std::string TransferEngine::showLinks(bool json) const {
 #endif
 
 namespace mooncake {
+
+void TransferEngine::releaseFailedRegistrationBuffer(OwnedBuffer buffer) {
+    if (!use_tent_ && impl_)
+        impl_->releaseFailedRegistrationBuffer(std::move(buffer));
+}
 
 bool TransferEngine::isBatchSubmitEligible(size_t count) const {
 #ifdef USE_TENT
