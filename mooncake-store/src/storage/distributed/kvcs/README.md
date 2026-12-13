@@ -27,6 +27,15 @@ of the encoded tenant/logical key, never shared staging parts. Multipart writes 
 publication; this cost is not presented as a performance improvement. Definite
 failures clean only this call's inserted staging and private generation, while
 uncertain outcomes retain the existing fail-closed quarantine.
+Puts and deletes share an insert-only physical mutation record acquired before
+layout lookup and held through cleanup. Only its acknowledged owner releases
+it, at most once. Unknown outcomes or failed cleanup retain the record, so a
+process restart does not restore mutation availability; there is no automatic
+takeover or recovery. The record adds SDK calls and uses a fixed 65-byte internal
+key without changing the user-key limit. Raw driver mutations reserve `!` and
+`mc2:` prefixes and `.manifest` / `.part_<digits>` suffixes; public adapter keys
+remain encoded. Generation-zero reads validate current shard counts and sizes
+before copying, allowing stale indexed layouts to be revalidated safely.
 The existing Master capacity provider still requires one mountpoint; data-path
 routing does not imply multi-target capacity or index-only watermark eviction.
 

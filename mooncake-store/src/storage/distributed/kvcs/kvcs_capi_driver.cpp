@@ -47,6 +47,19 @@ constexpr uint64_t kDefaultQueryOperationTimeoutMs = 50;
 constexpr std::string_view kDefaultEfcSocket = "/var/run/kvcs/efc-grpc.sock";
 constexpr std::string_view kLowLevelPartSuffixPrefix = ".part_";
 constexpr std::string_view kLowLevelManifestSuffix = ".manifest";
+constexpr uint32_t kMutationGateKeySize = 65;
+
+bool IsReservedMutationKey(std::string_view key) {
+    if (key.starts_with('!') || key.starts_with("mc2:") ||
+        key.ends_with(kLowLevelManifestSuffix))
+        return true;
+    const size_t part = key.rfind(kLowLevelPartSuffixPrefix);
+    if (part == std::string_view::npos) return false;
+    const auto suffix = key.substr(part + kLowLevelPartSuffixPrefix.size());
+    return !suffix.empty() &&
+           std::all_of(suffix.begin(), suffix.end(),
+                       [](char c) { return c >= '0' && c <= '9'; });
+}
 
 uint32_t DecimalDigits(uint32_t value) {
     uint32_t digits = 1;
@@ -1209,6 +1222,7 @@ enum class SdkStage {
     kMetadata,
     kVerify,
     kRollback,
+    kMutation,
     kCount
 };
 using PhysicalQueryResults = std::vector<tl::expected<std::string, ErrorCode>>;
@@ -1219,7 +1233,8 @@ class KvcsLowLevelClientState {
         : query_workers_(config.query_workers),
           query_batch_size_(config.query_keys_per_batch),
           efc_socket_(config.efc_socket),
-          max_key_size_(config.max_key_size),
+          // Gate identity must not depend on a client's logical key budget.
+          max_key_size_(std::max(config.max_key_size, kMutationGateKeySize)),
           max_value_size_(config.max_value_size),
           max_keys_per_batch_(config.max_keys_per_batch),
           get_workers_(config.get_workers),
@@ -1371,9 +1386,9 @@ class KvcsLowLevelClientState {
             physical_probe_ ? "mooncake_kvcs_probe_sdk_" : "mooncake_kvcs_sdk_";
         const std::array operations{physical_probe_ ? "exists" : "query", "get",
                                     "put", "delete"};
-        constexpr std::array stages{"root",    "manifest", "physical",
-                                    "payload", "metadata", "verify",
-                                    "rollback"};
+        constexpr std::array stages{"root",     "manifest", "physical",
+                                    "payload",  "metadata", "verify",
+                                    "rollback", "mutation"};
         constexpr std::array results{"ok", "timeout", "error"};
         std::lock_guard lock(metrics_mutex_);
         for (size_t op = 0; op < operations.size(); ++op) {
@@ -1956,12 +1971,35 @@ class KvcsCapiDriver final : public KvcsDriver {
                 << group.logical_key
                 << ", mountpoint_index=" << mountpoint_index_;
         }
-        // The existing value may use another physical layout. Check logical
-        // identity before writing either inline data or multipart chunks.
+        KvcsPutShardResults preflight(requests.size());
+        std::vector<MutationLease> leases;
+        std::unordered_map<std::string, size_t> lease_indices;
+        std::vector<size_t> group_leases(groups.size());
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const auto& group = groups[i];
+            if (eligible[group.request_indices.front()] == 0) {
+                for (size_t index : group.request_indices)
+                    preflight[index] =
+                        tl::unexpected(ErrorCode::KVCS_INCOMPLETE);
+                continue;
+            }
+            group_leases[i] =
+                AddMutationGate(group.logical_key, group.request_indices,
+                                leases, lease_indices);
+        }
+        AcquireMutationGates(leases, deadline, preflight);
         std::vector<ObjectKey> logical_keys;
+        std::vector<size_t> query_groups;
         logical_keys.reserve(groups.size());
-        for (const auto& group : groups)
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const auto& group = groups[i];
+            if (!preflight[group.request_indices.front()]) {
+                for (size_t index : group.request_indices) eligible[index] = 0;
+                continue;
+            }
             logical_keys.push_back(group.logical_key);
+            query_groups.push_back(i);
+        }
         // A single-part deployment writes each logical key to exactly that
         // key, so the physical pre-Put check inside PutRecords already answers
         // the logical-identity question for a fresh write. Only the legacy
@@ -1973,16 +2011,17 @@ class KvcsCapiDriver final : public KvcsDriver {
             existing = QueryUntil(logical_keys, deadline,
                                   ObjectStorageQueryMode::kRead,
                                   !single_part_only_ || legacy_layout_probe_);
-            if (existing.size() != groups.size()) {
-                return MakeErrors<KvcsPutShardResults>(
-                    requests.size(), ErrorCode::INTERNAL_ERROR);
+            if (existing.size() != logical_keys.size()) {
+                for (size_t i : query_groups)
+                    for (size_t index : groups[i].request_indices)
+                        preflight[index] =
+                            tl::unexpected(ErrorCode::INTERNAL_ERROR);
+                FinalizeMutationGates(leases, deadline, preflight);
+                return preflight;
             }
         }
-        KvcsPutShardResults preflight(requests.size());
-        for (size_t i = 0; i < groups.size(); ++i) {
-            const auto& group = groups[i];
-            if (eligible[group.request_indices.front()] == 0) continue;
-            if (existing.empty()) continue;
+        for (size_t i = 0; i < existing.size(); ++i) {
+            const auto& group = groups[query_groups[i]];
             if (!existing[i] &&
                 existing[i].error() == ErrorCode::OBJECT_NOT_FOUND)
                 continue;
@@ -2004,8 +2043,18 @@ class KvcsCapiDriver final : public KvcsDriver {
         // sibling chunks this call definitely inserted. Deterministic
         // physical keys do not identify write ownership, so deleting failed or
         // ambiguous keys could destroy an existing or concurrent object.
-        for (const auto& group : groups) {
+        for (size_t group_index = 0; group_index < groups.size();
+             ++group_index) {
+            const auto& group = groups[group_index];
             if (eligible[group.request_indices.front()] == 0) continue;
+            auto& lease = leases[group_leases[group_index]];
+            lease.outcome_known =
+                lease.outcome_known &&
+                std::all_of(group.request_indices.begin(),
+                            group.request_indices.end(),
+                            [&chunk_put](size_t index) {
+                                return chunk_put.outcome_known[index];
+                            });
             const bool failed = std::any_of(
                 group.request_indices.begin(), group.request_indices.end(),
                 [&results](size_t index) { return !results[index]; });
@@ -2041,6 +2090,7 @@ class KvcsCapiDriver final : public KvcsDriver {
                 auto cleanup = DeletePhysicalRecords(
                     rollback_keys, group.logical_key, deadline);
                 if (!cleanup) {
+                    lease.retain = true;
                     put_error = ErrorCode::KVCS_INCOMPLETE;
                     LOG(WARNING)
                         << "KVCS Low Level chunk rollback failed, key="
@@ -2089,6 +2139,7 @@ class KvcsCapiDriver final : public KvcsDriver {
             }
         }
         if (manifest_groups.empty()) {
+            FinalizeMutationGates(leases, deadline, results);
             return results;
         }
 
@@ -2117,6 +2168,7 @@ class KvcsCapiDriver final : public KvcsDriver {
         std::vector<size_t> publish_groups;
         for (size_t group_index : manifest_groups) {
             const auto& group = groups[group_index];
+            auto& lease = leases[group_leases[group_index]];
             std::optional<ErrorCode> group_error;
             bool rollback_safe = true;
             for (size_t request_index : group.request_indices) {
@@ -2130,6 +2182,7 @@ class KvcsCapiDriver final : public KvcsDriver {
                         group_error = error;
                 }
             }
+            lease.outcome_known = lease.outcome_known && rollback_safe;
             if (!group_error) {
                 publish_groups.push_back(group_index);
                 continue;
@@ -2148,6 +2201,7 @@ class KvcsCapiDriver final : public KvcsDriver {
                 auto cleanup = DeletePhysicalRecords(
                     rollback_keys, group.logical_key, deadline);
                 if (!cleanup) {
+                    lease.retain = true;
                     put_error = ErrorCode::KVCS_INCOMPLETE;
                     LOG(WARNING)
                         << "KVCS Low Level private-copy rollback failed, key="
@@ -2163,7 +2217,10 @@ class KvcsCapiDriver final : public KvcsDriver {
                 results[request_index] = tl::make_unexpected(put_error);
         }
         manifest_groups = std::move(publish_groups);
-        if (manifest_groups.empty()) return results;
+        if (manifest_groups.empty()) {
+            FinalizeMutationGates(leases, deadline, results);
+            return results;
+        }
 
         std::vector<std::array<uint8_t, kManifestPayloadSize>> manifest_values(
             manifest_groups.size());
@@ -2190,6 +2247,9 @@ class KvcsCapiDriver final : public KvcsDriver {
         auto& manifest_results = manifest_put.results;
         for (size_t index = 0; index < manifest_results.size(); ++index) {
             const auto& group = groups[manifest_groups[index]];
+            auto& lease = leases[group_leases[manifest_groups[index]]];
+            lease.outcome_known =
+                lease.outcome_known && manifest_put.outcome_known[index];
             if (manifest_results[index]) {
                 std::vector<std::string> staging_keys;
                 for (size_t request_index : group.request_indices) {
@@ -2199,6 +2259,7 @@ class KvcsCapiDriver final : public KvcsDriver {
                 auto cleanup = DeletePhysicalRecords(
                     staging_keys, group.logical_key, deadline);
                 if (!cleanup) {
+                    lease.retain = true;
                     LOG(WARNING)
                         << "KVCS Low Level committed staging cleanup failed, "
                            "key="
@@ -2226,6 +2287,7 @@ class KvcsCapiDriver final : public KvcsDriver {
                 auto cleanup = DeletePhysicalRecords(
                     rollback_keys, group.logical_key, deadline);
                 if (!cleanup) {
+                    lease.retain = true;
                     put_error = ErrorCode::KVCS_INCOMPLETE;
                     LOG(WARNING)
                         << "KVCS Low Level manifest rollback failed, key="
@@ -2258,6 +2320,7 @@ class KvcsCapiDriver final : public KvcsDriver {
                 results[request_index] = tl::make_unexpected(put_error);
             }
         }
+        FinalizeMutationGates(leases, deadline, results);
         return results;
     }
 
@@ -2275,6 +2338,11 @@ class KvcsCapiDriver final : public KvcsDriver {
             return MakeErrors<Results>(objects.size(),
                                        ErrorCode::KVCS_UNAVAILABLE);
         if (objects.empty()) return {};
+        if (std::any_of(objects.begin(), objects.end(), [](const auto& object) {
+                return object.key.starts_with('!');
+            }))
+            return MakeErrors<Results>(objects.size(),
+                                       ErrorCode::INVALID_PARAMS);
         if (!probe_context_->Acquire(deadline))
             return MakeErrors<Results>(objects.size(), ErrorCode::RPC_TIMEOUT);
         struct Admission {
@@ -2506,7 +2574,9 @@ class KvcsCapiDriver final : public KvcsDriver {
             active_keys.reserve(count);
             active_indices.reserve(count);
             for (size_t index = 0; index < count; ++index) {
-                if (IsLogicalKeyQuarantined(logical_keys[index])) {
+                if (logical_keys[index].starts_with('!')) {
+                    results[index] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+                } else if (IsLogicalKeyQuarantined(logical_keys[index])) {
                     results[index] = tl::unexpected(ErrorCode::KVCS_INCOMPLETE);
                 } else {
                     active_keys.push_back(std::move(logical_keys[index]));
@@ -2616,6 +2686,22 @@ class KvcsCapiDriver final : public KvcsDriver {
                 auto manifests = MakeErrors<KvcsDriverQueryResults>(
                     keys.size(), ErrorCode::INTERNAL_ERROR);
                 ResolveChunkManifests(keys, missing, manifests, deadline);
+                std::vector<bool> layout_matches(keys.size(), true);
+                for (const auto& request : requests) {
+                    if (request.total_shard <= 1 ||
+                        request.write_generation != UUID{})
+                        continue;
+                    auto entry = key_indices.find(request.logical_key);
+                    if (entry == key_indices.end()) continue;
+                    const auto& manifest = manifests[entry->second];
+                    if (!manifest) continue;
+                    if (request.total_shard != manifest->total_shard ||
+                        request.shard_id >= manifest->shards.size() ||
+                        manifest->shards[request.shard_id].shard_id !=
+                            request.shard_id ||
+                        request.size != manifest->shards[request.shard_id].size)
+                        layout_matches[entry->second] = false;
+                }
                 KvcsGetShardResults results(requests.size());
                 std::vector<KvcsShardGetRequest> resolved;
                 std::vector<size_t> owners;
@@ -2624,6 +2710,13 @@ class KvcsCapiDriver final : public KvcsDriver {
                 for (size_t i = 0; i < requests.size(); ++i) {
                     auto request = requests[i];
                     auto entry = key_indices.find(request.logical_key);
+                    if (request.total_shard > 1 &&
+                        request.write_generation == UUID{} &&
+                        entry != key_indices.end() &&
+                        !layout_matches[entry->second]) {
+                        results[i] = tl::unexpected(ErrorCode::KVCS_INCOMPLETE);
+                        continue;
+                    }
                     if (request.total_shard > 1 &&
                         request.write_generation == UUID{} &&
                         entry != key_indices.end()) {
@@ -2776,19 +2869,53 @@ class KvcsCapiDriver final : public KvcsDriver {
                                                  ErrorCode::INVALID_PARAMS);
         }
 
-        auto query_results =
-            QueryUntil(logical_keys, OperationDeadline(operation_timeout_ms_),
-                       ObjectStorageQueryMode::kRead);
-        if (query_results.size() != logical_keys.size()) {
+        const auto deadline = OperationDeadline(operation_timeout_ms_);
+        if (std::any_of(logical_keys.begin(), logical_keys.end(),
+                        [this](const auto& key) {
+                            return !IsKvcsKeyStringSafe(key, max_key_size_) ||
+                                   IsReservedMutationKey(key);
+                        }))
             return MakeErrors<KvcsDeleteResults>(logical_keys.size(),
-                                                 ErrorCode::INTERNAL_ERROR);
-        }
+                                                 ErrorCode::INVALID_PARAMS);
         KvcsDeleteResults results(logical_keys.size());
+        std::vector<MutationLease> leases;
+        std::unordered_map<std::string, size_t> lease_indices;
+        std::vector<size_t> owner_leases(logical_keys.size());
+        for (size_t i = 0; i < logical_keys.size(); ++i) {
+            if (IsLogicalKeyQuarantined(logical_keys[i])) {
+                results[i] = tl::unexpected(ErrorCode::KVCS_INCOMPLETE);
+                continue;
+            }
+            const std::array<size_t, 1> owner{i};
+            owner_leases[i] =
+                AddMutationGate(logical_keys[i], owner, leases, lease_indices);
+        }
+        AcquireMutationGates(leases, deadline, results);
+        std::vector<ObjectKey> active_keys;
+        std::vector<size_t> active_owners;
+        for (size_t i = 0; i < logical_keys.size(); ++i) {
+            if (!results[i]) continue;
+            active_keys.push_back(logical_keys[i]);
+            active_owners.push_back(i);
+        }
+        auto active_query =
+            QueryUntil(active_keys, deadline, ObjectStorageQueryMode::kRead);
+        if (active_query.size() != active_keys.size()) {
+            for (size_t owner : active_owners)
+                results[owner] = tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            FinalizeMutationGates(leases, deadline, results);
+            return results;
+        }
+        auto query_results = MakeErrors<KvcsDriverQueryResults>(
+            logical_keys.size(), ErrorCode::INTERNAL_ERROR);
+        for (size_t i = 0; i < active_owners.size(); ++i)
+            query_results[active_owners[i]] = std::move(active_query[i]);
         std::vector<std::string> data_keys;
         std::vector<size_t> data_owners;
         std::vector<std::string> manifest_keys;
         std::vector<size_t> manifest_owners;
         for (size_t index = 0; index < query_results.size(); ++index) {
+            if (!results[index]) continue;
             if (IsLogicalKeyQuarantined(logical_keys[index])) {
                 results[index] =
                     tl::make_unexpected(ErrorCode::KVCS_INCOMPLETE);
@@ -2858,17 +2985,23 @@ class KvcsCapiDriver final : public KvcsDriver {
             }
             std::vector<int> statuses(keys.size());
             const int count = static_cast<int>(keys.size());
+            if (std::chrono::steady_clock::now() >= deadline) {
+                for (size_t owner : owners)
+                    if (results[owner])
+                        results[owner] = tl::unexpected(ErrorCode::RPC_TIMEOUT);
+                return;
+            }
             const int call_status = client_state_->Call(
                 SdkOperation::kDelete, SdkStage::kPhysical, count, [&] {
                     return kvcs_ll_batch_delete(
                         client_, key_pointers.data(), count, statuses.data(),
-                        count, OperationDeadlineNs(operation_timeout_ms_),
-                        &batch_options_);
+                        count, DeadlineNs(deadline), &batch_options_);
                 });
             if (call_status < 0) {
                 const ErrorCode error = MapCallStatus(call_status);
                 QuarantinePhysicalRecords(keys, "delete-call", error);
                 for (const size_t owner : owners) {
+                    leases[owner_leases[owner]].outcome_known = false;
                     QuarantineLogicalKey(logical_keys[owner], "delete-call",
                                          error);
                 }
@@ -2885,6 +3018,7 @@ class KvcsCapiDriver final : public KvcsDriver {
                 const ErrorCode error = MapItemStatus(statuses[index]);
                 if (error == ErrorCode::OBJECT_NOT_FOUND) continue;
                 if (!IsDefinitePerItemDeleteRejection(statuses[index])) {
+                    leases[owner_leases[owners[index]]].outcome_known = false;
                     const std::array<std::string, 1> ambiguous_key{keys[index]};
                     QuarantinePhysicalRecords(ambiguous_key, "delete-item",
                                               error);
@@ -2914,6 +3048,7 @@ class KvcsCapiDriver final : public KvcsDriver {
             }
         }
         delete_physical(ready_manifest_keys, ready_manifest_owners);
+        FinalizeMutationGates(leases, deadline, results);
         return results;
     }
 
@@ -2937,6 +3072,113 @@ class KvcsCapiDriver final : public KvcsDriver {
         std::vector<bool> inserted;
         std::vector<bool> outcome_known;
     };
+
+    struct MutationLease {
+        std::string key;
+        std::vector<size_t> owners;
+        bool acquired = false;
+        bool outcome_known = true;
+        bool retain = false;
+        bool release_attempted = false;
+    };
+
+    size_t AddMutationGate(
+        std::string_view logical_key, std::span<const size_t> owners,
+        std::vector<MutationLease>& leases,
+        std::unordered_map<std::string, size_t>& lease_indices) const {
+        std::string key = "!" + object_storage_signing::Sha256Hex(logical_key);
+        auto [entry, inserted] = lease_indices.emplace(key, leases.size());
+        if (inserted) leases.push_back(MutationLease{.key = std::move(key)});
+        auto& lease = leases[entry->second];
+        lease.owners.insert(lease.owners.end(), owners.begin(), owners.end());
+        return entry->second;
+    }
+
+    void AcquireMutationGates(std::vector<MutationLease>& leases,
+                              std::chrono::steady_clock::time_point deadline,
+                              KvcsIoResults& results) const {
+        uint8_t value = 1;
+        const Slice slice{&value, 1};
+        std::vector<RawPutRecord> records;
+        records.reserve(leases.size());
+        for (const auto& lease : leases)
+            records.push_back(RawPutRecord{
+                .logical_key = lease.key,
+                .key = lease.key,
+                .slices = std::span<const Slice>(&slice, 1),
+                .size = 1,
+            });
+        auto put = PutRecords(records, deadline, {}, {}, SdkStage::kMutation);
+        for (size_t i = 0; i < leases.size(); ++i) {
+            auto& lease = leases[i];
+            // Only an acknowledged insertion owns a gate, never matching bytes.
+            lease.acquired = put.inserted[i];
+            lease.outcome_known = put.outcome_known[i];
+            lease.retain = !lease.outcome_known;
+            if (lease.acquired) continue;
+            const ErrorCode error = !lease.outcome_known || put.results[i] ||
+                                            put.results[i].error() ==
+                                                ErrorCode::OBJECT_ALREADY_EXISTS
+                                        ? ErrorCode::KVCS_INCOMPLETE
+                                        : put.results[i].error();
+            for (size_t owner : lease.owners)
+                results[owner] = tl::unexpected(error);
+        }
+    }
+
+    void FinalizeMutationGates(std::vector<MutationLease>& leases,
+                               std::chrono::steady_clock::time_point deadline,
+                               KvcsIoResults& results) const {
+        std::vector<size_t> release_indices;
+        for (size_t i = 0; i < leases.size(); ++i) {
+            auto& lease = leases[i];
+            if (!lease.acquired) continue;
+            if (!lease.outcome_known) lease.retain = true;
+            if (lease.retain) {
+                for (size_t owner : lease.owners)
+                    if (results[owner])
+                        results[owner] =
+                            tl::unexpected(ErrorCode::KVCS_INCOMPLETE);
+            } else if (!lease.release_attempted) {
+                release_indices.push_back(i);
+            }
+        }
+        const size_t batch =
+            ring_batch_size_ == 0 ? release_indices.size() : ring_batch_size_;
+        for (size_t begin = 0; begin < release_indices.size(); begin += batch) {
+            const int count = static_cast<int>(
+                std::min(batch, release_indices.size() - begin));
+            std::vector<const char*> keys;
+            keys.reserve(count);
+            for (size_t i = begin; i < begin + count; ++i) {
+                auto& lease = leases[release_indices[i]];
+                lease.release_attempted = true;
+                keys.push_back(lease.key.c_str());
+            }
+            std::vector<int> statuses(count);
+            const int call_status =
+                std::chrono::steady_clock::now() >= deadline
+                    ? -ETIMEDOUT
+                    : client_state_->Call(
+                          SdkOperation::kDelete, SdkStage::kMutation, count,
+                          [&] {
+                              return kvcs_ll_batch_delete(
+                                  client_, keys.data(), count, statuses.data(),
+                                  count, DeadlineNs(deadline), &batch_options_);
+                          });
+            for (size_t i = 0; i < static_cast<size_t>(count); ++i) {
+                auto& lease = leases[release_indices[begin + i]];
+                if (call_status >= 0 &&
+                    MapItemStatus(statuses[i]) == ErrorCode::OK)
+                    continue;
+                lease.retain = true;
+                for (size_t owner : lease.owners)
+                    if (results[owner])
+                        results[owner] =
+                            tl::unexpected(ErrorCode::KVCS_INCOMPLETE);
+            }
+        }
+    }
 
     bool IsPhysicalRecordQuarantined(std::string_view key) const {
         std::lock_guard lock(quarantine_mutex_);
@@ -3069,7 +3311,8 @@ class KvcsCapiDriver final : public KvcsDriver {
             }
             const uint32_t key_limit =
                 LowLevelLogicalKeyLimit(max_key_size_, request.total_shard);
-            if (!ValidateShardRequest(request, key_limit, max_value_size_) ||
+            if (IsReservedMutationKey(request.logical_key) ||
+                !ValidateShardRequest(request, key_limit, max_value_size_) ||
                 (request.total_shard > 1 &&
                  (max_value_size_ > (uint64_t{1} << 32) ||
                   !IsKvcsKeyStringSafe(
@@ -3118,7 +3361,7 @@ class KvcsCapiDriver final : public KvcsDriver {
     }
 
     bool ValidateGetRequest(const KvcsShardGetRequest& request) const {
-        if (request.total_shard == 0 ||
+        if (request.logical_key.starts_with('!') || request.total_shard == 0 ||
             request.total_shard > kKvcsMaxMaterializedShards) {
             return false;
         }
@@ -3239,8 +3482,10 @@ class KvcsCapiDriver final : public KvcsDriver {
             records.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
         std::vector<bool> inserted(records.size(), false);
         std::vector<bool> outcome_known(records.size(), true);
+        const auto key_limit =
+            stage == SdkStage::kMutation ? kMutationGateKeySize : max_key_size_;
         for (size_t index = 0; index < records.size(); ++index) {
-            if (!IsKvcsKeyStringSafe(records[index].key, max_key_size_)) {
+            if (!IsKvcsKeyStringSafe(records[index].key, key_limit)) {
                 return {
                     .results = MakeErrors<KvcsPutShardResults>(
                         records.size(), ErrorCode::INVALID_PARAMS),
@@ -3253,9 +3498,10 @@ class KvcsCapiDriver final : public KvcsDriver {
         std::vector<ObjectKey> physical_keys;
         physical_keys.reserve(records.size());
         for (const auto& record : records) physical_keys.push_back(record.key);
-        auto existing =
-            client_state_->Query(physical_keys, deadline, batch_options_,
-                                 SdkOperation::kQuery, SdkStage::kPhysical);
+        auto existing = client_state_->Query(
+            physical_keys, deadline, batch_options_, SdkOperation::kQuery,
+            stage == SdkStage::kMutation ? SdkStage::kMutation
+                                         : SdkStage::kPhysical);
 
         std::vector<size_t> put_indices;
         put_indices.reserve(records.size());

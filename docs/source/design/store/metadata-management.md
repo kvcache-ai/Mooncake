@@ -92,6 +92,22 @@ layouts, multipart write generations, and observed epoch/registration tokens
 in both directions. Published multipart manifests reference private write
 generations bound to the encoded tenant/logical key, so another writer's
 staging rollback cannot erase their payload or misassociate another key's data.
+Generation-zero multipart reads validate the current manifest's shard count
+and sizes before copying bytes; a changed layout triggers revalidation instead
+of acknowledging a truncated value.
+
+Provider puts and deletes acquire the same insert-only physical mutation record
+before querying the logical layout and retain it through publication, rollback,
+and cleanup. Its `!`-prefixed SHA-256 key is independent of each client's logical
+key-size limit; SDK buffers accommodate this internal 65-byte key without
+expanding the user-key limit. Only the acknowledged owner releases the record,
+at most once. Unknown outcomes or cleanup failures retain it and block later
+mutations; there is no timeout takeover or automatic recovery. A failed release
+cannot turn an otherwise successful operation into an acknowledgement. Raw
+provider mutations reject `!` and `mc2:` prefixes, `.manifest` suffixes, and
+`.part_<digits>` suffixes; public adapter keys remain tenant/logical-key encoded.
+These records add SDK operations and are not Master metadata authority.
+
 Probe rounds retain pending batches per tenant and skip offline probe routes
 without consuming their cursors or retry state; dispatch pacing remains shared.
 Registered key prefixes compress index keys;
