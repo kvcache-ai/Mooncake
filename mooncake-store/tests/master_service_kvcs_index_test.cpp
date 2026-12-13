@@ -499,15 +499,15 @@ TEST_F(MasterKvcsIndexTest, OldSequenceAndForeignEpochCannotRevokeNewWrite) {
 
 TEST_F(MasterKvcsIndexTest, CachedReadTokenCannotRevokeNewRegistration) {
     const auto old = service->RegisterKvcsObjects(client_id, tenant, backend,
-                                                 {{"cached-token", 123}});
+                                                  {{"cached-token", 123}});
     ASSERT_TRUE(old);
-    const auto current = service->RegisterKvcsObjects(client_id, tenant, backend,
-                                                     {{"cached-token", 456}});
+    const auto current = service->RegisterKvcsObjects(
+        client_id, tenant, backend, {{"cached-token", 456}});
     ASSERT_TRUE(current);
     auto foreign = current->front().token;
     foreign.master_epoch.first ^= 1;
-    const std::array<KvcsIndexToken, 3> candidates{
-        old->front().token, foreign, current->front().token};
+    const std::array<KvcsIndexToken, 3> candidates{old->front().token, foreign,
+                                                   current->front().token};
     const auto now =
         std::chrono::steady_clock::time_point(std::chrono::seconds(100));
     for (size_t i = 0; i < candidates.size(); ++i) {
@@ -516,11 +516,11 @@ TEST_F(MasterKvcsIndexTest, CachedReadTokenCannotRevokeNewRegistration) {
             tl::in_place, std::vector<Replica::Descriptor>{},
             now + std::chrono::milliseconds(1234), std::nullopt, tenant.value(),
             HotCachePutToken{},
-            std::vector<ProviderReadContext>{{
-                .logical_key = "cached-token",
-                .total_size = 123,
-                .layout_known = false,
-                .kvcs_index_token = candidates[i]}});
+            std::vector<ProviderReadContext>{
+                {.logical_key = "cached-token",
+                 .total_size = 123,
+                 .layout_known = false,
+                 .kvcs_index_token = candidates[i]}});
         const auto cached = to_cached_query_result_response(query, now);
         ASSERT_TRUE(cached.success);
         const auto wire = struct_pack::serialize(cached);
