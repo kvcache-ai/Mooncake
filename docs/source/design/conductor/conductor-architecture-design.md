@@ -215,8 +215,8 @@ invalid subscription fields are logged and skipped.
 
 | Key | Default | Description |
 |---|---|---|
-| `http_server_port` | `13333` without a config file | HTTP port. Set it explicitly. |
-| `rpc_server_port` | `13334` | RPC port. `0` disables the RPC server. |
+| `http_server_port` | `13333` without a config file | HTTP port (`0`..`65535`). Out-of-range values log an error and exit. |
+| `rpc_server_port` | `13334` | RPC port (`0`..`65535`). `0` disables the RPC server; out-of-range values log an error and exit. |
 | `max_blocks_per_context` | `200000` | Prefix entries kept per context (tenant, model, LoRA, block size); the oldest are evicted beyond it. `0` disables the cap. |
 | `kvevent_instance` | none | Static services keyed by name. |
 

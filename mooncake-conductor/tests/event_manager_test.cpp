@@ -3527,6 +3527,51 @@ TEST(ParseConfig, MissingPortFieldZeroesPort) {
     std::remove(path.c_str());
 }
 
+TEST(ParseConfigDeathTest, RejectsOutOfRangePorts) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ConfigEnvGuard guard;
+    const std::string path = ::testing::TempDir() + "conductor_cfg_port.json";
+    guard.SetPath(path);
+    for (const char* body :
+         {R"({"http_server_port": 70000})", R"({"http_server_port": -1})",
+          R"({"http_server_port": 65536})",
+          R"({"http_server_port": 2147483648})",
+          R"({"http_server_port": -0.5})", R"({"http_server_port": 65535.9})",
+          R"({"http_server_port": "8080"})", R"({"rpc_server_port": 70000})",
+          R"({"rpc_server_port": -1})", R"({"rpc_server_port": 65536})",
+          R"({"rpc_server_port": 2147483648})", R"({"rpc_server_port": -0.5})",
+          R"({"rpc_server_port": 65535.9})",
+          R"({"rpc_server_port": "8080"})"}) {
+        SCOPED_TRACE(body);
+        {
+            std::ofstream out(path);
+            out << body;
+        }
+        int port = 0;
+        int rpc_port = 0;
+        EXPECT_EXIT(mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port),
+                    ::testing::ExitedWithCode(1), "");
+    }
+    std::remove(path.c_str());
+}
+
+TEST(ParseConfig, AcceptsPortBounds) {
+    ConfigEnvGuard guard;
+    const std::string path =
+        ::testing::TempDir() + "conductor_cfg_port_ok.json";
+    {
+        std::ofstream out(path);
+        out << R"({"http_server_port": 0, "rpc_server_port": 65535})";
+    }
+    guard.SetPath(path);
+    int port = -1;
+    int rpc_port = -1;
+    mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
+    EXPECT_EQ(port, 0);
+    EXPECT_EQ(rpc_port, 65535);
+    std::remove(path.c_str());
+}
+
 TEST(ParseConfigDeathTest, MalformedJsonExits) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     ConfigEnvGuard guard;
