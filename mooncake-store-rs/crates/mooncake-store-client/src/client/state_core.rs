@@ -155,8 +155,19 @@ impl SuspectRuntimeCache {
     }
 
     pub(crate) fn contains(&mut self, runtime: &ClientRuntimeId) -> bool {
+        if self.suspects.is_empty() {
+            return false;
+        }
         self.prune_unobserved();
         self.suspects.contains_key(runtime)
+    }
+
+    pub(crate) fn snapshot(&mut self) -> BTreeSet<ClientRuntimeId> {
+        if self.suspects.is_empty() {
+            return BTreeSet::new();
+        }
+        self.prune_unobserved();
+        self.suspects.keys().cloned().collect()
     }
 
     pub(crate) fn clear(&mut self, runtime: &ClientRuntimeId) {
@@ -164,6 +175,9 @@ impl SuspectRuntimeCache {
     }
 
     pub(crate) fn reconcile_with_leases(&mut self, leases: &[ClientLease]) {
+        if self.suspects.is_empty() {
+            return;
+        }
         let now = Instant::now();
         self.suspects.retain(|runtime, entry| {
             let Some(lease) = leases.iter().find(|lease| lease.runtime == *runtime) else {
@@ -174,6 +188,9 @@ impl SuspectRuntimeCache {
     }
 
     fn prune_unobserved(&mut self) {
+        if self.suspects.is_empty() {
+            return;
+        }
         let now = Instant::now();
         self.suspects
             .retain(|_, entry| entry.is_observed() || !entry.quarantine_elapsed(now));
@@ -396,7 +413,35 @@ mod state_core_tests {
         ];
 
         assert!(!membership_equivalent(&left, &right));
-    }    #[test]
+    }
+
+    #[test]
+    fn suspect_runtime_cache_snapshot_matches_contains_and_empty_fast_path() {
+        let mut cache = SuspectRuntimeCache::default();
+        let rt_a = ClientRuntimeId::new("node-a", ClientEpoch(1));
+        let rt_b = ClientRuntimeId::new("node-b", ClientEpoch(1));
+        assert!(!cache.contains(&rt_a));
+        assert!(cache.snapshot().is_empty());
+
+        let future = Instant::now() + Duration::from_secs(60);
+        cache.mark(rt_a.clone(), future, None);
+        assert!(cache.contains(&rt_a));
+        assert!(!cache.contains(&rt_b));
+        let snap = cache.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert!(snap.contains(&rt_a));
+
+        cache.clear(&rt_a);
+        assert!(!cache.contains(&rt_a));
+        assert!(cache.snapshot().is_empty());
+
+        let expired = Instant::now() - Duration::from_millis(1);
+        cache.mark(rt_b.clone(), expired, None);
+        assert!(cache.snapshot().is_empty());
+        assert!(!cache.contains(&rt_b));
+    }
+
+    #[test]
     fn stale_route_track_does_not_clear_reused_generation_pending_publication() {
         let owner = ClientRuntimeId::new("pending-owner", ClientEpoch(1));
         let segment_name = SegmentName::new("pending-segment");
