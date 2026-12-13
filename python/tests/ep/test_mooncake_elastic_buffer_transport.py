@@ -193,8 +193,7 @@ def test_buffer_size_hint_reserves_room_for_ranks_on_other_nodes(
 def test_buffer_size_hint_exact_layout_bounds_and_parity(monkeypatch) -> None:
     monkeypatch.setattr(elastic_buffer_module, "_ep_device_type", lambda: "cuda")
     prefix = (
-        ElasticBuffer._workspace_num_bytes()
-        + ElasticBuffer._atomic_scratch_num_bytes()
+        ElasticBuffer._workspace_num_bytes() + ElasticBuffer._atomic_scratch_num_bytes()
     )
 
     native_calc = None
