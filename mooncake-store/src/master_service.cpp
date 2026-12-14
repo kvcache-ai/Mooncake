@@ -5282,6 +5282,9 @@ MasterService::AllocateNoFReplicas(
 
 namespace {
 
+// Bound the number of keys processed under one shared master lock.
+constexpr size_t kBatchWriteChunkSize = 4;
+
 std::string_view ExtractPreferredMemorySegment(
     const std::vector<Replica::Descriptor>& replicas) {
     std::string_view preferred;
@@ -5572,7 +5575,6 @@ auto MasterService::AllocateReplicas(
 auto MasterService::InsertMetadata(
     MetadataAccessorRW& accessor, const UUID& client_id, uint64_t value_length,
     const ReplicateConfig& config, const KeyWriteHints& hints,
-    const std::chrono::system_clock::time_point& now,
     const ResolvedSoftPinRequest& soft_pin_request,
     std::vector<Replica>&& replicas,
     std::optional<std::chrono::system_clock::time_point>
@@ -5632,9 +5634,9 @@ auto MasterService::InsertMetadata(
     }
 
     accessor.Publish(
-        client_id, now, value_length, std::move(replicas),
-        std::move(committed_soft_pin_timeout), config.with_hard_pin,
-        config.data_type, std::string(hints.group_id),
+        client_id, std::chrono::system_clock::now(), value_length,
+        std::move(replicas), std::move(committed_soft_pin_timeout),
+        config.with_hard_pin, config.data_type, std::string(hints.group_id),
         std::string(hints.residency_affinity_id), hints.kv_cache_kind);
     auto& metadata = accessor.Get();
     metadata.shared_kv_allocation_id = shared_allocation_id;
@@ -5656,9 +5658,7 @@ auto MasterService::InsertMetadata(
 auto MasterService::AllocateAndInsertMetadata(
     MetadataAccessorRW& accessor, const UUID& client_id, uint64_t value_length,
     const ReplicateConfig& config, const std::string& writer_host_id,
-    const KeyWriteHints& hints,
-    const std::chrono::system_clock::time_point& now,
-    const ResolvedSoftPinRequest& soft_pin_request,
+    const KeyWriteHints& hints, const ResolvedSoftPinRequest& soft_pin_request,
     std::optional<std::chrono::system_clock::time_point>
         committed_soft_pin_timeout,
     std::optional<uint64_t>* dfs_exhaustion_epoch,
@@ -5680,7 +5680,7 @@ auto MasterService::AllocateAndInsertMetadata(
         return tl::make_unexpected(allocation_result.error());
     }
 
-    return InsertMetadata(accessor, client_id, value_length, config, hints, now,
+    return InsertMetadata(accessor, client_id, value_length, config, hints,
                           soft_pin_request,
                           std::move(allocation_result.value()),
                           std::move(committed_soft_pin_timeout));
@@ -5877,7 +5877,6 @@ auto MasterService::PutStartInNamespace(
     metadata::Namespace& ns, const UUID& client_id, const std::string& key,
     uint64_t slice_length, const ReplicateConfig& config,
     const WriteStartCommon& write_common, const KeyWriteHints& hints,
-    std::chrono::system_clock::time_point now,
     std::optional<uint64_t>* dfs_exhaustion_epoch,
     BatchAllocationContext* alloc_ctx)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
@@ -5895,12 +5894,14 @@ auto MasterService::PutStartInNamespace(
     if (accessor.IsPublished()) {
         auto& metadata = accessor.Get();
         if (metadata.HasReplica(&Replica::fn_is_completed) ||
-            metadata.put_start_time + put_start_discard_timeout_sec_ >= now) {
+            metadata.put_start_time + put_start_discard_timeout_sec_ >=
+                std::chrono::system_clock::now()) {
             // A put of what the store already holds is a read of it: the
             // writer just showed the object is still wanted.
             if (HasReadableReplica(metadata)) {
                 metadata.ExtendReadLeaseTo(
-                    now + std::chrono::milliseconds(default_kv_lease_ttl_));
+                    std::chrono::system_clock::now() +
+                    std::chrono::milliseconds(default_kv_lease_ttl_));
             }
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
         }
@@ -5926,7 +5927,7 @@ auto MasterService::PutStartInNamespace(
 
     return AllocateAndInsertMetadata(
         accessor, client_id, slice_length, config, write_common.writer_host_id,
-        hints, now, write_common.soft_pin_request, std::nullopt,
+        hints, write_common.soft_pin_request, std::nullopt,
         dfs_exhaustion_epoch, alloc_ctx);
 }
 
@@ -5982,7 +5983,6 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         config, plan->group_id, plan->residency_affinity_id);
     auto admit = [&](std::optional<uint64_t>* dfs_exhaustion_epoch)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-        const auto now = std::chrono::system_clock::now();
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         if (*member_tier == WeightResidencyState::COLD) {
             // The accessor holds the key across the stale cleanup and the
@@ -6003,7 +6003,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 auto& metadata = accessor.Get();
                 if (metadata.HasReplica(&Replica::fn_is_completed) ||
                     metadata.put_start_time + put_start_discard_timeout_sec_ >=
-                        now) {
+                        std::chrono::system_clock::now()) {
                     if (HasReadableReplica(metadata)) {
                         metadata.GrantReadLease(
                             std::chrono::milliseconds(default_kv_lease_ttl_));
@@ -6053,14 +6053,14 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                                       ReplicaStatus::PROCESSING,
                                       guard->second.Session());
                 return InsertMetadata(accessor, client_id, slice_length, config,
-                                      hints, now, plan->soft_pin_request,
+                                      hints, plan->soft_pin_request,
                                       std::move(replicas), std::nullopt);
             }
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
         metadata::Namespace& ns = namespaces_.GetOrCreate(normalized_tenant);
         return PutStartInNamespace(ns, client_id, key, slice_length, config,
-                                   *plan, hints, now, dfs_exhaustion_epoch);
+                                   *plan, hints, dfs_exhaustion_epoch);
     };
 
     // Tenant over-quota remains a background-eviction concern. Bucket-count
@@ -6277,25 +6277,23 @@ MasterService::BatchPutStart(const UUID& client_id,
     const bool has_group_ids = config.group_ids.has_value();
     const bool has_affinity_ids = config.residency_affinity_ids.has_value();
 
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_,
+                                                    std::defer_lock);
     metadata::Namespace* ns = nullptr;
-    auto now = std::chrono::system_clock::now();
-
-    auto delegate_to_put_start = [&](size_t index) -> PutStartResult {
-        shared_lock.unlock();
+    auto release = [&] {
         ns = nullptr;
-        auto res = PutStart(client_id, keys[index], normalized_tenant,
-                            slice_lengths[index],
-                            BuildSingleKeyFallbackConfig(
-                                config, index, same_node_preferred_segment));
-        shared_lock.lock();
-        return res;
+        if (shared_lock.owns_lock()) shared_lock.unlock();
+    };
+    auto delegate_to_put_start = [&](size_t index) -> PutStartResult {
+        release();
+        return PutStart(client_id, keys[index], normalized_tenant,
+                        slice_lengths[index],
+                        BuildSingleKeyFallbackConfig(
+                            config, index, same_node_preferred_segment));
     };
 
     for (size_t i = 0; i < keys.size(); ++i) {
-        if ((i & 63u) == 0 && i > 0) {
-            now = std::chrono::system_clock::now();
-        }
+        if (i % kBatchWriteChunkSize == 0) release();
         const std::string& key = keys[i];
         const uint64_t slice_length = slice_lengths[i];
         if (key.empty() || slice_length == 0 ||
@@ -6322,13 +6320,14 @@ MasterService::BatchPutStart(const UUID& client_id,
             result = delegate_to_put_start(i);
         } else {
             if (ns == nullptr) {
+                shared_lock.lock();
                 ns = &namespaces_.GetOrCreate(normalized_tenant);
             }
             const KeyWriteHints hints =
                 KeyWriteHints::FromConfig(config, group_id, affinity_id, i);
             std::optional<uint64_t> dfs_exhaustion_epoch;
             result = PutStartInNamespace(*ns, client_id, key, slice_length,
-                                         config, *write_common, hints, now,
+                                         config, *write_common, hints,
                                          &dfs_exhaustion_epoch, &alloc_ctx);
             if (!result && dfs_exhaustion_epoch.has_value()) {
                 result = delegate_to_put_start(i);
@@ -6353,7 +6352,6 @@ auto MasterService::PutEndInNamespace(metadata::Namespace& ns,
                                       const UUID& client_id,
                                       const ObjectMeta& object_meta,
                                       ReplicaType replica_type,
-                                      std::chrono::system_clock::time_point now,
                                       CacheTotalDelta* cache_delta,
                                       std::optional<ReplicaID> cold_reservation)
     -> tl::expected<void, ErrorCode> {
@@ -6467,6 +6465,8 @@ auto MasterService::PutEndInNamespace(metadata::Namespace& ns,
         }
     }
 
+    // Key acquisition and DFS commit may block. Start TTLs at completion.
+    const auto now = std::chrono::system_clock::now();
     if (!had_completed_replica && completed_pending_replica &&
         metadata.HasReplica(&Replica::fn_is_completed)) {
         const auto soft_pin_result = metadata.CommitPendingSoftPin(now);
@@ -6549,8 +6549,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         LOG(ERROR) << "key=" << object_meta.key << ", error=object_not_found";
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
-    return PutEndInNamespace(*ns, client_id, object_meta, replica_type,
-                             std::chrono::system_clock::now(), nullptr,
+    return PutEndInNamespace(*ns, client_id, object_meta, replica_type, nullptr,
                              cold_reservation);
 }
 
@@ -6820,28 +6819,28 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutEnd(
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(object_metas.size());
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    metadata::Namespace* ns = namespaces_.Lookup(normalized_tenant);
-    if (ns == nullptr) {
-        for (const auto& object_meta : object_metas) {
-            LOG(ERROR) << "key=" << object_meta.key
-                       << ", error=object_not_found";
-            results.emplace_back(
-                tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
+    for (size_t first = 0; first < object_metas.size();
+         first += kBatchWriteChunkSize) {
+        const auto last =
+            std::min(first + kBatchWriteChunkSize, object_metas.size());
+        std::shared_lock shared_lock(master_state_mutex_);
+        metadata::Namespace* ns = namespaces_.Lookup(normalized_tenant);
+        if (ns == nullptr) {
+            for (size_t i = first; i < last; ++i) {
+                LOG(ERROR) << "key=" << object_metas[i].key
+                           << ", error=object_not_found";
+                results.emplace_back(
+                    tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
+            }
+            continue;
         }
-        return results;
-    }
-
-    CacheTotalDelta cache_delta;
-    auto now = std::chrono::system_clock::now();
-    for (size_t i = 0; i < object_metas.size(); ++i) {
-        if ((i & 63u) == 0 && i > 0) {
-            now = std::chrono::system_clock::now();
+        CacheTotalDelta cache_delta;
+        for (size_t i = first; i < last; ++i) {
+            results.emplace_back(PutEndInNamespace(
+                *ns, client_id, object_metas[i], replica_type, &cache_delta));
         }
-        results.emplace_back(PutEndInNamespace(
-            *ns, client_id, object_metas[i], replica_type, now, &cache_delta));
+        cache_delta.Flush();
     }
-    cache_delta.Flush();
     return results;
 }
 
@@ -7112,7 +7111,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     allocation_residency_affinity_id);
                 auto result = AllocateAndInsertMetadata(
                     accessor, client_id, slice_length, allocation_config,
-                    writer_host_id, hints, now, soft_pin_request,
+                    writer_host_id, hints, soft_pin_request,
                     allocation_committed_soft_pin_timeout,
                     dfs_exhaustion_epoch);
                 if (result) {
@@ -7311,13 +7310,12 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         replacement_replicas.has_value()
                             ? InsertMetadata(
                                   accessor, client_id, slice_length,
-                                  allocation_config, hints, now,
-                                  soft_pin_request,
+                                  allocation_config, hints, soft_pin_request,
                                   std::move(*replacement_replicas),
                                   allocation_committed_soft_pin_timeout)
                             : AllocateAndInsertMetadata(
                                   accessor, client_id, slice_length,
-                                  allocation_config, writer_host_id, hints, now,
+                                  allocation_config, writer_host_id, hints,
                                   soft_pin_request,
                                   allocation_committed_soft_pin_timeout,
                                   dfs_exhaustion_epoch);

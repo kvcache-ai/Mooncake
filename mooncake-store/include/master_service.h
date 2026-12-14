@@ -1559,7 +1559,6 @@ class MasterService {
     auto InsertMetadata(MetadataAccessorRW& accessor, const UUID& client_id,
                         uint64_t value_length, const ReplicateConfig& config,
                         const KeyWriteHints& hints,
-                        const std::chrono::system_clock::time_point& now,
                         const ResolvedSoftPinRequest& soft_pin_request,
                         std::vector<Replica>&& replicas,
                         std::optional<std::chrono::system_clock::time_point>
@@ -1573,7 +1572,6 @@ class MasterService {
         MetadataAccessorRW& accessor, const UUID& client_id,
         uint64_t value_length, const ReplicateConfig& config,
         const std::string& writer_host_id, const KeyWriteHints& hints,
-        const std::chrono::system_clock::time_point& now,
         const ResolvedSoftPinRequest& soft_pin_request,
         std::optional<std::chrono::system_clock::time_point>
             committed_soft_pin_timeout = std::nullopt,
@@ -1616,14 +1614,12 @@ class MasterService {
                              const ReplicateConfig& config,
                              const WriteStartCommon& write_common,
                              const KeyWriteHints& hints,
-                             std::chrono::system_clock::time_point now,
                              std::optional<uint64_t>* dfs_exhaustion_epoch,
                              BatchAllocationContext* alloc_ctx = nullptr)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
     auto PutEndInNamespace(
         metadata::Namespace& ns, const UUID& client_id,
         const ObjectMeta& object_meta, ReplicaType replica_type,
-        std::chrono::system_clock::time_point now,
         CacheTotalDelta* cache_delta = nullptr,
         std::optional<ReplicaID> cold_reservation = std::nullopt)
         -> tl::expected<void, ErrorCode>;

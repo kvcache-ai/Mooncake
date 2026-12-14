@@ -7313,6 +7313,66 @@ TEST_F(MasterServiceTest, CrossMediaUnmountLeavesOtherTierIntact) {
 }
 #endif
 
+TEST_F(MasterServiceTest, BatchPutDeadlinesStartAfterKeyLockWait) {
+    MasterService service(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(10000).build());
+    [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
+    const UUID client = generate_uuid();
+    const auto tenant = TenantId::Default();
+    ReplicateConfig write;
+    write.soft_pin_action = SoftPinAction::ENABLE;
+    write.soft_pin_ttl_ms = 30000;
+    std::vector<std::string> keys;
+    std::vector<ObjectMeta> metas;
+    for (size_t i = 0; i < 130; ++i) {
+        keys.push_back("timed_" + std::to_string(i));
+        metas.push_back({keys.back(), std::nullopt});
+    }
+    const std::vector<uint64_t> sizes(keys.size(), 1024);
+    auto start = [&] {
+        return service.BatchPutStart(client, keys, tenant, sizes, write);
+    };
+    auto starts = start();
+    ASSERT_EQ(starts.size(), keys.size());
+    for (const auto& result : starts) ASSERT_TRUE(result);
+
+    // Hold key zero across the start of each batch. Waiting for this key
+    // must not consume any key's pin TTL or read lease.
+    auto after_wait = [&](auto operation) {
+        auto held =
+            MasterServiceTestPeer::WriteObject(service, {tenant, keys.front()});
+        EXPECT_TRUE(held);
+        auto pending = std::async(std::launch::async, operation);
+        EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(50)),
+                  std::future_status::timeout);
+        const auto released = std::chrono::system_clock::now();
+        held.reset();
+        return std::pair{released, pending.get()};
+    };
+    auto [released, ends] =
+        after_wait([&] { return service.BatchPutEnd(client, metas, tenant); });
+    ASSERT_EQ(ends.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_TRUE(ends[i]);
+        const auto deadline = GetSoftPinDeadline(service, keys[i]);
+        ASSERT_TRUE(deadline);
+        EXPECT_GE(*deadline, released + std::chrono::seconds(30)) << i;
+    }
+
+    auto [retried, duplicates] = after_wait(start);
+    ASSERT_EQ(duplicates.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_FALSE(duplicates[i]);
+        EXPECT_EQ(duplicates[i].error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+        MasterServiceTestPeer::MetadataAccessorRO accessor(&service, tenant,
+                                                           keys[i]);
+        ASSERT_TRUE(accessor.Exists());
+        EXPECT_GE(accessor.Get().EvictionDeadline(),
+                  retried + std::chrono::seconds(10))
+            << i;
+    }
+}
+
 TEST_F(MasterServiceTest, BatchPutStartAndEndAmortizedMatchesPointWrites) {
     std::unique_ptr<MasterService> service(new MasterService());
     const UUID client_id = generate_uuid();
