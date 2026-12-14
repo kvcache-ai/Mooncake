@@ -303,9 +303,10 @@ TEST(TransferMetadataBatchTest, BoundsSnapshotConflictRetries) {
         metadata.addLocalSegment(LOCAL_SEGMENT_ID, "local", std::move(segment)),
         0);
 
-    ASSERT_EQ(metadata.addLocalMemoryBuffers(
-                  {makeTestBuffer("target", 0x2000, 0x100)}, false),
-              0);
+    const std::vector<TransferMetadata::BufferDesc> buffers{
+        makeTestBuffer("target", 0x2000, 0x100),
+    };
+    ASSERT_EQ(metadata.addLocalMemoryBuffers(buffers, false), 0);
 
     uint64_t churn_addr = 0x10000;
     auto pred = [&](const TransferMetadata::BufferDesc &buffer) {
