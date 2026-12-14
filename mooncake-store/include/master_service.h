@@ -1605,8 +1605,6 @@ class MasterService {
     uint64_t DiscardExpiredProcessingReplicas(
         const metadata::Namespace& ns,
         const std::chrono::system_clock::time_point& now);
-    void FreeDfsReplicas(const std::string& key,
-                         std::span<const Replica> replicas);
     StorageEvictionHost MakeStorageEvictionHost();
     void ConfigureKvcsForTesting(std::unique_ptr<KvcsCapacityProvider> provider,
                                  bool eviction_enabled, double high_watermark,

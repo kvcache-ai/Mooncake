@@ -48,7 +48,6 @@
 #include "common/zstd_util.h"
 #include "common/file_util.h"
 #include "config/distributed_storage_config.h"
-#include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "random.h"
 #include "kv_event/kv_event_config.h"
@@ -2104,7 +2103,7 @@ size_t MasterService::EraseReplicasWithCacheTotalAccounting(
     // Release SSD/local-disk usage for any local-disk replicas being removed.
     // No-op for memory/noF replicas, so it is safe to call unconditionally.
     ReleaseLocalDiskUsage(erased_replicas);
-    FreeDfsReplicas(accessor.GetKey(), erased_replicas);
+    dfs_manager_.FreeReplicas(accessor.GetKey(), erased_replicas);
     return erased_replicas.size();
 }
 
@@ -2142,7 +2141,7 @@ void MasterService::FinalizeRemovedReplicasAfterDurable(
     }
     dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
     ReleaseLocalDiskUsage(erased_replicas);
-    FreeDfsReplicas(accessor.GetKey(), erased_replicas);
+    dfs_manager_.FreeReplicas(accessor.GetKey(), erased_replicas);
     CancelPromotionTaskForRemovedReplicas(accessor, erased_replica_ids);
     if (!metadata.IsValid()) {
         accessor.Erase();
@@ -2183,7 +2182,7 @@ void MasterService::FinalizeExpiredProcessingReplicasAfterDurable(
         metadata, &Replica::fn_is_processing);
     if (!replicas.empty()) {
         ReleaseLocalDiskUsage(replicas);
-        FreeDfsReplicas(accessor.GetKey(), replicas);
+        dfs_manager_.FreeReplicas(accessor.GetKey(), replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(std::move(replicas), ttl);
     }
@@ -2235,7 +2234,7 @@ void MasterService::FinalizeExpiredReplicationTaskAfterDurable(
                               dynamic_replication_version_epoch != 0;
     dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
     if (!replicas.empty()) {
-        FreeDfsReplicas(accessor.GetKey(), replicas);
+        dfs_manager_.FreeReplicas(accessor.GetKey(), replicas);
         ReleaseLocalDiskUsage(replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(std::move(replicas), ttl);
@@ -2424,7 +2423,7 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
     promotion_candidates_.EraseLocked(tenant_id, key, state);
 
     ReleaseLocalDiskUsage(metadata.GetAllReplicas());
-    FreeDfsReplicas(key, metadata.GetAllReplicas());
+    dfs_manager_.FreeReplicas(key, metadata.GetAllReplicas());
     AccountCacheTotalRemoval(metadata);
     if (metadata.GetCommittedSoftPinTimeout()) {
         soft_pin_deadline_index_.Remove(tenant_id.MakeScopedKey(key));
@@ -5398,7 +5397,7 @@ auto MasterService::AllocateReplicas(
     if (config.shared_nvme_kv_replica_num > 0) {
         auto allocation_id = shared_kv_id_allocator_.Allocate();
         if (!allocation_id) {
-            FreeDfsReplicas(key, replicas);
+            dfs_manager_.FreeReplicas(key, replicas);
             LOG(ERROR) << "Shared KV ID allocation failed: "
                        << toString(allocation_id.error());
             return tl::make_unexpected(allocation_id.error());
@@ -5774,7 +5773,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
             auto replicas = PopReplicasWithCacheTotalAccounting(
                 metadata, &Replica::fn_is_processing);
             if (!replicas.empty()) {
-                FreeDfsReplicas(key, replicas);
+                dfs_manager_.FreeReplicas(key, replicas);
                 ReleaseLocalDiskUsage(replicas);
                 std::lock_guard lock(discarded_replicas_mutex_);
                 discarded_replicas_.emplace_back(
@@ -6679,7 +6678,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     metadata.ClearPendingSoftPinAction();
                     metadata.pending_session_tag.reset();
                     if (!processing_replicas.empty()) {
-                        FreeDfsReplicas(key, processing_replicas);
+                        dfs_manager_.FreeReplicas(key, processing_replicas);
                         std::lock_guard lock(discarded_replicas_mutex_);
                         discarded_replicas_.emplace_back(
                             std::move(processing_replicas),
@@ -6891,7 +6890,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 auto old_replicas =
                     PopReplicasWithCacheTotalAccounting(metadata);
                 if (!old_replicas.empty()) {
-                    FreeDfsReplicas(key, old_replicas);
+                    dfs_manager_.FreeReplicas(key, old_replicas);
                     std::lock_guard lock(discarded_replicas_mutex_);
                     discarded_replicas_.emplace_back(std::move(old_replicas),
                                                      release_at);
@@ -7884,7 +7883,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
                 return replica.id() == source_id;
             });
         if (!source_replica.empty()) {
-            FreeDfsReplicas(key, source_replica);
+            dfs_manager_.FreeReplicas(key, source_replica);
             std::lock_guard lock(discarded_replicas_mutex_);
             discarded_replicas_.emplace_back(std::move(source_replica),
                                              release_at);
@@ -8382,11 +8381,6 @@ bool MasterService::CleanupStaleHandles(
 
     // Return true if no valid replicas remain after cleanup
     return !accessor.Get().IsValid();
-}
-
-void MasterService::FreeDfsReplicas(const std::string& key,
-                                    std::span<const Replica> replicas) {
-    dfs_manager_.FreeReplicas(key, replicas);
 }
 
 size_t MasterService::GetKeyCount() const {
@@ -9913,7 +9907,7 @@ void MasterService::EvictionThreadFunc() {
     auto next_nof_eviction_time = std::chrono::steady_clock::now();
 #endif
     while (eviction_running_) {
-        // RFC #4700 slice 1: eviction, tenant watermark eviction, DFS/NoF
+        // RFC #4700 slice 1: eviction, tenant watermark eviction, NoF
         // eviction, expired-processing discard and promotion retry all
         // mutate business metadata, so none of them runs while a promotion
         // restore is in flight.
@@ -10080,7 +10074,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             metadata.ClearSessionTagIfNoViableReplica();
             if (!replicas.empty()) {
                 ReleaseLocalDiskUsage(replicas);
-                FreeDfsReplicas(key, replicas);
+                dfs_manager_.FreeReplicas(key, replicas);
                 discarded_replicas.emplace_back(std::move(replicas), ttl);
             }
             if (!metadata.IsValid()) {
@@ -10163,7 +10157,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             task->dynamic_replication_version_epoch != 0;
         dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
         if (!replicas.empty()) {
-            FreeDfsReplicas(key, replicas);
+            dfs_manager_.FreeReplicas(key, replicas);
             discarded_replicas.emplace_back(std::move(replicas), ttl);
         }
         if (dynamic_task) {
