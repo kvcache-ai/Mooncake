@@ -240,9 +240,21 @@ impl StoreState {
         size: usize,
     ) -> Result<()> {
         self.ensure_non_overlapping(buffer, size)?;
+        let kind = Self::buffer_memory_kind(buffer)?;
         transport.register_memory(buffer, size)?;
-        self.registered_buffers.insert(buffer as usize, size);
+        self.registered_buffers.insert(buffer as usize, RegisteredBuffer { size, kind });
         Ok(())
+    }
+
+    fn buffer_memory_kind(buffer: *mut c_void) -> Result<RegisteredMemoryKind> {
+        if mooncake_store_rs_transport::ascend_pointer_is_device(buffer) == Some(true) {
+            return Ok(RegisteredMemoryKind::Ascend);
+        }
+        Ok(match mooncake_store_rs_transport::cuda::pointer_context(buffer as usize)
+            .map_err(StoreError::Transport)? {
+            Some(ctx) => RegisteredMemoryKind::Cuda(ctx),
+            None => RegisteredMemoryKind::Host,
+        })
     }
 
     fn unregister_external_buffer(
@@ -251,7 +263,7 @@ impl StoreState {
         buffer: *mut c_void,
         size: usize,
     ) -> Result<()> {
-        match self.registered_buffers.get(&(buffer as usize)).copied() {
+        match self.registered_buffers.get(&(buffer as usize)).map(|r| r.size) {
             Some(registered) if registered == size => {
                 transport.unregister_memory(buffer, size)?;
                 self.registered_buffers.remove(&(buffer as usize));
@@ -270,24 +282,29 @@ impl StoreState {
     fn registered_buffer_size(&self, buffer: *mut c_void) -> Result<usize> {
         self.registered_buffers
             .get(&(buffer as usize))
-            .copied()
+            .map(|r| r.size)
             .ok_or_else(|| {
                 StoreError::NotFound(format!("registered buffer {:p} not found", buffer))
             })
     }
 
     fn buffer_is_registered(&self, buffer: *mut c_void, size: usize) -> bool {
+        self.registered_range(buffer, size).is_some()
+    }
+
+    fn registered_range(&self, buffer: *mut c_void, size: usize) -> Option<RegisteredBuffer> {
+        self.registered_span(buffer, size).map(|(_, info)| info)
+    }
+
+    fn registered_span(
+        &self,
+        buffer: *mut c_void,
+        size: usize,
+    ) -> Option<(usize, RegisteredBuffer)> {
         let start = buffer as usize;
-        let Some(end) = start.checked_add(size) else {
-            return false;
-        };
-        self.registered_buffers
-            .range(..=start)
-            .next_back()
-            .is_some_and(|(registered_start, registered_size)| {
-                let registered_end = registered_start.saturating_add(*registered_size);
-                start >= *registered_start && end <= registered_end
-            })
+        let end = start.checked_add(size)?;
+        let (base, registration) = self.registered_buffers.range(..=start).next_back()?;
+        (end <= base.saturating_add(registration.size)).then_some((*base, *registration))
     }
 
     fn ensure_non_overlapping(&self, buffer: *mut c_void, size: usize) -> Result<()> {
@@ -301,7 +318,7 @@ impl StoreState {
             .next_back()
             .map(|(key, value)| (*key, *value))
         {
-            let other_end = other_start.saturating_add(other_size);
+            let other_end = other_start.saturating_add(other_size.size);
             if start < other_end {
                 return Err(StoreError::Allocator(format!(
                     "registered buffer overlaps existing range {:x}..{:x}",

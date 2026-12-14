@@ -442,6 +442,10 @@ impl StoreTransport for TentStoreTransport {
         TentEngine::free_batch(&self.0, batch_id)
     }
 
+    fn supports_registered_cuda_writes(&self) -> bool {
+        true
+    }
+
     fn submit(&self, batch_id: u64, requests: &[TransferRequest]) -> Result<()> {
         TentEngine::submit(&self.0, batch_id, requests)
     }
@@ -1166,6 +1170,10 @@ impl StoreTransport for ClassicTeTransport {
 
     fn free_batch(&self, batch_id: u64) -> Result<()> {
         self.engine.read().free_batch(batch_id)
+    }
+
+    fn supports_registered_cuda_writes(&self) -> bool {
+        true
     }
 
     fn submit(&self, batch_id: u64, requests: &[TransferRequest]) -> Result<()> {

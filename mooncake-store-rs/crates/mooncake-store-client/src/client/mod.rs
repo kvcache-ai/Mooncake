@@ -97,6 +97,8 @@ type SharedLifecycleState = Arc<AtomicU8>;
 enum BatchPutRouteConflictPolicy {
     Strict,
     AcceptExistingActiveRoute,
+    // Independent fragment PUTs can replace active keys in caller order.
+    ReplaceExistingActiveRoute,
 }
 
 #[derive(Clone, Debug)]
