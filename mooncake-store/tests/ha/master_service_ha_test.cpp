@@ -582,6 +582,14 @@ class MasterServiceHATest : public ::testing::Test {
             .build();
     }
 
+    static MasterServiceConfigBuilder PutEndConfig(
+        const std::string& cluster_id) {
+        return MasterServiceConfig::builder()
+            .set_enable_ha(true)
+            .set_enable_oplog(true)
+            .set_cluster_id(cluster_id);
+    }
+
     static bool HasOpLogWriter(const MasterService& service) {
         return MasterServiceTestPeer::OrderedOplogWriter(service) != nullptr;
     }
@@ -702,7 +710,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<GatedOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static RejectingOrderedOpLogWriter* InstallRejectingWriter(
@@ -717,7 +725,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<RejectingOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static RejectOnceOrderedOpLogWriter* InstallRejectOnceWriter(
@@ -732,7 +740,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<RejectOnceOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static uint64_t TenantUsedBytes(MasterService& service) {
@@ -6423,12 +6431,8 @@ TEST_F(MasterServiceHATest, PutEndVisibleBeforeBatchRecordDurable) {
 TEST_F(MasterServiceHATest, BatchPutEndWaitsForOpLogCapacityBeforePublishing) {
     const std::string cluster_id = "put_end_full_queue";
     auto backend = std::make_shared<BlockingBatchHaKvBackend>();
-    MasterService service(MasterServiceConfig::builder()
-                              .set_enable_ha(true)
-                              .set_enable_oplog(true)
-                              .set_cluster_id(cluster_id)
-                              .set_oplog_batch_max_entries(1)
-                              .build());
+    MasterService service(
+        PutEndConfig(cluster_id).set_oplog_batch_max_entries(1).build());
     ASSERT_EQ(
         ErrorCode::OK,
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
@@ -6479,14 +6483,121 @@ TEST_F(MasterServiceHATest, BatchPutEndWaitsForOpLogCapacityBeforePublishing) {
     EXPECT_EQ("waiting", batch.entries[0].object_key);
 }
 
+TEST_F(MasterServiceHATest, PutEndRejectsRevokedReplicaBeforeDurableCleanup) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService service(PutEndConfig("put_end_revoked").build());
+    auto* writer = InstallGatedWriter(service, backend);
+    auto mounted = PrepareSimpleSegment(service);
+    ASSERT_TRUE(writer->PauseCallbacksAfter(1));
+    struct ResumeOnExit {
+        GatedOrderedOpLogWriter& writer;
+        ~ResumeOnExit() { writer.ResumeCallbacks(); }
+    } resume{*writer};
+    ASSERT_TRUE(service.PutStart(mounted.client_id, "revoked", kDefaultTenant,
+                                 1024, ReplicateConfig{}));
+    ASSERT_TRUE(service.PutRevoke(mounted.client_id, "revoked", kDefaultTenant,
+                                  ReplicaType::MEMORY));
+    // The key still has its processing marker until REMOVE is finalized.
+    auto end = service.PutEnd(mounted.client_id, "revoked", kDefaultTenant,
+                              ReplicaType::MEMORY);
+    ASSERT_FALSE(end);
+    EXPECT_EQ(ErrorCode::INVALID_WRITE, end.error());
+    EXPECT_FALSE(
+        writer->WaitForSubmittedCount(3, std::chrono::milliseconds(0)));
+}
+
+TEST_F(MasterServiceHATest, PutStartDoesNotAcknowledgeStaleReplica) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService service(PutEndConfig("put_start_stale").build());
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    auto mounted = PrepareSimpleSegment(service);
+    PutObject(service, mounted.client_id, "stale");
+    PrepareUnmountSegmentForTesting(service, mounted.segment_id);
+    auto retry = service.PutStart(mounted.client_id, "stale", kDefaultTenant,
+                                  1024, ReplicateConfig{});
+    ASSERT_FALSE(retry);
+    EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, retry.error());
+}
+
+TEST_F(MasterServiceHATest, BatchPutEndTimeoutDoesNotAcknowledgeWholePutRetry) {
+    const std::string cluster_id = "put_end_timeout";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService service(PutEndConfig(cluster_id)
+                              .set_oplog_batch_max_entries(1)
+                              .set_put_start_discard_timeout_sec(10)
+                              .build());
+    MasterServiceTestPeer peer(service);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    auto mounted = PrepareSimpleSegment(service);
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+    auto start = [&](const std::string& key) {
+        return service.PutStart(mounted.client_id, key, kDefaultTenant, 1024,
+                                ReplicateConfig{});
+    };
+    ASSERT_TRUE(start("resume"));
+    ASSERT_TRUE(start("replace"));
+    ASSERT_TRUE(start("abandon"));
+    {
+        auto held = ReserveBatchSlotForTesting(service);
+        ASSERT_TRUE(held);
+        const auto begin = std::chrono::steady_clock::now();
+        auto results = service.BatchPutEnd(
+            mounted.client_id, {{"resume", 1}, {"replace", 2}, {"abandon", 3}},
+            kDefaultTenant, ReplicaType::MEMORY);
+        const auto elapsed = std::chrono::steady_clock::now() - begin;
+        // One shared deadline, not a fresh second for every key.
+        EXPECT_GE(elapsed, std::chrono::seconds(1));
+        EXPECT_LT(elapsed, std::chrono::milliseconds(2500));
+        ASSERT_EQ(3u, results.size());
+        for (const auto& result : results) {
+            ASSERT_FALSE(result);
+            EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, result.error());
+        }
+    }
+    // Put and BatchPut translate OBJECT_ALREADY_EXISTS to success.
+    for (const auto& key : {"resume", "replace", "abandon"}) {
+        EXPECT_FALSE(service.GetReplicaList(key, kDefaultTenant));
+        auto retry = start(key);
+        ASSERT_FALSE(retry);
+        EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, retry.error());
+    }
+    ASSERT_TRUE(service.PutEnd(mounted.client_id, "resume", kDefaultTenant,
+                               ReplicaType::MEMORY));
+    auto duplicate = start("resume");
+    ASSERT_FALSE(duplicate);
+    EXPECT_EQ(ErrorCode::OBJECT_ALREADY_EXISTS, duplicate.error());
+    ReadBatchEventually(storage, 2, batch);
+    ASSERT_TRUE(peer.SetPutStartTimeForTesting(
+        kDefaultTenant, "replace",
+        std::chrono::system_clock::now() - std::chrono::seconds(11)));
+    ASSERT_TRUE(start("replace"));
+    ASSERT_TRUE(service.PutEnd(mounted.client_id, "replace", kDefaultTenant,
+                               ReplicaType::MEMORY));
+    EXPECT_TRUE(service.GetReplicaList("replace", kDefaultTenant));
+    ReadBatchEventually(storage, 3, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::REMOVE, batch.entries[0].op_type);
+    EXPECT_EQ("replace", batch.entries[0].object_key);
+    ReadBatchEventually(storage, 4, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::PUT_END, batch.entries[0].op_type);
+    EXPECT_EQ("replace", batch.entries[0].object_key);
+
+    peer.DiscardExpiredProcessingReplicas(
+        kDefaultTenant, std::chrono::system_clock::time_point::max());
+    auto abandoned = service.GetReplicaList("abandon", kDefaultTenant);
+    ASSERT_FALSE(abandoned);
+    EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, abandoned.error());
+}
+
 TEST_F(MasterServiceHATest, PutEndCommitRejectionLeavesWriteRetryable) {
     const std::string cluster_id = "put_end_retry";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
-    MasterService service(MasterServiceConfig::builder()
-                              .set_enable_ha(true)
-                              .set_enable_oplog(true)
-                              .set_cluster_id(cluster_id)
-                              .build());
+    MasterService service(PutEndConfig(cluster_id).build());
     auto* writer = InstallRejectOnceWriter(service, backend);
     auto mounted = PrepareSimpleSegment(service);
     OpLogBatchStorage storage(cluster_id, *backend);

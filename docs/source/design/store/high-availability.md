@@ -106,7 +106,11 @@ Currently replayed records are `PUT_END`, `PUT_REVOKE`, `REMOVE`, `SEGMENT_MOUNT
 
 With the HA OpLog writer active, `PutEnd` queues the `PUT_END` record before making the completed replicas readable. If the queue is full, the master releases the metadata locks and waits for capacity. The wait budget is one second per RPC, shared by all keys in a `BatchPutEnd`. If the queue remains full, the affected keys return `TASK_PENDING_LIMIT_EXCEEDED` (`-1401`). Other admission or commit failures also propagate to the caller.
 
-Earlier masters could acknowledge a write after an enqueue failure. During a rolling upgrade, the serving master's version determines this behavior. Clients must handle completion errors. A failed completion can leave replicas in `PROCESSING`. The public `Client::Put()` path does not retry `PutEnd`, and retrying the entire put can encounter an existing key that is still unreadable.
+After an admission failure, the original writer can retry `PutEnd` while the write is active. Revocation invalidates that completion even if replica cleanup is still pending.
+
+`Client::Put()` and `Client::BatchPut()` return the completion error. Retrying the entire put while the key is still unreadable and in progress returns `REPLICA_IS_NOT_READY`. Within one batch, a duplicate succeeds if another entry writes the same key successfully. After `put_start_discard_timeout_sec` (30 seconds by default) from `PutStart`, a new put can replace a write with no completed replicas. The background cleanup task reclaims abandoned writes after `put_start_release_timeout_sec`.
+
+Earlier masters could acknowledge a write after an enqueue failure. During a rolling upgrade, the serving master's version determines this behavior.
 
 Successful admission does not wait for the durable prefix to advance. A primary failure before persistence can still lose an acknowledged cache write.
 

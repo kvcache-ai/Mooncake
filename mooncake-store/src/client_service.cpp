@@ -32,6 +32,7 @@
 #include <sched.h>
 #include <thread>
 #include <set>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <ylt/struct_json/json_reader.h>
@@ -3736,9 +3737,14 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         }
     };
 
+    std::vector<PutOperation*> not_ready;
     for (size_t i = 0; i < ops.size(); ++i) {
         auto& op = ops[i];
         if (op.IsResolved()) {
+            if (op.state == PutOperationState::MASTER_FAILED &&
+                op.result.error() == ErrorCode::REPLICA_IS_NOT_READY) {
+                not_ready.push_back(&op);
+            }
             if (!op.IsSuccessful()) {
                 append_finalize_error_context(op, i);
             }
@@ -3772,6 +3778,18 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
                             PutOperationState::TRANSFER_FAILED,
                             op.failure_context.value_or(
                                 "Replica transfer failed before finalize"));
+    }
+
+    // A duplicate can see this batch's own in-flight write at PutStart.
+    // Only a successful write to the same key satisfies that duplicate.
+    if (!not_ready.empty()) {
+        std::unordered_set<std::string_view> completed;
+        for (const auto& op : ops) {
+            if (op.IsSuccessful()) completed.insert(op.key);
+        }
+        for (auto* op : not_ready) {
+            if (completed.contains(op->key)) op->SetSuccess();
+        }
     }
 }
 
