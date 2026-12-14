@@ -271,6 +271,14 @@ bool FileStorageConfig::Validate() const {
         // run on fewer disks than the list has entries.
         const auto paths =
             SplitAsciiList(storage_filepath, ',', /*keep_empty=*/true);
+        if (paths.size() > 1 &&
+            storage_backend_type == StorageBackendType::kOffsetAllocator) {
+            LOG(ERROR) << "FileStorageConfig: storage_filepath='"
+                       << storage_filepath << "' lists " << paths.size()
+                       << " paths, but offset_allocator backend currently "
+                          "supports only a single storage path";
+            return false;
+        }
         for (size_t i = 0; i < paths.size(); ++i) {
             if (paths[i].empty()) {
                 LOG(ERROR) << "FileStorageConfig: storage_filepath='"

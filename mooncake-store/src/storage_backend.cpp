@@ -4963,6 +4963,25 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         }
 
+        // OffsetAllocatorStorageBackend currently manages a single data/meta
+        // file pair. Reject comma-separated multi-disk lists (and empty paths)
+        // before creating any directory on disk.
+        const auto disk_paths = ResolveOffloadDiskPaths(storage_path_);
+        if (disk_paths.size() > 1) {
+            LOG(ERROR) << "Invalid storage_filepath for "
+                          "OffsetAllocatorStorageBackend: '"
+                       << storage_path_ << "' lists " << disk_paths.size()
+                       << " paths, but offset_allocator currently supports "
+                          "only a single storage path";
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        if (disk_paths.empty() || disk_paths[0].empty()) {
+            LOG(ERROR) << "Invalid storage_filepath for "
+                          "OffsetAllocatorStorageBackend: path must not be "
+                          "empty";
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+
         // Validate capacity - allocator requires positive capacity
         if (capacity_ == 0) {
             LOG(ERROR) << "Invalid capacity for OffsetAllocatorStorageBackend: "
