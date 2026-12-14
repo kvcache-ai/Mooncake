@@ -497,8 +497,8 @@ struct MasterService::MemoryEviction {
     }
 
     // Async: eviction's copies in flight (pending or taken), as
-    // LocalSsdManager counts them per owner, and what eviction makes of
-    // them.
+    // LocalSsdTaskDispatcher counts them per owner, and what eviction makes
+    // of them.
     struct InFlight {
         uint64_t bytes = 0;
         uint64_t objects = 0;
@@ -6756,7 +6756,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Same admission rule as NotifyOffloadSuccess's existing-object path:
-    // hold the per-client registration gate shared across both the
+    // hold the per-client mount lock shared across both the
     // registration check and the KeySlot write below, so a concurrent
     // UnmountLocalDiskSegment cannot land its deregistration + sweep in
     // between without blocking unrelated clients.
@@ -9268,11 +9268,11 @@ auto MasterService::NotifyOffloadSuccess(
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
             // Async: the memory a landed offload freed, let go after the key
-            // and the per-client registration gate.
+            // and the per-client mount lock.
             std::vector<Replica> freed_on_landing;
             // A disk replica may only be registered for a client whose
             // LOCAL_DISK segment entry still exists. Checked under the
-            // shared per-client registration gate spanning the KeySlot
+            // shared per-client mount lock spanning the KeySlot
             // metadata write below, so the check and write cannot straddle
             // UnmountLocalDiskSegment's exclusive deregistration without
             // stalling unrelated clients.

@@ -797,12 +797,14 @@ class MasterService {
      * MountLocalDiskSegment/NotifyOffloadSuccess path, which recreates them.
      *
      * The replica sweep targets exactly this owner (see
-     * ClearLocalDiskHandlesOwnedBy), and the deregistration runs under the
-     * exclusive master_state_mutex_ so no registration admitted against the old
-     * one can land after the sweep: NotifyOffloadSuccess checks the
-     * registration and writes the replica inside one shared-lock section,
-     * which therefore falls entirely before the deregistration (registered,
-     * then swept) or entirely after (refused with SEGMENT_NOT_FOUND).
+     * ClearLocalDiskHandlesOwnedBy), and the deregistration runs under
+     * master_state_mutex_ (shared) and
+     * local_ssd_mount_lock_.LockExclusive(client_id) so no registration
+     * admitted against the old mount can land after the sweep:
+     * NotifyOffloadSuccess checks the registration and writes the replica
+     * inside one local_ssd_mount_lock_.LockShared(client_id) section, which
+     * therefore falls entirely before the deregistration (registered, then
+     * swept) or entirely after (refused with SEGMENT_NOT_FOUND).
      */
     auto UnmountLocalDiskSegment(const UUID& client_id)
         -> tl::expected<void, ErrorCode>;
@@ -1545,8 +1547,10 @@ class MasterService {
     // Momentarily takes the LocalSsdManager registry lock, so callers must not
     // hold it; call before taking a key's lock. Callers that need the
     // answer to stay true across a later metadata write must hold
-    // master_state_mutex_ (shared) across both -- UnmountLocalDiskSegment
-    // deregisters the client under the exclusive lock, so the check and the
+    // master_state_mutex_ (shared) and
+    // local_ssd_mount_lock_.LockShared(client_id) across both --
+    // UnmountLocalDiskSegment deregisters the client under
+    // local_ssd_mount_lock_.LockExclusive(client_id), so the check and the
     // write cannot straddle a deregistration.
     bool HasMountedLocalDiskSegment(const UUID& client_id);
 
