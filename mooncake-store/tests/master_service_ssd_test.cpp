@@ -525,13 +525,7 @@ TEST_F(MasterServiceSSDTest,
 class LocalDiskUnmountInterleavingTest : public MasterServiceSSDTest {
    protected:
     static void DeregisterHalf(MasterService& service, const UUID& client_id) {
-        auto mount_lock =
-            MasterServiceTestPeer::LocalSsdMountLock(service).LockExclusive(
-                client_id);
-        MasterServiceTestPeer::LocalSsdManager(service).UnregisterClient(
-            client_id);
-        MasterServiceTestPeer::LocalSsdTaskDispatcher(service).UnregisterClient(
-            client_id);
+        MasterServiceTestPeer(service).UnregisterLocalSsdClient(client_id);
     }
 
     static void SweepHalf(MasterService& service, const UUID& client_id) {

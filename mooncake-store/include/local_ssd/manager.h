@@ -47,10 +47,6 @@ class LocalSsdManager {
 
     bool HasClient(const UUID& client_id) const;
 
-    // UUIDs of all registered LocalSSD clients. Used to rebuild client
-    // liveness records after an HA snapshot restore.
-    std::vector<UUID> GetClientIds() const;
-
     tl::expected<CapacityChange, ErrorCode> ReportCapacity(
         const UUID& client_id, int64_t bytes);
 
@@ -60,8 +56,6 @@ class LocalSsdManager {
 
     std::optional<std::string> GetWriteEndpoint(const UUID& client_id) const;
     std::vector<std::pair<UUID, std::string>> SnapshotWriteEndpoints() const;
-
-    void Clear();
 
    private:
     struct ClientRecord {
@@ -97,7 +91,6 @@ class LocalSsdManager {
 
     std::optional<ClientAccess> FindClient(const UUID& client_id) const;
     std::vector<ClientAccess> SnapshotClients() const;
-    static void WaitForOperations(const ClientMap& clients);
 
     mutable std::shared_mutex mutex_;
     ClientMap clients_;

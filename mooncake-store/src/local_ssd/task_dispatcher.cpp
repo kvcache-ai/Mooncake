@@ -300,12 +300,6 @@ LocalSsdTaskDispatcher::SnapshotClients() const {
     return clients;
 }
 
-void LocalSsdTaskDispatcher::WaitForOperations(const ClientMap& clients) {
-    for (const auto& [_, record] : clients) {
-        std::unique_lock lifecycle_lock(record->lifecycle_mutex);
-    }
-}
-
 std::optional<LocalSsdTaskDispatcher::LockedClients>
 LocalSsdTaskDispatcher::LockClients(std::span<const UUID> client_ids,
                                     bool require_all) const {
@@ -651,16 +645,6 @@ void LocalSsdTaskDispatcher::RequestRemoveAll() {
     }
 }
 
-void LocalSsdTaskDispatcher::RequestRemoveAll(
-    const std::vector<UUID>& clients) {
-    for (const auto& client_id : clients) {
-        auto client = FindClient(client_id);
-        if (client) {
-            client->record->queue.RequestRemoveAll();
-        }
-    }
-}
-
 tl::expected<bool, ErrorCode> LocalSsdTaskDispatcher::ConsumeRemoveAll(
     const UUID& client_id) {
     auto client = FindClient(client_id);
@@ -668,15 +652,6 @@ tl::expected<bool, ErrorCode> LocalSsdTaskDispatcher::ConsumeRemoveAll(
         return tl::unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
     return client->record->queue.ConsumeRemoveAll();
-}
-
-void LocalSsdTaskDispatcher::Clear() {
-    ClientMap clients;
-    {
-        std::unique_lock lock(mutex_);
-        clients.swap(clients_);
-    }
-    WaitForOperations(clients);
 }
 
 }  // namespace mooncake

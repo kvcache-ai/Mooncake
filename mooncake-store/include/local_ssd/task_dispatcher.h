@@ -155,10 +155,7 @@ class LocalSsdTaskDispatcher {
                         std::string_view key);
 
     void RequestRemoveAll();
-    void RequestRemoveAll(const std::vector<UUID>& clients);
     tl::expected<bool, ErrorCode> ConsumeRemoveAll(const UUID& client_id);
-
-    void Clear();
 
    private:
     class ClientTaskQueue {
@@ -305,7 +302,6 @@ class LocalSsdTaskDispatcher {
     // with `require_all`, makes it nullopt.
     std::optional<LockedClients> LockClients(std::span<const UUID> client_ids,
                                              bool require_all) const;
-    static void WaitForOperations(const ClientMap& clients);
 
     const bool ordered_offloads_;
     mutable std::shared_mutex mutex_;

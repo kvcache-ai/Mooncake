@@ -54,22 +54,6 @@ bool LocalSsdManager::HasClient(const UUID& client_id) const {
     return clients_.contains(client_id);
 }
 
-std::vector<UUID> LocalSsdManager::GetClientIds() const {
-    std::vector<UUID> client_ids;
-    std::shared_lock lock(mutex_);
-    client_ids.reserve(clients_.size());
-    for (const auto& [client_id, record] : clients_) {
-        client_ids.push_back(client_id);
-    }
-    return client_ids;
-}
-
-void LocalSsdManager::WaitForOperations(const ClientMap& clients) {
-    for (const auto& [_, record] : clients) {
-        std::unique_lock lifecycle_lock(record->lifecycle_mutex);
-    }
-}
-
 std::optional<int64_t> LocalSsdManager::UnregisterClient(
     const UUID& client_id) {
     std::shared_ptr<ClientRecord> record;
@@ -170,15 +154,6 @@ LocalSsdManager::SnapshotWriteEndpoints() const {
         }
     }
     return endpoints;
-}
-
-void LocalSsdManager::Clear() {
-    ClientMap clients;
-    {
-        std::unique_lock lock(mutex_);
-        clients.swap(clients_);
-    }
-    WaitForOperations(clients);
 }
 
 }  // namespace mooncake

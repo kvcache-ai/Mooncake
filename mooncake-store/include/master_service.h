@@ -1748,6 +1748,19 @@ class MasterService {
     // Async, under master_state_mutex_: ends the tracked offloads no report
     // ended by their deadline (EndOffloads). Returns how many.
     size_t EndExpiredOffloads(std::chrono::system_clock::time_point now);
+
+    struct LocalSsdUnregisterResult {
+        std::optional<int64_t> reported_capacity;
+        std::optional<std::vector<LocalSsdTaskDispatcher::EndedOffload>>
+            ended_offloads;
+    };
+    // Caller holds master_state_mutex_ (shared or unique). Atomically
+    // registers/unregisters a client across LocalSsdManager and
+    // LocalSsdTaskDispatcher under local_ssd_mount_lock_.LockExclusive.
+    ErrorCode RegisterLocalSsdClient(const UUID& client_id,
+                                     bool enable_offloading,
+                                     const std::string& write_endpoint);
+    LocalSsdUnregisterResult UnregisterLocalSsdClient(const UUID& client_id);
     TimerScheduler::Duration RunNofHeartbeatTick();
     bool TryUnmountNoFSegmentByHeartbeat(
         const MountedNoFSegmentSnapshot& snapshot,
@@ -2197,7 +2210,7 @@ class MasterService {
 
     // offload_on_evict_async with its prerequisites met (offload on,
     // offload_on_evict, no OpLog). Its eviction settings and round live in
-    // MemoryEviction; its copies in flight in local_ssd_manager_.
+    // MemoryEviction; its copies in flight in local_ssd_task_dispatcher_.
     bool offload_async_{false};
     // A key whose offload failed is passed over this long by eviction.
     static constexpr std::chrono::seconds kOffloadNackBackoff{10};

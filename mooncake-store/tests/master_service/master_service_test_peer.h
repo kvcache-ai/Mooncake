@@ -384,6 +384,10 @@ class MasterServiceTestPeer {
         return service.local_ssd_mount_lock_;
     }
 
+    void UnregisterLocalSsdClient(const UUID& client_id) {
+        (void)service_.UnregisterLocalSsdClient(client_id);
+    }
+
     // One namespace per tenant id written to, owning that tenant's object
     // route and its group index.
     static auto& Namespaces(MasterService& service) {
