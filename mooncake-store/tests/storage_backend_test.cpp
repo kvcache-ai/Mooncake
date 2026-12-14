@@ -10169,4 +10169,87 @@ TEST(BucketMultiDiskTest, RunDiskTasksExecutesMultiDiskTasksConcurrently) {
     EXPECT_EQ(saw_both.load(), 2);
 }
 
+TEST_F(StorageBackendTest,
+       OffsetAllocatorStorageBackend_RejectsMultiPathAndEmptyPath) {
+    namespace fs = std::filesystem;
+
+    const fs::path d0 = fs::path(data_path) / "oa_disk0";
+    const fs::path d1 = fs::path(data_path) / "oa_disk1";
+    fs::create_directories(d0);
+    fs::create_directories(d1);
+    ASSERT_TRUE(fs::is_directory(d0));
+    ASSERT_TRUE(fs::is_directory(d1));
+
+    const fs::path sentinel = d0 / "sentinel.txt";
+    {
+        std::ofstream out(sentinel);
+        out << "keep";
+    }
+    ASSERT_TRUE(fs::exists(sentinel));
+
+    auto list_entries = [](const fs::path& dir) {
+        std::vector<std::string> names;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            names.push_back(entry.path().filename().string());
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    const auto entries_before = list_entries(data_path);
+
+    const std::string multi_path = d0.string() + "," + d1.string();
+    for (const std::string& bad_path :
+         {multi_path, d0.string() + " , " + d1.string(),
+          d0.string() + "," + d0.string(), d0.string() + ",", "," + d0.string(),
+          std::string(""), std::string("   ")}) {
+        FileStorageConfig config;
+        config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+        config.storage_filepath = bad_path;
+        // Stale single-entry storage_paths cache must not bypass rejection.
+        config.storage_paths = {d0.string()};
+        config.total_size_limit = 16 * 1024 * 1024;
+        config.total_keys_limit = 1000;
+
+        OffsetAllocatorStorageBackend backend(config);
+        auto res = backend.Init();
+        ASSERT_FALSE(res.has_value()) << "Expected failure for: " << bad_path;
+        EXPECT_EQ(res.error(), ErrorCode::INVALID_PARAMS);
+
+        // Retrying Init() after rejection must fail consistently.
+        auto retry_res = backend.Init();
+        ASSERT_FALSE(retry_res.has_value());
+        EXPECT_EQ(retry_res.error(), ErrorCode::INVALID_PARAMS);
+    }
+
+    // Rejecting invalid paths must not create literal comma directories or
+    // touch existing data.
+    EXPECT_EQ(list_entries(data_path), entries_before);
+    EXPECT_FALSE(fs::exists(d0 / "kv_cache.data"));
+    EXPECT_FALSE(fs::exists(d0 / "kv_cache.meta"));
+    EXPECT_FALSE(fs::exists(d1 / "kv_cache.data"));
+    EXPECT_FALSE(fs::exists(d1 / "kv_cache.meta"));
+    {
+        std::ifstream in(sentinel);
+        std::string content;
+        in >> content;
+        EXPECT_EQ(content, "keep");
+    }
+
+    // Valid single path still initializes cleanly (even with stale
+    // storage_paths cache).
+    const fs::path single_dir = fs::path(data_path) / "oa_single";
+    fs::create_directories(single_dir);
+    ASSERT_TRUE(fs::is_directory(single_dir));
+    FileStorageConfig valid_config;
+    valid_config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    valid_config.storage_filepath = single_dir.string();
+    valid_config.storage_paths = {d0.string(), d1.string()};
+    valid_config.total_size_limit = 16 * 1024 * 1024;
+    valid_config.total_keys_limit = 1000;
+
+    OffsetAllocatorStorageBackend valid_backend(valid_config);
+    ASSERT_TRUE(valid_backend.Init());
+    EXPECT_TRUE(fs::exists(single_dir / "kv_cache.data"));
+}
+
 }  // namespace mooncake::test

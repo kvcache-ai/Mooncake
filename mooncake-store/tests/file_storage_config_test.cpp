@@ -424,6 +424,40 @@ TEST_F(FileStorageConfigTest, ValidateFailsOnInvalidLimits) {
     EXPECT_FALSE(config.Validate());
 }
 
+TEST_F(FileStorageConfigTest, ValidateRejectsMultiPathForOffsetAllocator) {
+    const auto d0 = data_path / "disk0";
+    const auto d1 = data_path / "disk1";
+    std::filesystem::create_directories(d0);
+    std::filesystem::create_directories(d1);
+    ASSERT_TRUE(std::filesystem::is_directory(d0));
+    ASSERT_TRUE(std::filesystem::is_directory(d1));
+
+    FileStorageConfig config;
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = d0.string() + "," + d1.string();
+    EXPECT_TRUE(config.Validate());
+
+    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.storage_filepath = d0.string() + "," + d1.string();
+    // Stale single-entry storage_paths cache must not bypass rejection.
+    config.storage_paths = {d0.string()};
+    EXPECT_FALSE(config.Validate());
+
+    config.storage_filepath = d0.string() + " , " + d1.string();
+    EXPECT_FALSE(config.Validate());
+
+    config.storage_filepath = d0.string() + "," + d0.string();
+    EXPECT_FALSE(config.Validate());
+
+    config.storage_filepath = d0.string() + ",";
+    EXPECT_FALSE(config.Validate());
+
+    // Valid single path succeeds even if storage_paths cache is stale.
+    config.storage_filepath = d0.string();
+    config.storage_paths = {d0.string(), d1.string()};
+    EXPECT_TRUE(config.Validate());
+}
+
 }  // namespace
 
 TEST_F(FileStorageConfigTest, OffloadWriteWorkersValidateConfiguration) {
