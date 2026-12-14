@@ -52,6 +52,7 @@ class HAMetricManager {
         NoFallback,
         InvalidPair,
         FloorAhead,
+        EtcdError,
         Count
     };
     // Records failed/throwing operations too. Set error to zero only after

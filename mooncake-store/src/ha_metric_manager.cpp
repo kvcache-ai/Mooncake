@@ -670,7 +670,7 @@ std::string HAMetricManager::serialize_metrics() {
             "no_new_batch", "catch_up",
             "lease_busy",   "capture_unavailable",
             "no_fallback",  "invalid_pair",
-            "floor_ahead"};
+            "floor_ahead",  "etcd_error"};
         static_assert(std::size(reasons) ==
                       static_cast<size_t>(SnapshotSkipReason::Count));
         ss << "# TYPE ha_snapshot_skip_reason gauge\n";
