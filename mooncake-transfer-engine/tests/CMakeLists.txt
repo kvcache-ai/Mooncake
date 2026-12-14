@@ -951,3 +951,7 @@ if(USE_CUDA OR USE_HIP)
   add_test(NAME rdma_local_nic_gpu_test COMMAND rdma_local_nic_gpu_test)
   set_tests_properties(rdma_local_nic_gpu_test PROPERTIES LABELS "rdma;gpu")
 endif()
+
+if(COMMAND mooncake_set_heavy_compile_target)
+  mooncake_set_heavy_compile_target(tcp_write_visibility_test)
+endif()
