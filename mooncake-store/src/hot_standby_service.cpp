@@ -828,6 +828,16 @@ void HotStandbyService::MarkAppliedCursorForRestart() {
     if (!metadata_store_ || !oplog_applier_) {
         return;
     }
+    // A failed promotion can return before PreparePromotionLocked joins the
+    // replication loop. PollOnce mutates the reader cursor and applier state
+    // without mutex_, so quiesce the loop before reading either below.
+    StopReplicationLoop();
+    // A reset namespace belongs to a different incarnation; carrying this
+    // cursor across the restart would resume the old incarnation's history.
+    if (ValidateNamespace() != ErrorCode::OK) {
+        preserve_promotion_baseline_ = false;
+        return;
+    }
     const uint64_t applied_seq = GetLocalLastAppliedSequenceIdLocked();
     std::optional<DurablePrefix> cursor =
         batch_standby_reader_
@@ -928,6 +938,10 @@ ErrorCode HotStandbyService::PreparePromotionLocked(
     uint64_t current_applied_seq_id, PromotionCatchUpPolicy policy) {
     const auto namespace_error = ValidateNamespace();
     if (namespace_error != ErrorCode::OK) {
+        // The controller preserves the applied cursor immediately after this
+        // returns. PollOnce mutates the reader and applier without mutex_, so
+        // join the loop before exposing that state.
+        StopReplicationLoop();
         namespace_ready_.store(false, std::memory_order_release);
         state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
         return namespace_error;
