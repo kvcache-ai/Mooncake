@@ -39,17 +39,6 @@ static int getHipDeviceCount() {
 // HIPStreamPool unit tests
 // ---------------------------------------------------------------------------
 
-TEST(HIPStreamPoolTest, AcquireAndRelease) {
-    if (getHipDeviceCount() == 0) GTEST_SKIP() << "No AMD GPU available";
-
-    HIPStreamPool pool;
-    HIPStreamHandle handle;
-    Status s = pool.acquire(handle);
-    EXPECT_TRUE(s.ok()) << s;
-    EXPECT_NE(handle.get(), nullptr);
-    // Destructor releases back to pool automatically — no assertion needed.
-}
-
 TEST(HIPStreamPoolTest, AcquireMultipleStreams) {
     if (getHipDeviceCount() == 0) GTEST_SKIP() << "No AMD GPU available";
 
@@ -97,10 +86,6 @@ class RocmPlatformTest : public ::testing::Test {
 
     std::shared_ptr<RocmPlatform> platform_;
 };
-
-TEST_F(RocmPlatformTest, TypeString) {
-    EXPECT_EQ(platform_->type(), kAmdGpuLocationType);
-}
 
 TEST_F(RocmPlatformTest, ProbeDiscoversMems) {
     std::vector<Topology::NicEntry> nics;

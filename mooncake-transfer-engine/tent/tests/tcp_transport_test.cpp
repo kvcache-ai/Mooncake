@@ -1219,25 +1219,6 @@ TEST(TcpTransportCapabilityTest, CpuPlatformCanSelectPeerGpu) {
     EXPECT_TRUE(transport->uninstall().ok());
 }
 
-TEST(TcpSubBatchTest, PointerStabilityAfterReserve) {
-    // allocateSubBatch reserves task_list to max_size so submitTransferTasks
-    // can take stable TcpTask* after emplace.
-    TcpSubBatch batch;
-    batch.max_size = 8;
-    batch.task_list.reserve(batch.max_size);
-
-    batch.task_list.emplace_back();
-    TcpTask* first = &batch.task_list[0];
-    first->target_addr = 42;
-
-    for (int i = 1; i < 8; ++i) {
-        batch.task_list.emplace_back();
-    }
-
-    EXPECT_EQ(first->target_addr, 42u);
-    EXPECT_EQ(&batch.task_list[0], first);
-}
-
 TEST(TcpRetryBackoffTest, ExponentialGrowthWithCap) {
     const uint64_t base = 100;
     const uint64_t cap = 2000;

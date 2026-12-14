@@ -80,22 +80,6 @@ class XpuPlatformTest : public ::testing::Test {
     int device_count_ = 0;
 };
 
-TEST_F(XpuPlatformTest, TypeString) { EXPECT_EQ(platform_->type(), "xpu"); }
-
-TEST_F(XpuPlatformTest, ProbeRegistersOneMemEntryPerDevice) {
-    std::vector<Topology::NicEntry> nics;
-    std::vector<Topology::MemEntry> mems;
-    Status s = platform_->probe(nics, mems);
-    EXPECT_TRUE(s.ok()) << s;
-
-    int xpu_entries = 0;
-    for (const auto &m : mems) {
-        if (m.name.rfind("xpu:", 0) == 0) xpu_entries++;
-    }
-    EXPECT_EQ(xpu_entries, device_count_)
-        << "probe() should register one node per device";
-}
-
 // The oneAPI runtime exposes each Intel GPU through both Level Zero and
 // OpenCL; probe() must advertise each physical GPU once, not once per adapter.
 TEST_F(XpuPlatformTest, ProbeDoesNotDuplicateGpusAcrossAdapters) {

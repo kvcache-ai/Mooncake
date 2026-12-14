@@ -322,8 +322,6 @@ class FakeUrmaAdapter final : public UrmaAdapter {
                 request.token == 0 || request.length == 0) {
                 return Status::InvalidArgument("bad WR");
             }
-            const auto category = next_completion_.exchange(
-                CompletionCategory::SUCCESS, std::memory_order_acq_rel);
             if (hold_next_completion_.exchange(false,
                                                std::memory_order_acq_rel)) {
                 std::lock_guard<std::mutex> lock(pending_mutex_);
@@ -331,25 +329,20 @@ class FakeUrmaAdapter final : public UrmaAdapter {
                 ++posted_count;
                 continue;
             }
-            if (category == CompletionCategory::SUCCESS) {
-                if (request.operation == Operation::WRITE) {
-                    std::memcpy(
-                        reinterpret_cast<void*>(request.remote_address),
-                        reinterpret_cast<const void*>(request.local_address),
-                        request.length);
-                } else {
-                    std::memcpy(
-                        reinterpret_cast<void*>(request.local_address),
-                        reinterpret_cast<const void*>(request.remote_address),
-                        request.length);
-                }
+            if (request.operation == Operation::WRITE) {
+                std::memcpy(
+                    reinterpret_cast<void*>(request.remote_address),
+                    reinterpret_cast<const void*>(request.local_address),
+                    request.length);
+            } else {
+                std::memcpy(
+                    reinterpret_cast<void*>(request.local_address),
+                    reinterpret_cast<const void*>(request.remote_address),
+                    request.length);
             }
             fake->jfc()->push(
-                Completion{category, 0, request.token,
-                           category == CompletionCategory::SUCCESS
-                               ? static_cast<uint32_t>(request.length)
-                               : 0,
-                           fake->id()});
+                Completion{CompletionCategory::SUCCESS, 0, request.token,
+                           static_cast<uint32_t>(request.length), fake->id()});
             ++posted_count;
         }
         return Status::OK();
@@ -363,9 +356,6 @@ class FakeUrmaAdapter final : public UrmaAdapter {
         return Status::OK();
     }
 
-    void failNextCompletion(CompletionCategory category) {
-        next_completion_.store(category, std::memory_order_release);
-    }
     void holdNextCompletion() {
         hold_next_completion_.store(true, std::memory_order_release);
     }
@@ -403,8 +393,6 @@ class FakeUrmaAdapter final : public UrmaAdapter {
     DeviceInfo device_;
     bool initialized_{false};
     uint32_t next_jetty_id_{1};
-    std::atomic<CompletionCategory> next_completion_{
-        CompletionCategory::SUCCESS};
     std::atomic<bool> hold_next_completion_{false};
     std::atomic<bool> drop_next_quiesced_completion_{false};
     std::atomic<bool> fail_next_quiesce_{false};

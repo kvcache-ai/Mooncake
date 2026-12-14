@@ -41,56 +41,16 @@ namespace mooncake {
 namespace tent {
 namespace {
 
-class FakeSubBatch : public Transport::SubBatch {
-   public:
-    size_t size() const override { return 0; }
-};
-
 // Only the memory hooks matter here: ProxyManager allocates and registers a
 // stage buffer through the engine, which forwards to the transport.
 class FakeTransport : public Transport {
    public:
     FakeTransport() { caps.dram_to_dram = true; }
 
-    Status install(std::string&, std::shared_ptr<ControlService>,
-                   std::shared_ptr<Topology>,
-                   std::shared_ptr<Config> = nullptr) override {
-        return Status::OK();
-    }
-
-    Status allocateSubBatch(SubBatchRef& batch, size_t) override {
-        batch = new FakeSubBatch();
-        return Status::OK();
-    }
-
-    Status freeSubBatch(SubBatchRef& batch) override {
-        delete batch;
-        batch = nullptr;
-        return Status::OK();
-    }
-
-    Status submitTransferTasks(SubBatchRef,
-                               const std::vector<Request>&) override {
-        return Status::OK();
-    }
-
-    Status getTransferStatus(SubBatchRef, int,
-                             TransferStatus& status) override {
-        status = {TransferStatusEnum::COMPLETED, 0};
-        return Status::OK();
-    }
+    using Transport::addMemoryBuffer;
 
     Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
         desc.transports.push_back(RDMA);
-        return Status::OK();
-    }
-
-    Status addMemoryBuffer(std::vector<BufferDesc>& desc_list,
-                           const MemoryOptions& options) override {
-        for (auto& d : desc_list) {
-            auto s = addMemoryBuffer(d, options);
-            if (!s.ok()) return s;
-        }
         return Status::OK();
     }
 
@@ -107,8 +67,6 @@ class FakeTransport : public Transport {
         std::free(addr);
         return Status::OK();
     }
-
-    bool warmupMemory(void*, size_t) override { return false; }
 
     const char* getName() const override { return "<fake>"; }
 };

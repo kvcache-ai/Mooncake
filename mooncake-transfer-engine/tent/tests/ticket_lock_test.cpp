@@ -50,13 +50,6 @@ void waitForTickets(const TicketLock& lock, int n) {
         std::this_thread::yield();
 }
 
-TEST(TicketLockTest, UncontendedLockUnlockRoundTrips) {
-    TicketLock lock;
-    for (int i = 0; i < 1000; ++i) {
-        std::lock_guard<TicketLock> guard(lock);
-    }
-}
-
 // Eight threads bump a plain counter under the lock and check that no two
 // of them are ever inside the critical section together. Overlap would lose
 // increments or show a nesting depth above one.

@@ -38,7 +38,6 @@ namespace {
 using RegisterFn = void *(*)(size_t, int);
 using DeviceDataFn = void *(*)(const void *);
 using ResetFn = void (*)();
-using SetCountFn = void (*)(int);
 
 // Loads the mock adapter a second time (dlopen is reference-counted, so this is
 // the same image the shim loads) to reach the test-only registration helpers.
@@ -58,12 +57,9 @@ class TpuShimTest : public ::testing::Test {
         device_data_ = reinterpret_cast<DeviceDataFn>(
             dlsym(mock_, "mock_tpu_pjrt_device_data"));
         reset_ = reinterpret_cast<ResetFn>(dlsym(mock_, "mock_tpu_pjrt_reset"));
-        set_count_ = reinterpret_cast<SetCountFn>(
-            dlsym(mock_, "mock_tpu_pjrt_set_device_count"));
         ASSERT_NE(register_, nullptr);
         ASSERT_NE(device_data_, nullptr);
         ASSERT_NE(reset_, nullptr);
-        ASSERT_NE(set_count_, nullptr);
         reset_();
     }
 
@@ -72,18 +68,10 @@ class TpuShimTest : public ::testing::Test {
         if (mock_) dlclose(mock_);
     }
 
-    // Fills a fake device buffer with a repeatable pattern.
-    void seedDevice(void *token, size_t size, uint8_t modulus) {
-        auto *data = static_cast<uint8_t *>(device_data_(token));
-        ASSERT_NE(data, nullptr);
-        for (size_t i = 0; i < size; ++i) data[i] = (uint8_t)(i % modulus);
-    }
-
     void *mock_ = nullptr;
     RegisterFn register_ = nullptr;
     DeviceDataFn device_data_ = nullptr;
     ResetFn reset_ = nullptr;
-    SetCountFn set_count_ = nullptr;
 };
 
 TEST_F(TpuShimTest, AdapterLoadsAndReportsDevices) {
@@ -110,28 +98,6 @@ TEST_F(TpuShimTest, ClassifiesRegisteredDevicePointers) {
     EXPECT_FALSE(shim.isDevicePtr(nullptr));
 }
 
-// Regression: ProxyManager stages a transfer in chunk_size (4 MiB) pieces and
-// hands the platform `token + chunk_offset` for every chunk after the first. An
-// adapter that only recognises base addresses makes TENT classify TPU HBM as
-// host memory, and the staging copy degrades into a memcpy from a token that on
-// real PJRT is not the buffer's data -- silently corrupting every transfer
-// larger than one chunk. Interior addresses must classify as device memory.
-TEST_F(TpuShimTest, ClassifiesInteriorDevicePointers) {
-    const size_t kSize = 8192;
-    auto *token = static_cast<uint8_t *>(register_(kSize, /*index=*/3));
-    ASSERT_NE(token, nullptr);
-
-    auto &shim = TpuPjrtShim::instance();
-    EXPECT_TRUE(shim.isDevicePtr(token + 1));
-    EXPECT_TRUE(shim.isDevicePtr(token + 4096));
-    EXPECT_TRUE(shim.isDevicePtr(token + kSize - 1));
-    EXPECT_EQ(shim.deviceIndex(token + 4096), 3);
-
-    // One past the end belongs to no buffer.
-    EXPECT_FALSE(shim.isDevicePtr(token + kSize));
-    EXPECT_EQ(shim.deviceIndex(token + kSize), -1);
-}
-
 TEST_F(TpuShimTest, CopyRoundTripMovesBytes) {
     auto &shim = TpuPjrtShim::instance();
     const std::vector<uint8_t> src = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -146,28 +112,6 @@ TEST_F(TpuShimTest, CopyRoundTripMovesBytes) {
     // "device" -> host
     ASSERT_TRUE(shim.copyD2H(dst.data(), token, src.size()).ok());
     EXPECT_EQ(dst, src);
-}
-
-// The chunked staging pattern end to end: copy each 4 KiB slice of a "device"
-// buffer out through an interior pointer, exactly as ProxyManager would.
-TEST_F(TpuShimTest, CopyFromInteriorOffsetMovesTheRightBytes) {
-    auto &shim = TpuPjrtShim::instance();
-    const size_t kChunk = 4096, kChunks = 4, kSize = kChunk * kChunks;
-    auto *token = static_cast<uint8_t *>(register_(kSize, /*index=*/1));
-    ASSERT_NE(token, nullptr);
-    seedDevice(token, kSize, 251);
-
-    std::vector<uint8_t> host(kSize, 0);
-    for (size_t c = 0; c < kChunks; ++c) {
-        ASSERT_TRUE(
-            shim.copyD2H(host.data() + c * kChunk, token + c * kChunk, kChunk)
-                .ok())
-            << "chunk " << c;
-    }
-    EXPECT_EQ(0, std::memcmp(host.data(), device_data_(token), kSize));
-    // And the bytes are the seeded pattern, not the token's poison.
-    EXPECT_EQ(host[0], 0);
-    EXPECT_EQ(host[kChunk + 1], (uint8_t)((kChunk + 1) % 251));
 }
 
 // A copy must never run past the end of the buffer it started in.

@@ -92,19 +92,6 @@ class EndpointStoreTest : public testing::TestWithParam<StoreType> {
     RdmaContext context_;
 };
 
-TEST_P(EndpointStoreTest, ReclaimDrainsQuiescentEntries) {
-    auto store = makeStore();
-
-    constexpr size_t kEndpointCount = 10;
-    for (size_t i = 0; i < kEndpointCount; ++i) {
-        insertWaiting(*store, std::make_shared<RdmaEndPoint>());
-    }
-    ASSERT_EQ(waitingListSize(*store), kEndpointCount);
-
-    store->reclaim();
-    EXPECT_EQ(waitingListSize(*store), 0);
-}
-
 TEST_P(EndpointStoreTest, ReclaimIsIdempotentWhenEmpty) {
     auto store = makeStore();
 

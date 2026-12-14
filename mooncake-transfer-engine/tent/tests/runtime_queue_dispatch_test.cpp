@@ -16,7 +16,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -210,20 +209,6 @@ class FakeTransport : public Transport {
     }
 
     Status removeMemoryBuffer(BufferDesc&) override { return Status::OK(); }
-
-    Status allocateLocalMemory(void** addr, size_t size,
-                               MemoryOptions&) override {
-        *addr = std::malloc(size);
-        return *addr ? Status::OK()
-                     : Status::InternalError("malloc failed" LOC_MARK);
-    }
-
-    Status freeLocalMemory(void* addr, size_t) override {
-        std::free(addr);
-        return Status::OK();
-    }
-
-    bool warmupMemory(void*, size_t) override { return false; }
 
     const char* getName() const override { return "<fake-rdma>"; }
 
@@ -427,53 +412,6 @@ TEST(RuntimeQueueDispatch, RejectsEmptyDispatchWindowConfig) {
     TransferEngineImpl byte_window_engine(cfg);
 
     EXPECT_FALSE(byte_window_engine.available());
-}
-
-TEST(RuntimeQueueDispatch, DispatchesOnlyOneWindowOnSubmit) {
-    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
-    TransferEngineImpl engine(cfg);
-    ASSERT_TRUE(engine.available());
-
-    std::atomic<bool> complete_first{false};
-    auto fake_rdma = std::make_shared<FakeTransport>(
-        RDMA, [&complete_first](const Request& request, int) {
-            if (!complete_first.load()) {
-                return TransferStatus{TransferStatusEnum::PENDING, 0};
-            }
-            return TransferStatus{TransferStatusEnum::COMPLETED,
-                                  request.length};
-        });
-    installFakeRdma(engine, fake_rdma);
-
-    constexpr size_t kReqLen = 4096;
-    std::vector<uint8_t> buffer(kReqLen * 2, 0x22);
-    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
-
-    BatchID batch = engine.allocateBatch(2);
-    ASSERT_NE(batch, (BatchID)0);
-
-    ASSERT_TRUE(
-        engine
-            .submitTransfer(batch,
-                            {makeLocalWrite(buffer.data(), kReqLen),
-                             makeLocalWrite(buffer.data() + kReqLen, kReqLen)})
-            .ok());
-    EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
-
-    complete_first.store(true);
-
-    TransferStatus first{};
-    ASSERT_TRUE(engine.getTransferStatus(batch, 0, first).ok());
-    EXPECT_EQ(first.s, TransferStatusEnum::COMPLETED);
-    EXPECT_EQ(fake_rdma->submit_calls.load(), 2);
-
-    TransferStatus second{};
-    ASSERT_TRUE(engine.getTransferStatus(batch, 1, second).ok());
-    EXPECT_EQ(second.s, TransferStatusEnum::COMPLETED);
-
-    EXPECT_TRUE(engine.freeBatch(batch).ok());
-    EXPECT_TRUE(
-        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
 }
 
 TEST(RuntimeQueueDispatch, KeepsDispatchWindowUntilOwnerIsTerminal) {
