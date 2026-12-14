@@ -177,7 +177,7 @@ TEST_F(MasterServiceTest,
     config.ha_backend_type = "etcd";
     MasterService service(config);
     EXPECT_TRUE(MasterServiceTestPeer::EnableDfs(service));
-    EXPECT_EQ(MasterServiceTestPeer::DfsAllocator(service), nullptr);
+    EXPECT_FALSE(MasterServiceTestPeer::FilesystemDfsEnabled(service));
     EXPECT_TRUE(MasterServiceTestPeer::UsesKvcs(service));
 }
 
