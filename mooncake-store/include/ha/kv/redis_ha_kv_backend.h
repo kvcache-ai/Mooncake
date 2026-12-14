@@ -33,12 +33,15 @@ class RedisHaKvBackend : public HaKvBackend {
     }
 
     bool RequiresNamespaceGate() const override { return true; }
-    // expected_marker must be a fresh observation (including a resetting
-    // sentinel after lease expiry); initialized_marker must be a new opaque
-    // incarnation. Only OpLog keys and its index are reset, never leadership.
+    // expected_marker and expected_reset must be fresh observations (including
+    // a resetting sentinel after lease expiry); initialized_marker must be a
+    // new opaque incarnation. The reset gate check keeps a stale caller from
+    // claiming after another owner published the same marker. Only OpLog keys
+    // and its index are reset, never leadership.
     KvWriteResult ResetNamespace(
         std::string_view cluster_id,
         const NamespaceMarkerCompare& expected_marker,
+        const NamespaceResetCompare& expected_reset,
         const std::string& initialized_marker) override;
 
     ErrorCode Get(std::string_view key, std::string& value) override;

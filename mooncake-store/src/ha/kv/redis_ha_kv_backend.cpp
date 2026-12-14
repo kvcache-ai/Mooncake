@@ -158,12 +158,15 @@ return {1}
 // The sentinel invalidates every cached initialized marker before any delete.
 // Expiration is entirely server-side: a new owner must freshly CAS the marker,
 // and an old owner cannot renew or finish after its lease has expired.
+// Prepare publishes the final marker before Publish opens admission, so the
+// claim also CASes the reset gate observed by the caller; otherwise an observer
+// from the Prepare window could claim after the winner published.
 // A SCAN cursor belongs to one Redis server lifetime, not just an endpoint.
 // Binding the owner to run_id also fences the last delete/finalization if its
 // command redirects after the final scan. A copied owner on another server (or
 // after restart at the same address) must expire before a fresh full scan.
 constexpr char kResetClaimScript[] = R"LUA(
-if #KEYS ~= 2 or #ARGV ~= 5 then return {-1} end
+if #KEYS ~= 2 or #ARGV ~= 7 then return {-1} end
 local marker_type = redis.call('TYPE', KEYS[2]).ok
 if ARGV[1] == 'absent' then
   if marker_type ~= 'none' then return {0} end
@@ -174,6 +177,16 @@ elseif ARGV[1] == 'value' then
     return {0}
   end
 else return {-1} end
+local reset_type = redis.call('TYPE', KEYS[1]).ok
+if ARGV[3] == 'absent' then
+  if reset_type ~= 'none' then return {0} end
+elseif ARGV[3] == 'wrong_type' then
+  if reset_type == 'none' or reset_type == 'string' then return {0} end
+elseif ARGV[3] == 'value' then
+  if reset_type ~= 'string' or redis.call('GET', KEYS[1]) ~= ARGV[4] then
+    return {0}
+  end
+else return {-1} end
 local owner_type = redis.call('TYPE', KEYS[1]).ok
 local owner = owner_type == 'string' and redis.call('GET', KEYS[1])
 if owner and owner ~= 'initialized' and redis.call('PTTL', KEYS[1]) > 0 then
@@ -181,8 +194,8 @@ if owner and owner ~= 'initialized' and redis.call('PTTL', KEYS[1]) > 0 then
 end
 local run_id = string.match(redis.call('INFO', 'server'), '\r\nrun_id:([^\r\n]+)')
 if not run_id then return {-3} end
-redis.call('SET', KEYS[1], ARGV[3] .. ':' .. run_id, 'PX', ARGV[5])
-redis.call('SET', KEYS[2], ARGV[4])
+redis.call('SET', KEYS[1], ARGV[5] .. ':' .. run_id, 'PX', ARGV[7])
+redis.call('SET', KEYS[2], ARGV[6])
 return {1}
 )LUA";
 
@@ -727,6 +740,7 @@ KvWriteResult RedisHaKvBackend::TxnWithResult(const KvTxn& txn) {
 
 KvWriteResult RedisHaKvBackend::ResetNamespace(
     std::string_view cluster_id, const NamespaceMarkerCompare& expected_marker,
+    const NamespaceResetCompare& expected_reset,
     const std::string& initialized_marker) {
     if (!IsValidClusterIdComponent(std::string(cluster_id))) {
         return KvWriteResult::FromError(ErrorCode::INVALID_PARAMS);
@@ -753,13 +767,28 @@ KvWriteResult RedisHaKvBackend::ResetNamespace(
         default:
             return KvWriteResult::FromError(ErrorCode::INVALID_PARAMS);
     }
+    const char* reset_compare_kind;
+    switch (expected_reset.kind) {
+        case NamespaceResetCompare::Kind::kAbsent:
+            reset_compare_kind = "absent";
+            break;
+        case NamespaceResetCompare::Kind::kValue:
+            reset_compare_kind = "value";
+            break;
+        case NamespaceResetCompare::Kind::kWrongType:
+            reset_compare_kind = "wrong_type";
+            break;
+        default:
+            return KvWriteResult::FromError(ErrorCode::INVALID_PARAMS);
+    }
     std::lock_guard<std::mutex> lock(mu_);
     const auto owner = UuidToString(generate_uuid());
     const auto sentinel = "resetting:" + owner;
     const auto control_key = marker->redis_prefix + "namespace-reset";
     auto result = ExecuteWriteLocked(
         {"EVAL", kResetClaimScript, "2", control_key, marker->redis_key,
-         compare_kind, expected_marker.value, owner, sentinel, kResetLeaseMs},
+         compare_kind, expected_marker.value, reset_compare_kind,
+         expected_reset.value, owner, sentinel, kResetLeaseMs},
         "RESET_CLAIM", marker->cluster_id);
     if (result.status != KvWriteStatus::kCommitted) return result;
 #ifdef STORE_USE_REDIS

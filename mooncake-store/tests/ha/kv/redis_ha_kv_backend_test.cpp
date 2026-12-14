@@ -84,18 +84,18 @@ TEST(RedisHaKvBackendTest, ResetRejectsInvalidNamespaceBeforeConnecting) {
     RedisHaKvBackend backend;
     for (const auto* cluster : {"", "a/b", "a{b}", "a*"}) {
         EXPECT_EQ(KvWriteStatus::kRejected,
-                  backend.ResetNamespace(cluster, {}, "new").status);
+                  backend.ResetNamespace(cluster, {}, {}, "new").status);
     }
     EXPECT_EQ(ErrorCode::INVALID_PARAMS,
-              backend.ResetNamespace("valid", {}, "").error);
+              backend.ResetNamespace("valid", {}, {}, "").error);
     EXPECT_EQ(ErrorCode::INVALID_PARAMS,
-              backend.ResetNamespace("valid", {}, "resetting:x").error);
+              backend.ResetNamespace("valid", {}, {}, "resetting:x").error);
     EXPECT_EQ(ErrorCode::INVALID_PARAMS,
               backend
                   .ResetNamespace("valid",
                                   {.kind = NamespaceMarkerCompare::Kind::kValue,
                                    .value = "same"},
-                                  "same")
+                                  {}, "same")
                   .error);
 }
 
@@ -109,7 +109,7 @@ TEST(RedisHaKvBackendTest, WritesRemainUnavailableWithoutRedisSupport) {
          {backend.PutWithResult(key, "value"),
           backend.DeleteRangeWithResult(key, key + "0"),
           backend.TxnWithResult(txn),
-          backend.ResetNamespace("clusterA", {}, "initialized-marker")}) {
+          backend.ResetNamespace("clusterA", {}, {}, "initialized-marker")}) {
         EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE, result.error);
         EXPECT_EQ(KvWriteStatus::kRejected, result.status);
     }
@@ -159,7 +159,9 @@ std::vector<std::vector<std::string>> CaptureResetMutations(
     RedisHaKvBackend backend;
     EXPECT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
     EXPECT_EQ(KvWriteStatus::kCommitted,
-              backend.ResetNamespace(cluster, {}, initialized_marker).status);
+              backend
+                  .ResetNamespace(cluster, {}, {}, initialized_marker)
+                  .status);
     peer.Join();
     std::vector<std::vector<std::string>> commands;
     for (size_t i : {0u, 3u, 5u, 7u}) {
@@ -429,7 +431,8 @@ TEST_F(RedisOpLogBackendTest,
     // Recovery must not depend on the index even when it has the wrong type.
     ASSERT_NE(nullptr,
               RunRedisCommand(context->get(), {"SET", index, "corrupt"}));
-    const auto result = backend_->ResetNamespace(cluster_id_, {}, "new-ready");
+    const auto result =
+        backend_->ResetNamespace(cluster_id_, {}, {}, "new-ready");
     ASSERT_EQ(KvWriteStatus::kCommitted, result.status);
     EXPECT_EQ(1u, result.replicas_acked);
     for (const auto& orphan : orphans) {
@@ -485,10 +488,11 @@ TEST_F(RedisOpLogBackendTest,
     KvWriteResult other;
     std::thread reset([&] {
         start.arrive_and_wait();
-        other = contender.ResetNamespace(cluster_id_, {}, "second-ready");
+        other = contender.ResetNamespace(cluster_id_, {}, {}, "second-ready");
     });
     start.arrive_and_wait();
-    const auto first = backend_->ResetNamespace(cluster_id_, {}, "first-ready");
+    const auto first =
+        backend_->ResetNamespace(cluster_id_, {}, {}, "first-ready");
     reset.join();
     EXPECT_TRUE((first.status == KvWriteStatus::kCommitted &&
                  other.status == KvWriteStatus::kCompareFailed) ||
@@ -497,12 +501,16 @@ TEST_F(RedisOpLogBackendTest,
     const auto key = "/oplog/" + cluster_id_ + "/live";
     ASSERT_EQ(ErrorCode::OK, backend_->Put(key, "live"));
     EXPECT_EQ(KvWriteStatus::kCompareFailed,
-              contender.ResetNamespace(cluster_id_, {}, "stale-ready").status);
+              contender
+                  .ResetNamespace(cluster_id_, {}, {}, "stale-ready")
+                  .status);
     EXPECT_EQ(KvWriteStatus::kCompareFailed,
               contender
                   .ResetNamespace(cluster_id_,
                                   {.kind = NamespaceMarkerCompare::Kind::kValue,
                                    .value = "unsafe-old"},
+                                  {.kind = NamespaceResetCompare::Kind::kValue,
+                                   .value = "initialized"},
                                   "stale-ready")
                   .status);
     std::string value;
@@ -534,12 +542,17 @@ TEST_F(RedisOpLogBackendTest, InterruptedResetTakeoverFencesExpiredOwner) {
     std::string sentinel;
     ASSERT_EQ(ErrorCode::OK,
               backend_->Get(logical + "namespace-marker", sentinel));
+    std::string observed_reset;
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Get(logical + "namespace-reset", observed_reset));
     EXPECT_EQ(
         KvWriteStatus::kCompareFailed,
         backend_
             ->ResetNamespace(cluster_id_,
                              {.kind = NamespaceMarkerCompare::Kind::kValue,
                               .value = sentinel},
+                             {.kind = NamespaceResetCompare::Kind::kValue,
+                              .value = observed_reset},
                              "contender-ready")
             .status);
     EXPECT_EQ(
@@ -576,7 +589,7 @@ TEST_F(RedisOpLogBackendTest, InterruptedResetTakeoverFencesExpiredOwner) {
         backend_
             ->ResetNamespace(cluster_id_,
                              {.kind = NamespaceMarkerCompare::Kind::kValue,
-                              .value = sentinel},
+                              .value = sentinel}, {},
                              "new-ready")
             .status);
     EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
@@ -597,6 +610,71 @@ TEST_F(RedisOpLogBackendTest, InterruptedResetTakeoverFencesExpiredOwner) {
     EXPECT_EQ("new-ready", value);
 }
 
+TEST_F(RedisOpLogBackendTest,
+       StaleResetClaimCannotDeletePublishedNamespace) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const auto physical = "mooncake-store/{" + cluster_id_ + "}/oplog/";
+    const auto logical = "/oplog/" + cluster_id_ + "/";
+    const auto prepared = EncodeNamespaceMarker(
+        {.cluster_id = cluster_id_,
+         .incarnation = "published-before-stale-claim"});
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(logical + "old", "old"));
+    const auto commands =
+        CaptureResetMutations(cluster_id_, physical + "old", prepared);
+    ASSERT_EQ(4u, commands.size());
+    // Replay claim, delete and prepare but not publish. A standby that
+    // validates in this window observes the prepared marker with the reset
+    // gate still owned by the winner.
+    for (size_t phase : {0u, 1u, 2u}) {
+        auto reply = RunRedisCommand(context->get(), commands[phase]);
+        ASSERT_NE(nullptr, reply);
+        ASSERT_EQ(REDIS_REPLY_ARRAY, reply->type);
+        ASSERT_EQ(1, reply->element[0]->integer);
+    }
+    std::string observed_reset;
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Get(logical + "namespace-reset", observed_reset));
+    ASSERT_NE("initialized", observed_reset);
+    // The winner publishes and the new namespace starts accepting writes.
+    auto publish = RunRedisCommand(context->get(), commands[3]);
+    ASSERT_NE(nullptr, publish);
+    ASSERT_EQ(REDIS_REPLY_ARRAY, publish->type);
+    ASSERT_EQ(1, publish->element[0]->integer);
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(logical + "new", "new"));
+    // The delayed contender's claim matches the marker but not the reset gate
+    // it observed. It must fail before deleting the published namespace.
+    EXPECT_EQ(
+        KvWriteStatus::kCompareFailed,
+        backend_
+            ->ResetNamespace(cluster_id_,
+                             {.kind = NamespaceMarkerCompare::Kind::kValue,
+                              .value = prepared},
+                             {.kind = NamespaceResetCompare::Kind::kValue,
+                              .value = observed_reset},
+                             "stale-ready")
+            .status);
+    std::string value;
+    ASSERT_EQ(ErrorCode::OK, backend_->Get(logical + "new", value));
+    EXPECT_EQ("new", value);
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Get(logical + "namespace-marker", value));
+    EXPECT_EQ(prepared, value);
+    // Observing the published gate is a fresh observation and may reset
+    // actual corruption without being mistaken for the stale claim.
+    EXPECT_EQ(
+        KvWriteStatus::kCommitted,
+        backend_
+            ->ResetNamespace(cluster_id_,
+                             {.kind = NamespaceMarkerCompare::Kind::kValue,
+                              .value = prepared},
+                             {.kind = NamespaceResetCompare::Kind::kValue,
+                              .value = "initialized"},
+                             "fresh-ready")
+            .status);
+    EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
+              backend_->Get(logical + "new", value));
+}
 TEST_F(RedisOpLogBackendTest,
        ResetCannotFinishWithOwnerFromAnotherServerLifetime) {
     auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
@@ -657,7 +735,7 @@ TEST_F(RedisOpLogBackendTest,
         backend_
             ->ResetNamespace(cluster_id_,
                              {.kind = NamespaceMarkerCompare::Kind::kValue,
-                              .value = sentinel},
+                              .value = sentinel}, {},
                              "new-ready")
             .status);
     EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
@@ -688,6 +766,8 @@ TEST_F(RedisOpLogBackendTest, ResetDoesNotReadmitCachedProducerView) {
             ->ResetNamespace(cluster_id_,
                              {.kind = NamespaceMarkerCompare::Kind::kValue,
                               .value = old_marker},
+                             {.kind = NamespaceResetCompare::Kind::kValue,
+                              .value = "initialized"},
                              "stale-ready")
             .status);
     EXPECT_NE(ErrorCode::OK, old_storage.WriteBatchAndAdvancePrefix(
@@ -977,6 +1057,8 @@ TEST_F(RedisOpLogBackendTest, WrongTypedNamespaceControlsResetThroughStorage) {
                     ->ResetNamespace(
                         cluster_id_,
                         {.kind = NamespaceMarkerCompare::Kind::kWrongType},
+                        {.kind = NamespaceResetCompare::Kind::kValue,
+                         .value = "initialized"},
                         "stale-wrong-type")
                     .status);
         }

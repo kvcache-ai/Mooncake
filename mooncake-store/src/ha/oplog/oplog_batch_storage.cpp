@@ -108,7 +108,7 @@ OpLogBatchStorage::OpLogBatchStorage(std::string cluster_id,
 
 NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
     NamespaceMarkerCompare& marker, DurablePrefix* prefix_out,
-    bool validate_history) const {
+    bool validate_history, NamespaceResetCompare* reset) const {
     using Disposition = NamespaceInitDisposition;
     const std::array<std::string, 7> keys{
         BuildNamespaceMarkerKey(cluster_id_),
@@ -141,11 +141,24 @@ NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
                     cold_start_required_ = true;
             }
         }
-        marker = {before_errors[0] == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
-                      ? NamespaceMarkerCompare::Kind::kWrongType
-                  : before[0] ? NamespaceMarkerCompare::Kind::kValue
-                              : NamespaceMarkerCompare::Kind::kAbsent,
-                  before[0].value_or("")};
+        if (before_errors[0] == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP) {
+            marker.kind = NamespaceMarkerCompare::Kind::kWrongType;
+        } else if (before[0]) {
+            marker.kind = NamespaceMarkerCompare::Kind::kValue;
+        } else {
+            marker.kind = NamespaceMarkerCompare::Kind::kAbsent;
+        }
+        marker.value = before[0].value_or("");
+        if (reset != nullptr) {
+            if (before_errors[1] == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP) {
+                reset->kind = NamespaceResetCompare::Kind::kWrongType;
+            } else if (before[1]) {
+                reset->kind = NamespaceResetCompare::Kind::kValue;
+            } else {
+                reset->kind = NamespaceResetCompare::Kind::kAbsent;
+            }
+            reset->value = before[1].value_or("");
+        }
         DurablePrefix prefix;
         bool read_failed = false;
         std::optional<uint64_t> tail_batch;
@@ -413,7 +426,9 @@ NamespaceInitResult OpLogBatchStorage::EnsureNamespaceReady() {
     }
     LOG(INFO) << "OpLog namespace state=Validating cluster=" << cluster_id_;
     NamespaceMarkerCompare expected_marker;
-    auto result = ValidateNamespaceState(expected_marker);
+    NamespaceResetCompare expected_reset;
+    auto result =
+        ValidateNamespaceState(expected_marker, nullptr, true, &expected_reset);
     if (result.disposition == Disposition::kValidatedExisting) {
         const auto error = BindNamespaceMarker(expected_marker.value);
         if (!observed_marker || expected_marker.value != *observed_marker)
@@ -444,8 +459,8 @@ NamespaceInitResult OpLogBatchStorage::EnsureNamespaceReady() {
     const std::string initialized =
         EncodeNamespaceMarker({.cluster_id = cluster_id_,
                                .incarnation = UuidToString(generate_uuid())});
-    const auto reset =
-        backend_.ResetNamespace(cluster_id_, expected_marker, initialized);
+    const auto reset = backend_.ResetNamespace(cluster_id_, expected_marker,
+                                              expected_reset, initialized);
     if (reset.status == KvWriteStatus::kRejected) {
         return finish({Disposition::kResetFailed, reset.ToLegacyError()},
                       "reset-rejected");

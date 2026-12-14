@@ -67,7 +67,8 @@ class OpLogBatchStorage {
     ErrorCode ValidateDurablePrefixAtStartup(const DurablePrefix& prefix);
     NamespaceInitResult ValidateNamespaceState(
         NamespaceMarkerCompare& marker, DurablePrefix* prefix = nullptr,
-        bool validate_history = true) const;
+        bool validate_history = true,
+        NamespaceResetCompare* reset = nullptr) const;
     ErrorCode CaptureNamespaceIncarnation();
     void AddNamespaceCompares(KvTxn& txn) const;
 

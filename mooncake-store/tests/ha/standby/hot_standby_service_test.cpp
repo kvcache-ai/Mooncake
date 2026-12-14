@@ -240,12 +240,21 @@ class NamespaceBackend final : public FakeHaKvBackend {
     bool RequiresNamespaceGate() const override { return true; }
     KvWriteResult ResetNamespace(std::string_view cluster,
                                  const NamespaceMarkerCompare& expected,
+                                 const NamespaceResetCompare& expected_reset,
                                  const std::string& marker) override {
         std::unique_lock<std::mutex> lock(mutex_);
         ++reset_calls;
         const std::string id(cluster);
         const auto owner = values_.find(BuildNamespaceResetKey(id));
-        if (owner != values_.end() && owner->second == "unconfirmed-owner") {
+        const bool reset_matches =
+            expected_reset.kind == NamespaceResetCompare::Kind::kWrongType
+                ? false
+            : expected_reset.kind == NamespaceResetCompare::Kind::kAbsent
+                ? owner == values_.end()
+                : owner != values_.end() &&
+                      owner->second == expected_reset.value;
+        if (!reset_matches ||
+            (owner != values_.end() && owner->second == "unconfirmed-owner")) {
             return KvWriteResult::FromError(ErrorCode::ETCD_TRANSACTION_FAIL);
         }
         auto it = values_.find(BuildNamespaceMarkerKey(id));

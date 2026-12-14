@@ -1334,7 +1334,7 @@ TEST_F(RedisHaKvProtocolTest, ResetRedirectAfterLastScanCannotPublishReady) {
         ASSERT_EQ(ErrorCode::OK,
                   backend.Connect("redis+cluster://" + seed.endpoint()));
         EXPECT_EQ(KvWriteStatus::kCompareFailed,
-                  backend.ResetNamespace("bar", {}, "ready").status);
+                  backend.ResetNamespace("bar", {}, {}, "ready").status);
         target.Join();
         seed.Join();
         ASSERT_EQ(1u, target.commands().size());
@@ -1345,7 +1345,9 @@ TEST_F(RedisHaKvProtocolTest, ResetRedirectAfterLastScanCannotPublishReady) {
         EXPECT_EQ(phase == 2 ? 6u : 2u, key_count);
         // Redirects must keep the claimed identity; they cannot silently
         // acquire a new reset owner and finish using the old SCAN cursor.
-        EXPECT_EQ(seed.commands()[1][7], command[3 + key_count]);
+        const auto& claim = seed.commands()[1];
+        const size_t claim_key_count = std::stoul(claim[2]);
+        EXPECT_EQ(claim[3 + claim_key_count + 4], command[3 + key_count]);
     }
 }
 
@@ -2072,7 +2074,7 @@ TEST_F(RedisHaKvProtocolTest, ResetAcknowledgesEveryPhaseBeforeContinuing) {
                      .replica_aof_required = persistent ? 1u : 0u});
                 ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
                 const auto result = backend.ResetNamespace(
-                    "resetAck", {}, "initialized-marker");
+                    "resetAck", {}, {}, "initialized-marker");
                 EXPECT_EQ(failed_phase < 0 ? KvWriteStatus::kCommitted
                                            : KvWriteStatus::kOutcomeUnknown,
                           result.status);
@@ -2110,13 +2112,35 @@ TEST_F(RedisHaKvProtocolTest, ResetStopsAtUnconfirmedAofBeforeNextPhase) {
                                       .require_local_aof = true,
                                       .replica_aof_required = 1});
             ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
-            const auto result = backend.ResetNamespace("resetAof", {}, "ready");
+            const auto result =
+                backend.ResetNamespace("resetAof", {}, {}, "ready");
             EXPECT_EQ(KvWriteStatus::kOutcomeUnknown, result.status);
             EXPECT_EQ(1u, result.replicas_acked);
             peer.Join();
             EXPECT_EQ(replies.size(), peer.commands().size());
         }
     }
+}
+
+TEST_F(RedisHaKvProtocolTest, ResetClaimCarriesObservedResetGate) {
+    ScriptedRedisPeer peer({"*1\r\n:0\r\n"});
+    RedisHaKvBackend backend;
+    ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
+    EXPECT_EQ(KvWriteStatus::kCompareFailed,
+              backend
+                  .ResetNamespace(
+                      "resetGate", {},
+                      {.kind = NamespaceResetCompare::Kind::kValue,
+                       .value = "owner:run-id"},
+                      "ready")
+                  .status);
+    peer.Join();
+    ASSERT_EQ(1u, peer.commands().size());
+    const auto& command = peer.commands()[0];
+    ASSERT_EQ("EVAL", command[0]);
+    EXPECT_EQ("absent", command[5]);
+    EXPECT_EQ("value", command[7]);
+    EXPECT_EQ("owner:run-id", command[8]);
 }
 
 TEST_F(RedisHaKvProtocolTest, ResetReadFailureNeverStartsDeletionOrBaseline) {
@@ -2129,7 +2153,7 @@ TEST_F(RedisHaKvProtocolTest, ResetReadFailureNeverStartsDeletionOrBaseline) {
         RedisHaKvBackend backend;
         ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
         EXPECT_EQ(KvWriteStatus::kOutcomeUnknown,
-                  backend.ResetNamespace("resetRead", {}, "ready").status);
+                  backend.ResetNamespace("resetRead", {}, {}, "ready").status);
         peer.Join();
         ASSERT_EQ(3u, peer.commands().size());
     }
@@ -2152,7 +2176,7 @@ TEST_F(RedisHaKvProtocolTest, ResetOwnerLossStopsEverySubsequentMutation) {
         RedisHaKvBackend backend;
         ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
         EXPECT_EQ(KvWriteStatus::kCompareFailed,
-                  backend.ResetNamespace("resetOwner", {}, "ready").status);
+                  backend.ResetNamespace("resetOwner", {}, {}, "ready").status);
         peer.Join();
         EXPECT_EQ(replies.size(), peer.commands().size());
     }
@@ -2171,7 +2195,7 @@ TEST_F(RedisHaKvProtocolTest,
     RedisHaKvBackend backend;
     ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
     EXPECT_EQ(KvWriteStatus::kCommitted,
-              backend.ResetNamespace("resetPages", {}, "ready").status);
+              backend.ResetNamespace("resetPages", {}, {}, "ready").status);
     peer.Join();
     ASSERT_EQ(12u, peer.commands().size());
     // Only owner and sentinel are declared on an empty page; on the next page

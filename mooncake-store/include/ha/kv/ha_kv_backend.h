@@ -106,19 +106,31 @@ struct NamespaceMarkerCompare {
     std::string value;
 };
 
+// A destructive reset also compares the reset gate observed by the caller.
+// Prepare publishes the final marker before Publish opens admission, so a
+// caller that decided to reset while the gate was still owned must not claim
+// after the winner published it as initialized.
+struct NamespaceResetCompare {
+    enum class Kind { kAbsent, kValue, kWrongType };
+    Kind kind{Kind::kAbsent};
+    std::string value;
+};
+
 class HaKvBackend {
    public:
     virtual ~HaKvBackend() = default;
 
     virtual bool RequiresNamespaceGate() const { return false; }
-    // Destructive reset is conditional on the marker observed by the caller.
-    // A backend must fence writers, lease one reset owner and guard every
-    // delete. Publish readiness only after the complete baseline has met the
-    // durability policy; an unknown publication ACK need not invalidate that
-    // prior proof, but does not let the initiating caller report success.
+    // Destructive reset is conditional on both the marker and the reset gate
+    // observed by the caller. A backend must fence writers, lease one reset
+    // owner and guard every delete. Publish readiness only after the complete
+    // baseline has met the durability policy; an unknown publication ACK need
+    // not invalidate that prior proof, but does not let the initiating caller
+    // report success.
     virtual KvWriteResult ResetNamespace(
         std::string_view /*cluster_id*/,
         const NamespaceMarkerCompare& /*expected_marker*/,
+        const NamespaceResetCompare& /*expected_reset*/,
         const std::string& /*initialized_marker*/) {
         return KvWriteResult::FromError(ErrorCode::NOT_SUPPORTED);
     }

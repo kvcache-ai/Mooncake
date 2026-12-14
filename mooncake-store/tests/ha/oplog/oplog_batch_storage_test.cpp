@@ -208,6 +208,7 @@ class NamespaceHaKvBackend : public FakeHaKvBackend {
 
     KvWriteResult ResetNamespace(std::string_view cluster,
                                  const NamespaceMarkerCompare& expected,
+                                 const NamespaceResetCompare& expected_reset,
                                  const std::string& initialized) override {
         ++reset_attempts;
         if (before_reset) {
@@ -228,7 +229,19 @@ class NamespaceHaKvBackend : public FakeHaKvBackend {
             : expected.kind == NamespaceMarkerCompare::Kind::kAbsent
                 ? error == ErrorCode::ETCD_KEY_NOT_EXIST
                 : error == ErrorCode::OK && marker == expected.value;
-        if (reset_owner_live || !matches) {
+        std::string reset_value;
+        const auto reset_error =
+            wrong_types.count(reset_key)
+                ? ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
+                : FakeHaKvBackend::Get(reset_key, reset_value);
+        const bool reset_matches =
+            expected_reset.kind == NamespaceResetCompare::Kind::kWrongType
+                ? reset_error == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
+            : expected_reset.kind == NamespaceResetCompare::Kind::kAbsent
+                ? reset_error == ErrorCode::ETCD_KEY_NOT_EXIST
+                : reset_error == ErrorCode::OK &&
+                      reset_value == expected_reset.value;
+        if (reset_owner_live || !matches || !reset_matches) {
             return KvWriteResult::FromError(ErrorCode::ETCD_TRANSACTION_FAIL);
         }
         if (reject_reset) {
