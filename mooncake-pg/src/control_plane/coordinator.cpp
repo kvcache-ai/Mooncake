@@ -1444,6 +1444,13 @@ void CentralizedCoordinatorStateMachine::checkGroupTransitions(
                         << "[COORD] Collective selection blocked bootstrap"
                         << " group=" << group_id << " "
                         << selection.error().message;
+                    if (selection.error().code ==
+                        PGErrorCode::InvalidArgument) {
+                        view.status = GroupStatus::BootstrapRejected;
+                        view.bootstrap_error = selection.error().message;
+                        ++view.epoch;
+                        effects.push_back(PushViewUpdate{view});
+                    }
                     continue;
                 }
                 if (*selection) {

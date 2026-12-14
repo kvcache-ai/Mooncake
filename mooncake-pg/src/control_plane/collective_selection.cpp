@@ -17,6 +17,7 @@ const std::unordered_map<std::string_view, DeviceCollectiveAlgorithm>
         {"oneshot", DeviceCollectiveAlgorithm::OneShot},
         {"tree", DeviceCollectiveAlgorithm::Tree},
         {"twoshot", DeviceCollectiveAlgorithm::TwoShot},
+        {"recursive_doubling", DeviceCollectiveAlgorithm::RecursiveDoubling},
     };
 
 std::string_view algorithmName(DeviceCollectiveAlgorithm algorithm) {
@@ -33,6 +34,8 @@ bool algorithmSupportsOperation(DeviceCollectiveAlgorithm algorithm,
         case DeviceCollectiveAlgorithm::OneShot:
             return operation == OpType::AllReduce ||
                    operation == OpType::AllGather;
+        case DeviceCollectiveAlgorithm::RecursiveDoubling:
+            return operation == OpType::AllGather;
         case DeviceCollectiveAlgorithm::Tree:
         case DeviceCollectiveAlgorithm::TwoShot:
             return operation == OpType::AllReduce;
@@ -241,6 +244,30 @@ PGResult<void> validateAlgorithmChoices(
                                    "algorithm '" + name +
                                        "' is not supported by every active "
                                        "rank");
+            }
+        }
+        if (choice.algorithm == DeviceCollectiveAlgorithm::RecursiveDoubling) {
+            const auto count = active.size();
+            if (count != view.rank_order.size() || (count & (count - 1)) != 0) {
+                return makePGError(
+                    PGErrorCode::InvalidArgument,
+                    "recursive doubling requires a full power-of-two group");
+            }
+            if (installed_routes != nullptr) {
+                for (size_t index = 0; index < count; ++index) {
+                    const auto rank = static_cast<size_t>(view.rank_order[index]);
+                    for (size_t span = 1; span < count; span <<= 1) {
+                        const auto peer =
+                            static_cast<size_t>(view.rank_order[index ^ span]);
+                        if (rank >= installed_routes->size() ||
+                            peer >= (*installed_routes)[rank].size() ||
+                            !(*installed_routes)[rank][peer].reachable) {
+                            return makePGError(
+                                PGErrorCode::NotSupported,
+                                "recursive doubling requires reachable XOR peers");
+                        }
+                    }
+                }
             }
         }
         if (requiresDirectAtomics(choice.algorithm) && active.size() > 1 &&

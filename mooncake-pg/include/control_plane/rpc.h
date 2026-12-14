@@ -356,7 +356,7 @@ struct NotifyLinkRefreshed {
     GlobalRank peer = kInvalidGlobalRank;
 };
 
-struct NotifyGroupReady {
+struct NotifyGroupBootstrapFinished {
     GroupId group_id;
 };
 
@@ -372,7 +372,7 @@ using AgentEffect =
                  StopReconnect, DisconnectAllLinks, ClearAllPeerMetadata,
                  ApplyGroupStateToCommunicator, ApplyRankStateToCommunicator,
                  ResetPeerState, RefreshPeerLink, NotifyLinkRefreshed,
-                 NotifyGroupReady, NotifyRanksActivated>;
+                 NotifyGroupBootstrapFinished, NotifyRanksActivated>;
 
 // Results produced by the Coordinator/Agent state machine
 

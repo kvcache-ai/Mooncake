@@ -244,6 +244,12 @@ PGResult<AgentApplyResult> AgentStateMachine::applyGroupView(
                                " at epoch " + std::to_string(view.epoch));
     }
 
+    if (view.status == GroupStatus::BootstrapRejected) {
+        it->second = view;
+        effects.push_back(NotifyGroupBootstrapFinished{group_id});
+        return effects;
+    }
+
     // Detect endpoint updates; these peers' segment caches must be refreshed.
     const auto need_segment_refresh =
         appendPeerSegmentRefreshEffects(&old_view, view, effects);
@@ -272,7 +278,7 @@ PGResult<AgentApplyResult> AgentStateMachine::applyGroupView(
     // Detect Ready transition.
     if (old_view.status != GroupStatus::Ready &&
         view.status == GroupStatus::Ready) {
-        effects.push_back(NotifyGroupReady{group_id});
+        effects.push_back(NotifyGroupBootstrapFinished{group_id});
     }
 
     it->second = view;

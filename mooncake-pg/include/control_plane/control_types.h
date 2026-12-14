@@ -166,6 +166,7 @@ enum class DeviceCollectiveAlgorithm : uint8_t {
     OneShot = 2,
     Tree = 3,
     TwoShot = 4,
+    RecursiveDoubling = 5,
 };
 
 // Runtime, protocol and algorithm endpoints owned by one communicator.
@@ -298,10 +299,12 @@ struct GroupMember {
 //                        until its timeout.
 //   Ready              - barrier complete; all ranks ready for data-plane
 //                        transfers.
+//   BootstrapRejected  - a permanent configuration error prevents startup.
 enum class GroupStatus : uint8_t {
     Bootstrapping = 0,
     BootstrapSyncing = 1,
     Ready = 2,
+    BootstrapRejected = 3,
 };
 
 // Coordinator-provided algorithm policy in priority order for each operation.
@@ -319,6 +322,7 @@ struct DeviceCollectiveAlgorithmChoice {
 struct GroupView {
     GroupId group_id;
     GroupStatus status = GroupStatus::Bootstrapping;
+    std::string bootstrap_error;
     uint64_t epoch = 0;
     bool auto_deactivate = true;
     // Coordinator-selected implementation for active GPU group members. It is
