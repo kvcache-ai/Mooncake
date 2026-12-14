@@ -1496,6 +1496,141 @@ TEST(RuntimeQueueDispatch, TcpCapsPreservePublicMappingAndOwnerBytes) {
     }
 }
 
+TEST(RuntimeQueueDispatch,
+     AllTasksCompletedFastPathFiresNotificationsAndHandlesAppendedSubmits) {
+    auto cfg = makeRuntimeQueueConfig(4, 1024, false);
+    cfg->set("enable_runtime_queue", false);
+    cfg->set("enable_progress_worker", false);
+    cfg->set("enable_auto_failover_on_poll", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    auto fake = std::make_shared<FakeTransport>(RDMA);
+    installFakeRdma(engine, fake);
+
+    std::vector<uint8_t> buffer(128, 0x11);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+
+    BatchID batch = engine.allocateBatch(2);
+    ASSERT_NE(batch, (BatchID)0);
+    ASSERT_TRUE(engine
+                    .submitTransfer(batch, {makeLocalWrite(buffer.data(), 32)},
+                                    {"hook-1", "done"})
+                    .ok());
+
+    // Complete task 0 through the per-task API, which marks
+    // batch->all_tasks_completed = true without calling maybeFireSubmitHooks.
+    TransferStatus task0{};
+    ASSERT_TRUE(engine.getTransferStatus(batch, 0, task0).ok());
+    EXPECT_EQ(task0.s, COMPLETED);
+
+    // Subsequent vector and overall getTransferStatus calls take the
+    // all_tasks_completed fast path; the fast path must still fire
+    // submit_hooks and avoid re-polling the transport.
+    const int polls_after_task0 = fake->status_calls.load();
+    std::vector<TransferStatus> status_list;
+    ASSERT_TRUE(engine.getTransferStatus(batch, status_list).ok());
+    ASSERT_EQ(status_list.size(), 1u);
+    EXPECT_EQ(status_list[0].s, COMPLETED);
+    EXPECT_EQ(fake->status_calls.load(), polls_after_task0);
+
+    std::vector<Notification> received;
+    (void)engine.receiveNotification(received);
+    ASSERT_EQ(received.size(), 1u);
+    EXPECT_EQ(received[0].name, "hook-1");
+
+    // A second submitTransfer on the same batch must reset all_tasks_completed
+    // so the new task is polled and its notification is delivered.
+    ASSERT_TRUE(engine
+                    .submitTransfer(batch,
+                                    {makeLocalWrite(buffer.data() + 64, 32)},
+                                    {"hook-2", "done"})
+                    .ok());
+    ASSERT_TRUE(engine.getTransferStatus(batch, status_list).ok());
+    ASSERT_EQ(status_list.size(), 2u);
+    EXPECT_EQ(status_list[0].s, COMPLETED);
+    EXPECT_EQ(status_list[1].s, COMPLETED);
+    EXPECT_GT(fake->status_calls.load(), polls_after_task0);
+
+    received.clear();
+    (void)engine.receiveNotification(received);
+    ASSERT_EQ(received.size(), 1u);
+    EXPECT_EQ(received[0].name, "hook-2");
+
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(RuntimeQueueDispatch,
+     PlanTransportHandlesReregistrationAndWildcardOrMultiRegionBuffers) {
+    class CapabilityInspectingTransport : public FakeTransport {
+       public:
+        explicit CapabilityInspectingTransport(TransportType type,
+                                               bool gpu_capable)
+            : FakeTransport(type) {
+            caps.dram_to_dram = true;
+            caps.dram_to_gpu = gpu_capable;
+            caps.gpu_to_dram = gpu_capable;
+            caps.gpu_to_gpu = gpu_capable;
+        }
+    };
+
+    auto cfg = makeRuntimeQueueConfig(8, 1UL << 20, false);
+    cfg->set("enable_runtime_queue", false);
+    cfg->set("enable_progress_worker", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    auto fake_rdma =
+        std::make_shared<CapabilityInspectingTransport>(RDMA, true);
+    installFakeRdma(engine, fake_rdma);
+
+    std::vector<uint8_t> buffer(4096, 0x22);
+    // Register with wildcard location ("*"), then unregister and re-register
+    // with an explicit CPU location at the same address; SubmitLookupCache must
+    // remain batch-scoped and classify both registrations without stale state.
+    MemoryOptions wildcard_opts;
+    wildcard_opts.location = kWildcardLocation;
+    ASSERT_TRUE(engine
+                    .registerLocalMemory({buffer.data()}, {buffer.size()},
+                                         wildcard_opts)
+                    .ok());
+
+    BatchID batch1 = engine.allocateBatch(2);
+    ASSERT_NE(batch1, (BatchID)0);
+    ASSERT_TRUE(
+        engine
+            .submitTransfer(batch1, {makeLocalWrite(buffer.data(), 64),
+                                     makeLocalWrite(buffer.data() + 64, 64)})
+            .ok());
+    TransferStatus status{};
+    ASSERT_TRUE(engine.getTransferStatus(batch1, status).ok());
+    EXPECT_EQ(status.s, COMPLETED);
+    EXPECT_TRUE(engine.freeBatch(batch1).ok());
+    ASSERT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+
+    MemoryOptions cpu_opts;
+    cpu_opts.location = "cpu:0";
+    ASSERT_TRUE(
+        engine.registerLocalMemory({buffer.data()}, {buffer.size()}, cpu_opts)
+            .ok());
+
+    BatchID batch2 = engine.allocateBatch(2);
+    ASSERT_NE(batch2, (BatchID)0);
+    ASSERT_TRUE(
+        engine
+            .submitTransfer(batch2, {makeLocalWrite(buffer.data(), 64),
+                                     makeLocalWrite(buffer.data() + 64, 64)})
+            .ok());
+    ASSERT_TRUE(engine.getTransferStatus(batch2, status).ok());
+    EXPECT_EQ(status.s, COMPLETED);
+    EXPECT_TRUE(engine.freeBatch(batch2).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake
