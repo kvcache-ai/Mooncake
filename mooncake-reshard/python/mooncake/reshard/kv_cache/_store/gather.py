@@ -300,8 +300,10 @@ class GatherPageReader:
                 [names, names],
                 [
                     [
-                        [offsets[pos + j] + v for v in plan.dst]
-                        for j, (_, plan) in enumerate(group)
+                        [base + v for v in plan.dst]
+                        for base, (_, plan) in zip(
+                            offsets[pos:stop], group, strict=True
+                        )
                     ],
                     [[j * _PREFIX.size] for j in range(len(group))],
                 ],
