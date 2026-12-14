@@ -48,10 +48,12 @@ namespace mooncake::store {
 // learn the address of the relay service: "device-relay:<host>:<port>".
 inline constexpr std::string_view kDeviceRelayLocationPrefix = "device-relay:";
 
-// Staging memory and the copies between it and host memory.
+// Staging memory on one device and the copies between it and host memory.
 class DeviceRelayStaging {
    public:
     virtual ~DeviceRelayStaging() = default;
+    // The device the memory is on, as the process numbers its devices.
+    virtual int32_t deviceId() const = 0;
     virtual void* base() const = 0;
     virtual size_t size() const = 0;
     virtual bool copyIn(void* staging, const void* host, size_t length) = 0;
@@ -59,18 +61,22 @@ class DeviceRelayStaging {
     virtual bool isHostMemory(const void* address) const = 0;
 };
 
-// Device memory of the accelerator this build supports, on `device_id` (the
-// current device when negative). Null when there is none to use.
-std::unique_ptr<DeviceRelayStaging> MakeAcceleratorRelayStaging(
-    size_t bytes, int32_t device_id);
+// `bytes` of device memory on each of `devices`, or on every device the
+// process sees when the list is empty. A device that cannot provide the
+// memory is left out; the result is empty when none can, or when this build
+// supports no accelerator.
+std::vector<std::unique_ptr<DeviceRelayStaging>> MakeAcceleratorRelayStagings(
+    size_t bytes, const std::vector<int32_t>& devices = {});
 
 // Host memory standing in for device memory, to run the relay without an
 // accelerator.
-std::unique_ptr<DeviceRelayStaging> MakeHostRelayStaging(size_t bytes);
+std::unique_ptr<DeviceRelayStaging> MakeHostRelayStaging(size_t bytes,
+                                                         int32_t device_id = 0);
 
 struct DeviceRelayOptions {
-    // Largest piece moved in one round. The staging memory is cut into slots
-    // of this size: half stage this client's transfers, half serve peers.
+    // Largest piece moved in one round. The staging memory of a device is
+    // cut into slots of this size: half stage this client's transfers, half
+    // serve peers.
     size_t slot_bytes = 16ull << 20;
     // Also relay to other processes on this host.
     bool same_host = false;
@@ -101,14 +107,21 @@ struct DeviceRelayStats {
     uint64_t served_bytes = 0;
     uint64_t rejected_requests = 0;
     uint64_t retired_slots = 0;
+    // Bytes staged on each device, for either role.
+    struct Device {
+        int32_t device_id = 0;
+        uint64_t bytes = 0;
+    };
+    std::vector<Device> devices;
 };
 
 class DeviceRelay {
    public:
     // `segment_name` is the name peers open this client's transfer engine
-    // segment with.
+    // segment with. Rounds take the staging buffers in turn, so every device
+    // carries its share of the traffic.
     DeviceRelay(std::shared_ptr<TransferEngine> engine,
-                std::unique_ptr<DeviceRelayStaging> staging,
+                std::vector<std::unique_ptr<DeviceRelayStaging>> stagings,
                 DeviceRelayOptions options, std::string segment_name);
     ~DeviceRelay();
     DeviceRelay(const DeviceRelay&) = delete;

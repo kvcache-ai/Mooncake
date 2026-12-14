@@ -1268,11 +1268,12 @@ void Client::InitDeviceRelay() {
                      << protocol_ << "\"), leaving it off";
         return;
     }
-    auto staging = store::MakeAcceleratorRelayStaging(config.staging_bytes,
-                                                      config.device_id);
-    if (!staging) {
+    auto stagings = store::MakeAcceleratorRelayStagings(config.staging_bytes,
+                                                        config.devices);
+    if (stagings.empty()) {
         LOG(WARNING) << "Device relay cannot allocate " << config.staging_bytes
-                     << " bytes of device memory, leaving it off";
+                     << " bytes of device memory on any device, leaving it "
+                        "off";
         return;
     }
     store::DeviceRelayOptions options;
@@ -1280,7 +1281,7 @@ void Client::InitDeviceRelay() {
     options.same_host = config.same_host;
     options.min_bytes = config.min_bytes;
     auto relay = std::make_shared<store::DeviceRelay>(
-        transfer_engine_, std::move(staging), options, GetSegmentEndpoint());
+        transfer_engine_, std::move(stagings), options, GetSegmentEndpoint());
     if (!relay->start("0.0.0.0", getHostNameWithoutPort(
                                      transfer_engine_->getLocalIpAndPort())))
         return;

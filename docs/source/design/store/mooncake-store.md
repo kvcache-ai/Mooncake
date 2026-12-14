@@ -630,7 +630,7 @@ The HTTP metadata server can be configured using the following parameters:
 ### Environment Variables
 - `MC_STORE_CLUSTER_ID`: Selects the client's HA leader-discovery namespace and labels client metrics. Discovery defaults to `mooncake_cluster` when unset or empty; it must match the masters' `--cluster_id`. See {ref}`HA client addressing <store-ha-etcd-deployment>`.
 - MC_STORE_MEMCPY: Enables or disables local memcpy optimization, set to 1/true to enable, 0/false to disable.
-- MC_STORE_DEVICE_RELAY_SIZE_MB: Device memory in MiB reserved to relay host-memory transfers through accelerator memory (`protocol="hip"`), default 0 (off). See the device relay section of the deployment guide for the related `MC_STORE_DEVICE_RELAY_*` variables.
+- MC_STORE_DEVICE_RELAY_SIZE_MB: Device memory in MiB reserved on each visible accelerator to relay host-memory transfers through accelerator memory (`protocol="hip"`), default 0 (off). See the device relay section of the deployment guide for the related `MC_STORE_DEVICE_RELAY_*` variables.
 - MC_STORE_CLIENT_METRIC: Enables client metric reporting, enabled by default; set to 0/false to disable.
 - MC_STORE_CLIENT_METRIC_INTERVAL: Reporting interval in seconds, default 0 (collects but does not report).
 - MC_STORE_CLIENT_MIN_PORT: Minimum local port for client connections (default 12300). Must be in range 1024–32767 or 61000–65535; falls back to default on invalid input.

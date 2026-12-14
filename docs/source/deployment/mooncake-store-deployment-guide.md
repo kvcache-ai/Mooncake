@@ -1641,13 +1641,15 @@ Moves host memory between two Store clients through accelerator memory, so that 
 host buffer -> local device staging -> peer device staging -> peer host segment
 ```
 
-Each client reserves device memory for staging and runs a small RPC service. The client starting a `put`/`get` stages its side and asks the segment owner to do the rest; the hop in the middle is an ordinary transfer between the two staging buffers. Requires `protocol="hip"` on both clients, and a device transport that reaches the peer: same-host GPU IPC always does, another host needs a build with HIP fabric sharing and both accelerators in one vPOD. A transfer that does not qualify, or that the relay gives up on, goes through the Transfer Engine as before.
+Each client reserves device memory for staging and runs a small RPC service. The client starting a `put`/`get` stages its side and asks the segment owner to do the rest; the hop in the middle is an ordinary transfer between the two staging buffers.
+
+By default a client stages on every accelerator it can see. A transfer is moved in rounds of one slot each, and both clients take their devices in turn for every round, passing over a device whose slots are all in use, so the traffic is spread evenly over the devices of both hosts, for one large transfer as well as for many small ones. Requires `protocol="hip"` on both clients, and a device transport that reaches the peer: same-host GPU IPC always does, another host needs a build with HIP fabric sharing and both accelerators in one vPOD. A transfer that does not qualify, or that the relay gives up on, goes through the Transfer Engine as before.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MC_STORE_DEVICE_RELAY_SIZE_MB` | `0` | Device memory reserved for staging, in MiB. `0` leaves the relay off. Must hold at least two slots |
-| `MC_STORE_DEVICE_RELAY_SLOT_MB` | `16` | Largest piece moved in one round, in MiB. The staging memory is cut into slots of this size; half of them stage this client's own transfers, the other half serve its peers |
-| `MC_STORE_DEVICE_RELAY_DEVICE` | current | Device that holds the staging memory |
+| `MC_STORE_DEVICE_RELAY_SIZE_MB` | `0` | Device memory reserved for staging on each relay device, in MiB. `0` leaves the relay off. Must hold at least two slots |
+| `MC_STORE_DEVICE_RELAY_SLOT_MB` | `16` | Largest piece moved in one round, in MiB. The staging memory of a device is cut into slots of this size; half of them stage this client's own transfers, the other half serve its peers |
+| `MC_STORE_DEVICE_RELAY_DEVICES` | all visible | Comma-separated ids of the devices to stage on, as the process numbers them (`0,2`). A device that cannot provide the memory is left out with a warning; a list that cannot be read leaves the relay off |
 | `MC_STORE_DEVICE_RELAY_MIN_BYTES` | `0` | Transfers smaller than this stay on the Transfer Engine |
 | `MC_STORE_DEVICE_RELAY_SAME_HOST` | `false` | Also relay between two clients on one host. Meant for testing: TCP loopback or `MC_STORE_MEMCPY` is the better path there |
 
@@ -1655,6 +1657,7 @@ Notes:
 
 - Only host-memory segments are served, and only to transfers whose local buffers are host memory. Device segments keep their direct device-to-device path.
 - The staging buffer is registered with the location `device-relay:<host>:<port>`, which is how peers find the service. Do not combine the relay with a transport that interprets the location of a registration (RDMA NIC selection).
+- The clients log the bytes each device staged when they shut down (`Device relay stopped: ... bytes by device: 0=... 1=...`).
 - A client that gets no answer to a relay request asks the owner to fence it before falling back, so the owner never writes a segment for a request the caller has given up on. When the owner cannot be reached for that either, the transfer fails and its staging slot stays out of use.
 
 #### MMap Buffer & HugePages

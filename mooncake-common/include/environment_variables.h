@@ -275,11 +275,12 @@ struct TransferSubmitterEnvironmentVariables {
 };
 
 struct DeviceRelayEnvironmentVariables {
-    // Device memory reserved for relayed host-to-host transfers; unset or 0
-    // leaves the relay off.
+    // Device memory reserved on each relay device for relayed host-to-host
+    // transfers; unset or 0 leaves the relay off.
     MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_SIZE_MB);
     MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_SLOT_MB);
-    MC_DEFINE_ENV_VAR(int64_t, MC_STORE_DEVICE_RELAY_DEVICE);
+    // Comma-separated device ids; unset uses every device the process sees.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_DEVICE_RELAY_DEVICES);
     MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_SAME_HOST);
     MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_MIN_BYTES);
 };

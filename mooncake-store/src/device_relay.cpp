@@ -103,32 +103,49 @@ class RelayOperationState : public OperationState {
     }
 };
 
-// Fixed-size slots of the staging memory. A retired slot is never handed out
-// again: a peer may still be about to write it.
+// A fixed-size piece of the staging memory of one device.
+struct Slot {
+    size_t device;  // index of the staging buffer
+    char* base;
+};
+
+// The slots one role has on all devices. They are handed out device by
+// device in turn, passing over a device whose slots are all in use, so that
+// every device carries its share. A retired slot is never handed out again:
+// a peer may still be about to write it.
 class SlotPool {
    public:
-    void reset(size_t first, size_t count) {
+    // `slots[d]` are the slots on device d.
+    void reset(std::vector<std::vector<char*>> slots) {
         std::lock_guard<std::mutex> lock(mutex_);
-        free_.clear();
-        for (size_t i = 0; i < count; ++i) free_.push_back(first + i);
-        live_ = count;
+        free_ = std::move(slots);
+        available_ = 0;
+        for (const auto& device : free_) available_ += device.size();
+        live_ = available_;
+        next_ = 0;
         stopped_ = false;
     }
 
-    std::optional<size_t> acquire() {
+    std::optional<Slot> acquire() {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock,
-                 [this] { return stopped_ || live_ == 0 || !free_.empty(); });
-        if (free_.empty()) return std::nullopt;
-        const size_t slot = free_.back();
-        free_.pop_back();
+                 [this] { return stopped_ || live_ == 0 || available_ > 0; });
+        if (available_ == 0) return std::nullopt;
+        size_t device = next_;
+        while (free_[device].empty()) device = (device + 1) % free_.size();
+        next_ = (device + 1) % free_.size();
+        Slot slot{device, free_[device].back()};
+        free_[device].pop_back();
+        --available_;
         return slot;
     }
 
-    void release(size_t slot) {
+    void release(const Slot& slot) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            free_.push_back(slot);
+            if (stopped_) return;
+            free_[slot.device].push_back(slot.base);
+            ++available_;
         }
         cv_.notify_one();
     }
@@ -152,6 +169,7 @@ class SlotPool {
             std::lock_guard<std::mutex> lock(mutex_);
             stopped_ = true;
             free_.clear();
+            available_ = 0;
         }
         cv_.notify_all();
     }
@@ -159,8 +177,12 @@ class SlotPool {
    private:
     std::mutex mutex_;
     std::condition_variable cv_;
-    std::vector<size_t> free_;
+    std::vector<std::vector<char*>> free_;
+    // Slots in `free_`, and slots not retired.
+    size_t available_ = 0;
     size_t live_ = 0;
+    // The device the next slot comes from, if it has one.
+    size_t next_ = 0;
     bool stopped_ = true;
 };
 
@@ -188,8 +210,10 @@ bool deviceLinked(const TransferMetadata::SegmentDesc& peer,
 
 class HostRelayStaging final : public DeviceRelayStaging {
    public:
-    HostRelayStaging(void* base, size_t size) : base_(base), size_(size) {}
+    HostRelayStaging(int32_t device_id, void* base, size_t size)
+        : device_id_(device_id), base_(base), size_(size) {}
     ~HostRelayStaging() override { std::free(base_); }
+    int32_t deviceId() const override { return device_id_; }
     void* base() const override { return base_; }
     size_t size() const override { return size_; }
     bool copyIn(void* staging, const void* host, size_t length) override {
@@ -203,6 +227,7 @@ class HostRelayStaging final : public DeviceRelayStaging {
     bool isHostMemory(const void*) const override { return true; }
 
    private:
+    int32_t device_id_;
     void* base_;
     size_t size_;
 };
@@ -214,6 +239,7 @@ class HipRelayStaging final : public DeviceRelayStaging {
                     void* base, size_t size)
         : device_(device), device_id_(device_id), base_(base), size_(size) {}
     ~HipRelayStaging() override { HipTransport::freePinnedLocalMemory(base_); }
+    int32_t deviceId() const override { return device_id_; }
     void* base() const override { return base_; }
     size_t size() const override { return size_; }
     // The copies run on whichever thread serves the transfer, so each one
@@ -242,41 +268,61 @@ class HipRelayStaging final : public DeviceRelayStaging {
 
 }  // namespace
 
-std::unique_ptr<DeviceRelayStaging> MakeHostRelayStaging(size_t bytes) {
+std::unique_ptr<DeviceRelayStaging> MakeHostRelayStaging(size_t bytes,
+                                                         int32_t device_id) {
     void* base = nullptr;
     if (bytes == 0 || posix_memalign(&base, 4096, bytes) != 0) return nullptr;
-    return std::make_unique<HostRelayStaging>(base, bytes);
+    return std::make_unique<HostRelayStaging>(device_id, base, bytes);
 }
 
-std::unique_ptr<DeviceRelayStaging> MakeAcceleratorRelayStaging(
-    size_t bytes, int32_t device_id) {
+std::vector<std::unique_ptr<DeviceRelayStaging>> MakeAcceleratorRelayStagings(
+    size_t bytes, const std::vector<int32_t>& devices) {
+    std::vector<std::unique_ptr<DeviceRelayStaging>> stagings;
 #if defined(USE_HIP)
     const auto* device = device::GetAcceleratorRegistry().GetDevice(
         device::AcceleratorVendor::kHip);
-    if (bytes == 0 || !device || !device->Available(true)) return nullptr;
+    int count = 0;
+    if (bytes == 0 || !device || !device->Available(true) ||
+        hipGetDeviceCount(&count) != hipSuccess)
+        return stagings;
+    std::vector<int32_t> ids = devices;
+    if (ids.empty()) {
+        for (int32_t id = 0; id < count; ++id) ids.push_back(id);
+    }
     // allocatePinnedLocalMemory allocates on the current device; put the
     // caller back on its own afterwards.
     const int32_t previous = device->CurrentDeviceId();
-    if (device_id < 0) device_id = std::max(previous, 0);
-    device->SetContext(device_id);
-    void* base = HipTransport::allocatePinnedLocalMemory(bytes);
+    for (const int32_t id : ids) {
+        void* base = nullptr;
+        if (id < count) {
+            device->SetContext(id);
+            base = HipTransport::allocatePinnedLocalMemory(bytes);
+        }
+        if (!base) {
+            LOG(WARNING) << "Device relay cannot allocate " << bytes
+                         << " bytes on device " << id << " of " << count
+                         << ", leaving the device out";
+            continue;
+        }
+        stagings.push_back(
+            std::make_unique<HipRelayStaging>(device, id, base, bytes));
+    }
     if (previous >= 0) device->SetContext(previous);
-    if (!base) return nullptr;
-    return std::make_unique<HipRelayStaging>(device, device_id, base, bytes);
 #else
     (void)bytes;
-    (void)device_id;
-    return nullptr;
+    (void)devices;
 #endif
+    return stagings;
 }
 
 class DeviceRelay::Impl {
    public:
     Impl(std::shared_ptr<TransferEngine> engine,
-         std::unique_ptr<DeviceRelayStaging> staging,
+         std::vector<std::unique_ptr<DeviceRelayStaging>> stagings,
          DeviceRelayOptions options, std::string segment_name)
         : engine_(std::move(engine)),
-          staging_(std::move(staging)),
+          stagings_(present(std::move(stagings))),
+          device_bytes_(stagings_.size()),
           options_(options),
           segment_name_(std::move(segment_name)),
           requester_(UuidToString(generate_uuid())) {}
@@ -285,19 +331,34 @@ class DeviceRelay::Impl {
 
     bool start(const std::string& listen_address,
                const std::string& advertised_host, uint16_t port) {
-        if (server_ || !engine_ || !staging_ || engine_->isUsingTent() ||
-            options_.slot_bytes == 0 || advertised_host.empty())
+        if (server_ || !engine_ || stagings_.empty() ||
+            engine_->isUsingTent() || options_.slot_bytes == 0 ||
+            advertised_host.empty())
             return false;
-        const size_t slots = staging_->size() / options_.slot_bytes;
-        if (slots < 2) {
-            LOG(ERROR) << "Device relay needs two slots of "
-                       << options_.slot_bytes << " bytes, staging holds "
-                       << staging_->size();
-            return false;
+        // Every device takes both roles: half of its slots each.
+        std::vector<std::vector<char*>> outbound_slots, inbound_slots;
+        size_t outbound = 0, inbound = 0;
+        for (const auto& staging : stagings_) {
+            const size_t slots = staging->size() / options_.slot_bytes;
+            if (slots < 2) {
+                LOG(ERROR) << "Device relay needs two slots of "
+                           << options_.slot_bytes << " bytes, device "
+                           << staging->deviceId() << " holds "
+                           << staging->size();
+                return false;
+            }
+            auto& out = outbound_slots.emplace_back();
+            auto& in = inbound_slots.emplace_back();
+            for (size_t i = 0; i < slots; ++i) {
+                char* slot = static_cast<char*>(staging->base()) +
+                             i * options_.slot_bytes;
+                (i < slots / 2 ? out : in).push_back(slot);
+            }
+            outbound += out.size();
+            inbound += in.size();
         }
-        const size_t outbound = slots / 2;
-        outbound_.reset(0, outbound);
-        inbound_.reset(outbound, slots - outbound);
+        outbound_.reset(std::move(outbound_slots));
+        inbound_.reset(std::move(inbound_slots));
 
         // Handlers block for a whole request, so they run on worker threads
         // and leave the io threads to the connections. fence() has threads
@@ -305,7 +366,7 @@ class DeviceRelay::Impl {
         server_ = std::make_unique<coro_rpc::coro_rpc_server>(2, port,
                                                               listen_address);
         transfer_pool_ = std::make_unique<RpcWorkerPool>(
-            std::min<size_t>(slots - outbound, kMaxThreads));
+            std::min<size_t>(inbound, kMaxThreads));
         fence_pool_ = std::make_unique<RpcWorkerPool>(2);
         transfer_pool_->Register<&Impl::transfer>(*server_, *this);
         fence_pool_->Register<&Impl::fence>(*server_, *this);
@@ -326,12 +387,16 @@ class DeviceRelay::Impl {
 
         const std::string location =
             std::string(kDeviceRelayLocationPrefix) + endpoint_;
-        const int rc = engine_->registerLocalMemory(
-            staging_->base(), staging_->size(), location, true, true);
-        if (rc != 0) {
+        for (size_t i = 0; i < stagings_.size(); ++i) {
+            const int rc = engine_->registerLocalMemory(stagings_[i]->base(),
+                                                        stagings_[i]->size(),
+                                                        location, true, true);
+            if (rc == 0) continue;
             LOG(ERROR) << "Device relay failed to register its staging "
-                          "memory, error "
-                       << rc;
+                          "memory on device "
+                       << stagings_[i]->deviceId() << ", error " << rc;
+            while (i-- > 0)
+                (void)engine_->unregisterLocalMemory(stagings_[i]->base());
             stopServer();
             return false;
         }
@@ -341,7 +406,8 @@ class DeviceRelay::Impl {
         for (size_t i = 0; i < std::min<size_t>(outbound, kMaxThreads); ++i)
             workers_.emplace_back([this] { workerLoop(); });
         LOG(INFO) << "Device relay serving at " << endpoint_ << " with "
-                  << slots << " slots of " << options_.slot_bytes << " bytes";
+                  << outbound + inbound << " slots of " << options_.slot_bytes
+                  << " bytes on " << stagings_.size() << " device(s)";
         return true;
     }
 
@@ -357,16 +423,22 @@ class DeviceRelay::Impl {
         inbound_.stop();
         stopServer();
         if (registered_) {
-            (void)engine_->unregisterLocalMemory(staging_->base());
+            for (const auto& staging : stagings_)
+                (void)engine_->unregisterLocalMemory(staging->base());
             registered_ = false;
             const auto s = stats();
+            std::string devices;
+            for (const auto& device : s.devices) {
+                devices += " " + std::to_string(device.device_id) + "=" +
+                           std::to_string(device.bytes);
+            }
             LOG(INFO) << "Device relay stopped: relayed " << s.relayed_ops
                       << " ops / " << s.relayed_bytes << " bytes, "
                       << s.fallback_ops << " fell back, " << s.failed_ops
                       << " failed; served " << s.served_requests
                       << " requests / " << s.served_bytes << " bytes, rejected "
                       << s.rejected_requests << "; retired " << s.retired_slots
-                      << " slots";
+                      << " slots; bytes by device:" << devices;
         }
     }
 
@@ -405,7 +477,8 @@ class DeviceRelay::Impl {
                 return false;
         }
         for (const auto& slice : slices) {
-            if (slice.ptr && !staging_->isHostMemory(slice.ptr)) return false;
+            if (slice.ptr && !stagings_.front()->isHostMemory(slice.ptr))
+                return false;
         }
         return true;
     }
@@ -435,6 +508,10 @@ class DeviceRelay::Impl {
         s.served_bytes = served_bytes_.load();
         s.rejected_requests = rejected_requests_.load();
         s.retired_slots = retired_slots_.load();
+        for (size_t i = 0; i < stagings_.size(); ++i) {
+            s.devices.push_back(
+                {stagings_[i]->deviceId(), device_bytes_[i].load()});
+        }
         return s;
     }
 
@@ -509,6 +586,12 @@ class DeviceRelay::Impl {
     // Threads per role; more slots than this only queue.
     static constexpr size_t kMaxThreads = 16;
 
+    static std::vector<std::unique_ptr<DeviceRelayStaging>> present(
+        std::vector<std::unique_ptr<DeviceRelayStaging>> stagings) {
+        std::erase(stagings, nullptr);
+        return stagings;
+    }
+
     bool enter(const std::string& requester, uint64_t sequence) {
         std::lock_guard<std::mutex> lock(requests_mutex_);
         auto& requests = requests_[requester];
@@ -541,11 +624,6 @@ class DeviceRelay::Impl {
         --it;
         return length <= it->second &&
                address - it->first <= it->second - length;
-    }
-
-    char* slotAddress(size_t slot) const {
-        return static_cast<char*>(staging_->base()) +
-               slot * options_.slot_bytes;
     }
 
     // Moves the pieces between this client's slot and the peer's, and
@@ -613,7 +691,8 @@ class DeviceRelay::Impl {
             return {false, "cannot open segment " + request.segment};
         const auto slot = inbound_.acquire();
         if (!slot) return {false, "no staging slot"};
-        char* const base = slotAddress(*slot);
+        char* const base = slot->base;
+        DeviceRelayStaging& staging = *stagings_[slot->device];
 
         Response response{true, {}};
         uint64_t bytes = 0;
@@ -646,17 +725,17 @@ class DeviceRelay::Impl {
                     break;
                 }
                 for (const auto& piece : pieces) {
-                    if (!staging_->copyOut(reinterpret_cast<void*>(piece.host),
-                                           piece.slot, piece.length)) {
+                    if (!staging.copyOut(reinterpret_cast<void*>(piece.host),
+                                         piece.slot, piece.length)) {
                         response = {false, "copy to host memory failed"};
                         break;
                     }
                 }
             } else {
                 for (const auto& piece : pieces) {
-                    if (!staging_->copyIn(piece.slot,
-                                          reinterpret_cast<void*>(piece.host),
-                                          piece.length)) {
+                    if (!staging.copyIn(piece.slot,
+                                        reinterpret_cast<void*>(piece.host),
+                                        piece.length)) {
                         response = {false, "copy from host memory failed"};
                         break;
                     }
@@ -668,7 +747,10 @@ class DeviceRelay::Impl {
             bytes += used;
         }
         inbound_.release(*slot);
-        if (response.ok) served_bytes_ += bytes;
+        if (response.ok) {
+            served_bytes_ += bytes;
+            device_bytes_[slot->device] += bytes;
+        }
         return response;
     }
 
@@ -772,28 +854,57 @@ class DeviceRelay::Impl {
         return false;
     }
 
-    Outcome relay(const Operation& op, Clients& clients, uint64_t& bytes) {
-        const auto slot = outbound_.acquire();
-        if (!slot) return Outcome::kRedo;
-        char* const base = slotAddress(*slot);
+    // One round with the peer: stages what the pieces describe in `slot`,
+    // has the peer move it, and for a read copies it out again.
+    Outcome exchange(const Slot& slot, const std::string& endpoint,
+                     const Peer& peer, const Request& request,
+                     const std::vector<Piece>& pieces, Clients& clients) {
+        DeviceRelayStaging& staging = *stagings_[slot.device];
+        if (request.write) {
+            for (const auto& piece : pieces) {
+                if (!staging.copyIn(piece.slot,
+                                    reinterpret_cast<void*>(piece.host),
+                                    piece.length))
+                    return Outcome::kRedo;
+            }
+        }
+        Outcome outcome = call(peer.rpc_endpoint, request, clients);
+        if (outcome == Outcome::kUnknown &&
+            fencePeer(peer.rpc_endpoint, request.sequence))
+            outcome = Outcome::kRedo;
+        if (outcome != Outcome::kDone) {
+            suspend(endpoint);
+            return outcome;
+        }
+        if (!request.write) {
+            for (const auto& piece : pieces) {
+                if (!staging.copyOut(reinterpret_cast<void*>(piece.host),
+                                     piece.slot, piece.length))
+                    return Outcome::kRedo;
+            }
+        }
+        return Outcome::kDone;
+    }
 
-        Outcome outcome = Outcome::kDone;
+    Outcome relay(const Operation& op, Clients& clients, uint64_t& bytes) {
         size_t index = 0;
         uint64_t done = 0;
         std::vector<Piece> pieces;
-        while (outcome == Outcome::kDone && index < op.transfers.size()) {
+        while (index < op.transfers.size()) {
             const std::string& endpoint = op.transfers[index].endpoint;
             const auto peer = lookup(endpoint);
-            if (!peer) {
-                outcome = Outcome::kRedo;
-                break;
-            }
+            if (!peer) return Outcome::kRedo;
+            // A slot for every round rather than for the transfer, so that
+            // one large transfer goes over all devices too.
+            const auto slot = outbound_.acquire();
+            if (!slot) return Outcome::kRedo;
+
             // One round: what fits the slot, for one peer.
             Request request{requester_,
                             ++sequence_,
                             op.write,
                             segment_name_,
-                            reinterpret_cast<uint64_t>(base),
+                            reinterpret_cast<uint64_t>(slot->base),
                             {}};
             pieces.clear();
             uint64_t used = 0;
@@ -806,7 +917,7 @@ class DeviceRelay::Impl {
                     request.ranges.push_back(
                         {used, transfer.remote + done, take});
                     pieces.push_back(
-                        {base + used,
+                        {slot->base + used,
                          reinterpret_cast<uint64_t>(transfer.local) + done, 0,
                          take});
                 }
@@ -817,50 +928,26 @@ class DeviceRelay::Impl {
                     done = 0;
                 }
             }
-            if (request.ranges.empty()) continue;
-
-            if (op.write) {
-                for (const auto& piece : pieces) {
-                    if (!staging_->copyIn(piece.slot,
-                                          reinterpret_cast<void*>(piece.host),
-                                          piece.length)) {
-                        outcome = Outcome::kRedo;
-                        break;
-                    }
-                }
-                if (outcome != Outcome::kDone) break;
+            const Outcome outcome = request.ranges.empty()
+                                        ? Outcome::kDone
+                                        : exchange(*slot, endpoint, *peer,
+                                                   request, pieces, clients);
+            if (outcome == Outcome::kUnknown) {
+                // The peer could not be fenced and may still read or write
+                // the slot, so it stays out of use.
+                outbound_.retire();
+                ++retired_slots_;
+                LOG(ERROR) << "Device relay retired a staging slot on device "
+                           << stagings_[slot->device]->deviceId()
+                           << ": the outcome of a request is unknown";
+            } else {
+                outbound_.release(*slot);
             }
-            outcome = call(peer->rpc_endpoint, request, clients);
-            if (outcome == Outcome::kUnknown &&
-                fencePeer(peer->rpc_endpoint, request.sequence))
-                outcome = Outcome::kRedo;
-            if (outcome != Outcome::kDone) {
-                suspend(endpoint);
-                break;
-            }
-            if (!op.write) {
-                for (const auto& piece : pieces) {
-                    if (!staging_->copyOut(reinterpret_cast<void*>(piece.host),
-                                           piece.slot, piece.length)) {
-                        outcome = Outcome::kRedo;
-                        break;
-                    }
-                }
-            }
+            if (outcome != Outcome::kDone) return outcome;
             bytes += used;
+            device_bytes_[slot->device] += used;
         }
-
-        if (outcome == Outcome::kUnknown) {
-            // The peer could not be fenced and may still read or write the
-            // slot, so it stays out of use.
-            outbound_.retire();
-            ++retired_slots_;
-            LOG(ERROR) << "Device relay retired a staging slot: the outcome "
-                          "of a request is unknown";
-        } else {
-            outbound_.release(*slot);
-        }
-        return outcome;
+        return Outcome::kDone;
     }
 
     void workerLoop() {
@@ -901,7 +988,9 @@ class DeviceRelay::Impl {
     }
 
     std::shared_ptr<TransferEngine> engine_;
-    std::unique_ptr<DeviceRelayStaging> staging_;
+    // One buffer for each device, and the bytes staged in it.
+    std::vector<std::unique_ptr<DeviceRelayStaging>> stagings_;
+    std::vector<std::atomic<uint64_t>> device_bytes_;
     const DeviceRelayOptions options_;
     const std::string segment_name_;
     const std::string requester_;
@@ -944,10 +1033,11 @@ class DeviceRelay::Impl {
     std::atomic<uint64_t> retired_slots_{0};
 };
 
-DeviceRelay::DeviceRelay(std::shared_ptr<TransferEngine> engine,
-                         std::unique_ptr<DeviceRelayStaging> staging,
-                         DeviceRelayOptions options, std::string segment_name)
-    : impl_(std::make_unique<Impl>(std::move(engine), std::move(staging),
+DeviceRelay::DeviceRelay(
+    std::shared_ptr<TransferEngine> engine,
+    std::vector<std::unique_ptr<DeviceRelayStaging>> stagings,
+    DeviceRelayOptions options, std::string segment_name)
+    : impl_(std::make_unique<Impl>(std::move(engine), std::move(stagings),
                                    options, std::move(segment_name))) {}
 
 DeviceRelay::~DeviceRelay() = default;

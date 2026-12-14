@@ -39,7 +39,9 @@ constexpr size_t kRegion = 1 << 20;
 // held at.
 class GatedStaging final : public DeviceRelayStaging {
    public:
-    GatedStaging() : memory_(MakeHostRelayStaging(kStaging)) {}
+    explicit GatedStaging(int32_t device_id = 0)
+        : memory_(MakeHostRelayStaging(kStaging, device_id)) {}
+    int32_t deviceId() const override { return memory_->deviceId(); }
     void* base() const override { return memory_->base(); }
     size_t size() const override { return memory_->size(); }
     bool copyIn(void* staging, const void* host, size_t length) override {
@@ -88,12 +90,13 @@ class GatedStaging final : public DeviceRelayStaging {
 struct Node {
     std::shared_ptr<TransferEngine> engine;
     std::string name;
+    // The staging of the first device.
     GatedStaging* staging = nullptr;
     std::shared_ptr<DeviceRelay> relay;
     // What a mounted host segment would be.
     char* region = nullptr;
 
-    void start(DeviceRelayOptions options) {
+    void start(DeviceRelayOptions options, int devices = 1) {
         engine = std::make_shared<TransferEngine>(false);
         ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
         ASSERT_NE(engine->installTransport("tcp", nullptr), nullptr);
@@ -104,10 +107,14 @@ struct Node {
         std::memset(region, 0, kRegion);
         ASSERT_EQ(engine->registerLocalMemory(region, kRegion), 0);
 
-        auto gated = std::make_unique<GatedStaging>();
-        staging = gated.get();
-        relay = std::make_shared<DeviceRelay>(engine, std::move(gated), options,
-                                              name);
+        std::vector<std::unique_ptr<DeviceRelayStaging>> stagings;
+        for (int device = 0; device < devices; ++device) {
+            auto gated = std::make_unique<GatedStaging>(device);
+            if (device == 0) staging = gated.get();
+            stagings.push_back(std::move(gated));
+        }
+        relay = std::make_shared<DeviceRelay>(engine, std::move(stagings),
+                                              options, name);
         ASSERT_TRUE(relay->start("127.0.0.1", "127.0.0.1"));
         relay->addRegion(region, kRegion);
     }
@@ -127,11 +134,12 @@ class DeviceRelayTest : public ::testing::Test {
     Node requester, owner;
     std::atomic<int> fallbacks{0};
 
-    void start(DeviceRelayOptions options = {}) {
-        options.slot_bytes = kSlot;
+    void start(DeviceRelayOptions options = {}, int devices = 1,
+               size_t slot_bytes = kSlot) {
+        options.slot_bytes = slot_bytes;
         options.same_host = true;
-        requester.start(options);
-        owner.start(options);
+        requester.start(options, devices);
+        owner.start(options, devices);
         if (HasFatalFailure()) return;
         // TCP buffer descriptors carry no relay address, so say who is who.
         connect(requester, owner);
@@ -432,10 +440,87 @@ TEST_F(DeviceRelayTest, NeedsTwoSlots) {
     ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
     ASSERT_NE(engine->installTransport("tcp", nullptr), nullptr);
     DeviceRelayOptions options;
-    options.slot_bytes = kStaging;
-    DeviceRelay relay(engine, MakeHostRelayStaging(kStaging), options,
+    options.slot_bytes = kSlot;
+    // The second device holds one slot, which cannot serve both roles.
+    std::vector<std::unique_ptr<DeviceRelayStaging>> stagings;
+    stagings.push_back(MakeHostRelayStaging(kStaging, 0));
+    stagings.push_back(MakeHostRelayStaging(kSlot, 1));
+    DeviceRelay relay(engine, std::move(stagings), options,
                       engine->getLocalIpAndPort());
     EXPECT_FALSE(relay.start("127.0.0.1", "127.0.0.1"));
+
+    DeviceRelay none(engine, {}, options, engine->getLocalIpAndPort());
+    EXPECT_FALSE(none.start("127.0.0.1", "127.0.0.1"));
+}
+
+// Bytes staged on each device, in device order.
+std::vector<uint64_t> deviceBytes(const DeviceRelay& relay) {
+    std::vector<uint64_t> bytes;
+    const auto stats = relay.stats();
+    for (size_t i = 0; i < stats.devices.size(); ++i) {
+        EXPECT_EQ(stats.devices[i].device_id, static_cast<int32_t>(i));
+        bytes.push_back(stats.devices[i].bytes);
+    }
+    return bytes;
+}
+
+TEST_F(DeviceRelayTest, RoundsTakeTheDevicesInTurn) {
+    start({}, 3);
+    // One transfer of six rounds: two on each device, at both ends.
+    auto data = pattern(6 * kSlot, 12);
+    ASSERT_EQ(run({{owner.name, data.data(), remote(0), data.size()}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), data.size()), 0);
+    const std::vector<uint64_t> even(3, 2 * kSlot);
+    EXPECT_EQ(deviceBytes(*requester.relay), even);
+    EXPECT_EQ(deviceBytes(*owner.relay), even);
+
+    // Separate transfers go on from where the last one stopped.
+    std::vector<char> back(3 * 100);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(
+            run({{owner.name, back.data() + i * 100, remote(i * 100), 100}},
+                TransferRequest::READ),
+            ErrorCode::OK);
+    }
+    EXPECT_EQ(std::memcmp(back.data(), data.data(), back.size()), 0);
+    const std::vector<uint64_t> after(3, 2 * kSlot + 100);
+    EXPECT_EQ(deviceBytes(*requester.relay), after);
+    EXPECT_EQ(deviceBytes(*owner.relay), after);
+    EXPECT_EQ(fallbacks, 0);
+}
+
+TEST_F(DeviceRelayTest, BusyDeviceIsPassedOver) {
+    // One slot for each role on each of two devices.
+    constexpr size_t kBig = kStaging / 2;
+    start({}, 2, kBig);
+    // A write the owner does not finish keeps the slots of device 0 at both
+    // ends.
+    auto data = pattern(4096, 13);
+    owner.staging->close();
+    auto held =
+        requester.relay->submit({{owner.name, data.data(), remote(0), 4096}},
+                                TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(held);
+    owner.staging->waitForCopy();
+
+    // Meanwhile every round goes over device 1 instead of waiting.
+    std::vector<char> back(4 * kBig);
+    ASSERT_EQ(run({{owner.name, back.data(), remote(4096), back.size()}},
+                  TransferRequest::READ),
+              ErrorCode::OK);
+    const std::vector<uint64_t> busy{0, 4 * kBig};
+    EXPECT_EQ(deviceBytes(*requester.relay), busy);
+    EXPECT_EQ(deviceBytes(*owner.relay), busy);
+
+    owner.staging->open();
+    EXPECT_EQ(TransferFuture(held).get(), ErrorCode::OK);
+    const std::vector<uint64_t> freed{4096, 4 * kBig};
+    EXPECT_EQ(deviceBytes(*requester.relay), freed);
+    EXPECT_EQ(deviceBytes(*owner.relay), freed);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), 4096), 0);
+    EXPECT_EQ(fallbacks, 0);
 }
 
 // The submitter sends eligible transfers through the relay and the rest, or
@@ -550,7 +635,7 @@ TEST_F(DeviceRelaySubmitterTest, RejectedTransferFinishesOnTheEngine) {
 TEST(DeviceRelayConfigTest, ReadsTheEnvironment) {
     for (const char* name :
          {"MC_STORE_DEVICE_RELAY_SIZE_MB", "MC_STORE_DEVICE_RELAY_SLOT_MB",
-          "MC_STORE_DEVICE_RELAY_DEVICE", "MC_STORE_DEVICE_RELAY_SAME_HOST",
+          "MC_STORE_DEVICE_RELAY_DEVICES", "MC_STORE_DEVICE_RELAY_SAME_HOST",
           "MC_STORE_DEVICE_RELAY_MIN_BYTES"})
         unsetenv(name);
     EXPECT_EQ(DeviceRelayConfig::FromEnvironment().staging_bytes, 0u);
@@ -559,26 +644,37 @@ TEST(DeviceRelayConfigTest, ReadsTheEnvironment) {
     auto config = DeviceRelayConfig::FromEnvironment();
     EXPECT_EQ(config.staging_bytes, 256ull << 20);
     EXPECT_EQ(config.slot_bytes, 16ull << 20);
-    EXPECT_EQ(config.device_id, -1);
+    // Every device the process sees.
+    EXPECT_TRUE(config.devices.empty());
     EXPECT_FALSE(config.same_host);
     EXPECT_EQ(config.min_bytes, 0u);
 
     setenv("MC_STORE_DEVICE_RELAY_SLOT_MB", "64", 1);
-    setenv("MC_STORE_DEVICE_RELAY_DEVICE", "3", 1);
+    setenv("MC_STORE_DEVICE_RELAY_DEVICES", "3, 0,3", 1);
     setenv("MC_STORE_DEVICE_RELAY_SAME_HOST", "1", 1);
     setenv("MC_STORE_DEVICE_RELAY_MIN_BYTES", "65536", 1);
     config = DeviceRelayConfig::FromEnvironment();
     EXPECT_EQ(config.slot_bytes, 64ull << 20);
-    EXPECT_EQ(config.device_id, 3);
+    EXPECT_EQ(config.devices, (std::vector<int32_t>{3, 0}));
     EXPECT_TRUE(config.same_host);
     EXPECT_EQ(config.min_bytes, 65536u);
+
+    // A list that cannot be read turns the relay off rather than on for
+    // devices nobody asked for.
+    for (const char* devices : {"0,x", "-1", "1,,2", "0;1"}) {
+        setenv("MC_STORE_DEVICE_RELAY_DEVICES", devices, 1);
+        EXPECT_EQ(DeviceRelayConfig::FromEnvironment().staging_bytes, 0u)
+            << devices;
+    }
+    setenv("MC_STORE_DEVICE_RELAY_DEVICES", " ", 1);
+    EXPECT_EQ(DeviceRelayConfig::FromEnvironment().staging_bytes, 256ull << 20);
 
     // One slot cannot serve both roles.
     setenv("MC_STORE_DEVICE_RELAY_SLOT_MB", "200", 1);
     EXPECT_EQ(DeviceRelayConfig::FromEnvironment().staging_bytes, 0u);
     for (const char* name :
          {"MC_STORE_DEVICE_RELAY_SIZE_MB", "MC_STORE_DEVICE_RELAY_SLOT_MB",
-          "MC_STORE_DEVICE_RELAY_DEVICE", "MC_STORE_DEVICE_RELAY_SAME_HOST",
+          "MC_STORE_DEVICE_RELAY_DEVICES", "MC_STORE_DEVICE_RELAY_SAME_HOST",
           "MC_STORE_DEVICE_RELAY_MIN_BYTES"})
         unsetenv(name);
 }
