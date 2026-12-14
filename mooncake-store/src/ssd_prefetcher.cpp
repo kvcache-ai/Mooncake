@@ -100,6 +100,12 @@ void RegisterAndPromote(Client& client, FileStorage& file_storage,
         if (!register_result) {
             if (register_result.error() !=
                 ErrorCode::PROMOTION_ALREADY_EXISTS) {
+                if (register_result.error() == ErrorCode::KEYS_ULTRA_LIMIT) {
+                    const int64_t dropped_bytes =
+                        (i < sizes.size() && sizes[i] > 0) ? sizes[i] : 0;
+                    file_storage.RecordPrefetchDroppedUnderPressure(
+                        1, dropped_bytes);
+                }
                 VLOG(1) << "SSD prefetch: RegisterPrefetchTask failed for key="
                         << keys[i] << ", error=" << register_result.error();
                 if (throttle) {
@@ -123,7 +129,18 @@ void RegisterAndPromote(Client& client, FileStorage& file_storage,
         if (dram_pressure) {
             // DRAM saturated: back off so eviction/offload can reclaim
             // memory instead of competing with promotion. Keys after this
-            // one were never registered on the master.
+            // one were never registered on the master; account for them
+            // here because PrefetchKeys saw only the single triggering key.
+            if (i + 1 < keys.size()) {
+                int64_t skipped_bytes = 0;
+                for (size_t j = i + 1; j < keys.size(); ++j) {
+                    if (j < sizes.size() && sizes[j] > 0) {
+                        skipped_bytes += sizes[j];
+                    }
+                }
+                file_storage.RecordPrefetchDroppedUnderPressure(
+                    static_cast<int64_t>(keys.size() - i - 1), skipped_bytes);
+            }
             if (throttle) {
                 throttle->enterCooldown();
             }
@@ -199,6 +216,10 @@ void SsdPrefetcher::TriggerPrefetch(const std::vector<std::string>& keys,
     }
     auto throttle = throttle_;
     if (!ignore_cooldown && throttle->inCooldown()) {
+        if (auto fs = file_storage_.lock()) {
+            fs->RecordPrefetchDroppedUnderPressure(
+                static_cast<int64_t>(keys.size()));
+        }
         VLOG(1) << "SSD prefetch: skipped (memory-pressure cooldown)";
         return;
     }
@@ -324,6 +345,16 @@ void SsdPrefetcher::RunLocalPrefetch(const std::vector<std::string>& keys,
     }
     auto throttle = throttle_;
     if (throttle->inCooldown()) {
+        if (auto fs = file_storage_.lock()) {
+            int64_t known_bytes = 0;
+            for (int64_t sz : sizes) {
+                if (sz > 0) {
+                    known_bytes += sz;
+                }
+            }
+            fs->RecordPrefetchDroppedUnderPressure(
+                static_cast<int64_t>(keys.size()), known_bytes);
+        }
         VLOG(1) << "SSD prefetch: skipped (memory-pressure cooldown)";
         return;
     }
