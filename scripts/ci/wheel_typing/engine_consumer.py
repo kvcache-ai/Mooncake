@@ -21,7 +21,14 @@ from mooncake.engine import (
     TransferNotify,
     TransferOpcode,
     create_rpc_client,
+    get_nccl_host_runtime_error,
+    is_nccl_host_runtime_available,
 )
+
+assert_type(is_nccl_host_runtime_available(), bool)
+assert_type(get_nccl_host_runtime_error(), str)
+is_nccl_host_runtime_available(1)  # type: ignore[call-arg]
+get_nccl_host_runtime_error(1)  # type: ignore[call-arg]
 
 optional_engine: TransferEngine | None = None
 
