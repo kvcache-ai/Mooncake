@@ -1,18 +1,14 @@
 name: 'Build & Test (Linux)'
 
 # Automatic PR checks run ordinary validation only; heavy PR CI is triggered
-# separately by writer comments via ci-comment.yml. Merge groups and release
-# pushes call _ci-heavy.yml directly, and a daily schedule on main warms the
-# shared sccache and Cargo caches so main pushes do not run a third pass.
+# separately by writer comments via ci-comment.yml. Post-merge pushes to main
+# and release/** call _ci-heavy.yml directly and refresh shared sccache and
+# Cargo caches.
 on:
   push:
     branches:
+      - "main"
       - "release/**"
-  schedule:
-    - cron: '0 19 * * *'  # 03:00 Beijing Time (UTC+8), after nightly.yml
-  merge_group:
-    types: [checks_requested]
-    branches: [main]
   pull_request:
     branches:
       - "main"
@@ -21,38 +17,57 @@ on:
   workflow_dispatch: {}
 
 permissions:
+  actions: read
   contents: read
   pull-requests: read
 
+# A branch push lets the running build finish: a full run outlasts the gap
+# between rapid merges, so cancelling on every push would cancel the whole
+# batch. Newer pushes still replace the single pending run, and fast-checks
+# widens the diff base across any superseded runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' && github.event_name != 'schedule' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   fast-checks:
     name: Fast lint, format, contract, and path checks
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     outputs:
-      src: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.src }}
-      tent: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.tent }}
-      store_rs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.store_rs }}
-      docs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.docs }}
+      src: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.src }}
+      tent: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.tent }}
+      store_rs: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.store_rs }}
+      docs: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.docs }}
     steps:
     - uses: actions/checkout@v4
       with:
         fetch-depth: 0
         persist-credentials: false
 
+    - name: Resolve base ref
+      id: base
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_REF: ${{ github.base_ref }}
+        EVENT_BEFORE: ${{ github.event.before }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        HEAD_SHA: ${{ github.sha }}
+        REF_NAME: ${{ github.ref_name }}
+        WORKFLOW_FILE: ci.yml
+        RUN_NUMBER: ${{ github.run_number }}
+        GH_TOKEN: ${{ github.token }}
+      run: python3 scripts/ci/resolve_push_base.py
+      shell: bash
+
     - uses: dorny/paths-filter@v3
-      if: github.event_name != 'workflow_dispatch'
+      if: steps.base.outputs.select_all != 'true'
       id: filter
       with:
-        # Queue builds compare the entire group between its recorded base and head.
-        # Branch pushes compare against the previous push on the same ref.
-        base: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'push' && github.ref || '' }}
-        ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || '' }}
+        # PRs use the native PR file list; branch pushes compare against the
+        # last non-skipped push run so coalesced merges do not miss paths.
+        base: ${{ github.event_name == 'push' && steps.base.outputs.base_ref || '' }}
+        ref: ${{ github.event_name == 'push' && github.sha || '' }}
         filters: .github/ci-paths.json
 
     - name: Set up Python 3.10 and 3.12
@@ -69,36 +84,6 @@ jobs:
           clang-format==20.1.8 numpy msgpack requests hypothesis==6.141.0
         python3.10 -m pip install --disable-pip-version-check \
           numpy pytest msgpack requests hypothesis==6.141.0
-      shell: bash
-
-    - name: Resolve base ref
-      env:
-        EVENT_NAME: ${{ github.event_name }}
-        PR_BASE_REF: ${{ github.base_ref }}
-        EVENT_BEFORE: ${{ github.event.before }}
-        MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
-        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-      run: |
-        if [ "${EVENT_NAME}" = "pull_request" ]; then
-          # For PRs: compare against the target branch.
-          base_ref="origin/${PR_BASE_REF}"
-        elif [ "${EVENT_NAME}" = "merge_group" ]; then
-          # Include changes from every PR in the group, not just HEAD^.
-          base_ref="${MERGE_GROUP_BASE_SHA:?Missing merge group base SHA}"
-        elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-          # Manual runs have no previous push SHA.
-          base_ref="origin/${DEFAULT_BRANCH}"
-        elif [ "${EVENT_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
-          # New branch push, compare against default branch.
-          base_ref="origin/${DEFAULT_BRANCH}"
-        elif [ -n "${EVENT_BEFORE}" ]; then
-          # Normal push (single or multiple commits).
-          base_ref="${EVENT_BEFORE}"
-        else
-          base_ref="HEAD^"
-        fi
-        echo "Comparing against: ${base_ref}"
-        echo "BASE_REF=${base_ref}" >> "$GITHUB_ENV"
       shell: bash
 
     - name: Spell Check Repo
@@ -159,6 +144,17 @@ jobs:
       run: python -m unittest discover -s scripts/ci/tests -v
       shell: bash
 
+    - name: Test workflow control script
+      id: workflow_control_tests
+      continue-on-error: true
+      uses: actions/github-script@v8
+      with:
+        script: |
+          const { execFileSync } = require('node:child_process');
+          execFileSync(process.execPath, ['--test', 'scripts/ci/tests/test_workflow_control.js'], {
+            stdio: 'inherit',
+          });
+
     - name: Run focused shell regression tests
       id: shell_regression_tests
       continue-on-error: true
@@ -210,6 +206,7 @@ jobs:
         RESHARD_TYPES_OUTCOME: ${{ steps.reshard_types.outcome }}
         RELEASE_GATE_TESTS_OUTCOME: ${{ steps.release_gate_tests.outcome }}
         CI_SCRIPT_TESTS_OUTCOME: ${{ steps.ci_script_tests.outcome }}
+        WORKFLOW_CONTROL_TESTS_OUTCOME: ${{ steps.workflow_control_tests.outcome }}
         SHELL_REGRESSION_TESTS_OUTCOME: ${{ steps.shell_regression_tests.outcome }}
         ENGRAM_CONTRACTS_OUTCOME: ${{ steps.engram_contracts.outcome }}
         RESHARD_SDK_TESTS_OUTCOME: ${{ steps.reshard_sdk_tests.outcome }}
@@ -230,6 +227,7 @@ jobs:
         check_outcome "Check canonical reshard contract types" "${RESHARD_TYPES_OUTCOME}"
         check_outcome "Run focused release gate tests" "${RELEASE_GATE_TESTS_OUTCOME}"
         check_outcome "Test CI service and smoke scripts" "${CI_SCRIPT_TESTS_OUTCOME}"
+        check_outcome "Test workflow control script" "${WORKFLOW_CONTROL_TESTS_OUTCOME}"
         check_outcome "Run focused shell regression tests" "${SHELL_REGRESSION_TESTS_OUTCOME}"
         check_outcome "Run CPU table, facade and range-plan contracts" "${ENGRAM_CONTRACTS_OUTCOME}"
         check_outcome "Run Reshard SDK CPU contracts" "${RESHARD_SDK_TESTS_OUTCOME}"
@@ -267,7 +265,7 @@ jobs:
 
   ordinary-result:
     name: Automatic Ordinary CI
-    if: github.event_name != 'push' && github.event_name != 'schedule' && always()
+    if: github.event_name != 'push' && always()
     needs: [fast-checks, docs-check]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
@@ -285,57 +283,14 @@ jobs:
     needs: [fast-checks]
     if: >-
       !failure() && !cancelled() &&
-      ((github.event_name == 'schedule' &&
-        github.repository == 'kvcache-ai/Mooncake') ||
-       (github.event_name != 'pull_request' &&
-        needs.fast-checks.result == 'success' &&
-        (needs.fast-checks.outputs.src == 'true' ||
-         needs.fast-checks.outputs.tent == 'true' ||
-         needs.fast-checks.outputs.store_rs == 'true')))
+      github.event_name != 'pull_request' &&
+      needs.fast-checks.result == 'success' &&
+      (needs.fast-checks.outputs.src == 'true' ||
+       needs.fast-checks.outputs.tent == 'true' ||
+       needs.fast-checks.outputs.store_rs == 'true')
     uses: ./.github/workflows/_ci-heavy.yml
     with:
-      checkout_ref: ${{ github.event.merge_group.head_sha || github.sha }}
-      src: ${{ github.event_name == 'schedule' || needs.fast-checks.outputs.src == 'true' }}
-      tent: ${{ github.event_name == 'schedule' || needs.fast-checks.outputs.tent == 'true' }}
-      store_rs: ${{ github.event_name == 'schedule' || needs.fast-checks.outputs.store_rs == 'true' }}
-
-  queue-heavy-result:
-    name: Report merge queue heavy result
-    if: github.event_name == 'merge_group' && always()
-    needs: [fast-checks, heavy]
-    runs-on: ubuntu-22.04
-    timeout-minutes: 5
-    permissions:
-      statuses: write
-    steps:
-      # Queue commits have a different SHA from the PR head approved by /ci.
-      # Report their own required status without executing any checked-out code.
-      - uses: actions/github-script@v7
-        env:
-          FAST_RESULT: ${{ needs.fast-checks.result }}
-          NEEDS_HEAVY: >-
-            ${{ needs.fast-checks.outputs.src == 'true' ||
-                needs.fast-checks.outputs.tent == 'true' ||
-                needs.fast-checks.outputs.store_rs == 'true' }}
-          HEAVY_RESULT: ${{ needs.heavy.result }}
-        with:
-          script: |
-            const needsHeavy = process.env.NEEDS_HEAVY === 'true';
-            const passed =
-              process.env.FAST_RESULT === 'success' &&
-              (needsHeavy
-                ? process.env.HEAVY_RESULT === 'success'
-                : process.env.HEAVY_RESULT === 'skipped');
-            await github.rest.repos.createCommitStatus({
-              ...context.repo,
-              sha: context.payload.merge_group.head_sha,
-              context: 'Heavy CI',
-              state: passed ? 'success' : 'failure',
-              description:
-                process.env.FAST_RESULT !== 'success'
-                  ? 'Merge queue fast checks did not succeed'
-                  : needsHeavy
-                    ? 'Merge queue heavy CI result'
-                    : 'No heavy paths changed in merge group',
-              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
-            });
+      checkout_ref: ${{ github.sha }}
+      src: ${{ needs.fast-checks.outputs.src == 'true' }}
+      tent: ${{ needs.fast-checks.outputs.tent == 'true' }}
+      store_rs: ${{ needs.fast-checks.outputs.store_rs == 'true' }}
