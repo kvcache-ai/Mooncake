@@ -564,6 +564,15 @@ class TransferEngineImpl {
         if (auto_discover_config_.protocol == "efa") {
             return "efa";
         }
+#ifdef USE_UB
+        // UB devices are enumerated through URMA, not through ibverbs, so the
+        // generic "rdma" fallback below would try to open them as RNICs and
+        // fail. Mirrors the EFA branch above: both are transports that need an
+        // explicit selection because they are not on the ibverbs device list.
+        if (auto_discover_config_.protocol == "ub") {
+            return "ub";
+        }
+#endif
         if (globalConfig().use_rdma_twosided) {
             return "rdma_twosided";
         }
@@ -576,6 +585,17 @@ class TransferEngineImpl {
     bool autoDiscoverUsesEfa() const {
 #ifdef USE_EFA
         return autoDiscoverTransport() == "efa";
+#else
+        return false;
+#endif
+    }
+
+    // True when auto-discovery should set up the UB transport. Only USE_UB
+    // builds can construct it; elsewhere protocol=ub keeps the default
+    // transport selection.
+    bool autoDiscoverUsesUb() const {
+#ifdef USE_UB
+        return autoDiscoverTransport() == "ub";
 #else
         return false;
 #endif
