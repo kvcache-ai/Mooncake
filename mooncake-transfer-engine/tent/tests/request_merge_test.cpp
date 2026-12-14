@@ -351,6 +351,33 @@ TEST(RequestMergeTest, ShuffledRequestsMapBackToOriginalIndices) {
         EXPECT_EQ(result.task_lookup.at(i), owners[i]);
 }
 
+// The same requests already in merge order are merged without the sort, into
+// the same merged requests.
+TEST(RequestMergeTest, RequestsInMergeOrderMergeAsShuffledOnesDo) {
+    std::array<char, 1024> source{};
+    std::vector<Request> requests = {
+        makeWriteRequest(source.data(), 0, 4096, 16),
+        makeWriteRequest(source.data(), 16, 4112, 48),
+        makeWriteRequest(source.data(), 128, 4224, 32),
+        makeWriteRequest(source.data(), 160, 4256, 16),
+    };
+    std::vector<RequestBoundaryInfo> boundaries(
+        requests.size(),
+        {makeBufferKey(reinterpret_cast<uintptr_t>(source.data()),
+                       source.size()),
+         makeBufferKey(4096, source.size())});
+    auto result = mergeRequests(requests, boundaries, true);
+    ASSERT_EQ(result.request_list.size(), 2u);
+    EXPECT_EQ(result.request_list[0].target_offset, 4096u);
+    EXPECT_EQ(result.request_list[0].length, 64u);
+    EXPECT_EQ(result.request_list[1].target_offset, 4224u);
+    EXPECT_EQ(result.request_list[1].length, 48u);
+    ASSERT_EQ(result.task_lookup.size(), requests.size());
+    const std::array<size_t, 4> owners{0, 0, 1, 1};
+    for (size_t i = 0; i < owners.size(); ++i)
+        EXPECT_EQ(result.task_lookup.at(i), owners[i]);
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake
