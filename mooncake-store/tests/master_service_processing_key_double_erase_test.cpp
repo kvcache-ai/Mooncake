@@ -102,12 +102,12 @@ class MasterServiceProcessingKeyDoubleEraseTest : public ::testing::Test {
         // 3. Ghost client expires: the segment allocator is destroyed,
         //    invalidating the replica's memory handle (weak_ptr expires).
         //    No ClearInvalidHandles sweep here (see file header).
-        size_t metrics_dec_capacity = 0;
         {
-            auto segment_access = MasterServiceTestPeer::SegmentManager(service)
-                                      .getSegmentAccess();
-            if (segment_access.PrepareUnmountSegment(
-                    segment.id, metrics_dec_capacity) != ErrorCode::OK) {
+            auto segment_access = MasterServiceTestPeer::GetSegmentPool(service)
+                                      .AcquireWriteAccess();
+            auto txn = segment_access.PrepareUnmount(segment.id, client_id);
+            if (!txn ||
+                std::move(*txn).Commit(segment_access) != ErrorCode::OK) {
                 ::_exit(kExitUnmountFailed);
             }
         }

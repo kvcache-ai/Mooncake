@@ -1,26 +1,16 @@
 """Framework-neutral KV-cache reshard contracts and planning API."""
 
-from ._store.binding import KVCacheStoreRuntimeBinding
-from ._store.manifest import (
-    KVCacheStoreFormat,
-    KVCacheStoreFragment,
-    KVCacheStoreLayout,
-    KVCacheStoreManifest,
-    KVCacheStoreShard,
-)
-from ._store.planner import (
-    KVCacheStoreLoadPlan,
-    KVCacheStoreLoadRange,
-    KVCacheStorePlanningLimits,
-    KVCacheStoreUploadPlan,
-    plan_kv_cache_store_load,
-    plan_kv_cache_store_upload,
-)
-from ._store.serde import (
-    kv_cache_store_layout_from_json,
-    kv_cache_store_layout_to_json,
-    kv_cache_store_manifest_from_json,
-    kv_cache_store_manifest_to_json,
+from ._store import (
+    GATHER_HEADER_BYTES,
+    ByteRange,
+    ByteSlice,
+    GatherPageReader,
+    ObjectGeometry,
+    StoreReadTarget,
+    decode_geometry,
+    encode_gather_object_header,
+    encode_geometry,
+    plan_byte_ranges,
 )
 from .completion import KVCacheCompletion, KVCacheTargetReceipt, KVCacheWriterReceipt
 from .executor import KVCacheTransferEngineExecutor
@@ -90,6 +80,10 @@ from .snapshot_serde import (
 from .transfer import KVCacheRuntimeTransferPlan, KVCacheWrite
 
 __all__ = [
+    "GATHER_HEADER_BYTES",
+    "ByteRange",
+    "ByteSlice",
+    "GatherPageReader",
     "KVCacheBufferBinding",
     "KVCacheCompletion",
     "KVCacheComponent",
@@ -110,16 +104,6 @@ __all__ = [
     "KVCacheRuntimeBuffer",
     "KVCacheRuntimeTransferPlan",
     "KVCacheSnapshotDescriptor",
-    "KVCacheStoreFormat",
-    "KVCacheStoreFragment",
-    "KVCacheStoreLayout",
-    "KVCacheStoreLoadPlan",
-    "KVCacheStoreLoadRange",
-    "KVCacheStoreManifest",
-    "KVCacheStorePlanningLimits",
-    "KVCacheStoreRuntimeBinding",
-    "KVCacheStoreShard",
-    "KVCacheStoreUploadPlan",
     "KVCacheTargetReceipt",
     "KVCacheTopology",
     "KVCacheTopologyParticipant",
@@ -128,8 +112,13 @@ __all__ = [
     "KVCacheTransferLimits",
     "KVCacheWrite",
     "KVCacheWriterReceipt",
+    "ObjectGeometry",
     "SnapshotId",
+    "StoreReadTarget",
     "assemble_kv_cache_placement",
+    "decode_geometry",
+    "encode_gather_object_header",
+    "encode_geometry",
     "kv_cache_logical_plan_from_json",
     "kv_cache_logical_plan_to_json",
     "kv_cache_part_from_json",
@@ -144,17 +133,12 @@ __all__ = [
     "kv_cache_runtime_transfer_to_json",
     "kv_cache_snapshot_from_json",
     "kv_cache_snapshot_to_json",
-    "kv_cache_store_layout_from_json",
-    "kv_cache_store_layout_to_json",
-    "kv_cache_store_manifest_from_json",
-    "kv_cache_store_manifest_to_json",
     "kv_cache_target_receipt_from_json",
     "kv_cache_target_receipt_to_json",
     "kv_cache_writer_receipt_from_json",
     "kv_cache_writer_receipt_to_json",
     "placement_fragment_id",
-    "plan_kv_cache_store_load",
-    "plan_kv_cache_store_upload",
+    "plan_byte_ranges",
     "plan_kv_cache_transfer_to_local_target",
     "prepare_kv_cache_transfer",
     "resolve_contiguous_runtime_binding",
