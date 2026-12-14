@@ -153,9 +153,13 @@ struct ObjectMetadata {
         }
     }
 
+    bool PendingSessionTagOwnsReplica(ReplicaID replica_id) const {
+        return pending_session_tag &&
+               pending_session_tag->eligible_replica_ids.contains(replica_id);
+    }
+
     void CommitSessionTag(ReplicaID replica_id) {
-        if (pending_session_tag &&
-            pending_session_tag->eligible_replica_ids.contains(replica_id)) {
+        if (PendingSessionTagOwnsReplica(replica_id)) {
             session_id = std::move(pending_session_tag->session_id);
             pending_session_tag.reset();
         }

@@ -941,6 +941,43 @@ TEST(OrderedOpLogWriterAdmissionTest,
 }
 
 TEST(OrderedOpLogWriterAdmissionTest,
+     ReserveUntilHonorsDeadlineAndWakesOnAbortAndStop) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
+        [&](const OpLogBatchRecord& batch, const DurablePrefix& prefix) {
+            return storage.Write(batch, prefix);
+        });
+    auto held = writer.Reserve();
+    ASSERT_TRUE(held);
+    auto expired = writer.ReserveUntil(std::chrono::steady_clock::now());
+    ASSERT_FALSE(expired);
+    EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, expired.error());
+
+    auto wait = [&] {
+        return writer.ReserveUntil(std::chrono::steady_clock::now() +
+                                   std::chrono::seconds(5));
+    };
+    auto next = std::async(std::launch::async, wait);
+    EXPECT_EQ(std::future_status::timeout,
+              next.wait_for(std::chrono::milliseconds(50)));
+    writer.Abort(std::move(*held));
+    ASSERT_EQ(std::future_status::ready,
+              next.wait_for(std::chrono::seconds(1)));
+    auto admitted = next.get();
+    ASSERT_TRUE(admitted);
+    auto last = std::async(std::launch::async, wait);
+    EXPECT_EQ(std::future_status::timeout,
+              last.wait_for(std::chrono::milliseconds(50)));
+    writer.Stop();
+    ASSERT_EQ(std::future_status::ready,
+              last.wait_for(std::chrono::seconds(1)));
+    auto stopped = last.get();
+    ASSERT_FALSE(stopped);
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, stopped.error());
+}
+
+TEST(OrderedOpLogWriterAdmissionTest,
      ReserveFailsWhenInitialDurablePrefixCannotAdvance) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(

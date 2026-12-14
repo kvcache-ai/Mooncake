@@ -80,6 +80,10 @@ class OrderedOpLogWriter {
     virtual ~OrderedOpLogWriter();
 
     tl::expected<Reservation, ErrorCode> Reserve();
+    // Wait only for capacity. Do not hold metadata locks while waiting.
+    // A full queue at the deadline returns TASK_PENDING_LIMIT_EXCEEDED.
+    tl::expected<Reservation, ErrorCode> ReserveUntil(
+        std::chrono::steady_clock::time_point deadline);
     // Reserve slots for one indivisible group of entries, to be committed
     // together via CommitBatch. The same admission cap applies, so a group
     // larger than max_entries_per_batch is rejected up front instead of
@@ -137,6 +141,7 @@ class OrderedOpLogWriter {
     virtual void Stop();
 
    private:
+    tl::expected<Reservation, ErrorCode> ReserveLocked(size_t entry_count);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

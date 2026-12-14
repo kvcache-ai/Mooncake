@@ -67,6 +67,29 @@ namespace mooncake {
 
 namespace {
 
+// Bound admission stalls once per RPC, even for a large BatchPutEnd.
+constexpr auto kPutEndAdmissionTimeout = std::chrono::seconds(1);
+
+MetadataPayload BuildOpLogMetadata(const ObjectMetadata& metadata) {
+    // Leases are not serialized: a promoted primary grants fresh leases.
+    MetadataPayload payload;
+    payload.client_id = metadata.client_id;
+    payload.size = metadata.TotalLength();
+    payload.group_id = metadata.group_id;
+    payload.session_id = metadata.session_id;
+    payload.data_type = metadata.data_type;
+    payload.hard_pinned = metadata.IsHardPinned();
+    payload.object_checksum = metadata.GetPart(0).checksum();
+    payload.residency_affinity_id = metadata.residency_affinity_id;
+    payload.kv_cache_kind = metadata.kv_cache_kind;
+    return payload;
+}
+
+std::string SerializeOpLogMetadata(const MetadataPayload& payload) {
+    auto result = struct_pack::serialize(payload);
+    return std::string(result.begin(), result.end());
+}
+
 tl::expected<OpLogEntry, ErrorCode> BuildSegmentMountOpLogEntry(
     const Segment& segment, const std::string& key) {
     SegmentMountOp op;
@@ -6163,6 +6186,41 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                            const TenantId& tenant_id, ReplicaType replica_type,
                            std::optional<ReplicaID> cold_reservation)
     -> tl::expected<void, ErrorCode> {
+    return PutEndWithDeadline(
+        client_id, object_meta, tenant_id, replica_type, cold_reservation,
+        std::chrono::steady_clock::now() + kPutEndAdmissionTimeout);
+}
+
+struct MasterService::PutEndAdmission {
+    std::optional<OrderedOpLogWriter::Reservation> slot;
+    std::optional<std::chrono::system_clock::time_point> blocked_write;
+};
+
+tl::expected<void, ErrorCode> MasterService::PutEndWithDeadline(
+    const UUID& client_id, const ObjectMeta& object_meta,
+    const TenantId& tenant_id, ReplicaType replica_type,
+    std::optional<ReplicaID> cold_reservation,
+    std::chrono::steady_clock::time_point deadline) {
+    PutEndAdmission admission;
+    auto result = TryPutEnd(client_id, object_meta, tenant_id, replica_type,
+                            cold_reservation, admission);
+    if (!admission.blocked_write ||
+        std::chrono::steady_clock::now() >= deadline) {
+        return result;
+    }
+    // Drop both master and shard locks before waiting. Revalidate the write
+    // after admission, including any concurrent completion or revocation.
+    auto slot = ordered_oplog_writer_->ReserveUntil(deadline);
+    if (!slot) return tl::make_unexpected(slot.error());
+    admission.slot.emplace(std::move(*slot));
+    return TryPutEnd(client_id, object_meta, tenant_id, replica_type,
+                     cold_reservation, admission);
+}
+
+tl::expected<void, ErrorCode> MasterService::TryPutEnd(
+    const UUID& client_id, const ObjectMeta& object_meta,
+    const TenantId& tenant_id, ReplicaType replica_type,
+    std::optional<ReplicaID> cold_reservation, PutEndAdmission& admission) {
     const auto& key = object_meta.key;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
@@ -6179,6 +6237,11 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
     }
 
+    // The same client can revoke and restart this key while we wait.
+    if (admission.blocked_write &&
+        *admission.blocked_write != metadata.put_start_time) {
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
     // Fence delayed completions before changing any replica or checksum.
     if (IsForegroundWrite(replica_type) &&
         metadata.shared_kv_allocation_id !=
@@ -6237,6 +6300,17 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
 
+    if (enable_oplog_ && ordered_oplog_writer_ && !admission.slot) {
+        auto reserved = ordered_oplog_writer_->Reserve();
+        if (!reserved) {
+            if (reserved.error() == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+                admission.blocked_write = metadata.put_start_time;
+            }
+            return tl::make_unexpected(reserved.error());
+        }
+        admission.slot.emplace(std::move(*reserved));
+    }
+
     // Do not take the group lock while holding the object shard. The guard
     // arbitrates timeout admission without holding a lock across durability.
     auto import_write = weight_manager_.TrackImportWrite(object_id.tenant_id,
@@ -6265,17 +6339,45 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         }
     }
 
+    auto will_complete = [&is_target_replica](const Replica& replica) {
+        return replica.is_processing() && is_target_replica(replica);
+    };
+    const bool update_checksum = object_meta.object_checksum.has_value() ||
+                                 replica_type == ReplicaType::ALL ||
+                                 replica_type == ReplicaType::MEMORY ||
+                                 replica_type == ReplicaType::NOF_SSD;
+    if (admission.slot) {
+        // Enqueue the post-image before publishing any local change. A
+        // rejected commit must leave a retryable PROCESSING write.
+        auto payload = BuildOpLogMetadata(metadata);
+        if (update_checksum)
+            payload.object_checksum = object_meta.object_checksum;
+        const auto replicas = metadata.GetAllReplicas();
+        payload.replicas.reserve(replicas.size());
+        for (const auto& replica : replicas) {
+            auto& desc =
+                payload.replicas.emplace_back(replica.get_descriptor());
+            if (will_complete(replica)) {
+                desc.status = ReplicaStatus::COMPLETE;
+                if (metadata.PendingSessionTagOwnsReplica(replica.id())) {
+                    payload.session_id =
+                        metadata.pending_session_tag->session_id;
+                }
+            }
+        }
+        auto queued = AppendReservedOpLogWithDurableFinalize(
+            std::move(*admission.slot), OpType::PUT_END,
+            object_id.tenant_id.value(), key, SerializeOpLogMetadata(payload),
+            nullptr);
+        if (!queued) return tl::make_unexpected(queued.error());
+    }
+
     const bool had_completed_replica =
         metadata.HasReplica(&Replica::fn_is_completed);
-    const bool advanced_primary_write =
-        metadata.HasReplica([&is_target_replica](const Replica& replica) {
-            return replica.is_processing() && is_target_replica(replica);
-        });
+    const bool advanced_primary_write = metadata.HasReplica(will_complete);
     bool completed_pending_replica = false;
     metadata.VisitReplicas(
-        [&is_target_replica](const Replica& replica) {
-            return replica.is_processing() && is_target_replica(replica);
-        },
+        will_complete,
         [this, &key, &metadata, &completed_pending_replica](Replica& replica) {
             if (replica.is_processing() &&
                 metadata.PendingSoftPinOwnsReplica(replica.id())) {
@@ -6296,10 +6398,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         ApplySoftPinEvaluation(accessor.View(), soft_pin_result);
     }
 
-    if (object_meta.object_checksum.has_value() ||
-        replica_type == ReplicaType::ALL ||
-        replica_type == ReplicaType::MEMORY ||
-        replica_type == ReplicaType::NOF_SSD) {
+    if (update_checksum) {
         metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
     }
 
@@ -6348,15 +6447,6 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     metadata.GrantReadLease(std::chrono::milliseconds::zero());
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
-        std::string payload = SerializeMetadataForOpLog(metadata);
-        auto result = AppendOpLogVisibleBeforeDurable(
-            OpType::PUT_END, object_id.tenant_id.value(), key, payload);
-        if (!result) {
-            LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
-                         << ", err=" << static_cast<int>(result.error());
-        }
-    }
     if (advanced_primary_write) {
         import_write->Accept();
     }
@@ -6624,9 +6714,12 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutEnd(
     assert(tenant_id.IsValid());
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(object_metas.size());
+    const auto deadline =
+        std::chrono::steady_clock::now() + kPutEndAdmissionTimeout;
     for (const auto& object_meta : object_metas) {
-        results.emplace_back(
-            PutEnd(client_id, object_meta, tenant_id, replica_type));
+        results.emplace_back(PutEndWithDeadline(client_id, object_meta,
+                                                tenant_id, replica_type,
+                                                std::nullopt, deadline));
     }
     return results;
 }
@@ -12972,21 +13065,9 @@ std::string MasterService::SerializeMetadataForOpLog(
 std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     const ObjectMetadata& metadata,
     const std::vector<Replica::Descriptor>& replicas) const {
-    // Leases are not serialized: a standby does not evict, and a promoted
-    // primary grants fresh leases instead of restoring old ones.
-    MetadataPayload payload;
-    payload.client_id = metadata.client_id;
-    payload.size = metadata.TotalLength();
+    auto payload = BuildOpLogMetadata(metadata);
     payload.replicas = replicas;
-    payload.group_id = metadata.group_id;
-    payload.session_id = metadata.session_id;
-    payload.data_type = metadata.data_type;
-    payload.hard_pinned = metadata.IsHardPinned();
-    payload.object_checksum = metadata.GetPart(0).checksum();
-    payload.residency_affinity_id = metadata.residency_affinity_id;
-    payload.kv_cache_kind = metadata.kv_cache_kind;
-    auto result = struct_pack::serialize(payload);
-    return std::string(result.begin(), result.end());
+    return SerializeOpLogMetadata(payload);
 }
 
 ErrorCode MasterService::InitializeBatchOpLogWriter(

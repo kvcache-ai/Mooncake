@@ -438,8 +438,24 @@ OrderedOpLogWriter::Reserve() {
 }
 
 tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
+OrderedOpLogWriter::ReserveUntil(
+    std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    impl_->cv.wait_until(lock, deadline, [this] {
+        return !impl_->accepting ||
+               impl_->open_waiting_slots < impl_->config.max_entries_per_batch;
+    });
+    return ReserveLocked(1);
+}
+
+tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
 OrderedOpLogWriter::ReserveBatch(size_t entry_count) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    return ReserveLocked(entry_count);
+}
+
+tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
+OrderedOpLogWriter::ReserveLocked(size_t entry_count) {
     if (impl_->terminal_state.has_value()) {
         return tl::make_unexpected(impl_->terminal_state->error);
     }
@@ -472,6 +488,7 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
     auto reject_reservation =
         [&](ErrorCode error) -> tl::expected<PendingHandle, ErrorCode> {
         impl_->open_waiting_slots -= reservation.slots_;
+        impl_->cv.notify_all();
         reservation.writer_ = nullptr;
         reservation.id_ = 0;
         reservation.slots_ = 0;
@@ -524,6 +541,7 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
     auto reject_reservation = [&](ErrorCode error)
         -> tl::expected<std::vector<PendingHandle>, ErrorCode> {
         impl_->open_waiting_slots -= reservation.slots_;
+        impl_->cv.notify_all();
         reservation.writer_ = nullptr;
         reservation.id_ = 0;
         reservation.slots_ = 0;
@@ -580,6 +598,7 @@ void OrderedOpLogWriter::Abort(Reservation&& reservation) {
     if (reservation.writer_ == this &&
         impl_->active_reservations.erase(reservation.id_) != 0) {
         impl_->open_waiting_slots -= reservation.slots_;
+        impl_->cv.notify_all();
     }
     reservation.writer_ = nullptr;
     reservation.id_ = 0;
@@ -890,6 +909,7 @@ void OrderedOpLogWriter::Start() {
                     ++impl_->retry_count;
                     impl_->last_error = err;
                     impl_->accepting = false;
+                    impl_->cv.notify_all();
                     impl_->retry_delay_ms = retry_delay.count();
                     impl_->PublishRuntime();
                     if (!retry_deadline.has_value() &&

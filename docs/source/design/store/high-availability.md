@@ -104,9 +104,13 @@ Currently replayed records are `PUT_END`, `PUT_REVOKE`, `REMOVE`, `SEGMENT_MOUNT
 
 ### Write acknowledgment and cache-loss semantics
 
-The normal cache write path does not synchronously wait for each OpLog entry to become durable. For example, `PutEnd` finalizes the local master metadata and attempts to enqueue a `PUT_END`; if writer admission fails, it logs a warning and still returns success. A full writer admission window can report `TASK_PENDING_LIMIT_EXCEEDED` (`-1401`) in the log. After a failover, that latest cache entry can be missing from the restored metadata because it never entered the durable prefix. This is an intentional cache-availability trade-off, not a promise of lossless replicated writes; no fixed upper bound on the number of such entries is implied.
+With the HA OpLog writer active, `PutEnd` queues the `PUT_END` record before making the completed replicas readable. If the queue is full, the master releases the metadata locks and waits for capacity. The wait budget is one second per RPC, shared by all keys in a `BatchPutEnd`. If the queue remains full, the affected keys return `TASK_PENDING_LIMIT_EXCEEDED` (`-1401`). Other admission or commit failures also propagate to the caller.
 
-Removal uses a stricter sequence. The master reserves an OpLog slot before marking replicas removed. If reservation fails, `Remove` returns the error and leaves the object unremoved. After the `REMOVE` is queued, the durable finalizer completes replica cleanup. Thus the same admission error can have different API behavior for `PutEnd` and `Remove`.
+Earlier masters could acknowledge a write after an enqueue failure. During a rolling upgrade, the serving master's version determines this behavior. Clients must handle completion errors. A failed completion can leave replicas in `PROCESSING`. The public `Client::Put()` path does not retry `PutEnd`, and retrying the entire put can encounter an existing key that is still unreadable.
+
+Successful admission does not wait for the durable prefix to advance. A primary failure before persistence can still lose an acknowledged cache write.
+
+`Remove` reserves an OpLog slot before marking replicas removed. If reservation fails, it returns the error and leaves the object unremoved. After the `REMOVE` is queued, the durable finalizer completes replica cleanup.
 
 These semantics apply to the cache-oriented metadata path and should not be described as synchronous durability. The distinction between API success, OpLog admission, and a mutation covered by the durable prefix is important when interpreting logs and operational metrics.
 

@@ -6420,6 +6420,102 @@ TEST_F(MasterServiceHATest, PutEndVisibleBeforeBatchRecordDurable) {
     ReadBatchEventually(storage, 2, batch);
 }
 
+TEST_F(MasterServiceHATest, BatchPutEndWaitsForOpLogCapacityBeforePublishing) {
+    const std::string cluster_id = "put_end_full_queue";
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .set_oplog_batch_max_entries(1)
+                              .build());
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    auto mounted = PrepareSimpleSegment(service);
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+    for (const auto& key : {"inflight", "queued", "waiting"}) {
+        ASSERT_TRUE(service.PutStart(mounted.client_id, key, kDefaultTenant,
+                                     1024, ReplicateConfig{}));
+    }
+
+    struct ReleaseOnExit {
+        BlockingBatchHaKvBackend& backend;
+        ~ReleaseOnExit() { backend.AllowTxn(); }
+    } release{*backend};
+    backend->BlockTxn();
+    ASSERT_TRUE(service.PutEnd(mounted.client_id, "inflight", kDefaultTenant,
+                               ReplicaType::MEMORY));
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+    ASSERT_TRUE(service.PutEnd(mounted.client_id, "queued", kDefaultTenant,
+                               ReplicaType::MEMORY));
+
+    std::promise<void> started;
+    auto result = std::async(std::launch::async, [&] {
+        started.set_value();
+        return service.BatchPutEnd(mounted.client_id, {{"waiting", 42}},
+                                   kDefaultTenant, ReplicaType::MEMORY);
+    });
+    started.get_future().wait();
+    EXPECT_EQ(std::future_status::timeout,
+              result.wait_for(std::chrono::milliseconds(100)));
+    // The blocked write must leave its shard accessible and the key unreadable.
+    auto read = std::async(std::launch::async, [&] {
+        return service.GetReplicaList("waiting", kDefaultTenant);
+    });
+    EXPECT_EQ(std::future_status::ready,
+              read.wait_for(std::chrono::seconds(1)));
+    backend->AllowTxn();
+    EXPECT_FALSE(read.get());
+    auto results = result.get();
+    ASSERT_EQ(1u, results.size());
+    ASSERT_TRUE(results.front());
+    EXPECT_TRUE(service.GetReplicaList("waiting", kDefaultTenant));
+    ReadBatchEventually(storage, 4, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::PUT_END, batch.entries[0].op_type);
+    EXPECT_EQ("waiting", batch.entries[0].object_key);
+}
+
+TEST_F(MasterServiceHATest, PutEndCommitRejectionLeavesWriteRetryable) {
+    const std::string cluster_id = "put_end_retry";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .build());
+    auto* writer = InstallRejectOnceWriter(service, backend);
+    auto mounted = PrepareSimpleSegment(service);
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+    ReplicateConfig config;
+    config.session_ids = std::vector<std::string>{"retry-session"};
+    const std::string key = "retry";
+    ASSERT_TRUE(
+        service.PutStart(mounted.client_id, key, kDefaultTenant, 1024, config));
+    writer->RejectNextCommit();
+    auto rejected = service.PutEnd(mounted.client_id, ObjectMeta{key, 41},
+                                   kDefaultTenant, ReplicaType::MEMORY);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(ErrorCode::PERSISTENT_FAIL, rejected.error());
+    EXPECT_FALSE(service.GetReplicaList(key, kDefaultTenant));
+    ASSERT_TRUE(service.PutEnd(mounted.client_id, ObjectMeta{key, 42},
+                               kDefaultTenant, ReplicaType::MEMORY));
+    ReadBatchEventually(storage, 2, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    MetadataPayload payload;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(payload, batch.entries[0].payload));
+    ASSERT_EQ(1u, payload.replicas.size());
+    EXPECT_EQ(ReplicaStatus::COMPLETE, payload.replicas[0].status);
+    EXPECT_EQ("retry-session", payload.session_id.value_or(""));
+    EXPECT_EQ(42u, payload.object_checksum.value_or(0));
+}
+
 TEST_F(MasterServiceHATest, CopyEndVisibleBeforeBatchRecordDurable) {
     const std::string cluster_id = "test_batch_record_copy_end_visible";
     auto backend = std::make_shared<BlockingBatchHaKvBackend>();

@@ -2540,6 +2540,16 @@ class MasterService {
     BatchOpLogWriterFactory batch_oplog_writer_factory_;
 
     // OpLog publishing helpers
+    tl::expected<void, ErrorCode> PutEndWithDeadline(
+        const UUID& client_id, const ObjectMeta& object_meta,
+        const TenantId& tenant_id, ReplicaType replica_type,
+        std::optional<ReplicaID> cold_reservation,
+        std::chrono::steady_clock::time_point deadline);
+    struct PutEndAdmission;
+    tl::expected<void, ErrorCode> TryPutEnd(
+        const UUID& client_id, const ObjectMeta& object_meta,
+        const TenantId& tenant_id, ReplicaType replica_type,
+        std::optional<ReplicaID> cold_reservation, PutEndAdmission& admission);
     std::string SerializeMetadataForOpLog(const ObjectMetadata& metadata) const;
     std::string SerializeMetadataForOpLogFromReplicaDescriptors(
         const ObjectMetadata& metadata,
