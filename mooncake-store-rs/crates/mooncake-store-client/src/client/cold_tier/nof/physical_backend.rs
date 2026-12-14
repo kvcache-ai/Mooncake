@@ -84,7 +84,9 @@ impl NofPhysicalStorageBackend {
                 .collect::<Vec<_>>();
             if let Some(delete) = self.target.backing.physical_delete() {
                 let delete_results = delete.delete_batch(&deletes);
-                if let Err(error) = ensure_batch_len("physical delete", deletes.len(), delete_results.len()) {
+                if let Err(error) =
+                    ensure_batch_len("physical delete", deletes.len(), delete_results.len())
+                {
                     return results
                         .into_iter()
                         .map(|_| Err(StoreError::Transport(error.to_string())))
@@ -98,9 +100,11 @@ impl NofPhysicalStorageBackend {
                 {
                     return results
                         .into_iter()
-                        .map(|_| Err(StoreError::Transport(format!(
-                            "physical pre-delete failed: {error}"
-                        ))))
+                        .map(|_| {
+                            Err(StoreError::Transport(format!(
+                                "physical pre-delete failed: {error}"
+                            )))
+                        })
                         .collect();
                 }
             }

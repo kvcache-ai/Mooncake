@@ -35,6 +35,7 @@ pub struct NofTargetConfig {
     target_id: String,
     backend: NofBackend,
     data_plane: ProviderDataPlane,
+    pool_id: Option<String>,
 }
 
 impl NofTargetConfig {
@@ -50,7 +51,28 @@ impl NofTargetConfig {
             target_id,
             backend,
             data_plane,
+            pool_id: None,
         })
+    }
+
+    /// Marks this physical target as one mount of a shared pool.
+    ///
+    /// Every node that mounts the pool can read it. Capacity, watermark and eviction stay with
+    /// the single pool owner selected by the existing route-authority ranking.
+    pub fn shared(mut self, pool_id: impl Into<String>) -> Result<Self> {
+        let pool_id = pool_id.into();
+        if pool_id.is_empty() {
+            return Err(StoreError::InvalidState(
+                "shared NoF pool id must not be empty".to_string(),
+            ));
+        }
+        if self.data_plane != ProviderDataPlane::Physical {
+            return Err(StoreError::InvalidState(
+                "only a physical NoF target can join a shared pool".to_string(),
+            ));
+        }
+        self.pool_id = Some(pool_id);
+        Ok(self)
     }
 }
 
@@ -63,18 +85,25 @@ pub(in crate::client) fn target_set_fingerprint(
     }
     let mut targets = configs
         .iter()
-        .map(|config| (config.target_id.as_str(), config.data_plane))
+        .map(|config| {
+            (
+                config.target_id.as_str(),
+                config.data_plane,
+                config.pool_id.as_deref().unwrap_or(""),
+            )
+        })
         .collect::<Vec<_>>();
     targets.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    let mut encoded_fields = Vec::<Vec<u8>>::with_capacity(targets.len() * 2 + 1);
+    let mut encoded_fields = Vec::<Vec<u8>>::with_capacity(targets.len() * 3 + 1);
     encoded_fields.push((replica_count as u64).to_le_bytes().to_vec());
-    for (target_id, data_plane) in targets {
+    for (target_id, data_plane, pool_id) in targets {
         encoded_fields.push(match data_plane {
             ProviderDataPlane::Object => b"object".to_vec(),
             ProviderDataPlane::Physical => b"physical".to_vec(),
             ProviderDataPlane::Managed => b"managed".to_vec(),
         });
         encoded_fields.push(target_id.as_bytes().to_vec());
+        encoded_fields.push(pool_id.as_bytes().to_vec());
     }
     let fields = encoded_fields.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let fingerprint = derive_physical_key(PhysicalKeyInput {
@@ -97,6 +126,7 @@ pub(in crate::client) struct NofTargetManager {
     replica_count: usize,
     state: Arc<NofOwnerState>,
     managed_targets: BTreeMap<String, NofBackend>,
+    pool_ids: BTreeMap<String, String>,
     route_ops: Option<mooncake_store_route::RouteOperations>,
     control_client: Arc<ControlPlaneClient>,
     placement_lock: parking_lot::Mutex<()>,
@@ -148,6 +178,7 @@ impl NofTargetManager {
         let mut data_plane = None;
         let mut targets = BTreeMap::new();
         let mut managed_targets = BTreeMap::new();
+        let mut pool_ids = BTreeMap::new();
         for config in configs {
             let next_data_plane = config.data_plane;
             if data_plane.is_some_and(|current| current != next_data_plane) {
@@ -158,6 +189,9 @@ impl NofTargetManager {
             }
             data_plane = Some(next_data_plane);
             let target_backend = config.backend.clone();
+            if let Some(pool_id) = config.pool_id.clone() {
+                pool_ids.insert(config.target_id.clone(), pool_id);
+            }
             let backend: Arc<dyn PersistentStorageBackend> = match next_data_plane {
                 ProviderDataPlane::Object => Arc::new(NofObjectAdapter::new(config.backend)),
                 ProviderDataPlane::Physical => {
@@ -202,6 +236,7 @@ impl NofTargetManager {
             replica_count,
             state,
             managed_targets,
+            pool_ids,
             route_ops: None,
             control_client: Arc::new(ControlPlaneClient::new()?),
             placement_lock: parking_lot::Mutex::new(()),
@@ -255,6 +290,25 @@ impl NofTargetManager {
 
     pub(in crate::client) fn is_physical_target(&self, target_id: &str) -> bool {
         self.is_physical() && self.contains(target_id)
+    }
+
+    pub(in crate::client) fn is_shared_pool(&self, target_id: &str) -> bool {
+        self.pool_ids.contains_key(target_id)
+    }
+
+    /// Node-local targets keep per-node control. A shared pool has one owner: the primary route
+    /// authority for the pool id.
+    pub(in crate::client) fn controls_physical_target(&self, target_id: &str) -> Result<bool> {
+        let Some(pool_id) = self.pool_ids.get(target_id) else {
+            return Ok(true);
+        };
+        let Some(route_ops) = self.route_ops.as_ref() else {
+            return Ok(false);
+        };
+        route_ops.directory().is_primary_authority(
+            route_ops.observer(),
+            &mooncake_store_core::ObjectKey(pool_id.clone()),
+        )
     }
 
     pub(in crate::client) fn physical_target_ids(&self) -> Vec<String> {
@@ -1655,6 +1709,7 @@ mod tests {
             replica_count: 8,
             state: state.clone(),
             managed_targets: BTreeMap::new(),
+            pool_ids: BTreeMap::new(),
             route_ops: None,
             control_client: Arc::new(
                 ControlPlaneClient::new().expect("test control client should build"),
@@ -1694,6 +1749,7 @@ mod tests {
             replica_count: 1,
             state: state.clone(),
             managed_targets: BTreeMap::new(),
+            pool_ids: BTreeMap::new(),
             route_ops: None,
             control_client: Arc::new(
                 ControlPlaneClient::new().expect("test control client should build"),

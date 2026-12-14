@@ -137,6 +137,17 @@ impl StoreClient {
             if self
                 .storage_owner
                 .cold_tier_devices
+                .nof_targets
+                .is_shared_pool(&cold_backing.cold_tier_id)
+            {
+                return Err(StoreError::NotFound(format!(
+                    "tenant={tenant} key={logical_key}: shared pool {} is not mounted on this runtime",
+                    cold_backing.cold_tier_id
+                )));
+            }
+            if self
+                .storage_owner
+                .cold_tier_devices
                 .device_state(&cold_backing.cold_tier_id)
                 == Some(ColdTierDeviceState::Unregistered)
             {

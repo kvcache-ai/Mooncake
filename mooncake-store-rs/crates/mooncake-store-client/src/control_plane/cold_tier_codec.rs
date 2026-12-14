@@ -12,6 +12,7 @@ pub(super) fn pb_cold_backing_state(state: mooncake_store_core::ColdBackingState
         mooncake_store_core::ColdBackingState::PendingDelete => {
             pb::ColdBackingState::PendingDelete as i32
         }
+        mooncake_store_core::ColdBackingState::Replacing => pb::ColdBackingState::Replacing as i32,
     }
 }
 
@@ -27,6 +28,7 @@ pub(super) fn try_cold_backing_state(state: i32) -> Result<mooncake_store_core::
             pb::ColdBackingState::PendingDelete => {
                 mooncake_store_core::ColdBackingState::PendingDelete
             }
+            pb::ColdBackingState::Replacing => mooncake_store_core::ColdBackingState::Replacing,
         },
     )
 }

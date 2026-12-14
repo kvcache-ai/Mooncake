@@ -463,6 +463,14 @@ pub trait RouteDirectory: Send + Sync {
         key: &ObjectKey,
     ) -> Result<Option<ObjectRoute>>;
 
+    /// Whether observer is the single control-plane owner for key.
+    ///
+    /// Embedded weighted-rendezvous directories rank the live leases. Other
+    /// directories have no sharded authority, so the observer owns the decision.
+    fn is_primary_authority(&self, _observer: &ClientLease, _key: &ObjectKey) -> Result<bool> {
+        Ok(true)
+    }
+
     fn get_object_routes(
         &self,
         observer: &ClientLease,

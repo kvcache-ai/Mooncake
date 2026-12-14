@@ -1891,6 +1891,13 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
         Ok(routes.pop().unwrap_or(None))
     }
 
+    fn is_primary_authority(&self, observer: &ClientLease, key: &ObjectKey) -> Result<bool> {
+        let candidates = self.authority_candidates(observer)?;
+        Ok(ranked_top_authorities(&self.namespace, &candidates, key, 1)
+            .first()
+            .is_some_and(|lease| lease.runtime == observer.runtime))
+    }
+
     fn confirm_replica_reference(
         &self,
         observer: &ClientLease,

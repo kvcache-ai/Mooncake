@@ -6,6 +6,7 @@ mod local_authority;
 pub(crate) mod read_repair;
 pub(crate) mod registry;
 pub(crate) mod selection;
+pub use selection::select_pool_owner;
 
 pub use local_authority::LocalRouteAuthority;
 pub use registry::{

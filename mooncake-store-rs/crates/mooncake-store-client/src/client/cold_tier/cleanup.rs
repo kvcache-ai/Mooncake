@@ -656,12 +656,23 @@ impl StorageOwnerState {
             .nof_targets
             .physical_target_ids()
             .into_iter()
-            .filter_map(|target_id| match self.physical_nof_used_bytes(&target_id) {
-                Ok(Some(used_bytes)) if used_bytes >= high_bytes => {
-                    Some(Ok((target_id, used_bytes)))
+            .filter_map(|target_id| {
+                match self
+                    .cold_tier_devices
+                    .nof_targets
+                    .controls_physical_target(&target_id)
+                {
+                    Ok(false) => return None,
+                    Ok(true) => {}
+                    Err(error) => return Some(Err(error)),
                 }
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
+                match self.physical_nof_used_bytes(&target_id) {
+                    Ok(Some(used_bytes)) if used_bytes >= high_bytes => {
+                        Some(Ok((target_id, used_bytes)))
+                    }
+                    Ok(_) => None,
+                    Err(error) => Some(Err(error)),
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         self.free_targets_until_low_watermark(targets, low_bytes, max_targets, |target_id| {

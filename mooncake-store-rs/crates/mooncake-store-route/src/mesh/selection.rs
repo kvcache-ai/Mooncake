@@ -209,6 +209,20 @@ pub(crate) fn ranked_top_authorities(
     top.into_iter().map(|(_, _, lease)| lease).collect()
 }
 
+/// The single control-plane owner for one shared pool.
+///
+/// This is the existing route-authority ranking with `topk = 1` and the pool id as the key, so a
+/// shared disk pool has one eviction owner without a second election protocol.
+pub fn select_pool_owner(
+    namespace: &str,
+    candidates: &[ClientLease],
+    pool_id: &str,
+) -> Option<ClientLease> {
+    ranked_top_authorities(namespace, candidates, &ObjectKey(pool_id.to_string()), 1)
+        .into_iter()
+        .next()
+}
+
 pub(crate) fn ranked_merged_authorities(
     namespace: &str,
     current: &[ClientLease],
@@ -578,5 +592,28 @@ mod tests {
         assert_eq!(selections.len(), 2);
         assert_eq!(selections[0].authorities.len(), 3);
         assert_eq!(selections[1].authorities.len(), 3);
+    }
+
+    #[test]
+    fn a_shared_pool_has_one_stable_owner() {
+        let candidates = vec![
+            make_lease("node-a"),
+            make_lease("node-b"),
+            make_lease("node-c"),
+        ];
+        let first = select_pool_owner("default", &candidates, "dfs-pool").expect("pool owner");
+        let second = select_pool_owner("default", &candidates, "dfs-pool").expect("pool owner");
+        assert_eq!(first.runtime, second.runtime);
+        let owners = ["dfs-pool", "other-pool"]
+            .into_iter()
+            .map(|pool| {
+                select_pool_owner("default", &candidates, pool)
+                    .expect("pool owner")
+                    .runtime
+                    .stable_id
+                    .0
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(owners.len(), 2);
     }
 }
