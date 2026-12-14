@@ -76,6 +76,35 @@ class MasterRpcContract {
     tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListForAdmin(
         const std::string& key, const std::string& tenant_id = "default");
 
+    tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListWithKvcsIndex(
+        const std::string& key, const std::string& tenant_id,
+        const std::string& backend_id);
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListWithKvcsIndex(const std::vector<std::string>& keys,
+                                     const std::string& tenant_id,
+                                     const std::string& backend_id);
+    tl::expected<std::vector<KvcsIndexDescriptor>, ErrorCode>
+    RegisterKvcsObjects(const UUID& client_id, const std::string& tenant_id,
+                        const std::string& backend_id,
+                        const std::vector<KvcsIndexWrite>& objects);
+    tl::expected<uint64_t, ErrorCode> UnregisterKvcsObjects(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::string& backend_id, const UUID& epoch,
+        const std::vector<KvcsIndexRemoval>& objects);
+    tl::expected<UUID, ErrorCode> RegisterKvcsKeyPrefixes(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::string& backend_id,
+        const std::vector<std::string>& prefixes);
+    tl::expected<UUID, ErrorCode> RegisterKvcsProbeClient(
+        const UUID& client_id, const std::string& tenant_id,
+        const KvcsProbeRegistration& registration);
+    tl::expected<uint64_t, ErrorCode> RemoveKvcsObjects(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::string& backend_id, const std::vector<std::string>& keys);
+    tl::expected<uint64_t, ErrorCode> ClearKvcsObjects(
+        const UUID& client_id, const std::string& tenant_id,
+        const std::string& backend_id);
+
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
@@ -412,6 +441,14 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchReplicaClear);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaListByRegex);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaList);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaList);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaListWithKvcsIndex);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaListWithKvcsIndex);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RegisterKvcsObjects);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RegisterKvcsKeyPrefixes);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(UnregisterKvcsObjects);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RegisterKvcsProbeClient);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RemoveKvcsObjects);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ClearKvcsObjects);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaListForAdmin);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaListForAdmin);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutStart);

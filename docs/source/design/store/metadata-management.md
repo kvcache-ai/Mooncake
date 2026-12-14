@@ -74,10 +74,46 @@ location variant determined by the storage tier.
 | `NOF_SSD` | `AllocatedBuffer::Descriptor` in `NoFDescriptor` | A mounted NVMe-oF segment |
 | `DISK` | `{file_path, object_size}` | A file under the configured shared filesystem root, with a path derived by `ResolvePathFromKey` |
 | `LOCAL_DISK` | `{client_id, object_size, transport_endpoint}` | A client-owned offload backend accessed through its owner |
-| `DFS` | `DistributedFSDescriptor{file_path, offset, object_size, aligned_size, shard_idx}` | A shared filesystem range, or an object in KVCS when using the `kvcs-lowlevel` adapter |
+| `DFS` | `DistributedFSDescriptor{file_path, offset, object_size, aligned_size, shard_idx}`, with compatible `object_storage` and `object_storage_backend` fields | A shared filesystem range, or a provider object in KVCS when using the `kvcs-lowlevel` adapter |
 
 The Master returns replicas that are `COMPLETE`, available, and ready to serve
 after any required remount.
+
+The KVCS lightweight index is separate from ordinary `ObjectMetadata`. An
+index-only result carries object size and a token identifying the Master epoch
+and registration sequence; it does not grant a memory lease or count as a
+memory-cache hit. Conditional removal and physical-probe results must match
+that token, so a stale miss cannot erase a newer registration. Ordinary
+complete replicas take precedence over index-only results.
+
+Provider query handles remain in request-scoped client read contexts, not
+serialized replica metadata. Cached-query RPC envelopes preserve provider
+layouts, multipart write generations, and observed epoch/registration tokens
+in both directions. Published multipart manifests reference private write
+generations bound to the encoded tenant/logical key, so another writer's
+staging rollback cannot erase their payload or misassociate another key's data.
+Generation-zero multipart reads validate the current manifest's shard count
+and sizes before copying bytes; a changed layout triggers revalidation instead
+of acknowledging a truncated value.
+
+Provider puts and deletes acquire the same insert-only physical mutation record
+before querying the logical layout and retain it through publication, rollback,
+and cleanup. Its `!`-prefixed SHA-256 key is independent of each client's logical
+key-size limit; SDK buffers accommodate this internal 65-byte key without
+expanding the user-key limit. Only the acknowledged owner releases the record,
+at most once. Unknown outcomes or cleanup failures retain it and block later
+mutations; there is no timeout takeover or automatic recovery. A failed release
+cannot turn an otherwise successful operation into an acknowledgement. Raw
+provider mutations reject `!` and `mc2:` prefixes, `.manifest` suffixes, and
+`.part_<digits>` suffixes; public adapter keys remain tenant/logical-key encoded.
+These records add SDK operations and are not Master metadata authority.
+
+Probe rounds retain pending batches per tenant and skip offline probe routes
+without consuming their cursors or retry state; dispatch pacing remains shared.
+Registered key prefixes compress index keys;
+clients retain their prefix set and re-register it after observing a new
+Master epoch. The index is not durable storage, and restarting the Master does
+not remove objects from KVCS.
 
 ## KV Cache Kinds
 

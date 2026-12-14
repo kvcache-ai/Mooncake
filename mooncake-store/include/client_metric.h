@@ -970,10 +970,28 @@ struct ClientMetricConfig {
     static ClientMetricConfig FromEnvironment();
 };
 
+struct QueryMetric {
+    std::array<std::string, 1> phase_names = {"phase"};
+
+    explicit QueryMetric(std::map<std::string, std::string> labels = {})
+        : latency_us("mooncake_query_latency",
+                     "Mooncake query latency by phase (us)", kLatencyBucket,
+                     labels, phase_names) {}
+
+    ylt::metric::hybrid_histogram_1t latency_us;
+
+    void ObserveLatency(const std::string& phase, uint64_t value_us) {
+        latency_us.observe(std::array<std::string, 1>{phase}, value_us);
+    }
+
+    void serialize(std::string& str) { latency_us.serialize(str); }
+};
+
 struct ClientMetric {
     TransferMetric transfer_metric;
     MasterClientMetric master_client_metric;
     TransferOperationMetric transfer_operation_metric;
+    QueryMetric query_metric;
     SsdMetric ssd_metric;
     DfsMetric dfs_metric;
 #ifdef USE_NOF
@@ -1007,6 +1025,10 @@ struct ClientMetric {
                                   const std::string& op_name, uint64_t bytes,
                                   uint64_t latency_us) {
         transfer_operation_metric.Observe(kind, op_name, bytes, latency_us);
+    }
+
+    void ObserveQueryLatency(const std::string& phase, uint64_t latency_us) {
+        query_metric.ObserveLatency(phase, latency_us);
     }
 
     void serialize(std::string& str);

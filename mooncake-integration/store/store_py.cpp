@@ -681,6 +681,16 @@ class MooncakeStorePyWrapper {
         return store_->health_check();
     }
 
+    int register_key_prefixes(const std::vector<std::string> &prefixes) {
+        if (!is_client_initialized()) return toInt(ErrorCode::INVALID_PARAMS);
+        if (!key_prefix_registration_within_budget(prefixes))
+            return toInt(ErrorCode::INVALID_PARAMS);
+        // Keep the client alive across GIL release and concurrent close.
+        auto store = store_;
+        py::gil_scoped_release release;
+        return store->register_key_prefixes(prefixes);
+    }
+
     py::dict mount_segment(const std::string &path, size_t size, size_t offset,
                            const std::string &protocol,
                            const std::string &location) {
@@ -3303,13 +3313,26 @@ NB_MODULE(_store, m) {
             "close",
             [](MooncakeStorePyWrapper &self) {
                 int rc = self.store_ ? self.store_->tearDownAll() : 0;
-                self.store_.reset();
-                self.real_client_.reset();
-                self.use_dummy_client_ = false;
+                if (rc == 0) {
+                    self.store_.reset();
+                    self.real_client_.reset();
+                    self.use_dummy_client_ = false;
+                }
                 return rc;
             },
-            "Close the store and clear the native client, including on "
-            "cleanup failure. A nonzero result is terminal, not retryable.")
+            "Close the store. On failure retain the native client and mappings "
+            "for retry; do not release caller-owned SHM until close succeeds.")
+        .def_prop_ro("safe_close_supported",
+                     [](const MooncakeStorePyWrapper &self) {
+                         return self.use_dummy_client_ &&
+                                DummyClient::safe_close_supported;
+                     })
+        .def("register_key_prefixes",
+             &MooncakeStorePyWrapper::register_key_prefixes,
+             py::arg("prefixes"),
+             "Register key prefixes on an initialized store (at most 4096 "
+             "prefixes and 1 MiB of prefix bytes). Returns 0 on success or a "
+             "nonzero control-plane error; does not set up or reset the store.")
         .def("health_check", &MooncakeStorePyWrapper::health_check,
              "Health check for store connectivity. "
              "Returns 0 if healthy, 1 if not initialized/closed, "

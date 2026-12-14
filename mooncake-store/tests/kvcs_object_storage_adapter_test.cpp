@@ -12,6 +12,7 @@
 #include <future>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -68,9 +69,12 @@ class MemoryDriver final : public KvcsDriver {
    public:
     explicit MemoryDriver(std::vector<KvcsMountpointStat> stats = {})
         : stats_(std::move(stats)) {}
+    explicit MemoryDriver(bool single_part_only)
+        : single_part_only_(single_part_only) {}
 
     tl::expected<void, ErrorCode> Init() override { return {}; }
     uint64_t MaxValueSize() const override { return 8; }
+    bool SinglePartOnly() const override { return single_part_only_; }
     tl::expected<std::vector<KvcsMountpointStat>, ErrorCode>
     GetMountpointStats() override {
         return stats_;
@@ -80,6 +84,18 @@ class MemoryDriver final : public KvcsDriver {
         ++put_calls_;
         KvcsIoResults results;
         for (const auto& request : requests) {
+            // Match the strict single-part provider's slice validation.
+            if (single_part_only_ &&
+                std::any_of(request.slices.begin(), request.slices.end(),
+                            [this](const auto& slice) {
+                                return slice.ptr == nullptr ||
+                                       slice.size == 0 ||
+                                       slice.size > MaxValueSize();
+                            })) {
+                results.emplace_back(
+                    tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+                continue;
+            }
             if (values_.contains(request.logical_key)) {
                 results.emplace_back(
                     tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS));
@@ -90,6 +106,25 @@ class MemoryDriver final : public KvcsDriver {
                 value.append(static_cast<const char*>(slice.ptr), slice.size);
             values_[request.logical_key] = std::move(value);
             results.emplace_back();
+        }
+        return results;
+    }
+
+    KvcsDriverQueryResults BatchQuery(
+        std::span<const ObjectKey> keys) override {
+        KvcsDriverQueryResults results;
+        for (const auto& key : keys) {
+            auto it = values_.find(key);
+            if (it == values_.end()) {
+                results.emplace_back(
+                    tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
+            } else {
+                results.emplace_back(
+                    KvcsManifest{.logical_key = key,
+                                 .total_shard = 1,
+                                 .total_size = it->second.size(),
+                                 .shards = {{0, it->second.size()}}});
+            }
         }
         return results;
     }
@@ -136,6 +171,7 @@ class MemoryDriver final : public KvcsDriver {
     const std::vector<ObjectKey>& deleted_keys() const { return deleted_keys_; }
 
    private:
+    bool single_part_only_ = false;
     size_t put_calls_ = 0;
     std::map<ObjectKey, std::string> values_;
     std::vector<KvcsMountpointStat> stats_;
@@ -170,6 +206,14 @@ class GatedReadDriver final : public KvcsDriver {
     int64_t DeadlineFor(const std::string& key) {
         std::lock_guard lock(mutex_);
         return deadlines_.at(EncodeKvcsKey(key));
+    }
+    KvcsIoResults BatchGetUntil(
+        std::span<const KvcsIoRequest> requests,
+        std::chrono::steady_clock::time_point deadline) override {
+        return BatchGetUntil(
+            requests, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          deadline.time_since_epoch())
+                          .count());
     }
     KvcsIoResults BatchGetUntil(std::span<const KvcsIoRequest> requests,
                                 int64_t deadline_ns) override {
@@ -221,6 +265,26 @@ class GatedReadDriver final : public KvcsDriver {
         std::lock_guard lock(mutex_);
         return max_active_;
     }
+    KvcsDriverQueryResults BatchQuery(
+        std::span<const ObjectKey> keys) override {
+        std::lock_guard lock(mutex_);
+        KvcsDriverQueryResults results;
+        for (const auto& key : keys) {
+            auto it = entries_.find(key);
+            if (it == entries_.end()) {
+                results.emplace_back(
+                    tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
+            } else {
+                results.emplace_back(
+                    KvcsManifest{.logical_key = key,
+                                 .total_shard = 1,
+                                 .total_size = it->second.value.size(),
+                                 .shards = {{0, it->second.value.size()}}});
+            }
+        }
+        return results;
+    }
+
     KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) override {
         struct Finish {
             GatedReadDriver& owner;
@@ -813,7 +877,9 @@ TEST(KvcsObjectStorageAdapterTest, DfsScatterAliasKeepsNativeBatchCopyOrder) {
 class ScopedEfcEnvironment {
    public:
     ScopedEfcEnvironment() {
-        for (const char* name : {"KVCS_MOUNTPOINTS_JSON"}) {
+        for (const char* name :
+             {"KVCS_MOUNTPOINTS_JSON", "MOONCAKE_KVCS_READ_WINDOW",
+              "MOONCAKE_KVCS_GET_WORKERS", "MOONCAKE_KVCS_MAX_KEY_SIZE"}) {
             const char* value = std::getenv(name);
             saved_.emplace_back(
                 name, value ? std::optional<std::string>(value) : std::nullopt);
@@ -835,6 +901,43 @@ class ScopedEfcEnvironment {
 
 KvcsObjectStorageAdapter MakeAdapter() {
     return KvcsObjectStorageAdapter(std::make_unique<MemoryDriver>());
+}
+
+TEST(KvcsDriverConfigurationTest, PreservesReadWindowAndRingDefaults) {
+#ifndef MOONCAKE_KVCS_TEST_SDK
+    GTEST_SKIP() << "Requires the public KVCS SDK";
+#else
+    ScopedEfcEnvironment environment;
+    auto driver = CreateKvcsLowLevelDriver(1);
+    ASSERT_TRUE(driver);
+    EXPECT_EQ((*driver)->ReadWindow(), 8u);
+    EXPECT_EQ((*driver)->ReadConcurrency(), 32u);
+    EXPECT_EQ((*driver)->MaxKeySize(), 1024u);
+    setenv("MOONCAKE_KVCS_READ_WINDOW", "0", 1);
+    auto serial = CreateKvcsLowLevelDriver(1);
+    ASSERT_TRUE(serial);
+    EXPECT_EQ((*serial)->ReadWindow(), 1u);
+    setenv("MOONCAKE_KVCS_GET_WORKERS", "0", 1);
+    auto disabled = CreateKvcsLowLevelDriver(1);
+    ASSERT_TRUE(disabled);
+    EXPECT_EQ((*disabled)->ReadWindow(), 0u);
+    EXPECT_EQ((*disabled)->ReadConcurrency(), 0u);
+#endif
+}
+
+TEST(KvcsDriverConfigurationTest, RejectsInvalidReadWindows) {
+#ifndef MOONCAKE_KVCS_TEST_SDK
+    GTEST_SKIP() << "Requires the public KVCS SDK";
+#else
+    ScopedEfcEnvironment environment;
+    for (const char* window : {"-1", "2147483648", "invalid"}) {
+        SCOPED_TRACE(window);
+        setenv("MOONCAKE_KVCS_READ_WINDOW", window, 1);
+        auto driver = CreateKvcsLowLevelDriver(1);
+        ASSERT_FALSE(driver);
+        EXPECT_EQ(driver.error(), ErrorCode::INVALID_PARAMS);
+    }
+#endif
 }
 
 TEST(KvcsCapacityProviderTest, SelectsConfiguredMountpoint) {
@@ -971,6 +1074,84 @@ TEST(KvcsObjectStorageAdapterTest, PutOverwritesAndKeepsErrorsIsolated) {
     ASSERT_FALSE(invalid[0]);
     EXPECT_EQ(invalid[0].error(), ErrorCode::INVALID_PARAMS);
     ASSERT_TRUE(invalid[1]);
+}
+
+TEST(KvcsObjectStorageAdapterTest,
+     BatchPutVNormalizesZeroSlicesBeforeSinglePartReplacement) {
+    std::string old_value = "old";
+    std::string new_value = "new";
+    const std::array<std::vector<Slice>, 3> replacements{
+        std::vector<Slice>{{nullptr, 0}, {new_value.data(), 3}},
+        std::vector<Slice>{
+            {new_value.data(), 1}, {nullptr, 0}, {new_value.data() + 1, 2}},
+        std::vector<Slice>{
+            {new_value.data(), 3}, {new_value.data(), 0}, {nullptr, 0}}};
+    for (size_t i = 0; i < replacements.size(); ++i) {
+        SCOPED_TRACE(i);
+        auto driver = std::make_unique<MemoryDriver>(true);
+        auto* driver_ptr = driver.get();
+        KvcsObjectStorageAdapter adapter(std::move(driver));
+        ASSERT_TRUE(adapter.Init());
+        const ObjectStoragePutRequest initial{
+            .logical_key = "k",
+            .slices = {{old_value.data(), old_value.size()}}};
+        auto written = adapter.BatchPutV({&initial, 1});
+        ASSERT_EQ(written.size(), 1u);
+        ASSERT_TRUE(written[0]);
+        std::string output(old_value.size(), '\0');
+        ASSERT_TRUE(adapter.GetBatch({{"k", output.data(), output.size()}})[0]);
+        ASSERT_EQ(output, old_value);
+
+        const ObjectStoragePutRequest replacement{.logical_key = "k",
+                                                  .slices = replacements[i],
+                                                  .replace_existing = true};
+        auto replaced = adapter.BatchPutV({&replacement, 1});
+        ASSERT_EQ(replaced.size(), 1u);
+        EXPECT_TRUE(replaced[0]);
+        EXPECT_EQ(driver_ptr->put_calls(), 2u);
+        ASSERT_EQ(driver_ptr->deleted_keys().size(), 1u);
+        EXPECT_EQ(driver_ptr->deleted_keys()[0], EncodeKvcsKey("k"));
+        auto read = adapter.GetBatch({{"k", output.data(), output.size()}});
+        ASSERT_EQ(read.size(), 1u);
+        EXPECT_TRUE(read[0]);
+        EXPECT_EQ(output, new_value);
+    }
+}
+
+TEST(KvcsObjectStorageAdapterTest,
+     BatchPutVInvalidSinglePartReplacementPreservesOldValue) {
+    auto driver = std::make_unique<MemoryDriver>(true);
+    auto* driver_ptr = driver.get();
+    KvcsObjectStorageAdapter adapter(std::move(driver));
+    ASSERT_TRUE(adapter.Init());
+    std::string old_value = "old";
+    const ObjectStoragePutRequest initial{
+        .logical_key = "k", .slices = {{old_value.data(), old_value.size()}}};
+    auto written = adapter.BatchPutV({&initial, 1});
+    ASSERT_EQ(written.size(), 1u);
+    ASSERT_TRUE(written[0]);
+
+    const std::array<std::vector<Slice>, 3> invalid_slices{
+        std::vector<Slice>{{old_value.data(), 1}, {nullptr, 2}},
+        std::vector<Slice>{{nullptr, 0}, {old_value.data(), 0}},
+        std::vector<Slice>{
+            {old_value.data(), 3},
+            {old_value.data(), std::numeric_limits<uint64_t>::max()}}};
+    for (size_t i = 0; i < invalid_slices.size(); ++i) {
+        SCOPED_TRACE(i);
+        const ObjectStoragePutRequest replacement{.logical_key = "k",
+                                                  .slices = invalid_slices[i],
+                                                  .replace_existing = true};
+        auto replaced = adapter.BatchPutV({&replacement, 1});
+        ASSERT_EQ(replaced.size(), 1u);
+        ASSERT_FALSE(replaced[0]);
+        EXPECT_EQ(replaced[0].error(), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(driver_ptr->put_calls(), 1u);
+        EXPECT_TRUE(driver_ptr->deleted_keys().empty());
+        std::string output(old_value.size(), '\0');
+        ASSERT_TRUE(adapter.GetBatch({{"k", output.data(), output.size()}})[0]);
+        EXPECT_EQ(output, old_value);
+    }
 }
 
 TEST(KvcsObjectStorageAdapterTest, RejectsInvalidRequests) {

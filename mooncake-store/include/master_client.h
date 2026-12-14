@@ -243,6 +243,29 @@ class MasterClient {
     BatchGetReplicaList(const std::vector<std::string>& object_keys,
                         const std::string& tenant_id);
 
+    [[nodiscard]] tl::expected<GetReplicaListResponse, ErrorCode>
+    GetReplicaListWithKvcsIndex(const std::string& key,
+                                const std::string& backend_id);
+    [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+    BatchGetReplicaListWithKvcsIndex(const std::vector<std::string>& keys,
+                                     const std::string& tenant_id,
+                                     const std::string& backend_id);
+    [[nodiscard]] tl::expected<std::vector<KvcsIndexDescriptor>, ErrorCode>
+    RegisterKvcsObjects(const std::string& backend_id,
+                        const std::vector<KvcsIndexWrite>& objects);
+    [[nodiscard]] tl::expected<UUID, ErrorCode> RegisterKvcsKeyPrefixes(
+        const std::string& backend_id,
+        const std::vector<std::string>& prefixes);
+    [[nodiscard]] tl::expected<UUID, ErrorCode> RegisterKvcsProbeClient(
+        const KvcsProbeRegistration& registration);
+    bool UnregisterKvcsObjectsAsync(const std::string& backend_id,
+                                    const UUID& master_epoch,
+                                    std::vector<KvcsIndexRemoval> objects);
+    [[nodiscard]] tl::expected<uint64_t, ErrorCode> RemoveKvcsObjects(
+        const std::string& backend_id, const std::vector<std::string>& keys);
+    [[nodiscard]] tl::expected<uint64_t, ErrorCode> ClearKvcsObjects(
+        const std::string& backend_id);
+
     /**
      * @brief Read-only variants of GetReplicaList / BatchGetReplicaList.
      *
@@ -907,6 +930,8 @@ class MasterClient {
     RpcClientPool ha_control_client_accessor_;
     RpcClientPool ha_probe_client_accessor_;
     RpcDrainGuard rpc_drain_;
+    std::shared_ptr<std::atomic<size_t>> kvcs_cleanup_inflight_ =
+        std::make_shared<std::atomic<size_t>>(0);
 
     // The client identification.
     const UUID client_id_;

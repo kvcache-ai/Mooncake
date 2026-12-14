@@ -1262,7 +1262,9 @@ hosts with RDMA HCAs to select MNNVL instead of RDMA.
 
 ---
 #### setup_dummy()
-Initialize the store with a dummy client for testing purposes.
+Initialize a dummy client that forwards operations to a local RealClient through
+RPC and shared-memory staging. This is a supported application mode, not an
+in-memory test backend.
 
 ```python
 def setup_dummy(self, mem_pool_size: int, local_buffer_size: int, server_address: str) -> int
@@ -2460,10 +2462,18 @@ calls concurrently. Close stops local services. For an EGM Provider, close
 also stops `FileStorage` workers before unmounting EGM segments and
 releasing their backing memory.
 
-Close is terminal: both real-client and dummy-client handles are cleared from
-the Python object even when cleanup fails. Further `close()` calls are
-idempotent, not cleanup retries. Repeated `setup()` calls are not a recovery
-mechanism.
+A successful close clears the native handles; further `close()` calls return
+success. A failed close retains the native client and mappings for a cleanup
+retry. Do not release caller-owned SHM until close succeeds, and do not use
+repeated `setup()` calls as a recovery mechanism.
+
+DummyClient close stops admitting operations and drains admitted RPCs and
+returned buffer leases before releasing mappings. If a transfer outcome is
+uncertain, affected mappings remain retained rather than risking access to
+released memory. The read-only `safe_close_supported` property is `True` only
+in DummyClient host-SHM mode. It is a capability indicator, not a readiness
+check, cancellation guarantee, or guarantee for RealClient, CUDA, or EGM
+resources.
 
 If EGM setup fails, Mooncake attempts cleanup even for failed or uncertain
 mounts. When unmount cannot be confirmed, it logs the error and retains the
@@ -2478,13 +2488,36 @@ def close(self) -> int
 ```
 
 **Returns:**
-- `int`: Status code (0 = success, non-zero = terminal cleanup failure).
+- `int`: Status code (0 = success, non-zero = cleanup failure; native handles remain retained).
 
 **Example:**
 ```python
 if store.close() != 0:
     # Inspect the cleanup logs; retained EGM memory requires process restart.
     raise RuntimeError("Store cleanup failed")
+```
+
+---
+#### register_key_prefixes()
+Register key prefixes for KVCS lightweight-index compression on an initialized
+RealClient or DummyClient.
+
+```python
+def register_key_prefixes(self, prefixes: list[str]) -> int
+```
+
+Prefixes must each exceed four bytes. The retained set is limited to 4096
+prefixes and 1 MiB of prefix bytes, including previous registrations. The
+client re-registers this set after observing a changed Master epoch. This call
+does not initialize, reset, or remap the store.
+
+**Returns:**
+- `int`: Status code (0 = success, non-zero = validation or control-plane error).
+
+**Example:**
+```python
+if store.register_key_prefixes(["model@tp0@"]) != 0:
+    raise RuntimeError("KVCS prefix registration failed")
 ```
 
 ---

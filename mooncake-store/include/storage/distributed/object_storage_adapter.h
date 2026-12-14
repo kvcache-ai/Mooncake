@@ -9,6 +9,7 @@
 #include <vector>
 #include <ylt/util/tl/expected.hpp>
 
+#include "rpc_types.h"
 #include "types.h"
 
 namespace mooncake {
@@ -31,7 +32,53 @@ struct ObjectGetRequest {
     size_t size = 0;
 };
 
+struct ObjectStoragePutLayout {
+    uint64_t object_size = 0;
+    uint64_t chunk_size = 0;
+};
+
+struct ObjectStoragePutRequest {
+    std::string logical_key;
+    std::vector<Slice> slices;
+    bool replace_existing = false;
+    ObjectStoragePutLayout* written_layout = nullptr;
+};
+
+enum class ObjectStorageQueryMode { kMetadata, kExists, kRead };
+
+// Invoked synchronously once the provider knows the value length. Returned
+// destinations and actual_size must remain valid until the read returns.
+using ObjectStorageBufferFactory =
+    std::function<tl::expected<std::vector<Slice>, ErrorCode>(size_t)>;
+
+struct ObjectStorageGetRequest {
+    std::string logical_key;
+    std::vector<Slice> slices;
+    size_t expected_size = 0;
+    ObjectStorageBufferFactory prepare;
+    size_t* actual_size = nullptr;
+};
+
+struct ObjectStorageShardContext {
+    uint32_t shard_id = 0;
+    uint64_t size = 0;
+};
+
+struct ObjectStorageQueryContext {
+    std::string logical_key;
+    uint32_t total_shard = 1;
+    uint64_t total_size = 0;
+    std::vector<ObjectStorageShardContext> shards;
+    bool layout_known = true;
+    // SDK-local evidence, not inferred from a manifest existence hit.
+    bool single_part_known = false;
+    bool from_kvcs_index = false;
+    UUID write_generation{};
+};
+
 using ObjectStorageIoResults = std::vector<tl::expected<void, ErrorCode>>;
+using ObjectStorageQueryResults =
+    std::vector<tl::expected<ObjectStorageQueryContext, ErrorCode>>;
 
 /**
  * @brief Adapts object storage services to the distributed backend's
@@ -126,6 +173,41 @@ class ObjectStorageAdapter {
         for (const auto& key : logical_keys) results.emplace_back(Delete(key));
         return results;
     }
+    virtual ObjectStorageIoResults BatchPutV(
+        std::span<const ObjectStoragePutRequest> requests);
+    virtual ObjectStorageIoResults BatchGetInto(
+        std::span<const ObjectStorageGetRequest> requests);
+    virtual ObjectStorageIoResults BatchDelete(
+        std::span<const std::string> logical_keys);
+    virtual bool SupportsProviderQuery() const { return false; }
+    virtual bool SupportsProviderQueryInParallel() const { return false; }
+    virtual ObjectStorageQueryResults BatchQueryProvider(
+        std::span<const std::string> logical_keys,
+        ObjectStorageQueryMode mode = ObjectStorageQueryMode::kMetadata);
+    virtual ObjectStorageQueryResults BatchQueryProviderUntil(
+        std::span<const std::string> logical_keys,
+        std::chrono::steady_clock::time_point deadline,
+        ObjectStorageQueryMode mode = ObjectStorageQueryMode::kMetadata) {
+        return BatchQueryProvider(logical_keys, mode);
+    }
+    virtual ObjectStorageIoResults BatchGetIntoWithQueryContexts(
+        std::span<const ObjectStorageGetRequest> requests,
+        std::span<const tl::expected<ObjectStorageQueryContext, ErrorCode>>
+            contexts);
+
+    // Empty means physical verification is unsupported or the data source
+    // cannot be identified safely. Probes bypass all local query/value caches;
+    // only a definite physical miss may return false. Errors must not trigger
+    // metadata deletion. The deadline covers every stage of the batch.
+    virtual std::string PhysicalProbeBackendId() const { return {}; }
+    virtual std::vector<tl::expected<bool, ErrorCode>> BatchProbePhysical(
+        std::span<const KvcsProbeObject> logical_keys,
+        std::chrono::steady_clock::time_point deadline) {
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            logical_keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+
+    virtual void SerializeMetrics(std::string& output) const {}
 
     // Pagination is an implementation detail. Returns decoded logical keys
     // from the adapter's configured physical namespace.

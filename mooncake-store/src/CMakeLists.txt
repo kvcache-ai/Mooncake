@@ -20,6 +20,10 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     common/file_util.cpp
     storage/distributed/kvcs/kvcs_efc_target.cpp
     storage/distributed/kvcs/kvcs_capi_driver.cpp
+    storage/distributed/kvcs/kvcs_driver.cpp
+    storage/distributed/kvcs/kvcs_efc_topology.cpp
+    storage/distributed/object_storage_adapter.cpp
+    storage/object_layout.cpp
     nof/nof_runtime.cpp)
 
 set(MOONCAKE_STORE_MASTER_SOURCES
@@ -40,6 +44,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     eviction/offloading_reclaimer.cpp
     eviction/report_observers.cpp
     metadata/lease_eviction_index.cpp
+    kvcs_index.cpp
     master_service.cpp
     promotion_candidate_tracker.cpp
     master_store_backend.cpp
@@ -210,7 +215,7 @@ set(SPDK_STATIC_LIBS "")
 set(MOONCAKE_KVCS_SDK_FOUND OFF)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
-  pkg_check_modules(KVCS QUIET IMPORTED_TARGET "kvcs>=0.6.0")
+  pkg_check_modules(KVCS QUIET IMPORTED_TARGET GLOBAL "kvcs>=0.6.0")
 endif()
 if(TARGET PkgConfig::KVCS)
   set(MOONCAKE_KVCS_SDK_FOUND ON)
@@ -672,6 +677,12 @@ target_link_libraries(
           $<$<PLATFORM_ID:Linux>:numa>
           asio_shared
           yalantinglibs::yalantinglibs)
+if(MOONCAKE_KVCS_SDK_FOUND)
+  target_compile_definitions(mooncake_store_client_objects
+                             PRIVATE MOONCAKE_HAVE_KVCS_SDK=1)
+  target_link_libraries(mooncake_store_client_objects PRIVATE PkgConfig::KVCS
+                                                              OpenSSL::Crypto)
+endif()
 if(BUILD_UNIT_TESTS)
   target_compile_definitions(mooncake_store_client_objects
                              PRIVATE MOONCAKE_ENABLE_NVME_KV_TEST_STUB=1)

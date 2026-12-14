@@ -4,6 +4,9 @@
 #include <vector>
 #include <queue>
 #include <functional>
+#include <future>
+#include <memory>
+#include <type_traits>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -34,6 +37,17 @@ class ThreadPool {
      */
     template <class F, class... Args>
     void enqueue(F&& f, Args&&... args);
+
+    template <class F>
+    auto submit(F&& function)
+        -> std::future<std::invoke_result_t<std::decay_t<F>&>> {
+        using Result = std::invoke_result_t<std::decay_t<F>&>;
+        auto task = std::make_shared<std::packaged_task<Result()>>(
+            std::forward<F>(function));
+        auto future = task->get_future();
+        enqueue([task] { (*task)(); });
+        return future;
+    }
 
     /// Stops the thread pool (waits for current tasks to complete)
     void stop();

@@ -216,6 +216,9 @@ add_store_test(master_service_processing_key_double_erase_test
                master_service_processing_key_double_erase_test.cpp)
 add_store_test(master_service_tenant_quota_test
                master_service_tenant_quota_test.cpp)
+add_store_test(master_service_kvcs_index_test
+               master_service_kvcs_index_test.cpp)
+add_store_test(kvcs_prefix_control_test kvcs_prefix_control_test.cpp)
 add_store_test(batch_remove_test batch_remove_test.cpp)
 add_store_test(master_service_ssd_test master_service_ssd_test.cpp)
 add_store_test(offload_on_evict_test offload_on_evict_test.cpp)
@@ -330,6 +333,16 @@ add_store_test(dynamic_replication_controller_test
                dynamic_replication_controller_test.cpp)
 add_store_test(promotion_candidate_tracker_test
                promotion_candidate_tracker_test.cpp)
+add_executable(kvcs_index_test kvcs_index_test.cpp ../src/kvcs_index.cpp
+                               ../src/types.cpp)
+target_include_directories(
+  kvcs_index_test
+  PRIVATE ../include ../include/cachelib_memory_allocator
+          ../include/cachelib_memory_allocator/include
+          ../include/cachelib_memory_allocator/fake_include)
+target_link_libraries(kvcs_index_test PRIVATE yalantinglibs::yalantinglibs
+                                              gtest gtest_main pthread)
+add_test(NAME kvcs_index_test COMMAND kvcs_index_test)
 add_store_test(dynamic_replication_lease_table_test
                dynamic_replication_lease_table_test.cpp)
 add_store_test(group_index_test group_index_test.cpp)
@@ -505,12 +518,51 @@ add_store_test(object_storage_adapter_test object_storage_adapter_test.cpp)
 add_store_test(object_storage_backend_test object_storage_backend_test.cpp)
 add_store_test(kvcs_object_storage_adapter_test
                kvcs_object_storage_adapter_test.cpp)
+add_store_test(kvcs_provider_adapter_test kvcs_provider_adapter_test.cpp)
 if(NOT MOONCAKE_KVCS_SDK_FOUND)
   target_compile_definitions(kvcs_object_storage_adapter_test
+                             PRIVATE MOONCAKE_KVCS_TEST_NO_SDK=1)
+  target_compile_definitions(kvcs_provider_adapter_test
                              PRIVATE MOONCAKE_KVCS_TEST_NO_SDK=1)
 else()
   target_compile_definitions(kvcs_object_storage_adapter_test
                              PRIVATE MOONCAKE_KVCS_TEST_SDK=1)
+  target_compile_definitions(kvcs_provider_adapter_test
+                             PRIVATE MOONCAKE_KVCS_TEST_SDK=1)
+  target_link_libraries(kvcs_provider_adapter_test PRIVATE PkgConfig::KVCS)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+    target_compile_definitions(kvcs_provider_adapter_test
+                               PRIVATE MOONCAKE_KVCS_TEST_WRAP=1)
+    target_link_options(
+      kvcs_provider_adapter_test
+      PRIVATE
+      "-Wl,--wrap=kvcs_ll_batch_put"
+      "-Wl,--wrap=kvcs_ll_batch_get"
+      "-Wl,--wrap=kvcs_ll_batch_get_into"
+      "-Wl,--wrap=kvcs_ll_batch_query"
+      "-Wl,--wrap=kvcs_ll_batch_delete")
+  endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    pkg_check_modules(KVCS_TEST_SDK QUIET kvcs)
+    pkg_check_modules(KVCS_TEST_MOCK QUIET "kvcs-mock=${KVCS_TEST_SDK_VERSION}")
+    if(KVCS_TEST_MOCK_FOUND)
+      find_library(
+        KVCS_TEST_MOCK_LIBRARY
+        NAMES kvcsmock
+        HINTS ${KVCS_TEST_SDK_LIBRARY_DIRS} ${KVCS_TEST_MOCK_LIBRARY_DIRS})
+      if(KVCS_TEST_MOCK_LIBRARY)
+        foreach(adapter_test kvcs_object_storage_adapter_test
+                             kvcs_provider_adapter_test)
+          add_test(NAME ${adapter_test}_official_mock COMMAND ${adapter_test})
+          set_tests_properties(
+            ${adapter_test}_official_mock
+            PROPERTIES
+              LABELS "kvcs;official-mock" ENVIRONMENT
+              "LD_PRELOAD=${KVCS_TEST_MOCK_LIBRARY};MOONCAKE_KVCS_TEST_MOCK=1")
+        endforeach()
+      endif()
+    endif()
+  endif()
 endif()
 add_store_test(mutex_test mutex_test.cpp)
 add_store_test(file_storage_test file_storage_test.cpp)

@@ -49,6 +49,7 @@ class PrefetchTeardownTest;
 }  // namespace test
 class NvlinkHostNumaAllocation;
 struct EgmStorePoolConfig;
+class KvcsProbeService;
 class RegisteredPinnedRegion;
 class UdsAcceptor;
 class UdsConnection;
@@ -92,12 +93,26 @@ class ResourceTracker {
 };
 
 class RealClient : public PyClient {
+    // Declared before the owned RPC server so its handler outlives that server.
+    std::unique_ptr<KvcsProbeService> kvcs_probe_service_;
+
    public:
     RealClient();
     ~RealClient();
 
     // Factory to create shared instances and auto-register to ResourceTracker
     static std::shared_ptr<RealClient> create();
+
+    void set_rpc_server(
+        const std::shared_ptr<coro_rpc::coro_rpc_server> &server) {
+        std::lock_guard lock(teardown_mutex_);
+        rpc_server_ = server;
+        if (server && closed_.load(std::memory_order_acquire)) server->stop();
+    }
+
+    void register_kvcs_probe_rpc_service(coro_rpc::coro_rpc_server &server);
+    int register_key_prefixes(
+        const std::vector<std::string> &prefixes) override;
 
     int setup_real(
         const std::string &local_hostname, const std::string &metadata_server,
@@ -741,6 +756,15 @@ class RealClient : public PyClient {
     tl::expected<void, ErrorCode> register_buffer_internal(void *buffer,
                                                            size_t size);
 
+    std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
+    read_kvcs_buffers(
+        const std::vector<std::string> &keys,
+        const std::vector<tl::expected<QueryResult, ErrorCode>> &queries,
+        const std::shared_ptr<ClientBufferAllocator> &allocator,
+        const std::vector<std::vector<Slice>> *destinations = nullptr,
+        std::vector<size_t> *actual_sizes = nullptr,
+        bool include_known = false);
+
     struct RangedReadMetadata {
         QueryResult query_result;
         Replica::Descriptor replica;
@@ -1274,6 +1298,7 @@ class RealClient : public PyClient {
     std::string device_name;
     std::string local_hostname;
     std::string local_rpc_addr;
+    std::weak_ptr<coro_rpc::coro_rpc_server> rpc_server_;
     std::unique_ptr<coro_rpc::coro_rpc_server> offload_rpc_server_;
     int offload_rpc_port_ = 0;
 

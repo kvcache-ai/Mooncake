@@ -50,6 +50,8 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar legacy_fs_adapter{"MOONCAKE_DISTRIBUTED_FS_TYPE"};
     ScopedEnvVar kvcs_efc_config{"MOONCAKE_KVCS_EFC_CONFIG"};
     ScopedEnvVar kvcs_socket{"MOONCAKE_KVCS_EFC_SOCKET"};
+    ScopedEnvVar kvcs_parallel_query{"MOONCAKE_KVCS_ENABLE_PARALLEL_QUERY"};
+    ScopedEnvVar kvcs_query_timeout{"MOONCAKE_KVCS_QUERY_TIMEOUT_MS"};
     ScopedEnvVar health_check{"MOONCAKE_DISTRIBUTED_HEALTH_CHECK"};
     ScopedEnvVar shard_count{"MOONCAKE_DFS_SHARD_COUNT"};
     ScopedEnvVar shard_capacity{"MOONCAKE_DFS_SHARD_CAPACITY"};
@@ -78,6 +80,8 @@ void ExpectDefaultConfig(const DistributedStorageConfig& config) {
     EXPECT_EQ(config.deferred_free_duration, std::chrono::seconds(30));
     EXPECT_EQ(config.eviction_check_interval, std::chrono::seconds(5));
     EXPECT_TRUE(config.object_storage_config_path.empty());
+    EXPECT_FALSE(config.enable_parallel_query);
+    EXPECT_EQ(config.provider_query_timeout_ms, 50u);
     EXPECT_FALSE(config.UsesKvcs());
 }
 
@@ -188,6 +192,91 @@ TEST_F(DistributedStorageConfigTest, ExplicitKvcsAdapterSelectsLowLevel) {
     EXPECT_FALSE(config.enable_health_check);
 }
 
+TEST_F(DistributedStorageConfigTest, ReadsAndFormatsProviderQuerySettings) {
+    env.fs_adapter.Set("kvcs-lowlevel");
+    env.kvcs_parallel_query.Set("true");
+    env.kvcs_query_timeout.Set("75");
+
+    const auto config = DistributedStorageConfig::FromEnvironment();
+
+    EXPECT_TRUE(config.enable_parallel_query);
+    EXPECT_EQ(config.provider_query_timeout_ms, 75u);
+    EXPECT_TRUE(config.Validate());
+    EXPECT_FALSE(config.enable_health_check);
+    const auto formatted = config.FormatStr();
+    EXPECT_NE(formatted.find("enable_parallel_query=1"), std::string::npos);
+    EXPECT_NE(formatted.find("provider_query_timeout_ms=75"),
+              std::string::npos);
+    EXPECT_NE(formatted.find("object_storage_config_path="), std::string::npos);
+    EXPECT_NE(formatted.find("eviction_check_interval_seconds=5"),
+              std::string::npos);
+}
+
+TEST_F(DistributedStorageConfigTest, AcceptsProviderQueryTimeoutBoundaries) {
+    env.fs_adapter.Set("kvcs-lowlevel");
+    const std::vector<std::pair<const char*, uint32_t>> timeouts{
+        {"1", 1u}, {"4294967295", UINT32_MAX}, {" +75 ", 75u}};
+    for (const auto& [timeout, expected] : timeouts) {
+        SCOPED_TRACE(timeout);
+        env.kvcs_query_timeout.Set(timeout);
+        const auto config = DistributedStorageConfig::FromEnvironment();
+        EXPECT_EQ(config.provider_query_timeout_ms, expected);
+        EXPECT_TRUE(config.Validate());
+    }
+}
+
+TEST_F(DistributedStorageConfigTest, RejectsOutOfRangeProviderQueryTimeout) {
+    env.fs_adapter.Set("kvcs-lowlevel");
+    for (const char* timeout :
+         {"0", "4294967296", "4294967371", "18446744073709551615"}) {
+        SCOPED_TRACE(timeout);
+        env.kvcs_query_timeout.Set(timeout);
+        ::testing::internal::CaptureStderr();
+        const auto config = DistributedStorageConfig::FromEnvironment();
+        const auto logs = ::testing::internal::GetCapturedStderr();
+        EXPECT_EQ(config.provider_query_timeout_ms, 0u);
+        EXPECT_NE(logs.find("MOONCAKE_KVCS_QUERY_TIMEOUT_MS"),
+                  std::string::npos);
+        EXPECT_FALSE(config.Validate());
+    }
+}
+
+TEST_F(DistributedStorageConfigTest,
+       InvalidProviderQueryValuesPreserveDefaultFallbackAndDiagnostics) {
+    env.fs_adapter.Set("kvcs-lowlevel");
+    env.kvcs_parallel_query.Set("invalid");
+    for (const char* timeout :
+         {"", "invalid", "-1", "75ms", "18446744073709551616"}) {
+        SCOPED_TRACE(timeout);
+        env.kvcs_query_timeout.Set(timeout);
+        ::testing::internal::CaptureStderr();
+        const auto config = DistributedStorageConfig::FromEnvironment();
+        const auto logs = ::testing::internal::GetCapturedStderr();
+        EXPECT_FALSE(config.enable_parallel_query);
+        EXPECT_EQ(config.provider_query_timeout_ms, 50u);
+        EXPECT_NE(logs.find("MOONCAKE_KVCS_ENABLE_PARALLEL_QUERY"),
+                  std::string::npos);
+        EXPECT_NE(logs.find("MOONCAKE_KVCS_QUERY_TIMEOUT_MS"),
+                  std::string::npos);
+        EXPECT_TRUE(config.Validate());
+    }
+}
+
+TEST_F(DistributedStorageConfigTest, ReadsCanonicalParallelQueryBooleans) {
+    for (const char* value : {"1", "true", " YES ", "on", "enable"}) {
+        SCOPED_TRACE(value);
+        env.kvcs_parallel_query.Set(value);
+        EXPECT_TRUE(
+            DistributedStorageConfig::FromEnvironment().enable_parallel_query);
+    }
+    for (const char* value : {"0", "false", " NO ", "off", "disable"}) {
+        SCOPED_TRACE(value);
+        env.kvcs_parallel_query.Set(value);
+        EXPECT_FALSE(
+            DistributedStorageConfig::FromEnvironment().enable_parallel_query);
+    }
+}
+
 TEST_F(DistributedStorageConfigTest, EmptyPreferredRootOverridesAlias) {
     env.legacy_root_dir.Set("/tmp/legacy-dfs");
     env.root_dir.Set("");
@@ -273,6 +362,36 @@ TEST(DistributedStorageConfigValidationTest, KvcsUsesDfsEvictionSettings) {
     config.eviction_enabled = false;
     config.eviction_check_interval = std::chrono::seconds(0);
     EXPECT_FALSE(config.Validate());
+}
+
+TEST(DistributedStorageConfigValidationTest,
+     RejectsZeroKvcsProviderQueryTimeout) {
+    DistributedStorageConfig config;
+    config.fs_adapter_type = "kvcs-lowlevel";
+    config.provider_query_timeout_ms = 0;
+    EXPECT_FALSE(config.Validate());
+    config.enable_parallel_query = true;
+    EXPECT_FALSE(config.Validate());
+}
+
+TEST(DistributedStorageConfigValidationTest,
+     NonKvcsAdaptersKeepExistingValidation) {
+    for (const char* adapter : {"posix", "hf3fs", "oss", "s3"}) {
+        SCOPED_TRACE(adapter);
+        auto config = ValidConfig();
+        config.fs_adapter_type = adapter;
+        config.provider_query_timeout_ms = 0;
+        EXPECT_TRUE(config.Validate());
+        if (config.UsesObjectStorage()) {
+            config.allocator_type = "unused";
+            config.alignment = 0;
+            config.single_tenant = false;
+            EXPECT_TRUE(config.Validate());
+            EXPECT_FALSE(config.ValidateForAllocator());
+        } else {
+            EXPECT_TRUE(config.ValidateForAllocator());
+        }
+    }
 }
 
 TEST(DistributedStorageConfigValidationTest, RejectsInvalidBaseSettings) {

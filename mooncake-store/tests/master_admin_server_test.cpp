@@ -407,6 +407,43 @@ TEST_F(MasterAdminServerTest, MetricsEndpointReturns200) {
     admin.Stop();
 }
 
+TEST_F(MasterAdminServerTest, KvcsProbeMetricsAreSeparateAndHaveNoKeyLabels) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.enable_offload = false;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+    ASSERT_TRUE(service->RegisterKvcsObjects(generate_uuid(), "default",
+                                             "admin-kvcs",
+                                             {{"private-logical-key", 1}}));
+    const auto port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+    const auto response = HttpGet(port, "/metrics");
+    EXPECT_EQ(response.http_status, 200);
+    EXPECT_NE(response.body.find("master_kvcs_index_key_count 1\n"),
+              std::string::npos);
+    for (const auto* name :
+         {"scanned_keys_total", "verified_keys_total", "dispatched_keys_total",
+          "retry_keys_total", "unresolved_keys_total", "missing_removed_total",
+          "walk_completed_rounds_total", "successful_rounds_total",
+          "last_round_seconds", "last_round_success",
+          "dispatch_keys_per_second"}) {
+        const std::string metric = std::string("master_kvcs_probe_") + name;
+        EXPECT_NE(response.body.find("# HELP " + metric + " "),
+                  std::string::npos);
+        EXPECT_NE(response.body.find("# TYPE " + metric + " "),
+                  std::string::npos);
+        EXPECT_NE(response.body.find("\n" + metric + " "), std::string::npos);
+        EXPECT_EQ(response.body.find(metric + "{"), std::string::npos);
+    }
+    EXPECT_EQ(response.body.find("private-logical-key"), std::string::npos);
+    admin.Stop();
+}
+
 TEST_F(MasterAdminServerTest, MetricsSummaryEndpointReturns200) {
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);

@@ -81,6 +81,29 @@ TEST(RpcDrainGuardTest, TimedOutDrainThenLateLeaveDrainsCleanly) {
     EXPECT_TRUE(guard.drain_for(std::chrono::seconds(1)));
 }
 
+TEST(RpcDrainGuardTest, AdmittedOperationCanNestAfterStop) {
+    RpcDrainGuard guard;
+    {
+        RpcDrainGuard::ScopedOperation outer(guard);
+        ASSERT_TRUE(outer.ok());
+        guard.stop();
+        RpcDrainGuard::ScopedOperation nested(guard);
+        EXPECT_TRUE(nested.ok());
+        EXPECT_FALSE(guard.drain_for(std::chrono::milliseconds(0)));
+    }
+    EXPECT_TRUE(guard.drain_for(std::chrono::milliseconds(0)));
+    EXPECT_FALSE(RpcDrainGuard::ScopedOperation(guard).ok());
+}
+
+TEST(RpcDrainGuardTest, StoppedOperationCannotBorrowAnotherGuardsAdmission) {
+    RpcDrainGuard first;
+    RpcDrainGuard second;
+    RpcDrainGuard::ScopedOperation outer(first);
+    ASSERT_TRUE(outer.ok());
+    second.stop();
+    EXPECT_FALSE(RpcDrainGuard::ScopedOperation(second).ok());
+}
+
 // Teardown after a timed-out drain destroys the guard while a call is still
 // in flight; the shared state keeps the late leave() safe. Run this under
 // ASAN to give the test its teeth (#3943 review).

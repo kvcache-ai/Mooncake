@@ -21,8 +21,10 @@ namespace mooncake {
 class DummyClient : public PyClient {
    public:
     DummyClient();
-    // Drains in-flight RPCs before the pool member is released (#3909).
+    // Failed close retains mappings until their remote use can be ruled out.
     ~DummyClient();
+
+    static constexpr bool safe_close_supported = true;
 
     int64_t unregister_shm();
 
@@ -56,6 +58,9 @@ class DummyClient : public PyClient {
 
     int put(const std::string &key, std::span<const char> value,
             const ReplicateConfig &config = ReplicateConfig{});
+
+    int register_key_prefixes(
+        const std::vector<std::string> &prefixes) override;
 
     int register_buffer(void *buffer, size_t size);
 
@@ -316,11 +321,14 @@ class DummyClient : public PyClient {
      * @brief Generic RPC invocation helper for single-result operations
      * @tparam ServiceMethod Pointer to WrappedMasterService member function
      * @tparam ReturnType The expected return type of the RPC call
+     * @tparam UsesDummyShm Explicit data-transfer classification (not
+     * signature)
      * @tparam Args Parameter types for the RPC call
      * @param args Arguments to pass to the RPC call
      * @return The result of the RPC call
      */
-    template <auto ServiceMethod, typename ReturnType, typename... Args>
+    template <auto ServiceMethod, typename ReturnType,
+              bool UsesDummyShm = false, typename... Args>
     [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc(
         Args &&...args);
 
@@ -328,12 +336,15 @@ class DummyClient : public PyClient {
      * @brief Generic RPC invocation helper for batch operations
      * @tparam ServiceMethod Pointer to WrappedMasterService member function
      * @tparam ResultType The expected return type of the RPC call
+     * @tparam UsesDummyShm Explicit data-transfer classification (not
+     * signature)
      * @tparam Args Parameter types for the RPC call
      * @param input_size Size of input batch for error handling
      * @param args Arguments to pass to the RPC call
      * @return Vector of results from the batch RPC call
      */
-    template <auto ServiceMethod, typename ResultType, typename... Args>
+    template <auto ServiceMethod, typename ResultType,
+              bool UsesDummyShm = false, typename... Args>
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
     invoke_batch_rpc(size_t input_size, Args &&...args);
 
@@ -341,9 +352,11 @@ class DummyClient : public PyClient {
     int invoke_observed_void_rpc(TransferOperationKind kind,
                                  const char *op_name, size_t bytes, bool batch,
                                  Args &&...args) {
+        RpcDrainGuard::ScopedOperation operation(operations_);
+        if (!operation.ok()) return toInt(ErrorCode::RPC_FAIL);
         auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
             [&]() {
-                return invoke_rpc<ServiceMethod, void>(
+                return invoke_rpc<ServiceMethod, void, true>(
                     std::forward<Args>(args)...);
             },
             [](const auto &ret) { return ret.has_value(); },
@@ -353,8 +366,28 @@ class DummyClient : public PyClient {
         return to_py_ret(result);
     }
 
+    // Control RPCs bypass data admission and connected_: unmap/release must
+    // still reach the server after ping has stopped or a close has failed.
+    template <auto ServiceMethod, typename ReturnType, typename... Args>
+    static tl::expected<ReturnType, ErrorCode> invoke_control_rpc(
+        std::shared_ptr<RpcClientPool::ClientPool> pool, Args &&...args);
+
     RpcClientPool client_accessor_;
     RpcDrainGuard rpc_drain_;
+    RpcDrainGuard operations_;
+    RpcDrainGuard buffer_leases_;
+    std::mutex close_mutex_;
+    bool closed_ = false;
+    bool remote_unmapped_ = false;
+    std::atomic<bool> remote_quarantined_{false};
+    // A later unmap ACK cannot certify DMA completion after a transfer timeout.
+    std::atomic<bool> remote_transfer_uncertain_{false};
+    void mark_remote_transfer_uncertain();
+    template <typename T>
+    static bool transfer_result_uncertain(const T &result);
+    // Once an FD was sent, a failed registration response is ambiguous. Keep
+    // the mapping until a close has positively acknowledged remote teardown.
+    std::atomic<bool> remote_mapping_possible_{false};
 
     // The client identification.
     const UUID client_id_;

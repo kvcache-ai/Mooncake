@@ -1,6 +1,7 @@
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
+#include <ylt/struct_pack.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -107,6 +108,295 @@ TEST(TransportRegistrationLimitTest, ClassifiesProtocols) {
     EXPECT_EQ(GetTransportRegistrationLimit("ub"), std::nullopt);
     EXPECT_EQ(GetTransportRegistrationLimit("efa"), kMaxMrSize);
     EXPECT_EQ(GetTransportRegistrationLimit("cxi"), kMaxMrSize);
+}
+
+std::vector<ProviderReadContext> MakeCachedReadContexts() {
+    return {{.replica_id = 41,
+             .logical_key = "provider-key-a",
+             .total_shard = 3,
+             .total_size = 8192,
+             .shards = {{2, 4096}, {0, 4096}},
+             .layout_known = true,
+             .kvcs_index_token = KvcsIndexToken{UUID{0x123456789abcdef0ULL,
+                                                     0xfedcba9876543210ULL},
+                                                0x100000007ULL},
+             .write_generation = UUID{101, 103}},
+            {.replica_id = 42,
+             .logical_key = "provider-key-without-token",
+             .total_shard = 1,
+             .total_size = 257,
+             .shards = {},
+             .layout_known = false,
+             .kvcs_index_token = std::nullopt},
+            {.replica_id = 43,
+             .logical_key = "provider-key-b",
+             .total_shard = 2,
+             .total_size = 1024,
+             .shards = {{1, 1024}},
+             .layout_known = true,
+             .kvcs_index_token = KvcsIndexToken{UUID{17, 29}, 0x200000009ULL}}};
+}
+
+std::vector<Replica::Descriptor> MakeCachedReadReplicas() {
+    Replica::Descriptor replica;
+    replica.id = 41;
+    replica.descriptor_variant =
+        LocalDiskDescriptor{UUID{31, 37}, 8192, "provider-endpoint:17813"};
+    replica.status = ReplicaStatus::COMPLETE;
+    return {std::move(replica)};
+}
+
+void ExpectCachedReadContexts(
+    const std::vector<ProviderReadContext>& actual,
+    const std::vector<ProviderReadContext>& expected) {
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(actual[i].replica_id, expected[i].replica_id);
+        EXPECT_EQ(actual[i].logical_key, expected[i].logical_key);
+        EXPECT_EQ(actual[i].total_shard, expected[i].total_shard);
+        EXPECT_EQ(actual[i].total_size, expected[i].total_size);
+        EXPECT_EQ(actual[i].layout_known, expected[i].layout_known);
+        EXPECT_EQ(actual[i].write_generation, expected[i].write_generation);
+        ASSERT_EQ(actual[i].shards.size(), expected[i].shards.size());
+        for (size_t j = 0; j < expected[i].shards.size(); ++j) {
+            EXPECT_EQ(actual[i].shards[j].shard_id,
+                      expected[i].shards[j].shard_id);
+            EXPECT_EQ(actual[i].shards[j].size, expected[i].shards[j].size);
+        }
+        ASSERT_EQ(actual[i].kvcs_index_token.has_value(),
+                  expected[i].kvcs_index_token.has_value());
+        if (expected[i].kvcs_index_token) {
+            EXPECT_EQ(actual[i].kvcs_index_token->master_epoch,
+                      expected[i].kvcs_index_token->master_epoch);
+            EXPECT_EQ(actual[i].kvcs_index_token->registration_seq,
+                      expected[i].kvcs_index_token->registration_seq);
+        }
+    }
+}
+
+void ExpectCachedReadReplicas(
+    const std::vector<Replica::Descriptor>& replicas) {
+    ASSERT_EQ(replicas.size(), 1u);
+    EXPECT_EQ(replicas[0].id, 41u);
+    EXPECT_EQ(replicas[0].status, ReplicaStatus::COMPLETE);
+    ASSERT_TRUE(replicas[0].is_local_disk_replica());
+    const auto& descriptor =
+        std::get<LocalDiskDescriptor>(replicas[0].descriptor_variant);
+    EXPECT_EQ(descriptor.client_id, (UUID{31, 37}));
+    EXPECT_EQ(descriptor.object_size, 8192u);
+    EXPECT_EQ(descriptor.transport_endpoint, "provider-endpoint:17813");
+}
+
+TEST(CachedQueryResultTest, ExportPreservesProviderContextsAndMetadata) {
+    const auto now =
+        std::chrono::steady_clock::time_point(std::chrono::seconds(100));
+    const auto contexts = MakeCachedReadContexts();
+    const tl::expected<QueryResult, ErrorCode> query(
+        tl::in_place, MakeCachedReadReplicas(),
+        now + std::chrono::milliseconds(1234), 0xfedcba9876543210ULL,
+        "tenant-cached-read", HotCachePutToken{53, 59},
+        std::vector<ProviderReadContext>(contexts));
+
+    const auto cached = to_cached_query_result_response(query, now);
+    ASSERT_TRUE(cached.success);
+    EXPECT_EQ(cached.error, ErrorCode::OK);
+    ExpectCachedReadReplicas(cached.value.replicas);
+    EXPECT_EQ(cached.value.lease_ttl_ms, 1234u);
+    EXPECT_EQ(cached.value.object_checksum, query->object_checksum);
+    ASSERT_TRUE(cached.value.resolved_tenant_id.has_value());
+    EXPECT_EQ(*cached.value.resolved_tenant_id, "tenant-cached-read");
+    ExpectCachedReadContexts(cached.ProviderReadContexts(), contexts);
+    ExpectCachedReadContexts(query->provider_read_contexts, contexts);
+    ASSERT_TRUE(cached.kvcs_index_tokens.has_value());
+    ASSERT_EQ(cached.kvcs_index_tokens->size(), contexts.size());
+    EXPECT_FALSE((*cached.kvcs_index_tokens)[1].has_value());
+}
+
+TEST(CachedQueryResultTest, ImportPreservesProviderContextsAndMetadata) {
+    const auto now =
+        std::chrono::steady_clock::time_point(std::chrono::seconds(200));
+    const auto contexts = MakeCachedReadContexts();
+    GetReplicaListResponse value(MakeCachedReadReplicas(), 1234,
+                                 0xfedcba9876543210ULL);
+    value.resolved_tenant_id = "tenant-cached-read";
+    const CachedQueryResultResponse cached(
+        std::move(value), std::vector<ProviderReadContext>(contexts));
+
+    const auto query = from_cached_query_result_response(cached, now);
+    ASSERT_TRUE(query.has_value());
+    ExpectCachedReadReplicas(query->replicas);
+    EXPECT_EQ(query->lease_timeout, now + std::chrono::milliseconds(1234));
+    EXPECT_EQ(query->object_checksum, cached.value.object_checksum);
+    EXPECT_EQ(query->resolved_tenant_id, "tenant-cached-read");
+    EXPECT_EQ(query->hot_cache_token.cache_epoch, 0u);
+    EXPECT_EQ(query->hot_cache_token.key_generation, 0u);
+    ExpectCachedReadContexts(query->provider_read_contexts, contexts);
+    ExpectCachedReadContexts(cached.ProviderReadContexts(), contexts);
+}
+
+TEST(CachedQueryResultTest, SerializedRoundTripPreservesEnvelopeTokens) {
+    const auto now =
+        std::chrono::steady_clock::time_point(std::chrono::seconds(300));
+    const auto contexts = MakeCachedReadContexts();
+    const tl::expected<QueryResult, ErrorCode> original(
+        tl::in_place, MakeCachedReadReplicas(),
+        now + std::chrono::milliseconds(1234), 0xfedcba9876543210ULL,
+        "tenant-cached-read", HotCachePutToken{53, 59},
+        std::vector<ProviderReadContext>(contexts));
+    const auto cached = to_cached_query_result_response(original, now);
+    const auto wire = struct_pack::serialize(cached);
+    const auto decoded =
+        struct_pack::deserialize<CachedQueryResultResponse>(wire);
+    ASSERT_TRUE(decoded.has_value());
+    ASSERT_TRUE(decoded->success);
+    EXPECT_EQ(decoded->error, ErrorCode::OK);
+    ExpectCachedReadReplicas(decoded->value.replicas);
+    EXPECT_EQ(decoded->value.lease_ttl_ms, 1234u);
+    EXPECT_EQ(decoded->value.object_checksum, original->object_checksum);
+    ASSERT_TRUE(decoded->value.resolved_tenant_id.has_value());
+    EXPECT_EQ(*decoded->value.resolved_tenant_id, "tenant-cached-read");
+    ASSERT_TRUE(decoded->provider_read_contexts.has_value());
+    ASSERT_EQ(decoded->provider_read_contexts->size(), contexts.size());
+    for (const auto& context : *decoded->provider_read_contexts) {
+        EXPECT_FALSE(context.kvcs_index_token.has_value());
+    }
+    ASSERT_TRUE(decoded->kvcs_index_tokens.has_value());
+    ASSERT_EQ(decoded->kvcs_index_tokens->size(), contexts.size());
+    for (size_t i = 0; i < contexts.size(); ++i) {
+        ASSERT_EQ((*decoded->kvcs_index_tokens)[i].has_value(),
+                  contexts[i].kvcs_index_token.has_value());
+        if (contexts[i].kvcs_index_token) {
+            EXPECT_EQ((*decoded->kvcs_index_tokens)[i]->master_epoch,
+                      contexts[i].kvcs_index_token->master_epoch);
+            EXPECT_EQ((*decoded->kvcs_index_tokens)[i]->registration_seq,
+                      contexts[i].kvcs_index_token->registration_seq);
+        }
+    }
+    ExpectCachedReadContexts(decoded->ProviderReadContexts(), contexts);
+
+    const auto imported_at = now + std::chrono::milliseconds(50);
+    const auto restored =
+        from_cached_query_result_response(*decoded, imported_at);
+    ASSERT_TRUE(restored.has_value());
+    ExpectCachedReadReplicas(restored->replicas);
+    EXPECT_EQ(restored->lease_timeout,
+              imported_at + std::chrono::milliseconds(1234));
+    EXPECT_EQ(restored->object_checksum, original->object_checksum);
+    EXPECT_EQ(restored->resolved_tenant_id, original->resolved_tenant_id);
+    EXPECT_EQ(restored->hot_cache_token.cache_epoch, 0u);
+    EXPECT_EQ(restored->hot_cache_token.key_generation, 0u);
+    ExpectCachedReadContexts(restored->provider_read_contexts, contexts);
+}
+
+TEST(CachedQueryResultTest, ContextWithoutTokenRoundTrips) {
+    const auto now =
+        std::chrono::steady_clock::time_point(std::chrono::seconds(400));
+    const std::vector<ProviderReadContext> contexts{
+        MakeCachedReadContexts()[1]};
+    const tl::expected<QueryResult, ErrorCode> original(
+        tl::in_place, MakeCachedReadReplicas(), now + std::chrono::seconds(1),
+        std::nullopt, std::nullopt, HotCachePutToken{},
+        std::vector<ProviderReadContext>(contexts));
+    const auto cached = to_cached_query_result_response(original, now);
+    ASSERT_TRUE(cached.success);
+    EXPECT_FALSE(cached.kvcs_index_tokens.has_value());
+    EXPECT_FALSE(cached.value.object_checksum.has_value());
+    EXPECT_FALSE(cached.value.resolved_tenant_id.has_value());
+    ExpectCachedReadContexts(cached.ProviderReadContexts(), contexts);
+    const auto decoded = struct_pack::deserialize<CachedQueryResultResponse>(
+        struct_pack::serialize(cached));
+    ASSERT_TRUE(decoded.has_value());
+    ASSERT_TRUE(decoded->success);
+    EXPECT_FALSE(decoded->kvcs_index_tokens.has_value());
+    ExpectCachedReadContexts(decoded->ProviderReadContexts(), contexts);
+    const auto restored = from_cached_query_result_response(*decoded, now);
+    ASSERT_TRUE(restored.has_value());
+    ExpectCachedReadReplicas(restored->replicas);
+    EXPECT_EQ(restored->lease_timeout, original->lease_timeout);
+    EXPECT_FALSE(restored->object_checksum.has_value());
+    EXPECT_FALSE(restored->resolved_tenant_id.has_value());
+    ExpectCachedReadContexts(restored->provider_read_contexts, contexts);
+}
+
+TEST(CachedQueryResultTest, LegacyResponseWithoutContextsRoundTrips) {
+    const auto now =
+        std::chrono::steady_clock::time_point(std::chrono::seconds(500));
+    CachedQueryResultResponse legacy;
+    legacy.success = true;
+    legacy.error = ErrorCode::OK;
+    legacy.value = GetReplicaListResponse(MakeCachedReadReplicas(), 1234);
+    ASSERT_FALSE(legacy.provider_read_contexts.has_value());
+    ASSERT_FALSE(legacy.kvcs_index_tokens.has_value());
+    const auto decoded = struct_pack::deserialize<CachedQueryResultResponse>(
+        struct_pack::serialize(legacy));
+    ASSERT_TRUE(decoded.has_value());
+    ASSERT_TRUE(decoded->success);
+    EXPECT_FALSE(decoded->provider_read_contexts.has_value());
+    EXPECT_FALSE(decoded->kvcs_index_tokens.has_value());
+    const auto restored = from_cached_query_result_response(*decoded, now);
+    ASSERT_TRUE(restored.has_value());
+    ExpectCachedReadReplicas(restored->replicas);
+    EXPECT_EQ(restored->lease_timeout, now + std::chrono::milliseconds(1234));
+    EXPECT_FALSE(restored->object_checksum.has_value());
+    EXPECT_FALSE(restored->resolved_tenant_id.has_value());
+    EXPECT_TRUE(restored->provider_read_contexts.empty());
+    const auto exported = to_cached_query_result_response(restored, now);
+    ASSERT_TRUE(exported.success);
+    EXPECT_EQ(exported.value.lease_ttl_ms, 1234u);
+    EXPECT_TRUE(exported.ProviderReadContexts().empty());
+    EXPECT_FALSE(exported.kvcs_index_tokens.has_value());
+}
+
+TEST(CachedQueryResultTest, ErrorsAndExpirySurviveSerialization) {
+    auto now = std::chrono::steady_clock::time_point(std::chrono::seconds(600));
+    for (const auto error : {ErrorCode::RPC_FAIL, ErrorCode::OBJECT_NOT_FOUND,
+                             ErrorCode::LEASE_EXPIRED}) {
+        SCOPED_TRACE(toString(error));
+        const tl::expected<QueryResult, ErrorCode> failed =
+            tl::make_unexpected(error);
+        const auto cached = to_cached_query_result_response(failed, now);
+        ASSERT_FALSE(cached.success);
+        EXPECT_EQ(cached.error, error);
+        EXPECT_FALSE(cached.provider_read_contexts.has_value());
+        EXPECT_FALSE(cached.kvcs_index_tokens.has_value());
+        const auto decoded =
+            struct_pack::deserialize<CachedQueryResultResponse>(
+                struct_pack::serialize(cached));
+        ASSERT_TRUE(decoded.has_value());
+        ASSERT_FALSE(decoded->success);
+        EXPECT_EQ(decoded->error, error);
+        const auto restored = from_cached_query_result_response(*decoded, now);
+        ASSERT_FALSE(restored.has_value());
+        EXPECT_EQ(restored.error(), error);
+    }
+    for (const auto timeout : {now, now - std::chrono::milliseconds(1)}) {
+        const tl::expected<QueryResult, ErrorCode> expired(
+            tl::in_place, MakeCachedReadReplicas(), timeout, 0,
+            "tenant-cached-read", HotCachePutToken{}, MakeCachedReadContexts());
+        const auto cached = to_cached_query_result_response(expired, now);
+        ASSERT_FALSE(cached.success);
+        EXPECT_EQ(cached.error, ErrorCode::OBJECT_NOT_FOUND);
+        EXPECT_TRUE(cached.ProviderReadContexts().empty());
+        EXPECT_FALSE(cached.kvcs_index_tokens.has_value());
+        const auto decoded =
+            struct_pack::deserialize<CachedQueryResultResponse>(
+                struct_pack::serialize(cached));
+        ASSERT_TRUE(decoded.has_value());
+        const auto restored = from_cached_query_result_response(*decoded, now);
+        ASSERT_FALSE(restored.has_value());
+        EXPECT_EQ(restored.error(), ErrorCode::OBJECT_NOT_FOUND);
+    }
+    const CachedQueryResultResponse zero_ttl(
+        GetReplicaListResponse(MakeCachedReadReplicas(), 0));
+    const auto decoded = struct_pack::deserialize<CachedQueryResultResponse>(
+        struct_pack::serialize(zero_ttl));
+    ASSERT_TRUE(decoded.has_value());
+    const auto restored = from_cached_query_result_response(*decoded, now);
+    ASSERT_TRUE(restored.has_value());
+    EXPECT_EQ(restored->lease_timeout, now);
+    EXPECT_TRUE(restored->IsLeaseExpired(now));
+    EXPECT_FALSE(to_cached_query_result_response(restored, now).success);
 }
 
 class RealClientTest : public ::testing::Test {

@@ -396,6 +396,17 @@ std::string MasterAdminServer::BuildMetricsText() const {
     std::string metrics = AppendMetricSections(
         MasterMetricManager::instance().serialize_metrics(),
         HAMetricManager::instance().serialize_metrics());
+    if (auto service = GetActiveService()) {
+        metrics = AppendMetricSections(
+            std::move(metrics),
+            "# HELP master_kvcs_index_key_count Logical keys in the "
+            "independent KVCS index\n"
+            "# TYPE master_kvcs_index_key_count gauge\n"
+            "master_kvcs_index_key_count " +
+                std::to_string(service->GetKvcsIndexSize()) + "\n");
+        metrics = AppendMetricSections(std::move(metrics),
+                                       service->SerializeKvcsProbeMetrics());
+    }
     auto tenant_metrics = BuildTenantQuotaMetricsText();
     if (tenant_metrics.empty()) {
         return metrics;

@@ -267,6 +267,20 @@ class ClientRequester {
         const std::string &client_addr, Args &&...args);
 };
 
+// Registration-only budget; ordinary data keys are not restricted by it.
+inline bool key_prefix_registration_within_budget(
+    const std::vector<std::string> &prefixes) {
+    constexpr size_t kMaxPrefixes = 4096;
+    constexpr size_t kMaxPrefixBytes = 1024 * 1024;
+    if (prefixes.size() > kMaxPrefixes) return false;
+    size_t remaining = kMaxPrefixBytes;
+    for (const auto &prefix : prefixes) {
+        if (prefix.size() > remaining) return false;
+        remaining -= prefix.size();
+    }
+    return true;
+}
+
 // Python-specific wrapper class for client interface
 class PyClient {
    public:
@@ -373,6 +387,12 @@ class PyClient {
 
     virtual int put(const std::string &key, std::span<const char> value,
                     const ReplicateConfig &config = ReplicateConfig{}) = 0;
+
+    // Optional control-plane API; old clients and fixtures remain unsupported.
+    virtual int register_key_prefixes(
+        const std::vector<std::string> & /*prefixes*/) {
+        return toInt(ErrorCode::NOT_SUPPORTED);
+    }
 
     virtual int register_buffer(void *buffer, size_t size) = 0;
 
@@ -726,7 +746,9 @@ inline CachedQueryResultResponse to_cached_query_result_response(
     if (query_result->resolved_tenant_id) {
         value.resolved_tenant_id = *query_result->resolved_tenant_id;
     }
-    return CachedQueryResultResponse(std::move(value));
+    return CachedQueryResultResponse(
+        std::move(value),
+        std::vector<ProviderReadContext>(query_result->provider_read_contexts));
 }
 
 inline tl::expected<QueryResult, ErrorCode> from_cached_query_result_response(
@@ -741,7 +763,8 @@ inline tl::expected<QueryResult, ErrorCode> from_cached_query_result_response(
                                          cached_result.value.replicas.end()),
         now + std::chrono::milliseconds(cached_result.value.lease_ttl_ms),
         cached_result.value.object_checksum,
-        cached_result.value.resolved_tenant_id);
+        cached_result.value.resolved_tenant_id, HotCachePutToken{},
+        cached_result.ProviderReadContexts());
 }
 
 inline PyClient::QueryResultCache build_query_result_cache_from_cached_results(

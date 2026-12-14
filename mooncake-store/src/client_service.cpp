@@ -10,6 +10,8 @@
 
 #include <csignal>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <cctype>
 #include <charconv>
@@ -18,10 +20,12 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <future>
 #include <iomanip>
 #include <limits>
+#include <map>
 #if defined(__linux__)
 #include <numa.h>
 #endif
@@ -51,6 +55,7 @@
 #include "config/client_object_checksum_config.h"
 #include "replica_selection.h"
 #include "rpc_types.h"
+#include "kvcs_probe_rpc.h"
 #include "local_hot_cache.h"
 #include "config/client_auto_discovery_config.h"
 #include "device/accelerator_registry.h"
@@ -62,6 +67,8 @@
 #include "config/shared_nvme_kv_config.h"
 #include "shared_nvme_kv_backend.h"
 #include "storage/distributed/distributed_storage_backend.h"
+#include "storage/distributed/kvcs/kvcs_driver.h"
+#include "storage/object_layout.h"
 
 namespace mooncake {
 
@@ -91,6 +98,218 @@ class ScopedObjectChecksumBuffer {
     PinnedBufferPool& pool_;
     PinnedBufferPool::Buffer buffer_;
 };
+
+constexpr size_t kProviderQueryThreads = 8;
+constexpr size_t kProviderQueryMaxInflight = kProviderQueryThreads;
+
+using ProviderQueryResponse = std::pair<ObjectStorageQueryResults, uint64_t>;
+
+std::future<ProviderQueryResponse> QueryProviderAsync(
+    ThreadPool& thread_pool, std::atomic<size_t>& inflight,
+    std::shared_ptr<DistributedStorageBackend> provider_backend,
+    std::vector<std::string> object_keys,
+    std::chrono::steady_clock::time_point deadline,
+    ObjectStorageQueryMode mode) {
+    size_t active = inflight.load(std::memory_order_relaxed);
+    while (active < kProviderQueryMaxInflight &&
+           !inflight.compare_exchange_weak(active, active + 1,
+                                           std::memory_order_acq_rel,
+                                           std::memory_order_relaxed)) {
+    }
+    if (active >= kProviderQueryMaxInflight) return {};
+
+    try {
+        return thread_pool.submit(
+            [provider_backend = std::move(provider_backend),
+             object_keys = std::move(object_keys), deadline, mode, &inflight] {
+                struct InflightGuard {
+                    std::atomic<size_t>& count;
+                    ~InflightGuard() {
+                        count.fetch_sub(1, std::memory_order_release);
+                    }
+                } guard{inflight};
+                const auto start = std::chrono::steady_clock::now();
+                return std::make_pair(provider_backend->BatchQueryProvider(
+                                          object_keys, deadline, mode),
+                                      elapsed_us_since(start));
+            });
+    } catch (...) {
+        inflight.fetch_sub(1, std::memory_order_release);
+        return {};
+    }
+}
+
+ProviderReadContext MakeProviderReadContext(
+    ReplicaID replica_id, const ObjectStorageQueryContext& provider_context) {
+    ProviderReadContext context;
+    context.replica_id = replica_id;
+    context.logical_key = provider_context.logical_key;
+    context.total_shard = provider_context.total_shard;
+    context.total_size = provider_context.total_size;
+    context.layout_known = provider_context.layout_known;
+    context.write_generation = provider_context.write_generation;
+    context.shards.reserve(provider_context.shards.size());
+    for (const auto& shard : provider_context.shards) {
+        context.shards.push_back(ProviderShardReadContext{
+            .shard_id = shard.shard_id,
+            .size = shard.size,
+        });
+    }
+    return context;
+}
+
+ObjectStorageQueryContext MakeObjectStorageQueryContext(
+    const ProviderReadContext& context) {
+    ObjectStorageQueryContext provider_context;
+    provider_context.logical_key = context.logical_key;
+    provider_context.total_shard = context.total_shard;
+    provider_context.total_size = context.total_size;
+    provider_context.layout_known = context.layout_known;
+    provider_context.write_generation = context.write_generation;
+    provider_context.from_kvcs_index = context.kvcs_index_token.has_value();
+    provider_context.shards.reserve(context.shards.size());
+    for (const auto& shard : context.shards) {
+        provider_context.shards.push_back(ObjectStorageShardContext{
+            .shard_id = shard.shard_id,
+            .size = shard.size,
+        });
+    }
+    return provider_context;
+}
+
+tl::expected<std::vector<Slice>, ErrorCode> TrimSlicesToSize(
+    const std::vector<Slice>& slices, uint64_t object_size) {
+    if (object_size == 0 || object_size > std::numeric_limits<size_t>::max()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    size_t remaining = static_cast<size_t>(object_size);
+    std::vector<Slice> trimmed;
+    trimmed.reserve(slices.size());
+    for (const auto& slice : slices) {
+        if (remaining == 0) break;
+        if (slice.ptr == nullptr && slice.size != 0) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        const size_t size = std::min(slice.size, remaining);
+        if (size != 0) trimmed.push_back(Slice{slice.ptr, size});
+        remaining -= size;
+    }
+    if (remaining != 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return trimmed;
+}
+
+bool HasCompleteReplica(const std::vector<Replica::Descriptor>& replicas) {
+    return std::any_of(replicas.begin(), replicas.end(),
+                       [](const auto& replica) {
+                           return replica.status == ReplicaStatus::COMPLETE;
+                       });
+}
+
+tl::expected<QueryResult, ErrorCode> BuildQueryResult(
+    const std::string& key,
+    tl::expected<GetReplicaListResponse, ErrorCode> master_result,
+    std::chrono::steady_clock::time_point start_time,
+    const std::shared_ptr<DistributedStorageBackend>& backend,
+    const tl::expected<ObjectStorageQueryContext, ErrorCode>* provider_result,
+    HotCachePutToken token = {}) {
+    std::vector<Replica::Descriptor> replicas;
+    auto lease = std::chrono::steady_clock::time_point::max();
+    std::optional<uint64_t> checksum;
+    std::optional<std::string> resolved_tenant;
+    if (master_result) {
+        resolved_tenant = master_result->resolved_tenant_id;
+        replicas = std::move(master_result->replicas);
+        lease =
+            start_time + std::chrono::milliseconds(master_result->lease_ttl_ms);
+        checksum = master_result->object_checksum;
+    }
+    if (backend && backend->UsesKvcs()) {
+        // Discard legacy Master-side KVCS descriptors. Provider metadata is
+        // queried independently and is never protected by the Master's lease.
+        std::erase_if(replicas, [&backend](const auto& replica) {
+            return backend->IsProviderReplica(replica);
+        });
+        const auto rank = [](const Replica::Descriptor& replica) {
+            if (replica.status != ReplicaStatus::COMPLETE) return 2;
+            return replica.is_memory_replica() ? 0 : 1;
+        };
+        std::stable_sort(replicas.begin(), replicas.end(),
+                         [&rank](const auto& lhs, const auto& rhs) {
+                             return rank(lhs) < rank(rhs);
+                         });
+    }
+    if (HasCompleteReplica(replicas)) {
+        return QueryResult(std::move(replicas), lease, checksum,
+                           resolved_tenant, token, {},
+                           backend && backend->UsesKvcs());
+    }
+    if (backend && master_result && master_result->kvcs_index.has_value()) {
+        const auto& index = master_result->kvcs_index.value();
+        if (index.object_size == 0 || index.token.registration_seq == 0 ||
+            index.token.master_epoch == UUID{}) {
+            return tl::unexpected(ErrorCode::INVALID_REPLICA);
+        }
+        ObjectStorageQueryContext context{.logical_key = key,
+                                          .total_shard = 1,
+                                          .total_size = 0,
+                                          .shards = {},
+                                          .layout_known = false};
+        if (index.chunk_size != 0 && index.chunk_size <= index.object_size) {
+            const auto plan = PlanObjectShards(
+                index.object_size, {.max_value_size = index.chunk_size,
+                                    .inline_value_size = index.chunk_size,
+                                    .max_shards = kKvcsMaxMaterializedShards});
+            if (plan) {
+                context.total_size = index.object_size;
+                context.total_shard = plan->total_shard;
+                context.layout_known = true;
+                context.shards.reserve(plan->shards.size());
+                for (const auto& shard : plan->shards)
+                    context.shards.push_back({shard.shard_id, shard.size});
+            }
+        }
+        Replica::Descriptor replica{
+            .id = index.token.registration_seq,
+            .descriptor_variant =
+                backend->ProviderDescriptor(index.object_size),
+            .status = ReplicaStatus::COMPLETE};
+        std::vector<ProviderReadContext> contexts{
+            MakeProviderReadContext(replica.id, context)};
+        contexts.front().kvcs_index_token.emplace(index.token);
+        return QueryResult(
+            {replica}, std::chrono::steady_clock::time_point::max(),
+            std::nullopt, resolved_tenant, token, std::move(contexts), false);
+    }
+    if (provider_result && *provider_result) {
+        const auto& context = provider_result->value();
+        if (context.logical_key != key ||
+            (context.layout_known && context.total_size == 0) ||
+            (!context.layout_known &&
+             (context.total_size != 0 || context.total_shard != 1 ||
+              !context.shards.empty()))) {
+            return tl::unexpected(ErrorCode::INVALID_REPLICA);
+        }
+        Replica::Descriptor replica{
+            .id = 0,
+            .descriptor_variant =
+                backend->ProviderDescriptor(context.total_size),
+            .status = ReplicaStatus::COMPLETE};
+        std::vector<ProviderReadContext> contexts{
+            MakeProviderReadContext(replica.id, context)};
+        return QueryResult(
+            {replica}, std::chrono::steady_clock::time_point::max(),
+            std::nullopt, resolved_tenant, token, std::move(contexts), false);
+    }
+    if (provider_result && !*provider_result &&
+        provider_result->error() != ErrorCode::OBJECT_NOT_FOUND) {
+        return tl::unexpected(provider_result->error());
+    }
+    if (!master_result) return tl::unexpected(master_result.error());
+    return QueryResult(std::move(replicas), lease, checksum, resolved_tenant,
+                       token, {}, false);
+}
 
 int GetCurrentNumaSocketId() {
 #if defined(__linux__)
@@ -462,6 +681,7 @@ Client::Client(const std::string& local_hostname,
       object_checksum_enabled_(
           ClientObjectChecksumConfig::IsEnabledAtFirstUse()),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
+      provider_query_thread_pool_(kProviderQueryThreads),
       write_thread_pool_(2),
       task_thread_pool_(4) {
     LOG(INFO) << "client_id=" << client_id_;
@@ -516,6 +736,8 @@ Client::~Client() {
 
     // Stop queued timer/task callbacks before tearing down segment state.
     task_running_ = false;
+    // Drain speculative queries before their inflight counter and backend die.
+    provider_query_thread_pool_.stop();
     task_thread_pool_.stop();
 
     // Unmount callbacks must finish before the service and sources are drained.
@@ -587,11 +809,9 @@ Client::~Client() {
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
     ReplicateConfig client_cfg = config;
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
-        // KVCS is represented by one Mooncake DFS descriptor. The adapter
-        // independently handles target placement and provider replicas, so a
-        // Mooncake replica count greater than one must not create a policy the
-        // single target descriptor cannot satisfy.
-        client_cfg.dfs_replica_num = 1;
+        // KVCS owns its metadata and is written independently of Master
+        // commits.
+        client_cfg.dfs_replica_num = 0;
     }
     if (!host_id_.empty()) {
         client_cfg.host_id = host_id_;
@@ -1490,7 +1710,16 @@ Client::QueryByRegex(const std::string& str) {
 }
 
 tl::expected<QueryResult, ErrorCode> Client::Query(
-    const std::string& object_key) {
+    const std::string& object_key, ObjectStorageQueryMode mode) {
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
+        const auto start = std::chrono::steady_clock::now();
+        auto results = BatchQuery({object_key}, mode);
+        if (metrics_) {
+            metrics_->ObserveQueryLatency("single_total",
+                                          elapsed_us_since(start));
+        }
+        return std::move(results.front());
+    }
     const auto token = hot_cache_ ? hot_cache_->AcquirePutToken(object_key)
                                   : HotCachePutToken{};
     std::chrono::steady_clock::time_point start_time =
@@ -1521,44 +1750,168 @@ tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
 }
 
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
-    const std::vector<std::string>& object_keys) {
-    return BatchQuery(object_keys, master_client_.tenant_id());
+    const std::vector<std::string>& object_keys, ObjectStorageQueryMode mode) {
+    return BatchQuery(object_keys, master_client_.tenant_id(), mode);
+}
+
+bool Client::SupportsProviderQuery() const {
+    return dfs_storage_backend_ &&
+           dfs_storage_backend_->SupportsProviderQuery();
 }
 
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
-    const std::vector<std::string>& object_keys, const std::string& tenant_id) {
+    const std::vector<std::string>& object_keys, const std::string& tenant_id,
+    ObjectStorageQueryMode mode) {
     const auto tokens = hot_cache_ ? hot_cache_->AcquirePutTokens(object_keys)
                                    : std::vector<HotCachePutToken>{};
-    std::chrono::steady_clock::time_point start_time =
-        std::chrono::steady_clock::now();
-    auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id);
-
-    // Check if we got the expected number of responses
-    if (response.size() != object_keys.size()) {
-        LOG(ERROR) << "BatchQuery response size mismatch. Expected: "
-                   << object_keys.size() << ", Got: " << response.size();
-        // Return vector of RPC_FAIL errors
+    const auto start = std::chrono::steady_clock::now();
+    auto backend = dfs_storage_backend_;
+    const bool use_provider = backend && backend->UsesKvcs() &&
+                              backend->SupportsProviderQuery() &&
+                              tenant_id == master_client_.tenant_id();
+    const auto index_backend =
+        use_provider ? backend->PhysicalProbeBackendId() : std::string{};
+    if (!index_backend.empty()) {
+        const auto master_start = std::chrono::steady_clock::now();
+        auto master_results = master_client_.BatchGetReplicaListWithKvcsIndex(
+            object_keys, tenant_id, index_backend);
+        if (metrics_) {
+            metrics_->ObserveQueryLatency("batch_master",
+                                          elapsed_us_since(master_start));
+        }
+        if (master_results.size() != object_keys.size()) {
+            master_results.assign(object_keys.size(),
+                                  tl::unexpected(ErrorCode::RPC_FAIL));
+        }
+        const auto merge_start = std::chrono::steady_clock::now();
         std::vector<tl::expected<QueryResult, ErrorCode>> results;
         results.reserve(object_keys.size());
         for (size_t i = 0; i < object_keys.size(); ++i) {
-            results.emplace_back(tl::unexpected(ErrorCode::RPC_FAIL));
+            results.emplace_back(BuildQueryResult(
+                object_keys[i], std::move(master_results[i]), start, backend,
+                nullptr, tokens.empty() ? HotCachePutToken{} : tokens[i]));
+        }
+        if (metrics_) {
+            metrics_->ObserveQueryLatency("batch_merge",
+                                          elapsed_us_since(merge_start));
+            metrics_->ObserveQueryLatency("batch_total",
+                                          elapsed_us_since(start));
         }
         return results;
     }
-    std::vector<tl::expected<QueryResult, ErrorCode>> results;
-    results.reserve(response.size());
-    for (size_t i = 0; i < response.size(); ++i) {
-        if (response[i]) {
-            results.emplace_back(
-                tl::in_place, std::move(response[i].value().replicas),
-                start_time +
-                    std::chrono::milliseconds(response[i].value().lease_ttl_ms),
-                response[i].value().object_checksum,
-                response[i].value().resolved_tenant_id,
-                tokens.empty() ? HotCachePutToken{} : tokens[i]);
+    const auto deadline =
+        use_provider ? start + backend->ProviderQueryTimeout() : start;
+    std::future<ProviderQueryResponse> future;
+    if (use_provider && backend->CanQueryProviderInParallel()) {
+        future = QueryProviderAsync(provider_query_thread_pool_,
+                                    provider_query_inflight_, backend,
+                                    object_keys, deadline, mode);
+    }
+    const auto master_start = std::chrono::steady_clock::now();
+    auto master_results =
+        master_client_.BatchGetReplicaList(object_keys, tenant_id);
+    if (metrics_)
+        metrics_->ObserveQueryLatency("batch_master",
+                                      elapsed_us_since(master_start));
+    if (master_results.size() != object_keys.size()) {
+        master_results.assign(object_keys.size(),
+                              tl::unexpected(ErrorCode::RPC_FAIL));
+    }
+    const auto needs_provider = [&backend](const auto& result) {
+        return !result ||
+               !std::any_of(result->replicas.begin(), result->replicas.end(),
+                            [&backend](const auto& replica) {
+                                return replica.status ==
+                                           ReplicaStatus::COMPLETE &&
+                                       !backend->IsProviderReplica(replica);
+                            });
+    };
+    const bool need_provider =
+        use_provider && std::any_of(master_results.begin(),
+                                    master_results.end(), needs_provider);
+    ObjectStorageQueryResults provider_results;
+    if (need_provider) {
+        const auto provider_start = std::chrono::steady_clock::now();
+        const bool speculative = future.valid();
+        if (!speculative) {
+            // Disabled parallelism or a busy executor must not change hits.
+            std::vector<ObjectKey> missing_keys;
+            std::vector<size_t> missing_indices;
+            for (size_t i = 0; i < master_results.size(); ++i) {
+                if (needs_provider(master_results[i])) {
+                    missing_keys.push_back(object_keys[i]);
+                    missing_indices.push_back(i);
+                }
+            }
+            auto missing_results =
+                backend->BatchQueryProvider(missing_keys, std::nullopt, mode);
+            provider_results.assign(
+                object_keys.size(),
+                tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
+            if (missing_results.size() == missing_indices.size()) {
+                for (size_t i = 0; i < missing_indices.size(); ++i)
+                    provider_results[missing_indices[i]] =
+                        std::move(missing_results[i]);
+            } else {
+                for (size_t index : missing_indices)
+                    provider_results[index] =
+                        tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+        } else if (future.wait_until(deadline) == std::future_status::ready) {
+            try {
+                provider_results = std::move(future.get().first);
+            } catch (...) {
+                provider_results.assign(
+                    object_keys.size(),
+                    tl::unexpected(ErrorCode::INTERNAL_ERROR));
+            }
         } else {
-            results.emplace_back(tl::unexpected(response[i].error()));
+            provider_results.assign(object_keys.size(),
+                                    tl::unexpected(ErrorCode::RPC_TIMEOUT));
         }
+        if (provider_results.size() != object_keys.size()) {
+            provider_results.assign(object_keys.size(),
+                                    tl::unexpected(ErrorCode::INTERNAL_ERROR));
+        }
+        // SDK 0.4.7 reports query timeouts as unavailable. Neither advisory
+        // failure may suppress a lookup with the normal operation budget.
+        std::vector<ObjectKey> retry_keys;
+        std::vector<size_t> retry_indices;
+        for (size_t i = 0; i < provider_results.size(); ++i) {
+            if (speculative && needs_provider(master_results[i]) &&
+                !provider_results[i] &&
+                (provider_results[i].error() == ErrorCode::RPC_TIMEOUT ||
+                 provider_results[i].error() == ErrorCode::KVCS_UNAVAILABLE)) {
+                retry_keys.push_back(object_keys[i]);
+                retry_indices.push_back(i);
+            }
+        }
+        if (!retry_keys.empty()) {
+            auto required =
+                backend->BatchQueryProvider(retry_keys, std::nullopt, mode);
+            if (required.size() == retry_keys.size()) {
+                for (size_t i = 0; i < required.size(); ++i)
+                    provider_results[retry_indices[i]] = std::move(required[i]);
+            }
+        }
+        if (metrics_)
+            metrics_->ObserveQueryLatency("batch_provider",
+                                          elapsed_us_since(provider_start));
+    }
+    const auto merge_start = std::chrono::steady_clock::now();
+    std::vector<tl::expected<QueryResult, ErrorCode>> results;
+    results.reserve(object_keys.size());
+    for (size_t i = 0; i < object_keys.size(); ++i) {
+        results.emplace_back(BuildQueryResult(
+            object_keys[i], std::move(master_results[i]), start,
+            use_provider ? backend : nullptr,
+            provider_results.empty() ? nullptr : &provider_results[i],
+            tokens.empty() ? HotCachePutToken{} : tokens[i]));
+    }
+    if (metrics_) {
+        metrics_->ObserveQueryLatency("batch_merge",
+                                      elapsed_us_since(merge_start));
+        metrics_->ObserveQueryLatency("batch_total", elapsed_us_since(start));
     }
     return results;
 }
@@ -1693,7 +2046,8 @@ tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices) {
-    if (query_result.IsLeaseExpired()) {
+    if (!query_result.allow_provider_fallback &&
+        query_result.IsLeaseExpired()) {
         return tl::unexpected(ErrorCode::LEASE_EXPIRED);
     }
     // Select a complete replica for this request's destination.
@@ -1707,6 +2061,24 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
         return tl::unexpected(err);
     }
 
+    const bool provider_read = dfs_storage_backend_ &&
+                               dfs_storage_backend_->IsProviderReplica(replica);
+    auto fail_or_read_kvcs =
+        [&](ErrorCode error) -> tl::expected<void, ErrorCode> {
+        if (error != ErrorCode::INVALID_PARAMS &&
+            query_result.allow_provider_fallback && !provider_read &&
+            dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
+            auto fallback =
+                GetKvcs(object_key, slices, calculate_total_size(replica),
+                        query_result.object_checksum);
+            if (fallback) return {};
+        }
+        return tl::unexpected(error);
+    };
+    if (query_result.IsLeaseExpired()) {
+        return fail_or_read_kvcs(ErrorCode::LEASE_EXPIRED);
+    }
+
     // Check local hot cache and update replica descriptor if cache hit
     bool cache_used = false;
     if (hot_cache_ && replica.is_memory_replica()) {
@@ -1715,7 +2087,8 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
 
     auto t0_get = std::chrono::steady_clock::now();
     if (replica.is_dfs_replica()) {
-        err = ReadDfsReplica(object_key, replica, slices);
+        err = ReadDfsReplica(object_key, replica, slices,
+                             query_result.FindProviderReadContext(replica.id));
     } else if (replica.is_shared_kv_replica()) {
         auto results = ReadSharedKvReplicas(
             {{object_key, replica.get_shared_kv_descriptor(), &slices}});
@@ -1741,19 +2114,19 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
             ReconcileMissingKvcsReplica(object_key, query_result, replica);
         }
         LOG(ERROR) << "transfer_read_failed key=" << object_key;
-        return tl::unexpected(err);
+        return fail_or_read_kvcs(err);
     }
 
-    auto checksum_result =
-        VerifyObjectChecksum(object_key, slices, calculate_total_size(replica),
-                             query_result.object_checksum);
+    auto checksum_result = VerifyObjectChecksum(
+        object_key, slices, calculate_total_size(replica),
+        provider_read ? std::nullopt : query_result.object_checksum);
     if (!checksum_result) {
         // add checksum err for single-key
         auto* dfs_metric = GetDfsMetricPtr();
         if (replica.is_dfs_replica() && dfs_metric) {
             dfs_metric->RecordReadErrors(toString(checksum_result.error()));
         }
-        return tl::unexpected(checksum_result.error());
+        return fail_or_read_kvcs(checksum_result.error());
     }
 
     // Frequency admission: only promote frequently accessed keys to hot cache.
@@ -1767,7 +2140,7 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
     if (query_result.IsLeaseExpired()) {
         LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
                      << object_key;
-        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+        return fail_or_read_kvcs(ErrorCode::LEASE_EXPIRED);
     }
     // Log cache hit statistics
     if (hot_cache_ && replica.is_memory_replica()) {
@@ -1782,7 +2155,8 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices,
                                           uint64_t src_offset) {
-    if (query_result.IsLeaseExpired()) {
+    if (!query_result.allow_provider_fallback &&
+        query_result.IsLeaseExpired()) {
         return tl::unexpected(ErrorCode::LEASE_EXPIRED);
     }
     Replica::Descriptor replica;
@@ -1794,10 +2168,28 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
         }
         return tl::unexpected(err);
     }
+    const bool kvcs = dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs();
+    auto fail_or_read_kvcs =
+        [&](ErrorCode error) -> tl::expected<void, ErrorCode> {
+        if (error != ErrorCode::INVALID_PARAMS && kvcs &&
+            query_result.allow_provider_fallback) {
+            auto result = GetKvcsRange(
+                object_key, calculate_total_size(replica), slices, src_offset);
+            if (result) return {};
+        }
+        return tl::unexpected(error);
+    };
+    if (query_result.IsLeaseExpired()) {
+        return fail_or_read_kvcs(ErrorCode::LEASE_EXPIRED);
+    }
+    if (kvcs && dfs_storage_backend_->IsProviderReplica(replica)) {
+        return GetKvcsRange(object_key, calculate_total_size(replica), slices,
+                            src_offset);
+    }
     if (!replica.is_memory_replica()) {
         LOG(ERROR) << "Range read only supported for memory replicas, key="
                    << object_key;
-        return tl::unexpected(ErrorCode::INVALID_REPLICA);
+        return fail_or_read_kvcs(ErrorCode::INVALID_REPLICA);
     }
 
     auto t0_get = std::chrono::steady_clock::now();
@@ -1811,12 +2203,12 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
 
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "transfer_read_range_failed key=" << object_key;
-        return tl::unexpected(err);
+        return fail_or_read_kvcs(err);
     }
     if (query_result.IsLeaseExpired()) {
         LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
                      << object_key;
-        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+        return fail_or_read_kvcs(ErrorCode::LEASE_EXPIRED);
     }
     return {};
 }
@@ -1889,6 +2281,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     std::vector<Replica::Descriptor> dfs_read_replicas;
     std::vector<SharedKvIORequest> shared_read_requests;
     std::vector<size_t> shared_read_indices;
+    std::vector<ObjectStorageGetRequest> provider_read_requests;
+    ObjectStorageQueryResults provider_read_contexts;
+    std::vector<const ProviderReadContext*> provider_read_tokens;
+    std::vector<size_t> provider_read_indices;
+    std::vector<size_t> provider_read_sizes;
+    provider_read_sizes.reserve(object_keys.size());
     std::vector<tl::expected<void, ErrorCode>> results(object_keys.size());
     // Record batch get transfer latency (Submit + Wait)
     auto t0_batch_get = std::chrono::steady_clock::now();
@@ -1956,6 +2354,50 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 continue;
             }
             const auto& desc = replica.get_dfs_descriptor();
+            if (const auto* provider_context =
+                    query_result.FindProviderReadContext(replica.id)) {
+                if (!dfs_storage_backend_->IsProviderReplica(replica) ||
+                    provider_context->logical_key != key ||
+                    (provider_context->layout_known &&
+                     provider_context->total_size != desc.object_size)) {
+                    results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+                    continue;
+                }
+                auto trimmed_slices =
+                    provider_context->layout_known
+                        ? TrimSlicesToSize(slices_it->second, desc.object_size)
+                        : tl::expected<std::vector<Slice>, ErrorCode>(
+                              slices_it->second);
+                if (!trimmed_slices) {
+                    results[i] = tl::unexpected(trimmed_slices.error());
+                    continue;
+                }
+                auto runtime =
+                    device::GetAcceleratorRegistry().RuntimeAccelerators();
+                if (std::any_of(trimmed_slices->begin(), trimmed_slices->end(),
+                                [&runtime](const auto& slice) {
+                                    return runtime.FindDeviceForPointer(
+                                        slice.ptr);
+                                })) {
+                    const auto error = ReadDfsReplica(
+                        key, replica, slices_it->second, provider_context);
+                    if (error != ErrorCode::OK)
+                        results[i] = tl::unexpected(error);
+                    continue;
+                }
+                provider_read_sizes.push_back(0);
+                provider_read_requests.push_back(ObjectStorageGetRequest{
+                    key,
+                    std::move(*trimmed_slices),
+                    static_cast<size_t>(desc.object_size),
+                    {},
+                    &provider_read_sizes.back()});
+                provider_read_contexts.emplace_back(
+                    MakeObjectStorageQueryContext(*provider_context));
+                provider_read_tokens.push_back(provider_context);
+                provider_read_indices.push_back(i);
+                continue;
+            }
             dfs_read_requests.push_back(
                 DfsReadRequest{.key = key,
                                .descriptor = desc,
@@ -2027,6 +2469,51 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         }
         VLOG(1) << "Submitted batch read of " << group.indexes.size()
                 << " keys from " << endpoint;
+    }
+
+    if (!provider_read_requests.empty()) {
+        auto* dfs_metric = GetDfsMetricPtr();
+        const auto provider_read_start = std::chrono::steady_clock::now();
+        auto provider_results =
+            dfs_storage_backend_->BatchGetProviderWithQueryContexts(
+                provider_read_requests, provider_read_contexts);
+        NotifyKvcsReadMisses(provider_read_requests, provider_read_tokens,
+                             provider_results);
+        const auto provider_read_latency_us =
+            elapsed_us_since(provider_read_start);
+        int64_t success_keys = 0;
+        uint64_t success_bytes = 0;
+        if (provider_results.size() != provider_read_requests.size()) {
+            for (size_t index : provider_read_indices) {
+                results[index] = tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+            if (dfs_metric) {
+                dfs_metric->RecordReadErrors(
+                    toString(ErrorCode::INTERNAL_ERROR),
+                    static_cast<int64_t>(provider_read_indices.size()));
+            }
+        } else {
+            for (size_t i = 0; i < provider_results.size(); ++i) {
+                const size_t index = provider_read_indices[i];
+                if (!provider_results[i]) {
+                    results[index] =
+                        tl::unexpected(provider_results[i].error());
+                    if (dfs_metric) {
+                        dfs_metric->RecordReadErrors(
+                            toString(provider_results[i].error()));
+                    }
+                    continue;
+                }
+                ++success_keys;
+                success_bytes += provider_read_sizes[i];
+                results[index] = {};
+            }
+        }
+        if (dfs_metric && success_keys > 0) {
+            dfs_metric->ObserveRead(success_keys,
+                                    static_cast<int64_t>(success_bytes),
+                                    provider_read_latency_us);
+        }
     }
 
     if (!dfs_read_requests.empty()) {
@@ -2168,6 +2655,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         }
     }
 
+    FallbackKvcsReads(object_keys, query_results, slices, results);
+
     auto us_batch_get = std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - t0_batch_get)
                             .count();
@@ -2226,6 +2715,11 @@ ErrorCode Client::ReadColdStagingChunk(const std::string& endpoint,
 tl::expected<void, ErrorCode> Client::Put(
     const ObjectKey& key, std::vector<Slice>& slices,
     const ReplicateConfig& config, const WriteBufferStager& prepare_memory) {
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
+        std::vector<std::vector<Slice>> batch{slices};
+        auto results = BatchPut({key}, batch, config, prepare_memory);
+        return std::move(results.front());
+    }
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -2487,6 +2981,11 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
 tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config) {
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
+        std::vector<std::vector<Slice>> batch{slices};
+        auto results = BatchUpsert({key}, batch, config);
+        return std::move(results.front());
+    }
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -3258,9 +3757,11 @@ void Client::WaitForTransfers(std::vector<PutOperation>& ops) {
 std::vector<ErrorCode> Client::WriteDfsReplicas(
     const std::vector<std::string>& keys,
     const std::vector<const std::vector<Slice>*>& slice_lists,
-    const std::vector<DistributedFSDescriptor>& descriptors) {
+    const std::vector<DistributedFSDescriptor>& descriptors,
+    bool replace_existing, std::span<ObjectStoragePutLayout> written_layouts) {
     if (keys.size() != slice_lists.size() ||
-        keys.size() != descriptors.size()) {
+        keys.size() != descriptors.size() ||
+        (!written_layouts.empty() && written_layouts.size() != keys.size())) {
         return std::vector<ErrorCode>(keys.size(), ErrorCode::INVALID_PARAMS);
     }
     if (keys.empty()) {
@@ -3349,8 +3850,9 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
             continue;
         }
 
-        requests.push_back(
-            DfsWriteRequest{keys[i], descriptors[i], std::move(host_slices)});
+        requests.push_back(DfsWriteRequest{
+            keys[i], descriptors[i], std::move(host_slices), replace_existing,
+            written_layouts.empty() ? nullptr : &written_layouts[i]});
         request_indices.push_back(i);
         request_bytes.push_back(key_bytes);
     }
@@ -3412,8 +3914,238 @@ std::vector<tl::expected<void, ErrorCode>> Client::WriteSharedKvReplicas(
         return std::vector<tl::expected<void, ErrorCode>>(
             requests.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED));
     }
-
     return shared_kv_backend_->BatchWrite(requests);
+}
+
+void Client::CompleteKvcsWrites(
+    const std::vector<ObjectKey>& keys,
+    const std::vector<std::vector<Slice>>& slices,
+    std::vector<tl::expected<void, ErrorCode>>& results,
+    bool replace_existing) {
+    if (!dfs_storage_backend_ || !dfs_storage_backend_->UsesKvcs()) return;
+    const auto prefixes_ready = EnsureKvcsPrefixesRegistered();
+    if (!prefixes_ready) {
+        LOG(WARNING) << "KVCS write skipped: prefix registration failed: "
+                     << prefixes_ready.error();
+        for (auto& result : results) {
+            if (result) result = tl::unexpected(prefixes_ready.error());
+        }
+        return;
+    }
+    std::vector<const std::vector<Slice>*> sources;
+    std::vector<DistributedFSDescriptor> descriptors;
+    std::vector<std::string> provider_keys;
+    std::vector<size_t> indices;
+    for (size_t i = 0; i < slices.size(); ++i) {
+        if (!results[i] && (results[i].error() == ErrorCode::INVALID_PARAMS ||
+                            results[i].error() == ErrorCode::NOT_SUPPORTED ||
+                            results[i].error() == ErrorCode::CHECKSUM_MISMATCH))
+            continue;
+        provider_keys.push_back(keys[i]);
+        indices.push_back(i);
+        sources.push_back(&slices[i]);
+        descriptors.push_back(dfs_storage_backend_->ProviderDescriptor(
+            CalculateSliceSize(slices[i])));
+    }
+    const auto backend_id = dfs_storage_backend_->PhysicalProbeBackendId();
+    std::vector<ObjectStoragePutLayout> written_layouts(
+        backend_id.empty() ? 0 : provider_keys.size());
+    const auto provider_results = WriteDfsReplicas(
+        provider_keys, sources, descriptors, replace_existing, written_layouts);
+    std::vector<bool> indexed(provider_results.size(), backend_id.empty());
+    std::vector<KvcsIndexWrite> registrations;
+    std::vector<size_t> registration_indices;
+    auto register_batch = [&] {
+        if (registrations.empty()) return;
+        auto registered =
+            master_client_.RegisterKvcsObjects(backend_id, registrations);
+        if (registered && registered->size() == registrations.size()) {
+            for (size_t index : registration_indices) indexed[index] = true;
+        } else {
+            const auto error =
+                registered ? ErrorCode::INTERNAL_ERROR : registered.error();
+            LOG(WARNING) << "KVCS index registration failed, count="
+                         << registrations.size()
+                         << ", error=" << toString(error);
+            for (size_t index : registration_indices) {
+                if (!results[indices[index]])
+                    results[indices[index]] = tl::unexpected(error);
+            }
+        }
+        registrations.clear();
+        registration_indices.clear();
+    };
+    if (!backend_id.empty()) {
+        for (size_t i = 0; i < provider_results.size(); ++i) {
+            const auto& layout = written_layouts[i];
+            if (provider_results[i] != ErrorCode::OK || layout.object_size == 0)
+                continue;
+            registrations.push_back(
+                {provider_keys[i], layout.object_size, layout.chunk_size});
+            registration_indices.push_back(i);
+            if (registrations.size() == kKvcsMaxProbeKeys) register_batch();
+        }
+        register_batch();
+    }
+    for (size_t i = 0; i < provider_results.size(); ++i) {
+        if (!replace_existing && provider_results[i] == ErrorCode::OK &&
+            indexed[i]) {
+            results[indices[i]] = {};
+        }
+    }
+}
+
+void Client::NotifyKvcsReadMisses(
+    std::span<const ObjectStorageGetRequest> requests,
+    std::span<const ProviderReadContext* const> contexts,
+    std::span<const tl::expected<void, ErrorCode>> results) {
+    const auto backend_id = KvcsProbeBackendId();
+    if (backend_id.empty() || requests.size() != results.size() ||
+        contexts.size() != results.size())
+        return;
+    std::map<UUID, std::vector<KvcsIndexRemoval>> removals;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (results[i] || results[i].error() != ErrorCode::OBJECT_NOT_FOUND ||
+            !contexts[i] || !contexts[i]->kvcs_index_token.has_value())
+            continue;
+        const auto& token = contexts[i]->kvcs_index_token.value();
+        auto& batch = removals[token.master_epoch];
+        batch.push_back({requests[i].logical_key, token.registration_seq});
+        if (batch.size() == kKvcsMaxProbeKeys) {
+            master_client_.UnregisterKvcsObjectsAsync(
+                backend_id, token.master_epoch, std::move(batch));
+            batch.clear();
+        }
+    }
+    for (auto& [epoch, batch] : removals) {
+        if (!batch.empty())
+            master_client_.UnregisterKvcsObjectsAsync(backend_id, epoch,
+                                                      std::move(batch));
+    }
+}
+
+ObjectStorageIoResults Client::ReadKvcsObjects(
+    std::span<const ObjectStorageGetRequest> requests,
+    std::span<const ProviderReadContext* const> contexts) {
+    if (!dfs_storage_backend_ || !dfs_storage_backend_->UsesKvcs() ||
+        requests.size() != contexts.size()) {
+        return ObjectStorageIoResults(
+            requests.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    ObjectStorageQueryResults resolved;
+    resolved.reserve(requests.size());
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto* context = contexts[i];
+        if (!context || context->logical_key != requests[i].logical_key ||
+            (context->layout_known && requests[i].expected_size &&
+             context->total_size != requests[i].expected_size)) {
+            resolved.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+        } else {
+            resolved.emplace_back(MakeObjectStorageQueryContext(*context));
+        }
+    }
+    std::vector<size_t> actual_sizes(requests.size(), 0);
+    std::vector<ObjectStorageGetRequest> reads(requests.begin(),
+                                               requests.end());
+    for (size_t i = 0; i < reads.size(); ++i) {
+        if (!reads[i].actual_size) reads[i].actual_size = &actual_sizes[i];
+    }
+    const auto start = std::chrono::steady_clock::now();
+    auto results = dfs_storage_backend_->BatchGetProviderWithQueryContexts(
+        reads, resolved);
+    if (results.size() != reads.size())
+        results.assign(reads.size(), tl::unexpected(ErrorCode::INTERNAL_ERROR));
+    NotifyKvcsReadMisses(reads, contexts, results);
+    if (auto* metric = GetDfsMetricPtr()) {
+        size_t successes = 0;
+        uint64_t bytes = 0;
+        for (size_t i = 0; i < results.size(); ++i) {
+            if (results[i]) {
+                ++successes;
+                bytes += *reads[i].actual_size;
+            } else {
+                metric->RecordReadErrors(toString(results[i].error()));
+            }
+        }
+        if (successes)
+            metric->ObserveRead(successes, bytes, elapsed_us_since(start));
+    }
+    return results;
+}
+
+tl::expected<void, ErrorCode> Client::GetKvcs(
+    const std::string& key, std::vector<Slice>& slices, uint64_t expected_size,
+    std::optional<uint64_t> checksum) {
+    auto backend = dfs_storage_backend_;
+    if (!backend || !backend->UsesKvcs())
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    Replica::Descriptor replica{
+        .id = 0,
+        .descriptor_variant = backend->ProviderDescriptor(expected_size),
+        .status = ReplicaStatus::COMPLETE};
+    const auto result = ReadDfsReplica(key, replica, slices);
+    if (result != ErrorCode::OK) return tl::unexpected(result);
+    return VerifyObjectChecksum(key, slices, expected_size, checksum);
+}
+
+tl::expected<void, ErrorCode> Client::GetKvcsRange(const std::string& key,
+                                                   uint64_t object_size,
+                                                   std::vector<Slice>& slices,
+                                                   uint64_t offset) {
+    if (!dfs_storage_backend_ || !dfs_storage_backend_->UsesKvcs()) {
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    if (object_size == 0) return tl::unexpected(ErrorCode::INVALID_REPLICA);
+    uint64_t bytes = 0;
+    for (const auto& slice : slices) {
+        if ((slice.ptr == nullptr && slice.size != 0) ||
+            slice.size > std::numeric_limits<uint64_t>::max() - bytes) {
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        bytes += slice.size;
+    }
+    if (offset > object_size || bytes > object_size - offset ||
+        object_size > std::numeric_limits<size_t>::max()) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (bytes == 0) return {};
+    ScopedObjectChecksumBuffer staging(*pinned_buffer_pool_, object_size);
+    std::vector<Slice> full{{staging.data(), static_cast<size_t>(object_size)}};
+    auto read = GetKvcs(key, full, object_size);
+    if (!read) return read;
+    auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
+    for (const auto& slice : slices) {
+        if (!runtime.CopyFromHost(slice.ptr, staging.data() + offset,
+                                  slice.size)) {
+            return tl::unexpected(ErrorCode::TRANSFER_FAIL);
+        }
+        offset += slice.size;
+    }
+    return {};
+}
+
+void Client::FallbackKvcsReads(
+    const std::vector<std::string>& keys,
+    const std::vector<QueryResult>& queries,
+    std::unordered_map<std::string, std::vector<Slice>>& slices,
+    std::vector<tl::expected<void, ErrorCode>>& results) {
+    if (!dfs_storage_backend_ || !dfs_storage_backend_->UsesKvcs()) return;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (results[i] || !queries[i].allow_provider_fallback ||
+            results[i].error() == ErrorCode::INVALID_PARAMS)
+            continue;
+        auto output = slices.find(keys[i]);
+        if (output == slices.end()) continue;
+        Replica::Descriptor replica;
+        if (MakeReadReplicaSelector()(queries[i].replicas, output->second,
+                                      replica) != ErrorCode::OK ||
+            dfs_storage_backend_->IsProviderReplica(replica))
+            continue;
+        auto result =
+            GetKvcs(keys[i], output->second, calculate_total_size(replica),
+                    queries[i].object_checksum);
+        if (result) results[i] = {};
+    }
 }
 
 void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
@@ -4032,7 +4764,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     }
 
     FinalizeBatchPut(ops);
-    return CollectResults(ops);
+    auto results = CollectResults(ops);
+    CompleteKvcsWrites(keys, batched_slices, results, false);
+    return results;
 }
 
 // Defined after PutOperation: std::vector<PutOperation> must be instantiated
@@ -4087,7 +4821,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     }
 
     FinalizeBatchUpsert(ops);
-    return CollectResults(ops);
+    auto results = CollectResults(ops);
+    CompleteKvcsWrites(keys, batched_slices, results, true);
+    return results;
 }
 
 std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
@@ -4150,14 +4886,39 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
         hot_cache_->BumpKeyGeneration(key);
     }
     auto result = master_client_.Remove(key, force);
-    // if (storage_backend_) {
-    //     storage_backend_->RemoveFile(key);
-    // }
-    if (!result) {
+    const bool provider_delete_retry =
+        !result &&
+        (result.error() == ErrorCode::OBJECT_NOT_FOUND ||
+         result.error() == ErrorCode::RPC_FAIL ||
+         result.error() == ErrorCode::RPC_TIMEOUT) &&
+        dfs_storage_backend_ && dfs_storage_backend_->SupportsProviderQuery();
+    if (!result && !provider_delete_retry) {
         return tl::unexpected(result.error());
+    }
+    if (dfs_storage_backend_ && dfs_storage_backend_->SupportsProviderQuery()) {
+        const std::array<std::string, 1> keys{key};
+        auto provider_results = dfs_storage_backend_->BatchDeleteProvider(keys);
+        if (provider_results.size() != 1 || !provider_results[0]) {
+            return tl::unexpected(provider_results.size() == 1
+                                      ? provider_results[0].error()
+                                      : ErrorCode::INTERNAL_ERROR);
+        }
+        // Catch MEMORY published while the provider deletion was in flight.
+        auto confirmed = master_client_.Remove(key, force);
+        if (!confirmed && confirmed.error() != ErrorCode::OBJECT_NOT_FOUND) {
+            return tl::unexpected(confirmed.error());
+        }
+        const auto backend_id = KvcsProbeBackendId();
+        if (!backend_id.empty()) {
+            auto removed = master_client_.RemoveKvcsObjects(backend_id, {key});
+            if (!removed) return tl::unexpected(removed.error());
+        }
     }
     if (hot_cache_) {
         hot_cache_->RemoveHotKey(key);
+    }
+    if (!result && result.error() != ErrorCode::OBJECT_NOT_FOUND) {
+        return tl::unexpected(result.error());
     }
     return {};
 }
@@ -4226,36 +4987,137 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
     }
 
     auto results = master_client_.BatchRemove(keys, force);
+    if (results.size() != keys.size()) {
+        LOG(ERROR) << "BatchRemove response size mismatch: expected "
+                   << keys.size() << ", got " << results.size();
+        results.assign(keys.size(), tl::unexpected(ErrorCode::RPC_FAIL));
+    }
 
-    const size_t result_count = std::min(keys.size(), results.size());
-    std::vector<std::string> removed_keys;
-    std::vector<size_t> removed_indices;
-    removed_keys.reserve(result_count);
-    removed_indices.reserve(result_count);
-    for (size_t i = 0; i < result_count; ++i) {
-        if (results[i]) {
-            removed_keys.emplace_back(keys[i]);
-            removed_indices.push_back(i);
+    if (dfs_storage_backend_ && dfs_storage_backend_->SupportsProviderQuery()) {
+        std::vector<std::string> provider_keys;
+        std::vector<size_t> provider_indices;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const bool master_removed =
+                i < results.size() && results[i].has_value();
+            const bool provider_delete_retry =
+                i < results.size() && !results[i] &&
+                (results[i].error() == ErrorCode::OBJECT_NOT_FOUND ||
+                 results[i].error() == ErrorCode::RPC_FAIL ||
+                 results[i].error() == ErrorCode::RPC_TIMEOUT);
+            if (master_removed || provider_delete_retry) {
+                provider_keys.push_back(keys[i]);
+                provider_indices.push_back(i);
+            }
+        }
+        auto provider_results =
+            dfs_storage_backend_->BatchDeleteProvider(provider_keys);
+        if (provider_results.size() != provider_keys.size()) {
+            provider_results.assign(
+                provider_keys.size(),
+                tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+        }
+        for (size_t i = 0; i < provider_results.size(); ++i) {
+            const auto index = provider_indices[i];
+            if (!results[index] &&
+                results[index].error() != ErrorCode::OBJECT_NOT_FOUND) {
+                continue;  // A provider success cannot confirm the Master
+                           // delete.
+            }
+            results[provider_indices[i]] =
+                provider_results[i]
+                    ? tl::expected<void, ErrorCode>{}
+                    : tl::make_unexpected(provider_results[i].error());
+        }
+        std::vector<std::string> confirm_keys;
+        std::vector<size_t> confirm_indices;
+        for (const auto index : provider_indices) {
+            if (results[index]) {
+                confirm_keys.push_back(keys[index]);
+                confirm_indices.push_back(index);
+            }
+        }
+        if (!confirm_keys.empty()) {
+            auto confirmed = master_client_.BatchRemove(confirm_keys, force);
+            if (confirmed.size() != confirm_keys.size()) {
+                confirmed.assign(confirm_keys.size(),
+                                 tl::unexpected(ErrorCode::RPC_FAIL));
+            }
+            for (size_t i = 0; i < confirm_indices.size(); ++i) {
+                results[confirm_indices[i]] =
+                    confirmed[i] ||
+                            confirmed[i].error() == ErrorCode::OBJECT_NOT_FOUND
+                        ? tl::expected<void, ErrorCode>{}
+                        : tl::make_unexpected(confirmed[i].error());
+            }
+            const auto backend_id = KvcsProbeBackendId();
+            if (!backend_id.empty()) {
+                for (size_t begin = 0; begin < confirm_keys.size();
+                     begin += kKvcsMaxProbeKeys) {
+                    const size_t end = std::min(begin + kKvcsMaxProbeKeys,
+                                                confirm_keys.size());
+                    std::vector<std::string> batch;
+                    std::vector<size_t> indices;
+                    for (size_t i = begin; i < end; ++i) {
+                        if (results[confirm_indices[i]]) {
+                            batch.push_back(confirm_keys[i]);
+                            indices.push_back(confirm_indices[i]);
+                        }
+                    }
+                    if (batch.empty()) continue;
+                    auto removed =
+                        master_client_.RemoveKvcsObjects(backend_id, batch);
+                    if (!removed) {
+                        for (auto i : indices)
+                            results[i] = tl::unexpected(removed.error());
+                    }
+                }
+            }
         }
     }
 
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
-        !removed_keys.empty()) {
-        const auto deleted =
-            dfs_storage_backend_->BatchDeleteObjects(removed_keys);
-        if (deleted.size() != removed_keys.size()) {
-            for (size_t index : removed_indices) {
-                results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    if (!dfs_storage_backend_ ||
+        !dfs_storage_backend_->SupportsProviderQuery()) {
+        const size_t result_count = std::min(keys.size(), results.size());
+        std::vector<std::string> removed_keys;
+        std::vector<size_t> removed_indices;
+        removed_keys.reserve(result_count);
+        removed_indices.reserve(result_count);
+        for (size_t i = 0; i < result_count; ++i) {
+            if (results[i]) {
+                removed_keys.emplace_back(keys[i]);
+                removed_indices.push_back(i);
             }
-        } else {
-            for (size_t i = 0; i < deleted.size(); ++i) {
-                if (!deleted[i]) results[removed_indices[i]] = deleted[i];
+        }
+
+        if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
+            !removed_keys.empty()) {
+            const auto deleted =
+                dfs_storage_backend_->BatchDeleteObjects(removed_keys);
+            if (deleted.size() != removed_keys.size()) {
+                for (size_t index : removed_indices) {
+                    results[index] =
+                        tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                }
+            } else {
+                for (size_t i = 0; i < deleted.size(); ++i) {
+                    if (!deleted[i]) results[removed_indices[i]] = deleted[i];
+                }
             }
         }
     }
 
-    if (hot_cache_ && !removed_keys.empty())
-        hot_cache_->RemoveHotKeys(removed_keys);
+    if (hot_cache_) {
+        std::vector<std::string> removed_keys;
+        removed_keys.reserve(std::min(keys.size(), results.size()));
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (i < results.size() && results[i].has_value()) {
+                removed_keys.emplace_back(keys[i]);
+            }
+        }
+        if (!removed_keys.empty()) {
+            hot_cache_->RemoveHotKeys(removed_keys);
+        }
+    }
 
     return results;
 }
@@ -4850,10 +5712,242 @@ tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
     return master_client_.NotifyOffloadSuccess(client_id_, tasks, metadatas);
 }
 
+tl::expected<UUID, ErrorCode> Client::SendKvcsPrefixes(
+    const std::string& backend_id, const std::vector<std::string>& prefixes,
+    bool remember) {
+    uint64_t generation;
+    {
+        std::lock_guard lock(kvcs_prefix_mutex_);
+        generation = kvcs_prefix_epoch_generation_;
+    }
+    auto result = master_client_.RegisterKvcsKeyPrefixes(backend_id, prefixes);
+    if (!result) return tl::make_unexpected(result.error());
+    {
+        std::lock_guard lock(kvcs_prefix_mutex_);
+        if (remember)
+            kvcs_key_prefixes_.insert(prefixes.begin(), prefixes.end());
+        // A registration response acknowledges only its own epoch, never the
+        // epoch from a ping that raced with this RPC (including epoch ABA).
+        kvcs_prefix_registered_epoch_ = *result;
+        kvcs_prefix_registered_generation_ = generation;
+        if (generation == kvcs_prefix_epoch_generation_ &&
+            kvcs_prefix_master_epoch_ == UUID{}) {
+            kvcs_prefix_master_epoch_ = *result;
+        }
+    }
+    return result;
+}
+
+tl::expected<UUID, ErrorCode> Client::RegisterKvcsKeyPrefixes(
+    const std::vector<std::string>& prefixes) {
+    std::lock_guard rpc_lock(kvcs_prefix_rpc_mutex_);
+    const auto backend_id = KvcsProbeBackendId();
+    if (backend_id.empty())
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    constexpr size_t kMaxPrefixBytes = 1024 * 1024;
+    if (prefixes.empty() || prefixes.size() > 4096)
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    size_t batch_bytes = 0;
+    for (const auto& prefix : prefixes) {
+        if (prefix.size() <= 4 || prefix.size() > kMaxPrefixBytes - batch_bytes)
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        batch_bytes += prefix.size();
+    }
+    std::unordered_set<std::string> combined;
+    {
+        std::lock_guard lock(kvcs_prefix_mutex_);
+        combined = kvcs_key_prefixes_;
+    }
+    combined.insert(prefixes.begin(), prefixes.end());
+    if (combined.size() > 4096)
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    size_t bytes = 0;
+    for (const auto& prefix : combined) {
+        if (prefix.size() > kMaxPrefixBytes - bytes)
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        bytes += prefix.size();
+    }
+    // Send the bounded union so existing prefixes are also restored if this
+    // explicit registration reaches a new Master. Failures remember nothing.
+    return SendKvcsPrefixes(backend_id, {combined.begin(), combined.end()},
+                            true);
+}
+
+tl::expected<void, ErrorCode> Client::EnsureKvcsPrefixesRegistered() {
+    {
+        std::lock_guard lock(kvcs_prefix_mutex_);
+        if (kvcs_key_prefixes_.empty()) return {};
+    }
+    std::lock_guard rpc_lock(kvcs_prefix_rpc_mutex_);
+    const auto backend_id = KvcsProbeBackendId();
+    std::vector<std::string> prefixes;
+    {
+        std::lock_guard lock(kvcs_prefix_mutex_);
+        if (kvcs_key_prefixes_.empty()) return {};
+        if (kvcs_prefix_master_epoch_ != UUID{} &&
+            kvcs_prefix_registered_epoch_ == kvcs_prefix_master_epoch_ &&
+            kvcs_prefix_registered_generation_ == kvcs_prefix_epoch_generation_)
+            return {};
+        prefixes.assign(kvcs_key_prefixes_.begin(), kvcs_key_prefixes_.end());
+    }
+    if (backend_id.empty())
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    const auto result = SendKvcsPrefixes(backend_id, prefixes, false);
+    if (!result) return tl::make_unexpected(result.error());
+    std::lock_guard lock(kvcs_prefix_mutex_);
+    if (kvcs_prefix_registered_epoch_ != kvcs_prefix_master_epoch_ ||
+        kvcs_prefix_registered_generation_ != kvcs_prefix_epoch_generation_)
+        return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    return {};
+}
+
+void Client::ScheduleKvcsPrefixRegistration(UUID master_epoch) {
+    if (!task_running_.load()) return;
+    {
+        std::lock_guard lock(kvcs_prefix_mutex_);
+        if (kvcs_prefix_master_epoch_ != master_epoch) {
+            kvcs_prefix_master_epoch_ = master_epoch;
+            ++kvcs_prefix_epoch_generation_;
+        }
+        if (kvcs_key_prefixes_.empty() ||
+            (master_epoch != UUID{} &&
+             kvcs_prefix_registered_epoch_ == master_epoch &&
+             kvcs_prefix_registered_generation_ ==
+                 kvcs_prefix_epoch_generation_) ||
+            kvcs_prefix_registration_inflight_)
+            return;
+        kvcs_prefix_registration_inflight_ = true;
+    }
+    try {
+        task_thread_pool_.enqueue([this] {
+            struct Finish {
+                Client& client;
+                ~Finish() {
+                    std::lock_guard lock(client.kvcs_prefix_mutex_);
+                    client.kvcs_prefix_registration_inflight_ = false;
+                }
+            } finish{*this};
+            if (!task_running_.load()) return;
+            const auto result = EnsureKvcsPrefixesRegistered();
+            if (!result)
+                LOG(WARNING)
+                    << "KVCS prefix registration failed: " << result.error();
+        });
+    } catch (const std::exception& error) {
+        std::lock_guard lock(kvcs_prefix_mutex_);
+        kvcs_prefix_registration_inflight_ = false;
+        LOG(WARNING) << "Cannot schedule KVCS prefix registration: "
+                     << error.what();
+    }
+}
+
 void Client::SetDfsStorageBackend(
     std::shared_ptr<DistributedStorageBackend> backend) {
-    dfs_storage_backend_ = std::move(backend);
+    {
+        std::lock_guard rpc_lock(kvcs_prefix_rpc_mutex_);
+        {
+            std::lock_guard lock(kvcs_probe_registration_mutex_);
+            dfs_storage_backend_ = std::move(backend);
+            kvcs_probe_registered_epoch_ = {};
+        }
+        std::lock_guard lock(kvcs_prefix_mutex_);
+        kvcs_prefix_registered_epoch_ = {};
+        ++kvcs_prefix_epoch_generation_;
+    }
     EnsureStorageControlPlaneStarted();
+    ScheduleKvcsProbeRegistration();
+}
+
+std::string Client::KvcsProbeBackendId() const {
+    std::lock_guard lock(kvcs_probe_registration_mutex_);
+    return dfs_storage_backend_ ? dfs_storage_backend_->PhysicalProbeBackendId()
+                                : std::string{};
+}
+
+std::vector<tl::expected<bool, ErrorCode>> Client::ProbeKvcsObjects(
+    std::span<const KvcsProbeObject> objects,
+    std::chrono::steady_clock::time_point deadline) {
+    std::shared_ptr<DistributedStorageBackend> backend;
+    {
+        std::lock_guard lock(kvcs_probe_registration_mutex_);
+        backend = dfs_storage_backend_;
+    }
+    if (!backend)
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            objects.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED));
+    return backend->BatchProbePhysical(objects, deadline);
+}
+
+void Client::SetKvcsProbeRpcAddress(std::string address) {
+    {
+        std::lock_guard lock(kvcs_probe_registration_mutex_);
+        if (kvcs_probe_rpc_address_ != address)
+            kvcs_probe_registered_epoch_ = {};
+        kvcs_probe_rpc_address_ = std::move(address);
+    }
+    ScheduleKvcsProbeRegistration();
+}
+
+void Client::ScheduleKvcsProbeRegistration(UUID master_epoch) {
+    if (!task_running_.load()) return;
+    std::string address;
+    std::string backend_id;
+    std::shared_ptr<DistributedStorageBackend> backend;
+    {
+        std::lock_guard lock(kvcs_probe_registration_mutex_);
+        if (master_epoch != UUID{}) kvcs_probe_master_epoch_ = master_epoch;
+        if (!dfs_storage_backend_) return;
+        backend = dfs_storage_backend_;
+        backend_id = backend->PhysicalProbeBackendId();
+        address = kvcs_probe_rpc_address_;
+        if (address.empty() || backend_id.empty() ||
+            (kvcs_probe_master_epoch_ != UUID{} &&
+             kvcs_probe_registered_epoch_ == kvcs_probe_master_epoch_) ||
+            kvcs_probe_registration_inflight_.exchange(true))
+            return;
+    }
+    task_thread_pool_.enqueue([this, address = std::move(address),
+                               backend_id = std::move(backend_id),
+                               backend = std::move(backend)] {
+        const std::array<KvcsProbeObject, 1> objects{
+            {{"__mooncake_kvcs_index_probe_" +
+                  std::to_string(client_id_.first) + "_" +
+                  std::to_string(client_id_.second),
+              0, 0}}};
+        const auto probe = backend->BatchProbePhysical(
+            objects,
+            std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        if (probe.size() != 1 || !probe.front()) {
+            LOG(WARNING) << "KVCS physical probe unavailable: "
+                         << (probe.size() == 1 ? probe.front().error()
+                                               : ErrorCode::INTERNAL_ERROR);
+            kvcs_probe_registration_inflight_.store(false);
+            return;
+        }
+        {
+            std::lock_guard lock(kvcs_probe_registration_mutex_);
+            if (kvcs_probe_rpc_address_ != address || !dfs_storage_backend_ ||
+                dfs_storage_backend_->PhysicalProbeBackendId() != backend_id) {
+                kvcs_probe_registration_inflight_.store(false);
+                return;
+            }
+        }
+        auto result =
+            master_client_.RegisterKvcsProbeClient({backend_id, address});
+        if (result) {
+            std::lock_guard lock(kvcs_probe_registration_mutex_);
+            if (kvcs_probe_rpc_address_ == address && dfs_storage_backend_ &&
+                dfs_storage_backend_->PhysicalProbeBackendId() == backend_id) {
+                kvcs_probe_registered_epoch_ = *result;
+                if (kvcs_probe_master_epoch_ == UUID{})
+                    kvcs_probe_master_epoch_ = *result;
+            }
+        } else {
+            LOG(WARNING) << "KVCS probe registration failed: "
+                         << result.error();
+        }
+        kvcs_probe_registration_inflight_.store(false);
+    });
 }
 
 bool Client::CanReadDfsReplicaIntoHostMemory(
@@ -5748,7 +6842,8 @@ ErrorCode Client::TransferRead(const Replica::Descriptor& replica_descriptor,
 
 ErrorCode Client::ReadDfsReplica(const std::string& key,
                                  const Replica::Descriptor& replica_descriptor,
-                                 std::vector<Slice>& slices) {
+                                 std::vector<Slice>& slices,
+                                 const ProviderReadContext* provider_context) {
     if (!replica_descriptor.is_dfs_replica()) {
         return ErrorCode::INVALID_REPLICA;
     }
@@ -5763,6 +6858,119 @@ ErrorCode Client::ReadDfsReplica(const std::string& key,
 
     auto* dfs_metric = GetDfsMetricPtr();
     const auto& desc = replica_descriptor.get_dfs_descriptor();
+    if (provider_context &&
+        (!dfs_storage_backend_->IsProviderReplica(replica_descriptor) ||
+         provider_context->replica_id != replica_descriptor.id ||
+         provider_context->logical_key != key ||
+         (provider_context->layout_known &&
+          provider_context->total_size != desc.object_size))) {
+        LOG(ERROR) << "Invalid provider read context for key " << key;
+        if (dfs_metric) {
+            dfs_metric->RecordReadErrors(toString(ErrorCode::INVALID_PARAMS));
+        }
+        return ErrorCode::INVALID_PARAMS;
+    }
+    auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
+    if (dfs_storage_backend_->UsesKvcs() &&
+        std::any_of(slices.begin(), slices.end(),
+                    [&runtime](const auto& slice) {
+                        return runtime.FindDeviceForPointer(slice.ptr);
+                    })) {
+        if (provider_context && !provider_context->layout_known) {
+            std::unique_ptr<ScopedObjectChecksumBuffer> staging;
+            size_t actual_size = 0;
+            const std::array<ObjectStorageGetRequest, 1> requests{
+                {{key,
+                  {},
+                  provider_context->kvcs_index_token.has_value()
+                      ? static_cast<size_t>(desc.object_size)
+                      : 0,
+                  [&](size_t size)
+                      -> tl::expected<std::vector<Slice>, ErrorCode> {
+                      auto trimmed = TrimSlicesToSize(slices, size);
+                      if (!trimmed) return tl::unexpected(trimmed.error());
+                      staging = std::make_unique<ScopedObjectChecksumBuffer>(
+                          *pinned_buffer_pool_, size);
+                      return std::vector<Slice>{{staging->data(), size}};
+                  },
+                  &actual_size}}};
+            const std::array<const ProviderReadContext*, 1> contexts{
+                provider_context};
+            auto reads = ReadKvcsObjects(requests, contexts);
+            if (reads.size() != 1) return ErrorCode::INTERNAL_ERROR;
+            if (!reads.front()) return reads.front().error();
+            auto trimmed = TrimSlicesToSize(slices, actual_size);
+            if (!trimmed || !staging) return ErrorCode::INTERNAL_ERROR;
+            size_t offset = 0;
+            for (const auto& slice : *trimmed) {
+                if (!runtime.CopyFromHost(slice.ptr, staging->data() + offset,
+                                          slice.size))
+                    return ErrorCode::TRANSFER_FAIL;
+                offset += slice.size;
+            }
+            return ErrorCode::OK;
+        }
+        auto trimmed = TrimSlicesToSize(slices, desc.object_size);
+        if (!trimmed) return trimmed.error();
+        ScopedObjectChecksumBuffer staging(*pinned_buffer_pool_,
+                                           desc.object_size);
+        std::vector<Slice> host{
+            {staging.data(), static_cast<size_t>(desc.object_size)}};
+        const auto error =
+            ReadDfsReplica(key, replica_descriptor, host, provider_context);
+        if (error != ErrorCode::OK) return error;
+        size_t offset = 0;
+        for (const auto& slice : *trimmed) {
+            if (!runtime.CopyFromHost(slice.ptr, staging.data() + offset,
+                                      slice.size)) {
+                return ErrorCode::TRANSFER_FAIL;
+            }
+            offset += slice.size;
+        }
+        return ErrorCode::OK;
+    }
+    if (provider_context != nullptr) {
+        auto trimmed_slices =
+            provider_context->layout_known
+                ? TrimSlicesToSize(slices, desc.object_size)
+                : tl::expected<std::vector<Slice>, ErrorCode>(slices);
+        if (!trimmed_slices) return trimmed_slices.error();
+        size_t actual_size = 0;
+        const std::array<ObjectStorageGetRequest, 1> requests{
+            ObjectStorageGetRequest{key,
+                                    std::move(*trimmed_slices),
+                                    static_cast<size_t>(desc.object_size),
+                                    {},
+                                    &actual_size}};
+        ObjectStorageQueryResults contexts;
+        contexts.emplace_back(MakeObjectStorageQueryContext(*provider_context));
+        const auto read_start = std::chrono::steady_clock::now();
+        auto results = dfs_storage_backend_->BatchGetProviderWithQueryContexts(
+            requests, contexts);
+        const std::array<const ProviderReadContext*, 1> tokens{
+            provider_context};
+        NotifyKvcsReadMisses(requests, tokens, results);
+        const auto read_latency_us = elapsed_us_since(read_start);
+        if (results.size() != 1) {
+            if (dfs_metric) {
+                dfs_metric->RecordReadErrors(
+                    toString(ErrorCode::INTERNAL_ERROR));
+            }
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        if (!results[0]) {
+            if (dfs_metric) {
+                dfs_metric->RecordReadErrors(toString(results[0].error()));
+            }
+            return results[0].error();
+        }
+        if (dfs_metric) {
+            dfs_metric->ObserveRead(1, static_cast<int64_t>(actual_size),
+                                    read_latency_us);
+        }
+        return ErrorCode::OK;
+    }
+
     std::vector<DfsReadRequest> requests{
         DfsReadRequest{.key = key,
                        .descriptor = desc,
@@ -6312,6 +7520,12 @@ void Client::StorageHeartbeatThreadMain() {
             ping_fail_count = 0;
             last_ping_success_.store(true);
             auto& ping_response = ping_result.value();
+            ScheduleKvcsPrefixRegistration(
+                ping_response.kvcs_index_epoch.value_or(UUID{}));
+            ScheduleKvcsProbeRegistration(
+                ping_response.kvcs_index_epoch.has_value()
+                    ? ping_response.kvcs_index_epoch.value()
+                    : UUID{});
             if (ping_response.client_status == ClientStatus::NEED_REMOUNT &&
                 !remount_segment_future.valid()) {
                 // Ensure at most one remount segment thread is running

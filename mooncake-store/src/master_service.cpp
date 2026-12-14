@@ -28,6 +28,8 @@
 #include <fcntl.h>
 #include <ylt/util/tl/expected.hpp>
 #include <ylt/standalone/cinatra/url_encode_decode.hpp>
+#include <async_simple/coro/SyncAwait.h>
+#include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <boost/algorithm/string.hpp>
 
 #include "http_metadata_server.h"
@@ -38,6 +40,7 @@
 #include "config/master_metadata_config.h"
 #include "environ.h"
 #include "placement/replica_allocator.h"
+#include "integer_parser.h"
 #include "segment/region_driver.h"
 // nof_runtime.h is compiled unconditionally (returns a null initiator in
 // non-USE_NOF builds); MasterService::DefaultProbeNofSegment relies on that.
@@ -62,6 +65,7 @@
 #include "eviction/evictor.h"
 #include "eviction/offloading_reclaimer.h"
 #include "eviction/report_observers.h"
+#include "kvcs_probe_rpc.h"
 
 namespace mooncake {
 
@@ -764,6 +768,32 @@ RegionDriverRegistry CreateMasterRegionDrivers(
 
 }  // namespace
 
+struct MasterService::KvcsProbeWorkerState {
+    using Clock = std::chrono::steady_clock;
+    struct Batch {
+        TenantId tenant;
+        std::string backend;
+        UUID epoch;
+        std::vector<KvcsIndexItem> items;
+        uint32_t attempts = 0;
+    };
+    struct Round {
+        KvcsIndex::Cursor cursor;
+        Clock::time_point started{};
+        uint64_t scanned = 0;
+        uint64_t unresolved = 0;
+        std::optional<Batch> batch;
+    };
+    std::unordered_map<TenantId, Round, TenantIdHash> rounds;
+    size_t next_tenant = 0;
+    std::unordered_map<TenantId, size_t, TenantIdHash> next_node;
+    std::unique_ptr<coro_rpc::coro_rpc_client> connection;
+    std::optional<KvcsProbeNode> connected_node;
+    Clock::time_point next_dispatch{};
+    Clock::time_point first_dispatch{};
+    uint64_t dispatched = 0;
+};
+
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
@@ -852,7 +882,13 @@ MasterService::MasterService(const MasterServiceConfig& config)
              OrderedOpLogWriter::WriteBatchFn write_batch) {
               return std::make_unique<OrderedOpLogWriter>(
                   std::move(writer_config), std::move(write_batch));
-          }) {
+          }),
+      kvcs_probe_batch_size_(config.kvcs_probe_batch_size),
+      kvcs_probe_keys_per_second_(config.kvcs_probe_keys_per_second),
+      kvcs_probe_timeout_ms_(config.kvcs_probe_timeout_ms),
+      kvcs_probe_max_retries_(config.kvcs_probe_max_retries),
+      kvcs_probe_worker_(std::make_unique<KvcsProbeWorkerState>()) {
+    ValidateKvcsProbeConfig(config);
     if (default_kv_soft_pin_ttl_ > max_kv_soft_pin_ttl_) {
         LOG(ERROR) << "Invalid soft-pin TTL configuration: default="
                    << default_kv_soft_pin_ttl_
@@ -1307,6 +1343,14 @@ void MasterService::InitDfsAllocatorFromEnvironment(
 
 MasterService::~MasterService() {
     StopBatchOpLogPruningWorker();
+    {
+        std::lock_guard<std::mutex> lock(kvcs_probe_mutex_);
+        kvcs_probe_stopping_ = true;
+    }
+    kvcs_probe_cv_.notify_all();
+    if (kvcs_probe_thread_.joinable()) {
+        kvcs_probe_thread_.join();
+    }
     // Stop and join the threads
     eviction_running_ = false;
     if (memory_eviction_) {
@@ -5237,6 +5281,598 @@ void MasterService::ReadFollowUps::Run(MasterService& service) const {
     }
 }
 
+tl::expected<GetReplicaListResponse, ErrorCode>
+MasterService::GetReplicaListWithKvcsIndex(const std::string& key,
+                                           const TenantId& tenant_id,
+                                           const std::string& backend_id) {
+    if (!tenant_id.IsValid()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto result = GetReplicaList(key, tenant_id);
+    if (result || (result.error() != ErrorCode::OBJECT_NOT_FOUND &&
+                   result.error() != ErrorCode::REPLICA_IS_NOT_READY)) {
+        return result;
+    }
+    const auto entries =
+        kvcs_index_.Lookup(ResolveRequestTenantId(tenant_id), backend_id,
+                           std::span<const std::string>(&key, 1));
+    if (entries.front()) {
+        GetReplicaListResponse response({}, 0);
+        response.kvcs_index.emplace(KvcsIndexDescriptor{
+            entries.front()->object_size,
+            {kvcs_index_.Epoch(), entries.front()->registration_seq},
+            entries.front()->chunk_size});
+        return response;
+    }
+    return result;
+}
+
+std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
+MasterService::BatchGetReplicaListWithKvcsIndex(
+    const std::vector<std::string>& keys, const TenantId& tenant_id,
+    const std::string& backend_id) {
+    if (!tenant_id.IsValid()) {
+        return {keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS)};
+    }
+    auto results = BatchGetReplicaList(keys, tenant_id);
+    std::vector<std::string> missing_keys;
+    std::vector<size_t> missing_indexes;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i] &&
+            (results[i].error() == ErrorCode::OBJECT_NOT_FOUND ||
+             results[i].error() == ErrorCode::REPLICA_IS_NOT_READY)) {
+            missing_keys.push_back(keys[i]);
+            missing_indexes.push_back(i);
+        }
+    }
+    if (missing_keys.empty()) {
+        return results;
+    }
+    const auto entries = kvcs_index_.Lookup(ResolveRequestTenantId(tenant_id),
+                                            backend_id, missing_keys);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (!entries[i]) continue;
+        GetReplicaListResponse response({}, 0);
+        response.kvcs_index.emplace(KvcsIndexDescriptor{
+            entries[i]->object_size,
+            {kvcs_index_.Epoch(), entries[i]->registration_seq},
+            entries[i]->chunk_size});
+        results[missing_indexes[i]] = std::move(response);
+    }
+    return results;
+}
+
+tl::expected<TenantId, ErrorCode> MasterService::ValidateKvcsRequest(
+    const UUID& client_id, const TenantId& tenant_id,
+    const std::string& backend_id) const {
+    if (!tenant_id.IsValid() || backend_id.empty() || client_id == UUID{}) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto tenant = ResolveTenantIdForWrite(tenant_id);
+    if (!tenant) return tl::make_unexpected(tenant.error());
+    const auto bound = kvcs_index_.BackendForTenant(*tenant);
+    if (bound && *bound != backend_id) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    // Index mutations do not require ordinary replica mounts or probe nodes.
+    // Liveness gates physical probing, not token-conditional GET-miss removal.
+    return tenant;
+}
+
+tl::expected<std::vector<KvcsIndexDescriptor>, ErrorCode>
+MasterService::RegisterKvcsObjects(const UUID& client_id,
+                                   const TenantId& tenant_id,
+                                   const std::string& backend_id,
+                                   const std::vector<KvcsIndexWrite>& objects) {
+    if (objects.size() > kKvcsMaxProbeKeys ||
+        std::any_of(objects.begin(), objects.end(), [](const auto& object) {
+            return object.key.empty() || object.object_size == 0;
+        })) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const auto tenant = ValidateKvcsRequest(client_id, tenant_id, backend_id);
+    if (!tenant) return tl::make_unexpected(tenant.error());
+    std::vector<std::string> keys;
+    std::vector<uint64_t> sizes;
+    std::vector<uint64_t> chunk_sizes;
+    keys.reserve(objects.size());
+    sizes.reserve(objects.size());
+    chunk_sizes.reserve(objects.size());
+    for (const auto& object : objects) {
+        keys.push_back(object.key);
+        sizes.push_back(object.object_size);
+        chunk_sizes.push_back(object.chunk_size);
+    }
+    auto entries =
+        kvcs_index_.Register(*tenant, backend_id, keys, sizes, chunk_sizes);
+    if (!entries) return tl::make_unexpected(entries.error());
+    std::vector<KvcsIndexDescriptor> descriptors;
+    descriptors.reserve(entries->size());
+    for (const auto& entry : *entries) {
+        descriptors.push_back({entry.object_size,
+                               {kvcs_index_.Epoch(), entry.registration_seq},
+                               entry.chunk_size});
+    }
+    return descriptors;
+}
+
+tl::expected<uint64_t, ErrorCode> MasterService::UnregisterKvcsObjects(
+    const UUID& client_id, const TenantId& tenant_id,
+    const std::string& backend_id, const UUID& epoch,
+    const std::vector<KvcsIndexRemoval>& objects) {
+    if (objects.size() > kKvcsMaxProbeKeys) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const auto tenant = ValidateKvcsRequest(client_id, tenant_id, backend_id);
+    if (!tenant) return tl::make_unexpected(tenant.error());
+    std::vector<KvcsIndexItem> items;
+    items.reserve(objects.size());
+    for (const auto& object : objects) {
+        items.push_back({object.key, {0, object.registration_seq}});
+    }
+    return kvcs_index_.RemoveIfUnchanged(*tenant, backend_id, epoch, items);
+}
+
+tl::expected<uint64_t, ErrorCode> MasterService::RemoveKvcsObjects(
+    const UUID& client_id, const TenantId& tenant_id,
+    const std::string& backend_id, const std::vector<std::string>& keys) {
+    if (keys.size() > kKvcsMaxProbeKeys) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const auto tenant = ValidateKvcsRequest(client_id, tenant_id, backend_id);
+    if (!tenant) return tl::make_unexpected(tenant.error());
+    const auto bound = kvcs_index_.BackendForTenant(*tenant);
+    if (!bound) return uint64_t{0};
+    if (*bound != backend_id) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return kvcs_index_.Remove(*tenant, keys);
+}
+
+tl::expected<uint64_t, ErrorCode> MasterService::ClearKvcsObjects(
+    const UUID& client_id, const TenantId& tenant_id,
+    const std::string& backend_id) {
+    const auto tenant = ValidateKvcsRequest(client_id, tenant_id, backend_id);
+    if (!tenant) return tl::make_unexpected(tenant.error());
+    const auto bound = kvcs_index_.BackendForTenant(*tenant);
+    if (!bound) return uint64_t{0};
+    if (*bound != backend_id) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return kvcs_index_.Clear(*tenant);
+}
+
+tl::expected<UUID, ErrorCode> MasterService::RegisterKvcsKeyPrefixes(
+    const UUID& client_id, const TenantId& tenant_id,
+    const std::string& backend_id, const std::vector<std::string>& prefixes) {
+    constexpr size_t kMaxPrefixBytes = 1024 * 1024;
+    if (prefixes.empty() || prefixes.size() > 4096) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    size_t bytes = 0;
+    for (const auto& prefix : prefixes) {
+        if (prefix.size() <= 4 || prefix.size() > kMaxPrefixBytes - bytes) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        bytes += prefix.size();
+    }
+    const auto tenant = ValidateKvcsRequest(client_id, tenant_id, backend_id);
+    if (!tenant) return tl::make_unexpected(tenant.error());
+    const auto registered =
+        kvcs_index_.RegisterKeyPrefixes(*tenant, backend_id, prefixes);
+    if (!registered) return tl::make_unexpected(registered.error());
+    return kvcs_index_.Epoch();
+}
+
+tl::expected<UUID, ErrorCode> MasterService::RegisterKvcsProbeClient(
+    const UUID& client_id, const TenantId& tenant_id,
+    const KvcsProbeRegistration& registration) {
+    if (!tenant_id.IsValid() || client_id == UUID{} ||
+        registration.backend_id.empty() || registration.rpc_address.empty()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!hasExplicitPort(registration.rpc_address) ||
+        getHostNameWithoutPort(registration.rpc_address).empty()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const auto port = TryParseInteger<uint16_t>(
+        std::string_view(registration.rpc_address)
+            .substr(registration.rpc_address.rfind(':') + 1));
+    if (!port || *port == 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const auto tenant = ResolveTenantIdForWrite(tenant_id);
+    if (!tenant) return tl::make_unexpected(tenant.error());
+    auto session = client_sessions_.BeginRegistration(client_id);
+    if (!session) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    const auto bound = kvcs_index_.BindTenant(*tenant, registration.backend_id);
+    if (!bound) return tl::make_unexpected(bound.error());
+    const auto record = session->Session();
+    session->Commit();
+    // Probe registration renews the session without completing a remount.
+    std::lock_guard<std::mutex> lock(kvcs_probe_mutex_);
+    if (kvcs_probe_stopping_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    auto node = std::find_if(kvcs_probe_nodes_.begin(), kvcs_probe_nodes_.end(),
+                             [&](const auto& node) {
+                                 return node.client_id == client_id &&
+                                        node.tenant_id == *tenant;
+                             });
+    if (kvcs_probe_registration_generation_ ==
+        std::numeric_limits<uint64_t>::max()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    KvcsProbeNode registration_node{client_id,
+                                    *tenant,
+                                    registration.backend_id,
+                                    registration.rpc_address,
+                                    record,
+                                    ++kvcs_probe_registration_generation_};
+    if (node == kvcs_probe_nodes_.end()) {
+        kvcs_probe_nodes_.push_back(std::move(registration_node));
+    } else {
+        *node = std::move(registration_node);
+    }
+    if (!kvcs_probe_thread_.joinable()) {
+        kvcs_probe_thread_ =
+            std::thread(&MasterService::KvcsProbeThreadFunc, this);
+    }
+    kvcs_probe_cv_.notify_all();
+    return kvcs_index_.Epoch();
+}
+
+bool MasterService::WaitForKvcsProbe(
+    std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock lock(kvcs_probe_mutex_);
+    return !kvcs_probe_cv_.wait_until(lock, deadline,
+                                      [this] { return kvcs_probe_stopping_; });
+}
+
+void MasterService::KvcsProbeThreadFunc() {
+    while (WaitForKvcsProbe(std::chrono::steady_clock::now())) {
+        bool worked = false;
+        try {
+            worked = RunKvcsProbePass();
+        } catch (const std::exception& error) {
+            LOG(WARNING) << "KVCS probe failed: " << error.what();
+        }
+        if (!worked) {
+            // Only idle/no-node polling. Dispatch pacing and retry backoff
+            // have their own count-based, stop-interruptible deadlines.
+            std::unique_lock lock(kvcs_probe_mutex_);
+            if (kvcs_probe_stopping_) break;
+            kvcs_probe_cv_.wait_for(lock, std::chrono::milliseconds(100));
+        }
+    }
+    // Connection destruction is on its owning coordinator, before join.
+    kvcs_probe_worker_->connection.reset();
+    kvcs_probe_worker_->connected_node.reset();
+}
+
+bool MasterService::RunKvcsProbePass() {
+    using Clock = std::chrono::steady_clock;
+    auto& worker = *kvcs_probe_worker_;
+    const auto live_nodes = [this] {
+        std::vector<KvcsProbeNode> nodes;
+        std::lock_guard lock(kvcs_probe_mutex_);
+        if (kvcs_probe_stopping_) return nodes;
+        std::erase_if(kvcs_probe_nodes_, [](const auto& node) {
+            return !node.liveness->ShouldRetainResources();
+        });
+        for (const auto& node : kvcs_probe_nodes_) {
+            if (node.liveness->IsServing()) nodes.push_back(node);
+        }
+        return nodes;
+    };
+    const auto choose_node =
+        [&](const auto& nodes, const TenantId& tenant,
+            const std::string& backend) -> std::optional<KvcsProbeNode> {
+        std::vector<const KvcsProbeNode*> matching;
+        for (const auto& node : nodes) {
+            if (node.tenant_id == tenant && node.backend_id == backend)
+                matching.push_back(&node);
+        }
+        if (matching.empty()) return std::nullopt;
+        return *matching[worker.next_node[tenant]++ % matching.size()];
+    };
+    const auto finish_round = [&](const TenantId& tenant) {
+        auto& round = worker.rounds[tenant];
+        if (round.cursor.shard < KvcsIndex::kShardCount || round.batch) return;
+        if (round.scanned != 0) {
+            const double seconds =
+                std::chrono::duration<double>(Clock::now() - round.started)
+                    .count();
+            UpdateKvcsProbeMetrics([&](auto& metrics) {
+                ++metrics.walk_completed_rounds;
+                metrics.last_round_seconds = seconds;
+                metrics.last_round_success = round.unresolved == 0;
+                if (metrics.last_round_success) ++metrics.successful_rounds;
+            });
+        }
+        round = {};
+    };
+
+    auto nodes = live_nodes();
+    if (nodes.empty()) {
+        worker.connection.reset();
+        worker.connected_node.reset();
+        return false;  // Retain cursor and current batch, not just index data.
+    }
+    std::optional<KvcsProbeNode> selected;
+    const auto tenants = kvcs_index_.Tenants();
+    // Rotate pending batches so offline tenants cannot block serving peers.
+    for (size_t i = 0; i < tenants.size(); ++i) {
+        const auto& tenant = tenants[worker.next_tenant++ % tenants.size()];
+        const auto backend = kvcs_index_.BackendForTenant(tenant);
+        if (!backend) continue;
+        selected = choose_node(nodes, tenant, *backend);
+        if (selected) break;
+    }
+    if (!selected) return false;
+
+    auto& round = worker.rounds[selected->tenant_id];
+    if (!round.batch) {
+        if (round.scanned == 0) round.started = Clock::now();
+        auto items = kvcs_index_.Scan(selected->tenant_id, selected->backend_id,
+                                      round.cursor, kvcs_probe_batch_size_);
+        round.scanned += items.size();
+        UpdateKvcsProbeMetrics(
+            [&](auto& metrics) { metrics.scanned_keys += items.size(); });
+        if (items.empty()) {
+            finish_round(selected->tenant_id);
+            return false;
+        }
+        round.batch.emplace(KvcsProbeWorkerState::Batch{
+            selected->tenant_id, selected->backend_id, kvcs_index_.Epoch(),
+            std::move(items), 0});
+    }
+
+    while (round.batch) {
+        auto& batch = *round.batch;
+        if (batch.attempts > kvcs_probe_max_retries_) {
+            // A stop or exception after the last dispatch must not grant an
+            // extra attempt when this retained batch is resumed.
+            round.unresolved += batch.items.size();
+            UpdateKvcsProbeMetrics([&](auto& metrics) {
+                metrics.unresolved_keys += batch.items.size();
+            });
+            const auto tenant = batch.tenant;
+            round.batch.reset();
+            finish_round(tenant);
+            return true;
+        }
+        auto deadline = worker.next_dispatch;
+        if (batch.attempts != 0) {
+            // Small bounded exponential backoff, shared with rate eligibility.
+            const auto backoff = std::chrono::milliseconds(
+                50u << std::min<uint32_t>(batch.attempts - 1, 4));
+            deadline = std::max(deadline, Clock::now() + backoff);
+        }
+        if (!WaitForKvcsProbe(deadline)) return false;
+        // A registration/address may have changed while waiting. Snapshot it
+        // again without holding any metadata/probe/liveness lock during IO.
+        nodes = live_nodes();
+        const auto refreshed =
+            std::find_if(nodes.begin(), nodes.end(), [&](const auto& n) {
+                return n.client_id == selected->client_id &&
+                       n.tenant_id == batch.tenant &&
+                       n.backend_id == batch.backend;
+            });
+        if (refreshed != nodes.end()) {
+            selected = *refreshed;
+        } else {
+            selected = choose_node(nodes, batch.tenant, batch.backend);
+        }
+        if (!selected) return false;
+        const auto dispatch_node = *selected;
+        const auto now = Clock::now();
+        if (worker.first_dispatch == Clock::time_point{})
+            worker.first_dispatch = now;
+        const auto spacing = std::chrono::nanoseconds(
+            (batch.items.size() * uint64_t{1000000000} +
+             kvcs_probe_keys_per_second_ - 1) /
+            kvcs_probe_keys_per_second_);
+        worker.next_dispatch = now + spacing;
+        worker.dispatched += batch.items.size();
+        const double rate = worker.dispatched /
+                            std::chrono::duration<double>(worker.next_dispatch -
+                                                          worker.first_dispatch)
+                                .count();
+        UpdateKvcsProbeMetrics([&](auto& metrics) {
+            metrics.dispatched_keys += batch.items.size();
+            if (batch.attempts != 0) metrics.retry_keys += batch.items.size();
+            metrics.dispatch_keys_per_second = rate;
+        });
+        ++batch.attempts;
+        std::vector<KvcsProbeObject> objects;
+        objects.reserve(batch.items.size());
+        for (const auto& item : batch.items) {
+            objects.push_back(
+                {item.key, item.entry.object_size, item.entry.chunk_size});
+        }
+        std::optional<std::vector<int>> statuses;
+        bool connection_error = false;
+        try {
+            if (!worker.connected_node ||
+                worker.connected_node->client_id != dispatch_node.client_id ||
+                worker.connected_node->registration_generation !=
+                    dispatch_node.registration_generation ||
+                worker.connected_node->rpc_address !=
+                    dispatch_node.rpc_address) {
+                worker.connection.reset();
+                worker.connected_node.reset();
+            }
+            if (!worker.connection) {
+                coro_rpc::coro_rpc_client::config config;
+                config.connect_timeout_duration =
+                    std::chrono::milliseconds(kvcs_probe_timeout_ms_);
+                config.request_timeout_duration =
+                    std::chrono::milliseconds(kvcs_probe_timeout_ms_);
+                worker.connection = std::make_unique<coro_rpc::coro_rpc_client>(
+                    coro_io::get_global_executor(), config);
+                if (async_simple::coro::syncAwait(worker.connection->connect(
+                        dispatch_node.rpc_address))) {
+                    connection_error = true;
+                } else {
+                    worker.connected_node = dispatch_node;
+                    UpdateKvcsProbeMetrics(
+                        [](auto& metrics) { ++metrics.connections; });
+                }
+            }
+            if (!connection_error && WaitForKvcsProbe(Clock::now())) {
+                const auto response = async_simple::coro::syncAwait(
+                    worker.connection->call<&KvcsProbeService::Probe>(
+                        batch.backend, objects,
+                        uint64_t(kvcs_probe_timeout_ms_)));
+                if (response && response->size() == batch.items.size()) {
+                    statuses = *response;
+                } else {
+                    connection_error = true;
+                }
+            }
+        } catch (const std::exception& error) {
+            LOG(WARNING) << "KVCS probe RPC failed: " << error.what();
+            connection_error = true;
+        }
+        if (connection_error) {
+            worker.connection.reset();
+            worker.connected_node.reset();
+        }
+        if (!WaitForKvcsProbe(Clock::now())) return false;
+        std::vector<KvcsIndexItem> retry;
+        uint64_t verified = 0, removed = 0, stale = 0;
+        {
+            // The record pointer, registration generation and ACTIVE guard
+            // stay current through conditional removal. No network here.
+            auto guard = client_sessions_.TryAcquireServingSession(
+                dispatch_node.client_id);
+            std::lock_guard lock(kvcs_probe_mutex_);
+            if (kvcs_probe_stopping_) return false;
+            const bool registered = std::any_of(
+                kvcs_probe_nodes_.begin(), kvcs_probe_nodes_.end(),
+                [&](const auto& n) {
+                    return n.client_id == dispatch_node.client_id &&
+                           n.tenant_id == batch.tenant &&
+                           n.registration_generation ==
+                               dispatch_node.registration_generation &&
+                           n.liveness == dispatch_node.liveness;
+                });
+            if (!statuses || !guard || !registered ||
+                guard->Session() != dispatch_node.liveness) {
+                retry = batch.items;
+            } else {
+                std::vector<std::string> keys;
+                keys.reserve(batch.items.size());
+                for (const auto& item : batch.items) keys.push_back(item.key);
+                const auto entries =
+                    kvcs_index_.Lookup(batch.tenant, batch.backend, keys);
+                std::vector<KvcsIndexItem> missing;
+                for (size_t i = 0; i < batch.items.size(); ++i) {
+                    const auto status = (*statuses)[i];
+                    if (status != 0 && status != 1) {
+                        retry.push_back(batch.items[i]);
+                    } else if (kvcs_index_.Epoch() != batch.epoch ||
+                               !entries[i] ||
+                               entries[i]->registration_seq !=
+                                   batch.items[i].entry.registration_seq) {
+                        // A concurrently changed key needs fresh coverage.
+                        ++stale;
+                    } else {
+                        ++verified;
+                        if (status == 0) missing.push_back(batch.items[i]);
+                    }
+                }
+                removed = kvcs_index_.RemoveIfUnchanged(
+                    batch.tenant, batch.backend, batch.epoch, missing);
+                // Rewrites between Lookup and removal are not fresh coverage.
+                stale += missing.size() - removed;
+                verified -= missing.size() - removed;
+            }
+        }
+        round.unresolved += stale;
+        UpdateKvcsProbeMetrics([&](auto& metrics) {
+            metrics.verified_keys += verified;
+            metrics.missing_removed += removed;
+            metrics.unresolved_keys += stale;
+        });
+        // Clear 0/1 exactly once; retry only errors.
+        batch.items = std::move(retry);
+        if (!batch.items.empty()) {
+            worker.connection.reset();
+            worker.connected_node.reset();
+        }
+        if (!batch.items.empty() && batch.attempts <= kvcs_probe_max_retries_) {
+            nodes = live_nodes();
+            selected = choose_node(nodes, batch.tenant, batch.backend);
+            if (!selected) return false;
+            continue;
+        }
+        round.unresolved += batch.items.size();
+        UpdateKvcsProbeMetrics([&](auto& metrics) {
+            metrics.unresolved_keys += batch.items.size();
+        });
+        const auto tenant = batch.tenant;
+        // Terminal, including retry exhaustion; no rollback.
+        round.batch.reset();
+        finish_round(tenant);
+    }
+    return true;
+}
+
+MasterService::KvcsProbeMetricsSnapshot
+MasterService::GetKvcsProbeMetricsSnapshot() const {
+    std::lock_guard lock(kvcs_probe_metrics_mutex_);
+    return kvcs_probe_metrics_;
+}
+
+void MasterService::UpdateKvcsProbeMetrics(
+    const std::function<void(KvcsProbeMetricsSnapshot&)>& update) {
+    std::lock_guard lock(kvcs_probe_metrics_mutex_);
+    update(kvcs_probe_metrics_);
+}
+
+std::string MasterService::SerializeKvcsProbeMetrics() const {
+    const auto snapshot = GetKvcsProbeMetricsSnapshot();
+    std::ostringstream text;
+    const auto emit = [&](const char* name, const char* type, const char* help,
+                          auto value) {
+        text << "# HELP master_kvcs_probe_" << name << ' ' << help << '\n'
+             << "# TYPE master_kvcs_probe_" << name << ' ' << type << '\n'
+             << "master_kvcs_probe_" << name << ' ' << value << '\n';
+    };
+    emit("scanned_keys_total", "counter", "Logical keys scanned",
+         snapshot.scanned_keys);
+    emit("verified_keys_total", "counter", "Fresh logical keys verified",
+         snapshot.verified_keys);
+    emit("dispatched_keys_total", "counter",
+         "Logical keys dispatched including retries", snapshot.dispatched_keys);
+    emit("retry_keys_total", "counter", "Logical keys retried",
+         snapshot.retry_keys);
+    emit("unresolved_keys_total", "counter", "Logical keys left unresolved",
+         snapshot.unresolved_keys);
+    emit("missing_removed_total", "counter",
+         "Confirmed missing logical keys removed", snapshot.missing_removed);
+    emit("connections_total", "counter", "Successful probe connections",
+         snapshot.connections);
+    emit("walk_completed_rounds_total", "counter",
+         "Cursor walks with all batches terminal",
+         snapshot.walk_completed_rounds);
+    emit("successful_rounds_total", "counter",
+         "Rounds with no unresolved logical keys", snapshot.successful_rounds);
+    emit("last_round_seconds", "gauge", "Last terminal round duration",
+         snapshot.last_round_seconds);
+    emit("last_round_success", "gauge",
+         "Last terminal round had no unresolved keys",
+         snapshot.last_round_success ? 1 : 0);
+    emit("dispatch_keys_per_second", "gauge",
+         "Observed logical dispatch rate including retries",
+         snapshot.dispatch_keys_per_second);
+    return text.str();
+}
+
 auto MasterService::GetReplicaListForAdmin(const std::string& key,
                                            const TenantId& tenant_id)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
@@ -9000,7 +9636,9 @@ size_t MasterService::GetKeyCount() const {
 
 auto MasterService::Ping(const UUID& client_id)
     -> tl::expected<PingResponse, ErrorCode> {
-    return PingResponse(view_version_, client_sessions_.Ping(client_id));
+    PingResponse response(view_version_, client_sessions_.Ping(client_id));
+    response.kvcs_index_epoch.emplace(kvcs_index_.Epoch());
+    return response;
 }
 
 tl::expected<std::string, ErrorCode> MasterService::GetFsdir() const {

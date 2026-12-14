@@ -14,6 +14,11 @@
 namespace mooncake {
 namespace {
 
+constexpr EnvironmentVariable<bool> kEnableParallelQuery{
+    "MOONCAKE_KVCS_ENABLE_PARALLEL_QUERY"};
+constexpr EnvironmentVariable<uint64_t> kProviderQueryTimeoutMs{
+    "MOONCAKE_KVCS_QUERY_TIMEOUT_MS"};
+
 bool ValidateEvictionSettings(const DistributedStorageConfig& config) {
     if (config.eviction_low_watermark < 0.0 ||
         config.eviction_low_watermark > 1.0 ||
@@ -62,6 +67,11 @@ const char* ToString(DfsAllocatorType type) {
 
 bool DistributedStorageConfig::Validate() const {
     if (UsesKvcs()) {
+        if (provider_query_timeout_ms == 0) {
+            LOG(ERROR) << "DistributedStorageConfig: provider query timeout "
+                          "must be positive";
+            return false;
+        }
         if (!single_tenant) {
             LOG(ERROR) << "DistributedStorageConfig: KVCS currently requires "
                           "single_tenant=true";
@@ -168,6 +178,22 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
                                             config.allocator_type);
     config.object_storage_config_path = Environ::ReadOr(
         Variables::MOONCAKE_KVCS_EFC_CONFIG, config.object_storage_config_path);
+    config.enable_parallel_query =
+        Environ::ReadOr(kEnableParallelQuery, config.enable_parallel_query);
+    // Parse before narrowing so out-of-range input cannot become a valid wait.
+    const auto provider_query_timeout_ms = Environ::ReadOr(
+        kProviderQueryTimeoutMs,
+        static_cast<uint64_t>(config.provider_query_timeout_ms));
+    if (provider_query_timeout_ms == 0 ||
+        provider_query_timeout_ms > std::numeric_limits<uint32_t>::max()) {
+        LOG(ERROR) << kProviderQueryTimeoutMs.name << " must be in [1, "
+                   << std::numeric_limits<uint32_t>::max()
+                   << "] milliseconds, value=" << provider_query_timeout_ms;
+        config.provider_query_timeout_ms = 0;
+    } else {
+        config.provider_query_timeout_ms =
+            static_cast<uint32_t>(provider_query_timeout_ms);
+    }
     config.enable_health_check =
         Environ::ReadOr(Variables::MOONCAKE_DISTRIBUTED_HEALTH_CHECK,
                         config.enable_health_check);
@@ -220,7 +246,9 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", deferred_free_seconds=" << deferred_free_duration.count()
         << ", eviction_check_interval_seconds="
         << eviction_check_interval.count()
-        << ", object_storage_config_path=" << object_storage_config_path;
+        << ", object_storage_config_path=" << object_storage_config_path
+        << ", enable_parallel_query=" << enable_parallel_query
+        << ", provider_query_timeout_ms=" << provider_query_timeout_ms;
     return oss.str();
 }
 

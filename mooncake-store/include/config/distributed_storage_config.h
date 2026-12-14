@@ -23,6 +23,9 @@ struct DistributedStorageConfig {
     std::chrono::seconds deferred_free_duration{30};
     std::chrono::seconds eviction_check_interval{5};
     std::string object_storage_config_path;
+    bool enable_parallel_query = false;
+    // KVCS provider queries require a timeout in [1, UINT32_MAX] milliseconds.
+    uint32_t provider_query_timeout_ms = 50;
 
     bool UsesObjectStorage() const {
         return fs_adapter_type == "oss" || fs_adapter_type == "s3" ||
