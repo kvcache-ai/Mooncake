@@ -208,6 +208,46 @@ impl<K: Hash + Ord, V> Index<K, V> {
     }
 }
 
+// Batch independent probes to overlap cache misses. The single-key path
+// remains the fallback for short tails and full-hash collisions.
+impl<V> Index<std::sync::Arc<str>, V> {
+    pub(super) fn project_many<R>(
+        &self,
+        keys: &[mooncake_store_core::ObjectKey],
+        project: impl Fn(&mooncake_store_core::ObjectKey, Option<&V>) -> R,
+    ) -> Vec<R> {
+        const WIDTH: usize = 8;
+        if self.buckets == 0 {
+            return keys.iter().map(|key| project(key, None)).collect();
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        let (chunks, tail) = keys.as_chunks::<WIDTH>();
+        for group in chunks {
+            let hashes: [u64; WIDTH] =
+                std::array::from_fn(|i| self.hash.hash_one(group[i].0.as_str()));
+            let buckets = hashes.map(|hash| {
+                let n = self.bucket(hash);
+                &self.pages[n / PAGE][n % PAGE]
+            });
+            let candidates: [Option<&Entry<_, _>>; WIDTH] =
+                std::array::from_fn(|i| buckets[i].find(hashes[i], |e| e.hash == hashes[i]));
+            for (key, candidate) in group.iter().zip(candidates) {
+                let value = match candidate {
+                    Some(entry) if entry.key.as_ref() == key.0.as_str() => Some(&entry.value),
+                    Some(_) => self.get(key.0.as_str()),
+                    None => self.overflow.get(key.0.as_str()),
+                };
+                out.push(project(key, value));
+            }
+        }
+        out.extend(
+            tail.iter()
+                .map(|key| project(key, self.get(key.0.as_str()))),
+        );
+        out
+    }
+}
+
 #[cfg(test)]
 impl<K: Hash + Ord + Borrow<Q>, V, Q: Hash + Ord + ?Sized> std::ops::Index<&Q> for Index<K, V> {
     type Output = V;
@@ -219,6 +259,41 @@ impl<K: Hash + Ord + Borrow<Q>, V, Q: Hash + Ord + ?Sized> std::ops::Index<&Q> f
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_checks_keys_and_consults_overflow() {
+        use mooncake_store_core::ObjectKey;
+        use std::sync::Arc;
+        let mut idx = Index::<Arc<str>, u64>::default();
+        idx.grow();
+        let h = idx.hash.hash_one("wanted");
+        // Force a candidate with the requested hash but a different key.
+        idx.pages[0][0].insert_unique(
+            h,
+            Entry {
+                hash: h,
+                key: Arc::from("other"),
+                value: 1,
+            },
+            |e| e.hash,
+        );
+        idx.overflow.insert(Arc::from("spill"), 3);
+        let keys: Vec<_> = (0..16)
+            .map(|i| ObjectKey::new(if i % 2 == 0 { "wanted" } else { "spill" }))
+            .collect();
+        let read = |idx: &Index<Arc<str>, u64>| idx.project_many(&keys, |_, v| v.copied());
+        assert_eq!(read(&idx), [None, Some(3)].repeat(8));
+        idx.pages[0][0].insert_unique(
+            h,
+            Entry {
+                hash: h,
+                key: Arc::from("wanted"),
+                value: 2,
+            },
+            |e| e.hash,
+        );
+        assert_eq!(read(&idx), [Some(2), Some(3)].repeat(8));
+    }
+
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     struct Collision(usize);
     impl Hash for Collision {

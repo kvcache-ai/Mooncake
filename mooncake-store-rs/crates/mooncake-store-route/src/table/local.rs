@@ -164,7 +164,11 @@ impl LocalRouteTable {
     }
 
     pub(crate) fn get_many(&self, keys: &[ObjectKey]) -> Vec<Option<ObjectRoute>> {
-        keys.iter().map(|key| self.get(key)).collect()
+        if keys.len() < 8 {
+            return keys.iter().map(|key| self.get(key)).collect();
+        }
+        self.routes
+            .project_many(keys, |_, route| route.map(|x| x.to_route()))
     }
 
     pub(crate) fn get_record(&self, key: &ObjectKey) -> RouteAuthorityRecord {
@@ -175,7 +179,14 @@ impl LocalRouteTable {
     }
 
     pub(crate) fn get_records(&self, keys: &[ObjectKey]) -> Vec<RouteAuthorityRecord> {
-        keys.iter().map(|key| self.get_record(key)).collect()
+        if keys.len() < 8 {
+            return keys.iter().map(|key| self.get_record(key)).collect();
+        }
+        self.routes
+            .project_many(keys, |key, route| RouteAuthorityRecord {
+                route: route.map(|r| r.to_route()),
+                delete_version: self.delete_marker(key),
+            })
     }
 
     pub(crate) fn get_presence(&self, key: &ObjectKey) -> RouteAuthorityPresence {
@@ -186,13 +197,18 @@ impl LocalRouteTable {
     }
 
     pub(crate) fn get_presence_many(&self, keys: &[ObjectKey]) -> Vec<RouteAuthorityPresence> {
-        keys.iter().map(|key| self.get_presence(key)).collect()
+        if keys.len() < 8 {
+            return keys.iter().map(|key| self.get_presence(key)).collect();
+        }
+        self.routes
+            .project_many(keys, |key, route| RouteAuthorityPresence {
+                live_version: route.map(|r| r.version),
+                delete_version: self.delete_marker(key),
+            })
     }
 
     pub(crate) fn contains_many(&self, keys: &[ObjectKey]) -> Vec<bool> {
-        keys.iter()
-            .map(|key| self.routes.get(key.0.as_str()).is_some())
-            .collect()
+        self.routes.project_many(keys, |_, route| route.is_some())
     }
 
     pub(crate) fn contains_readable_many(
@@ -200,15 +216,12 @@ impl LocalRouteTable {
         keys: &[ObjectKey],
         readable: &BTreeSet<ClientRuntimeId>,
     ) -> Vec<bool> {
-        keys.iter()
-            .map(|key| match self.routes.get(key.0.as_str()) {
-                None => false,
-                Some(route) => {
-                    route.replicas.iter().any(|r| readable.contains(&r.owner))
-                        || route_has_materialized_cold_backing(route)
-                }
+        self.routes.project_many(keys, |_, route| {
+            route.is_some_and(|route| {
+                route.replicas.iter().any(|r| readable.contains(&r.owner))
+                    || route_has_materialized_cold_backing(route)
             })
-            .collect()
+        })
     }
 
     pub(crate) fn evict_unreadable_routes(
@@ -973,6 +986,63 @@ mod tests {
                 && table.allocation_start_index.is_empty()
                 && table.reuse_index.is_empty()
         );
+    }
+
+    #[test]
+    fn batched_projections_match_scalar_reads_across_boundaries() {
+        let mut table = LocalRouteTable::default();
+        let keys: Vec<_> = (0..65)
+            .map(|i| ObjectKey::new(format!("tenant::key-{}", i % 13)))
+            .collect();
+        assert_eq!(table.contains_many(&keys), vec![false; keys.len()]);
+        for (i, key) in keys.iter().take(11).enumerate() {
+            let mut route = test_route(key, i as u64 + 1);
+            if i == 1 {
+                route.cold_backing = Some(mooncake_store_core::ColdBackingRoute {
+                    owner: route.replicas[0].owner.clone(),
+                    cold_tier_id: "cold".into(),
+                    object_locator: "object".into(),
+                    length: 100,
+                    checksum: Some(42),
+                    state: ColdBackingState::Materialized,
+                    replicas: vec![],
+                });
+            }
+            table.replace(key, Some(&route));
+            if i % 3 == 2 {
+                table.replace(key, None);
+            }
+        }
+        for n in 0..=keys.len() {
+            let batch = &keys[..n];
+            assert_eq!(
+                table.get_records(batch),
+                batch
+                    .iter()
+                    .map(|k| table.get_record(k))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                table.contains_readable_many(batch, &BTreeSet::new()),
+                batch.iter().map(|k| k == &keys[1]).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                table.get_many(batch),
+                batch.iter().map(|k| table.get(k)).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                table.contains_many(batch),
+                batch
+                    .iter()
+                    .map(|k| table.get(k).is_some())
+                    .collect::<Vec<_>>()
+            );
+            let expected = batch
+                .iter()
+                .map(|k| table.get_presence(k))
+                .collect::<Vec<_>>();
+            assert_eq!(table.get_presence_many(batch), expected);
+        }
     }
 
     #[test]
