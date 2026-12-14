@@ -6059,6 +6059,123 @@ TEST_F(StorageBackendTest,
 }
 
 TEST_F(StorageBackendTest,
+       OffsetAllocatorStorageBackend_Persist_RemoveAllThenCrashRecoversEmpty) {
+    // RemoveAll() swaps in a capacity-sized sparse file. A crash before the
+    // next checkpoint must not let the old checkpoint vouch for its zeroed
+    // headers (which once surfaced as a phantom key "").
+    auto config = MakeOffsetPersistConfig(data_path, 64 * 1024);
+    OffsetAllocatorBackendConfig backend_cfg;
+    backend_cfg.persist_mode = OffsetPersistMode::kStrict;
+
+    const std::string value(1000, 'a');
+    {
+        OffsetAllocatorStorageBackend backend(config, backend_cfg);
+        ASSERT_TRUE(backend.Init());
+        std::vector<std::unique_ptr<char[]>> buffers;
+        for (const char* key : {"key_a", "key_b"}) {
+            auto batch = MakeSingleKeyBatch(key, value, buffers);
+            ASSERT_TRUE(
+                backend.BatchOffload(batch, NoopCompleteHandler(), nullptr));
+        }
+        backend.RemoveAll();
+        backend.SetSkipFinalCheckpointForTest();
+    }  // simulated crash: no checkpoint after RemoveAll()
+
+    OffsetAllocatorStorageBackend recovered(config, backend_cfg);
+    ASSERT_TRUE(recovered.Init());
+    size_t recovered_keys = 0;
+    ASSERT_TRUE(recovered.ScanMeta([&](const std::vector<std::string>& keys,
+                                       std::vector<StorageObjectMetadata>&) {
+        recovered_keys += keys.size();
+        return ErrorCode::OK;
+    }));
+    EXPECT_EQ(recovered_keys, 0u);
+    EXPECT_FALSE(recovered.IsExist("").value_or(true));
+    EXPECT_FALSE(recovered.IsExist("key_a").value_or(true));
+
+    // The recovered backend is still writable and readable.
+    std::vector<std::unique_ptr<char[]>> buffers;
+    auto batch = MakeSingleKeyBatch("key_c", value, buffers);
+    ASSERT_TRUE(recovered.BatchOffload(batch, NoopCompleteHandler(), nullptr));
+    EXPECT_EQ(LoadOne(recovered, "key_c", value.size()),
+              std::make_optional(value));
+}
+
+TEST_F(
+    StorageBackendTest,
+    OffsetAllocatorStorageBackend_Persist_FailedRemoveAllInvalidatesRecords) {
+    // When RemoveAll() cannot create the replacement file, the old inode and
+    // checkpoint stay. The removed records must still not come back after a
+    // crash.
+    if (geteuid() == 0) {
+        GTEST_SKIP() << "root ignores the directory permissions used here";
+    }
+    auto config = MakeOffsetPersistConfig(data_path, 64 * 1024);
+    OffsetAllocatorBackendConfig backend_cfg;
+    backend_cfg.persist_mode = OffsetPersistMode::kStrict;
+
+    const std::string value(1000, 'a');
+    {
+        OffsetAllocatorStorageBackend backend(config, backend_cfg);
+        ASSERT_TRUE(backend.Init());
+        std::vector<std::unique_ptr<char[]>> buffers;
+        for (const char* key : {"key_a", "key_b"}) {
+            auto batch = MakeSingleKeyBatch(key, value, buffers);
+            ASSERT_TRUE(
+                backend.BatchOffload(batch, NoopCompleteHandler(), nullptr));
+        }
+        // A read-only directory makes creating "kv_cache.data.reset" fail.
+        const auto perms = fs::status(data_path).permissions();
+        fs::permissions(data_path,
+                        fs::perms::owner_read | fs::perms::owner_exec);
+        backend.RemoveAll();
+        fs::permissions(data_path, perms);
+        EXPECT_FALSE(backend.IsExist("key_a").value_or(true));
+        backend.SetSkipFinalCheckpointForTest();
+    }  // simulated crash: the pre-RemoveAll checkpoint is still on disk
+
+    OffsetAllocatorStorageBackend recovered(config, backend_cfg);
+    ASSERT_TRUE(recovered.Init());
+    EXPECT_FALSE(recovered.IsExist("key_a").value_or(true));
+    EXPECT_FALSE(recovered.IsExist("key_b").value_or(true));
+}
+
+TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_RemoveAllClearsFifo) {
+    // Stale FIFO slots left by RemoveAll() would use up the eviction scan
+    // budget once the store refills.
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.total_size_limit = 64 * 1024;
+    config.total_keys_limit = 100;
+    OffsetAllocatorBackendConfig evict_cfg;
+    evict_cfg.eviction_policy = OffsetEvictionPolicy::FIFO;
+    OffsetAllocatorStorageBackend backend(config, evict_cfg);
+    ASSERT_TRUE(backend.Init());
+
+    // FIFO slots are only tracked when there is an eviction handler.
+    auto eviction_handler = [](const std::vector<std::string>&) {
+        return tl::expected<void, ErrorCode>{};
+    };
+    const std::string value(1000, 'x');
+    std::vector<std::unique_ptr<char[]>> buffers;
+    for (const char* key : {"key_a", "key_b", "key_c"}) {
+        auto batch = MakeSingleKeyBatch(key, value, buffers);
+        ASSERT_TRUE(backend.BatchOffload(batch, NoopCompleteHandler(),
+                                         eviction_handler));
+    }
+    ASSERT_EQ(backend.GetFifoIndexSizeForTest(), 3u);
+
+    backend.RemoveAll();
+    EXPECT_EQ(backend.GetFifoIndexSizeForTest(), 0u);
+
+    auto batch = MakeSingleKeyBatch("key_d", value, buffers);
+    ASSERT_TRUE(
+        backend.BatchOffload(batch, NoopCompleteHandler(), eviction_handler));
+    EXPECT_EQ(backend.GetFifoIndexSizeForTest(), 1u);
+}
+
+TEST_F(StorageBackendTest,
        OffsetAllocatorStorageBackend_Persist_RelaxedDestructorCheckpoint) {
     // kRelaxed with a long interval only checkpoints the first batch;
     // the destructor's final checkpoint must cover the rest.

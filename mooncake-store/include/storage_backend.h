@@ -29,6 +29,7 @@
 #include "types.h"
 
 namespace mooncake {
+class GdsFile;
 struct FileRecord {
     std::string path;
     uint64_t size;
@@ -355,6 +356,10 @@ struct FileStorageConfig {
     // Use io_uring for file I/O instead of POSIX pread/pwrite
     bool use_uring = false;
 
+    // Use cuFile GDS for GPU buffers in STORE_USE_GDS builds; falls back to
+    // host I/O when unavailable.
+    bool enable_gds = false;
+
     // DFS control-plane mode. Enabled for filesystem-mode distributed storage
     // and KVCS; other object stores use the regular offload control plane.
     bool enable_dfs = false;
@@ -445,6 +450,11 @@ class StorageBackendInterface {
     }
 
     virtual tl::expected<bool, ErrorCode> IsEnableOffloading() = 0;
+
+    // True if the GPU device slice can be written without host staging.
+    virtual bool CanOffloadDeviceSlice(const Slice& /* slice */) const {
+        return false;
+    }
 
     virtual tl::expected<void, ErrorCode> ScanMeta(
         const std::function<ErrorCode(
@@ -1679,6 +1689,16 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         return eviction_skips_.load(std::memory_order_relaxed);
     }
 
+    // True if GDS is compiled in, enabled, and its cuFile handle is open.
+    bool IsGdsEnabled() const;
+
+    bool CanOffloadDeviceSlice(const Slice& slice) const override;
+
+    // Registers / deregisters a 4 KiB-aligned GPU buffer with cuFile, avoiding
+    // per-I/O mapping cost on hardware GDS.
+    tl::expected<void, ErrorCode> RegisterGdsBuffer(void* dev_ptr, size_t size);
+    tl::expected<void, ErrorCode> DeregisterGdsBuffer(void* dev_ptr);
+
     void RemoveAll() override;
 
     // On-disk record layout v3 (single definition, shared by the write,
@@ -1849,6 +1869,34 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         UringFile& file, const std::vector<ReadPlan*>& plans);
 #endif
 
+    struct BackingHandles {
+        std::shared_ptr<StorageFile> data_file;
+        std::shared_ptr<GdsFile> gds_file;
+        // backing_generation_ when the pair was read.
+        uint64_t generation = 0;
+    };
+
+    BackingHandles GetBackingHandles() const;
+    // With GDS configured, records are rounded up to 4 KiB so later GPU extents
+    // stay aligned.
+    uint64_t AllocSizeForRecord(uint64_t record_size) const;
+    BackingHandles SetBackingHandles(std::shared_ptr<StorageFile> data_file,
+                                     std::shared_ptr<GdsFile> gds_file);
+    // Bumps backing_generation_ and installs the new pair, if any, in one
+    // critical section.
+    BackingHandles ResetBackingHandles(std::shared_ptr<StorageFile> data_file,
+                                       std::shared_ptr<GdsFile> gds_file);
+
+#ifdef STORE_USE_GDS
+    std::shared_ptr<GdsFile> OpenGdsFileForPath(
+        const std::string& open_path, const std::string& logical_path) const;
+
+    // Reads GPU-destined records into device memory with batched cuFile reads,
+    // after checking headers and keys on host.
+    static tl::expected<void, ErrorCode> ReadRecordsGds(
+        GdsFile& gds_file, const std::vector<ReadPlan*>& plans);
+#endif
+
     // Alignment O_DIRECT wants for buffer, length and file offset.
     static constexpr uint64_t kDirectIoAlignment = 4096;
 
@@ -1882,8 +1930,7 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         // Byte offset in data file where record is stored
         uint64_t offset;
 
-        // Total record size: header + key + padding + value
-        // (see RecordHeader::RecordSize)
+        // Record size, rounded as AllocSizeForRecord() does.
         uint32_t total_size;
 
         // Value size only (excluding header and key)
@@ -1958,12 +2005,15 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // Thread-safe allocator managing free space within [0, capacity_) range
     std::shared_ptr<offset_allocator::OffsetAllocator> allocator_;
 
-    // File handle wrapper for I/O operations using preadv/pwritev. Held as a
-    // shared_ptr so that an in-flight BatchLoad (which copies it into its
-    // ReadPlan under the shard lock) keeps the old file alive while RemoveAll
-    // rebinds this member to a freshly rebuilt file. Avoids use-after-free
-    // when RemoveAll runs concurrently with a reader on another thread.
+    // Serializes RemoveAll() file/GDS rebuilds outside the shard locks.
+    mutable std::mutex remove_all_mutex_;
+    // Protects (data_file_, gds_file_) as a consistent pair.
+    mutable std::mutex handles_mutex_;
     std::shared_ptr<StorageFile> data_file_;
+    std::shared_ptr<GdsFile> gds_file_;
+    // Bumped by RemoveAll(); writers pinned to an older generation drop their
+    // keys.
+    std::atomic<uint64_t> backing_generation_{0};
 
     // Sharded metadata maps: one map per shard with its own lock (prevents data
     // races)
@@ -2009,7 +2059,8 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // pinned in out_pending until notification succeeds.
     void EvictToMakeRoom(int64_t required_bytes, size_t min_victims,
                          const std::unordered_set<std::string>& batch_keys,
-                         PendingEviction& out_pending);
+                         PendingEviction& out_pending,
+                         int64_t pending_keys = 0);
 
     // Restore prepared victims when the master rejects their removal.
     void RestorePreparedEviction(PendingEviction&& pending);
@@ -2087,6 +2138,26 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     }
     size_t GetAllEvictedThisBatchSizeForTest() const {
         return all_evicted_this_batch_.size();
+    }
+    int64_t GetTotalSizeForTest() const {
+        return total_size_.load(std::memory_order_relaxed);
+    }
+    size_t GetFifoIndexSizeForTest() const {
+        MutexLocker ev(&eviction_mutex_);
+        return fifo_index_.size();
+    }
+    // Simulates a GDS handle that failed to (re)open while enable_gds stays
+    // set, as after a RemoveAll() whose OpenGdsFileForPath() failed.
+    void DropGdsHandleForTest() {
+        std::lock_guard<std::mutex> lock(handles_mutex_);
+        gds_file_.reset();
+    }
+    std::optional<uint64_t> GetObjectOffsetForTest(const std::string& key) {
+        auto& shard = shards_[ShardForKey(key)];
+        SharedMutexLocker lk(&shard.mutex, shared_lock);
+        auto it = shard.map.find(key);
+        if (it == shard.map.end()) return std::nullopt;
+        return it->second.offset;
     }
     int64_t GetMetadataSaveFailures() const {
         return metadata_save_failures_.load(std::memory_order_relaxed);

@@ -1029,6 +1029,14 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             device::GetAcceleratorRegistry().RuntimeAccelerators();
 
         for (auto& [obj_key, slices] : batch_object) {
+            if (!slices.empty() &&
+                std::all_of(
+                    slices.begin(), slices.end(), [this](const Slice& slice) {
+                        return storage_backend_->CanOffloadDeviceSlice(slice);
+                    })) {
+                host_batch_object[obj_key] = slices;
+                continue;
+            }
             std::vector<Slice> host_slices;
             bool obj_success = true;
             for (const auto& slice : slices) {

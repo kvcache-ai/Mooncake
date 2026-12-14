@@ -111,6 +111,19 @@ fn oss_adapter_enabled(build_dir: &std::path::Path) -> Option<bool> {
         })
 }
 
+fn cmake_cache_bool(build_dir: &std::path::Path, name: &str) -> Option<bool> {
+    let cache_path = build_dir.join("CMakeCache.txt");
+    println!("cargo:rerun-if-changed={}", cache_path.display());
+    let prefix = format!("{name}:BOOL=");
+    fs::read_to_string(cache_path)
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(prefix.as_str())
+                .map(|value| matches!(value.to_ascii_uppercase().as_str(), "ON" | "TRUE" | "1"))
+        })
+}
+
 fn emit_link_searches(search_dirs: &[PathBuf]) {
     for dir in search_dirs {
         println!("cargo:rustc-link-search=native={}", dir.display());
@@ -422,6 +435,12 @@ fn main() {
     if oss_adapter_enabled(&oss_build_dir).unwrap_or_else(|| has_library(&search_dirs, &["crypto"]))
     {
         println!("cargo:rustc-link-lib=crypto");
+    }
+
+    // STORE_USE_GDS links the Store against cuFile, which does not propagate
+    // into Cargo either.
+    if cmake_cache_bool(&oss_build_dir, "STORE_USE_GDS").unwrap_or(false) {
+        println!("cargo:rustc-link-lib=cufile");
     }
 
     if has_gcov_runtime || has_library(&search_dirs, &["gcov"]) {
