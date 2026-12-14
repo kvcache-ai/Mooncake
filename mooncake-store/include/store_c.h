@@ -26,7 +26,7 @@ typedef void *mooncake_store_t;
 
 /*
  * Binding ABI for the typed MasterClient methods in mooncake_store::master.
- * Arguments and results use the in-process v1 layout (store_c.cpp),
+ * Arguments and results use the v1 layout in rust/native/master_rpc.cpp,
  * never the network protocol. The callback supplies writable space for the
  * result and retains ownership. Neither pointer is retained after return.
  * A negative return is an ErrorCode. Never retry a mutation on a buffer error.

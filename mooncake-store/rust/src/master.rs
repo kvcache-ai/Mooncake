@@ -567,7 +567,7 @@ impl Decode for ReplicaLocation {
     }
 }
 
-// In-process v1 field layout. Keep in sync with src/store_c.cpp.
+// In-process v1 field layout. Keep in sync with rust/native/master_rpc.cpp.
 // Decoding borrows the input only for the duration of the call.
 pub(crate) trait Encode {
     fn encode(&self, out: &mut Vec<u8>);
