@@ -33,10 +33,9 @@ const EXTENT_STORE_PACKED_BLOCK_TARGET_BYTES: u64 = 320 * 1024;
 const EXTENT_STORE_PACKED_BLOCK_MAX_ENTRIES: u64 = 64;
 const EXTENT_STORE_PACKED_BLOCK_MAX_PAYLOAD_BYTES: u64 = EXTENT_STORE_PACKED_BLOCK_TARGET_BYTES / 2;
 const EXTENT_STORE_PACKED_ENTRY_INDEX_LEN: u64 = 24;
-// Sweep deletions are journaled with a fixed generation so replaying the same
-// record stays idempotent: the on-disk header never changes, only the route
-// set does. Allocation generations start at 1, so this cannot collide.
-const EXTENT_STORE_SWEEP_GENERATION: u64 = 0;
+// The orphan sweep must journal the allocation generation. The header does
+// not store it, and generation 0 is not a stand-in: delete dedup includes the
+// generation, so a sentinel would miss a normal delete and apply it again.
 // Direct I/O requires a fully aligned record. Payloads arriving from the
 // cold-tier API are ordinary slices, so the worker may need a bounce buffer.
 // Keep the default bounded, while allowing larger records through the existing
@@ -933,6 +932,10 @@ struct ExtentStoreSegment {
     // so an append cannot land on it, and reads treat the payload as absent.
     // Delete removes the mark and only then returns the slot to the free list.
     corrupt_records: BTreeSet<(u64, u64)>,
+    // Allocation generation of the latest record this process placed at each
+    // offset. Headers do not store it. The sweep uses this value, or a
+    // generation already recorded by delete, and skips anything else.
+    allocation_generations: BTreeMap<u64, u64>,
     // Allocation time of the last record placed in this segment. The orphan
     // sweep freezes a segment only when this predates its grace cutoff, so a
     // write that took a free extent but has not landed yet is never scanned.
@@ -2338,7 +2341,7 @@ impl ExtentStoreEngine {
                         record_len: header.record_len,
                         value_offset: header.value_offset,
                         value_len: header.value_len,
-                        generation: EXTENT_STORE_SWEEP_GENERATION,
+                        generation: 0,
                     });
                 }
                 Ok(())
@@ -2423,7 +2426,7 @@ impl ExtentStoreEngine {
                 record_len: header.record_len,
                 value_offset,
                 value_len,
-                generation: EXTENT_STORE_SWEEP_GENERATION,
+                generation: 0,
             });
         }
         if live_values.is_some() && !matched_live {
@@ -2456,8 +2459,33 @@ impl ExtentStoreEngine {
         candidates: &[ExtentStoreLocator],
         stats: &mut ExtentStoreOrphanSweepStats,
     ) -> Result<()> {
+        let resolved = {
+            let inner = self.inner.lock();
+            let Some(segment) = inner.segments.get(&segment_id) else {
+                return Ok(());
+            };
+            let mut resolved = Vec::new();
+            for candidate in candidates {
+                // The scan cannot see the allocation generation. Resolve it
+                // before the journal so a later delete of the same allocation
+                // dedups, and skip a candidate that cannot be resolved.
+                let Some(generation) = allocation_generation_for_sweep(segment, candidate) else {
+                    continue;
+                };
+                let mut candidate = *candidate;
+                candidate.generation = generation;
+                if extent_store_locator_deleted(segment, &candidate) {
+                    continue;
+                }
+                resolved.push(candidate);
+            }
+            resolved
+        };
+        if resolved.is_empty() {
+            return Ok(());
+        }
         let journal = { self.inner.lock().delete_journal.clone() };
-        for candidate in candidates {
+        for candidate in &resolved {
             append_delete_journal_record(&journal, candidate)?;
         }
 
@@ -2470,7 +2498,7 @@ impl ExtentStoreEngine {
             let Some(segment) = inner.segments.get_mut(&segment_id) else {
                 return Ok(());
             };
-            for candidate in candidates {
+            for candidate in &resolved {
                 if extent_store_locator_deleted(segment, candidate) {
                     continue;
                 }
@@ -3228,6 +3256,62 @@ fn extent_store_locator_within_segment(
     Ok(locator_end <= segment.live_bytes.saturating_add(segment.dead_bytes))
 }
 
+fn allocation_generation_for_sweep(
+    segment: &ExtentStoreSegment,
+    locator: &ExtentStoreLocator,
+) -> Option<u64> {
+    if let Some(generation) = segment.allocation_generations.get(&locator.offset) {
+        return Some(*generation);
+    }
+    // Restart drops the in-memory map. A delete marker still has the allocation
+    // generation, but only when that marker already identifies this locator.
+    // A stale marker for a reused offset must not be applied to the new record.
+    recorded_delete_generation(segment, locator)
+}
+
+fn recorded_delete_generation(
+    segment: &ExtentStoreSegment,
+    locator: &ExtentStoreLocator,
+) -> Option<u64> {
+    let mut found = None;
+    for generation in deleted_extent_generations(segment, locator.offset, locator.record_len).chain(
+        deleted_extent_generations(segment, locator.value_offset, locator.value_len),
+    ) {
+        let mut candidate = *locator;
+        candidate.generation = generation;
+        if !extent_store_locator_deleted(segment, &candidate) {
+            continue;
+        }
+        match found {
+            None => found = Some(generation),
+            Some(existing) if existing == generation => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+fn deleted_extent_generations(
+    segment: &ExtentStoreSegment,
+    offset: u64,
+    len: u64,
+) -> impl Iterator<Item = u64> + '_ {
+    let start = ExtentStoreDeletedExtent {
+        offset,
+        len,
+        generation: 0,
+    };
+    let end = ExtentStoreDeletedExtent {
+        offset,
+        len,
+        generation: u64::MAX,
+    };
+    segment
+        .deleted_extents
+        .range(start..=end)
+        .map(|extent| extent.generation)
+}
+
 fn extent_store_locator_deleted(
     segment: &ExtentStoreSegment,
     locator: &ExtentStoreLocator,
@@ -3487,6 +3571,7 @@ fn reserve_extent_store_record_space(
         segment.live_bytes = segment.live_bytes.saturating_add(record_len);
         segment.dead_bytes = segment.dead_bytes.saturating_sub(record_len);
         segment.last_allocated_at = std::time::SystemTime::now();
+        segment.allocation_generations.insert(offset, generation);
         return Ok(ExtentStoreRecordAllocation {
             segment_id,
             offset,
@@ -3556,6 +3641,7 @@ fn reserve_extent_store_record_space(
         .expect("active extent store segment was checked");
     segment.live_bytes = segment.live_bytes.saturating_add(record_len);
     segment.last_allocated_at = std::time::SystemTime::now();
+    segment.allocation_generations.insert(offset, generation);
     Ok(ExtentStoreRecordAllocation {
         segment_id,
         offset,
@@ -7481,6 +7567,98 @@ mod extent_store_engine_tests {
             .get(&locators[0], 256)
             .expect("referenced packed entry stays readable")
             .is_some());
+    }
+
+    #[test]
+    fn extent_store_orphan_sweep_does_not_reapply_a_normal_delete() {
+        let root = test_extent_store_root("orphan-sweep-normal-delete");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), 64 * 1024).expect("engine");
+        let payload = vec![0x5au8; 2048];
+        let sealed = fill_first_segment(&engine, payload.len());
+        assert!(sealed.len() >= 2, "sealed segment should hold A and B");
+        let keep = sealed[0].clone();
+        let deleted = sealed[1].clone();
+        let keep_decoded = ExtentStoreLocator::decode(&keep).expect("decode A");
+        assert!(engine.delete(&deleted).expect("normal delete of B"));
+        let mut live = ExtentStoreLiveIndex::default();
+        assert!(live.insert_locator(&keep));
+        let stats = engine.orphan_sweep(&live, 4, orphan_sweep_cutoff());
+        assert_eq!(stats.unlinked_segments, 0);
+        // A stays referenced and B was already deleted, so neither is reclaimed.
+        assert_eq!(stats.reclaimed_records as usize, sealed.len() - 2);
+        assert!(engine.maintenance_stats().live_bytes > 0);
+        let got = engine
+            .get(&keep, payload.len() as u64)
+            .expect("read A")
+            .expect("A should remain");
+        assert_eq!(got, payload);
+        let segment_path = root
+            .path()
+            .join("segments")
+            .join(format!("{:016x}.seg", keep_decoded.segment_id));
+        assert!(
+            segment_path.exists(),
+            "segment still referenced by A must stay on disk"
+        );
+    }
+
+    #[test]
+    fn extent_store_orphan_sweep_does_not_decrement_packed_live_count_twice() {
+        let root = test_extent_store_root("orphan-sweep-packed-delete");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), 256 * 1024).expect("engine");
+        let kept_payload = vec![0x33u8; 256];
+        let deleted_payload = vec![0x44u8; 256];
+        let writes = [
+            ExtentStoreWrite {
+                logical_locator: "kv/packed/keep",
+                payload: kept_payload.as_slice(),
+                checksum: None,
+            },
+            ExtentStoreWrite {
+                logical_locator: "kv/packed/delete",
+                payload: deleted_payload.as_slice(),
+                checksum: None,
+            },
+        ];
+        let locators = engine.put_batch(&writes);
+        let keep = locators[0].as_ref().expect("packed keep").clone();
+        let deleted = locators[1].as_ref().expect("packed delete").clone();
+        let keep_decoded = ExtentStoreLocator::decode(&keep).expect("decode keep");
+        let deleted_decoded = ExtentStoreLocator::decode(&deleted).expect("decode delete");
+        assert_eq!(keep_decoded.segment_id, deleted_decoded.segment_id);
+        assert_eq!(keep_decoded.offset, deleted_decoded.offset);
+        {
+            let mut inner = engine.inner.lock();
+            inner.active_segment_id = keep_decoded.segment_id.saturating_add(1);
+            inner.active_offset = 0;
+        }
+        assert!(engine.delete(&deleted).expect("normal packed delete"));
+        assert_eq!(packed_live_count(&engine, &keep_decoded), 1);
+        let mut live = ExtentStoreLiveIndex::default();
+        assert!(live.insert_locator(&keep));
+        let stats = engine.orphan_sweep(&live, 4, orphan_sweep_cutoff());
+        assert_eq!(stats.reclaimed_records, 0);
+        assert_eq!(stats.unlinked_segments, 0);
+        assert_eq!(packed_live_count(&engine, &keep_decoded), 1);
+        let got = engine
+            .get(&keep, kept_payload.len() as u64)
+            .expect("read packed entry")
+            .expect("referenced packed entry should remain");
+        assert_eq!(got, kept_payload);
+    }
+
+    fn packed_live_count(engine: &ExtentStoreEngine, locator: &ExtentStoreLocator) -> u32 {
+        let inner = engine.inner.lock();
+        inner
+            .segments
+            .get(&locator.segment_id)
+            .expect("packed segment")
+            .packed_blocks
+            .get(&(locator.offset, locator.record_len))
+            .expect("packed block")
+            .live_count
     }
 
     #[test]

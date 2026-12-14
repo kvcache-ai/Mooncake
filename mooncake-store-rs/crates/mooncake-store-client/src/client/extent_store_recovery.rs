@@ -1195,6 +1195,7 @@ fn open_segment(
         deleted_extents: BTreeSet::new(),
         packed_blocks: BTreeMap::new(),
         corrupt_records: BTreeSet::new(),
+        allocation_generations: BTreeMap::new(),
         last_allocated_at: std::time::SystemTime::now(),
     })
 }
