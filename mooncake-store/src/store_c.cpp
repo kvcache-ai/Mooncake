@@ -210,7 +210,37 @@ ErrorCode allocate_drain_results(
 
 }  // namespace
 
+namespace mooncake {
+struct StoreMasterRpc {
+    static std::shared_ptr<MasterClient> acquire(mooncake_store_t store) {
+        if (!store) return {};
+        auto client = as_client(store)->client_;
+        if (!client) return {};
+        return {client, &client->master_client_};
+    }
+};
+
+int invokeMasterRpc(MasterClient &master, std::string_view method,
+                    std::span<const uint8_t> args, mooncake_rpc_buffer_t buffer,
+                    void *context);
+}  // namespace mooncake
+
 extern "C" {
+
+int mooncake_store_master_rpc_v1(mooncake_store_t store, const char *method,
+                                 const uint8_t *args, size_t size,
+                                 mooncake_rpc_buffer_t buffer, void *context) {
+    if (!method || (size && !args) || !buffer)
+        return toInt(ErrorCode::INVALID_PARAMS);
+    try {
+        auto master = mooncake::StoreMasterRpc::acquire(store);
+        if (!master) return toInt(ErrorCode::INVALID_PARAMS);
+        return mooncake::invokeMasterRpc(*master, method, {args, size}, buffer,
+                                         context);
+    } catch (...) {
+        return toInt(ErrorCode::INTERNAL_ERROR);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Lifecycle

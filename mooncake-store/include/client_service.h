@@ -1080,6 +1080,7 @@ class Client {
 
    private:
     friend class RealClient;
+    friend struct StoreMasterRpc;
 
     struct CreateFailure {
         ErrorCode code;

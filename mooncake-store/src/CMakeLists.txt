@@ -179,6 +179,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     device/xpu_accelerator_device.cpp
     local_hot_cache.cpp
     store_c.cpp
+    store_master_rpc.cpp
     memory_alloc.cpp
     ssd_register_client.cpp)
 

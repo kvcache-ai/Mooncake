@@ -26,7 +26,7 @@ use crate::error::StoreError;
 // libloading bindings (ffi_dlopen.rs).
 #[cfg(feature = "link")]
 #[allow(dead_code)]
-mod ffi {
+pub(crate) mod ffi {
     #![allow(non_snake_case)]
     #![allow(non_camel_case_types)]
     #![allow(non_upper_case_globals)]
@@ -35,7 +35,7 @@ mod ffi {
 }
 
 #[cfg(all(feature = "dlopen", not(feature = "link")))]
-use crate::ffi_dlopen as ffi;
+pub(crate) use crate::ffi_dlopen as ffi;
 
 // ---------------------------------------------------------------------------
 // ReplicateConfig
@@ -143,7 +143,7 @@ impl ReplicateConfig {
 ///
 /// The store is automatically destroyed when dropped.
 pub struct MooncakeStore {
-    handle: ffi::mooncake_store_t,
+    pub(crate) handle: ffi::mooncake_store_t,
 }
 
 // The underlying C object is internally synchronised; sharing the handle

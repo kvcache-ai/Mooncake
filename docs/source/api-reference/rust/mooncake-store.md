@@ -47,6 +47,76 @@ fn main() -> Result<(), mooncake_store::StoreError> {
 }
 ```
 
+## Master RPCs
+
+The existing `MooncakeStore` handle also exposes the RPC methods of the
+C++ `MasterClient`. Both the `link` and `dlopen` features use the same native
+client, connection policy and tenant as the store. For metadata-only access,
+use `rpc_only` with zero segment and buffer sizes. The metadata argument is
+required by setup but no transfer engine is started.
+
+```rust
+use mooncake_store::{master::ReplicaLocation, MooncakeStore, StoreError};
+
+fn lookup() -> Result<(), StoreError> {
+    let store = MooncakeStore::new()?;
+    store.setup("127.0.0.1", "P2PHANDSHAKE", 0, 0, "rpc_only", "", "127.0.0.1:50051")?;
+    let keys = ["block-0", "block-1"];
+    let results = store.batch_get_replica_list_read_only(&keys)?;
+    for (key, result) in keys.iter().zip(results) {
+        match result {
+            Ok(response) => {
+                for replica in response.replicas {
+                    match replica.descriptor_variant {
+                        ReplicaLocation::Memory(m) =>
+                            println!("{key} in memory at {}", m.buffer_descriptor.transport_endpoint),
+                        ReplicaLocation::LocalDisk(d) =>
+                            println!("{key} on local disk at {:?}", d.client_id),
+                        other => println!("{key} at {other:?}"),
+                    }
+                }
+            }
+            Err(StoreError::OperationFailed(-704)) => println!("{key} missing"),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+```
+
+The read-only variants call the admin lookup RPCs without granting leases.
+A returned TTL does not authorize a data read. Use `get_replica_list` or
+`batch_get_replica_list` for normal lookup semantics. Each descriptor carries
+the native fields for its tier. File-backed and shared KV variants may have
+no worker endpoint.
+
+- C++ method names use snake case in Rust. Explicit tenant overloads end in
+  `_for_tenant`. The task-based offload notification is
+  `notify_offload_success_for_tasks`. Pass C++ default arguments explicitly.
+- `master_remove`, `master_remove_all` and `master_remove_by_regex` expose the
+  direct RPCs alongside the existing high-level removal methods. Batch calls
+  such as `batch_remove(&keys, true)` and `batch_update_soft_pin(&keys, ttl_ms)`
+  preserve individual results in input order. A TTL of zero clears a soft pin.
+- `mooncake_store::master` contains the typed parameters and results for
+  segments, placement, offload, promotion, cold writes, copy/move tasks,
+  drain jobs, gather, Engram and weight management. Weight calls return
+  `Result<Result<T, WeightManagementError>, StoreError>`.
+- The low-level put and upsert APIs use `master::ReplicateConfig` with the
+  full C++ placement options. Start, end and revoke only manage metadata.
+  Complete the data transfer before publishing a write. Use the ordinary
+  store methods for managed I/O. Segment and task lifecycle calls are for
+  clients that own and coordinate those resources.
+- The current Master does not register `CalcCacheStats`. As in C++,
+  `calc_cache_stats()` returns `OperationFailed(-902)` (RPC not supported)
+  against this server. `MountSSDSegment` has only a C++ declaration and
+  no callable implementation. Use the appropriate local disk or NoF RPC
+  for your segment type.
+- Use a matching native library for new RPCs. An older shared library still
+  supports existing operations with `dlopen`. Calling an extension that the
+  library lacks returns `StoreError::LibraryLoad`. Rebuild the static library
+  before using new methods under `link`. This binding introduces no change to
+  the Master wire protocol.
+
 ## API reference
 
 ### `MooncakeStore`
@@ -250,4 +320,3 @@ Errors returned by the Rust wrapper.
 - Methods that accept raw pointers are marked `unsafe`:
   - You must uphold Rust aliasing and lifetime rules for buffers passed to FFI.
   - For zero-copy operations, buffers must be registered and remain valid until unregistered.
-

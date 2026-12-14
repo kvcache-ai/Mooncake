@@ -35,10 +35,30 @@ mod sys {
     #![allow(dead_code)]
     #![allow(clippy::all)] // generated code
     include!("generated/ffi_dlopen_bindings.rs");
+
+    // Keep the original set of required symbols for older Store libraries.
+    pub(super) fn master_rpc() -> Result<mooncake_master_rpc_fn, String> {
+        // SAFETY: the versioned symbol has the bindgen-derived signature
+        // and the owning library lives for the lifetime of the process.
+        unsafe {
+            super::api()
+                .__library
+                .get(b"mooncake_store_master_rpc_v1\0")
+        }
+        .map(|sym| *sym)
+        .map_err(|err| err.to_string())
+    }
 }
 
 // Re-export the C types so `crate::store` can name them backend-agnostically.
 pub use sys::{mooncake_replicate_config_t, mooncake_store_t};
+
+pub(crate) fn master_rpc() -> Result<sys::mooncake_master_rpc_fn, StoreError> {
+    static RPC: OnceLock<Result<sys::mooncake_master_rpc_fn, String>> = OnceLock::new();
+    RPC.get_or_init(sys::master_rpc)
+        .clone()
+        .map_err(StoreError::LibraryLoad)
+}
 
 /// Environment variable naming the shared library to load.
 const LIBRARY_ENV: &str = "MOONCAKE_STORE_LIBRARY";

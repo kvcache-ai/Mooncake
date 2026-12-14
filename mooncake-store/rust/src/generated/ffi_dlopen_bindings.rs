@@ -4,6 +4,19 @@
 // Do not edit by hand; see mooncake-store/rust/README.md to regenerate.
 
 pub type mooncake_store_t = *mut ::std::os::raw::c_void;
+pub type mooncake_rpc_buffer_t = ::std::option::Option<
+    unsafe extern "C" fn(context: *mut ::std::os::raw::c_void, size: usize) -> *mut u8,
+>;
+pub type mooncake_master_rpc_fn = ::std::option::Option<
+    unsafe extern "C" fn(
+        store: mooncake_store_t,
+        method: *const ::std::os::raw::c_char,
+        args: *const u8,
+        size: usize,
+        buffer: mooncake_rpc_buffer_t,
+        context: *mut ::std::os::raw::c_void,
+    ) -> ::std::os::raw::c_int,
+>;
 pub const mooncake_soft_pin_action_MOONCAKE_SOFT_PIN_PRESERVE: mooncake_soft_pin_action = 0;
 pub const mooncake_soft_pin_action_MOONCAKE_SOFT_PIN_ENABLE: mooncake_soft_pin_action = 1;
 pub const mooncake_soft_pin_action_MOONCAKE_SOFT_PIN_DISABLE: mooncake_soft_pin_action = 2;

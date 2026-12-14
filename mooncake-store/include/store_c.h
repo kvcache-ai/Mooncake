@@ -25,6 +25,19 @@ extern "C" {
 typedef void *mooncake_store_t;
 
 /*
+ * Binding ABI for the typed MasterClient methods in mooncake_store::master.
+ * Arguments and results use the in-process v1 layout (store_master_rpc.cpp),
+ * never the network protocol. The callback supplies writable space for the
+ * result and retains ownership. Neither pointer is retained after return.
+ * A negative return is an ErrorCode. Never retry a mutation on a buffer error.
+ */
+typedef uint8_t *(*mooncake_rpc_buffer_t)(void *context, size_t size);
+typedef int mooncake_master_rpc_fn(mooncake_store_t store, const char *method,
+                                   const uint8_t *args, size_t size,
+                                   mooncake_rpc_buffer_t buffer, void *context);
+mooncake_master_rpc_fn mooncake_store_master_rpc_v1;
+
+/*
  * Soft-pin intent for mooncake_replicate_config_t::soft_pin_action.
  * A soft pin guards an object from eviction until a deadline fixed at
  * write time; reads never extend it. Zero-initialized configs default

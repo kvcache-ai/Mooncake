@@ -56,6 +56,7 @@
 compile_error!("enable at least one of the `link` (default) or `dlopen` features");
 
 pub mod error;
+pub mod master;
 pub mod store;
 
 // Runtime dlopen backend; `link` wins if both are enabled.
