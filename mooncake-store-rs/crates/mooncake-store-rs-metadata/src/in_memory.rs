@@ -1634,6 +1634,57 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_segment_release_is_idempotent_and_preserves_live_allocations() {
+        let metadata = InMemoryMetadataBackend::new();
+        let owner = ClientRuntimeId::new("seg-owner", ClientEpoch(2));
+        let segment = SegmentName::new("seg-dup");
+        metadata
+            .publish_segment(&SegmentAnnouncement {
+                owner: owner.clone(),
+                segment_name: segment.clone(),
+                transport_endpoint: None,
+                transport_segment_descriptor: None,
+                capacity_bytes: 512,
+                used_bytes: 0,
+                target_chunks: Vec::new(),
+                state: SegmentLifecycleState::Active,
+                alignment_bytes: 64,
+                tags: vec![],
+            })
+            .expect("segment should publish");
+
+        let a = metadata
+            .reserve_segment(&owner, &segment, 64)
+            .expect("first reserve should succeed");
+        let b = metadata
+            .reserve_segment(&owner, &segment, 64)
+            .expect("second reserve should succeed");
+        assert_eq!(a.offset_bytes, 0);
+        assert_eq!(b.offset_bytes, 64);
+
+        metadata
+            .release_segment(&owner, &segment, a.offset_bytes, a.length_bytes)
+            .expect("first release should succeed");
+        metadata
+            .release_segment(&owner, &segment, a.offset_bytes, a.length_bytes)
+            .expect("duplicate release should be idempotent");
+
+        let listed = metadata
+            .list_segments(Some(&owner))
+            .expect("list should work");
+        assert_eq!(listed[0].used_bytes, 64);
+
+        let c = metadata
+            .reserve_segment(&owner, &segment, 64)
+            .expect("third reserve should reuse A");
+        let d = metadata
+            .reserve_segment(&owner, &segment, 64)
+            .expect("fourth reserve must not collide with live B");
+        assert_eq!(c.offset_bytes, 0);
+        assert_eq!(d.offset_bytes, 128);
+    }
+
+    #[test]
     fn route_policy_put_if_absent_is_domain_scoped() {
         let metadata = InMemoryMetadataBackend::new();
         let creator = ClientRuntimeId::new("route-owner", ClientEpoch(7));

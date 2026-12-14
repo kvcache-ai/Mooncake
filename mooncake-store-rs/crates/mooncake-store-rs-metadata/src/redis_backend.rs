@@ -103,6 +103,10 @@ if announcement["state"] ~= "Active" then
     return {0, -2}
 end
 
+if not requested or requested <= 0 then
+    return {0, -3}
+end
+
 local alignment = tonumber(announcement["alignment_bytes"] or 1)
 if alignment < 1 then
     alignment = 1
@@ -142,7 +146,11 @@ if offset == nil then
     local next_cursor = offset + reserved
     local capacity = tonumber(announcement["capacity_bytes"])
     if next_cursor > capacity then
-        return {0, capacity - offset}
+        local remaining = capacity - offset
+        if remaining < 0 then
+            remaining = 0
+        end
+        return {0, remaining}
     end
     state["cursor_bytes"] = next_cursor
 end
@@ -165,6 +173,10 @@ local requested = tonumber(ARGV[3])
 local payload = redis.call('HGET', key, field)
 if not payload then
     return {0, -1}
+end
+
+if not offset or offset < 0 or not requested or requested < 0 then
+    return {0, -2}
 end
 
 local state = cjson.decode(payload)
@@ -191,14 +203,64 @@ if offset + reserved > capacity then
     return {0, -2}
 end
 
+if reserved == 0 then
+    return {1, tonumber(announcement["used_bytes"] or 0)}
+end
+
+local cursor = tonumber(state["cursor_bytes"] or 0)
+local effective_end = math.min(offset + reserved, cursor)
+if offset >= effective_end then
+    return {1, tonumber(announcement["used_bytes"] or 0)}
+end
+
 local free_spans = state["free_spans"] or {}
-table.insert(free_spans, { offset_bytes = offset, length_bytes = reserved })
 table.sort(free_spans, function(left, right)
     return tonumber(left["offset_bytes"]) < tonumber(right["offset_bytes"])
 end)
 
-local merged = {}
+local normalized = {}
 for _, span in ipairs(free_spans) do
+    local current_offset = tonumber(span["offset_bytes"])
+    local current_length = tonumber(span["length_bytes"])
+    if current_length > 0 then
+        local previous = normalized[#normalized]
+        if previous then
+            local previous_end = tonumber(previous["offset_bytes"]) + tonumber(previous["length_bytes"])
+            if previous_end >= current_offset then
+                local merged_end = math.max(previous_end, current_offset + current_length)
+                previous["length_bytes"] = merged_end - tonumber(previous["offset_bytes"])
+            else
+                table.insert(normalized, { offset_bytes = current_offset, length_bytes = current_length })
+            end
+        else
+            table.insert(normalized, { offset_bytes = current_offset, length_bytes = current_length })
+        end
+    end
+end
+
+local already_free = 0
+for _, span in ipairs(normalized) do
+    local span_start = tonumber(span["offset_bytes"])
+    local span_end = span_start + tonumber(span["length_bytes"])
+    local overlap_start = math.max(offset, span_start)
+    local overlap_end = math.min(effective_end, span_end)
+    if overlap_end > overlap_start then
+        already_free = already_free + (overlap_end - overlap_start)
+    end
+end
+
+local newly_freed = (effective_end - offset) - already_free
+if newly_freed <= 0 then
+    return {1, tonumber(announcement["used_bytes"] or 0)}
+end
+
+table.insert(normalized, { offset_bytes = offset, length_bytes = effective_end - offset })
+table.sort(normalized, function(left, right)
+    return tonumber(left["offset_bytes"]) < tonumber(right["offset_bytes"])
+end)
+
+local merged = {}
+for _, span in ipairs(normalized) do
     local current_offset = tonumber(span["offset_bytes"])
     local current_length = tonumber(span["length_bytes"])
     local previous = merged[#merged]
@@ -215,26 +277,25 @@ for _, span in ipairs(free_spans) do
     end
 end
 
-local cursor = tonumber(state["cursor_bytes"] or 0)
 while #merged > 0 do
     local last = merged[#merged]
     local last_end = tonumber(last["offset_bytes"]) + tonumber(last["length_bytes"])
-    if last_end ~= cursor then
+    if last_end < cursor then
         break
     end
-    cursor = tonumber(last["offset_bytes"])
+    cursor = math.min(cursor, tonumber(last["offset_bytes"]))
     table.remove(merged, #merged)
 end
 
-local used = tonumber(announcement["used_bytes"] or 0) - reserved
+local used = tonumber(announcement["used_bytes"] or 0) - newly_freed
 if used < 0 then
     used = 0
 end
-announcement["used_bytes"] = used
-if used == 0 then
-    cursor = 0
+if cursor == 0 then
+    used = 0
     merged = {}
 end
+announcement["used_bytes"] = used
 
 state["announcement"] = announcement
 state["cursor_bytes"] = cursor
@@ -2038,6 +2099,9 @@ impl MetadataBackend for RedisMetadataBackend {
                 "segment {}:{} is not active",
                 owner, segment.0
             ))),
+            _ if result.1 == -3 => Err(StoreError::Allocator(
+                "zero-length segment reservation is not supported".to_string(),
+            )),
             _ => Err(StoreError::Allocator(format!(
                 "segment capacity exhausted for {}:{} requested={} remaining={}",
                 owner, segment.0, length_bytes, result.1
@@ -6658,5 +6722,73 @@ mod tests {
             .reserve_segment(&owner, &SegmentName::new("tiny-seg"), 1)
             .expect_err("must reject reserve past capacity");
         assert!(matches!(err, StoreError::Allocator(_)));
+    }
+
+    #[test]
+    fn redis_backend_duplicate_segment_release_is_idempotent() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url())
+                .keyspace(MetadataKeyspace::new("test/redis-seg-idempotent")),
+        )
+        .expect("redis backend");
+
+        let owner = sample_runtime();
+        let seg = SegmentName::new("idempotent-seg");
+        backend
+            .upsert_client_lease(&active_lease_for(&owner))
+            .unwrap();
+        backend
+            .publish_segment(&SegmentAnnouncement {
+                owner: owner.clone(),
+                segment_name: seg.clone(),
+                transport_endpoint: None,
+                transport_segment_descriptor: None,
+                capacity_bytes: 512,
+                used_bytes: 0,
+                target_chunks: Vec::new(),
+                state: SegmentLifecycleState::Active,
+                alignment_bytes: 64,
+                tags: vec![],
+            })
+            .unwrap();
+
+        assert!(matches!(
+            backend.reserve_segment(&owner, &seg, 0),
+            Err(StoreError::Allocator(_))
+        ));
+
+        let a = backend.reserve_segment(&owner, &seg, 64).unwrap();
+        let b = backend.reserve_segment(&owner, &seg, 64).unwrap();
+        assert_eq!(a.offset_bytes, 0);
+        assert_eq!(b.offset_bytes, 64);
+
+        // Duplicate release of head allocation A must not wipe live allocation B.
+        backend
+            .release_segment(&owner, &seg, a.offset_bytes, a.length_bytes)
+            .unwrap();
+        backend
+            .release_segment(&owner, &seg, a.offset_bytes, a.length_bytes)
+            .unwrap();
+
+        let listed = backend.list_segments(Some(&owner)).unwrap();
+        assert_eq!(listed[0].used_bytes, 64);
+
+        let c = backend.reserve_segment(&owner, &seg, 64).unwrap();
+        let d = backend.reserve_segment(&owner, &seg, 64).unwrap();
+        assert_eq!(c.offset_bytes, 0);
+        assert_eq!(d.offset_bytes, 128);
+
+        // Duplicate release of tail allocation D must not corrupt live spans A/B.
+        backend
+            .release_segment(&owner, &seg, d.offset_bytes, d.length_bytes)
+            .unwrap();
+        backend
+            .release_segment(&owner, &seg, d.offset_bytes, d.length_bytes)
+            .unwrap();
+        let listed = backend.list_segments(Some(&owner)).unwrap();
+        assert_eq!(listed[0].used_bytes, 128);
     }
 }

@@ -58,38 +58,38 @@ impl StoredSegmentState {
             ));
         }
         let alignment = self.announcement.alignment_bytes.max(1);
-        let reserved_len = align_up_u64(length_bytes, alignment);
+        let reserved_len = checked_align_up_u64(length_bytes, alignment)
+            .ok_or_else(|| StoreError::Allocator("segment reservation overflow".to_string()))?;
 
         if let Some(index) = self
             .free_spans
             .iter()
             .position(|span| span.length_bytes >= reserved_len)
         {
-            let span = self.free_spans.remove(index);
-            if span.length_bytes > reserved_len {
-                self.free_spans.push(FreeSpan {
-                    offset_bytes: span.offset_bytes + reserved_len,
-                    length_bytes: span.length_bytes - reserved_len,
-                });
-                self.free_spans.sort_by_key(|entry| entry.offset_bytes);
-            }
-            self.announcement.used_bytes = self
+            let offset_bytes = self.free_spans[index].offset_bytes;
+            let next_used = self
                 .announcement
                 .used_bytes
                 .checked_add(reserved_len)
-                .ok_or_else(|| {
-                StoreError::Allocator("segment reservation overflow".to_string())
-            })?;
+                .ok_or_else(|| StoreError::Allocator("segment reservation overflow".to_string()))?;
+            if self.free_spans[index].length_bytes > reserved_len {
+                self.free_spans[index].offset_bytes += reserved_len;
+                self.free_spans[index].length_bytes -= reserved_len;
+            } else {
+                self.free_spans.remove(index);
+            }
+            self.announcement.used_bytes = next_used;
             return Ok(SegmentReservation {
                 owner: owner.clone(),
                 segment_name: segment.clone(),
-                offset_bytes: span.offset_bytes,
+                offset_bytes,
                 length_bytes,
                 allocation_id: 0,
             });
         }
 
-        let offset = align_up_u64(self.cursor_bytes, alignment);
+        let offset = checked_align_up_u64(self.cursor_bytes, alignment)
+            .ok_or_else(|| StoreError::Allocator("segment reservation overflow".to_string()))?;
         let next_cursor = offset
             .checked_add(reserved_len)
             .ok_or_else(|| StoreError::Allocator("segment reservation overflow".to_string()))?;
@@ -102,12 +102,13 @@ impl StoredSegmentState {
                 self.announcement.capacity_bytes.saturating_sub(offset)
             )));
         }
-        self.cursor_bytes = next_cursor;
-        self.announcement.used_bytes = self
+        let next_used = self
             .announcement
             .used_bytes
             .checked_add(reserved_len)
             .ok_or_else(|| StoreError::Allocator("segment reservation overflow".to_string()))?;
+        self.cursor_bytes = next_cursor;
+        self.announcement.used_bytes = next_used;
         Ok(SegmentReservation {
             owner: owner.clone(),
             segment_name: segment.clone(),
@@ -125,7 +126,8 @@ impl StoredSegmentState {
         length_bytes: u64,
     ) -> Result<()> {
         let alignment = self.announcement.alignment_bytes.max(1);
-        let reserved_len = align_up_u64(length_bytes, alignment);
+        let reserved_len = checked_align_up_u64(length_bytes, alignment)
+            .ok_or_else(|| StoreError::Allocator("segment release overflow".to_string()))?;
         let end = offset_bytes
             .checked_add(reserved_len)
             .ok_or_else(|| StoreError::Allocator("segment release overflow".to_string()))?;
@@ -135,53 +137,112 @@ impl StoredSegmentState {
                 owner, segment.0, offset_bytes, length_bytes
             )));
         }
-        self.insert_free_span(offset_bytes, reserved_len);
-        self.announcement.used_bytes = self.announcement.used_bytes.saturating_sub(reserved_len);
+        if reserved_len == 0 {
+            return Ok(());
+        }
+        let effective_end = end.min(self.cursor_bytes);
+        if offset_bytes >= effective_end {
+            // Range lies entirely at or past `cursor_bytes` (e.g., an idempotent
+            // replay after a prior tail release shrank `cursor_bytes`).
+            return Ok(());
+        }
+        let newly_freed = self.insert_free_span(offset_bytes, effective_end);
+        if newly_freed == 0 {
+            return Ok(());
+        }
+        self.announcement.used_bytes = self.announcement.used_bytes.saturating_sub(newly_freed);
         self.trim_tail();
-        if self.announcement.used_bytes == 0 {
-            self.cursor_bytes = 0;
+        if self.cursor_bytes == 0 {
+            self.announcement.used_bytes = 0;
             self.free_spans.clear();
         }
         Ok(())
     }
 
     fn trim_tail(&mut self) {
-        loop {
-            let Some(last) = self.free_spans.last().cloned() else {
-                return;
-            };
-            if last.offset_bytes + last.length_bytes != self.cursor_bytes {
+        while let Some(last) = self.free_spans.last() {
+            if last.offset_bytes.saturating_add(last.length_bytes) < self.cursor_bytes {
                 return;
             }
-            self.cursor_bytes = last.offset_bytes;
+            self.cursor_bytes = self.cursor_bytes.min(last.offset_bytes);
             self.free_spans.pop();
         }
     }
 
-    fn insert_free_span(&mut self, offset_bytes: u64, length_bytes: u64) {
-        self.free_spans.push(FreeSpan {
-            offset_bytes,
-            length_bytes,
-        });
-        sort_and_merge_spans(&mut self.free_spans);
+    /// Inserts `[start, end)` into the sorted, disjoint `free_spans` list in
+    /// place, coalescing any touching or overlapping neighbors, and returns the
+    /// exact number of previously live bytes freed.
+    fn insert_free_span(&mut self, start: u64, end: u64) -> u64 {
+        let pos = self
+            .free_spans
+            .partition_point(|span| span.offset_bytes < start);
+        let merge_start_idx = if pos > 0 {
+            let prev = &self.free_spans[pos - 1];
+            if prev.offset_bytes.saturating_add(prev.length_bytes) >= start {
+                pos - 1
+            } else {
+                pos
+            }
+        } else {
+            pos
+        };
+
+        let mut already_free = 0u64;
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut idx = merge_start_idx;
+        while idx < self.free_spans.len() && self.free_spans[idx].offset_bytes <= end {
+            let span = &self.free_spans[idx];
+            let span_start = span.offset_bytes;
+            let span_end = span_start.saturating_add(span.length_bytes);
+            let overlap_start = start.max(span_start);
+            let overlap_end = end.min(span_end);
+            if overlap_end > overlap_start {
+                already_free = already_free.saturating_add(overlap_end - overlap_start);
+            }
+            merged_start = merged_start.min(span_start);
+            merged_end = merged_end.max(span_end);
+            idx += 1;
+        }
+
+        let newly_freed = (end - start).saturating_sub(already_free);
+        if newly_freed == 0 {
+            return 0;
+        }
+
+        let merged_span = FreeSpan {
+            offset_bytes: merged_start,
+            length_bytes: merged_end - merged_start,
+        };
+        if merge_start_idx == idx {
+            self.free_spans.insert(merge_start_idx, merged_span);
+        } else {
+            self.free_spans[merge_start_idx] = merged_span;
+            if idx > merge_start_idx + 1 {
+                self.free_spans.drain((merge_start_idx + 1)..idx);
+            }
+        }
+        newly_freed
     }
 }
 
-fn align_up_u64(value: u64, alignment: u64) -> u64 {
+fn checked_align_up_u64(value: u64, alignment: u64) -> Option<u64> {
     let mask = alignment.saturating_sub(1);
-    value.saturating_add(mask) & !mask
+    let aligned = value.checked_add(mask)? & !mask;
+    (aligned >= value).then_some(aligned)
 }
 
 /// Sort spans by offset and merge overlapping/adjacent entries,
-/// consistent with [`SegmentState::insert_free_span`].
+/// consistent with [`StoredSegmentState::insert_free_span`].
 fn sort_and_merge_spans(spans: &mut Vec<FreeSpan>) {
+    spans.retain(|span| span.length_bytes > 0);
     spans.sort_by_key(|span| span.offset_bytes);
     let mut merged: Vec<FreeSpan> = Vec::with_capacity(spans.len());
     for span in spans.drain(..) {
         if let Some(previous) = merged.last_mut() {
-            let prev_end = previous.offset_bytes + previous.length_bytes;
+            let prev_end = previous.offset_bytes.saturating_add(previous.length_bytes);
             if prev_end >= span.offset_bytes {
-                let merged_end = prev_end.max(span.offset_bytes + span.length_bytes);
+                let merged_end = prev_end.max(span.offset_bytes.saturating_add(span.length_bytes));
                 previous.length_bytes = merged_end - previous.offset_bytes;
                 continue;
             }
@@ -583,5 +644,215 @@ mod tests {
             reused.offset_bytes, r0.offset_bytes,
             "first-fit should reuse the earliest free span"
         );
+    }
+
+    #[test]
+    fn duplicate_head_release_is_idempotent_and_preserves_live_allocations() {
+        let mut state = StoredSegmentState::new(announcement_with(1024, 64));
+        let owner = state.announcement.owner.clone();
+        let seg = state.announcement.segment_name.clone();
+
+        let a = state.reserve(&owner, &seg, 64).unwrap();
+        let b = state.reserve(&owner, &seg, 64).unwrap();
+        assert_eq!(a.offset_bytes, 0);
+        assert_eq!(b.offset_bytes, 64);
+
+        // First release of A frees [0, 64); B at [64, 128) remains live.
+        state
+            .release(&owner, &seg, a.offset_bytes, a.length_bytes)
+            .unwrap();
+        assert_eq!(state.announcement.used_bytes, 64);
+        assert_eq!(state.cursor_bytes, 128);
+        assert_eq!(
+            state.free_spans,
+            vec![FreeSpan {
+                offset_bytes: 0,
+                length_bytes: 64,
+            }]
+        );
+
+        // Replayed release of A must be a no-op and must not reset cursor_bytes
+        // or cause subsequent reservations to collide with live allocation B.
+        state
+            .release(&owner, &seg, a.offset_bytes, a.length_bytes)
+            .unwrap();
+        assert_eq!(state.announcement.used_bytes, 64);
+        assert_eq!(state.cursor_bytes, 128);
+        assert_eq!(
+            state.free_spans,
+            vec![FreeSpan {
+                offset_bytes: 0,
+                length_bytes: 64,
+            }]
+        );
+
+        let c = state.reserve(&owner, &seg, 64).unwrap();
+        let d = state.reserve(&owner, &seg, 64).unwrap();
+        assert_eq!(c.offset_bytes, 0);
+        assert_eq!(
+            d.offset_bytes, 128,
+            "must not double-allocate live span B at 64"
+        );
+        assert_eq!(state.announcement.used_bytes, 192);
+        assert_eq!(state.cursor_bytes, 192);
+    }
+
+    #[test]
+    fn duplicate_tail_release_is_idempotent_and_preserves_live_allocations() {
+        let mut state = StoredSegmentState::new(announcement_with(1024, 64));
+        let owner = state.announcement.owner.clone();
+        let seg = state.announcement.segment_name.clone();
+
+        let a = state.reserve(&owner, &seg, 64).unwrap();
+        let b = state.reserve(&owner, &seg, 64).unwrap();
+
+        // First release of tail B trims cursor back to 64.
+        state
+            .release(&owner, &seg, b.offset_bytes, b.length_bytes)
+            .unwrap();
+        assert_eq!(state.cursor_bytes, 64);
+        assert_eq!(state.announcement.used_bytes, 64);
+        assert!(state.free_spans.is_empty());
+
+        // Replaying the tail release must not insert a free span past cursor_bytes
+        // or decrement used_bytes to 0 and wipe live allocation A.
+        state
+            .release(&owner, &seg, b.offset_bytes, b.length_bytes)
+            .unwrap();
+        assert_eq!(state.cursor_bytes, 64);
+        assert_eq!(state.announcement.used_bytes, 64);
+        assert!(state.free_spans.is_empty());
+
+        let next = state.reserve(&owner, &seg, 64).unwrap();
+        assert_eq!(
+            next.offset_bytes, 64,
+            "must not collide with live span A at 0"
+        );
+        assert_ne!(next.offset_bytes, a.offset_bytes);
+        assert_eq!(state.announcement.used_bytes, 128);
+    }
+
+    #[test]
+    fn overlapping_and_out_of_frontier_release_accounts_exact_newly_freed_bytes() {
+        let mut state = StoredSegmentState::new(announcement_with(1024, 64));
+        let owner = state.announcement.owner.clone();
+        let seg = state.announcement.segment_name.clone();
+
+        let _r0 = state.reserve(&owner, &seg, 64).unwrap(); // [0, 64)
+        let _r1 = state.reserve(&owner, &seg, 64).unwrap(); // [64, 128)
+        let _r2 = state.reserve(&owner, &seg, 64).unwrap(); // [128, 192)
+        let _r3 = state.reserve(&owner, &seg, 64).unwrap(); // [192, 256)
+
+        // Free [0, 64) and [128, 192), leaving [64, 128) and [192, 256) live.
+        state.release(&owner, &seg, 0, 64).unwrap();
+        state.release(&owner, &seg, 128, 64).unwrap();
+        assert_eq!(state.announcement.used_bytes, 128);
+
+        // Release [0, 192): overlaps two already-free 64B spans and frees only [64, 128).
+        state.release(&owner, &seg, 0, 192).unwrap();
+        assert_eq!(state.announcement.used_bytes, 64);
+        assert_eq!(state.cursor_bytes, 256);
+        assert_eq!(
+            state.free_spans,
+            vec![FreeSpan {
+                offset_bytes: 0,
+                length_bytes: 192,
+            }]
+        );
+
+        // Release [512, 576) past cursor_bytes must be a no-op.
+        state.release(&owner, &seg, 512, 64).unwrap();
+        assert_eq!(state.announcement.used_bytes, 64);
+        assert_eq!(state.cursor_bytes, 256);
+        assert_eq!(state.free_spans.len(), 1);
+
+        // Release [192, 320): clamps at cursor_bytes=256, frees [192, 256), and collapses.
+        state.release(&owner, &seg, 192, 128).unwrap();
+        assert_eq!(state.announcement.used_bytes, 0);
+        assert_eq!(state.cursor_bytes, 0);
+        assert!(state.free_spans.is_empty());
+    }
+
+    #[test]
+    fn zero_length_release_is_noop_and_does_not_pollute_free_spans() {
+        let mut state = StoredSegmentState::new(announcement_with(1024, 64));
+        let owner = state.announcement.owner.clone();
+        let seg = state.announcement.segment_name.clone();
+
+        let _r0 = state.reserve(&owner, &seg, 64).unwrap();
+        state.release(&owner, &seg, 0, 0).unwrap();
+        assert!(state.free_spans.is_empty());
+        assert_eq!(state.announcement.used_bytes, 64);
+        assert_eq!(state.cursor_bytes, 64);
+    }
+
+    #[test]
+    fn alignment_overflow_in_reserve_and_release_returns_error() {
+        let mut state = StoredSegmentState::new(announcement_with(u64::MAX, 64));
+        let owner = state.announcement.owner.clone();
+        let seg = state.announcement.segment_name.clone();
+
+        assert!(matches!(
+            state.reserve(&owner, &seg, u64::MAX),
+            Err(StoreError::Allocator(_))
+        ));
+        assert!(matches!(
+            state.release(&owner, &seg, 0, u64::MAX),
+            Err(StoreError::Allocator(_))
+        ));
+    }
+
+    #[test]
+    fn randomized_reserve_release_with_replays_preserves_non_overlapping_live_spans() {
+        let mut state = StoredSegmentState::new(announcement_with(4096, 64));
+        let owner = state.announcement.owner.clone();
+        let seg = state.announcement.segment_name.clone();
+
+        let mut live: Vec<(u64, u64)> = Vec::new();
+        let mut released_history: Vec<(u64, u64)> = Vec::new();
+        let mut seed: u64 = 0x5eed_cafe_1234_5678;
+        let next_rand = |s: &mut u64| -> u64 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *s >> 32
+        };
+
+        for _ in 0..400 {
+            let op = next_rand(&mut seed) % 10;
+            if op < 5 {
+                let len = ((next_rand(&mut seed) % 4) + 1) * 64;
+                if let Ok(res) = state.reserve(&owner, &seg, len) {
+                    let start = res.offset_bytes;
+                    let end = start + len;
+                    for &(ls, le) in &live {
+                        assert!(
+                            end <= ls || start >= le,
+                            "overlapping live allocation: [{start}, {end}) vs [{ls}, {le})"
+                        );
+                    }
+                    live.push((start, end));
+                }
+            } else if op < 8 && !live.is_empty() {
+                let idx = (next_rand(&mut seed) as usize) % live.len();
+                let (s, e) = live.swap_remove(idx);
+                state.release(&owner, &seg, s, e - s).unwrap();
+                released_history.push((s, e));
+            } else if !released_history.is_empty() {
+                // Replay a previously released span only if it does not overlap any live span.
+                let idx = (next_rand(&mut seed) as usize) % released_history.len();
+                let (s, e) = released_history[idx];
+                let overlaps_live = live.iter().any(|&(ls, le)| !(e <= ls || s >= le));
+                if !overlaps_live {
+                    state.release(&owner, &seg, s, e - s).unwrap();
+                }
+            }
+
+            let expected_used: u64 = live.iter().map(|&(s, e)| e - s).sum();
+            assert_eq!(state.announcement.used_bytes, expected_used);
+            let free_sum: u64 = state.free_spans.iter().map(|s| s.length_bytes).sum();
+            assert_eq!(state.cursor_bytes, expected_used + free_sum);
+            for pair in state.free_spans.windows(2) {
+                assert!(pair[0].offset_bytes + pair[0].length_bytes < pair[1].offset_bytes);
+            }
+        }
     }
 }
