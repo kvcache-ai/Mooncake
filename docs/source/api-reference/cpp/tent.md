@@ -92,6 +92,7 @@ For users migrating from Transfer Engine, the following table shows how TE APIs 
 | `checkOverlap(addr, length)` | *Not available* | — |
 | `setAutoDiscover(auto_discover)` | *Not available* | Always enabled (ignored under `MC_USE_TENT`) |
 | `setWhitelistFilters(filters)` | *Not available* | Configure via `Config` |
+| `setRdmaNotifyEnabled(enabled)` | *Not available* | Ignored under `MC_USE_TENT` |
 | `numContexts()` | *Not available* | — |
 | *Not available* | `available()` | TENT-only: check if engine initialized successfully |
 | *Not available* | `getSegmentName()` | TENT-only: get local segment name |
@@ -105,6 +106,99 @@ export MC_USE_TENT=1
 ```
 
 When this variable is set, the `mooncake::TransferEngine` class internally delegates to `mooncake::tent::TransferEngine`. Most TE APIs are translated automatically. APIs that have no TENT equivalent (e.g., `installTransport`, `getMetadata`) become no-ops or return placeholder values.
+
+Passing a NIC priority matrix through `installTransport(..., args)` is **not** supported under TENT. Configure custom topology via `MC_TENT_CONF` or `MC_CUSTOM_TOPO_JSON` instead (see below).
+
+### TCP Worker Configuration
+
+For standard TCP, `transports/tcp/max_concurrent_tasks` controls the worker
+thread count and must be greater than zero. A zero value makes TCP installation
+return `InvalidArgument`; it does not select an automatic worker count.
+
+Standard TCP data RPCs use process and buffer-registration identities. Legacy
+v1 clients cannot send those identities, so a new server rejects v1 data RPCs
+by default. A TENT peer normally acts as both client and server, so a rolling
+upgrade requires two passes. In the first pass, set
+`transports/tcp/allow_unsafe_legacy_data_rpc` to `true` on each upgraded peer
+and restart or reinstall TENT on that peer. After every peer supports v2, set
+the option back to `false` and perform a second rolling restart or reinstall.
+The option is read by `TcpTransport::install()`; changing the configuration
+alone does not affect a running transport.
+Compatibility mode still requires every server-local buffer to have a current
+TCP registration and holds its lease for the full copy; it relaxes wire
+identity only, not unregister lifetime safety.
+
+### NVLink CUDA IPC Compatibility
+
+TENT `NVLinkTransport` encodes CUDA IPC segment metadata (`base_ptr`,
+`alloc_size`, and the serialized `cudaIpcMemHandle_t`) as JSON in
+`BufferDesc::transport_attrs[NVLINK]`, leaving `BufferDesc::addr` and
+`BufferDesc::length` as the registered logical range. Upgraded importers still
+accept legacy descriptors that store the IPC handle in `BufferDesc::shm_path`.
+Older importers cannot read descriptors from upgraded exporters because they
+route any non-empty `transport_attrs[NVLINK]` entry to `mapVmmMemory()` (which
+expects a `<pid>-<fd>` VMM handle) and use `BufferDesc::addr` as the
+`cudaMalloc` base address for IPC offset arithmetic.
+
+Upgrade all same-host TENT NVLink peers together, or upgrade all importers
+before any exporter when those roles are strictly separate. Mixed-version
+transfers from an upgraded exporter to an older importer are not supported.
+
+(custom-nic-priority-matrix)=
+### Custom NIC Priority Matrix
+
+TENT accepts the same classic Transfer Engine priority-matrix JSON format:
+
+```json
+{
+  "cpu:0": [["mlx5_0"], ["mlx5_1"]],
+  "cpu:1": [["mlx5_1"], ["mlx5_0"]],
+  "cuda:0": [["mlx5_0"], ["mlx5_1"]]
+}
+```
+
+Keys must match discovered location names (`cpu:N`, `cuda:N`, `hip:N` on AMD).
+TENT accepts the legacy AMD prefix `rocm:N` when parsing matrices so existing
+configs keep working — such keys are canonicalized to `hip:N` on load, and
+specifying both `rocm:N` and `hip:N` for the same device is rejected as a
+conflict. Discovery and dumps emit `hip:N`, matching classic TE.
+
+Preferred HCAs map to topology rank 0; available/fallback HCAs map to rank 1.
+
+Configuration priority (highest first):
+
+1. Inline matrix in `MC_TENT_CONF` / `Config`: `topology/priority_matrix`
+2. File path: `topology/custom_json_path` (also set by `MC_CUSTOM_TOPO_JSON`)
+3. Automatic topology discovery
+
+**Inline example (`MC_TENT_CONF`):**
+
+```json
+{
+  "topology": {
+    "priority_matrix": {
+      "cpu:0": [["mlx5_0"], ["mlx5_1"]],
+      "cuda:0": [["mlx5_0"], ["mlx5_1"]]
+    }
+  }
+}
+```
+
+**Path example:**
+
+```json
+{
+  "topology": {
+    "custom_json_path": "/etc/mooncake/nic_priority_matrix.json"
+  }
+}
+```
+
+```bash
+export MC_CUSTOM_TOPO_JSON=/etc/mooncake/nic_priority_matrix.json
+```
+
+A topology file may also use TENT's native `{"nics":[...],"mems":[...]}` format when loaded via `custom_json_path` / `MC_CUSTOM_TOPO_JSON`. If loading or parsing fails, TENT falls back to auto-discovery.
 
 ## Core APIs
 
@@ -484,7 +578,7 @@ Status receiveNotification(std::vector<Notification>& notifi_list);
 
 Receives pending notifications from peers.
 
-- `notifi_list`: Output vector of received notifications.
+- `notifi_list`: Output vector of received notifications. The vector is cleared on entry, so each call reports only what that call delivered; a caller reusing one buffer across polls does not see the previous batch again. (Note that the classic Transfer Engine's `getNotifies()` appends instead of replacing.)
 - Return value: `Status::OK()` on success; otherwise a non-OK status.
 - Typical use: Polling loop to trigger follow-up actions on received data.
 
@@ -541,7 +635,11 @@ using Location = std::string;
 const static std::string kWildcardLocation = "*";
 ```
 
-Location strings identify device affinity: `"cpu:0"`, `"cuda:0"`, `"cuda:1"`, etc. Use `"*"` for automatic detection.
+Location strings identify device affinity: `"cpu:0"`, `"cuda:0"`, `"hip:0"`, etc. Use `"*"` for automatic detection. On AMD GPUs the canonical prefix is `hip:` (same as classic TE). The legacy TENT prefix `rocm:` is still accepted when parsing locations and custom NIC matrices.
+
+In an {ref}`XPU-enabled build <build-with-intel-xpu>`, Intel GPU device memory
+uses `"xpu:N"`; bare `"xpu"` means device 0. Host and shared USM are classified
+as CPU memory.
 
 ### TransportType
 

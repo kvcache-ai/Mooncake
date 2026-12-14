@@ -3,25 +3,41 @@
 
 #include <atomic>  // For std::atomic
 #include <chrono>  // For std::chrono
+#include <cmath>
 #include <csignal>
 #include <cstdlib>  // For std::getenv
 #include <fstream>  // For std::ifstream
-#include <memory>   // For std::unique_ptr
+#include <limits>
+#include <memory>  // For std::unique_ptr
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>  // For std::thread
 #include <json/json.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include <ylt/easylog/record.hpp>
 
+#include "allocator_status.h"
+#include "config/metrics_bootstrap_config_loader.h"
+#include "config/offload_config.h"
+#include "config/rpc_protocol_config.h"
 #include "default_config.h"
 #include "duration_utils.h"
+#include "etcd_helper.h"
+#include "ha/ha_types.h"
 #include "ha/leadership/master_service_supervisor.h"
+#include "ha/oplog/oplog_batch_config.h"
+#include "ha/snapshot/batch_oplog/config.h"
 
 #include "http_metadata_server.h"
 #include "master_admin_service.h"
+#include "rpc_worker_pool.h"
 #include "rpc_service.h"
+#include "sibling_rpc_services.h"
+#include "shutdown_request.h"
 #include "types.h"
-#include "utils.h"
+#include "common/network.h"
+#include "glog_compat.h"
 
 #include "master_config.h"
 #include "version.h"
@@ -36,9 +52,17 @@ static_assert(mooncake::DEFAULT_DEFAULT_KV_LEASE_TTL == 10000,
 static_assert(mooncake::DEFAULT_KV_SOFT_PIN_TTL_MS == 30 * 60 * 1000,
               "Update kDefaultKvSoftPinTtlFlagValue when "
               "DEFAULT_KV_SOFT_PIN_TTL_MS changes");
+static_assert(mooncake::DEFAULT_MAX_KV_SOFT_PIN_TTL_MS ==
+                  7 * 24 * 60 * 60 * 1000,
+              "Update kDefaultMaxKvSoftPinTtlFlagValue when "
+              "DEFAULT_MAX_KV_SOFT_PIN_TTL_MS changes");
 
 constexpr char kDefaultKvLeaseTtlFlagValue[] = "10000";
 constexpr char kDefaultKvSoftPinTtlFlagValue[] = "1800000";
+constexpr char kDefaultMaxKvSoftPinTtlFlagValue[] = "604800000";
+// Allowed range of --ha_leader_lease_ttl_sec.
+constexpr int64_t kMinHaLeaderLeaseTtlSec = 2;
+constexpr int64_t kMaxHaLeaderLeaseTtlSec = 60;
 
 namespace {
 
@@ -62,6 +86,15 @@ uint64_t ParseDurationFlagOrDie(const char* flag_name,
                    << ". " << error;
     }
     return parsed_value;
+}
+
+bool ValidatePositiveWeightLimitFlag(const char* flagname, uint64_t value) {
+    if (value == 0) {
+        LOG(ERROR) << "Invalid value for --" << flagname
+                   << ": expected a positive integer";
+        return false;
+    }
+    return true;
 }
 
 // Derive the metadata server address for cleanup when it is deployed
@@ -116,24 +149,85 @@ DEFINE_int32(port, 50051,
 DEFINE_int32(
     max_threads, 16,
     "Maximum number of threads to use (deprecated, use rpc_thread_num)");
-DEFINE_bool(enable_metric_reporting, true, "Enable periodic metric reporting");
-DEFINE_int32(metrics_port, 9003, "Port for HTTP metrics server to listen on");
+DEFINE_bool(enable_metric_reporting,
+            mooncake::MetricsBootstrapConfig::kDefaultEnabled,
+            "Enable periodic metric reporting");
+DEFINE_int32(metrics_port, mooncake::MetricsBootstrapConfig::kDefaultPort,
+             "Port for HTTP metrics server to listen on");
+DEFINE_string(metrics_host,
+              std::string(mooncake::MetricsBootstrapConfig::kDefaultHost),
+              "Address for the HTTP metrics/admin server to listen on. "
+              "Use \"::\" to listen on IPv6 (and IPv4 on dual-stack hosts)");
+DEFINE_string(metrics_key_groups, "",
+              "Break key count and value bytes down by key, e.g. "
+              "\"kv:suffix:_k,state:prefix:state_\"; empty disables it");
 DEFINE_string(default_kv_lease_ttl, kDefaultKvLeaseTtlFlagValue,
               "Default lease time for kv objects. Supports raw milliseconds "
               "or duration strings with ms, s, m, or h suffixes");
 DEFINE_string(default_kv_soft_pin_ttl, kDefaultKvSoftPinTtlFlagValue,
               "Default soft pin TTL for kv objects. Supports raw milliseconds "
               "or duration strings with ms, s, m, or h suffixes");
+DEFINE_string(max_kv_soft_pin_ttl, kDefaultMaxKvSoftPinTtlFlagValue,
+              "Maximum request-level soft pin TTL for kv objects. Supports "
+              "raw milliseconds or duration strings with ms, s, m, or h "
+              "suffixes");
+DEFINE_uint64(weight_migration_max_members_per_round,
+              mooncake::DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND,
+              "Maximum managed weight members migrated per revision round; "
+              "background rounds also share a 32-member tick budget");
+DEFINE_uint64(weight_migration_max_bytes_per_round,
+              mooncake::DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND,
+              "Maximum managed weight logical bytes migrated per revision "
+              "round");
 DEFINE_bool(allow_evict_soft_pinned_objects,
             mooncake::DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS,
             "Whether to allow eviction of soft pinned objects during eviction");
+DEFINE_string(kv_cache_kind_evict, "",
+              "Per-kind KV cache eviction control, for example "
+              "\"MAMBA=PROTECT,INDEXER=DEFER,SWA=DEFER\". "
+              "Kinds: UNSPECIFIED, FULL, SWA, DSA, INDEXER, MLA, MAMBA, "
+              "LINEAR. Controls: NORMAL, DEFER, PROTECT. Empty keeps every "
+              "kind on NORMAL.");
 DEFINE_validator(default_kv_lease_ttl, ValidateDurationFlag);
 DEFINE_validator(default_kv_soft_pin_ttl, ValidateDurationFlag);
+DEFINE_validator(max_kv_soft_pin_ttl, ValidateDurationFlag);
+DEFINE_validator(weight_migration_max_members_per_round,
+                 ValidatePositiveWeightLimitFlag);
+DEFINE_validator(weight_migration_max_bytes_per_round,
+                 ValidatePositiveWeightLimitFlag);
 DEFINE_double(eviction_ratio, mooncake::DEFAULT_EVICTION_RATIO,
               "Ratio of objects to evict when Memory space is full");
 DEFINE_double(eviction_high_watermark_ratio,
               mooncake::DEFAULT_EVICTION_HIGH_WATERMARK_RATIO,
               "Ratio of high watermark trigger eviction in Memory");
+DEFINE_double(tenant_eviction_high_watermark_ratio,
+              mooncake::DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO,
+              "Per-tenant high watermark, as a fraction of that tenant's own "
+              "effective quota, at which background eviction starts for it. "
+              "Defaults to the same value as -eviction_high_watermark_ratio; "
+              "0 disables it. Only meaningful with -enable_multi_tenants. "
+              "This is the only mechanism that frees space for a tenant: "
+              "admission itself never evicts, it rejects with "
+              "TENANT_QUOTA_EXCEEDED. Without it, a tenant whose effective "
+              "quota sits at or below eviction_high_watermark_ratio reaches "
+              "its own ceiling before the pool crosses the pool-wide "
+              "watermark, so nothing ever reclaims on its behalf");
+DEFINE_uint32(eviction_worker_threads,
+              mooncake::DEFAULT_EVICTION_WORKER_THREADS,
+              "Threads that walk the eviction index in each memory eviction "
+              "pass. 0 picks one per 16M filed keys, clamped to [1, 64]; 1-64 "
+              "sets the count. Passes stay serial when an eviction policy, "
+              "reclaimer or observer cannot run concurrently (e.g. with "
+              "oplog or offload-on-evict)");
+DEFINE_validator(eviction_worker_threads,
+                 [](const char* flagname, uint32_t value) {
+                     if (value > mooncake::MAX_EVICTION_WORKER_THREADS) {
+                         LOG(ERROR) << flagname << " must be between 0 and "
+                                    << mooncake::MAX_EVICTION_WORKER_THREADS;
+                         return false;
+                     }
+                     return true;
+                 });
 DEFINE_double(nof_eviction_ratio, mooncake::DEFAULT_NOF_EVICTION_RATIO,
               "Ratio of objects to evict when NoF SSD space is full");
 DEFINE_double(nof_eviction_high_watermark_ratio,
@@ -142,8 +236,22 @@ DEFINE_double(nof_eviction_high_watermark_ratio,
 // RPC server configuration parameters (new, preferred)
 // TODO: deprecate port and max_threads in the future
 DEFINE_int32(rpc_thread_num, 0,
-             "Number of threads for RPC server (0 = use max_threads, preferred "
-             "over max_threads)");
+             "Number of io threads for RPC server (0 = use max_threads, "
+             "preferred over max_threads)");
+DEFINE_int32(handler_worker_thread_num, 0,
+             "Number of worker threads that run RPC handlers apart from the "
+             "io threads, so a slow handler cannot delay a Ping (0 = as "
+             "many as rpc_thread_num)");
+DEFINE_validator(handler_worker_thread_num,
+                 [](const char* flagname, int32_t value) {
+                     // The config stores it unsigned, so a negative value
+                     // would become a thread count asio refuses to start.
+                     if (value < 0) {
+                         LOG(ERROR) << flagname << " must not be negative";
+                         return false;
+                     }
+                     return true;
+                 });
 DEFINE_int32(
     rpc_port, 0,
     "Port for RPC server to listen on (0 = use port, preferred over port)");
@@ -163,6 +271,15 @@ DEFINE_validator(eviction_ratio, [](const char* flagname, double value) {
     }
     return true;
 });
+DEFINE_validator(tenant_eviction_high_watermark_ratio,
+                 [](const char* flagname, double value) {
+                     if (value < 0.0 || value > 1.0) {
+                         LOG(FATAL) << "Tenant eviction high watermark ratio "
+                                       "must be between 0.0 and 1.0";
+                         return false;
+                     }
+                     return true;
+                 });
 DEFINE_validator(nof_eviction_ratio, [](const char* flagname, double value) {
     if (value < 0.0 || value > 1.0) {
         LOG(FATAL) << "NoF eviction ratio must be between 0.0 and 1.0";
@@ -185,17 +302,17 @@ DEFINE_validator(offloading_queue_limit, [](const char* flagname,
                                             uint64_t value) {
     // Zero would cause PushOffloadingQueue to always return
     // KEYS_ULTRA_LIMIT, disabling offload entirely. The upper
-    // bound (1e8) keeps `offloading_queue_limit_ *
-    // offload_cap_ratio_` well within signed long range to
-    // avoid overflow when computing offload_cap in
-    // BatchEvict / EvictTenantMemoryForQuota.
+    // bound keeps `offloading_queue_limit * offload_cap_ratio`
+    // well within signed long range to avoid overflow when
+    // computing offload_cap in BatchEvict / EvictNamespaceMemory.
     if (value == 0) {
         LOG(FATAL) << "offloading_queue_limit must be greater than 0";
         return false;
     }
-    if (value > 100'000'000ULL) {
+    if (value > mooncake::OffloadConfig::kMaxOffloadingQueueLimit) {
         LOG(FATAL) << "offloading_queue_limit must be <= "
-                      "100000000 to avoid overflow";
+                   << mooncake::OffloadConfig::kMaxOffloadingQueueLimit
+                   << " to avoid overflow";
         return false;
     }
     return true;
@@ -205,12 +322,31 @@ DEFINE_double(offload_cap_ratio, 0.5,
               "Controls how many objects can be queued for offload in a single "
               "eviction cycle before falling back to force-evict");
 DEFINE_validator(offload_cap_ratio, [](const char* flagname, double value) {
-    if (value < 0.0 || value > 1.0) {
+    if (std::isnan(value) || value < 0.0 || value > 1.0) {
         LOG(FATAL) << "offload_cap_ratio must be between 0.0 and 1.0";
         return false;
     }
     return true;
 });
+DEFINE_bool(offload_on_evict_async, false,
+            "Asynchronous offload-on-evict (needs --offload_on_evict=true and "
+            "no OpLog): queued offloads count toward each eviction round, "
+            "each store has at most offloading_queue_limit x "
+            "offload_cap_ratio copies in flight, and memory is freed as its "
+            "copy lands");
+DEFINE_uint64(offload_on_evict_stall_ms, 30000,
+              "Async offload-on-evict: a store with copies in flight that has "
+              "reported none of them (landed or failed) for this long is "
+              "stalled: it gets no new copies and its copies count as used "
+              "memory. Keep it at least 3x the stores' heartbeat interval");
+DEFINE_uint64(offload_on_evict_backoff_ms, 200,
+              "Async offload-on-evict: how long an eviction round that queued "
+              "and freed nothing holds back the next one, unless a copy ends "
+              "sooner");
+DEFINE_bool(offload_ordered_buckets, false,
+            "Hand each client its offload tasks in enqueue order instead of "
+            "hash order; clients pack buckets in the order they get them, so "
+            "objects queued together share a bucket");
 DEFINE_bool(promotion_on_hit, false,
             "Promote LOCAL_DISK-only keys to MEMORY on read access (mirror of "
             "offload_on_evict)");
@@ -225,24 +361,35 @@ DEFINE_uint32(promotion_max_per_heartbeat, 1,
               "SSD-read + RDMA-write on the client; serializing them avoids "
               "blocking past the client-liveness window. Default 1 is "
               "conservative.");
+DEFINE_string(dynamic_replication_mode, "off",
+              "Dynamic MEMORY replica fanout mode: off, observe, or enforce");
+DEFINE_uint32(dynamic_replication_heat_window_seconds, 10,
+              "Heat observation window for dynamic MEMORY replication");
+DEFINE_double(
+    dynamic_replication_admission_qps_threshold, 0.8,
+    "Per-key access frequency threshold for dynamic MEMORY replication");
+DEFINE_uint64(
+    dynamic_replication_max_memory_replicas, 2,
+    "Maximum MEMORY replicas allowed for one dynamically replicated key");
 DEFINE_bool(enable_kv_events, false,
             "Enable RFC #1527 KV cache event publisher over ZMQ");
 DEFINE_string(kv_events_bind_endpoint, "",
               "ZMQ PUB bind endpoint for KV events, e.g. tcp://0.0.0.0:5557");
 DEFINE_string(kv_events_model_name, "",
-              "Deprecated: not emitted on events; use indexer POST /register");
+              "Fixed model name fallback for published KV events");
 DEFINE_string(kv_events_backend_id, "",
               "backend_id for published KV events (cache owner identity)");
 DEFINE_string(kv_events_tenant_id, "default",
-              "Deprecated: tenant_id comes from each object on events");
+              "Config compatibility default; events use per-object tenant_id");
 DEFINE_string(kv_events_additional_salt, "",
-              "Deprecated: not emitted on events; use indexer POST /register");
-DEFINE_string(kv_events_lora_name, "",
-              "Deprecated: not emitted on events (no LoRA context in master)");
+              "Fixed hash namespace salt for published KV events");
+DEFINE_string(
+    kv_events_lora_name, "",
+    "Fixed LoRA name for published KV events; empty means base model");
 DEFINE_uint32(kv_events_block_size, 0,
-              "Deprecated: not emitted on events; use indexer POST /register");
+              "Fixed KV block size for published events; 0 means unknown");
 DEFINE_uint32(kv_events_dp_rank, 0,
-              "Deprecated: not emitted on events; use indexer POST /register");
+              "Fixed data-parallel rank for published KV events");
 DEFINE_bool(kv_events_emit_legacy_compat, true,
             "Include vLLM/SGLang-compatible type/block_hashes fields");
 DEFINE_bool(kv_events_emit_object_key, true,
@@ -252,17 +399,42 @@ DEFINE_uint32(kv_events_queue_capacity, 65536,
               "the queue is full (0 = unbounded)");
 DEFINE_string(ha_backend_type, "etcd",
               "HA backend type, e.g. etcd | redis | k8s");
+DEFINE_int64(ha_leader_lease_ttl_sec,
+             mooncake::DEFAULT_MASTER_VIEW_LEASE_TTL_SEC,
+             "Leadership lease TTL in seconds for etcd and Redis HA backends. "
+             "Longer TTL tolerates longer stalls but delays failover after a "
+             "leader crash (range 2..60)");
+DEFINE_validator(ha_leader_lease_ttl_sec, [](const char* flagname,
+                                             int64_t value) {
+    if (value < kMinHaLeaderLeaseTtlSec || value > kMaxHaLeaderLeaseTtlSec) {
+        LOG(ERROR) << flagname << " must be in [" << kMinHaLeaderLeaseTtlSec
+                   << ", " << kMaxHaLeaderLeaseTtlSec << "], got " << value;
+        return false;
+    }
+    return true;
+});
+DEFINE_uint32(ha_redis_expected_replicas_per_shard, 0,
+              "Expected replica membership per Redis shard (range 1..INT_MAX; "
+              "0 means unconfigured)");
 DEFINE_string(ha_backend_connstring, "",
               "HA backend connection string. If unset, only backend_type=etcd "
               "falls back to etcd_endpoints for backward compatibility");
 DEFINE_string(
     etcd_endpoints, "",
     "Endpoints of ETCD server, separated by semicolon, required in HA mode");
-DEFINE_int64(
-    client_ttl, mooncake::DEFAULT_CLIENT_LIVE_TTL_SEC,
-    "Seconds a client stays considered alive after the last heartbeat. "
-    "If this TTL elapses without a refresh, the master treats the "
-    "client as disconnected and may unmount its segments");
+DEFINE_int32(etcd_max_send_message_bytes, 2 * 1024 * 1024,
+             "Maximum outgoing gRPC message size in bytes for the HA store "
+             "etcd client; must be positive. Does not change server limits.");
+DEFINE_int64(client_ttl, mooncake::DEFAULT_CLIENT_LIVE_TTL_SEC,
+             "Deprecated alias for --client_active_ttl_sec");
+DEFINE_int64(client_active_ttl_sec, mooncake::DEFAULT_CLIENT_LIVE_TTL_SEC,
+             "Seconds a client remains active after its last liveness "
+             "observation");
+DEFINE_int64(client_suspicion_ttl_sec,
+             mooncake::DEFAULT_CLIENT_SUSPICION_TTL_SEC,
+             "Seconds a suspected client may recover before going offline; "
+             "defaults to 20 seconds, or to an explicitly configured active "
+             "TTL when omitted");
 DEFINE_int64(nof_heartbeat_interval_sec,
              mooncake::DEFAULT_NOF_HEARTBEAT_INTERVAL_SEC,
              "How often master probes each mounted NoF segment");
@@ -287,11 +459,33 @@ DEFINE_string(cluster_id, mooncake::DEFAULT_CLUSTER_ID,
 // OpLog store configuration
 DEFINE_bool(enable_oplog, false,
             "Enable HA metadata replication through batch-record OpLog");
+DEFINE_bool(weight_management_oplog_capability_confirmed, false,
+            "Confirm every configured OpLog standby supports weight metadata "
+            "and lease entry types before enabling weight mutations");
+DEFINE_bool(enable_oplog_snapshot, false,
+            "Enable standby batch OpLog snapshot production");
+DEFINE_uint64(weight_import_idle_timeout_ms, 5 * 60 * 1000,
+              "Abort managed weight imports after this many milliseconds "
+              "without accepted member writes");
+DEFINE_uint64(snapshot_chunk_object_count, 1000000,
+              "Maximum objects per standby batch OpLog snapshot chunk");
+DEFINE_uint64(oplog_prune_chunk_batch_count, 10,
+              "Maximum historical OpLog batches deleted per pruning request");
+DEFINE_uint64(oplog_prune_max_batches_per_second, 50,
+              "Maximum historical OpLog batch IDs deleted per second");
+DEFINE_uint64(snapshot_interval_seconds, 600,
+              "Interval between standby batch OpLog snapshots in seconds");
+DEFINE_string(snapshot_object_store_type, "",
+              "Batch OpLog snapshot object store type: local or s3");
 DEFINE_int32(oplog_poll_interval_ms, 1000,
              "Batch-record standby poll interval.");
 DEFINE_uint32(oplog_batch_max_entries, 1024,
               "Maximum number of committed/reserved entries in the open "
               "batch-record OpLog waiting batch.");
+DEFINE_uint32(oplog_standby_max_batches_per_poll,
+              mooncake::kDefaultOpLogStandbyMaxBatchesPerPoll,
+              "Maximum number of durable batch records fetched per standby "
+              "poll.");
 DEFINE_uint32(batch_oplog_retry_timeout_sec, 180,
               "Maximum time to retry transient batch OpLog standby errors.");
 
@@ -339,38 +533,6 @@ DEFINE_string(tenant_quota_connector_type, "file",
 DEFINE_string(tenant_quota_connector_uri, "",
               "Tenant quota policy connector URI");
 
-// Snapshot related configuration flags (migrated from global_flags)
-DEFINE_string(snapshot_backup_dir, "",
-              "Optional local directory for snapshot and restore backup. "
-              "If empty, local backup is disabled");
-DEFINE_bool(enable_snapshot_restore, false, "enable restore from snapshot");
-DEFINE_bool(enable_snapshot, false, "Enable periodic snapshot of master data");
-DEFINE_uint64(snapshot_interval_seconds,
-              mooncake::DEFAULT_SNAPSHOT_INTERVAL_SEC,
-              "Interval in second between periodic snapshots of master data");
-DEFINE_uint64(snapshot_child_timeout_seconds,
-              mooncake::DEFAULT_SNAPSHOT_CHILD_TIMEOUT_SEC,
-              "Timeout for snapshot child process in seconds");
-DEFINE_uint32(snapshot_retention_count,
-              mooncake::DEFAULT_SNAPSHOT_RETENTION_COUNT,
-              "Number of recent snapshots to keep (older snapshots will be "
-              "automatically deleted)");
-DEFINE_string(snapshot_object_store_type, "",
-              "Snapshot object store type: 'local' for local filesystem, "
-              "'s3' for S3 storage");
-DEFINE_string(snapshot_payload_store_type, "",
-              "Deprecated alias of --snapshot_object_store_type");
-DEFINE_string(snapshot_payload_backend_type, "",
-              "Deprecated alias of --snapshot_object_store_type");
-DEFINE_string(snapshot_catalog_store_type, "",
-              "Snapshot catalog store type: ''/'embedded' or 'redis' "
-              "('payload' is kept as a deprecated alias)");
-DEFINE_string(snapshot_catalog_backend_type, "",
-              "Deprecated alias of --snapshot_catalog_store_type");
-DEFINE_string(snapshot_catalog_store_connstring, "",
-              "Optional connection string for snapshot catalog store");
-DEFINE_string(snapshot_catalog_backend_connstring, "",
-              "Deprecated alias of --snapshot_catalog_store_connstring");
 // Task manager configuration
 DEFINE_uint32(max_total_finished_tasks, 10000,
               "Maximum number of finished tasks to keep in memory");
@@ -397,6 +559,25 @@ std::string ResolveHABackendConnstring(
     return mooncake::ResolveConfiguredHABackendConnstring(
         master_config.ha_backend_type, master_config.ha_backend_connstring,
         master_config.etcd_endpoints);
+}
+
+mooncake::MetricsBootstrapCommandLineOverrides
+GetMetricsBootstrapCommandLineOverrides() {
+    mooncake::MetricsBootstrapCommandLineOverrides command_line;
+    google::CommandLineFlagInfo info;
+    if (google::GetCommandLineFlagInfo("enable_metric_reporting", &info) &&
+        !info.is_default) {
+        command_line.enabled = FLAGS_enable_metric_reporting;
+    }
+    if (google::GetCommandLineFlagInfo("metrics_port", &info) &&
+        !info.is_default) {
+        command_line.port = static_cast<uint32_t>(FLAGS_metrics_port);
+    }
+    if (google::GetCommandLineFlagInfo("metrics_host", &info) &&
+        !info.is_default) {
+        command_line.host = FLAGS_metrics_host;
+    }
+    return command_line;
 }
 
 void ResolveRpcAddressFromInterfaceOrDie(
@@ -433,17 +614,17 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
                            FLAGS_enable_cxl);
     default_config.GetString("cxl_path", &master_config.cxl_path,
                              FLAGS_cxl_path);
-    default_config.GetUInt64("cxl_size", &master_config.cxl_size,
-                             FLAGS_cxl_size);
-    default_config.GetBool("enable_metric_reporting",
-                           &master_config.enable_metric_reporting,
-                           FLAGS_enable_metric_reporting);
-    default_config.GetUInt32("metrics_port", &master_config.metrics_port,
-                             FLAGS_metrics_port);
+    // cxl_size is size_t, which is not uint64_t on every platform (macOS).
+    uint64_t cxl_size = master_config.cxl_size;
+    default_config.GetUInt64("cxl_size", &cxl_size, FLAGS_cxl_size);
+    master_config.cxl_size = cxl_size;
     default_config.GetUInt32("rpc_port", &master_config.rpc_port,
                              FLAGS_rpc_port);
     default_config.GetUInt32("rpc_thread_num", &master_config.rpc_thread_num,
                              FLAGS_rpc_thread_num);
+    default_config.GetUInt32("handler_worker_thread_num",
+                             &master_config.handler_worker_thread_num,
+                             FLAGS_handler_worker_thread_num);
     default_config.GetString("rpc_address", &master_config.rpc_address,
                              FLAGS_rpc_address);
     default_config.GetString("rpc_interface", &master_config.rpc_interface,
@@ -460,23 +641,41 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetDurationMs("default_kv_soft_pin_ttl",
                                  &master_config.default_kv_soft_pin_ttl,
                                  mooncake::DEFAULT_KV_SOFT_PIN_TTL_MS);
+    default_config.GetDurationMs("max_kv_soft_pin_ttl",
+                                 &master_config.max_kv_soft_pin_ttl,
+                                 mooncake::DEFAULT_MAX_KV_SOFT_PIN_TTL_MS);
+    default_config.GetUInt64(
+        "weight_migration_max_members_per_round",
+        &master_config.weight_migration_max_members_per_round,
+        FLAGS_weight_migration_max_members_per_round);
+    default_config.GetUInt64(
+        "weight_migration_max_bytes_per_round",
+        &master_config.weight_migration_max_bytes_per_round,
+        FLAGS_weight_migration_max_bytes_per_round);
     default_config.GetBool("allow_evict_soft_pinned_objects",
                            &master_config.allow_evict_soft_pinned_objects,
                            FLAGS_allow_evict_soft_pinned_objects);
+    default_config.GetString("kv_cache_kind_evict",
+                             &master_config.kv_cache_kind_evict,
+                             FLAGS_kv_cache_kind_evict);
     default_config.GetDouble("eviction_ratio", &master_config.eviction_ratio,
                              FLAGS_eviction_ratio);
     default_config.GetDouble("eviction_high_watermark_ratio",
                              &master_config.eviction_high_watermark_ratio,
                              FLAGS_eviction_high_watermark_ratio);
+    default_config.GetDouble(
+        "tenant_eviction_high_watermark_ratio",
+        &master_config.tenant_eviction_high_watermark_ratio,
+        FLAGS_tenant_eviction_high_watermark_ratio);
+    default_config.GetUInt32("eviction_worker_threads",
+                             &master_config.eviction_worker_threads,
+                             FLAGS_eviction_worker_threads);
     default_config.GetDouble("nof_eviction_ratio",
                              &master_config.nof_eviction_ratio,
                              FLAGS_nof_eviction_ratio);
     default_config.GetDouble("nof_eviction_high_watermark_ratio",
                              &master_config.nof_eviction_high_watermark_ratio,
                              FLAGS_nof_eviction_high_watermark_ratio);
-    default_config.GetInt64("client_live_ttl_sec",
-                            &master_config.client_live_ttl_sec,
-                            FLAGS_client_ttl);
     default_config.GetInt64("nof_heartbeat_interval_sec",
                             &master_config.nof_heartbeat_interval_sec,
                             FLAGS_nof_heartbeat_interval_sec);
@@ -507,6 +706,18 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetDouble("offload_cap_ratio",
                              &master_config.offload_cap_ratio,
                              FLAGS_offload_cap_ratio);
+    default_config.GetBool("offload_on_evict_async",
+                           &master_config.offload_on_evict_async,
+                           FLAGS_offload_on_evict_async);
+    default_config.GetUInt64("offload_on_evict_stall_ms",
+                             &master_config.offload_on_evict_stall_ms,
+                             FLAGS_offload_on_evict_stall_ms);
+    default_config.GetUInt64("offload_on_evict_backoff_ms",
+                             &master_config.offload_on_evict_backoff_ms,
+                             FLAGS_offload_on_evict_backoff_ms);
+    default_config.GetBool("offload_ordered_buckets",
+                           &master_config.offload_ordered_buckets,
+                           FLAGS_offload_ordered_buckets);
     default_config.GetBool("promotion_on_hit", &master_config.promotion_on_hit,
                            FLAGS_promotion_on_hit);
     default_config.GetUInt32("promotion_admission_threshold",
@@ -518,6 +729,26 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("promotion_max_per_heartbeat",
                              &master_config.promotion_max_per_heartbeat,
                              FLAGS_promotion_max_per_heartbeat);
+    default_config.GetString("dynamic_replication_mode",
+                             &master_config.dynamic_replication_mode,
+                             FLAGS_dynamic_replication_mode);
+    default_config.GetUInt32(
+        "dynamic_replication_heat_window_seconds",
+        &master_config.dynamic_replication_heat_window_seconds,
+        FLAGS_dynamic_replication_heat_window_seconds);
+    default_config.GetDouble(
+        "dynamic_replication_admission_qps_threshold",
+        &master_config.dynamic_replication_admission_qps_threshold,
+        FLAGS_dynamic_replication_admission_qps_threshold);
+    {
+        uint64_t tmp_dynamic_replication_max_memory_replicas =
+            FLAGS_dynamic_replication_max_memory_replicas;
+        default_config.GetUInt64("dynamic_replication_max_memory_replicas",
+                                 &tmp_dynamic_replication_max_memory_replicas,
+                                 FLAGS_dynamic_replication_max_memory_replicas);
+        master_config.dynamic_replication_max_memory_replicas =
+            static_cast<size_t>(tmp_dynamic_replication_max_memory_replicas);
+    }
     default_config.GetBool("enable_kv_events", &master_config.enable_kv_events,
                            FLAGS_enable_kv_events);
     default_config.GetString("kv_events_bind_endpoint",
@@ -558,18 +789,54 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetString("ha_backend_connstring",
                              &master_config.ha_backend_connstring,
                              FLAGS_ha_backend_connstring);
+    default_config.GetUInt32(
+        "ha_redis_expected_replicas_per_shard",
+        &master_config.ha_redis_expected_replicas_per_shard,
+        FLAGS_ha_redis_expected_replicas_per_shard);
+    default_config.GetInt64("ha_leader_lease_ttl_sec",
+                            &master_config.ha_leader_lease_ttl_sec,
+                            FLAGS_ha_leader_lease_ttl_sec);
     default_config.GetString("etcd_endpoints", &master_config.etcd_endpoints,
                              FLAGS_etcd_endpoints);
+    default_config.GetInt32("etcd_max_send_message_bytes",
+                            &master_config.etcd_max_send_message_bytes,
+                            FLAGS_etcd_max_send_message_bytes);
     default_config.GetString("cluster_id", &master_config.cluster_id,
                              FLAGS_cluster_id);
     default_config.GetBool("enable_oplog", &master_config.enable_oplog,
                            FLAGS_enable_oplog);
+    default_config.GetBool(
+        "weight_management_oplog_capability_confirmed",
+        &master_config.weight_management_oplog_capability_confirmed,
+        FLAGS_weight_management_oplog_capability_confirmed);
+    default_config.GetBool("enable_oplog_snapshot",
+                           &master_config.enable_oplog_snapshot,
+                           FLAGS_enable_oplog_snapshot);
+    default_config.GetUInt64("weight_import_idle_timeout_ms",
+                             &master_config.weight_import_idle_timeout_ms,
+                             FLAGS_weight_import_idle_timeout_ms);
+    default_config.GetUInt64("snapshot_chunk_object_count",
+                             &master_config.snapshot_chunk_object_count,
+                             FLAGS_snapshot_chunk_object_count);
+    default_config.GetUInt64("oplog_prune_chunk_batch_count",
+                             &master_config.oplog_prune_chunk_batch_count,
+                             FLAGS_oplog_prune_chunk_batch_count);
+    default_config.GetUInt64("oplog_prune_max_batches_per_second",
+                             &master_config.oplog_prune_max_batches_per_second,
+                             FLAGS_oplog_prune_max_batches_per_second);
+    default_config.GetUInt64("snapshot_interval_seconds",
+                             &master_config.snapshot_interval_seconds, 600);
+    default_config.GetString("snapshot_object_store_type",
+                             &master_config.snapshot_object_store_type, "");
     default_config.GetInt32("oplog_poll_interval_ms",
                             &master_config.oplog_poll_interval_ms,
                             FLAGS_oplog_poll_interval_ms);
     default_config.GetUInt32("oplog_batch_max_entries",
                              &master_config.oplog_batch_max_entries,
                              FLAGS_oplog_batch_max_entries);
+    default_config.GetUInt32("oplog_standby_max_batches_per_poll",
+                             &master_config.oplog_standby_max_batches_per_poll,
+                             FLAGS_oplog_standby_max_batches_per_poll);
     default_config.GetUInt32("batch_oplog_retry_timeout_sec",
                              &master_config.batch_oplog_retry_timeout_sec,
                              FLAGS_batch_oplog_retry_timeout_sec);
@@ -621,53 +888,6 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
                              &master_config.tenant_quota_connector_uri,
                              FLAGS_tenant_quota_connector_uri);
 
-    default_config.GetString("snapshot_backup_dir",
-                             &master_config.snapshot_backup_dir,
-                             FLAGS_snapshot_backup_dir);
-    default_config.GetBool("enable_snapshot_restore",
-                           &master_config.enable_snapshot_restore,
-                           FLAGS_enable_snapshot_restore);
-    default_config.GetBool("enable_snapshot", &master_config.enable_snapshot,
-                           FLAGS_enable_snapshot);
-    default_config.GetUInt64("snapshot_interval_seconds",
-                             &master_config.snapshot_interval_seconds,
-                             FLAGS_snapshot_interval_seconds);
-    default_config.GetUInt64("snapshot_child_timeout_seconds",
-                             &master_config.snapshot_child_timeout_seconds,
-                             FLAGS_snapshot_child_timeout_seconds);
-    default_config.GetUInt32("snapshot_retention_count",
-                             &master_config.snapshot_retention_count,
-                             FLAGS_snapshot_retention_count);
-    default_config.GetString("snapshot_object_store_type",
-                             &master_config.snapshot_object_store_type,
-                             FLAGS_snapshot_object_store_type);
-    if (master_config.snapshot_object_store_type.empty()) {
-        default_config.GetString("snapshot_payload_store_type",
-                                 &master_config.snapshot_object_store_type,
-                                 master_config.snapshot_object_store_type);
-    }
-    if (master_config.snapshot_object_store_type.empty()) {
-        default_config.GetString("snapshot_payload_backend_type",
-                                 &master_config.snapshot_object_store_type,
-                                 master_config.snapshot_object_store_type);
-    }
-    default_config.GetString("snapshot_catalog_store_type",
-                             &master_config.snapshot_catalog_store_type,
-                             FLAGS_snapshot_catalog_store_type);
-    if (master_config.snapshot_catalog_store_type.empty()) {
-        default_config.GetString("snapshot_catalog_backend_type",
-                                 &master_config.snapshot_catalog_store_type,
-                                 master_config.snapshot_catalog_store_type);
-    }
-    default_config.GetString("snapshot_catalog_store_connstring",
-                             &master_config.snapshot_catalog_store_connstring,
-                             FLAGS_snapshot_catalog_store_connstring);
-    if (master_config.snapshot_catalog_store_connstring.empty()) {
-        default_config.GetString(
-            "snapshot_catalog_backend_connstring",
-            &master_config.snapshot_catalog_store_connstring,
-            master_config.snapshot_catalog_store_connstring);
-    }
     default_config.GetUInt32("max_total_finished_tasks",
                              &master_config.max_total_finished_tasks,
                              FLAGS_max_total_finished_tasks);
@@ -712,10 +932,11 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
                          << ". Please migrate to use rpc_thread_num only.";
         }
         master_config.rpc_thread_num = rpc_thread_num;
-    } else {
-        if (!conf_set) {
-            master_config.rpc_thread_num = server_thread_num;
-        }
+    } else if (!conf_set || master_config.rpc_thread_num == 0) {
+        // A config file without rpc_thread_num leaves it at the flag's 0,
+        // which must fall back like the command line does: the RPC handler
+        // worker pool below is sized from it.
+        master_config.rpc_thread_num = server_thread_num;
     }
 
     // Determine RPC server port with compatibility warnings
@@ -770,15 +991,14 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.rpc_enable_tcp_no_delay = FLAGS_rpc_enable_tcp_no_delay;
     }
-    if ((google::GetCommandLineFlagInfo("enable_metric_reporting", &info) &&
+    if ((google::GetCommandLineFlagInfo("handler_worker_thread_num", &info) &&
          !info.is_default) ||
         !conf_set) {
-        master_config.enable_metric_reporting = FLAGS_enable_metric_reporting;
+        master_config.handler_worker_thread_num =
+            FLAGS_handler_worker_thread_num;
     }
-    if ((google::GetCommandLineFlagInfo("metrics_port", &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.metrics_port = FLAGS_metrics_port;
+    if (master_config.handler_worker_thread_num == 0) {
+        master_config.handler_worker_thread_num = master_config.rpc_thread_num;
     }
     if ((google::GetCommandLineFlagInfo("default_kv_lease_ttl", &info) &&
          !info.is_default) ||
@@ -792,12 +1012,37 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         master_config.default_kv_soft_pin_ttl = ParseDurationFlagOrDie(
             "default_kv_soft_pin_ttl", FLAGS_default_kv_soft_pin_ttl);
     }
+    if ((google::GetCommandLineFlagInfo("max_kv_soft_pin_ttl", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.max_kv_soft_pin_ttl = ParseDurationFlagOrDie(
+            "max_kv_soft_pin_ttl", FLAGS_max_kv_soft_pin_ttl);
+    }
+    if ((google::GetCommandLineFlagInfo(
+             "weight_migration_max_members_per_round", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.weight_migration_max_members_per_round =
+            FLAGS_weight_migration_max_members_per_round;
+    }
+    if ((google::GetCommandLineFlagInfo("weight_migration_max_bytes_per_round",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.weight_migration_max_bytes_per_round =
+            FLAGS_weight_migration_max_bytes_per_round;
+    }
     if ((google::GetCommandLineFlagInfo("allow_evict_soft_pinned_objects",
                                         &info) &&
          !info.is_default) ||
         !conf_set) {
         master_config.allow_evict_soft_pinned_objects =
             FLAGS_allow_evict_soft_pinned_objects;
+    }
+    if (!conf_set ||
+        (google::GetCommandLineFlagInfo("kv_cache_kind_evict", &info) &&
+         !info.is_default)) {
+        master_config.kv_cache_kind_evict = FLAGS_kv_cache_kind_evict;
     }
     if ((google::GetCommandLineFlagInfo("eviction_ratio", &info) &&
          !info.is_default) ||
@@ -810,6 +1055,18 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.eviction_high_watermark_ratio =
             FLAGS_eviction_high_watermark_ratio;
+    }
+    if ((google::GetCommandLineFlagInfo("tenant_eviction_high_watermark_ratio",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.tenant_eviction_high_watermark_ratio =
+            FLAGS_tenant_eviction_high_watermark_ratio;
+    }
+    if ((google::GetCommandLineFlagInfo("eviction_worker_threads", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.eviction_worker_threads = FLAGS_eviction_worker_threads;
     }
     if ((google::GetCommandLineFlagInfo("nof_eviction_ratio", &info) &&
          !info.is_default) ||
@@ -854,6 +1111,28 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.offload_cap_ratio = FLAGS_offload_cap_ratio;
     }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_async", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_async = FLAGS_offload_on_evict_async;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_stall_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_stall_ms =
+            FLAGS_offload_on_evict_stall_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_backoff_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_backoff_ms =
+            FLAGS_offload_on_evict_backoff_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_ordered_buckets", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_ordered_buckets = FLAGS_offload_ordered_buckets;
+    }
     if ((google::GetCommandLineFlagInfo("promotion_on_hit", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -876,6 +1155,32 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.promotion_max_per_heartbeat =
             FLAGS_promotion_max_per_heartbeat;
+    }
+    if ((google::GetCommandLineFlagInfo("dynamic_replication_mode", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.dynamic_replication_mode = FLAGS_dynamic_replication_mode;
+    }
+    if ((google::GetCommandLineFlagInfo(
+             "dynamic_replication_heat_window_seconds", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.dynamic_replication_heat_window_seconds =
+            FLAGS_dynamic_replication_heat_window_seconds;
+    }
+    if ((google::GetCommandLineFlagInfo(
+             "dynamic_replication_admission_qps_threshold", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.dynamic_replication_admission_qps_threshold =
+            FLAGS_dynamic_replication_admission_qps_threshold;
+    }
+    if ((google::GetCommandLineFlagInfo(
+             "dynamic_replication_max_memory_replicas", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.dynamic_replication_max_memory_replicas =
+            static_cast<size_t>(FLAGS_dynamic_replication_max_memory_replicas);
     }
     if ((google::GetCommandLineFlagInfo("enable_kv_events", &info) &&
          !info.is_default) ||
@@ -954,6 +1259,25 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
                      << "silence this warning.";
         master_config.promotion_admission_threshold = 255;
     }
+    if (master_config.dynamic_replication_mode != "off" &&
+        master_config.dynamic_replication_mode != "observe" &&
+        master_config.dynamic_replication_mode != "enforce") {
+        LOG(FATAL)
+            << "dynamic_replication_mode must be one of off, observe, enforce";
+    }
+    if (master_config.dynamic_replication_heat_window_seconds == 0) {
+        LOG(WARNING)
+            << "dynamic_replication_heat_window_seconds=0; clamping to 1";
+        master_config.dynamic_replication_heat_window_seconds = 1;
+    }
+    if (master_config.dynamic_replication_admission_qps_threshold <= 0.0) {
+        LOG(FATAL) << "dynamic_replication_admission_qps_threshold must be > 0";
+    }
+    if (master_config.dynamic_replication_max_memory_replicas == 0) {
+        LOG(WARNING)
+            << "dynamic_replication_max_memory_replicas=0; clamping to 1";
+        master_config.dynamic_replication_max_memory_replicas = 1;
+    }
     if ((google::GetCommandLineFlagInfo("ha_backend_type", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -964,15 +1288,42 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.ha_backend_connstring = FLAGS_ha_backend_connstring;
     }
+    if ((google::GetCommandLineFlagInfo("ha_leader_lease_ttl_sec", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.ha_leader_lease_ttl_sec = FLAGS_ha_leader_lease_ttl_sec;
+    }
+    if (google::GetCommandLineFlagInfo("ha_redis_expected_replicas_per_shard",
+                                       &info) &&
+        !info.is_default) {
+        master_config.ha_redis_expected_replicas_per_shard =
+            FLAGS_ha_redis_expected_replicas_per_shard;
+    }
+    if (master_config.enable_ha && master_config.ha_backend_type == "redis" &&
+        !mooncake::ha::IsValidRedisReplicaCount(
+            master_config.ha_redis_expected_replicas_per_shard)) {
+        LOG(FATAL) << "ha_redis_expected_replicas_per_shard must be in [1, "
+                   << std::numeric_limits<int>::max() << "]";
+    }
+    if (master_config.ha_leader_lease_ttl_sec < kMinHaLeaderLeaseTtlSec ||
+        master_config.ha_leader_lease_ttl_sec > kMaxHaLeaderLeaseTtlSec) {
+        LOG(FATAL) << "ha_leader_lease_ttl_sec must be in ["
+                   << kMinHaLeaderLeaseTtlSec << ", " << kMaxHaLeaderLeaseTtlSec
+                   << "], got " << master_config.ha_leader_lease_ttl_sec;
+    }
     if ((google::GetCommandLineFlagInfo("etcd_endpoints", &info) &&
          !info.is_default) ||
         !conf_set) {
         master_config.etcd_endpoints = FLAGS_etcd_endpoints;
     }
-    if ((google::GetCommandLineFlagInfo("client_ttl", &info) &&
+    if ((google::GetCommandLineFlagInfo("etcd_max_send_message_bytes", &info) &&
          !info.is_default) ||
         !conf_set) {
-        master_config.client_live_ttl_sec = FLAGS_client_ttl;
+        master_config.etcd_max_send_message_bytes =
+            FLAGS_etcd_max_send_message_bytes;
+    }
+    if (master_config.etcd_max_send_message_bytes <= 0) {
+        LOG(FATAL) << "etcd_max_send_message_bytes must be positive";
     }
     if ((google::GetCommandLineFlagInfo("nof_heartbeat_interval_sec", &info) &&
          !info.is_default) ||
@@ -1004,10 +1355,73 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.enable_oplog = FLAGS_enable_oplog;
     }
+    if ((google::GetCommandLineFlagInfo(
+             "weight_management_oplog_capability_confirmed", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.weight_management_oplog_capability_confirmed =
+            FLAGS_weight_management_oplog_capability_confirmed;
+    }
+    if ((google::GetCommandLineFlagInfo("enable_oplog_snapshot", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.enable_oplog_snapshot = FLAGS_enable_oplog_snapshot;
+    }
+    if ((google::GetCommandLineFlagInfo("weight_import_idle_timeout_ms",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.weight_import_idle_timeout_ms =
+            FLAGS_weight_import_idle_timeout_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("snapshot_chunk_object_count", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.snapshot_chunk_object_count =
+            FLAGS_snapshot_chunk_object_count;
+    }
+    if ((google::GetCommandLineFlagInfo("oplog_prune_chunk_batch_count",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_prune_chunk_batch_count =
+            FLAGS_oplog_prune_chunk_batch_count;
+    }
+    if ((google::GetCommandLineFlagInfo("oplog_prune_max_batches_per_second",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_prune_max_batches_per_second =
+            FLAGS_oplog_prune_max_batches_per_second;
+    }
+    if ((google::GetCommandLineFlagInfo("snapshot_interval_seconds", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.snapshot_interval_seconds =
+            FLAGS_snapshot_interval_seconds;
+    }
+    if ((google::GetCommandLineFlagInfo("snapshot_object_store_type", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.snapshot_object_store_type =
+            FLAGS_snapshot_object_store_type;
+    }
+    if ((google::GetCommandLineFlagInfo("oplog_poll_interval_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_poll_interval_ms = FLAGS_oplog_poll_interval_ms;
+    }
     if ((google::GetCommandLineFlagInfo("oplog_batch_max_entries", &info) &&
          !info.is_default) ||
         !conf_set) {
         master_config.oplog_batch_max_entries = FLAGS_oplog_batch_max_entries;
+    }
+    if ((google::GetCommandLineFlagInfo("oplog_standby_max_batches_per_poll",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_standby_max_batches_per_poll =
+            FLAGS_oplog_standby_max_batches_per_poll;
     }
     if ((google::GetCommandLineFlagInfo("batch_oplog_retry_timeout_sec",
                                         &info) &&
@@ -1144,120 +1558,61 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.max_retry_attempts = FLAGS_max_retry_attempts;
     }
-    if ((google::GetCommandLineFlagInfo("enable_snapshot", &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.enable_snapshot = FLAGS_enable_snapshot;
+}
+
+std::optional<int64_t> GetConfiguredInt64(
+    const mooncake::DefaultConfig* default_config, const std::string& key) {
+    if (default_config == nullptr || !default_config->Contains(key)) {
+        return std::nullopt;
     }
-    if ((google::GetCommandLineFlagInfo("enable_snapshot_restore", &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.enable_snapshot_restore = FLAGS_enable_snapshot_restore;
+    int64_t value = 0;
+    default_config->GetInt64(key, &value);
+    return value;
+}
+
+std::optional<int64_t> GetExplicitInt64Flag(const char* name, int64_t value) {
+    google::CommandLineFlagInfo info;
+    if (google::GetCommandLineFlagInfo(name, &info) && !info.is_default) {
+        return value;
     }
-    if ((google::GetCommandLineFlagInfo("snapshot_interval_seconds", &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.snapshot_interval_seconds =
-            FLAGS_snapshot_interval_seconds;
+    return std::nullopt;
+}
+
+void InitClientLivenessConf(const mooncake::DefaultConfig* default_config,
+                            mooncake::MasterConfig& master_config) {
+    const mooncake::ClientLivenessConfigSource config_file{
+        .active_ttl_sec =
+            GetConfiguredInt64(default_config, "client_active_ttl_sec"),
+        .legacy_ttl_sec =
+            GetConfiguredInt64(default_config, "client_live_ttl_sec"),
+        .suspicion_ttl_sec =
+            GetConfiguredInt64(default_config, "client_suspicion_ttl_sec"),
+    };
+    const mooncake::ClientLivenessConfigSource command_line{
+        .active_ttl_sec = GetExplicitInt64Flag("client_active_ttl_sec",
+                                               FLAGS_client_active_ttl_sec),
+        .legacy_ttl_sec = GetExplicitInt64Flag("client_ttl", FLAGS_client_ttl),
+        .suspicion_ttl_sec = GetExplicitInt64Flag(
+            "client_suspicion_ttl_sec", FLAGS_client_suspicion_ttl_sec),
+    };
+
+    const auto resolved = mooncake::ResolveClientLivenessConfig(
+        config_file, command_line, mooncake::DEFAULT_CLIENT_LIVE_TTL_SEC,
+        mooncake::DEFAULT_CLIENT_SUSPICION_TTL_SEC);
+    if (resolved.config_active_conflict) {
+        LOG(WARNING) << "Both client_active_ttl_sec and deprecated "
+                        "client_live_ttl_sec are configured with different "
+                        "values; using client_active_ttl_sec="
+                     << *config_file.active_ttl_sec;
     }
-    if ((google::GetCommandLineFlagInfo("snapshot_child_timeout_seconds",
-                                        &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.snapshot_child_timeout_seconds =
-            FLAGS_snapshot_child_timeout_seconds;
+    if (resolved.command_line_active_conflict) {
+        LOG(WARNING) << "Both --client_active_ttl_sec and deprecated "
+                        "--client_ttl are set with different values; using "
+                        "--client_active_ttl_sec="
+                     << *command_line.active_ttl_sec;
     }
-    if ((google::GetCommandLineFlagInfo("snapshot_retention_count", &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.snapshot_retention_count = FLAGS_snapshot_retention_count;
-    }
-    if ((google::GetCommandLineFlagInfo("snapshot_backup_dir", &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.snapshot_backup_dir = FLAGS_snapshot_backup_dir;
-    }
-    bool use_snapshot_object_store_flag = false;
-    bool use_snapshot_payload_store_flag = false;
-    bool use_snapshot_payload_backend_flag = false;
-    if (google::GetCommandLineFlagInfo("snapshot_object_store_type", &info) &&
-        !info.is_default) {
-        use_snapshot_object_store_flag = true;
-    }
-    if (google::GetCommandLineFlagInfo("snapshot_payload_store_type", &info) &&
-        !info.is_default) {
-        use_snapshot_payload_store_flag = true;
-    }
-    if (google::GetCommandLineFlagInfo("snapshot_payload_backend_type",
-                                       &info) &&
-        !info.is_default) {
-        use_snapshot_payload_backend_flag = true;
-    }
-    if (use_snapshot_object_store_flag) {
-        master_config.snapshot_object_store_type =
-            FLAGS_snapshot_object_store_type;
-    } else if (use_snapshot_payload_store_flag) {
-        LOG(WARNING) << "--snapshot_payload_store_type is deprecated; use "
-                     << "--snapshot_object_store_type instead";
-        master_config.snapshot_object_store_type =
-            FLAGS_snapshot_payload_store_type;
-    } else if (use_snapshot_payload_backend_flag) {
-        LOG(WARNING) << "--snapshot_payload_backend_type is deprecated; use "
-                     << "--snapshot_object_store_type instead";
-        master_config.snapshot_object_store_type =
-            FLAGS_snapshot_payload_backend_type;
-    } else if (!conf_set) {
-        master_config.snapshot_object_store_type =
-            FLAGS_snapshot_object_store_type;
-    }
-    bool use_snapshot_catalog_store_flag = false;
-    bool use_snapshot_catalog_backend_flag = false;
-    if (google::GetCommandLineFlagInfo("snapshot_catalog_store_type", &info) &&
-        !info.is_default) {
-        use_snapshot_catalog_store_flag = true;
-    }
-    if (google::GetCommandLineFlagInfo("snapshot_catalog_backend_type",
-                                       &info) &&
-        !info.is_default) {
-        use_snapshot_catalog_backend_flag = true;
-    }
-    if (use_snapshot_catalog_store_flag) {
-        master_config.snapshot_catalog_store_type =
-            FLAGS_snapshot_catalog_store_type;
-    } else if (use_snapshot_catalog_backend_flag) {
-        LOG(WARNING) << "--snapshot_catalog_backend_type is deprecated; use "
-                     << "--snapshot_catalog_store_type instead";
-        master_config.snapshot_catalog_store_type =
-            FLAGS_snapshot_catalog_backend_type;
-    } else if (!conf_set) {
-        master_config.snapshot_catalog_store_type =
-            FLAGS_snapshot_catalog_store_type;
-    }
-    bool use_snapshot_catalog_store_connstring_flag = false;
-    bool use_snapshot_catalog_backend_connstring_flag = false;
-    if (google::GetCommandLineFlagInfo("snapshot_catalog_store_connstring",
-                                       &info) &&
-        !info.is_default) {
-        use_snapshot_catalog_store_connstring_flag = true;
-    }
-    if (google::GetCommandLineFlagInfo("snapshot_catalog_backend_connstring",
-                                       &info) &&
-        !info.is_default) {
-        use_snapshot_catalog_backend_connstring_flag = true;
-    }
-    if (use_snapshot_catalog_store_connstring_flag) {
-        master_config.snapshot_catalog_store_connstring =
-            FLAGS_snapshot_catalog_store_connstring;
-    } else if (use_snapshot_catalog_backend_connstring_flag) {
-        LOG(WARNING)
-            << "--snapshot_catalog_backend_connstring is deprecated; use "
-            << "--snapshot_catalog_store_connstring instead";
-        master_config.snapshot_catalog_store_connstring =
-            FLAGS_snapshot_catalog_backend_connstring;
-    } else if (!conf_set) {
-        master_config.snapshot_catalog_store_connstring =
-            FLAGS_snapshot_catalog_store_connstring;
-    }
+    master_config.client_active_ttl_sec = resolved.active_ttl_sec;
+    master_config.client_suspicion_ttl_sec = resolved.suspicion_ttl_sec;
 }
 
 // Function to start HTTP metadata server
@@ -1291,7 +1646,9 @@ int main(int argc, char* argv[]) {
     gflags::ParseCommandLineFlags(&argc, &argv, true);
 
     if (!FLAGS_log_dir.empty()) {
-        google::InitGoogleLogging(argv[0]);
+        // MC_LOG_DIR may have initialized glog (and set FLAGS_log_dir) from
+        // a static initializer before main — see glog_compat.h.
+        mooncake::InitGoogleLoggingOnce(argv[0]);
         // Merge all master logs into a single journal file in --log_dir,
         // reusing glog: every record is already written to its own severity
         // file and all lower ones, so the INFO sink is a complete journal.
@@ -1303,12 +1660,18 @@ int main(int argc, char* argv[]) {
         google::SetLogDestination(google::GLOG_FATAL, "");
         google::SetLogSymlink(google::GLOG_INFO, "mooncake_master");
     }
+    mooncake::LogAllocatorStatus();
+    mooncake::InstallAllocatorStatsCollector();
+
+    LOG(INFO) << "Mooncake master version: "
+              << mooncake::MOONCAKE_DISPLAY_VERSION;
 
     // Initialize the master configuration
     mooncake::MasterConfig master_config;
     std::string conf_path = FLAGS_config_path;
+    mooncake::DefaultConfig default_config;
+    const mooncake::DefaultConfig* loaded_default_config = nullptr;
     if (!conf_path.empty()) {
-        mooncake::DefaultConfig default_config;
         default_config.SetPath(conf_path);
         try {
             default_config.Load();
@@ -1317,8 +1680,31 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         InitMasterConf(default_config, master_config);
+        loaded_default_config = &default_config;
     }
     LoadConfigFromCmdline(master_config, !conf_path.empty());
+    try {
+        master_config.metrics = mooncake::ResolveMetricsBootstrapConfig(
+            loaded_default_config, GetMetricsBootstrapCommandLineOverrides());
+        mooncake::MasterMetricManager::instance().configure_key_groups(
+            FLAGS_metrics_key_groups);
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "Invalid metrics bootstrap configuration: "
+                   << error.what();
+        return 1;
+    }
+    try {
+        InitClientLivenessConf(loaded_default_config, master_config);
+    } catch (const std::invalid_argument& error) {
+        LOG(ERROR) << "Invalid Client liveness configuration: " << error.what();
+        return 1;
+    }
+    if (master_config.weight_migration_max_members_per_round == 0 ||
+        master_config.weight_migration_max_bytes_per_round == 0) {
+        LOG(ERROR) << "weight_migration_max_members_per_round and "
+                   << "weight_migration_max_bytes_per_round must be positive";
+        return 1;
+    }
     ResolveRpcAddressFromInterfaceOrDie(master_config);
 
     // Fall back to environment variables for pod identity (K8s Downward API)
@@ -1345,8 +1731,17 @@ int main(int argc, char* argv[]) {
         LOG(FATAL) << "enable_oplog requires enable_ha=true";
         return 1;
     }
-    if (master_config.enable_oplog && master_config.ha_backend_type != "etcd") {
-        LOG(FATAL) << "enable_oplog currently requires ha_backend_type=etcd";
+    if (master_config.enable_oplog &&
+        !mooncake::ha::HaBackendSupportsOpLog(master_config.ha_backend_type)) {
+        LOG(FATAL) << "enable_oplog requires ha_backend_type=etcd or redis";
+        return 1;
+    }
+    if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
+        LOG(FATAL) << *error;
+        return 1;
+    }
+    if (master_config.oplog_standby_max_batches_per_poll == 0) {
+        LOG(FATAL) << "oplog_standby_max_batches_per_poll must be positive";
         return 1;
     }
     if (!master_config.enable_ha && (!ha_backend_connstring.empty() ||
@@ -1358,9 +1753,13 @@ int main(int argc, char* argv[]) {
     if (!master_config.ha_backend_connstring.empty() &&
         !master_config.etcd_endpoints.empty() &&
         master_config.ha_backend_connstring != master_config.etcd_endpoints) {
+        const std::string_view ha_backend_connstring_for_log =
+            master_config.ha_backend_type == "redis"
+                ? std::string_view{"<Redis endpoints>"}
+                : std::string_view{master_config.ha_backend_connstring};
         LOG(WARNING) << "Both ha_backend_connstring and etcd_endpoints are "
                      << "set. Using ha_backend_connstring="
-                     << master_config.ha_backend_connstring
+                     << ha_backend_connstring_for_log
                      << " for HA coordinator setup";
     }
     if (master_config.memory_allocator != "cachelib" &&
@@ -1371,11 +1770,24 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    const char* value = std::getenv("MC_RPC_PROTOCOL");
-    std::string protocol = "tcp";
-    if (value && std::string_view(value) == "rdma") {
-        protocol = "rdma";
+    if (master_config.enable_ha && master_config.ha_backend_type == "etcd" &&
+        mooncake::EtcdHelper::SetMaxSendMessageBytes(
+            master_config.etcd_max_send_message_bytes) !=
+            mooncake::ErrorCode::OK) {
+        LOG(ERROR) << "Failed to configure etcd_max_send_message_bytes";
+        return 1;
     }
+
+    const auto rpc_protocol_config =
+        mooncake::RpcProtocolConfig::FromEnvironment();
+#ifdef YLT_ENABLE_IBV
+    const std::string protocol = rpc_protocol_config.use_rdma ? "rdma" : "tcp";
+#else
+    const std::string protocol = "tcp";
+    if (rpc_protocol_config.use_rdma) {
+        LOG(WARNING) << "RDMA RPC is disabled at compile time; using TCP RPC";
+    }
+#endif
 
     // enable_metadata_cleanup_on_timeout requires a reachable HTTP metadata
     // server. Two topologies are supported:
@@ -1411,20 +1823,43 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    const std::string_view ha_backend_connstring_for_log =
+        master_config.ha_backend_type == "redis"
+            ? std::string_view{"<Redis endpoints>"}
+            : std::string_view{ha_backend_connstring};
     LOG(INFO)
         << "Master service started on port " << master_config.rpc_port
         << ", max_threads=" << master_config.rpc_thread_num
-        << ", enable_metric_reporting=" << master_config.enable_metric_reporting
-        << ", metrics_port=" << master_config.metrics_port
+        << ", enable_metric_reporting=" << master_config.metrics.enabled
+        << ", metrics_port=" << master_config.metrics.port
+        << ", metrics_host=" << master_config.metrics.host
         << ", default_kv_lease_ttl=" << master_config.default_kv_lease_ttl
         << ", default_kv_soft_pin_ttl=" << master_config.default_kv_soft_pin_ttl
+        << ", max_kv_soft_pin_ttl=" << master_config.max_kv_soft_pin_ttl
+        << ", weight_migration_max_members_per_round="
+        << master_config.weight_migration_max_members_per_round
+        << ", weight_migration_max_bytes_per_round="
+        << master_config.weight_migration_max_bytes_per_round
         << ", allow_evict_soft_pinned_objects="
         << master_config.allow_evict_soft_pinned_objects
+        << ", kv_cache_kind_evict=" << master_config.kv_cache_kind_evict
         << ", eviction_ratio=" << master_config.eviction_ratio
         << ", eviction_high_watermark_ratio="
         << master_config.eviction_high_watermark_ratio
+        << ", tenant_eviction_high_watermark_ratio="
+        << master_config.tenant_eviction_high_watermark_ratio
+        << ", eviction_worker_threads=" << master_config.eviction_worker_threads
         << ", enable_ha=" << master_config.enable_ha
         << ", enable_oplog=" << master_config.enable_oplog
+        << ", weight_management_oplog_capability_confirmed="
+        << master_config.weight_management_oplog_capability_confirmed
+        << ", enable_oplog_snapshot=" << master_config.enable_oplog_snapshot
+        << ", snapshot_chunk_object_count="
+        << master_config.snapshot_chunk_object_count
+        << ", oplog_prune_chunk_batch_count="
+        << master_config.oplog_prune_chunk_batch_count
+        << ", oplog_prune_max_batches_per_second="
+        << master_config.oplog_prune_max_batches_per_second
         << ", enable_offload=" << master_config.enable_offload
         << ", enable_kv_events=" << master_config.enable_kv_events
         << ", kv_events_bind_endpoint=" << master_config.kv_events_bind_endpoint
@@ -1433,11 +1868,24 @@ int main(int argc, char* argv[]) {
         << ", offload_force_evict=" << master_config.offload_force_evict
         << ", offloading_queue_limit=" << master_config.offloading_queue_limit
         << ", offload_cap_ratio=" << master_config.offload_cap_ratio
+        << ", offload_on_evict_async=" << master_config.offload_on_evict_async
+        << ", offload_on_evict_stall_ms="
+        << master_config.offload_on_evict_stall_ms
+        << ", offload_on_evict_backoff_ms="
+        << master_config.offload_on_evict_backoff_ms
+        << ", offload_ordered_buckets=" << master_config.offload_ordered_buckets
         << ", ha_backend_type=" << master_config.ha_backend_type
-        << ", ha_backend_connstring=" << ha_backend_connstring
+        << ", ha_backend_connstring=" << ha_backend_connstring_for_log
+        << ", ha_leader_lease_ttl_sec=" << master_config.ha_leader_lease_ttl_sec
         << ", etcd_endpoints=" << master_config.etcd_endpoints
-        << ", client_ttl=" << master_config.client_live_ttl_sec
+        << ", etcd_max_send_message_bytes="
+        << master_config.etcd_max_send_message_bytes
+        << ", client_active_ttl_sec=" << master_config.client_active_ttl_sec
+        << ", client_suspicion_ttl_sec="
+        << master_config.client_suspicion_ttl_sec
         << ", rpc_thread_num=" << master_config.rpc_thread_num
+        << ", handler_worker_thread_num="
+        << master_config.handler_worker_thread_num
         << ", rpc_port=" << master_config.rpc_port
         << ", rpc_address=" << master_config.rpc_address
         << ", rpc_interface=" << master_config.rpc_interface
@@ -1471,17 +1919,6 @@ int main(int argc, char* argv[]) {
         << master_config.pending_task_timeout_sec
         << ", processing_task_timeout_sec="
         << master_config.processing_task_timeout_sec
-        << ", enable_snapshot=" << master_config.enable_snapshot
-        << ", enable_snapshot_restore=" << master_config.enable_snapshot_restore
-        << ", snapshot_interval_seconds="
-        << master_config.snapshot_interval_seconds
-        << ", snapshot_backup_dir=" << master_config.snapshot_backup_dir
-        << ", snapshot_object_store_type="
-        << master_config.snapshot_object_store_type
-        << ", snapshot_catalog_store_type="
-        << master_config.snapshot_catalog_store_type
-        << ", snapshot_retention_count="
-        << master_config.snapshot_retention_count
         << ", max_retry_attempts=" << master_config.max_retry_attempts
         << ", enable_cxl=" << master_config.enable_cxl
         << ", cxl_path=" << master_config.cxl_path
@@ -1512,12 +1949,34 @@ int main(int argc, char* argv[]) {
     }
 
     if (master_config.enable_ha) {
+        // Arm the shutdown bound and the handlers before any lease can be
+        // acquired; without them a SIGTERM kills a leader mid-term. This
+        // call is serial and one-shot from main(): the check-then-store in
+        // StartShutdownWatchdog assumes no concurrent caller.
+        if (!mooncake::StartShutdownWatchdog(
+                mooncake::ha::kHaShutdownDeadline)) {
+            LOG(ERROR) << "Failed to start the shutdown watchdog, "
+                          "refusing to start";
+            return 1;
+        }
+        if (!mooncake::InstallShutdownSignalHandlers()) {
+            PLOG(ERROR) << "Failed to install SIGINT/SIGTERM handlers, "
+                           "refusing to start";
+            return 1;
+        }
         mooncake::MasterServiceSupervisorConfig supervisor_config{
             master_config};
         supervisor_config.http_metadata_server = metadata_server_ptr;
         supervisor_config.http_metadata_remote_url = http_metadata_remote_url;
         mooncake::ha::MasterServiceSupervisor supervisor(supervisor_config);
-        return supervisor.Start();
+        const int result = supervisor.Start();
+        // Finish a requested process exit without further main/static
+        // teardown; supervisor-owned cleanup may already have run on this
+        // error path.
+        if (mooncake::ShutdownRequested() || mooncake::ShutdownLatched()) {
+            mooncake::ExitAfterShutdown(result);
+        }
+        return result;
     } else {
         // version is not used in non-HA mode, just pass a dummy value
         mooncake::ViewVersionId version = 0;
@@ -1526,17 +1985,21 @@ int main(int argc, char* argv[]) {
             master_config.rpc_address,
             std::chrono::seconds(master_config.rpc_conn_timeout_seconds),
             master_config.rpc_enable_tcp_no_delay);
-        const char* value = std::getenv("MC_RPC_PROTOCOL");
-        if (value && std::string_view(value) == "rdma") {
+        if (rpc_protocol_config.use_rdma) {
+#ifdef YLT_ENABLE_IBV
             server.init_ibv();
+#else
+            LOG(WARNING)
+                << "RDMA RPC is disabled at compile time; using TCP RPC";
+#endif
         }
         auto wrapped_master_service =
             std::make_shared<mooncake::WrappedMasterService>(
                 mooncake::WrappedMasterServiceConfig(master_config, version),
                 metadata_server_ptr, http_metadata_remote_url);
         mooncake::MasterAdminServer admin_server(
-            static_cast<uint16_t>(master_config.metrics_port),
-            master_config.enable_metric_reporting);
+            static_cast<uint16_t>(master_config.metrics.port),
+            master_config.metrics.enabled, master_config.metrics.host);
         if (!admin_server.Start()) {
             LOG(ERROR) << "Failed to start master admin server";
             return 1;
@@ -1546,7 +2009,25 @@ int main(int argc, char* argv[]) {
         admin_server.SetServiceDelegate(wrapped_master_service);
         admin_server.SetServiceAvailable(true);
 
-        mooncake::RegisterRpcService(server, *wrapped_master_service);
+        // Open the restore lifecycle (RFC #4700, slice 1): the non-HA path
+        // has no promotion restore, so it moves Constructed -> Ready ->
+        // Serving explicitly, before the RPC service is registered.
+        wrapped_master_service->MarkReadyForServing();
+        wrapped_master_service->ActivateServing();
+
+        // Sibling services hold ephemeral runtime-only state with zero
+        // MasterService dependency; declared before worker_pool so queued
+        // handlers drain before either service is destroyed.
+        mooncake::SiblingRpcServices sibling_services;
+
+        // Declared after the services so that it drains before they are
+        // destroyed.
+        mooncake::RpcWorkerPool worker_pool(
+            master_config.handler_worker_thread_num);
+        mooncake::RegisterRpcService(server, *wrapped_master_service,
+                                     &worker_pool);
+        mooncake::RegisterSiblingRpcServices(server, sibling_services,
+                                             &worker_pool);
 
         static std::atomic<bool> shutdown_requested{false};
         auto signal_handler = [](int /* signum */) {

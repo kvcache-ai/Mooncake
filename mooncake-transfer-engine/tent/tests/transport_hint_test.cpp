@@ -29,11 +29,73 @@
 #include <string>
 #include <vector>
 
+#ifdef USE_CUDA
+#include <cuda.h>
+#include <cuda_runtime.h>
+#endif
+
 #include "tent/common/config.h"
 #include "tent/common/types.h"
 #include "tent/runtime/segment.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
+
+#ifdef TENT_TEST_CUDA_POINTER_QUERY
+namespace {
+thread_local CUdeviceptr watched_pointer = 0;
+thread_local int pointer_queries = 0;
+thread_local int queries_before_failure = 0;
+}  // namespace
+
+extern "C" CUresult __real_cuPointerGetAttributes(
+    unsigned int count, CUpointer_attribute* attributes, void** values,
+    CUdeviceptr ptr);
+
+extern "C" CUresult __wrap_cuPointerGetAttributes(
+    unsigned int count, CUpointer_attribute* attributes, void** values,
+    CUdeviceptr ptr) {
+    if (watched_pointer && ptr == watched_pointer &&
+        ++pointer_queries > queries_before_failure)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    return __real_cuPointerGetAttributes(count, attributes, values, ptr);
+}
+#endif
+
+#ifdef TENT_TEST_PLATFORM_LOADER
+#include "tent/platform/cpu.h"
+
+namespace mooncake {
+namespace tent {
+namespace {
+std::atomic<bool> use_unknown_host_platform{false};
+
+class UnknownHostPlatform : public CpuPlatform {
+   public:
+    explicit UnknownHostPlatform(std::shared_ptr<Config> conf)
+        : CpuPlatform(std::move(conf)) {}
+    MemoryType getMemoryType(void*) override { return MTYPE_UNKNOWN; }
+    const std::vector<RangeLocation> getLocation(void* addr, size_t size,
+                                                 bool) override {
+        return {{(uint64_t)addr, size, kWildcardLocation}};
+    }
+};
+}  // namespace
+
+Platform& realPlatformLoader(std::shared_ptr<Config>) asm(
+    "__real_" TENT_TEST_PLATFORM_LOADER);
+Platform& wrappedPlatformLoader(std::shared_ptr<Config>) asm(
+    "__wrap_" TENT_TEST_PLATFORM_LOADER);
+
+Platform& wrappedPlatformLoader(std::shared_ptr<Config> conf) {
+    if (use_unknown_host_platform) {
+        static UnknownHostPlatform platform(conf);
+        return platform;
+    }
+    return realPlatformLoader(std::move(conf));
+}
+}  // namespace tent
+}  // namespace mooncake
+#endif
 
 namespace mooncake {
 namespace tent {
@@ -59,6 +121,12 @@ class FakeTransport : public Transport {
     }
 
     std::atomic<int> submit_calls{0};
+    int warmup_calls = 0;
+    int registration_calls = 0;
+    std::vector<uint64_t> submitted_device_masks;
+    std::vector<std::string> submitted_qp_pools;
+    std::vector<size_t> submitted_request_counts;
+    std::string fail_qp_pool_once;
 
     Status install(std::string&, std::shared_ptr<ControlService>,
                    std::shared_ptr<Topology>,
@@ -80,6 +148,13 @@ class FakeTransport : public Transport {
                                const std::vector<Request>& reqs) override {
         ++submit_calls;
         auto* fb = static_cast<FakeSubBatch*>(batch);
+        submitted_device_masks.push_back(fb->device_mask);
+        submitted_qp_pools.push_back(fb->qp_pool);
+        submitted_request_counts.push_back(reqs.size());
+        if (!fail_qp_pool_once.empty() && fb->qp_pool == fail_qp_pool_once) {
+            fail_qp_pool_once.clear();
+            return Status::InternalError("injected submit failure" LOC_MARK);
+        }
         for (const auto& req : reqs) {
             fb->statuses.push_back({TransferStatusEnum::COMPLETED, req.length});
             fb->task_count++;
@@ -97,6 +172,7 @@ class FakeTransport : public Transport {
     }
 
     Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
+        ++registration_calls;
         desc.transports.push_back(self_type_);
         return Status::OK();
     }
@@ -120,7 +196,10 @@ class FakeTransport : public Transport {
         std::free(addr);
         return Status::OK();
     }
-    bool warmupMemory(void*, size_t) override { return false; }
+    bool warmupMemory(void*, size_t) override {
+        ++warmup_calls;
+        return false;
+    }
     const char* getName() const override {
         return self_type_ == RDMA ? "<fake-rdma>" : "<fake-tcp>";
     }
@@ -174,6 +253,96 @@ Request makeLocalWriteRequest(uint8_t* buf, size_t len) {
     return r;
 }
 
+#ifdef TENT_TEST_PLATFORM_LOADER
+TEST(TransportRegistration, NonCudaUnknownHostMemoryKeepsLocationFallback) {
+    use_unknown_host_platform = true;
+    struct ResetPlatform {
+        ~ResetPlatform() { use_unknown_host_platform = false; }
+    } reset;
+    TransferEngineImpl engine(makeMinimalP2PConfig());
+    ASSERT_TRUE(engine.available());
+    std::shared_ptr<FakeTransport> rdma, tcp;
+    installFakeRdmaAndTcp(engine, rdma, tcp);
+    std::vector<char> host(4096);
+    auto& platform = Platform::getLoader();
+    ASSERT_EQ(MTYPE_UNKNOWN, platform.getMemoryType(host.data()));
+    const auto locations = platform.getLocation(host.data(), host.size());
+    ASSERT_EQ(1, locations.size());
+    EXPECT_EQ(kWildcardLocation, locations[0].location);
+    ASSERT_TRUE(engine.registerLocalMemory(host.data(), host.size()).ok());
+    EXPECT_EQ(1, rdma->warmup_calls);
+    EXPECT_EQ(1, tcp->warmup_calls);
+    EXPECT_EQ(1, rdma->registration_calls);
+    EXPECT_EQ(1, tcp->registration_calls);
+    EXPECT_TRUE(engine.unregisterLocalMemory(host.data(), host.size()).ok());
+}
+#endif
+
+#ifdef USE_CUDA
+TEST(TransportRegistration, ManagedMemoryNeverReachesWarmupOrRegistration) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
+    TransferEngineImpl engine(makeMinimalP2PConfig());
+    ASSERT_TRUE(engine.available());
+    std::shared_ptr<FakeTransport> rdma, tcp;
+    installFakeRdmaAndTcp(engine, rdma, tcp);
+    void* ptr = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMallocManaged(&ptr, 4096));
+    std::shared_ptr<void> allocation(ptr, [](void* p) { cudaFree(p); });
+    for (const char* location : {"*", "cpu:0", "cuda:0"}) {
+        MemoryOptions options;
+        options.location = location;
+        auto status = engine.registerLocalMemory({ptr}, {4096}, options);
+        EXPECT_TRUE(status.IsInvalidArgument());
+        EXPECT_NE(status.message().find("CUDA Managed memory"),
+                  std::string_view::npos);
+    }
+    auto status = engine.registerLocalMemory(nullptr, 4096);
+    EXPECT_TRUE(status.IsInvalidArgument());
+    EXPECT_NE(status.message().find("CUresult " +
+                                    std::to_string(CUDA_ERROR_INVALID_VALUE)),
+              std::string_view::npos);
+    std::vector<char> host(4096);
+#ifdef TENT_TEST_CUDA_POINTER_QUERY
+    watched_pointer = reinterpret_cast<CUdeviceptr>(host.data());
+    pointer_queries = queries_before_failure = 0;
+    status = engine.registerLocalMemory(host.data(), host.size());
+    watched_pointer = 0;
+    EXPECT_EQ(1, pointer_queries);
+    EXPECT_TRUE(status.IsInvalidArgument());
+    EXPECT_NE(status.message().find("CUresult " +
+                                    std::to_string(CUDA_ERROR_INVALID_CONTEXT)),
+              std::string_view::npos);
+#endif
+    EXPECT_EQ(0, rdma->warmup_calls);
+    EXPECT_EQ(0, tcp->warmup_calls);
+    EXPECT_EQ(0, rdma->registration_calls);
+    EXPECT_EQ(0, tcp->registration_calls);
+#ifdef TENT_TEST_CUDA_POINTER_QUERY
+    watched_pointer = reinterpret_cast<CUdeviceptr>(host.data());
+    pointer_queries = 0;
+    queries_before_failure = 1;
+#endif
+    status = engine.registerLocalMemory(host.data(), host.size());
+#ifdef TENT_TEST_CUDA_POINTER_QUERY
+    watched_pointer = 0;
+    EXPECT_EQ(1, pointer_queries);
+#endif
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(1, rdma->registration_calls);
+    EXPECT_EQ(1, tcp->registration_calls);
+    EXPECT_TRUE(engine.unregisterLocalMemory(host.data(), host.size()).ok());
+    void* device = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&device, 4096));
+    std::shared_ptr<void> device_allocation(device,
+                                            [](void* p) { cudaFree(p); });
+    ASSERT_TRUE(engine.registerLocalMemory(device, 4096).ok());
+    EXPECT_EQ(2, rdma->registration_calls);
+    EXPECT_EQ(2, tcp->registration_calls);
+    EXPECT_TRUE(engine.unregisterLocalMemory(device, 4096).ok());
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // 1. hint=RDMA / hint=TCP routing
 // ---------------------------------------------------------------------------
@@ -212,6 +381,39 @@ TEST(TransportHint, RoutesPinnedRequestsToHintedTransport) {
 
     EXPECT_TRUE(engine.freeBatch(b_rdma).ok());
     EXPECT_TRUE(engine.freeBatch(b_tcp).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+TEST(TransportHint, ForceTcpOverridesLegacySelection) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("use_legacy_transport_selection", true);
+    cfg->set("transports/force_tcp", true);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    auto fake_shm = std::make_shared<FakeTransport>(SHM);
+    auto fake_tcp = std::make_shared<FakeTransport>(TCP);
+    std::string seg_name = engine.getSegmentName();
+    ASSERT_TRUE(fake_shm->install(seg_name, nullptr, nullptr).ok());
+    ASSERT_TRUE(fake_tcp->install(seg_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(SHM, fake_shm);
+    engine.swapTransportForTest(TCP, fake_tcp);
+
+    constexpr size_t kBufLen = 4096;
+    std::vector<uint8_t> buf(kBufLen, 0x01);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kBufLen).ok());
+
+    BatchID batch_id = engine.allocateBatch(1);
+    ASSERT_NE(batch_id, (BatchID)0);
+    ASSERT_TRUE(engine
+                    .submitTransfer(
+                        batch_id, {makeLocalWriteRequest(buf.data(), kBufLen)})
+                    .ok());
+
+    EXPECT_EQ(fake_shm->submit_calls.load(), 0);
+    EXPECT_EQ(fake_tcp->submit_calls.load(), 1);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
 }
 
@@ -341,6 +543,137 @@ TEST(TransportHint, MixedHintsInBatchSplitAcrossTransports) {
 
     EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
     EXPECT_EQ(fake_tcp->submit_calls.load(), 1);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+// ---------------------------------------------------------------------------
+// 6. Requests using different RDMA policies must not share one scalar
+//    SubBatch policy. The A/B/A order also verifies physical task IDs after
+//    policy grouping remain aligned with the transport's append order.
+// ---------------------------------------------------------------------------
+
+TEST(TransportPolicy, SplitsRdmaSubBatchesByResolvedPolicy) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    json topology;
+    topology["cpu:0"] = {{"mlx5_0"}, {"mlx5_1"}};
+    cfg->set("topology/priority_matrix", topology);
+    json policy_a;
+    policy_a["name"] = "rdma-a";
+    policy_a["segment_type"] = "memory";
+    policy_a["transports"] = {"rdma"};
+    policy_a["devices"] = {"mlx5_0"};
+    policy_a["qp_pool"] = "pool-a";
+    json policy_b;
+    policy_b["name"] = "rdma-b";
+    policy_b["segment_type"] = "memory";
+    policy_b["transports"] = {"rdma"};
+    policy_b["devices"] = {"mlx5_1"};
+    policy_b["qp_pool"] = "pool-b";
+    cfg->set("policy", json::array({policy_a, policy_b}));
+
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+
+    constexpr size_t kRequestLengths[] = {1024, 2048, 3072};
+    constexpr size_t kBufLen =
+        kRequestLengths[0] + kRequestLengths[1] + kRequestLengths[2];
+    std::vector<uint8_t> buf(kBufLen, 0xCC);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kBufLen).ok());
+
+    Request request_a0 = makeLocalWriteRequest(buf.data(), kRequestLengths[0]);
+    request_a0.policy_name = "rdma-a";
+    Request request_b = makeLocalWriteRequest(buf.data() + kRequestLengths[0],
+                                              kRequestLengths[1]);
+    request_b.policy_name = "rdma-b";
+    Request request_a1 = makeLocalWriteRequest(
+        buf.data() + kRequestLengths[0] + kRequestLengths[1],
+        kRequestLengths[2]);
+    request_a1.policy_name = "rdma-a";
+
+    BatchID batch_id = engine.allocateBatch(4);
+    ASSERT_TRUE(
+        engine.submitTransfer(batch_id, {request_a0, request_b, request_a1})
+            .ok());
+
+    ASSERT_EQ(fake_rdma->submit_calls.load(), 2);
+    ASSERT_EQ(fake_rdma->submitted_request_counts.size(), 2u);
+    EXPECT_EQ(fake_rdma->submitted_request_counts[0], 2u);
+    EXPECT_EQ(fake_rdma->submitted_request_counts[1], 1u);
+    ASSERT_EQ(fake_rdma->submitted_device_masks.size(), 2u);
+    EXPECT_EQ(fake_rdma->submitted_device_masks[0], 1ULL);
+    EXPECT_EQ(fake_rdma->submitted_device_masks[1], 1ULL << 1);
+    ASSERT_EQ(fake_rdma->submitted_qp_pools.size(), 2u);
+    EXPECT_EQ(fake_rdma->submitted_qp_pools[0], "pool-a");
+    EXPECT_EQ(fake_rdma->submitted_qp_pools[1], "pool-b");
+
+    for (size_t task_id = 0; task_id < 3; ++task_id) {
+        TransferStatus status;
+        ASSERT_TRUE(engine.getTransferStatus(batch_id, task_id, status).ok());
+        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, kRequestLengths[task_id]);
+    }
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+// A failed homogeneous group may return without appending any transport task.
+// The next group must derive its task ID from the SubBatch's actual size, not
+// from the number of requests the engine intended to submit.
+TEST(TransportPolicy, SyncFailureDoesNotShiftLaterGroupTaskIds) {
+    auto cfg = makeMinimalP2PConfig();
+    json topology;
+    topology["cpu:0"] = {{"mlx5_0"}, {"mlx5_1"}};
+    cfg->set("topology/priority_matrix", topology);
+    json failing_policy;
+    failing_policy["name"] = "rdma-fail";
+    failing_policy["segment_type"] = "memory";
+    failing_policy["transports"] = {"rdma"};
+    failing_policy["devices"] = {"mlx5_0"};
+    failing_policy["qp_pool"] = "pool-fail";
+    json succeeding_policy;
+    succeeding_policy["name"] = "rdma-ok";
+    succeeding_policy["segment_type"] = "memory";
+    succeeding_policy["transports"] = {"rdma"};
+    succeeding_policy["devices"] = {"mlx5_1"};
+    succeeding_policy["qp_pool"] = "pool-ok";
+    cfg->set("policy", json::array({failing_policy, succeeding_policy}));
+
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+    fake_rdma->fail_qp_pool_once = "pool-fail";
+
+    constexpr size_t kRequestLength = 4096;
+    constexpr size_t kBufLen = 2 * kRequestLength;
+    std::vector<uint8_t> buf(kBufLen, 0xDD);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kBufLen).ok());
+
+    Request failing = makeLocalWriteRequest(buf.data(), kRequestLength);
+    failing.policy_name = "rdma-fail";
+    Request succeeding =
+        makeLocalWriteRequest(buf.data() + kRequestLength, kRequestLength);
+    succeeding.policy_name = "rdma-ok";
+
+    BatchID batch_id = engine.allocateBatch(2);
+    ASSERT_TRUE(engine.submitTransfer(batch_id, {failing, succeeding}).ok());
+    ASSERT_EQ(fake_rdma->submit_calls.load(), 2);
+
+    TransferStatus failed_status;
+    ASSERT_TRUE(engine.getTransferStatus(batch_id, 0, failed_status).ok());
+    EXPECT_EQ(failed_status.s, TransferStatusEnum::FAILED);
+
+    TransferStatus completed_status;
+    ASSERT_TRUE(engine.getTransferStatus(batch_id, 1, completed_status).ok());
+    EXPECT_EQ(completed_status.s, TransferStatusEnum::COMPLETED);
 
     EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());

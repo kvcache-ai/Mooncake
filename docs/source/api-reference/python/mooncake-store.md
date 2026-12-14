@@ -20,6 +20,19 @@ For Transfer Engine metadata, use the `P2PHANDSHAKE` connection string for
 decentralized peer discovery, enable the master's embedded HTTP metadata
 server, or provide an external metadata service.
 
+## Backend Selection
+
+The Python facade in mooncake.store uses the C++ Store when
+MOONCAKE_STORE_BACKEND is unset or set to cpp. A root wheel built with Store-RS
+enabled also supports rs. The setting is read when mooncake.store is first
+imported and accepts cpp or rs.
+
+This page describes the shared facade and the default C++ backend. See the
+[Store-RS Python API](store-rs.md) for backend-specific runtime behavior, API
+coverage, and compatibility notes. The
+{ref}`Build with Store-RS <build-with-store-rs>` section shows how to
+build the root wheel with Store-RS enabled.
+
 ## Quick Start
 
 ### Start Master (with HTTP enabled)
@@ -193,9 +206,9 @@ metadata = result.metadata
 
 ### Structured object transfer policy
 
-By default, structured object writes use `BundleTransferPolicy(copy_mode="auto")`. This keeps the existing behavior: Mooncake uses the zero-copy `batch_put_from` fast path when buffer registration is available, and falls back to ordinary `store.put` when the fast path is unavailable.
+By default, structured object writes use `BundleTransferPolicy(copy_mode="auto")`. Non-tensor payloads are staged through a Mooncake BufferPool and written with `batch_put_from` when that path is available; otherwise Mooncake falls back to ordinary `store.put`. Typed-ragged ndarray rows use the native fast-copy extension to copy directly into the staging buffer without an intermediate concatenation.
 
-For very large tensors, buffer registration capacity can be exhausted. If the upper layer does not handle this failure mode yet, force the non-zero-copy path with `copy_mode="copy"`:
+Use `copy_mode="copy"` to force the regular `store.put` path:
 
 ```python
 from mooncake.structured_object_store import BundleTransferPolicy
@@ -208,11 +221,9 @@ ref = transfer.put_structured_object(
 
 Available modes:
 
-- `auto`: prefer zero-copy and fall back to regular `store.put` when zero-copy support is unavailable;
-- `copy`: force the non-zero-copy `store.put` path;
-- `zero_copy`: require the zero-copy `batch_put_from` path and raise an error if it is unavailable.
-
-If a caller has already registered a structured member buffer, pass `pre_registered_buffers={"member_name": True}` to avoid duplicate registration. The buffer must be the same writable, contiguous buffer used for transfer; read-only, non-contiguous, or internally copied buffers are rejected.
+- `auto`: prefer BufferPool staging plus `batch_put_from` for non-tensor payloads and fall back to regular `store.put` when that path is unavailable;
+- `copy`: force the regular `store.put` path;
+- `zero_copy`: require payloads to be explicit `tensor_object_buffer` instances; non-tensor structured payloads are rejected.
 
 ### Partial reads
 
@@ -278,6 +289,33 @@ Zero-copy operations require registered memory buffers. For repeated reads and w
 
 #### register_buffer()
 Register a memory buffer for direct RDMA access.
+
+For a contiguous PyTorch CPU tensor, including one created with
+`pin_memory=True`, pass its address and **byte size**:
+
+```python
+import torch
+
+# Assumes store.setup(...) or store.setup_dummy(...) has already succeeded.
+tensor = torch.empty(1024, dtype=torch.float32, pin_memory=True)
+tensor.fill_(1)
+ptr = tensor.data_ptr()
+size = tensor.numel() * tensor.element_size()
+assert store.register_buffer(ptr, size) == 0
+try:
+    assert store.put_from("pinned_tensor", ptr, size) == 0
+    tensor.zero_()
+    assert store.get_into("pinned_tensor", ptr, size) == size
+    assert torch.all(tensor == 1)
+finally:
+    assert store.unregister_buffer(ptr) == 0
+```
+
+Keep the tensor alive and its storage unchanged until all operations finish and
+the buffer is unregistered. `put_from` stores raw bytes; it does not serialize
+the tensor's shape or dtype. With `setup_dummy()`, external CPU buffers use
+shared-memory staging and read copy-back across the RealClient process boundary.
+Pinned allocation alone does not make this path zero-copy.
 
 #### unregister_buffer()
 Unregister a previously registered buffer.
@@ -582,6 +620,44 @@ In the example above:
 - Source overflow is checked against the source object's size.
 - Full-object `get_into()` and ranged `get_into_ranges()` are different APIs; use `get_into()` when you want the whole object into one buffer.
 
+Gather endpoints are discovered through a separate, expiring Store RPC directory.
+Owners refresh their entries on existing heartbeats; readers cache discoveries.
+This does not change segment/object descriptors, allocator metadata, or snapshots.
+Missing entries or unsupported directory RPCs fall back to scatter.
+
+**Automatic gather/scatter selection:** for remote CPU memory replicas on
+classic RDMA Store owners, the Store can pack many small source fragments
+into registered chunks and pipeline ordinary Transfer Engine WRITEs into a
+contiguous destination. The API and per-fragment results remain unchanged.
+
+Selection is per owner and destination buffer, including ranges from multiple
+keys ordered by destination offset. The initial policy requires at least 256
+source runs, fragments of at most 1 KiB, at least 64 KiB total payload, and a
+contiguous, non-overlapping destination. Requests are bounded to 131,072 ranges
+and 512 MiB per gather operation. Small requests, large fragments, destination
+gaps, local-copy/shared-memory proxy paths, TCP, TENT, mixed-protocol destinations,
+and owners without the capability use existing paths. TCP gathering is disabled
+because a failed sender cannot fence writes still pending at the receiver. Set `MC_STORE_GATHER_READ=0` on the reader to disable gather selection.
+This switch does not change buffer registration, allowing direct comparisons.
+
+Store output buffers registered on supported classic RDMA transports are published
+for remote access because gather uses owner-initiated WRITEs. Callers must keep
+buffers and registrations alive until the synchronous read returns, and must
+establish GPU visibility before consuming RDMA-written GPU data. Ordinary reads
+retain lease renewal during discovery, connection/session setup, and transfer
+completion across all owners; snapshot reads do not renew or change the selected
+snapshot. An owner rejection before any write can fall back to scatter. If a
+later chunk fails, fully completed fragments retain their successful results;
+fragments overlapping failed or unproven chunks return errors after all writes
+drain. Submitted data failures do not fall back or replay writes.
+Idle sessions may be retired when the owner's session table is full; retired
+sessions fall back safely, and readers replace retired connections. Fencing
+identifies the service instance so session retirement cannot hide an owner restart.
+After a control-connection failure, the reader fences the original operation
+before returning; it does not replay writes. If the original owner/session
+cannot be reached, the read remains pending rather than allowing unsafe buffer
+reuse. Automatic recovery from a lost owner process is not provided.
+
 **Current limitation:** true ranged items currently require the selected source replica to be memory-backed. Whole-object reads still follow the normal full-read path, but partial reads through `get_into_ranges()` do not support non-memory replicas.
 
 ---
@@ -604,27 +680,75 @@ config = ReplicateConfig()
 #### replica_num
 **Type:** `int`
 **Default:** `1`
-**Description:** Specifies the total number of replicas to create for the stored object.
+**Description:** Specifies the number of memory replicas to create for the
+stored object.
 
 ```python
 config = ReplicateConfig()
-config.replica_num = 3  # Store 3 copies of the data
+config.replica_num = 3  # Store 3 memory replicas
 ```
 
-#### with_soft_pin
-**Type:** `bool`
-**Default:** `False`
-**Description:** Enables soft pinning for the stored object. Soft pinned objects are prioritized to remain in memory during eviction - they are only evicted when memory is insufficient and no other objects are eligible for eviction. This is useful for frequently accessed or important objects like system prompts.
+#### nof_replica_num
+**Type:** `int`
+**Default:** `0`
+**Description:** Specifies the number of replicas to create in the configured
+NVMe-oF SSD pool.
 
 ```python
 config = ReplicateConfig()
-config.with_soft_pin = True  # Keep this object in memory longer
+config.replica_num = 1
+config.nof_replica_num = 1
 ```
+
+#### dfs_replica_num
+**Type:** `int`
+**Default:** `0`
+**Status:** **Work in progress; development and evaluation only.**
+**Description:** Requests an additional replica in the configured shared
+distributed filesystem. The supported values are currently `0` and `1`.
+DFS-only placement (`replica_num = 0` with `dfs_replica_num = 1`) is supported;
+the DFS replica is then the object's only copy, so DFS eviction or removal
+deletes the object. DFS replicas currently support only the `default` tenant.
+
+```python
+config = ReplicateConfig()
+config.replica_num = 1
+config.dfs_replica_num = 1
+```
+
+Writes that request a DFS replica return success after the DFS `WriteAt`
+operation completes, but without an additional `fsync` durability guarantee.
+The master and client DFS backends must be enabled and configured with the same
+absolute shared-root path and shard layout. See the
+{ref}`DFS deployment documentation <dfs-storage>` for the required environment
+variables and current limitations.
+
+For a same-size `upsert`, if either the existing object or the new request has
+a DFS replica, the requested memory, NoF, and DFS replica counts must match the
+existing topology. A different-size update allocates a new topology.
+
+#### soft_pin_action
+**Type:** `SoftPinAction`
+**Default:** `SoftPinAction.PRESERVE`
+**Description:** Controls the soft-pin transition committed when the first replica becomes readable. `PRESERVE` keeps an existing deadline during Upsert, `ENABLE` starts a fixed soft-pin lifetime, and `DISABLE` removes it. Reads do not extend the lifetime.
+
+```python
+from mooncake.store import ReplicateConfig, SoftPinAction
+
+config = ReplicateConfig()
+config.soft_pin_action = SoftPinAction.ENABLE
+config.soft_pin_ttl_ms = 60_000  # Optional; omitted uses the Master default
+```
+
+`soft_pin_ttl_ms` is valid only with `ENABLE`. The Master rejects TTLs above
+`max_kv_soft_pin_ttl`; a value of zero commits the object as ordinary cache.
+Soft-pin state is not persisted in snapshots or the HA OpLog. Restored objects
+therefore become ordinary cache after recovery or Standby promotion.
 
 #### with_hard_pin
 **Type:** `bool`
 **Default:** `False`
-**Description:** Enables hard pinning for the stored object. Hard pinned objects will not be evicted. This grants user to manually control the life time of stored objects.
+**Description:** Enables hard pinning for the stored object. Hard pinned objects will not be evicted. This grants user to manually control the life time of stored objects. An explicit drain job can move its replicas to other segments while preserving the hard pin.
 
 ```python
 config = ReplicateConfig()
@@ -650,14 +774,77 @@ config.preferred_segment = self.get_hostname()
 ```
 
 #### prefer_alloc_in_same_node
-**Type:** `str`
-**Default:** `""` (empty string)
-**Description:** Enables the preference for allocating data on the same node. Currently, this only supports `batch_put_from_multi_buffers`. Additionally, it does not support disk segments, and the `replica_num` can only be set to 1.
+**Type:** `bool`
+**Default:** `False`
+**Description:** Enables host-aware local-first allocation for this request, using the writer host identity and the normal ordered remote fallback. This can be used with direct multi-buffer writes and tensor write APIs to avoid staging when the selected segment is local and local memcpy is enabled. It does not support disk segments, and the `replica_num` can only be set to 1. Tensor APIs keep their default staging behavior unless this flag is explicitly enabled.
 
 ```python
 config = ReplicateConfig()
-config.prefer_alloc_in_same_node = "True"
+config.prefer_alloc_in_same_node = True
 ```
+
+#### session_ids
+**Type:** `Optional[List[str]]`
+**Default:** `None`
+
+Optional per-key write attribution. Supply one entry for each input key (one
+entry for a single-key write). Each ID must be valid UTF-8 and at most 256 bytes.
+An empty string means no new attribution. The field does not change object identity,
+replication, group membership, leases, or eviction policy.
+
+```python
+config = ReplicateConfig()
+config.session_ids = ["session-a", "session-a", "session-b"]
+store.batch_put_from(keys, buffer_ptrs, buffer_sizes, config)
+```
+
+The tag becomes committed when the first replica of the write becomes readable.
+A skipped duplicate Put leaves the original tag unchanged. Upsert with a
+non-empty ID replaces attribution at commit; an omitted or empty ID preserves
+the previous tag, including when storage is reallocated. Failed/preempted
+writes do not commit their pending tags. Committed tags survive metadata
+OpLog/snapshot recovery and standby promotion; old metadata defaults to no tag.
+
+With KV events enabled, each `stored` / `BlockStored` map carries a single
+`session_id` string, or MessagePack `nil` when untagged. Replica availability
+changes reuse the committed object tag. `removed` and `cleared` keep their
+existing schemas: they retract availability, not a particular session's
+association. This matches SGLang's single-session stored-event attribution;
+it does not enumerate every session that has reused a shared object.
+
+Old RPC readers can ignore the compatible extension, but do not persist or
+publish session tags. Upgrade the Store client and Master to enable attribution.
+A storage node's disk scan alone cannot reconstruct metadata tags after all
+Master metadata is lost; preserve the metadata recovery artifacts as well.
+
+#### residency_affinity_ids
+**Type:** `Optional[List[str]]`
+**Default:** `None`
+
+Optional opaque per-key residency affinity metadata. Supply one entry per input
+key, including one entry for a single-key write. An empty string records no
+affinity; an empty list is invalid for a nonempty write. Batch splitting and
+retry subsets preserve the IDs in key order.
+
+```python
+config = ReplicateConfig()
+config.residency_affinity_ids = ["tensor-a", "tensor-a", ""]
+store.put_batch(["key-a", "key-b", "key-c"], [b"a", b"b", b"c"], config)
+config.residency_affinity_ids = None
+```
+
+Upsert preserves an existing object's affinity when the field is omitted,
+including when storage is reallocated. An explicitly different ID is rejected;
+remove and recreate the object to change its affinity. Duplicate Put leaves
+the existing metadata unchanged.
+
+Affinity survives metadata OpLog replay, snapshots, and standby promotion.
+Persisted object metadata appends affinity after the existing session and
+checksum extensions. Old records default to empty affinity, and old readers
+can ignore the new field.
+Upgrade clients and Masters together to retain affinity throughout recovery.
+This field only records metadata: it does not enable migration, change placement
+or eviction policy, or alter the weight metadata snapshot schema.
 
 #### group_ids
 **Type:** `List[str] | None`
@@ -688,232 +875,103 @@ store.put("key-a", b"value-a", config)
 
 ---
 
-## Unified Parallel Tensor IO API
+(choosing-a-parallel-tensor-io-api)=
+## Choosing a Parallel Tensor IO API
 
-Mooncake Store also provides a unified tensor IO family for tensors that are stored either as full objects or as explicitly identified parallel shards.
+Use the API that matches the object being stored. The single-axis TP methods
+and the manifest-backed weight snapshot API have different storage contracts.
 
-This API family is the long-term interface for TP / DP / EP / PP-aware tensor IO:
+| Requirement | Public API | Contract |
+| --- | --- | --- |
+| Store and retrieve a complete tensor | `put_tensor()` / `get_tensor()` | One ordinary Store tensor object. |
+| Split a full tensor and read a TP shard | `put_tensor_with_tp()` / `get_tensor_with_tp()` | Legacy single-axis TP tensor objects; batch and registered-buffer variants are also available. |
+| Save weights and restore into a different TP/DP/EP/PP placement | `begin_weight_snapshot()` and `WeightStore.load_manifest()` / `plan_load()` / `load()` | Immutable manifest-managed fragments, with framework-supplied placement and runtime bindings. |
+| Use `put/get_tensor_with_cp`, `*_with_dp`, `*_with_ep`, or `*_with_pp` | No such public convenience methods | DP/EP/PP weight placement is expressed through the manifest API; CP is not a supported axis. |
+| Supply an arbitrary parallel strategy through `*_with_config` | No such public tensor API | `ReplicateConfig` controls Store replication and placement policy, not tensor parallel topology. |
 
-- write and upsert use `TensorParallelism`
-- reads use `ReadTarget`
-- legacy TP-only APIs remain available as compatibility wrappers
-
-### ParallelAxis
-
-`ParallelAxis` describes one axis in a shard identity.
-
-```python
-axis = mooncake.store.ParallelAxis()
-axis.kind = "tp"      # one of: "tp", "dp", "ep", "pp"
-axis.rank = 0
-axis.size = 8
-axis.split_dim = 1     # used for layout-sharding axes such as TP
-axis.expert_id = 3     # optional, for EP
-axis.stage_id = 1      # optional, for PP
-```
-
-**Fields:**
-- `kind`: Parallelism axis kind.
-- `rank`: Current shard rank on that axis.
-- `size`: Total number of shards on that axis.
-- `split_dim`: Optional tensor split dimension for layout-sharding axes.
-- `expert_id`: Optional expert identifier for EP layouts.
-- `stage_id`: Optional pipeline stage identifier for PP layouts.
-
-### TensorParallelism
-
-`TensorParallelism` is an ordered list of axes that identifies the stored or requested shard.
+For example, with an already initialized `MooncakeDistributedStore`, the
+legacy TP write accepts the **full** tensor and writes all shards. `tp_rank`
+on this write does not select a single shard to persist:
 
 ```python
-parallelism = mooncake.store.TensorParallelism()
-parallelism.axes = [
-    tp_axis,
-]
+import torch
+
+tensor = torch.linspace(0, 23, 24, dtype=torch.float32).reshape(4, 6)
+assert store.put_tensor_with_tp("tp-example", tensor, tp_size=2, split_dim=1) == 0
+shard = store.get_tensor_with_tp("tp-example", tp_rank=1, tp_size=2, split_dim=1)
+assert torch.equal(shard, tensor[:, 3:])
 ```
 
-Examples:
-- TP shard: `axes=[TP(...)]`
-- DP + TP shard: `axes=[DP(...), TP(...)]`
-- PP + TP shard: `axes=[PP(...), TP(...)]`
-- EP shard: `axes=[EP(...)]`
+### Parallel configuration boundaries
 
-### ReadTarget
+The model-weight API uses typed `ParallelTopology`, `WeightPlacementManifest`,
+and `WeightRuntimeBindingManifest` values supplied by the framework adapter.
+It does not provide a factory that generates a separate put/get method family
+for each axis, or accept an arbitrary strategy dictionary.
 
-`ReadTarget` tells Mooncake whether the caller wants the stored form, a specific shard view, or the reconstructed full tensor.
+- TP and EP can describe logical splits. EP splits the leading logical expert
+  dimension; TP names an explicit logical dimension.
+- DP describes replicas or ownership. PP describes framework-provided tensor
+  or layer ownership. Neither implies a tensor split dimension.
+- CP (context parallelism) is absent from the current topology and axis types.
+  A sequence-dimension slice through the TP API does not establish CP topology
+  support or CP-aware KV-cache resharding.
+- Combining supported axes still requires complete logical coverage and
+  compatible source/target tensor descriptors. The planner is copy-only; it
+  does not convert dtype, quantization, packing, or model semantics.
+
+See the [manifest contracts](../../design/mooncake-reshard/reshard-manifest.md),
+[weight reshard planner](../../design/mooncake-reshard/model-weight-reshard-planner.md), and
+[Store upload planning](../../design/mooncake-reshard/model-weight-store-upload-planning.md)
+for the configuration and execution boundaries.
+
+## Model Weight Snapshot API
+
+Heterogeneous model-weight snapshots use the manifest-backed Reshard API.
+The framework adapter owns model semantics and exports a complete source
+placement plus live runtime bindings. Mooncake Store persists the resulting
+payloads and the immutable stored manifest.
 
 ```python
-target = mooncake.store.ReadTarget()
-target.mode = "full"          # one of: "as_stored", "shard", "full"
-target.parallelism = None      # required for target shard reads
+from mooncake.reshard.weight.store import WeightStore
+
+weight_store = WeightStore(store)
+session = weight_store.begin_weight_snapshot(descriptor, adapter)
+session.write_tensor(tensor_id, tensor)
+manifest = session.commit()
 ```
 
-**Fields:**
-- `mode`: Read materialization mode.
-- `parallelism`: Optional `TensorParallelism`. Required when `mode="shard"`.
+`MooncakeDistributedStore.begin_weight_snapshot(descriptor, adapter)` provides
+the same session for callers that already hold the native Store object.
 
-### put_tensor_with_parallelism()
+`write_tensor()` validates the adapter-selected source fragments against the
+session placement and runtime bindings. `commit()` publishes one
+`StoredWeightManifest` after complete durable coverage. Restore uses
+`WeightStore.load_manifest()`, `plan_load()`, and `load()` with the target
+placement and runtime binding manifests.
 
-Store a tensor using the unified parallelism model.
+### Breaking Change and Migration
 
-```python
-def put_tensor_with_parallelism(
-    self,
-    key: str,
-    tensor,
-    parallelism: mooncake.store.TensorParallelism | None = None,
-    config: ReplicateConfig | None = None,
-    writer_partition = None,
-) -> int
-```
+PR [#3772](https://github.com/kvcache-ai/Mooncake/pull/3772) removed the public
+`*_with_parallelism` API family and the
+associated `ParallelAxis`, `TensorParallelism`, and `ReadTarget` helper types.
+Applications that create heterogeneous model-weight snapshots migrate their
+write path to `begin_weight_snapshot()`, `write_tensor()`, and `commit()`.
+The writer creates manifest-managed payload fragments and one
+`StoredWeightManifest`; it does not create ordinary Store tensor objects.
 
-Use `parallelism=None` to store a full tensor object. Provide `TensorParallelism` to store a shard-scoped object.
+Applications restore a snapshot through `load_manifest()`, `plan_load()`, and
+`load()` with the target placement and runtime binding manifests. The existing
+single-axis TP APIs named `*_with_tp` remain separate compatibility APIs.
 
-`writer_partition` is an optional write-side shorthand for full-tensor inputs that should be stored as one shard. It describes the writer's `(rank, size, split_dim)` and is mutually exclusive with `parallelism`; do not provide both in one call.
-
-For TP-containing multi-axis layouts, the caller may pass the full source tensor; Mooncake derives and persists the uniform shard selected by the requested TP rank/layout. That applies to layouts such as `dp_tp`, `pp_tp`, and `ep_tp`.
-
-Plain single-axis TP remains shard-input for compatibility.
-
-Pure DP still does not imply a split axis by itself.
-
-### batch_put_tensor_with_parallelism()
-
-Batch version of unified tensor writes.
-
-```python
-def batch_put_tensor_with_parallelism(
-    self,
-    keys: list[str],
-    tensors: list,
-    parallelisms: list[mooncake.store.TensorParallelism | None] | None = None,
-    config: ReplicateConfig | None = None,
-    writer_partitions = None,
-) -> list[int]
-```
-
-`writer_partitions` is an optional write-side convenience input for batch full-tensor writes that should be partitioned into stored shards. Each entry describes the target shard write as `(rank, size, split_dim)`.
-
-Use `writer_partitions` when the caller has full tensors and wants Mooncake to derive the stored shard objects from writer-side partition info instead of constructing full `TensorParallelism` objects per element. TP-containing `parallelisms` can now express the same full-tensor-input behavior too; `writer_partitions` remains the lighter explicit write-side shorthand.
-
-### get_tensor_with_parallelism()
-
-Read a tensor through the unified read path.
-
-```python
-def get_tensor_with_parallelism(
-    self,
-    key: str,
-    target: mooncake.store.ReadTarget | None = None,
-)
-```
-
-Typical modes:
-- `target=None` or `mode="as_stored"`: return the stored local object.
-- `mode="shard"`: return the target shard described by `target.parallelism`.
-- `mode="full"`: reconstruct and return the full tensor.
-
-### batch_get_tensor_with_parallelism()
-
-Batch version of unified tensor reads.
-
-```python
-def batch_get_tensor_with_parallelism(
-    self,
-    keys: list[str],
-    targets: list[mooncake.store.ReadTarget | None] | None = None,
-) -> list
-```
-
-### get_tensor_with_parallelism_into() / batch_get_tensor_with_parallelism_into()
-
-Zero-copy unified read forms. The destination buffers must resolve to Store-managed registered memory, either from `BufferPool`/the setup-time local buffer or from an explicit `register_buffer()` call.
-
-```python
-def get_tensor_with_parallelism_into(
-    self,
-    key: str,
-    buffer_ptr: int,
-    size: int,
-    target: mooncake.store.ReadTarget | None = None,
-)
-```
-
-```python
-def batch_get_tensor_with_parallelism_into(
-    self,
-    keys: list[str],
-    buffer_ptrs: list[int],
-    sizes: list[int],
-    targets: list[mooncake.store.ReadTarget | None] | None = None,
-) -> list
-```
-
-### upsert_tensor_with_parallelism()
-
-Unified upsert form for tensor objects.
-
-```python
-def upsert_tensor_with_parallelism(
-    self,
-    key: str,
-    tensor,
-    parallelism: mooncake.store.TensorParallelism | None = None,
-    config: ReplicateConfig | None = None,
-    writer_partition = None,
-) -> int
-```
-
-The write semantics match `put_tensor_with_parallelism()`, including full-tensor input for TP-containing layouts and the mutually exclusive `writer_partition` shorthand.
-
-### batch_upsert_tensor_with_parallelism()
-
-Batch unified upsert form.
-
-```python
-def batch_upsert_tensor_with_parallelism(
-    self,
-    keys: list[str],
-    tensors: list,
-    parallelisms: list[mooncake.store.TensorParallelism | None] | None = None,
-    config: ReplicateConfig | None = None,
-    writer_partitions = None,
-) -> list[int]
-```
-
-The write semantics match `put_tensor_with_parallelism()`, including full-tensor input for TP-containing layouts.
-
-### *_from zero-copy write variants
-
-The unified write and upsert family also has `_from` variants for registered-memory inputs, including:
-
-- `put_tensor_with_parallelism_from(...)`
-- `batch_put_tensor_with_parallelism_from(...)`
-- `upsert_tensor_with_parallelism_from(...)`
-- `batch_upsert_tensor_with_parallelism_from(...)`
-
-These APIs accept Store-managed registered buffer pointers that contain serialized tensor objects in the current Mooncake tensor format:
-
-```text
-[TensorObjectHeader + layout metadata][tensor data]
-```
-
-As with other zero-copy APIs, every source pointer must resolve to Store-managed registered memory, either from `BufferPool`/the setup-time local buffer or from an explicit `register_buffer()` call.
-
-### Compatibility wrappers
-
-Legacy TP-only methods such as:
-
-- `put_tensor_with_tp(...)`
-- `batch_put_tensor_with_tp(...)`
-- `get_tensor_with_tp(...)`
-- `batch_get_tensor_with_tp(...)`
-- corresponding `_into`, `_from`, and upsert variants
-
-remain supported for compatibility, but they are wrapper-style APIs around the unified parallel tensor IO model. Prefer the unified `*_with_parallelism` family for new code and new documentation examples.
+When `commit()` reports a manifest publication failure after Store records the
+commit decision, the writer remains open and preserves its payloads. Retry
+`commit()` on that writer to complete manifest publication.
 
 ---
 
 ## Non-Zero-Copy API (Simple Usage)
+
 
 For simpler use cases, use the standard API without memory registration:
 
@@ -1056,30 +1114,57 @@ def setup(
     self,
     local_hostname: str,
     metadata_server: str,
-    global_segment_size: int = 16777216,
-    local_buffer_size: int = 1073741824,
-    protocol: str = "tcp",
-    rdma_devices: str = "",
+    global_segment_size: int,
+    local_buffer_size: int,
+    protocol: str,
+    rdma_devices: str,
     master_server_addr: str,
     engine: Optional[TransferEngine] = None,
     enable_ssd_offload: bool = False,
     ssd_offload_path: str = "",
     tenant_id: str = "default",
+    enable_client_http_server: bool = False,
+    client_http_port: int = 9300,
 ) -> int
 ```
+
+The positional overload requires every argument through
+`master_server_addr`. To use defaults for those fields, pass a configuration
+dictionary instead:
+
+```python
+def setup(self, config: Dict[str, object]) -> int
+```
+
+The dictionary overload requires `local_hostname` and `metadata_server`. Its
+other keys are optional; the defaults are `16777216` (16 MiB) for both
+`global_segment_size` and `local_buffer_size`, `"tcp"` for `protocol`, an empty
+string for `rdma_devices`, and `"127.0.0.1:50051"` for
+`master_server_addr`. It also accepts `ipc_socket_path` and the optional
+configuration fields listed below. The `engine` argument is available only in
+the positional overload.
 
 **Parameters:**
 - `local_hostname` (str): **Required**. Local hostname and port (e.g., "localhost" or "localhost:12345")
 - `metadata_server` (str): **Required**. Metadata connection string, e.g. `"P2PHANDSHAKE"` or `"http://localhost:8080/metadata"`.
-- `global_segment_size` (int): Memory segment size in bytes for mounting.
-- `local_buffer_size` (int): Local buffer size in bytes.
-- `protocol` (str): Network protocol, usually `"tcp"`, `"rdma"`, `"efa"`, `"cxl"`, or `"ascend"` depending on the build.
-- `rdma_devices` (str): RDMA/EFA device name(s), e.g. `"mlx5_0"` or `"mlx5_0,mlx5_1"`. Leave empty to auto-discover NICs unless `MC_MS_AUTO_DISC=0`; always empty for TCP.
-- `master_server_addr` (str): **Required**. Master server address (e.g., "localhost:50051")
+- `global_segment_size` (int): **Required by the positional overload**. Memory segment size in bytes for mounting.
+- `local_buffer_size` (int): **Required by the positional overload**. Local buffer size in bytes.
+- `protocol` (str): **Required by the positional overload**. Network protocol, usually `"tcp"`, `"rdma"`, `"efa"`, `"cxl"`, or `"ascend"` depending on the build.
+- `rdma_devices` (str): **Required by the positional overload**. RDMA/EFA device name(s), e.g. `"mlx5_0"` or `"mlx5_0,mlx5_1"`. Leave empty to auto-discover NICs unless `MC_MS_AUTO_DISC=0`; always empty for TCP.
+- `master_server_addr` (str): **Required by the positional overload**. Master server address (e.g., "localhost:50051")
 - `engine` (Optional[TransferEngine]): Existing Transfer Engine instance to reuse. Defaults to `None`.
-- `enable_ssd_offload` (bool): Enable client-side SSD offload support. Defaults to `False`.
-- `ssd_offload_path` (str): SSD offload directory. When provided, overrides the storage path environment configuration.
+- `enable_ssd_offload` (bool): Initialize client-side `FileStorage`. With a
+  normal file backend this enables SSD offload; with
+  `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend`,
+  it initializes the DFS backend and is required for DFS reads and writes.
+  Defaults to `False`.
+- `ssd_offload_path` (str): FileStorage directory. When provided, it overrides
+  `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH`. With the distributed backend, DFS shard
+  data is stored under `MOONCAKE_DFS_ROOT_DIR`, but this separate directory is
+  still validated during FileStorage initialization.
 - `tenant_id` (str): Tenant namespace for object keys. Defaults to `"default"`.
+- `enable_client_http_server` (bool): Enable the client-local `/health`, `/metrics`, `/metrics/summary`, and `/version` HTTP endpoints. Defaults to `False`.
+- `client_http_port` (int): Port for the client-local HTTP endpoints. Defaults to `9300`.
 
 **Store segment pinned memory:** CUDA-enabled builds can register Store-managed
 host segments as pinned memory when `MC_STORE_PIN_MEMORY_MAX_BYTES` is set to a
@@ -1112,6 +1197,69 @@ store.setup("localhost", "http://localhost:8080/metadata", 512*1024*1024, 128*10
 
 </details>
 
+The class also accepts a configuration dictionary. For the EGM Provider and
+Consumer examples below, select NVLink explicitly before calling `setup()`:
+
+```bash
+export MC_MS_AUTO_DISC=0
+# MC_FORCE_MNNVL is not needed with manual protocol selection.
+```
+
+```python
+# EGM Provider
+store.setup({
+    "local_hostname": "10.192.8.81:12345",
+    "metadata_server": "http://10.192.8.81:8079/metadata",
+    "master_server_addr": "10.192.8.81:50051",
+    "protocol": "nvlink",
+    "global_segment_size": str(64 * 1024**3),
+    "local_buffer_size": "0",
+    "enable_egm_store_pool": "true",
+    "egm_numa_nodes": "auto",  # or, for example, "0,1"
+})
+```
+
+`enable_egm_store_pool` defaults to `false`; `egm_numa_nodes` defaults to
+`auto`. These controls apply only to this dictionary overload. The EGM pool
+requires a `USE_MNNVL=ON` build, a non-TENT Transfer Engine, and
+`protocol="nvlink"` with `global_segment_size>0`. With `auto`, nodes come from
+the visible GPUs' CUDA `CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID` values.
+
+`local_buffer_size` is independent of the EGM pool. A nonzero value uses the
+existing client-buffer allocator for local staging; it does not add EGM
+capacity. Keep it nonzero when the Provider also uses APIs such as `put()` or
+`get_buffer()` that allocate staging buffers. A storage-only Provider can use
+zero, as shown above.
+
+EGM capacity is rounded down to a multiple of the common alignment: the
+maximum of the Store slab alignment and the selected nodes' CUDA allocation
+granularities. It is then divided across nodes and split into balanced,
+aligned chunks no larger than `max_mr_size`. This capacity planning applies
+only to the EGM pool.
+
+An ordinary Consumer does not enable the EGM pool; it uses `protocol="nvlink"`
+to access the Provider's mounted segments:
+
+```python
+# Consumer accessing the Provider's EGM pool
+consumer.setup({
+    "local_hostname": "10.192.8.58:12400",
+    "metadata_server": "http://10.192.8.81:8079/metadata",
+    "master_server_addr": "10.192.8.81:50051",
+    "protocol": "nvlink",
+    "global_segment_size": "0",
+    "local_buffer_size": "0",
+    "rdma_devices": "",
+    "enable_egm_store_pool": "false",
+})
+```
+
+Manual NVLink selection is supported for both Providers and Consumers.
+If you instead set `MC_MS_AUTO_DISC=1`, EGM setup verifies that the selected
+non-TENT engine actually has the `nvlink` transport installed and fails before
+allocating EGM memory otherwise. Set `MC_FORCE_MNNVL=1` when using discovery on
+hosts with RDMA HCAs to select MNNVL instead of RDMA.
+
 ---
 #### setup_dummy()
 Initialize the store with a dummy client for testing purposes.
@@ -1137,8 +1285,9 @@ store.setup_dummy(1024*1024*256, 1024*1024*64, "localhost:8080")
 Dummy clients do not own Store segments. They use a local shared-memory buffer
 that is mapped by a real client process at `server_address`. Tensor APIs that
 stage through this SHM buffer are supported, including tensor put/get,
-`*_tensor_from`, `*_tensor_into`, tensor upsert/pub, TP wrappers, and unified
-parallelism write wrappers.
+`*_tensor_from`, `*_tensor_into`, tensor upsert/pub, and the single-axis TP
+wrappers. Model-weight snapshots use the explicit snapshot API described
+above.
 
 The real client owns the SHM buffer allocator. This keeps tensor writes and
 regular object writes from allocating overlapping offsets when they run
@@ -1427,6 +1576,9 @@ def remove_by_regex(self, regex: str) -> int
 **Returns:**
 - `int`: The number of objects removed, or a negative value on error.
 
+With HA OpLog enabled, the regex API returns the count of successful removals
+when an individual deletion fails to persist.
+
 **Example:**
 ```python
 # Remove all keys starting with "user_session_"
@@ -1434,6 +1586,37 @@ count = store.remove_by_regex("^user_session_.*")
 if count >= 0:
     print(f"Removed {count} objects")
 ```
+
+---
+
+#### remove_by_prefixes()
+
+Delete objects whose keys start with any of the supplied literal prefixes in
+the direct C++ Store client's tenant. For example, one call can remove the KV
+blocks of several completed sessions. The master scans the tenant once and
+counts each removed object once, including when prefixes overlap. It keeps one
+temporary object reference per removable match while it rechecks and deletes
+the candidates. A broad prefix can therefore use memory proportional to the
+number of matches.
+
+```python
+count = store.remove_by_prefixes(["session/17/", "session/23/"], force=False)
+```
+
+Each request accepts up to 4,096 prefixes and 1 MiB of prefix bytes in total,
+including duplicates. An empty list returns zero. An empty prefix or a request
+over either limit returns `INVALID_PARAMS` before deletion. `force=True`
+bypasses leases. Incomplete replicas and active replication tasks still
+protect their objects. The return value is the number removed or a negative
+error code. If an HA OpLog write fails, the call returns the first persistence
+error. Other matches may already have been deleted, so callers can retry the
+same prefixes.
+
+Prefix deletion requires the direct C++ backend and a compatible master.
+Dummy clients and KVCS return `NOT_SUPPORTED` for nonempty lists. Upgrade the
+master before enabling this RPC on clients. Existing clients can continue
+using their deletion APIs. Rebuild native C++ callers when replacing the
+client library because the layout of `QueryResult` has changed.
 
 ---
 
@@ -1537,6 +1720,173 @@ results = store.batch_is_exist(keys)
 for key, exists in zip(keys, results):
     status = "exists" if exists == 1 else "not found" if exists == 0 else "error"
     print(f"{key}: {status}")
+```
+
+---
+
+#### probe_key()
+Point-in-time existence check that grants no read lease.
+
+Unlike `is_exist()`, a successful probe does not extend the object's lease,
+so probed objects remain eligible for eviction. A `1` result only means the
+object existed at the time of the call; it may be evicted before a
+subsequent `get`, and callers must treat a following miss as normal. This is
+suited for speculative scans (e.g., probing candidate keys to estimate
+prefix reuse) where the caller reads back only a subset of the probed keys.
+
+```python
+def probe_key(self, key: str) -> int
+```
+
+**Parameters:**
+- `key` (str): Object identifier to check
+
+**Returns:**
+- `int`:
+  - `1`: Object existed at the time of the call
+  - `0`: Object didn't exist
+  - `-1`: Error occurred
+
+**Example:**
+```python
+exists = store.probe_key("my_key")
+if exists == 1:
+    print("Object existed at probe time (no lease granted)")
+elif exists == 0:
+    print("Object not found")
+else:
+    print("Error checking existence")
+```
+
+---
+
+#### batch_probe_key()
+Probe multiple objects, optionally selecting and leasing the last complete
+candidate. The default `"none"` policy remains a lease-free existence check.
+
+```python
+def batch_probe_key(
+    self, keys: List[str], policy: str = "none", candidate_size: int = 1
+) -> List[int]
+```
+
+**Parameters:**
+- `keys` (List[str]): List of object identifiers to check
+- `policy` (str): `"none"` or `"LastHitOnly"`.
+- `candidate_size` (int): Number of consecutive keys forming each candidate.
+  Ignored for `"none"`. For a nonempty `"LastHitOnly"` request, it must be
+  positive and divide the number of keys exactly. Empty input returns `[]`.
+
+**Returns:**
+- Both policies return per-key existence results in the same length and order
+  as `keys`: 1=readable when checked, 0=missing or unreadable. Negative values
+  indicate errors, not cache misses.
+- With `"LastHitOnly"`, the last group of `candidate_size` all-1 results is
+  the selected, leased candidate. Earlier complete groups and incomplete
+  groups retain their existence results. If no group is all-1, no complete
+  candidate was selected.
+
+Candidates are ordered by the caller. A candidate is complete when every key
+has a readable replica. Earlier candidates may be missing or incomplete.
+The caller must include all required components,
+cache groups, and rank shards; Store does not infer prefix or model semantics.
+Duplicate key positions are allowed and must not alter the grouping.
+
+The Master first probes without leases, then rechecks and leases complete
+candidates in reverse order using the existing per-shard lookup. Recheck
+results replace that candidate's initial results; a candidate that loses a
+member cannot remain all-1. A failed candidate may retain partial leases
+while selection falls back to an earlier candidate. This is not an atomic
+snapshot of all keys, and unselected existence results are not lease guarantees.
+
+Selected objects receive the Master's default read-lease TTL, protecting them
+from normal eviction while the leases remain valid; soft-pin deadlines are
+unchanged. The policy does not protect against lease expiry, forced removal,
+or replica loss. Existing shared group leases (or a physical key repeated
+outside the selected candidate) may also protect unselected positions. No
+persistent group registration is added. Invalid candidate sizes return
+per-key parameter errors; unknown policy strings raise `ValueError` in Python.
+
+**Example:**
+```python
+keys = ["key1", "key2", "key3"]
+results = store.batch_probe_key(keys)
+candidates = [key for key, exists in zip(keys, results) if exists == 1]
+print("Probed candidates (unprotected from eviction):", candidates)
+```
+
+For checkpoint selection, first use `batch_is_exist()` to protect the required
+KV data and determine its usable boundary. Pass only valid checkpoint
+candidates within that boundary, in increasing resume-position order:
+
+```python
+keys = ["checkpoint128.rank0", "checkpoint128.rank1",
+        "checkpoint256.rank0", "checkpoint256.rank1"]
+results = store.batch_probe_key(keys, policy="LastHitOnly", candidate_size=2)
+if any(result < 0 for result in results):
+    raise RuntimeError("Checkpoint lookup failed")
+selected = next((i for i in reversed(range(len(keys) // 2))
+                 if all(result == 1 for result in results[i * 2:(i + 1) * 2])), None)
+# Both complete: [1, 1, 1, 1] selects 1.
+# Last incomplete: [1, 1, 1, 0] selects 0.
+# Load only the selected checkpoint, with the KV prefix it needs.
+```
+
+**Upgrade note:** the policy changes the `BatchProbeKey` Master RPC and the
+DummyClient-to-RealClient batch-probe RPC signatures. Upgrade the Master,
+client daemon, and clients together; mixed-version batch-probe calls are not
+supported. Default Python arguments preserve the old call syntax, not wire
+compatibility. `is_exist()`, `batch_is_exist()`, and `probe_key()` are unchanged.
+
+---
+
+#### create_key_prober()
+Prepare existence checks for keys built from block hashes, such as the
+per-block keys of a prefix-cache lookup. The keys are built in C++ with the
+GIL released, so a lookup of tens of thousands of keys does not create one
+Python string per key or hold the caller's GIL while doing so.
+
+```python
+def create_key_prober(self, groups: List[List[str]], hash_len: int) -> KeyProber
+```
+
+**Parameters:**
+- `groups` (List[List[str]]): Key templates per group. Each template contains
+  `{hash}` exactly once; it is replaced by the lowercase hex of a hash.
+- `hash_len` (int): Length in bytes of each hash.
+
+The prober reads the Store's client on each call: after `close()` its calls
+return -1 for every key.
+
+#### KeyProber.is_exist() / KeyProber.probe()
+
+```python
+def is_exist(self, hashes, indices=None, options=ExistOptions()) -> List[bytes]
+def probe(self, hashes, indices=None, policy="none", candidate_size=1) -> List[bytes]
+```
+
+**Parameters:**
+- `hashes` (buffer): `hash_len`-byte hashes back to back (e.g. `bytes`).
+- `indices` (optional): one 1-D int64 array or sequence of ints per group,
+  the hashes the group probes. `None` probes every hash in every group.
+- `options`: as for `batch_is_exist()`.
+- `policy`, `candidate_size`: as for `batch_probe_key()`, applied to all keys
+  in result order.
+
+**Returns:** one `bytes` object per group, one signed byte per key ordered by
+hash index, then template: 1=exists, 0=missing, -1=error. `is_exist()` has
+the semantics of `batch_is_exist()` and `probe()` those of `batch_probe_key()`.
+
+**Example:**
+```python
+prober = store.create_key_prober(
+    groups=[["model@g0@tp0@{hash}", "model@g0@tp1@{hash}"],
+            ["{hash}_0_k", "{hash}_0_v"]],
+    hash_len=32,
+)
+hashes = b"".join(block_hashes)
+g0, g1 = prober.is_exist(hashes, indices=[np.arange(8), np.array([6, 7])])
+g0 = np.frombuffer(g0, dtype=np.int8).reshape(-1, 2)  # one row per hash
 ```
 
 ---
@@ -1671,8 +2021,8 @@ def init_all(self, protocol: str, device_name: str, mount_segment_size: int = 16
 ---
 
 #### mount_segment()
-Mount a local file or shared-memory region as one or more Mooncake store
-segments.
+Mount a local file or shared-memory region, or a buffer the caller allocated,
+as one or more Mooncake store segments.
 
 ```python
 def mount_segment(
@@ -1683,13 +2033,26 @@ def mount_segment(
     protocol: str = "tcp",
     location: str = "",
 ) -> dict
+
+def mount_segment(
+    self,
+    buffer_ptr: int,
+    size: int,
+    protocol: str,
+    location: str = "",
+) -> dict
 ```
 
 **Parameters:**
 - `path` (str): File or shared-memory path to map and mount.
+- `buffer_ptr` (int): Address of a buffer the caller allocated and keeps
+  owning, such as device memory an inference engine lends to the pool. Keep it
+  allocated until `unmount_segment()` returns for every returned segment id.
 - `size` (int): Number of bytes to mount.
 - `offset` (int, optional): File offset in bytes. Defaults to `0`.
-- `protocol` (str, optional): Transfer protocol. Defaults to `"tcp"`.
+- `protocol` (str): Transfer protocol. Defaults to `"tcp"` for a path.
+  Protocols with a registration limit (`efa`, `cxi`) split the region into
+  several segments.
 - `location` (str, optional): Device or locality hint. Defaults to an empty
   string.
 
@@ -1737,7 +2100,9 @@ def unmount_segment(
 - `grace_period_seconds` (int, optional): Grace period before the segment is
   fully unmounted. Defaults to `0`, which keeps the existing immediate unmount
   behavior. During a positive grace period, the segment remains readable but no
-  longer accepts new allocations.
+  longer accepts new allocations. Segments mounted from a caller-owned buffer
+  reject a positive grace period, because the caller would free the buffer
+  while it can still be read.
 
 **Returns:**
 - `int`: Status code (0 = success, non-zero = error code)
@@ -1877,14 +2242,14 @@ for desc in descriptors:
 Get descriptors of replicas for a tuple of keys.
 
 ```python
-def batch_get_replica_desc(self, keys: List[str]) -> Dict[str, List[Replica::Descriptor]]
+def batch_get_replica_desc(self, keys: List[str]) -> Dict[str | bytes, List[Replica::Descriptor]]
 ```
 
 **Parameters:**
 - `keys` (List[str]): List of mooncake store keys
 
 **Returns:**
-- `Dict[str, List[Replica::Descriptor]]`: Dictionary mapping keys to their list of replica descriptors
+- `Dict[str | bytes, List[Replica::Descriptor]]`: Dictionary mapping keys to their list of replica descriptors. A key that is valid UTF-8 is `str`; any other key is `bytes`.
 
 **Example:**
 ```python
@@ -1918,6 +2283,12 @@ def create_copy_task(self, key: str, targets: List[str]) -> Tuple[UUID, int]
 - `Tuple[UUID, int]`: (task UUID, error code)
   - If successful: (task UUID, 0)
   - If failed: (UUID{0, 0}, error code)
+
+**Task lifecycle and failure behavior:**
+- New tasks start in `TaskStatus.PENDING`, move to `TaskStatus.PROCESSING` after a client picks them up, and finish as `TaskStatus.SUCCESS` or `TaskStatus.FAILED`.
+- The task payload is executed by a storage client in the background; the client reports the final status back to the master automatically.
+- Only allocation-pressure failures (`NO_AVAILABLE_HANDLE`) are retried automatically by the client, up to the master-side `max_retry_attempts` setting.
+- Submission can fail immediately with errors such as `TASK_PENDING_LIMIT_EXCEEDED` when the master-side pending queue is full.
 
 **Example:**
 ```python
@@ -1953,6 +2324,12 @@ def create_move_task(self, key: str, source: str, target: str) -> Tuple[UUID, in
   - If successful: (task UUID, 0)
   - If failed: (UUID{0, 0}, error code)
 
+**Task lifecycle and failure behavior:**
+- Move tasks use the same state machine as copy tasks: `PENDING -> PROCESSING -> SUCCESS/FAILED`.
+- **Submission-time failures**: If the object or source replica is already missing when `create_move_task` is called, the call returns an error code directly (e.g., `OBJECT_NOT_FOUND` or `INVALID_PARAMS`) and no task is created.
+- **Execution-time failures**: If the object or source replica disappears after the task is successfully submitted, the task transitions to `FAILED` state. Only `NO_AVAILABLE_HANDLE` execution failures are retried automatically.
+- Timeout and retry behavior is controlled on the master side rather than by the Python client API.
+
 **Example:**
 ```python
 # Create an asynchronous move task
@@ -1984,6 +2361,26 @@ def query_task(self, task_id: UUID) -> Tuple[QueryTaskResponse | None, int]
 - `Tuple[QueryTaskResponse | None, int]`: (QueryTaskResponse if success, error code)
   - If successful: (QueryTaskResponse, 0)
   - If failed: (None, error code)
+
+`QueryTaskResponse` includes:
+- `id`: task UUID
+- `type`: `TaskType.REPLICA_COPY` or `TaskType.REPLICA_MOVE`
+- `status`: `TaskStatus.PENDING`, `TaskStatus.PROCESSING`, `TaskStatus.SUCCESS`, or `TaskStatus.FAILED`
+- `created_at_ms_epoch`: creation timestamp in milliseconds
+- `last_updated_at_ms_epoch`: last state-change timestamp in milliseconds
+- `assigned_client`: UUID of the client currently assigned to the task
+- `message`: completion or failure message
+
+Typical query-time failures include:
+- `TASK_NOT_FOUND`: the task ID does not exist or the finished task has already been pruned from the master's in-memory history
+
+**Master-side task manager settings affecting task APIs:**
+- `--max_total_finished_tasks`: number of completed tasks retained for later `query_task` calls
+- `--max_total_pending_tasks`: maximum queued tasks before submissions fail with `TASK_PENDING_LIMIT_EXCEEDED`
+- `--max_total_processing_tasks`: cap on concurrently processing tasks
+- `--pending_task_timeout_sec`: how long a task may stay in `PENDING` before being failed by the master (`0` disables this timeout)
+- `--processing_task_timeout_sec`: how long a task may stay in `PROCESSING` before being failed by the master (`0` disables this timeout)
+- `--max_retry_attempts`: retry budget used only for `NO_AVAILABLE_HANDLE` execution failures
 
 **Example:**
 ```python
@@ -2028,19 +2425,66 @@ store.close()
 
 ---
 
+(python-timed-drain-job)=
+#### create_drain_job()
+
+Start draining mounted memory segments using an initialized
+`MooncakeDistributedStore` with the C++ backend. A positive `timeout_ms`
+sets a deadline in milliseconds from job creation. The default of `0`
+creates a job with no deadline.
+
+The following example creates a job with a 30-second deadline.
+
+```python
+job_id, error_code = store.create_drain_job(
+    segments=["segment_0"],
+    target_segments=["segment_1"],
+    timeout_ms=30_000,
+)
+if error_code != 0:
+    raise RuntimeError(f"Failed to create drain job ({error_code})")
+```
+
+Poll `store.query_drain_job(job_id)` for `(job, error_code)`. When
+`error_code` is `0`, read `job.status`. A job that reaches its deadline
+enters `JobStatus.CANCELING` and reaches `JobStatus.TIMED_OUT` after in-flight
+tasks and their cleanup finish. Unfinished source segments stay `DRAINING`
+so a new job can resume draining them.
+
+---
+
 #### close()
-Clean up all resources and terminate connections.
+Terminate the store and clean up its resources. Before calling `close()`, wait
+for setup and all application and offload calls to finish; do not issue new
+calls concurrently. Close stops local services. For an EGM Provider, close
+also stops `FileStorage` workers before unmounting EGM segments and
+releasing their backing memory.
+
+Close is terminal: both real-client and dummy-client handles are cleared from
+the Python object even when cleanup fails. Further `close()` calls are
+idempotent, not cleanup retries. Repeated `setup()` calls are not a recovery
+mechanism.
+
+If EGM setup fails, Mooncake attempts cleanup even for failed or uncertain
+mounts. When unmount cannot be confirmed, it logs the error and retains the
+affected EGM allocation until process exit. CUDA cleanup failures likewise
+retain any remaining resources. Recreating the store does not reclaim retained
+resources; restart the process to reclaim them.
+A failed mount may leave a remote segment record: close does not guarantee
+synchronous remote cleanup, and there is no background cleanup reaper.
 
 ```python
 def close(self) -> int
 ```
 
 **Returns:**
-- `int`: Status code (0 = success, non-zero = error code)
+- `int`: Status code (0 = success, non-zero = terminal cleanup failure).
 
 **Example:**
 ```python
-store.close()
+if store.close() != 0:
+    # Inspect the cleanup logs; retained EGM memory requires process restart.
+    raise RuntimeError("Store cleanup failed")
 ```
 
 ---
@@ -2111,7 +2555,7 @@ def pub_tensor(self, key: str, tensor: torch.Tensor, config: ReplicateConfig = N
 **Example:**
 ```python
 import torch
-from mooncake.store import ReplicateConfig
+from mooncake.store import ReplicateConfig, SoftPinAction
 
 # Create a tensor
 tensor = torch.randn(100, 100)
@@ -2119,7 +2563,7 @@ tensor = torch.randn(100, 100)
 # Create replication config
 config = ReplicateConfig()
 config.replica_num = 3
-config.with_soft_pin = True
+config.soft_pin_action = SoftPinAction.ENABLE
 
 # Publish tensor with replication settings
 result = store.pub_tensor("my_tensor", tensor, config)
@@ -2525,13 +2969,13 @@ shared-memory staging buffer.
 **Example:**
 ```python
 import torch
-from mooncake.store import ReplicateConfig
+from mooncake.store import ReplicateConfig, SoftPinAction
 
 tensor = torch.randn(100, 100)
 
 config = ReplicateConfig()
 config.replica_num = 2
-config.with_soft_pin = True
+config.soft_pin_action = SoftPinAction.ENABLE
 
 result = store.upsert_pub_tensor("my_tensor", tensor, config)
 if result == 0:
@@ -2877,6 +3321,218 @@ store.batch_get_into_multi_buffers(keys, all_remote_addrs, all_sizes, True)
 
 store.unregister_buffer(tensor.data_ptr())
 store.unregister_buffer(target_tensor.data_ptr())
+```
+</details>
+
+---
+
+### Session-based ranged multi-buffer transfer
+
+For layerwise KV load/save, resolve Master metadata once per object, then transfer
+object-byte ranges across multiple buffers without re-querying Master on every layer.
+
+Typical flow:
+
+- Get: `batch_get_session_start` → `batch_get_into_multi_buffer_ranges` (per layer) → `batch_get_session_end`
+- Put: `batch_put_session_start` → `batch_put_from_multi_buffer_ranges` (per layer) → `batch_put_session_end` / `batch_put_session_revoke`
+
+Get sessions cache a filtered `QueryResult` (one complete supported replica,
+plus lease). Range calls only check the cached lease locally (zero Master RPCs),
+and each request re-checks it once its transfer completes: if the cached lease
+lapsed while the read was in flight, the call returns `LEASE_EXPIRED`, the
+result is discarded, and the session is dropped. LOCAL_DISK reads additionally
+report `OBJECT_HAS_LEASE` when the restored offload buffer outlives its GC TTL.
+The MEMORY path remains zero-copy via `BatchTransferReadRanges`. DFS replicas
+are read into request-scoped host staging and then scattered to host or device
+destinations; for device destinations, staging first uses the fixed-capacity
+pinned restore arena configured by `MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES`
+and falls back to the regular client buffer allocator if it is unavailable or
+exhausted. LOCAL_DISK replicas restore only the requested byte window on the
+owner via the offload RPC and then scatter that window into already
+`register_buffer`'d destinations (the reader does not need a setup local
+buffer). DISK and DFS replicas read that same window into a temporary host
+buffer and scatter it. If a key
+has no complete MEMORY, DFS, LOCAL_DISK, or DISK replica — for example because
+it has only NOF replicas — `batch_get_session_start` returns
+`INVALID_REPLICA` for that key and does not open a session. Put sessions
+reserve object space via Master `BatchPutStart` and finalize with
+`BatchPutEnd`.
+
+Put sessions write MEMORY replicas only. `nof_replica_num > 0` is accepted only for
+flexible dual-replica configs (`replica_num == 1` and `nof_replica_num == 1`), where
+`batch_put_session_end` finalizes MEMORY and revokes the unused NoF reservation.
+Reliable multi-replica NoF configs are rejected at session start. DFS configs
+(`dfs_replica_num > 0`, including DFS-only) are also rejected at session start with
+`INVALID_PARAMS`; use `put` / `batch_put_from` for DFS placement. `end` / `revoke`
+seal the session (no further range writes) and wait for in-flight range transfers
+before talking to Master.
+
+⚠️ **Store-managed Buffer Required**: All destination buffers must resolve to
+Store-managed registered memory. DFS session reads use temporary staging; the
+staging allocation is released after the synchronous read and scatter finish.
+
+#### batch_get_session_start()
+
+Query replicas once and open a get session for the given keys.
+
+```python
+def batch_get_session_start(self, keys: List[str]) -> List[int]
+```
+
+**Parameters:**
+- `keys` (List[str]): Object identifiers
+
+**Returns:**
+- `List[int]`: Per-key status (0 = success, negative = error)
+
+#### batch_get_into_multi_buffer_ranges()
+
+Ranged get into multiple buffers using an active get session (no Master RPC).
+
+```python
+def batch_get_into_multi_buffer_ranges(
+    self,
+    keys: List[str],
+    all_buffer_ptrs: List[List[int]],
+    all_sizes: List[List[int]],
+    all_src_offsets: List[List[int]],
+) -> List[int]
+```
+
+**Parameters:**
+- `keys` (List[str]): Object identifiers (must have an active get session)
+- `all_buffer_ptrs` (List[List[int]]): Per-key list of destination buffer addresses
+- `all_sizes` (List[List[int]]): Per-key list of transfer sizes in bytes
+- `all_src_offsets` (List[List[int]]): Per-key list of object-byte source offsets
+
+**Returns:**
+- `List[int]`: Bytes transferred per key (positive = success, negative = error)
+
+#### batch_get_session_end()
+
+Drop cached get-session metadata for the given keys.
+
+```python
+def batch_get_session_end(self, keys: List[str]) -> int
+```
+
+**Parameters:**
+- `keys` (List[str]): Object identifiers
+
+**Returns:**
+- `int`: 0 on success, negative on error
+
+#### batch_put_session_start()
+
+Reserve objects and open a put session without transferring data.
+
+```python
+def batch_put_session_start(
+    self,
+    keys: List[str],
+    sizes: List[int],
+    config: ReplicateConfig = None,
+) -> List[int]
+```
+
+**Parameters:**
+- `keys` (List[str]): Object identifiers
+- `sizes` (List[int]): Full object sizes in bytes
+- `config` (ReplicateConfig, optional): Replication configuration (applies at start only).
+  If `group_ids` is set, its length must equal `len(keys)`. When some keys already
+  have a put session, they are skipped and `group_ids` is filtered to match the
+  remaining keys.
+
+**Returns:**
+- `List[int]`: Per-key status (0 = success, negative = error)
+
+#### batch_put_from_multi_buffer_ranges()
+
+Ranged put from multiple buffers using an active put session (no Master RPC).
+
+```python
+def batch_put_from_multi_buffer_ranges(
+    self,
+    keys: List[str],
+    all_buffer_ptrs: List[List[int]],
+    all_sizes: List[List[int]],
+    all_dst_offsets: List[List[int]],
+) -> List[int]
+```
+
+**Parameters:**
+- `keys` (List[str]): Object identifiers (must have an active put session)
+- `all_buffer_ptrs` (List[List[int]]): Per-key list of source buffer addresses
+- `all_sizes` (List[List[int]]): Per-key list of transfer sizes in bytes
+- `all_dst_offsets` (List[List[int]]): Per-key list of object-byte destination offsets
+
+**Returns:**
+- `List[int]`: Bytes transferred per key (positive = success, negative = error)
+
+#### batch_put_session_end()
+
+Finalize a put session and make objects readable.
+
+```python
+def batch_put_session_end(self, keys: List[str]) -> List[int]
+```
+
+**Parameters:**
+- `keys` (List[str]): Object identifiers
+
+**Returns:**
+- `List[int]`: Per-key status (0 = success, negative = error)
+
+#### batch_put_session_revoke()
+
+Abort an incomplete put session and release reserved space.
+
+```python
+def batch_put_session_revoke(self, keys: List[str]) -> List[int]
+```
+
+**Parameters:**
+- `keys` (List[str]): Object identifiers
+
+**Returns:**
+- `List[int]`: Per-key status (0 = success, negative = error)
+
+**Example:**
+
+<details>
+<summary>Click to expand: Session ranged put/get example</summary>
+
+```python
+import numpy as np
+
+page = 1024
+layers = 4
+keys = ["block0", "block1"]
+object_sizes = [page * layers] * len(keys)
+
+# Prepare one registered buffer per layer for each key
+src = [np.full(page, i, dtype=np.uint8) for i in range(layers)]
+dst = [np.zeros(page, dtype=np.uint8) for _ in range(layers)]
+for buf in src + dst:
+    store.register_buffer(buf.ctypes.data, buf.nbytes)
+
+assert all(rc == 0 for rc in store.batch_put_session_start(keys, object_sizes))
+for layer in range(layers):
+    ptrs = [[src[layer].ctypes.data] for _ in keys]
+    sizes = [[page] for _ in keys]
+    offsets = [[layer * page] for _ in keys]
+    rcs = store.batch_put_from_multi_buffer_ranges(keys, ptrs, sizes, offsets)
+    assert all(rc == page for rc in rcs)
+assert all(rc == 0 for rc in store.batch_put_session_end(keys))
+
+assert all(rc == 0 for rc in store.batch_get_session_start(keys))
+for layer in range(layers):
+    ptrs = [[dst[layer].ctypes.data] for _ in keys]
+    sizes = [[page] for _ in keys]
+    offsets = [[layer * page] for _ in keys]
+    rcs = store.batch_get_into_multi_buffer_ranges(keys, ptrs, sizes, offsets)
+    assert all(rc == page for rc in rcs)
+assert store.batch_get_session_end(keys) == 0
 ```
 </details>
 

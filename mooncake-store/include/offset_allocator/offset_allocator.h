@@ -2,14 +2,17 @@
 // (C) Sebastian Aaltonen 2023
 // MIT License (see file: LICENSE)
 
+#include <atomic>
 #include <memory>
 #include <optional>
+#include <string>
+#include <type_traits>
 #include <vector>
 #include <algorithm>
 #include <glog/logging.h>
+#include <ylt/util/tl/expected.hpp>
 
 #include "mutex.h"
-#include "serialize/serializer.h"
 
 namespace mooncake::offset_allocator {
 typedef unsigned char uint8;
@@ -43,7 +46,6 @@ struct OffsetAllocation {
     bool isNoSpace() const { return offset == NO_SPACE; }
 
     friend class __Allocator;
-    friend class Serializer<OffsetAllocationHandle>;
     friend class OffsetAllocator;  // for createHandleAtNode during recovery
 };
 
@@ -71,7 +73,7 @@ class OffsetAllocationHandle {
           requested_size(0) {}
 
     // Constructor for valid allocation
-    OffsetAllocationHandle(std::shared_ptr<OffsetAllocator> allocator,
+    OffsetAllocationHandle(std::weak_ptr<OffsetAllocator> allocator,
                            OffsetAllocation allocation, uint64_t base,
                            uint64_t size);
 
@@ -108,7 +110,6 @@ class OffsetAllocationHandle {
     uint64_t requested_size;
 
     friend class OffsetAllocatorTest;  // for unit tests
-    friend class Serializer<OffsetAllocationHandle>;
 };
 
 struct OffsetAllocatorMetrics {
@@ -170,6 +171,14 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
     // the request cannot be represented by this allocator.
     [[nodiscard]] uint64_t normalizedAllocationSize(size_t size) const;
 
+    // Returns a mutex-free atomic upper-bound hint for the largest allocatable
+    // free region. The hint may be larger than the current value after a
+    // successful allocation, is tightened on a locked allocation failure, and
+    // is raised when free creates a larger region.
+    [[nodiscard]] uint64_t getLargestFreeRegion() const noexcept {
+        return m_largest_free_region.load(std::memory_order_relaxed);
+    }
+
     // Get storage report (thread-safe)
     [[nodiscard]]
     OffsetAllocStorageReport storageReport() const;
@@ -191,7 +200,6 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
 
    private:
     friend class OffsetAllocationHandle;
-    friend class Serializer<OffsetAllocator>;
 
     // Internal method for Handle to free allocation (thread-safe)
     void freeAllocation(const OffsetAllocation& allocation, uint64_t size);
@@ -199,6 +207,8 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
     // Internal method to get metrics without locking (caller must hold m_mutex)
     [[nodiscard]]
     OffsetAllocatorMetrics get_metrics_internal() const REQUIRES(m_mutex);
+
+    void refreshLargestFreeRegion() REQUIRES(m_mutex);
 
     std::unique_ptr<__Allocator> m_allocator GUARDED_BY(m_mutex);
     uint64_t m_base;
@@ -211,16 +221,12 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
     // Lightweight metrics maintained during allocation/deallocation
     uint64_t m_allocated_size GUARDED_BY(m_mutex) = 0;
     uint64_t m_allocated_num GUARDED_BY(m_mutex) = 0;
+    std::atomic<uint64_t> m_largest_free_region{0};
+    bool m_largest_free_region_tightened GUARDED_BY(m_mutex) = false;
 
     // Private constructor - use create() factory method instead
     OffsetAllocator(uint64_t base, size_t size, uint32 init_capacity,
                     uint32 max_capacity);
-
-    // Private constructor for creating from saved state with pre-constructed
-    // allocator This constructor is used during deserialization when we already
-    // have a reconstructed
-    OffsetAllocator(uint64_t base, size_t size, uint64_t multiplier_bits,
-                    std::unique_ptr<__Allocator> allocator);
 
     // Private constructor - initialize from serialized data
     template <typename T>
@@ -232,14 +238,19 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
 class __Allocator {
    public:
     __Allocator(uint32 size, uint32 init_capacity, uint32 max_capacity);
+    // Excludes __Allocator itself, so copy construction never resolves to this
+    // serializer overload instead of the copy constructor.
     template <typename T>
+        requires(!std::is_same_v<std::remove_cvref_t<T>, __Allocator>)
     __Allocator(T& serializer) noexcept(false);
     __Allocator(__Allocator&& other);
     ~__Allocator() = default;
     void reset();
 
     OffsetAllocation allocate(uint32 size);
-    void free(OffsetAllocation allocation);
+    // Returns the size of the newly merged free region, or zero if allocator
+    // metadata capacity still prevents another allocation.
+    uint32 free(OffsetAllocation allocation);
 
     uint32 allocationSize(OffsetAllocation allocation) const;
     OffsetAllocStorageReport storageReport() const;
@@ -279,7 +290,6 @@ class __Allocator {
     uint32 m_freeOffset;
 
     friend class OffsetAllocatorTest;  // for unit tests
-    friend class mooncake::Serializer<__Allocator>;
     friend class OffsetAllocator;  // for visit_used_nodes / createHandleAtNode
 };
 
@@ -330,6 +340,14 @@ OffsetAllocator::OffsetAllocator(T& serializer) {
                 "Deserializing OffsetAllocator failed: corrupt header");
         }
         m_allocator = std::make_unique<__Allocator>(serializer);
+        const uint64_t largest_free_region =
+            m_allocator->storageReport().largestFreeRegion << m_multiplier_bits;
+        m_largest_free_region.store(largest_free_region,
+                                    std::memory_order_relaxed);
+        const uint64_t allocator_capacity =
+            static_cast<uint64_t>(m_allocator->m_size) << m_multiplier_bits;
+        m_largest_free_region_tightened =
+            largest_free_region < allocator_capacity;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Deserializing OffsetAllocator failed, error="
                    << e.what();
@@ -358,6 +376,7 @@ void __Allocator::serialize_to(T& serializer) const {
 }
 
 template <typename T>
+    requires(!std::is_same_v<std::remove_cvref_t<T>, __Allocator>)
 __Allocator::__Allocator(T& serializer) {
     // serializer.read() will throw an exception if the buffer is corrupted.
     try {

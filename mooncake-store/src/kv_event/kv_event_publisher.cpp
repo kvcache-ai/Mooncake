@@ -6,6 +6,7 @@
 #include <msgpack.hpp>
 #include <zmq.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <endian.h>
@@ -32,17 +33,14 @@ void PackOptionalString(msgpack::packer<msgpack::sbuffer>& packer,
     }
 }
 
-void PackOptionalU32(msgpack::packer<msgpack::sbuffer>& packer, uint32_t value,
-                     bool has_value) {
-    if (!has_value) {
-        packer.pack_nil();
-    } else {
-        packer.pack(value);
-    }
-}
-
-size_t ComputeEventMapSize(bool is_stored, bool emit_legacy,
+size_t ComputeEventMapSize(bool is_stored, bool is_cleared, bool emit_legacy,
                            bool emit_object_key) {
+    if (is_cleared) {
+        // Envelope only: event_id, timestamp, event_type, model_name,
+        // block_size, additional_salt, lora_name, tenant_id, backend_id,
+        // medium, dp_rank.
+        return 11 + (emit_legacy ? 1 : 0);
+    }
     // Base envelope: event_id, timestamp, event_type, model_name, block_size,
     // additional_salt, lora_name, tenant_id, backend_id, medium, dp_rank,
     // seq_hashes, group_id.
@@ -55,7 +53,7 @@ size_t ComputeEventMapSize(bool is_stored, bool emit_legacy,
         map_size += 1;  // object_key
     }
     if (is_stored) {
-        map_size += 3;  // base_block_idx, parent_hash, token_ids
+        map_size += 4;  // base_block_idx, parent_hash, token_ids, session_id
         if (emit_legacy) {
             map_size += 1;  // parent_block_hash
         }
@@ -63,6 +61,12 @@ size_t ComputeEventMapSize(bool is_stored, bool emit_legacy,
         map_size += 1;  // base_block_idx
     }
     return map_size;
+}
+
+// Events always carry a concrete tenant so subscribers can key on it without
+// having to model an unset value.
+std::string NormalizeTenant(std::string_view tenant_id) {
+    return tenant_id.empty() ? "default" : std::string(tenant_id);
 }
 
 }  // namespace
@@ -81,6 +85,16 @@ KvEventPublisher::KvEventPublisher(KvEventConfig config)
         LOG(ERROR) << "kv_events enabled but backend_id is empty";
         config_.enabled = false;
         return;
+    }
+    if (!config_.emit_object_key) {
+        // object_key is the only key-identifying field on the wire, so without
+        // it a stored/removed event carries nothing a subscriber can act on and
+        // is dropped. Say so at startup: the flag name reads like a formatting
+        // switch, but it silences the whole per-object stream.
+        LOG(WARNING)
+            << "kv_events: emit_object_key=false suppresses all stored "
+               "and removed events; only cleared will be published. "
+               "Suppressed events are counted as skipped_keyless_events";
     }
 
     zmq_context_ = zmq_ctx_new();
@@ -138,26 +152,80 @@ KvEventPublisher::~KvEventPublisher() {
     }
 }
 
-void KvEventPublisher::PublishStored(const std::string& object_key,
-                                     const std::string& medium,
-                                     const TenantId& tenant_id,
-                                     const std::string& group_id) {
-    if (!config_.enabled) {
+void KvEventPublisher::PublishTransition(std::string_view object_key,
+                                         std::string_view tenant_id,
+                                         std::string_view group_id,
+                                         std::string_view session_id,
+                                         uint8_t removed_mask,
+                                         uint8_t stored_mask) {
+    if (!config_.enabled || (removed_mask | stored_mask) == 0) {
         return;
     }
-    Enqueue(PendingEvent{EventKind::kStored, object_key, medium, tenant_id,
-                         group_id});
+    const std::string normalized_tenant = NormalizeTenant(tenant_id);
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        const size_t previous_size = queue_.size();
+        notify = previous_size == 0 ||
+                 (stored_mask & (kMediumCpu | kMediumDisk)) != 0;
+        if ((removed_mask & kMediumCpu) != 0) {
+            PushEventLocked(
+                PendingEvent{EventKind::kRemoved, std::string(object_key),
+                             "cpu", normalized_tenant, std::string(group_id)});
+        }
+        if ((removed_mask & kMediumDisk) != 0) {
+            PushEventLocked(
+                PendingEvent{EventKind::kRemoved, std::string(object_key),
+                             "disk", normalized_tenant, std::string(group_id)});
+        }
+        if ((stored_mask & kMediumCpu) != 0) {
+            PushEventLocked(
+                PendingEvent{EventKind::kStored, std::string(object_key), "cpu",
+                             normalized_tenant, std::string(group_id),
+                             std::string(session_id)});
+        }
+        if ((stored_mask & kMediumDisk) != 0) {
+            PushEventLocked(
+                PendingEvent{EventKind::kStored, std::string(object_key),
+                             "disk", normalized_tenant, std::string(group_id),
+                             std::string(session_id)});
+        }
+        notify = notify || (previous_size < kMaxBatchSize &&
+                            queue_.size() >= kMaxBatchSize);
+    }
+    if (notify) {
+        queue_cv_.notify_one();
+    }
 }
 
-void KvEventPublisher::PublishRemoved(const std::string& object_key,
-                                      const std::string& medium,
-                                      const TenantId& tenant_id,
-                                      const std::string& group_id) {
+void KvEventPublisher::PublishCleared(std::string_view tenant_id) {
     if (!config_.enabled) {
         return;
     }
-    Enqueue(PendingEvent{EventKind::kRemoved, object_key, medium, tenant_id,
-                         group_id});
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        PushEventLocked(PendingEvent{EventKind::kCleared, "", "",
+                                     NormalizeTenant(tenant_id), ""});
+    }
+    queue_cv_.notify_one();
+}
+
+bool KvEventPublisher::PublishClearedIfUnchanged(
+    std::string_view tenant_id, const std::atomic<uint64_t>& epoch,
+    uint64_t expected_epoch) {
+    if (!config_.enabled) {
+        return epoch.load(std::memory_order_acquire) == expected_epoch;
+    }
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (epoch.load(std::memory_order_acquire) != expected_epoch) {
+            return false;
+        }
+        PushEventLocked(PendingEvent{EventKind::kCleared, "", "",
+                                     NormalizeTenant(tenant_id), ""});
+    }
+    queue_cv_.notify_one();
+    return true;
 }
 
 KvEventPublisher::Stats KvEventPublisher::GetStats() const {
@@ -165,23 +233,18 @@ KvEventPublisher::Stats KvEventPublisher::GetStats() const {
     stats.published_batches = published_batches_.load();
     stats.published_events = published_events_.load();
     stats.dropped_events = dropped_events_.load();
-    stats.skipped_unparsed_keys = skipped_unparsed_keys_.load();
+    stats.skipped_keyless_events = skipped_keyless_events_.load();
     return stats;
 }
 
-void KvEventPublisher::Enqueue(PendingEvent event) {
-    {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        if (config_.queue_capacity > 0 &&
-            queue_.size() >= config_.queue_capacity) {
-            queue_.pop_front();
-            dropped_events_.fetch_add(1, std::memory_order_relaxed);
-            // Reserve a ZMQ sequence gap so consumers can detect loss.
-            next_zmq_sequence_.fetch_add(1, std::memory_order_relaxed);
-        }
-        queue_.push_back(std::move(event));
+void KvEventPublisher::PushEventLocked(PendingEvent&& event) {
+    if (config_.queue_capacity > 0 && queue_.size() >= config_.queue_capacity) {
+        queue_.pop_front();
+        dropped_events_.fetch_add(1, std::memory_order_relaxed);
+        // Reserve a ZMQ sequence gap so consumers can detect loss.
+        next_zmq_sequence_.fetch_add(1, std::memory_order_relaxed);
     }
-    queue_cv_.notify_one();
+    queue_.push_back(std::move(event));
 }
 
 void KvEventPublisher::DrainRemainingQueue(std::vector<PendingEvent>& batch) {
@@ -209,6 +272,25 @@ void KvEventPublisher::WorkerLoop() {
             std::unique_lock<std::mutex> lock(queue_mutex_);
             queue_cv_.wait(lock,
                            [this] { return stop_.load() || !queue_.empty(); });
+            if (!queue_.empty() && queue_.front().kind == EventKind::kRemoved &&
+                config_.removal_batch_timeout_us > 0) {
+                // Keep one FIFO for all mutations: delaying removals outside
+                // this queue could retract a later same-key Stored event.
+                // The deadline is fixed for this batch, not reset on arrivals.
+                const auto deadline =
+                    std::chrono::steady_clock::now() +
+                    std::chrono::microseconds(config_.removal_batch_timeout_us);
+                queue_cv_.wait_until(lock, deadline, [this] {
+                    // The scan is bounded by kMaxBatchSize. Control events
+                    // bypass the delay even when followed by more removals.
+                    return stop_.load() || queue_.size() >= kMaxBatchSize ||
+                           std::any_of(queue_.begin(), queue_.end(),
+                                       [](const PendingEvent& event) {
+                                           return event.kind !=
+                                                  EventKind::kRemoved;
+                                       });
+                });
+            }
             while (!queue_.empty() && batch.size() < kMaxBatchSize) {
                 batch.push_back(std::move(queue_.front()));
                 queue_.pop_front();
@@ -225,23 +307,18 @@ void KvEventPublisher::WorkerLoop() {
 void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
     struct EncodedEvent {
         PendingEvent pending;
-        std::optional<uint64_t> seq_hash;
         uint64_t event_id{0};
     };
     std::vector<EncodedEvent> encoded;
     encoded.reserve(batch.size());
     for (const auto& pending : batch) {
-        const auto seq_hash = ParseSeqHashFromObjectKey(pending.object_key);
-        if (!seq_hash.has_value()) {
-            if (!config_.emit_object_key || pending.object_key.empty()) {
-                skipped_unparsed_keys_.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            skipped_unparsed_keys_.fetch_add(1, std::memory_order_relaxed);
+        if (pending.kind != EventKind::kCleared &&
+            (!config_.emit_object_key || pending.object_key.empty())) {
+            skipped_keyless_events_.fetch_add(1, std::memory_order_relaxed);
+            continue;
         }
         encoded.push_back(EncodedEvent{
-            pending, seq_hash,
-            next_event_id_.fetch_add(1, std::memory_order_relaxed)});
+            pending, next_event_id_.fetch_add(1, std::memory_order_relaxed)});
     }
     if (encoded.empty()) {
         return;
@@ -258,13 +335,19 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
     packer.pack_array(encoded.size());
     for (const auto& item : encoded) {
         const bool is_stored = item.pending.kind == EventKind::kStored;
-        const char* rfc_type = is_stored ? "stored" : "removed";
-        const char* legacy_type = is_stored ? "BlockStored" : "BlockRemoved";
-        const std::string& tenant_id = item.pending.tenant_id.value();
+        const bool is_cleared = item.pending.kind == EventKind::kCleared;
+        const char* rfc_type =
+            is_stored ? "stored" : (is_cleared ? "cleared" : "removed");
+        const char* legacy_type =
+            is_stored ? "BlockStored"
+                      : (is_cleared ? "AllBlocksCleared" : "BlockRemoved");
+        // Every enqueue path normalizes an empty tenant to "default" before
+        // building the PendingEvent, so no re-check is needed here.
+        const std::string& tenant_id = item.pending.tenant_id;
 
-        const size_t map_size =
-            ComputeEventMapSize(is_stored, config_.emit_legacy_compat_fields,
-                                config_.emit_object_key);
+        const size_t map_size = ComputeEventMapSize(
+            is_stored, is_cleared, config_.emit_legacy_compat_fields,
+            config_.emit_object_key);
 
         packer.pack_map(map_size);
         packer.pack("event_id");
@@ -277,26 +360,33 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
             packer.pack("type");
             packer.pack(legacy_type);
         }
-        // Per-block envelope fields unknown to the storage pool are omitted
-        // (nil). Indexer registration supplies model/block_size/dp_rank.
         packer.pack("model_name");
-        packer.pack_nil();
+        PackOptionalString(packer, config_.model_name);
         packer.pack("block_size");
-        packer.pack_nil();
+        if (config_.block_size == 0) {
+            packer.pack_nil();
+        } else {
+            packer.pack(config_.block_size);
+        }
         packer.pack("additional_salt");
-        packer.pack_nil();
+        PackOptionalString(packer, config_.additional_salt);
         packer.pack("lora_name");
-        packer.pack_nil();
+        PackOptionalString(packer, config_.lora_name);
         packer.pack("tenant_id");
         packer.pack(tenant_id);
         packer.pack("backend_id");
         packer.pack(config_.backend_id);
-        packer.pack("group_id");
-        PackOptionalString(packer, item.pending.group_id);
         packer.pack("medium");
         PackOptionalString(packer, item.pending.medium);
         packer.pack("dp_rank");
-        packer.pack_nil();
+        packer.pack(config_.dp_rank);
+
+        if (is_cleared) {
+            continue;
+        }
+
+        packer.pack("group_id");
+        PackOptionalString(packer, item.pending.group_id);
 
         if (config_.emit_object_key) {
             packer.pack("object_key");
@@ -304,27 +394,18 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
         }
 
         packer.pack("seq_hashes");
-        if (item.seq_hash.has_value()) {
-            packer.pack_array(1);
-            packer.pack(item.seq_hash.value());
-        } else {
-            packer.pack_array(0);
-        }
+        packer.pack_array(0);
 
-        if (config_.emit_legacy_compat_fields && item.seq_hash.has_value()) {
-            packer.pack("block_hashes");
-            packer.pack_array(1);
-            packer.pack(static_cast<int64_t>(item.seq_hash.value()));
-        } else if (config_.emit_legacy_compat_fields) {
+        if (config_.emit_legacy_compat_fields) {
             packer.pack("block_hashes");
             packer.pack_array(0);
         }
 
         if (is_stored) {
-            // Master keys are standalone pool blocks; depth 0 satisfies RFC
-            // #1527 requirement that base_block_idx or parent_hash be present.
+            packer.pack("session_id");
+            PackOptionalString(packer, item.pending.session_id);
             packer.pack("base_block_idx");
-            packer.pack(static_cast<uint32_t>(0));
+            packer.pack_nil();
             packer.pack("parent_hash");
             packer.pack_nil();
             packer.pack("token_ids");
@@ -339,8 +420,7 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
         }
     }
 
-    // Batch-level dp_rank; storage pool has no DP context (0).
-    packer.pack(static_cast<uint32_t>(0));
+    packer.pack(config_.dp_rank);
 
     const uint64_t seq = next_zmq_sequence_.fetch_add(1);
     const uint64_t seq_be = htobe64(seq);

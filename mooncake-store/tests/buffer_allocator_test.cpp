@@ -6,14 +6,35 @@
 #include <cstddef>
 #include <cstring>
 #include <chrono>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
 
 #include "allocator.h"
+#include "master_metric_manager.h"
+#include "replica.h"
+#include "test_buffer_allocator.h"
 #include "types.h"
 
 namespace mooncake {
+namespace test {
+struct AllocatedBufferTestPeer {
+    static bool HasProtocolOverride(const AllocatedBuffer& buffer) noexcept {
+        return buffer.protocol_ != nullptr;
+    }
+};
+}  // namespace test
+
+namespace {
+
+LiveAllocation ToLiveAllocation(uintptr_t base,
+                                const AllocatedBuffer::Descriptor& descriptor) {
+    return {descriptor.buffer_address_ - base, descriptor.size_};
+}
+
+}  // namespace
 
 // Test fixture for BufferAllocator tests
 class BufferAllocatorTest : public ::testing::Test {
@@ -34,16 +55,12 @@ class BufferAllocatorTest : public ::testing::Test {
         const std::string& segment_name, size_t base_offset, size_t size,
         BufferAllocatorType allocator_type) {
         const size_t base = 0x100000000ULL + base_offset;  // 4GB + offset
-        switch (allocator_type) {
-            case BufferAllocatorType::CACHELIB:
-                return std::make_shared<CachelibBufferAllocator>(
-                    segment_name, base, size, segment_name);
-            case BufferAllocatorType::OFFSET:
-                return std::make_shared<OffsetBufferAllocator>(
-                    segment_name, base, size, segment_name);
-            default:
-                throw std::invalid_argument("Invalid allocator type");
+        auto allocator = CreateBufferAllocator(allocator_type, segment_name,
+                                               base, size, segment_name, "tcp");
+        if (!allocator) {
+            throw std::invalid_argument("Invalid allocator test parameters");
         }
+        return std::move(*allocator);
     }
 
     void VerifyAllocatedBuffer(const AllocatedBuffer& bufHandle,
@@ -60,6 +77,28 @@ class BufferAllocatorTest : public ::testing::Test {
     std::vector<BufferAllocatorType> allocator_types_ = {
         BufferAllocatorType::CACHELIB, BufferAllocatorType::OFFSET};
 };
+
+TEST_F(BufferAllocatorTest, DescriptorFollowsPublishedAndClearedLocality) {
+    auto allocator = CreateTestAllocator("receiver", 0, 16 * 1024 * 1024,
+                                         BufferAllocatorType::OFFSET);
+    Replica replica(allocator->allocate(1024), ReplicaStatus::COMPLETE);
+    EXPECT_FALSE(replica.get_descriptor().get_memory_descriptor().locality);
+    const SegmentLocality locality{7, {"mlx5_0"}};
+    allocator->SetLocality(locality);
+    auto descriptor = replica.get_descriptor();
+    auto retained_locality = allocator->GetLocalityHandle();
+    EXPECT_EQ(descriptor.get_memory_descriptor().locality, locality);
+    EXPECT_EQ(descriptor.get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              "receiver");
+    allocator->SetLocality(std::nullopt);
+    ASSERT_TRUE(retained_locality);
+    EXPECT_EQ(*retained_locality, locality);
+    EXPECT_FALSE(replica.get_descriptor().get_memory_descriptor().locality);
+    allocator->SetLocality(locality);
+    EXPECT_EQ(replica.get_descriptor().get_memory_descriptor().locality,
+              locality);
+}
 
 // Test basic allocation and deallocation functionality
 TEST_F(BufferAllocatorTest, AllocateAndDeallocate) {
@@ -111,14 +150,37 @@ TEST_F(BufferAllocatorTest, AllocateMultiple) {
     }
 }
 
-TEST_F(BufferAllocatorTest, RestoreOffsetAllocationsAtOriginalAddresses) {
+TEST_F(BufferAllocatorTest, OffsetLargestFreeRegionRemainsExact) {
+    constexpr size_t CAPACITY = 16 * 1024 * 1024;
+    auto allocator = std::make_shared<OffsetBufferAllocator>(
+        "exact-largest-free-region", 0x140000000ULL, CAPACITY,
+        "exact-largest-free-region", "tcp");
+
+    EXPECT_EQ(allocator->getLargestFreeRegion(), CAPACITY);
+
+    auto buffer = allocator->allocate(CAPACITY / 2);
+    ASSERT_NE(buffer, nullptr);
+    const auto internal_allocator = allocator->getOffsetAllocator();
+
+    // Successful allocations intentionally leave the fast-fail hint high, but
+    // the segment-selection query must still return the authoritative value.
+    EXPECT_GT(internal_allocator->getLargestFreeRegion(),
+              allocator->getLargestFreeRegion());
+    EXPECT_EQ(allocator->getLargestFreeRegion(),
+              internal_allocator->storageReport().largestFreeRegion);
+
+    buffer.reset();
+    EXPECT_EQ(allocator->getLargestFreeRegion(), CAPACITY);
+}
+
+TEST_F(BufferAllocatorTest, ImportOffsetAllocationsAtOriginalAddresses) {
     constexpr uintptr_t kBase = 0x180000000ULL;
     constexpr size_t kCapacity = 16 * 1024 * 1024;
     const std::string segment = "restore-segment";
     const std::string endpoint = "restore-endpoint";
 
     auto original = std::make_shared<OffsetBufferAllocator>(
-        segment, kBase, kCapacity, endpoint);
+        segment, kBase, kCapacity, endpoint, "tcp");
     auto first = original->allocate(123);
     auto removed = original->allocate(5003);
     auto last = original->allocate(777);
@@ -126,132 +188,145 @@ TEST_F(BufferAllocatorTest, RestoreOffsetAllocationsAtOriginalAddresses) {
     ASSERT_NE(removed, nullptr);
     ASSERT_NE(last, nullptr);
 
-    std::vector<AllocatedBuffer::Descriptor> descriptors = {
+    const std::vector<AllocatedBuffer::Descriptor> descriptors = {
         first->get_descriptor(), last->get_descriptor()};
+    std::vector<LiveAllocation> allocations = {
+        ToLiveAllocation(kBase, descriptors[0]),
+        ToLiveAllocation(kBase, descriptors[1])};
+    const auto removed_descriptor = removed->get_descriptor();
     removed.reset();
 
-    auto restored = RestoreOffsetBufferAllocator(segment, kBase, kCapacity,
-                                                 endpoint, descriptors);
+    auto restored = ImportOffsetBufferAllocator(segment, kBase, kCapacity,
+                                                endpoint, "tcp", allocations);
     ASSERT_TRUE(restored.has_value());
     ASSERT_EQ(restored->buffers.size(), descriptors.size());
+    EXPECT_EQ(restored->allocator->size(),
+              descriptors[0].size_ + descriptors[1].size_);
     EXPECT_EQ(restored->buffers[0]->get_descriptor().buffer_address_,
               descriptors[0].buffer_address_);
     EXPECT_EQ(restored->buffers[1]->get_descriptor().buffer_address_,
               descriptors[1].buffer_address_);
 
-    auto new_buffer = restored->allocator->allocate(1024);
+    auto new_buffer = restored->allocator->allocate(removed_descriptor.size_);
     ASSERT_NE(new_buffer, nullptr);
-    const auto new_address = reinterpret_cast<uintptr_t>(new_buffer->data());
-    for (const auto& descriptor : descriptors) {
-        EXPECT_TRUE(
-            new_address + new_buffer->size() <= descriptor.buffer_address_ ||
-            descriptor.buffer_address_ + descriptor.size_ <= new_address);
-    }
-
-    auto wrong_endpoint = descriptors;
-    wrong_endpoint[0].transport_endpoint_ = "other-endpoint";
-    EXPECT_FALSE(RestoreOffsetBufferAllocator(segment, kBase, kCapacity,
-                                              endpoint, wrong_endpoint)
-                     .has_value());
-
-    auto duplicate = descriptors;
-    duplicate.push_back(descriptors.front());
-    EXPECT_FALSE(RestoreOffsetBufferAllocator(segment, kBase, kCapacity,
-                                              endpoint, duplicate)
-                     .has_value());
-
-    auto out_of_range = descriptors;
-    out_of_range[0].buffer_address_ = kBase + kCapacity;
-    EXPECT_FALSE(RestoreOffsetBufferAllocator(segment, kBase, kCapacity,
-                                              endpoint, out_of_range)
-                     .has_value());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(new_buffer->data()),
+              removed_descriptor.buffer_address_);
 }
 
-TEST_F(BufferAllocatorTest, RestoreOffsetAllocationsValidatesRangesAndOrder) {
+TEST_F(BufferAllocatorTest, ImportOffsetAllocationsValidatesRangesAndOrder) {
     constexpr uintptr_t kBase = 0x190000000ULL;
     constexpr size_t kCapacity = 4096;
     const std::string segment = "restore-validation";
     const std::string endpoint = "restore-validation-endpoint";
-    auto descriptor = [&](uintptr_t address, uint64_t size) {
-        return AllocatedBuffer::Descriptor{size, address, "tcp", endpoint};
+    auto allocation = [&](uintptr_t address, uint64_t size) {
+        return LiveAllocation{address - kBase, size};
     };
 
-    std::vector<AllocatedBuffer::Descriptor> unsorted = {
-        descriptor(kBase + 512, 64), descriptor(kBase + 128, 64)};
-    auto restored = RestoreOffsetBufferAllocator(segment, kBase, kCapacity,
-                                                 endpoint, unsorted);
+    std::vector<LiveAllocation> unsorted = {allocation(kBase + 512, 64),
+                                            allocation(kBase + 128, 64)};
+    auto restored = ImportOffsetBufferAllocator(segment, kBase, kCapacity,
+                                                endpoint, "tcp", unsorted);
     ASSERT_TRUE(restored.has_value());
     ASSERT_EQ(restored->buffers.size(), unsorted.size());
     EXPECT_EQ(reinterpret_cast<uintptr_t>(restored->buffers[0]->data()),
-              unsorted[0].buffer_address_);
+              kBase + unsorted[0].offset_from_base);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(restored->buffers[1]->data()),
-              unsorted[1].buffer_address_);
+              kBase + unsorted[1].offset_from_base);
 
-    std::vector<AllocatedBuffer::Descriptor> overlapping = {
-        descriptor(kBase + 128, 100), descriptor(kBase + 200, 32)};
-    EXPECT_FALSE(RestoreOffsetBufferAllocator(segment, kBase, kCapacity,
-                                              endpoint, overlapping)
+    std::vector<LiveAllocation> overlapping = {allocation(kBase + 128, 100),
+                                               allocation(kBase + 200, 32)};
+    EXPECT_FALSE(ImportOffsetBufferAllocator(segment, kBase, kCapacity,
+                                             endpoint, "tcp", overlapping)
                      .has_value());
 
-    std::vector<AllocatedBuffer::Descriptor> normalized_past_end = {
-        descriptor(kBase + kCapacity - 100, 100)};
-    EXPECT_FALSE(RestoreOffsetBufferAllocator(segment, kBase, kCapacity,
-                                              endpoint, normalized_past_end)
+    std::vector<LiveAllocation> normalized_past_end = {
+        allocation(kBase + kCapacity - 100, 100)};
+    EXPECT_FALSE(ImportOffsetBufferAllocator(segment, kBase, kCapacity,
+                                             endpoint, "tcp",
+                                             normalized_past_end)
                      .has_value());
 
-    EXPECT_FALSE(RestoreOffsetBufferAllocator(
+    EXPECT_FALSE(ImportOffsetBufferAllocator(
                      segment, std::numeric_limits<size_t>::max() - 100, 200,
-                     endpoint, {})
+                     endpoint, "tcp", {})
                      .has_value());
-    std::vector<AllocatedBuffer::Descriptor> descriptor_overflow = {
-        descriptor(std::numeric_limits<uintptr_t>::max() - 10, 20)};
-    EXPECT_FALSE(RestoreOffsetBufferAllocator(segment, kBase, kCapacity,
-                                              endpoint, descriptor_overflow)
+    std::vector<LiveAllocation> allocation_overflow = {
+        {std::numeric_limits<uintptr_t>::max() - kBase - 10, 20}};
+    EXPECT_FALSE(ImportOffsetBufferAllocator(segment, kBase, kCapacity,
+                                             endpoint, "tcp",
+                                             allocation_overflow)
                      .has_value());
 }
 
-TEST_F(BufferAllocatorTest, RestoredOffsetHandleReleasesItsExactAddress) {
+TEST_F(BufferAllocatorTest, ImportedOffsetHandleReleasesItsExactAddress) {
     constexpr uintptr_t kBase = 0x1A0000000ULL;
     constexpr size_t kCapacity = 4096;
     const std::string endpoint = "restore-release";
-    std::vector<AllocatedBuffer::Descriptor> descriptors = {
-        {64, kBase + 128, "tcp", endpoint}, {64, kBase + 512, "tcp", endpoint}};
-    auto restored = RestoreOffsetBufferAllocator(
-        "restore-release", kBase, kCapacity, endpoint, descriptors);
+    std::vector<LiveAllocation> allocations = {{0, 64}, {512, 64}};
+    auto restored = ImportOffsetBufferAllocator(
+        "restore-release", kBase, kCapacity, endpoint, "tcp", allocations);
     ASSERT_TRUE(restored.has_value());
 
     restored->buffers[0].reset();
     auto replacement = restored->allocator->allocate(64);
     ASSERT_NE(replacement, nullptr);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(replacement->data()),
-              descriptors[0].buffer_address_);
+              kBase + allocations[0].offset_from_base);
 }
 
-TEST_F(BufferAllocatorTest, RestoreOffsetAllocationsHasNoArbitraryGapLimit) {
+TEST_F(BufferAllocatorTest, ImportOffsetAllocationsHasNoArbitraryGapLimit) {
     constexpr uintptr_t kBase = 0x1B0000000ULL;
     constexpr size_t kGapCount = 65537;
     const std::string endpoint = "restore-many-gaps";
-    std::vector<AllocatedBuffer::Descriptor> descriptors;
-    descriptors.reserve(kGapCount);
+    std::vector<LiveAllocation> allocations;
+    allocations.reserve(kGapCount);
     for (size_t i = 0; i < kGapCount; ++i) {
-        descriptors.push_back({1, kBase + 1 + i * 2, "tcp", endpoint});
+        allocations.push_back({1 + i * 2, 1});
     }
 
-    auto restored = RestoreOffsetBufferAllocator(
-        "restore-many-gaps", kBase, kGapCount * 2 + 1, endpoint, descriptors);
+    auto restored = ImportOffsetBufferAllocator("restore-many-gaps", kBase,
+                                                kGapCount * 2 + 1, endpoint,
+                                                "tcp", allocations);
     ASSERT_TRUE(restored.has_value());
-    EXPECT_EQ(restored->buffers.size(), descriptors.size());
+    EXPECT_EQ(restored->buffers.size(), allocations.size());
     EXPECT_EQ(reinterpret_cast<uintptr_t>(restored->buffers.back()->data()),
-              descriptors.back().buffer_address_);
+              kBase + allocations.back().offset_from_base);
 }
 
-TEST_F(BufferAllocatorTest, RestoreCachelibAllocationsAtOriginalAddresses) {
+TEST_F(BufferAllocatorTest, CachelibCreateRejectsInvalidMemoryLayout) {
+    constexpr size_t kSlabSize = facebook::cachelib::Slab::kSize;
+    constexpr uintptr_t kBase = 0x1C0000000ULL;
+
+    auto expect_invalid = [](size_t base, size_t size) {
+        auto result = CachelibBufferAllocator::Create("cachelib-invalid", base,
+                                                      size, "endpoint", "tcp");
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    };
+
+    expect_invalid(kBase + 1, kSlabSize);
+    expect_invalid(kBase, kSlabSize + 1);
+    expect_invalid(std::numeric_limits<size_t>::max() - kSlabSize,
+                   2 * kSlabSize);
+    if constexpr (std::numeric_limits<size_t>::max() / kSlabSize >
+                  std::numeric_limits<unsigned int>::max()) {
+        const size_t too_many_slabs =
+            (static_cast<size_t>(std::numeric_limits<unsigned int>::max()) +
+             1) *
+            kSlabSize;
+        expect_invalid(kBase, too_many_slabs);
+    }
+}
+
+TEST_F(BufferAllocatorTest, ImportCachelibAllocationsAtOriginalAddresses) {
     constexpr uintptr_t kBase = 0x1C0000000ULL;
     constexpr size_t kCapacity = 4 * facebook::cachelib::Slab::kSize;
     const std::string segment = "cachelib-restore";
     const std::string endpoint = "cachelib-restore-endpoint";
-    auto original = std::make_shared<CachelibBufferAllocator>(
-        segment, kBase, kCapacity, endpoint);
+    auto created = CachelibBufferAllocator::Create(segment, kBase, kCapacity,
+                                                   endpoint, "tcp");
+    ASSERT_TRUE(created.has_value());
+    auto original = std::move(*created);
 
     auto small_first = original->allocate(64);
     auto small_hole = original->allocate(64);
@@ -269,11 +344,16 @@ TEST_F(BufferAllocatorTest, RestoreCachelibAllocationsAtOriginalAddresses) {
     std::vector<AllocatedBuffer::Descriptor> descriptors = {
         large_last->get_descriptor(), small_first->get_descriptor(),
         large_first->get_descriptor(), small_last->get_descriptor()};
+    std::vector<LiveAllocation> allocations;
+    allocations.reserve(descriptors.size());
+    for (const auto& descriptor : descriptors) {
+        allocations.push_back(ToLiveAllocation(kBase, descriptor));
+    }
     small_hole.reset();
     large_hole.reset();
 
-    auto restored = RestoreCachelibBufferAllocator(segment, kBase, kCapacity,
-                                                   endpoint, descriptors);
+    auto restored = ImportCachelibBufferAllocator(segment, kBase, kCapacity,
+                                                  endpoint, "tcp", allocations);
     ASSERT_TRUE(restored.has_value());
     ASSERT_EQ(restored->buffers.size(), descriptors.size());
     for (size_t i = 0; i < descriptors.size(); ++i) {
@@ -295,42 +375,24 @@ TEST_F(BufferAllocatorTest, RestoreCachelibAllocationsAtOriginalAddresses) {
     EXPECT_EQ(reinterpret_cast<uintptr_t>(replacement->data()), released);
 }
 
-TEST_F(BufferAllocatorTest, RestoreCachelibAllocationsRejectsInvalidLayouts) {
+TEST_F(BufferAllocatorTest, ImportCachelibAllocationsRejectsInvalidLayouts) {
     constexpr uintptr_t kBase = 0x1D0000000ULL;
     constexpr size_t kCapacity = 4 * facebook::cachelib::Slab::kSize;
-    constexpr size_t kSlabSize = facebook::cachelib::Slab::kSize;
     const std::string endpoint = "cachelib-invalid-endpoint";
-    auto descriptor = [&](uintptr_t address, uint64_t size) {
-        return AllocatedBuffer::Descriptor{size, address, "tcp", endpoint};
+    auto allocation = [&](uintptr_t address, uint64_t size) {
+        return LiveAllocation{address - kBase, size};
     };
-    auto restore = [&](const std::vector<AllocatedBuffer::Descriptor>& descs) {
-        return RestoreCachelibBufferAllocator("cachelib-invalid", kBase,
-                                              kCapacity, endpoint, descs);
+    auto import = [&](const std::vector<LiveAllocation>& allocations) {
+        return ImportCachelibBufferAllocator(
+            "cachelib-invalid", kBase, kCapacity, endpoint, "tcp", allocations);
     };
 
     EXPECT_FALSE(
-        restore({descriptor(kBase, 64), descriptor(kBase, 4096)}).has_value());
-    EXPECT_FALSE(restore({descriptor(kBase + 1, 64)}).has_value());
+        import({allocation(kBase, 64), allocation(kBase, 4096)}).has_value());
+    EXPECT_FALSE(import({allocation(kBase + 1, 64)}).has_value());
     EXPECT_FALSE(
-        restore({descriptor(kBase, 64), descriptor(kBase, 64)}).has_value());
-
-    auto wrong_endpoint = descriptor(kBase, 64);
-    wrong_endpoint.transport_endpoint_ = "wrong";
-    EXPECT_FALSE(restore({wrong_endpoint}).has_value());
-    EXPECT_FALSE(restore({descriptor(kBase + kCapacity, 64)}).has_value());
-    EXPECT_FALSE(RestoreCachelibBufferAllocator("cachelib-invalid", kBase + 1,
-                                                kCapacity, endpoint, {})
-                     .has_value());
-    EXPECT_FALSE(RestoreCachelibBufferAllocator(
-                     "cachelib-invalid",
-                     std::numeric_limits<size_t>::max() - kSlabSize,
-                     2 * kSlabSize, endpoint, {})
-                     .has_value());
-
-    auto valid_after_fail = restore({descriptor(kBase + kSlabSize, 4096)});
-    ASSERT_TRUE(valid_after_fail.has_value());
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(valid_after_fail->buffers[0]->data()),
-              kBase + kSlabSize);
+        import({allocation(kBase, 64), allocation(kBase, 64)}).has_value());
+    EXPECT_FALSE(import({allocation(kBase + kCapacity, 64)}).has_value());
 }
 
 TEST_F(BufferAllocatorTest, CachelibImportRejectsChunkInSlabTail) {
@@ -348,32 +410,16 @@ TEST_F(BufferAllocatorTest, CachelibImportRejectsChunkInSlabTail) {
         pool, {{reinterpret_cast<void*>(kBase + kAllocSize), kAllocSize}}));
 }
 
-TEST_F(BufferAllocatorTest, RestoreCachelibRejectsNonMemoryDescriptors) {
+TEST_F(BufferAllocatorTest, CachelibImportRejectsNonMemoryReplicaType) {
     constexpr uintptr_t kBase = 0x1F0000000ULL;
     constexpr size_t kCapacity = 2 * facebook::cachelib::Slab::kSize;
     const std::string endpoint = "cachelib-memory-only";
-    std::vector<AllocatedBuffer::Descriptor> descriptors = {
-        {64, kBase, "tcp", endpoint}};
+    std::vector<LiveAllocation> allocations = {{0, 64}};
 
-    EXPECT_FALSE(RestoreCachelibBufferAllocator(
-                     "cachelib-memory-only", kBase, kCapacity, endpoint,
-                     descriptors, ReplicaType::NOF_SSD)
+    EXPECT_FALSE(ImportCachelibBufferAllocator(
+                     "cachelib-memory-only", kBase, kCapacity, endpoint, "tcp",
+                     allocations, ReplicaType::NOF_SSD)
                      .has_value());
-
-    descriptors[0].protocol_ = "cxl";
-    EXPECT_FALSE(RestoreCachelibBufferAllocator("cachelib-memory-only", kBase,
-                                                kCapacity, endpoint,
-                                                descriptors)
-                     .has_value());
-
-    descriptors[0].protocol_ = "rdma";
-    auto rdma = RestoreCachelibBufferAllocator(
-        "cachelib-memory-only", kBase, kCapacity, endpoint, descriptors);
-    ASSERT_TRUE(rdma.has_value());
-    const auto restored = rdma->buffers[0]->get_descriptor();
-    EXPECT_EQ(restored.protocol_, descriptors[0].protocol_);
-    EXPECT_EQ(restored.buffer_address_, descriptors[0].buffer_address_);
-    EXPECT_EQ(restored.transport_endpoint_, descriptors[0].transport_endpoint_);
 }
 
 // Test allocation request larger than available space
@@ -560,6 +606,392 @@ TEST_F(SimpleAllocatorTest, StressTest) {
         allocator.deallocate(ptr, size);
         allocations.pop_back();
     }
+}
+
+// A buffer allocated from a TCP segment describes itself as plain TCP.
+TEST(BufferProtocolTest, DefaultsToTcp) {
+    auto allocator =
+        std::make_shared<test::TestBufferAllocator>("seg", "endpoint", 4096);
+    auto buffer = allocator->allocate(1024);
+    ASSERT_NE(buffer, nullptr);
+
+    const auto descriptor = buffer->get_descriptor();
+    EXPECT_EQ(descriptor.protocol_, "tcp");
+    EXPECT_EQ(descriptor.transport_endpoint_, "endpoint");
+}
+
+// A CXL buffer transfers from its client segment name, not from the endpoint
+// of the allocator that owns the memory.
+TEST(BufferProtocolTest, CxlCarriesTheClientSegmentName) {
+    for (const auto* protocol : {"tcp", "cxl"}) {
+        SCOPED_TRACE(protocol);
+        auto allocator =
+            CreateBufferAllocator(BufferAllocatorType::OFFSET, "seg",
+                                  DEFAULT_CXL_BASE, 4096, "endpoint", protocol);
+        ASSERT_TRUE(allocator.has_value());
+        auto buffer = (*allocator)->allocate(1024);
+        ASSERT_NE(buffer, nullptr);
+        EXPECT_EQ(buffer->get_descriptor().protocol_, protocol);
+        void* host_address = buffer->data();
+
+        buffer->change_to_cxl("client-binding");
+
+        EXPECT_EQ(buffer->get_vaddr_from_cxl(), host_address);
+        const auto descriptor = buffer->get_descriptor();
+        EXPECT_EQ(descriptor.protocol_, "cxl");
+        EXPECT_EQ(descriptor.transport_endpoint_, "client-binding");
+        EXPECT_EQ(descriptor.buffer_address_,
+                  reinterpret_cast<uintptr_t>(host_address) - DEFAULT_CXL_BASE);
+    }
+}
+
+// Restoring a descriptor must preserve its protocol, including values this
+// build does not know, so a standby snapshot from another version round-trips.
+TEST(BufferProtocolTest, DescriptorProtocolsRoundTrip) {
+    auto allocator = std::make_shared<DummyBufferAllocator>("seg", "endpoint");
+    auto describe = [&allocator](std::string protocol, std::string endpoint) {
+        AllocatedBuffer::Descriptor descriptor{};
+        descriptor.size_ = 1024;
+        descriptor.buffer_address_ = 0x1000;
+        descriptor.protocol_ = std::move(protocol);
+        descriptor.transport_endpoint_ = std::move(endpoint);
+        AllocatedBuffer buffer(allocator, descriptor);
+        return buffer.get_descriptor();
+    };
+
+    const auto tcp = describe("tcp", "endpoint");
+    EXPECT_EQ(tcp.protocol_, "tcp");
+    EXPECT_EQ(tcp.transport_endpoint_, "endpoint");
+
+    const auto cxl = describe("cxl", "client-binding");
+    EXPECT_EQ(cxl.protocol_, "cxl");
+    EXPECT_EQ(cxl.transport_endpoint_, "client-binding");
+
+    const auto unknown = describe("nvmeof", "endpoint");
+    EXPECT_EQ(unknown.protocol_, "nvmeof");
+    EXPECT_EQ(unknown.transport_endpoint_, "endpoint");
+}
+
+// Replacing a buffer's storage uses the protocol of the newly mounted segment,
+// not the protocol stored in the old descriptor.
+TEST(BufferProtocolTest, ReplacementUsesNewBuffersProtocol) {
+    auto allocator =
+        std::make_shared<test::TestBufferAllocator>("seg", "endpoint", 1 << 20);
+    auto protocol_of = [](const Replica& replica) {
+        return replica.get_descriptor()
+            .get_memory_descriptor()
+            .buffer_descriptor.protocol_;
+    };
+
+    // An ordinary memory replica keeps plain TCP across a replacement.
+    Replica tcp_replica(allocator->allocate(1024), ReplicaStatus::COMPLETE);
+    ASSERT_TRUE(tcp_replica.replace_memory_buffer(allocator->allocate(1024)));
+    EXPECT_EQ(protocol_of(tcp_replica), "tcp");
+
+    // A restored descriptor does not override the newly mounted protocol.
+    auto unknown_allocator =
+        std::make_shared<DummyBufferAllocator>("seg", "endpoint");
+    AllocatedBuffer::Descriptor unknown{};
+    unknown.size_ = 1024;
+    unknown.buffer_address_ = 0x1000;
+    unknown.protocol_ = "nvmeof";
+    unknown.transport_endpoint_ = "endpoint";
+    Replica unknown_replica(
+        std::make_unique<AllocatedBuffer>(unknown_allocator, unknown),
+        ReplicaStatus::COMPLETE);
+    ASSERT_TRUE(
+        unknown_replica.replace_memory_buffer(allocator->allocate(1024)));
+    EXPECT_EQ(protocol_of(unknown_replica), "tcp");
+
+    // The replacement can also move from TCP to another mounted protocol.
+    auto mounted_allocator = CreateBufferAllocator(
+        BufferAllocatorType::OFFSET, "nvlink-segment", 0x1C0000000ULL, 1 << 20,
+        "nvlink-endpoint", "nvlink");
+    ASSERT_TRUE(mounted_allocator.has_value());
+    ASSERT_TRUE(tcp_replica.replace_memory_buffer(
+        (*mounted_allocator)->allocate(1024)));
+    EXPECT_EQ(protocol_of(tcp_replica), "nvlink");
+}
+
+TEST_F(BufferAllocatorTest, BuffersAdvertiseTheirSegmentsProtocol) {
+    constexpr uintptr_t kBase = 0x1C0000000ULL;
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    for (auto type :
+         {BufferAllocatorType::CACHELIB, BufferAllocatorType::OFFSET}) {
+        auto allocator =
+            CreateBufferAllocator(type, "nvlink-segment", kBase, kCapacity,
+                                  "nvlink-endpoint", "nvlink");
+        ASSERT_TRUE(allocator.has_value());
+        EXPECT_EQ((*allocator)->getTransportProtocol(), "nvlink");
+        auto buffer = (*allocator)->allocate(4096);
+        ASSERT_NE(buffer, nullptr);
+        EXPECT_EQ(buffer->get_descriptor().protocol_, "nvlink");
+    }
+
+    std::vector<LiveAllocation> allocations = {{0, 64}};
+    auto restored = ImportOffsetBufferAllocator(
+        "rdma-segment", kBase, kCapacity, "rdma-endpoint", "rdma", allocations);
+    ASSERT_TRUE(restored.has_value());
+    ASSERT_EQ(restored->buffers.size(), 1u);
+    EXPECT_EQ(restored->buffers[0]->get_descriptor().protocol_, "rdma");
+    EXPECT_FALSE(test::AllocatedBufferTestPeer::HasProtocolOverride(
+        *restored->buffers[0]));
+}
+
+TEST(BufferProtocolTest, MountedProtocolsAvoidPerBufferProtocolAllocation) {
+    constexpr uintptr_t kBase = 0x1C0000000ULL;
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+
+    for (const auto* protocol : {"tcp", "rdma", "nvlink", "cxl"}) {
+        SCOPED_TRACE(protocol);
+        for (auto type :
+             {BufferAllocatorType::CACHELIB, BufferAllocatorType::OFFSET}) {
+            auto allocator = CreateBufferAllocator(
+                type, "seg", kBase, kCapacity, "endpoint", protocol);
+            ASSERT_TRUE(allocator.has_value());
+            auto buffer = (*allocator)->allocate(4096);
+            ASSERT_NE(buffer, nullptr);
+            EXPECT_FALSE(
+                test::AllocatedBufferTestPeer::HasProtocolOverride(*buffer));
+            const auto descriptor = buffer->get_descriptor();
+            EXPECT_EQ(descriptor.protocol_, protocol);
+            EXPECT_EQ(descriptor.transport_endpoint_, "endpoint");
+        }
+    }
+
+    // Restoring a descriptor whose protocol matches the allocator avoids an
+    // override allocation; CXL and mismatched descriptors retain one.
+    auto rdma_allocator =
+        CreateBufferAllocator(BufferAllocatorType::OFFSET, "rdma-seg", kBase,
+                              kCapacity, "rdma-endpoint", "rdma");
+    ASSERT_TRUE(rdma_allocator.has_value());
+    AllocatedBuffer::Descriptor matching{};
+    matching.size_ = 1024;
+    matching.buffer_address_ = kBase;
+    matching.protocol_ = "rdma";
+    matching.transport_endpoint_ = "rdma-endpoint";
+    AllocatedBuffer matching_buf(*rdma_allocator, matching);
+    EXPECT_FALSE(
+        test::AllocatedBufferTestPeer::HasProtocolOverride(matching_buf));
+    EXPECT_EQ(matching_buf.get_descriptor().protocol_, "rdma");
+
+    AllocatedBuffer::Descriptor mismatched = matching;
+    mismatched.protocol_ = "nvmeof";
+    AllocatedBuffer mismatched_buf(*rdma_allocator, mismatched);
+    EXPECT_TRUE(
+        test::AllocatedBufferTestPeer::HasProtocolOverride(mismatched_buf));
+    EXPECT_EQ(mismatched_buf.get_descriptor().protocol_, "nvmeof");
+
+    auto cxl_cachelib = CreateBufferAllocator(BufferAllocatorType::CACHELIB,
+                                              "cxl-seg", DEFAULT_CXL_BASE,
+                                              kCapacity, "cxl-endpoint", "cxl");
+    ASSERT_TRUE(cxl_cachelib.has_value());
+    auto unconverted = (*cxl_cachelib)->allocate(4096);
+    ASSERT_NE(unconverted, nullptr);
+    EXPECT_FALSE(
+        test::AllocatedBufferTestPeer::HasProtocolOverride(*unconverted));
+    // Releasing an unconverted buffer on a CXL CacheLib segment frees the
+    // original host address rather than adding DEFAULT_CXL_BASE.
+    unconverted.reset();
+
+    auto converted = (*cxl_cachelib)->allocate(4096);
+    ASSERT_NE(converted, nullptr);
+    converted->change_to_cxl("client-binding");
+    EXPECT_TRUE(test::AllocatedBufferTestPeer::HasProtocolOverride(*converted));
+    EXPECT_EQ(converted->get_descriptor().protocol_, "cxl");
+    EXPECT_EQ(converted->get_descriptor().transport_endpoint_,
+              "client-binding");
+    converted.reset();
+}
+
+TEST(BufferProtocolTest, AllocatedBufferLayoutDropsDeadFields) {
+    // Expect weak_ptr (16) + SegmentLifetime (16) + ptr (8) + size (8) +
+    // unique_ptr (8) + optional<OffsetAllocationHandle> (48) = 104 B on LP64.
+    if constexpr (sizeof(void*) == 8) {
+        EXPECT_LE(sizeof(AllocatedBuffer), 104u);
+    }
+}
+
+TEST_F(BufferAllocatorTest, StorageUsageTrackerCrossThreadAccounting) {
+    auto tracker = std::make_shared<StorageUsageTracker>();
+    constexpr uintptr_t kBase = 0x200000000ULL;
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    constexpr size_t kAllocSize = 4096;
+
+    // Allocate on one thread and release on another so per-thread stripes
+    // receive asymmetric increments and decrements that must sum to zero.
+    {
+        auto allocator = std::make_shared<OffsetBufferAllocator>(
+            "cross-thread-seg", kBase, kCapacity, "127.0.0.1:50051", "tcp");
+        allocator->AttachUsageTracker(tracker);
+        EXPECT_EQ(tracker->GetUsage().capacity_bytes, kCapacity);
+
+        std::vector<std::unique_ptr<AllocatedBuffer>> buffers(64);
+        std::thread producer([&]() {
+            for (auto& buf : buffers) {
+                buf = allocator->allocate(kAllocSize);
+                ASSERT_NE(buf, nullptr);
+            }
+        });
+        producer.join();
+        EXPECT_EQ(tracker->GetUsage().used_bytes, buffers.size() * kAllocSize);
+
+        std::thread consumer([&]() { buffers.clear(); });
+        consumer.join();
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    }
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+
+    // Concurrent multi-segment allocations across many threads must sum
+    // accurately across stripes while live and settle to zero when released
+    // from different threads.
+    constexpr size_t kThreads = 16;
+    constexpr size_t kBlocksPerThread = 128;
+    {
+        std::vector<std::shared_ptr<OffsetBufferAllocator>> allocators;
+        allocators.reserve(kThreads);
+        for (size_t i = 0; i < kThreads; ++i) {
+            auto a = std::make_shared<OffsetBufferAllocator>(
+                "sharded-seg-" + std::to_string(i),
+                kBase + (i + 1) * (64ULL * 1024 * 1024), kCapacity,
+                "127.0.0.1:50051", "tcp");
+            a->AttachUsageTracker(tracker);
+            allocators.push_back(std::move(a));
+        }
+        EXPECT_EQ(tracker->GetUsage().capacity_bytes, kThreads * kCapacity);
+
+        std::vector<std::vector<std::unique_ptr<AllocatedBuffer>>> held(
+            kThreads);
+        std::vector<std::thread> producers;
+        producers.reserve(kThreads);
+        for (size_t i = 0; i < kThreads; ++i) {
+            producers.emplace_back([&, i]() {
+                held[i].reserve(kBlocksPerThread);
+                for (size_t k = 0; k < kBlocksPerThread; ++k) {
+                    auto buf = allocators[i]->allocate(kAllocSize);
+                    ASSERT_NE(buf, nullptr);
+                    held[i].push_back(std::move(buf));
+                }
+            });
+        }
+        for (auto& w : producers) {
+            w.join();
+        }
+        EXPECT_EQ(tracker->GetUsage().used_bytes,
+                  kThreads * kBlocksPerThread * kAllocSize);
+
+        // Release each batch from a fresh set of threads so decrements land on
+        // different per-thread stripes than the producers.
+        std::vector<std::thread> consumers;
+        consumers.reserve(kThreads);
+        for (size_t i = 0; i < kThreads; ++i) {
+            consumers.emplace_back(
+                [&, idx = (i + 1) % kThreads]() { held[idx].clear(); });
+        }
+        for (auto& w : consumers) {
+            w.join();
+        }
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    }
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+}
+
+TEST_F(BufferAllocatorTest,
+       StorageUsageTrackerDetachUnderConcurrentDeallocations) {
+    auto tracker = std::make_shared<StorageUsageTracker>();
+    constexpr uintptr_t kBase = 0x300000000ULL;
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    constexpr size_t kAllocSize = 4096;
+    constexpr size_t kNumBuffers = 512;
+
+    {
+        auto allocator = std::make_shared<OffsetBufferAllocator>(
+            "detach-seg", kBase, kCapacity, "127.0.0.1:50051", "tcp");
+        allocator->AttachUsageTracker(tracker);
+        ASSERT_EQ(tracker->GetUsage().capacity_bytes, kCapacity);
+
+        std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
+        buffers.reserve(kNumBuffers);
+        for (size_t i = 0; i < kNumBuffers; ++i) {
+            auto buf = allocator->allocate(kAllocSize);
+            ASSERT_NE(buf, nullptr);
+            buffers.push_back(std::move(buf));
+        }
+        EXPECT_EQ(tracker->GetUsage().used_bytes, kNumBuffers * kAllocSize);
+
+        // Detach concurrently while buffers in the first half are released on
+        // another thread; neither side may lose or double-count deltas.
+        std::thread releaser([&]() {
+            for (size_t i = 0; i < kNumBuffers / 2; ++i) {
+                buffers[i].reset();
+            }
+        });
+        allocator->DetachUsageTracker();
+        releaser.join();
+
+        EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+        EXPECT_EQ(allocator->size(), (kNumBuffers / 2) * kAllocSize);
+
+        buffers.clear();
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+        EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+    }
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+}
+
+TEST_F(BufferAllocatorTest,
+       StorageUsageTrackerFirstAttachUnderConcurrentAllocations) {
+    auto tracker = std::make_shared<StorageUsageTracker>();
+    constexpr uintptr_t kBase = 0x400000000ULL;
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    constexpr size_t kAllocSize = 4096;
+    constexpr size_t kIterations = 1024;
+
+    {
+        auto allocator = std::make_shared<OffsetBufferAllocator>(
+            "first-attach-seg", kBase, kCapacity, "127.0.0.1:50051", "tcp");
+
+        std::atomic<bool> worker_started{false};
+        std::atomic<bool> attach_done{false};
+        std::vector<std::unique_ptr<AllocatedBuffer>> retained;
+        retained.reserve(kIterations / 2);
+
+        std::thread worker([&]() {
+            worker_started.store(true, std::memory_order_release);
+            for (size_t i = 0; i < kIterations; ++i) {
+                auto buf = allocator->allocate(kAllocSize);
+                ASSERT_NE(buf, nullptr);
+                if (i % 2 == 0) {
+                    retained.push_back(std::move(buf));
+                }
+            }
+            while (!attach_done.load(std::memory_order_acquire)) {
+                auto buf = allocator->allocate(kAllocSize);
+                ASSERT_NE(buf, nullptr);
+            }
+        });
+
+        while (!worker_started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        allocator->AttachUsageTracker(tracker);
+        attach_done.store(true, std::memory_order_release);
+        worker.join();
+
+        const auto usage = tracker->GetUsage();
+        EXPECT_EQ(usage.capacity_bytes, kCapacity);
+        EXPECT_EQ(usage.used_bytes, allocator->size());
+        EXPECT_EQ(usage.used_bytes, (kIterations / 2) * kAllocSize);
+
+        retained.clear();
+        EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+    }
+    EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
+    EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
 }
 
 }  // namespace mooncake

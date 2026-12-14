@@ -1,0 +1,118 @@
+name: 'Build (macOS)'
+
+on:
+  push:
+    branches:
+      - "main"
+      - "release/**"
+  workflow_dispatch: {}
+
+permissions:
+  actions: read
+  contents: read
+
+# Let an in-flight push build finish while newer pushes coalesce into a single
+# pending run; the changes job widens the diff base across superseded runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    name: Select macOS build paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      macos: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.macos }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+        sparse-checkout: scripts/ci/resolve_push_base.py
+        sparse-checkout-cone-mode: false
+    - name: Resolve base ref
+      id: base
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        EVENT_BEFORE: ${{ github.event.before }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        HEAD_SHA: ${{ github.sha }}
+        REF_NAME: ${{ github.ref_name }}
+        WORKFLOW_FILE: ci-macos.yml
+        RUN_NUMBER: ${{ github.run_number }}
+        GH_TOKEN: ${{ github.token }}
+      run: python3 scripts/ci/resolve_push_base.py
+      shell: bash
+    - uses: dorny/paths-filter@v3
+      if: steps.base.outputs.select_all != 'true'
+      id: filter
+      with:
+        base: ${{ steps.base.outputs.base_ref }}
+        ref: ${{ github.sha }}
+        filters: |
+          macos:
+            - 'mooncake-common/**'
+            - 'mooncake-transfer-engine/**'
+            - 'mooncake-store/**'
+            - 'mooncake-integration/**'
+            - 'extern/**'
+            - 'cmake/**'
+            - 'CMakeLists.txt'
+            - '.github/workflows/ci-macos.yml'
+            - 'scripts/ci/resolve_push_base.py'
+
+  # Only mooncake_master builds on macOS today (no RDMA/NUMA), so this job
+  # guards that target from Linux-only regressions.
+  build-master-macos:
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      BREW_PACKAGES: >-
+        ninja boost fmt gflags glog jsoncpp msgpack-cxx yaml-cpp xxhash zstd
+        openssl@3
+
+    steps:
+    # extern/pybind11 is required at configure time. Linux CI gets it from
+    # dependencies.sh, which this job does not run.
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+        submodules: recursive
+
+    # Cache downloaded bottles only. ImageVersion changes with the runner
+    # image, which also pins the formula versions (auto-update is off).
+    - name: Cache Homebrew downloads
+      uses: actions/cache@v4
+      with:
+        path: ~/Library/Caches/Homebrew/downloads
+        key: brew-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}-${{ env.BREW_PACKAGES }}
+        restore-keys: |
+          brew-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}-
+          brew-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Install dependencies
+      run: brew install $BREW_PACKAGES
+      shell: bash
+
+    - name: Configure
+      run: |
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_UNIT_TESTS=OFF \
+          -DBUILD_EXAMPLES=OFF \
+          -DBUILD_BENCHMARK=OFF
+      shell: bash
+
+    - name: Build mooncake_master
+      run: cmake --build build --target mooncake_master --parallel "$(sysctl -n hw.ncpu)"
+      shell: bash
+
+    - name: Smoke test
+      run: ./build/mooncake-store/src/mooncake_master --version
+      shell: bash

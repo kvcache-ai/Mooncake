@@ -4,16 +4,14 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
-#include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "kv_event/kv_event_config.h"
-#include "kv_event/key_util.h"
-#include "tenant_id.h"
 
 namespace mooncake {
 
@@ -22,6 +20,9 @@ namespace mooncake {
 // Publishes standardized KV cache events (RFC #1527) over ZMQ for indexers.
 class KvEventPublisher {
    public:
+    static constexpr uint8_t kMediumCpu = 1u << 0;
+    static constexpr uint8_t kMediumDisk = 1u << 1;
+
     explicit KvEventPublisher(KvEventConfig config);
     ~KvEventPublisher();
 
@@ -30,40 +31,45 @@ class KvEventPublisher {
 
     bool enabled() const { return config_.enabled; }
 
-    // Non-blocking enqueue into a bounded queue; drops oldest when full.
-    void PublishStored(const std::string& object_key, const std::string& medium,
-                       const TenantId& tenant_id = TenantId::Default(),
-                       const std::string& group_id = "");
-    void PublishRemoved(const std::string& object_key,
-                        const std::string& medium,
-                        const TenantId& tenant_id = TenantId::Default(),
-                        const std::string& group_id = "");
+    // Enqueues removed tiers ("cpu", "disk") followed by stored tiers directly
+    // from route-tracked bitmasks, into a bounded queue that drops the oldest
+    // entry when full.
+    void PublishTransition(std::string_view object_key,
+                           std::string_view tenant_id,
+                           std::string_view group_id,
+                           std::string_view session_id, uint8_t removed_mask,
+                           uint8_t stored_mask);
+
+    void PublishCleared(std::string_view tenant_id = "");
+
+    // Checks `epoch == expected_epoch` under the queue lock before enqueuing
+    // `cleared`, ordering the check against concurrent `PublishTransition`
+    // calls that bump `epoch` prior to taking the queue lock.
+    bool PublishClearedIfUnchanged(std::string_view tenant_id,
+                                   const std::atomic<uint64_t>& epoch,
+                                   uint64_t expected_epoch);
 
     struct Stats {
         uint64_t published_batches{0};
         uint64_t published_events{0};
         uint64_t dropped_events{0};
-        uint64_t skipped_unparsed_keys{0};
+        uint64_t skipped_keyless_events{0};
     };
     Stats GetStats() const;
 
-    static std::optional<uint64_t> ParseSeqHashFromObjectKey(
-        const std::string& object_key) {
-        return mooncake::ParseSeqHashFromObjectKey(object_key);
-    }
-
    private:
-    enum class EventKind { kStored, kRemoved };
+    enum class EventKind { kStored, kRemoved, kCleared };
 
     struct PendingEvent {
         EventKind kind;
         std::string object_key;
         std::string medium;
-        TenantId tenant_id;
+        std::string tenant_id;
         std::string group_id;
+        std::string session_id{};
     };
 
-    void Enqueue(PendingEvent event);
+    void PushEventLocked(PendingEvent&& event);
     void WorkerLoop();
     void PublishBatch(const std::vector<PendingEvent>& batch);
     void DrainRemainingQueue(std::vector<PendingEvent>& batch);
@@ -84,7 +90,7 @@ class KvEventPublisher {
     std::atomic<uint64_t> published_batches_{0};
     std::atomic<uint64_t> published_events_{0};
     std::atomic<uint64_t> dropped_events_{0};
-    std::atomic<uint64_t> skipped_unparsed_keys_{0};
+    std::atomic<uint64_t> skipped_keyless_events_{0};
 };
 
 #else
@@ -92,30 +98,30 @@ class KvEventPublisher {
 // Stub when mooncake_store is built without libzmq (ENABLE_KV_EVENTS=OFF).
 class KvEventPublisher {
    public:
+    static constexpr uint8_t kMediumCpu = 1u << 0;
+    static constexpr uint8_t kMediumDisk = 1u << 1;
+
     explicit KvEventPublisher(KvEventConfig config)
         : config_(std::move(config)) {}
 
     bool enabled() const { return false; }
 
-    void PublishStored(const std::string&, const std::string&,
-                       const TenantId& = TenantId::Default(),
-                       const std::string& = "") {}
-    void PublishRemoved(const std::string&, const std::string&,
-                        const TenantId& = TenantId::Default(),
-                        const std::string& = "") {}
+    void PublishTransition(std::string_view, std::string_view, std::string_view,
+                           std::string_view, uint8_t, uint8_t) {}
+    void PublishCleared(std::string_view = "") {}
+    bool PublishClearedIfUnchanged(std::string_view,
+                                   const std::atomic<uint64_t>& epoch,
+                                   uint64_t expected_epoch) {
+        return epoch.load(std::memory_order_acquire) == expected_epoch;
+    }
 
     struct Stats {
         uint64_t published_batches{0};
         uint64_t published_events{0};
         uint64_t dropped_events{0};
-        uint64_t skipped_unparsed_keys{0};
+        uint64_t skipped_keyless_events{0};
     };
     Stats GetStats() const { return {}; }
-
-    static std::optional<uint64_t> ParseSeqHashFromObjectKey(
-        const std::string& object_key) {
-        return mooncake::ParseSeqHashFromObjectKey(object_key);
-    }
 
    private:
     KvEventConfig config_;

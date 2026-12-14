@@ -1,16 +1,17 @@
 #include "control_plane/agent.h"
 
 #include <algorithm>
+#include <utility>
 #include <glog/logging.h>
+
+#include "error_types.h"
 
 namespace mooncake {
 
 AgentStateMachine::AgentStateMachine(GlobalRank rank, int max_world_size)
     : rank_(rank), max_world_size_(max_world_size) {
-    CHECK_GT(max_world_size_, 0);
-    CHECK_LE(max_world_size_, kMaxNumRanks)
-        << "max_world_size " << max_world_size_ << " exceeds kMaxNumRanks ("
-        << kMaxNumRanks << ")";
+    PG_ASSERT(max_world_size_ > 0 && max_world_size_ <= kMaxNumRanks,
+              "invalid max_world_size: ", max_world_size_);
     global_rank_states_ = std::vector<RankState>(max_world_size_);
     global_rank_epochs_.assign(max_world_size_, 0);
     global_rank_state_versions_.assign(max_world_size_, 0);
@@ -19,8 +20,8 @@ AgentStateMachine::AgentStateMachine(GlobalRank rank, int max_world_size)
     observed_target_rank_epochs_.assign(max_world_size_, 0);
 }
 
-void AgentStateMachine::appendApplyViewEffect(const GroupView& view,
-                                              AgentApplyResult& effects) const {
+void AgentStateMachine::appendApplyGroupStateEffect(
+    const GroupView& view, AgentApplyResult& effects) const {
     std::vector<bool> activatable(view.rank_order.size());
     for (size_t i = 0; i < view.rank_order.size(); ++i) {
         GlobalRank gr = view.rank_order[i];
@@ -30,15 +31,51 @@ void AgentStateMachine::appendApplyViewEffect(const GroupView& view,
                          (member.isActive() || member.isAwaitingActivation()) &&
                          member.hasEndpoint();
     }
-    effects.push_back(ApplyViewToBackend{view, global_rank_states_,
-                                         global_rank_epochs_,
-                                         std::move(activatable)});
+    effects.push_back(ApplyGroupStateToCommunicator{view, global_rank_states_,
+                                                    global_rank_epochs_,
+                                                    std::move(activatable)});
+}
+
+std::vector<GlobalRank> AgentStateMachine::appendPeerSegmentRefreshEffects(
+    const GroupView* old_view, const GroupView& view,
+    AgentApplyResult& effects) const {
+    std::vector<GlobalRank> refreshed;
+    for (size_t r = 0; r < view.members.size(); ++r) {
+        if (r == static_cast<size_t>(rank_)) continue;
+        if (!view.members[r].isMember()) continue;
+        uint64_t old_epoch = 0;
+        uint64_t new_epoch = 0;
+        if (old_view && r < old_view->members.size() &&
+            old_view->members[r].hasEndpoint()) {
+            old_epoch = old_view->members[r].endpoint->endpoint_epoch;
+        }
+        if (view.members[r].hasEndpoint()) {
+            new_epoch = view.members[r].endpoint->endpoint_epoch;
+        }
+        if (new_epoch != 0 && new_epoch != old_epoch) {
+            effects.push_back(RefreshPeerLink{static_cast<GlobalRank>(r)});
+            refreshed.push_back(static_cast<GlobalRank>(r));
+        }
+    }
+    return refreshed;
 }
 
 AgentApplyResult AgentStateMachine::registerGroup(const GroupView& group) {
     AgentApplyResult effects;
+    // The registration view already holds the endpoints that peers published
+    // before this rank registered, and later views do not change them. Their
+    // segments need a refresh all the same: a peer may register this group's
+    // memory at addresses that a destroyed group used, and a segment
+    // descriptor cached before then still maps them to the old rkeys.
+    auto it = groups_.find(group.group_id);
+    const auto need_segment_refresh = appendPeerSegmentRefreshEffects(
+        it == groups_.end() ? nullptr : &it->second, group, effects);
     groups_.insert_or_assign(group.group_id, group);
-    appendApplyViewEffect(group, effects);
+    appendApplyGroupStateEffect(group, effects);
+    // As in applyGroupView, after the communicator has the view's rank order.
+    for (auto gr : need_segment_refresh) {
+        effects.push_back(NotifyLinkRefreshed{gr});
+    }
     return effects;
 }
 
@@ -54,13 +91,28 @@ GroupView AgentStateMachine::getGroupView(GroupId group_id) const {
     return GroupView{};
 }
 
-void AgentStateMachine::appendApplyViewEffectsForRank(
+void AgentStateMachine::appendApplyRankStateEffects(
     GlobalRank rank, AgentApplyResult& effects) const {
     for (const auto& [group_id, view] : groups_) {
-        if (std::find(view.rank_order.begin(), view.rank_order.end(), rank) !=
-            view.rank_order.end()) {
-            appendApplyViewEffect(view, effects);
-        }
+        const auto it =
+            std::find(view.rank_order.begin(), view.rank_order.end(), rank);
+        if (it == view.rank_order.end()) continue;
+
+        const auto in_group_rank = static_cast<InGroupRank>(
+            std::distance(view.rank_order.begin(), it));
+        const auto& member = view.members[rank];
+        const bool healthy = global_rank_states_[rank] == RankState::Healthy;
+        const bool activatable =
+            healthy && (member.isActive() || member.isAwaitingActivation()) &&
+            member.hasEndpoint();
+        effects.push_back(ApplyRankStateToCommunicator{
+            .group_id = group_id,
+            .rank = rank,
+            .in_group_rank = in_group_rank,
+            .state = global_rank_states_[rank],
+            .rank_epoch = global_rank_epochs_[rank],
+            .activatable = activatable,
+        });
     }
 }
 
@@ -95,7 +147,7 @@ AgentApplyResult AgentStateMachine::handlePeerJoined(
         push.rank_epoch > global_rank_epochs_[push.rank];
     if (new_rank_epoch) {
         resetRankForNewEpoch(push.rank, push.rank_epoch, effects);
-        appendApplyViewEffectsForRank(push.rank, effects);
+        appendApplyRankStateEffects(push.rank, effects);
     } else if (global_rank_states_[push.rank] == RankState::Offline) {
         // Offline is terminal within a rank epoch. A delayed PeerJoined for
         // that epoch must not restart the old connection.
@@ -107,9 +159,17 @@ AgentApplyResult AgentStateMachine::handlePeerJoined(
     rank_connections_[push.rank] = RankConnectionMetadata{
         .rank = push.rank,
         .rank_epoch = push.rank_epoch,
+        .agent_addr = "",
         .te_server_name = push.te_server_name,
         .warmup_recv_addr = push.warmup_recv_addr,
+        .collective_workspace_endpoint = push.collective_workspace_endpoint,
     };
+    if (push.collective_workspace_endpoint) {
+        effects.push_back(InstallDeviceCollectiveWorkspaceEndpoint{
+            .rank = push.rank,
+            .endpoint = *push.collective_workspace_endpoint,
+        });
+    }
     effects.push_back(EnablePeerProbe{push.rank, push.rank_epoch,
                                       push.te_server_name,
                                       push.warmup_recv_addr});
@@ -138,7 +198,7 @@ AgentApplyResult AgentStateMachine::handleRankStateUpdate(
 
     global_rank_states_[push.rank] = push.new_state;
     global_rank_state_versions_[push.rank] = push.rank_state_version;
-    appendApplyViewEffectsForRank(push.rank, effects);
+    appendApplyRankStateEffects(push.rank, effects);
 
     // Remote Offline: tear down TE link AND stop candidate probe.
     if (push.rank != rank_ && push.new_state == RankState::Offline) {
@@ -153,7 +213,7 @@ AgentApplyResult AgentStateMachine::handleRankStateUpdate(
     return effects;
 }
 
-std::pair<AgentApplyResult, bool> AgentStateMachine::applyGroupView(
+PGResult<AgentApplyResult> AgentStateMachine::applyGroupView(
     const GroupView& view) {
     AgentApplyResult effects;
     const auto& group_id = view.group_id;
@@ -161,7 +221,9 @@ std::pair<AgentApplyResult, bool> AgentStateMachine::applyGroupView(
     if (it == groups_.end()) {
         LOG(WARNING) << "[AGENT] applyGroupView group=" << group_id
                      << " NOT FOUND in groups_ (epoch=" << view.epoch << ")";
-        return {effects, false};
+        return makePGError(
+            PGErrorCode::InvalidState,
+            "group not found while applying GroupView: " + group_id);
     }
 
     const auto& old_view = it->second;
@@ -172,39 +234,24 @@ std::pair<AgentApplyResult, bool> AgentStateMachine::applyGroupView(
     if (view.epoch < old_view.epoch) {
         LOG(WARNING) << "[AGENT] Ignored stale GroupView for group=" << group_id
                      << " epoch=" << view.epoch;
-        return {effects, false};
+        return effects;
     } else if (view.epoch == old_view.epoch) {
-        if (view == old_view) return {effects, true};
+        if (view == old_view) return effects;
         LOG(ERROR) << "[AGENT] Ignored conflicting GroupView for group="
                    << group_id << " epoch=" << view.epoch;
-        return {effects, false};
+        return makePGError(PGErrorCode::InternalError,
+                           "conflicting GroupView for group " + group_id +
+                               " at epoch " + std::to_string(view.epoch));
     }
 
-    // Collect peers whose segment caches must be refreshed.
-    std::vector<GlobalRank> need_segment_refresh;
-
-    // Detect endpoint updates.
-    for (size_t r = 0; r < view.members.size(); ++r) {
-        if (r == static_cast<size_t>(rank_)) continue;
-        if (!view.members[r].isMember()) continue;
-        uint64_t old_epoch = 0;
-        uint64_t new_epoch = 0;
-        if (old_view.members[r].hasEndpoint()) {
-            old_epoch = old_view.members[r].endpoint->endpoint_epoch;
-        }
-        if (view.members[r].hasEndpoint()) {
-            new_epoch = view.members[r].endpoint->endpoint_epoch;
-        }
-        if (new_epoch != 0 && new_epoch != old_epoch) {
-            effects.push_back(RefreshPeerLink{static_cast<GlobalRank>(r)});
-            need_segment_refresh.push_back(static_cast<GlobalRank>(r));
-        }
-    }
+    // Detect endpoint updates; these peers' segment caches must be refreshed.
+    const auto need_segment_refresh =
+        appendPeerSegmentRefreshEffects(&old_view, view, effects);
 
     // Applying the view must happen-before waking group/rank waiters: callers
     // may submit a collective as soon as waitUntilGroupReady()/joinGroup()
     // returns, and that collective must observe the new data-plane metadata.
-    appendApplyViewEffect(view, effects);
+    appendApplyGroupStateEffect(view, effects);
 
     // Detect rank activation transitions.
     if (!old_view.members.empty()) {
@@ -230,18 +277,37 @@ std::pair<AgentApplyResult, bool> AgentStateMachine::applyGroupView(
 
     it->second = view;
 
-    // Must come AFTER ApplyViewToBackend: refreshSegmentID requires
+    // Must come AFTER ApplyGroupStateToCommunicator: refreshSegmentID requires
     // latest meta_->rank_order.
     for (auto gr : need_segment_refresh) {
         effects.push_back(NotifyLinkRefreshed{gr});
     }
 
-    return {effects, true};
+    return effects;
 }
 
-std::pair<AgentApplyResult, bool> AgentStateMachine::handleViewUpdate(
+PGResult<AgentApplyResult> AgentStateMachine::handleViewUpdate(
     const ViewUpdatePush& push) {
     return applyGroupView(push.view);
+}
+
+PGResult<AgentApplyResult> AgentStateMachine::handleTransferEndpointUpdate(
+    uint64_t request_id, const TransferEndpointUpdatePush& push) const {
+    const auto& snapshot = push.snapshot;
+    const uint64_t rank_epoch =
+        snapshot.rank_epochs.size() == static_cast<size_t>(max_world_size_)
+            ? snapshot.rank_epochs[rank_]
+            : 0;
+    PG_VALIDATE_STATE(
+        snapshot.endpoints.size() == static_cast<size_t>(max_world_size_) &&
+            snapshot.endpoints[rank_] &&
+            std::find(snapshot.participants.begin(),
+                      snapshot.participants.end(),
+                      rank_) != snapshot.participants.end(),
+        "invalid device endpoint installation");
+
+    return AgentApplyResult{InstallTransferEndpoints{
+        request_id, snapshot, push.reclaim_before_version}};
 }
 
 HeartbeatRequest AgentStateMachine::buildHeartbeat() const {
@@ -284,25 +350,38 @@ AgentApplyResult AgentStateMachine::applyRegisterAgentResponse(
         global_rank_state_versions_[rank] = response_version;
     }
 
-    for (const auto& gv : resp.groups) {
-        groups_[gv.group_id] = gv;
-        appendApplyViewEffect(gv, effects);
-    }
-
     // The connection list belongs to the same snapshot. Do not install an
     // entry invalidated by above.
     for (const auto& connection : resp.rank_connections) {
+        if (!rankInRange(connection.rank)) {
+            LOG(ERROR) << "AgentStateMachine: malformed rank connection";
+            coordinator_connection_ = CoordinatorConnection::Disconnected;
+            return {};
+        }
         if (connection.rank_epoch != global_rank_epochs_[connection.rank] ||
             global_rank_states_[connection.rank] == RankState::Offline)
             continue;
 
         rank_connections_[connection.rank] = connection;
+        // Install rank-scoped endpoints before applying any restored group
+        // state that may reference them.
+        if (connection.collective_workspace_endpoint) {
+            effects.push_back(InstallDeviceCollectiveWorkspaceEndpoint{
+                .rank = connection.rank,
+                .endpoint = *connection.collective_workspace_endpoint,
+            });
+        }
         effects.push_back(EnablePeerProbe{
             .rank = connection.rank,
             .rank_epoch = connection.rank_epoch,
             .te_server_name = connection.te_server_name,
             .warmup_recv_addr = connection.warmup_recv_addr,
         });
+    }
+
+    for (const auto& view : resp.groups) {
+        groups_[view.group_id] = view;
+        appendApplyGroupStateEffect(view, effects);
     }
 
     coordinator_connection_ = CoordinatorConnection::Connected;
@@ -349,6 +428,8 @@ AgentApplyResult AgentStateMachine::pushLinkEvent(const LinkEvent& event) {
     for (int peer = 0; peer < max_world_size_; ++peer) {
         auto type = event.events[peer];
         if (type == LinkEvent::EventType::None) continue;
+        const bool has_prior_link_observation =
+            observed_link_state_[peer] != LinkEvent::EventType::None;
         if (!recordLinkEvent(peer, event.target_rank_epochs[peer], type))
             continue;
 
@@ -356,7 +437,11 @@ AgentApplyResult AgentStateMachine::pushLinkEvent(const LinkEvent& event) {
         if (type == LinkEvent::EventType::Failure) {
             effects.push_back(RequestLinkHealthCheck{peer});
         } else if (peer != rank_) {
-            effects.push_back(ResetPeerState{peer});
+            // Reset only when this success follows an earlier observation,
+            // i.e. a recovery or a new peer incarnation.
+            if (has_prior_link_observation) {
+                effects.push_back(ResetPeerState{peer});
+            }
             effects.push_back(NotifyLinkRefreshed{peer});
         }
     }

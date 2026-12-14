@@ -88,18 +88,21 @@ class NcclRuntime {
         }
 
         bool loaded = true;
-        loaded &= loadSymbol("ncclGetErrorString", &symbols_.get_error_string);
-        loaded &= loadSymbol("ncclGetVersion", &symbols_.get_version);
-        loaded &= loadSymbol("ncclGetUniqueId", &symbols_.get_unique_id);
-        loaded &= loadSymbol("ncclCommInitRankConfig",
-                             &symbols_.comm_init_rank_config);
-        loaded &= loadSymbol("ncclCommWindowRegister",
-                             &symbols_.comm_window_register);
-        loaded &= loadSymbol("ncclCommWindowDeregister",
-                             &symbols_.comm_window_deregister);
-        loaded &= loadSymbol("ncclCommDestroy", &symbols_.comm_destroy);
-        loaded &= loadSymbol("ncclPutSignal", &symbols_.put_signal);
-        loaded &= loadSymbol("ncclSignal", &symbols_.signal);
+        loaded = loaded &&
+                 loadSymbol("ncclGetErrorString", &symbols_.get_error_string);
+        loaded = loaded && loadSymbol("ncclGetVersion", &symbols_.get_version);
+        loaded =
+            loaded && loadSymbol("ncclGetUniqueId", &symbols_.get_unique_id);
+        loaded = loaded && loadSymbol("ncclCommInitRankConfig",
+                                      &symbols_.comm_init_rank_config);
+        loaded = loaded && loadSymbol("ncclCommWindowRegister",
+                                      &symbols_.comm_window_register);
+        loaded = loaded && loadSymbol("ncclCommWindowDeregister",
+                                      &symbols_.comm_window_deregister);
+        loaded =
+            loaded && loadSymbol("ncclCommDestroy", &symbols_.comm_destroy);
+        loaded = loaded && loadSymbol("ncclPutSignal", &symbols_.put_signal);
+        loaded = loaded && loadSymbol("ncclSignal", &symbols_.signal);
         if (!loaded) return;
 
         int version = 0;
@@ -874,11 +877,16 @@ class NcclHostTransport::Impl {
             if (saved_device >= 0) cudaSetDevice(saved_device);
         }
 
-        status.transferred_bytes = task.transferred_bytes;
-        if (task.success_slice_count + task.failed_slice_count ==
-            task.slice_count) {
-            status.s = task.failed_slice_count ? TransferStatusEnum::FAILED
-                                               : TransferStatusEnum::COMPLETED;
+        uint64_t success_slice_count =
+            __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
+        uint64_t failed_slice_count =
+            __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
+        // Completion counters publish the preceding byte updates.
+        status.transferred_bytes =
+            __atomic_load_n(&task.transferred_bytes, __ATOMIC_RELAXED);
+        if (success_slice_count + failed_slice_count == task.slice_count) {
+            status.s = failed_slice_count ? TransferStatusEnum::FAILED
+                                          : TransferStatusEnum::COMPLETED;
             task.is_finished = true;
         } else {
             status.s = TransferStatusEnum::WAITING;

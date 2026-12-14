@@ -10,6 +10,8 @@
 
 #include "replica.h"
 #include "types.h"
+#include "weight_metadata_store.h"
+#include "storage/distributed/object_replica_state.h"
 
 namespace mooncake {
 
@@ -31,13 +33,23 @@ struct StandbyObjectMetadata {
     // 1. Standby does not perform eviction, so lease info is not used
     // 2. After promotion, new Primary should grant fresh leases, not restore
     // old ones
-    uint64_t last_sequence_id{
-        0};                // Last OpLog sequence ID that modified this key
+    // Soft pin is also omitted because it is runtime-only eviction-priority
+    // state; promoted objects resume as ordinary cache.
     std::string group_id;  // Tenant group identifier
     ObjectDataType data_type{
-        ObjectDataType::UNKNOWN};  // Data type classification
+        ObjectDataType::UNKNOWN};                  // Data type classification
+    struct_pack::compatible<bool, 1> hard_pinned;  // Eviction protection
+
+    struct_pack::compatible<std::string, 2> session_id;
+    struct_pack::compatible<uint64_t, 3> object_checksum;
+    struct_pack::compatible<std::string, 4> residency_affinity_id;
+    struct_pack::compatible<KVCacheKind, 5> kv_cache_kind;
 
     StandbyObjectMetadata() = default;
+
+    YLT_REFL(StandbyObjectMetadata, client_id, size, replicas, group_id,
+             data_type, hard_pinned, session_id, object_checksum,
+             residency_affinity_id, kv_cache_kind);
 
     // Check if this metadata has valid replicas
     bool HasReplicas() const { return !replicas.empty(); }
@@ -81,8 +93,11 @@ struct StandbySnapshot {
     uint64_t oplog_sequence_id{0};
     std::vector<StandbySegmentInfo> segments;
     std::vector<StandbyObjectEntry> objects;
+    struct_pack::compatible<WeightMetadataSnapshot, 1> weight_metadata;
+    struct_pack::compatible<ObjectReplicaSnapshot, 2> object_storage;
 
-    YLT_REFL(StandbySnapshot, oplog_sequence_id, segments, objects);
+    YLT_REFL(StandbySnapshot, oplog_sequence_id, segments, objects,
+             weight_metadata, object_storage);
 };
 
 /**
@@ -97,18 +112,30 @@ struct MetadataPayload {
     std::vector<Replica::Descriptor> replicas;
     struct_pack::compatible<std::string, 1> group_id;      // Tenant group
     struct_pack::compatible<ObjectDataType, 1> data_type;  // Data type
+    struct_pack::compatible<bool, 1> hard_pinned;          // Hard pin state
 
-    YLT_REFL(MetadataPayload, client_id, size, replicas, group_id, data_type);
+    struct_pack::compatible<std::string, 2> session_id;
+    struct_pack::compatible<uint64_t, 3> object_checksum;
+    struct_pack::compatible<std::string, 4> residency_affinity_id;
+    struct_pack::compatible<KVCacheKind, 5> kv_cache_kind;
+
+    YLT_REFL(MetadataPayload, client_id, size, replicas, group_id, data_type,
+             hard_pinned, session_id, object_checksum, residency_affinity_id,
+             kv_cache_kind);
 
     // Convert to StandbyObjectMetadata
-    StandbyObjectMetadata ToStandbyMetadata(uint64_t sequence_id) const {
+    StandbyObjectMetadata ToStandbyMetadata() const {
         StandbyObjectMetadata meta;
         meta.client_id = client_id;
         meta.size = size;
         meta.replicas = replicas;
-        meta.last_sequence_id = sequence_id;
         meta.group_id = group_id.value_or("");
+        meta.session_id = session_id.value_or("");
+        meta.object_checksum = object_checksum;
         meta.data_type = data_type.value_or(ObjectDataType::UNKNOWN);
+        meta.hard_pinned = hard_pinned.value_or(false);
+        meta.residency_affinity_id = residency_affinity_id.value_or("");
+        meta.kv_cache_kind = kv_cache_kind.value_or(KVCacheKind::UNSPECIFIED);
         return meta;
     }
 };
@@ -150,6 +177,12 @@ class MetadataStore {
    public:
     virtual ~MetadataStore() = default;
 
+    virtual bool ApplyObjectReplicaMutation(
+        const std::string& tenant_id, const std::string& key,
+        const ObjectReplicaMutation& mutation) {
+        return false;
+    }
+
     // NEW: tenant-aware methods (primary API)
     virtual bool PutMetadata(const std::string& tenant_id,
                              const std::string& key,
@@ -185,6 +218,31 @@ class MetadataStore {
 
     // GetKeyCount semantics unchanged - returns total across ALL tenants
     virtual size_t GetKeyCount() const = 0;
+
+    virtual bool PutWeightMetadata(const WeightRevisionMetadata& metadata) = 0;
+    // Publish both records as one observable state for snapshot readers.
+    virtual bool PutWeightMetadataAndOperation(
+        const WeightRevisionMetadata& metadata,
+        const std::optional<WeightResidencyOperation>& operation) = 0;
+    virtual std::optional<WeightRevisionMetadata> GetWeightMetadata(
+        const WeightRevisionIdentity& identity) const = 0;
+    virtual std::optional<uint64_t> GetWeightMetadataTombstoneGeneration(
+        const WeightRevisionIdentity& identity) const = 0;
+    virtual bool RemoveWeightMetadata(const WeightRevisionIdentity& identity,
+                                      uint64_t metadata_generation) = 0;
+
+    virtual bool PutWeightLease(const WeightRevisionLease& lease) = 0;
+    virtual std::optional<WeightRevisionLease> GetWeightLease(
+        uint64_t lease_id) const = 0;
+    virtual std::optional<WeightRevisionLease> GetWeightLeaseTombstone(
+        uint64_t lease_id) const = 0;
+    virtual bool RemoveWeightLease(uint64_t lease_id,
+                                   const WeightRevisionIdentity& identity,
+                                   uint64_t fenced_metadata_generation) = 0;
+    virtual bool PutWeightOperation(
+        const WeightResidencyOperation& operation) = 0;
+    virtual std::optional<WeightResidencyOperation> GetWeightOperation(
+        uint64_t operation_id) const = 0;
 };
 
 }  // namespace mooncake

@@ -28,8 +28,7 @@
 #endif
 
 #include <cstdint>
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
+#include <cuda_alike.h>
 
 #if defined(MOONCAKE_EP_USE_MUSA) && defined(__MCC__) && \
     !defined(MOONCAKE_EP_MUSA_LDG_DEFINED)
@@ -40,7 +39,7 @@ __device__ __forceinline__ dtype_t __ldg(const dtype_t* ptr) {
 }
 #endif
 
-#ifndef DISABLE_SM90_FEATURES
+#if !defined(MOONCAKE_EP_USE_MUSA) && !defined(DISABLE_SM90_FEATURES)
 #include <cuda_fp8.h>
 #elif !defined(MOONCAKE_EP_USE_MUSA)
 // Ampere does not support FP8 features
@@ -100,6 +99,11 @@ struct int_with_bits<64> {
 };
 
 using topk_idx_t = int_with_bits<EP_NUM_TOPK_IDX_BITS>::type;
+// The host launchers pass int64_t* top-k arrays, so any other width (e.g. set
+// only for the JIT compile via NVCC_EXTRA_FLAGS) would be misread silently.
+static_assert(sizeof(topk_idx_t) == sizeof(int64_t),
+              "EP_NUM_TOPK_IDX_BITS must be 64: the host launchers pass "
+              "int64_t* top-k arrays");
 
 union sf_pack_t {
     float fp32;

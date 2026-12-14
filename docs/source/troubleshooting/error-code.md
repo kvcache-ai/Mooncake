@@ -51,6 +51,9 @@ Mooncake Store may generate various types of errors during execution. For most A
 | Transfer                 | TRANSFER_FAIL (-800)           | Transfer operation failed                                                                                 |
 | Checksum                 | CHECKSUM_MISMATCH (-801)       | Retrieved object data does not match its stored checksum                                                  |
 | RPC                      | RPC_FAIL (-900)                | RPC operation failed                                                                                      |
+|                          | RPC_TIMEOUT (-901)             | RPC call timed out (client-side deadline hit)                                                             |
+|                          | RPC_NOT_SUPPORTED (-902)       | RPC method is not registered on the peer (e.g. older server)                                              |
+|                          | RPC_INCOMPATIBLE (-903)        | RPC argument or result layout is incompatible with the peer (e.g. client/server schema mismatch)          |
 | High Availability        | ETCD_OPERATION_ERROR (-1000)   | etcd operation failed                                                                                     |
 |                          | ETCD_KEY_NOT_EXIST (-1001)     | Key not found in etcd                                                                                    |
 |                          | ETCD_TRANSACTION_FAIL (-1002)  | etcd transaction failed                                                                                   |
@@ -64,3 +67,6 @@ Mooncake Store may generate various types of errors during execution. For most A
 |                          | FILE_INVALID_BUFFER (-1104)    | File buffer is wrong                                                                                      |
 |                          | FILE_LOCK_FAIL (-1105)         | File lock operation failed                                                                                |
 |                          | FILE_INVALID_HANDLE (-1106)    | Invalid file handle                                                                                       |
+| Task / Job               | TASK_NOT_FOUND (-1400)         | Task ID not found, or a completed task has already been pruned from the master's in-memory history       |
+|                          | TASK_PENDING_LIMIT_EXCEEDED (-1401) | The master-side pending task queue is full and cannot accept another task                           |
+|                          | JOB_NOT_FOUND (-1402)          | Job ID not found                                                                                          |

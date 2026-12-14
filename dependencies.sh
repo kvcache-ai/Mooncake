@@ -23,7 +23,8 @@ NC="\033[0m" # No Color
 # Configuration
 REPO_ROOT=`pwd`
 GITHUB_PROXY=${GITHUB_PROXY:-"https://github.com"}
-GOVER=1.25.9
+GOVER=1.26.10
+GO_INSTALL_PREFIX=${MOONCAKE_GO_INSTALL_PREFIX:-/usr/local}
 OS_RELEASE_FILE=${OS_RELEASE_FILE:-/etc/os-release}
 
 # Function to print section headers
@@ -49,6 +50,19 @@ check_success() {
     fi
 }
 
+# Detect ScaleFabric SHCA (shca-tools).
+has_shca_tools() {
+    if command -v dpkg-query >/dev/null 2>&1; then
+        dpkg-query -W -f='${Status}' shca-tools 2>/dev/null | grep -q "install ok installed"
+        return $?
+    fi
+    if command -v rpm >/dev/null 2>&1; then
+        rpm -q shca-tools >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
 read_os_release_value() {
     local key="$1"
     awk -F= -v key="$key" '
@@ -72,7 +86,7 @@ detect_os() {
     elif [ -f /etc/redhat-release ]; then
         OS="centos"
     else
-        print_error "Cannot detect OS. Supported OS: Ubuntu, Debian, CentOS, RHEL, Rocky, AlmaLinux, EulerOS, and openEuler."
+        print_error "Cannot detect OS. Supported OS: Ubuntu, Debian, CentOS, RHEL, Rocky, AlmaLinux, EulerOS, openEuler, and Kylin."
     fi
 
     echo -e "${GREEN}Detected OS: $OS ${OS_VERSION:-unknown}${NC}"
@@ -85,6 +99,7 @@ fi
 # Parse command line arguments
 SKIP_CONFIRM=false
 INSTALL_SPDK=false
+SKIP_SUBMODULES=false
 for arg in "$@"; do
     case $arg in
         -y|--yes)
@@ -93,12 +108,16 @@ for arg in "$@"; do
         --with-spdk)
             INSTALL_SPDK=true
             ;;
+        --skip-submodules)
+            SKIP_SUBMODULES=true
+            ;;
         -h|--help)
             echo -e "${YELLOW}Mooncake Dependencies Installer${NC}"
             echo -e "Usage: ./dependencies.sh [OPTIONS]"
             echo -e "\nOptions:"
             echo -e "  -y, --yes       Skip confirmation and install all dependencies"
             echo -e "  --with-spdk     Install SPDK for NVMe-oF support"
+            echo -e "  --skip-submodules  Install dependencies without initializing Git submodules"
             echo -e "  -h, --help      Show this help message and exit"
             exit 0
             ;;
@@ -110,7 +129,9 @@ echo -e "${YELLOW}Mooncake Dependencies Installer${NC}"
 echo -e "This script will install all required dependencies for Mooncake."
 echo -e "The following components will be installed:"
 echo -e "  - System packages (build tools, libraries)"
-echo -e "  - Git submodules (including pybind11 and yalantinglibs)"
+if [ "$SKIP_SUBMODULES" = false ]; then
+    echo -e "  - Git submodules (pybind11)"
+fi
 echo -e "  - Go $GOVER"
 if [ "$INSTALL_SPDK" = true ]; then
     echo -e "  - SPDK (for NVMe-oF support)"
@@ -135,7 +156,7 @@ print_section "Updating package lists"
 if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
     apt-get update
     check_success "Failed to update package lists"
-elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS" = "almalinux" ] || [ "$OS" = "euleros" ] || [ "$OS" = "openeuler" ]; then
+elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS" = "almalinux" ] || [ "$OS" = "euleros" ] || [ "$OS" = "openeuler" ] || [ "$OS" = "kylin" ]; then
     yum install -y dnf-plugins-core epel-release || true
     yum config-manager --set-enabled powertools || yum config-manager --set-enabled crb || true
     yum clean all
@@ -162,7 +183,6 @@ if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
                      libunwind-dev \
                      libnuma-dev \
                      libpython3-dev \
-                     libboost-all-dev \
                      libssl-dev \
                      libgrpc-dev \
                      libgrpc++-dev \
@@ -178,10 +198,25 @@ if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
                      libzstd-dev \
                      libasio-dev \
                      libxxhash-dev \
+                     libcli11-dev \
                      pkg-config \
                      patchelf \
                      libc6-dev \
                      libc-bin"
+
+    # ScaleFabric SHCA (shca-tools) ships its own libibverbs headers/libs; installing
+    # libibverbs-dev conflicts with it.
+    if has_shca_tools; then
+        SYSTEM_PACKAGES=$(echo $SYSTEM_PACKAGES | sed 's/libibverbs-dev//g')
+        echo -e "${GREEN}shca-tools package detected. Skipping libibverbs-dev (provided by shca-tools); build with -DUSE_SHCA=ON to enable SHCA support.${NC}"
+    fi
+
+    # Since Ubuntu 26.04, libmsgpack-dev is a transitional package for the C-only
+    # libmsgpack-c-dev, so msgpack.hpp needs libmsgpack-cxx-dev. Ubuntu 22.04 has no
+    # libmsgpack-cxx-dev and ships msgpack.hpp in libmsgpack-dev.
+    if apt-cache show libmsgpack-cxx-dev > /dev/null 2>&1; then
+        SYSTEM_PACKAGES="$SYSTEM_PACKAGES libmsgpack-cxx-dev"
+    fi
 
     apt-get install -y $SYSTEM_PACKAGES
     check_success "Failed to install system packages"
@@ -199,7 +234,46 @@ elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS
                      libunwind-devel \
                      numactl-devel \
                      python3-devel \
-                     boost1.78-devel \
+                     openssl-devel \
+                     protobuf-devel \
+                     yaml-cpp-devel \
+                     libcurl-devel \
+                     hiredis-devel \
+                     liburing-devel \
+                     jemalloc-devel \
+                     msgpack-devel \
+                     zeromq-devel \
+                     libzstd-devel \
+                     pkgconf-pkg-config \
+                     elfutils-libelf-devel \
+                     patchelf  \
+                     xxhash-devel \
+                     libbsd-devel"
+
+    # Same SHCA conflict on RHEL-family: skip rdma-core-devel when shca-tools is present.
+    if has_shca_tools; then
+        SYSTEM_PACKAGES=$(echo $SYSTEM_PACKAGES | sed 's/rdma-core-devel//g')
+        echo -e "${GREEN}shca-tools package detected. Skipping rdma-core-devel (provided by shca-tools).${NC}"
+    fi
+
+    yum install -y $SYSTEM_PACKAGES
+    check_success "Failed to install system packages"
+    # The TENT CLI needs CLI11 headers; some releases do not package them.
+    yum install -y cli11-devel || echo -e "${YELLOW}cli11-devel is not available; install CLI11 headers manually to build the TENT CLI.${NC}"
+
+elif [ "$OS" = "kylin" ]; then
+    SYSTEM_PACKAGES="@development \
+                     cmake \
+                     ninja-build \
+                     git \
+                     wget \
+                     rdma-core-devel \
+                     glog-devel \
+                     gflags-devel \
+                     jsoncpp-devel \
+                     libunwind-devel \
+                     numactl-devel \
+                     python3-devel \
                      openssl-devel \
                      protobuf-devel \
                      yaml-cpp-devel \
@@ -215,8 +289,33 @@ elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS
                      xxhash-devel \
                      libbsd-devel"
 
-    yum install -y $SYSTEM_PACKAGES
+    if [ -z "${KYLIN_EPKL_URL:-}" ]; then
+        KYLIN_NKVERS_OUTPUT=""
+        if command -v nkvers >/dev/null 2>&1; then
+            KYLIN_NKVERS_OUTPUT=$(nkvers 2>/dev/null)
+        fi
+
+        KYLIN_VERSION=${KYLIN_VERSION:-$(printf '%s\n' "$KYLIN_NKVERS_OUTPUT" | sed -nE 's/.*release[[:space:]]+(V[0-9]+).*/\1/p' | head -n 1)}
+        KYLIN_VERSION=${KYLIN_VERSION:-$OS_VERSION}
+        case "$KYLIN_VERSION" in
+            V*) ;;
+            [0-9]*) KYLIN_VERSION="V${KYLIN_VERSION}" ;;
+        esac
+
+        KYLIN_EPKL_RELEASE=${KYLIN_EPKL_RELEASE:-$(printf '%s\n' "$KYLIN_NKVERS_OUTPUT" | sed -nE 's/.*release[[:space:]]+V[0-9]+[[:space:]]+([0-9]{4})\/.*/\1/p' | head -n 1)}
+        if [ -z "$KYLIN_VERSION" ] || [ -z "$KYLIN_EPKL_RELEASE" ]; then
+            print_error "Cannot detect Kylin release. Set KYLIN_EPKL_URL or KYLIN_EPKL_RELEASE explicitly."
+        fi
+
+        KYLIN_EPKL_URL="https://eps-server.openkylin.top/NS/${KYLIN_VERSION}/${KYLIN_EPKL_RELEASE}/EPKL/main/$(uname -m)/"
+    fi
+    dnf --repofrompath="kylin-epkl,$KYLIN_EPKL_URL" \
+        --setopt=kylin-epkl.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-kylin \
+        --enablerepo=kylin-epkl install -y $SYSTEM_PACKAGES
     check_success "Failed to install system packages"
+    dnf --repofrompath="kylin-epkl,$KYLIN_EPKL_URL" \
+        --setopt=kylin-epkl.gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-kylin \
+        --enablerepo=kylin-epkl install -y cli11-devel || echo -e "${YELLOW}cli11-devel is not available; install CLI11 headers manually to build the TENT CLI.${NC}"
 else
     print_error "Unsupported OS: $OS"
 fi
@@ -226,8 +325,11 @@ print_success "System packages installed successfully"
 # Initialize and update git submodules
 print_section "Initializing Git Submodules"
 
-# Check if .gitmodules exists
-if [ -f "${REPO_ROOT}/.gitmodules" ]; then
+# Docker installs dependencies before copying the source and initializes
+# submodules afterwards. Other callers initialize submodules here by default.
+if [ "$SKIP_SUBMODULES" = true ]; then
+    echo -e "${YELLOW}Skipping Git submodule initialization (--skip-submodules).${NC}"
+elif [ -f "${REPO_ROOT}/.gitmodules" ]; then
     echo "Enter repository root: ${REPO_ROOT}"
     cd "${REPO_ROOT}"
     check_success "Failed to change to repository root directory"
@@ -243,31 +345,6 @@ else
     echo -e "${YELLOW}No .gitmodules file found. Skipping...${NC}"
     exit 1
 fi
-
-# Build and install yalantinglibs from submodule
-print_section "Installing yalantinglibs"
-cd "${REPO_ROOT}/extern/yalantinglibs"
-check_success "Failed to change to yalantinglibs submodule directory"
-
-mkdir -p build
-check_success "Failed to create build directory"
-cd build
-check_success "Failed to change to build directory"
-
-echo "Configuring yalantinglibs..."
-cmake .. -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARK=OFF -DBUILD_UNIT_TESTS=OFF
-check_success "Failed to configure yalantinglibs"
-
-echo "Building yalantinglibs (using $(nproc) cores)..."
-cmake --build . -j$(nproc)
-check_success "Failed to build yalantinglibs"
-
-echo "Installing yalantinglibs..."
-cmake --install .
-check_success "Failed to install yalantinglibs"
-
-print_success "yalantinglibs installed successfully"
-cd "${REPO_ROOT}"
 
 print_section "Verifying essential build tools"
 
@@ -328,7 +405,7 @@ install_go() {
     fi
 
     echo "Installing Go $GOVER..."
-    tar -C /usr/local -xzf "${GO_TARBALL}"
+    mkdir -p "$GO_INSTALL_PREFIX" && tar -C "$GO_INSTALL_PREFIX" -xzf "${GO_TARBALL}"
     check_success "Failed to install Go $GOVER"
 
     rm -f "${GO_TARBALL}"
@@ -337,23 +414,32 @@ install_go() {
     print_success "Go $GOVER installed successfully"
 }
 
+GO_VERSION=""
 if command -v go &> /dev/null; then
     GO_VERSION=$(go version | awk '{print $3}')
-    if [[ "$GO_VERSION" == "go$GOVER" ]]; then
-        echo -e "${YELLOW}Go $GOVER is already installed. Skipping...${NC}"
-    else
-        echo -e "${YELLOW}Found Go $GO_VERSION. Will install Go $GOVER...${NC}"
-        install_go
-    fi
-else
-    install_go
 fi
 
-# Add Go to PATH if not already there
-if ! grep -q "export PATH=\$PATH:/usr/local/go/bin" ~/.bashrc; then
-    echo -e "${YELLOW}Adding Go to your PATH in ~/.bashrc${NC}"
-    echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc
-    echo -e "${YELLOW}Please run 'source ~/.bashrc' or start a new terminal to use Go${NC}"
+if [[ "$GO_VERSION" == "go$GOVER" ]]; then
+    echo -e "${YELLOW}Go $GOVER is already installed. Skipping...${NC}"
+else
+    if [ -n "$GO_VERSION" ]; then
+        echo -e "${YELLOW}Found Go $GO_VERSION. Will install Go $GOVER...${NC}"
+    fi
+    install_go
+
+    GO_BIN_DIR="$GO_INSTALL_PREFIX/go/bin"
+    # CI can pass its path file to make the new Go available in later steps.
+    if [ -n "${MOONCAKE_GO_PATH_FILE:-}" ]; then
+        printf '%s\n' "$GO_BIN_DIR" >> "$MOONCAKE_GO_PATH_FILE"
+        check_success "Failed to register the Go binary directory for CI"
+    else
+        GO_PATH_ENTRY=$(printf 'export PATH=%q:"$PATH"' "$GO_BIN_DIR")
+        if ! grep -Fqx "$GO_PATH_ENTRY" ~/.bashrc 2>/dev/null; then
+            echo -e "${YELLOW}Adding Go to your PATH in ~/.bashrc${NC}"
+            printf '%s\n' "$GO_PATH_ENTRY" >> ~/.bashrc
+            echo -e "${YELLOW}Please run 'source ~/.bashrc' or start a new terminal to use Go${NC}"
+        fi
+    fi
 fi
 
 # Set GOPROXY only if Go download fell back to a CN mirror
@@ -361,7 +447,7 @@ if [ "$USED_CN_MIRROR" = true ] && [ -z "$GOPROXY" ]; then
     export GOPROXY=https://goproxy.cn,https://goproxy.io,direct
     echo -e "${YELLOW}Detected restricted network (Go was downloaded from a CN mirror).${NC}"
     echo -e "${YELLOW}GOPROXY set to: ${GOPROXY}${NC}"
-    if ! grep -q "export GOPROXY=" ~/.bashrc; then
+    if ! grep -q "export GOPROXY=" ~/.bashrc 2>/dev/null; then
         echo 'export GOPROXY=https://goproxy.cn,https://goproxy.io,direct' >> ~/.bashrc
         echo -e "${YELLOW}GOPROXY added to ~/.bashrc for future sessions${NC}"
     fi
@@ -372,6 +458,11 @@ fi
 # Install SPDK if requested
 if [ "$INSTALL_SPDK" = true ]; then
     print_section "Installing SPDK"
+
+    if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
+        apt-get install -y libelf-dev
+        check_success "Failed to install NoF dependencies"
+    fi
 
     cd "${REPO_ROOT}/extern"
     check_success "Failed to change to extern directory"
@@ -403,8 +494,8 @@ if [ "$INSTALL_SPDK" = true ]; then
 
     # Install SPDK dependencies
     echo "Installing SPDK dependencies..."
-    ./scripts/pkgdep.sh
-    check_success "Failed to install SPDK dependencies"
+    ./scripts/pkgdep.sh --rdma
+    check_success "Failed to install SPDK RDMA dependencies"
 
     # Configure SPDK with RDMA support
     echo "Configuring SPDK with RDMA support..."
@@ -440,8 +531,9 @@ print_section "Installation Complete"
 echo -e "${GREEN}All dependencies have been successfully installed!${NC}"
 echo -e "The following components were installed:"
 echo -e "  ${GREEN}✓${NC} System packages"
-echo -e "  ${GREEN}✓${NC} yalantinglibs"
-echo -e "  ${GREEN}✓${NC} Git submodules"
+if [ "$SKIP_SUBMODULES" = false ]; then
+    echo -e "  ${GREEN}✓${NC} Git submodules"
+fi
 echo -e "  ${GREEN}✓${NC} Go $GOVER"
 if [ "$INSTALL_SPDK" = true ]; then
     echo -e "  ${GREEN}✓${NC} SPDK (v23.01.1)"

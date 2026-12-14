@@ -2,150 +2,200 @@
 // Compiled by g++ for both CUDA and MUSA builds. Uses kernel launch wrappers
 // from mooncake_worker_kernels.cuh instead of <<<>>> syntax.
 
-#include <mooncake_backend.h>
-#include <cstdio>
+#include <atomic>
 #include <memory>
 #include <thread>
+#include <utility>
+
+#include <glog/logging.h>
 #include <mooncake_worker.cuh>
 #include <mooncake_worker_kernels.cuh>
-#include <work_handles.h>
-#include <ATen/cuda/CUDAGraphsUtils.cuh>
 
-#include "pg_utils.h"
+#include "collective_peer_mappings.h"
+#include "error_types.h"
 
 namespace mooncake {
+namespace {
 
-void launchReduceKernel(at::Tensor dst, size_t pos, size_t realSize, void* src,
-                        size_t numRanks, c10d::ReduceOp op, bool* activeRanks,
-                        cudaStream_t stream) {
-    TORCH_CHECK(op == c10d::ReduceOp::SUM || op == c10d::ReduceOp::MIN ||
-                    op == c10d::ReduceOp::MAX || op == c10d::ReduceOp::PRODUCT,
-                "Only support SUM/MIN/MAX/PRODUCT for reduction.");
-    auto ptr = (char*)dst.data_ptr() + pos;
-    size_t num = realSize / dst.element_size();
+#if defined(USE_CUDA)
+// Prepares the copies of this rank's pieces of one staged chunk into the
+// receive buffers of the local rank and of mapped same-host peers. Returns the
+// in-group ranks they cover; the host worker sends the remaining pieces
+// through Transfer Engine.
+uint64_t preparePeerCopies(OpType op, int64_t root,
+                           const TransferGroupMeta& meta,
+                           const CollectivePeerTable& peers, int bufferOffset,
+                           size_t chunkBytes, PeerCopyParams& params) {
+    if (collectiveSkipsData(op, meta.rank, root)) return 0;
 
-    switch (dst.scalar_type()) {
-        case c10::kByte:
+    params.src = reinterpret_cast<const char*>(
+        meta.segmentInfos[meta.rank].send_buffer[bufferOffset]);
+    params.bytes = chunkBytes;
+    params.replacedAt = peers.replacedAt;
+    params.tableVersion = peers.version;
+    const uint64_t target_offset =
+        collectiveTargetOffset(op, meta.rank, chunkBytes);
+    uint64_t covered_ranks = 0;
+    for (int peer = 0; peer < meta.maxGroupSize; ++peer) {
+        if (!meta.activeRanks[peer] || !collectiveSendsTo(op, peer, root)) {
+            continue;
+        }
+        auto* recv_buffer =
+            static_cast<char*>(peers.recvBuffers[peer][bufferOffset]);
+        if (!recv_buffer) continue;
+        const uint32_t target = params.numTargets++;
+        params.dst[target] = recv_buffer + target_offset;
+        params.srcOffset[target] = collectiveSourceOffset(op, peer, chunkBytes);
+        params.peer[target] = static_cast<uint8_t>(peer);
+        if (peer != meta.rank) params.remoteTargets |= uint64_t{1} << target;
+        covered_ranks |= uint64_t{1} << peer;
+    }
+    return covered_ranks;
+}
+
+bool launchPeerCopies(const PeerCopyParams& params, cudaStream_t stream) {
+    const auto error = launchPeerCopyKernel(params, stream);
+    if (error == cudaSuccess) return true;
+    // Transfer Engine sends the pieces instead, so the failed launch is not
+    // left to the caller's next CUDA call.
+    (void)cudaGetLastError();
+    LOG(ERROR) << "[PG] Peer-copy launch failed (" << cudaGetErrorString(error)
+               << "); the chunk goes through Transfer Engine";
+    return false;
+}
+#endif
+
+}  // namespace
+
+void launchReduceKernel(void* dst, DataType dataType, size_t pos,
+                        size_t realSize, void* src, size_t numRanks,
+                        ReduceOp op, bool* activeRanks, cudaStream_t stream) {
+    PG_ASSERT(op == ReduceOp::Sum || op == ReduceOp::Min ||
+                  op == ReduceOp::Max || op == ReduceOp::Product,
+              "Only support SUM/MIN/MAX/PRODUCT for reduction.");
+    auto ptr = (char*)dst + pos;
+    size_t num = realSize / elementSize(dataType);
+
+    switch (dataType) {
+        case DataType::Uint8:
             launchReduceKernel_uint8((uint8_t*)ptr, (uint8_t*)src, num,
                                      numRanks, (int)op, activeRanks, stream);
             break;
-        case c10::kChar:
+        case DataType::Int8:
             launchReduceKernel_int8((int8_t*)ptr, (int8_t*)src, num, numRanks,
                                     (int)op, activeRanks, stream);
             break;
-        case c10::kShort:
+        case DataType::Int16:
             launchReduceKernel_int16((int16_t*)ptr, (int16_t*)src, num,
                                      numRanks, (int)op, activeRanks, stream);
             break;
-        case c10::kInt:
+        case DataType::Int32:
             launchReduceKernel_int32((int*)ptr, (int*)src, num, numRanks,
                                      (int)op, activeRanks, stream);
             break;
-        case c10::kLong:
+        case DataType::Int64:
             launchReduceKernel_int64((int64_t*)ptr, (int64_t*)src, num,
                                      numRanks, (int)op, activeRanks, stream);
             break;
-        case c10::kFloat:
+        case DataType::Float32:
             launchReduceKernel_float((float*)ptr, (float*)src, num, numRanks,
                                      (int)op, activeRanks, stream);
             break;
-        case c10::kDouble:
+        case DataType::Float64:
             launchReduceKernel_double((double*)ptr, (double*)src, num, numRanks,
                                       (int)op, activeRanks, stream);
             break;
-        case c10::kBool:
+        case DataType::Bool:
             launchReduceKernel_bool((bool*)ptr, (bool*)src, num, numRanks,
                                     (int)op, activeRanks, stream);
             break;
-        case c10::kBFloat16:
+        case DataType::Float16:
+            launchReduceKernel_fp16(ptr, src, num, numRanks, (int)op,
+                                    activeRanks, stream);
+            break;
+        case DataType::Bfloat16:
             launchReduceKernel_bf16(ptr, src, num, numRanks, (int)op,
                                     activeRanks, stream);
             break;
         default:
-            TORCH_CHECK(false, c10::str("Unsupported reduce dtype: ",
-                                        dst.scalar_type()));
+            PG_ASSERT(false, "Unsupported reduce dtype: ", (int)dataType);
     }
 }
 
 template <typename T>
-T applyReduceOp(const T& a, const T& b, c10d::ReduceOp op) {
+T applyReduceOp(const T& a, const T& b, ReduceOp op) {
     switch (op) {
-        case c10d::ReduceOp::SUM:
+        case ReduceOp::Sum:
             return a + b;
-        case c10d::ReduceOp::PRODUCT:
+        case ReduceOp::Product:
             return a * b;
-        case c10d::ReduceOp::MIN:
+        case ReduceOp::Min:
             return std::min(a, b);
-        case c10d::ReduceOp::MAX:
+        case ReduceOp::Max:
             return std::max(a, b);
         default:
-            TORCH_CHECK(false, c10::str("Unsupported reduce op: ", op));
+            detail::throwPGAssertFailure("Unsupported reduce op: ", (int)op);
     }
 }
 
 template <typename T>
 void reduceCpu(T* dst, const T* src, size_t numElements, size_t numRanks,
-               c10d::ReduceOp op, bool* activeRanks) {
-    at::parallel_for(0, numElements, 1024, [&](int64_t begin, int64_t end) {
-        for (int64_t i = begin; i < end; ++i) {
-            bool valid = false;
-            T acc{};
-            for (int64_t rank = 0; rank < numRanks; ++rank) {
-                // Note: failedRanksHint is intentionally NOT checked here
-                // (same rationale as the GPU reduceKernel).
-                if (activeRanks[rank]) {
-                    if (!valid) {
-                        acc = src[i + rank * numElements];
-                        valid = true;
-                    } else {
-                        acc =
-                            applyReduceOp(acc, src[i + rank * numElements], op);
-                    }
+               ReduceOp op, bool* activeRanks) {
+    for (size_t i = 0; i < numElements; ++i) {
+        bool valid = false;
+        T acc{};
+        for (size_t rank = 0; rank < numRanks; ++rank) {
+            if (activeRanks[rank]) {
+                if (!valid) {
+                    acc = src[i + rank * numElements];
+                    valid = true;
+                } else {
+                    acc = applyReduceOp(acc, src[i + rank * numElements], op);
                 }
             }
-            dst[i] = acc;
         }
-    });
+        dst[i] = acc;
+    }
 }
 
-void launchReduceCpu(at::Tensor dst, size_t pos, size_t realSize, void* src,
-                     size_t numRanks, c10d::ReduceOp op, bool* activeRanks) {
-    auto ptr = (char*)dst.data_ptr() + pos;
-    size_t num = realSize / dst.element_size();
+void launchReduceCpu(void* dst, DataType dataType, size_t pos, size_t realSize,
+                     void* src, size_t numRanks, ReduceOp op,
+                     bool* activeRanks) {
+    auto ptr = (char*)dst + pos;
+    size_t num = realSize / elementSize(dataType);
 
-    switch (dst.scalar_type()) {
-        case c10::kByte:
+    switch (dataType) {
+        case DataType::Uint8:
             reduceCpu((uint8_t*)ptr, (uint8_t*)src, num, numRanks, op,
                       activeRanks);
             break;
-        case c10::kChar:
+        case DataType::Int8:
             reduceCpu((int8_t*)ptr, (int8_t*)src, num, numRanks, op,
                       activeRanks);
             break;
-        case c10::kShort:
+        case DataType::Int16:
             reduceCpu((int16_t*)ptr, (int16_t*)src, num, numRanks, op,
                       activeRanks);
             break;
-        case c10::kInt:
+        case DataType::Int32:
             reduceCpu((int*)ptr, (int*)src, num, numRanks, op, activeRanks);
             break;
-        case c10::kLong:
+        case DataType::Int64:
             reduceCpu((int64_t*)ptr, (int64_t*)src, num, numRanks, op,
                       activeRanks);
             break;
-        case c10::kFloat:
+        case DataType::Float32:
             reduceCpu((float*)ptr, (float*)src, num, numRanks, op, activeRanks);
             break;
-        case c10::kDouble:
+        case DataType::Float64:
             reduceCpu((double*)ptr, (double*)src, num, numRanks, op,
                       activeRanks);
             break;
-        case c10::kBool:
+        case DataType::Bool:
             reduceCpu((bool*)ptr, (bool*)src, num, numRanks, op, activeRanks);
             break;
         default:
-            TORCH_CHECK(false, c10::str("Unsupported reduce dtype: ",
-                                        dst.scalar_type()));
+            PG_ASSERT(false, "Unsupported reduce dtype: ", (int)dataType);
     }
 }
 
@@ -159,11 +209,29 @@ MooncakeWorker::MooncakeWorker(int cuda_device_index)
     } else {
         tasks_ = new Task[kNumTasks_];
     }
+
+    if (cuda_device_index_ >= 0) {
+        for (auto& enqueue_stream : enqueue_streams_) {
+            auto stream_result =
+                GpuStream::createNonBlocking(cuda_device_index_);
+            PG_ASSERT(stream_result.has_value(),
+                      "create CUDA worker enqueue stream failed: ",
+                      stream_result.error().message);
+            enqueue_stream.emplace(std::move(stream_result).value());
+        }
+    }
+
     for (size_t i = 0; i < kNumTasks_; ++i) {
         tasks_[i].active = false;
+        tasks_[i].activeRanksMirrorRequestGeneration = 0;
+        tasks_[i].activeRanksMirrorAppliedGeneration = 0;
         tasks_[i].submitSequence = 0;
-        tasks_[i].hintRouteId = 0;
+        tasks_[i].failedRanksHint = nullptr;
         tasks_[i].resetFailedRanksHint = false;
+        tasks_[i].peerCopyMask = 0;
+        tasks_[i].peerTableVersion = 0;
+        tasks_[i].peerCopyAllowed = 0;
+        tasks_[i].peerCopyPhase = kPeerCopyPending;
         submitted_task_sequence_[i].store(0, std::memory_order_relaxed);
     }
 }
@@ -175,22 +243,18 @@ MooncakeWorker::~MooncakeWorker() {
     }
 }
 
-void MooncakeWorker::removeHintRoute(uint64_t hint_route_id) {
-    std::lock_guard<std::mutex> lock(hint_routes_mutex_);
-    hint_routes_by_id_.erase(hint_route_id);
-}
-
-c10::intrusive_ptr<c10d::Work> MooncakeWorker::putTaskCpu(
-    c10d::OpType opType, size_t tensorSize, int64_t broadcastRoot,
-    const std::shared_ptr<TransferGroupMeta>& meta,
-    FailedRanksHint failed_ranks_hint,
+std::unique_ptr<WorkCompletion> MooncakeWorker::putTaskCpu(
+    OpType opType, size_t tensorSize, int64_t broadcastRoot,
+    const std::shared_ptr<TransferGroupMeta>& meta, int32_t* failed_ranks_hint,
     const std::function<void(void* dst, size_t pos, size_t realSize)>&
-        tensorToBuffer,
+        copyToSendBuffer,
     const std::function<void(void* src, size_t pos, size_t realSize)>&
-        bufferToTensor) {
-    size_t chunkSize = ((kBufferSize - 1) / meta->maxGroupSize) & ~(size_t)7;
-    auto future = c10::make_intrusive<c10::ivalue::Future>(
-        c10::ListType::create(c10::TensorType::get()));
+        copyFromRecvBuffer) {
+    PG_ASSERT(failed_ranks_hint, "failed-ranks hint is null");
+    size_t chunkSize = (kBufferSize / meta->maxGroupSize) & ~(size_t)255;
+    auto completion = std::make_shared<std::promise<void>>();
+    auto future = completion->get_future().share();
+    auto result = std::make_unique<WorkCompletion>(std::move(future));
 
     struct IterState {
         size_t currentPos = 0;
@@ -201,55 +265,44 @@ c10::intrusive_ptr<c10d::Work> MooncakeWorker::putTaskCpu(
     std::weak_ptr<std::function<void()>> weakProcessNextChunk =
         processNextChunk;
 
-    auto failed_t = failed_ranks_hint.tensor;
-    const uint64_t hintRouteId =
-        next_hint_route_id_.fetch_add(1, std::memory_order_relaxed);
-
-    {
-        std::lock_guard<std::mutex> lock(hint_routes_mutex_);
-        hint_routes_by_id_[hintRouteId] = HintRoute{.tensor = failed_t};
-    }
-
     *processNextChunk = [this, weakProcessNextChunk, state, opType, tensorSize,
-                         chunkSize, broadcastRoot, meta, tensorToBuffer,
-                         bufferToTensor, future, hintRouteId]() {
+                         chunkSize, broadcastRoot, meta, copyToSendBuffer,
+                         copyFromRecvBuffer, completion, failed_ranks_hint]() {
         auto processNextChunk = weakProcessNextChunk.lock();
 
         if (state->currentPos >= tensorSize) {
-            future->markCompleted(c10::IValue());
+            completion->set_value();
             return;
         }
 
         int taskId = cpuTaskCount % 2;
-        TORCH_CHECK(!tasks_[taskId].active);
-
+        PG_ASSERT(!tasks_[taskId].active,
+                  "collective CPU task slot is still active");
         size_t realSize = std::min(chunkSize, tensorSize - state->currentPos);
         int bufferOffset = meta->taskCount % 2;
         tasks_[taskId].opType = (int)opType;
-        tasks_[taskId].tensorSize = realSize;
+        tasks_[taskId].dataSize = realSize;
         tasks_[taskId].broadcastRoot = broadcastRoot;
         tasks_[taskId].bufferOffset = bufferOffset;
         tasks_[taskId].submitSequence = 0;
-        tasks_[taskId].hintRouteId = hintRouteId;
+        tasks_[taskId].failedRanksHint = failed_ranks_hint;
         tasks_[taskId].resetFailedRanksHint = state->currentPos == 0;
+        tasks_[taskId].peerCopyMask = 0;
+        tasks_[taskId].peerTableVersion = 0;
         tasks_[taskId].transferGroupMeta = meta.get();
-        tensorToBuffer(
+        copyToSendBuffer(
             (void*)meta->segmentInfos[meta->rank].send_buffer[bufferOffset],
             state->currentPos, realSize);
 
         hasCallback_[taskId] = true;
 
-        callbacks_[taskId] = [processNextChunk, state, meta, bufferToTensor,
-                              bufferOffset, realSize, future]() {
-            if (meta->activeRanksTensor.device().is_cpu()) {
-                // activeRanks is InGroupRank-indexed, same order as the tensor.
-                for (int i = 0; i < meta->maxGroupSize; ++i) {
-                    meta->activeRanksTensor[i] = meta->activeRanks[i] ? 1 : 0;
-                }
-            }
-            bufferToTensor(
+        callbacks_[taskId] = [processNextChunk, state, meta, copyFromRecvBuffer,
+                              bufferOffset, realSize, completion]() {
+            copyFromRecvBuffer(
                 (void*)meta->segmentInfos[meta->rank].recv_buffer[bufferOffset],
                 state->currentPos, realSize);
+            std::atomic_ref<uint32_t>(meta->halfReads[bufferOffset])
+                .fetch_add(1, std::memory_order_release);
 
             state->currentPos += realSize;
 
@@ -263,77 +316,139 @@ c10::intrusive_ptr<c10d::Work> MooncakeWorker::putTaskCpu(
 
     (*processNextChunk)();
 
-    return c10::make_intrusive<MooncakeWorkCpu>(
-        opType, future, meta, this, hintRouteId, std::move(failed_ranks_hint));
+    return result;
 }
 
-c10::intrusive_ptr<c10d::Work> MooncakeWorker::putTaskCuda(
-    c10d::OpType opType, size_t tensorSize, int64_t broadcastRoot,
-    const std::shared_ptr<TransferGroupMeta>& meta,
-    const at::cuda::CUDAStream& issue_stream, FailedRanksHint failed_ranks_hint,
+void MooncakeWorker::putTaskCuda(
+    OpType opType, size_t tensorSize, int64_t broadcastRoot,
+    const std::shared_ptr<TransferGroupMeta>& meta, cudaStream_t issueStream,
+    int32_t* failed_ranks_hint,
     const std::function<void(void* dst, size_t pos, size_t realSize,
-                             const at::cuda::CUDAStream&)>& tensorToBuffer,
+                             cudaStream_t)>& copyToSendBuffer,
     const std::function<void(void* src, size_t pos, size_t realSize,
-                             const at::cuda::CUDAStream&)>& bufferToTensor) {
-    size_t chunkSize = ((kBufferSize - 1) / meta->maxGroupSize) & ~(size_t)7;
+                             cudaStream_t)>& copyFromRecvBuffer) {
+    size_t chunkSize = (kBufferSize / meta->maxGroupSize) & ~(size_t)255;
 
-    at::cuda::CUDAStream enq_stream =
-        at::cuda::getStreamFromPool(false, issue_stream.device_index());
+    auto guard_result = GpuDeviceGuard::create(cuda_device_index_);
+    PG_ASSERT(guard_result.has_value(), "select CUDA worker device failed: ",
+              guard_result.error().message);
+    auto device_guard = std::move(guard_result).value();
+    const auto issue_stream =
+        GpuStream::borrow(issueStream, cuda_device_index_);
+    const size_t cudaTaskSlot = cudaOpCount % kNumCudaTasks_;
+    const size_t taskId = kCudaTaskOffset_ + cudaTaskSlot;
+    const auto& enq_stream = enqueue_streams_[cudaTaskSlot].value();
+    ++cudaOpCount;
 
-    auto event_start = std::make_shared<torch::Event>(torch::kCUDA);
-    event_start->record(issue_stream);
-    event_start->block(enq_stream);
+    const auto issue_capture = issue_stream.captureStatus();
+    PG_ASSERT(issue_capture.has_value(),
+              "query CUDA worker issue stream capture status failed: ",
+              issue_capture.error().message);
+    const auto enq_capture = enq_stream.captureStatus();
+    PG_ASSERT(enq_capture.has_value(),
+              "query CUDA worker enqueue stream capture status failed: ",
+              enq_capture.error().message);
+    const bool is_capturing =
+        issue_capture.value() != cudaStreamCaptureStatusNone ||
+        enq_capture.value() != cudaStreamCaptureStatusNone;
 
-    auto failed_t = failed_ranks_hint.tensor;
+    // Resolve the peer copies once so that every chunk of this collective
+    // uses the same mappings.
+    CollectivePeerTable peers;
+    if (meta->peerMappings) meta->peerMappings->resolve(is_capturing, peers);
 
-    const uint64_t hintRouteId =
-        next_hint_route_id_.fetch_add(1, std::memory_order_relaxed);
+    auto event_start_result = GpuEvent::create(issue_stream.deviceIndex());
+    PG_ASSERT(event_start_result.has_value(),
+              "create CUDA worker entry event failed: ",
+              event_start_result.error().message);
+    auto event_start = std::move(event_start_result).value();
+    PG_ASSERT_OK(event_start.record(issue_stream));
+    PG_ASSERT_OK(enq_stream.waitEvent(event_start));
 
     std::vector<CudaTaskSubmissionToken> submitted_tasks;
     submitted_tasks.reserve((tensorSize + chunkSize - 1) / chunkSize);
+
+    // Keep every chunk of one collective on the same task slot and enqueue
+    // stream. The next collective rotates to the other CUDA task slot.
     for (size_t pos = 0; pos < tensorSize; pos += chunkSize) {
         size_t realSize = std::min(tensorSize, pos + chunkSize) - pos;
-        int taskId = cudaTaskCount % 2 + 2;
         int bufferOffset = meta->taskCount % 2;
 
         const uint64_t taskSequence =
             next_cuda_task_sequence_.fetch_add(1, std::memory_order_relaxed);
         submitted_tasks.push_back(
-            {.task_id = static_cast<size_t>(taskId), .sequence = taskSequence});
-        tensorToBuffer(
+            {.task_id = taskId, .sequence = taskSequence});
+        copyToSendBuffer(
             (void*)meta->segmentInfos[meta->rank].send_buffer[bufferOffset],
-            pos, realSize, enq_stream);
+            pos, realSize, enq_stream.get());
+
+        // The host worker signals the ranks that peer copies store into without
+        // moving their data. A peer may still be reading the half's last run,
+        // so copies that include peers are held behind the enqueue kernel until
+        // the worker has checked their read counts (AWAITING_READERS); a copy
+        // of the local piece alone goes first.
+        uint64_t peer_copy_mask = 0;
+        bool holds_peer_copies = false;
+#if defined(USE_CUDA)
+        PeerCopyParams copies;
+        if (peers.replacedAt) {
+            peer_copy_mask =
+                preparePeerCopies(opType, broadcastRoot, *meta, peers,
+                                  bufferOffset, realSize, copies);
+            holds_peer_copies = copies.remoteTargets != 0;
+            if (peer_copy_mask != 0 && !holds_peer_copies &&
+                !launchPeerCopies(copies, enq_stream.get())) {
+                peer_copy_mask = 0;
+            }
+        }
+#endif
 
         hasCallback_[taskId] = false;
 
-        if (pos == 0) {
-            std::lock_guard<std::mutex> lock(hint_routes_mutex_);
-            hint_routes_by_id_[hintRouteId] = HintRoute{.tensor = failed_t};
+        launchEnqueueTaskKernel(
+            (int)opType, realSize, broadcastRoot, bufferOffset, taskSequence,
+            failed_ranks_hint, pos == 0, peer_copy_mask, peers.version,
+            holds_peer_copies, meta.get(), meta->activeRanksDevice,
+            meta->activeRanksMirrorDevice, meta->maxGroupSize, tasks_device_,
+            taskId, enq_stream.get());
+#if defined(USE_CUDA)
+        if (holds_peer_copies) {
+            copies.allowed = &tasks_device_[taskId].peerCopyAllowed;
+            const bool launched = launchPeerCopies(copies, enq_stream.get());
+            launchPeerCopyStoredKernel(launched, meta->activeRanksDevice,
+                                       meta->activeRanksMirrorDevice,
+                                       meta->maxGroupSize, tasks_device_,
+                                       taskId, enq_stream.get());
         }
-
-        launchEnqueueTaskKernel((int)opType, realSize, broadcastRoot,
-                                bufferOffset, taskSequence, hintRouteId,
-                                pos == 0, meta.get(), tasks_device_, taskId,
-                                enq_stream.stream());
-        bufferToTensor(
+#endif
+        copyFromRecvBuffer(
             (void*)meta->segmentInfos[meta->rank].recv_buffer[bufferOffset],
-            pos, realSize, enq_stream);
+            pos, realSize, enq_stream.get());
+        launchReadDoneKernel(meta->halfReadsDevice + bufferOffset,
+                             enq_stream.get());
 
-        ++cudaTaskCount;
         ++meta->taskCount;
     }
 
-    auto event_end = std::make_shared<torch::Event>(torch::kCUDA);
-    event_end->record(enq_stream);
-
-    if (opType == c10d::OpType::BARRIER) {
-        return c10::make_intrusive<MooncakeBarrierWorkCuda>(
-            opType, event_end, meta, this, hintRouteId,
-            std::move(submitted_tasks), std::move(failed_ranks_hint));
+    // Each CUDA task slot is paired with a dedicated enqueue stream. All chunks
+    // of one collective stay on that pair, and reusing the same slot is
+    // serialized by the stream. In eager mode, finish each chunk's host-worker
+    // submission step before installing the completion wait on issue_stream
+    // below. Captured enqueue kernels have not run yet, so capture skips this
+    // gate. The submission step includes waiting for the targets to read the
+    // half (AWAITING_READERS), so when a chunk reuses a half whose last run a
+    // target has not read yet, the caller waits here for that read too.
+    if (!is_capturing) {
+        waitUntilTasksSubmitted(submitted_tasks);
     }
-    return c10::make_intrusive<MooncakeWorkCuda>(
-        opType, event_end, meta, this, hintRouteId, std::move(submitted_tasks),
-        std::move(failed_ranks_hint));
+
+    auto event_end_result = GpuEvent::create(enq_stream.deviceIndex());
+    PG_ASSERT(event_end_result.has_value(),
+              "create CUDA worker return event failed: ",
+              event_end_result.error().message);
+    auto event_end = std::move(event_end_result).value();
+    PG_ASSERT_OK(event_end.record(enq_stream));
+    PG_ASSERT_OK(issue_stream.waitEvent(event_end));
 }
 
 }  // namespace mooncake

@@ -6,7 +6,7 @@
 #include <cstring>
 #include <string_view>
 
-#include "utils.h"
+#include "common/client_buffer_allocation.h"
 
 #if defined(USE_SUNRISE)
 #include "sunrise_allocator.h"
@@ -94,6 +94,11 @@ void* AllocateAlignedBuffer(size_t aligned_size, const std::string& protocol,
     return AllocatePosixAlignedBuffer(aligned_size);
 }
 }  // namespace
+
+bool AlignedClientBufferAllocator::uses_protocol_allocator(
+    const std::string& protocol) {
+    return UseProtocolAllocator(protocol);
+}
 
 std::shared_ptr<AlignedClientBufferAllocator>
 AlignedClientBufferAllocator::create(size_t size, const std::string& protocol,

@@ -18,6 +18,12 @@
 #include "transfer_metadata.h"
 
 namespace mooncake {
+enum class MetadataSetResult {
+    kSuccess,
+    kFailure,
+    kRpcMetaConflict,
+};
+
 struct MetadataStoragePlugin {
     static std::shared_ptr<MetadataStoragePlugin> Create(
         const std::string &conn_string);
@@ -26,7 +32,25 @@ struct MetadataStoragePlugin {
     virtual ~MetadataStoragePlugin() {}
 
     virtual bool get(const std::string &key, Json::Value &value) = 0;
+    // Error-aware lookup: same contract as get() but reports whether a
+    // non-found result is an authoritative key absence (kNotFound) or a
+    // transient backend failure (kUnavailable). Plugins that can tell the
+    // two apart (etcd key-absent response, Redis nil reply, HTTP 404 vs 5xx)
+    // must override this; the default delegates to get() and maps any
+    // failure to kUnavailable. Failing closed is deliberate: a plugin that
+    // cannot distinguish absence from an outage must never report kNotFound,
+    // because syncSegmentCache() would then evict a still-live cache entry
+    // on a backend outage.
+    virtual GetResult getWithStatus(const std::string &key,
+                                    Json::Value &value) {
+        return get(key, value) ? GetResult::kFound : GetResult::kUnavailable;
+    }
     virtual bool set(const std::string &key, const Json::Value &value) = 0;
+    virtual MetadataSetResult setWithStatus(const std::string &key,
+                                            const Json::Value &value) {
+        return set(key, value) ? MetadataSetResult::kSuccess
+                               : MetadataSetResult::kFailure;
+    }
     virtual bool remove(const std::string &key) = 0;
 };
 
@@ -43,6 +67,8 @@ struct HandShakePlugin {
     using OnReceiveCallBack =
         std::function<int(const Json::Value &, Json::Value &)>;
 
+    // Consumes sockfd when nonnegative, including on failure or an already
+    // running daemon. Passing the daemon's existing listener keeps it open.
     virtual int startDaemon(uint16_t listen_port, int sockfd) = 0;
 
     // Connect to peer endpoint, and wait for receiving
