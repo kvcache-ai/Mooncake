@@ -366,6 +366,7 @@ TransferMetadata::TransferMetadata(
 
 TransferMetadata::~TransferMetadata() {
     stopMetadataRefreshPollingThread();
+    closeTmpFd();
     handshake_plugin_.reset();
     if (local_rpc_meta_.sockfd >= 0) close(local_rpc_meta_.sockfd);
     storage_plugin_.reset();

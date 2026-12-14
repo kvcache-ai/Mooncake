@@ -22,6 +22,7 @@
 #include <json/json.h>  // CentOS
 #endif
 #include <netdb.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -191,6 +192,9 @@ class TransferMetadata {
         uint64_t metadata_version{0};
 #ifdef USE_BAREX
         uint16_t barex_port{0};
+        // Holds barex_port bound until barex is about to listen on it, so the
+        // port cannot be stolen while RDMA resources are being set up.
+        int tmp_sockfd{-1};
 #endif
         int sockfd{-1};  // Local reservation; transferred by addRpcMetaEntry().
     };
@@ -335,6 +339,20 @@ class TransferMetadata {
     void pushNotify(const NotifyDesc &notify);
 
     const RpcMetaDesc &localRpcMeta() const { return local_rpc_meta_; }
+
+    // Releases the socket reserving barex_port, if one is still held. It must
+    // be called right before barex binds that port: the reservation is not
+    // shared via SO_REUSEPORT, so keeping it open would make the bind fail.
+    // Also called on teardown so the port is not held when barex never
+    // starts. Idempotent.
+    void closeTmpFd() {
+#ifdef USE_BAREX
+        if (local_rpc_meta_.tmp_sockfd >= 0) {
+            close(local_rpc_meta_.tmp_sockfd);
+            local_rpc_meta_.tmp_sockfd = -1;
+        }
+#endif
+    }
 
     using OnReceiveHandShake = std::function<int(const HandShakeDesc &peer_desc,
                                                  HandShakeDesc &local_desc)>;
