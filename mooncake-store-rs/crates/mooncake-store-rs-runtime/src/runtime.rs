@@ -132,6 +132,9 @@ impl CompatRuntimeArgs {
         if let Some(hugepage_size_bytes) = plan.hugepage_size_bytes {
             local_memory = local_memory.hugepage_size_bytes(hugepage_size_bytes);
         }
+        if let Some(madv_hugepage) = plan.madv_hugepage {
+            local_memory = local_memory.madv_hugepage(madv_hugepage);
+        }
 
         let mut builder = StoreClientBuilder::new(plan.metadata.clone(), stable_id.clone())
             .state(self.initial_state)
@@ -320,6 +323,7 @@ mod tests {
                 expires_at_ms: Some(now_ms() + 120_000),
                 use_hugepage: None,
                 hugepage_size_bytes: None,
+                madv_hugepage: None,
                 timeouts: None,
                 cold_tier_targets: None,
             },
