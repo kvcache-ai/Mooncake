@@ -39,11 +39,14 @@ cargo test --lib --release
 cargo build --examples --release
 ```
 
-If Transfer Engine was built with etcd, CUDA, or TENT, `build.rs` auto-detects
-the extra archives (`etcd_wrapper`, `cudart`, `libtent.a` / `libtent_xport_*.a`)
-when `MOONCAKE_BUILD_DIR` points at the CMake build tree. You can also force
-this with `MOONCAKE_WITH_ETCD=1`, `MOONCAKE_WITH_CUDA=1`, and
-`MOONCAKE_WITH_TENT=1`.
+CMake passes its TENT link target to Cargo. When running Cargo directly,
+`build.rs` looks in `MOONCAKE_BUILD_DIR` for `libtent_shared.so` first, then
+falls back to `libtent.a` and the transport archives. If both are present in a
+Store C ABI or MemFabric mock build, use `MOONCAKE_WITH_TENT=tent_link_group`
+to select the static libraries.
+
+The build script also detects etcd and CUDA. You can force detection with
+`MOONCAKE_WITH_ETCD=1`, `MOONCAKE_WITH_CUDA=1`, or `MOONCAKE_WITH_TENT=1`.
 
 At runtime, add CMake outputs to `LD_LIBRARY_PATH` if they are not installed:
 

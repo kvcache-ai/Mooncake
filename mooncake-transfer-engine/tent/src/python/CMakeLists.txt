@@ -26,18 +26,7 @@ find_package(
   COMPONENTS Interpreter Development.Module
   REQUIRED)
 target_include_directories(tentpy PRIVATE ${Python3_INCLUDE_DIRS})
-if(WITH_STORE_C_SHARED OR (USE_MEMFABRIC AND BUILD_UNIT_TESTS))
-  target_link_libraries(tentpy PUBLIC tent_link_group)
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # Static TENT links the Ascend HIXL archive, which carries CANN's inline
-    # ge::StatusFactory symbols. Keep them local for the same reason as
-    # libtransfer_engine.so (see mooncake-transfer-engine/src/CMakeLists.txt).
-    target_link_options(tentpy PRIVATE
-                        "LINKER:--exclude-libs,libtent_xport_ascend_direct.a")
-  endif()
-else()
-  target_link_libraries(tentpy PUBLIC tent_shared)
-endif()
+target_link_libraries(tentpy PRIVATE tent_backend)
 
 if(BUILD_UNIT_TESTS)
   add_test(

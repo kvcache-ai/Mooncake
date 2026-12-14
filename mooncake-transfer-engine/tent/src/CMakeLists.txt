@@ -257,14 +257,15 @@ add_library(tent_shared SHARED ${TENT_ENGINE_SOURCES})
 # CpuPlatform in tent_platform_all while tent_platform_all links them,
 # creating a circular static-archive dependency.
 target_link_libraries(
-  tent_shared
-  PRIVATE "-Wl,--start-group" tent_runtime tent_common tent_rpc
-          ${_TENT_LINK_GROUP_TARGETS})
+  tent_shared PRIVATE "-Wl,--start-group" tent_runtime tent_common tent_rpc
+                      ${_TENT_LINK_GROUP_TARGETS})
 if(TARGET mooncake_common)
   target_link_libraries(tent_shared PRIVATE "$<TARGET_FILE:mooncake_common>")
 endif()
-target_link_libraries(tent_shared PRIVATE "-Wl,--end-group"
-                                  PUBLIC tent_interface)
+target_link_libraries(
+  tent_shared
+  PRIVATE "-Wl,--end-group"
+  PUBLIC tent_interface)
 # Propagate TENT_METRICS_ENABLED to every consumer of tent_interface /
 # tent_shared so structs guarded by `#if TENT_METRICS_ENABLED` (e.g. TaskInfo
 # in transfer_engine_impl.h) keep identical ABI layout across DSOs.
@@ -279,10 +280,6 @@ if(USE_XPU)
                          INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-fsycl>)
   target_link_options(tent_shared INTERFACE -fsycl)
 endif()
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_link_options(tent_shared PRIVATE
-                      "LINKER:--exclude-libs,libtent_xport_ascend_direct.a")
-endif()
 
 add_library(tent_link_group INTERFACE)
 target_link_libraries(tent_link_group INTERFACE "-Wl,--start-group" tent
@@ -296,6 +293,34 @@ if(TARGET mooncake_common)
                         INTERFACE "$<TARGET_FILE:mooncake_common>")
 endif()
 target_link_libraries(tent_link_group INTERFACE "-Wl,--end-group")
+
+# The Store C ABI must bundle TENT. MemFabric tests resolve ACL calls against
+# the stub compiled into transfer_engine. All other consumers share one runtime.
+if(WITH_STORE_C_SHARED OR (USE_MEMFABRIC AND BUILD_UNIT_TESTS))
+  add_library(tent_backend ALIAS tent_link_group)
+  if(TARGET tentpy
+     AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+     AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Some glog packages export libunwind. Loading it ahead of libgcc_s can
+    # abort exception handling when pybind11 raises a Python input error.
+    get_target_property(_glog_libs glog::glog INTERFACE_LINK_LIBRARIES)
+    if(_glog_libs MATCHES "unwind")
+      target_link_options(
+        tentpy PRIVATE "LINKER:--push-state,--no-as-needed,-lgcc_s,--pop-state")
+    endif()
+  endif()
+else()
+  add_library(tent_backend ALIAS tent_shared)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET tent_xport_ascend_direct)
+  # HIXL pulls in CANN's inline ge::StatusFactory. Exporting it from a DSO
+  # interposes CANN's registry and can corrupt the heap during shutdown.
+  target_link_options(
+    tent_xport_ascend_direct INTERFACE
+    "LINKER:--exclude-libs,$<TARGET_FILE_NAME:tent_xport_ascend_direct>")
+endif()
+
 install(
   TARGETS tent_shared
   ARCHIVE DESTINATION lib
