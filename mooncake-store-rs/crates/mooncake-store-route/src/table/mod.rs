@@ -2,6 +2,7 @@
 
 mod delete_marker;
 mod gauges;
+mod index;
 mod local;
 mod stored;
 

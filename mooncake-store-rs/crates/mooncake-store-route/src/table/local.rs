@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use super::index::Index;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -26,16 +27,71 @@ fn route_has_materialized_cold_backing(route: &StoredRoute) -> bool {
 
 #[derive(Default)]
 pub(crate) struct LocalRouteTable {
-    routes: HashMap<Arc<str>, StoredRoute>,
+    // Keep large payloads out of buckets so a split moves only pointers.
+    routes: Index<Arc<str>, Box<StoredRoute>>,
     // One bounded template slot; differing descriptors retain their exact values.
     last_compatibility: Option<Arc<CompatibilityDescriptor>>,
-    owner_index: HashMap<ClientRuntimeId, BTreeSet<Arc<str>>>,
-    allocation_start_index: HashMap<AllocationRouteStart, BTreeSet<Arc<str>>>,
-    owner_epochs: HashMap<ClientRuntimeId, u64>,
-    scope_index: HashMap<NamespaceScope, HashSet<Arc<str>>>,
-    reuse_index: HashMap<ReuseIdentity, HashSet<Arc<str>>>,
+    owner_index: BTreeMap<ClientRuntimeId, BTreeSet<Arc<str>>>,
+    allocation_start_index: Index<Box<AllocationRouteStart>, Members>,
+    owner_epochs: BTreeMap<ClientRuntimeId, u64>,
+    scope_index: Index<NamespaceScope, Members>,
+    reuse_index: Index<Box<ReuseIdentity>, Members>,
     delete_markers: DeleteMarkerStore,
     gauges: RouteGaugeSnapshot,
+}
+
+// Most allocation starts and reuse identities reference a single route.
+// Avoid a separate tree allocation until a second distinct member arrives.
+#[derive(Default)]
+enum Members {
+    #[default]
+    Empty,
+    One(Arc<str>),
+    Many(BTreeSet<Arc<str>>),
+}
+
+impl Members {
+    fn insert(&mut self, key: Arc<str>) {
+        match self {
+            Self::Empty => *self = Self::One(key),
+            Self::One(existing) if *existing != key => {
+                *self = Self::Many(BTreeSet::from([existing.clone(), key]));
+            }
+            Self::One(_) => {}
+            Self::Many(keys) => {
+                keys.insert(key);
+            }
+        }
+    }
+
+    // The caller removes the entire group when this returns true.
+    fn remove_last(&mut self, key: &str) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(existing) => existing.as_ref() == key,
+            Self::Many(keys) => {
+                keys.remove(key);
+                if keys.len() == 1 {
+                    *self = Self::One(keys.pop_first().unwrap());
+                }
+                false
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Arc<str>> {
+        let one = if let Self::One(key) = self {
+            Some(key)
+        } else {
+            None
+        };
+        let many = if let Self::Many(keys) = self {
+            Some(keys)
+        } else {
+            None
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
 }
 
 /// The reverse index intentionally omits length and generation. Any route at
@@ -80,7 +136,7 @@ impl LocalRouteTable {
     }
 
     pub(crate) fn get(&self, key: &ObjectKey) -> Option<ObjectRoute> {
-        self.routes.get(key.0.as_str()).map(StoredRoute::to_route)
+        self.routes.get(key.0.as_str()).map(|x| x.to_route())
     }
 
     pub(crate) fn get_many(&self, keys: &[ObjectKey]) -> Vec<Option<ObjectRoute>> {
@@ -111,7 +167,7 @@ impl LocalRouteTable {
 
     pub(crate) fn contains_many(&self, keys: &[ObjectKey]) -> Vec<bool> {
         keys.iter()
-            .map(|key| self.routes.contains_key(key.0.as_str()))
+            .map(|key| self.routes.get(key.0.as_str()).is_some())
             .collect()
     }
 
@@ -160,7 +216,9 @@ impl LocalRouteTable {
     }
 
     pub(crate) fn list_routes(&self) -> Vec<ObjectRoute> {
-        self.routes.values().map(StoredRoute::to_route).collect()
+        let mut routes = Vec::with_capacity(self.routes.len());
+        self.routes.visit(|_, route| routes.push(route.to_route()));
+        routes
     }
 
     pub(crate) fn allocation_route_references(
@@ -180,7 +238,7 @@ impl LocalRouteTable {
                     return Ok(AllocationRouteReferenceState::Absent);
                 };
                 let mut saw_exact = false;
-                for key in keys {
+                for key in keys.iter() {
                     let route = self.routes.get(key).ok_or_else(|| {
                         StoreError::InvalidState(format!(
                             "allocation reverse index references missing route {key}"
@@ -230,7 +288,7 @@ impl LocalRouteTable {
                     return Ok(AllocationRouteReference::absent());
                 };
                 let mut exact_key = None;
-                for key in keys {
+                for key in keys.iter() {
                     let route = self.routes.get(key).ok_or_else(|| {
                         StoreError::InvalidState(format!(
                             "allocation reverse index references missing route {key}"
@@ -330,7 +388,7 @@ impl LocalRouteTable {
             .get(scope)
             .into_iter()
             .flat_map(|keys| keys.iter())
-            .filter_map(|key| self.routes.get(key).map(StoredRoute::to_route))
+            .filter_map(|key| self.routes.get(key).map(|x| x.to_route()))
             .collect()
     }
 
@@ -339,7 +397,7 @@ impl LocalRouteTable {
             .get(reuse)
             .into_iter()
             .flat_map(|keys| keys.iter())
-            .filter_map(|key| self.routes.get(key).map(StoredRoute::to_route))
+            .filter_map(|key| self.routes.get(key).map(|x| x.to_route()))
             .collect()
     }
 
@@ -478,7 +536,7 @@ impl LocalRouteTable {
         }
         match next {
             Some(route) if route.state == mooncake_store_core::RouteState::Tombstone => {
-                self.routes.remove(key.0.as_str());
+                self.routes.remove_if(key.0.as_str(), |_| true);
                 self.record_delete_marker(key, route.version);
                 return Some(route.version);
             }
@@ -493,7 +551,7 @@ impl LocalRouteTable {
                 let stored_key = stored_key.unwrap_or_else(|| Arc::<str>::from(key.0.as_str()));
                 self.routes.insert(
                     stored_key.clone(),
-                    StoredRoute::new(route, compatibility, stored_key.clone()),
+                    Box::new(StoredRoute::new(route, compatibility, stored_key.clone())),
                 );
                 if self.delete_markers.remove_if_older(key, route.version) {
                     record_delete_marker_event("superseded", 1);
@@ -502,7 +560,7 @@ impl LocalRouteTable {
                 self.insert_indexes(&stored_key, route);
             }
             None => {
-                self.routes.remove(key.0.as_str());
+                self.routes.remove_if(key.0.as_str(), |_| true);
                 if let Some(version) = old
                     .as_ref()
                     .map(|route| route.version)
@@ -566,20 +624,17 @@ impl LocalRouteTable {
             .collect::<BTreeSet<_>>()
         {
             self.allocation_start_index
-                .entry(start)
-                .or_default()
+                .get_or_insert_with(Box::new(start), Members::default)
                 .insert(key.clone());
         }
         if let Some(scope) = route.namespace.clone() {
             self.scope_index
-                .entry(scope)
-                .or_default()
+                .get_or_insert_with(scope, Members::default)
                 .insert(key.clone());
         }
         if let Ok(reuse) = route_reuse_identity(route) {
             self.reuse_index
-                .entry(reuse)
-                .or_default()
+                .get_or_insert_with(Box::new(reuse), Members::default)
                 .insert(key.clone());
         }
     }
@@ -599,7 +654,7 @@ impl LocalRouteTable {
             .map(AllocationRouteStart::from)
             .collect::<BTreeSet<_>>()
         {
-            remove_ordered_index_key(&mut self.allocation_start_index, &start, key.0.as_str());
+            remove_index_key(&mut self.allocation_start_index, &start, key.0.as_str());
         }
         if let Some(scope) = route.namespace.as_ref() {
             remove_index_key(&mut self.scope_index, scope, key.0.as_str());
@@ -610,8 +665,8 @@ impl LocalRouteTable {
     }
 }
 
-fn remove_ordered_index_key<K: Eq + Hash>(
-    index: &mut HashMap<K, BTreeSet<Arc<str>>>,
+fn remove_ordered_index_key<K: Ord>(
+    index: &mut BTreeMap<K, BTreeSet<Arc<str>>>,
     identity: &K,
     key: &str,
 ) {
@@ -624,18 +679,12 @@ fn remove_ordered_index_key<K: Eq + Hash>(
     }
 }
 
-fn remove_index_key<K: Eq + Hash>(
-    index: &mut HashMap<K, HashSet<Arc<str>>>,
-    identity: &K,
-    key: &str,
-) {
-    let Some(keys) = index.get_mut(identity) else {
-        return;
-    };
-    keys.remove(key);
-    if keys.is_empty() {
-        index.remove(identity);
-    }
+fn remove_index_key<K, Q>(index: &mut Index<K, Members>, identity: &Q, key: &str)
+where
+    K: Ord + Hash + std::borrow::Borrow<Q>,
+    Q: Ord + Hash + ?Sized,
+{
+    index.remove_if(identity, |keys| keys.remove_last(key));
 }
 
 #[cfg(test)]
@@ -703,9 +752,42 @@ mod tests {
     }
 
     #[test]
+    fn shared_members_survive_split_and_return_to_one_after_removal() {
+        let mut table = LocalRouteTable::default();
+        let scope = NamespaceScope::new("tenant", "domain", "set");
+        let mut routes = Vec::new();
+        for i in 0..4096 {
+            let key = ObjectKey::new(format!("tenant::shared-{i}"));
+            let mut route = test_route(&key, 1);
+            route.namespace = Some(scope.clone());
+            route.logical_key = Some(format!("logical-{i}"));
+            route.replicas[0].segment_offset = i * 128;
+            table.replace(&key, Some(&route));
+            routes.push(route);
+        }
+        let mut alias = routes[0].clone();
+        alias.key = ObjectKey::new("tenant::alias");
+        let reuse = route_reuse_identity(&alias).unwrap();
+        let start = AllocationRouteStart::from(&alias.replicas[0]);
+        table.replace(&alias.key, Some(&alias));
+        assert_eq!(table.list_in_scope(&scope).len(), routes.len() + 1);
+        assert_eq!(table.list_reuse_candidates(&reuse).len(), 2);
+        assert_eq!(table.allocation_start_index[&start].iter().count(), 2);
+        table.replace(&alias.key, None);
+        assert_eq!(table.list_reuse_candidates(&reuse), vec![routes[0].clone()]);
+        assert_eq!(table.allocation_start_index[&start].iter().count(), 1);
+        for route in routes {
+            assert_eq!(table.get(&route.key).as_ref(), Some(&route));
+            table.replace(&route.key, None);
+        }
+        assert!(table.scope_index.is_empty() && table.reuse_index.is_empty());
+        assert!(table.allocation_start_index.is_empty() && table.routes.is_empty());
+    }
+
+    #[test]
     fn repeated_owner_scope_and_compatibility_changes_preserve_index_contracts() {
         let mut table = LocalRouteTable::default();
-        let mut expected = HashMap::<String, ObjectRoute>::new();
+        let mut expected = std::collections::HashMap::<String, ObjectRoute>::new();
         let scopes = [
             NamespaceScope::new("tenant", "domain", "a"),
             NamespaceScope::new("tenant", "domain", "b"),
@@ -970,7 +1052,7 @@ mod tests {
 
     fn assert_gauges_match_routes(table: &LocalRouteTable) {
         let mut expected = RouteGaugeSnapshot::default();
-        for (key, route) in &table.routes {
+        table.routes.visit(|key, route| {
             let tenant = key
                 .split_once("::")
                 .or_else(|| key.split_once('/'))
@@ -993,7 +1075,7 @@ mod tests {
                     .entry(tier)
                     .or_default() += 1;
             }
-        }
+        });
         assert_eq!(table.gauge_snapshot(), &expected);
     }
 

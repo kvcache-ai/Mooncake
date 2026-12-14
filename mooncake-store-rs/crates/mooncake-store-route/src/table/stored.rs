@@ -18,8 +18,8 @@ pub(super) struct StoredRoute {
     pub(super) state: RouteState,
     pub(super) compatibility: Arc<CompatibilityDescriptor>,
     pub(super) replicas: Vec<ReplicaRoute>,
-    pub(super) cold_backing: Option<ColdBackingRoute>,
-    nof_backing: Option<NofBackingRoute>,
+    pub(super) cold_backing: Option<Box<ColdBackingRoute>>,
+    nof_backing: Option<Box<NofBackingRoute>>,
 }
 
 impl StoredRoute {
@@ -43,8 +43,8 @@ impl StoredRoute {
             state: route.state,
             compatibility,
             replicas: route.replicas.clone(),
-            cold_backing: route.cold_backing.clone(),
-            nof_backing: route.nof_backing.clone(),
+            cold_backing: route.cold_backing.clone().map(Box::new),
+            nof_backing: route.nof_backing.clone().map(Box::new),
         }
     }
 
@@ -60,8 +60,8 @@ impl StoredRoute {
             state: self.state,
             compatibility: self.compatibility.as_ref().clone(),
             replicas: self.replicas.clone(),
-            cold_backing: self.cold_backing.clone(),
-            nof_backing: self.nof_backing.clone(),
+            cold_backing: self.cold_backing.as_deref().cloned(),
+            nof_backing: self.nof_backing.as_deref().cloned(),
         }
     }
 }
