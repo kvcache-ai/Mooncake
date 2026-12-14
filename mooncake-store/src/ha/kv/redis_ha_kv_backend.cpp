@@ -112,10 +112,9 @@ for _, logical in ipairs(members) do
   if string.sub(logical, 1, #logical_prefix) == logical_prefix then
     local rest = string.sub(logical, #logical_prefix + 1)
     local value = redis.call('GET', redis_prefix .. rest)
-    if value then
-      table.insert(out, logical)
-      table.insert(out, value)
-    end
+    if not value then return {-3} end
+    table.insert(out, logical)
+    table.insert(out, value)
   end
 end
 return out
@@ -610,6 +609,9 @@ ErrorCode RedisHaKvBackend::Range(std::string_view begin_key,
         return RedisReadError(reply.get());
     }
 
+    // kRangeScript reports invalid arguments as {-1}, a wrong-typed index as
+    // {-2}, and an index member with no physical key as {-3}; a normal page
+    // always has an even number of key/value elements.
     if (reply->type == REDIS_REPLY_ARRAY && reply->elements == 1 &&
         reply->element != nullptr && reply->element[0] != nullptr &&
         reply->element[0]->type == REDIS_REPLY_INTEGER) {
@@ -617,6 +619,7 @@ ErrorCode RedisHaKvBackend::Range(std::string_view begin_key,
             case -1:
                 return ErrorCode::INVALID_PARAMS;
             case -2:
+            case -3:
                 return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
             default:
                 return ErrorCode::ETCD_OPERATION_ERROR;

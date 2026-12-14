@@ -2236,6 +2236,17 @@ TEST_F(RedisHaKvProtocolTest, RangeScriptTypeStatusIsIncompleteCatchUp) {
     peer.Join();
 }
 
+TEST_F(RedisHaKvProtocolTest, RangeScriptDanglingIndexIsIncompleteCatchUp) {
+    ScriptedRedisPeer peer({"*1\r\n:-3\r\n"});
+    RedisHaKvBackend backend;
+    ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
+    std::vector<KvPair> records;
+    EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+              backend.Range("/oplog/types/a", "/oplog/types/z", 1, records));
+    EXPECT_TRUE(records.empty());
+    peer.Join();
+}
+
 TEST_F(RedisHaKvProtocolTest, PersistentTypeErrorsAreUnsafeNotAbsent) {
     for (bool range : {false, true}) {
         for (const auto& response : {"-WRONGTYPE Operation against a key "

@@ -364,6 +364,67 @@ TEST_F(RedisOpLogBackendTest, WrongTypedIndexMakesRangeIncompleteCatchUp) {
     EXPECT_EQ(REDIS_REPLY_INTEGER, cleanup->type);
 }
 
+TEST_F(RedisOpLogBackendTest, DanglingIndexEntryMakesRangeIncompleteCatchUp) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const std::string prefix = "/oplog/" + cluster_id_ + "/batches/";
+    const std::string key1 = prefix + "00000000000000000001";
+    const std::string key2 = prefix + "00000000000000000002";
+    const std::string physical =
+        "mooncake-store/{" + cluster_id_ + "}/oplog/batches/"
+        "00000000000000000001";
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(key1, "a"));
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(key2, "b"));
+    testing::RedisReplyPtr del(static_cast<redisReply*>(redisCommand(
+        context.value().get(), "DEL %b", physical.data(), physical.size())));
+    ASSERT_NE(nullptr, del);
+    ASSERT_EQ(REDIS_REPLY_INTEGER, del->type);
+
+    const std::string end = prefix + "00000000000000000003";
+    for (size_t limit : {0u, 1u}) {
+        std::vector<KvPair> page;
+        EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+                  backend_->Range(key1, end, limit, page));
+        EXPECT_TRUE(page.empty());
+    }
+    EXPECT_EQ(ErrorCode::OK, backend_->DeleteRange(key1, end));
+}
+
+TEST_F(RedisOpLogBackendTest, DanglingIndexEntryResetsNamespaceThroughStorage) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    OpLogBatchStorage storage(cluster_id_, *backend_);
+    ASSERT_EQ(ErrorCode::OK, storage.EnsureNamespaceReady().error);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+    ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(7));
+    const auto first = MakeBatch(1, 1, 1);
+    ASSERT_EQ(ErrorCode::OK,
+              storage.WriteBatchAndAdvancePrefix(first, prefix, 7));
+    prefix = {.batch_id = first.batch_id, .last_seq = first.last_seq};
+    ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(8));
+    const auto second = MakeBatch(2, 2, 2);
+    ASSERT_EQ(ErrorCode::OK,
+              storage.WriteBatchAndAdvancePrefix(second, prefix, 8));
+
+    const std::string logical_prefix = "/oplog/" + cluster_id_ + "/";
+    const std::string physical =
+        "mooncake-store/{" + cluster_id_ + "}/oplog/" +
+        BuildBatchRecordKey(cluster_id_, 1).substr(logical_prefix.size());
+    testing::RedisReplyPtr del(static_cast<redisReply*>(redisCommand(
+        context.value().get(), "DEL %b", physical.data(), physical.size())));
+    ASSERT_NE(nullptr, del);
+    ASSERT_EQ(REDIS_REPLY_INTEGER, del->type);
+
+    OpLogBatchStorage recovered(cluster_id_, *backend_);
+    const auto result = recovered.EnsureNamespaceReady();
+    EXPECT_EQ(ErrorCode::OK, result.error);
+    EXPECT_TRUE(recovered.cold_start_required());
+    DurablePrefix reset_prefix;
+    ASSERT_EQ(ErrorCode::OK, recovered.ReadDurablePrefix(reset_prefix));
+    EXPECT_EQ((DurablePrefix{0, 0}), reset_prefix);
+}
+
 TEST_F(RedisOpLogBackendTest, WrongTypedValueMakesRangeIncompleteCatchUp) {
     auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
     ASSERT_TRUE(context.has_value());
