@@ -58,6 +58,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("-t", "--nthreads", type=int, default=1)
     parser.add_argument("-g", "--ngpus", type=int, default=1)
     parser.add_argument("-J", "--output_file", default=None)
+    parser.add_argument(
+        "--latency-percentiles",
+        action="store_true",
+        help="append p50/p95 in microseconds for eager CUDA AllReduce",
+    )
     return parser.parse_args()
 
 
@@ -184,6 +189,41 @@ def _run_sendrecv(
         req.wait()
 
 
+def _latency_percentiles(
+    samples_us: List[float], device: torch.device
+) -> Tuple[float, float]:
+    samples = torch.tensor(samples_us, dtype=torch.float32, device=device)
+    dist.all_reduce(samples, op=dist.ReduceOp.MAX)
+    p50, p95 = torch.quantile(samples, samples.new_tensor([0.50, 0.95])).tolist()
+    return p50, p95
+
+
+def _sample_all_reduce_latency(
+    send: torch.Tensor,
+    recv: torch.Tensor,
+    op: dist.ReduceOp,
+    post_scale: Optional[float],
+    iters: int,
+) -> Tuple[float, float]:
+    events = [
+        (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+        for _ in range(iters)
+    ]
+    # Initialize CUDA events before recording the measurement pass.
+    for start, end in events:
+        start.record()
+        end.record()
+    _sync_ranks(send.device)
+    for start, end in events:
+        start.record()
+        _run_all_reduce(send, recv, op, post_scale)
+        end.record()
+    events[-1][1].synchronize()
+    return _latency_percentiles(
+        [start.elapsed_time(end) * 1000.0 for start, end in events], send.device
+    )
+
+
 def _bench_once(
     args: argparse.Namespace,
     device: torch.device,
@@ -194,7 +234,7 @@ def _bench_once(
     recvcount: int,
     paramcount: int,
     in_place: bool,
-) -> Tuple[float, float, float, int]:
+) -> Tuple[float, float, float, int, Optional[Tuple[float, float]]]:
     rank = dist.get_rank()
     world_size = dist.get_world_size()
 
@@ -319,6 +359,13 @@ def _bench_once(
 
     avg_time_sec = elapsed / max(1, args.iters * args.agg_iters)
 
+    percentiles = None
+    if args.latency_percentiles:
+        _fill_tensor(send, init_val)
+        percentiles = _sample_all_reduce_latency(
+            send, recv, reduce_op, post_scale if op_name == "avg" else None, args.iters
+        )
+
     # Correctness check (after timing to avoid skewing measurements)
     wrong = 0
     if args.check > 0 and not (
@@ -398,13 +445,15 @@ def _bench_once(
     time_us = avg_time_sec * 1e6
     algbw = (size_bytes / 1e9) / avg_time_sec if avg_time_sec > 0 else 0.0
     busbw = algbw * busbw_factor(args.collective, world_size)
-    return time_us, algbw, busbw, wrong
+    return time_us, algbw, busbw, wrong, percentiles
 
 
 def _maybe_print_header(args: argparse.Namespace, rank: int) -> None:
     if rank != 0:
         return
     print(format_header(args.report_cputime, args.report_timestamps), flush=True)
+    if args.latency_percentiles:
+        print("# Extra columns (us): oop_p50 oop_p95 in_place_p50 in_place_p95")
 
 
 def _gather_time(args: argparse.Namespace, device: torch.device, value: float) -> float:
@@ -434,6 +483,17 @@ def _run_worker(local_rank: int, args: argparse.Namespace) -> None:
     else:
         if args.device is None:
             args.device = "cuda" if args.backend in ("mooncake", "nccl") else "cpu"
+
+    if args.latency_percentiles and (
+        args.device != "cuda"
+        or args.collective != "all_reduce"
+        or args.agg_iters != 1
+        or args.report_cputime
+        or args.iters < 1
+    ):
+        raise ValueError(
+            "--latency-percentiles requires CUDA AllReduce, -m 1, positive -n, and no -C"
+        )
 
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but not available")
@@ -533,6 +593,7 @@ def _run_worker(local_rank: int, args: argparse.Namespace) -> None:
             )
             oop_busbw = oop_algbw * busbw_factor(args.collective, world_size)
             inp_busbw = inp_algbw * busbw_factor(args.collective, world_size)
+            oop_percentiles, inp_percentiles = oop[4], inp[4]
             oop = (oop_time_us, oop_algbw, oop_busbw, oop[3])
             inp = (inp_time_us, inp_algbw, inp_busbw, inp[3])
 
@@ -542,19 +603,22 @@ def _run_worker(local_rank: int, args: argparse.Namespace) -> None:
                     if args.collective in ("all_reduce", "reduce_scatter")
                     else "none"
                 )
-                print(
-                    format_result_line(
-                        size_bytes,
-                        paramcount,
-                        dtype_name,
-                        op_name,
-                        args.root if args.collective == "broadcast" else -1,
-                        oop,
-                        inp,
-                        args.report_timestamps,
-                    ),
-                    flush=True,
+                line = format_result_line(
+                    size_bytes,
+                    paramcount,
+                    dtype_name,
+                    op_name,
+                    args.root if args.collective == "broadcast" else -1,
+                    oop,
+                    inp,
+                    args.report_timestamps,
                 )
+                if oop_percentiles is not None and inp_percentiles is not None:
+                    line += "".join(
+                        f"  {value:9.2f}"
+                        for value in (*oop_percentiles, *inp_percentiles)
+                    )
+                print(line, flush=True)
 
             _sync_ranks(device)
 
