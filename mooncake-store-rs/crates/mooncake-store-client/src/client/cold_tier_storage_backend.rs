@@ -804,7 +804,6 @@ mod local_dir_cold_backend;
 pub(crate) use local_dir_cold_backend::LocalDirPersistentStorageBackend;
 #[cfg(test)]
 pub(crate) use local_dir_cold_backend::{decode_backend_payload, encode_backend_payload};
-pub(super) use local_dir_cold_backend::{read_file_optional, remove_file_optional};
 use local_dir_cold_backend::{reconcile_cold_tier_startup, RecoveredObjectOutcome};
 #[cfg(test)]
 pub(in crate::client) use local_dir_cold_backend::{
@@ -824,7 +823,8 @@ fn reconcile_extent_store_startup(
         return Ok(());
     }
     for device in devices {
-        let mut recovered_objects = backend.scan_recovered_objects(device)?;
+        let (mut recovered_objects, manifest_scan_clean) =
+            backend.scan_recovered_objects(device)?;
         recovered_objects.sort_by(|a, b| {
             a.manifest
                 .key
@@ -833,30 +833,44 @@ fn reconcile_extent_store_startup(
         });
 
         let mut recovered_used_bytes = 0u64;
-        for recovered in &recovered_objects {
-            match try_register_recovered_cold_object(
-                metadata,
-                route_directory,
-                observer,
-                recovered,
-                RecoveredBackingKind::Cold,
-            ) {
-                Ok(
-                    RecoveredObjectOutcome::Registered | RecoveredObjectOutcome::AlreadyConsistent,
-                ) => {
-                    recovered_used_bytes =
-                        recovered_used_bytes.saturating_add(recovered.metadata.length);
-                }
-                Ok(RecoveredObjectOutcome::Superseded) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        route_key = %recovered.manifest.key.0,
-                        cold_tier_id = %recovered.manifest.cold_tier_id,
-                        %error,
-                        "extent store startup recovery: skipping object due to error"
-                    );
+        if manifest_scan_clean {
+            for recovered in &recovered_objects {
+                match try_register_recovered_cold_object(
+                    metadata,
+                    route_directory,
+                    observer,
+                    recovered,
+                    RecoveredBackingKind::Cold,
+                ) {
+                    Ok(
+                        RecoveredObjectOutcome::Registered
+                        | RecoveredObjectOutcome::AlreadyConsistent,
+                    ) => {
+                        recovered_used_bytes =
+                            recovered_used_bytes.saturating_add(recovered.metadata.length);
+                    }
+                    Ok(RecoveredObjectOutcome::Superseded) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            route_key = %recovered.manifest.key.0,
+                            cold_tier_id = %recovered.manifest.cold_tier_id,
+                            %error,
+                            "extent store startup recovery: skipping object due to error"
+                        );
+                    }
                 }
             }
+        } else {
+            // The manifest lost bytes we could not read, so a record that looks
+            // live here may have been deleted later. Routes stay the authority:
+            // keep the ones that exist, recreate none. Payloads without a route
+            // are reclaimed by the orphan sweep instead of being promoted into
+            // a route that would serve data the user already deleted.
+            tracing::warn!(
+                cold_tier_id = %device.cold_tier_id,
+                recovered_records = recovered_objects.len(),
+                "extent store startup recovery: manifest scan was lossy, skipping route promotion"
+            );
         }
 
         let routes = route_directory.list_routes_by_cold_backing(
