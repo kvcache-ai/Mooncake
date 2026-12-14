@@ -2205,6 +2205,37 @@ TEST_F(RedisHaKvProtocolTest,
     EXPECT_EQ(root + "orphan", peer.commands()[6][5]);
 }
 
+TEST_F(RedisHaKvProtocolTest, Redis62WrappedWrongTypeIsIncompleteCatchUp) {
+    const std::string response =
+        "-ERR Error running script (call to f_...): @user_script:1: "
+        "WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    for (bool range : {false, true}) {
+        ScriptedRedisPeer peer({response});
+        RedisHaKvBackend backend;
+        ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
+        std::string value;
+        std::vector<KvPair> records;
+        const auto error =
+            range ? backend.Range("/oplog/types/a", "/oplog/types/z", 1,
+                                  records)
+                  : backend.Get("/oplog/types/namespace-marker", value);
+        EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, error);
+        EXPECT_TRUE(records.empty());
+        peer.Join();
+    }
+}
+
+TEST_F(RedisHaKvProtocolTest, RangeScriptTypeStatusIsIncompleteCatchUp) {
+    ScriptedRedisPeer peer({"*1\r\n:-2\r\n"});
+    RedisHaKvBackend backend;
+    ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
+    std::vector<KvPair> records;
+    EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+              backend.Range("/oplog/types/a", "/oplog/types/z", 1, records));
+    EXPECT_TRUE(records.empty());
+    peer.Join();
+}
+
 TEST_F(RedisHaKvProtocolTest, PersistentTypeErrorsAreUnsafeNotAbsent) {
     for (bool range : {false, true}) {
         for (const auto& response : {"-WRONGTYPE Operation against a key "

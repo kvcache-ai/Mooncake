@@ -335,6 +335,50 @@ TEST_F(RedisOpLogBackendTest, InvalidIndexIsDetectedBeforeAnyWrite) {
     EXPECT_EQ(REDIS_REPLY_INTEGER, cleanup->type);
 }
 
+TEST_F(RedisOpLogBackendTest, WrongTypedIndexMakesRangeIncompleteCatchUp) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const std::string index =
+        "mooncake-store/{" + cluster_id_ + "}/oplog-index";
+    testing::RedisReplyPtr set_index(static_cast<redisReply*>(redisCommand(
+        context.value().get(), "SET %b invalid", index.data(), index.size())));
+    ASSERT_NE(nullptr, set_index);
+    ASSERT_EQ(REDIS_REPLY_STATUS, set_index->type);
+
+    std::vector<KvPair> page;
+    EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+              backend_->Range("/oplog/" + cluster_id_ + "/a",
+                              "/oplog/" + cluster_id_ + "/z", 1, page));
+    EXPECT_TRUE(page.empty());
+
+    testing::RedisReplyPtr cleanup(static_cast<redisReply*>(redisCommand(
+        context.value().get(), "DEL %b", index.data(), index.size())));
+    ASSERT_NE(nullptr, cleanup);
+    EXPECT_EQ(REDIS_REPLY_INTEGER, cleanup->type);
+}
+
+TEST_F(RedisOpLogBackendTest, WrongTypedValueMakesRangeIncompleteCatchUp) {
+    auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
+    ASSERT_TRUE(context.has_value());
+    const std::string logical = "/oplog/" + cluster_id_ + "/bad-value";
+    const std::string physical =
+        "mooncake-store/{" + cluster_id_ + "}/oplog/bad-value";
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(logical, "value"));
+    testing::RedisReplyPtr del(static_cast<redisReply*>(redisCommand(
+        context.value().get(), "DEL %b", physical.data(), physical.size())));
+    ASSERT_NE(nullptr, del);
+    testing::RedisReplyPtr hset(static_cast<redisReply*>(redisCommand(
+        context.value().get(), "HSET %b field value", physical.data(),
+        physical.size())));
+    ASSERT_NE(nullptr, hset);
+
+    std::vector<KvPair> page;
+    EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+              backend_->Range(logical, logical + "0", 1, page));
+    EXPECT_TRUE(page.empty());
+    EXPECT_EQ(ErrorCode::OK, backend_->DeleteRange(logical, logical + "0"));
+}
+
 TEST_F(RedisOpLogBackendTest, RangeIsOrderedAndPaginated) {
     const std::string prefix = "/oplog/" + cluster_id_ + "/batches/";
     const std::string key1 = prefix + "00000000000000000001";

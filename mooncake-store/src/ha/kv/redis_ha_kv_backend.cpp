@@ -94,6 +94,9 @@ return {1}
 )LUA";
 
 constexpr char kRangeScript[] = R"LUA(
+if #KEYS ~= 1 or #ARGV ~= 5 then return {-1} end
+local index_type = redis.call('TYPE', KEYS[1]).ok
+if index_type ~= 'none' and index_type ~= 'zset' then return {-2} end
 local limit = tonumber(ARGV[3])
 local members
 if limit == 0 then
@@ -329,7 +332,11 @@ std::string ReplyBytes(const redisReply* reply) {
 }
 
 ErrorCode RedisReadError(const redisReply* reply) {
-    return std::string_view(reply->str, reply->len).starts_with("WRONGTYPE ")
+    if (reply == nullptr || reply->str == nullptr) {
+        return ErrorCode::ETCD_OPERATION_ERROR;
+    }
+    const std::string_view error(reply->str, reply->len);
+    return error.find("WRONGTYPE ") != std::string_view::npos
                ? ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
                : ErrorCode::ETCD_OPERATION_ERROR;
 }
@@ -601,6 +608,19 @@ ErrorCode RedisHaKvBackend::Range(std::string_view begin_key,
     if (reply->type == REDIS_REPLY_ERROR) {
         LOG(WARNING) << "Redis RANGE script failed";
         return RedisReadError(reply.get());
+    }
+
+    if (reply->type == REDIS_REPLY_ARRAY && reply->elements == 1 &&
+        reply->element != nullptr && reply->element[0] != nullptr &&
+        reply->element[0]->type == REDIS_REPLY_INTEGER) {
+        switch (reply->element[0]->integer) {
+            case -1:
+                return ErrorCode::INVALID_PARAMS;
+            case -2:
+                return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+            default:
+                return ErrorCode::ETCD_OPERATION_ERROR;
+        }
     }
     if (reply->type != REDIS_REPLY_ARRAY || (reply->elements % 2) != 0) {
         return ErrorCode::ETCD_OPERATION_ERROR;
