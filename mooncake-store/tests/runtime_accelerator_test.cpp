@@ -1,14 +1,11 @@
 #include "device/runtime_accelerator.h"
 
 #include <cstring>
-#include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
-
-#include "device/accelerator_registry.h"
-#include "transfer_task.h"
 
 namespace mooncake::device {
 namespace {
@@ -48,7 +45,7 @@ class FakeAcceleratorDevice final : public AcceleratorDevice {
         return copy_succeeds_;
     }
 
-    bool CopyBatch(const std::vector<CopyRange>& ranges,
+    bool CopyBatch(std::span<const CopyRange> ranges,
                    CopyDirection direction) const override {
         batches.emplace_back(direction, ranges.size());
         return AcceleratorDevice::CopyBatch(ranges, direction);
@@ -76,34 +73,26 @@ class FakeAcceleratorDevice final : public AcceleratorDevice {
     mutable int query_count_ = 0;
 };
 
-TEST(RuntimeAcceleratorTest, MemcpyWorkerBatchesConsecutiveCopiesByDirection) {
-    // The registry retains the device. Use a test-only vendor so registration
-    // cannot replace a real accelerator.
-    static char device_byte;
-    static FakeAcceleratorDevice device(static_cast<AcceleratorVendor>(-1),
-                                        &device_byte, 7);
-    static AcceleratorDeviceRegistrar registrar(device);
-    device.batches.clear();
-    device_byte = 0;
+TEST(RuntimeAcceleratorTest, CopyAutoBatchesConsecutiveRangesByDirection) {
+    char device_byte = 0;
+    FakeAcceleratorDevice device(AcceleratorVendor::kNvidia, &device_byte, 7);
+    RuntimeAccelerator runtime_accelerator({&device});
 
     char first = 'a', second = 'b', last = 'c';
     char read1 = 0, read2 = 0;
-    auto state = std::make_shared<MemcpyOperationState>();
-    MemcpyWorkerPool pool;
-    pool.submitTask(MemcpyTask({{&device_byte, &first, 1},
-                                {&device_byte, &second, 1},
-                                {&read1, &device_byte, 1},
-                                {&read2, &device_byte, 1},
-                                {&device_byte, &last, 1}},
-                               state));
-    state->wait_for_completion();
-    ASSERT_EQ(state->get_result(), ErrorCode::OK);
+    const std::vector<CopyRange> ranges = {{&device_byte, &first, 1},
+                                           {&device_byte, &second, 1},
+                                           {&read1, &device_byte, 1},
+                                           {&read2, &device_byte, 1},
+                                           {&device_byte, &last, 1}};
+    ASSERT_TRUE(runtime_accelerator.CopyAuto(ranges));
 
+    // The last write is a run of one and goes through Copy().
     const std::vector<std::pair<CopyDirection, size_t>> expected = {
-        {CopyDirection::kHostToDevice, 2},
-        {CopyDirection::kDeviceToHost, 2},
-        {CopyDirection::kHostToDevice, 1}};
+        {CopyDirection::kHostToDevice, 2}, {CopyDirection::kDeviceToHost, 2}};
     EXPECT_EQ(device.batches, expected);
+    EXPECT_EQ(device.last_direction(), CopyDirection::kHostToDevice);
+    EXPECT_EQ(device.current_device_id(), 7);
     EXPECT_EQ(read1, 'b');
     EXPECT_EQ(read2, 'b');
     EXPECT_EQ(device_byte, 'c');

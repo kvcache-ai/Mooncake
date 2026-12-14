@@ -807,87 +807,12 @@ void MemcpyWorkerPool::workerThread() {
         // Execute the task if we have one
         if (task.state) {
             try {
-                bool ok = true;
                 auto runtime_accelerator =
                     device::GetAcceleratorRegistry().RuntimeAccelerators();
-                // Consecutive device copies with the same accelerator, device
-                // and direction go out as one CopyBatch, in task order.
-                const device::AcceleratorDevice* batch_accelerator = nullptr;
-                int32_t batch_device_id = -1;
-                device::CopyDirection batch_direction =
-                    device::CopyDirection::kAuto;
-                std::vector<device::CopyRange> batch;
-                auto flush_batch = [&]() {
-                    if (batch.empty()) return true;
-                    batch_accelerator->SetContext(batch_device_id);
-                    const bool copied =
-                        batch_accelerator->CopyBatch(batch, batch_direction);
-                    if (!copied) {
-                        LOG(ERROR)
-                            << "GPU memcpy failed: dev=" << batch_device_id
-                            << " ranges=" << batch.size();
-                    }
-                    batch.clear();
-                    return copied;
-                };
-                for (const auto& op : task.operations) {
-                    device::PointerInfo src_info;
-                    device::PointerInfo dst_info;
-                    auto* src_device = runtime_accelerator.FindDeviceForPointer(
-                        op.src, &src_info);
-                    auto* dst_device = runtime_accelerator.FindDeviceForPointer(
-                        op.dest, &dst_info);
-
-                    if (!src_device && !dst_device) {
-                        if (!flush_batch()) {
-                            ok = false;
-                            break;
-                        }
-                        std::memcpy(op.dest, op.src, op.size);
-                    } else {
-                        if (src_device && dst_device &&
-                            src_device != dst_device) {
-                            LOG(ERROR)
-                                << "GPU memcpy failed: source and destination "
-                                   "belong to different accelerator runtimes"
-                                << " src_dev=" << src_info.device_id
-                                << " dst_dev=" << dst_info.device_id
-                                << " size=" << op.size;
-                            ok = false;
-                            break;
-                        }
-                        const device::AcceleratorDevice* accelerator = nullptr;
-                        int32_t device_id = -1;
-                        device::CopyDirection direction;
-                        if (src_device) {
-                            accelerator = src_device;
-                            device_id = src_info.device_id;
-                            direction = device::CopyDirection::kDeviceToHost;
-                            if (dst_device) {
-                                direction =
-                                    device::CopyDirection::kDeviceToDevice;
-                            }
-                        } else {
-                            accelerator = dst_device;
-                            device_id = dst_info.device_id;
-                            direction = device::CopyDirection::kHostToDevice;
-                        }
-                        if (!batch.empty() &&
-                            (accelerator != batch_accelerator ||
-                             device_id != batch_device_id ||
-                             direction != batch_direction) &&
-                            !flush_batch()) {
-                            ok = false;
-                            break;
-                        }
-                        batch_accelerator = accelerator;
-                        batch_device_id = device_id;
-                        batch_direction = direction;
-                        batch.push_back({op.dest, op.src, op.size});
-                    }
-                }
-                if (ok && !flush_batch()) {
-                    ok = false;
+                const bool ok = runtime_accelerator.CopyAuto(task.operations);
+                if (!ok) {
+                    LOG(ERROR) << "GPU memcpy failed: operations="
+                               << task.operations.size();
                 }
 
                 VLOG(2) << "Memcpy task completed with "

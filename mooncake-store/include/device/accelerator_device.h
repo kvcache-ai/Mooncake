@@ -3,7 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <span>
 
 #include "pinned_host_buffer.h"
 
@@ -62,7 +62,7 @@ class AcceleratorDevice {
                       CopyDirection direction) const = 0;
     // Copies the ranges in order and returns after all of them completed;
     // false if any failed. The default calls Copy() once per range.
-    virtual bool CopyBatch(const std::vector<CopyRange>& ranges,
+    virtual bool CopyBatch(std::span<const CopyRange> ranges,
                            CopyDirection direction) const {
         for (const auto& range : ranges) {
             if (!Copy(range.dst, range.src, range.size, direction)) {

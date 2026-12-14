@@ -3,8 +3,8 @@
 
 #include "cuda_alike.h"
 
+#include <span>
 #include <unordered_map>
-#include <vector>
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MACA) ||   \
     defined(USE_HYGON) || defined(USE_COREX) || defined(USE_SUPA) || \
@@ -41,6 +41,10 @@ cudaStream_t ThreadCopyStream() {
     struct Streams {
         std::unordered_map<int, cudaStream_t> by_device;
         ~Streams() {
+            // A thread can exit after the CUDA runtime is unloaded; then skip
+            // the destroy, as CUDAStreamPool does.
+            int current = -1;
+            if (cudaGetDevice(&current) != cudaSuccess) return;
             for (auto& [device, stream] : by_device) cudaStreamDestroy(stream);
         }
     };
@@ -99,8 +103,9 @@ class CudaLikeAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
 #if defined(USE_CUDA)
     // Queues the ranges on one stream, so they keep their order, and waits
     // once instead of once per range.
-    bool CopyBatch(const std::vector<CopyRange>& ranges,
+    bool CopyBatch(std::span<const CopyRange> ranges,
                    CopyDirection direction) const override {
+        if (ranges.empty()) return true;
         cudaStream_t stream = ThreadCopyStream();
         if (stream == nullptr) {
             return AcceleratorDevice::CopyBatch(ranges, direction);
