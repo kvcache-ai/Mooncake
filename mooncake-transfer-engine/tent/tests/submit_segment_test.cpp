@@ -15,8 +15,10 @@
 // A direct-mode submit larger than "submit_segment_size" reaches the transport
 // segment by segment. These tests check what the caller can observe: the
 // transport sees the segments in order, every public task completes, requests
-// merge exactly as in a single submit, and a list that a single submit would
-// reject is still rejected whole, before any segment is published.
+// merge as in a single submit (except that, in a list already in merge order,
+// a merged request takes at most a segment's worth of inputs), and a list that
+// a single submit would reject is still rejected whole, before any segment is
+// published.
 
 #include <gtest/gtest.h>
 
@@ -267,12 +269,64 @@ TEST_F(SubmitSegmentTest, ZeroDisablesSplitting) {
     EXPECT_TRUE(engine_->freeBatch(batch).ok());
 }
 
-TEST_F(SubmitSegmentTest, KeepsAMergeLongerThanASegment) {
+// A list in merge order is merged a segment at a time, so the transport can
+// start before the rest is merged: a run longer than a segment reaches it as
+// merged requests of a segment's worth of inputs.
+TEST_F(SubmitSegmentTest, EndsAnOrderedMergeAtASegmentOfInputs) {
     start(4);
+    auto list = contiguous(10);
     BatchID batch = engine_->allocateBatch(16);
-    ASSERT_TRUE(engine_->submitTransfer(batch, contiguous(8)).ok());
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+    ASSERT_EQ(callSizes(), (std::vector<size_t>{1, 1, 1}));
+    const auto calls = xport_->calls();
+    const std::vector<size_t> firsts{0, 4, 8}, lengths{4, 4, 2};
+    for (size_t c = 0; c < calls.size(); ++c) {
+        EXPECT_EQ(calls[c].front().source, list[firsts[c]].source) << c;
+        EXPECT_EQ(calls[c].front().target_offset, list[firsts[c]].target_offset)
+            << c;
+        EXPECT_EQ(calls[c].front().length, lengths[c] * kLen) << c;
+    }
+    expectAllCompleted(batch, list.size());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+// The cap counts the inputs of one merged request; a segment ends where a
+// merged request ends once it holds a segment's worth of inputs.
+TEST_F(SubmitSegmentTest, SplitsAnOrderedRunAfterASegmentOfInputs) {
+    start(4);
+    // Targets in order: A and B merge with nothing, C0..C5 continue each
+    // other, D merges with nothing.
+    std::vector<Request> list = {write(0, 20 * kLen),
+                                 write(2 * kLen, 22 * kLen)};
+    for (size_t i = 0; i < 6; ++i)
+        list.push_back(write((4 + i) * kLen, (24 + i) * kLen));
+    list.push_back(write(12 * kLen, 32 * kLen));
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+    ASSERT_EQ(callSizes(), (std::vector<size_t>{3, 2}));
+    const auto calls = xport_->calls();
+    EXPECT_EQ(calls[0][0].length, kLen);
+    EXPECT_EQ(calls[0][1].length, kLen);
+    EXPECT_EQ(calls[0][2].source, list[2].source);
+    EXPECT_EQ(calls[0][2].length, 4 * kLen);
+    EXPECT_EQ(calls[1][0].source, list[6].source);
+    EXPECT_EQ(calls[1][0].length, 2 * kLen);
+    EXPECT_EQ(calls[1][1].source, list[8].source);
+    EXPECT_EQ(calls[1][1].length, kLen);
+    expectAllCompleted(batch, list.size());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+// Out of merge order, the list is merged whole first, as before.
+TEST_F(SubmitSegmentTest, KeepsAMergeLongerThanASegmentOutOfOrder) {
+    start(4);
+    auto ordered = contiguous(8);
+    std::vector<Request> list(ordered.rbegin(), ordered.rend());
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
     ASSERT_EQ(callSizes(), (std::vector<size_t>{1}));
     EXPECT_EQ(xport_->calls().front().front().length, 8 * kLen);
+    EXPECT_EQ(xport_->calls().front().front().source, ordered.front().source);
     expectAllCompleted(batch, 8);
     EXPECT_TRUE(engine_->freeBatch(batch).ok());
 }

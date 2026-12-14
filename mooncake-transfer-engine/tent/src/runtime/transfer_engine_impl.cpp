@@ -2502,6 +2502,76 @@ uint64_t requestSourceAddr(const Request& request) {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(request.source));
 }
 
+// The order mergeRequests() sorts in.
+bool mergeOrderLess(const Request& a, const Request& b) {
+    if (a.opcode != b.opcode) return a.opcode < b.opcode;
+    if (a.target_id != b.target_id) return a.target_id < b.target_id;
+    if (a.transport_hint != b.transport_hint)
+        return a.transport_hint < b.transport_hint;
+    if (a.target_offset != b.target_offset)
+        return a.target_offset < b.target_offset;
+    return requestSourceAddr(a) < requestSourceAddr(b);
+}
+
+// Whether the requests already come in that order, as a sequential layout
+// does. Sorting them would then change nothing but the order of requests
+// with equal keys, which cannot join one another.
+bool inMergeOrder(const Request* requests, size_t count) {
+    for (size_t i = 1; i < count; ++i)
+        if (mergeOrderLess(requests[i], requests[i - 1])) return false;
+    return true;
+}
+
+// Whether `curr` joins the merged request `last`, whose first input had
+// `last_boundary`.
+bool canJoinMerged(const Request& last,
+                   const RequestBoundaryInfo& last_boundary,
+                   const Request& curr,
+                   const RequestBoundaryInfo& curr_boundary) {
+    if (last.opcode != curr.opcode || last.target_id != curr.target_id) {
+        return false;
+    }
+    // Mixed transport_hint inside one batch must not be merged.
+    if (last.transport_hint != curr.transport_hint) {
+        return false;
+    }
+    // These fields affect transport selection. Merging
+    // requests with different values would silently apply the first
+    // request's policy to the whole combined transfer.
+    if (last.priority != curr.priority ||
+        last.policy_name != curr.policy_name ||
+        last.intent_type != curr.intent_type) {
+        return false;
+    }
+    // A merged request carries one producer dependency; mixing events
+    // would drop the ordering of the other half.
+    if (last.producer_event != curr.producer_event) return false;
+    if (!last_boundary.source_key || !curr_boundary.source_key ||
+        !last_boundary.target_key || !curr_boundary.target_key) {
+        return false;
+    }
+    if (last_boundary.source_key != curr_boundary.source_key ||
+        last_boundary.target_key != curr_boundary.target_key) {
+        return false;
+    }
+    if (curr.length > std::numeric_limits<size_t>::max() - last.length) {
+        return false;
+    }
+    // Requests to the same peer share the resolved transfer-size limit.
+    if (last.length + curr.length > last_boundary.max_merge_bytes) {
+        return false;
+    }
+
+    uint64_t last_source_end = 0;
+    uint64_t last_target_end = 0;
+    if (!tryAddUint64(requestSourceAddr(last), last.length, last_source_end) ||
+        !tryAddUint64(last.target_offset, last.length, last_target_end)) {
+        return false;
+    }
+    return last_source_end == requestSourceAddr(curr) &&
+           last_target_end == curr.target_offset;
+}
+
 }  // namespace
 
 MergeResult mergeRequests(const std::vector<Request>& requests,
@@ -2524,65 +2594,12 @@ MergeResult mergeRequests(const std::vector<Request>& requests,
         items.push_back({requests[i], boundaries[i], i});
     }
 
-    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
-        if (a.req.opcode != b.req.opcode) return a.req.opcode < b.req.opcode;
-        if (a.req.target_id != b.req.target_id)
-            return a.req.target_id < b.req.target_id;
-        if (a.req.transport_hint != b.req.transport_hint)
-            return a.req.transport_hint < b.req.transport_hint;
-        if (a.req.target_offset != b.req.target_offset)
-            return a.req.target_offset < b.req.target_offset;
-        return requestSourceAddr(a.req) < requestSourceAddr(b.req);
-    });
-
-    auto can_merge = [](const Item& last, const Item& curr) {
-        if (last.req.opcode != curr.req.opcode ||
-            last.req.target_id != curr.req.target_id) {
-            return false;
-        }
-        // Mixed transport_hint inside one batch must not be merged.
-        if (last.req.transport_hint != curr.req.transport_hint) {
-            return false;
-        }
-        // These fields affect transport selection. Merging
-        // requests with different values would silently apply the first
-        // request's policy to the whole combined transfer.
-        if (last.req.priority != curr.req.priority ||
-            last.req.policy_name != curr.req.policy_name ||
-            last.req.intent_type != curr.req.intent_type) {
-            return false;
-        }
-        // A merged request carries one producer dependency; mixing events
-        // would drop the ordering of the other half.
-        if (last.req.producer_event != curr.req.producer_event) return false;
-        if (!last.boundary.source_key || !curr.boundary.source_key ||
-            !last.boundary.target_key || !curr.boundary.target_key) {
-            return false;
-        }
-        if (last.boundary.source_key != curr.boundary.source_key ||
-            last.boundary.target_key != curr.boundary.target_key) {
-            return false;
-        }
-        if (curr.req.length >
-            std::numeric_limits<size_t>::max() - last.req.length) {
-            return false;
-        }
-        // Requests to the same peer share the resolved transfer-size limit.
-        if (last.req.length + curr.req.length > last.boundary.max_merge_bytes) {
-            return false;
-        }
-
-        uint64_t last_source_end = 0;
-        uint64_t last_target_end = 0;
-        if (!tryAddUint64(requestSourceAddr(last.req), last.req.length,
-                          last_source_end) ||
-            !tryAddUint64(last.req.target_offset, last.req.length,
-                          last_target_end)) {
-            return false;
-        }
-        return last_source_end == requestSourceAddr(curr.req) &&
-               last_target_end == curr.req.target_offset;
-    };
+    // A list already in merge order needs no sort.
+    if (!inMergeOrder(requests.data(), requests.size())) {
+        std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+            return mergeOrderLess(a.req, b.req);
+        });
+    }
 
     std::vector<Item> merged_items;
     merged_items.reserve(items.size());
@@ -2590,7 +2607,11 @@ MergeResult mergeRequests(const std::vector<Request>& requests,
     MergeResult result;
     result.task_lookup.resize(requests.size());
     for (const auto& item : items) {
-        if (merged_items.empty() || !can_merge(merged_items.back(), item)) {
+        // The boundary kept with a merged item is its first input's, which
+        // every later input of the group matches.
+        if (merged_items.empty() || !canJoinMerged(merged_items.back().req,
+                                                   merged_items.back().boundary,
+                                                   item.req, item.boundary)) {
             merged_items.push_back(item);
         } else {
             merged_items.back().req.length += item.req.length;
@@ -2610,13 +2631,15 @@ std::optional<BufferKey> toBufferKey(BufferDesc* buffer) {
     return BufferKey{buffer->addr, buffer->length};
 }
 
+// The registered buffers and merge limit of `request_count` requests from
+// `requests`.
 std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
-    ControlService* metadata, const std::vector<Request>& requests,
+    ControlService* metadata, const Request* requests, size_t request_count,
     const HpTcpTransportConfig& hp_tcp_config,
     const std::unordered_set<SegmentID>& unreachable) {
     // Group requests by target_id so withCachedSegment fires at most once per
     // peer.
-    std::vector<RequestBoundaryInfo> boundaries(requests.size());
+    std::vector<RequestBoundaryInfo> boundaries(request_count);
     // Owning reference: keeps the snapshot alive while we read through it.
     auto local_desc = metadata->segmentManager().getLocal();
 
@@ -2625,7 +2648,7 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
                                       local_desc->getMemory().buffers.empty();
         if (!skip_empty_local) {
             CachedBufferLookup local_lookup(local_desc.get());
-            for (size_t i = 0; i < requests.size(); ++i) {
+            for (size_t i = 0; i < request_count; ++i) {
                 auto source_addr = static_cast<uint64_t>(
                     reinterpret_cast<uintptr_t>(requests[i].source));
                 boundaries[i].source_key = toBufferKey(
@@ -2692,23 +2715,23 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
             });
     };
 
-    bool single_target = !requests.empty();
+    bool single_target = request_count != 0;
     const SegmentID first_target = single_target ? requests[0].target_id : 0;
-    for (size_t i = 1; i < requests.size(); ++i) {
+    for (size_t i = 1; i < request_count; ++i) {
         if (requests[i].target_id != first_target) {
             single_target = false;
             break;
         }
     }
     if (single_target) {
-        resolve_target_group(first_target, requests.size(), [&](auto&& fn) {
-            for (size_t i = 0; i < requests.size(); ++i) fn(i);
+        resolve_target_group(first_target, request_count, [&](auto&& fn) {
+            for (size_t i = 0; i < request_count; ++i) fn(i);
         });
     } else {
         std::unordered_map<SegmentID, std::vector<size_t>> by_target;
         SegmentID last_tid = 0;
         std::vector<size_t>* last_tid_vec = nullptr;
-        for (size_t i = 0; i < requests.size(); ++i) {
+        for (size_t i = 0; i < request_count; ++i) {
             const SegmentID tid = requests[i].target_id;
             if (last_tid_vec != nullptr && tid == last_tid) {
                 last_tid_vec->push_back(i);
@@ -2726,6 +2749,14 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
         }
     }
     return boundaries;
+}
+
+std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
+    ControlService* metadata, const std::vector<Request>& requests,
+    const HpTcpTransportConfig& hp_tcp_config,
+    const std::unordered_set<SegmentID>& unreachable) {
+    return resolveRequestBoundaries(metadata, requests.data(), requests.size(),
+                                    hp_tcp_config, unreachable);
 }
 
 bool TransferEngineImpl::deviceDirectRdmaReady(const Request& request,
@@ -3541,6 +3572,10 @@ Status TransferEngineImpl::submitInSegments(
     PreparedSubmit segment;
     startPreparedSubmit(segment, false);
     const size_t start_task_id = batch->task_list.size();
+    if (merge_requests_ &&
+        inMergeOrder(request_list.data(), request_list.size()))
+        return submitMergeOrderedInSegments(batch, request_list, unreachable,
+                                            owner_kind, segment, start_task_id);
     MergeResult merged;
     // Passed through unmerged, public task i is its own merged request.
     SubmitRoutes routes(transport_selector_.get());
@@ -3594,6 +3629,116 @@ Status TransferEngineImpl::submitInSegments(
         }
         CHECK_STATUS(commitPreparedSubmit(batch, segment, owner_kind));
         begin = end + 1;
+    }
+    return Status::OK();
+}
+
+// submitInSegments() for a list already in merge order, as a sequential
+// layout is. Merged requests are then runs of neighbours, so the list is
+// merged a segment at a time, and each segment goes to the transport before
+// the next is looked at: the transport starts on the first segment while the
+// rest is still being merged. A merged request takes at most a segment's
+// worth of inputs, so a list that merges whole still reaches the transport
+// in segments. Shorter runs merge exactly as in a single submit.
+Status TransferEngineImpl::submitMergeOrderedInSegments(
+    Batch* batch, const std::vector<Request>& request_list,
+    const std::unordered_set<SegmentID>& unreachable, QueueOwnerKind owner_kind,
+    PreparedSubmit& segment, size_t start_task_id) {
+    const size_t count = request_list.size();
+    const size_t limit = submit_segment_size_;
+    // Boundaries of the requests from window_begin on, a segment's worth at
+    // a time.
+    std::vector<RequestBoundaryInfo> window;
+    size_t window_begin = 0;
+    SubmitRoutes routes(transport_selector_.get());
+    MergeResult merged;
+    // The boundary of the open merged request's first input, and how many
+    // inputs it has taken.
+    RequestBoundaryInfo head;
+    size_t run = 0;
+    constexpr size_t kNone = std::numeric_limits<size_t>::max();
+    std::vector<size_t> owner_index;
+    size_t begin = 0;
+    while (begin < count) {
+        merged.request_list.clear();
+        merged.task_lookup.clear();
+        routes.boundaries.clear();
+        size_t end = begin;
+        for (; end < count; ++end) {
+            if (end >= window_begin + window.size()) {
+                window_begin = end;
+                window = resolveRequestBoundaries(
+                    metadata_.get(), request_list.data() + end,
+                    std::min(limit, count - end), hp_tcp_transport_config_,
+                    unreachable);
+            }
+            const RequestBoundaryInfo& boundary = window[end - window_begin];
+            const Request& request = request_list[end];
+            if (!merged.request_list.empty() && run < limit &&
+                canJoinMerged(merged.request_list.back(), head, request,
+                              boundary)) {
+                merged.request_list.back().length += request.length;
+                ++run;
+            } else {
+                // The open merged request is complete. End the segment here
+                // once it has a segment's worth of inputs.
+                if (end - begin >= limit) break;
+                merged.request_list.push_back(request);
+                head = boundary;
+                run = 1;
+            }
+            // A run can cross a window refill. Keep its inputs' keys until
+            // all owners in this segment have been routed.
+            routes.boundaries.push_back(boundary);
+            merged.task_lookup.push_back(merged.request_list.size() - 1);
+        }
+
+        // As in mergeForSubmit(): a merged request over the TCP limit that
+        // would go over TCP is merged again within that limit. Rare, so the
+        // segment's inputs are simply merged again as a single submit would.
+        if (merged.request_list.size() < end - begin) {
+            for (const auto& request : merged.request_list) {
+                if (request.length <= tcpMaxTransferBytes(request.opcode))
+                    continue;
+                if (request.transport_hint == TCP ||
+                    (request.transport_hint == UNSPEC &&
+                     !unreachable.count(request.target_id) &&
+                     getTransportType(request, 0).transport == TCP)) {
+                    const std::vector<Request> inputs(
+                        request_list.begin() + begin,
+                        request_list.begin() + end);
+                    MergeResult remerged;
+                    if (mergeForSubmit(inputs, unreachable, remerged, routes))
+                        remerged = makePassThroughMergeResult(inputs);
+                    merged = std::move(remerged);
+                    break;
+                }
+            }
+        }
+
+        segment.owners.clear();
+        segment.tasks.clear();
+        owner_index.assign(merged.request_list.size(), kNone);
+        for (size_t i = begin; i < end; ++i) {
+            const size_t merged_index = merged.task_lookup[i - begin];
+            const size_t task_id = start_task_id + i;
+            if (owner_index[merged_index] == kNone) {
+                owner_index[merged_index] = segment.owners.size();
+                // Cannot fail: no producer_event and no cancellation.
+                CHECK_STATUS(addPreparedOwner(segment,
+                                              merged.request_list[merged_index],
+                                              unreachable, routes, i - begin));
+                segment.owners.back().owner_task_id = task_id;
+                segment.owners.back().has_owner_task_id = true;
+            } else {
+                segment.owners[owner_index[merged_index]]
+                    .derived_task_ids.push_back(task_id);
+            }
+            segment.tasks.push_back(
+                {owner_index[merged_index], task_id, request_list[i].length});
+        }
+        CHECK_STATUS(commitPreparedSubmit(batch, segment, owner_kind));
+        begin = end;
     }
     return Status::OK();
 }
