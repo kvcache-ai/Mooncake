@@ -56,7 +56,10 @@ fn direct_multi_buffer_read_records_exactly_one_metric() {
     let direct_available = {
         let mut buffers: [&mut [u8]; 2] = [&mut head[..], &mut tail[..]];
         client
-            .batch_get_into_multi_buffers_direct(&mut [MultiBufferGetRequest::new(key, &mut buffers)])
+            .batch_get_into_multi_buffers_direct(&mut [MultiBufferGetRequest::new(
+                key,
+                &mut buffers,
+            )])
             .is_ok()
     };
     assert!(
