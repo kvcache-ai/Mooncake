@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -20,6 +21,8 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -67,6 +70,11 @@ constexpr size_t kAdmissionReadBytes = kReadCountsBytes + 2 * sizeof(uint64_t);
 std::atomic<uint64_t> count_read_count{0};
 std::atomic<uint64_t> admission_read_count{0};
 
+// The location of every registerLocalMemory call, so that a test can check
+// which locations PG gives the transfer engine.
+std::mutex registration_mutex;
+std::vector<std::string> registration_locations;
+
 constexpr char kGetTransferStatusSymbol[] =
     "_ZN8mooncake14TransferEngine17getTransferStatusEmmRNS_"
     "9Transport14TransferStatusE";
@@ -75,6 +83,9 @@ constexpr char kSubmitTransferSymbol[] =
     "9Transport15TransferRequestESaIS3_EE";
 constexpr char kResolvePeerSymbol[] =
     "_ZNK8mooncake11LinkManager11resolvePeerEi";
+constexpr char kRegisterLocalMemorySymbol[] =
+    "_ZN8mooncake14TransferEngine19registerLocalMemoryEPvmRKNSt7__cxx1112basic_"
+    "stringIcSt11char_traitsIcESaIcEEEbb";
 
 using GetTransferStatus = mooncake::Status (*)(mooncake::TransferEngine*,
                                                mooncake::BatchID, size_t,
@@ -84,6 +95,8 @@ using SubmitTransfer =
                          const std::vector<mooncake::TransferRequest>&);
 using ResolvePeer = std::optional<mooncake::SegmentID> (*)(
     const mooncake::LinkManager*, mooncake::GlobalRank);
+using RegisterLocalMemory = int (*)(mooncake::TransferEngine*, void*, size_t,
+                                    const std::string&, bool, bool);
 
 void* findRealSymbol(const char* name) {
     if (auto symbol = dlsym(RTLD_NEXT, name)) return symbol;
@@ -111,6 +124,12 @@ SubmitTransfer findRealSubmitTransfer() {
 ResolvePeer findRealResolvePeer() {
     static auto real =
         reinterpret_cast<ResolvePeer>(findRealSymbol(kResolvePeerSymbol));
+    return real;
+}
+
+RegisterLocalMemory findRealRegisterLocalMemory() {
+    static auto real = reinterpret_cast<RegisterLocalMemory>(
+        findRealSymbol(kRegisterLocalMemorySymbol));
     return real;
 }
 
@@ -188,6 +207,20 @@ Status TransferEngine::submitTransfer(
     return result;
 }
 
+int TransferEngine::registerLocalMemory(void* addr, size_t length,
+                                        const std::string& location,
+                                        bool remote_accessible,
+                                        bool update_metadata) {
+    auto real = findRealRegisterLocalMemory();
+    if (!real) std::abort();
+    {
+        std::lock_guard<std::mutex> lock(registration_mutex);
+        registration_locations.push_back(location);
+    }
+    return real(this, addr, length, location, remote_accessible,
+                update_metadata);
+}
+
 Status TransferEngine::getTransferStatus(BatchID batch_id, size_t task_id,
                                          TransferStatus& status) {
     auto real = findRealGetTransferStatus();
@@ -225,7 +258,8 @@ Status TransferEngine::getTransferStatus(BatchID batch_id, size_t task_id,
 extern "C" int mooncakePgTestFaultAvailable() {
     return findRealGetTransferStatus() != nullptr &&
            findRealSubmitTransfer() != nullptr &&
-           findRealResolvePeer() != nullptr;
+           findRealResolvePeer() != nullptr &&
+           findRealRegisterLocalMemory() != nullptr;
 }
 
 extern "C" void mooncakePgTestClearFailedTargets() {
@@ -275,4 +309,17 @@ extern "C" uint64_t mooncakePgTestGetCountReadCount() {
 
 extern "C" uint64_t mooncakePgTestGetAdmissionReadCount() {
     return admission_read_count.load(std::memory_order_acquire);
+}
+
+// The registerLocalMemory calls so far whose location starts with
+// `location_prefix`; "" counts them all.
+extern "C" uint64_t mooncakePgTestCountRegistrations(
+    const char* location_prefix) {
+    const std::string_view prefix(location_prefix);
+    std::lock_guard<std::mutex> lock(registration_mutex);
+    return std::count_if(registration_locations.begin(),
+                         registration_locations.end(),
+                         [&](const std::string& location) {
+                             return location.starts_with(prefix);
+                         });
 }

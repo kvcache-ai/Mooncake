@@ -188,6 +188,9 @@ class TransferFault:
         self._get_admission_reads = self._library.mooncakePgTestGetAdmissionReadCount
         self._get_admission_reads.argtypes = []
         self._get_admission_reads.restype = ctypes.c_uint64
+        self._count_registrations = self._library.mooncakePgTestCountRegistrations
+        self._count_registrations.argtypes = [ctypes.c_char_p]
+        self._count_registrations.restype = ctypes.c_uint64
         if local_rank < 0:
             raise ValueError("local rank must be non-negative")
         self._local_rank = local_rank
@@ -278,3 +281,7 @@ class TransferFault:
     @property
     def admission_reads(self) -> int:
         return int(self._get_admission_reads())
+
+    def registrations(self, location_prefix: str = "") -> int:
+        """Memory registrations so far whose location starts with the prefix."""
+        return int(self._count_registrations(location_prefix.encode()))

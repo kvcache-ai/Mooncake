@@ -1634,7 +1634,8 @@ std::shared_ptr<P2PDeviceWorker> P2PDeviceWorkerManager::getCPUWorker(
 }
 
 std::shared_ptr<P2PDeviceWorker> P2PDeviceWorkerManager::getCUDAWorker(
-    int cuda_device_index, TransferEngine* engine) {
+    int cuda_device_index, const std::string& location,
+    TransferEngine* engine) {
     std::lock_guard<std::mutex> lock(manager_mutex_);
 
     auto it = workers_.find(cuda_device_index);
@@ -1643,8 +1644,7 @@ std::shared_ptr<P2PDeviceWorker> P2PDeviceWorkerManager::getCUDAWorker(
     }
 
     auto worker = std::make_shared<P2PDeviceWorker>(
-        engine, GPU_PREFIX + std::to_string(cuda_device_index),
-        /* is_cpu */ false, cuda_device_index);
+        engine, location, /* is_cpu */ false, cuda_device_index);
     workers_[cuda_device_index] = worker;
     return worker;
 }

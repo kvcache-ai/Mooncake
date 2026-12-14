@@ -16,12 +16,11 @@
 //   the context PyTorch XPU allocates in, so PG buffers and tensors mix freely.
 // - The current device is per thread, as in CUDA. Devices are numbered as
 //   PyTorch numbers them: the discrete GPUs of the first Level Zero platform
-//   that has any, or else its integrated GPUs.
+//   that has any, or else its integrated GPUs. TENT numbers XPU devices its
+//   own way, so PG registers XPU memory with TENT under no device location
+//   and this header defines no GPU_PREFIX.
 
 #include <cstddef>
-#include <string>
-
-const static std::string GPU_PREFIX = "xpu:";
 
 // The XPU worker holds each task's stream with a SYCL host task, which keeps a
 // thread of the SYCL host-task pool busy until the worker releases the task.

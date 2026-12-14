@@ -15,6 +15,7 @@ from pg_test_utils import (
     resolve_spawn_timeout,
     wait_until,
 )
+from transfer_fault_injection import TransferFault, preload_transfer_fault
 
 
 def _basic_init_worker(ctx: MooncakePGWorkerContext) -> None:
@@ -29,6 +30,23 @@ def _basic_init_worker(ctx: MooncakePGWorkerContext) -> None:
     tensor = torch.tensor([ctx.rank + 1], dtype=torch.int32, device=device)
     dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
     ctx.record_result({"sum": int(tensor.cpu().item())})
+
+
+def _device_memory_location_worker(
+    ctx: MooncakePGWorkerContext, fault_library: str
+) -> None:
+    """Count the locations PG gives the transfer engine for its memory."""
+    device = ctx.init_group()
+    fault = TransferFault(fault_library, local_rank=ctx.rank)
+    tensor = torch.tensor([ctx.rank + 1], dtype=torch.int32, device=device)
+    dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+    ctx.record_result(
+        {
+            "sum": int(tensor.cpu().item()),
+            "registrations": fault.registrations(),
+            "xpu_registrations": fault.registrations("xpu:"),
+        }
+    )
 
 
 def _null_init_worker(ctx: MooncakePGWorkerContext) -> None:
@@ -287,6 +305,24 @@ class TestMooncakePGInitFunctionalXPU(
     _InitFunctionalMixin, MooncakePGXPUBackendTestCase
 ):
     world_size = 2
+
+    def test_tent_locates_xpu_memory(self) -> None:
+        """PG names no XPU device when it registers memory with TENT.
+
+        TENT finds the device from the pointer, in its own numbering of the
+        GPUs, which can differ from PyTorch's; an "xpu:N" from PG would
+        replace the device TENT found.
+        """
+        with preload_transfer_fault() as fault_library:
+            rows = self.spawn_backend_and_collect(
+                _device_memory_location_worker, str(fault_library)
+            )
+        self.assert_all_ok(rows)
+        expected = sum(range(1, self.world_size + 1))
+        for row in rows:
+            self.assertEqual(row["sum"], expected)
+            self.assertGreater(row["registrations"], 0, f"rank {row['rank']}")
+            self.assertEqual(row["xpu_registrations"], 0, f"rank {row['rank']}")
 
 
 if __name__ == "__main__":

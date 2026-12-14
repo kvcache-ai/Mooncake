@@ -581,7 +581,7 @@ PGResult<void> MooncakeCommunicator::initialize(
 #endif
 
     // Memory location for device-specific buffers. Always kWildcardLocation for
-    // a CPU communicator.
+    // a CPU communicator, and for an XPU one (see below).
     std::optional<GpuDeviceGuard> device_guard;
     std::string location = kWildcardLocation;
     if (!is_cpu_) {
@@ -606,7 +606,14 @@ PGResult<void> MooncakeCommunicator::initialize(
             PG_TRY_CUDA(cudaGetDevice(&device_index_));
         }
         PG_TRY(device_guard, GpuDeviceGuard::create(device_index_));
+#ifndef USE_XPU
         location = GPU_PREFIX + std::to_string(device_index_);
+#else
+        // TENT finds the device of XPU memory from its pointer, in TENT's
+        // numbering of every Level Zero GPU. device_index_ is PyTorch's number,
+        // which leaves out integrated GPUs when a discrete one is present, and
+        // an "xpu:N" from PG would replace the device TENT found.
+#endif
     }
     if (active_ranks_mirror_ && active_ranks_mirror_is_device_) {
         PG_TRY(active_ranks_mirror_stream_,
@@ -693,7 +700,7 @@ PGResult<void> MooncakeCommunicator::initialize(
         worker_ = context_.worker_manager.GetCPUWorker();
     } else {
         p2p_device_worker_ = context_.p2p_device_worker_manager.getCUDAWorker(
-            device_index_, context_.engine);
+            device_index_, location, context_.engine);
         worker_ = context_.worker_manager.GetCUDAWorker(device_index_);
         preloadReduceKernels();
     }
