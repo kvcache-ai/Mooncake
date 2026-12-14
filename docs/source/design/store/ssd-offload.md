@@ -142,6 +142,13 @@ Step by step:
 4. **Transfer data**: Remote restores use the Transfer Engine (RDMA or TCP). The same-process pinned branch submits H2D copies from the local restore arena and supports per-object source offsets for tensor payloads.
 5. **Release buffer**: Remote restores call `release_offload_buffer(batch_id)` and retain TTL GC as a failure fallback. A same-process allocation is held by an RAII owner through the synchronous H2D operation and released automatically on success or failure; it is never published in the remote batch map.
 
+`get_buffer()` and `batch_get_buffer()` prefer memory replicas. If a memory
+transfer fails with `TRANSFER_FAIL`, they refresh the query and try a complete,
+same-sized `LOCAL_DISK` replica with a fresh lease, using the existing SSD
+checksum and lease checks. This fallback preserves the memory replica's route, so an
+owner that recovers can serve subsequent reads. It starts after the memory
+transfer has failed or timed out; it does not shorten the transport timeout.
+
 ### Failed-Disk Tier Fencing
 
 When a local SSD fails at runtime, `FileStorage` can fence the client's `LOCAL_DISK` tier so the master stops routing reads or offload work to the dead disk. Currently, only `BucketStorageBackend` wires disk I/O errors into `NotifyDiskError`.

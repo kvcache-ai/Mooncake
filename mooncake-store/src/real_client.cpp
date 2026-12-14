@@ -526,6 +526,18 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
         qr.resolved_tenant_id, qr.hot_cache_token);
 }
 
+const Replica::Descriptor *SelectLocalDiskFallback(const QueryResult &query,
+                                                   uint64_t total_size) {
+    for (const auto &replica : query.replicas) {
+        if (replica.status == ReplicaStatus::COMPLETE &&
+            replica.is_local_disk_replica() &&
+            calculate_total_size(replica) == total_size) {
+            return &replica;
+        }
+    }
+    return nullptr;
+}
+
 bool IsLocalDiskMasterLeaseExpired(const QueryResult &query_result,
                                    const std::string &key) {
     if (!query_result.IsLeaseExpired()) return false;
@@ -4253,8 +4265,51 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     auto buffer_handle =
         std::make_shared<BufferHandle>(std::move(*alloc_result));
 
+    std::optional<QueryResult> disk_query;
+    if (!best_replica->is_local_disk_replica()) {
+        // MEMORY / DISK / DFS: use client_->Get. FilterQueryResult preserves
+        // the selected medium while allowing memory affinity to follow the
+        // destination.
+        auto runtime_accelerator =
+            device::GetAcceleratorRegistry().RuntimeAccelerators();
+        if ((replica.is_disk_replica() || replica.is_dfs_replica()) &&
+            runtime_accelerator.FindDeviceForPointer(buffer_handle->ptr())) {
+            LOG(WARNING)
+                << (replica.is_dfs_replica() ? "DFS" : "DISK")
+                << " replica for key '" << key
+                << "' received a device pointer from the allocator; "
+                << "file I/O cannot write to GPU memory — read will fail. "
+                << "Ensure client_buffer_allocator_ returns host memory.";
+        }
+
+        std::vector<Slice> slices;
+        allocateSlices(slices, replica, buffer_handle->ptr());
+        auto filtered_qr = FilterQueryResult(query_result.value(), replica);
+        auto get_result = client_->Get(key, filtered_qr, slices);
+        if (get_result) {
+            return buffer_handle;
+        }
+        LOG(ERROR) << "Get failed for key: " << key
+                   << " with error: " << toString(get_result.error());
+        if (!replica.is_memory_replica() ||
+            get_result.error() != ErrorCode::TRANSFER_FAIL) {
+            return nullptr;
+        }
+        // The hot transfer may have outlived the original read lease.
+        auto refreshed = client_->Query(key);
+        if (!refreshed) {
+            return nullptr;
+        }
+        disk_query.emplace(std::move(*refreshed));
+        best_replica = SelectLocalDiskFallback(*disk_query, total_length);
+        if (!best_replica) {
+            return nullptr;
+        }
+    }
+
     if (best_replica->is_local_disk_replica()) {
         // LOCAL_DISK: data is on remote node's SSD. Use offload RPC.
+        const auto &read_query = disk_query ? *disk_query : *query_result;
         const auto &endpoint =
             best_replica->get_local_disk_descriptor().transport_endpoint;
         std::unordered_map<std::string, std::vector<Slice>> objects;
@@ -4270,8 +4325,7 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
             // once). kUnknown surfaces the plain miss.
             if (heal_dangling_disk_replica) {
                 const auto heal = heal_disk_replica_for_read(
-                    key, *best_replica,
-                    query_result.value().resolved_tenant_id);
+                    key, *best_replica, read_query.resolved_tenant_id);
                 if (heal != DiskReadHealResult::kUnknown) {
                     return get_buffer_internal(key, client_buffer_allocator,
                                                /*heal_dangling_disk_replica=*/
@@ -4280,44 +4334,20 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
             }
             return nullptr;
         }
-        auto checksum_result =
-            client_->VerifyObjectChecksum(key, objects.at(key), total_length,
-                                          query_result.value().object_checksum);
+        auto checksum_result = client_->VerifyObjectChecksum(
+            key, objects.at(key), total_length, read_query.object_checksum);
         if (!checksum_result) {
             LOG(ERROR) << "SSD checksum verification failed for key '" << key
                        << "': " << toString(checksum_result.error());
             return nullptr;
         }
-        if (IsLocalDiskMasterLeaseExpired(query_result.value(), key)) {
+        if (IsLocalDiskMasterLeaseExpired(read_query, key)) {
             return nullptr;
         }
         return buffer_handle;
     }
 
-    // MEMORY / DISK / DFS: use client_->Get. FilterQueryResult preserves the
-    // selected medium while allowing memory affinity to follow the destination.
-    auto runtime_accelerator =
-        device::GetAcceleratorRegistry().RuntimeAccelerators();
-    if ((replica.is_disk_replica() || replica.is_dfs_replica()) &&
-        runtime_accelerator.FindDeviceForPointer(buffer_handle->ptr())) {
-        LOG(WARNING) << (replica.is_dfs_replica() ? "DFS" : "DISK")
-                     << " replica for key '" << key
-                     << "' received a device pointer from the allocator; "
-                     << "file I/O cannot write to GPU memory — read will fail. "
-                     << "Ensure client_buffer_allocator_ returns host memory.";
-    }
-
-    std::vector<Slice> slices;
-    allocateSlices(slices, replica, buffer_handle->ptr());
-    auto filtered_qr = FilterQueryResult(query_result.value(), replica);
-    auto get_result = client_->Get(key, filtered_qr, slices);
-    if (!get_result) {
-        LOG(ERROR) << "Get failed for key: " << key
-                   << " with error: " << toString(get_result.error());
-        return nullptr;
-    }
-
-    return buffer_handle;
+    return nullptr;
 }
 
 // Implementation of get_buffer method
@@ -4741,6 +4771,25 @@ RealClient::batch_get_buffer_internal(
                 final_results[op.original_index] =
                     std::make_shared<BufferHandle>(
                         std::move(*op.buffer_handle));
+            } else if (op_status[i].error() == ErrorCode::TRANSFER_FAIL &&
+                       valid_ops[i]
+                           .query_result.replicas.front()
+                           .is_memory_replica()) {
+                auto &op = valid_ops[i];
+                auto disk_query = client_->Query(op.key);
+                if (!disk_query) {
+                    continue;
+                }
+                const auto *disk =
+                    SelectLocalDiskFallback(*disk_query, op.total_size);
+                if (disk) {
+                    disk_ops.emplace_back(DiskKeyOp{
+                        .original_index = op.original_index,
+                        .key = op.key,
+                        .query_result = FilterQueryResult(*disk_query, *disk),
+                        .buffer_handle = std::move(op.buffer_handle),
+                        .total_size = op.total_size});
+                }
             }
         }
     }

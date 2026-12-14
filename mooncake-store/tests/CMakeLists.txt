@@ -90,6 +90,32 @@ add_store_test(real_client_heartbeat_test real_client_heartbeat_test.cpp)
 add_store_test(real_client_heartbeat_progress_test
                real_client_heartbeat_progress_test.cpp)
 add_store_test(real_client_direct_read_test real_client_direct_read_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(
+    Python3
+    COMPONENTS Interpreter
+    REQUIRED)
+  add_executable(ssd_fallback_node ssd_fallback_node.cpp)
+  target_link_libraries(
+    ssd_fallback_node PRIVATE mooncake_store transfer_engine asio_shared
+                              gflags::gflags)
+  foreach(read_mode single batch)
+    foreach(fault pause crash)
+      set(test_name ssd_fallback_${read_mode}_${fault})
+      add_test(
+        NAME ${test_name}
+        COMMAND
+          ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/ssd_fallback_test.py --master
+          $<TARGET_FILE:mooncake_master> --node
+          $<TARGET_FILE:ssd_fallback_node> --work-dir
+          ${CMAKE_CURRENT_BINARY_DIR}/${test_name} --read-mode ${read_mode}
+          --fault ${fault})
+      set_tests_properties(${test_name} PROPERTIES TIMEOUT 150 ENVIRONMENT
+                                                   "MOONCAKE_STORE_CHECKSUM=1")
+    endforeach()
+  endforeach()
+endif()
 add_store_test(local_shm_conflict_test local_shm_conflict_test.cpp)
 add_store_test(ranged_disk_lease_test ranged_disk_lease_test.cpp)
 add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
@@ -699,9 +725,13 @@ add_ha_test(master_service_ha_test ha/master_service_ha_test.cpp)
 
 foreach(
   target
-  hot_standby_service_test oplog_applier_test oplog_batch_codec_test
-  oplog_batch_standby_reader_test oplog_batch_storage_test
-  ordered_oplog_writer_test ha_journal_test)
+  hot_standby_service_test
+  oplog_applier_test
+  oplog_batch_codec_test
+  oplog_batch_standby_reader_test
+  oplog_batch_storage_test
+  ordered_oplog_writer_test
+  ha_journal_test)
   target_link_libraries(${target} PRIVATE Mooncake::xxhash)
 endforeach()
 
