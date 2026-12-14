@@ -155,9 +155,8 @@ bool storageRangesOverlap(const at::Tensor& a, const at::Tensor& b) {
 
 const void* inplaceSlotPtr(const std::vector<at::Tensor>& peers, int rank) {
     if (rank < 0 || static_cast<size_t>(rank) >= peers.size()) return nullptr;
-    return isDirectlyAddressableContiguous(peers[rank])
-               ? peers[rank].data_ptr()
-               : nullptr;
+    return isDirectlyAddressableContiguous(peers[rank]) ? peers[rank].data_ptr()
+                                                        : nullptr;
 }
 
 std::optional<at::Tensor> tryViewContiguousPeerTensors(
@@ -190,11 +189,12 @@ std::optional<at::Tensor> tryViewContiguousPeerTensors(
         base_offset);
 }
 
-at::Tensor packPeerTensors(const std::vector<at::Tensor>& tensors,
-                           const at::Tensor& reference, int active_size) {
+std::pair<at::Tensor, bool> packPeerTensors(
+    const std::vector<at::Tensor>& tensors, const at::Tensor& reference,
+    int active_size) {
     if (auto flat =
             tryViewContiguousPeerTensors(tensors, reference, active_size)) {
-        return std::move(*flat);
+        return {std::move(*flat), false};
     }
     const int64_t elements_per_peer = reference.numel();
     auto packed =
@@ -207,7 +207,7 @@ at::Tensor packPeerTensors(const std::vector<at::Tensor>& tensors,
                     elements_per_peer)
             .copy_(tensors[index].reshape({elements_per_peer}));
     }
-    return packed;
+    return {std::move(packed), true};
 }
 
 std::function<void()> makeCopyBackToPeerTensors(
@@ -215,6 +215,7 @@ std::function<void()> makeCopyBackToPeerTensors(
     return [packed = std::move(packed),
             outputs = std::move(outputs)]() mutable {
         if (outputs.empty()) return;
+        at::NoGradGuard no_grad;
         const int64_t elements_per_peer = outputs.front().numel();
         for (size_t index = 0; index < outputs.size(); ++index) {
             outputs[index].copy_(
@@ -264,7 +265,10 @@ at::Tensor makeContiguousOutput(const at::Tensor& tensor) {
 std::function<void()> makeCopyBackToTensor(const at::Tensor& output,
                                            const at::Tensor& packed) {
     if (output.is_same(packed)) return {};
-    return [output, packed]() mutable { output.copy_(packed); };
+    return [output, packed]() mutable {
+        at::NoGradGuard no_grad;
+        output.copy_(packed);
+    };
 }
 
 std::vector<int32_t> convertRanks(const std::vector<int>& ranks) {
@@ -621,6 +625,7 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::recv(
     std::function<void()> post_completion;
     if (!output.is_same(target)) {
         post_completion = [output, target, is_cpu = isCpu_]() mutable {
+            at::NoGradGuard no_grad;
             output.copy_(target);
             if (!is_cpu) currentCudaStream(output).synchronize();
         };
@@ -670,9 +675,9 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::allgather(
     auto packed_input = makeContiguous(input);
     auto outputs = outputTensors.back();
     const int active_size = getSize();
-    auto [packed_output, post_completion] = preparePeerOutputBuffer(
-        outputs, packed_input, active_size, packed_input,
-        inplaceSlotPtr(outputs, rank_));
+    auto [packed_output, post_completion] =
+        preparePeerOutputBuffer(outputs, packed_input, active_size,
+                                packed_input, inplaceSlotPtr(outputs, rank_));
 
     std::vector<at::Tensor> keep_alive{input, packed_input, packed_output};
     if (post_completion) {
@@ -728,12 +733,17 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::alltoall(
     const auto reference = inputTensors.front();
     const int active_size = getSize();
     validateEqualPeerTensors(outputTensors, reference, active_size);
-    auto packed_input = packPeerTensors(inputTensors, reference, active_size);
+    auto [packed_input, staged_input] =
+        packPeerTensors(inputTensors, reference, active_size);
     auto [packed_output, post_completion] = preparePeerOutputBuffer(
         outputTensors, reference, active_size, packed_input,
         /*allowed_inplace_ptr=*/nullptr);
 
     std::vector<at::Tensor> keep_alive{packed_input, packed_output};
+    if (staged_input) {
+        keep_alive.insert(keep_alive.end(), inputTensors.begin(),
+                          inputTensors.end());
+    }
     if (post_completion) {
         keep_alive.insert(keep_alive.end(), outputTensors.begin(),
                           outputTensors.end());
@@ -837,9 +847,11 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::scatter(
     auto output = outputTensors.back();
     auto packed_output = makeContiguousOutput(output);
     at::Tensor packed_input;
+    bool staged_input = false;
     if (is_root) {
         const auto& inputs = inputTensors.back();
-        packed_input = packPeerTensors(inputs, packed_output, getSize());
+        std::tie(packed_input, staged_input) =
+            packPeerTensors(inputs, packed_output, getSize());
         if (packed_output.is_same(output) &&
             storageRangesOverlap(packed_input, packed_output) &&
             packed_output.data_ptr() != inplaceSlotPtr(inputs, rank_)) {
@@ -848,6 +860,10 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::scatter(
     }
 
     std::vector<at::Tensor> keep_alive{output, packed_output, packed_input};
+    if (staged_input) {
+        const auto& inputs = inputTensors.back();
+        keep_alive.insert(keep_alive.end(), inputs.begin(), inputs.end());
+    }
     auto post_completion = makeCopyBackToTensor(output, packed_output);
     return launchCollective<mooncakePgScatterCpu, mooncakePgScatterGpu>(
         c10d::OpType::SCATTER, "mooncakePgScatter", packed_output,
