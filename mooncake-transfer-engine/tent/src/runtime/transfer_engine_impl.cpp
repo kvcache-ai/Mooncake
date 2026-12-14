@@ -88,6 +88,10 @@ struct Batch {
     // it for deconstruct(), which reclaims the freelist unconditionally.
     size_t reclaim_failures{0};
     bool reclaim_abandoned{false};
+    // Number of tasks the last finished getBatchStatus() found all terminal,
+    // 0 if it found any pending or a poll is under way. freeBatch() trusts
+    // it only while the task list still has that many tasks.
+    size_t all_terminal_tasks{0};
 
     struct SubmitHook {
         size_t start_task_id{0};
@@ -1521,7 +1525,21 @@ Status TransferEngineImpl::freeBatch(BatchID batch_id) {
             // failing freeBatch(): the lazy sweep retries, rate-limits and
             // eventually quarantines a permanently stuck batch.
             TransferStatus overall_status;
-            auto status = getTransferStatus(batch_id, overall_status);
+            // The caller's last poll usually found every task terminal
+            // already; a terminal task stays terminal, so polling all of
+            // them again would find the same. A poll also sends again a
+            // notification that an earlier one could not deliver, so poll
+            // while one is owed.
+            const bool known_terminal =
+                !batch->task_list.empty() &&
+                batch->all_terminal_tasks == batch->task_list.size() &&
+                std::all_of(
+                    batch->submit_hooks.begin(), batch->submit_hooks.end(),
+                    [](const Batch::SubmitHook& hook) { return hook.fired; });
+            auto status = known_terminal
+                              ? Status::OK()
+                              : getTransferStatus(batch_id, overall_status);
+            if (known_terminal) overall_status.s = COMPLETED;
             if (status.ok() && overall_status.s != PENDING) {
                 for (size_t type = 0; type < kSupportedTransportTypes; ++type) {
                     auto& transport = transport_list_[type];
@@ -4680,6 +4698,9 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
         return Status::InvalidArgument("Batch is not alive" LOC_MARK);
     CHECK_STATUS(refillDispatchWindow());
     Batch* batch = (Batch*)(batch_id);
+    // A poll can resubmit a task through failover and still return early;
+    // until it reaches the end, nothing is known to be terminal.
+    batch->all_terminal_tasks = 0;
     overall_status.s = PENDING;
     overall_status.transferred_bytes = 0;
     size_t success_tasks = 0;
@@ -4775,6 +4796,8 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
         overall_status.s = worst_failure;
     }
     // else: some tasks still PENDING → overall_status.s stays PENDING
+    if (overall_status.s != PENDING)
+        batch->all_terminal_tasks = batch->task_list.size();
     // A hook belongs to its own submit interval. Other intervals can still
     // be pending or failed without withholding this interval's notification.
     CHECK_STATUS(maybeFireSubmitHooks(batch));
