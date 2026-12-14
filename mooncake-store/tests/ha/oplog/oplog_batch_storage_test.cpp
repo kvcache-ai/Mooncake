@@ -1761,6 +1761,24 @@ TEST(OpLogNamespaceTest, SustainedAppendsDoNotStarveBoundedValidation) {
     EXPECT_FALSE(storage.cold_start_required());
 }
 
+TEST(OpLogNamespaceTest, CancellationStopsBetweenHistoryPages) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 513);
+    size_t pages = 0;
+    bool cancelled = false;
+    backend.before_range = [&](std::string_view begin) {
+        if (begin.find("/batches/") == std::string_view::npos) return;
+        if (++pages == 2) cancelled = true;
+    };
+    OpLogBatchStorage storage("clusterA", backend);
+    const auto result =
+        storage.EnsureNamespaceReady([&] { return cancelled; });
+    EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED, result.error);
+    EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure, result.disposition);
+    EXPECT_EQ(2u, pages);
+    EXPECT_EQ(0u, backend.reset_attempts);
+}
+
 TEST(OpLogNamespaceTest, ProducerCannotInitializeOrWriteAnUngatedNamespace) {
     NamespaceHaKvBackend backend;
     OpLogBatchStorage storage("clusterA", backend);

@@ -108,7 +108,8 @@ OpLogBatchStorage::OpLogBatchStorage(std::string cluster_id,
 
 NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
     NamespaceMarkerCompare& marker, DurablePrefix* prefix_out,
-    bool validate_history, NamespaceResetCompare* reset) const {
+    bool validate_history, NamespaceResetCompare* reset,
+    const std::function<bool()>& cancelled) const {
     using Disposition = NamespaceInitDisposition;
     const std::array<std::string, 7> keys{
         BuildNamespaceMarkerKey(cluster_id_),
@@ -240,6 +241,9 @@ NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
                 BuildBatchRecordKey(cluster_id_, prefix.batch_id) + '\0';
             std::vector<KvPair> page;
             while (last_batch < prefix.batch_id && begin < end) {
+                if (cancelled && cancelled()) {
+                    return ErrorCode::ETCD_CTX_CANCELLED;
+                }
                 page.clear();
                 const ErrorCode range_error = backend_.Range(
                     begin, end, kNamespaceValidationPageSize, page);
@@ -298,6 +302,9 @@ NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
             return ErrorCode::OK;
         };
         error = validate();
+        if (error == ErrorCode::ETCD_CTX_CANCELLED) {
+            return {Disposition::kRetryableFailure, error};
+        }
         if (read_failed) return {Disposition::kRetryableFailure, error};
 
         // Bound the scan by the prefix observed above: appends never extend it.
@@ -357,7 +364,8 @@ NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
     return {Disposition::kRetryableFailure, ErrorCode::ETCD_TRANSACTION_FAIL};
 }
 
-NamespaceInitResult OpLogBatchStorage::EnsureNamespaceReady() {
+NamespaceInitResult OpLogBatchStorage::EnsureNamespaceReady(
+    const std::function<bool()>& cancelled) {
     using Disposition = NamespaceInitDisposition;
     if (!IsValidClusterId())
         return {Disposition::kResetFailed, ErrorCode::INVALID_PARAMS};
@@ -427,8 +435,8 @@ NamespaceInitResult OpLogBatchStorage::EnsureNamespaceReady() {
     LOG(INFO) << "OpLog namespace state=Validating cluster=" << cluster_id_;
     NamespaceMarkerCompare expected_marker;
     NamespaceResetCompare expected_reset;
-    auto result =
-        ValidateNamespaceState(expected_marker, nullptr, true, &expected_reset);
+    auto result = ValidateNamespaceState(expected_marker, nullptr, true,
+                                        &expected_reset, cancelled);
     if (result.disposition == Disposition::kValidatedExisting) {
         const auto error = BindNamespaceMarker(expected_marker.value);
         if (!observed_marker || expected_marker.value != *observed_marker)
@@ -460,7 +468,12 @@ NamespaceInitResult OpLogBatchStorage::EnsureNamespaceReady() {
         EncodeNamespaceMarker({.cluster_id = cluster_id_,
                                .incarnation = UuidToString(generate_uuid())});
     const auto reset = backend_.ResetNamespace(cluster_id_, expected_marker,
-                                              expected_reset, initialized);
+                                              expected_reset, initialized,
+                                              cancelled);
+    if (reset.error == ErrorCode::ETCD_CTX_CANCELLED) {
+        return finish({Disposition::kRetryableFailure, reset.error},
+                      "reset-cancelled");
+    }
     if (reset.status == KvWriteStatus::kRejected) {
         return finish({Disposition::kResetFailed, reset.ToLegacyError()},
                       "reset-rejected");
@@ -477,7 +490,8 @@ NamespaceInitResult OpLogBatchStorage::EnsureNamespaceReady() {
               << " operation=reset-reconciliation outcome="
               << static_cast<int>(reset.status);
     NamespaceMarkerCompare current_marker;
-    result = ValidateNamespaceState(current_marker);
+    result = ValidateNamespaceState(current_marker, nullptr, true, nullptr,
+                                    cancelled);
     if (result.disposition == Disposition::kValidatedExisting &&
         (current_marker.kind != expected_marker.kind ||
          current_marker.value != expected_marker.value)) {

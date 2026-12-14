@@ -762,6 +762,19 @@ KvWriteResult RedisHaKvBackend::ResetNamespace(
     std::string_view cluster_id, const NamespaceMarkerCompare& expected_marker,
     const NamespaceResetCompare& expected_reset,
     const std::string& initialized_marker) {
+    return ResetNamespace(cluster_id, expected_marker, expected_reset,
+                          initialized_marker, {});
+}
+
+KvWriteResult RedisHaKvBackend::ResetNamespace(
+    std::string_view cluster_id, const NamespaceMarkerCompare& expected_marker,
+    const NamespaceResetCompare& expected_reset,
+    const std::string& initialized_marker,
+    const std::function<bool()>& cancelled) {
+    const auto is_cancelled = [&] { return cancelled && cancelled(); };
+    if (is_cancelled()) {
+        return KvWriteResult::FromError(ErrorCode::ETCD_CTX_CANCELLED);
+    }
     if (!IsValidClusterIdComponent(std::string(cluster_id))) {
         return KvWriteResult::FromError(ErrorCode::INVALID_PARAMS);
     }
@@ -815,6 +828,9 @@ KvWriteResult RedisHaKvBackend::ResetNamespace(
     std::string cursor = "0";
     std::string scan_endpoint;
     do {
+        if (is_cancelled()) {
+            return KvWriteResult::FromError(ErrorCode::ETCD_CTX_CANCELLED);
+        }
         std::vector<std::string> keys{control_key, marker->redis_key};
         {
             auto lease = client_->Execute(
@@ -872,6 +888,9 @@ KvWriteResult RedisHaKvBackend::ResetNamespace(
         // reply, and renew/ACK the owner on empty pages as well.
         size_t offset = 2;
         do {
+            if (is_cancelled()) {
+                return KvWriteResult::FromError(ErrorCode::ETCD_CTX_CANCELLED);
+            }
             const size_t count = std::min(kResetPageSize, keys.size() - offset);
             std::vector<std::string> command{"EVAL", kResetDeleteScript,
                                              std::to_string(2 + count),

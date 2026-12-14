@@ -100,6 +100,13 @@ TEST(RedisHaKvBackendTest, ResetRejectsInvalidNamespaceBeforeConnecting) {
                   .error);
 }
 
+TEST(RedisHaKvBackendTest, ResetHonorsCancellationBeforeClaim) {
+    RedisHaKvBackend backend;
+    const auto result = backend.ResetNamespace(
+        "valid", {}, {}, "new", [] { return true; });
+    EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED, result.error);
+}
+
 #ifndef STORE_USE_REDIS
 TEST(RedisHaKvBackendTest, WritesRemainUnavailableWithoutRedisSupport) {
     RedisHaKvBackend backend;

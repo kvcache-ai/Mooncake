@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -30,7 +31,8 @@ class OpLogBatchStorage {
 
     // Standby-only destructive recovery. Producers must use InitDurablePrefix
     // or ClaimProducerView, which never reset or adopt a new incarnation.
-    NamespaceInitResult EnsureNamespaceReady();
+    NamespaceInitResult EnsureNamespaceReady(
+        const std::function<bool()>& cancelled = {});
     ErrorCode ValidateNamespaceIncarnation() const;
     // Bounded, read-only controls check for polling and promotion.
     ErrorCode ValidateNamespaceControls() const;
@@ -68,7 +70,8 @@ class OpLogBatchStorage {
     NamespaceInitResult ValidateNamespaceState(
         NamespaceMarkerCompare& marker, DurablePrefix* prefix = nullptr,
         bool validate_history = true,
-        NamespaceResetCompare* reset = nullptr) const;
+        NamespaceResetCompare* reset = nullptr,
+        const std::function<bool()>& cancelled = {}) const;
     ErrorCode CaptureNamespaceIncarnation();
     void AddNamespaceCompares(KvTxn& txn) const;
 

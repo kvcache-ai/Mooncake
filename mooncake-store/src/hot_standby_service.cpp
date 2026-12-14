@@ -240,7 +240,8 @@ ErrorCode HotStandbyService::PrepareNamespaceLocked(
         std::chrono::seconds(config_.batch_oplog_retry_timeout_sec);
     for (;;) {
         if (cancelled()) return ErrorCode::ETCD_CTX_CANCELLED;
-        const auto result = namespace_storage_->EnsureNamespaceReady();
+        const auto result =
+            namespace_storage_->EnsureNamespaceReady(cancelled);
         cold_bootstrap_pending_ = cold_bootstrap_pending_ ||
                                   namespace_storage_->cold_start_required();
         if (result.error == ErrorCode::OK) {
