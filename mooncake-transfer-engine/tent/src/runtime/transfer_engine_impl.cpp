@@ -2869,32 +2869,32 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
     }
 
     std::vector<size_t> physical_task_id_list[kSupportedTransportTypes];
-    std::unordered_map<size_t, TaskInfo> merged_task_id_map;
 
     batch->task_list.insert(batch->task_list.end(), prepared.tasks.size(),
                             TaskInfo{});
 
-    std::unordered_map<size_t, size_t> owner_task_id_by_merged_task;
-    std::unordered_map<size_t, std::vector<size_t>>
-        public_tasks_by_physical_owner;
+    // prepareSubmit records each merged owner's public task ID and its
+    // public aliases, and numbers the public tasks consecutively in plan
+    // order, so a physical (owner) task ID leads straight to its owner.
+    auto owner_of =
+        [&](size_t physical_task_id) -> const PreparedSubmit::Owner& {
+        const auto& plan =
+            prepared.tasks[physical_task_id - prepared.tasks.front().task_id];
+        return prepared.owners[plan.merged_task_index];
+    };
     for (const auto& task_plan : prepared.tasks) {
         size_t task_id = task_plan.task_id;
         size_t merged_task_id = task_plan.merged_task_index;
         auto& task = batch->task_list[task_id];
         const auto& owner = prepared.owners[merged_task_id];
         auto& merged_request = owner.request;
-        if (merged_task_id_map.count(merged_task_id)) {
-            task = merged_task_id_map[merged_task_id];
+        if (task_id != owner.owner_task_id) {
+            // prepareSubmit makes the first public task of a merged request
+            // its owner, so the owner was filled in earlier in this loop.
+            task = batch->task_list[owner.owner_task_id];
             task.derived = true;
             task.public_length = task_plan.public_length;
-            auto owner_it = owner_task_id_by_merged_task.find(merged_task_id);
-            if (owner_it != owner_task_id_by_merged_task.end()) {
-                task.physical_owner_task_id = owner_it->second;
-                if (task.type != UNSPEC) {
-                    public_tasks_by_physical_owner[owner_it->second].push_back(
-                        task_id);
-                }
-            }
+            task.physical_owner_task_id = owner.owner_task_id;
             continue;
         }
 
@@ -2912,11 +2912,9 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
         task.device_mask = owner.route.device_mask;
         if (owner.route.qp_pool) task.qp_pool = *owner.route.qp_pool;
         task.physical_owner_task_id = task_id;
-        owner_task_id_by_merged_task[merged_task_id] = task_id;
         if (task.type == UNSPEC) {
             LOG(WARNING) << "Unable to find registered buffer for request: "
                          << printRequest(merged_request);
-            merged_task_id_map[merged_task_id] = task;
             continue;
         }
 
@@ -2935,7 +2933,6 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
             } else {
                 task.post_time = std::chrono::steady_clock::now();
             }
-            merged_task_id_map[merged_task_id] = task;
             continue;
         }
 
@@ -2953,7 +2950,6 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                 task.status = FAILED;
                 task.failure_stage = 0;
                 task.suppress_failover = true;
-                merged_task_id_map[merged_task_id] = task;
                 continue;
             }
             attachProgressNotifier(batch, batch->sub_batch[task.type]);
@@ -2962,18 +2958,15 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
         task.sub_task_id = -1;
         task.derived = false;
         physical_task_id_list[task.type].push_back(task_id);
-        public_tasks_by_physical_owner[task_id].push_back(task_id);
-        merged_task_id_map[merged_task_id] = task;
     }
 
     // Staging-internal submissions are physical implementation details of an
     // already-counted user request. Count only user-visible owner tasks as
     // logical requests, after their TaskInfo state is fully published and
     // before any transport attempt can complete.
-    for (const auto& [merged_task_id, owner_task_id] :
-         owner_task_id_by_merged_task) {
-        (void)merged_task_id;
-        auto& task = batch->task_list[owner_task_id];
+    for (const auto& owner : prepared.owners) {
+        if (!owner.has_owner_task_id) continue;
+        auto& task = batch->task_list[owner.owner_task_id];
         if (owner_kind == QueueOwnerKind::User) {
             startLogicalRequestObservability(task);
         }
@@ -3019,11 +3012,12 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
             // synchronous failure handling still sees a consistent mapping.
             int next_sub_task_id = static_cast<int>(sub_batch->size());
             for (const auto physical_task_id : group) {
-                for (const auto public_task_id :
-                     public_tasks_by_physical_owner.at(physical_task_id)) {
-                    batch->task_list[public_task_id].sub_task_id =
+                batch->task_list[physical_task_id].sub_task_id =
+                    next_sub_task_id;
+                for (const auto alias_task_id :
+                     owner_of(physical_task_id).derived_task_ids)
+                    batch->task_list[alias_task_id].sub_task_id =
                         next_sub_task_id;
-                }
                 ++next_sub_task_id;
             }
 
@@ -3051,13 +3045,16 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                 // any recovery/failover attempt on the failure: a task that
                 // recovers and later fails at poll must still attribute its
                 // root cause to submit.
+                auto fail_attempt = [&](size_t public_task_id) {
+                    auto& task = batch->task_list[public_task_id];
+                    if (task.failure_stage < 0) task.failure_stage = 0;
+                    finishTransportAttempt(task, FAILED, attempt_end);
+                };
                 for (const auto physical_task_id : group) {
-                    for (const auto public_task_id :
-                         public_tasks_by_physical_owner.at(physical_task_id)) {
-                        auto& task = batch->task_list[public_task_id];
-                        if (task.failure_stage < 0) task.failure_stage = 0;
-                        finishTransportAttempt(task, FAILED, attempt_end);
-                    }
+                    fail_attempt(physical_task_id);
+                    for (const auto alias_task_id :
+                         owner_of(physical_task_id).derived_task_ids)
+                        fail_attempt(alias_task_id);
                 }
                 // Recover by failing over to the remaining candidate
                 // transports instead of terminal-failing the tasks. Only
@@ -3072,10 +3069,9 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                 // the same transport and sub-batch slot as the owner.
                 for (const auto physical_task_id : group) {
                     const auto& owner_task = batch->task_list[physical_task_id];
-                    for (const auto public_task_id :
-                         public_tasks_by_physical_owner.at(physical_task_id)) {
-                        if (public_task_id == physical_task_id) continue;
-                        auto& task = batch->task_list[public_task_id];
+                    for (const auto alias_task_id :
+                         owner_of(physical_task_id).derived_task_ids) {
+                        auto& task = batch->task_list[alias_task_id];
                         task.type = owner_task.type;
                         task.sub_task_id = owner_task.sub_task_id;
                         task.status = owner_task.status;

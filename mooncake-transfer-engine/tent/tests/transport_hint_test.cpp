@@ -127,6 +127,8 @@ class FakeTransport : public Transport {
     std::vector<std::string> submitted_qp_pools;
     std::vector<size_t> submitted_request_counts;
     std::string fail_qp_pool_once;
+    // Requests of this length report FAILED when polled. Zero disables it.
+    size_t fail_length = 0;
 
     Status install(std::string&, std::shared_ptr<ControlService>,
                    std::shared_ptr<Topology>,
@@ -156,7 +158,11 @@ class FakeTransport : public Transport {
             return Status::InternalError("injected submit failure" LOC_MARK);
         }
         for (const auto& req : reqs) {
-            fb->statuses.push_back({TransferStatusEnum::COMPLETED, req.length});
+            if (fail_length && req.length == fail_length)
+                fb->statuses.push_back({TransferStatusEnum::FAILED, 0});
+            else
+                fb->statuses.push_back(
+                    {TransferStatusEnum::COMPLETED, req.length});
             fb->task_count++;
         }
         return Status::OK();
@@ -677,6 +683,195 @@ TEST(TransportPolicy, SyncFailureDoesNotShiftLaterGroupTaskIds) {
 
     EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+// ---------------------------------------------------------------------------
+// 7. Merged public aliases share one physical task with their owner. Whether
+//    the owners form one policy group or several, every owner must read back
+//    its own SubBatch slot, and every alias must report its own owner's
+//    outcome.
+// ---------------------------------------------------------------------------
+
+std::shared_ptr<Config> makeMergedPolicyConfig() {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    cfg->set("max_failover_attempts", 0);
+    json topology;
+    topology["cpu:0"] = {{"mlx5_0"}, {"mlx5_1"}};
+    cfg->set("topology/priority_matrix", topology);
+    json policy_a;
+    policy_a["name"] = "rdma-a";
+    policy_a["segment_type"] = "memory";
+    policy_a["transports"] = {"rdma"};
+    policy_a["devices"] = {"mlx5_0"};
+    policy_a["qp_pool"] = "pool-a";
+    json policy_b;
+    policy_b["name"] = "rdma-b";
+    policy_b["segment_type"] = "memory";
+    policy_b["transports"] = {"rdma"};
+    policy_b["devices"] = {"mlx5_1"};
+    policy_b["qp_pool"] = "pool-b";
+    cfg->set("policy", json::array({policy_a, policy_b}));
+    return cfg;
+}
+
+Request makePolicyWriteRequest(uint8_t* buf, size_t len, const char* policy) {
+    Request request = makeLocalWriteRequest(buf, len);
+    request.policy_name = policy;
+    return request;
+}
+
+std::vector<TransferStatusEnum> pollEachTask(
+    TransferEngineImpl& engine, BatchID batch_id,
+    const std::vector<Request>& requests) {
+    std::vector<TransferStatusEnum> result;
+    for (size_t task_id = 0; task_id < requests.size(); ++task_id) {
+        TransferStatus status;
+        EXPECT_TRUE(engine.getTransferStatus(batch_id, task_id, status).ok());
+        if (status.s == TransferStatusEnum::COMPLETED) {
+            EXPECT_EQ(status.transferred_bytes, requests[task_id].length)
+                << "task " << task_id;
+        }
+        result.push_back(status.s);
+    }
+    return result;
+}
+
+TEST(TransportPolicy, MergedAliasesFollowTheirOwnerInOnePolicyGroup) {
+    // a0 and a1 are adjacent and merge into one owner; c is a second owner.
+    constexpr size_t kA0 = 1024, kA1 = 2048, kC = 512;
+    constexpr size_t kCOffset = 4096, kBufLen = 8192;
+    constexpr auto kOk = TransferStatusEnum::COMPLETED;
+    constexpr auto kFail = TransferStatusEnum::FAILED;
+    // The alias either directly follows its owner or comes after c.
+    for (bool alias_last : {false, true}) {
+        for (size_t fail_length : {kA0 + kA1, kC}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "alias_last=" << alias_last
+                         << " fail_length=" << fail_length);
+            TransferEngineImpl engine(makeMergedPolicyConfig());
+            ASSERT_TRUE(engine.available());
+            std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+            installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+            fake_rdma->fail_length = fail_length;
+
+            std::vector<uint8_t> buf(kBufLen, 0xEE);
+            ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kBufLen).ok());
+            Request a0 = makePolicyWriteRequest(buf.data(), kA0, "rdma-a");
+            Request a1 =
+                makePolicyWriteRequest(buf.data() + kA0, kA1, "rdma-a");
+            Request c =
+                makePolicyWriteRequest(buf.data() + kCOffset, kC, "rdma-a");
+            std::vector<Request> requests =
+                alias_last ? std::vector<Request>{a0, c, a1}
+                           : std::vector<Request>{a0, a1, c};
+
+            BatchID batch_id = engine.allocateBatch(requests.size());
+            ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+            // Both owners share one policy, so they go out in one call.
+            ASSERT_EQ(fake_rdma->submit_calls.load(), 1);
+            EXPECT_EQ(fake_rdma->submitted_request_counts,
+                      std::vector<size_t>{2});
+            const auto merged = fail_length == kA0 + kA1 ? kFail : kOk;
+            const auto single = fail_length == kC ? kFail : kOk;
+            std::vector<TransferStatusEnum> expected{merged, merged, single};
+            if (alias_last) expected = {merged, single, merged};
+            EXPECT_EQ(pollEachTask(engine, batch_id, requests), expected);
+
+            EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+            EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+        }
+    }
+}
+
+// Public order a0, b, a1, c: a0 and a1 merge under policy a, b uses policy b
+// and c is a second policy-a owner. The engine submits group A = {a0+a1, c}
+// first and group B = {b} second, so b lands in the last SubBatch slot even
+// though it is the second public task.
+struct MixedPolicyAliasLayout {
+    static constexpr size_t kA0 = 1024, kA1 = 2048, kB = 512, kC = 256;
+    static constexpr size_t kBOffset = 4096, kCOffset = 8192;
+    static constexpr size_t kBufLen = 12288;
+
+    std::vector<uint8_t> buf = std::vector<uint8_t>(kBufLen, 0xAB);
+
+    std::vector<Request> requests() {
+        return {makePolicyWriteRequest(buf.data(), kA0, "rdma-a"),
+                makePolicyWriteRequest(buf.data() + kBOffset, kB, "rdma-b"),
+                makePolicyWriteRequest(buf.data() + kA0, kA1, "rdma-a"),
+                makePolicyWriteRequest(buf.data() + kCOffset, kC, "rdma-a")};
+    }
+};
+
+TEST(TransportPolicy, MergedAliasesFollowTheirOwnerAcrossPolicyGroups) {
+    using Layout = MixedPolicyAliasLayout;
+    constexpr auto kOk = TransferStatusEnum::COMPLETED;
+    constexpr auto kFail = TransferStatusEnum::FAILED;
+    for (size_t fail_length :
+         {Layout::kA0 + Layout::kA1, Layout::kB, Layout::kC}) {
+        SCOPED_TRACE(::testing::Message() << "fail_length=" << fail_length);
+        TransferEngineImpl engine(makeMergedPolicyConfig());
+        ASSERT_TRUE(engine.available());
+        std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+        installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+        fake_rdma->fail_length = fail_length;
+
+        Layout layout;
+        ASSERT_TRUE(
+            engine.registerLocalMemory(layout.buf.data(), Layout::kBufLen)
+                .ok());
+        const auto requests = layout.requests();
+        BatchID batch_id = engine.allocateBatch(requests.size());
+        ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+        ASSERT_EQ(fake_rdma->submit_calls.load(), 2);
+        EXPECT_EQ(fake_rdma->submitted_request_counts,
+                  (std::vector<size_t>{2, 1}));
+        EXPECT_EQ(fake_rdma->submitted_qp_pools,
+                  (std::vector<std::string>{"pool-a", "pool-b"}));
+        const auto merged =
+            fail_length == Layout::kA0 + Layout::kA1 ? kFail : kOk;
+        const auto b = fail_length == Layout::kB ? kFail : kOk;
+        const auto c = fail_length == Layout::kC ? kFail : kOk;
+        EXPECT_EQ(pollEachTask(engine, batch_id, requests),
+                  (std::vector<TransferStatusEnum>{merged, b, merged, c}));
+
+        EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+        EXPECT_TRUE(
+            engine.unregisterLocalMemory(layout.buf.data(), Layout::kBufLen)
+                .ok());
+    }
+}
+
+// A synchronous failure of group A must fail its merged alias with the owner,
+// and must not shift group B into a slot that was never appended.
+TEST(TransportPolicy, SyncGroupFailureFailsMergedAliasWithItsOwner) {
+    using Layout = MixedPolicyAliasLayout;
+    constexpr auto kOk = TransferStatusEnum::COMPLETED;
+    constexpr auto kFail = TransferStatusEnum::FAILED;
+    TransferEngineImpl engine(makeMergedPolicyConfig());
+    ASSERT_TRUE(engine.available());
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+    fake_rdma->fail_qp_pool_once = "pool-a";
+
+    Layout layout;
+    ASSERT_TRUE(
+        engine.registerLocalMemory(layout.buf.data(), Layout::kBufLen).ok());
+    const auto requests = layout.requests();
+    BatchID batch_id = engine.allocateBatch(requests.size());
+    ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+    ASSERT_EQ(fake_rdma->submit_calls.load(), 2);
+    EXPECT_EQ(fake_rdma->submitted_request_counts, (std::vector<size_t>{2, 1}));
+    EXPECT_EQ(fake_tcp->submit_calls.load(), 0);
+    EXPECT_EQ(pollEachTask(engine, batch_id, requests),
+              (std::vector<TransferStatusEnum>{kFail, kOk, kFail, kFail}));
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(layout.buf.data(), Layout::kBufLen).ok());
 }
 
 }  // namespace
