@@ -445,11 +445,21 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
 
 #ifdef USE_UB
-        Transport* ub_transport =
-            multi_transports_->installTransport("ub", local_topology_);
-        if (!ub_transport) {
-            LOG(ERROR) << "Failed to install ub transport";
-            return -1;
+        // Mirror the EFA branch above. UB (URMA) devices are not on the
+        // ibverbs device list, so when protocol=ub the generic selection below
+        // would fall through to "rdma", try to open each udmac* device as an
+        // RNIC, fail with "No available RNIC", and abort engine init. A build
+        // that combines USE_UB with USE_RDMA therefore must not reach that
+        // branch once UB has been installed.
+        if (autoDiscoverUsesUb()) {
+            Transport* ub_transport =
+                multi_transports_->installTransport("ub", local_topology_);
+            if (!ub_transport) {
+                LOG(ERROR) << "Failed to install ub transport";
+                return -1;
+            }
+            LOG(INFO) << "installTransport, type=ub";
+            return 0;
         }
 #endif
 
