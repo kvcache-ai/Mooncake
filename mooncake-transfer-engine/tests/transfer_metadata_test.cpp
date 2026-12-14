@@ -1858,6 +1858,29 @@ TEST_F(TransferMetadataStaleSegmentInvalidationTest,
 }
 
 TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       StrictRefreshAcceptsUnchangedCxlBuffer) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+    TransferMetadata::SegmentDesc desc{};
+    desc.name = "peer";
+    desc.protocol = "cxl";
+    desc.cxl_name = "test-cxl";
+    TransferMetadata::BufferDesc buffer{};
+    buffer.name = "buffer";
+    buffer.offset = 0x1000;
+    buffer.length = 1024;
+    desc.buffers.push_back(buffer);
+    ASSERT_EQ(client.updateSegmentDesc("peer", desc), 0);
+    auto cached = client.getSegmentDescByName("peer");
+    ASSERT_TRUE(cached);
+    ASSERT_EQ(cached->buffers.size(), 1U);
+    EXPECT_EQ(cached->buffers.front().addr, 0U);
+    EXPECT_EQ(cached->buffers.front().offset, buffer.offset);
+    EXPECT_EQ(client.refreshCachedSegment("peer"), 0);
+}
+
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
        StrictRefreshRejectsUnavailableAndMissingMetadata) {
     ScopedMetadataRefreshConfig restore(0, true);
     auto plugin = std::make_shared<FakeMetadataStoragePlugin>();

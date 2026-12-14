@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: 'Targets: all (cuda,rocm,ascend,xpu), or subset of cuda, cuda-classic, cuda-tent, store-rs, rocm, ascend, xpu, xpu-model, hygon'
+        description: 'Targets: all (cuda,store-rs,ascend,xpu; plus rocm when NIGHTLY_ROCM_INTEGRATION=true), or subset of cuda, cuda-classic, cuda-tent, store-rs, rocm, ascend, xpu, xpu-model, hygon'
         required: false
         type: string
         default: 'all'
@@ -82,8 +82,13 @@ jobs:
           INPUT_TARGETS: ${{ inputs.targets }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
           INPUT_PR_SHA: ${{ inputs.pr_sha }}
+          ENABLE_ROCM_DEFAULT: ${{ vars.NIGHTLY_ROCM_INTEGRATION == 'true' }}
         with:
           script: |
+            const defaultTargets = ['cuda_classic', 'cuda_tent', 'store_rs', 'ascend', 'xpu'];
+            if (process.env.ENABLE_ROCM_DEFAULT === 'true') {
+              defaultTargets.splice(3, 0, 'rocm');
+            }
             await require('./scripts/ci/workflow_control.js').planDispatch(
               { github, context, core },
               {
@@ -97,7 +102,7 @@ jobs:
                   'xpu_model',
                   'hygon',
                 ],
-                defaultTargets: ['cuda_classic', 'cuda_tent', 'rocm', 'ascend', 'xpu'],
+                defaultTargets,
                 aliases: {
                   cuda: ['cuda_classic', 'cuda_tent'],
                   classic: ['cuda_classic'],

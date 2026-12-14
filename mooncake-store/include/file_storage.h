@@ -187,6 +187,8 @@ class FileStorage {
         PrefetchKeyCallback on_key_done = nullptr,
         const std::string& tenant_id = "");
 
+    void RecordPrefetchFailure();
+
     /**
      * @brief Local SSD object size from the storage backend's authoritative
      * metadata (with tenant-scoped key fallback). Remote callers' size hints
@@ -205,6 +207,12 @@ class FileStorage {
 
    private:
     friend class FileStorageTest;
+#ifdef USE_URING
+    // Inject the capability probe without changing process-global state.
+    FileStorage(const FileStorageConfig& config, std::shared_ptr<Client> client,
+                const std::string& local_rpc_addr, SsdMetric* ssd_metric,
+                bool (*uring_supported)());
+#endif
     friend class FileStorageShutdownTestPeer;
     std::mutex shutdown_mutex_;
     bool staging_registered_ = false;
