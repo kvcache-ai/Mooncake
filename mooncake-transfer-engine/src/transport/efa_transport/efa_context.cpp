@@ -32,6 +32,7 @@
 #include "cuda_alike.h"
 #include "transport/efa_transport/efa_discovery.h"
 #include "transport/efa_transport/efa_endpoint.h"
+#include "transport/efa_transport/efa_mr_key.h"
 #include "transport/efa_transport/efa_neuron.h"
 #include "transport/efa_transport/efa_transport.h"
 #include "transport/transport.h"
@@ -833,7 +834,25 @@ int EfaContext::registerMemoryRegionInternal(void* addr, size_t length,
 
 int EfaContext::registerMemoryRegion(void* addr, size_t length, int access) {
     EfaMemoryRegionMeta mrMeta;
-    int ret = registerMemoryRegionInternal(addr, length, access, mrMeta);
+    // Key 0 means "not registered on this NIC" in BufferDesc, and it is also a
+    // key the device can give: see efa_mr_key.h.
+    int registrations = 0;
+    int ret = efaRegisterWithNonZeroKey(
+        [&](EfaMemoryRegionMeta& meta) {
+            ++registrations;
+            return registerMemoryRegionInternal(addr, length, access, meta);
+        },
+        [](EfaMemoryRegionMeta& meta) {
+            if (meta.mr) fi_close(&meta.mr->fid);
+        },
+        mrMeta, ERR_CONTEXT);
+    if (registrations > 1) {
+        LOG(WARNING) << "EFA device " << device_name_ << " gave key 0 to "
+                     << addr << " (" << length
+                     << " bytes), which reads as \"not registered\"; "
+                     << (ret == 0 ? "registered it again"
+                                  : "could not register it again");
+    }
     if (ret != 0) {
         return ret;
     }
