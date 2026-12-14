@@ -656,6 +656,11 @@ MasterMetricManager::MasterMetricManager()
     build_info_.update(1);
 }
 
+void MasterMetricManager::observe_cache_entry_eviction(
+    double lifetime_seconds) {
+    cache_entry_metrics_.ObserveEviction(lifetime_seconds);
+}
+
 // --- Metric Interface Methods ---
 
 void MasterMetricManager::update_metrics_for_zero_output() {
@@ -2437,6 +2442,7 @@ std::string MasterMetricManager::serialize_metrics() {
 
     // Serialize Histogram
     serialize_metric(value_size_distribution_);
+    serialize_metric(cache_entry_metrics_);
     serialize_metric(client_offboarding_duration_ms_);
 
     serialize_metric(client_liveness_suspected_transitions_);
