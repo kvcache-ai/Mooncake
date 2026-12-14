@@ -4594,8 +4594,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
             if (restore_repair_durable_timeout_ms_ == 0) {
                 durable_future.wait();
             } else {
-                durable_status = durable_future.wait_for(
-                    std::chrono::milliseconds(
+                durable_status =
+                    durable_future.wait_for(std::chrono::milliseconds(
                         restore_repair_durable_timeout_ms_));
             }
             if (durable_status != std::future_status::ready) {
