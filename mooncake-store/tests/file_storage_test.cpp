@@ -6,10 +6,6 @@
 #include <atomic>
 #include <barrier>
 #include <cerrno>
-#include <condition_variable>
-#include <future>
-#include <limits>
-#include <mutex>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -20,6 +16,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -36,7 +33,6 @@
 #include "client_metric.h"
 #include "common/network.h"
 #include "file_storage.h"
-#include "thread_pool.h"
 #include "storage_backend.h"
 #include "tenant_id.h"
 #include "test_server_helpers.h"
@@ -1562,20 +1558,21 @@ class FileStorageTest : public ::testing::Test {
         config.offload_write_workers = workers;
         config.use_uring = use_uring;
         FileStorage file_storage(config, client, endpoint);
-        BucketBackendConfig bucket_config;
-        bucket_config.bucket_keys_limit = workers > 1 ? 1 : keys.size();
-        if (disk_quota > 0) {
-            bucket_config.eviction_policy = BucketEvictionPolicy::NONE;
-            bucket_config.max_total_size_per_disk = {disk_quota};
-        }
         std::shared_ptr<ConcurrentOffloadBackend> bucket_backend;
         std::unordered_set<std::string> duplicates;
         for (size_t i = 0; i < duplicate_count; ++i) {
             duplicates.insert(TenantId::Default().MakeScopedKey(keys[i]));
         }
         if (backend_type == StorageBackendType::kBucket) {
+            auto bucket_config = BucketBackendConfig::FromEnvironment();
+            ASSERT_TRUE(bucket_config);
+            bucket_config->bucket_keys_limit = workers > 1 ? 1 : keys.size();
+            if (disk_quota > 0) {
+                bucket_config->eviction_policy = BucketEvictionPolicy::NONE;
+                bucket_config->max_total_size_per_disk = {disk_quota};
+            }
             bucket_backend = std::make_shared<ConcurrentOffloadBackend>(
-                config, bucket_config, std::move(duplicates), fail_write);
+                config, *bucket_config, std::move(duplicates), fail_write);
             bucket_backend->capacity_rejections = capacity_rejections;
             file_storage.storage_backend_ = bucket_backend;
         } else {
@@ -1605,8 +1602,13 @@ class FileStorageTest : public ::testing::Test {
             ASSERT_TRUE(result.has_value());
         }
         EXPECT_TRUE(file_storage.deferred_task_by_storage_key_.empty());
+        if (std::string(direct_write) == "aligned") {
+            ASSERT_TRUE(bucket_backend);
+            EXPECT_GT(bucket_backend->GetLastAlignedCopyBytesForTest(), 0u);
+        }
         const bool capacity_full =
             capacity_rejections > keys.size() || disk_quota > 0;
+        const bool can_write = !fence_before_offload && !capacity_full;
         if (disk_quota > 0) {
             EXPECT_EQ(bucket_backend->attempts.load(),
                       workers > 1 ? keys.size() : 1u);
@@ -1620,10 +1622,10 @@ class FileStorageTest : public ::testing::Test {
 
         for (size_t i = 0; i < keys.size(); ++i) {
             const auto storage_key = TenantId::Default().MakeScopedKey(keys[i]);
-            const bool persisted = !fence_before_offload && !capacity_full &&
-                                   (backend_type == StorageBackendType::kBucket
-                                        ? !fail_write || i < duplicate_count
-                                        : i >= duplicate_count);
+            const bool duplicate = i < duplicate_count;
+            const bool persisted =
+                can_write &&
+                (bucket_backend ? duplicate || !fail_write : !duplicate);
             auto exists = backend->IsExist(storage_key);
             ASSERT_TRUE(exists.has_value());
             EXPECT_EQ(exists.value(), persisted);
@@ -1645,10 +1647,8 @@ class FileStorageTest : public ::testing::Test {
             }
             // Only newly committed keys may register a disk replica. A skip
             // is a NACK, never a success with a fabricated bucket descriptor.
-            EXPECT_EQ(disk_replicas, (!fail_write && !fence_before_offload &&
-                                      !capacity_full && i >= duplicate_count)
-                                         ? 1u
-                                         : 0u);
+            EXPECT_EQ(disk_replicas,
+                      can_write && !fail_write && !duplicate ? 1u : 0u);
             // Upsert is blocked both by an in-flight offload marker and by a
             // retained source reference. It must become available immediately,
             // without waiting for the offload task timeout.
@@ -1953,15 +1953,11 @@ class FileStorageTest : public ::testing::Test {
         return bucket_backend->UngroupedOffloadingObjectsSize();
     }
 
-    // Static funnel to the private FileStorage::IsPerBucketSoftOffloadError.
     // FileStorageTest is friended; TEST_F-generated subclasses are not.
     static void ExecuteBuckets(FileStorage& storage, size_t count,
                                const std::function<bool(size_t)>& process) {
         std::lock_guard<std::mutex> lock(storage.offload_cycle_mutex_);
         storage.storage_backend_->ExecuteOffloadBatches(count, process);
-    }
-    static void StopWritePool(FileStorage& storage) {
-        storage.storage_backend_->StopOffloadWorkers();
     }
 
     static auto GetBackend(FileStorage& storage) {
@@ -4958,7 +4954,7 @@ TEST_F(FileStorageTest, OffloadWriteAbortedEmittedCarryIsNotRetained) {
     ASSERT_EQ(GetDeferredTaskByStorageKey(storage).size(), 1u);
     ASSERT_EQ(GetUngroupedOffloadingObjectsSize(storage), 1u);
     // Enqueue failure must release a tail already consumed by grouping.
-    StopWritePool(storage);
+    GetBackend(storage)->StopOffloadWorkers();
     auto failed = FileStorageOffloadObjects(storage, {fresh});
     ASSERT_FALSE(failed);
     EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
@@ -4983,7 +4979,8 @@ TEST_F(FileStorageTest, UringReadsWithParallelOffloadModes) {
         GTEST_SKIP() << "io_uring is unavailable";
     io_uring_queue_exit(&ring);
     for (uint32_t workers : {4u, 16u}) {
-        for (const char* mode : {"0", "aligned", "packed", "true", "1"}) {
+        for (const char* mode : {"0", "aligned", "packed"}) {
+            SCOPED_TRACE(::testing::Message() << mode << "/" << workers);
             ASSERT_NO_FATAL_FAILURE(
                 RunSkippedOffloadScenario(0, false, StorageBackendType::kBucket,
                                           workers, false, true, mode));

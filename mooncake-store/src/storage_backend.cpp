@@ -84,6 +84,17 @@ namespace {
 
 tl::expected<bool, ErrorCode> ReadPackedBucketDirectWrite();
 
+tl::expected<void, ErrorCode> NotifyBucketEviction(
+    const StorageBackendInterface::EvictionHandler& handler,
+    const std::vector<std::string>& keys) {
+    try {
+        return handler(keys);
+    } catch (...) {
+        LOG(ERROR) << "Bucket eviction handler threw";
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+}
+
 // True when `other` is `base` itself or lives underneath it. Compares path
 // components so that "/data/d1" is not treated as nested inside "/data/d".
 bool PathContainsOrEquals(const std::string& base, const std::string& other) {
@@ -2014,7 +2025,8 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
 
     // Notify master about evicted keys BEFORE touching the files.
     if (eviction_handler && !pending.keys.empty()) {
-        auto notify_result = eviction_handler(pending.keys);
+        auto notify_result =
+            NotifyBucketEviction(eviction_handler, pending.keys);
         if (!notify_result) {
             RestorePreparedEviction(std::move(pending));
             return tl::make_unexpected(notify_result.error());
@@ -4588,7 +4600,8 @@ BucketStorageBackend::EvictAboveDiskWatermark(
                             pending.keys.end());
 
         if (eviction_handler && !pending.keys.empty()) {
-            auto notify_result = eviction_handler(pending.keys);
+            auto notify_result =
+                NotifyBucketEviction(eviction_handler, pending.keys);
             if (!notify_result) {
                 RestorePreparedEviction(std::move(pending));
                 return tl::make_unexpected(notify_result.error());

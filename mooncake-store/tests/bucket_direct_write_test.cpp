@@ -263,6 +263,11 @@ TEST_P(BucketDirectWriteTest, ConcurrentWritesRollbackAndRestartReadback) {
     bucket_config_.max_total_size = 512 * 1024 * 1024;
     Values committed;
     std::vector<std::string> rejected;
+    auto verify_contents = [&](BucketStorageBackend& backend) {
+        Verify(backend, committed);
+        for (const auto& key : rejected)
+            EXPECT_FALSE(backend.IsExist(key).value_or(true)) << key;
+    };
     {
         BucketStorageBackend backend(file_config_, bucket_config_);
         ASSERT_TRUE(backend.Init());
@@ -273,40 +278,38 @@ TEST_P(BucketDirectWriteTest, ConcurrentWritesRollbackAndRestartReadback) {
                 values.push_back(
                     MakeValues(round * 4 + i, round == 0 ? 32 : 4));
             std::barrier ready(4);
-            backend.SetDatasyncFailureForTest(round == 2);
+            const bool fail_sync = round == 2;
+            const auto registration = [round](size_t i) {
+                return round == 1 && i == 1 ? ErrorCode::RPC_FAIL
+                                            : ErrorCode::OK;
+            };
+            backend.SetDatasyncFailureForTest(fail_sync);
             backend.ExecuteOffloadBatches(4, [&](size_t i) {
                 ready.arrive_and_wait();
                 auto batch = MakeBatch(values[i]);
                 auto result = backend.BatchOffload(
                     batch, [&](const auto& keys, auto& metadata) {
+                        EXPECT_FALSE(fail_sync);
                         VerifyLayout(keys, metadata, values[i]);
-                        return round == 1 && i == 1 ? ErrorCode::RPC_FAIL
-                                                    : ErrorCode::OK;
+                        return registration(i);
                     });
-                if (round == 2 || (round == 1 && i == 1)) {
-                    EXPECT_FALSE(result);
-                    if (!result)
-                        EXPECT_EQ(result.error(),
-                                  round == 2 ? ErrorCode::FILE_WRITE_FAIL
-                                             : ErrorCode::RPC_FAIL);
-                } else {
-                    EXPECT_TRUE(result);
+                const auto expected =
+                    fail_sync ? ErrorCode::FILE_WRITE_FAIL : registration(i);
+                EXPECT_EQ(result.has_value(), expected == ErrorCode::OK);
+                if (!result) {
+                    EXPECT_EQ(result.error(), expected);
                 }
                 return true;
             });
             for (size_t i = 0; i < values.size(); ++i) {
-                if (round == 2 || (round == 1 && i == 1)) {
-                    for (const auto& [key, _] : values[i]) {
-                        auto exists = backend.IsExist(key);
-                        ASSERT_TRUE(exists);
-                        EXPECT_FALSE(*exists);
+                if (fail_sync || registration(i) != ErrorCode::OK) {
+                    for (const auto& [key, _] : values[i])
                         rejected.push_back(key);
-                    }
                 } else {
-                    committed.insert(values[i].begin(), values[i].end());
+                    committed.merge(values[i]);
                 }
             }
-            Verify(backend, committed);
+            verify_contents(backend);
             size_t data_files = 0, meta_files = 0;
             for (const auto& entry :
                  std::filesystem::directory_iterator(path_)) {
@@ -319,12 +322,7 @@ TEST_P(BucketDirectWriteTest, ConcurrentWritesRollbackAndRestartReadback) {
     }
     BucketStorageBackend recovered(file_config_, bucket_config_);
     ASSERT_TRUE(recovered.Init());
-    Verify(recovered, committed);
-    for (const auto& key : rejected) {
-        auto exists = recovered.IsExist(key);
-        ASSERT_TRUE(exists);
-        EXPECT_FALSE(*exists);
-    }
+    verify_contents(recovered);
 }
 
 TEST_P(BucketDirectWriteTest, LayoutRollbackAndRestartReadback) {
