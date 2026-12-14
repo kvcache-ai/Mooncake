@@ -10,6 +10,10 @@
 #include "master_service.h"
 #include "master_service/master_service_test_peer.h"
 #include "object_test_helpers.h"
+#include "segment/pool.h"
+#include "segment/pool_read_access.h"
+#include "segment/pool_write_access.h"
+#include "segment/transaction.h"
 #include "types.h"
 
 #include <glog/logging.h>
@@ -22,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mooncake::test {
@@ -91,18 +96,38 @@ class MasterServiceTest : public ::testing::Test {
                                            const UUID& segment_id,
                                            size_t& metrics_dec_capacity) {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-        return access.PrepareUnmountSegment(segment_id, metrics_dec_capacity);
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
+        const auto* mounted = access.Catalog().Find(segment_id);
+        if (!mounted) {
+            metrics_dec_capacity = 0;
+            return ErrorCode::SEGMENT_NOT_FOUND;
+        }
+        auto txn = access.PrepareUnmount(segment_id, mounted->client_id);
+        if (!txn) {
+            metrics_dec_capacity = 0;
+            return txn.error();
+        }
+        metrics_dec_capacity = txn->segment().size;
+        prepared_unmounts_for_test_.insert_or_assign(segment_id,
+                                                     std::move(*txn));
+        return ErrorCode::OK;
     }
 
     ErrorCode CommitUnmountSegmentForTest(MasterService& service,
                                           const UUID& segment_id,
                                           const UUID& client_id,
                                           size_t metrics_dec_capacity) {
+        (void)client_id;
+        (void)metrics_dec_capacity;
+        auto it = prepared_unmounts_for_test_.find(segment_id);
+        if (it == prepared_unmounts_for_test_.end()) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+        auto txn = std::move(it->second);
+        prepared_unmounts_for_test_.erase(it);
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-        return access.CommitUnmountSegment(segment_id, client_id,
-                                           metrics_dec_capacity);
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
+        return std::move(txn).Commit(access);
     }
 
     std::chrono::seconds ClientOffboardingRetryDelayForTest(
@@ -567,6 +592,9 @@ class MasterServiceTest : public ::testing::Test {
         }
         return nullptr;
     }
+
+    std::unordered_map<UUID, RegionUnmountTxn, boost::hash<UUID>>
+        prepared_unmounts_for_test_;
 };
 
 }  // namespace mooncake::test

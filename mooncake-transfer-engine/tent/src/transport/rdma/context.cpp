@@ -26,6 +26,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <thread>
@@ -300,11 +301,15 @@ RdmaContext::RdmaContext(RdmaTransport& transport)
       status_(DEVICE_UNINIT),
       verbs_(IbvLoader::Instance().sym()) {
     static std::once_flag g_once_flag;
-    auto fork_init = [&]() {
-        int ret = verbs_.ibv_fork_init();
-        if (ret) PLOG(FATAL) << "ibv_fork_init";
-    };
-    std::call_once(g_once_flag, fork_init);
+    std::call_once(g_once_flag, [this]() { initForkCompatibility(verbs_); });
+}
+
+void RdmaContext::initForkCompatibility(const IbvSymbols& verbs) {
+    // ibv_fork_init() returns its error code; errno is not set.
+    const int ret = verbs.ibv_fork_init();
+    if (ret)
+        LOG(ERROR) << "ibv_fork_init failed: " << strerror(ret) << " (" << ret
+                   << "); continuing without libibverbs fork protection";
 }
 
 RdmaContext::~RdmaContext() {

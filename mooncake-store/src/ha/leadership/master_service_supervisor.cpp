@@ -26,6 +26,7 @@
 #include "rpc_service.h"
 #include "rpc_worker_pool.h"
 #include "shutdown_request.h"
+#include "sibling_rpc_services.h"
 
 namespace mooncake {
 namespace ha {
@@ -755,6 +756,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         auto wrapped_master_service = std::make_shared<WrappedMasterService>(
             wrapped_config, config.http_metadata_server,
             config.http_metadata_remote_url);
+        // Ephemeral per-term sibling RPC services; declared before worker_pool
+        // so queued handlers drain before sibling_services is destroyed.
+        SiblingRpcServices sibling_services;
         // Runs the term's handlers once they are registered. It drains before
         // the service goes, so release the service through release_service.
         std::unique_ptr<RpcWorkerPool> worker_pool;
@@ -930,6 +934,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 : config.rpc_thread_num);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
                                      worker_pool.get());
+        mooncake::RegisterSiblingRpcServices(server, sibling_services,
+                                             worker_pool.get());
 
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
             *leadership_session,
