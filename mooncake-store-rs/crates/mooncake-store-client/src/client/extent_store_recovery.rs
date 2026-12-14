@@ -45,12 +45,8 @@ fn recover_extent_store_segments(
     for segment_id in segment_ids.iter().copied() {
         let mut segment = open_segment(root, segment_id, segment_size)?;
         let scan_len = segment.allocated_len;
-        let live_bytes = recover_extent_store_segment_live_bytes(
-            &segment.file,
-            segment_id,
-            scan_len,
-            &mut segment.packed_blocks,
-        )?;
+        let live_bytes =
+            recover_extent_store_segment_live_bytes(&mut segment, segment_id, scan_len)?;
         if live_bytes == 0 {
             empty_segment_ids.push(segment_id);
             continue;
@@ -169,11 +165,11 @@ fn apply_recovered_delete_locator(
 }
 
 fn recover_extent_store_segment_live_bytes(
-    file: &ExtentStoreFile,
+    segment: &mut ExtentStoreSegment,
     segment_id: u64,
     segment_size: u64,
-    packed_blocks: &mut BTreeMap<(u64, u64), PackedBlockLiveState>,
 ) -> Result<u64> {
+    let file = segment.file.clone();
     scan_extent_store_headers(
         0,
         segment_size,
@@ -204,9 +200,11 @@ fn recover_extent_store_segment_live_bytes(
                 checksum: Some(header.checksum),
                 record_kind: header.record_kind,
             };
-            if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED && recovered.key_len > 0 {
+            let validation = if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED
+                && recovered.key_len > 0
+            {
                 validate_recovered_packed_record_payload(RecoveredPackedRecordPayload {
-                    file,
+                    file: &file,
                     segment_id,
                     offset,
                     record_len: recovered.record_len,
@@ -214,23 +212,44 @@ fn recover_extent_store_segment_live_bytes(
                     value_len: recovered.value_len,
                     checksum: recovered.checksum,
                     entry_count: recovered.key_len,
-                })?;
+                })
             } else {
                 validate_extent_store_recovery_record_payload(
-                    file,
+                    &file,
                     segment_id,
                     offset,
                     recovered.value_offset,
                     recovered.value_len,
                     recovered.checksum,
-                )?;
+                )
+            };
+            match validation {
+                Ok(RecoveredPayloadValidation::Valid) => {}
+                Ok(RecoveredPayloadValidation::ChecksumMismatch) => {
+                    warn!(
+                        segment_id,
+                        offset,
+                        record_len = recovered.record_len,
+                        "discarding extent store record after payload checksum mismatch"
+                    );
+                    segment
+                        .corrupt_records
+                        .insert((offset, recovered.record_len));
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
             }
             if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED {
-                register_recovered_packed_block(packed_blocks, offset, &recovered)?;
+                register_recovered_packed_block(&mut segment.packed_blocks, offset, &recovered)?;
             }
             Ok(())
         },
     )
+}
+
+enum RecoveredPayloadValidation {
+    Valid,
+    ChecksumMismatch,
 }
 
 struct ExtentStoreRecoveredRecordHeader {
@@ -535,7 +554,7 @@ fn register_recovered_packed_block(
     Ok(())
 }
 
-fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayload<'_>) -> Result<()> {
+fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayload<'_>) -> Result<RecoveredPayloadValidation> {
     let RecoveredPackedRecordPayload {
         file,
         segment_id,
@@ -547,7 +566,7 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
         entry_count,
     } = payload;
     let Some(expected) = checksum else {
-        return Ok(());
+        return Ok(RecoveredPayloadValidation::Valid);
     };
     if value_offset.saturating_add(value_len) > record_len {
         return Err(StoreError::InvalidState(format!(
@@ -572,7 +591,7 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
             ))
         })?;
     if packed_entry_checksum_from_index(&index_buffer) == expected {
-        return Ok(());
+        return Ok(RecoveredPayloadValidation::Valid);
     }
     let mut actual_hasher = xxhash_rust::xxh3::Xxh3::new();
     for entry_index in 0..entry_count {
@@ -600,9 +619,7 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
         }
         let actual = payload_checksum(&payload[entry_offset as usize..(entry_offset + entry_len) as usize]);
         if entry_checksum != 0 && actual != entry_checksum {
-            return Err(StoreError::InvalidState(format!(
-                "extent store segment {segment_id} packed entry checksum mismatch at offset {offset}: expected {entry_checksum} actual {actual}"
-            )));
+            return Ok(RecoveredPayloadValidation::ChecksumMismatch);
         }
         actual_hasher.update(&entry_offset.to_le_bytes());
         actual_hasher.update(&entry_len.to_le_bytes());
@@ -612,12 +629,10 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
     if actual != expected {
         let legacy_actual = payload_checksum(&payload);
         if legacy_actual != expected {
-            return Err(StoreError::InvalidState(format!(
-                "extent store segment {segment_id} packed payload checksum mismatch at offset {offset}: expected {expected} actual {actual} legacy_actual {legacy_actual}"
-            )));
+            return Ok(RecoveredPayloadValidation::ChecksumMismatch);
         }
     }
-    Ok(())
+    Ok(RecoveredPayloadValidation::Valid)
 }
 
 fn packed_entry_checksum_from_index(index: &[u8]) -> u64 {
@@ -631,9 +646,9 @@ fn validate_extent_store_recovery_record_payload(
     value_offset: u64,
     value_len: u64,
     checksum: Option<u64>,
-) -> Result<()> {
+) -> Result<RecoveredPayloadValidation> {
     let Some(checksum) = checksum else {
-        return Ok(());
+        return Ok(RecoveredPayloadValidation::Valid);
     };
     let mut remaining = value_len;
     let mut read_offset = offset.saturating_add(value_offset);
@@ -657,11 +672,9 @@ fn validate_extent_store_recovery_record_payload(
     }
     let actual = hasher.digest();
     if actual != checksum {
-        return Err(StoreError::InvalidState(format!(
-            "extent store segment {segment_id} payload checksum mismatch at offset {offset}: expected {checksum} actual {actual}"
-        )));
+        return Ok(RecoveredPayloadValidation::ChecksumMismatch);
     }
-    Ok(())
+    Ok(RecoveredPayloadValidation::Valid)
 }
 
 fn open_delete_journal(root: &ExtentStorePath) -> Result<Arc<ExtentStoreDeleteJournal>> {
@@ -1179,6 +1192,7 @@ fn open_segment(
         dead_bytes: 0,
         deleted_extents: BTreeSet::new(),
         packed_blocks: BTreeMap::new(),
+        corrupt_records: BTreeSet::new(),
     })
 }
 

@@ -625,20 +625,23 @@
     }
 
     #[test]
-    fn extent_store_restart_rejects_corrupt_committed_record() {
+    fn extent_store_restart_discards_corrupt_record_and_keeps_earlier_record() {
         let root = test_extent_store_root("corrupt-restart");
-        let payload = b"corrupt-me".to_vec();
-        let locator = {
-            let engine = ExtentStoreEngine::new_with_segment_size(
-                root.path(),
-                EXTENT_STORE_ALIGNMENT * 2,
-            )
-            .expect("extent store should start");
-            engine
-                .put("logical/corrupt", &payload)
-                .expect("extent store write should succeed")
+        let segment_size = EXTENT_STORE_ALIGNMENT * 4;
+        let kept = b"keep-this-record".to_vec();
+        let corrupt = b"corrupt-me-please".to_vec();
+        let (kept_locator, corrupt_locator) = {
+            let engine = ExtentStoreEngine::new_with_segment_size(root.path(), segment_size)
+                .expect("extent store should start");
+            let kept_locator = engine
+                .put("key/kept", &kept)
+                .expect("kept write should succeed");
+            let corrupt_locator = engine
+                .put("key/dead", &corrupt)
+                .expect("corrupt write should succeed");
+            (kept_locator, corrupt_locator)
         };
-        let decoded = ExtentStoreLocator::decode(&locator).expect("locator should decode");
+        let decoded = ExtentStoreLocator::decode(&corrupt_locator).expect("locator should decode");
         let path = root
             .path()
             .join("segments")
@@ -647,21 +650,78 @@
             .write(true)
             .open(&path)
             .expect("segment should open for corruption");
-        file.write_at(
-            &[payload[0] ^ 0xFF],
-            decoded.offset + decoded.value_offset,
-        )
-        .expect("segment payload corruption should succeed");
+        file.write_at(&[corrupt[0] ^ 0xFF], decoded.offset + decoded.value_offset)
+            .expect("segment payload corruption should succeed");
 
-        let error = match ExtentStoreEngine::new_with_segment_size(
-            root.path(),
-            EXTENT_STORE_ALIGNMENT * 2,
-        ) {
-            Ok(_) => panic!("extent store restart should reject corrupt committed payload"),
-            Err(error) => error,
+        let assert_records = |engine: &ExtentStoreEngine| {
+            let recovered = engine
+                .get(&kept_locator, kept.len() as u64)
+                .expect("earlier record should remain readable")
+                .expect("earlier record should exist");
+            assert_eq!(recovered, kept);
+            let error = engine
+                .get(&corrupt_locator, corrupt.len() as u64)
+                .expect_err("corrupt record should stay discarded");
+            assert!(matches!(error, StoreError::NotFound(_)));
         };
-        assert!(matches!(error, StoreError::InvalidState(_)));
-        assert!(error.to_string().contains("checksum mismatch"));
+
+        let engine = ExtentStoreEngine::new_with_segment_size(root.path(), segment_size)
+            .expect("checksum mismatch should discard the record instead of failing startup");
+        assert_records(&engine);
+        drop(engine);
+
+        let engine = ExtentStoreEngine::new_with_segment_size(root.path(), segment_size)
+            .expect("restart before deletion should keep the discarded record unreadable");
+        assert_records(&engine);
+
+        let appended = engine
+            .put("key/next", &kept)
+            .expect("append after a discarded record should succeed");
+        let appended_decoded =
+            ExtentStoreLocator::decode(&appended).expect("appended locator should decode");
+        let same_slot = appended_decoded.segment_id == decoded.segment_id
+            && appended_decoded.offset == decoded.offset;
+        assert!(!same_slot, "append should not reuse the discarded slot");
+        if appended_decoded.segment_id == decoded.segment_id {
+            assert!(appended_decoded.offset >= decoded.offset + decoded.record_len);
+        }
+        let appended_payload = engine
+            .get(&appended, kept.len() as u64)
+            .expect("appended record should read")
+            .expect("appended record should exist");
+        assert_eq!(appended_payload, kept);
+
+        assert!(engine
+            .delete(&corrupt_locator)
+            .expect("delete of discarded record should succeed"));
+        let reused = engine
+            .put("key/live", &corrupt)
+            .expect("reuse after delete should succeed");
+        let reused_decoded =
+            ExtentStoreLocator::decode(&reused).expect("reused locator should decode");
+        assert_eq!(reused_decoded.segment_id, decoded.segment_id);
+        assert_eq!(reused_decoded.offset, decoded.offset);
+        let reused_payload = engine
+            .get(&reused, corrupt.len() as u64)
+            .expect("reused record should read")
+            .expect("reused record should exist");
+        assert_eq!(reused_payload, corrupt);
+        assert!(engine.get(&corrupt_locator, corrupt.len() as u64).is_err());
+        let kept_again = engine
+            .get(&kept_locator, kept.len() as u64)
+            .expect("earlier record should stay readable after reuse")
+            .expect("earlier record should still exist");
+        assert_eq!(kept_again, kept);
+        drop(engine);
+
+        let engine = ExtentStoreEngine::new_with_segment_size(root.path(), segment_size)
+            .expect("restart after reuse should recover the valid records");
+        assert_records(&engine);
+        let reused_again = engine
+            .get(&reused, corrupt.len() as u64)
+            .expect("reused record should survive recovery")
+            .expect("reused record should exist after recovery");
+        assert_eq!(reused_again, corrupt);
     }
 
     #[test]
