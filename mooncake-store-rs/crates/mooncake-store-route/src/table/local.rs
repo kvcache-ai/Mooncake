@@ -25,6 +25,30 @@ fn route_has_materialized_cold_backing(route: &StoredRoute) -> bool {
         .is_some_and(|cb| cb.state == ColdBackingState::Materialized)
 }
 
+// Compare every input to route_reuse_identity, including the legacy key.
+fn same_route_identity(old: &ObjectRoute, new: &ObjectRoute) -> bool {
+    old.key == new.key
+        && old.namespace == new.namespace
+        && old.logical_key == new.logical_key
+        && old.canonical_key == new.canonical_key
+        && old.sharing_scope == new.sharing_scope
+}
+
+// Match AllocationRouteStart without cloning the owner or segment name.
+fn same_start(a: &ReplicaRoute, b: &ReplicaRoute) -> bool {
+    a.owner == b.owner && a.segment_name == b.segment_name && a.segment_offset == b.segment_offset
+}
+
+fn same_index_memberships(old: &ObjectRoute, new: &ObjectRoute) -> bool {
+    same_route_identity(old, new)
+        && old.replicas.len() == new.replicas.len()
+        && old
+            .replicas
+            .iter()
+            .zip(&new.replicas)
+            .all(|(a, b)| same_start(a, b))
+}
+
 #[derive(Default)]
 pub(crate) struct LocalRouteTable {
     // Keep large payloads out of buckets so a split moves only pointers.
@@ -531,7 +555,14 @@ impl LocalRouteTable {
             next.filter(|route| route.state != mooncake_store_core::RouteState::Tombstone);
         self.gauges.update(key, old.as_ref(), next_live);
         self.bump_owner_epochs(old.as_ref(), next_live);
-        if let Some(route) = old.as_ref() {
+        let indexes_current = match (old.as_ref(), next_live, stored_key.as_ref()) {
+            (Some(prev), Some(new), Some(stored)) => {
+                same_index_memberships(prev, new)
+                    || self.update_replica_memberships(stored, prev, new)
+            }
+            _ => false,
+        };
+        if let Some(route) = old.as_ref().filter(|_| !indexes_current) {
             self.remove_indexes(key, route);
         }
         match next {
@@ -557,7 +588,9 @@ impl LocalRouteTable {
                     record_delete_marker_event("superseded", 1);
                     self.record_delete_marker_state();
                 }
-                self.insert_indexes(&stored_key, route);
+                if !indexes_current {
+                    self.insert_indexes(&stored_key, route);
+                }
             }
             None => {
                 self.routes.remove_if(key.0.as_str(), |_| true);
@@ -594,6 +627,13 @@ impl LocalRouteTable {
     }
 
     fn bump_owner_epochs(&mut self, old: Option<&ObjectRoute>, next: Option<&ObjectRoute>) {
+        if let (None, Some(route)) = (old, next) {
+            if let [only] = route.replicas.as_slice() {
+                let epoch = self.owner_epochs.entry(only.owner.clone()).or_default();
+                *epoch = epoch.wrapping_add(1);
+                return;
+            }
+        }
         let owners = old
             .into_iter()
             .chain(next)
@@ -605,27 +645,87 @@ impl LocalRouteTable {
         }
     }
 
+    // Adjust only changed memberships for small live-to-live updates.
+    // The normal path still updates owner epochs, gauges and stored content.
+    fn update_replica_memberships(
+        &mut self,
+        key: &Arc<str>,
+        old: &ObjectRoute,
+        new: &ObjectRoute,
+    ) -> bool {
+        if !same_route_identity(old, new) || old.replicas.len().max(new.replicas.len()) > 8 {
+            return false;
+        }
+        let contains = |route: &ObjectRoute, r: &ReplicaRoute| {
+            route.replicas.iter().any(|other| same_start(r, other))
+        };
+        for replica in &old.replicas {
+            if !new
+                .replicas
+                .iter()
+                .any(|other| other.owner == replica.owner)
+            {
+                remove_ordered_index_key(&mut self.owner_index, &replica.owner, key);
+            }
+            if !contains(new, replica) {
+                let start = AllocationRouteStart::from(replica);
+                remove_index_key(&mut self.allocation_start_index, &start, key);
+            }
+        }
+        for replica in &new.replicas {
+            if !old
+                .replicas
+                .iter()
+                .any(|other| other.owner == replica.owner)
+            {
+                self.owner_index
+                    .entry(replica.owner.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+            if !contains(old, replica) {
+                self.allocation_start_index
+                    .get_or_insert_with(
+                        Box::new(AllocationRouteStart::from(replica)),
+                        Members::default,
+                    )
+                    .insert(key.clone());
+            }
+        }
+        true
+    }
+
     fn insert_indexes(&mut self, key: &Arc<str>, route: &ObjectRoute) {
-        for owner in route
-            .replicas
-            .iter()
-            .map(|replica| replica.owner.clone())
-            .collect::<BTreeSet<_>>()
-        {
+        if let [only] = route.replicas.as_slice() {
             self.owner_index
-                .entry(owner)
+                .entry(only.owner.clone())
                 .or_default()
                 .insert(key.clone());
-        }
-        for start in route
-            .replicas
-            .iter()
-            .map(AllocationRouteStart::from)
-            .collect::<BTreeSet<_>>()
-        {
             self.allocation_start_index
-                .get_or_insert_with(Box::new(start), Members::default)
+                .get_or_insert_with(Box::new(AllocationRouteStart::from(only)), Members::default)
                 .insert(key.clone());
+        } else {
+            for owner in route
+                .replicas
+                .iter()
+                .map(|replica| replica.owner.clone())
+                .collect::<BTreeSet<_>>()
+            {
+                self.owner_index
+                    .entry(owner)
+                    .or_default()
+                    .insert(key.clone());
+            }
+            for start in route
+                .replicas
+                .iter()
+                .map(AllocationRouteStart::from)
+                .collect::<BTreeSet<_>>()
+            {
+                self.allocation_start_index
+                    .get_or_insert_with(Box::new(start), Members::default)
+                    .insert(key.clone());
+            }
         }
         if let Some(scope) = route.namespace.clone() {
             self.scope_index
@@ -748,6 +848,214 @@ mod tests {
             }],
             cold_backing: None,
             nof_backing: None,
+        }
+    }
+
+    #[test]
+    fn changed_starts_preserve_shared_members_and_invalidate_pages() {
+        let mut t = LocalRouteTable::default();
+        let k = ObjectKey::new("tenant::first");
+        let other = ObjectKey::new("tenant::second");
+        let mut a = test_route(&k, 1);
+        a.replicas[0].allocation_id = Some(5);
+        a.namespace = Some(NamespaceScope::new("tenant", "domain", "set"));
+        a.logical_key = Some("shared".into());
+        let mut b = a.clone();
+        b.key = other.clone();
+        let first = a.replicas[0].clone();
+        a.replicas.push(first.clone());
+        t.replace(&k, Some(&a));
+        t.replace(&other, Some(&b));
+        let old = AllocationRouteStart::from(&first);
+        let epoch = t
+            .list_by_replica_owner_page(&first.owner, None, 10)
+            .snapshot_epoch;
+        let mut moved = first.clone();
+        moved.segment_offset = 8192;
+        moved.offset = Some(8192);
+        moved.owner = ClientRuntimeId::new("next", ClientEpoch(2));
+        let start = AllocationRouteStart::from(&moved);
+        a.version = RouteVersion(2);
+        a.replicas = vec![moved.clone(), first.clone(), moved.clone()];
+        t.replace(&k, Some(&a));
+        assert_eq!(
+            t.allocation_start_index.get(&old).unwrap().iter().count(),
+            2
+        );
+        assert_eq!(
+            t.allocation_start_index.get(&start).unwrap().iter().count(),
+            1
+        );
+        assert!(t
+            .list_by_replica_owner_page_at_epoch(&first.owner, None, 10, epoch)
+            .is_err());
+        assert_eq!(
+            t.list_by_replica_owner_page(&moved.owner, None, 10).routes,
+            vec![a.clone()]
+        );
+        a.version = RouteVersion(3);
+        a.replicas = vec![moved.clone(), moved.clone()];
+        t.replace(&k, Some(&a));
+        assert_eq!(
+            t.allocation_start_index.get(&old).unwrap().iter().count(),
+            1
+        );
+        assert_eq!(
+            t.list_by_replica_owner_page(&first.owner, None, 10).routes,
+            vec![b.clone()]
+        );
+        let reuse = route_reuse_identity(&a).unwrap();
+        assert!(t.list_reuse_candidates(&reuse).contains(&a));
+        let scope = a.namespace.clone().unwrap();
+        a.version = RouteVersion(4);
+        a.replicas = vec![first.clone(); 9];
+        t.replace(&k, Some(&a));
+        assert!(t.allocation_start_index.get(&start).is_none());
+        assert_eq!(
+            t.allocation_start_index.get(&old).unwrap().iter().count(),
+            2
+        );
+        a.namespace = Some(NamespaceScope::new("other", "x", "new"));
+        a.logical_key = Some("renamed".into());
+        a.version = RouteVersion(5);
+        a.replicas = vec![moved];
+        t.replace(&k, Some(&a));
+        assert!(!t.list_reuse_candidates(&reuse).contains(&a));
+        assert_eq!(t.list_in_scope(&scope), vec![b]);
+        t.replace(&k, None);
+        t.replace(&other, None);
+        assert!(t.owner_index.is_empty() && t.allocation_start_index.is_empty());
+    }
+    #[test]
+    fn stable_memberships_publish_new_contents_and_invalidate_pages() {
+        let mut table = LocalRouteTable::default();
+        let key = ObjectKey::new("tenant::stable");
+        let mut old = test_route(&key, 1);
+        old.namespace = Some(NamespaceScope::new("tenant", "domain", "set"));
+        old.logical_key = Some("stable".into());
+        table.replace(&key, Some(&old));
+        let owner = old.replicas[0].owner.clone();
+        let epoch = table
+            .list_by_replica_owner_page_at_epoch(&owner, None, 10, None)
+            .unwrap()
+            .snapshot_epoch;
+        let mut next = old.clone();
+        next.version = RouteVersion(2);
+        next.replicas[0].checksum = Some(99);
+        next.replicas[0].allocation_id = Some(99);
+        assert!(same_index_memberships(&old, &next));
+        table.replace(&key, Some(&next));
+        assert!(table
+            .list_by_replica_owner_page_at_epoch(&owner, None, 10, epoch)
+            .is_err());
+        let reuse = route_reuse_identity(&next).unwrap();
+        assert_eq!(table.list_reuse_candidates(&reuse), vec![next.clone()]);
+        let start = AllocationRouteStart::from(&next.replicas[0]);
+        let mut moved = next.clone();
+        moved.version = RouteVersion(3);
+        moved.replicas[0].segment_offset += 4096;
+        assert!(!same_index_memberships(&next, &moved));
+        table.replace(&key, Some(&moved));
+        assert!(table.allocation_start_index.get(&start).is_none());
+        assert_eq!(
+            table.list_in_scope(moved.namespace.as_ref().unwrap()),
+            vec![moved.clone()]
+        );
+        let mut renamed = moved.clone();
+        renamed.version = RouteVersion(4);
+        renamed.sharing_scope = Some("other".into());
+        assert!(!same_index_memberships(&moved, &renamed));
+        table.replace(&key, Some(&renamed));
+        assert!(table.list_reuse_candidates(&reuse).is_empty());
+        table.replace(&key, None);
+        assert!(
+            table.routes.is_empty()
+                && table.allocation_start_index.is_empty()
+                && table.reuse_index.is_empty()
+        );
+    }
+
+    #[test]
+    fn incremental_indexes_match_rebuilding_from_live_routes() {
+        let mut table = LocalRouteTable::default();
+        let mut live = BTreeMap::new();
+        let mut seed = 0x5eed_u64;
+        let mut draw = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for version in 1..=2048 {
+            let key = ObjectKey::new(format!("tenant::{}", draw() % 48));
+            let mut route = live
+                .remove(&key)
+                .unwrap_or_else(|| test_route(&key, version));
+            route.version = RouteVersion(version);
+            let mut replica = route.replicas[0].clone();
+            replica.allocation_id = Some(version);
+            let mutation = draw() % 12;
+            match mutation {
+                0 => route.state = RouteState::Tombstone,
+                1 => route.replicas[0].checksum = Some(version),
+                2 => route.replicas[0].allocation_id = Some(version),
+                3 => route.replicas[0].segment_offset = (draw() % 8) * 128,
+                4 => {
+                    route.replicas[0].owner = ClientRuntimeId::new("peer", ClientEpoch(draw() % 3))
+                }
+                5 => route
+                    .replicas
+                    .resize(if draw() % 2 == 0 { 8 } else { 9 }, replica),
+                6 => route.replicas.truncate(1),
+                7 => {
+                    replica.length += 1;
+                    replica.segment_name = SegmentName::new(format!("seg-{}", draw() % 3));
+                    route.replicas.push(replica);
+                    route.replicas.reverse();
+                }
+                8 => route.sharing_scope = Some(format!("share-{}", draw() % 4)),
+                9 => route.canonical_key = Some(format!("alias-{}", draw() % 3)),
+                10 => {
+                    route.namespace = Some(NamespaceScope::new(
+                        "tenant",
+                        "domain",
+                        format!("set-{}", draw() % 3),
+                    ));
+                    route.logical_key = Some(format!("item-{}", draw() % 8));
+                }
+                _ => {}
+            }
+            table.replace(&key, (mutation != 11).then_some(&route));
+            if mutation > 0 && mutation != 11 {
+                live.insert(key, route);
+            }
+            if version % 32 != 0 {
+                continue;
+            }
+            // A fresh table only inserts, so it cannot take the incremental update path.
+            let mut rebuilt = LocalRouteTable::default();
+            for (key, route) in &live {
+                rebuilt.replace(key, Some(route));
+                assert_eq!(table.get(key).as_ref(), Some(route));
+            }
+            assert_eq!(table.list_routes().len(), live.len());
+            assert_eq!(table.owner_index, rebuilt.owner_index);
+            assert_eq!(table.gauges, rebuilt.gauges);
+            for owner in rebuilt.owner_index.keys() {
+                let page = |t: &LocalRouteTable| t.list_by_replica_owner_page(owner, None, 5);
+                assert_eq!(page(&table).routes, page(&rebuilt).routes);
+                assert_eq!(page(&table).next_cursor, page(&rebuilt).next_cursor);
+            }
+            fn check<K: Hash + Ord>(a: &Index<K, Members>, b: &Index<K, Members>) {
+                assert_eq!(a.len(), b.len());
+                b.visit(|k, keys| assert!(keys.iter().eq(a.get(k).unwrap().iter())));
+            }
+            check(&table.scope_index, &rebuilt.scope_index);
+            check(&table.reuse_index, &rebuilt.reuse_index);
+            check(
+                &table.allocation_start_index,
+                &rebuilt.allocation_start_index,
+            );
         }
     }
 
