@@ -43,6 +43,23 @@ double gbPerSecond(uint64_t bytes, double duration_us) {
     return static_cast<double>(bytes) / (1000.0 * duration_us);
 }
 
+void applyLayoutData(uint64_t base, uint64_t block_size,
+                     const AddressLayout& layout, uint8_t seed, bool verify) {
+    if (!layout.isDiscrete()) {
+        verify ? verifyData((void*)base, layout.span_bytes, seed)
+               : fillData((void*)base, layout.span_bytes, seed);
+        return;
+    }
+    uint64_t idx = 0;
+    for (size_t run = 0; run < layout.run_lengths.size(); ++run) {
+        void* ptr = (void*)(base + layout.offsets[idx]);
+        const size_t len = layout.run_lengths[run] * block_size;
+        const uint8_t val = static_cast<uint8_t>(seed + run);
+        verify ? verifyData(ptr, len, val) : fillData(ptr, len, val);
+        idx += layout.run_lengths[run];
+    }
+}
+
 uint64_t pickTargetSlot(std::mt19937_64& rng, uint64_t slots, uint64_t prev) {
     if (prev == slots) return rng() % slots;
     const uint64_t slot = rng() % (slots - 1);
@@ -90,16 +107,20 @@ int processBatchSizes(
             std::this_thread::yield();
         }
     };
-    size_t address_stride_bytes =
-        checkedMul(XferBenchConfig::max_block_size,
-                   XferBenchConfig::max_batch_size, "address stride");
-    if (!workload_classes.empty()) {
+    size_t address_stride_bytes = sweepSpanBytes();
+    std::vector<AddressLayout> layouts(1);
+    if (workload_classes.empty()) {
+        LOG_ASSERT(buildAddressLayout(XferBenchConfig::addr_layout, block_size,
+                                      batch_size, &layouts[0], nullptr));
+    } else {
         address_stride_bytes = 0;
-        for (const auto& config : workload_classes) {
+        layouts.resize(workload_classes.size());
+        for (size_t i = 0; i < workload_classes.size(); ++i) {
+            LOG_ASSERT(buildAddressLayout(
+                XferBenchConfig::addr_layout, workload_classes[i].block_size,
+                workload_classes[i].batch_size, &layouts[i], nullptr));
             address_stride_bytes =
-                std::max(address_stride_bytes,
-                         checkedMul(config.block_size, config.batch_size,
-                                    "workload address stride"));
+                std::max<size_t>(address_stride_bytes, layouts[i].span_bytes);
         }
     }
     const size_t target_window_bytes = XferBenchConfig::target_window_size != 0
@@ -107,8 +128,7 @@ int processBatchSizes(
                                            : address_stride_bytes;
     if (target_window_bytes < address_stride_bytes) {
         LOG(ERROR) << "--target_window_size (" << target_window_bytes
-                   << ") must be at least the largest operation size, "
-                      "max_block_size x max_batch_size ("
+                   << ") must be at least the largest operation span ("
                    << address_stride_bytes << ")";
         exit(EXIT_FAILURE);
     }
@@ -156,18 +176,20 @@ int processBatchSizes(
             workload ? workload->block_size : block_size;
         const size_t thread_batch_size =
             workload ? workload->batch_size : batch_size;
+        const AddressLayout& layout = layouts[workload ? qos_class : 0];
         const IntentType intent_type =
             workload ? workload->intent_type : IntentType::INTENT_UNSPEC;
         const uint64_t op_bytes = checkedMul(
             thread_block_size, thread_batch_size, "operation payload size");
-        const uint64_t target_slots = target_window_bytes / op_bytes;
+        const uint64_t op_span = layout.span_bytes;
+        const uint64_t target_slots = target_window_bytes / op_span;
         uint64_t prev_slot = target_slots;  // none yet
         std::mt19937_64 rng(thread_id + 1);
         // A window holding a single operation stays at a fixed offset.
         auto nextTargetAddr = [&]() -> uint64_t {
             if (!random_access || target_slots < 2) return target_addr;
             prev_slot = pickTargetSlot(rng, target_slots, prev_slot);
-            return target_addr + prev_slot * op_bytes;
+            return target_addr + prev_slot * op_span;
         };
         const bool tight = XferBenchConfig::deadline_us > 0 &&
                            thread_id < XferBenchConfig::deadline_tight_threads;
@@ -193,7 +215,8 @@ int processBatchSizes(
         while (timer.lap_ns(false) < warmup_ns) {
             if (runner.runSingleTransfer(
                     local_addr, target_id, nextTargetAddr(), thread_block_size,
-                    thread_batch_size, opcode, deadlineNs(), intent_type) < 0) {
+                    thread_batch_size, opcode, deadlineNs(), intent_type,
+                    layout.offsetData()) < 0) {
                 setSplitWarmup(false);
                 return failTask();
             }
@@ -214,48 +237,71 @@ int processBatchSizes(
             while (timer.lap_us(false) <
                    XferBenchConfig::duration * 1000000ull) {
                 uint8_t pattern = 0;
-                if (XferBenchConfig::check_consistency)
-                    pattern = fillData((void*)local_addr, op_bytes);
+                if (XferBenchConfig::check_consistency) {
+                    pattern =
+                        static_cast<uint8_t>(SimpleRandom::Get().next(256));
+                    if (layout.isDiscrete()) {
+                        fillData((void*)local_addr, op_span, pattern ^ 0xFF);
+                    }
+                    applyLayoutData(local_addr, thread_block_size, layout,
+                                    pattern, false);
+                }
                 // Read back from where this iteration wrote.
                 const uint64_t op_target_addr = nextTargetAddr();
                 paceRequest();
                 auto val = runner.runSingleTransfer(
                     local_addr, target_id, op_target_addr, thread_block_size,
-                    thread_batch_size, WRITE, deadlineNs(), intent_type);
+                    thread_batch_size, WRITE, deadlineNs(), intent_type,
+                    layout.offsetData());
                 if (val < 0) return failTask();
                 thread_instant_bandwidth.push_back(gbPerSecond(op_bytes, val));
                 transfer_duration.push_back(val);
                 // Clobber the local copy so the READ must bring the data
                 // back; a value distinct from pattern keeps a no-op READ
                 // from passing verification.
-                if (XferBenchConfig::check_consistency)
-                    fillData((void*)local_addr, op_bytes, pattern ^ 0xFF);
+                if (XferBenchConfig::check_consistency) {
+                    applyLayoutData(local_addr, thread_block_size, layout,
+                                    pattern ^ 0xFF, false);
+                }
                 paceRequest();
                 val = runner.runSingleTransfer(
                     local_addr, target_id, op_target_addr, thread_block_size,
-                    thread_batch_size, READ, deadlineNs(), intent_type);
+                    thread_batch_size, READ, deadlineNs(), intent_type,
+                    layout.offsetData());
                 if (val < 0) return failTask();
                 thread_instant_bandwidth.push_back(gbPerSecond(op_bytes, val));
-                if (XferBenchConfig::check_consistency)
-                    verifyData((void*)local_addr, op_bytes, pattern);
+                if (XferBenchConfig::check_consistency) {
+                    applyLayoutData(local_addr, thread_block_size, layout,
+                                    pattern, true);
+                    for (size_t i = 0; i + 1 < layout.offsets.size(); ++i) {
+                        const uint64_t end =
+                            layout.offsets[i] + thread_block_size;
+                        if (layout.offsets[i + 1] > end) {
+                            verifyData((void*)(local_addr + end),
+                                       layout.offsets[i + 1] - end,
+                                       pattern ^ 0xFF);
+                        }
+                    }
+                }
                 transfer_duration.push_back(val);
             }
         } else {
             while (timer.lap_us(false) <
                    XferBenchConfig::duration * 1000000ull) {
                 if (write_seed) {
-                    fillData((void*)local_addr, op_bytes,
-                             stableDataSeed(target_addr));
+                    applyLayoutData(local_addr, thread_block_size, layout,
+                                    stableDataSeed(target_addr), false);
                 }
                 paceRequest();
                 auto val = runner.runSingleTransfer(
                     local_addr, target_id, nextTargetAddr(), thread_block_size,
-                    thread_batch_size, opcode, deadlineNs(), intent_type);
+                    thread_batch_size, opcode, deadlineNs(), intent_type,
+                    layout.offsetData());
                 if (val < 0) return failTask();
                 thread_instant_bandwidth.push_back(gbPerSecond(op_bytes, val));
                 if (read_verify) {
-                    verifyData((void*)local_addr, op_bytes,
-                               stableDataSeed(target_addr));
+                    applyLayoutData(local_addr, thread_block_size, layout,
+                                    stableDataSeed(target_addr), true);
                 }
                 transfer_duration.push_back(val);
             }
@@ -292,8 +338,14 @@ int processBatchSizes(
     });
 
     if (rc != 0) return -1;
-    if (workload_classes.empty())
+    if (workload_classes.empty()) {
         printStats(block_size, batch_size, stats, num_threads);
+        if (layouts[0].isDiscrete()) {
+            std::cout << "  [addr] layout=" << XferBenchConfig::addr_layout
+                      << " runs=" << layouts[0].run_lengths.size()
+                      << " span_bytes=" << layouts[0].span_bytes << std::endl;
+        }
+    }
     if (report_targets) {
         auto target_report = calculateTargetMetrics(
             block_size, batch_size, num_threads, XferBenchConfig::backend,
@@ -411,8 +463,11 @@ int main(int argc, char* argv[]) {
             for (size_t batch_size = XferBenchConfig::start_batch_size;
                  !interrupted && batch_size <= XferBenchConfig::max_batch_size;
                  batch_size *= 2) {
-                const size_t bytes_per_thread = checkedMul(
-                    block_size, batch_size, "benchmark operation size");
+                AddressLayout layout;
+                LOG_ASSERT(buildAddressLayout(XferBenchConfig::addr_layout,
+                                              block_size, batch_size, &layout,
+                                              nullptr));
+                const size_t bytes_per_thread = layout.span_bytes;
                 if (XferBenchConfig::target_range_size != 0 &&
                     bytes_per_thread > XferBenchConfig::target_range_size) {
                     LOG(ERROR) << "target range is smaller than one operation";

@@ -25,6 +25,26 @@
 namespace mooncake {
 namespace tent {
 
+// Per-batch block offsets relative to local and target worker bases. Adjacent
+// runs are separated by one empty block so coalescing engines cannot merge
+// across runs; contiguous layouts leave `offsets` empty.
+struct AddressLayout {
+    std::vector<uint64_t> run_lengths;
+    std::vector<uint64_t> offsets;
+    uint64_t span_bytes = 0;
+
+    bool isDiscrete() const { return !offsets.empty(); }
+    const uint64_t* offsetData() const {
+        return offsets.empty() ? nullptr : offsets.data();
+    }
+};
+
+// Parses --addr_layout ("", "contiguous", "uniform:<N>", "skewed:<N>",
+// "random:<N>[:<seed>]", or comma-separated run lengths summing to batch_size).
+bool buildAddressLayout(const std::string& spec, uint64_t block_size,
+                        uint64_t batch_size, AddressLayout* layout,
+                        std::string* error);
+
 // How each worker issues operations, derived from --op_type,
 // --check_consistency and --target_access.
 struct OpMode {
@@ -41,6 +61,9 @@ struct BenchConfig {
     std::vector<QosClassConfig> qos_classes;
     std::vector<WorkloadClassConfig> workload_classes;
 };
+
+// Largest per-thread span of any batch in the block/batch sweep.
+uint64_t sweepSpanBytes();
 
 // Parses the operation mode from XferBenchConfig. Returns false and sets
 // *error if the flags are invalid.
