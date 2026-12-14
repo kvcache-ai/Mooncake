@@ -14,9 +14,11 @@
 
 //! Safe Rust wrapper around the Mooncake Store C API (`store_c.h`).
 
-use std::ffi::{c_void, CString};
+use std::collections::HashMap;
+use std::ffi::{c_void, CStr, CString};
 
 use crate::error::StoreError;
+use crate::master::{self, Decode, Encode, RpcResult};
 
 // Raw FFI layer. Exactly one backend is active and both expose the same items
 // (`mooncake_store_t`, `mooncake_replicate_config_t`, `mooncake_store_*`), so
@@ -26,7 +28,7 @@ use crate::error::StoreError;
 // libloading bindings (ffi_dlopen.rs).
 #[cfg(feature = "link")]
 #[allow(dead_code)]
-pub(crate) mod ffi {
+mod ffi {
     #![allow(non_snake_case)]
     #![allow(non_camel_case_types)]
     #![allow(non_upper_case_globals)]
@@ -35,7 +37,7 @@ pub(crate) mod ffi {
 }
 
 #[cfg(all(feature = "dlopen", not(feature = "link")))]
-pub(crate) use crate::ffi_dlopen as ffi;
+use crate::ffi_dlopen as ffi;
 
 // ---------------------------------------------------------------------------
 // ReplicateConfig
@@ -143,13 +145,40 @@ impl ReplicateConfig {
 ///
 /// The store is automatically destroyed when dropped.
 pub struct MooncakeStore {
-    pub(crate) handle: ffi::mooncake_store_t,
+    handle: ffi::mooncake_store_t,
 }
 
 // The underlying C object is internally synchronised; sharing the handle
 // across threads is safe.
 unsafe impl Send for MooncakeStore {}
 unsafe impl Sync for MooncakeStore {}
+
+unsafe extern "C" fn reserve_master_result(context: *mut c_void, size: usize) -> *mut u8 {
+    // SAFETY: the synchronous call below exclusively borrows this Vec.
+    let out = unsafe { &mut *context.cast::<Vec<u8>>() };
+    if out.try_reserve_exact(size).is_err() {
+        return std::ptr::null_mut();
+    }
+    out.resize(size, 0);
+    out.as_mut_ptr()
+}
+
+macro_rules! master_methods {
+    ($($op:ident => $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(
+            #[doc = concat!("Call the C++ MasterClient operation `", stringify!($op), "`.")]
+            pub fn $name(&self, $($arg: $ty),*) -> RpcResult<$ret> {
+                #[allow(unused_mut)]
+                let mut args = Vec::new();
+                $($arg.encode(&mut args);)*
+                let method: &CStr = CStr::from_bytes_with_nul(
+                    concat!(stringify!($op), "\0").as_bytes()
+                ).unwrap();
+                self.master_call(stringify!($op), method, &args)
+            }
+        )*
+    }
+}
 
 impl MooncakeStore {
     // -----------------------------------------------------------------------
@@ -739,8 +768,178 @@ impl MooncakeStore {
     }
 
     // -----------------------------------------------------------------------
+    // MasterClient RPCs
+    // -----------------------------------------------------------------------
+
+    master_methods! {
+        PublishGatherEndpoint => publish_gather_endpoint(owner: &str, endpoint: &str, remove: bool) -> ();
+        ResolveGatherEndpoint => resolve_gather_endpoint(owner: &str) -> String;
+        EngramControl => engram_control(request: &master::EngramControlRequest) -> master::EngramControlResponse;
+
+        ExistKey => exist_key(object_key: &str) -> bool;
+        ProbeKey => probe_key(object_key: &str) -> bool;
+        BatchExistKey => batch_exist_key(object_keys: &[&str]) -> Vec<RpcResult<bool>>;
+        BatchProbeKey => batch_probe_key(object_keys: &[&str], policy: &master::GrantLeasePolicy) -> Vec<RpcResult<bool>>;
+        CalcCacheStats => calc_cache_stats() -> HashMap<master::CacheHitStat, f64>;
+        BatchQueryIp => batch_query_ip(client_ids: &[master::Uuid]) -> HashMap<master::Uuid, Vec<String>>;
+        BatchReplicaClear => batch_replica_clear(object_keys: &[&str], client_id: master::Uuid, segment_name: &str) -> Vec<String>;
+
+        GetReplicaList => get_replica_list(object_key: &str) -> master::GetReplicaListResponse;
+        GetReplicaListForTenant => get_replica_list_for_tenant(object_key: &str, tenant_id: &str) -> master::GetReplicaListResponse;
+        GetReplicaListByRegex => get_replica_list_by_regex(pattern: &str) -> HashMap<String, Vec<master::ReplicaDescriptor>>;
+        BatchGetReplicaList => batch_get_replica_list(object_keys: &[&str]) -> Vec<RpcResult<master::GetReplicaListResponse>>;
+        BatchGetReplicaListForTenant => batch_get_replica_list_for_tenant(object_keys: &[&str], tenant_id: &str) -> Vec<RpcResult<master::GetReplicaListResponse>>;
+        GetReplicaListReadOnly => get_replica_list_read_only(object_key: &str) -> master::GetReplicaListResponse;
+        GetReplicaListReadOnlyForTenant => get_replica_list_read_only_for_tenant(object_key: &str, tenant_id: &str) -> master::GetReplicaListResponse;
+        BatchGetReplicaListReadOnly => batch_get_replica_list_read_only(object_keys: &[&str]) -> Vec<RpcResult<master::GetReplicaListResponse>>;
+        BatchGetReplicaListReadOnlyForTenant => batch_get_replica_list_read_only_for_tenant(object_keys: &[&str], tenant_id: &str) -> Vec<RpcResult<master::GetReplicaListResponse>>;
+
+        PutStart => put_start(key: &str, slice_lengths: &[u64], config: &master::ReplicateConfig) -> Vec<master::ReplicaDescriptor>;
+        BatchPutStart => batch_put_start(keys: &[&str], slice_lengths: &[Vec<u64>], config: &master::ReplicateConfig) -> Vec<RpcResult<Vec<master::ReplicaDescriptor>>>;
+        ValidateColdWrite => validate_cold_write(request: &master::ColdWriteRequest) -> String;
+        FinishColdWrite => finish_cold_write(request: &master::ColdWriteRequest) -> ();
+        ReattachColdWrite => reattach_cold_write(owner: master::Uuid, request: &master::ColdWriteRequest) -> ();
+        PutEnd => put_end(object_meta: &master::ObjectMeta, replica_type: master::ReplicaType) -> ();
+        BatchPutEnd => batch_put_end(object_metas: &[master::ObjectMeta], replica_type: master::ReplicaType) -> Vec<RpcResult<()>>;
+        PutRevoke => put_revoke(key: &str, replica_type: master::ReplicaType, shared_allocation_id: u64) -> ();
+        BatchPutRevoke => batch_put_revoke(keys: &[&str], replica_type: master::ReplicaType, shared_allocation_ids: &[u64]) -> Vec<RpcResult<()>>;
+
+        UpsertStart => upsert_start(key: &str, slice_lengths: &[u64], config: &master::ReplicateConfig) -> Vec<master::ReplicaDescriptor>;
+        BatchUpsertStart => batch_upsert_start(keys: &[&str], slice_lengths: &[Vec<u64>], config: &master::ReplicateConfig) -> Vec<RpcResult<Vec<master::ReplicaDescriptor>>>;
+        UpsertEnd => upsert_end(object_meta: &master::ObjectMeta, replica_type: master::ReplicaType) -> ();
+        BatchUpsertEnd => batch_upsert_end(object_metas: &[master::ObjectMeta]) -> Vec<RpcResult<()>>;
+        UpsertRevoke => upsert_revoke(key: &str, replica_type: master::ReplicaType) -> ();
+        BatchUpsertRevoke => batch_upsert_revoke(keys: &[&str]) -> Vec<RpcResult<()>>;
+
+        Remove => master_remove(key: &str, force: bool) -> ();
+        RemoveByPrefixes => remove_by_prefixes(prefixes: &[&str], force: bool) -> i64;
+        RemoveByRegex => master_remove_by_regex(pattern: &str, force: bool) -> i64;
+        RemoveAll => master_remove_all(force: bool) -> i64;
+        BatchUpdateSoftPin => batch_update_soft_pin(keys: &[&str], ttl_ms: u64) -> Vec<RpcResult<()>>;
+        BatchRemove => batch_remove(keys: &[&str], force: bool) -> Vec<RpcResult<()>>;
+
+        MountSegment => mount_segment(segment: &master::Segment) -> ();
+        MountNoFSegment => mount_nof_segment(segment: &master::NoFSegment) -> ();
+        ReMountSegment => remount_segment(segments: &[master::Segment]) -> ();
+        ReMountNoFSegment => remount_nof_segment(segments: &[master::NoFSegment]) -> ();
+        UnmountSegment => unmount_segment(segment_id: master::Uuid) -> ();
+        GracefulUnmountSegment => graceful_unmount_segment(segment_id: master::Uuid, grace_period_ms: u64) -> ();
+        UnmountNoFSegment => unmount_nof_segment(segment_id: master::Uuid) -> ();
+        GetAllNoFSegments => get_all_nof_segments() -> Vec<master::NoFSegment>;
+        GetNoFSegmentsByName => get_nof_segments_by_name(segment_name: &str) -> Vec<master::NoFSegmentOwnerInfo>;
+        GetFsdir => get_fsdir() -> String;
+        QuerySegmentStatusById => query_segment_status_by_id(segment_id: master::Uuid) -> master::SegmentStatus;
+        GetStorageConfig => get_storage_config() -> master::GetStorageConfigResponse;
+        Ping => ping() -> master::PingResponse;
+        MountLocalDiskSegment => mount_local_disk_segment(client_id: master::Uuid, enable_offloading: bool, write_endpoint: &str) -> ();
+        UnmountLocalDiskSegment => unmount_local_disk_segment(client_id: master::Uuid) -> ();
+        OffloadObjectHeartbeat => offload_object_heartbeat(client_id: master::Uuid, enable_offloading: bool) -> Vec<master::OffloadTaskItem>;
+        PollRemoveAll => poll_remove_all() -> bool;
+
+        BeginWeightImport => begin_weight_import(request: &master::BeginWeightImportRequest) -> Result<master::WeightRevisionMetadata, master::WeightManagementError>;
+        CommitWeightImport => commit_weight_import(request: &master::CommitWeightImportRequest) -> Result<master::WeightRevisionMetadata, master::WeightManagementError>;
+        AbortWeightImport => abort_weight_import(request: &master::AbortWeightImportRequest) -> Result<master::WeightRevisionMetadata, master::WeightManagementError>;
+        GetWeightRevision => get_weight_revision(request: &master::GetWeightRevisionRequest) -> Result<master::WeightRevisionView, master::WeightManagementError>;
+        ListWeightRevisions => list_weight_revisions(request: &master::ListWeightRevisionsRequest) -> Result<master::ListWeightRevisionsResponse, master::WeightManagementError>;
+        UpdateWeightPolicy => update_weight_policy(request: &master::UpdateWeightPolicyRequest) -> Result<master::WeightRevisionMetadata, master::WeightManagementError>;
+        AcquireWeightRevisionLease => acquire_weight_revision_lease(request: &master::AcquireWeightRevisionLeaseRequest) -> Result<master::WeightRevisionLease, master::WeightManagementError>;
+        RenewWeightRevisionLease => renew_weight_revision_lease(request: &master::RenewWeightRevisionLeaseRequest) -> Result<master::WeightRevisionLease, master::WeightManagementError>;
+        ReleaseWeightRevisionLease => release_weight_revision_lease(request: &master::ReleaseWeightRevisionLeaseRequest) -> Result<(), master::WeightManagementError>;
+        StartWeightResidencyOperation => start_weight_residency_operation(request: &master::StartWeightResidencyOperationRequest) -> Result<master::WeightResidencyOperation, master::WeightManagementError>;
+        QueryWeightOperation => query_weight_operation(request: &master::QueryWeightOperationRequest) -> Result<master::WeightResidencyOperation, master::WeightManagementError>;
+        DeleteWeightRevision => delete_weight_revision(request: &master::DeleteWeightRevisionRequest) -> Result<master::WeightRevisionMetadata, master::WeightManagementError>;
+
+        ReportSsdCapacity => report_ssd_capacity(client_id: master::Uuid, ssd_total_capacity_bytes: i64) -> ();
+        NotifyOffloadSuccess => notify_offload_success(client_id: master::Uuid, keys: &[&str], metadatas: &[master::StorageObjectMetadata]) -> ();
+        NotifyOffloadSuccessForTasks => notify_offload_success_for_tasks(client_id: master::Uuid, tasks: &[master::OffloadTaskItem], metadatas: &[master::StorageObjectMetadata]) -> ();
+        PromotionObjectHeartbeat => promotion_object_heartbeat(client_id: master::Uuid) -> Vec<master::PromotionTaskItem>;
+        RegisterPrefetchTask => register_prefetch_task(client_id: master::Uuid, key: &str, tenant_id: &str) -> ();
+        PromotionAllocStart => promotion_alloc_start(client_id: master::Uuid, key: &str, size: u64, preferred_segments: &[&str]) -> master::PromotionAllocStartResponse;
+        PromotionAllocStartForTenant => promotion_alloc_start_for_tenant(client_id: master::Uuid, key: &str, tenant_id: &str, size: u64, preferred_segments: &[&str]) -> master::PromotionAllocStartResponse;
+        NotifyPromotionFailure => notify_promotion_failure(client_id: master::Uuid, key: &str) -> ();
+        NotifyPromotionFailureForTenant => notify_promotion_failure_for_tenant(client_id: master::Uuid, key: &str, tenant_id: &str) -> ();
+        NotifyPromotionSuccess => notify_promotion_success(client_id: master::Uuid, key: &str) -> ();
+        NotifyPromotionSuccessForTenant => notify_promotion_success_for_tenant(client_id: master::Uuid, key: &str, tenant_id: &str) -> ();
+
+        CopyStart => copy_start(key: &str, src_segment: &str, tgt_segments: &[&str]) -> master::CopyStartResponse;
+        CopyStartForTenant => copy_start_for_tenant(key: &str, tenant_id: &str, src_segment: &str, tgt_segments: &[&str]) -> master::CopyStartResponse;
+        DynamicReplicaCopyStart => dynamic_replica_copy_start(key: &str, tenant_id: &str, src_segment: &str, tgt_segments: &[&str], dynamic_replication_lease_id: master::Uuid, dynamic_replication_version_epoch: u64) -> master::CopyStartResponse;
+        CopyEnd => copy_end(key: &str) -> ();
+        CopyEndForTenant => copy_end_for_tenant(key: &str, tenant_id: &str) -> ();
+        DynamicReplicaCopyEnd => dynamic_replica_copy_end(key: &str, tenant_id: &str, dynamic_replication_lease_id: master::Uuid, dynamic_replication_version_epoch: u64) -> ();
+        CopyRevoke => copy_revoke(key: &str) -> ();
+        CopyRevokeForTenant => copy_revoke_for_tenant(key: &str, tenant_id: &str) -> ();
+        DynamicReplicaCopyRevoke => dynamic_replica_copy_revoke(key: &str, tenant_id: &str, dynamic_replication_lease_id: master::Uuid, dynamic_replication_version_epoch: u64) -> ();
+
+        MoveStart => move_start(key: &str, src_segment: &str, tgt_segment: &str) -> master::MoveStartResponse;
+        MoveStartForTenant => move_start_for_tenant(key: &str, tenant_id: &str, src_segment: &str, tgt_segment: &str) -> master::MoveStartResponse;
+        MoveEnd => move_end(key: &str) -> ();
+        MoveEndForTenant => move_end_for_tenant(key: &str, tenant_id: &str) -> ();
+        MoveRevoke => move_revoke(key: &str) -> ();
+        MoveRevokeForTenant => move_revoke_for_tenant(key: &str, tenant_id: &str) -> ();
+
+        CreateCopyTask => create_copy_task(key: &str, targets: &[&str]) -> master::Uuid;
+        CreateCopyTaskForTenant => create_copy_task_for_tenant(key: &str, tenant_id: &str, targets: &[&str]) -> master::Uuid;
+        CreateMoveTask => create_move_task(key: &str, source: &str, target: &str) -> master::Uuid;
+        CreateMoveTaskForTenant => create_move_task_for_tenant(key: &str, tenant_id: &str, source: &str, target: &str) -> master::Uuid;
+        QueryTask => query_task(task_id: master::Uuid) -> master::QueryTaskResponse;
+        CancelTask => cancel_task(task_id: master::Uuid) -> ();
+        IsTaskCancellationRequested => is_task_cancellation_requested(task_id: master::Uuid) -> bool;
+        ListTasks => list_tasks(request: master::TaskListRequest) -> master::ListTasksResponse;
+
+        CreateDrainJob => create_drain_job(request: &master::CreateDrainJobRequest) -> master::Uuid;
+        CreateTimedDrainJob => create_timed_drain_job(request: &master::CreateDrainJobRequest, timeout_ms: u64) -> master::Uuid;
+        QueryDrainJob => query_drain_job(job_id: master::Uuid) -> master::QueryJobResponse;
+        ListDrainJobs => list_drain_jobs(request: &master::DrainJobListRequest) -> master::ListDrainJobsResponse;
+        CancelDrainJob => cancel_drain_job(job_id: master::Uuid) -> ();
+
+        FetchTasks => fetch_tasks(batch_size: u64) -> Vec<master::TaskAssignment>;
+        MarkTaskToComplete => mark_task_to_complete(task_complete: &master::TaskCompleteRequest) -> ();
+
+        InvalidateSharedKv => invalidate_shared_kv(key: &str, expected_allocation_id: u64) -> ();
+        EvictDiskReplica => evict_disk_replica(key: &str, replica_type: master::ReplicaType) -> ();
+        EvictDiskReplicaForTenant => evict_disk_replica_for_tenant(key: &str, tenant_id: &str, replica_type: master::ReplicaType) -> ();
+        EvictDiskReplicaIfCurrent => evict_disk_replica_if_current(key: &str, tenant_id: &str, replica_type: master::ReplicaType, expected_replica_id: u64) -> bool;
+        BatchEvictDiskReplica => batch_evict_disk_replica(keys: &[&str], replica_type: master::ReplicaType) -> Vec<RpcResult<()>>;
+        BatchEvictDiskReplicaForTenant => batch_evict_disk_replica_for_tenant(keys: &[&str], tenant_id: &str, replica_type: master::ReplicaType) -> Vec<RpcResult<()>>;
+    }
+
+    // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
+
+    fn master_call<T: Decode>(
+        &self,
+        name: &'static str,
+        method: &CStr,
+        args: &[u8],
+    ) -> RpcResult<T> {
+        #[cfg(feature = "link")]
+        let call = ffi::mooncake_store_master_rpc_v1;
+        #[cfg(all(feature = "dlopen", not(feature = "link")))]
+        let call = ffi::master_rpc()?.ok_or(StoreError::NullHandle)?;
+
+        let mut out = Vec::<u8>::new();
+        // SAFETY: the handle is live and all borrowed arguments outlive the
+        // synchronous native operation, including the result buffer callback.
+        let rc = unsafe {
+            call(
+                self.handle,
+                method.as_ptr(),
+                args.as_ptr(),
+                args.len(),
+                Some(reserve_master_result),
+                std::ptr::from_mut(&mut out).cast(),
+            )
+        };
+        if rc != 0 {
+            return Err(StoreError::OperationFailed(rc));
+        }
+        let mut bytes = out.as_slice();
+        T::decode(&mut bytes)
+            .filter(|_| bytes.is_empty())
+            .ok_or(StoreError::InvalidRpcResponse(name))
+    }
 
     /// Convert an `Option<&ReplicateConfig>` into a C-compatible value,
     /// returning the owning objects that keep the data alive.

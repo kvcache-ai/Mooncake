@@ -12,8 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::codec::{Decode, Encode};
-use crate::SoftPinAction;
+//! Request and response types for [`MooncakeStore`](crate::MooncakeStore)
+//! methods that operate directly on Master metadata.
+//! In particular, a put start/end pair does not transfer any data.
+//! Use the existing high-level put/get methods for ordinary object I/O.
+//!
+//! A batch returns one status per input, including errors. Weight operations
+//! preserve both the outer RPC error and the inner management result.
+//! Methods ending in `_for_tenant` take the explicit C++ tenant overload.
+//! A read-only replica lookup never grants a lease.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+
+use crate::{SoftPinAction, StoreError};
+
+/// A transport, binding or Master error. Native error codes are preserved.
+pub type RpcResult<T> = Result<T, StoreError>;
 
 /// First and second halves of a C++ UUID, in that order.
 pub type Uuid = (u64, u64);
@@ -549,5 +564,238 @@ impl Decode for ReplicaLocation {
             5 => Self::SharedKv(Decode::decode(input)?),
             _ => return None,
         })
+    }
+}
+
+// In-process v1 field layout. Keep in sync with src/store_c.cpp.
+// Decoding borrows the input only for the duration of the call.
+pub(crate) trait Encode {
+    fn encode(&self, out: &mut Vec<u8>);
+}
+
+pub(crate) trait Decode: Sized {
+    fn decode(input: &mut &[u8]) -> Option<Self>;
+}
+
+macro_rules! number {
+    ($($ty:ty),*) => {$(
+        impl Encode for $ty {
+            fn encode(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_ne_bytes());
+            }
+        }
+
+        impl Decode for $ty {
+            fn decode(input: &mut &[u8]) -> Option<Self> {
+                let (head, rest) = input.split_at_checked(std::mem::size_of::<Self>())?;
+                *input = rest;
+                Some(Self::from_ne_bytes(head.try_into().ok()?))
+            }
+        }
+    )*};
+}
+number!(u8, u32, i32, u64, i64, f64);
+
+impl Encode for bool {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(u8::from(*self));
+    }
+}
+
+impl Decode for bool {
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        match u8::decode(input)? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl<T: Encode + ?Sized> Encode for &T {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (*self).encode(out);
+    }
+}
+
+impl Encode for str {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).encode(out);
+        out.extend_from_slice(self.as_bytes());
+    }
+}
+
+impl Encode for String {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.as_str().encode(out);
+    }
+}
+
+impl Decode for String {
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        let n = usize::try_from(u64::decode(input)?).ok()?;
+        let (head, rest) = input.split_at_checked(n)?;
+        *input = rest;
+        Some(std::str::from_utf8(head).ok()?.to_owned())
+    }
+}
+
+impl<T: Encode> Encode for [T] {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (self.len() as u64).encode(out);
+        for item in self {
+            item.encode(out);
+        }
+    }
+}
+
+impl<T: Encode> Encode for Vec<T> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.as_slice().encode(out);
+    }
+}
+
+fn count(input: &mut &[u8]) -> Option<usize> {
+    let n = usize::try_from(u64::decode(input)?).ok()?;
+    // Every element in a v1 collection occupies at least one byte.
+    (n <= input.len()).then_some(n)
+}
+
+impl<T: Decode> Decode for Vec<T> {
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        (0..count(input)?).map(|_| T::decode(input)).collect()
+    }
+}
+
+impl<K: Decode + Hash + Eq, V: Decode> Decode for HashMap<K, V> {
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        (0..count(input)?)
+            .map(|_| <(K, V)>::decode(input))
+            .collect()
+    }
+}
+
+impl<T: Encode, U: Encode> Encode for (T, U) {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+        self.1.encode(out);
+    }
+}
+
+impl<T: Decode, U: Decode> Decode for (T, U) {
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        Some((T::decode(input)?, U::decode(input)?))
+    }
+}
+
+impl<T: Encode> Encode for Option<T> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.is_some().encode(out);
+        if let Some(value) = self {
+            value.encode(out);
+        }
+    }
+}
+
+impl<T: Decode> Decode for Option<T> {
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        Some(if bool::decode(input)? {
+            Some(T::decode(input)?)
+        } else {
+            None
+        })
+    }
+}
+
+impl Decode for () {
+    fn decode(_: &mut &[u8]) -> Option<Self> {
+        Some(())
+    }
+}
+
+impl Decode for StoreError {
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        Some(Self::OperationFailed(i32::decode(input)?))
+    }
+}
+
+impl<T: Decode, E: Decode> Decode for Result<T, E> {
+    fn decode(input: &mut &[u8]) -> Option<Self> {
+        Some(if bool::decode(input)? {
+            Ok(T::decode(input)?)
+        } else {
+            Err(E::decode(input)?)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replica_variants_preserve_payloads_and_reject_truncation() {
+        let variants = [
+            ReplicaLocation::Memory(MemoryDescriptor {
+                buffer_descriptor: BufferDescriptor {
+                    buffer_address: u64::MAX,
+                    transport_endpoint: "worker:12".into(),
+                    ..Default::default()
+                },
+                locality: Some(SegmentLocality {
+                    numa_node: 2,
+                    hca_names: vec!["nic".into()],
+                }),
+            }),
+            ReplicaLocation::NoF(NoFDescriptor::default()),
+            ReplicaLocation::Disk(DiskDescriptor {
+                file_path: "路径".into(),
+                object_size: 55,
+            }),
+            ReplicaLocation::LocalDisk(LocalDiskDescriptor {
+                client_id: (7, 11),
+                ..Default::default()
+            }),
+            ReplicaLocation::DistributedFs(DistributedFSDescriptor {
+                shard_idx: -1,
+                ..Default::default()
+            }),
+            ReplicaLocation::SharedKv(SharedKvDescriptor {
+                allocation_id: 3,
+                object_size: 9,
+            }),
+        ];
+        for (index, variant) in variants.iter().enumerate() {
+            let mut bytes = vec![];
+            variant.encode(&mut bytes);
+            assert_eq!(bytes[0], index as u8);
+            for n in 0..bytes.len() {
+                assert!(ReplicaLocation::decode(&mut &bytes[..n]).is_none());
+            }
+            let mut input = &bytes[..];
+            assert_eq!(ReplicaLocation::decode(&mut input).as_ref(), Some(variant));
+            assert!(input.is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_native_results_are_rejected() {
+        assert!(ReplicaLocation::decode(&mut &[6][..]).is_none());
+        assert!(ReplicaType::decode(&mut &99_i32.to_ne_bytes()[..]).is_none());
+        assert!(Option::<u64>::decode(&mut &[2][..]).is_none());
+        assert!(Vec::<u64>::decode(&mut &u64::MAX.to_ne_bytes()[..]).is_none());
+        let mut invalid = 1_u64.to_ne_bytes().to_vec();
+        invalid.push(255);
+        assert!(String::decode(&mut &invalid[..]).is_none());
+    }
+
+    #[test]
+    fn defaults_match_master_requests() {
+        assert_eq!(ReplicateConfig::default().replica_num, 1);
+        assert_eq!(GrantLeasePolicy::default().candidate_size, 1);
+        assert_eq!(TaskListRequest::default().tenant_id, "default");
+        assert_eq!(CreateDrainJobRequest::default().max_concurrency, 4);
+        assert_eq!(WeightStoragePolicy::default().mixed_hot_ratio, 0.5);
+        assert_eq!(ReplicaType::Dfs as i32, 100);
     }
 }
