@@ -1076,6 +1076,9 @@ impl StorageOwnerState {
             self.nof_backings.remove_id(victim);
             return Ok(false);
         };
+        if route.is_hard_pinned() {
+            return Ok(false);
+        }
         let Some(backing) = route.nof_backing.as_ref() else {
             self.nof_backings.remove_id(victim);
             return Ok(false);

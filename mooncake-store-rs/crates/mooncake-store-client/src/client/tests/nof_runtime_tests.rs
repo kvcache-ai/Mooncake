@@ -739,6 +739,75 @@ fn managed_nof_watermark_refreshes_capacity_and_stops_at_low() {
 }
 
 #[test]
+fn managed_nof_watermark_preserves_snapshot_hardpin() {
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let backend = Arc::new(FakeManagedNof::default());
+    let target = NofTargetConfig::new(
+        "nof-snapshot-watermark",
+        NofBackend::new(backend.clone()).unwrap(),
+    )
+    .unwrap();
+    let mut client = StoreClientBuilder::new(
+        Arc::new(InMemoryMetadataBackend::new()),
+        "nof-snapshot-watermark",
+    )
+    .state(ClientLifecycleState::Active)
+    .label("storage", "true")
+    .transport(Arc::new(TestTransport::new("nof-snapshot-watermark")))
+    .local_memory(storage_config_with_bytes(1024))
+    .cold_tier_watermarks(
+        ColdTierWatermarkConfig::default()
+            .high_bytes(250)
+            .low_bytes(50),
+    )
+    .nof_target(target)
+    .build(test_future_expiry_ms())
+    .unwrap();
+    client.register_local_memory().unwrap();
+    client.cold_tier.shutdown();
+    let policy =
+        ReplicationPolicy::new().storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["weights/nof-watermark".into()],
+            data_type: "weight".into(),
+        });
+    client
+        .put_with_policy("snapshot", &[7; 100], &policy)
+        .unwrap();
+    client.put("ordinary-a", &[8; 100]).unwrap();
+    client.put("ordinary-b", &[9; 100]).unwrap();
+    assert_eq!(
+        client
+            .storage_owner
+            .materialize_pending_offloads_bounded(32)
+            .unwrap(),
+        3
+    );
+    let snapshot = client.query_route("snapshot").unwrap().unwrap();
+    let backing = snapshot.nof_backing.unwrap();
+    let result = client
+        .storage_owner
+        .free_cold_tier_until_low_watermark_bounded(1, 8)
+        .unwrap();
+    assert_eq!(
+        backend.records.lock().values().cloned().collect::<Vec<_>>(),
+        vec![vec![7; 100]]
+    );
+    let snapshot = client.query_route("snapshot").unwrap().unwrap();
+    assert!(snapshot.is_hard_pinned());
+    assert_eq!(snapshot.nof_backing.as_ref(), Some(&backing));
+    assert_eq!(result.freed_backings, 2);
+    assert_eq!(client.get("snapshot").unwrap(), vec![7; 100]);
+    assert_eq!(client.get("ordinary-a").unwrap(), vec![8; 100]);
+    assert_eq!(client.get("ordinary-b").unwrap(), vec![9; 100]);
+    client.remove("snapshot", true).unwrap();
+    assert!(wait_for_nof_reclaims(&client, || backend
+        .records
+        .lock()
+        .is_empty()));
+}
+
+#[test]
 fn managed_nof_partial_prepare_rebuilds_deleting_offload_and_releases() {
     let _cold_tier_env = enable_cold_tier_for_test();
     let metadata = Arc::new(InMemoryMetadataBackend::new());
