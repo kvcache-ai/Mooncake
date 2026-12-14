@@ -763,6 +763,109 @@ TEST_F(RdmaMluSliceMetadataLifetimeTest,
     RdmaTransportTestPeer::releaseSliceQuota(*workers_, &next, 0, 0);
 }
 
+// submitTransferTasks() writes only the fields of a new slice that differ
+// from a newly constructed one, so the slab must construct the slice it hands
+// out even when that memory last held a used slice.
+TEST(RdmaSliceSetupTest, ReusedSliceMemoryComesBackConstructed) {
+    auto& storage = RdmaSliceStorage::Get();
+    auto endpoint_owner = std::make_shared<int>(0);
+    RdmaSlice* used = storage.allocate();
+    ASSERT_NE(used, nullptr);
+    used->next = used;
+    used->retry_count = 3;
+    used->last_fallback_idx = 2;
+    used->failed = true;
+    used->charged_dev = 1;
+    used->posted_dev = 1;
+    used->counted_lane = 0;
+    used->owner_worker = 0;
+    // Shares the owner's control block; never dereferenced.
+    used->ep_weak_ptr = std::shared_ptr<RdmaEndPoint>(endpoint_owner, nullptr);
+    storage.deallocate(used);
+
+    // Take what the slab hands out ahead of the returned block until it
+    // comes back.
+    std::vector<RdmaSlice*> held;
+    RdmaSlice* again = nullptr;
+    for (size_t i = 0; i < (size_t{1} << 16); ++i) {
+        RdmaSlice* slice = storage.allocate();
+        if (slice == used) {
+            again = slice;
+            break;
+        }
+        held.push_back(slice);
+    }
+    ASSERT_EQ(again, used);
+    EXPECT_EQ(again->next, nullptr);
+    EXPECT_EQ(again->retry_count, 0);
+    EXPECT_EQ(again->last_fallback_idx, -1);
+    EXPECT_FALSE(again->failed);
+    EXPECT_EQ(again->charged_dev.load(), -1);
+    EXPECT_EQ(again->posted_dev.load(), -1);
+    EXPECT_EQ(again->counted_lane.load(), -1);
+    EXPECT_EQ(again->owner_worker.load(), -1);
+    EXPECT_EQ(again->completions_owed.load(), 0);
+    EXPECT_TRUE(again->ep_weak_ptr.expired());
+    EXPECT_EQ(again->word, TransferStatusEnum::INITIAL);
+    for (auto* slice : held) storage.deallocate(slice);
+    storage.deallocate(again);
+}
+
+class RdmaMultiSliceSubmitTest : public RdmaSliceMetadataLifetimeTest {
+   protected:
+    static constexpr int kSlices = 4;
+    void SetUp() override {
+        buffer_.resize(kSlices * kMetadataLifetimeBlockSize);
+        RdmaSliceMetadataLifetimeTest::SetUp();
+    }
+};
+
+// The batch and each slice hold one reference to the task, all set before
+// the slices reach a worker, and each slice leaves submit as constructed
+// apart from what the request gives it.
+TEST_F(RdmaMultiSliceSubmitTest, TaskHoldsOneReferencePerSliceAndOneForBatch) {
+    ASSERT_TRUE(transport_.submitTransferTasks(batch_, {request_}).ok());
+    auto* sub_batch = static_cast<RdmaSubBatch*>(batch_);
+    ASSERT_EQ(sub_batch->task_list.size(), 1u);
+    RdmaTask* task = sub_batch->task_list[0];
+    ASSERT_EQ(task->num_slices, kSlices);
+    EXPECT_EQ(task->ref_count.load(), 1 + kSlices);
+    EXPECT_EQ(task->status_word, PENDING);
+    // The task keeps the request fields the RDMA path reads later.
+    EXPECT_EQ(task->request.opcode, request_.opcode);
+    EXPECT_EQ(task->request.source, request_.source);
+    EXPECT_EQ(task->request.target_id, request_.target_id);
+    EXPECT_EQ(task->request.target_offset, request_.target_offset);
+    EXPECT_EQ(task->request.length, request_.length);
+    EXPECT_EQ(task->request.priority, request_.priority);
+    EXPECT_EQ(task->request.deadline_ns, request_.deadline_ns);
+    int seen = 0;
+    uint64_t offset = 0;
+    for (auto* first : sub_batch->slice_chain) {
+        for (auto* slice = first; slice; slice = slice->next) {
+            EXPECT_EQ(slice->task, task);
+            EXPECT_EQ(slice->source_addr,
+                      static_cast<char*>(request_.source) + offset);
+            EXPECT_EQ(slice->target_addr, request_.target_offset + offset);
+            EXPECT_EQ(slice->length, kMetadataLifetimeBlockSize);
+            EXPECT_EQ(slice->word, PENDING);
+            EXPECT_EQ(slice->retry_count, 0);
+            EXPECT_EQ(slice->last_fallback_idx, -1);
+            EXPECT_EQ(slice->charged_dev.load(), -1);
+            EXPECT_EQ(slice->posted_dev.load(), -1);
+            EXPECT_TRUE(slice->ep_weak_ptr.expired());
+            offset += slice->length;
+            ++seen;
+        }
+    }
+    EXPECT_EQ(seen, kSlices);
+    ASSERT_EQ(sub_batch->slices.size(), static_cast<size_t>(kSlices));
+    for (int i = 0; i < kSlices; ++i)
+        EXPECT_EQ(sub_batch->slices[i]->source_addr,
+                  static_cast<char*>(request_.source) +
+                      i * kMetadataLifetimeBlockSize);
+}
+
 TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {
     RdmaTransportTestPeer::setDestDeviceAffinity(*workers_, true);
     workers_->getDeviceSelector()->setSmartSelection(true);
@@ -5620,18 +5723,36 @@ class RdmaSliceOrphanTest : public RdmaWorkersSharedQpTest {
                       slices_.end());
     }
 
-    // A sub-batch holding exactly `slice`, as submitTransferTasks would leave
-    // it, handed to freeSubBatch().
-    void freeBatchHolding(RdmaSlice* slice) {
+    // A sub-batch holding exactly `slice`, handed to freeSubBatch(). Listed,
+    // the slice is also in `slices`, as submitTransferTasks leaves it;
+    // otherwise it is only on a chain.
+    void freeBatchHolding(RdmaSlice* slice, bool listed = false) {
         Transport::SubBatchRef batch = nullptr;
         ASSERT_TRUE(transport_.allocateSubBatch(batch, 1).ok());
         auto* rdma_batch = dynamic_cast<RdmaSubBatch*>(batch);
         ASSERT_NE(rdma_batch, nullptr);
         rdma_batch->slice_chain.push_back(slice);
+        if (listed) rdma_batch->slices.push_back(slice);
         forgetSlice(slice);
         ASSERT_TRUE(transport_.freeSubBatch(batch).ok());
     }
 };
+
+// The same through the slice array that submitTransferTasks() fills.
+TEST_F(RdmaSliceOrphanTest, AListedSliceStillOwedACompletionIsHeldBack) {
+    auto* slice = postSlice(/*lane=*/0, /*enqueue_ts=*/0);
+    ASSERT_EQ(slice->completions_owed.load(), 1);
+
+    freeBatchHolding(slice, /*listed=*/true);
+    EXPECT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 1u);
+    RdmaTransportTestPeer::reapOrphanSlices(transport_);
+    EXPECT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 1u);
+
+    completeWith(slice, IBV_WC_SUCCESS);
+    EXPECT_EQ(slice->completions_owed.load(), 0);
+    RdmaTransportTestPeer::reapOrphanSlices(transport_);
+    EXPECT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 0u);
+}
 
 // A timeout resolves a slice without waiting for its completion, so the batch
 // can read terminal and be freed while a work request is still live. Returning
