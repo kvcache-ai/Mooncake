@@ -61,7 +61,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--latency-percentiles",
         action="store_true",
-        help="append p50/p95 in microseconds for eager CUDA AllReduce",
+        help="append p50/p95 in microseconds for eager AllReduce",
     )
     return parser.parse_args()
 
@@ -205,6 +205,15 @@ def _sample_all_reduce_latency(
     post_scale: Optional[float],
     iters: int,
 ) -> Tuple[float, float]:
+    if send.device.type == "cpu":
+        _sync_ranks(send.device)
+        samples_us = []
+        for _ in range(iters):
+            start_ns = time.perf_counter_ns()
+            _run_all_reduce(send, recv, op, post_scale)
+            samples_us.append((time.perf_counter_ns() - start_ns) / 1000.0)
+        return _latency_percentiles(samples_us, send.device)
+
     events = [
         (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
         for _ in range(iters)
@@ -485,14 +494,13 @@ def _run_worker(local_rank: int, args: argparse.Namespace) -> None:
             args.device = "cuda" if args.backend in ("mooncake", "nccl") else "cpu"
 
     if args.latency_percentiles and (
-        args.device != "cuda"
-        or args.collective != "all_reduce"
+        args.collective != "all_reduce"
         or args.agg_iters != 1
         or args.report_cputime
         or args.iters < 1
     ):
         raise ValueError(
-            "--latency-percentiles requires CUDA AllReduce, -m 1, positive -n, and no -C"
+            "--latency-percentiles requires AllReduce, -m 1, positive -n, and no -C"
         )
 
     if args.device == "cuda" and not torch.cuda.is_available():
