@@ -3287,3 +3287,45 @@ fn snapshot_storage_policy_survives_cold_manifest_restart() {
         client.remove("snapshot", true).unwrap();
     }
 }
+
+#[test]
+fn snapshot_hard_pin_does_not_prevent_explicit_decommission() {
+    let _cold_guard = enable_cold_tier_for_test();
+    let metadata = Arc::new(RecoverableMetadataBackend::new(Arc::new(
+        InMemoryMetadataBackend::new(),
+    )));
+    let device_id = "snapshot-policy-decommission";
+    let root = cold_tier_test_root(device_id);
+    let mut client = build_cold_settlement_test_owner(metadata.clone(), device_id, &root);
+    let policy =
+        ReplicationPolicy::new().storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["weights/decommission".to_string()],
+            data_type: "weight".to_string(),
+        });
+    let payload = b"persistent-payload";
+    let route = client
+        .put_with_policy("snapshot", payload, &policy)
+        .unwrap();
+    let backing = wait_for_materialized_cold_backing(&client, "snapshot");
+    let backend = client
+        .storage_owner
+        .cold_tier_devices
+        .backend_for(&backing)
+        .unwrap();
+    assert_eq!(
+        backend.get_object(&backing).unwrap().as_deref(),
+        Some(payload.as_slice())
+    );
+    assert!(matches!(
+        client.remove("snapshot", false),
+        Err(StoreError::Conflict(_))
+    ));
+
+    client.set_cold_tier_shutdown_mode(crate::ColdTierShutdownMode::Decommission);
+    drop(client);
+
+    assert!(metadata.get_object_route(&route.key).unwrap().is_none());
+    assert!(backend.get_object(&backing).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
