@@ -6,6 +6,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <concepts>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstdint>
@@ -29,20 +30,24 @@ namespace mooncake {
 // A caller can use this before publishing sub-batches to preserve the legacy
 // path for overlapping destinations. The common ordered case allocates no
 // storage; shuffled input needs one interval index, never payload copies.
-inline bool independentTransferDestinations(
-    std::span<const uintptr_t> addresses, std::span<const size_t> lengths) {
+template <class Addresses, class Lengths>
+    requires std::unsigned_integral<typename Addresses::value_type> &&
+             std::unsigned_integral<typename Lengths::value_type>
+bool independentTransferDestinations(const Addresses& addresses,
+                                     const Lengths& lengths) {
+    using Address = typename Addresses::value_type;
     if (addresses.size() != lengths.size()) return false;
     bool ordered = true;
-    uintptr_t previous_end = 0;
+    Address previous_end = 0;
     for (size_t i = 0; i < addresses.size(); ++i) {
         if (lengths[i] == 0 ||
-            lengths[i] > std::numeric_limits<uintptr_t>::max() - addresses[i])
+            lengths[i] > std::numeric_limits<Address>::max() - addresses[i])
             return false;
         if (i && addresses[i] < previous_end) ordered = false;
         previous_end = addresses[i] + lengths[i];
     }
     if (ordered) return true;
-    std::vector<std::pair<uintptr_t, uintptr_t>> intervals;
+    std::vector<std::pair<Address, Address>> intervals;
     intervals.reserve(addresses.size());
     for (size_t i = 0; i < addresses.size(); ++i)
         intervals.emplace_back(addresses[i], addresses[i] + lengths[i]);
@@ -76,6 +81,19 @@ struct BatchTransferInfo {
     BatchTransferStage error_stage = BatchTransferStage::None;
     BatchTransferStop stop_reason = BatchTransferStop::None;
     std::string release_error;
+
+    // Check the operation Status separately. A successful call can still
+    // report failed descriptors or a deadline reached before completion.
+    [[nodiscard]] bool allCompleted(std::span<const uint8_t> states,
+                                    uint8_t completed_state) const {
+        return !submit_failed && all_drained && release_error.empty() &&
+               error_stage == BatchTransferStage::None &&
+               stop_reason == BatchTransferStop::None &&
+               std::all_of(states.begin(), states.end(),
+                           [completed_state](uint8_t state) {
+                               return state == completed_state;
+                           });
+    }
 };
 
 // A bounded, engine-owned executor for independent synchronous sub-batches.
@@ -170,9 +188,10 @@ class BatchSubmitExecutor {
         Clock::time_point beginDrain() {
             stopSubmissions();
             std::lock_guard<std::mutex> lock(mutex);
+            // A blocking submit or poll may already have outlasted the
+            // transfer deadline. Start one shared budget on first drain.
             if (drain_deadline == Clock::time_point::max())
-                drain_deadline = std::min(Clock::now(), deadline) +
-                                 std::chrono::milliseconds(600);
+                drain_deadline = Clock::now() + std::chrono::milliseconds(600);
             cancel_in_flight.store(true, std::memory_order_release);
             return drain_deadline;
         }
@@ -413,10 +432,13 @@ inline BatchSubmitExecutor::Result BatchSubmitExecutor::ParentBatch::summarize(
     info = {};
     Result outcome = Result::OK();
     bool retryable = true;
+    bool all_completed = true;
     std::string errors;
     for (size_t i = 0; i < sub_batches.size(); ++i) {
         const auto& sub = sub_batches[i];
         const auto& result = sub.result;
+        all_completed &=
+            sub.transfer_state == TransferState::Drained && result.ok();
         info.all_drained &= sub.transfer_state != TransferState::MayBeInFlight;
         info.submit_failed |= result.submit_failed;
         // A sibling canceled before submission neither masks a real error
@@ -443,6 +465,9 @@ inline BatchSubmitExecutor::Result BatchSubmitExecutor::ParentBatch::summarize(
         if (info.error_stage == Stage::None) info.error_stage = Stage::Collect;
     }
     if (!errors.empty()) outcome = Result::Error(std::move(errors));
+    // Normal completion was checked at the terminal poll/collect. A delay
+    // in release, joining workers or waking the caller cannot revoke it.
+    if (all_completed && outcome.ok()) return outcome;
     if (Clock::now() >= deadline) {
         info.stop_reason = StopReason::Deadline;
         if (outcome.ok() || outcome.isCanceled())
@@ -500,6 +525,12 @@ BatchSubmitExecutor::Result runSubBatch(
                      : Executor::Result::Error(std::move(message));
     };
     uint64_t polls = 0;
+    // A successful terminal observation supersedes an earlier slice timeout.
+    // Keep the actual states even if a blocking poll crossed the deadline.
+    auto completion = [&] {
+        return parent.expired() ? Executor::Result::Canceled()
+                                : Executor::Result::OK();
+    };
     auto failure = [&](const SubBatchProgress& progress) {
         const auto message = progress.error.empty()
                                  ? "Sub-batch transfer failed"
@@ -531,6 +562,7 @@ BatchSubmitExecutor::Result runSubBatch(
             }
             if (progress.terminal) {
                 if (progress.success) {
+                    result = completion();
                     adapter.complete(output);
                     sub.transfer_state = TransferState::Drained;
                     break;
@@ -545,7 +577,8 @@ BatchSubmitExecutor::Result runSubBatch(
                 }
                 if (progress.terminal) {
                     sub.transfer_state = TransferState::Drained;
-                    if (!progress.success) result = failure(progress);
+                    result =
+                        progress.success ? completion() : failure(progress);
                     break;
                 }
             }

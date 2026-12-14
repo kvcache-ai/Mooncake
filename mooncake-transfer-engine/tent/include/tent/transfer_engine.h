@@ -373,12 +373,19 @@ class TransferEngine {
     // as valid READ/WRITE requests to peer, preserving every request field.
     // The caller must ensure that all requests can execute independently;
     // these preconditions are not checked by scanning the built requests.
-    // Status describes API/operation errors; descriptor failures are in states.
+    // Only nullopt permits fallback. For both synchronous entries below,
+    // Status::OK() alone does not imply that every transfer succeeded.
+    // states[i] reports descriptor i in input order. For whole-batch success
+    // pass &info and check status.ok() && info.allCompleted(states, COMPLETED).
+    // Consult info.retryable before retrying. If !info.all_drained the
+    // transport may still access the buffers, so do not reuse them.
     std::optional<Status> tryParallelBatchTransfer(
         SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
         std::chrono::steady_clock::time_point deadline,
         std::span<uint8_t> states, BatchTransferInfo* out_info = nullptr);
 
+    // Same Status, states and BatchTransferInfo contract, one caller-thread
+    // range without parallel admission or a nullopt return.
     Status transferSyncBatch(SegmentID peer, size_t count,
                              const SubBatchRequestBuilder& builder,
                              std::chrono::steady_clock::time_point deadline,
@@ -387,6 +394,8 @@ class TransferEngine {
 
     // Independent arrays use the same batch-submit executor. One timeout
     // covers preparation, admission and completion; zero is unbounded.
+    // On OK inspect every state, including FAILED, CANCELED or INVALID.
+    // A settled submit error maps to all INVALID. No whole-batch retry.
     // Transfers still in flight return an error warning against payload reuse.
     Status transferSyncArrays(std::span<const uint64_t> sources,
                               std::span<const uint64_t> destinations,

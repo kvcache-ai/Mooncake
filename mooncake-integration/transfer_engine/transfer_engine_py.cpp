@@ -1142,7 +1142,7 @@ int TransferEnginePy::batchTransferSync(
             opcode == TransferOpcode::WRITE ? peer_buffer_addresses : buffers,
             lengths);
     std::vector<TransferRequest> entries;
-    std::vector<uint8_t> states(batch_size);
+    std::vector<uint8_t> states(notify ? 0 : batch_size);
     for (int retry = 0; retry < max_retry; ++retry) {
         const auto now = Clock::now();
         if (now >= deadline) {
@@ -1173,28 +1173,23 @@ int TransferEnginePy::batchTransferSync(
             }
             return requests;
         };
-        BatchTransferInfo info;
-        std::optional<Status> result;
-        if (try_parallel_batch)
-            result = engine_->tryParallelBatchTransfer(
-                handle, batch_size, build_requests, deadline, states, &info);
-        if (!result && !notify)
-            result = engine_->transferSyncBatch(
-                handle, batch_size, build_requests, deadline, states, &info);
-        if (result) {
-            const bool completed =
-                std::all_of(states.begin(), states.end(), [](uint8_t state) {
-                    return state ==
-                           static_cast<uint8_t>(TransferStatusEnum::COMPLETED);
-                });
-            if (result->ok() && completed && !info.submit_failed &&
-                info.all_drained && info.release_error.empty() &&
-                info.stop_reason == BatchTransferStop::None &&
-                Clock::now() < deadline)
+        if (!notify) {
+            BatchTransferInfo info;
+            std::optional<Status> result;
+            if (try_parallel_batch)
+                result = engine_->tryParallelBatchTransfer(
+                    handle, batch_size, build_requests, deadline, states,
+                    &info);
+            if (!result)
+                result = engine_->transferSyncBatch(handle, batch_size,
+                                                    build_requests, deadline,
+                                                    states, &info);
+            if (result->ok() &&
+                info.allCompleted(states, TransferStatusEnum::COMPLETED))
                 return 0;
             LOG(ERROR) << "Synchronous batch failed: peer=" << target_hostname
                        << "; status=" << result->ToString()
-                       << "; descriptors_completed=" << completed
+                       << "; stop_reason=" << static_cast<int>(info.stop_reason)
                        << "; all_drained=" << info.all_drained
                        << "; release=" << info.release_error;
             if (info.submit_failed) {
@@ -1204,8 +1199,7 @@ int TransferEnginePy::batchTransferSync(
             if (!info.retryable) return -1;
             continue;
         }
-        // Build the full request vector only after parallel submission declines
-        // this attempt, before any work has been published.
+        // Notifications require one native batch for the entire request.
         if (entries.empty())
             entries = build_requests(0, batch_size);
         else
@@ -1213,12 +1207,9 @@ int TransferEnginePy::batchTransferSync(
         if (Clock::now() >= deadline) return -1;
         auto batch_id = engine_->allocateBatchID(batch_size);
         if (batch_id == INVALID_BATCH_ID) return -1;
-        Status s =
-            notify
-                ? engine_->submitTransferWithNotify(
-                      batch_id, entries,
-                      TransferMetadata::NotifyDesc{notify->name, notify->msg})
-                : engine_->submitTransfer(batch_id, entries);
+        Status s = engine_->submitTransferWithNotify(
+            batch_id, entries,
+            TransferMetadata::NotifyDesc{notify->name, notify->msg});
         if (!s.ok()) {
             LOG(ERROR) << "batchTransferSync: submitTransfer failed for "
                        << target_hostname << " (batch of " << batch_size

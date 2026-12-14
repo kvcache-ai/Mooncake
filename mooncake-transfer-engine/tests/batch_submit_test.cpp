@@ -183,6 +183,8 @@ TEST(BatchSubmit, DetectsOverlapBeforeAnySubBatchCanPublish) {
         std::vector<uintptr_t>{UINTPTR_MAX - 1}, std::vector<size_t>{4}));
     EXPECT_FALSE(independentTransferDestinations(std::vector<uintptr_t>{32},
                                                  std::vector<size_t>{0}));
+    EXPECT_FALSE(independentTransferDestinations(
+        std::vector<uint32_t>{UINT32_MAX - 1}, std::vector<uint64_t>{4}));
 }
 
 TEST(BatchSubmit, ShutdownStopsAdmissionAndWaitsForActiveCallbacks) {
@@ -338,7 +340,38 @@ TEST(BatchSubmit, SubBatchReleasesOnDeadlineAndShutdownAtEachStage) {
                                                                  : 1);
             EXPECT_EQ(batch.freed, 1);
         }
+        // Only expiry before observing completion should fail the attempt.
+        for (bool late : {false, true}) {
+            std::array<uint8_t, 1> output{};
+            Executor::ParentBatch parent{
+                1, Executor::Clock::now() + 1h, output, {}};
+            FakeAcceptedBatch batch;
+            auto expire = [&] {
+                if (shutdown_requested)
+                    parent.shutdown.store(true);
+                else
+                    parent.deadline = Executor::Clock::now();
+            };
+            (late ? batch.on_poll : batch.on_release) = expire;
+            parent.sub_batches[0].result =
+                runSubBatch(batch, parent, {0, 0, 1});
+            BatchTransferInfo info;
+            EXPECT_EQ(parent.summarize(info).ok(), !late);
+            EXPECT_EQ(output[0], Transport::COMPLETED);
+            EXPECT_FALSE(info.retryable);
+        }
     }
+
+    // A blocking submit can return after the original deadline plus 600 ms.
+    std::array<uint8_t, 1> output{};
+    Executor::ParentBatch parent{1, Executor::Clock::now() + 1h, output, {}};
+    FakeAcceptedBatch batch;
+    batch.on_submit = [&] { parent.deadline = Executor::Clock::now() - 1s; };
+    const auto before = Executor::Clock::now();
+    EXPECT_TRUE(runSubBatch(batch, parent, {0, 0, 1}).isCanceled());
+    const auto until = parent.drain_deadline;
+    EXPECT_GE(until, before + 600ms);
+    EXPECT_EQ(parent.beginDrain(), until);
 }
 
 TEST(BatchSubmit, NativeFailureStopsQueuedWorkBeforeReleaseFinishes) {
@@ -663,6 +696,8 @@ void expectFailureInfoMatchesLegacy(TransferEngine& engine, uint64_t peer,
     EXPECT_EQ(info.retryable,
               submitted.ok() && (status.s == Transport::FAILED ||
                                  status.s == Transport::TIMEOUT));
+    EXPECT_EQ(info.allCompleted(states, Transport::COMPLETED),
+              submitted.ok() && status.s == Transport::COMPLETED);
     EXPECT_EQ(probe.submits.load() - before, legacy_submits);
     if (probe.fail_submit) {
         EXPECT_EQ(probe.observed.size(), observed);
@@ -777,9 +812,12 @@ TEST_F(ClassicBatchSubmit, ArbitraryTransportNameAndRequestFieldsArePreserved) {
     unrelated->supported.store(false);
     MultiTransportBatchTestPeer::install(*multi, "other", unrelated);
     ASSERT_TRUE(engine.supportsParallelBatchSubmit(1));
-    auto result = parallel(engine, 1, 5, requests, 10s);
+    BatchTransferInfo info;
+    std::vector<uint8_t> states;
+    auto result = parallel(engine, 1, 5, requests, 10s, &info, &states);
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(result->ok()) << result->ToString();
+    ASSERT_TRUE(info.allCompleted(states, Transport::COMPLETED));
     EXPECT_EQ(transport->submits.load(), 2);
     ASSERT_EQ(transport->observed.size(), 5u);
     for (const auto& request : transport->observed) {
@@ -807,18 +845,26 @@ TEST_F(ClassicBatchSubmit, FailureInfoMatchesLegacyAndResets) {
         expectFailureInfoMatchesLegacy(engine, 1, requests, *transport);
     }
 
-    // A slice timeout can precede the real task completion.
+    // A slice timeout can clear on collect or on the next batch poll.
     transport->supported.store(true);
-    int polls = 0;
-    transport->poll_status = [&] {
-        return ++polls <= 2 ? State::TIMEOUT : State::FAILED;
-    };
-    BatchTransferInfo info;
-    std::vector<uint8_t> states;
-    auto result = parallel(engine, 1, 1, requests, 5s, &info, &states);
-    ASSERT_TRUE(result && result->ok());
-    EXPECT_EQ(states[0], State::FAILED);
-    EXPECT_TRUE(info.all_drained && info.retryable);
+    for (auto [timeouts, final_state] : {std::pair{2, State::FAILED},
+                                         {1, State::COMPLETED},
+                                         {2, State::COMPLETED}}) {
+        int polls = 0;
+        transport->poll_status = [&] {
+            return ++polls <= timeouts ? State::TIMEOUT : final_state;
+        };
+        BatchTransferInfo info;
+        std::vector<uint8_t> states;
+        auto result = parallel(engine, 1, 1, requests, 5s, &info, &states);
+        ASSERT_TRUE(result && result->ok());
+        EXPECT_EQ(states[0], final_state);
+        EXPECT_TRUE(info.all_drained);
+        EXPECT_EQ(info.retryable, final_state == State::FAILED);
+        EXPECT_EQ(info.stop_reason, final_state == State::FAILED
+                                        ? BatchTransferStop::TransferFailure
+                                        : BatchTransferStop::None);
+    }
 }
 
 TEST_F(ClassicBatchSubmit, MixedPeerDoesNotCheckOnlyTheFirstProtocol) {
@@ -1068,15 +1114,18 @@ class TentBatchSubmit : public ::testing::Test {
 TEST_F(TentBatchSubmit, FacadePreservesFieldsThroughNativeBatch) {
     TransferEngine facade(false);
     TransferEngineImplTestPeer::facade(facade, engine);
+    BatchTransferInfo info;
+    std::vector<uint8_t> states;
     auto result = parallel(
         facade, LOCAL_SEGMENT_ID, 4,
         [&](auto begin, auto end) {
             return requests<TransferRequest>(begin, end, tt::TCP,
                                              TransferRequest::READ);
         },
-        10s);
+        10s, &info, &states);
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(result->ok()) << result->ToString();
+    ASSERT_TRUE(info.allCompleted(states, Transport::COMPLETED));
     EXPECT_EQ(transport->submits.load(), 2);
     EXPECT_EQ(transport->releases.load(), 2);
     size_t total = 0;

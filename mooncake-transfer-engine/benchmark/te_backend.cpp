@@ -806,12 +806,9 @@ double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
         std::chrono::steady_clock::now() + std::chrono::seconds(30), states,
         &info);
     if (parallel_result) {
-        if (!parallel_result->ok() || !info.release_error.empty() ||
-            info.stop_reason != mooncake::BatchTransferStop::None ||
-            !std::all_of(states.begin(), states.end(), [](uint8_t value) {
-                return value == static_cast<uint8_t>(
-                                    mooncake::TransferStatusEnum::COMPLETED);
-            })) {
+        if (!parallel_result->ok() ||
+            !info.allCompleted(states,
+                               mooncake::TransferStatusEnum::COMPLETED)) {
             // Ordinary free may defer cleanup while transport work still
             // owns the payload. Preserve the buffers until process exit.
             abandoned_batches_.fetch_add(1);
