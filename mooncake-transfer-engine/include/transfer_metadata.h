@@ -112,6 +112,8 @@ class TransferMetadata {
         uint64_t devicePort{0};
         uint64_t pid{0};
         std::vector<std::string> endpoints;
+        std::vector<int32_t> endpoint_physical_ids;
+        std::string boot_id;
 
         bool operator==(const RankInfoDesc &other) const = default;
     };
