@@ -5285,6 +5285,50 @@ TEST_F(MasterServiceTest, DrainJobFinishesSourceWhileOtherTaskIsOutstanding) {
     EXPECT_EQ(job->succeeded_units, 2);
 }
 
+// A DRAINING segment takes no new allocations, but its objects stay readable
+// until they move, so the admin usage queries must keep reporting them.
+TEST_F(MasterServiceTest, SegmentUsageStaysVisibleWhileDraining) {
+    auto config =
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    const auto context = PrepareSimpleSegment(service, "draining");
+    PutObjectOnSegment(service, context.client_id, "draining", 4096);
+
+    const auto before = service.QuerySegments("draining");
+    ASSERT_TRUE(before);
+    ASSERT_GT(before->first, 0U);
+    ASSERT_GT(before->second, 0U);
+
+    auto set_status = [&](SegmentStatus status) {
+        auto access =
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
+        ASSERT_EQ(access.SetSegmentStatusByName("draining", status),
+                  ErrorCode::OK);
+    };
+
+    set_status(SegmentStatus::DRAINING);
+    const auto during = service.QuerySegments("draining");
+    ASSERT_TRUE(during) << "QuerySegments failed while DRAINING: "
+                        << toString(during.error());
+    EXPECT_EQ(*during, *before);
+
+    const auto details = service.GetSegmentsDetail();
+    ASSERT_TRUE(details);
+    auto row = std::find_if(
+        details->begin(), details->end(),
+        [](const auto& info) { return info.segment_name == "draining"; });
+    ASSERT_NE(row, details->end());
+    EXPECT_EQ(row->status, SegmentStatus::DRAINING);
+    EXPECT_EQ(row->allocator_used_bytes, before->first);
+    EXPECT_EQ(row->allocator_capacity_bytes, before->second);
+
+    set_status(SegmentStatus::OK);
+    const auto after = service.QuerySegments("draining");
+    ASSERT_TRUE(after);
+    EXPECT_EQ(*after, *before);
+}
+
 // Drain plans and completes one tenant at a time: the segment counts as
 // drained only once every tenant's object under the same user key has left
 // it.
