@@ -803,9 +803,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
       nof_eviction_high_watermark_ratio_(
           config.nof_eviction_high_watermark_ratio),
       view_version_(config.view_version),
-      client_offboarding_worker_([this](ClientOffboardingJob& job) {
-          return ProcessClientOffboardingJob(job);
-      }),
       client_sessions_(std::chrono::seconds(config.client_active_ttl_sec),
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
                        [this] { return AdmitsBusinessWorkers(); }),
@@ -852,7 +849,11 @@ MasterService::MasterService(const MasterServiceConfig& config)
              OrderedOpLogWriter::WriteBatchFn write_batch) {
               return std::make_unique<OrderedOpLogWriter>(
                   std::move(writer_config), std::move(write_batch));
-          }) {
+          }),
+      client_offboarding_worker_(client_sessions_,
+                                 [this](ClientOffboardingJob& job) {
+                                     return ProcessClientOffboardingJob(job);
+                                 }) {
     if (default_kv_soft_pin_ttl_ > max_kv_soft_pin_ttl_) {
         LOG(ERROR) << "Invalid soft-pin TTL configuration: default="
                    << default_kv_soft_pin_ttl_
@@ -1116,9 +1117,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
         }
     }
 
-    CHECK(client_sessions_.AddListener([this](const ClientSessionEvent& event) {
-        OnClientSessionChanged(event);
-    }));
     // Start these owned lifecycles before any raw std::thread so a startup
     // failure can unwind the constructor normally instead of encountering
     // joinable thread destructors. Cleanup must be able to accept work before
@@ -1312,9 +1310,8 @@ MasterService::~MasterService() {
     if (memory_eviction_) {
         memory_eviction_->coordinator.Stop();
     }
-    // Stop publishing transitions and deliver what is already queued, while
-    // the offboarding worker can still accept the resulting jobs and the
-    // members the listener touches are still alive.
+    // Close publication after the final expiry pass. Offboarding can
+    // continue processing retirements while journal waiters are released.
     client_sessions_.Stop();
 
     task_cleanup_running_ = false;
@@ -2829,27 +2826,6 @@ void MasterService::CleanupExpiredSoftPins(
     }
 }
 
-void MasterService::OnClientSessionChanged(const ClientSessionEvent& event) {
-    if (event.current != ClientLivenessState::OFFLINE) {
-        return;
-    }
-    const auto& client_id = event.client_id;
-    // The registry has already dropped its own state for this incarnation.
-    // Cancel graceful-unmount deadlines before terminal cleanup prepares the
-    // same segments. Everything that needs the snapshot or segment locks is
-    // the job's, so a long remount cannot stall event delivery.
-    graceful_unmount_scheduler_.RemoveIf(
-        [&client_id](const GracefulUnmountDeadlineRecord& pending) {
-            return pending.client_id == client_id;
-        });
-    // Only the job's completion removes the OFFLINE session and lifts the
-    // snapshot barrier.
-    ClientOffboardingJob job;
-    job.client_id = client_id;
-    job.retired_session = event.session;
-    client_offboarding_worker_.Schedule(std::move(job));
-}
-
 void MasterService::ClearInvalidHandles() {
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     ClearInvalidHandlesLocked();
@@ -2945,6 +2921,14 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
 }
 
 bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
+    if (job.retry_count == 0) {
+        // Cancel deadlines before terminal cleanup prepares the same segments.
+        graceful_unmount_scheduler_.RemoveIf(
+            [&job](const GracefulUnmountDeadlineRecord& pending) {
+                return pending.client_id == job.client_id;
+            });
+    }
+
     std::unordered_set<UUID, boost::hash<UUID>> prepared_segment_ids;
     prepared_segment_ids.reserve(job.prepared_segments.size());
     for (const auto& prepared : job.prepared_segments) {
