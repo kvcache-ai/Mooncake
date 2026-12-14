@@ -61,6 +61,7 @@
 #include "crc_checksum.h"
 #include "error.h"
 #include "config/client_numa_config.h"
+#include "config/device_relay_config.h"
 #include "config/shared_nvme_kv_config.h"
 #include "shared_nvme_kv_backend.h"
 #include "storage/distributed/distributed_storage_backend.h"
@@ -519,6 +520,10 @@ Client::~Client() {
     // Stop queued timer/task callbacks before tearing down segment state.
     task_running_ = false;
     task_thread_pool_.stop();
+
+    // Transfers the relay gave up on finish in the submitter, so it stops
+    // while the submitter is still there.
+    if (device_relay_) device_relay_->stop();
 
     // Unmount callbacks must finish before the service and sources are drained.
     gather_service_.reset();
@@ -1251,6 +1256,36 @@ void Client::InitTransferSubmitter() {
         *transfer_engine_, storage_backend_, local_hostname_,
         metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id,
         nof_initiator_, nof_metric);
+    InitDeviceRelay();
+}
+
+void Client::InitDeviceRelay() {
+    const auto config = DeviceRelayConfig::FromEnvironment();
+    if (config.staging_bytes == 0) return;
+    // The relay rides on the device transport between two accelerators.
+    if (!HasClassicTransport("hip")) {
+        LOG(WARNING) << "Device relay needs the hip transport (protocol=\""
+                     << protocol_ << "\"), leaving it off";
+        return;
+    }
+    auto staging = store::MakeAcceleratorRelayStaging(config.staging_bytes,
+                                                      config.device_id);
+    if (!staging) {
+        LOG(WARNING) << "Device relay cannot allocate " << config.staging_bytes
+                     << " bytes of device memory, leaving it off";
+        return;
+    }
+    store::DeviceRelayOptions options;
+    options.slot_bytes = config.slot_bytes;
+    options.same_host = config.same_host;
+    options.min_bytes = config.min_bytes;
+    auto relay = std::make_shared<store::DeviceRelay>(
+        transfer_engine_, std::move(staging), options, GetSegmentEndpoint());
+    if (!relay->start("0.0.0.0", getHostNameWithoutPort(
+                                     transfer_engine_->getLocalIpAndPort())))
+        return;
+    device_relay_ = relay;
+    transfer_submitter_->setDeviceRelay(std::move(relay));
 }
 
 void Client::SetDefaultNofInitiatorFactoryForTesting(
@@ -4379,6 +4414,8 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
 
     if (gather_service_)
         gather_service_->removeSource(reinterpret_cast<void*>(it->second.base));
+    if (device_relay_)
+        device_relay_->removeRegion(reinterpret_cast<void*>(it->second.base));
     int rc = transfer_engine_->unregisterLocalMemory(
         reinterpret_cast<void*>(it->second.base));
     if (rc != 0) {
@@ -4513,11 +4550,18 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                 LOG(WARNING) << "Store gather unavailable: " << e.what();
             }
         }
+        // Peers may reach host memory through the device relay.
+        if (device_relay_ && !device::GetAcceleratorRegistry()
+                                  .RuntimeAccelerators()
+                                  .FindDeviceForPointer(buffer))
+            device_relay_->addRegion(const_cast<void*>(buffer), size);
         auto mount_result = master_client_.MountSegment(segment);
         if (!mount_result) {
             ErrorCode err = mount_result.error();
             if (gather_service_)
                 gather_service_->removeSource(const_cast<void*>(buffer));
+            if (device_relay_)
+                device_relay_->removeRegion(const_cast<void*>(buffer));
             LOG(ERROR) << "mount_segment_to_master_failed base=" << buffer
                        << " size=" << size << ", error=" << err;
             return tl::unexpected(err);
@@ -4614,6 +4658,9 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
             if (it != gracefully_unmounting_segments_.end()) {
                 if (gather_service_)
                     gather_service_->removeSource(
+                        reinterpret_cast<void*>(it->second.base));
+                if (device_relay_)
+                    device_relay_->removeRegion(
                         reinterpret_cast<void*>(it->second.base));
                 int rc = transfer_engine_->unregisterLocalMemory(
                     reinterpret_cast<void*>(it->second.base));

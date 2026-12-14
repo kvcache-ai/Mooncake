@@ -116,6 +116,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     client_service.cpp
     client_master_address.cpp
     gather_read.cpp
+    device_relay.cpp
     shared_nvme_kv_backend.cpp
     client_metric.cpp
     master_client.cpp
@@ -162,6 +163,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     config/client_auto_discovery_config.cpp
     config/cxl_segment_config.cpp
     config/client_numa_config.cpp
+    config/device_relay_config.cpp
     config/local_hot_cache_config.cpp
     config/nof_register_config.cpp
     config/offset_allocator_backend_config.cpp
