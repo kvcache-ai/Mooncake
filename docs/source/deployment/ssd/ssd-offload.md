@@ -657,6 +657,53 @@ mooncake_client \
 
 ---
 
+## Benchmarking local storage backends
+
+Run the standalone benchmark from the build directory. For example, to measure
+concurrent Bucket reads across two disks on Linux, use
+
+```bash
+./mooncake-store/benchmarks/storage_backend_bench \
+    --backend=bucket --test=concurrent_load --num_threads=4 \
+    --storage_path=/mnt/nvme0,/mnt/nvme1 --cache_mode=fadvise_dontneed
+```
+
+Each test creates a private `mooncake-bench-*` directory under each root and
+prints its path. Only these directories are cleaned up. Use `--skip_cleanup`
+to keep them for inspection. Only Bucket accepts multiple roots.
+
+- `buffered` is the default and may measure page cache performance.
+- `fadvise_dontneed` flushes benchmark files and requests page eviction before
+  the read workload. Eviction is advisory and warmup can repopulate the cache.
+- `drop_cache_external` requests a **system-wide** Linux cache drop and requires
+  permission to write to `/proc/sys/vm/drop_caches`.
+- `direct` requires a build with io_uring and a runtime that permits it. Bucket
+  uses aligned direct data writes by default. To select packed writes, set
+  `MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=packed`. Packed writes require
+  `--use_uring=true` (off by default) or `--cache_mode=direct`. FilePerKey
+  writes are buffered, so use a read workload such as `--test=load` with
+  direct mode.
+
+For OffsetAllocator, `--test=restart` enables relaxed persistence so the
+backend checkpoints its index on clean shutdown. Other tests keep the default
+persistence setting.
+
+In `mixed_rw`, OffsetAllocator defaults to one writer because it requires
+serialized writes. Use `--write_threads=0` for a read-only run. The other
+backends default to two writers. Readers and writers use separate keys.
+For `churn`, choose a `--fill_ratio` in (0, 1] large enough to store one value.
+When random sampling selects a key more than once in a batch, throughput counts
+the bytes submitted for that key once. Neither workload verifies value contents.
+Use `load`, `concurrent_load` or `offload` for sampled readback verification.
+With `--verify_rate=N`, sampling starts at the first measured operation and
+continues every N operations.
+
+The benchmark exits with a nonzero status on I/O errors, including cache
+preparation failures and refused aligned direct writes. Normal Store offload
+retains its buffered fallback.
+Discard results from failed runs. Failed operations do not contribute latency
+samples.
+
 ## Troubleshooting
 
 ### SSD offload is not triggering
