@@ -592,6 +592,11 @@ TEST(ImmutableBucketBackendTest, BatchOpensEachBucketOnceAndSubmitsTogether) {
 }
 
 TEST_P(ImmutableBucketBatchIoTest, BoundsAndClosesOpenBucketHandles) {
+    // Scalar reads here target distinct buckets, so without this pin they reach
+    // the parallel fan-out, which would race the adapter's plain counters and
+    // break the one-at-a-time peak. PosixParallelReadsBoundOpenBuckets covers
+    // the parallel bound.
+    ScopedEnv serial_reads("MOONCAKE_DFS_READ_THREADS", "1");
     constexpr size_t kMaxOpen =
         DistributedStorageBackend::kMaxOpenBucketsPerBatch;
     constexpr size_t kObjects = kMaxOpen + 1;
