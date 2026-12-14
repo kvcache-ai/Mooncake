@@ -28,8 +28,9 @@ private service API, or a parallel disk-management implementation.
 
 KVCS is one provider-addressed physical target and stores one value per logical object, so
 Mooncake owns its placement metadata. `ObjectRoute.cold_backing` records the target, owner,
-locator, length, checksum, commit state and replica set; the locator is derived from the canonical
-key and route version that published the value. Reads use the recorded length and checksum, an
+locator, length, checksum, commit state and replica set; the provider key is stable per logical
+object, so replacing a value deletes it first and then inserts the new value, as the C++ adapter
+does. Reads use the recorded length and checksum, an
 explicit provider miss removes only the observed replica, and deletion goes through the route.
 Mooncake never asks KVCS to reconstruct metadata and keeps no second client-side metadata cache.
 

@@ -1140,7 +1140,12 @@ impl NofTargetManager {
 
     fn object_locator(&self, route: &ObjectRoute) -> String {
         if self.is_physical() {
-            super::super::cold_backing_object_locator(route)
+            // The provider key is stable per logical object, matching the C++ adapter: an upsert
+            // replaces the value under the same key instead of publishing a new generation.
+            route
+                .canonical_key
+                .clone()
+                .unwrap_or_else(|| route.key.0.clone())
         } else {
             route.key.0.clone()
         }

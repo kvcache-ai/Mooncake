@@ -72,6 +72,39 @@ impl NofPhysicalStorageBackend {
                 value: write.payload,
             })
             .collect::<Vec<_>>();
+        // A physical provider write is insert-only, so replacing an existing value under the
+        // stable logical key needs a delete first. The C++ low-level adapter documents the same
+        // non-atomic replacement; if the put fails the previous value is not restored.
+        if !requests.is_empty() {
+            let deletes = requests
+                .iter()
+                .map(|request| NofPhysicalDeleteRequest {
+                    key: request.key.clone(),
+                })
+                .collect::<Vec<_>>();
+            if let Some(delete) = self.target.backing.physical_delete() {
+                let delete_results = delete.delete_batch(&deletes);
+                if let Err(error) = ensure_batch_len("physical delete", deletes.len(), delete_results.len()) {
+                    return results
+                        .into_iter()
+                        .map(|_| Err(StoreError::Transport(error.to_string())))
+                        .collect();
+                }
+                // A key that is not there yet is the normal first write.
+                if let Some(error) = delete_results
+                    .into_iter()
+                    .find_map(|result| result.err())
+                    .filter(|error| !matches!(error, StoreError::NotFound(_)))
+                {
+                    return results
+                        .into_iter()
+                        .map(|_| Err(StoreError::Transport(format!(
+                            "physical pre-delete failed: {error}"
+                        ))))
+                        .collect();
+                }
+            }
+        }
         let put_results = self
             .target
             .backing

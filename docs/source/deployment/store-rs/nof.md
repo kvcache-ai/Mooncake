@@ -252,12 +252,13 @@ configuration. The ownership fingerprint identifies target IDs, data-plane shape
 count; it cannot verify that two processes mapped a target ID to the same provider endpoint or mountpoint.
 Deployment configuration must enforce that mapping.
 
-Each object is one Low Level value derived from the canonical key and the publishing route version.
-Writes are insert-only: an identical value is an idempotent success and a different value under the
-same key is a conflict, so a retry never overwrites a value that Mooncake did not observe. A
-superseded route version is reclaimed by Cold Tier once its route stops referencing it. Oversized
-values are rejected before any provider I/O, and `MOONCAKE_KVCS_MAX_VALUE_SIZE` bounds what a
-single object may occupy.
+Each object is one Low Level value under a stable provider key derived from the canonical logical
+key, matching the C++ adapter. The provider write itself is insert-only: an identical value is an
+idempotent success and a different value under the same key is a conflict. Replacing a value
+therefore deletes the key first and then inserts the new value. That replacement is not atomic; if
+the insert fails the previous value is not restored, and a later write to the same key starts from a
+clean provider entry. Oversized values are rejected before any provider I/O, and
+`MOONCAKE_KVCS_MAX_VALUE_SIZE` bounds what a single object may occupy.
 
 Capacity comes from `kvcs_ll_mp_stat` during the periodic Cold Tier refresh, never from the read or
 write path. A missing mountpoint, an SDK error, or inconsistent usage clears the cached snapshot, so
