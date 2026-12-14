@@ -138,8 +138,6 @@ impl ObjectStoragePolicy {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ObjectRoute {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub storage_policy: Option<Box<ObjectStoragePolicy>>,
     pub key: ObjectKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<NamespaceScope>,
@@ -159,6 +157,8 @@ pub struct ObjectRoute {
     pub cold_backing: Option<ColdBackingRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nof_backing: Option<NofBackingRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_policy: Option<Box<ObjectStoragePolicy>>,
 }
 
 impl ObjectRoute {
