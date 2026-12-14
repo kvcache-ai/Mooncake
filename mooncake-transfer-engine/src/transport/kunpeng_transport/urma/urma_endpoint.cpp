@@ -375,27 +375,75 @@ int UrmaContext::unregisterMemoryRegion(uint64_t addr) {
 std::string UrmaContext::getEid() { return eid(); }
 
 int UrmaContext::doProcessContextEvents() {
+    // The async fd is registered edge-triggered (joinNonblockingPollList) and
+    // urma_get_async_event() returns one event per call. Drain until it
+    // reports no event; an event left queued would otherwise wait for an
+    // unrelated later event to wake the monitor. URMA status codes are
+    // positive errno values, so test for URMA_SUCCESS rather than < 0.
     urma_async_event_t event;
-    if (urma_get_async_event(urma_context_, &event) < 0) return ERR_CONTEXT;
-    LOG(WARNING) << "Worker: Received context async event " << event.event_type
-                 << " for context " << device_name_;
-    if (event.event_type == URMA_EVENT_JETTY_ERR ||
-        event.event_type == URMA_EVENT_JETTY_LIMIT) {
-        LOG(WARNING) << "JETTY ERR OR LIMIT" << event.event_type
-                     << device_name_;
-    } else if (event.event_type == URMA_EVENT_DEV_FATAL ||
-               event.event_type == URMA_EVENT_JFC_ERR ||
-               event.event_type == URMA_EVENT_PORT_DOWN ||
-               event.event_type == URMA_EVENT_EID_CHANGE) {
-        set_active(false);
-        disconnectAllEndpoints();
-        LOG(INFO) << "Worker: Context " << device_name_ << " is now inactive";
-    } else if (event.event_type == URMA_EVENT_PORT_ACTIVE) {
-        set_active(true);
-        LOG(INFO) << "Worker: Context " << device_name_ << " is now active";
+    while (urma_get_async_event(urma_context_, &event) == URMA_SUCCESS) {
+        LOG(WARNING) << "Worker: Received context async event "
+                     << event.event_type << " for context " << device_name_;
+        if (event.event_type == URMA_EVENT_JETTY_ERR ||
+            event.event_type == URMA_EVENT_JETTY_LIMIT) {
+            LOG(WARNING) << "JETTY ERR OR LIMIT" << event.event_type
+                         << device_name_;
+        } else if (event.event_type == URMA_EVENT_DEV_FATAL ||
+                   event.event_type == URMA_EVENT_JFC_ERR ||
+                   event.event_type == URMA_EVENT_PORT_DOWN ||
+                   event.event_type == URMA_EVENT_EID_CHANGE) {
+            if (event.event_type != URMA_EVENT_PORT_DOWN) {
+                inactive_cause_ = InactiveCause::kFatal;
+            } else if (inactive_cause_ != InactiveCause::kFatal) {
+                // A later PORT_DOWN must not downgrade a fatal cause.
+                inactive_cause_ = InactiveCause::kPortDown;
+            }
+            set_active(false);
+            disconnectAllEndpoints();
+            LOG(INFO) << "Worker: Context " << device_name_
+                      << " is now inactive";
+        } else if (event.event_type == URMA_EVENT_PORT_ACTIVE) {
+            inactive_cause_ = InactiveCause::kNone;
+            set_active(true);
+            LOG(INFO) << "Worker: Context " << device_name_ << " is now active";
+        }
+        urma_ack_async_event(&event);
     }
-    urma_ack_async_event(&event);
     return 0;
+}
+
+bool UrmaContext::portIsActive() {
+    urma_device_attr_t attr{};
+    if (urma_query_device(urma_context_->dev, &attr) != URMA_SUCCESS) {
+        return false;
+    }
+    // Same states openDevice() accepts as usable.
+    auto state = attr.port_attr[port_].state;
+    return state == URMA_PORT_ACTIVE || state == URMA_PORT_ACTIVE_DEFER;
+}
+
+void UrmaContext::reactivateIfRecovered() {
+    switch (inactive_cause_.load()) {
+        case InactiveCause::kNone:
+            // Not disabled by an async event: keep lifting the poll-failure
+            // heuristic as before.
+            set_active(true);
+            return;
+        case InactiveCause::kPortDown:
+            // Safety net for a PORT_ACTIVE event that never arrived.
+            if (!portIsActive()) return;
+            LOG(WARNING) << "Worker: Context " << device_name_
+                         << " port reports active without a PORT_ACTIVE "
+                            "event, re-enabling it";
+            inactive_cause_ = InactiveCause::kNone;
+            set_active(true);
+            return;
+        case InactiveCause::kFatal:
+            // The port is often still active after DEV_FATAL / JFC_ERR /
+            // EID_CHANGE, but the failed device state is not rebuilt, so
+            // only an explicit PORT_ACTIVE event re-enables the context.
+            return;
+    }
 }
 
 void* UrmaContext::retrieveRemoteSeg(const std::string& remoteSegmentStr) {

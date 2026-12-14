@@ -543,7 +543,7 @@ void UbWorkerPool::monitorWorker() {
     while (workers_running_) {
         auto current_ts = getCurrentTimeInNano();
         if (current_ts - last_reset_ts > 1000000000ll) {
-            context_.set_active(true);
+            context_.reactivateIfRecovered();
             last_reset_ts = current_ts;
         }
         struct epoll_event event{};
