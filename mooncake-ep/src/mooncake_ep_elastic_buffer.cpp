@@ -22,6 +22,8 @@ int64_t ceil_div_i64(int64_t x, int64_t y) { return (x + y - 1) / y; }
 
 constexpr int kIbgdaElasticHybridChannelsPerSm = 4;
 constexpr int kNcclElasticHybridChannelsPerSm = 8;
+constexpr int64_t kElasticMaxChannels = 8 * 160;
+constexpr int64_t kElasticMaxScaleupRanks = 64;
 
 int64_t align_i64(int64_t x, int64_t alignment) {
     return ceil_div_i64(x, alignment) * alignment;
@@ -55,7 +57,7 @@ int64_t elastic_workspace_num_bytes() {
     // Preserve the established host reservation and payload offset.
     constexpr int64_t kNumMaxRanks = 1024;
     constexpr int64_t kNumMaxExperts = 2048;
-    constexpr int64_t kNumMaxChannels = 8 * 160;
+    constexpr int64_t kNumMaxChannels = kElasticMaxChannels;
     constexpr int64_t kNumMaxInflightAGRS = 32;
     constexpr int64_t kNumBarrierTags = 16;
 
@@ -922,23 +924,75 @@ int64_t MooncakeElasticBuffer::calculate_buffer_size(
     int num_ranks, int64_t num_max_tokens_per_rank, int64_t hidden,
     int64_t num_topk, bool use_fp8_dispatch, bool allow_hybrid_mode,
     bool allow_multiple_reduction) {
+    const int64_t prefix_bytes =
+        elastic_workspace_num_bytes() + elastic_atomic_scratch_num_bytes();
+    const int64_t ranks = std::max<int64_t>(0, num_ranks);
+    const int64_t max_tokens = std::max<int64_t>(0, num_max_tokens_per_rank);
+    if (ranks == 0 || max_tokens == 0) return prefix_bytes;
+
+    const int64_t hidden_elems = std::max<int64_t>(0, hidden);
     num_topk = std::max<int64_t>(1, num_topk);
-    const int64_t dtype_bytes = use_fp8_dispatch ? 1 : 2;
-    const int64_t scale_bytes =
-        use_fp8_dispatch ? ceil_div_i64(hidden, 128) * 4 : 0;
-    const int64_t token_bytes =
-        align_i64(hidden * dtype_bytes, 32) + align_i64(scale_bytes, 32);
-    const int64_t metadata_bytes = align_i64(
-        num_topk * (sizeof(int) + sizeof(float)) + (1 + num_topk) * sizeof(int),
-        32);
-    const int64_t per_slot_bytes = token_bytes + metadata_bytes;
-    const int64_t dispatch_bytes =
-        num_ranks * num_max_tokens_per_rank * num_topk * per_slot_bytes * 2;
-    const int64_t combine_factor = allow_multiple_reduction ? 3 : 4;
-    const int64_t combine_bytes = dispatch_bytes * combine_factor;
-    const int64_t hybrid_factor = allow_hybrid_mode && num_ranks > 1 ? 2 : 1;
-    return elastic_workspace_num_bytes() + elastic_atomic_scratch_num_bytes() +
-           hybrid_factor * (dispatch_bytes + combine_bytes);
+
+    // Match elastic::layout::TokenLayout::get_num_bytes<false, int64_t>().
+    const int64_t dispatch_dtype_bytes = use_fp8_dispatch ? 1 : 2;
+    const int64_t dispatch_scale_bytes =
+        use_fp8_dispatch ? ceil_div_i64(hidden_elems, 128) * 4 : 0;
+    const int64_t dispatch_metadata_bytes =
+        num_topk * static_cast<int64_t>(sizeof(int) + sizeof(float)) +
+        (1 + num_topk) * static_cast<int64_t>(sizeof(int));
+    const int64_t dispatch_token_bytes =
+        align_i64(hidden_elems * dispatch_dtype_bytes, 32) +
+        align_i64(dispatch_scale_bytes, 32) +
+        align_i64(dispatch_metadata_bytes, 32);
+
+    // Combine and hybrid_combine always transfer nv_bfloat16 tokens without
+    // scale factors or dispatch-only metadata (with_metadata = false).
+    const int64_t combine_metadata_bytes =
+        num_topk * static_cast<int64_t>(sizeof(int) + sizeof(float));
+    const int64_t combine_token_bytes =
+        align_i64(hidden_elems * 2, 32) + align_i64(combine_metadata_bytes, 32);
+
+    // Dispatch and combine reuse ctx.buffer sequentially from offset 0, so
+    // size the payload to the maximum high-water mark across phases.
+    const int64_t send_mult = allow_multiple_reduction ? 1 : num_topk;
+    const int64_t direct_recv_slots =
+        allow_multiple_reduction ? std::min(ranks, num_topk) : num_topk;
+    const int64_t direct_dispatch_bytes =
+        (ranks + 1) * max_tokens * dispatch_token_bytes;
+    const int64_t direct_combine_bytes =
+        (direct_recv_slots + ranks * send_mult) * max_tokens *
+        combine_token_bytes;
+    int64_t max_payload_bytes =
+        std::max(direct_dispatch_bytes, direct_combine_bytes);
+
+    if (allow_hybrid_mode && ranks > 1) {
+        int64_t padded_tokens = max_tokens;
+        for (int64_t channels = 1; channels <= kElasticMaxChannels;
+             ++channels) {
+            padded_tokens = std::max(
+                padded_tokens, channels * ceil_div_i64(max_tokens, channels));
+        }
+        const int64_t max_scaleup_ranks =
+            std::min<int64_t>(ranks - 1, kElasticMaxScaleupRanks);
+        for (int64_t su = 1; su <= max_scaleup_ranks; ++su) {
+            const int64_t so = ceil_div_i64(ranks, su);
+            const int64_t hybrid_dispatch_bytes =
+                ((so * su + 1) * max_tokens + so * padded_tokens) *
+                dispatch_token_bytes;
+            const int64_t su_slots =
+                allow_multiple_reduction ? std::min(su, num_topk) : num_topk;
+            const int64_t so_slots =
+                allow_multiple_reduction ? std::min(so, num_topk) : num_topk;
+            const int64_t hybrid_combine_bytes =
+                ((su_slots * so + so_slots) * max_tokens +
+                 send_mult * so * padded_tokens) *
+                combine_token_bytes;
+            max_payload_bytes =
+                std::max({max_payload_bytes, hybrid_dispatch_bytes,
+                          hybrid_combine_bytes});
+        }
+    }
+    return prefix_bytes + max_payload_bytes;
 }
 
 std::tuple<int, int> MooncakeElasticBuffer::get_physical_domain_size() const {

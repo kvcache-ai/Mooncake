@@ -940,7 +940,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
         ErrorCode::OK,
         MasterServiceTestPeer(primary).SetBatchOpLogBackendForTesting(backend));
     auto* gate = static_cast<PutEndAppendGate*>(
-        MasterServiceTestPeer::OrderedOplogWriter(primary).get());
+        MasterServiceTestPeer::OrderedOplogWriter(primary));
     Segment segment;
     segment.id = generate_uuid();
     segment.name = "inflight-import-segment";

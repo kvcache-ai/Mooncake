@@ -96,8 +96,6 @@ add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
 add_store_test(egm_store_pool_test egm_store_pool_test.cpp)
 add_store_test(client_liveness_test client_liveness_test.cpp)
 add_store_test(client_session_registry_test client_session_registry_test.cpp)
-add_store_test(client_session_event_dispatcher_test
-               client_session_event_dispatcher_test.cpp)
 add_store_test(client_session_expiry_test client_session_expiry_test.cpp)
 add_store_test(replica_selection_test replica_selection_test.cpp
                replica_selection_config_test.cpp)
@@ -376,6 +374,10 @@ add_store_test(real_client_regular_page_register_test
                real_client_regular_page_register_test.cpp)
 add_store_test(real_client_uninitialized_test
                real_client_uninitialized_test.cpp)
+if(USE_HTTP)
+  add_store_test(real_client_auto_port_retry_test
+                 real_client_auto_port_retry_test.cpp)
+endif()
 add_store_test(client_tcp_local_memcpy_test client_tcp_local_memcpy_test.cpp)
 add_store_test(pybind_client_test pybind_client_test.cpp)
 add_store_test(standalone_client_test standalone_client_test.cpp)
@@ -592,8 +594,9 @@ if(STORE_USE_ETCD
    OR STORE_USE_K8S_LEASE)
   add_test(NAME high_availability_test COMMAND high_availability_test)
 endif()
-add_ha_test(ha_backend_availability_test
-            ha/leadership/ha_backend_availability_test.cpp)
+add_ha_test(
+  ha_backend_availability_test ha/leadership/ha_backend_availability_test.cpp
+  ha/leadership/client_ha_logging_test.cpp)
 add_ha_test(leader_label_reconciler_test
             ha/leadership/leader_label_reconciler_test.cpp)
 add_ha_test(oplog_batch_storage_test ha/oplog/oplog_batch_storage_test.cpp)
@@ -666,6 +669,7 @@ add_ha_test(oplog_batch_standby_reader_test
 add_ha_test(batch_oplog_pruning_worker_test
             ha/oplog/batch_oplog_pruning_worker_test.cpp)
 add_ha_test(ordered_oplog_writer_test ha/oplog/ordered_oplog_writer_test.cpp)
+add_ha_test(ha_journal_test ha/oplog/ha_journal_test.cpp)
 if(MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(ha_metric_manager_test
                              PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
@@ -697,7 +701,7 @@ foreach(
   target
   hot_standby_service_test oplog_applier_test oplog_batch_codec_test
   oplog_batch_standby_reader_test oplog_batch_storage_test
-  ordered_oplog_writer_test)
+  ordered_oplog_writer_test ha_journal_test)
   target_link_libraries(${target} PRIVATE Mooncake::xxhash)
 endforeach()
 

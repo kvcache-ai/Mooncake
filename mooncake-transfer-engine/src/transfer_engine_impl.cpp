@@ -32,6 +32,7 @@
 
 #include "transfer_metadata_plugin.h"
 #include "common.h"
+#include "error.h"
 #include "transport/transport.h"
 #include "transport/rdma_twosided/rdma_twosided_transport.h"
 #include "transport/shm_transport/shm_transport.h"
@@ -126,6 +127,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                              const std::string& local_server_name,
                              const std::string& ip_or_host_name,
                              uint64_t rpc_port) {
+    rpc_meta_entry_conflict_ = false;
     TransferMetadata::RpcMetaDesc desc;
     RpcSocketGuard rpc_socket_guard{desc.sockfd};
     std::string rpc_binding_method;
@@ -239,7 +241,10 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         std::make_unique<MultiTransport>(metadata_, local_server_name_);
     multi_transports_->setRdmaNotifyEnabled(rdma_notify_enabled_);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
-    if (ret) return ret;
+    if (ret) {
+        rpc_meta_entry_conflict_ = ret == ERR_RPC_META_CONFLICT;
+        return ret;
+    }
 
     // Universal TCP force mechanism: if MC_FORCE_TCP is set, skip all other
     // transport installation logic and use TCP transport only. This allows
@@ -577,8 +582,15 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 
 int TransferEngineImpl::freeEngine() {
     if (metadata_) {
-        metadata_->removeRpcMetaEntry(local_server_name_);
+        if (rpc_meta_entry_conflict_) {
+            LOG(WARNING) << "Preserving existing RPC metadata entry after a "
+                            "duplicate-key conflict for "
+                         << local_server_name_;
+        } else {
+            metadata_->removeRpcMetaEntry(local_server_name_);
+        }
     }
+    rpc_meta_entry_conflict_ = false;
     multi_transports_.reset();
     metadata_.reset();
     return 0;
