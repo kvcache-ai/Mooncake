@@ -1,5 +1,7 @@
 #include "ha/standby_controller.h"
 
+#include "ha/leadership/master_service_supervisor.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdlib>
@@ -80,6 +82,95 @@ TEST(StandbyControllerTest, OplogEnablementControlsReaderController) {
     auto unsupported = ha::CreateStandbyController(spec, config);
     ASSERT_NE(unsupported, nullptr);
     EXPECT_EQ(ErrorCode::OK, unsupported->PromoteStandby());
+}
+
+namespace {
+StandbySyncStatus SyncStatus(StandbyState state, bool polled_once,
+                             uint64_t lag_entries) {
+    StandbySyncStatus status;
+    status.state = state;
+    status.polled_once = polled_once;
+    status.lag_entries = lag_entries;
+    return status;
+}
+}  // namespace
+
+// A cold replacement pod must stay out of an election a warm standby can win:
+// it is far behind until it has polled the OpLog and its lag is small.
+TEST(StandbyControllerTest, FarBehindCoversBootstrapUnknownLagAndLargeLag) {
+    constexpr uint64_t kMax = 1000;
+    for (auto state : {StandbyState::CONNECTING, StandbyState::SYNCING,
+                       StandbyState::RECOVERING, StandbyState::RECONNECTING,
+                       StandbyState::FAILED}) {
+        EXPECT_TRUE(ha::IsStandbyFarBehind(SyncStatus(state, true, 0), kMax));
+    }
+    // Watching, but no poll has finished yet: the lag is unknown.
+    EXPECT_TRUE(ha::IsStandbyFarBehind(
+        SyncStatus(StandbyState::WATCHING, false, 0), kMax));
+    // Millions of entries behind, as the cold pod was in the 2026-11-03 run.
+    EXPECT_TRUE(ha::IsStandbyFarBehind(
+        SyncStatus(StandbyState::WATCHING, true, 4900000), kMax));
+    EXPECT_TRUE(ha::IsStandbyFarBehind(
+        SyncStatus(StandbyState::WATCHING, true, kMax + 1), kMax));
+    // Warm and caught up, or within the threshold.
+    EXPECT_FALSE(ha::IsStandbyFarBehind(
+        SyncStatus(StandbyState::WATCHING, true, 0), kMax));
+    EXPECT_FALSE(ha::IsStandbyFarBehind(
+        SyncStatus(StandbyState::WATCHING, true, kMax), kMax));
+    // A rebootstrap keeps the state at WATCHING and only sets is_recovering;
+    // the lag it reports is stale or zero.
+    auto recovering = SyncStatus(StandbyState::WATCHING, true, 0);
+    recovering.is_recovering = true;
+    EXPECT_TRUE(ha::IsStandbyFarBehind(recovering, kMax));
+    // Not replicating: nothing to hold back for.
+    EXPECT_FALSE(ha::IsStandbyFarBehind(
+        SyncStatus(StandbyState::STOPPED, false, 0), kMax));
+}
+
+TEST(StandbyControllerTest, FarBehindElectionGateBoundsHoldbackAndResets) {
+    using namespace std::chrono_literals;
+    const auto holdback = 10s;
+    const auto t0 = std::chrono::steady_clock::time_point{};
+
+    ha::detail::FarBehindElectionGate gate(holdback);
+    auto decision = gate.Evaluate(false, t0);
+    EXPECT_FALSE(decision.hold_back);
+    EXPECT_FALSE(decision.started_hold);
+    EXPECT_FALSE(gate.IsTrackingEmptyView());
+
+    decision = gate.Evaluate(true, t0);
+    EXPECT_TRUE(decision.hold_back);
+    EXPECT_TRUE(decision.started_hold);
+    decision = gate.Evaluate(true, t0 + 9s);
+    EXPECT_TRUE(decision.hold_back);
+    EXPECT_FALSE(decision.started_hold);
+    decision = gate.Evaluate(true, t0 + 10s);
+    EXPECT_FALSE(decision.hold_back);
+    EXPECT_FALSE(decision.started_hold);
+
+    ha::detail::FarBehindElectionGate catching_up(holdback);
+    EXPECT_TRUE(catching_up.Evaluate(true, t0).hold_back);
+    decision = catching_up.Evaluate(false, t0 + 3s);
+    EXPECT_FALSE(decision.hold_back);
+    EXPECT_FALSE(decision.started_hold);
+
+    // Coordinator errors leave the gate untouched, so they cannot extend the
+    // original deadline between supervisor iterations.
+    ha::detail::FarBehindElectionGate retained(holdback);
+    EXPECT_TRUE(retained.Evaluate(true, t0).hold_back);
+    decision = retained.Evaluate(true, t0 + 4s);
+    EXPECT_TRUE(decision.hold_back);
+    EXPECT_FALSE(decision.started_hold);
+    EXPECT_FALSE(retained.Evaluate(true, t0 + 10s).hold_back);
+
+    // Observing a leader or acquiring leadership resets the hold-back window.
+    retained.Reset();
+    EXPECT_FALSE(retained.IsTrackingEmptyView());
+    decision = retained.Evaluate(true, t0 + 12s);
+    EXPECT_TRUE(decision.hold_back);
+    EXPECT_TRUE(decision.started_hold);
+    EXPECT_TRUE(retained.Evaluate(true, t0 + 21s).hold_back);
+    EXPECT_FALSE(retained.Evaluate(true, t0 + 22s).hold_back);
 }
 
 TEST(StandbyControllerTest, PromotionReportsStandbyStartFailure) {
