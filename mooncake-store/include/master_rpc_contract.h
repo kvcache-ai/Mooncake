@@ -11,6 +11,7 @@
 #include <ylt/util/magic_names.hpp>
 #include <ylt/util/tl/expected.hpp>
 
+#include "cold_write.h"
 #include "master_metric_manager.h"
 #include "rpc_types.h"
 #include "segment/status.h"
@@ -80,6 +81,13 @@ class MasterRpcContract {
         const uint64_t slice_length, const ReplicateConfig& config,
         const std::string& tenant_id = "default");
 
+    tl::expected<std::string, ErrorCode> ValidateColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> FinishColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> ReattachColdWrite(
+        const UUID& owner, const ColdWriteRequest& request);
+
     tl::expected<void, ErrorCode> PutEnd(
         const UUID& client_id, const ObjectMeta& object_meta,
         ReplicaType replica_type = ReplicaType::ALL,
@@ -140,6 +148,10 @@ class MasterRpcContract {
         const std::string& key, bool force = false,
         const std::string& tenant_id = "default");
 
+    tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false,
+        const std::string& tenant_id = "default");
+
     tl::expected<long, ErrorCode> RemoveByRegex(
         const std::string& str, bool force = false,
         const std::string& tenant_id = "default");
@@ -191,8 +203,9 @@ class MasterRpcContract {
 
     tl::expected<std::string, ErrorCode> ServiceReady();
 
-    tl::expected<void, ErrorCode> MountLocalDiskSegment(const UUID& client_id,
-                                                        bool enable_offloading);
+    tl::expected<void, ErrorCode> MountLocalDiskSegment(
+        const UUID& client_id, bool enable_offloading,
+        const std::string& write_endpoint);
 
     tl::expected<void, ErrorCode> UnmountLocalDiskSegment(
         const UUID& client_id);
@@ -402,6 +415,9 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaList);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaListForAdmin);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaListForAdmin);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutStart);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ValidateColdWrite);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(FinishColdWrite);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ReattachColdWrite);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutEnd);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutRevoke);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPutStart);
@@ -414,6 +430,7 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchUpsertStart);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchUpsertEnd);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchUpsertRevoke);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(Remove);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RemoveByPrefixes);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RemoveByRegex);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RemoveAll);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchUpdateSoftPin);

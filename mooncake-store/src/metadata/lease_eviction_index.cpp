@@ -272,18 +272,22 @@ class Buckets {
 
     void RemoveGroupMember(Rank rank) { --LookupExisting(rank).group_members; }
 
-    void ReadMatching(Rank rank, uint64_t born_cutoff, uint64_t min_refile_seq,
+    bool ReadMatching(Rank rank, uint64_t born_cutoff, uint64_t min_refile_seq,
                       CopiedBucket& out) const {
         const Bucket* bucket = Find(rank);
         if (bucket == nullptr) {
-            return;
+            return false;
         }
+        bool had_unrefiled = false;
         for (const route::KeySlot& slot : bucket->keys) {
             const route::SlotEvictionState& state = slot.owner_state().eviction;
             if (state.born_seq <= born_cutoff &&
                 state.refile_seq >= min_refile_seq) {
                 out.StartEntry(rank, state.identity);
                 out.AddKey(slot.key());
+                if (state.refile_seq <= born_cutoff) {
+                    had_unrefiled = true;
+                }
             }
         }
         for (const Group& group : bucket->groups) {
@@ -291,8 +295,12 @@ class Buckets {
                 group.refile_seq() >= min_refile_seq) {
                 out.StartEntry(rank, group.identity());
                 group.AppendKeys(out);
+                if (group.refile_seq() <= born_cutoff) {
+                    had_unrefiled = true;
+                }
             }
         }
+        return had_unrefiled;
     }
 
     [[nodiscard]] const Map& map() const { return buckets_; }
@@ -830,13 +838,13 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
 // goal in its first buckets reads only those, however many the index holds.
 //
 // Each shard's part of the walk only moves forward, past each bucket it reads
-// or finds gone. A key refiled ahead of it (a read renewal met at its stale
-// rank) is met again in its turn, or, if its shard had no due bucket left,
-// when the heap first runs dry: the cursor then looks once more, and only
-// once, for buckets filed ahead of where each shard's walk stands. A key
-// refiled behind it waits for the next walk. So writes that keep filing keys
-// into due buckets cannot hold the walk: each pop of a shard's head moves that
-// shard's walk past at least one due rank.
+// or finds gone. When a copied bucket carries an unrefiled entry, re-queuing
+// that shard waits until the bucket has been walked (capped once if the shard
+// had no due bucket left), so a lazy read renewal refiled ahead of the walk is
+// met in its turn across shards; otherwise Refill() looks once more when the
+// heap first runs dry. A key refiled behind the walk waits for the next one.
+// Writes that keep filing keys into due buckets cannot hold the walk: each pop
+// of a shard's head moves that shard's walk past at least one due rank.
 class LeaseEvictionIndex::SerialCursor final : public Cursor {
    public:
     SerialCursor(const LeaseEvictionIndex& index, Rank last_rank)
@@ -895,6 +903,18 @@ class LeaseEvictionIndex::SerialCursor final : public Cursor {
     bool ReadNextBucket() {
         copy_.Clear();
         pos_ = 0;
+        if (pending_shard_.has_value()) {
+            const PendingShard pending = *pending_shard_;
+            pending_shard_.reset();
+            const Shard& shard = index_.shards_[pending.shard];
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            if (AddHead(pending.shard, shard)) {
+                if (!pending.had_due_head) {
+                    dry_refilled_[pending.shard] = true;
+                }
+                std::push_heap(heads_.begin(), heads_.end(), std::greater<>());
+            }
+        }
         while (!heads_.empty() || Refill()) {
             std::pop_heap(heads_.begin(), heads_.end(), std::greater<>());
             const Head head = heads_.back();
@@ -919,12 +939,17 @@ class LeaseEvictionIndex::SerialCursor final : public Cursor {
                         continue;
                     }
                 }
-                shard.buckets.ReadMatching(*rank, born_cutoff_[s],
-                                           /*min_refile_seq=*/0, copy_);
+                const bool had_unrefiled = shard.buckets.ReadMatching(
+                    *rank, born_cutoff_[s], /*min_refile_seq=*/0, copy_);
                 from_[s] = *rank + 1;
-                if (AddHead(s, shard)) {
-                    std::push_heap(heads_.begin(), heads_.end(),
-                                   std::greater<>());
+                const std::optional<Rank> next_rank =
+                    shard.buckets.FirstFrom(from_[s]);
+                const bool had_due_head =
+                    next_rank.has_value() && *next_rank <= last_rank_;
+                if (had_unrefiled && (had_due_head || !dry_refilled_[s])) {
+                    pending_shard_ = PendingShard{s, had_due_head};
+                } else if (had_due_head) {
+                    PushHead({*next_rank, s});
                 }
             }
             if (copy_.size() != 0) {
@@ -944,7 +969,7 @@ class LeaseEvictionIndex::SerialCursor final : public Cursor {
         }
         refilled_ = true;
         for (uint16_t s = 0; s < kShards; ++s) {
-            if (from_[s] > last_rank_) {
+            if (from_[s] > last_rank_ || dry_refilled_[s]) {
                 continue;
             }
             const Shard& shard = index_.shards_[s];
@@ -955,6 +980,11 @@ class LeaseEvictionIndex::SerialCursor final : public Cursor {
         return !heads_.empty();
     }
 
+    struct PendingShard {
+        uint16_t shard = 0;
+        bool had_due_head = false;
+    };
+
     const LeaseEvictionIndex& index_;
     const Rank last_rank_;
     size_t total_ = 0;
@@ -963,6 +993,9 @@ class LeaseEvictionIndex::SerialCursor final : public Cursor {
     std::array<Rank, kShards> from_{};
     // A min-heap on (rank, shard), at most one head per shard.
     std::vector<Head> heads_;
+    // Deferred shard re-queue after `copy_` completes (capped once if dry).
+    std::optional<PendingShard> pending_shard_;
+    std::array<bool, kShards> dry_refilled_{};
     // Whether Refill() has looked once more.
     bool refilled_ = false;
     CopiedBucket copy_;

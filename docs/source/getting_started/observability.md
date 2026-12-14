@@ -113,6 +113,10 @@ Eviction counters are **deltas** between two consecutive log outputs — they sh
 
 Mooncake master exposes Prometheus-format metrics at the HTTP admin endpoint. This allows integration with Prometheus, Grafana, or any Prometheus-compatible monitoring stack.
 
+`master_client_offboarding_queue_depth` counts a job from the time the
+offboarding worker admits a retired session from the registry until the job
+completes or is dropped. It includes running jobs and jobs waiting to retry.
+
 ### Endpoints
 
 The admin HTTP server runs on `metrics_port` (default: **9003**) and exposes the following endpoints:

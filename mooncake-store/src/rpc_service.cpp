@@ -512,6 +512,21 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
     return result;
 }
 
+tl::expected<std::string, ErrorCode> WrappedMasterService::ValidateColdWrite(
+    const ColdWriteRequest& request) {
+    return master_service_.ValidateColdWrite(request);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::ReattachColdWrite(
+    const UUID& owner, const ColdWriteRequest& request) {
+    return master_service_.ReattachColdWrite(owner, request);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::FinishColdWrite(
+    const ColdWriteRequest& request) {
+    return master_service_.FinishColdWrite(request);
+}
+
 tl::expected<void, ErrorCode> WrappedMasterService::PutEnd(
     const UUID& client_id, const ObjectMeta& object_meta,
     ReplicaType replica_type, const std::string& tenant_id) {
@@ -975,6 +990,33 @@ tl::expected<void, ErrorCode> WrappedMasterService::Remove(
         [&](auto& timer) { timer.LogRequest("key=", key, ", force=", force); },
         [] { MasterMetricManager::instance().inc_remove_requests(); },
         [] { MasterMetricManager::instance().inc_remove_failures(); });
+}
+
+tl::expected<long, ErrorCode> WrappedMasterService::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force,
+    const std::string& tenant_id) {
+    return execute_rpc(
+        "RemoveByPrefixes",
+        [&] {
+            return WithRequestTenant(
+                master_service_.IsTenantQuotaEnabled()
+                    ? std::string_view(tenant_id)
+                    : TenantId::kDefaultValue,
+                [&](const TenantId& resolved_tenant_id) {
+                    return master_service_.RemoveByPrefixes(
+                        prefixes, resolved_tenant_id, force);
+                });
+        },
+        [&](auto& timer) {
+            timer.LogRequest("prefix_count=", prefixes.size(),
+                             ", force=", force);
+        },
+        [] {
+            MasterMetricManager::instance().inc_remove_by_prefixes_requests();
+        },
+        [] {
+            MasterMetricManager::instance().inc_remove_by_prefixes_failures();
+        });
 }
 
 tl::expected<long, ErrorCode> WrappedMasterService::RemoveByRegex(
@@ -1810,13 +1852,14 @@ WrappedMasterService::QuerySegmentForAdmin(const std::string& segment) {
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::MountLocalDiskSegment(
-    const UUID& client_id, bool enable_offloading) {
+    const UUID& client_id, bool enable_offloading,
+    const std::string& write_endpoint) {
     ScopedVLogTimer timer(1, "MountLocalDiskSegment");
     timer.LogRequest("action=mount_local_disk_segment");
     LOG(INFO) << "Mount local disk segment with client id is : " << client_id
               << ", enable offloading is: " << enable_offloading;
-    auto result =
-        master_service_.MountLocalDiskSegment(client_id, enable_offloading);
+    auto result = master_service_.MountLocalDiskSegment(
+        client_id, enable_offloading, write_endpoint);
 
     timer.LogResponseExpected(result);
     return result;
@@ -2234,6 +2277,9 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(GetReplicaList);
     MOONCAKE_REGISTER_POOLED_RPC(BatchGetReplicaList);
     MOONCAKE_REGISTER_POOLED_RPC(PutStart);
+    MOONCAKE_REGISTER_POOLED_RPC(ValidateColdWrite);
+    MOONCAKE_REGISTER_POOLED_RPC(FinishColdWrite);
+    MOONCAKE_REGISTER_POOLED_RPC(ReattachColdWrite);
     MOONCAKE_REGISTER_POOLED_RPC(PutEnd);
     MOONCAKE_REGISTER_POOLED_RPC(PutRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(BatchPutStart);
@@ -2246,6 +2292,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(BatchUpsertEnd);
     MOONCAKE_REGISTER_POOLED_RPC(BatchUpsertRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(Remove);
+    MOONCAKE_REGISTER_POOLED_RPC(RemoveByPrefixes);
     MOONCAKE_REGISTER_POOLED_RPC(RemoveByRegex);
     MOONCAKE_REGISTER_POOLED_RPC(RemoveAll);
     MOONCAKE_REGISTER_POOLED_RPC(BatchUpdateSoftPin);

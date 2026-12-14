@@ -35,6 +35,7 @@
 #include "transfer_metadata.h"
 #include "transport/rdma_transport/endpoint_store.h"
 #include "transport/rdma_transport/rdma_context.h"
+#include "transport/rdma_transport/rdma_slice_pool.h"
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_transport/worker_pool.h"
 
@@ -775,6 +776,82 @@ TEST_F(SubmitTransferTaskTest, WriteAcrossPeerMrsSelectsEachSliceByItsGpu) {
               lkeyForDevice(global_device_id_));
     EXPECT_EQ(tasks[0].slice_list[1]->rdma.source_lkey,
               lkeyForDevice(local_device_id_));
+}
+
+TEST(RdmaSlicePoolTest, GrowsFifoBeyondInitialCapacity) {
+    RdmaSlicePool cache;
+    // Advance tail_ > 0 first so growth exercises the ring wrap-around path.
+    constexpr size_t kPrime = 1000;
+    std::vector<Transport::Slice *> primed;
+    primed.reserve(kPrime);
+    for (size_t i = 0; i < kPrime; ++i) primed.push_back(cache.allocate());
+    for (auto *s : primed) cache.deallocate(s);
+    for (size_t i = 0; i < kPrime; ++i) {
+        auto *s = cache.allocate();
+        ASSERT_EQ(s, primed[i]);
+    }
+    for (auto *s : primed) cache.deallocate(s);
+
+    constexpr size_t kExtra = RdmaSlicePool::kInitialCapacity + 512;
+    std::vector<Transport::Slice *> extra;
+    extra.reserve(kExtra);
+    for (size_t i = 0; i < kExtra; ++i) extra.push_back(cache.allocate());
+    // Ring now has kPrime drained and kExtra allocated; deallocate all to grow.
+    for (auto *s : extra) cache.deallocate(s);
+
+    // Strict FIFO reuse across the wrapped growth boundary.
+    std::vector<Transport::Slice *> reused;
+    reused.reserve(kExtra);
+    for (size_t i = 0; i < kExtra; ++i) {
+        auto *s = cache.allocate();
+        EXPECT_TRUE(s->from_cache);
+        EXPECT_EQ(s, extra[i]);
+        reused.push_back(s);
+    }
+    for (auto *s : reused) cache.deallocate(s);
+
+    // Slice-list vector buffer recycling preserves backing storage for small
+    // capacities and drops oversized vectors instead of hoarding memory.
+    std::vector<Transport::Slice *> small_vec;
+    small_vec.push_back(nullptr);
+    auto *small_buf = small_vec.data();
+    cache.recycleSliceList(small_vec);
+    EXPECT_TRUE(small_vec.empty());
+    EXPECT_EQ(small_vec.capacity(), 0u);
+
+    std::vector<Transport::Slice *> reused_vec;
+    cache.acquireSliceList(reused_vec);
+    EXPECT_TRUE(reused_vec.empty());
+    EXPECT_GE(reused_vec.capacity(), 1u);
+    EXPECT_EQ(reused_vec.data(), small_buf);
+
+    std::vector<Transport::Slice *> big_vec;
+    big_vec.reserve(RdmaSlicePool::kMaxCachedVecCapacity + 8);
+    cache.recycleSliceList(big_vec);
+    std::vector<Transport::Slice *> probe_vec;
+    cache.acquireSliceList(probe_vec);
+    EXPECT_EQ(probe_vec.capacity(), 0u);
+}
+
+TEST_F(SubmitTransferTaskTest, ZeroLengthTaskSealsAndPublishesCompletion) {
+    Transport::BatchDesc batch{};
+    batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+    batch.batch_size = 1;
+    batch.task_list.resize(1);
+    auto request = makeRequest(Transport::TransferRequest::WRITE, kBufferAddr,
+                               0, kBufferAddr);
+    auto &task = batch.task_list[0];
+    task.batch_id = batch.id;
+    task.request = &request;
+
+    auto status = transport_->submitTransferTask({&task});
+    ASSERT_TRUE(status.ok()) << status.message();
+    EXPECT_EQ(task.slice_count, 0u);
+    EXPECT_NE(__atomic_load_n(&task.completion_state, __ATOMIC_ACQUIRE) &
+                  Transport::Slice::kCompletionSealBit,
+              0u);
+    EXPECT_TRUE(__atomic_load_n(&task.completion_published, __ATOMIC_ACQUIRE));
+    EXPECT_EQ(batch.finished_task_count.load(std::memory_order_acquire), 1u);
 }
 
 }  // namespace

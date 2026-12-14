@@ -89,13 +89,16 @@ class HttpMetadataServer;
 inline std::string ResolveConfiguredHABackendConnstring(
     std::string_view ha_backend_type, std::string_view ha_backend_connstring,
     std::string_view etcd_endpoints) {
-    if (!ha_backend_connstring.empty()) {
-        return std::string(ha_backend_connstring);
-    }
     if (ha_backend_type == "etcd") {
-        return std::string(etcd_endpoints);
+        auto connstring = ha_backend_connstring.empty() ? etcd_endpoints
+                                                        : ha_backend_connstring;
+        if (connstring.starts_with("etcd://")) {
+            connstring.remove_prefix(std::string_view("etcd://").size());
+        }
+        return std::string(connstring);
     }
-    return {};
+    return ha_backend_connstring.empty() ? std::string{}
+                                         : std::string(ha_backend_connstring);
 }
 
 // The configuration for the master server
@@ -216,6 +219,10 @@ struct MasterConfig {
     uint64_t offload_on_evict_stall_ms = 30000;
     // How long a round that made no progress holds the next one back.
     uint64_t offload_on_evict_backoff_ms = 200;
+    // Hand each client its offload tasks in enqueue order instead of hash
+    // order; clients pack buckets in the order they get them, so objects
+    // queued together share a bucket. Only takes effect with enable_offload.
+    bool offload_ordered_buckets = false;
 
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY so the next Get is fast.
@@ -347,6 +354,7 @@ class MasterServiceSupervisorConfig {
     bool offload_on_evict_async = false;
     uint64_t offload_on_evict_stall_ms = 30000;
     uint64_t offload_on_evict_backoff_ms = 200;
+    bool offload_ordered_buckets = false;
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -416,6 +424,7 @@ class MasterServiceSupervisorConfig {
         offload_on_evict_async = config.offload_on_evict_async;
         offload_on_evict_stall_ms = config.offload_on_evict_stall_ms;
         offload_on_evict_backoff_ms = config.offload_on_evict_backoff_ms;
+        offload_ordered_buckets = config.offload_ordered_buckets;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -642,6 +651,7 @@ class WrappedMasterServiceConfig {
     bool offload_on_evict_async = false;
     uint64_t offload_on_evict_stall_ms = 30000;
     uint64_t offload_on_evict_backoff_ms = 200;
+    bool offload_ordered_buckets = false;
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -749,6 +759,7 @@ class WrappedMasterServiceConfig {
         offload_on_evict_async = config.offload_on_evict_async;
         offload_on_evict_stall_ms = config.offload_on_evict_stall_ms;
         offload_on_evict_backoff_ms = config.offload_on_evict_backoff_ms;
+        offload_ordered_buckets = config.offload_ordered_buckets;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -891,6 +902,7 @@ class WrappedMasterServiceConfig {
         offload_on_evict_async = config.offload_on_evict_async;
         offload_on_evict_stall_ms = config.offload_on_evict_stall_ms;
         offload_on_evict_backoff_ms = config.offload_on_evict_backoff_ms;
+        offload_ordered_buckets = config.offload_ordered_buckets;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -1518,6 +1530,7 @@ class MasterServiceConfig {
             config.offload_on_evict_stall_ms;
         offload_config.offload_on_evict_backoff_ms =
             config.offload_on_evict_backoff_ms;
+        offload_config.offload_ordered_buckets = config.offload_ordered_buckets;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -1697,6 +1710,7 @@ struct InProcMasterConfig {
     std::optional<bool> enable_offload;
     std::optional<bool> offload_on_evict;
     std::optional<bool> offload_on_evict_async;
+    std::optional<bool> offload_ordered_buckets;
     std::optional<bool> enable_cxl;
     std::optional<std::string> cxl_path;
     std::optional<size_t> cxl_size;
@@ -1718,6 +1732,7 @@ class InProcMasterConfigBuilder {
     std::optional<bool> enable_offload_ = std::nullopt;
     std::optional<bool> offload_on_evict_ = std::nullopt;
     std::optional<bool> offload_on_evict_async_ = std::nullopt;
+    std::optional<bool> offload_ordered_buckets_ = std::nullopt;
     std::optional<bool> enable_cxl_ = std::nullopt;
     std::optional<std::string> cxl_path_ = std::nullopt;
     std::optional<size_t> cxl_size_ = std::nullopt;
@@ -1763,6 +1778,11 @@ class InProcMasterConfigBuilder {
 
     InProcMasterConfigBuilder& set_offload_on_evict_async(bool enable) {
         offload_on_evict_async_ = enable;
+        return *this;
+    }
+
+    InProcMasterConfigBuilder& set_offload_ordered_buckets(bool enable) {
+        offload_ordered_buckets_ = enable;
         return *this;
     }
 
@@ -1829,6 +1849,7 @@ inline InProcMasterConfig InProcMasterConfigBuilder::build() const {
     config.enable_offload = enable_offload_;
     config.offload_on_evict = offload_on_evict_;
     config.offload_on_evict_async = offload_on_evict_async_;
+    config.offload_ordered_buckets = offload_ordered_buckets_;
     config.enable_cxl = enable_cxl_;
     config.cxl_path = cxl_path_;
     config.cxl_size = cxl_size_;

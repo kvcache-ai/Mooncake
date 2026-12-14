@@ -13,7 +13,9 @@
 #include "mutex.h"
 #include "gather_read_directory.h"
 #include "master_rpc_contract.h"
+#include "rpc_helper.h"
 #include "types.h"
+#include "common/prefix_matcher.h"
 #include "common/scoped_vlog_timer.h"
 #include "master_metric_manager.h"
 #include "version.h"
@@ -158,6 +160,11 @@ struct RpcNameTraits<&MasterRpcContract::Remove> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::RemoveByPrefixes> {
+    static constexpr const char* value = "RemoveByPrefixes";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::RemoveByRegex> {
     static constexpr const char* value = "RemoveByRegex";
 };
@@ -245,6 +252,19 @@ struct RpcNameTraits<&MasterRpcContract::GetStorageConfig> {
 template <>
 struct RpcNameTraits<&MasterRpcContract::ServiceReady> {
     static constexpr const char* value = "ServiceReady";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::ValidateColdWrite> {
+    static constexpr const char* value = "ValidateColdWrite";
+};
+template <>
+struct RpcNameTraits<&MasterRpcContract::ReattachColdWrite> {
+    static constexpr const char* value = "ReattachColdWrite";
+};
+template <>
+struct RpcNameTraits<&MasterRpcContract::FinishColdWrite> {
+    static constexpr const char* value = "FinishColdWrite";
 };
 
 template <>
@@ -488,12 +508,13 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
-                if (result.error().code == coro_rpc::errc::timed_out) {
-                    LOG(ERROR) << "RPC call timed out: " << result.error().msg;
-                    co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
-                }
-                LOG(ERROR) << "RPC call failed: " << result.error().msg;
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                const ErrorCode err_code =
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "RPC call failed: method="
+                           << RpcNameTraits<ServiceMethod>::value
+                           << ", error=" << toString(err_code)
+                           << ", detail=" << result.error().msg;
+                co_return tl::make_unexpected(err_code);
             }
             if (metrics_) {
                 auto end_time = std::chrono::steady_clock::now();
@@ -553,10 +574,11 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
             auto result = co_await std::move(ret.value());
             if (!result) {
                 const ErrorCode err_code =
-                    (result.error().code == coro_rpc::errc::timed_out)
-                        ? ErrorCode::RPC_TIMEOUT
-                        : ErrorCode::RPC_FAIL;
-                LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
+                    map_coro_rpc_error(result.error().code);
+                LOG(ERROR) << "Batch RPC call failed: method="
+                           << RpcNameTraits<ServiceMethod>::value
+                           << ", error=" << toString(err_code)
+                           << ", detail=" << result.error().msg;
                 std::vector<tl::expected<ResultType, ErrorCode>> error_results;
                 error_results.reserve(input_size);
                 for (size_t i = 0; i < input_size; ++i) {
@@ -896,6 +918,21 @@ MasterClient::BatchPutStart(
     return result;
 }
 
+tl::expected<std::string, ErrorCode> MasterClient::ValidateColdWrite(
+    const ColdWriteRequest& request) {
+    return invoke_rpc<&MasterRpcContract::ValidateColdWrite, std::string>(
+        request);
+}
+tl::expected<void, ErrorCode> MasterClient::ReattachColdWrite(
+    const UUID& owner, const ColdWriteRequest& request) {
+    return invoke_rpc<&MasterRpcContract::ReattachColdWrite, void>(owner,
+                                                                   request);
+}
+tl::expected<void, ErrorCode> MasterClient::FinishColdWrite(
+    const ColdWriteRequest& request) {
+    return invoke_rpc<&MasterRpcContract::FinishColdWrite, void>(request);
+}
+
 tl::expected<void, ErrorCode> MasterClient::PutEnd(
     const ObjectMeta& object_meta, ReplicaType replica_type) {
     ScopedVLogTimer timer(1, "MasterClient::PutEnd");
@@ -1064,6 +1101,19 @@ tl::expected<void, ErrorCode> MasterClient::Remove(const std::string& key,
 
     auto result = invoke_rpc<&MasterRpcContract::Remove, void>(
         key, force, tenant_id_.value());
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<long, ErrorCode> MasterClient::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force) {
+    ScopedVLogTimer timer(1, "MasterClient::RemoveByPrefixes");
+    timer.LogRequest("prefix_count=", prefixes.size(), ", force=", force);
+    if (!PrefixMatcher::IsValid(prefixes)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto result = invoke_rpc<&MasterRpcContract::RemoveByPrefixes, long>(
+        prefixes, force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1270,13 +1320,14 @@ MasterClient::GetStorageConfig() {
 }
 
 tl::expected<void, ErrorCode> MasterClient::MountLocalDiskSegment(
-    const UUID& client_id, bool enable_offloading) {
+    const UUID& client_id, bool enable_offloading,
+    const std::string& write_endpoint) {
     ScopedVLogTimer timer(1, "MasterClient::MountLocalDiskSegment");
     timer.LogRequest("client_id=", client_id,
                      ", enable_offloading=", enable_offloading);
 
     auto result = invoke_rpc<&MasterRpcContract::MountLocalDiskSegment, void>(
-        client_id, enable_offloading);
+        client_id, enable_offloading, write_endpoint);
     timer.LogResponseExpected(result);
     return result;
 }
