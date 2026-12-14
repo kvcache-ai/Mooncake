@@ -740,6 +740,7 @@ def _allreduce_dtypes_worker(ctx: MooncakePGWorkerContext) -> None:
             torch.float32,
             torch.float64,
             torch.bool,
+            torch.float16,
             torch.bfloat16,
         ):
             for count in (1, 1000, 65539):
@@ -1179,7 +1180,7 @@ class TestMooncakePGCollectivesXPU(
         rows = self.spawn_backend_and_collect(_allreduce_dtypes_worker, timeout_s=60.0)
         self.assert_all_ok(rows)
         for row in rows:
-            self.assertEqual(row["cases"], 324)
+            self.assertEqual(row["cases"], 360)
 
     def test_work_wait_does_not_block_the_cpu(self) -> None:
         spawn_ctx = mp.get_context("spawn")

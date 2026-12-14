@@ -189,6 +189,8 @@ TEST_F(PgXpuRuntimeTest, EnqueueGateStopsWhenWorkQueuedBeforeItFailed) {
                 /*opType=*/0, /*dataSize=*/0, /*broadcastRoot=*/0,
                 /*bufferOffset=*/0, /*submitSequence=*/1,
                 /*failedRanksHint=*/nullptr, /*resetFailedRanksHint=*/false,
+                /*peerCopyMask=*/0, /*peerTableVersion=*/0,
+                /*holdsPeerCopies=*/false,
                 /*meta=*/nullptr, /*activeRanks=*/nullptr,
                 /*activeRanksMirror=*/nullptr, /*activeRanksCount=*/0, tasks,
                 /*taskId=*/0, stream_);
@@ -224,6 +226,8 @@ TEST_F(PgXpuRuntimeTest, EndEventCheckStopsWhenWorkBehindTheGateFailed) {
                 /*opType=*/0, /*dataSize=*/0, /*broadcastRoot=*/0,
                 /*bufferOffset=*/0, /*submitSequence=*/1,
                 /*failedRanksHint=*/nullptr, /*resetFailedRanksHint=*/false,
+                /*peerCopyMask=*/0, /*peerTableVersion=*/0,
+                /*holdsPeerCopies=*/false,
                 /*meta=*/nullptr, /*activeRanks=*/nullptr,
                 /*activeRanksMirror=*/nullptr, /*activeRanksCount=*/0, tasks,
                 /*taskId=*/0, stream_);
@@ -266,6 +270,8 @@ void launchGate(Task* tasks, xpuStream_t stream) {
         /*opType=*/0, /*dataSize=*/0, /*broadcastRoot=*/0,
         /*bufferOffset=*/0, /*submitSequence=*/1,
         /*failedRanksHint=*/nullptr, /*resetFailedRanksHint=*/false,
+        /*peerCopyMask=*/0, /*peerTableVersion=*/0,
+        /*holdsPeerCopies=*/false,
         /*meta=*/nullptr, /*activeRanks=*/nullptr,
         /*activeRanksMirror=*/nullptr, /*activeRanksCount=*/0, tasks,
         /*taskId=*/0, stream);
@@ -424,6 +430,8 @@ TEST_F(PgXpuRuntimeTest, StreamDestroyLeavesAnAbandonedEnqueueGateHeld) {
                 /*opType=*/0, /*dataSize=*/0, /*broadcastRoot=*/0,
                 /*bufferOffset=*/0, /*submitSequence=*/1,
                 /*failedRanksHint=*/nullptr, /*resetFailedRanksHint=*/false,
+                /*peerCopyMask=*/0, /*peerTableVersion=*/0,
+                /*holdsPeerCopies=*/false,
                 /*meta=*/nullptr, /*activeRanks=*/nullptr,
                 /*activeRanksMirror=*/nullptr, /*activeRanksCount=*/0, tasks,
                 /*taskId=*/0, stream);

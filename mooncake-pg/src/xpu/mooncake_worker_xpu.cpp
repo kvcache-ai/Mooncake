@@ -110,7 +110,8 @@ constexpr size_t kReduceGroupSize = 256;
 void publishTask(int opType, size_t dataSize, int64_t broadcastRoot,
                  int bufferOffset, uint64_t submitSequence,
                  int32_t* failedRanksHint, bool resetFailedRanksHint,
-                 void* meta, Task* task) {
+                 uint64_t peerCopyMask, uint64_t peerTableVersion, void* meta,
+                 Task* task) {
     task->opType = opType;
     task->dataSize = dataSize;
     task->broadcastRoot = broadcastRoot;
@@ -118,6 +119,10 @@ void publishTask(int opType, size_t dataSize, int64_t broadcastRoot,
     task->submitSequence = submitSequence;
     task->failedRanksHint = failedRanksHint;
     task->resetFailedRanksHint = resetFailedRanksHint;
+    task->peerCopyMask = peerCopyMask;
+    task->peerTableVersion = peerTableVersion;
+    task->peerCopyAllowed = 0;
+    task->peerCopyPhase = kPeerCopyPending;
     task->transferGroupMeta = meta;
 
     // Publish task metadata before notifying the host worker thread.
@@ -238,13 +243,19 @@ void launchReduce(scalar_t* dst, const scalar_t* src, size_t numElements,
 
 }  // namespace
 
+// Peer copies of collective chunks are CUDA-only (putTaskCuda prepares them
+// only under USE_CUDA), so on XPU peerCopyMask is 0 and holdsPeerCopies false:
+// the host worker sends every piece through TENT.
 void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
                              int bufferOffset, uint64_t submitSequence,
                              int32_t* failedRanksHint,
-                             bool resetFailedRanksHint, void* meta,
-                             bool* activeRanks, int32_t* activeRanksMirror,
+                             bool resetFailedRanksHint, uint64_t peerCopyMask,
+                             uint64_t peerTableVersion, bool holdsPeerCopies,
+                             void* meta, bool* activeRanks,
+                             int32_t* activeRanksMirror,
                              size_t activeRanksCount, Task* tasks,
                              size_t taskId, xpuStream_t stream) {
+    (void)holdsPeerCopies;
     Task* task = tasks + taskId;
     try {
         sycl::queue& queue = pgXpuQueue(stream);
@@ -260,8 +271,8 @@ void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
         queue.wait_and_throw();
         pgXpuThrowIfSubmissionFailed(*state);
         publishTask(opType, dataSize, broadcastRoot, bufferOffset,
-                    submitSequence, failedRanksHint, resetFailedRanksHint, meta,
-                    task);
+                    submitSequence, failedRanksHint, resetFailedRanksHint,
+                    peerCopyMask, peerTableVersion, meta, task);
         // Counted until it returns, so xpuStreamDestroy can tell a gate that
         // nobody will release.
         state->gates.fetch_add(1, std::memory_order_relaxed);
@@ -351,6 +362,14 @@ DEF_LAUNCH_REDUCE(bool, bool)
 
 #undef DEF_LAUNCH_REDUCE
 
+void launchReduceKernel_fp16(void* dst, const void* src, size_t numElements,
+                             size_t numRanks, int op, bool* activeRanks,
+                             xpuStream_t stream) {
+    launchReduce(static_cast<sycl::half*>(dst),
+                 static_cast<const sycl::half*>(src), numElements, numRanks, op,
+                 activeRanks, stream);
+}
+
 void launchReduceKernel_bf16(void* dst, const void* src, size_t numElements,
                              size_t numRanks, int op, bool* activeRanks,
                              xpuStream_t stream) {
@@ -384,6 +403,7 @@ void preloadReduceKernels() {
     launchReduce<float>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     launchReduce<double>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     launchReduce<bool>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    launchReduce<sycl::half>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     launchReduce<bf16>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     // A failed preload is not an error, and wait_and_throw() takes its errors
     // off the queue, where they would fail a later, unrelated call.

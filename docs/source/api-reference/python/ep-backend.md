@@ -66,7 +66,8 @@ value when the process runs its first SYCL host task, so set it before that.
 
 Three limitations apply on XPU:
 
-- Collectives use the legacy GPU path.
+- Collectives use the legacy GPU path, without its same-host peer copies:
+  every chunk goes through TENT, and `MOONCAKE_PG_NVLINK_COPY` is ignored.
 - XPU graph capture is not supported: an operation issued while its stream
   is capturing raises an error.
 - `torch.xpu.Stream.wait_stream()` and `torch.xpu.Event.wait()` block the
