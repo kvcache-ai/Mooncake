@@ -34,6 +34,9 @@
 #include "crc32c.h"
 #include "environ.h"
 #include "environment_variables.h"
+#ifdef STORE_USE_GDS
+#include "gds_file.h"
+#endif
 
 #include <ylt/util/tl/expected.hpp>
 
@@ -4949,6 +4952,106 @@ std::string OffsetAllocatorStorageBackend::GetDataFilePath() const {
     return (std::filesystem::path(storage_path_) / "kv_cache.data").string();
 }
 
+OffsetAllocatorStorageBackend::BackingHandles
+OffsetAllocatorStorageBackend::GetBackingHandles() const {
+    std::lock_guard<std::mutex> lock(handles_mutex_);
+    return BackingHandles{data_file_, gds_file_};
+}
+
+OffsetAllocatorStorageBackend::BackingHandles
+OffsetAllocatorStorageBackend::SetBackingHandles(
+    std::shared_ptr<StorageFile> data_file, std::shared_ptr<GdsFile> gds_file) {
+    BackingHandles old;
+    {
+        std::lock_guard<std::mutex> lock(handles_mutex_);
+        old.data_file = std::move(data_file_);
+        old.gds_file = std::move(gds_file_);
+        data_file_ = std::move(data_file);
+        gds_file_ = std::move(gds_file);
+    }
+    return old;
+}
+
+bool OffsetAllocatorStorageBackend::IsGdsEnabled() const {
+#ifdef STORE_USE_GDS
+    return GetBackingHandles().gds_file != nullptr;
+#else
+    return false;
+#endif
+}
+
+bool OffsetAllocatorStorageBackend::CanOffloadDeviceSlice(
+    const Slice& slice) const {
+#ifdef STORE_USE_GDS
+    auto handles = GetBackingHandles();
+    return handles.gds_file != nullptr && slice.ptr != nullptr &&
+           slice.size > 0 &&
+           (reinterpret_cast<uintptr_t>(slice.ptr) % GdsFile::kAlignment) ==
+               0 &&
+           (slice.size % GdsFile::kAlignment) == 0 &&
+           GdsFile::ClassifyPointer(slice.ptr) == GdsFile::PointerKind::kDevice;
+#else
+    (void)slice;
+    return false;
+#endif
+}
+
+tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::RegisterGdsBuffer(
+    void* dev_ptr, size_t size) {
+#ifdef STORE_USE_GDS
+    if (GetBackingHandles().gds_file == nullptr) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    return GdsFile::RegisterGpuBuffer(dev_ptr, size);
+#else
+    (void)dev_ptr;
+    (void)size;
+    return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+#endif
+}
+
+tl::expected<void, ErrorCode>
+OffsetAllocatorStorageBackend::DeregisterGdsBuffer(void* dev_ptr) {
+#ifdef STORE_USE_GDS
+    if (!file_storage_config_.enable_gds) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    return GdsFile::DeregisterGpuBuffer(dev_ptr);
+#else
+    (void)dev_ptr;
+    return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+#endif
+}
+
+#ifdef STORE_USE_GDS
+std::shared_ptr<GdsFile> OffsetAllocatorStorageBackend::OpenGdsFileForPath(
+    const std::string& open_path, const std::string& logical_path) const {
+    if (!file_storage_config_.enable_gds || open_path.empty()) {
+        return nullptr;
+    }
+    const int gds_fd =
+        ::open(open_path.c_str(), O_CLOEXEC | O_RDWR | O_DIRECT, 0644);
+    if (gds_fd < 0) {
+        LOG(WARNING) << "OffsetAllocatorStorageBackend: failed to open "
+                        "O_DIRECT fd for cuFile GDS on "
+                     << open_path << ": " << strerror(errno)
+                     << "; falling back to host I/O";
+        return nullptr;
+    }
+    auto res = GdsFile::Open(logical_path, gds_fd);
+    if (!res) {
+        LOG(WARNING) << "OffsetAllocatorStorageBackend: failed to initialize "
+                        "cuFile GDS on "
+                     << open_path << " (error=" << res.error()
+                     << "); falling back to host I/O";
+        return nullptr;
+    }
+    LOG(INFO) << "OffsetAllocatorStorageBackend: cuFile GDS enabled on "
+              << logical_path;
+    return std::move(*res);
+}
+#endif
+
 std::string OffsetAllocatorStorageBackend::GetMetaFilePath() const {
     return (std::filesystem::path(storage_path_) / "kv_cache.meta").string();
 }
@@ -5101,7 +5204,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
         LOG(INFO) << "Fresh start path";
 
         // Close any recovery fd and clean up stale metadata
-        data_file_.reset();
+        SetBackingHandles(nullptr, nullptr);
         {
             std::error_code ec;
             fs::remove(GetMetaFilePath(), ec);
@@ -5150,19 +5253,25 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
         }
 
         // Release fd to StorageFile (takes ownership and will close it)
+        std::shared_ptr<StorageFile> new_data_file;
 #ifdef USE_URING
         if (file_storage_config_.use_uring) {
-            data_file_ = std::make_shared<UringFile>(
+            new_data_file = std::make_shared<UringFile>(
                 data_file_path_, fd_guard.release(), 32, true);
         } else
 #endif
         {
-            data_file_ = std::make_shared<PosixFile>(data_file_path_,
-                                                     fd_guard.release());
+            new_data_file = std::make_shared<PosixFile>(data_file_path_,
+                                                        fd_guard.release());
         }
         if (cfg_.persist_mode != OffsetPersistMode::kDisabled) {
-            data_file_->SetDeleteOnWriteFail(false);
+            new_data_file->SetDeleteOnWriteFail(false);
         }
+        std::shared_ptr<GdsFile> new_gds_file;
+#ifdef STORE_USE_GDS
+        new_gds_file = OpenGdsFileForPath(data_file_path_, data_file_path_);
+#endif
+        SetBackingHandles(std::move(new_data_file), std::move(new_gds_file));
 
         // Create allocator with tuned node capacity
         constexpr int64_t kMinObjectSize = 256;
@@ -5942,17 +6051,25 @@ OffsetAllocatorStorageBackend::TryRecoverFromMetadata() {
             return RecoveryResult::kCorrupt;
         }
 
+        std::shared_ptr<StorageFile> recovered_data_file;
 #ifdef USE_URING
         if (file_storage_config_.use_uring) {
-            data_file_ = std::make_shared<UringFile>(
+            recovered_data_file = std::make_shared<UringFile>(
                 data_file_path_, fd_guard.release(), 32, true);
         } else
 #endif
         {
-            data_file_ = std::make_shared<PosixFile>(data_file_path_,
-                                                     fd_guard.release());
+            recovered_data_file = std::make_shared<PosixFile>(
+                data_file_path_, fd_guard.release());
         }
-        data_file_->SetDeleteOnWriteFail(false);
+        recovered_data_file->SetDeleteOnWriteFail(false);
+        std::shared_ptr<GdsFile> recovered_gds_file;
+#ifdef STORE_USE_GDS
+        recovered_gds_file =
+            OpenGdsFileForPath(data_file_path_, data_file_path_);
+#endif
+        SetBackingHandles(std::move(recovered_data_file),
+                          std::move(recovered_gds_file));
 
         // Move allocator to member only after all checks pass
         allocator_ = std::move(alloc);
@@ -5995,7 +6112,7 @@ OffsetAllocatorStorageBackend::TryRecoverFromMetadata() {
 void OffsetAllocatorStorageBackend::EvictToMakeRoom(
     int64_t required_bytes, size_t min_victims,
     const std::unordered_set<std::string>& batch_keys,
-    PendingEviction& out_pending) {
+    PendingEviction& out_pending, int64_t pending_keys) {
     if (cfg_.eviction_policy == OffsetEvictionPolicy::NONE) return;
 
     MutexLocker ev(&eviction_mutex_);
@@ -6005,7 +6122,7 @@ void OffsetAllocatorStorageBackend::EvictToMakeRoom(
         int64_t cur_size = total_size_.load(std::memory_order_relaxed);
         int64_t cur_keys = total_keys_.load(std::memory_order_relaxed);
         bool below_bytes = (cur_size + required_bytes <= low_watermark_bytes_);
-        bool below_keys = (cur_keys <= low_watermark_keys_);
+        bool below_keys = (cur_keys + pending_keys <= low_watermark_keys_);
         // Stop when both byte and key-count watermarks are satisfied
         // and we have met the minimum victim count.
         if (below_bytes && below_keys && n >= min_victims) break;
@@ -6282,10 +6399,29 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
     keys.reserve(batch_object.size());
     metadatas.reserve(batch_object.size());
 
-    // Pin data_file_ for the whole batch so a concurrent RemoveAll() rebuild
-    // (which rebinds the data_file_ member) cannot close the file while a
-    // write is in flight (writes do not hold shard locks during I/O).
-    auto data_file = data_file_;
+    // Pin (data_file_, gds_file_) atomically for the whole batch so a
+    // concurrent RemoveAll() rebuild cannot split the pair or close either file
+    // while a write is in flight (writes do not hold shard locks during I/O).
+    auto handles = GetBackingHandles();
+    auto data_file = std::move(handles.data_file);
+    int64_t pending_gds_bytes = 0;
+    int64_t pending_gds_keys = 0;
+#ifdef STORE_USE_GDS
+    auto gds_file = std::move(handles.gds_file);
+    struct PendingGdsWrite {
+        std::string key;
+        uint64_t offset;
+        uint64_t record_size;
+        uint32_t key_len;
+        uint32_t value_size;
+        uint64_t seq;
+        offset_allocator::OffsetAllocationHandle allocation;
+        size_t first_io_idx;
+        size_t io_count;
+    };
+    std::vector<PendingGdsWrite> pending_gds_writes;
+    std::vector<GdsFile::IoDesc> gds_writes;
+#endif
 
     // Prepared victims are held here until the master accepts their removal.
     // Their allocation handles prevent reuse before notification succeeds.
@@ -6320,6 +6456,56 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
         }
         uint32_t value_size = static_cast<uint32_t>(total_value_size);
 
+        bool is_gpu_write = false;
+#ifdef STORE_USE_GDS
+        if (!writer) {
+            bool has_device_slice = false;
+            bool ptr_classify_error = false;
+            for (const auto& slice : slices) {
+                const auto kind = GdsFile::ClassifyPointer(slice.ptr);
+                if (kind == GdsFile::PointerKind::kError) {
+                    ptr_classify_error = true;
+                    break;
+                }
+                if (kind == GdsFile::PointerKind::kDevice) {
+                    has_device_slice = true;
+                }
+            }
+            if (ptr_classify_error) {
+                LOG(ERROR) << "Failed to classify slice pointer for key: "
+                           << key;
+                continue;
+            }
+            if (has_device_slice) {
+                if (gds_file == nullptr) {
+                    LOG(ERROR) << "Cannot offload device slices without GDS "
+                                  "for key: "
+                               << key;
+                    continue;
+                }
+                bool valid_gpu_slices = true;
+                for (const auto& slice : slices) {
+                    if (slice.ptr == nullptr || slice.size == 0 ||
+                        (reinterpret_cast<uintptr_t>(slice.ptr) %
+                         GdsFile::kAlignment) != 0 ||
+                        (slice.size % GdsFile::kAlignment) != 0 ||
+                        GdsFile::ClassifyPointer(slice.ptr) !=
+                            GdsFile::PointerKind::kDevice) {
+                        valid_gpu_slices = false;
+                        break;
+                    }
+                }
+                if (!valid_gpu_slices) {
+                    LOG(ERROR) << "GDS GPU write requires 4 KiB-aligned "
+                                  "non-empty CUDA device slices for key: "
+                               << key;
+                    continue;
+                }
+                is_gpu_write = true;
+            }
+        }
+#endif
+
         // Stamp every write with a fresh insert_seq_ value: recovery
         // rejects any record stamped at/after the checkpoint's insert_seq
         // (its extent may hold a torn write), so every record must carry
@@ -6328,11 +6514,19 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
         const uint64_t record_seq =
             insert_seq_.fetch_add(1, std::memory_order_relaxed);
 
+        // When value bytes stay on the GPU (GDS), skip CPU CRC-32C so the
+        // host never dereferences device memory (v3 layout contract).
+        const bool compute_crc = cfg_.enable_record_crc && !is_gpu_write;
+        if (cfg_.enable_record_crc && is_gpu_write) {
+            LOG_FIRST_N(INFO, 1)
+                << "OffsetAllocatorStorageBackend: skipping CPU CRC-32C for "
+                   "GPU GDS records per v3 record layout contract";
+        }
         RecordHeader header{
             .key_len = static_cast<uint32_t>(key.size()),
             .value_len = value_size,
             .seq = record_seq,
-            .flags = cfg_.enable_record_crc ? RecordHeader::kFlagHasCrc : 0u,
+            .flags = compute_crc ? RecordHeader::kFlagHasCrc : 0u,
             .crc32 = 0};
 
         // Aligned layout: header + key + zero padding + value.
@@ -6367,13 +6561,16 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
         if (eviction_on) {
             int64_t cur_size = total_size_.load(std::memory_order_relaxed);
             int64_t cur_keys = total_keys_.load(std::memory_order_relaxed);
-            bool over_bytes = (cur_size + static_cast<int64_t>(record_size) >
+            bool over_bytes = (cur_size + pending_gds_bytes +
+                                   static_cast<int64_t>(record_size) >
                                high_watermark_bytes_);
-            bool over_keys = (cur_keys > high_watermark_keys_);
+            bool over_keys =
+                (cur_keys + pending_gds_keys > high_watermark_keys_);
             if (over_bytes || over_keys) {
                 size_t min_v = over_keys ? cfg_.fallback_evict_batch : 0;
-                EvictToMakeRoom(static_cast<int64_t>(record_size), min_v,
-                                batch_keys, pending_eviction);
+                EvictToMakeRoom(
+                    pending_gds_bytes + static_cast<int64_t>(record_size),
+                    min_v, batch_keys, pending_eviction, pending_gds_keys);
             }
         }
 
@@ -6393,7 +6590,47 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
         }
 
         // ---- (C) Allocate ----
-        auto allocation = allocator_->allocate(record_size);
+        // Round host records up too, so they cannot shift later GPU extents
+        // off the 4 KiB boundary GDS direct I/O needs.
+        uint64_t alloc_size = record_size;
+#ifdef STORE_USE_GDS
+        if (gds_file != nullptr) {
+            alloc_size = (record_size + kDirectIoAlignment - 1) /
+                         kDirectIoAlignment * kDirectIoAlignment;
+        }
+#endif
+
+        auto allocate_for_write =
+            [&]() -> std::optional<offset_allocator::OffsetAllocationHandle> {
+            if (!is_gpu_write) {
+                return allocator_->allocate(alloc_size);
+            }
+            constexpr size_t kMaxUnalignedSkips = 16;
+            std::vector<offset_allocator::OffsetAllocationHandle> skipped;
+            skipped.reserve(kMaxUnalignedSkips);
+            std::optional<offset_allocator::OffsetAllocationHandle> first_cand;
+            for (size_t attempt = 0; attempt <= kMaxUnalignedSkips; ++attempt) {
+                auto cand = allocator_->allocate(alloc_size);
+                if (!cand.has_value()) {
+                    break;
+                }
+                if ((cand->address() % kDirectIoAlignment) == 0) {
+                    return cand;
+                }
+                if (!first_cand.has_value()) {
+                    first_cand = std::move(cand);
+                } else {
+                    skipped.push_back(std::move(*cand));
+                }
+            }
+            // No 4 KiB-aligned extent could be found (e.g., recovered pool
+            // fragmented by pre-GDS unaligned writes). Return the first
+            // unaligned extent so the write falls back to host staging below
+            // instead of stalling.
+            return first_cand;
+        };
+
+        auto allocation = allocate_for_write();
 
         // ---- (D) Fallback eviction (nullopt retry loop) ----
         if (!allocation.has_value() && eviction_on) {
@@ -6404,9 +6641,10 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
 
             while (!allocation.has_value() &&
                    fallback_total_evicted < kMaxFallbackEvicted) {
-                EvictToMakeRoom(static_cast<int64_t>(record_size),
-                                cfg_.fallback_evict_batch, batch_keys,
-                                pending_eviction);
+                EvictToMakeRoom(
+                    pending_gds_bytes + static_cast<int64_t>(alloc_size),
+                    cfg_.fallback_evict_batch, batch_keys, pending_eviction,
+                    pending_gds_keys);
                 size_t evicted_this_turn = pending_eviction.objects.size();
                 fallback_total_evicted += evicted_this_turn;
 
@@ -6430,7 +6668,7 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                 // bounds total eviction per key.
                 if (now_largest <= prev_largest) break;
                 prev_largest = now_largest;
-                allocation = allocator_->allocate(record_size);
+                allocation = allocate_for_write();
             }
         }
 
@@ -6469,8 +6707,82 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                             static_cast<size_t>(value_padding)});
         }
 
-        for (const auto& slice : slices) {
-            iovs.push_back({slice.ptr, slice.size});
+#ifdef STORE_USE_GDS
+        std::vector<char> gpu_host_fallback;
+        if (is_gpu_write) {
+            const uint64_t prefix_len =
+                RecordHeader::ValueOffsetInRecord(header.key_len);
+            if ((offset % GdsFile::kAlignment) == 0) {
+                // Fast path: 4 KiB-aligned extent — write record prefix on
+                // host and queue GPU value slices for one batched cuFile write.
+                auto hdr_write =
+                    data_file->vector_write(iovs.data(), iovs.size(), offset);
+                if (!hdr_write || hdr_write.value() != prefix_len) {
+                    LOG(ERROR)
+                        << "Failed to write GDS record header for key: " << key;
+                    continue;
+                }
+                const size_t first_io_idx = gds_writes.size();
+                uint64_t cur_off = offset + prefix_len;
+                for (const auto& slice : slices) {
+                    gds_writes.push_back(GdsFile::IoDesc{
+                        .dev_ptr = slice.ptr,
+                        .len = slice.size,
+                        .file_offset = static_cast<off_t>(cur_off)});
+                    cur_off += slice.size;
+                }
+                pending_gds_writes.push_back(
+                    PendingGdsWrite{.key = key,
+                                    .offset = offset,
+                                    .record_size = record_size,
+                                    .key_len = header.key_len,
+                                    .value_size = value_size,
+                                    .seq = record_seq,
+                                    .allocation = std::move(allocation.value()),
+                                    .first_io_idx = first_io_idx,
+                                    .io_count = slices.size()});
+                pending_gds_bytes += static_cast<int64_t>(record_size);
+                pending_gds_keys += 1;
+                continue;
+            }
+            // Fallback for unaligned recovered extents: stage GPU slices to
+            // host memory and fall through to standard data_file->vector_write.
+            LOG_FIRST_N(WARNING, 1)
+                << "OffsetAllocatorStorageBackend: unaligned extent offset="
+                << offset << " for GPU key " << key
+                << "; falling back to host-staged write";
+            gpu_host_fallback.resize(value_size);
+            size_t dst_off = 0;
+            bool copy_ok = true;
+            for (const auto& slice : slices) {
+                if (!GdsFile::CopyDeviceToHost(
+                        gpu_host_fallback.data() + dst_off, slice.ptr,
+                        slice.size)) {
+                    copy_ok = false;
+                    break;
+                }
+                dst_off += slice.size;
+            }
+            if (!copy_ok) {
+                continue;
+            }
+            if (cfg_.enable_record_crc) {
+                header.flags |= RecordHeader::kFlagHasCrc;
+                header.WritePrefixTo(hdr_buf);
+                Crc32c crc;
+                crc.Extend(hdr_buf, RecordHeader::PREFIX_SIZE);
+                crc.Extend(key.data(), key.size());
+                crc.Extend(gpu_host_fallback.data(), value_size);
+                header.crc32 = crc.Final();
+                header.WriteTo(hdr_buf);
+            }
+            iovs.push_back({gpu_host_fallback.data(), value_size});
+        } else
+#endif
+        {
+            for (const auto& slice : slices) {
+                iovs.push_back({slice.ptr, slice.size});
+            }
         }
 
         auto write_result =
@@ -6513,6 +6825,14 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
             auto sync = data_file->datasync();
             if (!sync) write_result = tl::make_unexpected(sync.error());
         }
+#ifdef STORE_USE_GDS
+        // Flush buffered PosixFile writes so O_DIRECT GDS reads see new bytes.
+        if (write_result && !writer && gds_file != nullptr &&
+            !file_storage_config_.use_uring) {
+            auto sync = data_file->datasync();
+            if (!sync) write_result = tl::make_unexpected(sync.error());
+        }
+#endif
         if (!write_result) {
             if (writer) {
                 stream_error = write_result.error();
@@ -6572,6 +6892,118 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                                   static_cast<int64_t>(value_size), ""});
     }
 
+#ifdef STORE_USE_GDS
+    if (!pending_gds_writes.empty() && gds_file != nullptr) {
+        bool pre_sync_ok = true;
+        // Flush buffered PosixFile dirty pages before O_DIRECT GDS writes.
+        if (!file_storage_config_.use_uring) {
+            auto pre_sync = data_file->datasync();
+            if (!pre_sync) {
+                LOG(ERROR) << "PosixFile datasync failed before GDS BatchWrite,"
+                              " error: "
+                           << pre_sync.error();
+                pre_sync_ok = false;
+                if (cfg_.persist_mode == OffsetPersistMode::kStrict) {
+                    pending_gds_writes.clear();
+                    return tl::make_unexpected(pre_sync.error());
+                }
+            }
+        }
+        bool publish_gds = pre_sync_ok;
+        if (pre_sync_ok) {
+            auto batch_res = gds_file->BatchWrite(gds_writes);
+            if (!batch_res) {
+                LOG(ERROR) << "GDS BatchWrite failed for "
+                           << pending_gds_writes.size()
+                           << " object(s), error: " << batch_res.error();
+            }
+            const bool any_gds_written = std::any_of(
+                gds_writes.begin(), gds_writes.end(),
+                [](const GdsFile::IoDesc& d) { return d.bytes_done > 0; });
+            if (any_gds_written &&
+                cfg_.persist_mode == OffsetPersistMode::kStrict) {
+                auto sync_res = gds_file->DataSync();
+                if (!sync_res) {
+                    LOG(ERROR)
+                        << "GDS DataSync failed after BatchWrite, error: "
+                        << sync_res.error();
+                    pending_gds_writes.clear();
+                    return tl::make_unexpected(sync_res.error());
+                }
+            }
+            if (!file_storage_config_.use_uring) {
+                for (const auto& desc : gds_writes) {
+                    if (desc.error == ErrorCode::OK && desc.bytes_done > 0) {
+                        gds_file->InvalidatePageCache(desc.file_offset,
+                                                      desc.bytes_done);
+                    }
+                }
+            }
+        }
+        if (publish_gds) {
+            for (auto& pw : pending_gds_writes) {
+                bool key_ok = true;
+                for (size_t i = 0; i < pw.io_count; ++i) {
+                    const auto& desc = gds_writes[pw.first_io_idx + i];
+                    if (desc.error != ErrorCode::OK ||
+                        desc.bytes_done != desc.len) {
+                        key_ok = false;
+                        break;
+                    }
+                }
+                if (!key_ok) {
+                    LOG(ERROR) << "Skipping unpublished GDS key after partial "
+                                  "or failed write: "
+                               << pw.key;
+                    continue;
+                }
+                {
+                    auto allocation_ptr =
+                        std::make_shared<RefCountedAllocationHandle>(
+                            std::move(pw.allocation));
+                    size_t shard_idx = ShardForKey(pw.key);
+                    auto& shard = shards_[shard_idx];
+
+                    std::optional<MutexLocker> ev_lock;
+                    if (eviction_on) ev_lock.emplace(&eviction_mutex_);
+                    SharedMutexLocker shard_lock(&shard.mutex);
+
+                    auto it = shard.map.find(pw.key);
+                    int64_t size_delta = static_cast<int64_t>(pw.record_size);
+                    bool is_new_key = (it == shard.map.end());
+                    if (!is_new_key) {
+                        size_delta -=
+                            static_cast<int64_t>(it->second.total_size);
+                        if (eviction_on) fifo_index_.erase(it->second.fifo_seq);
+                    }
+                    shard.map.insert_or_assign(
+                        pw.key,
+                        ObjectEntry(
+                            pw.offset, static_cast<uint32_t>(pw.record_size),
+                            pw.value_size, std::move(allocation_ptr), pw.seq));
+                    metadata_dirty_.store(true, std::memory_order_relaxed);
+                    if (eviction_on) fifo_index_.emplace(pw.seq, pw.key);
+
+                    total_size_.fetch_add(size_delta,
+                                          std::memory_order_relaxed);
+                    if (is_new_key) {
+                        total_keys_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                keys.push_back(pw.key);
+                metadatas.push_back(StorageObjectMetadata{
+                    0, static_cast<int64_t>(pw.offset),
+                    static_cast<int64_t>(pw.key_len),
+                    static_cast<int64_t>(pw.value_size), ""});
+            }
+        }
+    }
+    // Release any unmoved OffsetAllocationHandle for failed GDS writes
+    // BEFORE the persistence barrier so failed extents are never included
+    // in a metadata checkpoint.
+    pending_gds_writes.clear();
+#endif
+
     // ---- Post-loop flush: notify master of any evicted keys that
     // were accumulated by the last (possibly allocate-failing) key.
     // This runs BEFORE the persistence barrier so that the trailing
@@ -6622,7 +7054,7 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
         ShouldPersistNow()) {
         // data fsync (REQUIRED: ensures metadata points to
         // durable data)
-        auto sync_res = data_file_->datasync();
+        auto sync_res = data_file->datasync();
         if (!sync_res) {
             auto fails = metadata_consecutive_failures_.fetch_add(
                              1, std::memory_order_relaxed) +
@@ -6721,10 +7153,11 @@ struct OffsetAllocatorStorageBackend::ReadPlan {
     // Where the wanted bytes go. An O_DIRECT read moves ptr to the first of
     // them.
     Slice dest_slice;
-    // Pin the data file so a concurrent RemoveAll() rebuild (which rebinds
-    // the data_file_ member) cannot destroy this file while we still have
-    // pending I/O on it in phase 2 (no shard lock held there).
+    // Pin the data and optional GDS file handles atomically so a concurrent
+    // RemoveAll() rebuild cannot split the pair or destroy either file while
+    // we still have pending I/O on it in phase 2 (no shard lock held there).
     std::shared_ptr<StorageFile> data_file;
+    std::shared_ptr<GdsFile> gds_file;
 };
 
 tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::CheckRecordHead(
@@ -6947,6 +7380,141 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadRecordsDirect(
 }
 #endif
 
+#ifdef STORE_USE_GDS
+tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadRecordsGds(
+    GdsFile& gds_file, const std::vector<ReadPlan*>& plans) {
+    std::vector<GdsFile::IoDesc> gds_reads;
+    gds_reads.reserve(plans.size());
+
+    // Validate record headers and keys on host (same corruption check as
+    // ReadRecord), batching header reads under io_uring when available so we
+    // do not incur one serial disk round-trip per key before the GDS batch.
+    constexpr uint64_t kPage = kDirectIoAlignment;
+    const auto round_up = [](uint64_t n) {
+        return (n + kPage - 1) / kPage * kPage;
+    };
+
+#ifdef USE_URING
+    std::unordered_map<UringFile*, std::vector<size_t>> uring_headers;
+    std::vector<bool> header_checked(plans.size(), false);
+    for (size_t i = 0; i < plans.size(); ++i) {
+        if (auto* uf = dynamic_cast<UringFile*>(plans[i]->data_file.get())) {
+            uring_headers[uf].push_back(i);
+        }
+    }
+    for (const auto& [uf, indices] : uring_headers) {
+        size_t total_scratch = 0;
+        std::vector<size_t> shifts(indices.size());
+        std::vector<size_t> page_lens(indices.size());
+        for (size_t j = 0; j < indices.size(); ++j) {
+            const ReadPlan* plan = plans[indices[j]];
+            shifts[j] = plan->offset % kPage;
+            page_lens[j] =
+                round_up(shifts[j] + RecordHeader::SIZE + plan->key.size());
+            total_scratch += page_lens[j];
+        }
+        void* raw = nullptr;
+        if (posix_memalign(&raw, kPage, total_scratch) != 0) {
+            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+        std::unique_ptr<void, decltype(&std::free)> scratch(raw, &std::free);
+        std::vector<UringFile::ReadDesc> hdr_descs;
+        hdr_descs.reserve(indices.size());
+        auto* buf = static_cast<char*>(raw);
+        for (size_t j = 0; j < indices.size(); ++j) {
+            const ReadPlan* plan = plans[indices[j]];
+            hdr_descs.push_back(UringFile::ReadDesc{
+                buf, page_lens[j],
+                static_cast<off_t>(plan->offset - shifts[j])});
+            buf += page_lens[j];
+        }
+        auto hr = uf->batch_read(hdr_descs.data(),
+                                 static_cast<int>(hdr_descs.size()));
+        if (!hr) {
+            return hr;
+        }
+        for (size_t j = 0; j < indices.size(); ++j) {
+            const ReadPlan* plan = plans[indices[j]];
+            const auto& d = hdr_descs[j];
+            if (!d.completed || d.bytes_read < shifts[j] + RecordHeader::SIZE +
+                                                   plan->key.size()) {
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
+            auto check = CheckRecordHead(
+                *plan, static_cast<const char*>(d.buf) + shifts[j]);
+            if (!check) {
+                return check;
+            }
+            header_checked[indices[j]] = true;
+        }
+    }
+#endif
+
+    std::string head;
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const ReadPlan* plan = plans[i];
+#ifdef USE_URING
+        if (!header_checked[i])
+#endif
+        {
+            const size_t head_len = RecordHeader::SIZE + plan->key.size();
+            head.resize(head_len);
+            iovec hdr_iov{head.data(), head_len};
+            auto hdr_res =
+                plan->data_file->vector_read(&hdr_iov, 1, plan->offset);
+            if (!hdr_res || hdr_res.value() != head_len) {
+                LOG(ERROR)
+                    << "GDS ReadRecordsGds failed to read header for key: "
+                    << plan->key;
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
+            auto check = CheckRecordHead(*plan, head.data());
+            if (!check) {
+                return check;
+            }
+        }
+        if (plan->dest_slice.size == 0) {
+            continue;
+        }
+        const uint64_t value_start = RecordHeader::ValueOffsetInRecord(
+            static_cast<uint32_t>(plan->key.size()));
+        const uint64_t value_file_off =
+            plan->offset + value_start + plan->value_offset;
+        if ((value_file_off % GdsFile::kAlignment) != 0 ||
+            (plan->dest_slice.size % GdsFile::kAlignment) != 0 ||
+            (reinterpret_cast<uintptr_t>(plan->dest_slice.ptr) %
+             GdsFile::kAlignment) != 0) {
+            // Fallback for records stored at an unaligned recovered offset (or
+            // unaligned spans): read into host memory and copy H2D.
+            std::vector<char> host_buf(plan->dest_slice.size);
+            iovec val_iov{host_buf.data(), host_buf.size()};
+            auto val_res =
+                plan->data_file->vector_read(&val_iov, 1, value_file_off);
+            if (!val_res || val_res.value() != host_buf.size()) {
+                LOG(ERROR) << "GDS fallback host read failed for key: "
+                           << plan->key;
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
+            auto copy_res = GdsFile::CopyHostToDevice(
+                plan->dest_slice.ptr, host_buf.data(), host_buf.size());
+            if (!copy_res) {
+                return copy_res;
+            }
+            continue;
+        }
+        gds_reads.push_back(
+            GdsFile::IoDesc{.dev_ptr = plan->dest_slice.ptr,
+                            .len = plan->dest_slice.size,
+                            .file_offset = static_cast<off_t>(value_file_off)});
+    }
+
+    if (gds_reads.empty()) {
+        return {};
+    }
+    return gds_file.BatchRead(gds_reads);
+}
+#endif
+
 tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadOffsetValues(
     std::unordered_map<std::string, StorageValueSpan>& spans,
     bool require_exact_size) {
@@ -6992,14 +7560,17 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadOffsetValues(
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
 
-        // Copy metadata and increment refcount on allocation
+        // Copy metadata and increment refcount on allocation.
         // This keeps the physical extent alive even if key is evicted.
-        // Also pin data_file_ (shared_ptr copy) so a concurrent RemoveAll
-        // rebuild cannot close it before our phase-2 I/O completes.
+        // Also pin (data_file_, gds_file_) atomically so a concurrent RemoveAll
+        // rebuild cannot split the pair or close either handle before our
+        // phase-2 I/O completes.
+        auto handles = GetBackingHandles();
         read_plans.push_back(
             ReadPlan{key, entry.offset, entry.value_size, span.offset,
                      entry.allocation,  // shared_ptr copy, increments refcount
-                     dest_slice, data_file_});
+                     dest_slice, std::move(handles.data_file),
+                     std::move(handles.gds_file)});
 
         // Lock released here; allocation + data_file stay alive via shared_ptr
     }
@@ -7018,21 +7589,53 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadOffsetValues(
     // The CRC is NOT verified here: records are CRC-validated once during
     // recovery, and during normal operation a key only becomes visible
     // after its write completed, so the hot read path stays checksum-free.
+    std::vector<ReadPlan*> host_plans;
+    host_plans.reserve(read_plans.size());
+#ifdef STORE_USE_GDS
+    std::unordered_map<GdsFile*, std::vector<ReadPlan*>> gds_direct;
+    for (auto& plan : read_plans) {
+        const auto kind = GdsFile::ClassifyPointer(plan.dest_slice.ptr);
+        if (kind == GdsFile::PointerKind::kError) {
+            LOG(ERROR) << "Failed to classify destination pointer for key: "
+                       << plan.key;
+            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+        if (kind == GdsFile::PointerKind::kDevice) {
+            if (plan.gds_file == nullptr) {
+                LOG(ERROR) << "Cannot load into CUDA device buffer without "
+                              "active GDS for key: "
+                           << plan.key;
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+            }
+            gds_direct[plan.gds_file.get()].push_back(&plan);
+        } else {
+            host_plans.push_back(&plan);
+        }
+    }
+    for (const auto& [gds_file, plans] : gds_direct) {
+        auto read = ReadRecordsGds(*gds_file, plans);
+        if (!read) return read;
+    }
+#else
+    for (auto& plan : read_plans) host_plans.push_back(&plan);
+#endif
+
     std::vector<ReadPlan*> one_by_one;
 #ifdef USE_URING
     // Records in an io_uring file go out together, per file: a concurrent
     // RemoveAll() can leave the plans of one call on two files.
     std::unordered_map<UringFile*, std::vector<ReadPlan*>> direct;
-    for (auto& plan : read_plans) {
-        auto* uring_file = dynamic_cast<UringFile*>(plan.data_file.get());
+    for (ReadPlan* plan : host_plans) {
+        auto* uring_file = dynamic_cast<UringFile*>(plan->data_file.get());
         const bool page_aligned =
-            reinterpret_cast<uintptr_t>(plan.dest_slice.ptr) %
+            reinterpret_cast<uintptr_t>(plan->dest_slice.ptr) %
                 kDirectIoAlignment ==
             0;
         if (uring_file != nullptr && page_aligned) {
-            direct[uring_file].push_back(&plan);
+            direct[uring_file].push_back(plan);
         } else {
-            one_by_one.push_back(&plan);
+            one_by_one.push_back(plan);
         }
     }
     for (const auto& [uring_file, plans] : direct) {
@@ -7040,8 +7643,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadOffsetValues(
         if (!read) return read;
     }
 #else
-    one_by_one.reserve(read_plans.size());
-    for (auto& plan : read_plans) one_by_one.push_back(&plan);
+    one_by_one = std::move(host_plans);
 #endif
 
     std::string head;
@@ -7188,12 +7790,49 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ScanMeta(
 }
 
 void OffsetAllocatorStorageBackend::RemoveAll() {
+    std::lock_guard<std::mutex> remove_guard(remove_all_mutex_);
+
+    // Prepare a fresh inode and optional GDS handle outside the shard locks so
+    // rename() isolates in-flight readers on the old inode and avoids blocking
+    // cuFile calls while holding shard locks.
+    std::shared_ptr<StorageFile> new_data_file;
+    std::shared_ptr<GdsFile> new_gds_file;
+    std::string tmp_path;
+    if (!data_file_path_.empty()) {
+        tmp_path = data_file_path_ + ".reset";
+        int flags = O_CLOEXEC | O_RDWR | O_CREAT | O_TRUNC;
+#ifdef USE_URING
+        if (file_storage_config_.use_uring) {
+            flags |= O_DIRECT;
+        }
+#endif
+        int fd = open(tmp_path.c_str(), flags, 0644);
+        if (fd >= 0) {
+#ifdef USE_URING
+            if (file_storage_config_.use_uring) {
+                new_data_file =
+                    std::make_shared<UringFile>(data_file_path_, fd, 32, true);
+            } else
+#endif
+            {
+                new_data_file =
+                    std::make_shared<PosixFile>(data_file_path_, fd);
+            }
+#ifdef STORE_USE_GDS
+            if (file_storage_config_.enable_gds) {
+                new_gds_file = OpenGdsFileForPath(tmp_path, data_file_path_);
+            }
+#endif
+        } else {
+            LOG(WARNING)
+                << "RemoveAll: failed to create replacement data file: "
+                << tmp_path;
+        }
+    }
+
     // Acquire exclusive locks on all shards to safely clear the maps and
     // reset counters. The single-arg SharedMutexLocker constructor takes
-    // exclusive mode (see mutex.h), so map.clear() is safe. The shard locks
-    // also serialize RemoveAll vs RemoveAll (initiator sync + heartbeat
-    // backstop) and vs metadata updates; concurrent readers/writers keep the
-    // old data_file_ alive via shared_ptr pinning (see BatchLoad/BatchStore).
+    // exclusive mode (see mutex.h), so map.clear() is safe.
     std::vector<std::unique_ptr<SharedMutexLocker>> shard_locks;
     shard_locks.reserve(kNumShards);
     for (size_t i = 0; i < kNumShards; ++i) {
@@ -7204,37 +7843,30 @@ void OffsetAllocatorStorageBackend::RemoveAll() {
     total_size_.store(0, std::memory_order_relaxed);
     total_keys_.store(0, std::memory_order_relaxed);
 
-    // Truncate the data file and rebuild the allocator so the backend
-    // is ready for new writes (same logic as Init's fresh-start path).
-    // Rebinding the shared_ptr drops our ref; any in-flight
-    // BatchLoad/BatchStore that pinned the old data_file_ keeps it alive until
-    // its I/O completes — no use-after-free.
-    if (!data_file_path_.empty()) {
-        int flags = O_CLOEXEC | O_RDWR | O_CREAT | O_TRUNC;
-#ifdef USE_URING
-        if (file_storage_config_.use_uring) {
-            flags |= O_DIRECT;
-        }
-#endif
-        int fd = open(data_file_path_.c_str(), flags, 0644);
-        if (fd >= 0) {
-#ifdef USE_URING
-            if (file_storage_config_.use_uring) {
-                data_file_ =
-                    std::make_shared<UringFile>(data_file_path_, fd, 32, true);
-            } else
-#endif
-            {
-                data_file_ = std::make_shared<PosixFile>(data_file_path_, fd);
-            }
+    BackingHandles old_handles;
+    bool replaced = data_file_path_.empty();
+    if (new_data_file != nullptr) {
+        if (::rename(tmp_path.c_str(), data_file_path_.c_str()) == 0) {
+            old_handles = SetBackingHandles(std::move(new_data_file),
+                                            std::move(new_gds_file));
+            replaced = true;
         } else {
-            LOG(WARNING) << "RemoveAll: failed to truncate data file: "
-                         << data_file_path_;
+            LOG(ERROR) << "RemoveAll: failed to replace data file "
+                       << data_file_path_ << ": " << strerror(errno);
+            (void)::unlink(tmp_path.c_str());
         }
     }
-    if (capacity_ > 0) {
+    // Without a fresh inode, keep the allocator: extents still pinned by
+    // in-flight readers of the old file must not be reissued.
+    if (replaced && capacity_ > 0) {
         allocator_ = offset_allocator::OffsetAllocator::create(0, capacity_);
     }
+
+    shard_locks.clear();
+    old_handles.gds_file.reset();
+    old_handles.data_file.reset();
+    new_gds_file.reset();
+    new_data_file.reset();
 
     LOG(INFO) << "OffsetAllocatorStorageBackend::RemoveAll: cleared all data";
 }

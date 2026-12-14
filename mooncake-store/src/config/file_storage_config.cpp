@@ -188,6 +188,10 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
         Variables::MOONCAKE_OFFLOAD_USE_URING, legacy_use_uring);
     config.use_uring = ParseStrictBoolOr(use_uring, false);
 
+    const auto enable_gds = Environ::ReadOr(
+        Variables::MOONCAKE_OFFLOAD_ENABLE_GDS, std::string{"false"});
+    config.enable_gds = ParseStrictBoolOr(enable_gds, false);
+
     return config;
 }
 

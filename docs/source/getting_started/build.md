@@ -620,3 +620,4 @@ The following options can be passed to `cmake ..`.
 | `-DBUILD_UNIT_TESTS=ON/OFF` | `ON` | Build unit tests. |
 | `-DBUILD_EXAMPLES=ON/OFF` | `ON` | Build examples. |
 | `-DSTORE_USE_JEMALLOC=ON/OFF` | `OFF` | Use jemalloc in the Mooncake Store master. |
+| `-DSTORE_USE_GDS=ON/OFF` | `OFF` | Enable NVIDIA cuFile GPUDirect Storage support in Mooncake Store (`OffsetAllocatorStorageBackend`). Requires `-DUSE_CUDA=ON` and `libcufile`. |

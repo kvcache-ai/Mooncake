@@ -154,6 +154,10 @@ endif()
 # client executables in mooncake-store/src, since only they link the allocator.
 option(STORE_USE_JEMALLOC
        "Use jemalloc in the mooncake store master and client binaries" OFF)
+option(
+  STORE_USE_GDS
+  "Build mooncake store with NVIDIA cuFile GPUDirect Storage for LOCAL_DISK"
+  OFF)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Dependencies.cmake)
 if(WITH_STORE OR WITH_CONDUCTOR)

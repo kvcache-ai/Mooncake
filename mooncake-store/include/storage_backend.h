@@ -29,6 +29,7 @@
 #include "types.h"
 
 namespace mooncake {
+class GdsFile;
 struct FileRecord {
     std::string path;
     uint64_t size;
@@ -355,6 +356,11 @@ struct FileStorageConfig {
     // Use io_uring for file I/O instead of POSIX pread/pwrite
     bool use_uring = false;
 
+    // Enable NVIDIA cuFile GPUDirect Storage for GPU device buffers when built
+    // with STORE_USE_GDS=ON. Falls back to host io_uring/POSIX when
+    // unavailable.
+    bool enable_gds = false;
+
     // DFS control-plane mode. Enabled for filesystem-mode distributed storage
     // and KVCS; other object stores use the regular offload control plane.
     bool enable_dfs = false;
@@ -445,6 +451,12 @@ class StorageBackendInterface {
     }
 
     virtual tl::expected<bool, ErrorCode> IsEnableOffloading() = 0;
+
+    // Returns true when this backend can write the given GPU device slice
+    // directly (e.g., via cuFile GDS) without host D2H staging.
+    virtual bool CanOffloadDeviceSlice(const Slice& /* slice */) const {
+        return false;
+    }
 
     virtual tl::expected<void, ErrorCode> ScanMeta(
         const std::function<ErrorCode(
@@ -1679,6 +1691,17 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         return eviction_skips_.load(std::memory_order_relaxed);
     }
 
+    // Returns true when STORE_USE_GDS is compiled in, enable_gds is requested,
+    // and the backing cuFile handle was opened successfully.
+    bool IsGdsEnabled() const;
+
+    bool CanOffloadDeviceSlice(const Slice& slice) const override;
+
+    // Pre-registers / deregisters a 4 KiB-aligned GPU buffer with cuFile to
+    // avoid per-I/O BAR1/IOMMU mapping overhead on hardware GDS hosts.
+    tl::expected<void, ErrorCode> RegisterGdsBuffer(void* dev_ptr, size_t size);
+    tl::expected<void, ErrorCode> DeregisterGdsBuffer(void* dev_ptr);
+
     void RemoveAll() override;
 
     // On-disk record layout v3 (single definition, shared by the write,
@@ -1849,6 +1872,26 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         UringFile& file, const std::vector<ReadPlan*>& plans);
 #endif
 
+    struct BackingHandles {
+        std::shared_ptr<StorageFile> data_file;
+        std::shared_ptr<GdsFile> gds_file;
+    };
+
+    BackingHandles GetBackingHandles() const;
+    BackingHandles SetBackingHandles(std::shared_ptr<StorageFile> data_file,
+                                     std::shared_ptr<GdsFile> gds_file);
+
+#ifdef STORE_USE_GDS
+    std::shared_ptr<GdsFile> OpenGdsFileForPath(
+        const std::string& open_path, const std::string& logical_path) const;
+
+    // Reads the GPU-destined records of `plans` directly from `gds_file` into
+    // each plan's CUDA device buffer via batched cuFile reads, validating each
+    // record's header and key on host first.
+    static tl::expected<void, ErrorCode> ReadRecordsGds(
+        GdsFile& gds_file, const std::vector<ReadPlan*>& plans);
+#endif
+
     // Alignment O_DIRECT wants for buffer, length and file offset.
     static constexpr uint64_t kDirectIoAlignment = 4096;
 
@@ -1958,12 +2001,14 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // Thread-safe allocator managing free space within [0, capacity_) range
     std::shared_ptr<offset_allocator::OffsetAllocator> allocator_;
 
-    // File handle wrapper for I/O operations using preadv/pwritev. Held as a
-    // shared_ptr so that an in-flight BatchLoad (which copies it into its
-    // ReadPlan under the shard lock) keeps the old file alive while RemoveAll
-    // rebinds this member to a freshly rebuilt file. Avoids use-after-free
-    // when RemoveAll runs concurrently with a reader on another thread.
+    // Serializes RemoveAll() file/GDS rebuilds outside the shard locks.
+    mutable std::mutex remove_all_mutex_;
+    // Protects (data_file_, gds_file_) as a consistent pair; declared
+    // unconditionally to keep class layout identical with/without
+    // STORE_USE_GDS.
+    mutable std::mutex handles_mutex_;
     std::shared_ptr<StorageFile> data_file_;
+    std::shared_ptr<GdsFile> gds_file_;
 
     // Sharded metadata maps: one map per shard with its own lock (prevents data
     // races)
@@ -2009,7 +2054,8 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // pinned in out_pending until notification succeeds.
     void EvictToMakeRoom(int64_t required_bytes, size_t min_victims,
                          const std::unordered_set<std::string>& batch_keys,
-                         PendingEviction& out_pending);
+                         PendingEviction& out_pending,
+                         int64_t pending_keys = 0);
 
     // Restore prepared victims when the master rejects their removal.
     void RestorePreparedEviction(PendingEviction&& pending);
@@ -2087,6 +2133,13 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     }
     size_t GetAllEvictedThisBatchSizeForTest() const {
         return all_evicted_this_batch_.size();
+    }
+    std::optional<uint64_t> GetObjectOffsetForTest(const std::string& key) {
+        auto& shard = shards_[ShardForKey(key)];
+        SharedMutexLocker lk(&shard.mutex, shared_lock);
+        auto it = shard.map.find(key);
+        if (it == shard.map.end()) return std::nullopt;
+        return it->second.offset;
     }
     int64_t GetMetadataSaveFailures() const {
         return metadata_save_failures_.load(std::memory_order_relaxed);
