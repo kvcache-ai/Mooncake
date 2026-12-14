@@ -30,7 +30,8 @@ inline void* driverLibrary() {
         void* library = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
         if (!library) {
             const char* error = dlerror();
-            std::fprintf(stderr, "Mooncake: cannot load libcuda.so.1: %s\n",
+            std::fprintf(stderr,
+                         "Mooncake: GPU features disabled (libcuda.so.1): %s\n",
                          error ? error : "unknown dynamic loader error");
         }
         return library;

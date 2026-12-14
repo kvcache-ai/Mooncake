@@ -31,7 +31,13 @@ namespace tent {
 inline CUresult cudaDriverInitResult() {
     static std::once_flag flag;
     static CUresult result = CUDA_ERROR_NOT_INITIALIZED;
-    std::call_once(flag, []() { result = MOONCAKE_CUDA_SYMBOL(cuInit)(0); });
+    std::call_once(flag, []() {
+        // A missing driver permits the same host fallback as no visible
+        // devices. Preserve all errors from a loaded driver's cuInit.
+        result = cuda_driver_detail::driverLibrary()
+                     ? MOONCAKE_CUDA_SYMBOL(cuInit)(0)
+                     : CUDA_ERROR_NO_DEVICE;
+    });
     return result;
 }
 

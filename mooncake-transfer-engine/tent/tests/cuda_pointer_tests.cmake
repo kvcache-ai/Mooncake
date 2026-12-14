@@ -97,6 +97,13 @@ add_test(
     $<TARGET_FILE:tent_cuda_pointer_test>
     --gtest_filter=CudaPointerInitTest.NoVisibleDevicePreservesHostOnlyOperation
 )
+add_test(
+  NAME tent_cuda_pointer_no_driver_test
+  COMMAND
+    ${CMAKE_COMMAND} -E env TENT_TEST_CUDA_NO_DRIVER=1
+    $<TARGET_FILE:tent_cuda_pointer_test>
+    --gtest_filter=CudaPointerInitTest.NoVisibleDevicePreservesHostOnlyOperation
+)
 
 add_executable(
   tent_cuda_pointer_gpu_test
