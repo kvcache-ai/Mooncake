@@ -2084,7 +2084,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 let bytes_out = sizes.iter().copied().sum::<usize>() as u64;
                 let result = Ok(sizes.len());
                 tracker.finish(&result, bytes_out);
-                return Ok(sizes);
+                Ok(sizes)
             }
             Err(error) => {
                 // The payload fallback copies through the CPU into the caller's
@@ -2093,15 +2093,16 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 if multi_buffer_requests_have_device_targets(requests) {
                     let result: Result<Vec<usize>> = Err(error.clone());
                     tracker.finish(&result, 0);
-                    return Err(error);
+                    Err(error)
+                } else {
+                    debug!(
+                        runtime = %self.lease.runtime,
+                        items = requests.len(),
+                        error = %error,
+                        "direct multi-buffer read unavailable, falling back to payload path"
+                    );
+                    self.batch_get_into_multi_buffers_payload(requests, tracker)
                 }
-                debug!(
-                    runtime = %self.lease.runtime,
-                    items = requests.len(),
-                    error = %error,
-                    "direct multi-buffer read unavailable, falling back to payload path"
-                );
-                return self.batch_get_into_multi_buffers_payload(requests, tracker);
             }
         }
     }
