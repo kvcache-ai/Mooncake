@@ -19,6 +19,7 @@
 #include <queue>
 #include <shared_mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -91,6 +92,17 @@ namespace test {
 class MasterServiceTestPeer;
 class PrefetchTaskMasterTest;
 }  // namespace test
+
+class MasterServiceInitError : public std::runtime_error {
+   public:
+    MasterServiceInitError(ErrorCode error, const std::string& message)
+        : std::runtime_error(message), error_(error) {}
+
+    ErrorCode error() const { return error_; }
+
+   private:
+    ErrorCode error_;
+};
 
 /*
  * @brief MasterService is the main class for the master server.

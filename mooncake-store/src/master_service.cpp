@@ -1088,7 +1088,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
         } else {
             auto backend_type = ha::ParseHABackendType(config.ha_backend_type);
             if (!backend_type.has_value()) {
-                throw std::runtime_error(
+                throw MasterServiceInitError(
+                    ErrorCode::INVALID_PARAMS,
                     "failed to create HA batch-record OpLog writer: invalid "
                     "HA backend");
             }
@@ -1100,9 +1101,11 @@ MasterService::MasterService(const MasterServiceConfig& config)
                     config.ha_redis_expected_replicas_per_shard,
             });
             if (!backend) {
-                throw std::runtime_error(fmt::format(
-                    "failed to create HA batch-record OpLog writer: {}",
-                    toString(backend.error())));
+                throw MasterServiceInitError(
+                    backend.error(),
+                    fmt::format(
+                        "failed to create HA batch-record OpLog writer: {}",
+                        toString(backend.error())));
             }
             // Direct MasterService construction has no leadership session;
             // supervisor-created services carry a non-zero acquired view.
@@ -1110,9 +1113,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
                 std::move(backend.value()),
                 /*require_fenced_writer=*/view_version_ > 0);
             if (err != ErrorCode::OK) {
-                throw std::runtime_error(fmt::format(
-                    "failed to create HA batch-record OpLog writer: {}",
-                    toString(err)));
+                throw MasterServiceInitError(
+                    err, fmt::format(
+                             "failed to create HA batch-record OpLog writer: {}",
+                             toString(err)));
             }
         }
     }

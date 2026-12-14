@@ -17,6 +17,7 @@
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
+#include "rpc_service.h"
 
 #ifdef STORE_USE_REDIS
 #include <gflags/gflags.h>
@@ -675,6 +676,33 @@ TEST_F(RedisOpLogBackendTest,
     EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
               backend_->Get(logical + "new", value));
 }
+TEST_F(RedisOpLogBackendTest,
+       ServingConstructionReportsNamespaceFenceError) {
+    const auto old_marker = EncodeNamespaceMarker(
+        {.cluster_id = cluster_id_, .incarnation = "serving-old"});
+    const auto new_marker = EncodeNamespaceMarker(
+        {.cluster_id = cluster_id_, .incarnation = "serving-new"});
+    ASSERT_EQ(KvWriteStatus::kCommitted,
+              backend_->ResetNamespace(cluster_id_, {}, {}, new_marker).status);
+
+    WrappedMasterServiceConfig wrapped;
+    wrapped.default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
+    wrapped.cluster_id = cluster_id_;
+    wrapped.enable_ha = true;
+    wrapped.enable_oplog = true;
+    wrapped.ha_backend_type = "redis";
+    wrapped.ha_backend_connstring = FLAGS_redis_endpoint;
+    wrapped.ha_redis_expected_replicas_per_shard = 1;
+    wrapped.view_version = 7;
+    wrapped.oplog_namespace_marker = old_marker;
+    try {
+        WrappedMasterService service(wrapped);
+        FAIL() << "expected serving construction to fail";
+    } catch (const MasterServiceInitError& error) {
+        EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL, error.error());
+    }
+}
+
 TEST_F(RedisOpLogBackendTest,
        ResetCannotFinishWithOwnerFromAnotherServerLifetime) {
     auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);

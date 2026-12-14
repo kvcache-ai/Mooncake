@@ -323,6 +323,25 @@ bool HandleLeadershipPhaseError(std::string_view release_context,
     return HandleSupervisorError(action, err, backend_type);
 }
 
+// A per-term serving service can fail construction on an expected namespace
+// fence. Return the ErrorCode instead of letting the exception escape the
+// supervisor loop, so the term is released and standby can resume.
+tl::expected<std::shared_ptr<WrappedMasterService>, ErrorCode>
+ConstructServingService(const WrappedMasterServiceConfig& config,
+                        HttpMetadataServer* http_metadata_server,
+                        const std::string& http_metadata_remote_url) {
+    try {
+        return std::make_shared<WrappedMasterService>(
+            config, http_metadata_server, http_metadata_remote_url);
+    } catch (const MasterServiceInitError& error) {
+        LOG(ERROR) << "Failed to construct serving service: " << error.what();
+        return tl::make_unexpected(error.error());
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "Failed to construct serving service: " << error.what();
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+}
+
 tl::expected<bool, ErrorCode> WarmupLeadership(
     LeaderCoordinator& coordinator, const LeadershipSession& session,
     const std::function<bool()>& shutdown_requested) {
@@ -759,9 +778,21 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // Keep the gate alive until after the service is destroyed because the
         // OpLog writer owned by the service invokes a callback that uses it.
         detail::ServingStateGate serving_state;
-        auto wrapped_master_service = std::make_shared<WrappedMasterService>(
-            wrapped_config, config.http_metadata_server,
-            config.http_metadata_remote_url);
+        auto serving_service =
+            ConstructServingService(wrapped_config,
+                                    config.http_metadata_server,
+                                    config.http_metadata_remote_url);
+        if (!serving_service) {
+            return_to_standby(leadership_session->view);
+            if (HandleLeadershipPhaseError(
+                    "serving service construction failure",
+                    "construct serving service", release_term("serve_construct"),
+                    serving_service.error(), spec.type)) {
+                return -1;
+            }
+            continue;
+        }
+        auto wrapped_master_service = std::move(*serving_service);
         // Ephemeral per-term sibling RPC services; declared before worker_pool
         // so queued handlers drain before sibling_services is destroyed.
         SiblingRpcServices sibling_services;
