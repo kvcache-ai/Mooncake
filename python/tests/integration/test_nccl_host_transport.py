@@ -149,7 +149,7 @@ class TestNcclHostTransport(unittest.TestCase):
             self.cuda.set_device(1)
             self.assertEqual(
                 self.cuda.read(buffers[1], TRANSFER_BYTES),
-                b"\x5A" * TRANSFER_BYTES,
+                b"\x5a" * TRANSFER_BYTES,
             )
         finally:
             engine = None
