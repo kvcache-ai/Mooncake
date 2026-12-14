@@ -135,6 +135,10 @@ class MasterServiceTestPeer {
     bool InEvictionBackoffForTesting() const {
         return service_.memory_coordinator().IsInMemoryNoProgressBackoff();
     }
+    bool IsEvictionWaitingForNextCycleForTesting() const {
+        return service_.memory_coordinator().waiting_.load(
+            std::memory_order_acquire);
+    }
     // Waits out the coordinator's backoff as the eviction thread does (or
     // until a copy ends), for a test that stopped the thread. False if it
     // has not ended by `limit`.
