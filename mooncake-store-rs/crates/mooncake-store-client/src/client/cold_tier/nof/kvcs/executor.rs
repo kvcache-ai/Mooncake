@@ -660,19 +660,18 @@ mod low_level {
                 )));
             }
             stats.truncate(count);
-            let stat = if self.config.mountpoint_index == 0 && stats.len() == 1 {
+            let Some(stat) = (if self.config.mountpoint_index == 0 && stats.len() == 1 {
                 stats.first()
             } else {
                 stats
                     .iter()
                     .find(|stat| stat.index == self.config.mountpoint_index)
-            }
-            .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "KVCS mountpoint index {} is absent from the capacity snapshot",
-                    self.config.mountpoint_index
-                ))
-            })?;
+            }) else {
+                // Backends such as the local filesystem report no kvcachestore mountpoint.
+                // The data path is still usable, so capacity stays unknown instead of
+                // making the target unavailable.
+                return Ok(NofStorageHealth::default());
+            };
             if stat.total_bytes == 0 {
                 return Ok(NofStorageHealth::default());
             }
@@ -827,8 +826,7 @@ mod low_level {
             assert!(executor.physical_write().is_some());
             assert!(executor.health_capability().is_some());
             let health = executor.health_capability().unwrap().health().unwrap();
-            assert!(health.capacity_bytes.is_some());
-            assert!(health.available_bytes.is_some());
+            assert!(health.capacity_bytes.is_some() || health.available_bytes.is_none());
         }
 
         #[test]
