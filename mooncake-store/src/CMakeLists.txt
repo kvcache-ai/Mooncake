@@ -696,6 +696,34 @@ if(USE_CUDA)
   target_compile_definitions(mooncake_store_client_objects PRIVATE USE_CUDA)
   target_include_directories(mooncake_store_client_objects
                              PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  if(STORE_USE_GDS)
+    find_path(
+      MOONCAKE_STORE_CUFILE_INCLUDE_DIR
+      NAMES cufile.h
+      HINTS ${CUDAToolkit_INCLUDE_DIRS} /usr/local/cuda/include)
+    find_library(
+      MOONCAKE_STORE_CUFILE_LIBRARY
+      NAMES cufile
+      HINTS ${CUDAToolkit_LIBRARY_DIR} /usr/local/cuda/lib64
+            /usr/local/cuda/targets/x86_64-linux/lib)
+    if(NOT MOONCAKE_STORE_CUFILE_INCLUDE_DIR OR NOT
+                                                MOONCAKE_STORE_CUFILE_LIBRARY)
+      message(
+        FATAL_ERROR
+          "STORE_USE_GDS=ON requires cufile.h and libcufile (libcufile-dev)")
+    endif()
+    message(
+      STATUS
+        "mooncake_store: GDS (cuFile) enabled (${MOONCAKE_STORE_CUFILE_LIBRARY})"
+    )
+    target_sources(mooncake_store_client_objects PRIVATE gds_file.cpp)
+    target_compile_definitions(mooncake_store_client_objects
+                               PRIVATE STORE_USE_GDS)
+    target_include_directories(mooncake_store_client_objects
+                               PRIVATE ${MOONCAKE_STORE_CUFILE_INCLUDE_DIR})
+  endif()
+elseif(STORE_USE_GDS)
+  message(FATAL_ERROR "STORE_USE_GDS=ON requires USE_CUDA=ON")
 elseif(USE_HIP)
   message(STATUS "mooncake_store: HIP enabled, enabling D2H staging")
   target_compile_definitions(mooncake_store_client_objects PRIVATE USE_HIP)
@@ -802,6 +830,14 @@ if(TARGET Mooncake::liburing)
 endif()
 if(USE_CUDA)
   target_link_libraries(mooncake_store PRIVATE CUDA::cudart)
+  if(STORE_USE_GDS)
+    target_compile_definitions(mooncake_store PUBLIC STORE_USE_GDS)
+    target_include_directories(
+      mooncake_store PUBLIC ${MOONCAKE_STORE_CUFILE_INCLUDE_DIR}
+                            ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(mooncake_store PUBLIC ${MOONCAKE_STORE_CUFILE_LIBRARY}
+                                                CUDA::cudart)
+  endif()
 elseif(USE_HIP)
   target_link_libraries(mooncake_store PRIVATE hip::host)
 endif()
