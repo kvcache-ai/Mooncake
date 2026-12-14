@@ -1038,17 +1038,6 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
             },
             py::arg("mem_pool_size"), py::arg("local_buffer_size"),
             py::arg("server_address"))
-        .def("init_all",
-             [](MooncakeStorePyWrapper& self, const std::string& protocol,
-                const std::string& device_name,
-                size_t mount_segment_size = 1024 * 1024 * 16) {
-                 if (!self.is_client_initialized()) {
-                     LOG(ERROR) << "init_all: client is not initialized";
-                     return to_py_ret(ErrorCode::INVALID_PARAMS);
-                 }
-                 return self.store_->initAll(protocol, device_name,
-                                             mount_segment_size);
-             })
         .def("alloc_from_mem_pool",
              [](MooncakeStorePyWrapper& self, size_t size) {
                  if (!self.is_client_initialized()) {
