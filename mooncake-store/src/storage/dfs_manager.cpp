@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "config/distributed_storage_config.h"
+#include "metadata/namespace_table.h"
+#include "metadata/object_view.h"
 #include "storage/distributed/dfs_allocator_interface.h"
 #include "storage/distributed/immutable_bucket_allocator.h"
 #include "storage/distributed/shard_allocator.h"
@@ -55,7 +57,6 @@ DfsManager::~DfsManager() { Stop(); }
 
 void DfsManager::Reset() noexcept {
     Stop();
-    enabled_ = false;
     host_ = {};
     shard_allocator_ = nullptr;
     bucket_allocator_ = nullptr;
@@ -66,7 +67,8 @@ void DfsManager::Reset() noexcept {
 tl::expected<void, ErrorCode> DfsManager::Init(
     const DistributedStorageConfig& config, StorageEvictionHost host) {
     Reset();
-    if (config.UsesKvcs() || !host.Valid()) {
+    if (config.UsesKvcs() || !host.Valid() || !host.decide_dfs ||
+        !host.tear_down) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -90,7 +92,6 @@ tl::expected<void, ErrorCode> DfsManager::Init(
     }
 
     host_ = std::move(host);
-    enabled_ = true;
     LOG(INFO) << "DFS allocator initialized, type="
               << ToString(allocator_->Type()) << ", config={"
               << config.FormatStr() << "}"
@@ -102,7 +103,7 @@ tl::expected<void, ErrorCode> DfsManager::Init(
 }
 
 void DfsManager::Start() {
-    if (!enabled_ || !allocator_ || !allocator_->IsEvictionEnabled()) {
+    if (!allocator_ || !allocator_->IsEvictionEnabled()) {
         return;
     }
     std::lock_guard<std::mutex> lock(thread_mutex_);
@@ -132,7 +133,7 @@ void DfsManager::Stop() {
 tl::expected<DistributedFSDescriptor, ErrorCode> DfsManager::Allocate(
     const std::string& key, uint64_t size,
     std::optional<uint64_t>* exhaustion_epoch) {
-    if (!enabled_ || !allocator_ || !allocator_->IsInitialized()) {
+    if (!allocator_ || !allocator_->IsInitialized()) {
         LOG(ERROR) << "Failed to allocate DFS replica for key=" << key
                    << ", error=dfs_allocator_not_initialized";
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -216,7 +217,7 @@ void DfsManager::Touch(const std::string& key,
 }
 
 DfsUsageSnapshot DfsManager::Usage() const {
-    if (!enabled_ || !allocator_ || !allocator_->IsInitialized()) {
+    if (!allocator_ || !allocator_->IsInitialized()) {
         return {};
     }
     return {
@@ -260,11 +261,15 @@ tl::expected<int, ErrorCode> DfsManager::ExpandShards(int target_count) {
 }
 
 void DfsManager::RunEviction() {
-    if (!enabled_ || !allocator_ || !host_.Valid()) {
+    if (!allocator_ || !host_.Valid() || !host_.decide_dfs ||
+        !host_.tear_down) {
         return;
     }
     if (bucket_allocator_ != nullptr) {
-        (void)RunBucketEvictionInternal(/*force_one=*/false);
+        std::lock_guard<std::mutex> lock(recovery_mutex_);
+        if (RunBucketEvictionInternal(/*force_one=*/false)) {
+            reclaim_epoch_.fetch_add(1, std::memory_order_release);
+        }
         return;
     }
     RunShardEviction();
@@ -350,10 +355,10 @@ void DfsManager::RunShardEviction() {
                     continue;
                 }
 
-                const auto decision = host_.policy->Decide(
-                    eviction::Candidate{ns->View(*guard), now, fallback});
-                if (!decision) {
-                    if (decision.error() == eviction::SkipReason::kDeferred) {
+                const auto decision =
+                    host_.decide_dfs(ns->View(*guard), now, fallback);
+                if (decision != DfsEvictionDecision::kAccept) {
+                    if (decision == DfsEvictionDecision::kDefer) {
                         saw_deferred = true;
                     }
                     accepted[i] = false;
@@ -465,14 +470,13 @@ bool DfsManager::RunBucketEvictionInternal(bool force_one) {
                         break;
                     }
 
-                    const auto decision = host_.policy->Decide(
-                        eviction::Candidate{ns->View(*guard), now, fallback});
-                    if (!decision) {
-                        if (decision.error() ==
-                            eviction::SkipReason::kDeferred) {
-                            deferred = true;
-                            continue;
-                        }
+                    const auto decision =
+                        host_.decide_dfs(ns->View(*guard), now, fallback);
+                    if (decision == DfsEvictionDecision::kDefer) {
+                        deferred = true;
+                        continue;
+                    }
+                    if (decision == DfsEvictionDecision::kReject) {
                         all_accepted = false;
                         break;
                     }
@@ -521,7 +525,7 @@ bool DfsManager::RunBucketEvictionInternal(bool force_one) {
 
         if (!logical_committed) {
             excluded.insert(pending.bucket_id());
-            if (all_accepted && deferred) {
+            if (!fallback && all_accepted && deferred) {
                 deferred_buckets.push_back(pending.bucket_id());
             }
             bucket_allocator_->AbortEviction(std::move(pending));
@@ -567,10 +571,5 @@ void DfsManager::ThreadFunc() {
 }
 
 void DfsManager::RunEvictionForTesting() { RunEviction(); }
-
-void DfsManager::EnableForTesting() {
-    Reset();
-    enabled_ = true;
-}
 
 }  // namespace mooncake

@@ -193,7 +193,7 @@ bool MasterService::DefaultProbeNofSegment(const std::string& te_endpoint,
 // Memory eviction's ties to this service: memory replicas are what it takes,
 // and the reclaimer that takes them follows the HA and offload settings.
 struct MasterService::MemoryEviction {
-    enum class ReplicaKind { kMemory, kDfs };
+    enum class ReplicaKind { kMemory, kKvcsDfs };
 
     // A completed memory replica nobody holds may go, except a managed
     // weight's. A soft-pinned object gives its memory only to make up a
@@ -448,7 +448,7 @@ struct MasterService::MemoryEviction {
           async(settings.async),
           policy(service, settings.allow_evict_soft_pinned),
           dfs_policy(service, settings.allow_evict_soft_pinned,
-                     ReplicaKind::kDfs),
+                     ReplicaKind::kKvcsDfs),
           immediate(service),
           oplog(service),
           offload_queue(service, *this),
@@ -1117,10 +1117,32 @@ StorageEvictionHost MasterService::MakeStorageEvictionHost() {
     return StorageEvictionHost{
         .namespaces = &namespaces_,
         .policy = &memory_eviction_->dfs_policy,
+        .decide_dfs =
+            [this](const metadata::ObjectView& object,
+                   std::chrono::system_clock::time_point now, bool fallback) {
+                const ObjectMetadata& metadata = object.metadata();
+                if (metadata.IsGrouped() &&
+                    weight_manager_.IsManagedGroup(metadata.group_id)) {
+                    return DfsEvictionDecision::kReject;
+                }
+                if (IsSoftPinActive(object, now) &&
+                    !allow_evict_soft_pinned_objects_) {
+                    return DfsEvictionDecision::kReject;
+                }
+                const auto control = KindEvictControl(metadata);
+                if (control == KVCacheEvictControl::PROTECT) {
+                    return DfsEvictionDecision::kReject;
+                }
+                if (control == KVCacheEvictControl::DEFER && !fallback) {
+                    return DfsEvictionDecision::kDefer;
+                }
+                return DfsEvictionDecision::kAccept;
+            },
         .tear_down =
             [this](metadata::Namespace& ns, const route::WriteGuard& hold) {
                 EraseMetadata(ns, hold, EraseMode::kFull);
             },
+        .admits_workers = [this] { return AdmitsBusinessWorkers(); },
         .with_state_read_lock =
             [this](const std::function<void()>& fn) {
                 std::shared_lock<std::shared_mutex> shared_lock(
@@ -5013,7 +5035,9 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                                     ReadFollowUps& follow_ups)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
     auto replica_list = GetReadableReplicaDescriptors(metadata);
-    dfs_manager_.TouchReplicas(key, replica_list);
+    if (dfs_manager_.IsEnabled()) {
+        dfs_manager_.TouchReplicas(key, replica_list);
+    }
 
     if (replica_list.empty()) {
         if (metadata.AllReplicas([](const Replica& replica) {
@@ -6073,7 +6097,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         return tl::make_unexpected(import_write.error());
     }
 
-    if (replica_type == ReplicaType::ALL || replica_type == ReplicaType::DFS) {
+    if (dfs_manager_.UsesImmutableBuckets() &&
+        (replica_type == ReplicaType::ALL ||
+         replica_type == ReplicaType::DFS)) {
         auto committed =
             dfs_manager_.CommitPendingReplicas(key, metadata.GetAllReplicas());
         if (!committed) {
@@ -6745,7 +6771,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         const size_t existing_nof_replicas =
                             metadata.CountReplicas(&Replica::fn_is_nof_replica);
                         restore_missing_bucket_dfs =
-                            !dfs_manager_.SupportsInPlaceOverwrite() &&
+                            dfs_manager_.UsesImmutableBuckets() &&
                             existing_memory_replicas == config.replica_num &&
                             existing_nof_replicas == config.nof_replica_num &&
                             existing_dfs_replicas == 0 &&
@@ -6781,7 +6807,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 }
 
                 const bool has_bucket_dfs_replica =
-                    !dfs_manager_.SupportsInPlaceOverwrite() &&
+                    dfs_manager_.UsesImmutableBuckets() &&
                     metadata.HasReplica(&Replica::fn_is_dfs_replica);
                 if (metadata.TotalLength() == slice_length && !has_read_lease &&
                     !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {

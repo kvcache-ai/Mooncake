@@ -21,8 +21,8 @@
 #include <vector>
 
 #include "config/distributed_storage_config.h"
-#include "eviction/policy.h"
 #include "metadata/namespace_table.h"
+#include "metadata/object_view.h"
 
 namespace mooncake::test {
 namespace {
@@ -61,36 +61,6 @@ DistributedStorageConfig MakePosixConfig(const std::filesystem::path& root,
     return config;
 }
 
-class StubDfsEvictionPolicy final : public eviction::EvictionPolicy {
-   public:
-    tl::expected<eviction::Plan, eviction::SkipReason> Decide(
-        const eviction::Candidate& candidate) const override {
-        if (external_evict.contains(candidate.key())) {
-            return tl::make_unexpected(eviction::SkipReason::kExternalEvict);
-        }
-        if (kind_protected.contains(candidate.key())) {
-            return tl::make_unexpected(eviction::SkipReason::kKindProtected);
-        }
-        if (deferred.contains(candidate.key()) && !candidate.fallback) {
-            return tl::make_unexpected(eviction::SkipReason::kDeferred);
-        }
-        eviction::Plan plan;
-        for (const Replica& replica : candidate.metadata().GetAllReplicas()) {
-            if (replica.is_dfs_replica() && replica.is_completed()) {
-                plan.release.push_back(replica.id());
-            }
-        }
-        if (plan.release.empty()) {
-            return tl::make_unexpected(eviction::SkipReason::kNothingToRelease);
-        }
-        return plan;
-    }
-
-    std::set<std::string> external_evict;
-    std::set<std::string> kind_protected;
-    std::set<std::string> deferred;
-};
-
 struct LocalEvictionHarness {
     LocalEvictionHarness()
         : namespaces([](const TenantId& id) {
@@ -100,7 +70,20 @@ struct LocalEvictionHarness {
     StorageEvictionHost Host() {
         return StorageEvictionHost{
             .namespaces = &namespaces,
-            .policy = &policy,
+            .decide_dfs =
+                [this](const metadata::ObjectView& object,
+                       std::chrono::system_clock::time_point, bool fallback) {
+                    const std::string& key = object.key();
+                    if (external_evict.contains(key) ||
+                        kind_protected.contains(key)) {
+                        return DfsEvictionDecision::kReject;
+                    }
+                    if (deferred.contains(key) &&
+                        (ignore_fallback_defer || !fallback)) {
+                        return DfsEvictionDecision::kDefer;
+                    }
+                    return DfsEvictionDecision::kAccept;
+                },
             .tear_down =
                 [this](metadata::Namespace& ns, const route::WriteGuard& hold) {
                     (void)ns;
@@ -110,6 +93,8 @@ struct LocalEvictionHarness {
                     }
                     hold.TearDown();
                 },
+            .admits_workers =
+                [this] { return admitted.load(std::memory_order_acquire); },
             .with_state_read_lock =
                 [this](const std::function<void()>& fn) {
                     std::shared_lock<std::shared_mutex> lock(state_mutex);
@@ -120,6 +105,9 @@ struct LocalEvictionHarness {
                         on_enter_read_lock();
                     }
                     fn();
+                    if (on_exit_read_lock) {
+                        on_exit_read_lock();
+                    }
                     return true;
                 },
         };
@@ -158,10 +146,14 @@ struct LocalEvictionHarness {
 
     UUID client_id{generate_uuid()};
     metadata::NamespaceTable namespaces;
-    StubDfsEvictionPolicy policy;
+    std::set<std::string> external_evict;
+    std::set<std::string> kind_protected;
+    std::set<std::string> deferred;
+    bool ignore_fallback_defer{false};
     mutable std::shared_mutex state_mutex;
     std::atomic<bool> admitted{true};
     std::function<void()> on_enter_read_lock;
+    std::function<void()> on_exit_read_lock;
     mutable std::mutex teardown_mutex;
     std::vector<std::string> torndown_keys;
 };
@@ -169,8 +161,7 @@ struct LocalEvictionHarness {
 TEST(DfsManagerTest, DisabledDefaults) {
     DfsManager manager;
     EXPECT_FALSE(manager.IsEnabled());
-    EXPECT_TRUE(manager.SupportsInPlaceOverwrite());
-    EXPECT_EQ(manager.AllocatorForTesting(), nullptr);
+    EXPECT_FALSE(manager.UsesImmutableBuckets());
     EXPECT_EQ(manager.BucketRecoveryWaitersForTesting(), 0U);
 
     std::optional<uint64_t> epoch = 42;
@@ -225,8 +216,7 @@ TEST(DfsManagerTest,
     ASSERT_TRUE(manager.Init(cfg, harness.Host()).has_value());
 
     EXPECT_TRUE(manager.IsEnabled());
-    EXPECT_TRUE(manager.SupportsInPlaceOverwrite());
-    EXPECT_NE(manager.AllocatorForTesting(), nullptr);
+    EXPECT_FALSE(manager.UsesImmutableBuckets());
     ASSERT_EQ(manager.GetShardCount().value_or(-1), 1);
 
     auto d_normal = manager.Allocate("shard-normal", 8192);
@@ -244,9 +234,9 @@ TEST(DfsManagerTest,
     harness.PublishDfsObject("shard-pinned", *d_pinned, ReplicaStatus::COMPLETE,
                              /*hard_pin=*/true);
 
-    harness.policy.kind_protected.insert("shard-protected");
-    harness.policy.external_evict.insert("shard-external");
-    harness.policy.deferred.insert("shard-deferred");
+    harness.kind_protected.insert("shard-protected");
+    harness.external_evict.insert("shard-external");
+    harness.deferred.insert("shard-deferred");
 
     manager.Touch("shard-normal", *d_normal);
     std::vector<Replica::Descriptor> touch_descs;
@@ -308,14 +298,13 @@ TEST(DfsManagerTest, PosixBucketModeCommitPolicyAndUnlinkOutsideReadLock) {
     ASSERT_TRUE(manager.Init(cfg, harness.Host()).has_value());
 
     EXPECT_TRUE(manager.IsEnabled());
-    EXPECT_FALSE(manager.SupportsInPlaceOverwrite());
+    EXPECT_TRUE(manager.UsesImmutableBuckets());
     EXPECT_EQ(manager.GetShardCount().error(),
               ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     EXPECT_EQ(manager.ExpandShards(4).error(),
               ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 
-    // Bucket 1: managed-weight member + normal member -> whole bucket rejected
-    // via EvictionPolicy::Decide(kExternalEvict).
+    // Bucket 1: managed-weight member + normal member -> whole bucket rejected.
     auto b1_a = manager.Allocate("b1-managed", 4096);
     auto b1_b = manager.Allocate("b1-peer", 4096);
     ASSERT_TRUE(b1_a && b1_b);
@@ -327,7 +316,7 @@ TEST(DfsManagerTest, PosixBucketModeCommitPolicyAndUnlinkOutsideReadLock) {
     ASSERT_TRUE(manager.CommitPendingReplicas("b1-peer", b1_b_reps));
     harness.PublishDfsObject("b1-managed", *b1_a);
     harness.PublishDfsObject("b1-peer", *b1_b);
-    harness.policy.external_evict.insert("b1-managed");
+    harness.external_evict.insert("b1-managed");
 
     // Bucket 2: deferred member + normal member -> accepted on fallback pass.
     auto b2_a = manager.Allocate("b2-deferred", 4096);
@@ -341,7 +330,7 @@ TEST(DfsManagerTest, PosixBucketModeCommitPolicyAndUnlinkOutsideReadLock) {
     ASSERT_TRUE(manager.CommitPendingReplicas("b2-peer", b2_b_reps));
     harness.PublishDfsObject("b2-deferred", *b2_a);
     harness.PublishDfsObject("b2-peer", *b2_b);
-    harness.policy.deferred.insert("b2-deferred");
+    harness.deferred.insert("b2-deferred");
 
     // Bucket 3 stays active so buckets 1 and 2 are sealed/frozen.
     auto b3_a = manager.Allocate("b3-active", 4096);
@@ -355,23 +344,78 @@ TEST(DfsManagerTest, PosixBucketModeCommitPolicyAndUnlinkOutsideReadLock) {
     EXPECT_EQ(usage_before.file_count, 3U);
 
     // Physical unlink I/O must happen strictly outside with_state_read_lock, so
-    // inside with_state_read_lock all 3 bucket files still exist on disk.
-    size_t min_files_seen_inside_lock = 99;
-    harness.on_enter_read_lock = [&] {
-        min_files_seen_inside_lock = std::min<size_t>(
-            min_files_seen_inside_lock, manager.Usage().file_count);
+    // even at exit from fn() (while state_mutex is still held) all 3 bucket
+    // files still exist on disk.
+    size_t min_files_seen_on_exit = 99;
+    bool bucket2_file_present_on_exit = true;
+    harness.on_exit_read_lock = [&] {
+        min_files_seen_on_exit = std::min<size_t>(min_files_seen_on_exit,
+                                                  manager.Usage().file_count);
+        bucket2_file_present_on_exit &=
+            std::filesystem::exists(b2_a->file_path);
     };
 
     manager.RunEvictionForTesting();
-    harness.on_enter_read_lock = nullptr;
+    harness.on_exit_read_lock = nullptr;
 
-    EXPECT_EQ(min_files_seen_inside_lock, 3U);
+    EXPECT_EQ(min_files_seen_on_exit, 3U);
+    EXPECT_TRUE(bucket2_file_present_on_exit);
     EXPECT_TRUE(harness.Exists("b1-managed"));
     EXPECT_TRUE(harness.Exists("b1-peer"));
     EXPECT_FALSE(harness.Exists("b2-deferred"));
     EXPECT_FALSE(harness.Exists("b2-peer"));
     EXPECT_TRUE(harness.Exists("b3-active"));
     EXPECT_EQ(manager.Usage().file_count, 2U);
+    EXPECT_FALSE(std::filesystem::exists(b2_a->file_path));
+}
+
+TEST(DfsManagerTest,
+     BackgroundBucketEvictionAdvancesEpochAndHandlesAlwaysDeferredPolicy) {
+    ScopedTempDirectory dir("dfs_manager_bg_epoch");
+    LocalEvictionHarness harness;
+    auto cfg = MakePosixConfig(dir.path, "bucket");
+    cfg.bucket_capacity = 8192;
+    cfg.max_bucket_count = 3;
+    cfg.eviction_high_watermark = 0.8;
+    cfg.eviction_low_watermark = 0.7;
+
+    DfsManager manager;
+    ASSERT_TRUE(manager.Init(cfg, harness.Host()).has_value());
+
+    // Fill 3 buckets (1 active, 2 sealed/frozen -> used ratio 100% > 0.6).
+    for (const char* key : {"k1", "k2", "k3"}) {
+        auto d = manager.Allocate(key, 8192);
+        ASSERT_TRUE(d);
+        std::vector<Replica> reps;
+        reps.emplace_back(*d, ReplicaStatus::PROCESSING);
+        ASSERT_TRUE(manager.CommitPendingReplicas(key, reps));
+        harness.PublishDfsObject(key, *d);
+    }
+
+    // Defer k1 even if fallback=true; background eviction must still terminate
+    // cleanly without an infinite loop and reclaim k2 via fallback.
+    harness.deferred.insert("k1");
+    harness.ignore_fallback_defer = true;
+
+    std::optional<uint64_t> exhaustion_epoch;
+    auto overflow = manager.Allocate("overflow", 4096, &exhaustion_epoch);
+    ASSERT_FALSE(overflow.has_value());
+    EXPECT_EQ(overflow.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    ASSERT_TRUE(exhaustion_epoch.has_value());
+
+    // Simulate background eviction reclaiming a bucket after writer saw epoch.
+    manager.RunEvictionForTesting();
+    EXPECT_EQ(manager.Usage().file_count, 2U);
+    EXPECT_TRUE(harness.Exists("k1"));
+    EXPECT_FALSE(harness.Exists("k2"));
+    EXPECT_TRUE(harness.Exists("k3"));
+
+    // Because background eviction incremented reclaim_epoch_, TryReclaim on the
+    // stale epoch must return true without force-evicting a second bucket.
+    EXPECT_TRUE(manager.TryReclaimOnExhaustion(*exhaustion_epoch));
+    EXPECT_EQ(manager.Usage().file_count, 2U);
+    EXPECT_TRUE(harness.Exists("k1"));
+    EXPECT_TRUE(harness.Exists("k3"));
 }
 
 TEST(DfsManagerTest, BucketExhaustionEpochSingleflightsReclaimAcrossWriters) {

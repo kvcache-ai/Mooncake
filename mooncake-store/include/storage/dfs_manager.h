@@ -14,7 +14,6 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "replica.h"
-#include "rpc_types.h"
 #include "segment/usage.h"
 #include "storage/storage_eviction_host.h"
 #include "types.h"
@@ -37,15 +36,19 @@ class DfsManager final {
     DfsManager(const DfsManager&) = delete;
     DfsManager& operator=(const DfsManager&) = delete;
 
+    // Lifetime: `host` references must stay alive until Stop() / Reset()
+    // completes.
     [[nodiscard]] tl::expected<void, ErrorCode> Init(
         const DistributedStorageConfig& config, StorageEvictionHost host);
 
     void Start();
     void Stop();
 
-    [[nodiscard]] bool IsEnabled() const noexcept { return enabled_; }
-    [[nodiscard]] bool SupportsInPlaceOverwrite() const noexcept {
-        return bucket_allocator_ == nullptr;
+    [[nodiscard]] bool IsEnabled() const noexcept {
+        return allocator_ != nullptr;
+    }
+    [[nodiscard]] bool UsesImmutableBuckets() const noexcept {
+        return bucket_allocator_ != nullptr;
     }
 
     // Mode-agnostic allocation/lifecycle primitives. In bucket mode, populates
@@ -75,11 +78,6 @@ class DfsManager final {
 
     // Test-only helpers.
     void RunEvictionForTesting();
-    void EnableForTesting();
-    [[nodiscard]] const DfsAllocatorInterface* AllocatorForTesting()
-        const noexcept {
-        return allocator_.get();
-    }
     [[nodiscard]] size_t BucketRecoveryWaitersForTesting() const noexcept {
         return bucket_recovery_waiters_.load(std::memory_order_relaxed);
     }
@@ -91,7 +89,6 @@ class DfsManager final {
     bool RunBucketEvictionInternal(bool force_one);
     void ThreadFunc();
 
-    bool enabled_{false};
     StorageEvictionHost host_;
     std::unique_ptr<DfsAllocatorInterface> allocator_;
     ShardAllocator* shard_allocator_{nullptr};

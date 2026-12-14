@@ -2221,8 +2221,6 @@ class MasterService {
     void cleanupHttpMetadata(const std::string& segment_name);
 
     bool use_disk_replica_{false};
-    DfsManager dfs_manager_;
-    KvcsManager kvcs_manager_;
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
@@ -2596,6 +2594,13 @@ class MasterService {
 
     // Join before destroying the registry or the resources offboarding uses.
     ClientOffboardingWorker client_offboarding_worker_;
+
+    // Declared last so exception unwinding in MasterService's ctor destroys
+    // and joins these background-thread managers before any host member
+    // (namespaces_, memory_eviction_, master_state_mutex_, lifecycle_state_,
+    // kv_event_publisher_, etc.) is torn down.
+    DfsManager dfs_manager_;
+    KvcsManager kvcs_manager_;
 };
 
 }  // namespace mooncake

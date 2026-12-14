@@ -385,10 +385,6 @@ class RejectOnceOrderedOpLogWriter : public OrderedOpLogWriter {
 
 class MasterServiceHATest : public ::testing::Test {
    protected:
-    static void EnableDfsForTesting(MasterService& service) {
-        MasterServiceTestPeer::EnableFilesystemDfsForTesting(service);
-    }
-
     static WeightMetadataSnapshot ExportWeightMetadata(
         const MasterService& service) {
         return MasterServiceTestPeer::WeightMetadata(service).ExportSnapshot();
@@ -2020,9 +2016,47 @@ TEST_F(MasterServiceHATest, RestoreWithChangedEndpointGetsFreshAllocator) {
 }
 
 TEST_F(MasterServiceHATest, RestoreRejectsDfsMode) {
+    struct ScopedEnv {
+        explicit ScopedEnv(const char* name, const char* value) : name_(name) {
+            if (const char* prev = ::getenv(name_.c_str())) {
+                prev_ = prev;
+            }
+            ::setenv(name_.c_str(), value, 1);
+        }
+        ~ScopedEnv() {
+            if (prev_) {
+                ::setenv(name_.c_str(), prev_->c_str(), 1);
+            } else {
+                ::unsetenv(name_.c_str());
+            }
+        }
+        std::string name_;
+        std::optional<std::string> prev_;
+    };
+    struct ScopedTempDir {
+        ScopedTempDir()
+            : path(std::filesystem::temp_directory_path() /
+                   ("ha_restore_rejects_dfs_" + std::to_string(::getpid()))) {
+            std::filesystem::create_directories(path);
+        }
+        ~ScopedTempDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+        std::filesystem::path path;
+    };
+
+    ScopedTempDir dir;
+    ScopedEnv enable_dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnv fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnv root_dir("MOONCAKE_DFS_ROOT_DIR", dir.path.c_str());
+    ScopedEnv shard_count("MOONCAKE_DFS_SHARD_COUNT", "1");
+    ScopedEnv shard_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16384");
+    ScopedEnv eviction_enabled("MOONCAKE_DFS_EVICTION_ENABLED", "0");
+
     MasterService service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
-    EnableDfsForTesting(service);
+    ASSERT_TRUE(MasterServiceTestPeer::FilesystemDfsEnabled(service));
 
     auto result = service.RestoreFromStandbySnapshot({}, 0, {});
 

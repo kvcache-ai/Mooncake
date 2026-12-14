@@ -14,7 +14,9 @@
 #include <utility>
 #include <vector>
 
+#include "config/distributed_storage_config.h"
 #include "eviction/policy.h"
+#include "eviction/reclaimer.h"
 #include "metadata/namespace_table.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
@@ -143,6 +145,11 @@ class KvcsDfsOnlyPolicy final : public eviction::EvictionPolicy {
 
 class LocalImmediateReclaimer final : public eviction::Reclaimer {
    public:
+    // Matches production ImmediateReclaimer so tests cover
+    // ProviderDeleteReclaimer forcing serial eviction despite a
+    // parallel-capable metadata reclaimer.
+    bool SupportsParallel() const override { return true; }
+
     tl::expected<eviction::Effect, ErrorCode> Apply(
         metadata::Namespace& ns, const route::WriteGuard& hold,
         const eviction::Plan& plan, const eviction::Report&) override {
@@ -195,10 +202,8 @@ struct LocalKvcsHarness {
         return StorageEvictionHost{
             .namespaces = &namespaces,
             .policy = &policy,
-            .tear_down =
-                [this](metadata::Namespace& ns, const route::WriteGuard& hold) {
-                    reclaimer.TearDown(ns, hold);
-                },
+            .admits_workers =
+                [this] { return admitted.load(std::memory_order_acquire); },
             .with_state_read_lock =
                 [this](const std::function<void()>& fn) {
                     std::shared_lock<std::shared_mutex> lock(state_mutex);
@@ -270,6 +275,28 @@ TEST(KvcsManagerTest, DisabledDefaults) {
     manager.Stop();
 }
 
+TEST(KvcsManagerTest, InitRejectsNonKvcsConfigOrMissingPolicy) {
+    LocalKvcsHarness harness;
+    KvcsManager manager;
+
+    DistributedStorageConfig posix_cfg;
+    posix_cfg.fs_adapter_type = "posix";
+    EXPECT_EQ(manager.Init(posix_cfg, harness.Host(), harness.reclaimer, true)
+                  .error(),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(manager.IsEnabled());
+
+    DistributedStorageConfig kvcs_cfg;
+    kvcs_cfg.fs_adapter_type = "kvcs-lowlevel";
+    auto host_without_policy = harness.Host();
+    host_without_policy.policy = nullptr;
+    EXPECT_EQ(
+        manager.Init(kvcs_cfg, host_without_policy, harness.reclaimer, true)
+            .error(),
+        ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(manager.IsEnabled());
+}
+
 TEST(KvcsManagerTest, RefreshWatermarkEvictionAdmissionGateAndFailureReset) {
     LocalKvcsHarness harness;
     auto driver_owner = std::make_unique<FakeKvcsDriver>();
@@ -286,9 +313,13 @@ TEST(KvcsManagerTest, RefreshWatermarkEvictionAdmissionGateAndFailureReset) {
 
     harness.PublishKvcsObject("kvcs-obj", 400);
 
-    // Admission closed: must skip provider RPC completely.
+    // Admission closed: must skip provider RPC completely without blocking on
+    // state_mutex even while an exclusive lock is held.
     harness.admitted.store(false, std::memory_order_release);
-    manager.RefreshAndEvictForTesting();
+    {
+        std::unique_lock<std::shared_mutex> exclusive_lock(harness.state_mutex);
+        manager.RefreshAndEvictForTesting();
+    }
     EXPECT_EQ(driver->StatCalls(), 0U);
     EXPECT_EQ(harness.DfsReplicaCount("kvcs-obj"), 1U);
 

@@ -3,14 +3,16 @@
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <atomic>
 #include <limits>
 #include <utility>
 
 #include "config/distributed_storage_config.h"
 #include "eviction/evictor.h"
+#include "eviction/policy.h"
+#include "eviction/reclaimer.h"
 #include "eviction/report_observers.h"
 #include "master_metric_manager.h"
+#include "metadata/namespace_table.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
 
@@ -26,10 +28,6 @@ class ProviderDeleteReclaimer final : public eviction::Reclaimer {
                             eviction::Reclaimer& metadata_reclaimer)
         : provider_(provider), metadata_(metadata_reclaimer) {}
 
-    bool SupportsParallel() const override {
-        return metadata_.SupportsParallel();
-    }
-
     tl::expected<eviction::Effect, ErrorCode> Apply(
         metadata::Namespace& ns, const route::WriteGuard& hold,
         const eviction::Plan& plan, const eviction::Report& report) override {
@@ -37,7 +35,7 @@ class ProviderDeleteReclaimer final : public eviction::Reclaimer {
         if (deleted) {
             return metadata_.Apply(ns, hold, plan, report);
         }
-        failures_.fetch_add(1, std::memory_order_relaxed);
+        ++failures_;
         LOG(ERROR) << "KVCS DFS watermark provider delete failed, key="
                    << hold.key() << ", error=" << toString(deleted.error());
         return tl::make_unexpected(deleted.error());
@@ -48,14 +46,12 @@ class ProviderDeleteReclaimer final : public eviction::Reclaimer {
         metadata_.TearDown(ns, hold);
     }
 
-    size_t TakeFailures() noexcept {
-        return failures_.exchange(0, std::memory_order_relaxed);
-    }
+    size_t TakeFailures() noexcept { return std::exchange(failures_, 0); }
 
    private:
     KvcsCapacityProvider& provider_;
     eviction::Reclaimer& metadata_;
-    std::atomic<size_t> failures_{0};
+    size_t failures_{0};
 };
 
 }  // namespace
@@ -94,7 +90,7 @@ tl::expected<void, ErrorCode> KvcsManager::Init(
     const DistributedStorageConfig& config, StorageEvictionHost host,
     eviction::Reclaimer& metadata_reclaimer, bool allow_eviction) {
     Reset();
-    if (!host.Valid()) {
+    if (!config.UsesKvcs() || !host.Valid() || host.policy == nullptr) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -184,11 +180,7 @@ DfsUsageSnapshot KvcsManager::Usage() const {
 }
 
 void KvcsManager::RefreshAndEvict() {
-    if (!provider_ || !host_.with_state_read_lock) {
-        return;
-    }
-    // Check worker admission before issuing remote provider I/O.
-    if (!host_.with_state_read_lock([] {})) {
+    if (!provider_ || !host_.admits_workers || !host_.admits_workers()) {
         return;
     }
 
@@ -217,7 +209,7 @@ void KvcsManager::RunEviction(const DfsUsageSnapshot& usage) {
         return;
     }
     if (!allow_eviction_) {
-        VLOG(1) << "KVCS DFS watermark eviction is disabled with OpLog";
+        VLOG(1) << "KVCS DFS watermark eviction is disabled";
         return;
     }
 
@@ -298,7 +290,7 @@ void KvcsManager::ConfigureForTesting(
     high_watermark_ = high_watermark;
     low_watermark_ = low_watermark;
     check_interval_ = check_interval;
-    if (provider_ && host_.Valid()) {
+    if (provider_ && host_.Valid() && host_.policy != nullptr) {
         eviction_ = std::make_unique<EvictionState>(*provider_, host_,
                                                     metadata_reclaimer);
     }

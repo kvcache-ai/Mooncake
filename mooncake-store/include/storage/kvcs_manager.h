@@ -9,13 +9,16 @@
 
 #include <ylt/util/tl/expected.hpp>
 
-#include "eviction/reclaimer.h"
-#include "rpc_types.h"
+#include "replica.h"
 #include "segment/usage.h"
 #include "storage/storage_eviction_host.h"
 #include "types.h"
 
 namespace mooncake {
+
+namespace eviction {
+class Reclaimer;
+}  // namespace eviction
 
 struct DistributedStorageConfig;
 class KvcsCapacityProvider;
@@ -31,6 +34,8 @@ class KvcsManager final {
     KvcsManager(const KvcsManager&) = delete;
     KvcsManager& operator=(const KvcsManager&) = delete;
 
+    // Lifetime: `host` references and `metadata_reclaimer` must stay alive
+    // until Stop() / Reset() completes.
     [[nodiscard]] tl::expected<void, ErrorCode> Init(
         const DistributedStorageConfig& config, StorageEvictionHost host,
         eviction::Reclaimer& metadata_reclaimer, bool allow_eviction);

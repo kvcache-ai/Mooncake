@@ -313,13 +313,8 @@ class MasterServiceTestPeer {
         return service.dfs_manager_.IsEnabled() ||
                service.kvcs_manager_.IsEnabled();
     }
-    static void EnableFilesystemDfsForTesting(MasterService& service) {
-        service.dfs_manager_.EnableForTesting();
-    }
-
-    static const DfsAllocatorInterface* DfsAllocator(
-        const MasterService& service) {
-        return service.dfs_manager_.AllocatorForTesting();
+    static bool FilesystemDfsEnabled(const MasterService& service) {
+        return service.dfs_manager_.IsEnabled();
     }
 
     static bool UsesKvcs(const MasterService& service) {
