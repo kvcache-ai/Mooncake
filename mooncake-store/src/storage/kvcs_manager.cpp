@@ -12,7 +12,6 @@
 #include "eviction/reclaimer.h"
 #include "eviction/report_observers.h"
 #include "master_metric_manager.h"
-#include "metadata/namespace_table.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
 
@@ -60,7 +59,7 @@ struct KvcsManager::EvictionState {
     EvictionState(KvcsCapacityProvider& provider, StorageEvictionHost& host,
                   eviction::Reclaimer& metadata_reclaimer)
         : reclaimer(provider, metadata_reclaimer),
-          evictor(*host.namespaces, *host.policy, reclaimer, {&metrics}) {}
+          evictor(host.MakeKvcsEvictor(reclaimer, metrics)) {}
 
     ProviderDeleteReclaimer reclaimer;
     eviction::MetricsObserver metrics;
@@ -90,7 +89,7 @@ tl::expected<void, ErrorCode> KvcsManager::Init(
     const DistributedStorageConfig& config, StorageEvictionHost host,
     eviction::Reclaimer& metadata_reclaimer, bool allow_eviction) {
     Reset();
-    if (!config.UsesKvcs() || !host.Valid() || host.policy == nullptr) {
+    if (!config.UsesKvcs() || !host.HasKvcsPolicy()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -180,7 +179,7 @@ DfsUsageSnapshot KvcsManager::Usage() const {
 }
 
 void KvcsManager::RefreshAndEvict() {
-    if (!provider_ || !host_.admits_workers || !host_.admits_workers()) {
+    if (!provider_ || !host_.AdmitsWorkers()) {
         return;
     }
 
@@ -205,7 +204,7 @@ void KvcsManager::RefreshAndEvict() {
 
 void KvcsManager::RunEviction(const DfsUsageSnapshot& usage) {
     if (!provider_ || !eviction_ || !eviction_enabled_ || !usage.enabled ||
-        usage.capacity_bytes == 0 || !host_.with_state_read_lock) {
+        usage.capacity_bytes == 0 || !host_.Valid()) {
         return;
     }
     if (!allow_eviction_) {
@@ -227,7 +226,7 @@ void KvcsManager::RunEviction(const DfsUsageSnapshot& usage) {
     const uint64_t target_bytes = usage.used_bytes - low_bytes;
 
     eviction::Report report;
-    const bool admitted = host_.with_state_read_lock([&] {
+    const bool admitted = host_.WithStateReadLock([&] {
         report = eviction_->evictor.Run(
             TenantId::Default(),
             eviction::ByteGoal{.target_bytes = target_bytes});
@@ -290,7 +289,7 @@ void KvcsManager::ConfigureForTesting(
     high_watermark_ = high_watermark;
     low_watermark_ = low_watermark;
     check_interval_ = check_interval;
-    if (provider_ && host_.Valid() && host_.policy != nullptr) {
+    if (provider_ && host_.HasKvcsPolicy()) {
         eviction_ = std::make_unique<EvictionState>(*provider_, host_,
                                                     metadata_reclaimer);
     }

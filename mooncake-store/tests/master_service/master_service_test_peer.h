@@ -11,6 +11,44 @@
 #include "eviction/evictor.h"
 #include "master_service.h"
 
+namespace mooncake {
+// Detached fixtures need no storage or journal. Keep those shortcuts and
+// metadata inspection out of the production composition root.
+class ObjectStore::TestAccess final : public ObjectStore {
+   public:
+    explicit TestAccess(uint64_t ttl)
+        : ObjectStore({.lease_ms = ttl}, nullptr, nullptr, nullptr, {}) {}
+    using ObjectStore::BatchDelete;
+    using ObjectStore::BatchRead;
+    using ObjectStore::CleanupExpiredSoftPins;
+    using ObjectStore::Count;
+    using ObjectStore::Defer;
+    using ObjectStore::FinishPrimary;
+    using ObjectStore::GroupMembers;
+    using ObjectStore::InFlightKeys;
+    using ObjectStore::Inspection;
+    using ObjectStore::PinStats;
+    using ObjectStore::Reap;
+    using ObjectStore::ScanKeys;
+    using ObjectStore::SerializeMetadataForOpLog;
+    using ObjectStore::SerializeMetadataForOpLogFromReplicaDescriptors;
+    using ObjectStore::Write;
+    using Finish = Write::Finish;
+    using WriteStatus = Write::WriteStatus;
+    using Detach = Write::Detach;
+
+    static auto PinCountsFor(const ObjectStore& store) {
+        return store.PinStats();
+    }
+
+    static metadata::NamespaceTable& Table(ObjectStore& objects) {
+        return objects.namespaces_;
+    }
+    static const metadata::NamespaceTable& Table(const ObjectStore& objects) {
+        return objects.namespaces_;
+    }
+};
+}  // namespace mooncake
 namespace mooncake::test {
 
 // The single test access boundary for MasterService. Keep test-only inspection,
@@ -35,6 +73,20 @@ class MasterServiceTestPeer {
             .has_value();
     }
 
+    using MasterObjectStore = ObjectStore::TestAccess;
+    ObjectStore::Sources Sources() {
+        return ObjectStore::Sources(service_.objects_);
+    }
+    ObjectStore::Replicas Replicas() {
+        return ObjectStore::Replicas(service_.objects_);
+    }
+    ObjectStore::LocalDisk Disk() {
+        return ObjectStore::LocalDisk(service_.objects_);
+    }
+    ObjectStore::Weights Weights() {
+        return ObjectStore::Weights(service_.objects_);
+    }
+    ObjectStore::Reads Reads() { return ObjectStore::Reads(service_.objects_); }
     using MetadataAccessorRO = MasterService::MetadataAccessorRO;
     using MetadataAccessorRW = MasterService::MetadataAccessorRW;
     using ObjectIdentity = MasterService::ObjectIdentity;
@@ -178,7 +230,7 @@ class MasterServiceTestPeer {
         const TenantId& tenant_id, std::chrono::system_clock::time_point now) {
         std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
         std::vector<std::string> keys;
-        const metadata::Namespace* ns = service_.namespaces_.Lookup(tenant_id);
+        const metadata::Namespace* ns = Namespaces(service_).Lookup(tenant_id);
         if (ns == nullptr) {
             return keys;
         }
@@ -192,7 +244,7 @@ class MasterServiceTestPeer {
     // is nothing, so it takes nothing.
     uint32_t MemoryEvictionWorkersForTesting(const TenantId& tenant_id) {
         std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
-        return service_.memory_evictor()
+        return ObjectStore::Eviction(service_.objects_)
             .Run(tenant_id, eviction::ByteGoal{})
             .workers;
     }
@@ -228,7 +280,9 @@ class MasterServiceTestPeer {
     void VisitNamespaces(
         const std::function<void(const TenantId&, metadata::Namespace&)>& visit)
         const {
-        service_.VisitNamespaces(visit);
+        for (const auto& tenant : service_.objects_.ActiveTenants()) {
+            visit(tenant, *Namespaces(service_).Lookup(tenant));
+        }
     }
 
     // Enable epoch bookkeeping without starting a live KV event publisher.
@@ -389,11 +443,12 @@ class MasterServiceTestPeer {
 
     // One namespace per tenant id written to, owning that tenant's object
     // route and its group index.
-    static auto& Namespaces(MasterService& service) {
-        return service.namespaces_;
+    static metadata::NamespaceTable& Namespaces(MasterService& service) {
+        return ObjectStore::TestAccess::Table(service.objects_);
     }
-    static const auto& Namespaces(const MasterService& service) {
-        return service.namespaces_;
+    static const metadata::NamespaceTable& Namespaces(
+        const MasterService& service) {
+        return ObjectStore::TestAccess::Table(service.objects_);
     }
 
     // The object under `object_id`, held shared or exclusively for the
@@ -403,14 +458,14 @@ class MasterServiceTestPeer {
     static std::optional<route::ReadGuard> ReadObject(
         const MasterService& service, const ObjectIdentity& object_id) {
         const metadata::Namespace* ns =
-            service.namespaces_.Lookup(object_id.tenant_id);
+            Namespaces(service).Lookup(object_id.tenant_id);
         return ns == nullptr ? std::nullopt
                              : ns->objects.Read(object_id.user_key);
     }
     static std::optional<route::WriteGuard> WriteObject(
         MasterService& service, const ObjectIdentity& object_id) {
         metadata::Namespace* ns =
-            service.namespaces_.Lookup(object_id.tenant_id);
+            Namespaces(service).Lookup(object_id.tenant_id);
         return ns == nullptr ? std::nullopt
                              : ns->objects.Write(object_id.user_key);
     }
@@ -493,13 +548,6 @@ class MasterServiceTestPeer {
 
     bool AdmitsBusinessWorkersForTesting() const {
         return service_.AdmitsBusinessWorkers();
-    }
-
-    static auto& SoftPinDeadlineIndex(MasterService& service) {
-        return service.soft_pin_deadline_index_;
-    }
-    static const auto& SoftPinDeadlineIndex(const MasterService& service) {
-        return service.soft_pin_deadline_index_;
     }
 
     static auto& TaskManager(MasterService& service) {
@@ -617,7 +665,7 @@ class MasterServiceTestPeer {
 
     void CleanupExpiredSoftPins(
         const std::chrono::system_clock::time_point& now) {
-        service_.CleanupExpiredSoftPins(now);
+        service_.objects_.CleanupExpiredSoftPins(now);
     }
 
     // The caller holds the key exclusively, as through MetadataAccessorRW.
@@ -636,16 +684,13 @@ class MasterServiceTestPeer {
     void DiscardExpiredProcessingReplicas(
         const TenantId& tenant_id,
         const std::chrono::system_clock::time_point& now) {
-        if (const metadata::Namespace* ns =
-                service_.namespaces_.Lookup(tenant_id)) {
-            service_.DiscardExpiredProcessingReplicas(*ns, now);
-        }
+        service_.DiscardExpiredProcessingReplicas(tenant_id, now);
     }
 
     uint64_t ReleaseExpiredDiscardedReplicas(
         const std::chrono::system_clock::time_point& now) {
         std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
-        return service_.ReleaseExpiredDiscardedReplicas(now);
+        return ObjectStore::Eviction(service_.objects_).Reap(now);
     }
 
     bool SetPutStartTimeForTesting(
@@ -677,13 +722,21 @@ class MasterServiceTestPeer {
         MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
         std::vector<ReplicaID>* erased_replica_ids = nullptr) {
-        return service_.EraseReplicasWithCacheTotalAccounting(
-            accessor, pred_fn, erased_replica_ids);
+        auto ids =
+            service_.EraseReplicasWithCacheTotalAccounting(accessor, pred_fn);
+        const size_t count = ids.size();
+        if (erased_replica_ids) *erased_replica_ids = std::move(ids);
+        return count;
     }
 
     NamespaceEvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
                                                  uint64_t target_bytes) {
         return service_.EvictNamespaceMemory(tenant_id, target_bytes);
+    }
+
+    auto ProcessingDeadline(const ObjectMetadata& metadata) const {
+        return metadata.put_start_time +
+               service_.put_start_release_timeout_sec_;
     }
 
     void FinalizeExpiredProcessingReplicasAfterDurable(
@@ -716,7 +769,7 @@ class MasterServiceTestPeer {
     // use; the factory hangs the namespace policy's attachment (the tenant's
     // quota account) on it.
     metadata::Namespace& GetOrCreateNamespace(const TenantId& tenant_id) {
-        return service_.namespaces_.GetOrCreate(tenant_id);
+        return Namespaces(service_).GetOrCreate(tenant_id);
     }
 
     // The tenant's one stable quota account; multi-tenancy only.
@@ -726,7 +779,7 @@ class MasterServiceTestPeer {
     }
 
     bool IsReplicaReadable(const Replica& replica) const {
-        return service_.IsReplicaReadable(replica);
+        return replica.is_readable();
     }
 
     void LoadTenantQuotaPoliciesFromStoreOrThrow() {
@@ -781,5 +834,7 @@ class MasterServiceTestPeer {
    private:
     MasterService& service_;
 };
+
+using MasterObjectStore = MasterServiceTestPeer::MasterObjectStore;
 
 }  // namespace mooncake::test

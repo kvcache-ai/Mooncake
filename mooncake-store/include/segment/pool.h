@@ -1,12 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
 #include <shared_mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 
 #include "common/transparent_string_hash.h"
 #include "placement/index.h"
@@ -17,6 +19,13 @@
 #include "storage_usage.h"
 
 namespace mooncake {
+
+// Resolved by the composition root; single and batched allocation use
+// the same concrete placement policies.
+using MemoryPlacementPolicy =
+    std::variant<RandomPlacementPolicy, FreeRatioFirstPlacementPolicy,
+                 PreferredOnlyPlacementPolicy,
+                 SsdFreeRatioFirstPlacementPolicy>;
 
 class SegmentPool final {
     struct AccessKey {
@@ -41,6 +50,72 @@ class SegmentPool final {
         auto access = AcquirePlacementAccess();
         return ReplicaAllocator<Policy>(std::move(policy))
             .Allocate(access, request, diagnostics);
+    }
+
+    struct Allocation {
+        tl::expected<std::vector<Replica>, ErrorCode> replicas;
+        PlacementDiagnostics diagnostics;
+    };
+
+    // A batch shares a placement snapshot. Never call into an object route
+    // until the read access has been released.
+    std::vector<Allocation> BatchAllocate(
+        std::span<const ReplicaAllocationRequest> requests,
+        const MemoryPlacementPolicy& policy, bool prefer_first) const {
+        std::vector<Allocation> results(requests.size());
+        if (requests.empty()) return results;
+        auto access = AcquirePlacementAccess();
+        std::visit(
+            [&](auto selected) {
+                ReplicaAllocator allocator(selected);
+                std::string preferred;
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    auto request = requests[i];
+                    if (!preferred.empty()) {
+                        request.placement.preferred_segment_name = preferred;
+                        request.placement.preferred_segment_names = {};
+                    }
+                    auto& result = results[i];
+                    result.replicas = allocator.Allocate(access, request,
+                                                         &result.diagnostics);
+                    if (prefer_first && i == 0 && result.replicas &&
+                        !result.replicas->empty())
+                        preferred = result.replicas->back()
+                                        .transport_endpoint()
+                                        .value_or("");
+                }
+            },
+            policy);
+        return results;
+    }
+
+    // One request per object, with exact destinations and no fallback.
+    // The caller owns even partial allocations until after the key unlocks.
+    struct NamedAllocation {
+        size_t bytes = 0;
+        std::vector<std::string> segments;
+        std::vector<Replica> replicas;
+        ErrorCode error = ErrorCode::OK;
+    };
+
+    void BatchAllocate(std::span<NamedAllocation* const> requests) const {
+        if (requests.empty()) return;
+        auto access = AcquirePlacementAccess();
+        ReplicaAllocator allocator(
+            PreferredOnlyPlacementPolicy{AllocationCandidateKind::NATIVE});
+        for (auto* request : requests) {
+            assert(request && request->replicas.empty());
+            request->replicas.reserve(request->segments.size());
+            for (const auto& segment : request->segments) {
+                auto target = allocator.AllocateFrom(
+                    access, request->bytes, segment, ReplicaType::MEMORY);
+                if (!target) {
+                    request->error = target.error();
+                    break;
+                }
+                request->replicas.push_back(std::move(*target));
+            }
+        }
     }
 
     // Allocates one replica under the read lock, with no segment/kind fallback.

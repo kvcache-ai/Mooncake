@@ -4154,24 +4154,36 @@ TEST_F(MasterServiceTest,
     EXPECT_EQ(SoftPinRegistrationCount(*service), 0u);
 }
 
-TEST_F(MasterServiceTest, SoftPinDeadlineHeapCompactsRepeatedUpdates) {
-    MasterService service;
-    const auto base = std::chrono::system_clock::now();
+TEST(ObjectStoreTest, SoftPinDeadlineHeapCompactsRepeatedUpdates) {
+    MasterObjectStore store(60000);
+    const auto tenant = TenantId::Default();
+    const auto now = ObjectStore::Clock::now();
     constexpr size_t kUpdates = 5000;
-    for (size_t i = 0; i < kUpdates; ++i) {
-        UpsertSoftPinDeadlineIndexForTest(
-            service, "compaction_key", base + std::chrono::milliseconds(i + 1));
+    {
+        MasterObjectStore::Write write(store, tenant, "compaction_key",
+                                       MasterObjectStore::Write::Open::Create);
+        std::vector<Replica> replicas;
+        replicas.emplace_back("file", 128, ReplicaStatus::PROCESSING);
+        const UUID writer{1, 2};
+        ASSERT_TRUE(write.BeginWrite(writer, 128, {}, "", "", now, {},
+                                     std::move(replicas)));
+        ASSERT_TRUE(write.CheckWrite(writer, ReplicaType::DISK, 0,
+                                     MasterObjectStore::Finish::Commit));
+        ASSERT_TRUE(write.CommitWrite(std::nullopt).value());
+        for (size_t i = 1; i <= kUpdates; ++i) {
+            ASSERT_TRUE(write.UpdatePin(
+                {SoftPinAction::ENABLE, std::chrono::milliseconds(i)}, now));
+        }
     }
-
-    EXPECT_EQ(SoftPinRegistrationCount(service), 1u);
-    EXPECT_LE(SoftPinDeadlineHeapSize(service), 4096u);
-    EXPECT_EQ(PopExpiredSoftPinDeadlinesForTest(
-                  service, base + std::chrono::milliseconds(kUpdates - 1)),
-              0u);
-    EXPECT_EQ(SoftPinRegistrationCount(service), 1u);
-    EXPECT_EQ(PopExpiredSoftPinDeadlinesForTest(
-                  service, base + std::chrono::milliseconds(kUpdates)),
-              1u);
+    EXPECT_EQ(store.PinStats().active, 1u);
+    EXPECT_LE(store.PinStats().queued, 4096u);
+    store.CleanupExpiredSoftPins(now + std::chrono::milliseconds(kUpdates - 1));
+    EXPECT_EQ(store.PinStats().active, 1u);
+    store.CleanupExpiredSoftPins(now + std::chrono::milliseconds(kUpdates));
+    EXPECT_EQ(store.PinStats().active, 0u);
+    MasterObjectStore::Inspection check(store, tenant, "compaction_key");
+    ASSERT_TRUE(check.Exists());
+    EXPECT_FALSE(check.Get().GetCommittedSoftPinTimeout());
 }
 
 TEST_F(MasterServiceTest,

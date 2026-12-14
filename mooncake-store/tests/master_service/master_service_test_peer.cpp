@@ -23,15 +23,15 @@ void MasterServiceTestPeer::SetBatchOpLogWriterFactoryForTesting(
 
 std::string MasterServiceTestPeer::SerializeMetadataForOpLogForTesting(
     MasterService& service, const ObjectMetadata& metadata) {
-    return service.SerializeMetadataForOpLog(metadata);
+    return MasterObjectStore::SerializeMetadataForOpLog(metadata);
 }
 
 std::string MasterServiceTestPeer::
     SerializeMetadataForOpLogFromReplicaDescriptorsForTesting(
         MasterService& service, const ObjectMetadata& metadata,
         const std::vector<Replica::Descriptor>& replicas) {
-    return service.SerializeMetadataForOpLogFromReplicaDescriptors(metadata,
-                                                                   replicas);
+    return MasterObjectStore::SerializeMetadataForOpLogFromReplicaDescriptors(
+        metadata, replicas);
 }
 
 void MasterServiceTestPeer::RunBatchEvictForTesting(
@@ -170,15 +170,11 @@ void MasterServiceTestPeer::ResetCandidateBackoffsForTesting() {
 }
 
 size_t MasterServiceTestPeer::SoftPinHeapSize() const {
-    const auto& index = service_.soft_pin_deadline_index_;
-    std::lock_guard lock(index.mutex_);
-    return index.heap_.size();
+    return ObjectStore::TestAccess::PinCountsFor(service_.objects_).queued;
 }
 
 size_t MasterServiceTestPeer::SoftPinRegistrationCount() const {
-    const auto& index = service_.soft_pin_deadline_index_;
-    std::lock_guard lock(index.mutex_);
-    return index.registrations_.size();
+    return ObjectStore::TestAccess::PinCountsFor(service_.objects_).active;
 }
 
 tl::expected<void, ErrorCode>

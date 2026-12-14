@@ -215,16 +215,12 @@ class MasterServiceTest : public ::testing::Test {
         const TenantId normalized_tenant =
             MasterServiceTestPeer(service).ResolveRequestTenantId(
                 TenantId(tenant_id));
-        {
-            auto hold = MasterServiceTestPeer::WriteObject(
-                service,
-                MasterServiceTestPeer::ObjectIdentity{normalized_tenant, key});
-            ASSERT_TRUE(hold.has_value());
-            SpinLocker locker(&hold->metadata().lock);
-            hold->metadata().soft_pin_timeout = deadline;
-        }
-        MasterServiceTestPeer::SoftPinDeadlineIndex(service).Upsert(
-            normalized_tenant.MakeScopedKey(key), deadline);
+        MasterServiceTestPeer::MetadataAccessorRW write(
+            &service, {normalized_tenant, key},
+            MasterServiceTestPeer::MetadataAccessorRW::AsIs{});
+        constexpr auto ttl = std::chrono::milliseconds(1);
+        ASSERT_TRUE(
+            write.UpdatePin({SoftPinAction::ENABLE, ttl}, deadline - ttl));
     }
 
     size_t SoftPinDeadlineHeapSize(MasterService& service) {
@@ -268,22 +264,6 @@ class MasterServiceTest : public ::testing::Test {
             return std::nullopt;
         }
         return guard->state().announced_kv_media;
-    }
-
-    void UpsertSoftPinDeadlineIndexForTest(
-        MasterService& service, const std::string& key,
-        const std::chrono::system_clock::time_point& deadline,
-        const std::string& tenant_id = "default") {
-        MasterServiceTestPeer::SoftPinDeadlineIndex(service).Upsert(
-            TenantId(tenant_id).MakeScopedKey(key), deadline);
-    }
-
-    size_t PopExpiredSoftPinDeadlinesForTest(
-        MasterService& service,
-        const std::chrono::system_clock::time_point& now) {
-        return MasterServiceTestPeer::SoftPinDeadlineIndex(service)
-            .PopExpired(now)
-            .size();
     }
 
     std::chrono::system_clock::time_point ComputeSoftPinDeadlineForTest(

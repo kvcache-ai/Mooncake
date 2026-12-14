@@ -751,6 +751,14 @@ class Replica {
         return status_ == ReplicaStatus::COMPLETE;
     }
 
+    [[nodiscard]] bool is_readable() const {
+        return is_completed() && is_available();
+    }
+
+    [[nodiscard]] bool getReadableDescriptor(Descriptor& descriptor) const {
+        return is_completed() && getDescriptorIfAvailable(descriptor);
+    }
+
     [[nodiscard]] static bool fn_is_completed(const Replica& replica) {
         return replica.is_completed();
     }
@@ -845,6 +853,33 @@ class Replica {
         return false;  // DiskReplicaData does not have handles
     }
 
+    // A compare token for replacing a restored backing. It owns neither
+    // the buffer nor the allocator and never grants access to either.
+    class MemoryBinding {
+       public:
+        explicit MemoryBinding(const Replica& replica) {
+            const auto& data = std::get<MemoryReplicaData>(replica.data_);
+            current_ = data.buffer.get();
+            if (current_) allocator_ = current_->getAllocator();
+        }
+        bool Exchange(Replica& r, MemoryReplicaData& replacement) const {
+            auto* memory = std::get_if<MemoryReplicaData>(&r.data_);
+            if (!memory || !current_ || current_ != memory->buffer.get() ||
+                !replacement.buffer ||
+                replacement.buffer->size() != memory->buffer->size())
+                return false;
+            auto allocator = allocator_.lock();
+            if (!allocator || allocator != memory->buffer->getAllocator())
+                return false;
+            memory->buffer.swap(replacement.buffer);
+            return true;
+        }
+
+       private:
+        const AllocatedBuffer* current_ = nullptr;
+        std::weak_ptr<BufferAllocatorBase> allocator_;
+    };
+
     bool replace_memory_buffer(std::unique_ptr<AllocatedBuffer> buffer) {
         if (!buffer || !is_memory_replica()) {
             return false;
@@ -892,6 +927,17 @@ class Replica {
             return LocalDiskData(data_).client_id;
         }
         return std::nullopt;
+    }
+
+    // Refresh the location in place under the object's write guard.
+    // A descriptor returned by get_descriptor() is only a value snapshot.
+    void RefreshLocalDiskLocation(const Replica& incoming) {
+        auto& dst = LocalDiskData(data_);
+        const auto& src = LocalDiskData(incoming.data_);
+        assert(dst.client_id == src.client_id &&
+               dst.object_size == src.object_size);
+        dst.transport_endpoint = src.transport_endpoint;
+        dst.owner_session = src.owner_session;
     }
 
     // Memory replicas get their session only through the segment lifetime.

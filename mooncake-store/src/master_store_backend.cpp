@@ -23,7 +23,8 @@ PromotionQueueResult MasterStoreBackend::PromoteWeightObject(
 
 std::vector<std::string> MasterStoreBackend::GetGroupMemberKeys(
     const TenantId& tenant_id, const std::string& group_id) const {
-    return master_.GetGroupMemberKeys(tenant_id, group_id);
+    std::shared_lock lock(master_.master_state_mutex_);
+    return ObjectStore::Weights(master_.objects_).Members(tenant_id, group_id);
 }
 
 tl::expected<void, ErrorCode> MasterStoreBackend::RemoveObject(
@@ -88,64 +89,8 @@ MasterStoreBackend::SnapshotWeightGroup(
     const TenantId tenant_id(identity.tenant_id);
     std::shared_lock<std::shared_mutex> shared_lock(
         master_.master_state_mutex_);
-    // Read namespaces directly instead of MasterService::GetGroupMemberKeys to
-    // avoid re-entering non-reentrant std::shared_mutex.
-    const metadata::Namespace* ns = master_.namespaces_.Lookup(tenant_id);
-    if (ns == nullptr) {
-        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
-    }
-    auto member_keys = ns->objects.GroupMembers(payload_group_id);
-    if (member_keys.empty()) {
-        return tl::make_unexpected(WeightManagementError::NOT_FOUND);
-    }
-    std::sort(member_keys.begin(), member_keys.end());
-
-    std::vector<WeightGroupMemberSnapshot> members;
-    members.reserve(member_keys.size());
-    for (const auto& key : member_keys) {
-        MasterService::MetadataAccessorRO accessor(
-            &master_, master_.MakeObjectIdentity(key, tenant_id));
-        if (!accessor.Exists()) {
-            return tl::make_unexpected(WeightManagementError::NOT_FOUND);
-        }
-        const auto& metadata = accessor.Get();
-        if (metadata.group_id != payload_group_id) {
-            return tl::make_unexpected(WeightManagementError::CONFLICT);
-        }
-        members.push_back(WeightGroupMemberSnapshot{
-            .key = key,
-            .residency_affinity_id = metadata.residency_affinity_id,
-            .size = metadata.TotalLength(),
-            .data_type = metadata.data_type,
-            .readable = master_.HasReadableReplica(metadata),
-            .has_memory = metadata.HasReplica([this](const Replica& replica) {
-                return replica.is_memory_replica() &&
-                       master_.IsReplicaReadable(replica);
-            }),
-            .has_cold = metadata.HasReplica([this](const Replica& replica) {
-                return !replica.is_memory_replica() &&
-                       master_.IsReplicaReadable(replica);
-            }),
-            .cold_replicas = {},
-        });
-        for (const auto& replica : metadata.GetAllReplicas()) {
-            if (metadata.data_type != ObjectDataType::WEIGHT ||
-                !replica.is_local_disk_replica() || !replica.is_completed())
-                continue;
-            const auto owner = replica.get_local_disk_client_id().value();
-            members.back().cold_replicas.push_back(WeightColdReplicaToken{
-                .key = key,
-                .size = metadata.TotalLength(),
-                .writer = metadata.client_id,
-                .original_owner = owner,
-                .reservation = replica.id(),
-                .checksum = metadata.GetPart(0).checksum(),
-                .affinity_id = metadata.residency_affinity_id,
-                .current_owner = owner,
-            });
-        }
-    }
-    return members;
+    return ObjectStore::Weights(master_.objects_)
+        .Snapshot(tenant_id, payload_group_id);
 }
 
 }  // namespace mooncake
