@@ -325,6 +325,27 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
                 b"Z" * (spacing - len(values[1])),
             )
 
+    def test_get_batch_preserves_input_positions(self):
+        first, second, missing = [
+            self.key(name) for name in ("first", "second", "missing")
+        ]
+        first_value, second_value = b"first\x00value", b"second\xffvalue"
+        self.assertEqual(
+            self.store.put_batch([first, second], [first_value, second_value]), 0
+        )
+
+        self.assertEqual(self.store.get_batch([]), [])
+        self.assertEqual(self.store.get_batch([first]), [first_value])
+        self.assertEqual(
+            self.store.get_batch([second, first]), [second_value, first_value]
+        )
+        self.assertEqual(self.store.get_batch([missing]), [b""])
+        self.assertEqual(self.store.get_batch([missing, missing]), [b"", b""])
+        self.assertEqual(
+            self.store.get_batch([second, missing, first, second]),
+            [second_value, b"", first_value, second_value],
+        )
+
     def test_batch_get_buffer_preserves_missing_positions(self):
         first, second, missing = [
             self.key(name) for name in ("first", "second", "missing")

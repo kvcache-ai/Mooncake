@@ -278,29 +278,31 @@ class MooncakeStorePyWrapper {
     std::vector<py::bytes> get_batch(
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config_opt = std::nullopt) {
-        const auto kNullString = py::bytes("\\0", 0);
+        if (keys.empty()) return {};
+
+        const py::bytes empty_value("", 0);
         if (!is_client_initialized()) {
-            LOG(ERROR) << "Client is not initialized";
-            py::gil_scoped_acquire acquire_gil;
-            return {kNullString};
+            LOG(ERROR) << "get_batch: client is not initialized";
+            return std::vector<py::bytes>(keys.size(), empty_value);
         }
 
         {
             py::gil_scoped_release release_gil;
             auto batch_data = store_->batch_get_buffer(keys, config_opt);
-            if (batch_data.empty()) {
-                py::gil_scoped_acquire acquire_gil;
-                return {kNullString};
+            py::gil_scoped_acquire acquire_gil;
+            if (batch_data.size() != keys.size()) {
+                LOG(ERROR) << "get_batch: expected " << keys.size()
+                           << " results, got " << batch_data.size();
+                return std::vector<py::bytes>(keys.size(), empty_value);
             }
 
-            py::gil_scoped_acquire acquire_gil;
             std::vector<py::bytes> results;
             results.reserve(batch_data.size());
 
             for (const auto& data : batch_data) {
                 results.emplace_back(
                     data ? py::bytes((char*)data->ptr(), data->size())
-                         : kNullString);
+                         : empty_value);
             }
 
             return results;
