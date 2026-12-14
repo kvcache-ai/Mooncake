@@ -2233,7 +2233,10 @@ struct TransferEngineImpl::PreparedSubmit {
         size_t owner_task_id{0};
         bool has_owner_task_id{false};
         std::vector<size_t> derived_task_ids;
-        Request request{};
+        // The caller's request, or a merged one in merged_requests or in
+        // the submit's own merge result: each outlives every use of the
+        // owner, so it is not copied here.
+        const Request* request{nullptr};
         SelectionResult route{};
         bool unreachable{false};
         bool staging{false};
@@ -2246,6 +2249,9 @@ struct TransferEngineImpl::PreparedSubmit {
     bool identity_requests{false};
     std::vector<Task> tasks;
     std::vector<Owner> owners;
+    // Merged requests that the owners point into, when the merge result
+    // would otherwise go out of scope before the owners are used.
+    std::vector<Request> merged_requests;
 };
 
 namespace {
@@ -3210,9 +3216,16 @@ Status TransferEngineImpl::addPreparedOwner(
     PreparedSubmit& prepared, const Request& request,
     const std::unordered_set<SegmentID>& unreachable, SubmitRoutes& routes,
     size_t public_idx) {
-    PreparedSubmit::Owner owner;
-    owner.request = request;
-    owner.unreachable = unreachable.count(request.target_id) != 0;
+    // Built in place; a failure takes it back out.
+    prepared.owners.emplace_back();
+    auto& owner = prepared.owners.back();
+    auto fail = [&prepared](Status status) {
+        prepared.owners.pop_back();
+        return status;
+    };
+    owner.request = &request;
+    owner.unreachable =
+        !unreachable.empty() && unreachable.count(request.target_id) != 0;
     const RequestBoundaryInfo* boundary = nullptr;
     const bool host_only = !merge_requests_ && !mnnvl_config_.require_fabric;
     if (!owner.unreachable && !routes.disabled) {
@@ -3258,12 +3271,13 @@ Status TransferEngineImpl::addPreparedOwner(
             type >= static_cast<TransportType>(kSupportedTransportTypes) ||
             !transport_list_[type] ||
             !transport_list_[type]->supportsCancellation()) {
-            return Status::NotImplemented(
+            return fail(Status::NotImplemented(
                 "scatter transfer requires a cancellable "
-                "transport" LOC_MARK);
+                "transport" LOC_MARK));
         }
     }
-    owner.staging_params = owner.route.staging_params;
+    if (!owner.route.staging_params.empty())
+        owner.staging_params = owner.route.staging_params;
     if (!route_cache_hit && request.target_id != LOCAL_SEGMENT_ID &&
         owner.staging_params.empty() &&
         (owner.route.transport == TCP || owner.route.transport == HP_TCP)) {
@@ -3283,17 +3297,16 @@ Status TransferEngineImpl::addPreparedOwner(
                                owner.staging_params);
     }
     if (prepared.require_post_submit_cancellation && owner.staging) {
-        return Status::NotImplemented(
+        return fail(Status::NotImplemented(
             "scatter transfer does not support staged TENT "
-            "routes" LOC_MARK);
+            "routes" LOC_MARK));
     }
     if (owner.route.transport != UNSPEC &&
         !producerEventHonored(request, owner.route.transport, owner.staging)) {
-        return Status::InvalidArgument(
+        return fail(Status::InvalidArgument(
             "producer_event is not supported by the selected "
-            "transport route" LOC_MARK);
+            "transport route" LOC_MARK));
     }
-    prepared.owners.push_back(std::move(owner));
     return Status::OK();
 }
 
@@ -3314,8 +3327,13 @@ Status TransferEngineImpl::prepareSubmit(
     const bool pass_through =
         mergeForSubmit(request_list, unreachable, merged, routes);
     prepared.identity_requests = pass_through;
+    // The owners point at the caller's list or at the merged requests, kept
+    // in the prepared submit, which outlives `merged`.
+    if (!pass_through)
+        prepared.merged_requests = std::move(merged.request_list);
 
-    const auto& requests = pass_through ? request_list : merged.request_list;
+    const auto& requests =
+        pass_through ? request_list : prepared.merged_requests;
     std::vector<size_t> owner_sample_public_idx;
     if (!pass_through) {
         owner_sample_public_idx.assign(requests.size(), request_list.size());
@@ -3389,7 +3407,7 @@ Status TransferEngineImpl::commitPreparedSubmit(
         size_t merged_task_id = task_plan.merged_task_index;
         auto& task = batch->task_list[task_id];
         const auto& owner = prepared.owners[merged_task_id];
-        auto& merged_request = owner.request;
+        const auto& merged_request = *owner.request;
         if (task_id != owner.owner_task_id) {
             task = batch->task_list[owner.owner_task_id];
             task.derived = true;
@@ -3498,13 +3516,24 @@ Status TransferEngineImpl::commitPreparedSubmit(
         std::vector<std::vector<size_t>> submit_groups;
         if (type == RDMA || type == UB) {
             std::map<std::pair<uint64_t, std::string>, size_t> group_by_policy;
+            // Neighbours usually share a policy: a task with the same one as
+            // the task before it joins that group without a map lookup.
+            const TaskInfo* previous = nullptr;
+            size_t previous_group = 0;
             for (const auto task_id : physical_task_id_list[type]) {
                 const auto& task = batch->task_list[task_id];
+                if (previous && task.device_mask == previous->device_mask &&
+                    task.qp_pool == previous->qp_pool) {
+                    submit_groups[previous_group].push_back(task_id);
+                    continue;
+                }
                 auto key = std::make_pair(task.device_mask, task.qp_pool);
                 auto [it, inserted] = group_by_policy.emplace(
                     std::move(key), submit_groups.size());
                 if (inserted) submit_groups.emplace_back();
                 submit_groups[it->second].push_back(task_id);
+                previous = &task;
+                previous_group = it->second;
             }
         } else {
             submit_groups.push_back(std::move(physical_task_id_list[type]));
@@ -3739,14 +3768,14 @@ Status TransferEngineImpl::enqueuePreparedSubmit(Batch* batch,
     submit.batch_slots_left = batch->max_size - batch->task_list.size();
     submit.owners.reserve(prepared.owners.size());
     for (const auto& owner : prepared.owners) {
-        if (owner.request.length > runtime_queue_config_.max_dispatch_bytes) {
+        if (owner.request->length > runtime_queue_config_.max_dispatch_bytes) {
             return Status::TooManyRequests(
                 "request exceeds runtime queue dispatch byte window" LOC_MARK);
         }
         QueueOwnerInput input;
         input.owner_task_id = owner.owner_task_id;
         input.derived_task_ids = owner.derived_task_ids;
-        input.request = owner.request;
+        input.request = *owner.request;
         input.kind = owner_kind;
         // The transport is snapshotted with the admission decision, so the
         // degradation prediction reads the bandwidth of the transport selected
@@ -3773,7 +3802,7 @@ Status TransferEngineImpl::enqueuePreparedSubmit(Batch* batch,
         task.xport_priority = 0;
         task.runtime_policy = prepared.runtime_policy;
         task.status = PENDING;
-        task.request = owner.request;
+        task.request = *owner.request;
         task.public_length = task_plan.public_length;
         task.staging = false;
         task.start_time = prepared.submit_time;
@@ -3795,7 +3824,7 @@ Status TransferEngineImpl::enqueuePreparedSubmit(Batch* batch,
         QueuedOwnerState queued;
         queued.batch = batch;
         queued.owner_task_id = prepared.owners[i].owner_task_id;
-        queued.byte_charge = prepared.owners[i].request.length;
+        queued.byte_charge = prepared.owners[i].request->length;
         queued.unreachable = prepared.owners[i].unreachable;
         queued.public_task_ids.push_back(prepared.owners[i].owner_task_id);
         queued.public_task_ids.insert(
