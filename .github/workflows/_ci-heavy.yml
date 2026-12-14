@@ -426,7 +426,7 @@ jobs:
     if: *run-ci-for-source-changes
     uses: ./.github/workflows/ci_xpu.yml
     with:
-      checkout_ref: ${{ (github.event_name != 'push' && github.event_name != 'schedule') && inputs.checkout_ref || '' }}
+      checkout_ref: ${{ inputs.checkout_ref }}
 
   tent-ci:
     if: inputs.tent
