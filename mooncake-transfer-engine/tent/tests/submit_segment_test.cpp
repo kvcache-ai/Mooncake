@@ -293,6 +293,25 @@ TEST_F(SubmitSegmentTest, MergesAShuffledListAsASingleSubmitDoes) {
     }
 }
 
+// Owners point at their requests instead of copying them. On the path that
+// submits a list whole, the merged requests must still be there when the
+// transport is called.
+TEST_F(SubmitSegmentTest, AWholeListHandsTheTransportItsMergedRequest) {
+    start(0);
+    auto list = contiguous(8);
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+    ASSERT_EQ(callSizes(), (std::vector<size_t>{1}));
+    const Request merged = xport_->calls().front().front();
+    EXPECT_EQ(merged.source, list.front().source);
+    EXPECT_EQ(merged.target_id, list.front().target_id);
+    EXPECT_EQ(merged.target_offset, list.front().target_offset);
+    EXPECT_EQ(merged.length, 8 * kLen);
+    EXPECT_EQ(merged.opcode, list.front().opcode);
+    expectAllCompleted(batch, 8);
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
 TEST_F(SubmitSegmentTest, EndsSegmentsBetweenMergedRequests) {
     start(3);
     BatchID batch = engine_->allocateBatch(16);
