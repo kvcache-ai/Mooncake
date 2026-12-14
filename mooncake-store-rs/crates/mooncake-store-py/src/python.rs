@@ -19,14 +19,14 @@ use mooncake_store_client::{
     MultiBufferPutRequest, ObjectRef, OperationTracker, PutFromRequest, PutRequest,
     ReadQueryResultCache, ReplicationPolicy, RouteControlMode,
 };
+use mooncake_store_core::hugepage::PageMode;
 use mooncake_store_core::{
     ClientLifecycleState, NamespaceScope, ObjectRoute, SegmentAnnouncement, SegmentName, StoreError,
 };
 use mooncake_store_rs_runtime::{
-    allocate_shared_region, allocate_shared_region_with_options, finalize_real_dispatcher_setup,
-    free_shared_region, CompatNamespaceScope, CompatObjectScope, CompatRuntimeArgs,
-    CompatSetupArgs, CompatTimeoutConfig, DummySession, StoreDispatcher,
-    DEFAULT_COMPAT_WORKER_SCOPE,
+    allocate_shared_region_with_mode, finalize_real_dispatcher_setup, free_shared_region,
+    CompatNamespaceScope, CompatObjectScope, CompatRuntimeArgs, CompatSetupArgs,
+    CompatTimeoutConfig, DummySession, StoreDispatcher, DEFAULT_COMPAT_WORKER_SCOPE,
 };
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -99,6 +99,7 @@ struct PyMooncakeDistributedStore {
 struct PyMooncakeHostMemAllocator {
     use_hugepage: Option<bool>,
     hugepage_size: Option<usize>,
+    madv_hugepage: Option<bool>,
 }
 
 #[pymethods]
@@ -149,12 +150,13 @@ impl PyMooncakeDistributedStore {
         expires_at_ms = None,
         use_hugepage = None,
         hugepage_size = None,
+        madv_hugepage = None,
         eviction_high_watermark_percent = None,
         eviction_low_watermark_percent = None,
         max_pending_publications = None,
         max_pending_publication_bytes = None,
         route_control = "embedded_wrh"
-    ), text_signature = "(local_hostname, transport_metadata_url, global_segment_size, local_buffer_size, protocol='tcp', rdma_devices='', metadata_url='', *, stable_id=None, initial_state='active', tenant='default', domain=None, object_set=None, labels=None, routed_writes=False, replica_count=1, route_topk=2, keyspace=None, worker_scope=None, transport_rpc_port=None, transport_backend=None, local_segment_name=None, expires_at_ms=None, use_hugepage=None, hugepage_size=None, eviction_high_watermark_percent=None, eviction_low_watermark_percent=None, max_pending_publications=None, max_pending_publication_bytes=None, route_control='embedded_wrh')")]
+    ), text_signature = "(local_hostname, transport_metadata_url, global_segment_size, local_buffer_size, protocol='tcp', rdma_devices='', metadata_url='', *, stable_id=None, initial_state='active', tenant='default', domain=None, object_set=None, labels=None, routed_writes=False, replica_count=1, route_topk=2, keyspace=None, worker_scope=None, transport_rpc_port=None, transport_backend=None, local_segment_name=None, expires_at_ms=None, use_hugepage=None, hugepage_size=None, madv_hugepage=None, eviction_high_watermark_percent=None, eviction_low_watermark_percent=None, max_pending_publications=None, max_pending_publication_bytes=None, route_control='embedded_wrh')")]
     #[allow(clippy::too_many_arguments)]
     fn setup(
         &mut self,
@@ -182,6 +184,7 @@ impl PyMooncakeDistributedStore {
         expires_at_ms: Option<u64>,
         use_hugepage: Option<bool>,
         hugepage_size: Option<usize>,
+        madv_hugepage: Option<bool>,
         eviction_high_watermark_percent: Option<u8>,
         eviction_low_watermark_percent: Option<u8>,
         max_pending_publications: Option<usize>,
@@ -222,6 +225,7 @@ impl PyMooncakeDistributedStore {
                 expires_at_ms,
                 use_hugepage,
                 hugepage_size_bytes: hugepage_size,
+                madv_hugepage,
                 timeouts: None,
                 cold_tier_targets: None,
             },
@@ -1204,7 +1208,7 @@ impl PyMooncakeDistributedStore {
                 let cache_keys = keys.clone();
                 let cache_tenant = tenant.clone();
                 let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
+                let result = run_without_gil(move || {
                     dispatcher.run(move |client| {
                         let objects = keys
                             .iter()
@@ -1222,9 +1226,10 @@ impl PyMooncakeDistributedStore {
                             .collect::<Vec<_>>();
                         client.batch_remove(&objects, force).map(|_| ())
                     })
-                })
-                .map_err(store_error_to_py)?;
+                });
+                // The client removes keys in order and can fail after deleting a prefix.
                 dispatcher.invalidate_keys(cache_keys, cache_tenant);
+                result.map_err(store_error_to_py)?;
                 Ok(vec![0; key_count])
             }
         }
@@ -1440,8 +1445,8 @@ impl PyMooncakeDistributedStore {
     /// this as a successful cold-tier handoff.
     fn debug_evict_all(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dispatcher = self.real_dispatcher()?;
-        let result = run_without_gil(move || dispatcher.run(|client| client.debug_evict_all()))
-            .map_err(store_error_to_py)?;
+        let result =
+            run_without_gil(move || dispatcher.debug_evict_all()).map_err(store_error_to_py)?;
         let dict = PyDict::new(py);
         dict.set_item("completed", result.completed)?;
         dict.set_item("remaining_hot_replicas", result.remaining_hot_replicas)?;
@@ -1772,21 +1777,23 @@ impl PyMooncakeDistributedStore {
 #[pymethods]
 impl PyMooncakeHostMemAllocator {
     #[new]
-    #[pyo3(signature = (use_hugepage = None, hugepage_size = None))]
-    fn new(use_hugepage: Option<bool>, hugepage_size: Option<usize>) -> Self {
+    #[pyo3(signature = (use_hugepage = None, hugepage_size = None, *, madv_hugepage = None))]
+    fn new(
+        use_hugepage: Option<bool>,
+        hugepage_size: Option<usize>,
+        madv_hugepage: Option<bool>,
+    ) -> Self {
         Self {
             use_hugepage,
             hugepage_size,
+            madv_hugepage,
         }
     }
 
     fn alloc(&self, size: usize) -> PyResult<usize> {
-        let result = if self.use_hugepage.is_none() && self.hugepage_size.is_none() {
-            allocate_shared_region(size)
-        } else {
-            allocate_shared_region_with_options(size, self.use_hugepage, self.hugepage_size)
-        };
-        result.map_err(store_error_to_py)
+        PageMode::resolve(self.use_hugepage, self.hugepage_size, self.madv_hugepage)
+            .and_then(|page_mode| allocate_shared_region_with_mode(size, page_mode))
+            .map_err(store_error_to_py)
     }
 
     fn free(&self, ptr: usize) -> PyResult<i32> {
@@ -2319,7 +2326,7 @@ mod tests {
             sleep(Duration::from_millis(25));
         }
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let write_ptr = allocator
             .alloc(64)
             .expect("first legacy write buffer should allocate");
@@ -2492,7 +2499,7 @@ mod tests {
             sleep(Duration::from_millis(25));
         }
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let write_ptr = allocator
             .alloc(64)
             .expect("dummy write buffer should allocate");
@@ -2743,7 +2750,7 @@ mod tests {
         stop_metrics_server().expect("metrics server should stop");
         assert!(metrics_server_address().is_none());
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let ptr = allocator
             .alloc(128)
             .expect("allocator should return shared memory");
@@ -3712,7 +3719,7 @@ mod tests {
             5
         );
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let write_ptr = allocator
             .alloc(64)
             .expect("dummy write buffer should allocate");
@@ -3851,6 +3858,33 @@ mod tests {
     }
 
     #[test]
+    fn real_hot_cache_invalidates_on_partial_batch_remove_and_debug_eviction() {
+        let _guard = env_test_lock().lock();
+        let _cache_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_CACHE_SIZE", "4096");
+        let _block_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_BLOCK_SIZE", "1024");
+        let _use_shm = EnvVarGuard::unset("MC_STORE_LOCAL_HOT_CACHE_USE_SHM");
+        init_python();
+        let mut store = build_real_store("py-cache-invalidation");
+        let dispatcher = store.real_dispatcher().unwrap();
+        for key in ["first", "second"] {
+            dispatcher
+                .run(move |client| client.put(key, b"old"))
+                .unwrap();
+            assert_eq!(dispatcher.get_value(key.into(), None).unwrap(), b"old");
+            assert!(dispatcher.hot_cache_contains_for_test("default", key));
+        }
+        assert!(store
+            .batch_remove(vec!["first".into(), "missing".into()], false, None)
+            .is_err());
+        assert!(!dispatcher.hot_cache_contains_for_test("default", "first"));
+        assert!(dispatcher.get_value("first".into(), None).is_err());
+        assert!(dispatcher.hot_cache_contains_for_test("default", "second"));
+        Python::with_gil(|py| store.debug_evict_all(py)).unwrap();
+        assert!(!dispatcher.hot_cache_contains_for_test("default", "second"));
+        store.close();
+    }
+
+    #[test]
     fn real_get_reuses_local_hot_cache_after_remote_delete() {
         let _guard = env_test_lock().lock();
         let _cache_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_CACHE_SIZE", "4096");
@@ -3942,7 +3976,7 @@ mod tests {
             )
             .expect("put key2 should succeed");
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let buf0 = allocator.alloc(32).expect("alloc buf0");
         let buf1 = allocator.alloc(32).expect("alloc buf1");
         store.register_buffer(buf0, 32).expect("register buf0");
@@ -4022,7 +4056,7 @@ mod tests {
             )
             .expect("put should succeed");
 
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let buf0 = allocator.alloc(32).expect("alloc buf0");
         store.register_buffer(buf0, 32).expect("register buf0");
 
@@ -4128,7 +4162,7 @@ mod tests {
         }
 
         // Allocate and register one buffer per Rollouter rank
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let mut buffer_ptrs: Vec<usize> = Vec::new();
         for _ in 0..ROLLOUTER_TP {
             let buf = allocator.alloc(RANK_SIZE).expect("alloc buffer");
@@ -4239,7 +4273,7 @@ mod tests {
         }
 
         // Allocate and register one buffer per Rollouter rank
-        let allocator = PyMooncakeHostMemAllocator::new(None, None);
+        let allocator = PyMooncakeHostMemAllocator::new(None, None, None);
         let mut buffer_ptrs: Vec<usize> = Vec::new();
         for _ in 0..ROLLOUTER_TP {
             let buf = allocator.alloc(RANK_SIZE).expect("alloc buffer");

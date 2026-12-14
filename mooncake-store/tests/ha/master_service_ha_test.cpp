@@ -702,7 +702,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<GatedOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static RejectingOrderedOpLogWriter* InstallRejectingWriter(
@@ -717,7 +717,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<RejectingOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static RejectOnceOrderedOpLogWriter* InstallRejectOnceWriter(
@@ -732,7 +732,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<RejectOnceOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static uint64_t TenantUsedBytes(MasterService& service) {
@@ -1151,8 +1151,9 @@ class MasterServiceHATest : public ::testing::Test {
     }
 
     static void StopClientSessionsForTesting(MasterService& service) {
-        // These tests drive residual jobs manually, without live listeners.
+        // These tests drive expiry and offboarding manually.
         MasterServiceTestPeer::ClientSessions(service).Stop();
+        MasterServiceTestPeer::ClientOffboarding(service).Stop();
     }
 
     static ClientSessionRegistry::RestoreBatch RestoreClientsForTesting(
