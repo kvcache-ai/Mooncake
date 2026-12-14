@@ -96,7 +96,7 @@ class PrefetchTaskMasterTest;
  * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
  *    the tenant quota policy's policy lock)
  * 3. master_state_mutex_
- * 4. one key of a namespace (see metadata::Namespace)
+ * 4. one key of a namespace (additional bucket keys by try-lock only)
  * 5. the tenant quota policy's recompute lock
  * 6. the quota table's shard locks or SegmentPool::pool_mutex_
  * 7. soft_pin_deadline_index_ mutex
@@ -611,6 +611,12 @@ class MasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const UUID& client_id, const std::vector<std::string>& keys,
         const TenantId& tenant_id, ReplicaType replica_type);
+
+    // Quota eviction only. Each cumulative end delimits the keys still in
+    // one physical bucket. A leased last copy vetoes its entire bucket.
+    std::vector<tl::expected<void, ErrorCode>> BatchEvictLocalDiskBuckets(
+        const UUID& client_id, const std::vector<std::string>& scoped_keys,
+        const std::vector<uint32_t>& bucket_ends);
 
     /**
      * @brief Start a copy operation
@@ -1380,6 +1386,9 @@ class MasterService {
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata);
     class MetadataAccessorRW;
+    tl::expected<void, ErrorCode> JournalLocalDiskBucketEviction(
+        std::vector<MetadataAccessorRW>& victims,
+        const std::function<bool(const Replica&)>& target);
     size_t EraseReplicasWithCacheTotalAccounting(
         MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
@@ -1877,6 +1886,11 @@ class MasterService {
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
                                     : ns_->objects.Write(ref)) {}
 
+        // Adopt the key already locked by the bucket's preflight.
+        MetadataAccessorRW(MasterService* service, metadata::Namespace& ns,
+                           route::WriteGuard&& guard)
+            : service_(service), ns_(&ns), guard_(std::move(guard)) {}
+        MetadataAccessorRW(MetadataAccessorRW&&) noexcept = default;
         MetadataAccessorRW(const MetadataAccessorRW&) = delete;
         MetadataAccessorRW& operator=(const MetadataAccessorRW&) = delete;
 

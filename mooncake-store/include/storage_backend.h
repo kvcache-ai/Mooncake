@@ -962,6 +962,16 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     ~BucketStorageBackend();
 
+    // Install before publishing the backend to workers. Each cumulative key
+    // count ends one bucket (equal counts denote empty buckets). The handler
+    // supersedes the flat key handler and returns one decision per bucket.
+    using BucketEvictionHandler =
+        std::function<std::vector<tl::expected<void, ErrorCode>>(
+            const std::vector<std::string>&, const std::vector<uint32_t>&)>;
+    void SetBucketEvictionHandler(BucketEvictionHandler handler) {
+        bucket_eviction_handler_ = std::move(handler);
+    }
+
     tl::expected<int64_t, ErrorCode> OffloadStream(
         const std::string& key, uint64_t size, const StreamWriter& writer,
         CompleteHandler complete_handler,
@@ -1302,6 +1312,8 @@ class BucketStorageBackend : public StorageBackendInterface {
                                         // duplicates are never re-pointed)
         std::vector<std::pair<int64_t, std::shared_ptr<BucketMetadata>>>
             buckets;  // (bucket_id, metadata) for file deletion
+        std::vector<uint32_t> bucket_ends;  // Exclusive ends in matched keys.
+        std::vector<int64_t> bucket_bytes;  // Matched bytes plus metadata.
         std::vector<std::string> write_keys;
         // Duplicates bypassed instead of failing the batch: already
         // persisted, or being persisted by a concurrent offload. The
@@ -1333,7 +1345,8 @@ class BucketStorageBackend : public StorageBackendInterface {
      *        only drive eviction (they pass the drain amount as
      *        @p required_size).
      * @param disk_hint Restrict selection to this disk (>= 0). Used by
-     *        watermark eviction, which drives one disk at a time.
+     *        watermark eviction and retries on the same disk.
+     * @param excluded Buckets refused earlier in this eviction pass.
      * @return PendingEviction with all keys and bucket metadata removed
      *         (still readable through evicting_objects_ until the eviction
      *         is committed or restored);
@@ -1341,8 +1354,15 @@ class BucketStorageBackend : public StorageBackendInterface {
      *         FILE_WRITE_FAIL if the quota is still exceeded afterwards.
      */
     tl::expected<PendingEviction, ErrorCode> PrepareEviction(
-        int64_t required_size, const std::vector<std::string>& write_keys = {},
-        int disk_hint = -1);
+        int64_t required_size, const std::vector<std::string>& write_keys,
+        int disk_hint, const std::unordered_set<int64_t>& excluded);
+
+    // Both writes and proactive eviction use the same bucket decisions. Only
+    // a successful write reservation is left for the caller to release.
+    tl::expected<PendingEviction, ErrorCode> ReserveAndEvict(
+        int64_t required_size, const std::vector<std::string>& write_keys,
+        int disk_hint, const EvictionHandler& eviction_handler,
+        std::vector<std::string>* evicted_keys = nullptr);
 
     /**
      * @brief Pick the disk that should receive an incoming bucket.
@@ -1377,11 +1397,13 @@ class BucketStorageBackend : public StorageBackendInterface {
      * the configured eviction policy. Must be called with mutex_ held
      * (exclusive).
      * @param disk_index Restricts candidates to buckets on this disk.
+     * @param excluded Buckets refused earlier in this eviction pass.
      * @return Iterator into buckets_ pointing at the candidate, or
      *         buckets_.end() if that disk has no candidate.
      */
     std::map<int64_t, std::shared_ptr<BucketMetadata>>::iterator
-    SelectEvictionCandidate(int disk_index);
+    SelectEvictionCandidate(int disk_index,
+                            const std::unordered_set<int64_t>& excluded);
 
     /**
      * @brief Actual on-disk bytes of one disk's offload directory, measured
@@ -1540,11 +1562,11 @@ class BucketStorageBackend : public StorageBackendInterface {
     // eviction handler tells the master, which keeps directing readers to
     // these LOCAL_DISK replicas until it answers. ReadBucketValues falls back
     // to this map so such a reader is served instead of failing with
-    // INVALID_KEY. Nothing else reads it: duplicate checks, IsExist, ScanMeta
-    // and accounting see the key as gone. Restoring or committing the
-    // eviction drops the entries; a reader that got in before then holds a
-    // BucketReadGuard, which FinalizeEviction waits for before deleting the
-    // files.
+    // INVALID_KEY. Existence probes also consult this map to avoid reporting
+    // a dangling replica. Duplicate checks, ScanMeta and accounting still
+    // see the key as gone. Restoring or committing the eviction drops the
+    // entries. A reader that got in before then holds a BucketReadGuard,
+    // which FinalizeEviction waits for before deleting the files.
     struct EvictingObject {
         StorageObjectMetadata metadata;
         std::shared_ptr<BucketMetadata> bucket;
@@ -1556,6 +1578,7 @@ class BucketStorageBackend : public StorageBackendInterface {
         mutex_) buckets_;
     int64_t GUARDED_BY(mutex_) next_bucket_ = -1;
     BucketBackendConfig bucket_backend_config_;
+    BucketEvictionHandler bucket_eviction_handler_;  // Immutable after setup.
 
     mutable Mutex offloading_mutex_;
     std::unordered_map<std::string, int64_t> GUARDED_BY(offloading_mutex_)

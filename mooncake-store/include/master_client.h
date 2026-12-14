@@ -865,6 +865,12 @@ class MasterClient {
                           const std::string& tenant_id,
                           ReplicaType replica_type);
 
+    // Each exclusive end delimits one physical bucket, even across tenants.
+    // One result per bucket. Never fall back to per-key deletion on RPC error.
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchEvictLocalDiskBuckets(const std::vector<std::string>& scoped_keys,
+                               const std::vector<uint32_t>& bucket_ends);
+
    private:
     /**
      * @brief Generic RPC invocation helper for single-result operations

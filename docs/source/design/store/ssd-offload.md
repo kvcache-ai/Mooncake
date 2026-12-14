@@ -77,8 +77,8 @@ Heartbeat Thread                                     Master                     
       │─ BatchQueryReadOnly(keys) ────────────────────▶│                                  │
       │◀─ {key→Slice} ─────────────────────────────────│                                  │
       │                                                │                                  │
-      │  [PrepareEviction: remove old buckets, notify master via BatchEvictDiskReplica]   │
-      │─ BatchEvictDiskReplica(evicted_keys) ─────────▶│  (master removes stale replicas) │
+      │  [PrepareEviction: select buckets and keep pending keys readable]                 │
+      │─ BatchEvictLocalDiskBuckets(keys, ends) ─────▶│  (one decision per bucket)      │
       │  [FinalizeEviction: delete evicted files]                                         │
       │                                                │                                  │
       │  BatchOffload(slices) ← read slices ──────────────────────────────────────────────│
@@ -93,7 +93,7 @@ Step by step:
 
 1. **Heartbeat**: Every `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` seconds, the heartbeat thread calls `client_->OffloadObjectHeartbeat(enable_offloading_, offloading_objects)`. The master returns a list of `OffloadTaskItem` entries (`{tenant_id, key, size}`) queued for this client.
 2. **Read slices from memory**: `FileStorage::OffloadObjects` groups the keys into buckets (for `BucketStorageBackend`) and calls `BatchQuerySegmentSlices` to obtain `{key → Slice}` metadata via `client_->BatchQueryReadOnly` (without extending read leases) and read slice payloads from the local memory segment.
-3. **Write-time eviction** (when enabled and capacity is reached): Before writing, the backend selects eviction candidates, invokes `eviction_handler` (`client_->BatchEvictDiskReplica`) to remove stale `LOCAL_DISK` replicas from the master in one batched RPC, and then frees the corresponding on-disk storage.
+3. **Write-time eviction** (when enabled and capacity is reached). Before writing, the backend asks the master to remove the selected `LOCAL_DISK` replicas and frees only the approved storage. The bucket protocol below also applies to watermark eviction.
 4. **Write to SSD**: `StorageBackend::BatchOffload` serializes and writes the key-value data to disk.
 5. **Notify master**: On success, `complete_handler` calls `client_->NotifyOffloadSuccess(keys, metadatas)`. The master adds a `LOCAL_DISK` replica entry (carrying the real client's RPC address as `transport_endpoint`) to the object's replica list.
 
@@ -222,7 +222,7 @@ A single pre-allocated file (`kv_cache.data`) is shared by all objects. Space wi
 
 #### OffsetAllocatorStorageBackend
 
-`OffsetAllocatorStorageBackend` supports opt-in write-time FIFO eviction when `MOONCAKE_OFFSET_EVICTION_POLICY=fifo` (default `none`, under which writes fail once capacity is full). When byte or key usage crosses `MOONCAKE_OFFSET_HIGH_RATIO` (default `0.90`), it evicts oldest records in FIFO order down toward `MOONCAKE_OFFSET_LOW_RATIO` (default `0.80`). Even when usage is below the high watermarks, a failed allocation (for example, due to fragmentation) can trigger fallback FIFO eviction and a retry. `MOONCAKE_OFFSET_MAX_EVICT_PER_OFFLOAD` (default `4096`) limits the number of records selected per eviction pass. Like `BucketStorageBackend`, it notifies the master via `BatchEvictDiskReplica` before freeing the evicted extents. This path is separate from proactive disk-watermark eviction, which is a no-op for `OffsetAllocatorStorageBackend`.
+`OffsetAllocatorStorageBackend` supports opt-in write-time FIFO eviction when `MOONCAKE_OFFSET_EVICTION_POLICY=fifo` (default `none`, under which writes fail once capacity is full). When byte or key usage crosses `MOONCAKE_OFFSET_HIGH_RATIO` (default `0.90`), it evicts oldest records in FIFO order down toward `MOONCAKE_OFFSET_LOW_RATIO` (default `0.80`). Even when usage is below the high watermarks, a failed allocation (for example, due to fragmentation) can trigger fallback FIFO eviction and a retry. `MOONCAKE_OFFSET_MAX_EVICT_PER_OFFLOAD` (default `4096`) limits the number of records selected per eviction pass. It notifies the master via `BatchEvictDiskReplica` before freeing the evicted extents. This path is separate from proactive disk-watermark eviction, which is a no-op for `OffsetAllocatorStorageBackend`.
 
 ### Proactive disk-watermark eviction
 
@@ -250,7 +250,9 @@ Eviction is split into two phases so the master is notified before files are del
 
 **Between phases** — notify master:
 
-The caller invokes `eviction_handler` with the full list of evicted keys, which sends one batched `MasterClient::BatchEvictDiskReplica` RPC. If master notification fails, the prepared bucket metadata is restored.
+`FileStorage` sends the matched tenant-scoped keys and exclusive bucket ends in one `BatchEvictLocalDiskBuckets` RPC per selection. The master holds the target keys while checking leases and removing replicas. A live read lease protects the last readable copy. One protected or busy key defers its entire bucket without blocking independent buckets. Pending keys remain readable and visible to local file probes until the decision arrives.
+
+The backend restores deferred buckets and skips them when selecting replacements in the same pass. It never resubmits approved buckets. Upgrade the master first. An older master cannot approve the new RPC, so the new store restores pending buckets and can run out of write space. Older stores continue to use the per-key RPC and do not gain lease protection.
 
 **Phase 2 — `FinalizeEviction(pending)`** (called after master notification):
 

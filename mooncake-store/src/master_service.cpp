@@ -7331,6 +7331,130 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchEvictDiskReplica(
     return results;
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+MasterService::BatchEvictLocalDiskBuckets(
+    const UUID& client_id, const std::vector<std::string>& scoped_keys,
+    const std::vector<uint32_t>& bucket_ends) {
+    using Result = tl::expected<void, ErrorCode>;
+    if (!std::is_sorted(bucket_ends.begin(), bucket_ends.end()) ||
+        (bucket_ends.empty() ? 0 : bucket_ends.back()) != scoped_keys.size()) {
+        return std::vector<Result>(
+            bucket_ends.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    const auto target = [&client_id](const Replica& r) {
+        return r.get_local_disk_client_id() == client_id;
+    };
+    auto evict = [&](size_t begin, size_t end) -> Result {
+        if (begin == end) return {};
+        std::vector<std::pair<TenantId, std::string>> keys;
+        keys.reserve(end - begin);
+        for (size_t i = begin; i < end; ++i) {
+            auto [tenant, key] = TenantId::ParseScopedKey(scoped_keys[i]);
+            if (!tenant.IsValid() || key.empty()) {
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            keys.emplace_back(ResolveRequestTenantId(tenant), std::move(key));
+        }
+        // Normalize before deduplication: different wire keys may name
+        // the same slot when multi-tenancy is off.
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+
+        std::shared_lock state_lock(master_state_mutex_);
+        std::vector<MetadataAccessorRW> victims;
+        victims.reserve(keys.size());
+        for (const auto& [tenant, key] : keys) {
+            auto* ns = namespaces_.Lookup(tenant);
+            if (!ns) continue;
+            bool busy;
+            auto guard = ns->objects.TryWrite(key, &busy);
+            if (busy) {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            if (!guard || !guard->metadata().HasReplica(target)) continue;
+            victims.emplace_back(this, *ns, std::move(*guard));
+        }
+
+        // Hold every target through commit. A concurrent lookup of any
+        // target either grants its lease before this check or sees removal.
+        if (victims.empty()) return {};
+        for (auto& victim : victims) {
+            const auto& meta = victim.Get();
+            if (!meta.group_id.empty() &&
+                weight_manager_.IsManagedGroup(meta.group_id)) {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            if (!meta.IsLeaseExpired() &&
+                !meta.HasReplica([&](const Replica& r) {
+                    return !target(r) && IsReplicaReadable(r);
+                })) {
+                return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+            }
+        }
+        if (ha_journal_.IsActive()) {
+            return JournalLocalDiskBucketEviction(victims, target);
+        }
+        for (auto& victim : victims) {
+            EraseReplicasWithCacheTotalAccounting(victim, target);
+            if (!victim.Get().IsValid()) victim.Erase();
+        }
+        return {};
+    };
+
+    std::vector<Result> results;
+    results.reserve(bucket_ends.size());
+    size_t begin = 0;
+    for (auto end : bucket_ends) {
+        results.push_back(evict(begin, end));
+        begin = end;
+    }
+    return results;
+}
+
+tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
+    std::vector<MetadataAccessorRW>& victims,
+    const std::function<bool(const Replica&)>& target) {
+    // Admit the whole bucket to the journal before changing any replica.
+    auto reservation = ha_journal_.Reserve(victims.size());
+    if (!reservation) return tl::make_unexpected(reservation.error());
+    std::vector<OpLogEntry> entries;
+    entries.reserve(victims.size());
+    auto removed = std::make_shared<
+        std::unordered_map<std::string, std::vector<ReplicaID>>>();
+    for (auto& victim : victims) {
+        const auto& meta = victim.Get();
+        auto& entry = entries.emplace_back();
+        entry.tenant_id = victim.GetTenantId().value();
+        entry.object_key = victim.GetKey();
+        auto& ids =
+            (*removed)[victim.GetTenantId().MakeScopedKey(entry.object_key)];
+        meta.VisitReplicas(target,
+                           [&](const Replica& r) { ids.push_back(r.id()); });
+        auto remaining = BuildRemainingReplicaDescriptors(meta, target);
+        entry.op_type = remaining.empty() ? OpType::REMOVE : OpType::PUT_END;
+        if (!remaining.empty()) {
+            entry.payload = SerializeMetadataForOpLogFromReplicaDescriptors(
+                meta, remaining);
+        }
+    }
+    auto committed = reservation->Commit(
+        std::move(entries), [this, removed](const OpLogEntry& entry) {
+            const auto key =
+                TenantId(entry.tenant_id).MakeScopedKey(entry.object_key);
+            FinalizeRemovedReplicasAfterDurable(entry, removed->at(key));
+        });
+    if (!committed) return tl::make_unexpected(committed.error());
+    // Durable callbacks take the same key locks and will see these marks.
+    for (auto& victim : victims) {
+        victim.Get().VisitReplicas(target,
+                                   [](Replica& r) { r.mark_removed(); });
+    }
+    return {};
+}
+
 tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
     const UUID& client_id, const std::string& key, const TenantId& tenant_id,
     const std::string& src_segment,

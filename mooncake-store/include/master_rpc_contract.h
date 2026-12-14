@@ -389,6 +389,10 @@ class MasterRpcContract {
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const UUID& client_id, const std::vector<std::string>& keys,
         const std::string& tenant_id, ReplicaType replica_type);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchEvictLocalDiskBuckets(
+        const UUID& client_id, const std::vector<std::string>& scoped_keys,
+        const std::vector<uint32_t>& bucket_ends);
 };
 
 }  // namespace mooncake
@@ -500,6 +504,7 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(InvalidateSharedKv);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(EvictDiskReplica);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(EvictDiskReplicaIfCurrent);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchEvictDiskReplica);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchEvictLocalDiskBuckets);
 
 #undef MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME
 
