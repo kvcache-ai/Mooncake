@@ -5061,6 +5061,138 @@ mod extent_store_engine_tests {
         }
     }
 
+    fn route_for_materialized(
+        key: &str,
+        version: u64,
+        backing: mooncake_store_core::ColdBackingRoute,
+    ) -> ObjectRoute {
+        ObjectRoute {
+            key: ObjectKey::new(format!("tenant::{key}")),
+            namespace: None,
+            logical_key: Some(key.to_string()),
+            canonical_key: Some(format!("tenant/default/default/{key}")),
+            sharing_scope: None,
+            qos_tier: None,
+            storage_policy: None,
+            version: RouteVersion(version),
+            state: RouteState::Active,
+            compatibility: CompatibilityDescriptor::default(),
+            replicas: Vec::new(),
+            cold_backing: Some(backing),
+            nof_backing: None,
+        }
+    }
+
+    #[test]
+    fn extent_store_rebuilds_a_missing_manifest_from_the_live_route() {
+        let root = test_extent_store_root("rebuild-missing-manifest");
+        let segment_size = 1024 * 1024;
+        let payload = b"route-without-manifest";
+        let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+            .expect("backend should start");
+        let materialized = backend
+            .put_object(&kvcache_cold_backing("rebuild-key", payload), payload)
+            .expect("payload write should succeed");
+        let mut backing = materialized.clone();
+        backing.state = mooncake_store_core::ColdBackingState::Materialized;
+        let route = route_for_materialized("rebuild-key", 7, backing);
+        let device = legacy_manifest_device(root.path());
+        assert!(backend
+            .scan_recovered_objects(&device)
+            .expect("scan before rebuild should succeed")
+            .0
+            .is_empty());
+
+        assert_eq!(
+            backend
+                .rebuild_missing_manifests("kvcache-extent", std::slice::from_ref(&route))
+                .expect("rebuild should succeed"),
+            1
+        );
+        assert_eq!(
+            backend
+                .rebuild_missing_manifests("kvcache-extent", std::slice::from_ref(&route))
+                .expect("second rebuild should succeed"),
+            0
+        );
+
+        let (recovered, clean) = backend
+            .scan_recovered_objects(&device)
+            .expect("scan after rebuild should succeed");
+        assert!(clean);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(
+            recovered[0].manifest.object_locator,
+            route
+                .cold_backing
+                .as_ref()
+                .expect("route backing")
+                .object_locator
+        );
+        assert_eq!(recovered[0].manifest.route_version, RouteVersion(7));
+        assert_eq!(recovered[0].manifest.key, route.key);
+    }
+
+    #[test]
+    fn extent_store_rebuild_does_not_resurrect_a_tombstone_or_invent_a_missing_payload() {
+        let root = test_extent_store_root("rebuild-tombstone");
+        let segment_size = 1024 * 1024;
+        let payload = b"deleted-payload";
+        let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+            .expect("backend should start");
+        let materialized = backend
+            .put_object(&kvcache_cold_backing("deleted-key", payload), payload)
+            .expect("payload write should succeed");
+        let manifest = ColdObjectManifest {
+            key: ObjectKey::new("tenant::deleted-key".to_string()),
+            namespace: None,
+            logical_key: Some("deleted-key".to_string()),
+            canonical_key: Some("tenant/default/default/deleted-key".to_string()),
+            sharing_scope: None,
+            qos_tier: None,
+            storage_policy: None,
+            route_version: RouteVersion(1),
+            cold_tier_id: "kvcache-extent".to_string(),
+            object_locator: materialized.object_locator.clone(),
+            length: payload.len() as u64,
+            checksum: materialized.checksum,
+        };
+        backend
+            .write_manifest(&manifest)
+            .expect("manifest should be recorded before delete");
+        assert!(backend
+            .delete_object(&materialized)
+            .expect("delete should succeed"));
+
+        let mut backing = materialized.clone();
+        backing.state = mooncake_store_core::ColdBackingState::Materialized;
+        let deleted_route = route_for_materialized("deleted-key", 3, backing);
+        let mut missing = kvcache_cold_backing("never-written", b"absent");
+        missing.state = mooncake_store_core::ColdBackingState::Materialized;
+        missing.object_locator = ExtentStoreLocator {
+            segment_id: 99,
+            offset: 0,
+            record_len: 4096,
+            value_offset: 64,
+            value_len: missing.length,
+            generation: 1,
+        }
+        .encode();
+        let missing_route = route_for_materialized("never-written", 1, missing);
+
+        assert_eq!(
+            backend
+                .rebuild_missing_manifests("kvcache-extent", &[deleted_route, missing_route],)
+                .expect("rebuild should succeed"),
+            0
+        );
+        let device = legacy_manifest_device(root.path());
+        let (recovered, _) = backend
+            .scan_recovered_objects(&device)
+            .expect("scan should succeed");
+        assert!(recovered.is_empty());
+    }
+
     #[test]
     fn extent_store_recovery_reads_legacy_manifest_until_log_covers_it() {
         let root = test_extent_store_root("legacy-manifest");
