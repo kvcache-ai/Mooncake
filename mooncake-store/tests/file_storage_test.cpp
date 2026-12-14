@@ -33,6 +33,7 @@
 #include "client_metric.h"
 #include "common/network.h"
 #include "file_storage.h"
+#include "gather_read_directory.h"
 #include "storage_backend.h"
 #include "tenant_id.h"
 #include "test_server_helpers.h"
@@ -377,6 +378,7 @@ class FileStorageTest : public ::testing::Test {
         auto service = master.service();
         RecoveryRpcService recovery(service, error);
         const auto port = getFreeTcpPort();
+        store::GatherReadDirectory gather_directory;
         coro_rpc::coro_rpc_server server(2, port, "127.0.0.1");
         server.register_handler<&WrappedMasterService::ServiceReady,
                                 &WrappedMasterService::Ping,
@@ -396,7 +398,7 @@ class FileStorageTest : public ::testing::Test {
             service.get());
         server.register_handler<&store::GatherReadDirectory::Publish,
                                 &store::GatherReadDirectory::Resolve>(
-            &service->gather_directory);
+            &gather_directory);
         server.register_handler<&RecoveryRpcService::NotifyOffloadSuccess>(
             &recovery,
             coro_rpc::func_id<&WrappedMasterService::NotifyOffloadSuccess>());
