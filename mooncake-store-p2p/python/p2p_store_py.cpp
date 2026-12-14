@@ -11,7 +11,6 @@
 #include "client/p2p_dummy_client.h"
 #include "client/p2p_pyclient.h"
 #include "client/p2p_real_client.h"
-#include "allocator.h"
 #include "client/shm_helper.h"
 #include "common/types.h"
 #include "python_buffer.h"
@@ -920,21 +919,6 @@ class MooncakeHostMemAllocatorPyWrapper {
 using StoreBinding = py::class_<MooncakeStorePyWrapper>;
 
 static void BindTypes(py::module_& m) {
-    py::class_<AllocatedBuffer::Descriptor>(
-        m, "Descriptor",
-        "Descriptor for allocated buffers. Only memory descriptors are "
-        "supported.")
-        .def(py::init<>())
-        .def_rw("size", &AllocatedBuffer::Descriptor::size_)
-        .def_rw("buffer_address", &AllocatedBuffer::Descriptor::buffer_address_)
-        .def_rw("transport_endpoint",
-                &AllocatedBuffer::Descriptor::transport_endpoint_)
-        .def("__repr__", [](const AllocatedBuffer::Descriptor& desc) {
-            return "<Descriptor size=" + std::to_string(desc.size_) +
-                   " buffer_address=" + std::to_string(desc.buffer_address_) +
-                   " transport_endpoint=" + desc.transport_endpoint_ + ">";
-        });
-
     static PyType_Slot buffer_handle_slots[] = {
         {Py_bf_getbuffer,
          reinterpret_cast<void*>(
