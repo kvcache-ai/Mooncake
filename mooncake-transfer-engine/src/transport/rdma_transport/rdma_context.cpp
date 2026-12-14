@@ -74,10 +74,30 @@ static int isNullGid(union ibv_gid *gid) {
 }
 
 namespace {
+// ABI-stable CUDA driver constants mirrored here so
+// exportCudaDmabufWithFallback() compiles and is unit-testable across all CI
+// profiles (including USE_CUDA=OFF); static_asserts below lock them to cuda.h
+// whenever USE_CUDA is enabled.
+constexpr int kCudaSuccess = 0;
+constexpr int kCudaErrorInvalidValue = 1;
+constexpr int kCudaErrorNotSupported = 801;
+constexpr unsigned long long kCudaDmabufMappingTypePcie = 0x1;
 #ifdef USE_CUDA
 #if CUDA_VERSION < 12080
 #define CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE 0x1
 #endif
+static_assert(CUDA_SUCCESS == kCudaSuccess);
+static_assert(CUDA_ERROR_INVALID_VALUE == kCudaErrorInvalidValue);
+static_assert(CUDA_ERROR_NOT_SUPPORTED == kCudaErrorNotSupported);
+static_assert(CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE ==
+              kCudaDmabufMappingTypePcie);
+
+int rawCudaDmabufExport(int *dmabuf_fd, uint64_t export_base,
+                        size_t export_size, unsigned long long flags) {
+    return static_cast<int>(cuMemGetHandleForAddressRange(
+        dmabuf_fd, static_cast<CUdeviceptr>(export_base), export_size,
+        CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, flags));
+}
 #ifndef MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT
 #define MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT (1 << 0)
 #endif
@@ -564,6 +584,42 @@ int RdmaContext::deconstruct() {
     return 0;
 }
 
+int RdmaContext::exportCudaDmabufWithFallback(
+    int *dmabuf_fd, uint64_t export_base, size_t export_size, bool data_direct,
+    unsigned long long *used_flags, CudaDmabufExportFn export_fn) {
+    // Coherent platforms with both NVLink-C2C and PCIe (e.g. Grace Blackwell
+    // GB200/GB300) expose C2C by default and require MAPPING_TYPE_PCIE (0x1)
+    // so the exported dma_buf maps BAR1 PFNs usable by Data Direct.
+    // Non-coherent PCIe platforms (e.g. x86_64 HGX B200/B300) expose only BAR1
+    // by default and reject MAPPING_TYPE_PCIE with CUDA_ERROR_NOT_SUPPORTED
+    // (801); drivers before CUDA 12.8 return CUDA_ERROR_INVALID_VALUE (1).
+    // Retrying with flags=0 yields the native BAR1 mapping on x86_64 while
+    // keeping Stage 2 (mlx5dv_reg_dmabuf_mr with
+    // MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT) strictly fail-closed if a coherent
+    // platform (e.g. under MIG) cannot export a Data Direct-capable BAR1
+    // dma_buf.
+    if (!dmabuf_fd || !export_fn) {
+        if (dmabuf_fd) *dmabuf_fd = -1;
+        if (used_flags) *used_flags = 0;
+        return kCudaErrorInvalidValue;
+    }
+    unsigned long long flags = data_direct ? kCudaDmabufMappingTypePcie : 0;
+    *dmabuf_fd = -1;
+    int rc = export_fn(dmabuf_fd, export_base, export_size, flags);
+    if (flags != 0 &&
+        (rc == kCudaErrorNotSupported || rc == kCudaErrorInvalidValue)) {
+        VLOG(1) << "cuMemGetHandleForAddressRange rejected PCIe mapping flag "
+                   "(cuda error="
+                << rc << "); retrying with default platform mapping (flags=0)";
+        flags = 0;
+        *dmabuf_fd = -1;
+        rc = export_fn(dmabuf_fd, export_base, export_size, flags);
+    }
+    if (rc != kCudaSuccess) *dmabuf_fd = -1;
+    if (used_flags) *used_flags = flags;
+    return rc;
+}
+
 int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
     out = DmabufExport{};
     (void)addr;  // unused on the host-only (#else) build
@@ -645,9 +701,9 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
             return ERR_CONTEXT;
         }
 
-        int dmabuf_fd;
+        int dmabuf_fd = -1;
         // Without Data Direct, flags must be 0: the PCIE-BAR1 mapping flag is
-        // rejected (error 801) on some GPU/driver combinations (e.g. B200).
+        // rejected (error 801) on non-coherent GPU/driver combinations.
         unsigned long long export_flags = 0;
 #if defined(USE_MACA)
         // dmabuf allocation offset for maca platform
@@ -716,12 +772,14 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
                        " allocation.";
         }
 #ifdef USE_CUDA
-        if (data_direct)
-            export_flags = CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE;
-#endif
+        result = static_cast<CUresult>(exportCudaDmabufWithFallback(
+            &dmabuf_fd, static_cast<uint64_t>(exportBase), exportSize,
+            data_direct, &export_flags, &rawCudaDmabufExport));
+#else
         result = cuMemGetHandleForAddressRange(
             &dmabuf_fd, exportBase, exportSize,
             CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, export_flags);
+#endif
 #endif
         if (result != CUDA_SUCCESS) {
             const char *errStr;
@@ -892,12 +950,13 @@ int RdmaContext::registerMemoryRegionInternal(void *addr, size_t length,
         // Under MC_RDMA_DATA_DIRECT_PAIRING a NIC that is not Data
         // Direct-paired with the buffer's GPU cannot register this memory at
         // all: the Data Direct call fails with ENOTSUPP, and so does a plain
-        // dma-buf registration of the shared export (it was made with the
-        // PCIe mapping flag). Record a region without an MR (keys read as 0,
-        // like a placeholder context); the paired topology never routes a
-        // transfer to such a NIC, and discovery already rejected any layout
-        // where the pairing cannot hold. Without the pairing flag the
-        // registration proceeds and fails loudly, as before this change.
+        // dma-buf registration on coherent platforms where the shared export
+        // was made with the PCIe mapping flag. Record a region without an MR
+        // (keys read as 0, like a placeholder context); the paired topology
+        // never routes a transfer to such a NIC, and discovery already
+        // rejected any layout where the pairing cannot hold. Without the
+        // pairing flag the registration proceeds and fails loudly, as before
+        // this change.
         if (globalConfig().rdma_data_direct &&
             globalConfig().rdma_data_direct_pairing &&
             !dataDirectPairedWith(exp)) {
