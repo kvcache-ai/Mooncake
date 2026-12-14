@@ -657,14 +657,12 @@ impl StorageOwnerState {
             .physical_target_ids()
             .into_iter()
             .filter_map(|target_id| {
-                match self
+                if !self
                     .cold_tier_devices
                     .nof_targets
                     .controls_physical_target(&target_id)
                 {
-                    Ok(false) => return None,
-                    Ok(true) => {}
-                    Err(error) => return Some(Err(error)),
+                    return None;
                 }
                 match self.physical_nof_used_bytes(&target_id) {
                     Ok(Some(used_bytes)) if used_bytes >= high_bytes => {

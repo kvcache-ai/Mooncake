@@ -119,7 +119,8 @@ pub fn build_targets(configs: &[KvcsBackendConfig]) -> Result<Vec<NofTargetConfi
             config.validate()?;
             let client = KvcsLowLevelClient::new(config.efc_socket.clone(), config.max_value_size)?;
             let backend = NofBackend::new(Arc::new(client.executor(config.mountpoint_index)))?;
-            NofTargetConfig::new(format!("kvcs:{}", config.storage_domain_id), backend)
+            NofTargetConfig::new(format!("kvcs:{}", config.storage_domain_id), backend)?
+                .shared(config.storage_domain_id.clone())
         })
         .collect()
 }

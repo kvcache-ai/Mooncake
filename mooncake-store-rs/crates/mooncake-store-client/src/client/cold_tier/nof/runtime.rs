@@ -57,8 +57,8 @@ impl NofTargetConfig {
 
     /// Marks this physical target as one mount of a shared pool.
     ///
-    /// Every node that mounts the pool can read it. Capacity, watermark and eviction stay with
-    /// the single pool owner selected by the existing route-authority ranking.
+    /// Every node that mounts the pool can read and write it. Capacity and watermark eviction
+    /// stay with the existing NoF target-set owner, using this pool id as its rendezvous key.
     pub fn shared(mut self, pool_id: impl Into<String>) -> Result<Self> {
         let pool_id = pool_id.into();
         if pool_id.is_empty() {
@@ -103,7 +103,9 @@ pub(in crate::client) fn target_set_fingerprint(
             ProviderDataPlane::Managed => b"managed".to_vec(),
         });
         encoded_fields.push(target_id.as_bytes().to_vec());
-        encoded_fields.push(pool_id.as_bytes().to_vec());
+        if !pool_id.is_empty() {
+            encoded_fields.push(pool_id.as_bytes().to_vec());
+        }
     }
     let fields = encoded_fields.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let fingerprint = derive_physical_key(PhysicalKeyInput {
@@ -225,6 +227,7 @@ impl NofTargetManager {
         ));
         // Establish the first owner-scoped health snapshot before this target can be selected.
         // Later requests only read the cached snapshot; the monitor refreshes it in the background.
+        state.set_owner_keys(pool_ids.clone());
         state.heartbeat_owned_targets();
         let heartbeat = if state.targets.is_empty() {
             NofHeartbeatMonitor::disabled()
@@ -292,23 +295,13 @@ impl NofTargetManager {
         self.is_physical() && self.contains(target_id)
     }
 
-    pub(in crate::client) fn is_shared_pool(&self, target_id: &str) -> bool {
-        self.pool_ids.contains_key(target_id)
-    }
-
-    /// Node-local targets keep per-node control. A shared pool has one owner: the primary route
-    /// authority for the pool id.
-    pub(in crate::client) fn controls_physical_target(&self, target_id: &str) -> Result<bool> {
-        let Some(pool_id) = self.pool_ids.get(target_id) else {
-            return Ok(true);
-        };
-        let Some(route_ops) = self.route_ops.as_ref() else {
-            return Ok(false);
-        };
-        route_ops.directory().is_primary_authority(
-            route_ops.observer(),
-            &mooncake_store_core::ObjectKey(pool_id.clone()),
-        )
+    /// Node-local targets are controlled by their existing target owner. A shared pool uses the
+    /// same owner, with the pool id as the rendezvous key, so only one mount evicts.
+    pub(in crate::client) fn controls_physical_target(&self, target_id: &str) -> bool {
+        self.state
+            .locally_owned_target_ids()
+            .iter()
+            .any(|owned| owned == target_id)
     }
 
     pub(in crate::client) fn physical_target_ids(&self) -> Vec<String> {

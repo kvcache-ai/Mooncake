@@ -7,9 +7,6 @@ pub enum ColdBackingState {
     #[default]
     PendingOffload,
     Materialized,
-    /// A shared-pool replacement is deleting the previous value before inserting the new one.
-    /// Other nodes must not treat a miss during this window as a lost replica.
-    Replacing,
     PendingDelete,
 }
 

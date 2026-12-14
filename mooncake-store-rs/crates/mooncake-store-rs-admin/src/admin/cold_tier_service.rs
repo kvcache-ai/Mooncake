@@ -325,7 +325,6 @@ fn format_cold_backing_state(state: ColdBackingState) -> &'static str {
         ColdBackingState::PendingOffload => "pending_offload",
         ColdBackingState::Materialized => "materialized",
         ColdBackingState::PendingDelete => "pending_delete",
-        ColdBackingState::Replacing => "replacing",
     }
 }
 

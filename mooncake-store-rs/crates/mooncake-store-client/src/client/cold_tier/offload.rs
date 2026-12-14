@@ -825,45 +825,6 @@ pub(in super::super) fn clear_unavailable_pending_cold_backing(
     Ok(())
 }
 
-fn publish_shared_pool_replacements(
-    storage_owner: &StorageOwnerState,
-    pending: &[PendingOffloadMaterialization],
-) -> Result<()> {
-    for prepared in pending {
-        if !prepared.physical_nof
-            || !storage_owner
-                .cold_tier_devices
-                .nof_targets
-                .is_shared_pool(&prepared.cold_backing.cold_tier_id)
-        {
-            continue;
-        }
-        let Some(current) = storage_owner.route_ops.load_route(&prepared.route.key)? else {
-            continue;
-        };
-        let Some(backing) = current.cold_backing.as_ref() else {
-            continue;
-        };
-        if backing.state != mooncake_store_core::ColdBackingState::Materialized
-            || backing.cold_tier_id != prepared.cold_backing.cold_tier_id
-        {
-            continue;
-        }
-        let mut next = current.clone();
-        next.version = next.version.next();
-        next.cold_backing
-            .as_mut()
-            .expect("materialized backing was checked")
-            .state = mooncake_store_core::ColdBackingState::Replacing;
-        storage_owner.route_ops.compare_and_swap_route(
-            &current.key,
-            Some(current.version),
-            Some(&next),
-        )?;
-    }
-    Ok(())
-}
-
 pub(in super::super) fn materialize_prepared_pending_offload_batch(
     storage_owner: &StorageOwnerState,
     pending: &[PendingOffloadMaterialization],
@@ -893,10 +854,6 @@ pub(in super::super) fn materialize_prepared_pending_offload_batch(
         }
     };
     if let Err(error) = reserve_pending_offload_batch(storage_owner, pending) {
-        retry_pending_offload_batch(storage_owner, pending);
-        return Err(error);
-    }
-    if let Err(error) = publish_shared_pool_replacements(storage_owner, pending) {
         retry_pending_offload_batch(storage_owner, pending);
         return Err(error);
     }

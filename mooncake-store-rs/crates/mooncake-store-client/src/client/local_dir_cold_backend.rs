@@ -940,7 +940,6 @@ pub(super) fn reconcile_cold_tier_startup(
                         }
                     }
                     mooncake_store_core::ColdBackingState::PendingDelete => {}
-                    mooncake_store_core::ColdBackingState::Replacing => {}
                 }
                 Ok(())
             })();

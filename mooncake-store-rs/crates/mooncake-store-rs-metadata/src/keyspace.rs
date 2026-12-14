@@ -235,7 +235,6 @@ impl MetadataKeyspace {
                 ColdBackingState::PendingOffload => "pending_offload",
                 ColdBackingState::Materialized => "materialized",
                 ColdBackingState::PendingDelete => "pending_delete",
-                ColdBackingState::Replacing => "replacing",
             }
         )
     }
@@ -264,7 +263,6 @@ impl MetadataKeyspace {
                 ColdBackingState::PendingOffload => "pending_offload",
                 ColdBackingState::Materialized => "materialized",
                 ColdBackingState::PendingDelete => "pending_delete",
-                ColdBackingState::Replacing => "replacing",
             }
         )
     }

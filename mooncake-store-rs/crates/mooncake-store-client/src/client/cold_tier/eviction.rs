@@ -225,10 +225,6 @@ impl StorageOwnerState {
                 self.sync_route(route);
                 Ok(None)
             }
-            Some(mooncake_store_core::ColdBackingState::Replacing) => {
-                self.sync_route(route);
-                Ok(None)
-            }
             None => {
                 let Some(route) = self.publish_pending_cold_backing_for_eviction(route)? else {
                     warn!(
