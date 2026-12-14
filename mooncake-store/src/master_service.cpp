@@ -7444,7 +7444,15 @@ tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
         std::move(entries), [this, removed](const OpLogEntry& entry) {
             const auto key =
                 TenantId(entry.tenant_id).MakeScopedKey(entry.object_key);
-            FinalizeRemovedReplicasAfterDurable(entry, removed->at(key));
+            const auto it = removed->find(key);
+            if (it == removed->end()) {
+                LOG(ERROR) << "Missing replica IDs for durable bucket eviction"
+                           << " tenant=" << entry.tenant_id
+                           << " key=" << entry.object_key
+                           << " sequence=" << entry.sequence_id;
+                return;
+            }
+            FinalizeRemovedReplicasAfterDurable(entry, it->second);
         });
     if (!committed) return tl::make_unexpected(committed.error());
     // Durable callbacks take the same key locks and will see these marks.

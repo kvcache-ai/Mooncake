@@ -5325,6 +5325,107 @@ TEST_F(StorageBackendTest, BucketWriteSkipsBusyBucketsAndReleasesReservation) {
     EXPECT_TRUE(ReadsBack(backend, 3));
 }
 
+TEST_F(StorageBackendTest, StandaloneBucketEvictionNeedsNoHandler) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value());
+    }
+    EXPECT_EQ(CountDataFiles(data_path), 6);
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    for (int i = 1; i < 4; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i));
+    }
+}
+
+TEST_F(StorageBackendTest, BucketWriteRollsBackInvalidDecisionCounts) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.bucket_size_limit = 16 * 1024;
+    BucketStorageBackend backend(config, opts);
+    size_t count = 0;
+    backend.SetBucketEvictionHandler([&](const auto&, const auto& ends) {
+        EXPECT_EQ(ends, (std::vector<uint32_t>{1, 2}));
+        return std::vector<tl::expected<void, ErrorCode>>(count);
+    });
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr).has_value());
+    }
+    const auto before = backend.GetStoreMetadata();
+    ASSERT_TRUE(before.has_value());
+
+    // The incoming two-key bucket needs two victims. Even a successful
+    // prefix cannot be trusted when the reply has the wrong length.
+    for (size_t invalid : {0u, 1u, 3u}) {
+        SCOPED_TRACE(invalid);
+        count = invalid;
+        auto result = OffloadEvictReadKeys(backend, {3, 4}, nullptr);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
+        const auto restored = backend.GetStoreMetadata();
+        ASSERT_TRUE(restored.has_value());
+        EXPECT_EQ(restored->total_size, before->total_size);
+        EXPECT_EQ(CountDataFiles(data_path), 6);
+        for (int i = 0; i < 3; ++i) {
+            EXPECT_TRUE(ReadsBack(backend, i));
+        }
+    }
+
+    // The failed attempts must release both the write keys and the quota.
+    count = 2;
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {3, 4}, nullptr).has_value());
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    EXPECT_EQ(LoadError(backend, 1), ErrorCode::INVALID_KEY);
+    for (int i = 2; i < 5; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i));
+    }
+}
+
+TEST_F(StorageBackendTest, BucketWithNoMatchedKeysStillNeedsADecision) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.bucket_size_limit = 16 * 1024;
+    {
+        BucketStorageBackend writer(config, opts);
+        ASSERT_TRUE(writer.Init());
+        ASSERT_TRUE(OffloadEvictReadKey(writer, 0, nullptr).has_value());
+        ASSERT_TRUE(OffloadEvictReadKeys(writer, {0, 1}, nullptr).has_value());
+    }
+
+    // Recovery points key 0 at the newer bucket. Only the older bucket's
+    // metadata counts towards the space reclaimed by evicting it.
+    BucketStorageBackend backend(config, opts);
+    size_t calls = 0;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        EXPECT_TRUE(keys.empty());
+        EXPECT_EQ(ends, (std::vector<uint32_t>{0}));
+        return std::vector<tl::expected<void, ErrorCode>>(++calls == 1 ? 0 : 1);
+    });
+    ASSERT_TRUE(backend.Init());
+    auto metadata = backend.GetStoreMetadata();
+    ASSERT_TRUE(metadata.has_value());
+    const double watermark =
+        static_cast<double>(metadata->total_size - 1) / opts.max_total_size;
+    auto rejected = backend.EvictAboveDiskWatermark(watermark, watermark);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(calls, 1u);
+    EXPECT_EQ(CountDataFiles(data_path), 4);
+
+    auto retry = backend.EvictAboveDiskWatermark(watermark, watermark);
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_TRUE(retry->empty());
+    EXPECT_EQ(calls, 2u);
+    EXPECT_EQ(CountDataFiles(data_path), 2);
+    EXPECT_TRUE(ReadsBack(backend, 0));
+    EXPECT_TRUE(ReadsBack(backend, 1));
+}
+
 TEST_F(StorageBackendTest, BucketEvictionCommitsSuccessOnPartialError) {
     FileStorageConfig config;
     config.storage_filepath = data_path;

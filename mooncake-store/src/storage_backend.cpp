@@ -4149,7 +4149,11 @@ BucketStorageBackend::ReserveAndEvict(
             RestorePreparedEviction(std::move(pending));
             return tl::make_unexpected(failure);
         }
-        if (std::all_of(decisions.begin(), decisions.end(),
+        // Standalone backends evict locally. A legacy handler approves all
+        // matched keys at once and has nothing to do for a stale bucket.
+        // Only the bucket handler returns decisions, even for empty key sets.
+        if (!bucket_eviction_handler_ ||
+            std::all_of(decisions.begin(), decisions.end(),
                         [](const auto& r) { return r.has_value(); })) {
             commit(pending);
             return pending;
