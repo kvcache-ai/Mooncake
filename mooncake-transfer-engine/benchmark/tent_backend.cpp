@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tent_backend.h"
+#include "batch_submit.h"
 #include "utils.h"
 #include "split_output.h"
 #include "char_util.h"
@@ -547,10 +548,18 @@ double TENTBenchRunner::runSingleTransfer(
         return requests;
     };
     if (!XferBenchConfig::notifi) {
+        std::vector<uint8_t> states(batch_size);
+        mooncake::BatchTransferInfo info;
         auto parallel_result = engine_->tryParallelBatchTransfer(
-            target_id, batch_size, build, std::chrono::seconds(30));
+            target_id, batch_size, build,
+            std::chrono::steady_clock::now() + std::chrono::seconds(30), states,
+            &info);
         if (parallel_result) {
-            if (!parallel_result->ok()) {
+            if (!parallel_result->ok() || !info.release_error.empty() ||
+                info.stop_reason != mooncake::BatchTransferStop::None ||
+                !std::all_of(states.begin(), states.end(), [](uint8_t value) {
+                    return value == static_cast<uint8_t>(COMPLETED);
+                })) {
                 // Ordinary free may defer cleanup while transport work still
                 // owns the payload. Preserve engine and buffers at exit.
                 abandoned_batches_.fetch_add(1);

@@ -36,6 +36,7 @@ namespace mooncake {
 class ShutdownToken;
 class TransferEngineImpl;
 class BatchSubmitExecutor;
+struct BatchTransferInfo;
 namespace tent {
 class Config;
 class TransferEngine;
@@ -218,23 +219,23 @@ class TransferEngine {
     using SubBatchRequestBuilder =
         std::function<std::vector<TransferRequest>(size_t begin, size_t end)>;
 
-    struct ParallelBatchTransferFailureInfo {
-        // At least one engine submit API returned an error.
-        bool submit_failed = false;
-        // Only native FAILED/TIMEOUT errors, without parent expiry/shutdown.
-        bool retryable = false;
-    };
-
     // Opt-in synchronous path for independent ranges to one peer.
     // nullopt means disabled, below threshold, or unsupported before publish.
     // The builder runs once per sub-batch and must return the requested range
     // as valid READ/WRITE requests to peer, preserving every request field.
     // The caller must ensure that all requests can execute independently;
     // these preconditions are not checked by scanning the built requests.
+    // Status describes API/operation errors; descriptor failures are in states.
     std::optional<Status> tryParallelBatchTransfer(
         SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
-        std::chrono::nanoseconds timeout,
-        ParallelBatchTransferFailureInfo* failure_info = nullptr);
+        std::chrono::steady_clock::time_point deadline,
+        std::span<uint8_t> states, BatchTransferInfo* out_info = nullptr);
+
+    Status transferSyncBatch(SegmentID peer, size_t count,
+                             const SubBatchRequestBuilder& builder,
+                             std::chrono::steady_clock::time_point deadline,
+                             std::span<uint8_t> states,
+                             BatchTransferInfo* out_info = nullptr);
 
     struct ScatterTransferRange {
         TransferRequest::OpCode opcode;
@@ -435,6 +436,10 @@ class TransferEngine {
 
    private:
     struct TESubBatchAdapter;
+    Status runParentBatch(size_t count, const SubBatchRequestBuilder& builder,
+                          std::chrono::steady_clock::time_point deadline,
+                          std::span<uint8_t> states, BatchTransferInfo& info,
+                          BatchSubmitExecutor* executor);
 
     Status submitScatterTransfer(BatchID batch_id,
                                  const std::vector<TransferRequest>& entries);

@@ -1142,6 +1142,7 @@ int TransferEnginePy::batchTransferSync(
             opcode == TransferOpcode::WRITE ? peer_buffer_addresses : buffers,
             lengths);
     std::vector<TransferRequest> entries;
+    std::vector<uint8_t> states(batch_size);
     for (int retry = 0; retry < max_retry; ++retry) {
         const auto now = Clock::now();
         if (now >= deadline) {
@@ -1172,24 +1173,36 @@ int TransferEnginePy::batchTransferSync(
             }
             return requests;
         };
-        if (try_parallel_batch) {
-            TransferEngine::ParallelBatchTransferFailureInfo failure;
-            auto result = engine_->tryParallelBatchTransfer(
-                handle, batch_size, build_requests,
-                std::chrono::duration_cast<std::chrono::nanoseconds>(deadline -
-                                                                     now),
-                &failure);
-            if (result) {
-                if (result->ok()) return 0;
-                LOG(ERROR) << "Parallel batch transfer failed: "
-                           << result->ToString();
-                if (failure.submit_failed) {
-                    evictStaleSegment(target_hostname, handle);
-                    return -1;
-                }
-                if (!failure.retryable) return -1;
-                continue;
+        BatchTransferInfo info;
+        std::optional<Status> result;
+        if (try_parallel_batch)
+            result = engine_->tryParallelBatchTransfer(
+                handle, batch_size, build_requests, deadline, states, &info);
+        if (!result && !notify)
+            result = engine_->transferSyncBatch(
+                handle, batch_size, build_requests, deadline, states, &info);
+        if (result) {
+            const bool completed =
+                std::all_of(states.begin(), states.end(), [](uint8_t state) {
+                    return state ==
+                           static_cast<uint8_t>(TransferStatusEnum::COMPLETED);
+                });
+            if (result->ok() && completed && !info.submit_failed &&
+                info.all_drained && info.release_error.empty() &&
+                info.stop_reason == BatchTransferStop::None &&
+                Clock::now() < deadline)
+                return 0;
+            LOG(ERROR) << "Synchronous batch failed: peer=" << target_hostname
+                       << "; status=" << result->ToString()
+                       << "; descriptors_completed=" << completed
+                       << "; all_drained=" << info.all_drained
+                       << "; release=" << info.release_error;
+            if (info.submit_failed) {
+                evictStaleSegment(target_hostname, handle);
+                return -1;
             }
+            if (!info.retryable) return -1;
+            continue;
         }
         // Build the full request vector only after parallel submission declines
         // this attempt, before any work has been published.
