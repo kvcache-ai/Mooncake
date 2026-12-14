@@ -310,7 +310,8 @@ NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
         // Bound the scan by the prefix observed above: appends never extend it.
         // Pruning or snapshot rotation may invalidate that observation; retry
         // those changes rather than mistaking a concurrently deleted batch for
-        // corruption. A monotonic prefix/view advance alone needs no retry.
+        // corruption. A monotonic prefix/view advance alone does not heal a
+        // missing mid-history batch, so it must not hide corruption forever.
         Controls after;
         std::array<ErrorCode, 7> after_errors{};
         for (size_t i = keys.size(); i-- > 0;) {
@@ -323,35 +324,63 @@ NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
             if (i == 0 && !after[i]) cold_start_required_ = true;
         }
         if (before_errors != after_errors) continue;
+        const bool immutable_controls_changed =
+            before[0] != after[0] || before[1] != after[1] ||
+            before[4] != after[4] || before[5] != after[5] ||
+            before[6] != after[6];
+        DurablePrefix advanced;
+        uint64_t view_before = 0, view_after = 0;
+        // A snapshot or compaction floor published while the controls were
+        // being read can fail validation without a stable before/after
+        // difference. Retry only when a parsed descriptor is ahead of the
+        // observed prefix; malformed controls are corruption and fall through
+        // to reset.
+        const auto controls_match_prefix = [&] {
+            if (!before[4]) return true;
+            uint64_t floor = 0;
+            if (!ParseCanonicalDecimal(*before[4], floor)) return true;
+            if (floor > prefix.batch_id) return false;
+            for (size_t i = 5; i < before.size(); ++i) {
+                if (!before[i]) continue;
+                const auto snapshot =
+                    ha::DecodeBatchOpLogSnapshotDescriptor(*before[i]);
+                if (!snapshot) return true;
+                if (snapshot->last_included_batch_id > prefix.batch_id ||
+                    snapshot->last_included_seq > prefix.last_seq) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const bool advanced_valid =
+            after[2] && DecodeDurablePrefix(*after[2], &advanced) &&
+            (advanced.batch_id == 0) == (advanced.last_seq == 0) &&
+            advanced.batch_id >= prefix.batch_id &&
+            advanced.last_seq >= prefix.last_seq &&
+            (advanced.batch_id == prefix.batch_id
+                 ? advanced.last_seq == prefix.last_seq
+                 : advanced.last_seq > prefix.last_seq) &&
+            after[3] && before[3] &&
+            ParseCanonicalDecimal(*before[3], view_before) &&
+            ParseCanonicalDecimal(*after[3], view_after) &&
+            view_after >= view_before &&
+            view_after <= static_cast<uint64_t>(
+                              std::numeric_limits<ViewVersionId>::max()) &&
+            (advanced.batch_id == 0 || view_after != 0);
         if (error != ErrorCode::OK) {
-            if (before != after) continue;
+            if (before != after &&
+                (immutable_controls_changed ||
+                 error == ErrorCode::ETCD_TRANSACTION_FAIL ||
+                 !advanced_valid || !controls_match_prefix())) {
+                continue;
+            }
             cold_start_required_ = true;
             return {error == ErrorCode::ETCD_TRANSACTION_FAIL
                         ? Disposition::kRetryableFailure
                         : Disposition::kResetRequired,
                     error};
         }
-        if (before[0] != after[0] || before[1] != after[1] ||
-            before[4] != after[4] || before[5] != after[5] ||
-            before[6] != after[6])
-            continue;
-        DurablePrefix advanced;
-        uint64_t view_before = 0, view_after = 0;
-        if (!after[2] || !DecodeDurablePrefix(*after[2], &advanced) ||
-            (advanced.batch_id == 0) != (advanced.last_seq == 0) ||
-            advanced.batch_id < prefix.batch_id ||
-            advanced.last_seq < prefix.last_seq ||
-            (advanced.batch_id == prefix.batch_id &&
-             advanced.last_seq != prefix.last_seq) ||
-            (advanced.batch_id > prefix.batch_id &&
-             advanced.last_seq <= prefix.last_seq) ||
-            !after[3] || !ParseCanonicalDecimal(*before[3], view_before) ||
-            !ParseCanonicalDecimal(*after[3], view_after) ||
-            view_after < view_before ||
-            view_after > static_cast<uint64_t>(
-                             std::numeric_limits<ViewVersionId>::max()) ||
-            (advanced.batch_id != 0 && view_after == 0))
-            continue;
+        if (immutable_controls_changed || !advanced_valid) continue;
         if (tail_batch && *tail_batch > advanced.batch_id) {
             if (advanced.batch_id != prefix.batch_id) continue;
             cold_start_required_ = true;

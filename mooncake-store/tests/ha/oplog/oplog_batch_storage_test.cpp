@@ -2210,6 +2210,35 @@ TEST(OpLogNamespaceTest, PollingControlsRetryConcurrentSnapshotPublication) {
     EXPECT_EQ(0u, backend.reset_attempts);
 }
 
+TEST(OpLogNamespaceTest, MidHistoryGapResetsUnderContinuousAppends) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 3);
+    backend.Erase(BuildBatchRecordKey("clusterA", 2));
+    uint64_t next_batch = 4;
+    bool appending = true;
+    backend.before_range = [&](std::string_view begin) {
+        if (!appending || begin.find("/batches/") == std::string_view::npos)
+            return;
+        backend.Put(
+            BuildBatchRecordKey("clusterA", next_batch),
+            EncodeOpLogBatchRecord(MakeBatch(next_batch, next_batch, 1)));
+        backend.Put(BuildDurablePrefixKey("clusterA"),
+                    EncodeDurablePrefix({next_batch, next_batch}));
+        backend.Put(BuildProducerViewKey("clusterA"),
+                    std::to_string(next_batch + 4));
+        ++next_batch;
+    };
+    backend.before_reset = [&] { appending = false; };
+    OpLogBatchStorage storage("clusterA", backend);
+    const auto result = storage.EnsureNamespaceReady();
+    EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh, result.disposition);
+    EXPECT_EQ(1u, backend.reset_attempts);
+    EXPECT_EQ(1u, backend.reset_deletions);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+    EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+}
+
 TEST(OpLogNamespaceTest, StablePrefixRejectsOrphanTailIncludingEmptyHistory) {
     for (const uint64_t prefix_id : {0u, 1u}) {
         for (const uint64_t gap : {1u, 3u}) {
