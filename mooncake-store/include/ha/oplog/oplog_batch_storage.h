@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <optional>
 #include <string>
 #include <vector>
@@ -10,9 +11,32 @@
 
 namespace mooncake {
 
+enum class NamespaceInitDisposition {
+    kInitializedFresh,
+    kValidatedExisting,
+    kRetryableFailure,
+    kResetRequired,
+    kResetFailed,
+};
+
+struct NamespaceInitResult {
+    NamespaceInitDisposition disposition;
+    ErrorCode error;
+};
+
 class OpLogBatchStorage {
    public:
     OpLogBatchStorage(std::string cluster_id, HaKvBackend& backend);
+
+    // Standby-only destructive recovery. Producers must use InitDurablePrefix
+    // or ClaimProducerView, which never reset or adopt a new incarnation.
+    NamespaceInitResult EnsureNamespaceReady();
+    ErrorCode ValidateNamespaceIncarnation() const;
+    // Bounded, read-only controls check for polling and promotion.
+    ErrorCode ValidateNamespaceControls() const;
+    bool cold_start_required() const { return cold_start_required_.load(); }
+    ErrorCode BindNamespaceMarker(const std::string& marker);
+    const std::string& namespace_marker() const { return namespace_marker_; }
 
     ErrorCode InitDurablePrefix(DurablePrefix& prefix);
     ErrorCode ClaimProducerView(ViewVersionId producer_view_version);
@@ -41,10 +65,17 @@ class OpLogBatchStorage {
         const ViewVersionId* producer_view_version);
     ErrorCode RejectLegacyLayout() const;
     ErrorCode ValidateDurablePrefixAtStartup(const DurablePrefix& prefix);
+    NamespaceInitResult ValidateNamespaceState(
+        NamespaceMarkerCompare& marker, DurablePrefix* prefix = nullptr,
+        bool validate_history = true) const;
+    ErrorCode CaptureNamespaceIncarnation();
+    void AddNamespaceCompares(KvTxn& txn) const;
 
     std::string cluster_id_;
     HaKvBackend& backend_;
     bool cluster_id_valid_{false};
+    std::string namespace_marker_;
+    mutable std::atomic<bool> cold_start_required_{false};
 };
 
 }  // namespace mooncake

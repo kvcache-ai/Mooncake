@@ -10,6 +10,7 @@
 #include "ha_metric_manager.h"
 #include "ha/oplog/oplog_applier.h"
 #include "ha/oplog/oplog_batch_standby_reader.h"
+#include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
@@ -94,6 +95,12 @@ ErrorCode HotStandbyService::Start(const std::string& primary_address,
         metadata_store_ = std::make_unique<StandbyMetadataStore>();
     }
     const bool preserve_baseline = preserve_promotion_baseline_;
+    namespace_ready_.store(false, std::memory_order_release);
+    if (namespace_storage_) {
+        cold_bootstrap_pending_ = cold_bootstrap_pending_ ||
+                                  namespace_storage_->cold_start_required();
+    }
+    namespace_storage_.reset();
     batch_standby_reader_.reset();
     if (!preserve_baseline) {
         batch_standby_kv_backend_.reset();
@@ -122,11 +129,15 @@ ErrorCode HotStandbyService::Start(const std::string& primary_address,
             config_.enable_snapshot_bootstrap &&
             batch_oplog_snapshot_provider_ != nullptr);
     }
+    if (cluster_id_ != cluster_id || oplog_endpoints_ != oplog_endpoints) {
+        cold_bootstrap_pending_ = false;
+    }
     config_.primary_address = primary_address;
     oplog_endpoints_ = oplog_endpoints;
     cluster_id_ = cluster_id;
 
-    if (config_.enable_oplog_following) {
+    if (config_.enable_oplog_following ||
+        oplog_backend_type_ == ha::HABackendType::REDIS) {
         // Injected test backends exercise the production Start/replication
         // path without a live etcd cluster (and without STORE_USE_ETCD).
         if (!catch_up_batch_kv_backend_for_testing_) {
@@ -155,9 +166,18 @@ ErrorCode HotStandbyService::Start(const std::string& primary_address,
 
     state_machine_.ProcessEvent(StandbyEvent::CONNECTED);
 
-    uint64_t baseline_seq_id = 0;
+    if (catch_up_batch_kv_backend_for_testing_) {
+        batch_standby_kv_backend_ = catch_up_batch_kv_backend_for_testing_;
+    }
+    bool skip_snapshot = false;
     auto baseline_err =
-        PrepareBootstrapBaselineLocked(baseline_seq_id, bootstrap_cancelled);
+        PrepareNamespaceLocked(skip_snapshot, bootstrap_cancelled);
+    uint64_t baseline_seq_id = 0;
+    if (baseline_err == ErrorCode::OK && !skip_snapshot) {
+        baseline_err = PrepareBootstrapBaselineLocked(baseline_seq_id,
+                                                      bootstrap_cancelled);
+    }
+    if (baseline_err == ErrorCode::OK) baseline_err = ValidateNamespace();
     std::lock_guard<std::mutex> cancellation_lock(restore_cancel_mutex_);
     if (bootstrap_cancelled() ||
         baseline_err == ErrorCode::ETCD_CTX_CANCELLED) {
@@ -165,16 +185,91 @@ ErrorCode HotStandbyService::Start(const std::string& primary_address,
         return ErrorCode::ETCD_CTX_CANCELLED;
     }
     if (baseline_err != ErrorCode::OK) {
+        namespace_ready_.store(false, std::memory_order_release);
+        last_error_.store(baseline_err, std::memory_order_release);
         state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
         return baseline_err;
     }
 
     if (!config_.enable_oplog_following) {
         ActivateSnapshotOnlyStandbyLocked(baseline_seq_id);
+        cold_bootstrap_pending_ = false;
         return ErrorCode::OK;
     }
 
-    return StartOplogFollowingLocked(baseline_seq_id);
+    const auto start_error = StartOplogFollowingLocked(baseline_seq_id);
+    if (start_error == ErrorCode::OK) cold_bootstrap_pending_ = false;
+    return start_error;
+}
+
+void HotStandbyService::ClearRestoreStateLocked() {
+    CancelSnapshotCapture();
+    batch_standby_reader_.reset();
+    oplog_applier_.reset();
+    metadata_store_ = std::make_unique<StandbyMetadataStore>();
+    oplog_applier_ =
+        std::make_unique<OpLogApplier>(metadata_store_.get(), cluster_id_);
+    batch_snapshot_baseline_.reset();
+    batch_snapshot_producer_view_version_ = 0;
+    preserve_promotion_baseline_ = false;
+    preserved_segments_.clear();
+    {
+        std::lock_guard<std::mutex> lock(batch_snapshot_cursor_mutex_);
+        last_applied_batch_snapshot_prefix_.reset();
+    }
+    applied_seq_id_.store(0, std::memory_order_release);
+    primary_seq_id_.store(0, std::memory_order_release);
+    HAMetricManager::instance().set_oplog_applied_sequence_id(0);
+}
+
+ErrorCode HotStandbyService::PrepareNamespaceLocked(
+    bool& skip_snapshot, const std::function<bool()>& cancelled) {
+    skip_snapshot = false;
+    if (!batch_standby_kv_backend_ ||
+        !batch_standby_kv_backend_->RequiresNamespaceGate()) {
+        namespace_ready_.store(true, std::memory_order_release);
+        return ErrorCode::OK;
+    }
+    // Never let a reset retain an old cursor, detached promotion handoff, or
+    // restored metadata. Redis warm starts restore only validated history.
+    ClearRestoreStateLocked();
+    namespace_storage_ = std::make_unique<OpLogBatchStorage>(
+        cluster_id_, *batch_standby_kv_backend_);
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::seconds(config_.batch_oplog_retry_timeout_sec);
+    for (;;) {
+        if (cancelled()) return ErrorCode::ETCD_CTX_CANCELLED;
+        const auto result = namespace_storage_->EnsureNamespaceReady();
+        cold_bootstrap_pending_ = cold_bootstrap_pending_ ||
+                                  namespace_storage_->cold_start_required();
+        if (result.error == ErrorCode::OK) {
+            DurablePrefix prefix;
+            auto error = namespace_storage_->ReadDurablePrefix(prefix);
+            if (error != ErrorCode::OK) return error;
+            skip_snapshot = cold_bootstrap_pending_ ||
+                            result.disposition ==
+                                NamespaceInitDisposition::kInitializedFresh ||
+                            prefix.batch_id == 0;
+            if (skip_snapshot) batch_snapshot_baseline_ = DurablePrefix{};
+            namespace_ready_.store(true, std::memory_order_release);
+            return ErrorCode::OK;
+        }
+        if (result.disposition != NamespaceInitDisposition::kRetryableFailure ||
+            std::chrono::steady_clock::now() >= deadline) {
+            return result.error;
+        }
+        if (WaitForRestoreCancellation(std::chrono::milliseconds(std::max(
+                                           config_.oplog_poll_interval_ms, 1)),
+                                       cancelled)) {
+            return ErrorCode::ETCD_CTX_CANCELLED;
+        }
+    }
+}
+
+ErrorCode HotStandbyService::ValidateNamespace() const {
+    return namespace_storage_ ? namespace_storage_->ValidateNamespaceControls()
+                              : ErrorCode::OK;
 }
 
 uint64_t HotStandbyService::GetLocalLastAppliedSequenceIdLocked() const {
@@ -261,6 +356,8 @@ ErrorCode HotStandbyService::LoadSnapshotBaselineLocked(
 ErrorCode HotStandbyService::LoadBatchOpLogSnapshotBaselineLocked(
     uint64_t& baseline_seq_id, const std::function<bool()>& cancelled) {
     baseline_seq_id = 0;
+    const auto namespace_error = ValidateNamespace();
+    if (namespace_error != ErrorCode::OK) return namespace_error;
     auto temporary_metadata = std::make_unique<StandbyMetadataStore>();
     auto temporary_applier =
         std::make_unique<OpLogApplier>(temporary_metadata.get(), cluster_id_);
@@ -276,6 +373,9 @@ ErrorCode HotStandbyService::LoadBatchOpLogSnapshotBaselineLocked(
     // Serialize candidate installation with publication of a Stop request.
     std::lock_guard<std::mutex> cancellation_lock(restore_cancel_mutex_);
     if (cancelled()) return ErrorCode::ETCD_CTX_CANCELLED;
+    const auto namespace_after_restore = ValidateNamespace();
+    if (namespace_after_restore != ErrorCode::OK)
+        return namespace_after_restore;
 
     LOG(INFO) << "Batch snapshot bootstrap complete: snapshot_seq="
               << restored->last_included_seq
@@ -522,7 +622,8 @@ StandbySyncStatus HotStandbyService::GetSyncStatus() const {
 }
 
 bool HotStandbyService::IsReadyForPromotion() const {
-    if (recovering_.load(std::memory_order_acquire)) {
+    if (!namespace_ready_.load(std::memory_order_acquire) ||
+        recovering_.load(std::memory_order_acquire)) {
         return false;
     }
     // Use state machine to check if ready for promotion
@@ -625,6 +726,8 @@ ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
         return true;
     };
     for (;;) {
+        const auto namespace_error = ValidateNamespace();
+        if (namespace_error != ErrorCode::OK) return namespace_error;
         const auto poll_started = std::chrono::steady_clock::now();
         const bool legacy_deadline_reached =
             policy == PromotionCatchUpPolicy::kLegacyTotalDeadline &&
@@ -823,6 +926,12 @@ ErrorCode HotStandbyService::Promote() {
 
 ErrorCode HotStandbyService::PreparePromotionLocked(
     uint64_t current_applied_seq_id, PromotionCatchUpPolicy policy) {
+    const auto namespace_error = ValidateNamespace();
+    if (namespace_error != ErrorCode::OK) {
+        namespace_ready_.store(false, std::memory_order_release);
+        state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
+        return namespace_error;
+    }
     NotifySnapshotPromotion();
     StopReplicationLoop();
     if (recovering_.load(std::memory_order_acquire)) {
@@ -844,6 +953,12 @@ ErrorCode HotStandbyService::PreparePromotionLocked(
 }
 
 ErrorCode HotStandbyService::CompletePromotionLocked() {
+    const auto namespace_error = ValidateNamespace();
+    if (namespace_error != ErrorCode::OK) {
+        namespace_ready_.store(false, std::memory_order_release);
+        state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
+        return namespace_error;
+    }
     auto promotion_success =
         state_machine_.ProcessEvent(StandbyEvent::PROMOTION_SUCCESS);
     if (!promotion_success.allowed) {
@@ -1215,6 +1330,8 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
         provider = batch_oplog_snapshot_provider_;
     }
     if (!provider) return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+    const auto namespace_error = ValidateNamespace();
+    if (namespace_error != ErrorCode::OK) return namespace_error;
 
     auto metadata = std::make_unique<StandbyMetadataStore>();
     auto applier = std::make_unique<OpLogApplier>(metadata.get(), cluster_id_);
@@ -1228,6 +1345,9 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
             return WaitForRestoreCancellation(delay, cancelled);
         });
     if (!restored) return restored.error();
+    const auto namespace_after_restore = ValidateNamespace();
+    if (namespace_after_restore != ErrorCode::OK)
+        return namespace_after_restore;
     auto reader = std::make_unique<OpLogBatchStandbyReader>(
         cluster_id_, *batch_standby_kv_backend_, *applier);
     const DurablePrefix baseline{.batch_id = restored->last_applied_batch_id,
@@ -1242,6 +1362,8 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
     OpLogBatchStandbyPollResult poll;
     std::optional<std::chrono::steady_clock::time_point> suffix_wait_since;
     for (;;) {
+        const auto namespace_error = ValidateNamespace();
+        if (namespace_error != ErrorCode::OK) return namespace_error;
         if (!replication_loop_running_.load(std::memory_order_acquire)) {
             return ErrorCode::ETCD_CTX_CANCELLED;
         }
@@ -1382,8 +1504,21 @@ void HotStandbyService::ReplicationLoop() {
                         poll_started - *suffix_wait_since >= retry_limit
                     ? OpLogBatchStandbyReadMode::LINEARIZABLE
                     : OpLogBatchStandbyReadMode::SERIALIZABLE;
-            auto result = batch_standby_reader_->PollOnce(
-                config_.oplog_standby_max_batches_per_poll, read_mode);
+            OpLogBatchStandbyPollResult result;
+            const auto namespace_error = ValidateNamespace();
+            if (namespace_error == ErrorCode::OK) {
+                result = batch_standby_reader_->PollOnce(
+                    config_.oplog_standby_max_batches_per_poll, read_mode);
+            } else {
+                result.error = namespace_error;
+                result.disposition =
+                    namespace_error == ErrorCode::ETCD_OPERATION_ERROR
+                        ? OpLogBatchStandbyPollDisposition::RETRYABLE
+                        : OpLogBatchStandbyPollDisposition::FATAL;
+                if (result.disposition ==
+                    OpLogBatchStandbyPollDisposition::FATAL)
+                    namespace_ready_.store(false, std::memory_order_release);
+            }
             standby_has_more_pages = result.has_more_pages;
             if (result.durable_prefix_present ||
                 result.disposition ==

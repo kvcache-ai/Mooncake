@@ -30,6 +30,7 @@ namespace mooncake {
 class MasterService;
 class HaKvBackend;
 class OpLogBatchStandbyReader;
+class OpLogBatchStorage;
 enum class OpLogBatchStandbyPollDisposition;
 struct OpLogBatchStandbyPollResult;
 
@@ -250,6 +251,10 @@ class HotStandbyService {
         kBoundedNoProgress,
     };
 
+    ErrorCode PrepareNamespaceLocked(bool& skip_snapshot,
+                                     const std::function<bool()>& cancelled);
+    ErrorCode ValidateNamespace() const;
+    void ClearRestoreStateLocked();
     ErrorCode PrepareBootstrapBaselineLocked(
         uint64_t& baseline_seq_id, const std::function<bool()>& cancelled);
     ErrorCode LoadSnapshotBaselineLocked(uint64_t& baseline_seq_id);
@@ -297,6 +302,9 @@ class HotStandbyService {
     std::unique_ptr<OpLogApplier> oplog_applier_;
     std::shared_ptr<HaKvBackend> batch_standby_kv_backend_;
     std::unique_ptr<OpLogBatchStandbyReader> batch_standby_reader_;
+    std::unique_ptr<OpLogBatchStorage> namespace_storage_;
+    std::atomic<bool> namespace_ready_{false};
+    bool cold_bootstrap_pending_{false};
     std::optional<DurablePrefix> batch_snapshot_baseline_;
     ViewVersionId batch_snapshot_producer_view_version_{0};
     std::vector<StandbySegmentInfo> preserved_segments_;

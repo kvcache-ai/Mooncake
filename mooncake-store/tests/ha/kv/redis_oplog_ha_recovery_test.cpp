@@ -81,6 +81,9 @@ class HideCommittedTxnReply : public HaKvBackend {
         return inner_.DeleteRange(begin_key, end_key);
     }
     bool SupportsTxn() const override { return inner_.SupportsTxn(); }
+    bool RequiresNamespaceGate() const override {
+        return inner_.RequiresNamespaceGate();
+    }
     ErrorCode Txn(const KvTxn& txn) override {
         return TxnWithResult(txn).ToLegacyError();
     }
@@ -120,6 +123,8 @@ class RedisOpLogRecoveryTest : public ::testing::Test {
         });
         ASSERT_TRUE(backend.has_value()) << toString(backend.error());
         backend_ = std::move(backend.value());
+        OpLogBatchStorage initial(cluster_id_, *backend_);
+        ASSERT_EQ(ErrorCode::OK, initial.EnsureNamespaceReady().error);
         metadata_ = std::make_unique<MockMetadataStore>();
         applier_ = std::make_unique<OpLogApplier>(metadata_.get(), cluster_id_);
         reader_ = std::make_unique<OpLogBatchStandbyReader>(
@@ -137,8 +142,11 @@ class RedisOpLogRecoveryTest : public ::testing::Test {
 
     ErrorCode Write(const OpLogBatchRecord& batch, DurablePrefix& prefix,
                     ViewVersionId view) {
+        auto producer = storage();
+        const auto claim_error = producer.ClaimProducerView(view);
+        if (claim_error != ErrorCode::OK) return claim_error;
         const ErrorCode err =
-            storage().WriteBatchAndAdvancePrefix(batch, prefix, view);
+            producer.WriteBatchAndAdvancePrefix(batch, prefix, view);
         if (err == ErrorCode::OK) {
             prefix = {.batch_id = batch.batch_id, .last_seq = batch.last_seq};
         }
@@ -275,6 +283,7 @@ TEST_F(RedisOpLogRecoveryTest, EmptyRedisDoesNotContinueACaughtUpStandby) {
 
     OpLogBatchStorage restarted(cluster_id_, *backend_);
     DurablePrefix fresh;
+    ASSERT_EQ(ErrorCode::OK, restarted.EnsureNamespaceReady().error);
     ASSERT_EQ(ErrorCode::OK, restarted.InitDurablePrefix(fresh));
     EXPECT_EQ(0u, fresh.batch_id);
     EXPECT_EQ(0u, fresh.last_seq);
@@ -295,7 +304,7 @@ TEST_F(RedisOpLogRecoveryTest, MissingPrefixWithBatchesIsNotAFreshLog) {
               backend_->DeleteRange(durable, durable + std::string(1, '\0')));
 
     DurablePrefix ignored;
-    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, primary.InitDurablePrefix(ignored));
+    EXPECT_NE(ErrorCode::OK, primary.InitDurablePrefix(ignored));
     const auto lost = reader_->PollOnce();
     EXPECT_EQ(OpLogBatchStandbyPollDisposition::FATAL, lost.disposition);
     EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, lost.error);

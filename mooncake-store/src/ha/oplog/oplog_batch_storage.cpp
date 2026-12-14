@@ -4,6 +4,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <limits>
 #include <string_view>
 
 #include <glog/logging.h>
@@ -71,6 +72,31 @@ bool IsAmbiguousTxnError(ErrorCode error) {
     return error == ErrorCode::ETCD_OPERATION_ERROR;
 }
 
+constexpr size_t kNamespaceValidationPageSize = 256;
+constexpr size_t kNamespaceValidationAttempts = 3;
+
+bool ParseCanonicalDecimal(std::string_view value, uint64_t& parsed) {
+    if (value.empty()) return false;
+    const auto result =
+        std::from_chars(value.data(), value.data() + value.size(), parsed);
+    return result.ec == std::errc() &&
+           result.ptr == value.data() + value.size() &&
+           std::to_string(parsed) == value;
+}
+
+bool ReadOptionalValue(HaKvBackend& backend, const std::string& key,
+                       std::optional<std::string>& value, ErrorCode& error) {
+    std::string read;
+    error = backend.Get(key, read);
+    if (error == ErrorCode::ETCD_KEY_NOT_EXIST) {
+        value.reset();
+        return true;
+    }
+    if (error != ErrorCode::OK) return false;
+    value = std::move(read);
+    return true;
+}
+
 }  // namespace
 
 OpLogBatchStorage::OpLogBatchStorage(std::string cluster_id,
@@ -80,9 +106,468 @@ OpLogBatchStorage::OpLogBatchStorage(std::string cluster_id,
         NormalizeAndValidateClusterId(cluster_id_) && !cluster_id_.empty();
 }
 
+NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
+    NamespaceMarkerCompare& marker, DurablePrefix* prefix_out,
+    bool validate_history) const {
+    using Disposition = NamespaceInitDisposition;
+    const std::array<std::string, 7> keys{
+        BuildNamespaceMarkerKey(cluster_id_),
+        BuildNamespaceResetKey(cluster_id_),
+        BuildDurablePrefixKey(cluster_id_),
+        BuildProducerViewKey(cluster_id_),
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_),
+        ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_),
+        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_)};
+    using Controls = std::array<std::optional<std::string>, 7>;
+    for (size_t attempt = 0; attempt < kNamespaceValidationAttempts;
+         ++attempt) {
+        Controls before;
+        std::array<ErrorCode, 7> before_errors{};
+        ErrorCode error = ErrorCode::OK;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (!ReadOptionalValue(backend_, keys[i], before[i], error) &&
+                error != ErrorCode::INCOMPLETE_OPLOG_CATCH_UP) {
+                return {Disposition::kRetryableFailure, error};
+            }
+            before_errors[i] = error;
+            if ((i < 5 && !before[i]) ||
+                error == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP) {
+                cold_start_required_ = true;
+            }
+            if (i == 0 && before[i]) {
+                NamespaceMarker decoded;
+                if (!DecodeNamespaceMarker(*before[i], &decoded) ||
+                    decoded.cluster_id != cluster_id_)
+                    cold_start_required_ = true;
+            }
+        }
+        marker = {before_errors[0] == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
+                      ? NamespaceMarkerCompare::Kind::kWrongType
+                  : before[0] ? NamespaceMarkerCompare::Kind::kValue
+                              : NamespaceMarkerCompare::Kind::kAbsent,
+                  before[0].value_or("")};
+        DurablePrefix prefix;
+        bool read_failed = false;
+        std::optional<uint64_t> tail_batch;
+        const auto validate = [&]() -> ErrorCode {
+            for (const auto read_error : before_errors) {
+                if (read_error == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP)
+                    return read_error;
+            }
+            NamespaceMarker decoded_marker;
+            if (!before[0] ||
+                !DecodeNamespaceMarker(*before[0], &decoded_marker) ||
+                decoded_marker.cluster_id != cluster_id_ || !before[1] ||
+                *before[1] != "initialized") {
+                return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+            }
+            if (!namespace_marker_.empty() && *before[0] != namespace_marker_) {
+                return ErrorCode::ETCD_TRANSACTION_FAIL;
+            }
+            uint64_t producer_view = 0;
+            uint64_t floor = 0;
+            if (!before[2] || !DecodeDurablePrefix(*before[2], &prefix) ||
+                (prefix.batch_id == 0) != (prefix.last_seq == 0) ||
+                !before[3] ||
+                !ParseCanonicalDecimal(*before[3], producer_view) ||
+                producer_view >
+                    static_cast<uint64_t>(
+                        std::numeric_limits<ViewVersionId>::max()) ||
+                (prefix.batch_id != 0 && producer_view == 0) || !before[4] ||
+                !ParseCanonicalDecimal(*before[4], floor) ||
+                floor > prefix.batch_id) {
+                return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+            }
+            std::array<std::optional<ha::BatchOpLogSnapshotDescriptor>, 2>
+                snapshots;
+            for (size_t i = 0; i < snapshots.size(); ++i) {
+                if (!before[5 + i]) continue;
+                auto snapshot =
+                    ha::DecodeBatchOpLogSnapshotDescriptor(*before[5 + i]);
+                if (!snapshot ||
+                    snapshot->last_included_batch_id > prefix.batch_id ||
+                    snapshot->last_included_seq > prefix.last_seq ||
+                    static_cast<uint64_t>(snapshot->producer_view_version) >
+                        producer_view ||
+                    (snapshot->last_included_batch_id == prefix.batch_id &&
+                     snapshot->last_included_seq != prefix.last_seq)) {
+                    return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+                }
+                snapshots[i] = std::move(*snapshot);
+            }
+            const auto& latest = snapshots[0];
+            const auto& fallback = snapshots[1];
+            if ((fallback &&
+                 (!latest || fallback->snapshot_id == latest->snapshot_id ||
+                  fallback->last_included_batch_id >=
+                      latest->last_included_batch_id ||
+                  fallback->last_included_seq >= latest->last_included_seq)) ||
+                (floor != 0 &&
+                 (!fallback || fallback->last_included_batch_id < floor))) {
+                return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+            }
+            if (!validate_history) return ErrorCode::OK;
+            const ErrorCode legacy_error = RejectLegacyLayout();
+            if (legacy_error != ErrorCode::OK) {
+                read_failed =
+                    legacy_error != ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+                return legacy_error;
+            }
+            uint64_t last_batch = floor;
+            std::optional<uint64_t> last_seq;
+            if (floor == 0) last_seq = 0;
+            for (const auto& snapshot : snapshots) {
+                if (snapshot && snapshot->last_included_batch_id == floor) {
+                    last_seq = snapshot->last_included_seq;
+                }
+            }
+            const auto range = BuildBatchRecordRange(cluster_id_, floor);
+            std::string begin = range.begin_key;
+            const std::string end =
+                BuildBatchRecordKey(cluster_id_, prefix.batch_id) + '\0';
+            std::vector<KvPair> page;
+            while (last_batch < prefix.batch_id && begin < end) {
+                page.clear();
+                const ErrorCode range_error = backend_.Range(
+                    begin, end, kNamespaceValidationPageSize, page);
+                if (range_error != ErrorCode::OK) {
+                    read_failed =
+                        range_error != ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+                    return range_error;
+                }
+                if (page.empty()) break;
+                for (const auto& kv : page) {
+                    uint64_t id = 0;
+                    OpLogBatchRecord batch;
+                    if (!TryParseBatchIdFromKey(kv.key, id) ||
+                        kv.key != BuildBatchRecordKey(cluster_id_, id) ||
+                        last_batch == UINT64_MAX || id != last_batch + 1 ||
+                        id > prefix.batch_id ||
+                        !DecodeOpLogBatchRecord(kv.value, &batch) ||
+                        batch.batch_id != id ||
+                        (last_seq && (*last_seq == UINT64_MAX ||
+                                      batch.first_seq != *last_seq + 1))) {
+                        return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+                    }
+                    for (const auto& snapshot : snapshots) {
+                        if (snapshot &&
+                            snapshot->last_included_batch_id == id &&
+                            snapshot->last_included_seq != batch.last_seq) {
+                            return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+                        }
+                    }
+                    last_batch = id;
+                    last_seq = batch.last_seq;
+                }
+                begin = page.back().key + '\0';
+            }
+            if (last_batch != prefix.batch_id || !last_seq ||
+                *last_seq != prefix.last_seq)
+                return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+
+            // Probe only one record beyond the observed prefix. Read controls
+            // afterwards so a concurrent atomic append can account for this
+            // tail without extending the history scan or waiting for idleness.
+            page.clear();
+            const auto tail_error = backend_.Range(end, range.end_key, 1, page);
+            if (tail_error != ErrorCode::OK) {
+                read_failed =
+                    tail_error != ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+                return tail_error;
+            }
+            if (!page.empty()) {
+                uint64_t id = 0;
+                if (!TryParseBatchIdFromKey(page.front().key, id) ||
+                    page.front().key != BuildBatchRecordKey(cluster_id_, id))
+                    return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+                tail_batch = id;
+            }
+            return ErrorCode::OK;
+        };
+        error = validate();
+        if (read_failed) return {Disposition::kRetryableFailure, error};
+
+        // Bound the scan by the prefix observed above: appends never extend it.
+        // Pruning or snapshot rotation may invalidate that observation; retry
+        // those changes rather than mistaking a concurrently deleted batch for
+        // corruption. A monotonic prefix/view advance alone needs no retry.
+        Controls after;
+        std::array<ErrorCode, 7> after_errors{};
+        for (size_t i = keys.size(); i-- > 0;) {
+            ErrorCode read_error = ErrorCode::OK;
+            if (!ReadOptionalValue(backend_, keys[i], after[i], read_error) &&
+                read_error != ErrorCode::INCOMPLETE_OPLOG_CATCH_UP) {
+                return {Disposition::kRetryableFailure, read_error};
+            }
+            after_errors[i] = read_error;
+            if (i == 0 && !after[i]) cold_start_required_ = true;
+        }
+        if (before_errors != after_errors) continue;
+        if (error != ErrorCode::OK) {
+            if (before != after) continue;
+            cold_start_required_ = true;
+            return {error == ErrorCode::ETCD_TRANSACTION_FAIL
+                        ? Disposition::kRetryableFailure
+                        : Disposition::kResetRequired,
+                    error};
+        }
+        if (before[0] != after[0] || before[1] != after[1] ||
+            before[4] != after[4] || before[5] != after[5] ||
+            before[6] != after[6])
+            continue;
+        DurablePrefix advanced;
+        uint64_t view_before = 0, view_after = 0;
+        if (!after[2] || !DecodeDurablePrefix(*after[2], &advanced) ||
+            (advanced.batch_id == 0) != (advanced.last_seq == 0) ||
+            advanced.batch_id < prefix.batch_id ||
+            advanced.last_seq < prefix.last_seq ||
+            (advanced.batch_id == prefix.batch_id &&
+             advanced.last_seq != prefix.last_seq) ||
+            (advanced.batch_id > prefix.batch_id &&
+             advanced.last_seq <= prefix.last_seq) ||
+            !after[3] || !ParseCanonicalDecimal(*before[3], view_before) ||
+            !ParseCanonicalDecimal(*after[3], view_after) ||
+            view_after < view_before ||
+            view_after > static_cast<uint64_t>(
+                             std::numeric_limits<ViewVersionId>::max()) ||
+            (advanced.batch_id != 0 && view_after == 0))
+            continue;
+        if (tail_batch && *tail_batch > advanced.batch_id) {
+            if (advanced.batch_id != prefix.batch_id) continue;
+            cold_start_required_ = true;
+            return {Disposition::kResetRequired,
+                    ErrorCode::INCOMPLETE_OPLOG_CATCH_UP};
+        }
+        if (prefix_out != nullptr) *prefix_out = prefix;
+        return {Disposition::kValidatedExisting, ErrorCode::OK};
+    }
+    return {Disposition::kRetryableFailure, ErrorCode::ETCD_TRANSACTION_FAIL};
+}
+
+NamespaceInitResult OpLogBatchStorage::EnsureNamespaceReady() {
+    using Disposition = NamespaceInitDisposition;
+    if (!IsValidClusterId())
+        return {Disposition::kResetFailed, ErrorCode::INVALID_PARAMS};
+    if (!backend_.RequiresNamespaceGate()) {
+        return {Disposition::kValidatedExisting, ErrorCode::OK};
+    }
+    const auto finish = [&](NamespaceInitResult result,
+                            const char* operation) -> NamespaceInitResult {
+        if (result.disposition == Disposition::kValidatedExisting &&
+            cold_start_required_) {
+            result.disposition = Disposition::kInitializedFresh;
+        }
+        switch (result.disposition) {
+            case Disposition::kInitializedFresh:
+                LOG(INFO) << "OpLog namespace state=Initialized cluster="
+                          << cluster_id_ << " operation=" << operation;
+                [[fallthrough]];
+            case Disposition::kValidatedExisting:
+                LOG(INFO) << "OpLog namespace state=Ready cluster="
+                          << cluster_id_ << " operation=" << operation;
+                break;
+            case Disposition::kRetryableFailure:
+                LOG(WARNING) << "OpLog namespace state=RetryableError cluster="
+                             << cluster_id_ << " operation=" << operation
+                             << " error=" << static_cast<int>(result.error);
+                break;
+            case Disposition::kResetRequired:
+                LOG(ERROR) << "OpLog namespace state=UnsafeHistory cluster="
+                           << cluster_id_ << " operation=" << operation
+                           << " error=" << static_cast<int>(result.error);
+                break;
+            case Disposition::kResetFailed:
+                LOG(ERROR) << "OpLog namespace state=ResetFailed cluster="
+                           << cluster_id_ << " operation=" << operation
+                           << " error=" << static_cast<int>(result.error);
+                break;
+        }
+        return result;
+    };
+    LOG(INFO) << "OpLog namespace state=Uninitialized cluster=" << cluster_id_;
+    if (!namespace_marker_.empty()) {
+        const auto error = ValidateNamespaceIncarnation();
+        if (error != ErrorCode::OK) {
+            return finish({Disposition::kRetryableFailure, error},
+                          "cached-incarnation-fence");
+        }
+    }
+    std::optional<std::string> observed_marker;
+    ErrorCode read_error = ErrorCode::OK;
+    if (!ReadOptionalValue(backend_, BuildNamespaceMarkerKey(cluster_id_),
+                           observed_marker, read_error) &&
+        read_error != ErrorCode::INCOMPLETE_OPLOG_CATCH_UP) {
+        return finish({Disposition::kRetryableFailure, read_error},
+                      "marker-read");
+    }
+    if (!observed_marker) {
+        cold_start_required_ = true;
+        LOG(INFO) << "OpLog namespace state=MarkerAbsent cluster="
+                  << cluster_id_;
+    }
+    if (observed_marker) {
+        NamespaceMarker decoded;
+        if (!DecodeNamespaceMarker(*observed_marker, &decoded) ||
+            decoded.cluster_id != cluster_id_)
+            cold_start_required_ = true;
+    }
+    LOG(INFO) << "OpLog namespace state=Validating cluster=" << cluster_id_;
+    NamespaceMarkerCompare expected_marker;
+    auto result = ValidateNamespaceState(expected_marker);
+    if (result.disposition == Disposition::kValidatedExisting) {
+        const auto error = BindNamespaceMarker(expected_marker.value);
+        if (!observed_marker || expected_marker.value != *observed_marker)
+            cold_start_required_ = true;
+        return finish(
+            error == ErrorCode::OK
+                ? result
+                : NamespaceInitResult{Disposition::kRetryableFailure, error},
+            "validated-incarnation-fence");
+    }
+    if (result.disposition != Disposition::kResetRequired) {
+        return finish(result, "namespace-validation");
+    }
+    cold_start_required_ = true;
+    if (!namespace_marker_.empty()) {
+        return finish(result, "reset-blocked-by-cached-incarnation");
+    }
+    if (expected_marker.kind != NamespaceMarkerCompare::Kind::kAbsent) {
+        LOG(WARNING) << "OpLog namespace state=UnsafeHistory cluster="
+                     << cluster_id_
+                     << " error=" << static_cast<int>(result.error)
+                     << "; full reset required";
+    } else if (observed_marker) {
+        LOG(INFO) << "OpLog namespace state=MarkerAbsent cluster="
+                  << cluster_id_;
+    }
+    LOG(INFO) << "OpLog namespace state=Resetting cluster=" << cluster_id_;
+    const std::string initialized =
+        EncodeNamespaceMarker({.cluster_id = cluster_id_,
+                               .incarnation = UuidToString(generate_uuid())});
+    const auto reset =
+        backend_.ResetNamespace(cluster_id_, expected_marker, initialized);
+    if (reset.status == KvWriteStatus::kRejected) {
+        return finish({Disposition::kResetFailed, reset.ToLegacyError()},
+                      "reset-rejected");
+    }
+    if (reset.status == KvWriteStatus::kOutcomeUnknown ||
+        reset.status == KvWriteStatus::kFailedBeforeCommit) {
+        return finish({Disposition::kRetryableFailure, reset.ToLegacyError()},
+                      "reset-unconfirmed");
+    }
+
+    // A competing owner may have completed an ACK-gated baseline. Validate
+    // that incarnation without assuming our compare-failed reset succeeded.
+    LOG(INFO) << "OpLog namespace state=Validating cluster=" << cluster_id_
+              << " operation=reset-reconciliation outcome="
+              << static_cast<int>(reset.status);
+    NamespaceMarkerCompare current_marker;
+    result = ValidateNamespaceState(current_marker);
+    if (result.disposition == Disposition::kValidatedExisting &&
+        (current_marker.kind != expected_marker.kind ||
+         current_marker.value != expected_marker.value)) {
+        const auto error = BindNamespaceMarker(current_marker.value);
+        return finish({error == ErrorCode::OK ? Disposition::kInitializedFresh
+                                              : Disposition::kRetryableFailure,
+                       error},
+                      "reset-incarnation-fence");
+    }
+    if (result.disposition == Disposition::kRetryableFailure) {
+        return finish(result, "reset-reconciliation");
+    }
+    if (reset.status == KvWriteStatus::kCommitted) {
+        return finish(
+            {Disposition::kResetFailed, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP},
+            "reset-baseline-validation");
+    }
+    return finish({Disposition::kRetryableFailure, reset.ToLegacyError()},
+                  "reset-incomplete-or-contended");
+}
+
+ErrorCode OpLogBatchStorage::BindNamespaceMarker(const std::string& marker) {
+    if (!backend_.RequiresNamespaceGate()) return ErrorCode::OK;
+    NamespaceMarker decoded;
+    if (!IsValidClusterId() || !DecodeNamespaceMarker(marker, &decoded) ||
+        decoded.cluster_id != cluster_id_ ||
+        (!namespace_marker_.empty() && namespace_marker_ != marker)) {
+        return ErrorCode::ETCD_TRANSACTION_FAIL;
+    }
+    if (namespace_marker_.empty()) namespace_marker_ = marker;
+    return ValidateNamespaceIncarnation();
+}
+
+ErrorCode OpLogBatchStorage::CaptureNamespaceIncarnation() {
+    if (!backend_.RequiresNamespaceGate()) return ErrorCode::OK;
+    if (!namespace_marker_.empty()) return ValidateNamespaceIncarnation();
+    std::string marker;
+    const auto error =
+        backend_.Get(BuildNamespaceMarkerKey(cluster_id_), marker);
+    if (error != ErrorCode::OK) {
+        if (error == ErrorCode::ETCD_KEY_NOT_EXIST ||
+            error == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP)
+            cold_start_required_ = true;
+        return error == ErrorCode::ETCD_KEY_NOT_EXIST
+                   ? ErrorCode::ETCD_TRANSACTION_FAIL
+                   : error;
+    }
+    return BindNamespaceMarker(marker);
+}
+
+ErrorCode OpLogBatchStorage::ValidateNamespaceIncarnation() const {
+    if (!backend_.RequiresNamespaceGate()) return ErrorCode::OK;
+    if (namespace_marker_.empty()) return ErrorCode::ETCD_TRANSACTION_FAIL;
+    std::string value;
+    auto error = backend_.Get(BuildNamespaceResetKey(cluster_id_), value);
+    if (error == ErrorCode::ETCD_KEY_NOT_EXIST ||
+        (error == ErrorCode::OK && value != "initialized")) {
+        cold_start_required_ = true;
+        return ErrorCode::ETCD_TRANSACTION_FAIL;
+    }
+    if (error == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP)
+        cold_start_required_ = true;
+    if (error != ErrorCode::OK) return error;
+    error = backend_.Get(BuildNamespaceMarkerKey(cluster_id_), value);
+    if (error == ErrorCode::ETCD_KEY_NOT_EXIST ||
+        (error == ErrorCode::OK && value != namespace_marker_)) {
+        cold_start_required_ = true;
+        return ErrorCode::ETCD_TRANSACTION_FAIL;
+    }
+    if (error == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP)
+        cold_start_required_ = true;
+    return error;
+}
+
+ErrorCode OpLogBatchStorage::ValidateNamespaceControls() const {
+    if (!IsValidClusterId()) return ErrorCode::INVALID_PARAMS;
+    if (!backend_.RequiresNamespaceGate()) return ErrorCode::OK;
+    if (namespace_marker_.empty()) return ErrorCode::ETCD_TRANSACTION_FAIL;
+    NamespaceMarkerCompare marker;
+    return ValidateNamespaceState(marker, nullptr, false).error;
+}
+
+void OpLogBatchStorage::AddNamespaceCompares(KvTxn& txn) const {
+    if (!backend_.RequiresNamespaceGate()) return;
+    txn.compares.push_back({.key = BuildNamespaceMarkerKey(cluster_id_),
+                            .kind = KvCompareKind::kValueEquals,
+                            .expected_value = namespace_marker_});
+    txn.compares.push_back({.key = BuildNamespaceResetKey(cluster_id_),
+                            .kind = KvCompareKind::kValueEquals,
+                            .expected_value = "initialized"});
+}
+
 ErrorCode OpLogBatchStorage::InitDurablePrefix(DurablePrefix& prefix) {
     if (!IsValidClusterId()) {
         return ErrorCode::INVALID_PARAMS;
+    }
+    if (backend_.RequiresNamespaceGate()) {
+        auto error = CaptureNamespaceIncarnation();
+        if (error != ErrorCode::OK) return error;
+        NamespaceMarkerCompare marker;
+        const auto result = ValidateNamespaceState(marker, &prefix);
+        if (result.error != ErrorCode::OK) return result.error;
+        return marker.value == namespace_marker_
+                   ? ValidateNamespaceIncarnation()
+                   : ErrorCode::ETCD_TRANSACTION_FAIL;
     }
     ErrorCode err = RejectLegacyLayout();
     if (err != ErrorCode::OK) {
@@ -167,6 +652,10 @@ ErrorCode OpLogBatchStorage::ReadProducerView(
     if (err != ErrorCode::OK) {
         return err;
     }
+    if (backend_.RequiresNamespaceGate() && value == "0") {
+        producer_view_version = 0;
+        return ErrorCode::OK;
+    }
     if (!TryParseProducerView(value, producer_view_version)) {
         LOG(ERROR) << "Invalid producer view value: cluster=" << cluster_id_;
         return ErrorCode::INTERNAL_ERROR;
@@ -195,10 +684,14 @@ ErrorCode OpLogBatchStorage::ClaimProducerView(
         !backend_.SupportsTxn()) {
         return ErrorCode::INVALID_PARAMS;
     }
+    ErrorCode namespace_error = CaptureNamespaceIncarnation();
+    if (namespace_error != ErrorCode::OK) return namespace_error;
 
     const std::string key = BuildProducerViewKey(cluster_id_);
     const std::string requested_value = std::to_string(producer_view_version);
     while (true) {
+        namespace_error = ValidateNamespaceIncarnation();
+        if (namespace_error != ErrorCode::OK) return namespace_error;
         std::string current_value;
         ErrorCode err = backend_.Get(key, current_value);
         if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST) {
@@ -206,9 +699,13 @@ ErrorCode OpLogBatchStorage::ClaimProducerView(
         }
 
         const bool key_missing = err == ErrorCode::ETCD_KEY_NOT_EXIST;
+        if (key_missing && backend_.RequiresNamespaceGate()) {
+            return ErrorCode::ETCD_TRANSACTION_FAIL;
+        }
         if (!key_missing) {
             ViewVersionId current_view = 0;
-            if (!TryParseProducerView(current_value, current_view)) {
+            if (!(backend_.RequiresNamespaceGate() && current_value == "0") &&
+                !TryParseProducerView(current_value, current_view)) {
                 LOG(ERROR) << "Invalid producer view value while claiming: "
                            << "cluster=" << cluster_id_;
                 return ErrorCode::INTERNAL_ERROR;
@@ -221,11 +718,12 @@ ErrorCode OpLogBatchStorage::ClaimProducerView(
                 return ErrorCode::ETCD_TRANSACTION_FAIL;
             }
             if (current_view == producer_view_version) {
-                return ErrorCode::OK;
+                return ValidateNamespaceIncarnation();
             }
         }
 
         KvTxn txn;
+        AddNamespaceCompares(txn);
         txn.compares.push_back(
             {.key = key,
              .kind = key_missing ? KvCompareKind::kKeyNotExists
@@ -241,7 +739,7 @@ ErrorCode OpLogBatchStorage::ClaimProducerView(
             ErrorCode read_err = ReadProducerView(current_view);
             if (read_err == ErrorCode::OK) {
                 if (current_view == producer_view_version) {
-                    return ErrorCode::OK;
+                    return ValidateNamespaceIncarnation();
                 }
                 if (current_view > producer_view_version) {
                     return ErrorCode::ETCD_TRANSACTION_FAIL;
@@ -274,7 +772,7 @@ ErrorCode OpLogBatchStorage::ValidateProducerView(
                      << ", current=" << current_view;
         return ErrorCode::ETCD_TRANSACTION_FAIL;
     }
-    return ErrorCode::OK;
+    return ValidateNamespaceIncarnation();
 }
 
 ErrorCode OpLogBatchStorage::ValidateDurablePrefixAtStartup(
@@ -346,6 +844,10 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
     if (!backend_.SupportsTxn()) {
         return ErrorCode::INVALID_PARAMS;
     }
+    if (backend_.RequiresNamespaceGate() &&
+        (producer_view_version == nullptr || namespace_marker_.empty())) {
+        return ErrorCode::ETCD_TRANSACTION_FAIL;
+    }
     std::string reason;
     if (!ValidateOpLogBatchRecordShape(batch, &reason)) {
         LOG(ERROR) << "Invalid OpLog batch record: " << reason;
@@ -382,6 +884,7 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
         encoded_batch.size());
 #endif
     KvTxn txn;
+    AddNamespaceCompares(txn);
     if (producer_view_version != nullptr) {
         txn.compares.push_back(
             {.key = BuildProducerViewKey(cluster_id_),
@@ -428,6 +931,8 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
     if (err != ErrorCode::ETCD_TRANSACTION_FAIL && !IsAmbiguousTxnError(err)) {
         return err;
     }
+    const ErrorCode namespace_error = ValidateNamespaceIncarnation();
+    if (namespace_error != ErrorCode::OK) return namespace_error;
 
     if (producer_view_version != nullptr) {
         ViewVersionId current_view = 0;
@@ -453,7 +958,7 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
         !SameBatchRecord(batch, current_batch)) {
         return err;
     }
-    return ErrorCode::OK;
+    return ValidateNamespaceIncarnation();
 }
 
 ErrorCode OpLogBatchStorage::ReadBatch(uint64_t batch_id,

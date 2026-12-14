@@ -22,6 +22,9 @@
 #include <xxhash.h>
 
 #include "ha_metric_manager.h"
+#include "crc32c.h"
+#include "ha/snapshot/batch_oplog/codec.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
 #include "master_service.h"
 #include "metadata_store.h"
 #include "ha/common/advancing_suffix_lag_backend.h"
@@ -209,7 +212,7 @@ class FakeHaKvBackend : public HaKvBackend {
         return serializable_range_calls_;
     }
 
-   private:
+   protected:
     ErrorCode RangeLocked(std::string_view begin_key, std::string_view end_key,
                           size_t limit, std::vector<KvPair>& kvs) {
         kvs.clear();
@@ -230,6 +233,122 @@ class FakeHaKvBackend : public HaKvBackend {
     size_t stale_serializable_ranges_{0};
     int range_calls_{0};
     int serializable_range_calls_{0};
+};
+
+class NamespaceBackend final : public FakeHaKvBackend {
+   public:
+    bool RequiresNamespaceGate() const override { return true; }
+    KvWriteResult ResetNamespace(std::string_view cluster,
+                                 const NamespaceMarkerCompare& expected,
+                                 const std::string& marker) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++reset_calls;
+        const std::string id(cluster);
+        const auto owner = values_.find(BuildNamespaceResetKey(id));
+        if (owner != values_.end() && owner->second == "unconfirmed-owner") {
+            return KvWriteResult::FromError(ErrorCode::ETCD_TRANSACTION_FAIL);
+        }
+        auto it = values_.find(BuildNamespaceMarkerKey(id));
+        if (expected.kind == NamespaceMarkerCompare::Kind::kWrongType ||
+            (expected.kind == NamespaceMarkerCompare::Kind::kValue
+                 ? it == values_.end() || it->second != expected.value
+                 : it != values_.end())) {
+            return KvWriteResult::FromError(ErrorCode::ETCD_TRANSACTION_FAIL);
+        }
+        const auto root = "/oplog/" + id + "/";
+        for (auto current = values_.lower_bound(root);
+             current != values_.end() && current->first.starts_with(root);) {
+            current = values_.erase(current);
+        }
+        values_[BuildNamespaceMarkerKey(id)] = marker;
+        values_[BuildNamespaceResetKey(id)] =
+            baseline_ack_unknown ? "unconfirmed-owner" : "initialized";
+        values_[BuildDurablePrefixKey(id)] = EncodeDurablePrefix({});
+        values_[BuildProducerViewKey(id)] = "0";
+        values_[ha::BuildBatchOpLogSnapshotCompactionFloorKey(id)] = "0";
+        if (baseline_ack_unknown) {
+            return KvWriteResult::FromError(ErrorCode::ETCD_OPERATION_ERROR);
+        }
+        auto callback = std::move(after_reset);
+        lock.unlock();
+        if (callback) callback();
+        return KvWriteResult::Committed();
+    }
+    ErrorCode Txn(const KvTxn& txn) override {
+        ++txn_calls;
+        return FakeHaKvBackend::Txn(txn);
+    }
+    void EraseMarker(const std::string& cluster) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        values_.erase(BuildNamespaceMarkerKey(cluster));
+    }
+    void Erase(const std::string& key) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        values_.erase(key);
+    }
+    std::function<void()> after_reset;
+    bool baseline_ack_unknown{false};
+    std::atomic<int> reset_calls{0};
+    std::atomic<int> txn_calls{0};
+};
+
+class CountingSnapshotStore final : public SnapshotObjectStore {
+   public:
+    tl::expected<void, std::string> UploadBuffer(
+        const std::string& key, const std::vector<uint8_t>& bytes) override {
+        objects[key] = std::string(bytes.begin(), bytes.end());
+        return {};
+    }
+    tl::expected<void, std::string> UploadString(
+        const std::string& key, const std::string& value) override {
+        objects[key] = value;
+        return {};
+    }
+    tl::expected<void, std::string> DownloadString(
+        const std::string& key, std::string& value) override {
+        ++read_calls;
+        const auto found = objects.find(key);
+        if (found == objects.end()) return tl::make_unexpected("missing");
+        value = found->second;
+        return {};
+    }
+    tl::expected<void, std::string> DownloadBuffer(
+        const std::string& key, std::vector<uint8_t>& bytes) override {
+        std::string value;
+        auto result = DownloadString(key, value);
+        if (result) bytes.assign(value.begin(), value.end());
+        return result;
+    }
+    tl::expected<void, std::string> DeleteObjectsWithPrefix(
+        const std::string& prefix) override {
+        std::erase_if(objects, [&](const auto& entry) {
+            return entry.first.starts_with(prefix);
+        });
+        return {};
+    }
+    tl::expected<void, std::string> ListObjectsWithPrefix(
+        const std::string& prefix, std::vector<std::string>& keys) override {
+        ++read_calls;
+        keys.clear();
+        for (const auto& [key, value] : objects)
+            if (key.starts_with(prefix)) keys.push_back(key);
+        return {};
+    }
+    tl::expected<SnapshotObjectInspection, std::string> InspectObject(
+        const std::string& key) override {
+        std::string value;
+        auto result = DownloadString(key, value);
+        if (!result) return tl::make_unexpected(result.error());
+        return SnapshotObjectInspection{
+            .stored_size = value.size(),
+            .crc32c = Crc32cValue(value.data(), value.size())};
+    }
+    bool IsNotFoundError(const std::string& error) const override {
+        return error == "missing";
+    }
+    std::string GetConnectionInfo() const override { return "memory"; }
+    std::map<std::string, std::string> objects;
+    std::atomic<int> read_calls{0};
 };
 
 OpLogBatchRecord MakeBatch(uint64_t batch_id, uint64_t first_seq,
@@ -329,6 +448,290 @@ class HotStandbyServiceTest : public ::testing::Test {
     std::string oplog_endpoints_;
     std::string cluster_id_;
 };
+
+class NamespaceGateTest : public HotStandbyServiceTest {
+   protected:
+    void SetUp() override {
+        HotStandbyServiceTest::SetUp();
+        config_.enable_snapshot_bootstrap = true;
+        config_.oplog_poll_interval_ms = 5;
+        config_.batch_oplog_retry_timeout_sec = 0;
+        backend_ = std::make_shared<NamespaceBackend>();
+        service_ = std::make_unique<HotStandbyService>(config_);
+        service_->SetCatchUpBatchKvBackendForTesting(backend_);
+        service_->SetBatchOpLogSnapshotProvider(
+            std::make_unique<BatchOpLogSnapshotProvider>(
+                cluster_id_, *backend_, objects_, "snapshots"));
+    }
+    void TearDown() override {
+        // The provider references objects_, which is owned by this fixture.
+        service_.reset();
+        HotStandbyServiceTest::TearDown();
+    }
+    void SeedSnapshot() {
+        OpLogBatchStorage storage(cluster_id_, *backend_);
+        ASSERT_EQ(ErrorCode::OK, storage.EnsureNamespaceReady().error);
+        ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(7));
+        ASSERT_EQ(ErrorCode::OK, storage.WriteBatchAndAdvancePrefix(
+                                     MakeBatch(1, 1, 1), {}, 7));
+        StandbyObjectMetadata metadata;
+        metadata.client_id = {1, 2};
+        metadata.size = 64;
+        const auto chunk =
+            EncodeBatchOpLogSnapshotObjectChunk(0, {{.tenant_id = "default",
+                                                     .key = "old-snapshot",
+                                                     .metadata = metadata}});
+        const auto segments = EncodeBatchOpLogSnapshotSegments({});
+        const std::string snapshot_id = "1-7";
+        const auto chunk_key = ha::BuildBatchOpLogSnapshotObjectChunkKey(
+            "snapshots", snapshot_id, 0);
+        const auto segments_key =
+            ha::BuildBatchOpLogSnapshotSegmentsKey("snapshots", snapshot_id);
+        ASSERT_TRUE(objects_.UploadBuffer(chunk_key, chunk));
+        ASSERT_TRUE(objects_.UploadBuffer(segments_key, segments));
+        ha::BatchOpLogSnapshotManifest manifest;
+        manifest.snapshot_id = snapshot_id;
+        manifest.last_included_batch_id = manifest.last_included_seq = 1;
+        manifest.producer_view_version = 7;
+        manifest.segments = {
+            .key = segments_key,
+            .stored_size = segments.size(),
+            .crc32c = Crc32cValue(segments.data(), segments.size())};
+        manifest.object_chunks = {
+            {.chunk_index = 0,
+             .key = chunk_key,
+             .object_count = 1,
+             .stored_size = chunk.size(),
+             .crc32c = Crc32cValue(chunk.data(), chunk.size())}};
+        const auto manifest_bytes =
+            ha::EncodeBatchOpLogSnapshotManifest(manifest);
+        const auto manifest_key =
+            ha::BuildBatchOpLogSnapshotManifestKey("snapshots", snapshot_id);
+        ASSERT_TRUE(objects_.UploadString(manifest_key, manifest_bytes));
+        ha::BatchOpLogSnapshotDescriptor descriptor;
+        descriptor.snapshot_id = snapshot_id;
+        descriptor.last_included_batch_id = descriptor.last_included_seq = 1;
+        descriptor.producer_view_version = 7;
+        descriptor.manifest_key = manifest_key;
+        descriptor.manifest_size = manifest_bytes.size();
+        descriptor.manifest_crc32c =
+            Crc32cValue(manifest_bytes.data(), manifest_bytes.size());
+        const auto bytes = ha::EncodeBatchOpLogSnapshotDescriptor(descriptor);
+        ASSERT_TRUE(objects_.UploadString(
+            ha::BuildBatchOpLogSnapshotDescriptorKey("snapshots", snapshot_id),
+            bytes));
+        ASSERT_EQ(
+            ErrorCode::OK,
+            backend_->Put(ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_),
+                          bytes));
+    }
+    std::shared_ptr<NamespaceBackend> backend_;
+    CountingSnapshotStore objects_;
+};
+
+TEST_F(NamespaceGateTest, MissingMarkerDiscardsMemoryAndNeverLoadsOldSnapshot) {
+    SeedSnapshot();
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+    ASSERT_EQ(1u, service_->GetMetadataCount());
+    ASSERT_GT(objects_.read_calls.load(), 0);
+    service_->MarkAppliedCursorForRestart();
+    service_->Stop();
+    backend_->EraseMarker(cluster_id_);
+    objects_.read_calls = 0;
+    const auto restores = HAMetricManager::instance()
+                              .get_snapshot_operation(
+                                  HAMetricManager::SnapshotOperation::Bootstrap)
+                              .total;
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+    EXPECT_EQ(0, objects_.read_calls.load());
+    EXPECT_EQ(restores, HAMetricManager::instance()
+                            .get_snapshot_operation(
+                                HAMetricManager::SnapshotOperation::Bootstrap)
+                            .total);
+    EXPECT_EQ(0u, service_->GetMetadataCount());
+    EXPECT_EQ(0u, service_->GetLatestAppliedSequenceId());
+    StandbySnapshot snapshot;
+    ASSERT_EQ(ErrorCode::OK, service_->PromoteAndExportSnapshot(snapshot));
+    EXPECT_TRUE(snapshot.objects.empty());
+    EXPECT_TRUE(snapshot.segments.empty());
+    EXPECT_EQ(0u, snapshot.oplog_sequence_id);
+}
+
+TEST_F(NamespaceGateTest, ExistingNamespaceIsReadOnlyAndRestoresSnapshot) {
+    SeedSnapshot();
+    const auto resets = backend_->reset_calls.load();
+    const auto txns = backend_->txn_calls.load();
+    std::string marker_before, marker_after, view_before, view_after;
+    ASSERT_EQ(ErrorCode::OK, backend_->Get(BuildNamespaceMarkerKey(cluster_id_),
+                                           marker_before));
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Get(BuildProducerViewKey(cluster_id_), view_before));
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+    EXPECT_EQ(1u, service_->GetMetadataCount());
+    service_->Stop();
+    EXPECT_EQ(resets, backend_->reset_calls.load());
+    EXPECT_EQ(txns, backend_->txn_calls.load());
+    ASSERT_EQ(ErrorCode::OK, backend_->Get(BuildNamespaceMarkerKey(cluster_id_),
+                                           marker_after));
+    ASSERT_EQ(ErrorCode::OK,
+              backend_->Get(BuildProducerViewKey(cluster_id_), view_after));
+    EXPECT_EQ(marker_before, marker_after);
+    EXPECT_EQ(view_before, view_after);
+}
+
+TEST_F(NamespaceGateTest, ReadFailureDoesNotResetOrLoadSnapshot) {
+    SeedSnapshot();
+    const auto resets = backend_->reset_calls.load();
+    backend_->SetGetError(ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR,
+              service_->Start("", "", cluster_id_));
+    EXPECT_EQ(resets, backend_->reset_calls.load());
+    EXPECT_EQ(0, objects_.read_calls.load());
+    EXPECT_FALSE(service_->IsReadyForPromotion());
+}
+
+TEST_F(NamespaceGateTest, LostMarkerBlocksPromotionCallback) {
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+    std::atomic<int> promotions{0};
+    service_->SetBatchOpLogSnapshotPromotionCallback([&] { ++promotions; });
+    backend_->EraseMarker(cluster_id_);
+    EXPECT_NE(ErrorCode::OK, service_->Promote());
+    EXPECT_EQ(0, promotions.load());
+}
+
+TEST_F(NamespaceGateTest, UnconfirmedBaselineBlocksBothStandbysAndProvider) {
+    backend_->baseline_ack_unknown = true;
+    const auto restores = HAMetricManager::instance()
+                              .get_snapshot_operation(
+                                  HAMetricManager::SnapshotOperation::Bootstrap)
+                              .total;
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR,
+              service_->Start("", "", cluster_id_));
+    EXPECT_FALSE(service_->IsReadyForPromotion());
+    HotStandbyService contender(config_);
+    contender.SetCatchUpBatchKvBackendForTesting(backend_);
+    contender.SetBatchOpLogSnapshotProvider(
+        std::make_unique<BatchOpLogSnapshotProvider>(cluster_id_, *backend_,
+                                                     objects_, "snapshots"));
+    EXPECT_NE(ErrorCode::OK, contender.Start("", "", cluster_id_));
+    EXPECT_FALSE(contender.IsReadyForPromotion());
+    EXPECT_NE(ErrorCode::OK, contender.Promote());
+    OpLogBatchStorage producer(cluster_id_, *backend_);
+    EXPECT_NE(ErrorCode::OK, producer.ClaimProducerView(7));
+    EXPECT_EQ(0, objects_.read_calls.load());
+    EXPECT_EQ(restores, HAMetricManager::instance()
+                            .get_snapshot_operation(
+                                HAMetricManager::SnapshotOperation::Bootstrap)
+                            .total);
+    // Expired owner is taken over through a full reset, not by adopting the
+    // visible but unconfirmed baseline.
+    backend_->Erase(BuildNamespaceResetKey(cluster_id_));
+    backend_->baseline_ack_unknown = false;
+    ASSERT_EQ(ErrorCode::OK, contender.Start("", "", cluster_id_));
+    StandbySnapshot snapshot;
+    ASSERT_EQ(ErrorCode::OK, contender.PromoteAndExportSnapshot(snapshot));
+    EXPECT_EQ(0u, snapshot.oplog_sequence_id);
+    EXPECT_TRUE(snapshot.objects.empty());
+}
+
+TEST_F(NamespaceGateTest, ColdDecisionSurvivesReconciliationFailureAndRestart) {
+    SeedSnapshot();
+    backend_->EraseMarker(cluster_id_);
+    backend_->after_reset = [&] {
+        OpLogBatchStorage producer(cluster_id_, *backend_);
+        ASSERT_EQ(ErrorCode::OK, producer.ClaimProducerView(8));
+        ASSERT_EQ(ErrorCode::OK, producer.WriteBatchAndAdvancePrefix(
+                                     MakeBatch(1, 1, 1), {}, 8));
+        backend_->FailNextGet(ErrorCode::ETCD_OPERATION_ERROR);
+    };
+    const auto restores = HAMetricManager::instance()
+                              .get_snapshot_operation(
+                                  HAMetricManager::SnapshotOperation::Bootstrap)
+                              .total;
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR,
+              service_->Start("", "", cluster_id_));
+    EXPECT_FALSE(service_->IsReadyForPromotion());
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+    StandbySnapshot snapshot;
+    ASSERT_EQ(ErrorCode::OK, service_->PromoteAndExportSnapshot(snapshot));
+    EXPECT_EQ(1u, snapshot.oplog_sequence_id);
+    ASSERT_EQ(1u, snapshot.objects.size());
+    EXPECT_EQ("batch_key_1", snapshot.objects.front().key);
+    EXPECT_EQ(0, objects_.read_calls.load());
+    EXPECT_EQ(restores, HAMetricManager::instance()
+                            .get_snapshot_operation(
+                                HAMetricManager::SnapshotOperation::Bootstrap)
+                            .total);
+}
+
+TEST_F(NamespaceGateTest, ColdDecisionSurvivesRetryWithinStart) {
+    SeedSnapshot();
+    backend_->EraseMarker(cluster_id_);
+    config_.batch_oplog_retry_timeout_sec = 1;
+    service_ = std::make_unique<HotStandbyService>(config_);
+    service_->SetCatchUpBatchKvBackendForTesting(backend_);
+    service_->SetBatchOpLogSnapshotProvider(
+        std::make_unique<BatchOpLogSnapshotProvider>(cluster_id_, *backend_,
+                                                     objects_, "snapshots"));
+    backend_->after_reset = [&] {
+        OpLogBatchStorage producer(cluster_id_, *backend_);
+        ASSERT_EQ(ErrorCode::OK, producer.ClaimProducerView(8));
+        ASSERT_EQ(ErrorCode::OK, producer.WriteBatchAndAdvancePrefix(
+                                     MakeBatch(1, 1, 1), {}, 8));
+        backend_->FailNextGet(ErrorCode::ETCD_OPERATION_ERROR);
+    };
+    const auto restores = HAMetricManager::instance()
+                              .get_snapshot_operation(
+                                  HAMetricManager::SnapshotOperation::Bootstrap)
+                              .total;
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+    StandbySnapshot snapshot;
+    ASSERT_EQ(ErrorCode::OK, service_->PromoteAndExportSnapshot(snapshot));
+    EXPECT_EQ(1u, snapshot.oplog_sequence_id);
+    EXPECT_EQ(0, objects_.read_calls.load());
+    EXPECT_EQ(restores, HAMetricManager::instance()
+                            .get_snapshot_operation(
+                                HAMetricManager::SnapshotOperation::Bootstrap)
+                            .total);
+}
+
+TEST_F(NamespaceGateTest, PureOpLogPromotionRejectsMissingRequiredControls) {
+    SeedSnapshot();
+    config_.enable_snapshot_bootstrap = false;
+    const std::vector<std::string> required{
+        BuildDurablePrefixKey(cluster_id_), BuildProducerViewKey(cluster_id_),
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_)};
+    for (const auto& key : required) {
+        SCOPED_TRACE(key);
+        service_ = std::make_unique<HotStandbyService>(config_);
+        service_->SetCatchUpBatchKvBackendForTesting(backend_);
+        ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+        std::string before;
+        ASSERT_EQ(ErrorCode::OK, backend_->Get(key, before));
+        backend_->Erase(key);
+        std::atomic<int> promotions{0};
+        service_->SetBatchOpLogSnapshotPromotionCallback([&] { ++promotions; });
+        StandbySnapshot snapshot;
+        EXPECT_NE(ErrorCode::OK, service_->PromoteAndExportSnapshot(snapshot));
+        EXPECT_EQ(0, promotions.load());
+        service_->Stop();
+        ASSERT_EQ(ErrorCode::OK, backend_->Put(key, before));
+    }
+}
+
+TEST_F(NamespaceGateTest, PureOpLogPromotionStillReplaysValidatedHistory) {
+    SeedSnapshot();
+    config_.enable_snapshot_bootstrap = false;
+    service_ = std::make_unique<HotStandbyService>(config_);
+    service_->SetCatchUpBatchKvBackendForTesting(backend_);
+    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+    StandbySnapshot snapshot;
+    ASSERT_EQ(ErrorCode::OK, service_->PromoteAndExportSnapshot(snapshot));
+    EXPECT_EQ(1u, snapshot.oplog_sequence_id);
+    ASSERT_EQ(1u, snapshot.objects.size());
+    EXPECT_EQ("batch_key_1", snapshot.objects.front().key);
+    EXPECT_EQ(0, objects_.read_calls.load());
+}
 
 class BootstrapCancellationTest : public HotStandbyServiceTest,
                                   public ::testing::WithParamInterface<bool> {

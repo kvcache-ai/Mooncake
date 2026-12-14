@@ -19,6 +19,10 @@ namespace {
 
 class FakeHaKvBackend : public HaKvBackend {
    public:
+    bool namespace_gate_required{false};
+    bool RequiresNamespaceGate() const override {
+        return namespace_gate_required;
+    }
     ErrorCode DeleteRange(std::string_view, std::string_view) override {
         return ErrorCode::INVALID_PARAMS;
     }
@@ -134,6 +138,76 @@ OpLogBatchRecord MakeBatch(uint64_t batch_id, uint64_t first_seq,
 }
 
 }  // namespace
+
+TEST(OpLogBatchStandbyReaderTest, NamespaceRequiresControlsFromFirstPoll) {
+    const std::vector<std::string> required{
+        BuildDurablePrefixKey("clusterA"), BuildProducerViewKey("clusterA"),
+        "/oplog/clusterA/snapshot/compaction_floor"};
+    for (const bool already_polled : {false, true}) {
+        for (const auto& missing : required) {
+            SCOPED_TRACE(missing);
+            SCOPED_TRACE(already_polled);
+            FakeHaKvBackend backend;
+            backend.namespace_gate_required = true;
+            backend.Put(BuildDurablePrefixKey("clusterA"),
+                        EncodeDurablePrefix({1, 1}));
+            backend.Put(BuildProducerViewKey("clusterA"), "7");
+            backend.Put("/oplog/clusterA/snapshot/compaction_floor", "0");
+            backend.Put(BuildBatchRecordKey("clusterA", 1),
+                        EncodeOpLogBatchRecord(MakeBatch(1, 1, 1)));
+            MockMetadataStore metadata;
+            OpLogApplier applier(&metadata, "clusterA");
+            OpLogBatchStandbyReader reader("clusterA", backend, applier);
+            if (already_polled) {
+                ASSERT_EQ(ErrorCode::OK, reader.PollOnce().error);
+                ASSERT_EQ(2u, applier.GetExpectedSequenceId());
+            }
+            backend.Erase(missing);
+            const auto result = reader.PollOnce();
+            EXPECT_EQ(OpLogBatchStandbyPollDisposition::FATAL,
+                      result.disposition);
+            EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, result.error);
+            EXPECT_EQ(0u, result.applied_entries);
+            EXPECT_EQ(already_polled ? 2u : 1u,
+                      applier.GetExpectedSequenceId());
+        }
+    }
+}
+
+TEST(OpLogBatchStandbyReaderTest, NamespaceRequiresCompleteHistoryFromZero) {
+    FakeHaKvBackend backend;
+    backend.namespace_gate_required = true;
+    backend.Put(BuildDurablePrefixKey("clusterA"), EncodeDurablePrefix({2, 2}));
+    backend.Put(BuildProducerViewKey("clusterA"), "7");
+    backend.Put("/oplog/clusterA/snapshot/compaction_floor", "0");
+    backend.Put(BuildBatchRecordKey("clusterA", 2),
+                EncodeOpLogBatchRecord(MakeBatch(2, 2, 2)));
+    MockMetadataStore metadata;
+    OpLogApplier applier(&metadata, "clusterA");
+    OpLogBatchStandbyReader reader("clusterA", backend, applier);
+    const auto result = reader.PollOnce();
+    EXPECT_EQ(OpLogBatchStandbyPollDisposition::FATAL, result.disposition);
+    EXPECT_EQ(0u, result.applied_entries);
+    EXPECT_EQ(1u, applier.GetExpectedSequenceId());
+}
+
+TEST(OpLogBatchStandbyReaderTest, NamespaceTransientReadRemainsRetryable) {
+    FakeHaKvBackend backend;
+    backend.namespace_gate_required = true;
+    backend.Put(BuildDurablePrefixKey("clusterA"), EncodeDurablePrefix({0, 0}));
+    backend.Put(BuildProducerViewKey("clusterA"), "0");
+    backend.Put("/oplog/clusterA/snapshot/compaction_floor", "0");
+    MockMetadataStore metadata;
+    OpLogApplier applier(&metadata, "clusterA");
+    OpLogBatchStandbyReader reader("clusterA", backend, applier);
+    backend.FailNextGet(ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(OpLogBatchStandbyPollDisposition::RETRYABLE,
+              reader.PollOnce().disposition);
+    const auto result = reader.PollOnce();
+    EXPECT_EQ(ErrorCode::OK, result.error);
+    EXPECT_TRUE(result.durable_prefix_present);
+    EXPECT_EQ((DurablePrefix{0, 0}), result.durable_prefix);
+}
 
 TEST(OpLogBatchStandbyReaderTest, CompactionFloorBoundariesAndDeletion) {
     FakeHaKvBackend backend;

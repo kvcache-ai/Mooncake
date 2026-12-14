@@ -1313,6 +1313,42 @@ TEST_F(RedisHaKvProtocolTest,
     EXPECT_EQ("WAIT", target.commands()[1][0]);
 }
 
+TEST_F(RedisHaKvProtocolTest, ResetRedirectAfterLastScanCannotPublishReady) {
+    ASSERT_EQ(0, ::setenv("MC_REDIS_TOPOLOGY_REFRESH_MS", "60000", 1));
+    for (int phase : {1, 2, 3}) {
+        // The target has the copied owner key but a different server run_id.
+        // Its Lua guard rejects the old reset before deleting or publishing.
+        ScriptedRedisPeer target({"*1\r\n:0\r\n"});
+        const auto port = Port(target);
+        std::vector<std::string> replies{Topology(), "*1\r\n:1\r\n", ":2\r\n",
+                                         Topology(),
+                                         "*2\r\n" + Bulk("0") + "*0\r\n"};
+        for (int completed = 1; completed < phase; ++completed)
+            replies.insert(replies.end(),
+                           {"*1\r\n:1\r\n", ":2\r\n", Topology()});
+        replies.insert(
+            replies.end(),
+            {"-MOVED 5061 " + target.endpoint() + "\r\n", Topology(2, port)});
+        ScriptedRedisPeer seed(replies);
+        RedisHaKvBackend backend({.replicas_required = 2});
+        ASSERT_EQ(ErrorCode::OK,
+                  backend.Connect("redis+cluster://" + seed.endpoint()));
+        EXPECT_EQ(KvWriteStatus::kCompareFailed,
+                  backend.ResetNamespace("bar", {}, "ready").status);
+        target.Join();
+        seed.Join();
+        ASSERT_EQ(1u, target.commands().size());
+        ASSERT_EQ(replies.size(), seed.commands().size());
+        const auto& command = target.commands()[0];
+        ASSERT_EQ("EVAL", command[0]);
+        const size_t key_count = std::stoul(command[2]);
+        EXPECT_EQ(phase == 2 ? 6u : 2u, key_count);
+        // Redirects must keep the claimed identity; they cannot silently
+        // acquire a new reset owner and finish using the old SCAN cursor.
+        EXPECT_EQ(seed.commands()[1][7], command[3 + key_count]);
+    }
+}
+
 TEST_F(RedisHaKvProtocolTest, MovedUsesKnownTargetWhileDiscoveryTopologyLags) {
     ScriptedRedisPeer target({"*1\r\n:1\r\n", ":2\r\n"});
     const auto target_port =
@@ -1867,6 +1903,9 @@ TEST_F(RedisHaKvProtocolTest,
         {"*1\r\n:0\r\n", KvWriteStatus::kCompareFailed},
         {"*1\r\n:-1\r\n", KvWriteStatus::kRejected},
         {"*1\r\n:-2\r\n", KvWriteStatus::kFailedBeforeCommit},
+        {"-WRONGTYPE Operation against a key holding the wrong kind of "
+         "value\r\n",
+         KvWriteStatus::kFailedBeforeCommit},
         {"-MOVED 1 127.0.0.1:1234\r\n", KvWriteStatus::kFailedBeforeCommit},
         {"-ERR Error running script after a write\r\n",
          KvWriteStatus::kOutcomeUnknown},
@@ -1885,7 +1924,14 @@ TEST_F(RedisHaKvProtocolTest,
                                 .kind = KvCompareKind::kKeyNotExists,
                                 .expected_value = ""});
         txn.puts.push_back({.key = "/oplog/clusterA/key", .value = "value"});
-        EXPECT_EQ(expected, backend.TxnWithResult(txn).status);
+        const auto result = backend.TxnWithResult(txn);
+        EXPECT_EQ(expected, result.status);
+        if (response == "*1\r\n:-2\r\n" ||
+            response.starts_with("-WRONGTYPE ")) {
+            EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, result.error);
+            EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+                      result.ToLegacyError());
+        }
         peer.Join();
         EXPECT_EQ(1u, peer.commands().size());
     }
@@ -1988,6 +2034,176 @@ TEST_F(RedisHaKvProtocolTest, LongWaitDoesNotExtendTheNextCommandTimeout) {
               backend.PutWithResult(key, "value").status);
     std::string value;
     EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, backend.Get(key, value));
+}
+
+TEST_F(RedisHaKvProtocolTest, ResetAcknowledgesEveryPhaseBeforeContinuing) {
+    // Claim, deletion page, baseline preparation, admission publication.
+    // A short/lost ACK at preparation must prevent publication; a short/lost
+    // publication ACK keeps the initiator retryable even though baseline is
+    // safe.
+    for (bool persistent : {false, true}) {
+        for (int failed_phase : {-1, 0, 1, 2, 3}) {
+            for (const auto& failure : {std::string(":0\r\n"), std::string()}) {
+                if (failed_phase == -1 && failure.empty()) continue;
+                SCOPED_TRACE(::testing::Message()
+                             << "persistent=" << persistent
+                             << "failed_phase=" << failed_phase
+                             << "lost_reply=" << failure.empty());
+                std::vector<std::string> replies;
+                if (persistent)
+                    replies = {kRedisVersion, kAofEnabled, kAofProbe,
+                               kMasterWithoutReplicas};
+                for (int phase = 0; phase < 4; ++phase) {
+                    if (phase == 1)
+                        replies.push_back(
+                            "*2\r\n" + Bulk("0") + "*1\r\n" +
+                            Bulk("mooncake-store/{resetAck}/oplog/orphan"));
+                    replies.push_back("*1\r\n:1\r\n");
+                    replies.push_back(phase == failed_phase ? failure
+                                                            : ":1\r\n");
+                    if (phase == failed_phase) break;
+                    if (persistent) replies.push_back("*2\r\n:1\r\n:1\r\n");
+                }
+                testing::ScriptedRedisPeer peer(replies);
+                RedisHaKvBackend backend(
+                    {.replicas_required = 1,
+                     .replica_ack_timeout = std::chrono::milliseconds(20),
+                     .require_local_aof = persistent,
+                     .replica_aof_required = persistent ? 1u : 0u});
+                ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
+                const auto result = backend.ResetNamespace(
+                    "resetAck", {}, "initialized-marker");
+                EXPECT_EQ(failed_phase < 0 ? KvWriteStatus::kCommitted
+                                           : KvWriteStatus::kOutcomeUnknown,
+                          result.status);
+                EXPECT_EQ(1u, result.replicas_required);
+                peer.Join();
+                EXPECT_EQ(replies.size(), peer.commands().size());
+                if (failed_phase < 0) {
+                    EXPECT_EQ(1u, result.replicas_acked);
+                    EXPECT_EQ(persistent, result.local_aof_acked);
+                    EXPECT_EQ(persistent ? 1u : 0u, result.replica_aof_acked);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(RedisHaKvProtocolTest, ResetStopsAtUnconfirmedAofBeforeNextPhase) {
+    for (int failed_phase : {0, 1, 2, 3}) {
+        for (const auto& failure :
+             {"*2\r\n:1\r\n:0\r\n", "*2\r\n:0\r\n:1\r\n", ""}) {
+            SCOPED_TRACE(::testing::Message() << "failed_phase=" << failed_phase
+                                              << "failure=" << failure);
+            std::vector<std::string> replies{kRedisVersion, kAofEnabled,
+                                             kAofProbe, kMasterWithoutReplicas};
+            for (int phase = 0; phase <= failed_phase; ++phase) {
+                if (phase == 1)
+                    replies.push_back("*2\r\n" + Bulk("0") + "*0\r\n");
+                replies.insert(
+                    replies.end(),
+                    {"*1\r\n:1\r\n", ":1\r\n",
+                     phase == failed_phase ? failure : "*2\r\n:1\r\n:1\r\n"});
+            }
+            testing::ScriptedRedisPeer peer(replies);
+            RedisHaKvBackend backend({.replicas_required = 1,
+                                      .require_local_aof = true,
+                                      .replica_aof_required = 1});
+            ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
+            const auto result = backend.ResetNamespace("resetAof", {}, "ready");
+            EXPECT_EQ(KvWriteStatus::kOutcomeUnknown, result.status);
+            EXPECT_EQ(1u, result.replicas_acked);
+            peer.Join();
+            EXPECT_EQ(replies.size(), peer.commands().size());
+        }
+    }
+}
+
+TEST_F(RedisHaKvProtocolTest, ResetReadFailureNeverStartsDeletionOrBaseline) {
+    for (const auto& scan_reply :
+         {std::string(), std::string("-ERR scan failed\r\n"),
+          std::string("*2\r\n") + Bulk("0") + "*1\r\n" +
+              Bulk("mooncake-store/{other}/oplog/orphan"),
+          std::string("*2\r\n") + Bulk("invalid-cursor") + "*0\r\n"}) {
+        testing::ScriptedRedisPeer peer({"*1\r\n:1\r\n", ":1\r\n", scan_reply});
+        RedisHaKvBackend backend;
+        ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
+        EXPECT_EQ(KvWriteStatus::kOutcomeUnknown,
+                  backend.ResetNamespace("resetRead", {}, "ready").status);
+        peer.Join();
+        ASSERT_EQ(3u, peer.commands().size());
+    }
+}
+
+TEST_F(RedisHaKvProtocolTest, ResetOwnerLossStopsEverySubsequentMutation) {
+    // A CAS loser, expiry around SCAN, preparation and publication must never
+    // continue with a later mutation under the stale owner.
+    for (int failed_phase : {0, 1, 2, 3, 4}) {
+        const std::vector<std::string> success{
+            "*1\r\n:1\r\n", ":1\r\n",       "*2\r\n" + Bulk("0") + "*0\r\n",
+            "*1\r\n:1\r\n", ":1\r\n",       "*1\r\n:1\r\n",
+            ":1\r\n",       "*1\r\n:1\r\n", ":1\r\n"};
+        const size_t failure_at =
+            std::vector<size_t>{0, 2, 3, 5, 7}[failed_phase];
+        std::vector<std::string> replies(success.begin(),
+                                         success.begin() + failure_at);
+        replies.push_back("*1\r\n:0\r\n");
+        testing::ScriptedRedisPeer peer(replies);
+        RedisHaKvBackend backend;
+        ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
+        EXPECT_EQ(KvWriteStatus::kCompareFailed,
+                  backend.ResetNamespace("resetOwner", {}, "ready").status);
+        peer.Join();
+        EXPECT_EQ(replies.size(), peer.commands().size());
+    }
+}
+
+TEST_F(RedisHaKvProtocolTest,
+       ResetFollowsEmptyScanPagesAndExcludesControlKeys) {
+    const auto root = std::string("mooncake-store/{resetPages}/oplog/");
+    testing::ScriptedRedisPeer peer(
+        {"*1\r\n:1\r\n", ":1\r\n", "*2\r\n" + Bulk("17") + "*0\r\n",
+         "*1\r\n:1\r\n", ":1\r\n",
+         "*2\r\n" + Bulk("0") + "*3\r\n" + Bulk(root + "namespace-reset") +
+             Bulk(root + "namespace-marker") + Bulk(root + "orphan"),
+         "*1\r\n:1\r\n", ":1\r\n", "*1\r\n:1\r\n", ":1\r\n", "*1\r\n:1\r\n",
+         ":1\r\n"});
+    RedisHaKvBackend backend;
+    ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
+    EXPECT_EQ(KvWriteStatus::kCommitted,
+              backend.ResetNamespace("resetPages", {}, "ready").status);
+    peer.Join();
+    ASSERT_EQ(12u, peer.commands().size());
+    // Only owner and sentinel are declared on an empty page; on the next page
+    // they remain the guard keys, never duplicate deletion operands.
+    EXPECT_EQ("2", peer.commands()[3][2]);
+    EXPECT_EQ("3", peer.commands()[6][2]);
+    EXPECT_EQ(root + "orphan", peer.commands()[6][5]);
+}
+
+TEST_F(RedisHaKvProtocolTest, PersistentTypeErrorsAreUnsafeNotAbsent) {
+    for (bool range : {false, true}) {
+        for (const auto& response : {"-WRONGTYPE Operation against a key "
+                                     "holding the wrong kind of value\r\n",
+                                     "-ERR temporary read failure\r\n", ""}) {
+            ScriptedRedisPeer peer({response});
+            RedisHaKvBackend backend;
+            ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
+            std::string value;
+            std::vector<KvPair> records;
+            const auto error =
+                range ? backend.Range("/oplog/types/a", "/oplog/types/z", 1,
+                                      records)
+                      : backend.Get("/oplog/types/namespace-marker", value);
+            EXPECT_EQ(std::string_view(response).starts_with("-WRONGTYPE ")
+                          ? ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
+                          : ErrorCode::ETCD_OPERATION_ERROR,
+                      error);
+            peer.Join();
+            ASSERT_EQ(1u, peer.commands().size());
+            EXPECT_TRUE(records.empty());
+        }
+    }
 }
 
 }  // namespace

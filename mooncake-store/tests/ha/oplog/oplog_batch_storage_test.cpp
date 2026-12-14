@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -167,6 +168,142 @@ class FakeHaKvBackend : public HaKvBackend {
     std::vector<size_t> range_limits_;
 };
 
+class NamespaceHaKvBackend : public FakeHaKvBackend {
+   public:
+    bool RequiresNamespaceGate() const override { return true; }
+
+    ErrorCode Get(std::string_view key, std::string& value) override {
+        if (before_get) before_get(key);
+        if (wrong_types.count(std::string(key)))
+            return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+        return FakeHaKvBackend::Get(key, value);
+    }
+
+    ErrorCode Range(std::string_view begin, std::string_view end, size_t limit,
+                    std::vector<KvPair>& values) override {
+        if (before_range) before_range(begin);
+        return FakeHaKvBackend::Range(begin, end, limit, values);
+    }
+
+    ErrorCode Put(std::string_view key, std::string_view value) override {
+        ++puts;
+        return FakeHaKvBackend::Put(key, value);
+    }
+
+    ErrorCode Txn(const KvTxn& txn) override {
+        ++txns;
+        if (before_txn) {
+            auto callback = std::move(before_txn);
+            before_txn = nullptr;
+            callback();
+        }
+        const auto error = FakeHaKvBackend::Txn(txn);
+        if (after_txn) {
+            auto callback = std::move(after_txn);
+            after_txn = nullptr;
+            callback();
+        }
+        return error;
+    }
+
+    KvWriteResult ResetNamespace(std::string_view cluster,
+                                 const NamespaceMarkerCompare& expected,
+                                 const std::string& initialized) override {
+        ++reset_attempts;
+        if (before_reset) {
+            auto callback = std::move(before_reset);
+            before_reset = nullptr;
+            callback();
+        }
+        const std::string cluster_id(cluster);
+        const auto marker_key = BuildNamespaceMarkerKey(cluster_id);
+        const auto reset_key = BuildNamespaceResetKey(cluster_id);
+        std::string marker;
+        const auto error = wrong_types.count(marker_key)
+                               ? ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
+                               : FakeHaKvBackend::Get(marker_key, marker);
+        const bool matches =
+            expected.kind == NamespaceMarkerCompare::Kind::kWrongType
+                ? error == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
+            : expected.kind == NamespaceMarkerCompare::Kind::kAbsent
+                ? error == ErrorCode::ETCD_KEY_NOT_EXIST
+                : error == ErrorCode::OK && marker == expected.value;
+        if (reset_owner_live || !matches) {
+            return KvWriteResult::FromError(ErrorCode::ETCD_TRANSACTION_FAIL);
+        }
+        if (reject_reset) {
+            return KvWriteResult::FromError(ErrorCode::NOT_SUPPORTED);
+        }
+        reset_owner_live = true;
+        wrong_types.erase(marker_key);
+        wrong_types.erase(reset_key);
+        const auto owner = "owner-" + std::to_string(reset_attempts);
+        FakeHaKvBackend::Put(marker_key, "resetting:" + owner);
+        FakeHaKvBackend::Put(reset_key, owner);
+        if (after_reset_claim) {
+            auto callback = std::move(after_reset_claim);
+            after_reset_claim = nullptr;
+            callback();
+        }
+        const std::string root = "/oplog/" + cluster_id + "/";
+        std::vector<KvPair> keys;
+        FakeHaKvBackend::Range(root, "/oplog/" + cluster_id + "0", 0, keys);
+        for (const auto& key : keys) {
+            if (key.key == marker_key || key.key == reset_key) continue;
+            wrong_types.erase(key.key);
+            FakeHaKvBackend::DeleteRange(key.key, key.key + '\0');
+        }
+        ++reset_deletions;
+        if (interrupt_reset) {
+            interrupt_reset = false;
+            return KvWriteResult::FromError(ErrorCode::ETCD_OPERATION_ERROR);
+        }
+        FakeHaKvBackend::Put(BuildDurablePrefixKey(cluster_id),
+                             EncodeDurablePrefix({0, 0}));
+        FakeHaKvBackend::Put(BuildProducerViewKey(cluster_id), "0");
+        FakeHaKvBackend::Put(
+            ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id), "0");
+        FakeHaKvBackend::Put(marker_key, initialized);
+        if (baseline_ack_unknown) {
+            return KvWriteResult::FromError(ErrorCode::ETCD_OPERATION_ERROR);
+        }
+        FakeHaKvBackend::Put(reset_key, "initialized");
+        reset_owner_live = false;
+        if (after_reset) {
+            auto callback = std::move(after_reset);
+            after_reset = nullptr;
+            callback();
+        }
+        return reset_result;
+    }
+
+    void Erase(const std::string& key) {
+        ASSERT_EQ(ErrorCode::OK, FakeHaKvBackend::DeleteRange(key, key + '\0'));
+    }
+
+    void SetWrongType(const std::string& key) {
+        wrong_types.insert(key);
+        FakeHaKvBackend::Put(key, "wrong-type");
+    }
+    size_t puts{0};
+    size_t txns{0};
+    size_t reset_attempts{0};
+    size_t reset_deletions{0};
+    bool reset_owner_live{false};
+    bool interrupt_reset{false};
+    bool reject_reset{false};
+    bool baseline_ack_unknown{false};
+    std::set<std::string> wrong_types;
+    KvWriteResult reset_result{KvWriteResult::Committed()};
+    std::function<void(std::string_view)> before_get;
+    std::function<void(std::string_view)> before_range;
+    std::function<void()> before_txn;
+    std::function<void()> after_txn;
+    std::function<void()> before_reset;
+    std::function<void()> after_reset_claim;
+    std::function<void()> after_reset;
+};
+
 OpLogEntry MakeEntry(uint64_t seq) {
     OpLogEntry entry;
     entry.sequence_id = seq;
@@ -192,6 +329,44 @@ OpLogBatchRecord MakeBatch(uint64_t batch_id, uint64_t first_seq,
         batch.entries.push_back(MakeEntry(first_seq + i));
     }
     return batch;
+}
+
+std::string NamespaceMarkerValue(const std::string& cluster = "clusterA",
+                                 const std::string& token = "incarnation-old") {
+    return EncodeNamespaceMarker({.cluster_id = cluster, .incarnation = token});
+}
+
+void SeedNamespace(NamespaceHaKvBackend& backend, uint64_t batches = 0,
+                   const std::string& cluster = "clusterA") {
+    ASSERT_EQ(ErrorCode::OK, backend.Put(BuildNamespaceMarkerKey(cluster),
+                                         NamespaceMarkerValue(cluster)));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildNamespaceResetKey(cluster), "initialized"));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildDurablePrefixKey(cluster),
+                          EncodeDurablePrefix({batches, batches})));
+    ASSERT_EQ(ErrorCode::OK, backend.Put(BuildProducerViewKey(cluster),
+                                         batches == 0 ? "0" : "7"));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(
+                  ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster), "0"));
+    for (uint64_t id = 1; id <= batches; ++id) {
+        ASSERT_EQ(ErrorCode::OK,
+                  backend.Put(BuildBatchRecordKey(cluster, id),
+                              EncodeOpLogBatchRecord(MakeBatch(id, id, 1))));
+    }
+}
+
+std::string NamespaceSnapshot(uint64_t batch) {
+    ha::BatchOpLogSnapshotDescriptor descriptor;
+    descriptor.snapshot_id = ha::BuildBatchOpLogSnapshotId(batch, 1);
+    descriptor.last_included_batch_id = batch;
+    descriptor.last_included_seq = batch;
+    descriptor.producer_view_version = 7;
+    descriptor.manifest_key =
+        "snapshots/" + descriptor.snapshot_id + "/manifest";
+    descriptor.manifest_size = 1;
+    return ha::EncodeBatchOpLogSnapshotDescriptor(descriptor);
 }
 
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
@@ -1198,5 +1373,832 @@ TEST(EtcdHaKvBackendDeleteTest, RealEtcdDeleteWhileAppending) {
     }
 }
 #endif
+
+TEST(NamespaceMarkerTest, RejectsInvalidIdentityAndPartialEncoding) {
+    NamespaceMarker decoded;
+    ASSERT_TRUE(DecodeNamespaceMarker(NamespaceMarkerValue(), &decoded));
+    EXPECT_EQ("clusterA", decoded.cluster_id);
+    EXPECT_EQ("incarnation-old", decoded.incarnation);
+    EXPECT_TRUE(decoded.initialized);
+    EXPECT_EQ("/oplog/clusterA/namespace-marker",
+              BuildNamespaceMarkerKey("clusterA"));
+    EXPECT_EQ("/oplog/clusterA/namespace-reset",
+              BuildNamespaceResetKey("clusterA"));
+    for (const auto& invalid :
+         {std::string("{}"), NamespaceMarkerValue() + " trailing",
+          std::string("{\"schema_version\":1,\"cluster_id\":\"clusterA\","
+                      "\"initialized\":true,\"incarnation\":\"a\","
+                      "\"incarnation\":\"b\"}"),
+          EncodeNamespaceMarker({.schema_version = 2,
+                                 .cluster_id = "clusterA",
+                                 .incarnation = "a"}),
+          EncodeNamespaceMarker(
+              {.cluster_id = "clusterA/other", .incarnation = "a"}),
+          EncodeNamespaceMarker({.cluster_id = "clusterA",
+                                 .initialized = false,
+                                 .incarnation = "a"}),
+          EncodeNamespaceMarker(
+              {.cluster_id = "clusterA", .incarnation = ""})}) {
+        EXPECT_FALSE(DecodeNamespaceMarker(invalid, &decoded)) << invalid;
+    }
+}
+
+TEST(OpLogNamespaceTest, MissingMarkerResetsEntireClusterOnly) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 3);
+    SeedNamespace(backend, 2, "clusterB");
+    backend.Erase(BuildNamespaceMarkerKey("clusterA"));
+    ASSERT_EQ(ErrorCode::OK, backend.Put("/oplog/clusterA/snapshot/latest",
+                                         NamespaceSnapshot(3)));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put("/oplog/clusterA/snapshot/maintenance", "old-owner"));
+    OpLogBatchStorage storage("clusterA", backend);
+    const auto result = storage.EnsureNamespaceReady();
+    EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh, result.disposition);
+    EXPECT_EQ(ErrorCode::OK, result.error);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+    EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+    ViewVersionId view = -1;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadProducerView(view));
+    EXPECT_EQ(0, view);
+    std::string value;
+    for (const auto& key :
+         {BuildBatchRecordKey("clusterA", 1),
+          std::string("/oplog/clusterA/snapshot/latest"),
+          std::string("/oplog/clusterA/snapshot/maintenance")}) {
+        EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST, backend.Get(key, value));
+    }
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Get(BuildNamespaceMarkerKey("clusterB"), value));
+    EXPECT_EQ(NamespaceMarkerValue("clusterB"), value);
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Get(BuildBatchRecordKey("clusterB", 2), value));
+    EXPECT_EQ(EncodeOpLogBatchRecord(MakeBatch(2, 2, 1)), value);
+}
+
+TEST(OpLogNamespaceTest, MatchingCompactedNamespaceIsStrictlyReadOnly) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 3);
+    backend.Erase(BuildBatchRecordKey("clusterA", 1));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend.Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"),
+                    "1"));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
+                          NamespaceSnapshot(2)));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(ha::BuildBatchOpLogSnapshotFallbackKey("clusterA"),
+                          NamespaceSnapshot(1)));
+    const auto puts = backend.puts;
+    const auto txns = backend.txns;
+    const auto deletes = backend.delete_ranges.size();
+    OpLogBatchStorage storage("clusterA", backend);
+    const auto result = storage.EnsureNamespaceReady();
+    EXPECT_EQ(NamespaceInitDisposition::kValidatedExisting, result.disposition);
+    EXPECT_EQ(ErrorCode::OK, result.error);
+    EXPECT_EQ(puts, backend.puts);
+    EXPECT_EQ(txns, backend.txns);
+    EXPECT_EQ(deletes, backend.delete_ranges.size());
+    EXPECT_EQ(0u, backend.reset_attempts);
+    EXPECT_EQ(NamespaceMarkerValue(), storage.namespace_marker());
+    std::string view;
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Get(BuildProducerViewKey("clusterA"), view));
+    EXPECT_EQ("7", view);
+}
+
+TEST(OpLogNamespaceTest, UnsafePartialHistoriesResetRatherThanRepair) {
+    const std::vector<std::function<void(NamespaceHaKvBackend&)>> corruptions{
+        [](auto& b) {
+            b.Put(BuildNamespaceMarkerKey("clusterA"),
+                  NamespaceMarkerValue("wrong-cluster"));
+        },
+        [](auto& b) {
+            b.Put(BuildNamespaceMarkerKey("clusterA"),
+                  EncodeNamespaceMarker({.schema_version = 2,
+                                         .cluster_id = "clusterA",
+                                         .incarnation = "old"}));
+        },
+        [](auto& b) {
+            b.Put(BuildNamespaceMarkerKey("clusterA"), "partial-json");
+        },
+        [](auto& b) { b.Erase(BuildDurablePrefixKey("clusterA")); },
+        [](auto& b) { b.Erase(BuildProducerViewKey("clusterA")); },
+        [](auto& b) {
+            b.Erase(ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"));
+        },
+        [](auto& b) { b.Erase(BuildNamespaceResetKey("clusterA")); },
+        [](auto& b) { b.Put(BuildProducerViewKey("clusterA"), "0"); },
+        [](auto& b) { b.Put(BuildProducerViewKey("clusterA"), "07"); },
+        [](auto& b) { b.Erase(BuildBatchRecordKey("clusterA", 2)); },
+        [](auto& b) {
+            b.Put(BuildBatchRecordKey("clusterA", 2),
+                  EncodeOpLogBatchRecord(MakeBatch(2, 9, 1)));
+        },
+        [](auto& b) {
+            b.Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"),
+                  "4");
+        },
+        [](auto& b) {
+            b.Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"),
+                  "1");
+        },
+        [](auto& b) {
+            b.Put(ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
+                  "bad-descriptor");
+        },
+        [](auto& b) {
+            b.Put(ha::BuildBatchOpLogSnapshotFallbackKey("clusterA"),
+                  NamespaceSnapshot(1));
+        },
+        [](auto& b) {
+            b.Put(ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
+                  NamespaceSnapshot(4));
+        },
+        [](auto& b) {
+            b.Put(ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
+                  NamespaceSnapshot(1));
+            b.Put(ha::BuildBatchOpLogSnapshotFallbackKey("clusterA"),
+                  NamespaceSnapshot(2));
+        },
+    };
+    for (size_t i = 0; i < corruptions.size(); ++i) {
+        SCOPED_TRACE(i);
+        NamespaceHaKvBackend backend;
+        SeedNamespace(backend, 3);
+        corruptions[i](backend);
+        OpLogBatchStorage storage("clusterA", backend);
+        const auto result = storage.EnsureNamespaceReady();
+        ASSERT_EQ(NamespaceInitDisposition::kInitializedFresh,
+                  result.disposition);
+        EXPECT_EQ(ErrorCode::OK, result.error);
+        EXPECT_EQ(1u, backend.reset_deletions);
+        EXPECT_NE(NamespaceMarkerValue(), storage.namespace_marker());
+        DurablePrefix prefix;
+        ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+        EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+        OpLogBatchRecord batch;
+        EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST, storage.ReadBatch(3, batch));
+    }
+}
+
+TEST(OpLogNamespaceTest, TransientReadErrorsNeverAuthorizeReset) {
+    const std::vector<std::string> keys{
+        BuildNamespaceMarkerKey("clusterA"),
+        BuildNamespaceResetKey("clusterA"),
+        BuildDurablePrefixKey("clusterA"),
+        BuildProducerViewKey("clusterA"),
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"),
+        ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
+        ha::BuildBatchOpLogSnapshotFallbackKey("clusterA")};
+    for (const auto& key : keys) {
+        SCOPED_TRACE(key);
+        NamespaceHaKvBackend backend;
+        SeedNamespace(backend, 1);
+        backend.FailNextGetForKey(key, ErrorCode::ETCD_OPERATION_ERROR);
+        OpLogBatchStorage storage("clusterA", backend);
+        const auto result = storage.EnsureNamespaceReady();
+        EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+                  result.disposition);
+        EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, result.error);
+        EXPECT_EQ(0u, backend.reset_attempts);
+    }
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 1);
+    backend.FailNextRange(ErrorCode::ETCD_OPERATION_ERROR);
+    OpLogBatchStorage storage("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+              storage.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(0u, backend.reset_attempts);
+}
+
+TEST(OpLogNamespaceTest, ConcurrentFirstResetCannotDeleteCompletedBaseline) {
+    NamespaceHaKvBackend backend;
+    OpLogBatchStorage first("clusterA", backend);
+    OpLogBatchStorage second("clusterA", backend);
+    backend.before_reset = [&] {
+        ASSERT_EQ(NamespaceInitDisposition::kInitializedFresh,
+                  second.EnsureNamespaceReady().disposition);
+        ASSERT_EQ(ErrorCode::OK, second.ClaimProducerView(7));
+        ASSERT_EQ(ErrorCode::OK, second.WriteBatchAndAdvancePrefix(
+                                     MakeBatch(1, 1, 1), {0, 0}, 7));
+    };
+    const auto result = first.EnsureNamespaceReady();
+    EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh, result.disposition);
+    EXPECT_EQ(ErrorCode::OK, result.error);
+    EXPECT_EQ(1u, backend.reset_deletions);
+    EXPECT_EQ(second.namespace_marker(), first.namespace_marker());
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, first.ReadDurablePrefix(prefix));
+    EXPECT_EQ((DurablePrefix{1, 1}), prefix);
+}
+
+TEST(OpLogNamespaceTest,
+     InterruptedResetWaitsForOwnerThenTakesOverExpiredLease) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 2);
+    backend.Erase(BuildNamespaceMarkerKey("clusterA"));
+    backend.interrupt_reset = true;
+    OpLogBatchStorage first("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+              first.EnsureNamespaceReady().disposition);
+    const auto deletes = backend.reset_deletions;
+    OpLogBatchStorage second("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+              second.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(deletes, backend.reset_deletions);
+    backend.reset_owner_live = false;
+    EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+              second.EnsureNamespaceReady().disposition);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, second.InitDurablePrefix(prefix));
+    EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+}
+
+TEST(OpLogNamespaceTest, UnconfirmedBaselineCannotAuthorizeReadiness) {
+    NamespaceHaKvBackend backend;
+    backend.baseline_ack_unknown = true;
+    OpLogBatchStorage first("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+              first.EnsureNamespaceReady().disposition);
+    EXPECT_TRUE(first.namespace_marker().empty());
+    EXPECT_TRUE(first.cold_start_required());
+    OpLogBatchStorage competitor("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+              competitor.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+              first.EnsureNamespaceReady().disposition);
+    EXPECT_TRUE(competitor.namespace_marker().empty());
+    EXPECT_EQ(1u, backend.reset_deletions);
+    std::string prepared_marker;
+    ASSERT_EQ(ErrorCode::OK, backend.Get(BuildNamespaceMarkerKey("clusterA"),
+                                         prepared_marker));
+    NamespaceMarker decoded;
+    ASSERT_TRUE(DecodeNamespaceMarker(prepared_marker, &decoded));
+    OpLogBatchStorage writer("clusterA", backend);
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              writer.BindNamespaceMarker(prepared_marker));
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL, writer.ClaimProducerView(7));
+
+    backend.reset_owner_live = false;
+    backend.baseline_ack_unknown = false;
+    EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+              first.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(ErrorCode::OK, first.ValidateNamespaceControls());
+}
+
+TEST(OpLogNamespaceTest, UnknownPublicationRetriesWithoutLosingColdDecision) {
+    NamespaceHaKvBackend backend;
+    backend.reset_result =
+        KvWriteResult::FromError(ErrorCode::ETCD_OPERATION_ERROR);
+    OpLogBatchStorage storage("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+              storage.EnsureNamespaceReady().disposition);
+    EXPECT_TRUE(storage.namespace_marker().empty());
+    EXPECT_TRUE(storage.cold_start_required());
+    EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+              storage.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(1u, backend.reset_deletions);
+}
+
+TEST(OpLogNamespaceTest, CommittedResetReadFailureKeepsColdDecision) {
+    NamespaceHaKvBackend backend;
+    backend.after_reset = [&] {
+        backend.FailNextGet(ErrorCode::ETCD_OPERATION_ERROR);
+    };
+    OpLogBatchStorage storage("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+              storage.EnsureNamespaceReady().disposition);
+    EXPECT_TRUE(storage.cold_start_required());
+    EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+              storage.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(1u, backend.reset_deletions);
+}
+
+TEST(OpLogNamespaceTest, ConcurrentAppendDuringValidationDoesNotResetHistory) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 1);
+    bool appended = false;
+    backend.before_range = [&](std::string_view begin) {
+        if (appended || begin.find("/batches/") == std::string_view::npos)
+            return;
+        appended = true;
+        ASSERT_EQ(ErrorCode::OK,
+                  backend.Put(BuildBatchRecordKey("clusterA", 2),
+                              EncodeOpLogBatchRecord(MakeBatch(2, 2, 1))));
+        ASSERT_EQ(ErrorCode::OK, backend.Put(BuildDurablePrefixKey("clusterA"),
+                                             EncodeDurablePrefix({2, 2})));
+    };
+    OpLogBatchStorage storage("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kValidatedExisting,
+              storage.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(0u, backend.reset_attempts);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+    EXPECT_EQ((DurablePrefix{2, 2}), prefix);
+}
+
+TEST(OpLogNamespaceTest,
+     ConcurrentCompactionDuringValidationDoesNotResetHistory) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 3);
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
+                          NamespaceSnapshot(2)));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(ha::BuildBatchOpLogSnapshotFallbackKey("clusterA"),
+                          NamespaceSnapshot(1)));
+    bool compacted = false;
+    backend.before_range = [&](std::string_view begin) {
+        if (compacted || begin.find("/batches/") == std::string_view::npos)
+            return;
+        compacted = true;
+        ASSERT_EQ(ErrorCode::OK,
+                  backend.Put(
+                      ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"),
+                      "1"));
+        backend.Erase(BuildBatchRecordKey("clusterA", 1));
+    };
+    OpLogBatchStorage storage("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kValidatedExisting,
+              storage.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(0u, backend.reset_attempts);
+}
+
+TEST(OpLogNamespaceTest, SustainedAppendsDoNotStarveBoundedValidation) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 257);
+    uint64_t id = 257;
+    backend.before_range = [&](std::string_view begin) {
+        if (begin.find("/batches/") == std::string_view::npos) return;
+        ++id;
+        backend.Put(BuildProducerViewKey("clusterA"), "7");
+        backend.Put(BuildBatchRecordKey("clusterA", id),
+                    EncodeOpLogBatchRecord(MakeBatch(id, id, 1)));
+        backend.Put(BuildDurablePrefixKey("clusterA"),
+                    EncodeDurablePrefix({id, id}));
+    };
+    OpLogBatchStorage storage("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kValidatedExisting,
+              storage.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(0u, backend.reset_attempts);
+    EXPECT_EQ(260u, id);
+    EXPECT_FALSE(storage.cold_start_required());
+}
+
+TEST(OpLogNamespaceTest, ProducerCannotInitializeOrWriteAnUngatedNamespace) {
+    NamespaceHaKvBackend backend;
+    OpLogBatchStorage storage("clusterA", backend);
+    DurablePrefix prefix;
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              storage.InitDurablePrefix(prefix));
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL, storage.ClaimProducerView(7));
+    EXPECT_EQ(0u, backend.reset_attempts);
+    SeedNamespace(backend);
+    EXPECT_EQ(
+        ErrorCode::ETCD_TRANSACTION_FAIL,
+        storage.WriteBatchAndAdvancePrefix(MakeBatch(1, 1, 1), {0, 0}, 7));
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              storage.WriteBatchAndAdvancePrefix(MakeBatch(1, 1, 1), {0, 0}));
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, storage.ClaimProducerView(0));
+    ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(7));
+    EXPECT_EQ(ErrorCode::OK, storage.WriteBatchAndAdvancePrefix(
+                                 MakeBatch(1, 1, 1), {0, 0}, 7));
+}
+
+TEST(OpLogNamespaceTest, OldWriterCannotReclaimAfterResetWithReusedView) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend);
+    OpLogBatchStorage old("clusterA", backend);
+    ASSERT_EQ(ErrorCode::OK, old.ClaimProducerView(7));
+    const auto old_marker = old.namespace_marker();
+    backend.Erase(BuildNamespaceMarkerKey("clusterA"));
+    OpLogBatchStorage fresh("clusterA", backend);
+    ASSERT_EQ(NamespaceInitDisposition::kInitializedFresh,
+              fresh.EnsureNamespaceReady().disposition);
+    ASSERT_EQ(ErrorCode::OK, fresh.ClaimProducerView(7));
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL, old.ClaimProducerView(7));
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              old.WriteBatchAndAdvancePrefix(MakeBatch(1, 1, 1), {0, 0}, 7));
+    EXPECT_EQ(old_marker, old.namespace_marker());
+    DurablePrefix prefix;
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL, old.InitDurablePrefix(prefix));
+    ASSERT_EQ(ErrorCode::OK, fresh.ReadDurablePrefix(prefix));
+    EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+}
+
+TEST(OpLogNamespaceTest, FailedFirstBindRetainsIncarnationAndRejectsRebinding) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend);
+    const auto old_marker = NamespaceMarkerValue();
+    const auto new_marker = NamespaceMarkerValue("clusterA", "new-incarnation");
+    backend.Put(BuildNamespaceMarkerKey("clusterA"), new_marker);
+    OpLogBatchStorage writer("clusterA", backend);
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              writer.BindNamespaceMarker(old_marker));
+    EXPECT_EQ(old_marker, writer.namespace_marker());
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              writer.BindNamespaceMarker(new_marker));
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL, writer.ClaimProducerView(7));
+}
+
+TEST(OpLogNamespaceTest, WriteTransactionComparesResetControlAndIncarnation) {
+    for (const bool change_marker : {false, true}) {
+        NamespaceHaKvBackend backend;
+        SeedNamespace(backend);
+        OpLogBatchStorage writer("clusterA", backend);
+        ASSERT_EQ(ErrorCode::OK, writer.ClaimProducerView(7));
+        backend.before_txn = [&] {
+            if (change_marker) {
+                backend.Put(
+                    BuildNamespaceMarkerKey("clusterA"),
+                    NamespaceMarkerValue("clusterA", "new-incarnation"));
+            } else {
+                backend.Put(BuildNamespaceResetKey("clusterA"), "reset-owner");
+            }
+        };
+        EXPECT_EQ(
+            ErrorCode::ETCD_TRANSACTION_FAIL,
+            writer.WriteBatchAndAdvancePrefix(MakeBatch(1, 1, 1), {0, 0}, 7));
+        DurablePrefix prefix;
+        ASSERT_EQ(ErrorCode::OK, writer.ReadDurablePrefix(prefix));
+        EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+    }
+}
+
+TEST(OpLogNamespaceTest, UnknownWriteCannotReconcileIdenticalBatchAcrossReset) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend);
+    OpLogBatchStorage writer("clusterA", backend);
+    ASSERT_EQ(ErrorCode::OK, writer.ClaimProducerView(7));
+    backend.FailNextCommittedTxn(ErrorCode::ETCD_OPERATION_ERROR);
+    backend.after_txn = [&] {
+        backend.Erase(BuildNamespaceMarkerKey("clusterA"));
+        OpLogBatchStorage replacement("clusterA", backend);
+        ASSERT_EQ(NamespaceInitDisposition::kInitializedFresh,
+                  replacement.EnsureNamespaceReady().disposition);
+        ASSERT_EQ(ErrorCode::OK, replacement.ClaimProducerView(7));
+        ASSERT_EQ(ErrorCode::OK, replacement.WriteBatchAndAdvancePrefix(
+                                     MakeBatch(1, 1, 1), {0, 0}, 7));
+    };
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              writer.WriteBatchAndAdvancePrefix(MakeBatch(1, 1, 1), {0, 0}, 7));
+}
+
+TEST(OpLogNamespaceTest,
+     ObservedMissingMarkerRemainsFreshWhenAnotherOwnerFinishes) {
+    NamespaceHaKvBackend backend;
+    size_t marker_reads = 0;
+    backend.before_get = [&](std::string_view key) {
+        if (key == BuildNamespaceMarkerKey("clusterA") && ++marker_reads == 2) {
+            SeedNamespace(backend);
+        }
+    };
+    OpLogBatchStorage storage("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+              storage.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(0u, backend.reset_attempts);
+}
+
+TEST(OpLogNamespaceTest, ResetOwnerFencesOldWriterBeforeDeletingAnyBatches) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend);
+    OpLogBatchStorage old("clusterA", backend);
+    ASSERT_EQ(ErrorCode::OK, old.ClaimProducerView(7));
+    backend.Erase(BuildNamespaceMarkerKey("clusterA"));
+    backend.after_reset_claim = [&] {
+        EXPECT_EQ(
+            ErrorCode::ETCD_TRANSACTION_FAIL,
+            old.WriteBatchAndAdvancePrefix(MakeBatch(1, 1, 1), {0, 0}, 7));
+        OpLogBatchStorage competitor("clusterA", backend);
+        EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+                  competitor.EnsureNamespaceReady().disposition);
+        EXPECT_EQ(0u, backend.reset_deletions);
+    };
+    OpLogBatchStorage standby("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+              standby.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(1u, backend.reset_deletions);
+}
+
+TEST(OpLogNamespaceTest,
+     RejectedResetAndInvalidCommittedBaselineCannotBecomeReady) {
+    NamespaceHaKvBackend backend;
+    backend.reject_reset = true;
+    OpLogBatchStorage storage("clusterA", backend);
+    auto result = storage.EnsureNamespaceReady();
+    EXPECT_EQ(NamespaceInitDisposition::kResetFailed, result.disposition);
+    EXPECT_EQ(ErrorCode::NOT_SUPPORTED, result.error);
+    EXPECT_EQ(0u, backend.reset_deletions);
+    backend.reject_reset = false;
+    backend.after_reset = [&] {
+        backend.Erase(BuildDurablePrefixKey("clusterA"));
+    };
+    result = storage.EnsureNamespaceReady();
+    EXPECT_EQ(NamespaceInitDisposition::kResetFailed, result.disposition);
+    EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, result.error);
+    EXPECT_TRUE(storage.namespace_marker().empty());
+}
+
+TEST(OpLogNamespaceTest, ProducerClaimCannotCrossResetTransactionBoundary) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend);
+    OpLogBatchStorage writer("clusterA", backend);
+    backend.before_txn = [&] {
+        backend.Put(BuildNamespaceMarkerKey("clusterA"),
+                    NamespaceMarkerValue("clusterA", "new-incarnation"));
+    };
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL, writer.ClaimProducerView(7));
+    EXPECT_EQ(NamespaceMarkerValue(), writer.namespace_marker());
+    ViewVersionId view = -1;
+    ASSERT_EQ(ErrorCode::OK, writer.ReadProducerView(view));
+    EXPECT_EQ(0, view);
+}
+
+TEST(OpLogNamespaceTest, PaginationDetectsGapBeyondFirstBatchPage) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 258);
+    backend.Erase(BuildBatchRecordKey("clusterA", 257));
+    OpLogBatchStorage storage("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+              storage.EnsureNamespaceReady().disposition);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+    EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+}
+
+TEST(OpLogNamespaceTest, ColdDecisionSurvivesTransientReadsAndOtherOwner) {
+    for (const bool corrupt_marker : {false, true}) {
+        NamespaceHaKvBackend backend;
+        if (corrupt_marker) {
+            SeedNamespace(backend);
+            backend.Put(BuildNamespaceMarkerKey("clusterA"), "corrupt");
+        }
+        backend.FailNextGetForKey(BuildDurablePrefixKey("clusterA"),
+                                  ErrorCode::ETCD_OPERATION_ERROR);
+        OpLogBatchStorage storage("clusterA", backend);
+        EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+                  storage.EnsureNamespaceReady().disposition);
+        EXPECT_TRUE(storage.cold_start_required());
+        EXPECT_EQ(0u, backend.reset_attempts);
+        SeedNamespace(backend, 1);
+        EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+                  storage.EnsureNamespaceReady().disposition);
+        EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+                  storage.EnsureNamespaceReady().disposition);
+        EXPECT_EQ(0u, backend.reset_attempts);
+    }
+}
+
+TEST(OpLogNamespaceTest, WrongTypedControlsResetRatherThanRetryForever) {
+    const std::vector<std::string> keys{
+        BuildNamespaceMarkerKey("clusterA"),
+        BuildNamespaceResetKey("clusterA"),
+        BuildDurablePrefixKey("clusterA"),
+        BuildProducerViewKey("clusterA"),
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"),
+        ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
+        ha::BuildBatchOpLogSnapshotFallbackKey("clusterA")};
+    for (const auto& key : keys) {
+        SCOPED_TRACE(key);
+        NamespaceHaKvBackend backend;
+        SeedNamespace(backend, 2);
+        backend.SetWrongType(key);
+        OpLogBatchStorage storage("clusterA", backend);
+        EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+                  storage.EnsureNamespaceReady().disposition);
+        EXPECT_TRUE(storage.cold_start_required());
+        EXPECT_EQ(1u, backend.reset_deletions);
+        EXPECT_EQ(ErrorCode::OK, storage.ValidateNamespaceControls());
+    }
+}
+
+TEST(OpLogNamespaceTest, WrongTypedRangeIsUnsafeButTimeoutDoesNotReset) {
+    for (const auto error : {ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+                             ErrorCode::ETCD_OPERATION_ERROR}) {
+        NamespaceHaKvBackend backend;
+        SeedNamespace(backend, 1);
+        backend.FailNextRange(error);
+        OpLogBatchStorage storage("clusterA", backend);
+        EXPECT_EQ(error == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
+                      ? NamespaceInitDisposition::kInitializedFresh
+                      : NamespaceInitDisposition::kRetryableFailure,
+                  storage.EnsureNamespaceReady().disposition);
+        EXPECT_EQ(error == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP ? 1u : 0u,
+                  backend.reset_deletions);
+    }
+}
+
+TEST(OpLogNamespaceTest, PollingRejectsLostControlsWithoutResetOrHistoryScan) {
+    const std::vector<std::string> keys{
+        BuildNamespaceMarkerKey("clusterA"), BuildNamespaceResetKey("clusterA"),
+        BuildDurablePrefixKey("clusterA"), BuildProducerViewKey("clusterA"),
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA")};
+    for (const auto& key : keys) {
+        for (const bool wrong_type : {false, true}) {
+            SCOPED_TRACE(key);
+            NamespaceHaKvBackend backend;
+            SeedNamespace(backend, 1);
+            OpLogBatchStorage storage("clusterA", backend);
+            ASSERT_EQ(NamespaceInitDisposition::kValidatedExisting,
+                      storage.EnsureNamespaceReady().disposition);
+            if (wrong_type)
+                backend.SetWrongType(key);
+            else
+                backend.Erase(key);
+            const auto puts = backend.puts;
+            const auto txns = backend.txns;
+            const auto ranges = backend.range_limits().size();
+            const auto deletes = backend.delete_ranges.size();
+            EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+                      storage.ValidateNamespaceControls());
+            EXPECT_EQ(puts, backend.puts);
+            EXPECT_EQ(txns, backend.txns);
+            EXPECT_EQ(ranges, backend.range_limits().size());
+            EXPECT_EQ(deletes, backend.delete_ranges.size());
+            EXPECT_EQ(0u, backend.reset_attempts);
+        }
+    }
+}
+
+TEST(OpLogNamespaceTest, PollingControlsTolerateContinuousPrefixAdvances) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 1);
+    OpLogBatchStorage storage("clusterA", backend);
+    ASSERT_EQ(NamespaceInitDisposition::kValidatedExisting,
+              storage.EnsureNamespaceReady().disposition);
+    uint64_t id = 1;
+    backend.before_get = [&](std::string_view key) {
+        if (key != BuildDurablePrefixKey("clusterA")) return;
+        ++id;
+        backend.Put(BuildBatchRecordKey("clusterA", id),
+                    EncodeOpLogBatchRecord(MakeBatch(id, id, 1)));
+        backend.Put(BuildDurablePrefixKey("clusterA"),
+                    EncodeDurablePrefix({id, id}));
+    };
+    const auto ranges = backend.range_limits().size();
+    EXPECT_EQ(ErrorCode::OK, storage.ValidateNamespaceControls());
+    EXPECT_EQ(3u, id);
+    EXPECT_EQ(ranges, backend.range_limits().size());
+    EXPECT_EQ(0u, backend.reset_attempts);
+    EXPECT_FALSE(storage.cold_start_required());
+}
+
+TEST(OpLogNamespaceTest, PollingControlsRejectInvalidShapesAndRelations) {
+    const std::vector<KvPair> corruptions{
+        {BuildDurablePrefixKey("clusterA"), "broken"},
+        {BuildDurablePrefixKey("clusterA"), EncodeDurablePrefix({0, 1})},
+        {BuildProducerViewKey("clusterA"), "0"},
+        {BuildProducerViewKey("clusterA"), "07"},
+        {ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"), "01"},
+        {ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"), "2"},
+        {ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"), "1"},
+        {BuildNamespaceResetKey("clusterA"), "owner"}};
+    for (const auto& corruption : corruptions) {
+        SCOPED_TRACE(corruption.key + "=" + corruption.value);
+        NamespaceHaKvBackend backend;
+        SeedNamespace(backend, 1);
+        OpLogBatchStorage storage("clusterA", backend);
+        ASSERT_EQ(NamespaceInitDisposition::kValidatedExisting,
+                  storage.EnsureNamespaceReady().disposition);
+        backend.Put(corruption.key, corruption.value);
+        EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+                  storage.ValidateNamespaceControls());
+        EXPECT_EQ(0u, backend.reset_attempts);
+    }
+}
+
+TEST(OpLogNamespaceTest, ContinuousPruningRetriesWithoutDestroyingHistory) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 10);
+    uint64_t floor = 0;
+    backend.before_range = [&](std::string_view begin) {
+        if (begin.find("/batches/") == std::string_view::npos) return;
+        ++floor;
+        backend.Put(ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
+                    NamespaceSnapshot(floor + 1));
+        backend.Put(ha::BuildBatchOpLogSnapshotFallbackKey("clusterA"),
+                    NamespaceSnapshot(floor));
+        backend.Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"),
+                    std::to_string(floor));
+        backend.Erase(BuildBatchRecordKey("clusterA", floor));
+    };
+    OpLogBatchStorage storage("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure,
+              storage.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(0u, backend.reset_attempts);
+    EXPECT_FALSE(storage.cold_start_required());
+    backend.before_range = nullptr;
+    EXPECT_EQ(NamespaceInitDisposition::kValidatedExisting,
+              storage.EnsureNamespaceReady().disposition);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+    EXPECT_EQ((DurablePrefix{10, 10}), prefix);
+}
+
+TEST(OpLogNamespaceTest, PollingFenceRejectsIncarnationReplacement) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 1);
+    OpLogBatchStorage storage("clusterA", backend);
+    ASSERT_EQ(NamespaceInitDisposition::kValidatedExisting,
+              storage.EnsureNamespaceReady().disposition);
+    backend.before_get = [&](std::string_view key) {
+        if (key != BuildProducerViewKey("clusterA")) return;
+        backend.Put(BuildNamespaceMarkerKey("clusterA"),
+                    NamespaceMarkerValue("clusterA", "replacement"));
+    };
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              storage.ValidateNamespaceControls());
+    EXPECT_EQ(0u, backend.reset_attempts);
+    EXPECT_EQ(NamespaceMarkerValue(), storage.namespace_marker());
+}
+
+TEST(OpLogNamespaceTest, PollingControlsPropagateTransientErrorsWithoutReset) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 1);
+    OpLogBatchStorage storage("clusterA", backend);
+    ASSERT_EQ(NamespaceInitDisposition::kValidatedExisting,
+              storage.EnsureNamespaceReady().disposition);
+    backend.FailNextGetForKey(BuildProducerViewKey("clusterA"),
+                              ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR,
+              storage.ValidateNamespaceControls());
+    EXPECT_FALSE(storage.cold_start_required());
+    EXPECT_EQ(0u, backend.reset_attempts);
+    EXPECT_EQ(ErrorCode::OK, storage.ValidateNamespaceControls());
+}
+
+TEST(OpLogNamespaceTest, TypedMarkerCompareCannotResetConcurrentGoodBaseline) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 1);
+    backend.SetWrongType(BuildNamespaceMarkerKey("clusterA"));
+    backend.before_reset = [&] {
+        backend.wrong_types.clear();
+        SeedNamespace(backend, 2);
+    };
+    OpLogBatchStorage storage("clusterA", backend);
+    EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+              storage.EnsureNamespaceReady().disposition);
+    EXPECT_EQ(0u, backend.reset_deletions);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+    EXPECT_EQ((DurablePrefix{2, 2}), prefix);
+}
+
+TEST(OpLogNamespaceTest, PollingControlsRetryConcurrentSnapshotPublication) {
+    NamespaceHaKvBackend backend;
+    SeedNamespace(backend, 1);
+    OpLogBatchStorage storage("clusterA", backend);
+    ASSERT_EQ(NamespaceInitDisposition::kValidatedExisting,
+              storage.EnsureNamespaceReady().disposition);
+    bool published = false;
+    backend.before_get = [&](std::string_view key) {
+        if (published ||
+            key != ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"))
+            return;
+        published = true;
+        backend.Put(BuildBatchRecordKey("clusterA", 2),
+                    EncodeOpLogBatchRecord(MakeBatch(2, 2, 1)));
+        backend.Put(BuildDurablePrefixKey("clusterA"),
+                    EncodeDurablePrefix({2, 2}));
+        backend.Put(ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
+                    NamespaceSnapshot(2));
+        backend.Put(ha::BuildBatchOpLogSnapshotFallbackKey("clusterA"),
+                    NamespaceSnapshot(1));
+        backend.Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey("clusterA"),
+                    "1");
+        backend.Erase(BuildBatchRecordKey("clusterA", 1));
+    };
+    const auto ranges = backend.range_limits().size();
+    EXPECT_EQ(ErrorCode::OK, storage.ValidateNamespaceControls());
+    EXPECT_FALSE(storage.cold_start_required());
+    EXPECT_EQ(ranges, backend.range_limits().size());
+    EXPECT_EQ(0u, backend.reset_attempts);
+}
+
+TEST(OpLogNamespaceTest, StablePrefixRejectsOrphanTailIncludingEmptyHistory) {
+    for (const uint64_t prefix_id : {0u, 1u}) {
+        for (const uint64_t gap : {1u, 3u}) {
+            SCOPED_TRACE(prefix_id);
+            SCOPED_TRACE(gap);
+            NamespaceHaKvBackend backend;
+            SeedNamespace(backend, prefix_id);
+            const auto orphan_id = prefix_id + gap;
+            backend.Put(
+                BuildBatchRecordKey("clusterA", orphan_id),
+                EncodeOpLogBatchRecord(MakeBatch(orphan_id, orphan_id, 1)));
+            OpLogBatchStorage storage("clusterA", backend);
+            EXPECT_EQ(NamespaceInitDisposition::kInitializedFresh,
+                      storage.EnsureNamespaceReady().disposition);
+            EXPECT_EQ(1u, backend.reset_deletions);
+            DurablePrefix prefix;
+            ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+            EXPECT_EQ((DurablePrefix{0, 0}), prefix);
+        }
+    }
+}
 
 }  // namespace mooncake::test

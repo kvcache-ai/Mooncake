@@ -69,6 +69,7 @@ class OpLogBatchStandbyReader {
         OpLogBatchStandbyReadMode read_mode);
     OpLogBatchStorage storage_;
     OpLogApplier& applier_;
+    const bool namespace_gate_required_;
     bool batch_format_seen_{false};
     std::optional<DurablePrefix> last_observed_prefix_;
     std::optional<DurablePrefix> last_applied_durable_prefix_;

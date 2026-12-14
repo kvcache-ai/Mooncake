@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "ha/oplog/oplog_types.h"
@@ -10,6 +11,7 @@ namespace mooncake {
 
 static constexpr uint32_t kOpLogBatchRecordSchemaVersion = 1;
 static constexpr uint32_t kDurablePrefixSchemaVersion = 1;
+static constexpr uint32_t kNamespaceMarkerSchemaVersion = 1;
 static constexpr int kOpLogBatchIdWidth = 20;
 
 struct DurablePrefix {
@@ -19,6 +21,19 @@ struct DurablePrefix {
     friend bool operator==(const DurablePrefix&,
                            const DurablePrefix&) = default;
 };
+
+struct NamespaceMarker {
+    uint32_t schema_version{kNamespaceMarkerSchemaVersion};
+    std::string cluster_id;
+    bool initialized{true};
+    std::string incarnation;
+};
+
+std::string EncodeNamespaceMarker(const NamespaceMarker& marker);
+bool DecodeNamespaceMarker(std::string_view value, NamespaceMarker* marker,
+                           std::string* reason = nullptr);
+std::string BuildNamespaceMarkerKey(const std::string& cluster_id);
+std::string BuildNamespaceResetKey(const std::string& cluster_id);
 
 struct BatchRecordRange {
     std::string begin_key;
