@@ -48,7 +48,7 @@ class RedisHaKvBackend : public HaKvBackend {
         const NamespaceMarkerCompare& expected_marker,
         const NamespaceResetCompare& expected_reset,
         const std::string& initialized_marker,
-        const std::function<bool()>& cancelled) override;
+        const CancelPredicate& cancelled) override;
 
     ErrorCode Get(std::string_view key, std::string& value) override;
     ErrorCode Put(std::string_view key, std::string_view value) override;

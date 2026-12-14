@@ -770,7 +770,7 @@ KvWriteResult RedisHaKvBackend::ResetNamespace(
     std::string_view cluster_id, const NamespaceMarkerCompare& expected_marker,
     const NamespaceResetCompare& expected_reset,
     const std::string& initialized_marker,
-    const std::function<bool()>& cancelled) {
+    const CancelPredicate& cancelled) {
     const auto is_cancelled = [&] { return cancelled && cancelled(); };
     if (is_cancelled()) {
         return KvWriteResult::FromError(ErrorCode::ETCD_CTX_CANCELLED);

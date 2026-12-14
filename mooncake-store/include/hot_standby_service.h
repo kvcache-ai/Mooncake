@@ -108,7 +108,7 @@ class HotStandbyService {
     ErrorCode Start(const std::string& primary_address,
                     const std::string& oplog_endpoints,
                     const std::string& cluster_id,
-                    std::function<bool()> cancelled = {});
+                    CancelPredicate cancelled = {});
 
     /**
      * @brief Stop replication and disconnect from Primary
@@ -252,16 +252,16 @@ class HotStandbyService {
     };
 
     ErrorCode PrepareNamespaceLocked(bool& skip_snapshot,
-                                     const std::function<bool()>& cancelled);
+                                     const CancelPredicate& cancelled);
     ErrorCode ValidateNamespace() const;
     void ClearRestoreStateLocked();
     ErrorCode PrepareBootstrapBaselineLocked(
-        uint64_t& baseline_seq_id, const std::function<bool()>& cancelled);
+        uint64_t& baseline_seq_id, const CancelPredicate& cancelled);
     ErrorCode LoadSnapshotBaselineLocked(uint64_t& baseline_seq_id);
     ErrorCode LoadBatchOpLogSnapshotBaselineLocked(
-        uint64_t& baseline_seq_id, const std::function<bool()>& cancelled);
+        uint64_t& baseline_seq_id, const CancelPredicate& cancelled);
     bool WaitForRestoreCancellation(std::chrono::milliseconds delay,
-                                    const std::function<bool()>& cancelled);
+                                    const CancelPredicate& cancelled);
     ErrorCode StartOplogFollowingLocked(uint64_t baseline_seq_id);
     void ActivateSnapshotOnlyStandbyLocked(uint64_t baseline_seq_id);
     uint64_t GetLocalLastAppliedSequenceIdLocked() const;

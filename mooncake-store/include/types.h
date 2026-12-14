@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -217,6 +218,10 @@ class AllocatedBuffer;
 class Replica;
 
 // Type aliases for improved readability and type safety
+// Optional cooperative cancellation check. An empty predicate means no
+// cancellation; callers must test it before invoking.
+using CancelPredicate = std::function<bool()>;
+
 using ObjectKey = std::string;
 using Version = uint64_t;
 using SegmentId = int64_t;

@@ -2,7 +2,6 @@
 
 #include <chrono>
 #include <cstddef>
-#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -143,7 +142,7 @@ class HaKvBackend {
         const NamespaceMarkerCompare& expected_marker,
         const NamespaceResetCompare& expected_reset,
         const std::string& initialized_marker,
-        const std::function<bool()>& /*cancelled*/) {
+        const CancelPredicate& /*cancelled*/) {
         return ResetNamespace(cluster_id, expected_marker, expected_reset,
                               initialized_marker);
     }

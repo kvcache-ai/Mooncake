@@ -109,7 +109,7 @@ OpLogBatchStorage::OpLogBatchStorage(std::string cluster_id,
 NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
     NamespaceMarkerCompare& marker, DurablePrefix* prefix_out,
     bool validate_history, NamespaceResetCompare* reset,
-    const std::function<bool()>& cancelled) const {
+    const CancelPredicate& cancelled) const {
     using Disposition = NamespaceInitDisposition;
     const std::array<std::string, 7> keys{
         BuildNamespaceMarkerKey(cluster_id_),
@@ -365,7 +365,7 @@ NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
 }
 
 NamespaceInitResult OpLogBatchStorage::EnsureNamespaceReady(
-    const std::function<bool()>& cancelled) {
+    const CancelPredicate& cancelled) {
     using Disposition = NamespaceInitDisposition;
     if (!IsValidClusterId())
         return {Disposition::kResetFailed, ErrorCode::INVALID_PARAMS};

@@ -65,7 +65,7 @@ HotStandbyService::~HotStandbyService() {
 ErrorCode HotStandbyService::Start(const std::string& primary_address,
                                    const std::string& oplog_endpoints,
                                    const std::string& cluster_id,
-                                   std::function<bool()> cancelled) {
+                                   CancelPredicate cancelled) {
     const auto generation = stop_generation_.load(std::memory_order_acquire);
     const auto bootstrap_cancelled = [this, generation, &cancelled] {
         return stops_in_progress_.load(std::memory_order_acquire) != 0 ||
@@ -223,7 +223,7 @@ void HotStandbyService::ClearRestoreStateLocked() {
 }
 
 ErrorCode HotStandbyService::PrepareNamespaceLocked(
-    bool& skip_snapshot, const std::function<bool()>& cancelled) {
+    bool& skip_snapshot, const CancelPredicate& cancelled) {
     skip_snapshot = false;
     if (!batch_standby_kv_backend_ ||
         !batch_standby_kv_backend_->RequiresNamespaceGate()) {
@@ -282,7 +282,7 @@ uint64_t HotStandbyService::GetLocalLastAppliedSequenceIdLocked() const {
 }
 
 ErrorCode HotStandbyService::PrepareBootstrapBaselineLocked(
-    uint64_t& baseline_seq_id, const std::function<bool()>& cancelled) {
+    uint64_t& baseline_seq_id, const CancelPredicate& cancelled) {
     const uint64_t local_last_seq_id = GetLocalLastAppliedSequenceIdLocked();
     const bool has_local_metadata =
         metadata_store_ && metadata_store_->GetKeyCount() > 0;
@@ -355,7 +355,7 @@ ErrorCode HotStandbyService::LoadSnapshotBaselineLocked(
 }
 
 ErrorCode HotStandbyService::LoadBatchOpLogSnapshotBaselineLocked(
-    uint64_t& baseline_seq_id, const std::function<bool()>& cancelled) {
+    uint64_t& baseline_seq_id, const CancelPredicate& cancelled) {
     baseline_seq_id = 0;
     const auto namespace_error = ValidateNamespace();
     if (namespace_error != ErrorCode::OK) return namespace_error;
@@ -526,7 +526,7 @@ void HotStandbyService::Stop() {
 }
 
 bool HotStandbyService::WaitForRestoreCancellation(
-    std::chrono::milliseconds delay, const std::function<bool()>& cancelled) {
+    std::chrono::milliseconds delay, const CancelPredicate& cancelled) {
     const auto deadline = std::chrono::steady_clock::now() + delay;
     std::unique_lock<std::mutex> lock(restore_cancel_mutex_);
     while (!cancelled()) {
