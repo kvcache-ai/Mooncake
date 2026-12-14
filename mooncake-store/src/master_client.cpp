@@ -15,6 +15,7 @@
 #include "master_rpc_contract.h"
 #include "rpc_helper.h"
 #include "types.h"
+#include "common/prefix_matcher.h"
 #include "common/scoped_vlog_timer.h"
 #include "master_metric_manager.h"
 #include "version.h"
@@ -156,6 +157,11 @@ struct RpcNameTraits<&MasterRpcContract::BatchUpsertRevoke> {
 template <>
 struct RpcNameTraits<&MasterRpcContract::Remove> {
     static constexpr const char* value = "Remove";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::RemoveByPrefixes> {
+    static constexpr const char* value = "RemoveByPrefixes";
 };
 
 template <>
@@ -1095,6 +1101,19 @@ tl::expected<void, ErrorCode> MasterClient::Remove(const std::string& key,
 
     auto result = invoke_rpc<&MasterRpcContract::Remove, void>(
         key, force, tenant_id_.value());
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<long, ErrorCode> MasterClient::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force) {
+    ScopedVLogTimer timer(1, "MasterClient::RemoveByPrefixes");
+    timer.LogRequest("prefix_count=", prefixes.size(), ", force=", force);
+    if (!PrefixMatcher::IsValid(prefixes)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto result = invoke_rpc<&MasterRpcContract::RemoveByPrefixes, long>(
+        prefixes, force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
 }

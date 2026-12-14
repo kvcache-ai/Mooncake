@@ -33,7 +33,6 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     config/s3_client_config.cpp
     client_offboarding.cpp
     client_session_registry.cpp
-    client_session_event_dispatcher.cpp
     dynamic_replication_controller.cpp
     eviction/coordinator.cpp
     eviction/evictor.cpp
@@ -115,6 +114,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     config/mmap_arena_config.cpp
     common/mmap_buffer.cpp
     client_service.cpp
+    client_master_address.cpp
     gather_read.cpp
     shared_nvme_kv_backend.cpp
     client_metric.cpp

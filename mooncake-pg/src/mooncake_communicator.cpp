@@ -171,6 +171,7 @@ PGResult<void> checkReduction(DataType datatype, ReduceOp op, bool is_cpu) {
         case DataType::Float64:
         case DataType::Bool:
             break;
+        case DataType::Float16:
         case DataType::Bfloat16:
             if (!is_cpu) break;
             [[fallthrough]];

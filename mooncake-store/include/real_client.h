@@ -368,6 +368,9 @@ class RealClient : public PyClient {
 
     long removeByRegex(const std::string &str, bool force = false);
 
+    long removeByPrefixes(const std::vector<std::string> &prefixes,
+                          bool force = false);
+
     long removeAll(bool force = false);
 
     std::vector<int> batchRemove(const std::vector<std::string> &keys,

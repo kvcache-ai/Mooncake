@@ -88,6 +88,9 @@ void launchReduceKernel_double(double* dst, const double* src,
 void launchReduceKernel_bool(bool* dst, const bool* src, size_t numElements,
                              size_t numRanks, int op, bool* activeRanks,
                              cudaStream_t stream);
+void launchReduceKernel_fp16(void* dst, const void* src, size_t numElements,
+                             size_t numRanks, int op, bool* activeRanks,
+                             cudaStream_t stream);
 void launchReduceKernel_bf16(void* dst, const void* src, size_t numElements,
                              size_t numRanks, int op, bool* activeRanks,
                              cudaStream_t stream);

@@ -1151,8 +1151,9 @@ class MasterServiceHATest : public ::testing::Test {
     }
 
     static void StopClientSessionsForTesting(MasterService& service) {
-        // These tests drive residual jobs manually, without live listeners.
+        // These tests drive expiry and offboarding manually.
         MasterServiceTestPeer::ClientSessions(service).Stop();
+        MasterServiceTestPeer::ClientOffboarding(service).Stop();
     }
 
     static ClientSessionRegistry::RestoreBatch RestoreClientsForTesting(
@@ -7232,6 +7233,30 @@ TEST_F(MasterServiceHATest,
 
     backend->AllowTxn();
     ReadBatchEventually(storage, 2, batch);
+}
+
+TEST_F(MasterServiceHATest, RemoveByPrefixesReportsPartialOpLogFailure) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("prefix_remove_partial_failure")
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallRejectOnceWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    ASSERT_NE(writer, nullptr);
+    const auto segment = PrepareSimpleSegment(service);
+    PutObject(service, segment.client_id, "prefix/a");
+    PutObject(service, segment.client_id, "prefix/b");
+
+    writer->RejectNextCommit();
+    auto result = service.RemoveByPrefixes({"prefix/"}, kDefaultTenant, true);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::PERSISTENT_FAIL);
+    // The other removal was accepted. Retrying should remove just one key.
+    auto retry = service.RemoveByPrefixes({"prefix/"}, kDefaultTenant, true);
+    ASSERT_TRUE(retry.has_value()) << toString(retry.error());
+    EXPECT_EQ(*retry, 1);
 }
 
 TEST_F(MasterServiceHATest, RemoveWritesBatchRecordOpLog) {

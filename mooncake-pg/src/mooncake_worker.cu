@@ -8,8 +8,10 @@
 
 #ifdef __MUSA__
 #include <musa_bf16.h>
+#include <musa_fp16.h>
 #else
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #endif
 
 #include "error_types.h"
@@ -85,7 +87,7 @@ __global__ void reduceKernel(scalar_t* dst, const scalar_t* src,
     for (size_t elem_idx = thread_idx; elem_idx < numElements;
          elem_idx += stride) {
         bool valid = false;
-        acc_t acc = 0;
+        acc_t acc{};
         for (size_t rank = 0; rank < numRanks; ++rank) {
             if (activeRanks[rank]) {
                 if (!valid) {
@@ -193,6 +195,14 @@ DEF_LAUNCH_REDUCE(bool, bool)
 
 #undef DEF_LAUNCH_REDUCE
 
+void launchReduceKernel_fp16(void* dst, const void* src, size_t numElements,
+                             size_t numRanks, int op, bool* activeRanks,
+                             cudaStream_t stream) {
+    reduceKernel<<<64, 256, 0, stream>>>(
+        static_cast<__half*>(dst), static_cast<const __half*>(src), numElements,
+        numRanks, op, activeRanks);
+}
+
 void launchReduceKernel_bf16(void* dst, const void* src, size_t numElements,
                              size_t numRanks, int op, bool* activeRanks,
                              cudaStream_t stream) {
@@ -235,6 +245,8 @@ void preloadReduceKernels() {
             reinterpret_cast<const void*>(reduceKernel<double>));
     preload("reduceKernel<bool>",
             reinterpret_cast<const void*>(reduceKernel<bool>));
+    preload("reduceKernel<__half>",
+            reinterpret_cast<const void*>(reduceKernel<__half>));
     preload("reduceKernel<BFloat16>",
             reinterpret_cast<const void*>(reduceKernel<__nv_bfloat16>));
     // Its first launch follows a spinning enqueue kernel. A lazy load there
