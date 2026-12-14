@@ -56,6 +56,10 @@ void launchReduceKernel(void* dst, DataType dataType, size_t pos,
             launchReduceKernel_bool((bool*)ptr, (bool*)src, num, numRanks,
                                     (int)op, activeRanks, stream);
             break;
+        case DataType::Float16:
+            launchReduceKernel_fp16(ptr, src, num, numRanks, (int)op,
+                                    activeRanks, stream);
+            break;
         case DataType::Bfloat16:
             launchReduceKernel_bf16(ptr, src, num, numRanks, (int)op,
                                     activeRanks, stream);
