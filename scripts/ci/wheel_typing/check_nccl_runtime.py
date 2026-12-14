@@ -27,11 +27,21 @@ with tempfile.TemporaryDirectory() as tmp:
         directory.mkdir()
         library = directory / "libnccl.so.2"
         subprocess.run(
-            ["cc", "-shared", "-fPIC", "-Wl,-soname,libnccl.so.2", *flags,
-             str(SOURCE), "-o", str(library)],
+            [
+                "cc",
+                "-shared",
+                "-fPIC",
+                "-Wl,-soname,libnccl.so.2",
+                *flags,
+                str(SOURCE),
+                "-o",
+                str(library),
+            ],
             check=True,
         )
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = str(directory) + ":" + env.get("LD_LIBRARY_PATH", "")
         env.pop("LD_PRELOAD", None)
-        subprocess.run([sys.executable, "-I", "-c", PROBE, expected, error], env=env, check=True)
+        subprocess.run(
+            [sys.executable, "-I", "-c", PROBE, expected, error], env=env, check=True
+        )
