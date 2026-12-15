@@ -98,6 +98,42 @@ pub type mooncake_master_connect_fn = ::std::option::Option<
         out: *mut mooncake_master_client_t,
     ) -> ::std::os::raw::c_int,
 >;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct mooncake_rpc_only_store_t {
+    pub handle: *mut ::std::os::raw::c_void,
+    pub batch_query_read_only: ::std::option::Option<
+        unsafe extern "C" fn(
+            handle: *mut ::std::os::raw::c_void,
+            tenant: *const ::std::os::raw::c_char,
+            keys: *const u8,
+            size: usize,
+            buffer: mooncake_rpc_buffer_t,
+            context: *mut ::std::os::raw::c_void,
+        ) -> ::std::os::raw::c_int,
+    >,
+    pub destroy: ::std::option::Option<unsafe extern "C" fn(handle: *mut ::std::os::raw::c_void)>,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of mooncake_rpc_only_store_t"]
+        [::std::mem::size_of::<mooncake_rpc_only_store_t>() - 24usize];
+    ["Alignment of mooncake_rpc_only_store_t"]
+        [::std::mem::align_of::<mooncake_rpc_only_store_t>() - 8usize];
+    ["Offset of field: mooncake_rpc_only_store_t::handle"]
+        [::std::mem::offset_of!(mooncake_rpc_only_store_t, handle) - 0usize];
+    ["Offset of field: mooncake_rpc_only_store_t::batch_query_read_only"]
+        [::std::mem::offset_of!(mooncake_rpc_only_store_t, batch_query_read_only) - 8usize];
+    ["Offset of field: mooncake_rpc_only_store_t::destroy"]
+        [::std::mem::offset_of!(mooncake_rpc_only_store_t, destroy) - 16usize];
+};
+pub type mooncake_rpc_only_connect_fn = ::std::option::Option<
+    unsafe extern "C" fn(
+        address: *const ::std::os::raw::c_char,
+        tenant: *const ::std::os::raw::c_char,
+        out: *mut mooncake_rpc_only_store_t,
+    ) -> ::std::os::raw::c_int,
+>;
 pub struct MooncakeStoreLib {
     __library: ::libloading::Library,
     pub mooncake_store_create: unsafe extern "C" fn() -> mooncake_store_t,

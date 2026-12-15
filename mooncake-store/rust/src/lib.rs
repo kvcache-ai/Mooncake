@@ -64,7 +64,7 @@ pub mod store;
 mod ffi_dlopen;
 
 pub use error::StoreError;
-pub use store::{MasterClient, MooncakeStore, ReplicateConfig, SoftPinAction};
+pub use store::{MasterClient, MooncakeStore, ReplicateConfig, RpcOnlyStore, SoftPinAction};
 
 #[cfg(all(feature = "dlopen", not(feature = "link")))]
 pub use ffi_dlopen::load_library;

@@ -9,6 +9,11 @@ client with its own UUID and tenant. Raw deletes bypass Store cache invalidation
 and backend cleanup. See the [Master RPC guide](../../docs/source/api-reference/rust/mooncake-store.md#master-rpcs)
 for tenant selection and task ownership.
 
+For [read-only lookups with leader discovery](../../docs/source/api-reference/rust/mooncake-store.md#read-only-lookups-with-leader-discovery),
+use `MooncakeStore::connect_rpc_only(address, tenant)` and reuse the returned
+`RpcOnlyStore`. Both direct addresses and Kubernetes Lease URIs are passed
+through to the C++ Store client.
+
 ## Backends (features)
 
 The crate has two backends. Enable at least one; if both are enabled, `link`

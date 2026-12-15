@@ -173,6 +173,29 @@ impl MooncakeStore {
         Ok(Self { handle })
     }
 
+    /// Create a read-only metadata client with the C++ Store's leader discovery.
+    /// Accepts a direct RPC endpoint or `k8s://namespace/lease` with a
+    /// Lease-enabled SDK. The call blocks until native setup completes.
+    /// No transfer engine or storage segment is registered.
+    pub fn connect_rpc_only(address: &str, tenant: &str) -> RpcResult<RpcOnlyStore> {
+        let address = CString::new(address)?;
+        let tenant = CString::new(tenant)?;
+        #[cfg(feature = "link")]
+        let connect = ffi::mooncake_store_rpc_only_connect_v1;
+        #[cfg(all(feature = "dlopen", not(feature = "link")))]
+        let connect = ffi::rpc_only_connect()?.ok_or(StoreError::NullHandle)?;
+        let mut out = std::mem::MaybeUninit::uninit();
+        // SAFETY: both strings live through setup. Success initializes the
+        // complete handle and transfers its ownership to RpcOnlyStore.
+        let rc = unsafe { connect(address.as_ptr(), tenant.as_ptr(), out.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(StoreError::OperationFailed(rc));
+        }
+        Ok(RpcOnlyStore {
+            client: unsafe { out.assume_init() },
+        })
+    }
+
     /// Initialise the store client.
     ///
     /// # Parameters
@@ -786,6 +809,86 @@ unsafe extern "C" fn reserve_master_result(context: *mut c_void, size: usize) ->
     out.as_mut_ptr()
 }
 
+fn decode_result<T: Decode>(name: &'static str, rc: i32, out: &[u8]) -> RpcResult<T> {
+    if rc != 0 {
+        return Err(StoreError::OperationFailed(rc));
+    }
+    let mut bytes = out;
+    T::decode(&mut bytes)
+        .filter(|_| bytes.is_empty())
+        .ok_or(StoreError::InvalidRpcResponse(name))
+}
+
+/// Read-only C++ Store client returned by [`MooncakeStore::connect_rpc_only`].
+/// This handle cannot be reconfigured, mount segments or mutate metadata.
+pub struct RpcOnlyStore {
+    client: ffi::mooncake_rpc_only_store_t,
+}
+
+// SAFETY: C++ Client supports concurrent queries and manages leader changes.
+// Each synchronous query borrows the owner and uses independent buffers.
+unsafe impl Send for RpcOnlyStore {}
+unsafe impl Sync for RpcOnlyStore {}
+
+impl RpcOnlyStore {
+    /// Look up replicas without acquiring leases. Each result corresponds
+    /// to one input key, including missing keys and duplicates.
+    pub fn batch_query_read_only(
+        &self,
+        keys: &[&str],
+    ) -> RpcResult<Vec<RpcResult<master::ReadOnlyQueryResult>>> {
+        self.query(keys, None)
+    }
+
+    /// As [`Self::batch_query_read_only`], with a per-query tenant override.
+    pub fn batch_query_read_only_for_tenant(
+        &self,
+        keys: &[&str],
+        tenant: &str,
+    ) -> RpcResult<Vec<RpcResult<master::ReadOnlyQueryResult>>> {
+        self.query(keys, Some(CString::new(tenant)?))
+    }
+
+    fn query(
+        &self,
+        keys: &[&str],
+        tenant: Option<CString>,
+    ) -> RpcResult<Vec<RpcResult<master::ReadOnlyQueryResult>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let call = self
+            .client
+            .batch_query_read_only
+            .ok_or(StoreError::NullHandle)?;
+        let mut args = Vec::new();
+        keys.encode(&mut args);
+        let mut out = Vec::new();
+        // SAFETY: the client, optional tenant, keys and callback context
+        // remain live for the synchronous call. Null selects the bound tenant.
+        let rc = unsafe {
+            call(
+                self.client.handle,
+                tenant.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()),
+                args.as_ptr(),
+                args.len(),
+                Some(reserve_master_result),
+                std::ptr::from_mut(&mut out).cast(),
+            )
+        };
+        decode_result("BatchQueryReadOnly", rc, &out)
+    }
+}
+
+impl Drop for RpcOnlyStore {
+    fn drop(&mut self) {
+        // SAFETY: the non-cloneable owner releases the native client once.
+        if let Some(destroy) = self.client.destroy {
+            unsafe { destroy(self.client.handle) };
+        }
+    }
+}
+
 macro_rules! master_methods {
     ($($(#[$attr:meta])* $op:ident => $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         $(
@@ -1037,13 +1140,7 @@ impl MasterClient {
                 std::ptr::from_mut(&mut out).cast(),
             )
         };
-        if rc != 0 {
-            return Err(StoreError::OperationFailed(rc));
-        }
-        let mut bytes = out.as_slice();
-        T::decode(&mut bytes)
-            .filter(|_| bytes.is_empty())
-            .ok_or(StoreError::InvalidRpcResponse(name))
+        decode_result(name, rc, &out)
     }
 }
 

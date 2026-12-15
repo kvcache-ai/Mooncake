@@ -226,6 +226,10 @@ record! { SharedKvDescriptor {
     object_size: u64,
     allocation_id: u64,
 } }
+record! { ReadOnlyQueryResult {
+    replicas: Vec<ReplicaDescriptor>,
+    object_checksum: Option<u64>,
+} }
 record! { GetReplicaListResponse {
     replicas: Vec<ReplicaDescriptor>,
     lease_ttl_ms: u64,

@@ -223,6 +223,43 @@ fn master_client_identity_and_tenant() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
+fn rpc_only_batch_lookup() -> Result<(), Box<dyn std::error::Error>> {
+    use mooncake_store::StoreError;
+
+    let Some(writer) = client()? else {
+        return Ok(());
+    };
+    let tenant = env_or_default("MC_RUST_STORE_TEST_TENANT", "default");
+    let store = MooncakeStore::connect_rpc_only(&master_addr(), &tenant)?;
+    let key = unique_key();
+    let missing = format!("{key}-missing");
+    writer.put(&key, b"metadata", None)?;
+    let keys = [key.as_str(), missing.as_str(), key.as_str()];
+    assert!(store.batch_query_read_only(&[])?.is_empty());
+    let bound = store.batch_query_read_only(&keys)?;
+    let hits = store.batch_query_read_only_for_tenant(&keys, "default")?;
+    assert_eq!(hits.len(), keys.len());
+    let first = hits[0].as_ref().unwrap();
+    assert!(!first.replicas.is_empty());
+    assert!(matches!(hits[1], Err(StoreError::OperationFailed(-704))));
+    assert_eq!(hits[2].as_ref().unwrap(), first);
+    if tenant == "default" {
+        assert_eq!(bound[0].as_ref().unwrap(), first);
+    } else {
+        assert!(matches!(bound[0], Err(StoreError::OperationFailed(-704))));
+    }
+    let raw = MasterClient::connect(&master_addr(), "default")?.get_replica_list_read_only(&key)?;
+    assert_eq!(first.replicas, raw.replicas);
+    assert_eq!(first.object_checksum, raw.object_checksum);
+    writer.remove(&key, true)?;
+    assert!(matches!(
+        store.batch_query_read_only_for_tenant(&[&key], "default")?[0],
+        Err(StoreError::OperationFailed(-704))
+    ));
+    Ok(())
+}
+
+#[test]
 fn master_replica_pin_and_remove() -> Result<(), Box<dyn std::error::Error>> {
     use mooncake_store::master::{GrantLeasePolicy, ReplicaLocation, ReplicaStatus};
     use mooncake_store::StoreError;

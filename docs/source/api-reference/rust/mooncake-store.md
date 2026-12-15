@@ -47,6 +47,37 @@ fn main() -> Result<(), mooncake_store::StoreError> {
 }
 ```
 
+## Read-only lookups with leader discovery
+
+Use `MooncakeStore::connect_rpc_only` to reuse the C++ Store client's
+leader discovery without starting a transfer engine or mounting a segment.
+It returns an `RpcOnlyStore` with no write, removal or task APIs. Reuse the
+handle across requests. Setup and queries are synchronous.
+
+```rust
+use mooncake_store::{MooncakeStore, StoreError};
+
+fn lookup() -> Result<(), StoreError> {
+    let store = MooncakeStore::connect_rpc_only("k8s://inference/master", "default")?;
+    let keys = ["block-0", "block-1"];
+    let results = store.batch_query_read_only(&keys)?;
+    for (key, result) in keys.iter().zip(results) {
+        println!("{key}: {:?}", result);
+    }
+    Ok(())
+}
+```
+
+For Kubernetes, build the SDK with `-DSTORE_USE_K8S_LEASE=ON`, ship its
+Lease helper and grant the client permission to read the Lease. The SDK
+monitors leader changes. A direct `host:port` stays fixed. A failed query
+during failover can be retried once a leader is ready.
+
+Use `batch_query_read_only_for_tenant(&keys, tenant)` to override the
+bound tenant per batch. Both methods preserve key order and per-key errors.
+A hit contains replica descriptors and an optional checksum. It grants no
+read lease.
+
 ## Master RPCs
 
 Use `MasterClient` for direct metadata RPCs with either `link` or `dlopen`.

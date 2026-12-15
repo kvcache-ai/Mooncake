@@ -44,6 +44,21 @@ typedef int mooncake_master_connect_fn(const char *address, const char *tenant,
                                        mooncake_master_client_t *out);
 mooncake_master_connect_fn mooncake_store_master_connect_v1;
 
+// Owned RPC-only Client. A null tenant in a query selects the bound tenant.
+// Only read-only queries are exposed, never the managed Client's MasterClient.
+typedef struct {
+    void *handle;
+    int (*batch_query_read_only)(void *handle, const char *tenant,
+                                 const uint8_t *keys, size_t size,
+                                 mooncake_rpc_buffer_t buffer, void *context);
+    void (*destroy)(void *handle);
+} mooncake_rpc_only_store_t;
+
+typedef int mooncake_rpc_only_connect_fn(const char *address,
+                                         const char *tenant,
+                                         mooncake_rpc_only_store_t *out);
+mooncake_rpc_only_connect_fn mooncake_store_rpc_only_connect_v1;
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

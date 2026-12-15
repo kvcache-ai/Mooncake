@@ -35,31 +35,40 @@ mod sys {
     #![allow(clippy::all)] // generated code
     include!("generated/ffi_dlopen_bindings.rs");
 
-    // Keep the original set of required symbols for older Store libraries.
-    pub(super) fn master_connect() -> Result<mooncake_master_connect_fn, String> {
-        // SAFETY: the versioned symbol has the bindgen-derived signature
-        // and the owning library lives for the lifetime of the process.
-        unsafe {
-            super::api()
-                .__library
-                .get(b"mooncake_store_master_connect_v1\0")
-        }
-        .map(|sym| *sym)
-        .map_err(|err| err.to_string())
+    // Resolve each optional extension on first use. Store I/O must still
+    // work with libraries predating either connection API.
+    macro_rules! connect_symbol {
+        ($name:ident, $ty:ty, $symbol:literal) => {
+            pub(crate) fn $name() -> Result<$ty, super::StoreError> {
+                static CONNECT: super::OnceLock<Result<$ty, String>> = super::OnceLock::new();
+                super::ensure_loaded()?;
+                CONNECT
+                    .get_or_init(|| {
+                        // SAFETY: each versioned symbol uses its bindgen-derived
+                        // signature. The owning library lives for the entire process.
+                        unsafe { super::api().__library.get::<$ty>($symbol) }
+                            .map(|sym| *sym)
+                            .map_err(|err| err.to_string())
+                    })
+                    .clone()
+                    .map_err(super::StoreError::LibraryLoad)
+            }
+        };
     }
+    connect_symbol!(
+        master_connect,
+        mooncake_master_connect_fn,
+        b"mooncake_store_master_connect_v1\0"
+    );
+    connect_symbol!(
+        rpc_only_connect,
+        mooncake_rpc_only_connect_fn,
+        b"mooncake_store_rpc_only_connect_v1\0"
+    );
 }
 
-// Re-export the C types so `crate::store` can name them backend-agnostically.
+pub(crate) use sys::{master_connect, mooncake_rpc_only_store_t, rpc_only_connect};
 pub use sys::{mooncake_master_client_t, mooncake_replicate_config_t, mooncake_store_t};
-
-pub(crate) fn master_connect() -> Result<sys::mooncake_master_connect_fn, StoreError> {
-    static CONNECT: OnceLock<Result<sys::mooncake_master_connect_fn, String>> = OnceLock::new();
-    ensure_loaded()?;
-    CONNECT
-        .get_or_init(sys::master_connect)
-        .clone()
-        .map_err(StoreError::LibraryLoad)
-}
 
 /// Environment variable naming the shared library to load.
 const LIBRARY_ENV: &str = "MOONCAKE_STORE_LIBRARY";

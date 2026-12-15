@@ -25,6 +25,7 @@
 #include <vector>
 #include <ylt/reflection/member_value.hpp>
 
+#include "client_service.h"
 #include "master_client.h"
 
 // Versioned, process-local bridge to the existing MasterClient. Both halves
@@ -88,6 +89,10 @@ void write(std::string &out, const T &value) {
     } else if constexpr (std::is_same_v<T, std::string>) {
         write(out, uint64_t(value.size()));
         out.append(value);
+    } else if constexpr (std::is_same_v<T, QueryResult>) {
+        // BatchQueryReadOnly grants no lease. Never serialize the local clock.
+        write(out, value.replicas);
+        write(out, value.object_checksum);
     } else if constexpr (requires { value.error(); }) {
         write(out, value.has_value());
         if (!value) {
@@ -119,6 +124,16 @@ void write(std::string &out, const T &value) {
     }
 }
 
+int copyResult(const std::string &out, mooncake_rpc_buffer_t buffer,
+               void *context) {
+    if (!out.empty()) {
+        auto *dst = buffer(context, out.size());
+        if (!dst) return toInt(ErrorCode::BUFFER_OVERFLOW);
+        std::memcpy(dst, out.data(), out.size());
+    }
+    return 0;
+}
+
 struct Call {
     MasterClient &master;
     Bytes args;
@@ -144,12 +159,7 @@ struct Call {
             // A batch can contain a different error at each position.
             write(out, result);
         }
-        if (!out.empty()) {
-            auto *dst = buffer(context, out.size());
-            if (!dst) return toInt(ErrorCode::BUFFER_OVERFLOW);
-            std::memcpy(dst, out.data(), out.size());
-        }
-        return 0;
+        return copyResult(out, buffer, context);
     }
 };
 
@@ -339,6 +349,32 @@ int callMaster(void *handle, const char *method, const uint8_t *args,
     }
 }
 
+using RpcOnlyStore = std::shared_ptr<Client>;
+
+int batchQueryReadOnly(void *handle, const char *tenant, const uint8_t *keys,
+                       size_t size, mooncake_rpc_buffer_t buffer,
+                       void *context) {
+    if (!handle || !keys || !buffer) return toInt(ErrorCode::INVALID_PARAMS);
+    try {
+        Bytes args{keys, size};
+        std::vector<std::string> objects;
+        if (!read(args, objects) || !args.empty())
+            return toInt(ErrorCode::INVALID_PARAMS);
+        const auto &client = *static_cast<RpcOnlyStore *>(handle);
+        auto results = tenant ? client->BatchQueryReadOnly(objects, tenant)
+                              : client->BatchQueryReadOnly(objects);
+        std::string out;
+        write(out, results);
+        return copyResult(out, buffer, context);
+    } catch (...) {
+        return toInt(ErrorCode::INTERNAL_ERROR);
+    }
+}
+
+void destroyRpcOnlyStore(void *handle) {
+    delete static_cast<RpcOnlyStore *>(handle);
+}
+
 void destroyMaster(void *handle) { delete static_cast<MasterClient *>(handle); }
 }  // namespace
 }  // namespace mooncake::rust
@@ -361,6 +397,27 @@ extern "C" int mooncake_store_master_connect_v1(const char *address,
                 {id.first, id.second},
                 mooncake::rust::callMaster,
                 mooncake::rust::destroyMaster};
+        return 0;
+    } catch (...) {
+        return toInt(ErrorCode::INTERNAL_ERROR);
+    }
+}
+
+extern "C" int mooncake_store_rpc_only_connect_v1(
+    const char *address, const char *tenant, mooncake_rpc_only_store_t *out) {
+    using mooncake::ErrorCode;
+    if (!out || !address || !*address || !tenant)
+        return toInt(ErrorCode::INVALID_PARAMS);
+    try {
+        // Client owns leader discovery and monitoring. This protocol never
+        // advertises a local transfer endpoint or mounts a segment.
+        auto client = mooncake::Client::Create("127.0.0.1", "P2PHANDSHAKE",
+                                               "rpc_only", std::nullopt,
+                                               address, nullptr, {}, tenant);
+        if (!client) return toInt(ErrorCode::RPC_FAIL);
+        *out = {new mooncake::rust::RpcOnlyStore(std::move(*client)),
+                mooncake::rust::batchQueryReadOnly,
+                mooncake::rust::destroyRpcOnlyStore};
         return 0;
     } catch (...) {
         return toInt(ErrorCode::INTERNAL_ERROR);
