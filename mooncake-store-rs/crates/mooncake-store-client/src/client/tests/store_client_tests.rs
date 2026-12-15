@@ -120,6 +120,7 @@ fn route_gauges_follow_authority_updates() {
         priority: 0,
     };
     let old = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: None,
         logical_key: None,
@@ -361,6 +362,7 @@ struct RecordingRouteDirectory {
 impl RecordingRouteDirectory {
     fn route_for(key: &ObjectKey) -> Option<ObjectRoute> {
         (!key.0.contains("absent")).then(|| ObjectRoute {
+            storage_policy: None,
             key: key.clone(),
             namespace: None,
             logical_key: None,
@@ -1474,4 +1476,100 @@ fn stress_concurrent_multi_tenant_writes() {
             );
         }
     }
+}
+
+fn snapshot_policy() -> ReplicationPolicy {
+    ReplicationPolicy::new().storage_policy(mooncake_store_core::ObjectStoragePolicy {
+        with_hard_pin: true,
+        group_ids: vec!["weights/revision".to_string()],
+        data_type: "weight".to_string(),
+    })
+}
+
+#[test]
+fn snapshot_policy_survives_public_put_and_requires_force_cleanup() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("snapshot-policy"));
+    let client = make_writer(&meta, &transport);
+    client.register_local_memory().unwrap();
+
+    client
+        .put_with_policy("snapshot", b"original", &snapshot_policy())
+        .unwrap();
+    client
+        .put_with_policy("snapshot", b"retried!", &snapshot_policy())
+        .unwrap();
+    assert!(client
+        .put_with_policy("snapshot", b"wrong-size", &snapshot_policy())
+        .is_err());
+    let route = client.query_route("snapshot").unwrap().unwrap();
+    assert_eq!(
+        route.storage_policy.as_deref(),
+        Some(&snapshot_policy().storage_policy)
+    );
+    assert!(matches!(
+        client.remove("snapshot", false),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(client.put("snapshot", b"replacement").is_err());
+    assert!(client
+        .batch_put(&[PutRequest::new("snapshot", b"replacement")])
+        .is_err());
+    assert_eq!(client.get("snapshot").unwrap(), b"original");
+    client.remove("snapshot", true).unwrap();
+    assert!(!client.is_exist("snapshot").unwrap());
+}
+
+#[test]
+fn snapshot_policy_survives_public_batch_put() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("snapshot-batch-policy"));
+    let client = make_writer(&meta, &transport);
+    client.register_local_memory().unwrap();
+    client
+        .batch_put(&[PutRequest::new("snapshot-batch", b"payload").replication(snapshot_policy())])
+        .unwrap();
+    client
+        .batch_put(&[
+            PutRequest::new("snapshot-batch", b"changed").replication(snapshot_policy()),
+            PutRequest::new("snapshot-new", b"newdata").replication(snapshot_policy()),
+        ])
+        .unwrap();
+    assert_eq!(client.get("snapshot-batch").unwrap(), b"payload");
+    assert_eq!(client.get("snapshot-new").unwrap(), b"newdata");
+    let route = client.query_route("snapshot-batch").unwrap().unwrap();
+    assert!(route.is_hard_pinned());
+    assert_eq!(
+        route.storage_policy.unwrap().group_ids,
+        vec!["weights/revision"]
+    );
+    client.remove("snapshot-batch", true).unwrap();
+    client.remove("snapshot-new", true).unwrap();
+}
+
+#[test]
+fn snapshot_hard_pin_survives_public_allocation_pressure() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("snapshot-pressure"));
+    let client = StoreClientBuilder::new(meta, "snapshot-pressure")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(crate::RouteControlMode::MetadataOnly)
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(32))
+        .build(test_future_expiry_ms())
+        .unwrap();
+    client.register_local_memory().unwrap();
+    client
+        .put_with_policy("snapshot", &[7; 32], &snapshot_policy())
+        .unwrap();
+    client
+        .put_with_policy("snapshot", &[8; 32], &snapshot_policy())
+        .unwrap();
+    client
+        .batch_put(&[PutRequest::new("snapshot", &[8; 32]).replication(snapshot_policy())])
+        .unwrap();
+    assert!(client.put("pressure", &[9; 32]).is_err());
+    assert_eq!(client.get("snapshot").unwrap(), vec![7; 32]);
+    client.remove("snapshot", true).unwrap();
 }
