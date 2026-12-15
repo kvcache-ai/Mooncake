@@ -1796,6 +1796,10 @@ TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
                                              segment_desc)) {
             return old_desc;
         }
+        // Without the metadata cache every call installs a fresh descriptor;
+        // keep its NIC rotation going instead of restarting it.
+        if (old_desc)
+            segment_desc->topology.inheritSelectionTurn(old_desc->topology);
         segment_id_to_desc_map_[segment_id] = segment_desc;
         return segment_id_to_desc_map_[segment_id];
     } else {

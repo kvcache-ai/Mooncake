@@ -6,6 +6,7 @@
 #include <functional>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -349,6 +350,63 @@ TEST(ToplogyTest, SelectDeviceFilterRoundRobinCyclesAcceptedDevices) {
     ASSERT_EQ(topology.selectDevice("cpu:0", 0, accept_none),
               ERR_ADDRESS_NOT_REGISTERED);
     EXPECT_NE(topology.selectDevice("cpu:0", 0, filter), previous);
+}
+
+// A transfer picks its local NIC from the local topology and its peer NIC
+// from the peer's, turn about. Each topology must still visit every equally
+// ranked device instead of taking every other turn of a shared counter.
+TEST(ToplogyTest, RoundRobinTurnIsPerTopology) {
+    ASSERT_EQ(::setenv("MC_PATH_ROUNDROBIN", "1", 1), 0);
+    mooncake::Topology local, peer;
+    ::unsetenv("MC_PATH_ROUNDROBIN");
+    const std::string json = R"({"cpu:0":[["a","b","c","d"],[]]})";
+    ASSERT_EQ(local.parse(json), 0);
+    ASSERT_EQ(peer.parse(json), 0);
+
+    std::set<int> local_seen, peer_seen;
+    for (int i = 0; i < 8; ++i) {
+        local_seen.insert(local.selectDevice("cpu:0"));
+        peer_seen.insert(peer.selectDevice("cpu:0"));
+    }
+    EXPECT_EQ(local_seen.size(), 4u);
+    EXPECT_EQ(peer_seen.size(), 4u);
+}
+
+// Submitting threads share one topology's turn, so their first picks do not
+// all land on the same device.
+TEST(ToplogyTest, RoundRobinTurnIsSharedAcrossThreads) {
+    ASSERT_EQ(::setenv("MC_PATH_ROUNDROBIN", "1", 1), 0);
+    mooncake::Topology topology;
+    ::unsetenv("MC_PATH_ROUNDROBIN");
+    ASSERT_EQ(topology.parse(R"({"cpu:0":[["a","b","c","d"],[]]})"), 0);
+
+    std::vector<int> picks(4);
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < picks.size(); ++i)
+        threads.emplace_back(
+            [&, i] { picks[i] = topology.selectDevice("cpu:0"); });
+    for (auto &thread : threads) thread.join();
+    EXPECT_EQ(std::set<int>(picks.begin(), picks.end()).size(), 4u);
+}
+
+// A refreshed copy of a peer's topology, as installed on every fetch when the
+// metadata cache is off, continues the old one's turn.
+TEST(ToplogyTest, InheritedRoundRobinTurnContinues) {
+    ASSERT_EQ(::setenv("MC_PATH_ROUNDROBIN", "1", 1), 0);
+    mooncake::Topology old_topology;
+    const std::string json = R"({"cpu:0":[["a","b","c","d"],[]]})";
+    ASSERT_EQ(old_topology.parse(json), 0);
+    std::set<int> seen;
+    seen.insert(old_topology.selectDevice("cpu:0"));
+    for (int i = 0; i < 3; ++i) {
+        mooncake::Topology fetched;
+        ASSERT_EQ(fetched.parse(json), 0);
+        fetched.inheritSelectionTurn(old_topology);
+        seen.insert(fetched.selectDevice("cpu:0"));
+        old_topology = fetched;
+    }
+    ::unsetenv("MC_PATH_ROUNDROBIN");
+    EXPECT_EQ(seen.size(), 4u);
 }
 
 TEST(ToplogyTest, SelectDeviceFilterTellsEmptyFromAbsent) {

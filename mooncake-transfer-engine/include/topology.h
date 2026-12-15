@@ -127,13 +127,38 @@ class Topology {
 
     const std::vector<std::string> &getHcaList() const { return hca_list_; }
 
+    // Continues `previous`'s round-robin turn, so a refreshed copy of a
+    // segment's topology does not restart at its first device.
+    void inheritSelectionTurn(const Topology &previous) {
+        selection_turn_ = previous.selection_turn_;
+    }
+
    private:
     int resolve();
 
    private:
+    // Round-robin position of first-attempt picks. Each topology keeps its
+    // own, so the local and the peer pick of a transfer do not take alternate
+    // turns of one counter, and all threads share it.
+    struct SelectionTurn {
+        std::atomic<uint64_t> value{0};
+        SelectionTurn() = default;
+        SelectionTurn(const SelectionTurn &other)
+            : value(other.value.load(std::memory_order_relaxed)) {}
+        SelectionTurn &operator=(const SelectionTurn &other) {
+            value.store(other.value.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+            return *this;
+        }
+        uint64_t next() {
+            return value.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
     TopologyMatrix matrix_;
     std::vector<std::string> hca_list_;
     bool use_round_robin_;
+    SelectionTurn selection_turn_;
 
     struct ResolvedTopologyEntry {
         std::vector<int> preferred_hca;
