@@ -41,16 +41,22 @@ bool splitWarmup() noexcept { return t_split_warmup; }
 bool formatSplitXferLine(char* buf, size_t cap, const SplitXferSample& sample,
                          size_t* written) {
     if (buf == nullptr || written == nullptr || cap == 0) return false;
+    char task_counts[96] = {};
+    if (sample.dropped != 0) {
+        std::snprintf(task_counts, sizeof(task_counts),
+                      ",\"completed\":%" PRIu64 ",\"dropped\":%" PRIu64,
+                      sample.completed, sample.dropped);
+    }
     const int n = std::snprintf(
         buf, cap,
         "{\"block_size\":%" PRIu64 ",\"batch_size\":%" PRIu64
         ",\"warmup\":%s,\"submit_us\":%" PRIu64 ".%03" PRIu64
-        ",\"wait_us\":%" PRIu64 ".%03" PRIu64 ",\"polls\":%" PRIu64 "}\n",
+        ",\"wait_us\":%" PRIu64 ".%03" PRIu64 ",\"polls\":%" PRIu64 "%s}\n",
         sample.block_size, sample.batch_size, sample.warmup ? "true" : "false",
         sample.submit_ns / kNanosecondsPerMicrosecond,
         sample.submit_ns % kNanosecondsPerMicrosecond,
         sample.wait_ns / kNanosecondsPerMicrosecond,
-        sample.wait_ns % kNanosecondsPerMicrosecond, sample.polls);
+        sample.wait_ns % kNanosecondsPerMicrosecond, sample.polls, task_counts);
     if (n < 0 || static_cast<size_t>(n) >= cap) return false;
     *written = static_cast<size_t>(n);
     return true;
@@ -88,7 +94,7 @@ void closeSplitOutput() {
 
 void logSplitXfer(const SplitXferSample& sample) {
     if (!g_split_output_enabled) return;
-    char buf[256];
+    char buf[320];
     size_t n = 0;
     if (!formatSplitXferLine(buf, sizeof(buf), sample, &n)) return;
     std::lock_guard<std::mutex> lock(g_split_output_mu);

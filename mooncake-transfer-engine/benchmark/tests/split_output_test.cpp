@@ -64,6 +64,29 @@ TEST(SplitOutputTest, FitsLargestValues) {
     EXPECT_TRUE(formatSplitXferLine(buf, sizeof(buf), sample, &n));
 }
 
+TEST(SplitOutputTest, FitsLargestCanceledValues) {
+    char buf[320];
+    size_t n = 0;
+    const uint64_t max = std::numeric_limits<uint64_t>::max();
+    SplitXferSample sample{max, max, false, max, max, max, max, max};
+    EXPECT_TRUE(formatSplitXferLine(buf, sizeof(buf), sample, &n));
+}
+
+TEST(SplitOutputTest, ReportsCanceledBatchTaskCounts) {
+    char buf[320];
+    size_t n = 0;
+    ASSERT_TRUE(formatSplitXferLine(
+        buf, sizeof(buf), {4096, 4, false, 10000, 20000, 3, 2, 2}, &n));
+    EXPECT_EQ(std::string(buf, n),
+              "{\"block_size\":4096,\"batch_size\":4,\"warmup\":false,"
+              "\"submit_us\":10.000,\"wait_us\":20.000,\"polls\":3,"
+              "\"completed\":2,\"dropped\":2}\n");
+    ASSERT_TRUE(formatSplitXferLine(
+        buf, sizeof(buf), {4096, 4, true, 10000, 20000, 3, 0, 4}, &n));
+    EXPECT_NE(std::string(buf, n).find("\"completed\":0,\"dropped\":4"),
+              std::string::npos);
+}
+
 TEST(SplitOutputTest, RejectsTruncatedBuffer) {
     char buf[8];
     size_t n = 99;
