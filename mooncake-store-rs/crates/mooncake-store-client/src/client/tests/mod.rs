@@ -23731,6 +23731,7 @@ fn background_watermark_batch_retains_all_tokens_when_complete_reply_is_lost() {
 }
 
 mod batch_put_status_tests;
+mod multi_buffer_direct_metrics_tests;
 
 struct AppliedMigrationReplyLossDirectory {
     inner: Arc<dyn RouteDirectory>,
