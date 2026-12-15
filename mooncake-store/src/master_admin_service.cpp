@@ -338,11 +338,32 @@ void MasterAdminServer::Stop() {
         metric_report_stop_sem_.release();
         metric_report_thread_.join();
     }
+    std::function<ha::MasterRuntimeState()> prev_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_provider = std::move(runtime_state_provider_);
+        runtime_state_provider_ = {};
+    }
 }
 
 void MasterAdminServer::SetRuntimeState(ha::MasterRuntimeState state) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    state_ = state;
+    std::function<ha::MasterRuntimeState()> prev_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_provider = std::move(runtime_state_provider_);
+        runtime_state_provider_ = {};
+        state_ = state;
+    }
+}
+
+void MasterAdminServer::SetRuntimeStateProvider(
+    std::function<ha::MasterRuntimeState()> provider) {
+    std::function<ha::MasterRuntimeState()> prev_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_provider = std::move(runtime_state_provider_);
+        runtime_state_provider_ = std::move(provider);
+    }
 }
 
 void MasterAdminServer::SetObservedLeader(
@@ -382,13 +403,22 @@ void MasterAdminServer::SetServiceAvailable(bool available) {
 }
 
 MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    return RuntimeSnapshot{
-        .state = state_,
-        .leader_view = leader_view_,
-        .service = service_,
-        .service_available = service_available_,
-    };
+    RuntimeSnapshot snapshot;
+    std::function<ha::MasterRuntimeState()> state_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        snapshot = RuntimeSnapshot{
+            .state = state_,
+            .leader_view = leader_view_,
+            .service = service_,
+            .service_available = service_available_,
+        };
+        state_provider = runtime_state_provider_;
+    }
+    if (state_provider) {
+        snapshot.state = state_provider();
+    }
+    return snapshot;
 }
 
 std::string MasterAdminServer::BuildMetricsText() const {
@@ -639,7 +669,8 @@ void MasterAdminServer::HandleQueryKey(coro_http::coro_http_request& req,
                                        coro_http::coro_http_response& resp) {
     WithActiveService(resp, [&](auto service) {
         auto key = req.get_query_value("key");
-        auto get_result = service->GetReplicaList(std::string(key), "default");
+        auto get_result =
+            service->GetReplicaListForAdmin(std::string(key), "default");
         resp.add_header("Content-Type", "application/json; charset=utf-8");
         if (get_result) {
             std::string ss = "{\"success\":true,\"data\":[";

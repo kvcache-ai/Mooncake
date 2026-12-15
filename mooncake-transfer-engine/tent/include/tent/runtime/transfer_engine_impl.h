@@ -522,8 +522,9 @@ class TransferEngineImpl {
                          const std::unordered_set<SegmentID>& unreachable,
                          bool require_post_submit_cancellation = false);
 
-    Status commitPreparedSubmit(Batch* batch, const PreparedSubmit& prepared,
-                                QueueOwnerKind owner_kind);
+    Status commitPreparedSubmit(
+        Batch* batch, const PreparedSubmit& prepared, QueueOwnerKind owner_kind,
+        const std::vector<Request>* original_requests = nullptr);
 
     void attachProgressNotifier(Batch* batch, Transport::SubBatchRef sub_batch);
 

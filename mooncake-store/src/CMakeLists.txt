@@ -23,7 +23,6 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     nof/nof_runtime.cpp)
 
 set(MOONCAKE_STORE_MASTER_SOURCES
-    allocation_strategy.cpp
     allocator.cpp
     config/dfs_enablement_config.cpp
     config/ha_cluster_namespace_config.cpp
@@ -32,10 +31,8 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     config/metrics_bootstrap_config_loader.cpp
     config/redis_connection_config.cpp
     config/s3_client_config.cpp
-    segment_allocator_registration.cpp
     client_offboarding.cpp
     client_session_registry.cpp
-    client_session_event_dispatcher.cpp
     dynamic_replication_controller.cpp
     eviction/coordinator.cpp
     eviction/evictor.cpp
@@ -57,7 +54,6 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     segment/pool_mount.cpp
     segment/pool_write_access.cpp
     segment/pool_read_access.cpp
-    segment.cpp
     tenant/quota.cpp
     tenant/quota_manager.cpp
     tenant/quota_policy.cpp
@@ -68,6 +64,8 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     offset_allocator.cpp
     http_metadata_server.cpp
     embedded_master.cpp
+    storage/dfs_manager.cpp
+    storage/kvcs_manager.cpp
     storage/distributed/shard_allocator.cpp
     storage/distributed/immutable_bucket_allocator.cpp
     storage/distributed/kvcs/kvcs_capacity_provider.cpp
@@ -103,6 +101,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/oplog/oplog_batch_standby_reader.cpp
     ha/oplog/oplog_batch_types.cpp
     ha/oplog/ordered_oplog_writer.cpp
+    ha/oplog/ha_journal.cpp
     ha/oplog/oplog_test_failpoint.cpp
     ha/oplog/oplog_applier.cpp
     hot_standby_service.cpp
@@ -117,6 +116,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     config/mmap_arena_config.cpp
     common/mmap_buffer.cpp
     client_service.cpp
+    client_master_address.cpp
     gather_read.cpp
     shared_nvme_kv_backend.cpp
     client_metric.cpp
@@ -140,6 +140,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     transfer_task.cpp
     config/nof_debug_config.cpp
     config/fileread_worker_pool_config.cpp
+    config/offload_read_chunk_config.cpp
     config/nof_worker_pool_config.cpp
     posix_file.cpp
     client_buffer.cpp
@@ -150,6 +151,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     dummy_client.cpp
     shm_helper.cpp
     config/shm_spdk_registration_config.cpp
+    cold_write_journal.cpp
     file_storage.cpp
     config/client_host_identity_config.cpp
     ssd_prefetcher.cpp

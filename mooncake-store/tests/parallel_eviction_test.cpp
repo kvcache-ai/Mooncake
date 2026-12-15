@@ -57,8 +57,7 @@ class ShardedLeaseIndexTest : public ::testing::Test {
         (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                             std::move(replicas), std::nullopt, hard_pin,
                             ObjectDataType::UNKNOWN, group);
-        SpinLocker locker(&guard.metadata().lock);
-        guard.metadata().lease_->SetDeadline(deadline);
+        guard.metadata().SetLeaseDeadline(deadline);
     }
 
     // Under `key`'s write lock: soft pins it until `deadline`, or, without
@@ -110,8 +109,7 @@ TEST_F(ShardedLeaseIndexTest,
         (void)guard->Publish(UUID{1, 2}, Clock::time_point{}, 128,
                              std::move(replicas), std::nullopt, false,
                              ObjectDataType::UNKNOWN, "");
-        SpinLocker locker(&guard->metadata().lock);
-        guard->metadata().lease_->SetDeadline(now_ - std::chrono::seconds(10));
+        guard->metadata().SetLeaseDeadline(now_ - std::chrono::seconds(10));
     }
     auto guard = ns_.objects.Write("a");
     ASSERT_TRUE(guard);
@@ -150,7 +148,7 @@ TEST_F(ShardedLeaseIndexTest, LiveLeaseIsRevalidatedAndRefiled) {
     ASSERT_TRUE(entry);
     {
         auto guard = ns_.objects.Read("a");
-        guard->metadata().lease_->ExtendTo(now_ + std::chrono::seconds(20));
+        guard->metadata().ExtendReadLeaseTo(now_ + std::chrono::seconds(20));
     }
     {
         auto guard = ns_.objects.Write("a");
@@ -168,7 +166,7 @@ TEST_F(ShardedLeaseIndexTest,
         Publish(key);
         {
             auto guard = ns_.objects.Read(key);
-            guard->metadata().lease_->ExtendTo(now_ - std::chrono::seconds(1));
+            guard->metadata().ExtendReadLeaseTo(now_ - std::chrono::seconds(1));
         }
         auto cursor = ns_.eviction_index().ScanRanges(now_, 1);
         size_t visits = 0;
@@ -209,7 +207,7 @@ TEST_F(ShardedLeaseIndexTest, ASerialWalkMeetsARefiledKeyInItsTurn) {
     PublishAt("newer", now_ - 4 * w);
     {
         auto guard = ns_.objects.Read("renewed");
-        guard->metadata().lease_->ExtendTo(now_ - 6 * w);
+        guard->metadata().ExtendReadLeaseTo(now_ - 6 * w);
     }
     // Keys written from other threads land in other shards.
     for (int t = 0; t < 4; ++t) {
@@ -486,8 +484,7 @@ TEST_F(ShardedLeaseIndexTest, ASerialWalkLooksAheadOnceMoreAtMost) {
         // Filed ahead of the walk: two buckets later, still due.
         auto guard = ns_.objects.Write("moving");
         ASSERT_TRUE(guard);
-        SpinLocker locker(&guard->metadata().lock);
-        guard->metadata().lease_->SetDeadline(now_ - (20 - 2 * visits) * w);
+        guard->metadata().SetLeaseDeadline(now_ - (20 - 2 * visits) * w);
     }
     EXPECT_EQ(visits, 2);
 }
@@ -504,8 +501,7 @@ TEST_F(ShardedLeaseIndexTest, ASerialWalkMovesPastABucketThatWent) {
     const auto file_moved_at = [&](Clock::time_point deadline) {
         auto guard = ns_.objects.Write("moved");
         ASSERT_TRUE(guard);
-        SpinLocker locker(&guard->metadata().lock);
-        guard->metadata().lease_->SetDeadline(deadline);
+        guard->metadata().SetLeaseDeadline(deadline);
     };
     const auto walk = [&](const auto& after_each) {
         std::vector<std::string> keys;
@@ -564,8 +560,7 @@ TEST_F(ShardedLeaseIndexTest, ASerialWalkEndsWhileWritersMoveItsBuckets) {
                 }
                 auto guard = ns_.objects.Write(key);
                 ASSERT_TRUE(guard);
-                SpinLocker locker(&guard->metadata().lock);
-                guard->metadata().lease_->SetDeadline(
+                guard->metadata().SetLeaseDeadline(
                     n % 2 == 0 ? due_at(i) : now_ + std::chrono::seconds(10));
             }
         });
@@ -814,8 +809,7 @@ class ParallelEvictorNativeTest : public ::testing::Test {
         (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                             std::move(replicas), std::nullopt, false,
                             ObjectDataType::UNKNOWN, group);
-        SpinLocker locker(&guard.metadata().lock);
-        guard.metadata().lease_->SetDeadline(
+        guard.metadata().SetLeaseDeadline(
             live ? Clock::now() + std::chrono::hours(1) : Clock::time_point{});
     }
 
@@ -933,8 +927,7 @@ TEST_F(ParallelEvictorNativeTest, GroupIsNotSplitByGoal) {
         (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                             std::move(replicas), std::nullopt, false,
                             ObjectDataType::UNKNOWN, "");
-        SpinLocker locker(&guard.metadata().lock);
-        guard.metadata().lease_->SetDeadline(
+        guard.metadata().SetLeaseDeadline(
             Clock::time_point{metadata::LeaseEvictionIndex::kBucketWidth});
     }
     eviction::Evictor evictor(namespaces_, policy_, reclaimer_, {}, 4);
@@ -959,14 +952,14 @@ TEST_F(ParallelEvictorNativeTest,
         (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                             std::move(replicas), std::nullopt, false,
                             ObjectDataType::UNKNOWN, "");
-        SpinLocker locker(&guard.metadata().lock);
-        guard.metadata().lease_->SetDeadline(deadline);
+        guard.metadata().SetLeaseDeadline(deadline);
     };
     const auto w = metadata::LeaseEvictionIndex::kBucketWidth;
     for (int i = 0; i < 5; ++i) {
         publish_at("r0_" + std::to_string(i), Clock::time_point{});
         auto read = ns.objects.Read("r0_" + std::to_string(i));
-        read->metadata().lease_->ExtendTo(Clock::now() + std::chrono::hours(1));
+        read->metadata().ExtendReadLeaseTo(Clock::now() +
+                                           std::chrono::hours(1));
     }
     for (int i = 0; i < 5; ++i) {
         publish_at("r1_" + std::to_string(i), Clock::time_point{w});
@@ -1021,13 +1014,13 @@ TEST_F(ParallelEvictorNativeTest, ByteGoalReclaimsExpiredReadRenewalsInOneRun) {
             auto& ns = namespaces_.GetOrCreate(TenantId{});
             {
                 auto guard = ns.objects.Read(expired);
-                guard->metadata().lease_->ExtendTo(Clock::now() -
-                                                   std::chrono::seconds(1));
+                guard->metadata().ExtendReadLeaseTo(Clock::now() -
+                                                    std::chrono::seconds(1));
             }
             {
                 auto guard = ns.objects.Read(live);
-                guard->metadata().lease_->ExtendTo(Clock::now() +
-                                                   std::chrono::hours(1));
+                guard->metadata().ExtendReadLeaseTo(Clock::now() +
+                                                    std::chrono::hours(1));
             }
             reclaimer_.parallel_safe = parallel_safe;
             eviction::Evictor evictor(namespaces_, policy_, reclaimer_, {},
@@ -1056,8 +1049,8 @@ TEST_F(ParallelEvictorNativeTest,
     auto& ns = namespaces_.GetOrCreate(TenantId{});
     for (int i = 0; i < 50; ++i) {
         auto guard = ns.objects.Read(std::to_string(i));
-        guard->metadata().lease_->ExtendTo(Clock::now() +
-                                           std::chrono::hours(1));
+        guard->metadata().ExtendReadLeaseTo(Clock::now() +
+                                            std::chrono::hours(1));
     }
     eviction::Evictor evictor(namespaces_, policy_, reclaimer_, {}, 4);
     auto report = evictor.Run(eviction::Scope::All(), {.target_ratio = .5});
@@ -1114,8 +1107,7 @@ TEST_F(ParallelEvictorNativeTest, HeldAndSoftPinnedKeysAreLeftOutOfTheRange) {
         (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                             std::move(replicas), std::nullopt, false,
                             ObjectDataType::UNKNOWN, "");
-        SpinLocker locker(&guard.metadata().lock);
-        guard.metadata().lease_->SetDeadline(Clock::time_point{});
+        guard.metadata().SetLeaseDeadline(Clock::time_point{});
     };
     for (size_t i = 0; i < kPlain; ++i) {
         publish(std::to_string(i));
@@ -1250,8 +1242,7 @@ TEST_F(ParallelEvictorNativeTest,
             (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                                 std::move(replicas), std::nullopt, false,
                                 ObjectDataType::UNKNOWN, "");
-            SpinLocker locker(&guard.metadata().lock);
-            guard.metadata().lease_->SetDeadline(Clock::time_point{});
+            guard.metadata().SetLeaseDeadline(Clock::time_point{});
         }
     }
     // Every Apply says nothing more can be taken.
@@ -1346,8 +1337,7 @@ TEST_F(ParallelEvictorNativeTest, WritesThatRefileDueKeysDoNotHoldTheWalk) {
             (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                                 std::move(replicas), std::nullopt, false,
                                 ObjectDataType::UNKNOWN, "");
-            SpinLocker locker(&guard.metadata().lock);
-            guard.metadata().lease_->SetDeadline(
+            guard.metadata().SetLeaseDeadline(
                 Clock::now() - std::chrono::milliseconds(100 * (i % 50)));
         }
         reclaimer_.parallel_safe = c.parallel_safe;

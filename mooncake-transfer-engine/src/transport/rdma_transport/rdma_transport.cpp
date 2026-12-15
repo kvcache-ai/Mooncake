@@ -48,12 +48,18 @@
 #include "transport/rdma_transport/rdma_batch_cache.h"
 #include "transport/rdma_transport/rdma_context.h"
 #include "transport/rdma_transport/rdma_endpoint.h"
+#include "transport/rdma_transport/rdma_slice_pool.h"
 
 #if defined(USE_HYLINK) && defined(ENABLE_MULTI_PROTOCOL)
 #include "transport/hylink_transport/hylink_transport.h"
 #endif
 
 namespace mooncake {
+
+RdmaSlicePool &RdmaSlicePool::get() {
+    thread_local RdmaSlicePool pool;
+    return pool;
+}
 
 namespace {
 
@@ -171,17 +177,22 @@ struct SliceLengthCalculator {
     // across the consecutive requests that share an MR.
     int *src_buffer_idx;
     int *tgt_buffer_idx;
+    // True when the caller already verified a single local MR covers the
+    // entire request range, so source-side MR boundary clamping is redundant.
+    bool src_range_covered = false;
 
     inline size_t calculate(uint64_t offset) {
         const size_t remaining = request.length - offset;
         size_t slice_length =
             remaining <= block_size + fragment_size ? remaining : block_size;
 
-        const uint64_t src_rem = bytesUntilBufferEnd(
-            local_desc, reinterpret_cast<uint64_t>(request.source) + offset,
-            false, src_buffer_idx);
-        if (src_rem > 0)
-            slice_length = std::min<uint64_t>(slice_length, src_rem);
+        if (!src_range_covered) {
+            const uint64_t src_rem = bytesUntilBufferEnd(
+                local_desc, reinterpret_cast<uint64_t>(request.source) + offset,
+                false, src_buffer_idx);
+            if (src_rem > 0)
+                slice_length = std::min<uint64_t>(slice_length, src_rem);
+        }
 
         const uint64_t tgt_rem = bytesUntilBufferEnd(
             target_desc, request.target_offset + offset, true, tgt_buffer_idx);
@@ -1831,10 +1842,7 @@ Status RdmaTransport::submitTransfer(
 
 Status RdmaTransport::submitTransferTaskWithSeal(
     const std::vector<TransferTask *> &task_list) {
-    for (auto *task : task_list) Slice::unsealTaskSubmission(task);
-    auto status = submitTransferTask(task_list);
-    for (auto *task : task_list) Slice::sealTaskSubmission(task);
-    return status;
+    return submitTransferTask(task_list);
 }
 
 Status RdmaTransport::submitTransferTask(
@@ -1863,8 +1871,7 @@ Status RdmaTransport::submitTransferTask(
         }
     }
 #endif
-    std::unordered_map<std::shared_ptr<RdmaContext>, std::vector<Slice *>>
-        slices_to_post;
+    std::vector<std::vector<Slice *>> slices_by_device(context_list_.size());
     std::unordered_map<SegmentID, std::shared_ptr<SegmentDesc>>
         target_segment_descs;
     auto local_segment_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
@@ -1884,27 +1891,32 @@ Status RdmaTransport::submitTransferTask(
         globalConfig().max_wr * globalConfig().num_qp_per_ep;
     size_t pending_slice_count = 0;
     auto flush_pending_slices = [&]() {
-        for (auto &entry : slices_to_post) {
-            if (entry.second.empty()) continue;
-            entry.first->submitPostSend(entry.second);
-            entry.second.clear();
+        for (size_t dev = 0; dev < slices_by_device.size(); ++dev) {
+            auto &bucket = slices_by_device[dev];
+            if (bucket.empty()) continue;
+            context_list_[dev]->submitPostSend(bucket);
+            bucket.clear();
         }
         pending_slice_count = 0;
     };
     auto fail_unposted_slices = [&]() {
-        for (auto &entry : slices_to_post)
-            for (auto *slice : entry.second) slice->markFailed();
-        slices_to_post.clear();
+        for (auto &bucket : slices_by_device) {
+            for (auto *slice : bucket) slice->markFailed();
+            bucket.clear();
+        }
+        pending_slice_count = 0;
     };
 
     // Fabricate a zero-length failed slice for unstarted tasks so that the
     // existing success + failed == slice_count terminal check can drive the
     // task to FAILED without special-casing, and ~TransferTask reclaims the
     // slice.
+    auto &slice_pool = RdmaSlicePool::get();
+    auto &fallback_slice_cache = getSliceCache();
     auto fail_unstarted_tasks = [&](size_t first_task_index) {
         for (size_t i = first_task_index; i < task_list.size(); ++i) {
             auto &task = *task_list[i];
-            Slice *slice = getSliceCache().allocate();
+            Slice *slice = slice_pool.allocate(&fallback_slice_cache);
             assert(slice);
             slice->source_addr = nullptr;
             slice->length = 0;
@@ -1914,16 +1926,28 @@ Status RdmaTransport::submitTransferTask(
             slice->rdma_congestion_control_slice_ordinal =
                 task.slice_list.size();
 #endif
+            slice_pool.acquireSliceList(task.slice_list);
             task.slice_list.push_back(slice);
-            __sync_fetch_and_add(&task.slice_count, 1);
+            __atomic_store_n(&task.slice_count, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&task.completion_state, Slice::kCompletionSealBit,
+                             __ATOMIC_RELEASE);
             slice->markFailed();
         }
     };
+    bool current_task_unsealed = false;
     auto fail_task_and_cleanup = [&](TransferTask &task, Slice *slice,
                                      size_t task_index) {
         task.total_bytes += slice->length;
         __sync_fetch_and_add(&task.slice_count, 1);
+        if (!current_task_unsealed) {
+            __atomic_store_n(&task.completion_state, Slice::kCompletionSealBit,
+                             __ATOMIC_RELEASE);
+        }
         slice->markFailed();
+        if (current_task_unsealed) {
+            Slice::sealTaskSubmission(&task);
+            current_task_unsealed = false;
+        }
         fail_unposted_slices();
         fail_unstarted_tasks(task_index + 1);
     };
@@ -1935,33 +1959,41 @@ Status RdmaTransport::submitTransferTask(
     int last_remote_buffer_id = -1;
     int last_remote_device_id = -1;
     int last_remote_device_buffer_id = -1;
-    SegmentID last_remote_target_id = static_cast<SegmentID>(-1);
+    bool has_last_remote_target = false;
+    SegmentID last_remote_target_id = 0;
+    SegmentDesc *last_target_desc = nullptr;
     const bool prefer_dest_nic = globalConfig().rdma_write_prefer_dest_nic;
     while (task_index < task_list.size()) {
         assert(task_list[task_index]);
         auto &task = *task_list[task_index];
         const size_t current_task_index = task_index;
         assert(task.request);
+        const bool is_first_request = (request_index == 0);
         auto &request = task.request[request_index++];
-        if (request_index == task.request_count) {
+        const bool is_last_request = (request_index == task.request_count);
+        if (is_last_request) {
             ++task_index;
             request_index = 0;
         }
-        auto target_desc_it = target_segment_descs.find(request.target_id);
-        if (target_desc_it == target_segment_descs.end()) {
-            target_desc_it =
-                target_segment_descs
-                    .emplace(request.target_id,
-                             metadata_->getSegmentDescByID(request.target_id))
-                    .first;
-        }
-        const auto &target_segment_desc = target_desc_it->second;
-        if (request.target_id != last_remote_target_id) {
+        if (!has_last_remote_target ||
+            request.target_id != last_remote_target_id) {
+            auto target_desc_it = target_segment_descs.find(request.target_id);
+            if (target_desc_it == target_segment_descs.end()) {
+                target_desc_it =
+                    target_segment_descs
+                        .emplace(
+                            request.target_id,
+                            metadata_->getSegmentDescByID(request.target_id))
+                        .first;
+            }
+            last_target_desc = target_desc_it->second.get();
             last_remote_buffer_id = -1;
             last_remote_device_id = -1;
             last_remote_device_buffer_id = -1;
             last_remote_target_id = request.target_id;
+            has_last_remote_target = true;
         }
+        SegmentDesc *target_segment_desc_ptr = last_target_desc;
         // MC_RDMA_WRITE_PREFER_DEST_NIC: a WRITE into the peer's GPU memory
         // starts from the HCA the peer's topology picks for that GPU.
         const bool write_dest_nic =
@@ -1974,7 +2006,7 @@ Status RdmaTransport::submitTransferTask(
                     ? last_remote_device_id
                     : -1;
             const int rc = selectDestinationNic(
-                target_segment_desc.get(), offset, length, nic, buffer_id,
+                target_segment_desc_ptr, offset, length, nic, buffer_id,
                 device_id, last_remote_buffer_id, hint_device_id);
             if (rc == 0) {
                 last_remote_buffer_id = buffer_id;
@@ -2031,13 +2063,26 @@ Status RdmaTransport::submitTransferTask(
                                          kBlockSize,
                                          kFragmentSize,
                                          local_segment_desc.get(),
-                                         target_segment_desc.get(),
+                                         target_segment_desc_ptr,
                                          &last_local_buffer_id,
-                                         &last_remote_buffer_id};
+                                         &last_remote_buffer_id,
+                                         request_buffer_id >= 0};
+        if (is_first_request) current_task_unsealed = false;
+        if (request.length == 0 && is_last_request) {
+            Slice::sealTaskSubmission(&task);
+            current_task_unsealed = false;
+        }
         for (uint64_t offset = 0; offset < request.length;) {
             size_t slice_length = slice_calc.calculate(offset);
+            const bool single_slice_task = is_first_request &&
+                                           is_last_request && offset == 0 &&
+                                           slice_length == request.length;
+            if (!single_slice_task && !current_task_unsealed) {
+                Slice::unsealTaskSubmission(&task);
+                current_task_unsealed = true;
+            }
 
-            Slice *slice = getSliceCache().allocate();
+            Slice *slice = slice_pool.allocate(&fallback_slice_cache);
             assert(slice);
             slice->source_addr = (char *)request.source + offset;
             slice->length = slice_length;
@@ -2054,6 +2099,7 @@ Status RdmaTransport::submitTransferTask(
             slice->rdma_congestion_control_slice_ordinal =
                 task.slice_list.size();
 #endif
+            slice_pool.acquireSliceList(task.slice_list);
             task.slice_list.push_back(slice);
 
             int buffer_id = -1, device_id = -1,
@@ -2155,17 +2201,37 @@ Status RdmaTransport::submitTransferTask(
                         local_segment_desc->buffers[buffer_id],
                         reinterpret_cast<uint64_t>(slice->source_addr));
                 }
-                slices_to_post[context].push_back(slice);
-                task.total_bytes += slice->length;
-                __sync_fetch_and_add(&task.slice_count, 1);
+                auto &dev_bucket =
+                    slices_by_device[static_cast<size_t>(device_id)];
+                if (dev_bucket.empty()) {
+                    dev_bucket.reserve(
+                        std::min<size_t>(kSubmitWatermark, task_list.size()));
+                }
+                if (single_slice_task) {
+                    task.total_bytes = slice->length;
+                    __atomic_store_n(&task.slice_count, 1, __ATOMIC_RELAXED);
+                    // Seal while task is exclusive to this thread (no RFO).
+                    __atomic_store_n(&task.completion_state,
+                                     Slice::kCompletionSealBit,
+                                     __ATOMIC_RELEASE);
+                } else {
+                    task.total_bytes += slice->length;
+                    __sync_fetch_and_add(&task.slice_count, 1);
+                }
+                dev_bucket.push_back(slice);
+            }
+
+            offset += slice->length;
+            if (is_last_request && offset >= request.length &&
+                current_task_unsealed) {
+                Slice::sealTaskSubmission(&task);
+                current_task_unsealed = false;
             }
 
             // Flush prepared slices so TE worker post can overlap with slice
             // preparation
             if (++pending_slice_count >= kSubmitWatermark)
                 flush_pending_slices();
-
-            offset += slice->length;
         }
     }
 
