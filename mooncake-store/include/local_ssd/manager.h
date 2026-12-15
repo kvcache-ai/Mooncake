@@ -1,14 +1,11 @@
 #pragma once
 
-#include <atomic>
 #include <boost/functional/hash.hpp>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 #include <ylt/util/tl/expected.hpp>
 
@@ -40,6 +37,8 @@ class LocalSsdManager {
         int64_t used_bytes;
     };
 
+    // Re-registering returns SEGMENT_ALREADY_EXISTS and replaces the write
+    // endpoint only if the supplied endpoint is nonempty.
     ErrorCode RegisterClient(const UUID& client_id,
                              std::string write_endpoint = {});
     // Returns reported capacity if the client was registered.
@@ -51,49 +50,26 @@ class LocalSsdManager {
         const UUID& client_id, int64_t bytes);
 
     std::optional<Usage> GetUsage(const UUID& client_id) const;
-    bool TryReserveBytes(const UUID& client_id, uint64_t bytes);
+    // Reserve only on a writable mount and return its current endpoint.
+    std::optional<std::string> TryReserveColdWrite(const UUID& client_id,
+                                                   uint64_t bytes);
     bool AdjustUsedBytes(const UUID& client_id, int64_t delta);
 
     std::optional<std::string> GetWriteEndpoint(const UUID& client_id) const;
-    std::vector<std::pair<UUID, std::string>> SnapshotWriteEndpoints() const;
+    std::vector<UUID> GetWriteEndpointClients() const;
 
    private:
     struct ClientRecord {
-        explicit ClientRecord(std::string endpoint)
-            : write_endpoint(std::move(endpoint)) {}
-
-        // Unregistration removes the record from clients_ first, then takes
-        // this lock exclusively to wait for operations that already found it.
-        mutable std::shared_mutex lifecycle_mutex;
+        // Registration and the endpoint are protected by mutex_. Operations
+        // on different clients can update their stats independently.
+        std::string write_endpoint;
         mutable Mutex stats_mutex;
         int64_t total_capacity_bytes GUARDED_BY(stats_mutex){0};
-        std::atomic<int64_t> used_bytes{0};
-        std::string write_endpoint GUARDED_BY(stats_mutex);
+        int64_t used_bytes GUARDED_BY(stats_mutex){0};
     };
-
-    struct ClientAccess {
-        ClientAccess(UUID id, std::shared_ptr<ClientRecord> client)
-            : client_id(id),
-              record(std::move(client)),
-              lifecycle_lock(record->lifecycle_mutex) {}
-        ClientAccess(ClientAccess&&) noexcept = default;
-        ClientAccess& operator=(ClientAccess&&) noexcept = default;
-        ClientAccess(const ClientAccess&) = delete;
-        ClientAccess& operator=(const ClientAccess&) = delete;
-
-        UUID client_id;
-        std::shared_ptr<ClientRecord> record;
-        std::shared_lock<std::shared_mutex> lifecycle_lock;
-    };
-
-    using ClientMap = std::unordered_map<UUID, std::shared_ptr<ClientRecord>,
-                                         boost::hash<UUID>>;
-
-    std::optional<ClientAccess> FindClient(const UUID& client_id) const;
-    std::vector<ClientAccess> SnapshotClients() const;
 
     mutable std::shared_mutex mutex_;
-    ClientMap clients_;
+    std::unordered_map<UUID, ClientRecord, boost::hash<UUID>> clients_;
 };
 
 }  // namespace mooncake

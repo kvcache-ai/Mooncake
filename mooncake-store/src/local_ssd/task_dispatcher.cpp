@@ -1,7 +1,6 @@
 #include "local_ssd/task_dispatcher.h"
 
 #include <algorithm>
-#include <iterator>
 #include <limits>
 #include <mutex>
 #include <utility>
@@ -41,8 +40,8 @@ std::chrono::system_clock::time_point EarlierDeadline(
 
 }  // namespace
 
-LocalSsdTaskDispatcher::ClientTaskQueue::ClientTaskQueue(
-    bool enable_offloading, bool ordered_offloads)
+LocalSsdTaskDispatcher::ClientTaskQueue::ClientTaskQueue(bool enable_offloading,
+                                                         bool ordered_offloads)
     : enable_offloading_(enable_offloading),
       ordered_offloads_(ordered_offloads) {}
 
@@ -414,13 +413,6 @@ LocalSsdTaskDispatcher::SetOffloadingAndTakePending(const UUID& client_id,
         return tl::unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
     return client->record->queue.SetOffloadingAndTakePending(enabled);
-}
-
-bool LocalSsdTaskDispatcher::RemoveOffload(const UUID& client_id,
-                                           const TenantId& tenant_id,
-                                           std::string_view key) {
-    auto client = FindClient(client_id);
-    return client && client->record->queue.RemoveOffload(tenant_id, key);
 }
 
 size_t LocalSsdTaskDispatcher::RemoveOffloadFromAll(const TenantId& tenant_id,

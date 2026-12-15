@@ -20,8 +20,6 @@
 
 namespace mooncake {
 
-class Replica;
-
 // How an offload is queued (LocalSsdTaskDispatcher::EnqueueOffload).
 struct OffloadEnqueueOptions {
     // Pending entries a client's queue may hold (offloading_queue_limit).
@@ -50,11 +48,10 @@ struct OffloadEnqueueOptions {
 // tiering queues.
 class LocalSsdTaskDispatcher {
    public:
-    using OffloadEnqueueOptions = mooncake::OffloadEnqueueOptions;
     // Source replicas of a copy whose object went, shared by the clients
     // still copying it. The dispatcher only holds references: whoever drops
     // the last one frees the replicas, never under a client queue lock.
-    using DetachedSource = std::shared_ptr<std::vector<Replica>>;
+    using DetachedSource = std::shared_ptr<const void>;
 
     // A tracked offload that ended without its copy being reported.
     struct EndedOffload {
@@ -117,8 +114,6 @@ class LocalSsdTaskDispatcher {
     // flight, or, with `enabled` false, end.
     tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
     SetOffloadingAndTakePending(const UUID& client_id, bool enabled);
-    bool RemoveOffload(const UUID& client_id, const TenantId& tenant_id,
-                       std::string_view key);
     size_t RemoveOffloadFromAll(const TenantId& tenant_id,
                                 std::string_view key);
     // Drops the key's pending offload from every one of `client_ids` if each

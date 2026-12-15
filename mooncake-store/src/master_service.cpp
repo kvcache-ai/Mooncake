@@ -2998,16 +2998,15 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
         }
 
         if (!job.local_ssd_unregistered) {
-            auto unregistered = UnregisterLocalSsdClient(job.client_id);
-            if (unregistered.reported_capacity &&
-                *unregistered.reported_capacity > 0) {
-                MasterMetricManager::instance().dec_total_file_capacity(
-                    *unregistered.reported_capacity);
-                quota_recompute_needed = true;
-            }
-            if (offload_async_ && unregistered.ended_offloads &&
-                !unregistered.ended_offloads->empty()) {
-                EndOffloads(*unregistered.ended_offloads);
+            if (auto result = UnregisterLocalSsdClient(job.client_id)) {
+                if (result->reported_capacity > 0) {
+                    MasterMetricManager::instance().dec_total_file_capacity(
+                        result->reported_capacity);
+                    quota_recompute_needed = true;
+                }
+                if (offload_async_) {
+                    EndOffloads(result->ended_offloads);
+                }
             }
             job.local_ssd_unregistered = true;
         }
@@ -6239,21 +6238,20 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
 
     struct ColdOwnerGuard {
         UUID owner;
-        std::string endpoint;
         ClientSessionRegistry::SessionGuard session;
     };
     std::vector<ColdOwnerGuard> cold_owner_guards;
     if (*member_tier == WeightResidencyState::COLD) {
-        auto endpoints = local_ssd_manager_.SnapshotWriteEndpoints();
-        std::sort(
-            endpoints.begin(), endpoints.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
-        cold_owner_guards.reserve(endpoints.size());
-        for (auto& [owner, endpoint] : endpoints) {
+        // Discovery precedes session acquisition. A client can remount
+        // before we lock it, so resolve its endpoint only at reservation.
+        auto owners = local_ssd_manager_.GetWriteEndpointClients();
+        std::sort(owners.begin(), owners.end());
+        cold_owner_guards.reserve(owners.size());
+        for (const auto& owner : owners) {
             auto guard = client_sessions_.TryAcquireRetainingSession(owner);
             if (guard) {
-                cold_owner_guards.push_back(ColdOwnerGuard{
-                    owner, std::move(endpoint), std::move(*guard)});
+                cold_owner_guards.push_back(
+                    ColdOwnerGuard{owner, std::move(*guard)});
             }
         }
     }
@@ -6324,13 +6322,14 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                                       return entry->owner == client_id;
                                   });
             for (const ColdOwnerGuard* candidate : ordered) {
-                if (!local_ssd_manager_.TryReserveBytes(candidate->owner,
-                                                        slice_length)) {
+                auto endpoint = local_ssd_manager_.TryReserveColdWrite(
+                    candidate->owner, slice_length);
+                if (!endpoint) {
                     continue;
                 }
                 std::vector<Replica> replicas;
                 replicas.emplace_back(
-                    candidate->owner, slice_length, candidate->endpoint,
+                    candidate->owner, slice_length, std::move(*endpoint),
                     ReplicaStatus::PROCESSING, candidate->session.Session());
                 return InsertMetadata(
                     accessor, client_id, slice_length, config, plan->group_id,
@@ -6760,9 +6759,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     // registration check and the KeySlot write below, so a concurrent
     // UnmountLocalDiskSegment cannot land its deregistration + sweep in
     // between without blocking unrelated clients.
-    std::optional<LocalSsdMountLock::SharedGuard> mount_lock;
+    LocalSsdMountLock::SharedGuard mount_lock;
     if (offload_config_.enable_offload) {
-        mount_lock.emplace(local_ssd_mount_lock_.LockShared(client_id));
+        mount_lock = local_ssd_mount_lock_.LockShared(client_id);
     }
     if (offload_config_.enable_offload &&
         !HasMountedLocalDiskSegment(client_id)) {
@@ -8968,34 +8967,27 @@ MasterService::GetStorageConfig() const {
     return GetStorageConfigResponse(fsdir, enable_disk_eviction_, quota_bytes_);
 }
 
-ErrorCode MasterService::RegisterLocalSsdClient(
-    const UUID& client_id, bool enable_offloading,
-    const std::string& write_endpoint) {
+void MasterService::RegisterLocalSsdClient(const UUID& client_id,
+                                           bool enable_offloading,
+                                           const std::string& write_endpoint) {
     auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
-    ErrorCode err =
-        local_ssd_manager_.RegisterClient(client_id, write_endpoint);
-    if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_ALREADY_EXISTS) {
-        return err;
-    }
-    const ErrorCode dispatcher_err =
-        local_ssd_task_dispatcher_.RegisterClient(client_id, enable_offloading);
-    if (dispatcher_err != ErrorCode::OK &&
-        dispatcher_err != ErrorCode::SEGMENT_ALREADY_EXISTS) {
-        if (err == ErrorCode::OK) {
-            local_ssd_manager_.UnregisterClient(client_id);
-        }
-        return dispatcher_err;
-    }
-    return err;
+    local_ssd_manager_.RegisterClient(client_id, write_endpoint);
+    local_ssd_task_dispatcher_.RegisterClient(client_id, enable_offloading);
 }
 
-MasterService::LocalSsdUnregisterResult MasterService::UnregisterLocalSsdClient(
-    const UUID& client_id) {
+std::optional<MasterService::LocalSsdUnregisterResult>
+MasterService::UnregisterLocalSsdClient(const UUID& client_id) {
     auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
+    auto capacity = local_ssd_manager_.UnregisterClient(client_id);
+    auto ended = local_ssd_task_dispatcher_.UnregisterClient(client_id);
+    if (!capacity && !ended) {
+        return std::nullopt;
+    }
+    DCHECK_EQ(capacity.has_value(), ended.has_value());
     return LocalSsdUnregisterResult{
-        .reported_capacity = local_ssd_manager_.UnregisterClient(client_id),
-        .ended_offloads =
-            local_ssd_task_dispatcher_.UnregisterClient(client_id)};
+        .reported_capacity = capacity.value_or(0),
+        .ended_offloads = std::move(ended).value_or(
+            std::vector<LocalSsdTaskDispatcher::EndedOffload>{})};
 }
 
 auto MasterService::MountLocalDiskSegment(const UUID& client_id,
@@ -9010,14 +9002,9 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
     if (!registration) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    ErrorCode err;
     {
-        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        err = RegisterLocalSsdClient(client_id, enable_offloading,
-                                     write_endpoint);
-    }
-    if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_ALREADY_EXISTS) {
-        return tl::make_unexpected(err);
+        std::shared_lock shared_lock(master_state_mutex_);
+        RegisterLocalSsdClient(client_id, enable_offloading, write_endpoint);
     }
     registration->Commit();
 
@@ -9046,24 +9033,23 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
     // mount lock spanning the KeySlot metadata write, so that section lands
     // entirely before this deregistration (the sweep below erases it) or
     // entirely after (the check refuses it).
-    LocalSsdUnregisterResult unregistered;
+    std::optional<LocalSsdUnregisterResult> unregistered;
     {
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         unregistered = UnregisterLocalSsdClient(client_id);
     }
-    if (!unregistered.reported_capacity && !unregistered.ended_offloads) {
+    if (!unregistered) {
         // Idempotent, the same way MountLocalDiskSegment treats an
         // already-mounted segment as success.
         return {};
     }
-    if (unregistered.reported_capacity && *unregistered.reported_capacity > 0) {
+    if (unregistered->reported_capacity > 0) {
         MasterMetricManager::instance().dec_total_file_capacity(
-            *unregistered.reported_capacity);
+            unregistered->reported_capacity);
     }
-    if (offload_async_ && unregistered.ended_offloads &&
-        !unregistered.ended_offloads->empty()) {
+    if (offload_async_ && !unregistered->ended_offloads.empty()) {
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        EndOffloads(*unregistered.ended_offloads);
+        EndOffloads(unregistered->ended_offloads);
     }
 
     // Explicit unmount removes this owner's disk replicas even while its
@@ -9276,9 +9262,9 @@ auto MasterService::NotifyOffloadSuccess(
             // metadata write below, so the check and write cannot straddle
             // UnmountLocalDiskSegment's exclusive deregistration without
             // stalling unrelated clients.
-            std::optional<LocalSsdMountLock::SharedGuard> mount_lock;
+            LocalSsdMountLock::SharedGuard mount_lock;
             if (offload_config_.enable_offload) {
-                mount_lock.emplace(local_ssd_mount_lock_.LockShared(client_id));
+                mount_lock = local_ssd_mount_lock_.LockShared(client_id);
             }
             const bool segment_mounted = !offload_config_.enable_offload ||
                                          HasMountedLocalDiskSegment(client_id);

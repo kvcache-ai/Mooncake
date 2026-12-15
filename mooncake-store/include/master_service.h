@@ -115,8 +115,7 @@ class PrefetchTaskMasterTest;
  * LocalSsdManager while holding SegmentPool::pool_mutex_ (shared);
  * LocalSsdManager never acquires SegmentPool::pool_mutex_.
  * LocalSsdMountLock must always be acquired before KeySlot and
- * released before sweeping namespaces or running Tier 5 stats mutations in
- * LocalSsdManager / LocalSsdTaskDispatcher.
+ * released before sweeping namespaces (ClearLocalDiskHandlesOwnedBy).
  */
 
 class MasterService {
@@ -1754,17 +1753,16 @@ class MasterService {
     size_t EndExpiredOffloads(std::chrono::system_clock::time_point now);
 
     struct LocalSsdUnregisterResult {
-        std::optional<int64_t> reported_capacity;
-        std::optional<std::vector<LocalSsdTaskDispatcher::EndedOffload>>
-            ended_offloads;
+        int64_t reported_capacity = 0;
+        std::vector<LocalSsdTaskDispatcher::EndedOffload> ended_offloads;
     };
     // Caller holds master_state_mutex_ (shared or unique). Atomically
     // registers/unregisters a client across LocalSsdManager and
     // LocalSsdTaskDispatcher under local_ssd_mount_lock_.LockExclusive.
-    ErrorCode RegisterLocalSsdClient(const UUID& client_id,
-                                     bool enable_offloading,
-                                     const std::string& write_endpoint);
-    LocalSsdUnregisterResult UnregisterLocalSsdClient(const UUID& client_id);
+    void RegisterLocalSsdClient(const UUID& client_id, bool enable_offloading,
+                                const std::string& write_endpoint);
+    std::optional<LocalSsdUnregisterResult> UnregisterLocalSsdClient(
+        const UUID& client_id);
     TimerScheduler::Duration RunNofHeartbeatTick();
     bool TryUnmountNoFSegmentByHeartbeat(
         const MountedNoFSegmentSnapshot& snapshot,

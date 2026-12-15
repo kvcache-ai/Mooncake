@@ -54,8 +54,7 @@ tl::expected<uint64_t, ErrorCode> Enqueue(
 LocalSsdTaskDispatcher::DetachedSource FakeSource(std::weak_ptr<int>& watch) {
     auto owner = std::make_shared<int>(0);
     watch = owner;
-    return LocalSsdTaskDispatcher::DetachedSource(
-        owner, reinterpret_cast<std::vector<Replica>*>(owner.get()));
+    return owner;
 }
 
 LocalSsdTaskDispatcher::ClientOffloadState StateOf(
@@ -103,8 +102,8 @@ TEST(LocalSsdTaskDispatcherTest,
                         Untracked(2))
                     .error() == ErrorCode::KEYS_ULTRA_LIMIT);
 
-    EXPECT_TRUE(dispatcher.RemoveOffload(client, TenantId("tenant-a"), "key"));
-    EXPECT_FALSE(dispatcher.RemoveOffload(client, TenantId("tenant-a"), "key"));
+    EXPECT_EQ(dispatcher.RemoveOffloadFromAll(TenantId("tenant-a"), "key"), 1u);
+    EXPECT_EQ(dispatcher.RemoveOffloadFromAll(TenantId("tenant-a"), "key"), 0u);
     auto tasks = dispatcher.SetOffloadingAndTakePending(client, true);
     ASSERT_TRUE(tasks.has_value());
     ASSERT_EQ(tasks->size(), 1);
@@ -248,8 +247,8 @@ TEST(LocalSsdTaskDispatcherTest, OrderedOffloadsAreDeliveredInEnqueueOrder) {
     }
     // A removed key is skipped, a key removed and enqueued again goes last,
     // and a duplicate enqueue is still rejected.
-    ASSERT_TRUE(dispatcher.RemoveOffload(client, TenantId("t"), enqueued[3]));
-    ASSERT_TRUE(dispatcher.RemoveOffload(client, TenantId("t"), enqueued[10]));
+    ASSERT_EQ(dispatcher.RemoveOffloadFromAll(TenantId("t"), enqueued[3]), 1u);
+    ASSERT_EQ(dispatcher.RemoveOffloadFromAll(TenantId("t"), enqueued[10]), 1u);
     ASSERT_TRUE(Enqueue(dispatcher, {client}, Offload("t", enqueued[10], 10),
                         Untracked(1000))
                     .has_value());
@@ -304,9 +303,9 @@ TEST(LocalSsdTaskDispatcherTest,
         ASSERT_TRUE(Enqueue(dispatcher, {client}, Offload("t", key, 1),
                             Untracked(kLimit))
                         .has_value());
-        ASSERT_TRUE(dispatcher.RemoveOffload(client, TenantId("t"), key));
+        ASSERT_EQ(dispatcher.RemoveOffloadFromAll(TenantId("t"), key), 1u);
         // "moved" is removed and enqueued again in every round.
-        ASSERT_TRUE(dispatcher.RemoveOffload(client, TenantId("t"), "moved"));
+        ASSERT_EQ(dispatcher.RemoveOffloadFromAll(TenantId("t"), "moved"), 1u);
         ASSERT_TRUE(Enqueue(dispatcher, {client}, Offload("t", "moved", round),
                             Untracked(kLimit))
                         .has_value());
@@ -344,7 +343,7 @@ TEST(LocalSsdTaskDispatcherTest, UnorderedOffloadsDeliverTheSameSet) {
         mirror.emplace(TenantId("t").MakeScopedKey(enqueued.back()),
                        enqueued.back());
     }
-    ASSERT_TRUE(dispatcher.RemoveOffload(client, TenantId("t"), "k7"));
+    ASSERT_EQ(dispatcher.RemoveOffloadFromAll(TenantId("t"), "k7"), 1u);
     mirror.erase(TenantId("t").MakeScopedKey("k7"));
     enqueued.erase(enqueued.begin() + 7);
     std::vector<std::string> map_order;
@@ -402,19 +401,24 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     EXPECT_TRUE(manager.RegisterClient(client, "ep-1:9000") ==
                 ErrorCode::SEGMENT_ALREADY_EXISTS);
     EXPECT_EQ(manager.GetWriteEndpoint(client), "ep-1:9000");
+    EXPECT_TRUE(manager.RegisterClient(client) ==
+                ErrorCode::SEGMENT_ALREADY_EXISTS);
+    EXPECT_EQ(manager.GetWriteEndpoint(client), "ep-1:9000");
     EXPECT_TRUE(manager.RegisterClient(no_endpoint_client) == ErrorCode::OK);
 
-    const auto snapshot = manager.SnapshotWriteEndpoints();
-    ASSERT_EQ(snapshot.size(), 1u);
-    EXPECT_EQ(snapshot.front().first, client);
-    EXPECT_EQ(snapshot.front().second, "ep-1:9000");
+    EXPECT_EQ(manager.GetWriteEndpointClients(), std::vector<UUID>{client});
+    ASSERT_TRUE(manager.ReportCapacity(no_endpoint_client, 1024));
+    EXPECT_FALSE(manager.TryReserveColdWrite(no_endpoint_client, 1));
+    const auto unchanged = manager.GetUsage(no_endpoint_client);
+    ASSERT_TRUE(unchanged.has_value());
+    EXPECT_EQ(unchanged->used_bytes, 0);
 
     auto change = manager.ReportCapacity(client, 1024);
     ASSERT_TRUE(change.has_value());
     EXPECT_EQ(change->previous_bytes, 0);
     EXPECT_EQ(change->current_bytes, 1024);
-    EXPECT_TRUE(manager.TryReserveBytes(client, 600));
-    EXPECT_FALSE(manager.TryReserveBytes(client, 500));
+    EXPECT_EQ(manager.TryReserveColdWrite(client, 600), "ep-1:9000");
+    EXPECT_FALSE(manager.TryReserveColdWrite(client, 500));
     EXPECT_TRUE(manager.AdjustUsedBytes(client, -300));
     auto usage = manager.GetUsage(client);
     ASSERT_TRUE(usage.has_value());
@@ -428,8 +432,8 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     EXPECT_FALSE(manager.GetUsage(client).has_value());
     EXPECT_FALSE(manager.GetWriteEndpoint(client).has_value());
     EXPECT_FALSE(manager.AdjustUsedBytes(client, 1));
-    EXPECT_FALSE(manager.TryReserveBytes(client, 1));
-    EXPECT_TRUE(manager.SnapshotWriteEndpoints().empty());
+    EXPECT_FALSE(manager.TryReserveColdWrite(client, 1));
+    EXPECT_TRUE(manager.GetWriteEndpointClients().empty());
 }
 
 TEST(LocalSsdManagerTest, UnregisterSerializesWithConcurrentOperations) {
@@ -964,6 +968,16 @@ TEST(LocalSsdTaskDispatcherTest, ConcurrentLifecycleKeepsCountsConsistent) {
         EXPECT_EQ(state.bytes(), 0u);
         EXPECT_EQ(state.detached_sources, 0u);
     }
+}
+
+TEST(LocalSsdMountLockTest, MovingOverHeldGuardReleasesPreviousClient) {
+    LocalSsdMountLock mount_lock;
+    auto guard = mount_lock.LockShared({1, 1});
+    auto other = mount_lock.LockShared({1, 2});
+    guard = std::move(other);
+    EXPECT_EQ(mount_lock.EntryCountForTesting(), 1u);
+    guard = {};
+    EXPECT_EQ(mount_lock.EntryCountForTesting(), 0u);
 }
 
 TEST(LocalSsdMountLockTest,

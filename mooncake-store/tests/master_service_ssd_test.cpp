@@ -19,6 +19,7 @@
 #include "master_metric_manager.h"
 #include "object_test_helpers.h"
 #include "types.h"
+#include "weight_management.h"
 
 namespace mooncake::test {
 
@@ -858,6 +859,84 @@ TEST_F(MasterServiceSSDTest, UnmountGateForOneClientDoesNotBlockOtherClients) {
     EXPECT_TRUE(notify_a.get().has_value());
 }
 
+TEST_F(MasterServiceSSDTest, ColdPutRechecksEndpointAfterMountChange) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID first{1, 1}, blocker{1, 2}, owner{1, 3};
+    for (const auto& client : {first, blocker, owner}) {
+        ASSERT_TRUE(service->MountLocalDiskSegment(client, true, "old"));
+    }
+    ASSERT_TRUE(service->ReportSsdCapacity(owner, 400));
+    const std::vector<WeightAffinityMappingEntry> layout{{"key", 400, "key"}};
+    auto importing = service->BeginWeightImport({
+        .identity = {"default", "test", "model", "rev", 1},
+        .payload_group_id = {},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 400,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(importing.has_value());
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"key"};
+
+    // PutStart acquires sessions in UUID order. Once it holds the first
+    // session, discovery is complete but it cannot yet reach the only owner
+    // with capacity. Change that owner's mount in this window.
+    auto& sessions = MasterServiceTestPeer::ClientSessions(*service);
+    const auto first_slot =
+        ClientSessionRegistryTestPeer::FindSlot(sessions, first);
+    const auto blocker_slot =
+        ClientSessionRegistryTestPeer::FindSlot(sessions, blocker);
+    ASSERT_TRUE(first_slot);
+    ASSERT_TRUE(blocker_slot);
+    auto put_during = [&](auto change_mount) {
+        auto gate = blocker_slot->AcquireExclusive();
+        auto put = std::async(std::launch::async, [&] {
+            return service->PutStart(owner, "key", TenantId::Default(), 400,
+                                     config);
+        });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (first_slot->AcquireExclusive(/*try_lock=*/true) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        EXPECT_FALSE(first_slot->AcquireExclusive(/*try_lock=*/true));
+        change_mount();
+        gate.reset();
+        return put.get();
+    };
+
+    auto revoked = put_during([&] {
+        ASSERT_TRUE(service->UnmountLocalDiskSegment(owner));
+        ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, ""));
+        ASSERT_TRUE(service->ReportSsdCapacity(owner, 400));
+    });
+    ASSERT_FALSE(revoked.has_value());
+    EXPECT_EQ(revoked.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    auto usage =
+        MasterServiceTestPeer::LocalSsdManager(*service).GetUsage(owner);
+    ASSERT_TRUE(usage.has_value());
+    EXPECT_EQ(usage->used_bytes, 0);
+
+    ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, "old"));
+    auto updated = put_during([&] {
+        ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, "new"));
+    });
+    ASSERT_TRUE(updated.has_value());
+    ASSERT_EQ(updated->size(), 1u);
+    ASSERT_TRUE(updated->front().is_local_disk_replica());
+    EXPECT_EQ(updated->front().get_local_disk_descriptor().transport_endpoint,
+              "new");
+}
+
 TEST_F(MasterServiceSSDTest,
        ConcurrentColdWriteEndpointSnapshotAndMountUnmountIsSafe) {
     auto service = CreateSsdAwareOffloadService();
@@ -886,10 +965,10 @@ TEST_F(MasterServiceSSDTest,
     auto reader = std::async(std::launch::async, [&] {
         const auto& manager = MasterServiceTestPeer::LocalSsdManager(*service);
         while (!stop.load(std::memory_order_acquire)) {
-            const auto endpoints = manager.SnapshotWriteEndpoints();
-            for (const auto& [owner, ep] : endpoints) {
-                EXPECT_FALSE(ep.empty());
-                (void)manager.GetWriteEndpoint(owner);
+            for (const auto& owner : manager.GetWriteEndpointClients()) {
+                if (auto endpoint = manager.GetWriteEndpoint(owner)) {
+                    EXPECT_FALSE(endpoint->empty());
+                }
                 (void)manager.HasClient(owner);
             }
         }
@@ -898,7 +977,7 @@ TEST_F(MasterServiceSSDTest,
     mutator.get();
     reader.get();
     EXPECT_TRUE(MasterServiceTestPeer::LocalSsdManager(*service)
-                    .SnapshotWriteEndpoints()
+                    .GetWriteEndpointClients()
                     .empty());
 }
 

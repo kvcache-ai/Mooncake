@@ -374,17 +374,12 @@ class MasterServiceTestPeer {
     static const auto& LocalSsdManager(const MasterService& service) {
         return service.local_ssd_manager_;
     }
-    static auto& LocalSsdTaskDispatcher(MasterService& service) {
-        return service.local_ssd_task_dispatcher_;
-    }
-    static const auto& LocalSsdTaskDispatcher(const MasterService& service) {
-        return service.local_ssd_task_dispatcher_;
-    }
     static const auto& LocalSsdMountLock(const MasterService& service) {
         return service.local_ssd_mount_lock_;
     }
 
     void UnregisterLocalSsdClient(const UUID& client_id) {
+        std::shared_lock lock(service_.master_state_mutex_);
         (void)service_.UnregisterLocalSsdClient(client_id);
     }
 
