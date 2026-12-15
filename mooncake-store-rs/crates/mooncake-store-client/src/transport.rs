@@ -90,6 +90,12 @@ impl BatchWaitError {
         self.kind
     }
 
+    /// Whether the engine may still be reading the batch's buffers: the wait
+    /// ended before the batch reached a terminal status.
+    pub(crate) fn completion_unconfirmed(&self) -> bool {
+        !matches!(self.kind, BatchWaitFailureKind::TerminalStatus(_))
+    }
+
     pub(crate) fn marks_runtime_suspect(&self) -> bool {
         !matches!(self.kind, BatchWaitFailureKind::RequestDeadlineExceeded)
     }

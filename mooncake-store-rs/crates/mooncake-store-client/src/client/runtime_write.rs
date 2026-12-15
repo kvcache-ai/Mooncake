@@ -263,7 +263,7 @@ impl StoreClient {
                 let tracker =
                     OperationTracker::new("put_remote_batch_write").input_bytes(remote_bytes);
                 let result = (|| {
-                    let prepared_source = self.prepare_put_source(value, registered_source)?;
+                    let mut prepared_source = self.prepare_put_source(value, registered_source)?;
                     let source = prepared_source.as_slice();
                     let mut requests = Vec::new();
                     for (handle, target_offset, info) in &remote_requests {
@@ -311,9 +311,18 @@ impl StoreClient {
                         );
                         let free_result = transport.free_batch(batch_id);
                         if let Err(error) = wait_result {
+                            // A timeout or a failed poll does not show that the
+                            // engine stopped reading the source, and a successful
+                            // free_batch does not either: keep the staged copy
+                            // out of the scratch allocator.
+                            let quarantined_bytes = if error.completion_unconfirmed() {
+                                prepared_source._scratch.take().map(ScratchReservation::quarantine)
+                            } else {
+                                None
+                            };
                             let store_error = StoreError::from(error.clone());
                             eprintln!(
-                                "[mooncake-store] remote put wait failed runtime={} batch_id={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} targets={} error={}",
+                                "[mooncake-store] remote put wait failed runtime={} batch_id={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} quarantined_scratch_bytes={} targets={} error={}",
                                 self.lease.runtime,
                                 batch_id,
                                 chunk.len(),
@@ -321,6 +330,7 @@ impl StoreClient {
                                 self.transfer_stall_timeout.as_millis(),
                                 request_timeout_ms,
                                 error.marks_runtime_suspect(),
+                                quarantined_bytes.unwrap_or(0),
                                 Self::describe_write_targets(targets),
                                 store_error
                             );
@@ -1288,7 +1298,7 @@ impl StoreClient {
                     selected.push(*index);
                     remote_bytes = remote_bytes.saturating_add(write_remote_bytes);
                 }
-                let scratch = if scratch_lengths.is_empty() {
+                let mut scratch = if scratch_lengths.is_empty() {
                     None
                 } else {
                     let state = self.state.lock();
@@ -1389,9 +1399,16 @@ impl StoreClient {
                 );
                 let free_result = transport.free_batch(batch_id);
                 if let Err(error) = wait_result {
+                    // As for a single PUT: without a terminal status the engine
+                    // may still read the staged copies.
+                    let quarantined_bytes = if error.completion_unconfirmed() {
+                        scratch.take().map(ScratchReservation::quarantine)
+                    } else {
+                        None
+                    };
                     let store_error = StoreError::from(error.clone());
                     eprintln!(
-                        "[mooncake-store] remote batch put wait failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} targets={} error={}",
+                        "[mooncake-store] remote batch put wait failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} quarantined_scratch_bytes={} targets={} error={}",
                         self.lease.runtime,
                         batch_id,
                         tenant,
@@ -1401,6 +1418,7 @@ impl StoreClient {
                         self.transfer_stall_timeout.as_millis(),
                         request_timeout_ms,
                         error.marks_runtime_suspect(),
+                        quarantined_bytes.unwrap_or(0),
                         target_summary,
                         store_error
                     );
