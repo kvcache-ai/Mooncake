@@ -230,9 +230,9 @@ DEFINE_validator(eviction_worker_threads,
                  });
 DEFINE_double(eviction_age_ms_per_prefix_token,
               mooncake::DEFAULT_EVICTION_AGE_MS_PER_PREFIX_TOKEN,
-              "Eviction ranks an object that reports its token position in a "
-              "prefix as this many ms older per token, so deeper prefix pages "
-              "are evicted first; 0 ranks by lease deadline only");
+              "Memory eviction ranks eligible ungrouped objects this many ms "
+              "older per prefix token. Must be finite and non-negative. "
+              "Set 0 to disable prefix ranking.");
 DEFINE_validator(eviction_age_ms_per_prefix_token, [](const char* flagname,
                                                       double value) {
     if (!(value >= 0.0) || !std::isfinite(value)) {

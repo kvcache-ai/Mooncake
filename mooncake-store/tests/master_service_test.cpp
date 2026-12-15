@@ -29,6 +29,7 @@
 #include <limits>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1248,6 +1249,74 @@ TEST_F(MasterServiceTest, RejectsTooManyEvictionWorkerThreads) {
             .set_eviction_worker_threads(MAX_EVICTION_WORKER_THREADS + 1)
             .build();
     EXPECT_THROW(MasterService service(invalid_config), std::invalid_argument);
+}
+
+TEST_F(MasterServiceTest, SingleKeyWritesRequireExactlyOnePrefixPosition) {
+    MasterService service;
+    const auto client = PrepareSimpleSegment(service).client_id;
+    for (const auto& positions :
+         {std::vector<uint64_t>{}, std::vector<uint64_t>{0, 256}}) {
+        ReplicateConfig config;
+        config.prefix_positions = positions;
+        const auto suffix = std::to_string(positions.size());
+        auto put = service.PutStart(client, "put-" + suffix,
+                                    TenantId::Default(), 1024, config);
+        ASSERT_FALSE(put);
+        EXPECT_EQ(put.error(), ErrorCode::INVALID_PARAMS);
+        auto upsert = service.UpsertStart(client, "upsert-" + suffix,
+                                          TenantId::Default(), 1024, config);
+        ASSERT_FALSE(upsert);
+        EXPECT_EQ(upsert.error(), ErrorCode::INVALID_PARAMS);
+    }
+}
+
+TEST_F(MasterServiceTest, PrefixAgeSaturatesAndSameSizeUpsertResetsIt) {
+    MasterServiceConfig config;
+    config.eviction_age_ms_per_prefix_token = 16;
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    const auto client = PrepareSimpleSegment(service).client_id;
+    const auto tenant = TenantId::Default();
+    const std::string key = "prefix";
+    ReplicateConfig replicate;
+    replicate.prefix_positions =
+        std::vector<uint64_t>{std::numeric_limits<uint64_t>::max()};
+    ASSERT_TRUE(service.PutStart(client, key, tenant, 1024, replicate));
+    ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::MEMORY));
+    const auto check_age = [&](uint32_t expected) {
+        auto hold = MasterServiceTestPeer::ReadObject(
+            service,
+            MasterServiceTestPeer(service).MakeObjectIdentityForRequest(
+                key, tenant));
+        ASSERT_TRUE(hold);
+        EXPECT_EQ(hold->slot().owner_state().eviction_age_ms, expected);
+    };
+    check_age(std::numeric_limits<uint32_t>::max());
+    replicate.prefix_positions = std::vector<uint64_t>{256};
+    ASSERT_TRUE(service.UpsertStart(client, key, tenant, 1024, replicate));
+    ASSERT_TRUE(service.UpsertEnd(client, key, tenant, ReplicaType::MEMORY));
+    check_age(4096);
+    ASSERT_TRUE(service.UpsertStart(client, key, tenant, 1024, {}));
+    ASSERT_TRUE(service.UpsertEnd(client, key, tenant, ReplicaType::MEMORY));
+    check_age(0);
+}
+
+TEST_F(MasterServiceTest, PrefixPositionsFollowKeySubsetsAndAppearInLogs) {
+    ReplicateConfig config;
+    config.prefix_positions = std::vector<uint64_t>{0, 256, 512};
+    EXPECT_TRUE(config.HasValidKeyHints(3));
+    EXPECT_FALSE(config.HasValidKeyHints(2));
+    const auto subset = config.ForKeySubset({2, 0});
+    ASSERT_TRUE(subset.prefix_positions);
+    EXPECT_EQ(*subset.prefix_positions, (std::vector<uint64_t>{512, 0}));
+    auto single = subset;
+    single.SetKeyIds(subset, 0);
+    EXPECT_EQ(single.PrefixPosition(), 512u);
+    single.SetKeyIds(subset, 1);
+    EXPECT_EQ(single.PrefixPosition(), 0u);
+    std::ostringstream out;
+    out << subset;
+    EXPECT_NE(out.str().find("prefix_positions: [512, 0]"), std::string::npos);
 }
 
 TEST_F(MasterServiceTest, RejectsANegativeOrNonFiniteEvictionAgePerToken) {

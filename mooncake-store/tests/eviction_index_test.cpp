@@ -89,7 +89,8 @@ class LeaseEvictionIndexTest : public ::testing::Test {
     void SetEvictionAge(const std::string& key, milliseconds age) {
         auto guard = ns_.objects.Write(key);
         ASSERT_TRUE(guard.has_value());
-        guard->metadata().eviction_age = age;
+        guard->owner_state().eviction_age_ms =
+            static_cast<uint32_t>(age.count());
     }
 
     // Under `key`'s write lock, as a task that copies the replica does: pins
@@ -185,14 +186,103 @@ TEST_F(LeaseEvictionIndexTest, WalksKeysOldestLeaseFirstUpToNow) {
               (std::vector<std::string>{"early", "middle", "late"}));
 }
 
-TEST_F(LeaseEvictionIndexTest, AnEvictionAgeMakesAKeyDueEarlier) {
+TEST_F(LeaseEvictionIndexTest,
+       PrefixAgeOrdersExpiredKeysWithoutShorteningLeases) {
     Publish("shallow", t0_ + seconds(10));
     Publish("deep", t0_ + seconds(10));
     SetEvictionAge("deep", milliseconds(seconds(8)));
 
-    EXPECT_EQ(DueKeys(t0_ + seconds(3)), std::vector<std::string>{"deep"});
+    EXPECT_TRUE(DueKeys(t0_ + seconds(3)).empty());
     EXPECT_EQ(DueKeys(t0_ + seconds(11)),
               (std::vector<std::string>{"deep", "shallow"}));
+}
+
+TEST_F(LeaseEvictionIndexTest, PrefixAgeDoesNotFillTheFirstWaveWithLiveKeys) {
+    Publish("live", t0_ + seconds(10));
+    SetEvictionAge("live", seconds(30));
+    Publish("expired", t0_);
+
+    EXPECT_EQ(DueKeys(t0_), std::vector<std::string>{"expired"});
+    auto cursor = ns_.eviction_index().ScanRanges(t0_, 1);
+    ASSERT_NE(cursor, nullptr);
+    std::vector<std::string> keys;
+    cursor->VisitRange(0, cursor->Limit(), [&](const auto& entry) {
+        keys.emplace_back(entry.keys.front());
+        return true;
+    });
+    EXPECT_EQ(keys, std::vector<std::string>{"expired"});
+    EXPECT_EQ(cursor->Examined(), 1u);
+    EXPECT_FALSE(cursor->Widen());
+}
+
+TEST_F(LeaseEvictionIndexTest, MixedLeaseBucketUsesTheActualLeaseOfEachKey) {
+    Publish("expired", t0_);
+    Publish("live", t0_ + seconds(10));
+    SetEvictionAge("live", seconds(10));
+    Publish("later", t0_ + seconds(1));
+
+    EXPECT_EQ(DueKeys(t0_ + seconds(2)),
+              (std::vector<std::string>{"expired", "later"}));
+    auto cursor = ns_.eviction_index().ScanRanges(t0_ + seconds(2), 2);
+    ASSERT_NE(cursor, nullptr);
+    std::vector<std::string> keys;
+    cursor->VisitRange(0, cursor->Limit(), [&](const auto& entry) {
+        keys.emplace_back(entry.keys.front());
+        return true;
+    });
+    EXPECT_EQ(keys, (std::vector<std::string>{"expired", "later"}));
+    EXPECT_EQ(DueKeys(t0_ + seconds(11)).size(), 3u);
+}
+
+TEST_F(LeaseEvictionIndexTest, ANewLeaseCanKeepTheSameAdjustedRank) {
+    Publish("k", t0_);
+    auto cursor = ns_.eviction_index().ScanRanges(t0_, 1);
+    ASSERT_NE(cursor, nullptr);
+    ASSERT_TRUE(cursor->Next());
+    {
+        auto guard = ns_.objects.Write("k");
+        ASSERT_TRUE(guard);
+        SetDeadline(guard->metadata(), t0_ + seconds(10));
+        guard->owner_state().eviction_age_ms = 10'000;
+    }
+    EXPECT_FALSE(cursor->Widen());
+    EXPECT_TRUE(DueKeys(t0_).empty());
+    EXPECT_EQ(DueKeys(t0_ + seconds(10)), std::vector<std::string>{"k"});
+}
+
+TEST_F(LeaseEvictionIndexTest, PrefixAgeNeverSplitsAGroup) {
+    PublishInGroup("head", "g", t0_ + seconds(5));
+    PublishInGroup("tail", "g", t0_ + seconds(5));
+    SetEvictionAge("tail", seconds(10));
+    EXPECT_TRUE(DueKeys(t0_).empty());
+
+    auto cursor = ns_.eviction_index().Scan(t0_ + seconds(6));
+    const auto entry = cursor->Next();
+    ASSERT_TRUE(entry);
+    ASSERT_EQ(entry->keys.size(), 2u);
+    for (const auto key : entry->keys) {
+        auto guard = ns_.objects.Write(std::string(key));
+        ASSERT_TRUE(guard);
+        EXPECT_TRUE(cursor->StillAt(*guard, *entry)) << key;
+    }
+    EXPECT_FALSE(cursor->Next());
+}
+
+TEST_F(LeaseEvictionIndexTest, PrefixAgeBelongsToOnePublication) {
+    Publish("k", t0_);
+    SetEvictionAge("k", seconds(10));
+    Hold("k");
+    LetGo("k");
+    Publish("other", t0_ - seconds(5));
+    EXPECT_EQ(DueKeys(t0_), (std::vector<std::string>{"k", "other"}));
+    {
+        auto guard = ns_.objects.Write("k");
+        ASSERT_TRUE(guard);
+        guard->TearDown();
+        PublishIn(*guard, "k", "");
+        SetDeadline(guard->metadata(), t0_);
+    }
+    EXPECT_EQ(DueKeys(t0_), (std::vector<std::string>{"other", "k"}));
 }
 
 TEST_F(LeaseEvictionIndexTest, KeysInOneBucketShareARank) {

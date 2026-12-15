@@ -5583,7 +5583,8 @@ auto MasterService::InsertMetadata(
                      residency_affinity_id, config.KVCacheKindForKey(0));
     auto& metadata = accessor.Get();
     metadata.shared_kv_allocation_id = shared_allocation_id;
-    metadata.eviction_age = PrefixEvictionAge(config);
+    accessor.Guard().owner_state().eviction_age_ms =
+        PrefixEvictionAgeMs(config);
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
                                 std::move(eligible_replica_ids));
@@ -5717,7 +5718,8 @@ auto MasterService::PrepareWriteStart(
     VLOG(1) << "key=" << key << ", value_length=" << slice_length
             << ", config=" << config << ", action=" << action << "_begin";
 
-    if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1)) {
+    if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1) ||
+        (config.prefix_positions && config.prefix_positions->size() != 1)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto group_id = GetGroupIdForKey(config, 1, 0);
@@ -7367,7 +7369,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     // no replica may advertise the contents being overwritten.
                     accessor.GetState().kv_content_invalidated =
                         !eligible_replica_ids.empty();
-                    metadata.eviction_age = PrefixEvictionAge(config);
+                    accessor.Guard().owner_state().eviction_age_ms =
+                        PrefixEvictionAgeMs(config);
                     metadata.BeginSessionTag(config.SessionId(),
                                              eligible_replica_ids);
                     metadata.BeginSoftPinAction(

@@ -359,6 +359,8 @@ TEST_P(MasterServiceEvictScenarioTest, ZeroAgePerPrefixTokenKeepsLeaseOrder) {
 
     auto config = EvictConfig();
     config.eviction_age_ms_per_prefix_token = 0.0;
+    // Give each lease a distinct bucket. Workers can process tied buckets
+    // in any order. A 10-token step would reverse the order at 16 ms/token.
     MasterScenario scenario("zero age per prefix token keeps lease order",
                             config);
     scenario.Given(MemoryNode("memory").Capacity(256 * 1024 * 1024))
@@ -366,7 +368,8 @@ TEST_P(MasterServiceEvictScenarioTest, ZeroAgePerPrefixTokenKeepsLeaseOrder) {
                    .Size(kObjectSize)
                    .CompleteOn("memory")
                    .AtPrefixPositionsFrom(0, 10)
-                   .ExpiredFrom(ExpiredBase()))
+                   .ExpiredFrom(ExpiredBase(),
+                                metadata::LeaseEvictionIndex::kBucketWidth))
         .When(EvictMemory(0.05))
         .Then(ReadableCount(IndexedObjects(0, kObjectCount),
                             kObjectCount - kExpectedEvicted))

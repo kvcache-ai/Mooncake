@@ -1875,17 +1875,12 @@ class MasterService {
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
     const double eviction_age_ms_per_prefix_token_;
 
-    // Keeps a bogus position from overflowing the deadline arithmetic; a
-    // year already ranks an object older than any live lease.
-    static constexpr std::chrono::milliseconds kMaxPrefixEvictionAge =
-        std::chrono::hours(24 * 365);
-
-    std::chrono::milliseconds PrefixEvictionAge(
-        const ReplicateConfig& config) const {
+    uint32_t PrefixEvictionAgeMs(const ReplicateConfig& config) const {
+        // Clamp before conversion, including when the product overflows.
         const double age_ms = static_cast<double>(config.PrefixPosition()) *
                               eviction_age_ms_per_prefix_token_;
-        return std::chrono::milliseconds(static_cast<int64_t>(std::min(
-            age_ms, static_cast<double>(kMaxPrefixEvictionAge.count()))));
+        return static_cast<uint32_t>(
+            std::min<double>(age_ms, std::numeric_limits<uint32_t>::max()));
     }
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the

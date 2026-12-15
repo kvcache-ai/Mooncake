@@ -821,12 +821,16 @@ Master metadata is lost; preserve the metadata recovery artifacts as well.
 **Type:** `Optional[List[int]]`
 **Default:** `None`
 
-Optional per-key token offset of each object within the prefix it caches, for
-prefix KV pages whose later pages are useless without the earlier ones. Supply
-one non-negative entry per input key. Eviction ranks an object as
-`eviction_age_ms_per_prefix_token` (Master flag, default 16) ms older per token
-of its position, so the deeper pages of a prefix are evicted before its head.
-Objects written without positions rank by lease deadline alone.
+Supply one non-negative token offset per input key, including for a single
+Put or Upsert. A different number of entries returns `INVALID_PARAMS`.
+
+This hint affects **memory eviction only**. For an ungrouped, eligible KV page,
+the Master subtracts `position × eviction_age_ms_per_prefix_token` milliseconds
+from its lease deadline for ranking. The default is 16 ms per token. A page at
+offset 256 therefore ranks about 4.1 seconds older than one at offset 0 with
+the same lease. The adjustment is capped at 4,294,967,295 ms (about 49.7 days).
+It never shortens the lease or a protected soft pin. Members of a group keep
+the shared lease order regardless of their positions.
 
 ```python
 config = ReplicateConfig()
@@ -834,9 +838,11 @@ config.prefix_positions = [0, 256, 512]  # Token offsets of three KV pages
 store.batch_put_from(keys, buffer_ptrs, buffer_sizes, config)
 ```
 
-Upsert replaces the position; an omitted field resets it to 0. Positions are
-not persisted in snapshots or the HA OpLog, so restored objects rank by lease
-deadline alone.
+An Upsert replaces the position. Omitting the field resets it to zero.
+Restored objects also use zero because snapshots and the HA OpLog omit this
+hint. The field uses version 7 of the compatible RPC extensions. Older Masters
+ignore it and older clients omit it. Upgrade both ends to enable the hint and
+rebuild native clients against matching headers and libraries.
 
 #### residency_affinity_ids
 **Type:** `Optional[List[str]]`

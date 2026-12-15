@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include "replica.h"
@@ -17,6 +18,9 @@
 namespace mooncake {
 
 TEST(VariadicSerializationTest, PreservesAllCompatibleFields) {
+    static_assert(
+        std::is_same_v<decltype(ReplicateConfig::prefix_positions),
+                       struct_pack::compatible<std::vector<uint64_t>, 7>>);
     using RpcRequest =
         std::tuple<UUID, std::string, uint64_t, ReplicateConfig, std::string>;
     const auto round_trip = [](const ReplicateConfig& config) {
@@ -48,6 +52,7 @@ TEST(VariadicSerializationTest, PreservesAllCompatibleFields) {
     auto empty_decoded = round_trip(empty);
     ASSERT_TRUE(empty_decoded);
     const auto& empty_actual = std::get<3>(*empty_decoded);
+    EXPECT_FALSE(empty_actual.prefix_positions);
     ASSERT_TRUE(empty_actual.residency_affinity_ids);
     EXPECT_TRUE(empty_actual.residency_affinity_ids->empty());
 }

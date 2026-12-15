@@ -369,6 +369,14 @@ struct ReplicateConfig {
             }
             os << "]";
         }
+        if (config.prefix_positions) {
+            os << ", prefix_positions: [";
+            for (size_t i = 0; i < config.prefix_positions->size(); ++i) {
+                if (i) os << ", ";
+                os << config.prefix_positions->at(i);
+            }
+            os << "]";
+        }
         if (!config.host_id.empty()) {
             os << ", host_id: " << config.host_id;
         }
