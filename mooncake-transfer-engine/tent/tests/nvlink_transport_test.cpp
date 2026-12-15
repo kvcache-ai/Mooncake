@@ -538,6 +538,100 @@ TEST(NVLinkVmmMemoryTest, FailedFixedMappingCanBeRetriedOnSameObject) {
     EXPECT_EQ(retry->address(), cuda_memory_test::kAddress);
 }
 
+TEST(NVLinkTransportTest, SmallCopyIsVisibleWhenCompleted) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        GTEST_SKIP() << "CUDA device is required for the small-copy test";
+    }
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    // Release the batch before its buffers even if an assertion fails.
+    struct CopyResources {
+        NVLinkTransport transport;
+        Transport::SubBatchRef batch = nullptr;
+        cudaStream_t blocking = nullptr;
+        cudaStream_t reader = nullptr;
+        uint8_t* device = nullptr;
+        uint8_t* host = nullptr;
+        ~CopyResources() {
+            if (batch) {
+                EXPECT_TRUE(transport.freeSubBatch(batch).ok());
+            }
+            if (reader) {
+                EXPECT_EQ(cudaStreamDestroy(reader), cudaSuccess);
+            }
+            if (blocking) {
+                EXPECT_EQ(cudaStreamDestroy(blocking), cudaSuccess);
+            }
+            if (host) {
+                EXPECT_EQ(cudaFreeHost(host), cudaSuccess);
+            }
+            if (device) {
+                EXPECT_EQ(cudaFree(device), cudaSuccess);
+            }
+        }
+    } copy;
+
+    constexpr size_t kScratchBytes = 32 * 1024 * 1024;
+    constexpr uint8_t kSourceByte = 0x5a;
+    ASSERT_EQ(cudaMalloc(&copy.device, 2 * kBufferLength + kScratchBytes),
+              cudaSuccess);
+    ASSERT_EQ(cudaMallocHost(&copy.host, kBufferLength), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreate(&copy.blocking), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&copy.reader, cudaStreamNonBlocking),
+              cudaSuccess);
+    auto* src = copy.device;
+    auto* dst = src + kBufferLength;
+    auto* scratch = dst + kBufferLength;
+    ASSERT_EQ(cudaMemset(src, kSourceByte, kBufferLength), cudaSuccess);
+    ASSERT_EQ(cudaMemset(dst, 0, kBufferLength), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+
+    auto metadata = std::make_shared<ControlService>("p2p", "", nullptr);
+    ASSERT_TRUE(installLocalSegmentWithIpcHandle(
+                    *metadata, {}, "cuda:0", reinterpret_cast<uint64_t>(src),
+                    2 * kBufferLength)
+                    .ok());
+    std::string name = "nvlink_test_segment";
+    auto config = std::make_shared<Config>();
+    config->set("transports/nvlink/async_memcpy_threshold", 8);  // KiB
+    ASSERT_TRUE(copy.transport.install(name, metadata, nullptr, config).ok());
+    ASSERT_TRUE(copy.transport.allocateSubBatch(copy.batch, 1).ok());
+    Request request{};
+    request.opcode = Request::WRITE;
+    request.source = src;
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uint64_t>(dst);
+    request.length = kBufferLength;
+
+    // A blocking stream delays the legacy default-stream copy without
+    // delaying the caller's per-thread stream or the nonblocking reader.
+    ASSERT_EQ(cudaMemsetAsync(scratch, 1, kScratchBytes, copy.blocking),
+              cudaSuccess);
+    ASSERT_TRUE(copy.transport.submitTransferTasks(copy.batch, {request}).ok());
+    TransferStatus status{};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        ASSERT_TRUE(
+            copy.transport.getTransferStatus(copy.batch, 0, status).ok());
+        if (status.s != PENDING) break;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    ASSERT_EQ(status.s, COMPLETED);
+
+    // Only wait for the reader. A default-stream wait here would hide an
+    // early COMPLETED by draining the very copy under test.
+    ASSERT_EQ(cudaMemcpyAsync(copy.host, dst, kBufferLength,
+                              cudaMemcpyDeviceToHost, copy.reader),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(copy.reader), cudaSuccess);
+    EXPECT_EQ(status.transferred_bytes, kBufferLength);
+    for (size_t i = 0; i < kBufferLength; ++i) {
+        ASSERT_EQ(copy.host[i], kSourceByte) << "byte " << i;
+    }
+}
+
 TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
