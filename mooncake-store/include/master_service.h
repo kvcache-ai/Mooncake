@@ -1386,7 +1386,7 @@ class MasterService {
         ObjectMetadata& metadata);
     class MetadataAccessorRW;
     tl::expected<void, ErrorCode> JournalLocalDiskBucketEviction(
-        std::vector<MetadataAccessorRW>& victims,
+        std::deque<MetadataAccessorRW>& victims,
         const std::function<bool(const Replica&)>& target);
     size_t EraseReplicasWithCacheTotalAccounting(
         MetadataAccessorRW& accessor,
@@ -1879,7 +1879,6 @@ class MasterService {
         MetadataAccessorRW(MasterService* service, metadata::Namespace& ns,
                            route::WriteGuard&& guard)
             : service_(service), ns_(&ns), guard_(std::move(guard)) {}
-        MetadataAccessorRW(MetadataAccessorRW&&) noexcept = default;
         MetadataAccessorRW(const MetadataAccessorRW&) = delete;
         MetadataAccessorRW& operator=(const MetadataAccessorRW&) = delete;
 

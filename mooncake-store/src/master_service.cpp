@@ -7243,8 +7243,7 @@ MasterService::BatchEvictLocalDiskBuckets(
         keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 
         std::shared_lock state_lock(master_state_mutex_);
-        std::vector<MetadataAccessorRW> victims;
-        victims.reserve(keys.size());
+        std::deque<MetadataAccessorRW> victims;
         for (const auto& [tenant, key] : keys) {
             auto* ns = namespaces_.Lookup(tenant);
             if (!ns) continue;
@@ -7296,7 +7295,7 @@ MasterService::BatchEvictLocalDiskBuckets(
 }
 
 tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
-    std::vector<MetadataAccessorRW>& victims,
+    std::deque<MetadataAccessorRW>& victims,
     const std::function<bool(const Replica&)>& target) {
     // Admit the whole bucket to the journal before changing any replica.
     auto reservation = ha_journal_.Reserve(victims.size());
