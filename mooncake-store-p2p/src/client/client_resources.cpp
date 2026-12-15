@@ -12,7 +12,6 @@
 #include <utility>
 
 #include "client_auto_port_config.h"
-#include "client_buffer.h"
 #include "common/network.h"
 #include "config.h"
 #include "transfer_engine.h"
@@ -86,14 +85,7 @@ static std::vector<std::string> get_auto_discover_filters() {
 
 ClientResources::ClientResources() = default;
 
-ClientResources::~ClientResources() {
-    auto error = ReleaseLocalBuffer(true);
-    if (error != ErrorCode::OK) {
-        LOG(ERROR)
-            << "Failed to release local buffer during resource destruction: "
-            << error;
-    }
-}
+ClientResources::~ClientResources() = default;
 
 tl::expected<void, ErrorCode> ClientResources::CheckRegisterMemoryParams(
     const void* addr, size_t length) {
@@ -449,62 +441,6 @@ tl::expected<void, ErrorCode> ClientResources::unregisterLocalMemory(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     return {};
-}
-
-ErrorCode ClientResources::InitLocalBufferAllocator(size_t pool_size,
-                                                    const std::string& protocol,
-                                                    bool use_hugepage,
-                                                    bool remote_accessible) {
-    if (pool_size == 0) {
-        LOG(INFO) << "Local buffer size is 0, skip registering local memory";
-        return ErrorCode::OK;
-    }
-    try {
-        local_buffer_allocator_ =
-            ClientBufferAllocator::create(pool_size, protocol, use_hugepage);
-    } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to allocate local buffer, size=" << pool_size
-                   << ", protocol=" << protocol << ": " << e.what();
-        return ErrorCode::INTERNAL_ERROR;
-    }
-    if (local_buffer_allocator_) {
-        auto result = RegisterLocalMemory(
-            local_buffer_allocator_->getBase(), local_buffer_allocator_->size(),
-            "*", remote_accessible, /*update_metadata=*/true);
-        if (!result) {
-            LOG(ERROR) << "Failed to register buffer allocator memory: "
-                       << toString(result.error());
-            local_buffer_allocator_.reset();
-            return result.error();
-        }
-        LOG(INFO) << "Buffer allocator initialized: " << pool_size << " bytes";
-        return ErrorCode::OK;
-    }
-    LOG(ERROR) << "Failed to create local buffer allocator, size=" << pool_size
-               << ", protocol=" << protocol;
-    return ErrorCode::INTERNAL_ERROR;
-}
-
-ErrorCode ClientResources::ReleaseLocalBuffer(bool update_metadata) {
-    if (!local_buffer_allocator_) {
-        return ErrorCode::OK;
-    }
-    try {
-        auto result = unregisterLocalMemory(local_buffer_allocator_->getBase(),
-                                            update_metadata);
-        local_buffer_allocator_.reset();
-        if (!result) {
-            LOG(ERROR) << "ReleaseLocalBuffer: unregister memory failed, error="
-                       << result.error();
-            return result.error();
-        }
-        return ErrorCode::OK;
-    } catch (const std::exception& e) {
-        LOG(ERROR) << "ReleaseLocalBuffer failed: " << e.what();
-    } catch (...) {
-        LOG(ERROR) << "ReleaseLocalBuffer failed with unknown exception";
-    }
-    return ErrorCode::INTERNAL_ERROR;
 }
 
 }  // namespace mooncake

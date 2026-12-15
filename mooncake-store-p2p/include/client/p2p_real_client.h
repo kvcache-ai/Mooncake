@@ -459,7 +459,9 @@ class RealClient : public PyClient {
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
             nullptr);
 
-    tl::expected<void, ErrorCode> tearDownAll_internal();
+    tl::expected<void, ErrorCode> Destroy();
+    tl::expected<void, ErrorCode> DestroyLocked(
+        std::shared_ptr<ClientServiceImpl> service = nullptr);
 
     std::shared_ptr<BufferHandle> get_buffer_internal(
         const std::string& key,
@@ -491,6 +493,10 @@ class RealClient : public PyClient {
     static tl::expected<void, ErrorCode> ValidateWriteEntryConfig(
         const std::optional<WriteConfig>& config);
 
+    // Keep the service alive for the call. Service methods own admission.
+    tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode>
+    GetService() const;
+
     static tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode>
     CreateService(const ClientConfig& config);
 
@@ -520,8 +526,8 @@ class RealClient : public PyClient {
     std::jthread ipc_thread_;
     std::atomic<bool> ipc_running_{false};
 
-    // The alias names the native class itself, not a forwarding wrapper.
-    std::shared_ptr<ClientServiceImpl> client_service_;
+    // Publish only after startup. Each caller keeps its own reference.
+    std::atomic<std::shared_ptr<ClientServiceImpl>> client_service_{nullptr};
 
     // Serializes setup/teardown, including resource initialization and cleanup.
     // Only setup/teardown holds this mutex.

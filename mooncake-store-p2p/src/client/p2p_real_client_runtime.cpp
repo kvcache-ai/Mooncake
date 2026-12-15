@@ -171,7 +171,7 @@ RealClient::RealClient() {
 
 RealClient::~RealClient() {
     // Ensure resources are cleaned even if not explicitly closed
-    tearDownAll_internal();
+    Destroy();
 }
 
 std::shared_ptr<RealClient> RealClient::create() {
@@ -195,11 +195,12 @@ tl::expected<DeploymentMode, ErrorCode> RealClient::service_ready_internal() {
 }
 
 std::shared_ptr<ClientBufferAllocator> RealClient::GetBufferAllocator() const {
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return nullptr;
     }
-    return client_service_->GetBufferAllocator();
+    return (*service)->GetBufferAllocator();
 }
 
 int RealClient::setup(const ClientConfig& config) {
@@ -210,43 +211,39 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const ClientConfig& config, bool enable_dummy_service,
     size_t rpc_thread_count, uint16_t rpc_port) {
     auto startup_result = ErrorCode::OK;
-    {
-        std::lock_guard lock(lifecycle_mutex_);
-        if (state_.load(std::memory_order_acquire) != State::UNINITIALIZED) {
-            LOG(ERROR) << "Cannot setup a closed or initialized RealClient";
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        auto client = CreateService(config);
-        if (!client) {
-            LOG(ERROR) << "Failed to create native client: " << client.error();
-            return tl::unexpected(client.error());
-        }
-        client_service_ = std::move(*client);
-        protocol_ = config.protocol;
-        ipc_socket_path_ = config.ipc_socket_path;
-        if (!ipc_socket_path_.empty()) {
-            startup_result = start_ipc_server();
-        }
-        if (startup_result != ErrorCode::OK) {
-            LOG(ERROR) << "Failed to start IPC server: " << startup_result;
-        } else if (enable_dummy_service &&
-                   (startup_result = start_dummy_client_monitor()) !=
-                       ErrorCode::OK) {
-            LOG(ERROR) << "Failed to start Dummy monitor: " << startup_result;
-        } else if (enable_dummy_service &&
-                   (startup_result = start_dummy_rpc_server(
-                        rpc_thread_count, rpc_port)) != ErrorCode::OK) {
-            LOG(ERROR) << "Failed to start Dummy RPC server: "
-                       << startup_result;
-        } else {
-            state_.store(State::READY, std::memory_order_release);
-            return {};
-        }
+    std::lock_guard lock(lifecycle_mutex_);
+    if (state_.load(std::memory_order_acquire) != State::UNINITIALIZED) {
+        LOG(ERROR) << "Cannot setup a closed or initialized RealClient";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto client = CreateService(config);
+    if (!client) {
+        LOG(ERROR) << "Failed to create native client: " << client.error();
+        return tl::unexpected(client.error());
+    }
+    protocol_ = config.protocol;
+    ipc_socket_path_ = config.ipc_socket_path;
+    if (!ipc_socket_path_.empty()) {
+        startup_result = start_ipc_server();
+    }
+    if (startup_result != ErrorCode::OK) {
+        LOG(ERROR) << "Failed to start IPC server: " << startup_result;
+    } else if (enable_dummy_service &&
+               (startup_result = start_dummy_client_monitor()) !=
+                   ErrorCode::OK) {
+        LOG(ERROR) << "Failed to start Dummy monitor: " << startup_result;
+    } else if (enable_dummy_service &&
+               (startup_result = start_dummy_rpc_server(
+                    rpc_thread_count, rpc_port)) != ErrorCode::OK) {
+        LOG(ERROR) << "Failed to start Dummy RPC server: " << startup_result;
+    } else {
+        client_service_.store(std::move(*client), std::memory_order_release);
+        state_.store(State::READY, std::memory_order_release);
+        return {};
     }
 
-    // failed path
-    state_.store(State::CLOSING, std::memory_order_release);
-    auto cleanup = tearDownAll_internal();
+    // Roll back the unpublished service under the same lifecycle lock.
+    auto cleanup = DestroyLocked(std::move(*client));
     if (!cleanup) {
         LOG(ERROR) << "Deployment startup cleanup failed: " << cleanup.error();
     }
@@ -290,7 +287,7 @@ int RealClient::wait_dummy_rpc_server() {
                    << error.message();
         result = toInt(ErrorCode::INTERNAL_ERROR);
     }
-    auto cleanup = tearDownAll_internal();
+    auto cleanup = Destroy();
     if (!cleanup) {
         LOG(ERROR) << "Failed to close real client: " << cleanup.error();
         return toInt(cleanup.error());
@@ -307,16 +304,25 @@ int RealClient::initAll(const std::string& protocol_,
 
 // TODO(v6 S2-02): Preserve RPC drain and worker shutdown before releasing
 // the mappings when replacing the UDS acceptor.
-tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
-    std::lock_guard lifecycle_lock(lifecycle_mutex_);
+tl::expected<void, ErrorCode> RealClient::Destroy() {
+    std::lock_guard lock(lifecycle_mutex_);
+    return DestroyLocked();
+}
+
+tl::expected<void, ErrorCode> RealClient::DestroyLocked(
+    std::shared_ptr<ClientServiceImpl> service) {
     if (state_.load(std::memory_order_acquire) == State::CLOSED) {
         return {};
     }
+
     state_.store(State::CLOSING, std::memory_order_release);
+    if (!service) {
+        service = client_service_.exchange(nullptr, std::memory_order_acq_rel);
+    }
 
     // Keep Dummy connections and SHM alive while native calls drain.
-    if (client_service_) {
-        client_service_->Stop();
+    if (service) {
+        service->Stop();
     }
     if (dummy_rpc_server_) {
         dummy_rpc_server_->stop();
@@ -332,12 +338,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
-    if (!client_service_) {
-        state_.store(State::CLOSED, std::memory_order_release);
-        return {};
-    }
-
-    client_service_.reset();
+    service.reset();
     protocol_ = "";
     // Detach the map, then tear down each context under its own lock.
     std::unordered_map<UUID, std::shared_ptr<ShmContext>, boost::hash<UUID>>
@@ -367,7 +368,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     return {};
 }
 
-int RealClient::tearDownAll() { return to_py_ret(tearDownAll_internal()); }
+int RealClient::tearDownAll() { return to_py_ret(Destroy()); }
 
 tl::expected<void, ErrorCode> RealClient::put_internal(
     const std::string& key, std::span<const char> value,
@@ -378,9 +379,10 @@ tl::expected<void, ErrorCode> RealClient::put_internal(
         LOG(ERROR) << "the write config is invalid";
         return tl::unexpected(config_result.error());
     }
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
     if (!client_buffer_allocator) {
         LOG(ERROR) << "Client buffer allocator is not provided";
@@ -397,7 +399,7 @@ tl::expected<void, ErrorCode> RealClient::put_internal(
 
     std::vector<Slice> slices = split_into_slices(buffer_handle);
 
-    auto put_result = client_service_->Put(key, slices, config);
+    auto put_result = (*service)->Put(key, slices, config);
     if (!put_result) {
         LOG(ERROR) << "Put failed, key=" << key
                    << ", error=" << put_result.error();
@@ -442,9 +444,10 @@ tl::expected<void, ErrorCode> RealClient::put_batch_internal(
         LOG(ERROR) << "the write config is invalid";
         return tl::unexpected(config_result.error());
     }
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
     if (keys.size() != values.size()) {
         LOG(ERROR) << "Key and value size mismatch";
@@ -490,7 +493,7 @@ tl::expected<void, ErrorCode> RealClient::put_batch_internal(
     }
 
     auto results =
-        client_service_->BatchPut(keys, ordered_batched_slices, config);
+        (*service)->BatchPut(keys, ordered_batched_slices, config);
 
     // Check if any operations failed
     for (size_t i = 0; i < results.size(); ++i) {
@@ -540,9 +543,10 @@ tl::expected<void, ErrorCode> RealClient::put_parts_internal(
         LOG(ERROR) << "the write config is invalid";
         return tl::unexpected(config_result.error());
     }
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
     if (!client_buffer_allocator) {
         LOG(ERROR) << "Client buffer allocator is not provided";
@@ -582,7 +586,7 @@ tl::expected<void, ErrorCode> RealClient::put_parts_internal(
     std::vector<Slice> slices = split_into_slices(buffer_handle);
 
     // Perform the put operation - buffer_handle will be automatically released
-    auto put_result = client_service_->Put(key, slices, config);
+    auto put_result = (*service)->Put(key, slices, config);
     if (!put_result) {
         LOG(ERROR) << "Put operation failed with error: "
                    << toString(put_result.error());
@@ -617,11 +621,12 @@ int RealClient::put_parts(const std::string& key,
 
 tl::expected<void, ErrorCode> RealClient::remove_internal(
     const std::string& key, bool force) {
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
-    auto remove_result = client_service_->Remove(key, force);
+    auto remove_result = (*service)->Remove(key, force);
     if (!remove_result) {
         LOG(ERROR) << "Remove failed, key=" << key
                    << ", error=" << remove_result.error();
@@ -636,11 +641,12 @@ int RealClient::remove(const std::string& key, bool force) {
 
 tl::expected<long, ErrorCode> RealClient::removeByRegex_internal(
     const std::string& str, bool force) {
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
-    auto result = client_service_->RemoveByRegex(str, force);
+    auto result = (*service)->RemoveByRegex(str, force);
     if (!result) {
         LOG(ERROR) << "removeByRegex_internal failed"
                    << ", error=" << result.error();
@@ -653,11 +659,12 @@ long RealClient::removeByRegex(const std::string& str, bool force) {
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::removeAll_internal(bool force) {
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
-    auto result = client_service_->RemoveAll(force);
+    auto result = (*service)->RemoveAll(force);
     if (!result) {
         LOG(ERROR) << "removeAll_internal failed"
                    << ", error=" << result.error();
@@ -679,11 +686,12 @@ int RealClient::removeLocal(const std::string& key) {
 
 tl::expected<bool, ErrorCode> RealClient::isExist_internal(
     const std::string& key) {
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
-    auto result = client_service_->IsExist(key);
+    auto result = (*service)->IsExist(key);
     if (!result) {
         LOG(ERROR) << "isExist_internal failed" << ", key=" << key
                    << ", error=" << result.error();
@@ -725,15 +733,14 @@ int64_t RealClient::getSize(const std::string& key) {
 tl::expected<void, ErrorCode> RealClient::map_shm_internal(
     int fd, uint64_t dummy_base_addr, size_t shm_size, bool is_local_buffer,
     const UUID& client_id) {
-    const auto state = state_.load(std::memory_order_acquire);
-    if (state == State::CLOSING || state == State::CLOSED) {
-        LOG(ERROR) << "map_shm_internal failed, error="
-                   << ErrorCode::SHUTTING_DOWN;
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         if (fd >= 0 && close(fd) != 0) {
             LOG(ERROR) << "Failed to close rejected SHM descriptor: "
                        << strerror(errno);
         }
-        return tl::unexpected(ErrorCode::SHUTTING_DOWN);
+        return tl::unexpected(service.error());
     }
     std::stringstream addr_stream;
     addr_stream << "0x" << std::hex << dummy_base_addr;
@@ -807,8 +814,8 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
         new_allocator = std::move(*allocator);
     }
 
-    auto registration = client_service_->RegisterTransferBuffer(
-        shm_buffer, shm_size, kWildcardLocation);
+    auto registration = (*service)->RegisterTransferBuffer(shm_buffer, shm_size,
+                                                           kWildcardLocation);
     if (!registration) {
         LOG(ERROR) << "Failed to register SHM: " << registration.error();
         if (munmap(shm_buffer, shm_size) != 0) {
@@ -834,7 +841,7 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
                        "shared memory, client_id="
                     << client_id;
                 if (shm_size > 0) {
-                    client_service_->unregisterLocalMemory(shm_buffer, true);
+                    (*service)->unregisterLocalMemory(shm_buffer, true);
                 }
                 if (munmap(shm_buffer, shm_size) != 0) {
                     LOG(ERROR) << "Failed to unmap duplicate local SHM: "
@@ -858,11 +865,10 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
 // them for retry if transfer-engine unregistration fails.
 tl::expected<void, ErrorCode> RealClient::unmap_shm_internal(
     const UUID& client_id) {
-    const auto state = state_.load(std::memory_order_acquire);
-    if (state == State::CLOSING || state == State::CLOSED) {
-        LOG(ERROR) << "unmap_shm_internal failed, error="
-                   << ErrorCode::SHUTTING_DOWN;
-        return tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
     std::shared_ptr<ShmContext> context_ptr;
     {
@@ -886,8 +892,7 @@ tl::expected<void, ErrorCode> RealClient::unmap_shm_internal(
             continue;
         }
         if (shm.shm_size_ > 0) {
-            auto rc =
-                client_service_->unregisterLocalMemory(shm.shm_buffer_, true);
+            auto rc = (*service)->unregisterLocalMemory(shm.shm_buffer_, true);
             if (!rc) {
                 LOG(WARNING) << "Failed to unregister memory for "
                              << shm.shm_name_ << ", client_id=" << client_id
@@ -920,11 +925,10 @@ tl::expected<void, ErrorCode> RealClient::unmap_shm_internal(
 
 tl::expected<void, ErrorCode> RealClient::unregister_shm_buffer_internal(
     uint64_t dummy_base_addr, const UUID& client_id) {
-    const auto state = state_.load(std::memory_order_acquire);
-    if (state == State::CLOSING || state == State::CLOSED) {
-        LOG(ERROR) << "unregister_shm_buffer_internal failed, error="
-                   << ErrorCode::SHUTTING_DOWN;
-        return tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
     auto context_ptr = find_shm_context(client_id);
     if (!context_ptr) {
@@ -963,8 +967,8 @@ tl::expected<void, ErrorCode> RealClient::unregister_shm_buffer_internal(
         // Unregister from transfer engine if it was registered
         if (shm_it->shm_size_ > 0) {
             // Matching the usage in unmap_shm_internal
-            auto res = client_service_->unregisterLocalMemory(
-                shm_it->shm_buffer_, true);
+            auto res =
+                (*service)->unregisterLocalMemory(shm_it->shm_buffer_, true);
             if (!res) {
                 LOG(WARNING)
                     << "Failed to unregister local memory for shared memory: "
@@ -1056,12 +1060,13 @@ std::vector<std::shared_ptr<BufferHandle>> RealClient::batch_get_buffer(
 
 tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
     void* buffer, size_t size) {
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
-    auto result = client_service_->RegisterTransferBuffer(buffer, size,
-                                                          kWildcardLocation);
+    auto result =
+        (*service)->RegisterTransferBuffer(buffer, size, kWildcardLocation);
     if (!result) {
         LOG(ERROR) << "register_buffer_internal failed"
                    << ", error=" << result.error();
@@ -1075,12 +1080,12 @@ int RealClient::register_buffer(void* buffer, size_t size) {
 
 tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
     void* buffer) {
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
-    auto unregister_result =
-        client_service_->unregisterLocalMemory(buffer, true);
+    auto unregister_result = (*service)->unregisterLocalMemory(buffer, true);
     if (!unregister_result) {
         LOG(ERROR) << "Unregister buffer failed with error: "
                    << toString(unregister_result.error());
@@ -1197,10 +1202,11 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(config_result.error()));
     }
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            keys.size(), tl::unexpected(service.error()));
     }
 
     if (keys.size() != buffers.size() || keys.size() != sizes.size()) {
@@ -1244,8 +1250,7 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
     }
 
     // Call client BatchPut and return the vector<expected> directly
-    auto results =
-        client_service_->BatchPut(keys, ordered_batched_slices, config);
+    auto results = (*service)->BatchPut(keys, ordered_batched_slices, config);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i]) {
             LOG(ERROR) << "BatchPut failed, key=" << keys[i]
@@ -1265,9 +1270,10 @@ tl::expected<void, ErrorCode> RealClient::put_from_internal(
         LOG(ERROR) << "the write config is invalid";
         return tl::unexpected(config_result.error());
     }
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
 
     if (size == 0) {
@@ -1286,7 +1292,7 @@ tl::expected<void, ErrorCode> RealClient::put_from_internal(
         offset += chunk_size;
     }
 
-    auto put_result = client_service_->Put(key, slices, config);
+    auto put_result = (*service)->Put(key, slices, config);
     if (!put_result) {
         LOG(ERROR) << "put_from_internal failed, key=" << key
                    << ", error=" << put_result.error();
@@ -1385,10 +1391,11 @@ RealClient::batch_get_into_dummy_helper(
 
 std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
     const std::vector<std::string>& keys) {
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return std::vector<tl::expected<bool, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            keys.size(), tl::unexpected(service.error()));
     }
 
     if (keys.empty()) {
@@ -1397,7 +1404,7 @@ std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
     }
 
     // Call client BatchIsExist and return the vector<expected> directly
-    auto results = client_service_->BatchIsExist(keys);
+    auto results = (*service)->BatchIsExist(keys);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i]) {
             LOG(ERROR) << "BatchIsExist failed, key=" << keys[i]
@@ -1417,8 +1424,9 @@ int RealClient::put_from_with_metadata(
         LOG(ERROR) << "the write config is invalid";
         return -1;
     }
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return -1;
     }
 
@@ -1447,7 +1455,7 @@ int RealClient::put_from_with_metadata(
         slices.emplace_back(Slice{chunk_ptr, chunk_size});
         offset += chunk_size;
     }
-    auto put_result = client_service_->Put(key, slices, config);
+    auto put_result = (*service)->Put(key, slices, config);
     if (!put_result) {
         LOG(ERROR) << "Put operation failed with error: "
                    << toString(put_result.error());
@@ -1485,10 +1493,11 @@ RealClient::batch_put_from_multi_buffers_internal(
     const std::vector<std::vector<void*>>& all_buffers,
     const std::vector<std::vector<size_t>>& all_sizes,
     const std::optional<WriteConfig>& config) {
-    if (!client_service_) {
-        LOG(ERROR) << "Client is not initialized";
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            keys.size(), tl::unexpected(service.error()));
     }
 
     if ((keys.size() != all_buffers.size()) ||
@@ -1513,7 +1522,7 @@ RealClient::batch_put_from_multi_buffers_internal(
         }
     }
     // Call client BatchPut and return the vector<expected> directly
-    auto results = client_service_->BatchPut(keys, batched_slices, config);
+    auto results = (*service)->BatchPut(keys, batched_slices, config);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i]) {
             LOG(ERROR) << "BatchPut failed, key=" << keys[i]
@@ -1547,17 +1556,14 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
 // TODO(v6 S1-07): Verify the typed shutdown error and per-client SHM count.
 tl::expected<DummyHeartbeatResponse, ErrorCode> RealClient::ping(
     const UUID& client_id) {
-    const auto state = state_.load(std::memory_order_acquire);
-    if (state != State::READY) {
-        const auto error = state == State::CLOSING || state == State::CLOSED
-                               ? ErrorCode::SHUTTING_DOWN
-                               : ErrorCode::INTERNAL_ERROR;
-        LOG(ERROR) << "ping failed: RealClient is not ready, error=" << error;
-        return tl::unexpected(error);
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return tl::unexpected(service.error());
     }
     DummyHeartbeatResponse resp;
     auto context = find_shm_context(client_id);
-    resp.status = client_service_->GetServiceStatus();
+    resp.status = (*service)->GetServiceStatus();
 
     if (context) {
         SharedMutexLocker lock(&context->mutex_, shared_lock);

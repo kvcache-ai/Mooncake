@@ -13,7 +13,6 @@
 namespace mooncake {
 
 class AutoPortBinder;
-class ClientBufferAllocator;
 class TransferEngine;
 
 // Per-service transport resources. Users must stop before destruction.
@@ -42,9 +41,6 @@ class ClientResources {
 
     const std::string& GetLocalIp() const { return local_ip_; }
     std::string GetLocalEndpoint() const;
-    std::shared_ptr<ClientBufferAllocator> GetBufferAllocator() const {
-        return local_buffer_allocator_;
-    }
 
     static tl::expected<void, ErrorCode> CheckRegisterMemoryParams(
         const void* addr, size_t length);
@@ -55,15 +51,6 @@ class ClientResources {
 
     tl::expected<void, ErrorCode> unregisterLocalMemory(
         void* addr, bool update_metadata = true);
-
-    ErrorCode InitLocalBufferAllocator(size_t pool_size,
-                                       const std::string& protocol,
-                                       bool use_hugepage = false,
-                                       bool remote_accessible = false);
-
-    // Only the owned pool is released here. Caller-registered buffers and SHM
-    // retain their existing owners and explicit registration lifecycle.
-    ErrorCode ReleaseLocalBuffer(bool update_metadata);
 
    private:
     // Extract the network address; port 0 requests automatic selection.
@@ -77,7 +64,6 @@ class ClientResources {
 
     std::shared_ptr<TransferEngine> transfer_engine_;
     std::unique_ptr<AutoPortBinder> port_binder_;
-    std::shared_ptr<ClientBufferAllocator> local_buffer_allocator_;
     std::string local_ip_;
     uint16_t te_port_ = 0;
 };
