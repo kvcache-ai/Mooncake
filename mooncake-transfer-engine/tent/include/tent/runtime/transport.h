@@ -188,6 +188,19 @@ class Transport {
     // advertised through BufferDesc::transports.
     virtual bool tracksLocalBuffer(const BufferDesc&) const { return false; }
 
+    // True when a transport still holds a quarantined/stranded MR overlapping
+    // the descriptor range (e.g., after a partial DeregUserMr or rollback
+    // failure) so registration cannot reuse or alias the range and unregister
+    // retries reach the transport even without a SegmentTracker entry.
+    virtual bool hasQuarantinedBuffer(const BufferDesc&) const { return false; }
+
+    // Atomically deregisters ONLY quarantined/stranded MRs overlapping desc
+    // (never touching a live healthy registration). Used as the fallback path
+    // when SegmentTracker holds no published descriptor for the range.
+    virtual Status removeQuarantinedBuffer(const BufferDesc&) {
+        return Status::OK();
+    }
+
     virtual bool supportNotification() const { return false; }
 
     virtual Status sendNotification(SegmentID target_id,

@@ -17,6 +17,10 @@
 #include <gtest/gtest.h>
 #include <numa.h>
 
+#include <cstdlib>
+
+#include "tent/runtime/transfer_engine_impl.h"
+
 namespace mooncake::tent {
 
 std::shared_ptr<Config> loadConfig();
@@ -174,6 +178,93 @@ TEST_F(TENTConfigTest, NumaSelectionSupportsMixedDramSegments) {
     XferBenchConfig::seg_type = "dram";
     XferBenchConfig::seg_type_mix = " , ";
     EXPECT_TRUE(XferBenchConfig::validateLocalNuma(error)) << error;
+}
+
+TEST_F(TENTConfigTest, BarexSelectionEnablesBarexAndMentionsHelp) {
+    XferBenchConfig::xport_type = "barex";
+    auto config = loadConfig();
+    EXPECT_TRUE(config->get("transports/barex/enable", false));
+    EXPECT_FALSE(config->get("transports/rdma/enable", true));
+    EXPECT_FALSE(config->get("transports/tcp/enable", true));
+    EXPECT_FALSE(config->get("transports/hp_tcp/enable", true));
+    EXPECT_FALSE(config->get("transports/shm/enable", true));
+    EXPECT_FALSE(config->get("transports/fabric/enable", true));
+
+    XferBenchConfig::xport_type = "tcp";
+    auto tcp_config = loadConfig();
+    EXPECT_FALSE(tcp_config->get("transports/barex/enable", true));
+
+    XferBenchConfig::xport_type.clear();
+    EXPECT_FALSE(loadConfig()->contains("transports/barex/enable"));
+
+    gflags::CommandLineFlagInfo info;
+    ASSERT_TRUE(gflags::GetCommandLineFlagInfo("xport_type", &info));
+    EXPECT_NE(info.description.find("barex"), std::string::npos);
+}
+
+TEST_F(TENTConfigTest, BarexSelectionSurvivesMcTentConfDisable) {
+    const char* prev_conf = std::getenv("MC_TENT_CONF");
+    const std::string saved_conf = prev_conf ? prev_conf : "";
+    const bool had_conf = prev_conf != nullptr;
+    const char* prev_tcp = std::getenv("MC_FORCE_TCP");
+    const std::string saved_tcp = prev_tcp ? prev_tcp : "";
+    const bool had_tcp = prev_tcp != nullptr;
+
+    unsetenv("MC_FORCE_TCP");
+
+    // Case 1: MC_TENT_CONF disables barex AND enables hp_tcp (which would
+    // otherwise collide with default tcp=true and fail construction).
+    setenv(
+        "MC_TENT_CONF",
+        R"({"transports":{"hp_tcp":{"enable":true},"barex":{"enable":false,"thread_count":2}}})",
+        1);
+    XferBenchConfig::xport_type = "barex";
+    {
+        auto config = loadConfig();
+        config->set("metadata_type", "p2p");
+        config->set("rpc_server_hostname", "127.0.0.1");
+        config->set("rpc_server_port", 0);
+        TransferEngineImpl engine(config);
+        EXPECT_TRUE(config->get("transports/barex/enable", false));
+        EXPECT_EQ(config->get("transports/barex/thread_count", 0), 2);
+        EXPECT_FALSE(config->get("transports/hp_tcp/enable", true));
+        EXPECT_FALSE(config->get("transports/tcp/enable", true));
+        EXPECT_FALSE(config->get("transports/rdma/enable", true));
+        EXPECT_FALSE(config->get("transports/shm/enable", true));
+        EXPECT_FALSE(config->get("transports/fabric/enable", true));
+    }
+
+    // Case 2: MC_TENT_CONF enables tcp, rdma, and shm alongside
+    // --xport_type=barex; all competing transports must remain disabled after
+    // config reload.
+    setenv(
+        "MC_TENT_CONF",
+        R"({"transports":{"tcp":{"enable":true},"rdma":{"enable":true},"shm":{"enable":true}}})",
+        1);
+    {
+        auto config = loadConfig();
+        config->set("metadata_type", "p2p");
+        config->set("rpc_server_hostname", "127.0.0.1");
+        config->set("rpc_server_port", 0);
+        TransferEngineImpl engine(config);
+        EXPECT_TRUE(config->get("transports/barex/enable", false));
+        EXPECT_FALSE(config->get("transports/tcp/enable", true));
+        EXPECT_FALSE(config->get("transports/rdma/enable", true));
+        EXPECT_FALSE(config->get("transports/shm/enable", true));
+        EXPECT_FALSE(config->get("transports/hp_tcp/enable", true));
+        EXPECT_FALSE(config->get("transports/fabric/enable", true));
+    }
+
+    if (had_conf) {
+        setenv("MC_TENT_CONF", saved_conf.c_str(), 1);
+    } else {
+        unsetenv("MC_TENT_CONF");
+    }
+    if (had_tcp) {
+        setenv("MC_FORCE_TCP", saved_tcp.c_str(), 1);
+    } else {
+        unsetenv("MC_FORCE_TCP");
+    }
 }
 
 }  // namespace

@@ -141,7 +141,7 @@ DEFINE_int32(
 DEFINE_string(xport_type, "",
               "Transport type: "
               "rdma|tcp|hp_tcp|shm|mnnvl|nvlink|gds|iouring|ub|sunrise_link|"
-              "mpcomm|flagcx|efa|fabric");
+              "mpcomm|flagcx|efa|fabric|barex");
 DEFINE_string(backend, "tent", "Transport backend: classic|tent");
 DEFINE_bool(use_hugepage, false,
             "classic DRAM: SHM allocates on hugetlbfs; RDMA allocates with "

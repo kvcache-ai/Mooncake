@@ -51,9 +51,14 @@ class SegmentTracker {
    public:
     // on_removed runs after rollback publication under the tracker mutex,
     // outside SegmentManager's snapshot writer lock.
+    // pre_validate (optional) runs atomically under the tracker mutex before
+    // any duplicate ref-count bump or registration callback.
     Status addInBatch(std::vector<BufferDesc>& desc_list,
                       std::function<Status(std::vector<BufferDesc>&)> callback,
-                      std::function<Status(BufferDesc&)> on_removed = {});
+                      std::function<Status(BufferDesc&)> on_removed = {},
+                      std::function<Status(const std::vector<BufferDesc>&,
+                                           const std::vector<BufferDesc>&)>
+                          pre_validate = {});
 
     Status add(uint64_t base, size_t length,
                std::function<Status(BufferDesc&)> callback);

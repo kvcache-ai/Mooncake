@@ -127,6 +127,7 @@ void ApplyCleanupProgress(const BufferDesc& original_front,
     target.lkey = updated.lkey;
     target.shm_path = updated.shm_path;
     target.mnnvl_handle = updated.mnnvl_handle;
+    target.barex_scrubbed = target.barex_scrubbed || updated.barex_scrubbed;
 }
 }  // namespace
 
@@ -176,8 +177,16 @@ Status SegmentTracker::add(uint64_t base, size_t length,
 Status SegmentTracker::addInBatch(
     std::vector<BufferDesc>& desc_list,
     std::function<Status(std::vector<BufferDesc>&)> callback,
-    std::function<Status(BufferDesc&)> on_removed) {
+    std::function<Status(BufferDesc&)> on_removed,
+    std::function<Status(const std::vector<BufferDesc>&,
+                         const std::vector<BufferDesc>&)>
+        pre_validate) {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (pre_validate) {
+        auto snapshot = manager_.getLocal();
+        assert(snapshot->type == SegmentType::Memory);
+        CHECK_STATUS(pre_validate(desc_list, snapshot->getMemory().buffers));
+    }
     std::vector<BufferDesc> new_desc_list;
     new_desc_list.reserve(desc_list.size());
     std::unordered_map<std::pair<uint64_t, size_t>, size_t, BufferRangeHash>
