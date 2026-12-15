@@ -9,6 +9,11 @@
 
 #include "master_service.h"
 #include "master_service/master_service_test_peer.h"
+#include "object_test_helpers.h"
+#include "segment/pool.h"
+#include "segment/pool_read_access.h"
+#include "segment/pool_write_access.h"
+#include "segment/transaction.h"
 #include "types.h"
 
 #include <glog/logging.h>
@@ -21,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mooncake::test {
@@ -61,7 +67,23 @@ class MasterServiceTest : public ::testing::Test {
 
     std::shared_ptr<ClientLivenessRecord> FindClientLivenessForTest(
         MasterService& service, const UUID& client_id) {
-        return MasterServiceTestPeer(service).FindClientRecord(client_id);
+        return ClientSessionRegistryTestPeer::Find(
+            MasterServiceTestPeer::ClientSessions(service), client_id);
+    }
+
+    // Stop expiry and close retirement publication so offboarding can drain.
+    void QuiesceClientSessionsForTest(MasterService& service) {
+        MasterServiceTestPeer::ClientSessions(service).Stop();
+    }
+
+    void StopClientSessionsForTest(MasterService& service) {
+        QuiesceClientSessionsForTest(service);
+        MasterServiceTestPeer::ClientOffboarding(service).Stop();
+    }
+
+    bool HasPendingOffboardingForTest(MasterService& service) {
+        return MasterServiceTestPeer::ClientSessions(service)
+            .HasRetiredSession();
     }
 
     bool ProcessClientOffboardingForTest(MasterService& service,
@@ -73,18 +95,38 @@ class MasterServiceTest : public ::testing::Test {
                                            const UUID& segment_id,
                                            size_t& metrics_dec_capacity) {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-        return access.PrepareUnmountSegment(segment_id, metrics_dec_capacity);
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
+        const auto* mounted = access.Catalog().Find(segment_id);
+        if (!mounted) {
+            metrics_dec_capacity = 0;
+            return ErrorCode::SEGMENT_NOT_FOUND;
+        }
+        auto txn = access.PrepareUnmount(segment_id, mounted->client_id);
+        if (!txn) {
+            metrics_dec_capacity = 0;
+            return txn.error();
+        }
+        metrics_dec_capacity = txn->segment().size;
+        prepared_unmounts_for_test_.insert_or_assign(segment_id,
+                                                     std::move(*txn));
+        return ErrorCode::OK;
     }
 
     ErrorCode CommitUnmountSegmentForTest(MasterService& service,
                                           const UUID& segment_id,
                                           const UUID& client_id,
                                           size_t metrics_dec_capacity) {
+        (void)client_id;
+        (void)metrics_dec_capacity;
+        auto it = prepared_unmounts_for_test_.find(segment_id);
+        if (it == prepared_unmounts_for_test_.end()) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+        auto txn = std::move(it->second);
+        prepared_unmounts_for_test_.erase(it);
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-        return access.CommitUnmountSegment(segment_id, client_id,
-                                           metrics_dec_capacity);
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
+        return std::move(txn).Commit(access);
     }
 
     std::chrono::seconds ClientOffboardingRetryDelayForTest(
@@ -128,19 +170,13 @@ class MasterServiceTest : public ::testing::Test {
         const TenantId normalized_tenant =
             MasterServiceTestPeer(service).ResolveRequestTenantId(
                 TenantId(tenant_id));
-        const size_t shard_idx = MasterServiceTestPeer(service).getShardIndex(
-            normalized_tenant, key);
-        MasterServiceTestPeer::MetadataShardAccessorRO shard(&service,
-                                                             shard_idx);
-        const auto tenant_it = shard->tenants.find(normalized_tenant);
-        if (tenant_it == shard->tenants.end()) {
+        auto hold = MasterServiceTestPeer::ReadObject(
+            service,
+            MasterServiceTestPeer::ObjectIdentity{normalized_tenant, key});
+        if (!hold) {
             return std::nullopt;
         }
-        const auto metadata_it = tenant_it->second.metadata.find(key);
-        if (metadata_it == tenant_it->second.metadata.end()) {
-            return std::nullopt;
-        }
-        return metadata_it->second.metadata.GetCommittedSoftPinTimeout();
+        return hold->metadata().GetCommittedSoftPinTimeout();
     }
 
     void CleanupExpiredSoftPinsAt(
@@ -149,26 +185,28 @@ class MasterServiceTest : public ::testing::Test {
         MasterServiceTestPeer(service).CleanupExpiredSoftPins(now);
     }
 
-    size_t MetadataShardIndex(MasterService& service, const std::string& key,
-                              const TenantId& tenant_id = TenantId::Default()) {
-        return MasterServiceTestPeer(service).getShardIndex(tenant_id, key);
+    std::unique_lock<std::mutex> AcquireWeightGroupOperationLockForTest(
+        MasterService& service, const TenantId& tenant_id,
+        const std::string& group_id) {
+        return MasterServiceTestPeer::WeightManager(service).LockGroup(
+            tenant_id, group_id);
     }
 
-    std::unique_ptr<SharedMutexLocker> LockMetadataShardForTest(
-        MasterService& service, size_t shard_idx) {
-        return std::make_unique<SharedMutexLocker>(
-            &MasterServiceTestPeer::MetadataShards(service)[shard_idx].mutex);
+    // The stripe of the tenant's route that `key` lives in.
+    size_t RouteStripeIndex(const std::string& key) {
+        return ObjectRouteTestPeer::StripeIndex(key);
     }
 
-    size_t MetadataBucketCount(
-        MasterService& service, size_t shard_idx,
+    // The bucket count of one stripe of the tenant's route; zero when the
+    // tenant has no namespace.
+    size_t RouteStripeBucketCount(
+        MasterService& service, size_t stripe_idx,
         const TenantId& tenant_id = TenantId::Default()) {
-        MasterServiceTestPeer::MetadataShardAccessorRO shard(&service,
-                                                             shard_idx);
-        const auto tenant_it = shard->tenants.find(tenant_id);
-        return tenant_it == shard->tenants.end()
-                   ? 0
-                   : tenant_it->second.metadata.bucket_count();
+        const metadata::Namespace* ns =
+            MasterServiceTestPeer::Namespaces(service).Lookup(tenant_id);
+        return ns == nullptr ? 0
+                             : ObjectRouteTestPeer::StripeBucketCount(
+                                   ns->objects, stripe_idx);
     }
 
     void SetSoftPinDeadlineForTest(
@@ -178,18 +216,16 @@ class MasterServiceTest : public ::testing::Test {
         const TenantId normalized_tenant =
             MasterServiceTestPeer(service).ResolveRequestTenantId(
                 TenantId(tenant_id));
-        const size_t shard_idx = MasterServiceTestPeer(service).getShardIndex(
-            normalized_tenant, key);
-        MasterServiceTestPeer::MetadataShardAccessorRW shard(&service,
-                                                             shard_idx);
-        auto& metadata =
-            shard->tenants.at(normalized_tenant).metadata.at(key).metadata;
         {
-            SpinLocker locker(&metadata.lock);
-            metadata.soft_pin_timeout = deadline;
+            auto hold = MasterServiceTestPeer::WriteObject(
+                service,
+                MasterServiceTestPeer::ObjectIdentity{normalized_tenant, key});
+            ASSERT_TRUE(hold.has_value());
+            SpinLocker locker(&hold->metadata().lock);
+            hold->metadata().soft_pin_timeout = deadline;
         }
         MasterServiceTestPeer::SoftPinDeadlineIndex(service).Upsert(
-            normalized_tenant.MakeScopedKey(key), shard_idx, deadline);
+            normalized_tenant.MakeScopedKey(key), deadline);
     }
 
     size_t SoftPinDeadlineHeapSize(MasterService& service) {
@@ -221,47 +257,26 @@ class MasterServiceTest : public ::testing::Test {
         return std::nullopt;
     }
 
-    // Inspect normalized media through the peer's locked metadata accessors.
-    std::optional<std::vector<std::string>> KvMediaForKey(
+    // Inspect the route-tracked KV media bitmask under a read guard.
+    std::optional<uint8_t> AnnouncedKvMediaForKey(
         MasterService& service, const std::string& key,
         const TenantId& tenant_id = TenantId::Default()) {
-        MasterServiceTestPeer::MetadataAccessorRO accessor(
-            &service,
-            MasterServiceTestPeer(service).MakeObjectIdentityForRequest(
-                key, tenant_id));
-        if (!accessor.Exists()) {
+        MasterServiceTestPeer peer(service);
+        const auto identity = peer.MakeObjectIdentityForRequest(key, tenant_id);
+        auto guard = peer.GetOrCreateNamespace(identity.tenant_id)
+                         .objects.Read(identity.user_key);
+        if (!guard.has_value()) {
             return std::nullopt;
         }
-        return MasterServiceTestPeer::KvMediaForMetadata(accessor.Get());
-    }
-
-    std::optional<std::vector<std::string>> KvRemovalMediaForKey(
-        MasterService& service, const std::string& key,
-        const TenantId& tenant_id = TenantId::Default()) {
-        MasterServiceTestPeer::MetadataAccessorRO accessor(
-            &service,
-            MasterServiceTestPeer(service).MakeObjectIdentityForRequest(
-                key, tenant_id));
-        if (!accessor.Exists()) {
-            return std::nullopt;
-        }
-        return MasterServiceTestPeer::KvMediaForRemoval(accessor.Get());
-    }
-
-    // Lets a test line up a key with a shard the RemoveAll scan has already
-    // passed, which is the only way to reproduce the commit/clear ordering race
-    // deterministically.
-    size_t ShardIndexForKey(MasterService& service, const std::string& key,
-                            const TenantId& tenant_id = TenantId::Default()) {
-        return MasterServiceTestPeer(service).getShardIndex(tenant_id, key);
+        return guard->state().announced_kv_media;
     }
 
     void UpsertSoftPinDeadlineIndexForTest(
-        MasterService& service, const std::string& key, size_t shard_idx,
+        MasterService& service, const std::string& key,
         const std::chrono::system_clock::time_point& deadline,
         const std::string& tenant_id = "default") {
         MasterServiceTestPeer::SoftPinDeadlineIndex(service).Upsert(
-            TenantId(tenant_id).MakeScopedKey(key), shard_idx, deadline);
+            TenantId(tenant_id).MakeScopedKey(key), deadline);
     }
 
     size_t PopExpiredSoftPinDeadlinesForTest(
@@ -386,21 +401,6 @@ class MasterServiceTest : public ::testing::Test {
                                 ReplicaType::MEMORY)
                         .has_value());
         return key;
-    }
-
-    std::string FindGroupIdOnDifferentShard(const std::string& key) const {
-        static constexpr size_t kMetadataShardCountForTest = 1024;
-        const size_t key_shard =
-            std::hash<std::string>{}(key) % kMetadataShardCountForTest;
-        for (int i = 0; i < 10000; ++i) {
-            std::string group_id = key + "_group_" + std::to_string(i);
-            if (std::hash<std::string>{}(group_id) %
-                    kMetadataShardCountForTest !=
-                key_shard) {
-                return group_id;
-            }
-        }
-        return key + "_fallback_group";
     }
 
     void PutCompletedObject(MasterService& service, const UUID& client_id,
@@ -531,101 +531,69 @@ class MasterServiceTest : public ::testing::Test {
         const TenantId normalized_tenant =
             MasterServiceTestPeer(service).ResolveRequestTenantId(
                 TenantId(tenant_id));
-        MasterServiceTestPeer::GroupDomainAccessorRO gs(&service);
-        auto it = gs->groups.find(normalized_tenant.MakeScopedKey(group_id));
-        if (it == gs->groups.end()) {
+        // Membership is per tenant, so the group id alone is not enough.
+        const metadata::Namespace* ns =
+            MasterServiceTestPeer::Namespaces(service).Lookup(
+                normalized_tenant);
+        if (ns == nullptr) {
             return {};
         }
-        return {it->second.member_keys.begin(), it->second.member_keys.end()};
+        return ns->objects.GroupMembers(group_id);
     }
 
-    void ClearGroupStateForTest(MasterService& service) {
-        MasterServiceTestPeer::GroupDomainAccessorRW gs(&service);
-        gs->groups.clear();
+    struct WeightGroupMemberResidencyForTest {
+        std::string key;
+        std::string residency_affinity_id;
+        ObjectDataType data_type;
+        bool has_memory;
+        bool has_cold;
+    };
+
+    std::vector<WeightGroupMemberResidencyForTest>
+    GetWeightGroupResidencyForTest(MasterService& service,
+                                   const WeightRevisionIdentity& identity,
+                                   const std::string& group_id) {
+        auto result =
+            MasterStoreBackend(service).SnapshotWeightGroup(identity, group_id);
+        EXPECT_TRUE(result.has_value());
+        std::vector<WeightGroupMemberResidencyForTest> members;
+        if (!result) return members;
+        members.reserve(result->size());
+        for (const auto& member : *result) {
+            members.push_back(WeightGroupMemberResidencyForTest{
+                .key = member.key,
+                .residency_affinity_id = member.residency_affinity_id,
+                .data_type = member.data_type,
+                .has_memory = member.has_memory,
+                .has_cold = member.has_cold,
+            });
+        }
+        return members;
     }
 
-    void RebuildGroupStateForTest(MasterService& service) {
-        MasterServiceTestPeer(service).RebuildGroupState();
-    }
-
-    std::shared_ptr<Lease> GetGroupLeaseForTest(
+    std::shared_ptr<const Lease> GetGroupLeaseForTest(
         MasterService& service, const std::string& group_id,
         const std::string& tenant_id = "default") {
         const TenantId normalized_tenant =
             MasterServiceTestPeer(service).ResolveRequestTenantId(
                 TenantId(tenant_id));
-        MasterServiceTestPeer::GroupDomainAccessorRO gs(&service);
-        auto it = gs->groups.find(normalized_tenant.MakeScopedKey(group_id));
-        return it == gs->groups.end() ? nullptr : it->second.lease;
+        // Every member points at the group's one shared lease.
+        const metadata::Namespace* ns =
+            MasterServiceTestPeer::Namespaces(service).Lookup(
+                normalized_tenant);
+        if (ns == nullptr) {
+            return nullptr;
+        }
+        for (const auto& member_key : ns->objects.GroupMembers(group_id)) {
+            if (auto hold = ns->objects.Read(member_key)) {
+                return hold->metadata().GroupLeaseShared();
+            }
+        }
+        return nullptr;
     }
 
-    void ReRouteRestoredObjectsMigrationForTest(MasterService& service) {
-        const UUID client_id = generate_uuid();
-        const std::string grouped_key = "reroute_grouped_key";
-        const std::string ungrouped_key = "reroute_ungrouped_key";
-        const std::string group_id = FindGroupIdOnDifferentShard(grouped_key);
-
-        ReplicateConfig grouped_config;
-        grouped_config.replica_num = 1;
-        grouped_config.group_ids = std::vector<std::string>{group_id};
-        ReplicateConfig ungrouped_config;
-        ungrouped_config.replica_num = 1;
-
-        PutCompletedObject(service, client_id, grouped_key, grouped_config);
-        PutCompletedObject(service, client_id, ungrouped_key, ungrouped_config);
-
-        const TenantId tenant = TenantId::Default();
-        const size_t grouped_correct =
-            MasterServiceTestPeer(service).getShardIndex(tenant, grouped_key);
-        const size_t wrong =
-            (grouped_correct + 1) %
-            static_cast<size_t>(MasterServiceTestPeer::kNumShards);
-
-        // Reachable initially (placed on the correct hash(tenant, key) shard).
-        EXPECT_TRUE(service.ExistKey(grouped_key, tenant).value_or(false));
-
-        // Simulate an old snapshot that placed grouped_key on a stale shard.
-        {
-            MasterServiceTestPeer::MetadataShardAccessorRW src(&service,
-                                                               grouped_correct);
-            auto tenant_it = src->tenants.find(tenant);
-            ASSERT_NE(tenant_it, src->tenants.end());
-            auto obj_it = tenant_it->second.metadata.find(grouped_key);
-            ASSERT_NE(obj_it, tenant_it->second.metadata.end());
-            auto node = tenant_it->second.metadata.extract(obj_it);
-            ASSERT_FALSE(node.empty());
-            MasterServiceTestPeer::MetadataShardAccessorRW dst(&service, wrong);
-            auto& dst_tenant =
-                MasterServiceTestPeer(service).GetOrCreateTenantState(dst.get(),
-                                                                      tenant);
-            dst_tenant.metadata.insert(std::move(node));
-        }
-
-        // Now unreachable via hash(tenant, key) lookup (the old-snapshot
-        // problem).
-        EXPECT_FALSE(service.ExistKey(grouped_key, tenant).value_or(true));
-
-        // Run the migration.
-        MasterServiceTestPeer(service).ReRouteRestoredObjectsByKey();
-
-        // Reachable again, and back on the correct shard.
-        EXPECT_TRUE(service.ExistKey(grouped_key, tenant).value_or(false));
-        MasterServiceTestPeer::MetadataShardAccessorRW shard(&service,
-                                                             grouped_correct);
-        auto tenant_it = shard->tenants.find(tenant);
-        ASSERT_NE(tenant_it, shard->tenants.end());
-        EXPECT_NE(tenant_it->second.metadata.find(grouped_key),
-                  tenant_it->second.metadata.end());
-        // The stale shard no longer holds it.
-        MasterServiceTestPeer::MetadataShardAccessorRW stale(&service, wrong);
-        auto stale_it = stale->tenants.find(tenant);
-        if (stale_it != stale->tenants.end()) {
-            EXPECT_EQ(stale_it->second.metadata.find(grouped_key),
-                      stale_it->second.metadata.end());
-        }
-        // The correctly-placed ungrouped object is unaffected.
-        EXPECT_TRUE(service.ExistKey(ungrouped_key, tenant).value_or(false));
-    }
+    std::unordered_map<UUID, RegionUnmountTxn, boost::hash<UUID>>
+        prepared_unmounts_for_test_;
 };
 
 }  // namespace mooncake::test

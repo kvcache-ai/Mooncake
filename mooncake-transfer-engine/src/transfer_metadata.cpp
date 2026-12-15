@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 #include "common.h"
 #include "config.h"
@@ -216,6 +217,8 @@ struct TransferHandshakeUtil {
         root["qp_num"] = qpNums;
         if (desc.ready_ack_supported || desc.ready_ack)
             root["ready_ack"] = desc.ready_ack;
+        if (!desc.auto_gid_reprobe_from.empty())
+            root["auto_gid_reprobe_from"] = desc.auto_gid_reprobe_from;
         if (desc.notify_qp_num != 0 || desc.ctrl_channel) {
             root["notify_qp_num"] = Json::UInt(desc.notify_qp_num);
             root["notify_rq_depth"] = Json::UInt(desc.notify_rq_depth);
@@ -264,6 +267,13 @@ struct TransferHandshakeUtil {
             desc.ready_ack = root["ready_ack"].asBool();
         } else {
             desc.ready_ack = false;
+        }
+        if (root.isMember("auto_gid_reprobe_from") &&
+            root["auto_gid_reprobe_from"].isString()) {
+            desc.auto_gid_reprobe_from =
+                root["auto_gid_reprobe_from"].asString();
+        } else {
+            desc.auto_gid_reprobe_from.clear();
         }
         desc.notify_qp_num = 0;
         desc.notify_rq_depth = 0;
@@ -356,7 +366,9 @@ TransferMetadata::TransferMetadata(
 
 TransferMetadata::~TransferMetadata() {
     stopMetadataRefreshPollingThread();
+    closeTmpFd();
     handshake_plugin_.reset();
+    if (local_rpc_meta_.sockfd >= 0) close(local_rpc_meta_.sockfd);
     storage_plugin_.reset();
 }
 
@@ -698,6 +710,11 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
             bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
             bufferJSON["length"] = static_cast<Json::UInt64>(buffer.length);
             bufferJSON["device_id"] = buffer.device_id;
+            // Host memfd handle (ASCEND_USE_SHMEM). Emitted only when the
+            // buffer is shareable, so a peer built without this field keeps
+            // parsing the descriptor unchanged.
+            if (!buffer.shm_name.empty())
+                bufferJSON["shm_name"] = buffer.shm_name;
             buffersJSON.append(bufferJSON);
         }
         segmentJSON["buffers"] = buffersJSON;
@@ -723,6 +740,16 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
             endpointsJSON.append(endpoint);
         }
         rankInfoJSON["endpoints"] = endpointsJSON;
+        if (!desc.rank_info.endpoint_physical_ids.empty()) {
+            Json::Value endpointPhyIdsJSON(Json::arrayValue);
+            for (int32_t phy_id : desc.rank_info.endpoint_physical_ids) {
+                endpointPhyIdsJSON.append(phy_id);
+            }
+            rankInfoJSON["endpointPhyIds"] = endpointPhyIdsJSON;
+        }
+        if (!desc.rank_info.boot_id.empty()) {
+            rankInfoJSON["bootId"] = desc.rank_info.boot_id;
+        }
 
         segmentJSON["rank_info"] = rankInfoJSON;
     } else if (segmentJSON["protocol"] == "nvlink" ||
@@ -804,6 +831,16 @@ int TransferMetadata::publishSegmentDesc(const std::string &segment_name,
         return ERR_METADATA;
     }
 
+    return 0;
+}
+
+int TransferMetadata::invalidateRemoteSegmentCache(const std::string &name) {
+    RWSpinlock::WriteGuard guard(segment_lock_);
+    auto it = segment_name_to_id_map_.find(name);
+    if (it == segment_name_to_id_map_.end()) return 0;
+    if (it->second == LOCAL_SEGMENT_ID) return -1;
+    segment_id_to_desc_map_.erase(it->second);
+    segment_name_to_id_map_.erase(it);
     return 0;
 }
 
@@ -1261,6 +1298,10 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                              << segment_name << " protocol " << desc->protocol;
                 return nullptr;
             }
+            if (bufferJSON.isMember("shm_name") &&
+                bufferJSON["shm_name"].isString()) {
+                buffer.shm_name = bufferJSON["shm_name"].asString();
+            }
             desc->buffers.push_back(buffer);
         }
 
@@ -1282,6 +1323,19 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                         endpointJSON.asString());
                 }
             }
+        }
+        if (rankInfoJSON.isMember("endpointPhyIds") &&
+            rankInfoJSON["endpointPhyIds"].isArray()) {
+            for (const auto &phyIdJSON : rankInfoJSON["endpointPhyIds"]) {
+                if (phyIdJSON.isInt()) {
+                    desc->rank_info.endpoint_physical_ids.push_back(
+                        phyIdJSON.asInt());
+                }
+            }
+        }
+        if (rankInfoJSON.isMember("bootId") &&
+            rankInfoJSON["bootId"].isString()) {
+            desc->rank_info.boot_id = rankInfoJSON["bootId"].asString();
         }
     } else if (desc->protocol == "cxl") {
         desc->cxl_name = segmentJSON["cxl_name"].asString();
@@ -1464,10 +1518,21 @@ bool TransferMetadata::SegmentDesc::operator==(const SegmentDesc &other) const {
            rank_info == other.rank_info &&
            tcp_data_host == other.tcp_data_host &&
            tcp_data_port == other.tcp_data_port &&
+           tcp_proto_version == other.tcp_proto_version &&
            rdma_server_name == other.rdma_server_name;
 }
 
 int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
+    return syncSegmentCacheImpl(segment_name, false);
+}
+
+int TransferMetadata::refreshCachedSegment(const std::string &segment_name) {
+    if (segment_name.empty()) return ERR_INVALID_ARGUMENT;
+    return syncSegmentCacheImpl(segment_name, true);
+}
+
+int TransferMetadata::syncSegmentCacheImpl(const std::string &segment_name,
+                                           bool strict) {
     const auto sync_start = std::chrono::steady_clock::now();
 
     // Collect segment names to sync first, then release lock before network I/O
@@ -1652,6 +1717,10 @@ int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
               << ", skipped=" << skipped_count
               << ", invalidated=" << invalidated_count
               << ", sync_duration_ms=" << sync_duration_ms;
+    if (strict && (updated_count + unchanged_count == 0 || failed_count != 0 ||
+                   unavailable_count != 0 || skipped_count != 0)) {
+        return ERR_METADATA;
+    }
     return 0;
 }
 
@@ -1721,9 +1790,8 @@ TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
         // Update cache with write lock
         RWSpinlock::WriteGuard guard(segment_lock_);
         auto old_iter = segment_id_to_desc_map_.find(segment_id);
-        auto old_desc = old_iter == segment_id_to_desc_map_.end()
-                            ? nullptr
-                            : old_iter->second;
+        if (old_iter == segment_id_to_desc_map_.end()) return nullptr;
+        auto old_desc = old_iter->second;
         if (!shouldInstallFetchedSegmentDesc(segment_name, segment_id, old_desc,
                                              segment_desc)) {
             return old_desc;
@@ -1835,6 +1903,13 @@ int TransferMetadata::addLocalMemoryBuffer(const BufferDesc &buffer_desc,
 
 int TransferMetadata::removeLocalMemoryBuffer(void *addr,
                                               bool update_metadata) {
+    return removeLocalMemoryBuffer(
+        addr, [](const BufferDesc &) { return true; }, update_metadata);
+}
+
+int TransferMetadata::removeLocalMemoryBuffer(
+    void *addr, const std::function<bool(const BufferDesc &)> &pred,
+    bool update_metadata) {
     bool addr_exist = false;
     {
         RWSpinlock::WriteGuard guard(segment_lock_);
@@ -1842,12 +1917,13 @@ int TransferMetadata::removeLocalMemoryBuffer(void *addr,
         auto new_segment_desc = std::make_shared<SegmentDesc>(*segment_desc);
         for (auto iter = new_segment_desc->buffers.begin();
              iter != new_segment_desc->buffers.end(); ++iter) {
-            if (iter->addr == (uint64_t)addr
+            if ((iter->addr == (uint64_t)addr
 #ifdef USE_CXL
-                || (iter->offset + new_segment_desc->cxl_base_addr) ==
-                       (uint64_t)addr
+                 || (iter->offset + new_segment_desc->cxl_base_addr) ==
+                        (uint64_t)addr
 #endif
-            ) {
+                 ) &&
+                pred(*iter)) {
                 new_segment_desc->buffers.erase(iter);
                 addr_exist = true;
                 new_segment_desc->rebuildBufferRangeIndex();
@@ -1878,9 +1954,9 @@ int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
         desc.metadata_version = nextWallTimeMetadataVersion(
             desc.metadata_version, published_version);
     }
-    local_rpc_meta_ = desc;
-
     if (p2p_handshake_mode_) {
+        local_rpc_meta_ = desc;
+        local_rpc_meta_.sockfd = -1;  // The daemon owns the P2P reservation.
         handshake_plugin_->registerOnMetadataCallBack(
             [this](const Json::Value &peer, Json::Value &local) -> int {
                 return receivePeerMetadata(peer, local);
@@ -1894,7 +1970,8 @@ int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
                 return receivePeerProbe(peer, local);
             });
 
-        int rc = handshake_plugin_->startDaemon(desc.rpc_port, desc.sockfd);
+        int rc = handshake_plugin_->startDaemon(desc.rpc_port,
+                                                std::exchange(desc.sockfd, -1));
         if (rc != 0) {
             return rc;
         }
@@ -1907,21 +1984,39 @@ int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
     rpcMetaJSON["rpc_port"] = static_cast<Json::UInt>(desc.rpc_port);
     rpcMetaJSON["metadata_version"] =
         static_cast<Json::UInt64>(desc.metadata_version);
-    if (!storage_plugin_->set(rpc_meta_prefix_ + server_name, rpcMetaJSON)) {
+    const std::string key = rpc_meta_prefix_ + server_name;
+    const auto set_result = storage_plugin_->setWithStatus(key, rpcMetaJSON);
+    if (set_result == MetadataSetResult::kRpcMetaConflict) {
+        LOG(WARNING) << "RPC metadata key already exists with a different "
+                        "value for "
+                     << server_name;
+        return ERR_RPC_META_CONFLICT;
+    }
+    if (set_result != MetadataSetResult::kSuccess) {
         LOG(ERROR) << "Failed to set location of " << server_name;
         return ERR_METADATA;
     }
+    published_rpc_meta_key_ = key;
+    published_rpc_meta_keys_.insert(key);
+    if (local_rpc_meta_.sockfd >= 0 && local_rpc_meta_.sockfd != desc.sockfd) {
+        close(std::exchange(local_rpc_meta_.sockfd, -1));
+    }
+    local_rpc_meta_ = desc;
+    desc.sockfd = -1;
     return 0;
 }
 
 int TransferMetadata::removeRpcMetaEntry(const std::string &server_name) {
-    if (p2p_handshake_mode_) {
+    const std::string key = rpc_meta_prefix_ + server_name;
+    if (p2p_handshake_mode_ || !published_rpc_meta_keys_.count(key)) {
         return 0;
     }
-    if (!storage_plugin_->remove(rpc_meta_prefix_ + server_name)) {
+    if (!storage_plugin_->remove(key)) {
         LOG(ERROR) << "Failed to remove location of " << server_name;
         return ERR_METADATA;
     }
+    published_rpc_meta_keys_.erase(key);
+    if (published_rpc_meta_key_ == key) published_rpc_meta_key_.clear();
     return 0;
 }
 
@@ -1930,6 +2025,7 @@ int TransferMetadata::rePublishRpcMetaEntry(const std::string &server_name) {
         return 0;
     }
     const std::string full_key = rpc_meta_prefix_ + server_name;
+    if (published_rpc_meta_key_ != full_key) return ERR_METADATA;
 
     Json::Value existing;
     uint64_t published_version = 0;
@@ -2053,6 +2149,11 @@ int TransferMetadata::startHandshakeDaemon(
             return receivePeerProbe(peer, local);
         });
 
+    // startDaemon consumes the descriptor, including on startup failure.
+    // Clear our ownership before the call so teardown cannot close a reused fd.
+    if (sockfd >= 0 && sockfd == local_rpc_meta_.sockfd) {
+        local_rpc_meta_.sockfd = -1;
+    }
     int rc = handshake_plugin_->startDaemon(listen_port, sockfd);
     if (rc != 0) {
         return rc;

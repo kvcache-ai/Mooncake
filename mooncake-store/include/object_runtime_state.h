@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,10 +35,11 @@ struct ReplicationTask {
     } type;
     ReplicaID source_id;
     std::vector<ReplicaID> replica_ids;
-    uint64_t pending_quota_charge_bytes{0};
     UUID dynamic_replication_lease_id{};
     uint64_t dynamic_replication_version_epoch{0};
     bool durable_cleanup_pending{false};
+    std::optional<ReplicaID> existing_move_target{};
+    ReplicaPin source_pin{};
 };
 
 struct OffloadingTask {
@@ -48,6 +50,13 @@ struct OffloadingTask {
     // offload is pushed once per completed MEMORY replica and those
     // replicas may live on different clients.
     std::vector<UUID> mirror_clients;
+    // RAII pin on the source MEMORY replica; auto-unpins when erased.
+    ReplicaPin source_pin{};
+    std::optional<uint64_t> weight_operation_id;
+    // A copy LocalSsdManager tracks in flight (async offload-on-evict): the
+    // id it was queued with (OffloadTaskItem::token); a report with another
+    // one is not this copy's. 0 for an untracked copy.
+    uint64_t token{0};
 };
 
 // Tracks an in-flight LOCAL_DISK -> MEMORY copy. The source
@@ -112,7 +121,6 @@ struct PromotionTask {
     ReplicaID source_id;    // the LOCAL_DISK replica being promoted
     ReplicaID alloc_id{0};  // the new MEMORY replica staged by AllocStart
     uint64_t object_size;
-    uint64_t pending_quota_charge_bytes{0};
     std::chrono::system_clock::time_point start_time;
     UUID holder_id;  // owner of source LOCAL_DISK; only Notifier allowed
     // Execution failures so far in this admission chain. Read by
@@ -122,6 +130,11 @@ struct PromotionTask {
     // copies candidate -> task verbatim, failure re-record writes
     // task+1 -> candidate.
     uint32_t execution_failures{0};
+    // SSD prefetch admission. NotifyPromotionSuccess grants a read lease
+    // so the promoted replica survives until the follow-up get.
+    bool from_prefetch{false};
+    // RAII pin on the source LOCAL_DISK replica; auto-unpins when erased.
+    ReplicaPin source_pin{};
 };
 
 }  // namespace mooncake

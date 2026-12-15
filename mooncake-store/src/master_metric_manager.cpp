@@ -1,15 +1,19 @@
 #include "master_metric_manager.h"
 
+#include <algorithm>
+#include <array>
 #include <glog/logging.h>
 #include <iomanip>  // For std::fixed, std::setprecision
 #include <limits>   // For std::numeric_limits
 #include <sstream>  // For string building during serialization
 #include <vector>   // Required by histogram serialization
 #include <cmath>
+#include <stdexcept>
 
 #include "common/byte_size.h"
-#include "segment.h"
+#include "segment/usage.h"
 #include "version.h"
+#include "weight_metadata_store.h"
 
 namespace mooncake {
 
@@ -69,6 +73,15 @@ MasterMetricManager::MasterMetricManager()
       value_size_distribution_(
           "master_value_size_bytes", "Distribution of object value sizes",
           {4096, 65536, 262144, 1048576, 4194304, 16777216, 67108864}),
+      key_count_by_group_(
+          "master_key_count_by_group",
+          "Total number of keys managed by the master, by configured key group",
+          {"group"}),
+      value_bytes_by_group_(
+          "master_value_bytes_by_group",
+          "Total logical value bytes of the keys managed by the master, by "
+          "configured key group; counted once per key regardless of replicas",
+          {"group"}),
       // Initialize cluster metrics
       active_clients_("master_active_clients",
                       "Total number of active clients"),
@@ -148,6 +161,12 @@ MasterMetricManager::MasterMetricManager()
                        "Total number of Remove requests received"),
       remove_failures_("master_remove_failures_total",
                        "Total number of failed Remove requests"),
+      remove_by_prefixes_requests_(
+          "master_remove_by_prefixes_requests_total",
+          "Total number of RemoveByPrefixes requests received"),
+      remove_by_prefixes_failures_(
+          "master_remove_by_prefixes_failures_total",
+          "Total number of failed RemoveByPrefixes requests"),
       remove_by_regex_requests_(
           "master_remove_by_regex_requests_total",
           "Total number of RemoveByRegex requests received"),
@@ -480,6 +499,74 @@ MasterMetricManager::MasterMetricManager()
       offload_enqueue_rejected_total_(
           "master_offload_enqueue_rejected_total",
           "SSD offload tasks rejected at enqueue (queue full)", {"client_id"}),
+      offload_evict_pending_bytes_(
+          "master_offload_evict_pending_bytes",
+          "Memory queued for SSD offload by eviction whose copy has not "
+          "ended yet (--offload_on_evict_async)"),
+      offload_evict_pending_objects_(
+          "master_offload_evict_pending_objects",
+          "Objects queued for SSD offload by eviction whose copy has not "
+          "ended yet (--offload_on_evict_async)"),
+      offload_evict_stalled_bytes_(
+          "master_offload_evict_stalled_bytes",
+          "Of master_offload_evict_pending_bytes, the bytes queued to owners "
+          "that reported no copy for --offload_on_evict_stall_ms "
+          "(--offload_on_evict_async)"),
+      offload_evict_no_room_total_(
+          "master_offload_evict_no_room_total",
+          "Eviction offload pushes refused because an owner had "
+          "offloading_queue_limit x offload_cap_ratio offloads in flight, "
+          "had stalled, or had its queue full (--offload_on_evict_async)"),
+      offload_evict_freed_total_(
+          "master_offload_evict_freed_total",
+          "Objects whose memory was freed as their eviction offload landed "
+          "(--offload_on_evict_async)"),
+      offload_evict_freed_bytes_total_(
+          "master_offload_evict_freed_bytes_total",
+          "Memory freed as eviction offloads landed "
+          "(--offload_on_evict_async)"),
+      offload_evict_kept_total_(
+          "master_offload_evict_kept_total",
+          "Landed eviction offloads whose memory stayed, by reason "
+          "(--offload_on_evict_async)",
+          {"reason"}),
+      offload_evict_round_skipped_total_(
+          "master_offload_evict_round_skipped_total",
+          "Eviction ticks over the watermark that held a round back, by "
+          "reason (--offload_on_evict_async)",
+          {"reason"}),
+      offload_evict_stale_landings_total_(
+          "master_offload_evict_stale_landings_total",
+          "Copy reports for a copy the master no longer waits for (removed, "
+          "replaced, failed or expired); never registered "
+          "(--offload_on_evict_async)"),
+      offload_evict_detached_total_(
+          "master_offload_evict_detached_total",
+          "Sources of copies a store had taken, held by those copies until "
+          "they end when their object was removed or cleared "
+          "(--offload_on_evict_async)"),
+      offload_evict_waited_for_frees_total_(
+          "master_offload_evict_waited_for_frees_total",
+          "Eviction ticks that waited for the offloads in flight to land "
+          "instead of queueing another round (--offload_on_evict_async)"),
+      offload_evict_write_latency_ms_(
+          "master_offload_evict_write_latency_ms",
+          "Eviction queued the offload -> SSD copy registered, ms "
+          "(--offload_on_evict_async)",
+          {1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 20000,
+           60000}),
+      offload_evict_free_latency_ms_(
+          "master_offload_evict_free_latency_ms",
+          "Eviction queued the offload -> memory freed as the copy landed, "
+          "ms; copies whose memory stayed are not observed "
+          "(--offload_on_evict_async)",
+          {1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 20000,
+           60000}),
+      offload_evict_lease_wait_total_(
+          "master_offload_evict_lease_wait_total",
+          "Landed eviction offloads whose memory stayed because a read lease "
+          "was granted while the copy was written; eviction frees it later "
+          "(--offload_on_evict_async)"),
 
       // Initialize CopyStart, CopyEnd, CopyRevoke, MoveStart, MoveEnd,
       // MoveRevoke Counters
@@ -540,6 +627,23 @@ MasterMetricManager::MasterMetricManager()
       mark_task_to_complete_failures_(
           "master_update_task_failures_total",
           "Total number of failed MarkTaskToComplete requests"),
+      weight_revisions_by_availability_(
+          "master_weight_revisions",
+          "Current managed weight revisions by availability", {"availability"}),
+      weight_revisions_by_residency_(
+          "master_weight_revision_residency",
+          "Current managed weight revisions by residency", {"residency"}),
+      weight_active_leases_("master_weight_active_leases",
+                            "Current unexpired managed weight revision leases"),
+      weight_pending_operations_(
+          "master_weight_pending_operations",
+          "Current unfinished managed weight residency operations"),
+      weight_oldest_operation_age_ms_(
+          "master_weight_oldest_operation_age_ms",
+          "Age in milliseconds of the oldest unfinished weight operation"),
+      weight_reconciliation_failures_(
+          "master_weight_reconciliation_failures_total",
+          "Total managed weight reconciliation failures"),
       build_info_("mooncake_build_info",
                   "Build version of the running master; the value is always 1 "
                   "and the version strings are carried by the labels",
@@ -574,6 +678,10 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     file_cache_nums_.update(0);
     put_start_discarded_staging_size_.update(0);
     promotion_in_flight_metric_.update(0);
+    weight_active_leases_.update(0);
+    weight_pending_operations_.update(0);
+    weight_oldest_operation_age_ms_.update(0);
+    weight_reconciliation_failures_.inc(0);
 
     // Update Counters (use inc(0) to mark as changed)
     promotion_admitted_.inc(0);
@@ -614,6 +722,8 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     exist_key_failures_.inc(0);
     remove_requests_.inc(0);
     remove_failures_.inc(0);
+    remove_by_prefixes_requests_.inc(0);
+    remove_by_prefixes_failures_.inc(0);
     remove_by_regex_requests_.inc(0);
     remove_by_regex_failures_.inc(0);
     remove_all_requests_.inc(0);
@@ -722,18 +832,6 @@ void MasterMetricManager::update_metrics_for_zero_output() {
 }
 
 // Memory Storage Metrics
-void MasterMetricManager::inc_allocated_mem_size(const std::string& segment,
-                                                 int64_t val) {
-    mem_allocated_size_.inc(val);
-    if (!segment.empty()) mem_allocated_size_per_segment_.inc({segment}, val);
-}
-
-void MasterMetricManager::dec_allocated_mem_size(const std::string& segment,
-                                                 int64_t val) {
-    mem_allocated_size_.dec(val);
-    if (!segment.empty()) mem_allocated_size_per_segment_.dec({segment}, val);
-}
-
 void MasterMetricManager::reset_allocated_mem_size() {
     mem_allocated_size_.reset();
 }
@@ -794,18 +892,6 @@ void MasterMetricManager::remove_segment_metrics(const std::string& segment) {
 }
 
 // NoF segment Metrics
-void MasterMetricManager::inc_allocated_nof_size(const std::string& segment,
-                                                 int64_t val) {
-    nof_allocated_size_.inc(val);
-    if (!segment.empty()) nof_allocated_size_per_segment_.inc({segment}, val);
-}
-
-void MasterMetricManager::dec_allocated_nof_size(const std::string& segment,
-                                                 int64_t val) {
-    nof_allocated_size_.dec(val);
-    if (!segment.empty()) nof_allocated_size_per_segment_.dec({segment}, val);
-}
-
 void MasterMetricManager::reset_allocated_nof_size() {
     nof_allocated_size_.reset();
 }
@@ -970,6 +1056,103 @@ void MasterMetricManager::observe_value_size(int64_t size) {
 
 int64_t MasterMetricManager::get_key_count() { return key_count_.value(); }
 
+void MasterMetricManager::configure_key_groups(const std::string& spec) {
+    std::vector<KeyGroupRule> rules;
+    std::vector<std::string> names;
+    std::stringstream ss(spec);
+    std::string rule;
+    while (std::getline(ss, rule, ',')) {
+        const size_t first = rule.find(':');
+        const size_t second = rule.find(':', first + 1);
+        const std::string group = rule.substr(0, first);
+        const std::string match =
+            second == std::string::npos
+                ? ""
+                : rule.substr(first + 1, second - first - 1);
+        KeyGroupRule parsed;
+        if (match == "prefix") {
+            parsed.match = KeyGroupRule::Match::kPrefix;
+        } else if (match == "suffix") {
+            parsed.match = KeyGroupRule::Match::kSuffix;
+        } else if (match == "contains") {
+            parsed.match = KeyGroupRule::Match::kContains;
+        } else {
+            throw std::invalid_argument("invalid metrics_key_groups rule: " +
+                                        rule);
+        }
+        parsed.pattern = rule.substr(second + 1);
+        if (group.empty() || group == "other" || parsed.pattern.empty()) {
+            throw std::invalid_argument("invalid metrics_key_groups rule: " +
+                                        rule);
+        }
+        auto it = std::find(names.begin(), names.end(), group);
+        if (it == names.end()) {
+            if (names.size() == kMaxKeyGroups) {
+                throw std::invalid_argument("too many metrics_key_groups");
+            }
+            it = names.insert(names.end(), group);
+        }
+        parsed.group = static_cast<uint8_t>(it - names.begin());
+        rules.push_back(std::move(parsed));
+    }
+    if (!rules.empty()) {
+        names.push_back("other");
+    }
+
+    for (const auto& name : key_group_names_) {
+        key_count_by_group_.remove_label_value({{"group", name}});
+        value_bytes_by_group_.remove_label_value({{"group", name}});
+    }
+    key_group_rules_ = std::move(rules);
+    key_group_names_ = std::move(names);
+    for (const auto& name : key_group_names_) {
+        key_count_by_group_.update({name}, 0);
+        value_bytes_by_group_.update({name}, 0);
+    }
+}
+
+uint8_t MasterMetricManager::classify_key_group(std::string_view key) const {
+    if (key_group_names_.empty()) {
+        return 0xFF;
+    }
+    for (const auto& rule : key_group_rules_) {
+        bool matched = false;
+        switch (rule.match) {
+            case KeyGroupRule::Match::kPrefix:
+                matched = key.substr(0, rule.pattern.size()) == rule.pattern;
+                break;
+            case KeyGroupRule::Match::kSuffix:
+                matched = key.size() >= rule.pattern.size() &&
+                          key.substr(key.size() - rule.pattern.size()) ==
+                              rule.pattern;
+                break;
+            case KeyGroupRule::Match::kContains:
+                matched = key.find(rule.pattern) != std::string_view::npos;
+                break;
+        }
+        if (matched) {
+            return rule.group;
+        }
+    }
+    return static_cast<uint8_t>(key_group_names_.size() - 1);
+}
+
+void MasterMetricManager::inc_key_group(uint8_t group, int64_t value_bytes) {
+    if (group >= key_group_names_.size()) {
+        return;
+    }
+    key_count_by_group_.inc({key_group_names_[group]}, 1);
+    value_bytes_by_group_.inc({key_group_names_[group]}, value_bytes);
+}
+
+void MasterMetricManager::dec_key_group(uint8_t group, int64_t value_bytes) {
+    if (group >= key_group_names_.size()) {
+        return;
+    }
+    key_count_by_group_.dec({key_group_names_[group]}, 1);
+    value_bytes_by_group_.dec({key_group_names_[group]}, value_bytes);
+}
+
 int64_t MasterMetricManager::get_soft_pin_key_count() {
     return soft_pin_key_count_.value();
 }
@@ -1021,21 +1204,6 @@ void MasterMetricManager::on_client_liveness_record_removed(
         case ClientLivenessState::OFFLINE:
             client_liveness_offline_clients_.dec(1);
             break;
-    }
-}
-
-void MasterMetricManager::reset_client_liveness_metrics(
-    int64_t active_records) {
-    client_liveness_active_clients_.dec(
-        client_liveness_active_clients_.value());
-    client_liveness_suspected_clients_.dec(
-        client_liveness_suspected_clients_.value());
-    client_liveness_offline_clients_.dec(
-        client_liveness_offline_clients_.value());
-    pending_client_offboarding_jobs_metric_.dec(
-        pending_client_offboarding_jobs_metric_.value());
-    if (active_records > 0) {
-        client_liveness_active_clients_.inc(active_records);
     }
 }
 
@@ -1159,6 +1327,12 @@ void MasterMetricManager::inc_remove_requests(int64_t val) {
 }
 void MasterMetricManager::inc_remove_failures(int64_t val) {
     remove_failures_.inc(val);
+}
+void MasterMetricManager::inc_remove_by_prefixes_requests(int64_t val) {
+    remove_by_prefixes_requests_.inc(val);
+}
+void MasterMetricManager::inc_remove_by_prefixes_failures(int64_t val) {
+    remove_by_prefixes_failures_.inc(val);
 }
 void MasterMetricManager::inc_remove_by_regex_requests(int64_t val) {
     remove_by_regex_requests_.inc(val);
@@ -1447,6 +1621,125 @@ void MasterMetricManager::inc_offload_cancelled(const std::string& client_id,
 void MasterMetricManager::inc_offload_enqueue_rejected(
     const std::string& client_id, int64_t val) {
     offload_enqueue_rejected_total_.inc({client_id}, val);
+}
+
+void MasterMetricManager::set_offload_evict_pending(int64_t bytes,
+                                                    int64_t objects) {
+    offload_evict_pending_bytes_.update(bytes);
+    offload_evict_pending_objects_.update(objects);
+}
+
+int64_t MasterMetricManager::get_offload_evict_pending_bytes() {
+    return offload_evict_pending_bytes_.value();
+}
+
+int64_t MasterMetricManager::get_offload_evict_pending_objects() {
+    return offload_evict_pending_objects_.value();
+}
+
+void MasterMetricManager::set_offload_evict_stalled_bytes(int64_t bytes) {
+    offload_evict_stalled_bytes_.update(bytes);
+}
+
+int64_t MasterMetricManager::get_offload_evict_stalled_bytes() {
+    return offload_evict_stalled_bytes_.value();
+}
+
+void MasterMetricManager::inc_offload_evict_no_room(int64_t val) {
+    offload_evict_no_room_total_.inc(val);
+}
+
+int64_t MasterMetricManager::get_offload_evict_no_room() {
+    return offload_evict_no_room_total_.value();
+}
+
+void MasterMetricManager::inc_offload_evict_freed(int64_t bytes) {
+    offload_evict_freed_total_.inc();
+    offload_evict_freed_bytes_total_.inc(bytes);
+}
+
+int64_t MasterMetricManager::get_offload_evict_freed() {
+    return offload_evict_freed_total_.value();
+}
+
+int64_t MasterMetricManager::get_offload_evict_freed_bytes() {
+    return offload_evict_freed_bytes_total_.value();
+}
+
+void MasterMetricManager::inc_offload_evict_kept(const std::string& reason) {
+    offload_evict_kept_total_.inc({reason});
+}
+
+int64_t MasterMetricManager::get_offload_evict_kept(const std::string& reason) {
+    return offload_evict_kept_total_.value({reason});
+}
+
+void MasterMetricManager::inc_offload_evict_round_skipped(
+    const std::string& reason) {
+    offload_evict_round_skipped_total_.inc({reason});
+}
+
+int64_t MasterMetricManager::get_offload_evict_round_skipped(
+    const std::string& reason) {
+    return offload_evict_round_skipped_total_.value({reason});
+}
+
+void MasterMetricManager::inc_offload_evict_stale_landing(int64_t val) {
+    offload_evict_stale_landings_total_.inc(val);
+}
+
+int64_t MasterMetricManager::get_offload_evict_stale_landing() {
+    return offload_evict_stale_landings_total_.value();
+}
+
+void MasterMetricManager::inc_offload_evict_detached(int64_t val) {
+    offload_evict_detached_total_.inc(val);
+}
+
+int64_t MasterMetricManager::get_offload_evict_detached() {
+    return offload_evict_detached_total_.value();
+}
+
+void MasterMetricManager::inc_offload_evict_waited_for_frees(int64_t val) {
+    offload_evict_waited_for_frees_total_.inc(val);
+}
+
+int64_t MasterMetricManager::get_offload_evict_waited_for_frees() {
+    return offload_evict_waited_for_frees_total_.value();
+}
+
+void MasterMetricManager::observe_offload_evict_write_latency(int64_t us) {
+    offload_evict_write_latency_ms_.observe(us / 1000);
+}
+
+void MasterMetricManager::observe_offload_evict_free_latency(int64_t us) {
+    offload_evict_free_latency_ms_.observe(us / 1000);
+}
+
+namespace {
+int64_t HistogramCount(ylt::metric::histogram_t& histogram) {
+    int64_t count = 0;
+    for (const auto& bucket : histogram.get_bucket_counts()) {
+        count += bucket->value();
+    }
+    return count;
+}
+}  // namespace
+
+int64_t MasterMetricManager::get_offload_evict_write_latency_count() {
+    return HistogramCount(offload_evict_write_latency_ms_);
+}
+
+int64_t MasterMetricManager::get_offload_evict_free_latency_count() {
+    return HistogramCount(offload_evict_free_latency_ms_);
+}
+
+void MasterMetricManager::inc_offload_evict_lease_wait(int64_t val) {
+    offload_evict_lease_wait_total_.inc(val);
+}
+
+int64_t MasterMetricManager::get_offload_evict_lease_wait() {
+    return offload_evict_lease_wait_total_.value();
 }
 
 int64_t MasterMetricManager::get_put_start_requests() {
@@ -2010,6 +2303,95 @@ int64_t MasterMetricManager::get_update_task_failures() {
     return mark_task_to_complete_failures_.value();
 }
 
+void MasterMetricManager::project_weight_metadata(
+    const WeightMetadataSnapshot& snapshot, uint64_t now_ms) {
+    static constexpr std::array availability_labels{
+        std::pair{WeightAvailabilityState::IMPORTING, "importing"},
+        std::pair{WeightAvailabilityState::READY, "ready"},
+        std::pair{WeightAvailabilityState::DEGRADED, "degraded"},
+        std::pair{WeightAvailabilityState::DELETING, "deleting"},
+        std::pair{WeightAvailabilityState::DELETED, "deleted"},
+    };
+    static constexpr std::array residency_labels{
+        std::pair{WeightResidencyState::UNKNOWN, "unknown"},
+        std::pair{WeightResidencyState::HOT, "hot"},
+        std::pair{WeightResidencyState::COLD, "cold"},
+        std::pair{WeightResidencyState::MIXED, "mixed"},
+        std::pair{WeightResidencyState::ABSENT, "absent"},
+    };
+
+    for (const auto& [state, label] : availability_labels) {
+        const auto count =
+            std::count_if(snapshot.metadata.begin(), snapshot.metadata.end(),
+                          [state](const auto& metadata) {
+                              return metadata.availability == state;
+                          });
+        weight_revisions_by_availability_.update({label},
+                                                 static_cast<int64_t>(count));
+    }
+    for (const auto& [state, label] : residency_labels) {
+        const auto count =
+            std::count_if(snapshot.metadata.begin(), snapshot.metadata.end(),
+                          [state](const auto& metadata) {
+                              return metadata.residency == state;
+                          });
+        weight_revisions_by_residency_.update({label},
+                                              static_cast<int64_t>(count));
+    }
+
+    const auto active_leases = std::count_if(
+        snapshot.leases.begin(), snapshot.leases.end(),
+        [now_ms](const auto& lease) { return lease.expires_at_ms > now_ms; });
+    weight_active_leases_.update(static_cast<int64_t>(active_leases));
+
+    int64_t pending_operations = 0;
+    uint64_t oldest_age_ms = 0;
+    for (const auto& operation : snapshot.operations) {
+        if (operation.message == "completed") {
+            continue;
+        }
+        ++pending_operations;
+        if (now_ms >= operation.started_at_ms) {
+            oldest_age_ms =
+                std::max(oldest_age_ms, now_ms - operation.started_at_ms);
+        }
+    }
+    weight_pending_operations_.update(pending_operations);
+    weight_oldest_operation_age_ms_.update(static_cast<int64_t>(
+        std::min(oldest_age_ms,
+                 static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))));
+}
+
+void MasterMetricManager::inc_weight_reconciliation_failures(int64_t val) {
+    weight_reconciliation_failures_.inc(val);
+}
+
+int64_t MasterMetricManager::get_weight_revision_count(
+    const std::string& availability) {
+    return weight_revisions_by_availability_.value({availability});
+}
+
+int64_t MasterMetricManager::get_weight_residency_count(
+    const std::string& residency) {
+    return weight_revisions_by_residency_.value({residency});
+}
+
+int64_t MasterMetricManager::get_weight_active_leases() {
+    return weight_active_leases_.value();
+}
+
+int64_t MasterMetricManager::get_weight_pending_operations() {
+    return weight_pending_operations_.value();
+}
+
+int64_t MasterMetricManager::get_weight_oldest_operation_age_ms() {
+    return weight_oldest_operation_age_ms_.value();
+}
+
+int64_t MasterMetricManager::get_weight_reconciliation_failures() {
+    return weight_reconciliation_failures_.value();
+}
+
 // --- Serialization ---
 std::string MasterMetricManager::serialize_metrics() {
     // Note: Following Prometheus style, metrics with value 0 that haven't
@@ -2044,6 +2426,8 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(dfs_total_capacity_);
     serialize_metric(dfs_file_count_);
     serialize_metric(key_count_);
+    serialize_metric(key_count_by_group_);
+    serialize_metric(value_bytes_by_group_);
     serialize_metric(soft_pin_key_count_);
     serialize_metric(active_clients_);
     serialize_metric(client_liveness_active_clients_);
@@ -2079,6 +2463,8 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(get_replica_list_by_regex_failures_);
     serialize_metric(remove_requests_);
     serialize_metric(remove_failures_);
+    serialize_metric(remove_by_prefixes_requests_);
+    serialize_metric(remove_by_prefixes_failures_);
     serialize_metric(remove_by_regex_requests_);
     serialize_metric(remove_by_regex_failures_);
     serialize_metric(remove_all_requests_);
@@ -2225,6 +2611,26 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(offload_failed_total_);
     serialize_metric(offload_cancelled_total_);
     serialize_metric(offload_enqueue_rejected_total_);
+    serialize_metric(offload_evict_pending_bytes_);
+    serialize_metric(offload_evict_pending_objects_);
+    serialize_metric(offload_evict_stalled_bytes_);
+    serialize_metric(offload_evict_no_room_total_);
+    serialize_metric(offload_evict_freed_total_);
+    serialize_metric(offload_evict_freed_bytes_total_);
+    serialize_metric(offload_evict_kept_total_);
+    serialize_metric(offload_evict_round_skipped_total_);
+    serialize_metric(offload_evict_stale_landings_total_);
+    serialize_metric(offload_evict_detached_total_);
+    serialize_metric(offload_evict_waited_for_frees_total_);
+    serialize_metric(offload_evict_write_latency_ms_);
+    serialize_metric(offload_evict_free_latency_ms_);
+    serialize_metric(offload_evict_lease_wait_total_);
+    serialize_metric(weight_revisions_by_availability_);
+    serialize_metric(weight_revisions_by_residency_);
+    serialize_metric(weight_active_leases_);
+    serialize_metric(weight_pending_operations_);
+    serialize_metric(weight_oldest_operation_age_ms_);
+    serialize_metric(weight_reconciliation_failures_);
     serialize_metric(build_info_);
 
     return ss.str();

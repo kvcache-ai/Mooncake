@@ -1,7 +1,20 @@
 """Framework-neutral KV-cache reshard contracts and planning API."""
 
+from ._store import (
+    GATHER_HEADER_BYTES,
+    ByteRange,
+    ByteSlice,
+    GatherPageReader,
+    ObjectGeometry,
+    StoreReadTarget,
+    decode_geometry,
+    encode_gather_object_header,
+    encode_geometry,
+    plan_byte_ranges,
+)
 from .completion import KVCacheCompletion, KVCacheTargetReceipt, KVCacheWriterReceipt
 from .executor import KVCacheTransferEngineExecutor
+from .identity import KVCacheModelDomain
 from .manifest import (
     KVCacheBufferBinding,
     KVCacheComponent,
@@ -67,12 +80,17 @@ from .snapshot_serde import (
 from .transfer import KVCacheRuntimeTransferPlan, KVCacheWrite
 
 __all__ = [
+    "GATHER_HEADER_BYTES",
+    "ByteRange",
+    "ByteSlice",
+    "GatherPageReader",
     "KVCacheBufferBinding",
     "KVCacheCompletion",
     "KVCacheComponent",
     "KVCacheDescriptor",
     "KVCacheLayout",
     "KVCacheLogicalTransferPlan",
+    "KVCacheModelDomain",
     "KVCachePlacementManifest",
     "KVCachePlacementPart",
     "KVCachePreparedTransferEdge",
@@ -94,8 +112,13 @@ __all__ = [
     "KVCacheTransferLimits",
     "KVCacheWrite",
     "KVCacheWriterReceipt",
+    "ObjectGeometry",
     "SnapshotId",
+    "StoreReadTarget",
     "assemble_kv_cache_placement",
+    "decode_geometry",
+    "encode_gather_object_header",
+    "encode_geometry",
     "kv_cache_logical_plan_from_json",
     "kv_cache_logical_plan_to_json",
     "kv_cache_part_from_json",
@@ -115,6 +138,7 @@ __all__ = [
     "kv_cache_writer_receipt_from_json",
     "kv_cache_writer_receipt_to_json",
     "placement_fragment_id",
+    "plan_byte_ranges",
     "plan_kv_cache_transfer_to_local_target",
     "prepare_kv_cache_transfer",
     "resolve_contiguous_runtime_binding",

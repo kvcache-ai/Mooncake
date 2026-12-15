@@ -1,8 +1,81 @@
 use super::codec::*;
 use super::*;
-use mooncake_store_route::{RouteControlRequest, RouteControlResponse, RouteControlTransport};
+use mooncake_store_route::{
+    RouteAuthorityPresence, RouteAuthorityRecord, RouteControlRequest, RouteControlResponse,
+    RouteControlTransport, RouteOwnerPageQuery,
+};
 
 impl RouteControlTransport for ControlPlaneClient {
+    fn send_route_control_batch(
+        &self,
+        requests: Vec<(ClientLease, RouteControlRequest)>,
+    ) -> Vec<Result<RouteControlResponse>> {
+        use futures_util::StreamExt;
+
+        if requests.len() <= 1 {
+            return requests
+                .into_iter()
+                .map(|(lease, request)| self.send_route_control(&lease, request))
+                .collect();
+        }
+        if requests.iter().any(|(_, request)| {
+            !matches!(
+                request,
+                RouteControlRequest::BatchGet { .. } | RouteControlRequest::BatchContains { .. }
+            )
+        }) {
+            return requests
+                .into_iter()
+                .map(|(lease, request)| self.send_route_control(&lease, request))
+                .collect();
+        }
+        let profiling_parent = crate::observability::ProfilingSpan::current_parent();
+        self.block_on_control(async {
+            let requests = requests.into_iter().map(|(lease, request)| {
+                let profiling_parent = profiling_parent.as_ref();
+                async move {
+                    let tracker =
+                        OperationTracker::new_detached(request.operation(), profiling_parent);
+                    let result = match request.empty_response() {
+                        Some(response) => Ok(response),
+                        None => match request {
+                            RouteControlRequest::BatchGet {
+                                namespace,
+                                authority,
+                                keys,
+                            } => {
+                                self.send_route_batch_get_async(&lease, namespace, authority, keys)
+                                    .await
+                            }
+                            RouteControlRequest::BatchContains {
+                                namespace,
+                                authority,
+                                keys,
+                                include_presence,
+                            } => {
+                                self.send_route_batch_contains_async(
+                                    &lease,
+                                    namespace,
+                                    authority,
+                                    keys,
+                                    include_presence,
+                                )
+                                .await
+                            }
+                            _ => unreachable!("only read requests are batched asynchronously"),
+                        },
+                    };
+                    tracker.finish(&result, 0);
+                    result
+                }
+            });
+            futures_util::StreamExt::collect(
+                futures_util::stream::iter(requests).buffered(MAX_ROUTE_CONTROL_BATCH_INFLIGHT),
+            )
+            .await
+        })
+    }
+
     fn send_route_control(
         &self,
         lease: &ClientLease,
@@ -26,7 +99,10 @@ fn decode_route_batch_get_reply(reply: pb::BatchGetRoutesReply) -> Result<RouteC
             .into_iter()
             .map(|entry| {
                 decode_error(entry.error)?;
-                entry.route.map(try_object_route).transpose()
+                Ok(RouteAuthorityRecord {
+                    route: entry.route.map(try_object_route).transpose()?,
+                    delete_version: entry.delete_version.map(RouteVersion),
+                })
             })
             .collect(),
     ))
@@ -34,7 +110,29 @@ fn decode_route_batch_get_reply(reply: pb::BatchGetRoutesReply) -> Result<RouteC
 
 fn decode_route_batch_contains_reply(
     reply: pb::BatchContainsRoutesReply,
+    include_presence: bool,
 ) -> Result<RouteControlResponse> {
+    if include_presence {
+        return Ok(RouteControlResponse::BatchGetPresence(
+            reply
+                .replies
+                .into_iter()
+                .map(|entry| {
+                    decode_error(entry.error)?;
+                    let presence = entry.presence.ok_or_else(|| {
+                        StoreError::Unsupported(
+                            "route authority returned a legacy contains reply without presence"
+                                .to_string(),
+                        )
+                    })?;
+                    Ok(RouteAuthorityPresence {
+                        live_version: presence.live_version.map(RouteVersion),
+                        delete_version: presence.delete_version.map(RouteVersion),
+                    })
+                })
+                .collect(),
+        ));
+    }
     Ok(RouteControlResponse::BatchContains(
         reply
             .replies
@@ -97,27 +195,32 @@ fn decode_route_list_by_replica_owner_reply(
         mooncake_store_route::RouteOwnerPage {
             routes,
             next_cursor: reply.next_cursor,
+            snapshot_epoch: reply.snapshot_epoch,
         },
     ))
 }
 
-#[cfg(test)]
-mod owner_page_decode_tests {
-    use super::*;
-
-    #[test]
-    fn owner_route_reply_rejects_oversized_pages_before_decoding() {
-        let routes = (0..=mooncake_store_route::DEFAULT_ROUTE_OWNER_PAGE_SIZE)
-            .map(|_| pb::ObjectRoute::default())
-            .collect();
-        let error = decode_route_list_by_replica_owner_reply(pb::ListRoutesByReplicaOwnerReply {
-            routes,
-            error: None,
-            next_cursor: None,
-        })
-        .expect_err("an oversized transport page must fail closed");
-        assert!(matches!(error, StoreError::Transport(_)));
+fn decode_allocation_route_references_reply(
+    reply: pb::GetAllocationRouteReferencesReply,
+    include_route_key: bool,
+) -> Result<RouteControlResponse> {
+    decode_error(reply.error)?;
+    if include_route_key {
+        return Ok(RouteControlResponse::AllocationReferenceKeys(
+            reply
+                .references
+                .into_iter()
+                .map(try_allocation_reference)
+                .collect::<Result<Vec<_>>>()?,
+        ));
     }
+    Ok(RouteControlResponse::AllocationReferences(
+        reply
+            .references
+            .into_iter()
+            .map(try_allocation_reference_state)
+            .collect::<Result<Vec<_>>>()?,
+    ))
 }
 
 impl ControlPlaneClient {
@@ -161,19 +264,21 @@ impl ControlPlaneClient {
 
     fn block_on_control<Fut, T>(&self, future: Fut) -> T
     where
-        Fut: std::future::Future<Output = T> + Send + 'static,
-        T: Send + 'static,
+        Fut: std::future::Future<Output = T> + Send,
+        T: Send,
     {
         let handle = self.runtime_handle();
         if tokio::runtime::Handle::try_current().is_ok() {
-            let thread = std::thread::Builder::new()
-                .name("mooncake-control-client-block-on".to_string())
-                .spawn(move || handle.block_on(future))
-                .expect("control plane blocking bridge thread should spawn");
-            return match thread.join() {
-                Ok(output) => output,
-                Err(payload) => std::panic::resume_unwind(payload),
-            };
+            return std::thread::scope(|scope| {
+                let thread = std::thread::Builder::new()
+                    .name("mooncake-control-client-block-on".to_string())
+                    .spawn_scoped(scope, move || handle.block_on(future))
+                    .expect("control plane blocking bridge thread should spawn");
+                match thread.join() {
+                    Ok(output) => output,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            });
         }
         handle.block_on(future)
     }
@@ -193,7 +298,10 @@ impl ControlPlaneClient {
                 namespace,
                 authority,
                 keys,
-            } => self.send_route_batch_contains(lease, namespace, authority, keys),
+                include_presence,
+            } => {
+                self.send_route_batch_contains(lease, namespace, authority, keys, include_presence)
+            }
             RouteControlRequest::BatchCompareAndSwap {
                 namespace,
                 authority,
@@ -209,9 +317,30 @@ impl ControlPlaneClient {
                 authority,
                 owner,
                 cursor,
+                snapshot_epoch,
                 limit,
             } => self.send_route_list_by_replica_owner(
-                lease, namespace, authority, owner, cursor, limit,
+                lease,
+                namespace,
+                authority,
+                RouteOwnerPageQuery {
+                    owner,
+                    cursor,
+                    snapshot_epoch,
+                    limit,
+                },
+            ),
+            RouteControlRequest::GetAllocationReferences {
+                namespace,
+                authority,
+                identities,
+                include_route_key,
+            } => self.send_route_allocation_references(
+                lease,
+                namespace,
+                authority,
+                identities,
+                include_route_key,
             ),
         }
     }
@@ -222,18 +351,40 @@ impl ControlPlaneClient {
         namespace: String,
         authority: ClientStableId,
         keys: Vec<ObjectKey>,
+        include_presence: bool,
+    ) -> Result<RouteControlResponse> {
+        self.block_on_control(self.send_route_batch_contains_async(
+            lease,
+            namespace,
+            authority,
+            keys,
+            include_presence,
+        ))
+    }
+
+    async fn send_route_batch_contains_async(
+        &self,
+        lease: &ClientLease,
+        namespace: String,
+        authority: ClientStableId,
+        keys: Vec<ObjectKey>,
+        include_presence: bool,
     ) -> Result<RouteControlResponse> {
         let request = pb::BatchContainsRoutesRequest {
             namespace,
             authority: authority.0.clone(),
             keys: keys.iter().map(|key| key.0.clone()).collect(),
+            include_presence,
         };
-        match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
-            request_id,
-            body: Some(pb::control_stream_request::Body::RouteContains(
-                request.clone(),
-            )),
-        }) {
+        match self
+            .stream_request_async(lease, |request_id| pb::ControlStreamRequest {
+                request_id,
+                body: Some(pb::control_stream_request::Body::RouteContains(
+                    request.clone(),
+                )),
+            })
+            .await
+        {
             Ok(reply) => {
                 decode_error(reply.error)?;
                 let pb::control_stream_reply::Body::RouteContains(reply) =
@@ -248,7 +399,7 @@ impl ControlPlaneClient {
                         "control stream batch_contains_routes reply type mismatch".to_string(),
                     ));
                 };
-                return decode_route_batch_contains_reply(reply);
+                return decode_route_batch_contains_reply(reply, include_presence);
             }
             Err(error) => {
                 warn!(
@@ -259,13 +410,25 @@ impl ControlPlaneClient {
                 );
             }
         }
-        let reply = self.rpc_for_lease(lease, move |mut client| async move {
-            client.batch_contains_routes(Request::new(request)).await
-        })?;
-        decode_route_batch_contains_reply(reply)
+        let reply = self
+            .rpc_for_lease_async(lease, move |mut client| async move {
+                client.batch_contains_routes(Request::new(request)).await
+            })
+            .await?;
+        decode_route_batch_contains_reply(reply, include_presence)
     }
 
     fn send_route_batch_get(
+        &self,
+        lease: &ClientLease,
+        namespace: String,
+        authority: ClientStableId,
+        keys: Vec<ObjectKey>,
+    ) -> Result<RouteControlResponse> {
+        self.block_on_control(self.send_route_batch_get_async(lease, namespace, authority, keys))
+    }
+
+    async fn send_route_batch_get_async(
         &self,
         lease: &ClientLease,
         namespace: String,
@@ -277,10 +440,13 @@ impl ControlPlaneClient {
             authority: authority.0.clone(),
             keys: keys.iter().map(|key| key.0.clone()).collect(),
         };
-        match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
-            request_id,
-            body: Some(pb::control_stream_request::Body::RouteGet(request.clone())),
-        }) {
+        match self
+            .stream_request_async(lease, |request_id| pb::ControlStreamRequest {
+                request_id,
+                body: Some(pb::control_stream_request::Body::RouteGet(request.clone())),
+            })
+            .await
+        {
             Ok(reply) => {
                 decode_error(reply.error)?;
                 let pb::control_stream_reply::Body::RouteGet(reply) =
@@ -305,9 +471,11 @@ impl ControlPlaneClient {
                 );
             }
         }
-        let reply = self.rpc_for_lease(lease, move |mut client| async move {
-            client.batch_get_routes(Request::new(request)).await
-        })?;
+        let reply = self
+            .rpc_for_lease_async(lease, move |mut client| async move {
+                client.batch_get_routes(Request::new(request)).await
+            })
+            .await?;
         decode_route_batch_get_reply(reply)
     }
 
@@ -373,16 +541,15 @@ impl ControlPlaneClient {
         lease: &ClientLease,
         namespace: String,
         authority: ClientStableId,
-        owner: ClientRuntimeId,
-        cursor: Option<String>,
-        limit: usize,
+        query: RouteOwnerPageQuery,
     ) -> Result<RouteControlResponse> {
         let request = pb::ListRoutesByReplicaOwnerRequest {
             namespace,
             authority: authority.0.clone(),
-            owner: Some(pb_runtime_id(&owner)),
-            cursor,
-            limit: limit.try_into().unwrap_or(u32::MAX),
+            owner: Some(pb_runtime_id(&query.owner)),
+            cursor: query.cursor,
+            snapshot_epoch: query.snapshot_epoch,
+            limit: query.limit.try_into().unwrap_or(u32::MAX),
         };
         match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
             request_id,
@@ -410,7 +577,7 @@ impl ControlPlaneClient {
             Err(error) => {
                 warn!(
                     authority = %authority,
-                    owner = %owner,
+                    owner = %query.owner,
                     error = %error,
                     "control stream list_routes_by_replica_owner failed; falling back to unary rpc"
                 );
@@ -422,6 +589,31 @@ impl ControlPlaneClient {
                 .await
         })?;
         decode_route_list_by_replica_owner_reply(reply)
+    }
+
+    fn send_route_allocation_references(
+        &self,
+        lease: &ClientLease,
+        namespace: String,
+        authority: ClientStableId,
+        identities: Vec<AllocationRouteIdentity>,
+        include_route_key: bool,
+    ) -> Result<RouteControlResponse> {
+        let request = pb::GetAllocationRouteReferencesRequest {
+            namespace,
+            authority: authority.0.clone(),
+            identities: identities
+                .iter()
+                .map(pb_allocation_route_identity)
+                .collect(),
+            include_route_key,
+        };
+        let reply = self.rpc_for_lease(lease, move |mut client| async move {
+            client
+                .get_allocation_route_references(Request::new(request))
+                .await
+        })?;
+        decode_allocation_route_references_reply(reply, include_route_key)
     }
 
     fn send_route_batch_replace(
@@ -439,6 +631,12 @@ impl ControlPlaneClient {
                 .map(|request| pb::RouteReplaceEntry {
                     key: request.key.0.clone(),
                     next: request.next.as_ref().map(pb_object_route),
+                    delete_version: request
+                        .next
+                        .is_none()
+                        .then_some(request.expected)
+                        .flatten()
+                        .map(|version| version.0),
                 })
                 .collect(),
         };
@@ -495,7 +693,10 @@ impl ControlPlaneClient {
             },
         )?;
         match response {
-            RouteControlResponse::BatchGet(replies) => Ok(replies),
+            RouteControlResponse::BatchGet(replies) => Ok(replies
+                .into_iter()
+                .map(|reply| reply.map(|record| record.route))
+                .collect()),
             _ => Err(StoreError::Transport(
                 "test batch_get_routes returned non-get route response".to_string(),
             )),
@@ -565,6 +766,7 @@ impl ControlPlaneClient {
                 authority: authority.clone(),
                 owner: owner.clone(),
                 cursor: None,
+                snapshot_epoch: None,
                 limit: mooncake_store_route::DEFAULT_ROUTE_OWNER_PAGE_SIZE,
             },
         )?;
@@ -694,6 +896,63 @@ impl ControlPlaneClient {
         result
     }
 
+    pub(crate) fn batch_notify_delete_pending(
+        &self,
+        lease: &ClientLease,
+        entries: &[DeletePendingEntry],
+    ) -> Result<usize> {
+        let tracker = OperationTracker::new("control_eviction_batch_notify_delete_pending");
+        let result = (|| {
+            if entries.is_empty() {
+                return Ok(0);
+            }
+            let request = pb::BatchNotifyDeletePendingRequest {
+                entries: entries.iter().map(pb_delete_pending_entry).collect(),
+            };
+            match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
+                request_id,
+                body: Some(
+                    pb::control_stream_request::Body::EvictionNotifyDeletePending(request.clone()),
+                ),
+            }) {
+                Ok(reply) => {
+                    decode_error(reply.error)?;
+                    let pb::control_stream_reply::Body::EvictionNotifyDeletePending(reply) =
+                        reply.body.ok_or_else(|| {
+                            StoreError::Transport(
+                                "control stream batch_notify_delete_pending reply is missing body"
+                                    .to_string(),
+                            )
+                        })?
+                    else {
+                        return Err(StoreError::Transport(
+                            "control stream batch_notify_delete_pending reply type mismatch"
+                                .to_string(),
+                        ));
+                    };
+                    decode_error(reply.error)?;
+                    return Ok(reply.accepted as usize);
+                }
+                Err(error) => {
+                    warn!(
+                        items = entries.len(),
+                        error = %error,
+                        "control stream batch_notify_delete_pending failed; falling back to unary rpc"
+                    );
+                }
+            }
+            let reply = self.rpc_for_lease(lease, move |mut client| async move {
+                client
+                    .batch_notify_delete_pending(Request::new(request))
+                    .await
+            })?;
+            decode_error(reply.error)?;
+            Ok(reply.accepted as usize)
+        })();
+        tracker.finish(&result, 0);
+        result
+    }
+
     pub(crate) fn submit_migration_task(
         &self,
         lease: &ClientLease,
@@ -775,9 +1034,10 @@ impl ControlPlaneClient {
                 "control plane get_route transport returned non-route reply".to_string(),
             ));
         };
-        replies.pop().ok_or_else(|| {
+        let record = replies.pop().ok_or_else(|| {
             StoreError::Transport("control plane get_route reply is missing batch item".to_string())
-        })?
+        })??;
+        Ok(record.route)
     }
 
     #[allow(dead_code)]
@@ -802,11 +1062,45 @@ impl ControlPlaneClient {
         })?
     }
 
+    pub(crate) fn reserve_any_with_pending_publication(
+        &self,
+        lease: &ClientLease,
+        owner: &ClientRuntimeId,
+        length_bytes: u64,
+    ) -> Result<SegmentReservation> {
+        let mut replies =
+            self.batch_reserve_any_with_pending_publication(lease, owner, &[length_bytes])?;
+        replies.pop().ok_or_else(|| {
+            StoreError::Transport(
+                "control plane reserve_any publication reply is missing batch item".to_string(),
+            )
+        })?
+    }
+
     pub(crate) fn batch_reserve_any(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
         length_bytes: &[u64],
+    ) -> Result<Vec<Result<SegmentReservation>>> {
+        self.batch_reserve_any_inner(lease, owner, length_bytes, false)
+    }
+
+    pub(crate) fn batch_reserve_any_with_pending_publication(
+        &self,
+        lease: &ClientLease,
+        owner: &ClientRuntimeId,
+        length_bytes: &[u64],
+    ) -> Result<Vec<Result<SegmentReservation>>> {
+        self.batch_reserve_any_inner(lease, owner, length_bytes, true)
+    }
+
+    fn batch_reserve_any_inner(
+        &self,
+        lease: &ClientLease,
+        owner: &ClientRuntimeId,
+        length_bytes: &[u64],
+        pending_publication: bool,
     ) -> Result<Vec<Result<SegmentReservation>>> {
         let tracker = OperationTracker::new("control_allocator_batch_reserve_any");
         let result = (|| {
@@ -816,6 +1110,7 @@ impl ControlPlaneClient {
             let request = pb::BatchReserveAnyRequest {
                 owner: Some(pb_runtime_id(owner)),
                 length_bytes: length_bytes.to_vec(),
+                pending_publication,
             };
             match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
                 request_id,
@@ -907,11 +1202,53 @@ impl ControlPlaneClient {
         })?
     }
 
+    pub(crate) fn reserve_specific_with_pending_publication(
+        &self,
+        lease: &ClientLease,
+        owner: &ClientRuntimeId,
+        segment_name: &SegmentName,
+        length_bytes: u64,
+    ) -> Result<SegmentReservation> {
+        let mut results = self.batch_reserve_specific_with_pending_publication(
+            lease,
+            owner,
+            &[ReserveSpecificOp {
+                segment_name: segment_name.clone(),
+                length_bytes,
+            }],
+        )?;
+        results.pop().ok_or_else(|| {
+            StoreError::Transport(
+                "control plane reserve_specific publication reply is missing batch item"
+                    .to_string(),
+            )
+        })?
+    }
+
     pub(crate) fn batch_reserve_specific(
         &self,
         lease: &ClientLease,
         owner: &ClientRuntimeId,
         requests: &[ReserveSpecificOp],
+    ) -> Result<Vec<Result<SegmentReservation>>> {
+        self.batch_reserve_specific_inner(lease, owner, requests, false)
+    }
+
+    pub(crate) fn batch_reserve_specific_with_pending_publication(
+        &self,
+        lease: &ClientLease,
+        owner: &ClientRuntimeId,
+        requests: &[ReserveSpecificOp],
+    ) -> Result<Vec<Result<SegmentReservation>>> {
+        self.batch_reserve_specific_inner(lease, owner, requests, true)
+    }
+
+    fn batch_reserve_specific_inner(
+        &self,
+        lease: &ClientLease,
+        owner: &ClientRuntimeId,
+        requests: &[ReserveSpecificOp],
+        pending_publication: bool,
     ) -> Result<Vec<Result<SegmentReservation>>> {
         let tracker = OperationTracker::new("control_allocator_batch_reserve_specific");
         let result = (|| {
@@ -927,6 +1264,7 @@ impl ControlPlaneClient {
                         length_bytes: request.length_bytes,
                     })
                     .collect(),
+                pending_publication,
             };
             match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
                 request_id,
@@ -1023,6 +1361,7 @@ impl ControlPlaneClient {
                         segment_name: request.segment_name.0.clone(),
                         offset_bytes: request.offset_bytes,
                         length_bytes: request.length_bytes,
+                        allocation_id: request.allocation_id,
                     })
                     .collect(),
             };
@@ -1075,7 +1414,7 @@ impl ControlPlaneClient {
         result
     }
 
-    fn stream_session_for(
+    async fn stream_session_for_async(
         &self,
         lease: &ClientLease,
         address: &str,
@@ -1091,9 +1430,9 @@ impl ControlPlaneClient {
             self.streams.lock().remove(address);
         }
 
-        let channel = self.channel_for(lease)?;
+        let channel = self.channel_for_async(lease).await?;
         let request_timeout = self.request_timeout;
-        let session = self.block_on_control(async move {
+        let session = async move {
             tokio::time::timeout(request_timeout, async move {
                 let (sender, receiver) = mpsc::channel(128);
                 let outbound = ReceiverStream::new(receiver);
@@ -1115,7 +1454,8 @@ impl ControlPlaneClient {
             })
             .await
             .map_err(|_| control_timeout_error("control stream open", request_timeout))?
-        })?;
+        }
+        .await?;
         self.streams
             .lock()
             .insert(address.to_string(), session.clone());
@@ -1144,22 +1484,28 @@ impl ControlPlaneClient {
     fn stream_request(
         &self,
         lease: &ClientLease,
-        build: impl Fn(u64) -> pb::ControlStreamRequest,
+        build: impl Fn(u64) -> pb::ControlStreamRequest + Send + Sync,
+    ) -> Result<pb::ControlStreamReply> {
+        self.block_on_control(self.stream_request_async(lease, build))
+    }
+
+    async fn stream_request_async(
+        &self,
+        lease: &ClientLease,
+        build: impl Fn(u64) -> pb::ControlStreamRequest + Send + Sync,
     ) -> Result<pb::ControlStreamReply> {
         let address = control_address(lease)?;
         let mut last_error = None;
         for attempt in 0..2 {
-            let session = self.stream_session_for(lease, &address)?;
+            let session = self.stream_session_for_async(lease, &address).await?;
             let request_id = session.next_request_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
             session.pending.lock().insert(request_id, tx);
             let request = build(request_id);
             let sender = session.sender.clone();
-            let send_result = self
-                .block_on_control(async move { sender.send(request).await })
-                .map_err(|error| {
-                    StoreError::Transport(format!("control stream send failed: {error}"))
-                });
+            let send_result = sender.send(request).await.map_err(|error| {
+                StoreError::Transport(format!("control stream send failed: {error}"))
+            });
             if let Err(error) = send_result {
                 session.pending.lock().remove(&request_id);
                 session.closed.store(true, Ordering::Relaxed);
@@ -1175,8 +1521,7 @@ impl ControlPlaneClient {
                 continue;
             }
             let request_timeout = self.request_timeout;
-            let reply = self
-                .block_on_control(async move { tokio::time::timeout(request_timeout, rx).await });
+            let reply = tokio::time::timeout(request_timeout, rx).await;
             let reply = match reply {
                 Ok(reply) => reply.map_err(|_| {
                     StoreError::Transport("control stream response channel closed".to_string())
@@ -1218,6 +1563,10 @@ impl ControlPlaneClient {
     }
 
     pub(super) fn channel_for(&self, lease: &ClientLease) -> Result<Channel> {
+        self.block_on_control(self.channel_for_async(lease))
+    }
+
+    async fn channel_for_async(&self, lease: &ClientLease) -> Result<Channel> {
         let address = control_address(lease)?;
         if let Some(channel) = self.channels.lock().get(&address).cloned() {
             return Ok(channel);
@@ -1232,13 +1581,11 @@ impl ControlPlaneClient {
             .tcp_nodelay(true)
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_timeout(KEEPALIVE_TIMEOUT);
-        let channel = self
-            .block_on_control(async move { endpoint.connect().await })
-            .map_err(|error| {
-                StoreError::Transport(format!(
-                    "control plane connect to {address} failed: {error}"
-                ))
-            })?;
+        let channel = endpoint.connect().await.map_err(|error| {
+            StoreError::Transport(format!(
+                "control plane connect to {address} failed: {error}"
+            ))
+        })?;
         trace!(address, "opened new control plane channel");
         self.channels.lock().insert(address, channel.clone());
         Ok(channel)
@@ -1253,8 +1600,18 @@ impl ControlPlaneClient {
             std::future::Future<Output = std::result::Result<Response<T>, Status>> + Send + 'static,
         T: Send + 'static,
     {
-        let channel = self.channel_for(lease)?;
-        let result = self.rpc(f, channel);
+        self.block_on_control(self.rpc_for_lease_async(lease, f))
+    }
+
+    async fn rpc_for_lease_async<F, Fut, T>(&self, lease: &ClientLease, f: F) -> Result<T>
+    where
+        F: FnOnce(pb::control_plane_service_client::ControlPlaneServiceClient<Channel>) -> Fut
+            + Send,
+        Fut: std::future::Future<Output = std::result::Result<Response<T>, Status>> + Send,
+        T: Send,
+    {
+        let channel = self.channel_for_async(lease).await?;
+        let result = self.rpc_async(f, channel).await;
         self.invalidate_on_transport_error(lease, &result);
         result
     }
@@ -1268,15 +1625,23 @@ impl ControlPlaneClient {
             std::future::Future<Output = std::result::Result<Response<T>, Status>> + Send + 'static,
         T: Send + 'static,
     {
+        self.block_on_control(self.rpc_async(f, channel))
+    }
+
+    async fn rpc_async<F, Fut, T>(&self, f: F, channel: Channel) -> Result<T>
+    where
+        F: FnOnce(pb::control_plane_service_client::ControlPlaneServiceClient<Channel>) -> Fut
+            + Send,
+        Fut: std::future::Future<Output = std::result::Result<Response<T>, Status>> + Send,
+        T: Send,
+    {
         let client = pb::control_plane_service_client::ControlPlaneServiceClient::new(channel);
         let request_timeout = self.request_timeout;
-        self.block_on_control(async move {
-            tokio::time::timeout(request_timeout, f(client))
-                .await
-                .map_err(|_| control_timeout_error("control unary rpc", request_timeout))?
-                .map(Response::into_inner)
-                .map_err(status_to_store_error)
-        })
+        tokio::time::timeout(request_timeout, f(client))
+            .await
+            .map_err(|_| control_timeout_error("control unary rpc", request_timeout))?
+            .map(Response::into_inner)
+            .map_err(status_to_store_error)
     }
 
     pub(crate) fn clear_channels(&self) {
@@ -1328,6 +1693,9 @@ impl ControlPlaneClient {
         self.streams.lock().len()
     }
 }
+
+// Overlap authority reads while bounding per-batch control-plane fan-out.
+const MAX_ROUTE_CONTROL_BATCH_INFLIGHT: usize = 8;
 
 fn control_plane_runtime_threads_from_env() -> usize {
     const DEFAULT_CONTROL_PLANE_THREADS: usize = 2;
@@ -1409,5 +1777,101 @@ pub(super) fn fail_stream_session(session: &ControlStreamSession, message: Strin
     let pending = std::mem::take(&mut *session.pending.lock());
     for (_, tx) in pending {
         let _ = tx.send(Err(StoreError::Transport(message.clone())));
+    }
+}
+
+impl ControlPlaneClient {
+    #[cfg(test)]
+    pub(crate) fn list_routes_by_replica_owner_page(
+        &self,
+        lease: &ClientLease,
+        namespace: &str,
+        authority: &ClientStableId,
+        query: RouteOwnerPageQuery,
+    ) -> Result<mooncake_store_route::RouteOwnerPage> {
+        let response = self.send_route_control(
+            lease,
+            RouteControlRequest::ListByReplicaOwner {
+                namespace: namespace.to_string(),
+                authority: authority.clone(),
+                owner: query.owner,
+                cursor: query.cursor,
+                snapshot_epoch: query.snapshot_epoch,
+                limit: query.limit,
+            },
+        )?;
+        match response {
+            RouteControlResponse::ListByReplicaOwner(page) => Ok(page),
+            _ => Err(StoreError::Transport(
+                "test list_routes_by_replica_owner_page returned non-page route response"
+                    .to_string(),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod owner_page_decode_tests {
+    use super::*;
+
+    #[test]
+    fn owner_route_reply_rejects_oversized_pages_before_decoding() {
+        let routes = (0..=mooncake_store_route::DEFAULT_ROUTE_OWNER_PAGE_SIZE)
+            .map(|_| pb::ObjectRoute::default())
+            .collect();
+        let error = decode_route_list_by_replica_owner_reply(pb::ListRoutesByReplicaOwnerReply {
+            routes,
+            error: None,
+            next_cursor: None,
+            snapshot_epoch: None,
+        })
+        .expect_err("an oversized transport page must fail closed");
+        assert!(matches!(error, StoreError::Transport(_)));
+    }
+}
+
+#[cfg(test)]
+mod contains_decode_tests {
+    use super::*;
+
+    #[test]
+    fn presence_decode_distinguishes_empty_snapshot_from_legacy_reply() {
+        let empty = decode_route_batch_contains_reply(
+            pb::BatchContainsRoutesReply {
+                replies: vec![pb::ContainsRouteReply {
+                    exists: false,
+                    error: None,
+                    presence: Some(pb::RoutePresenceSummary::default()),
+                }],
+            },
+            true,
+        )
+        .expect("empty presence should decode");
+        let RouteControlResponse::BatchGetPresence(mut records) = empty else {
+            panic!("expected presence response");
+        };
+        assert_eq!(
+            records.pop().expect("presence item").unwrap(),
+            RouteAuthorityPresence::default()
+        );
+
+        let legacy = decode_route_batch_contains_reply(
+            pb::BatchContainsRoutesReply {
+                replies: vec![pb::ContainsRouteReply {
+                    exists: true,
+                    error: None,
+                    presence: None,
+                }],
+            },
+            true,
+        )
+        .expect("legacy response should decode as an unsupported item");
+        let RouteControlResponse::BatchGetPresence(mut records) = legacy else {
+            panic!("expected presence response");
+        };
+        assert!(matches!(
+            records.pop().expect("legacy item"),
+            Err(StoreError::Unsupported(_))
+        ));
     }
 }

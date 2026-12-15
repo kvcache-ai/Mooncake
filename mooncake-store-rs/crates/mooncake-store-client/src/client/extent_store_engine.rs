@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "extent_store_manifest_log.rs"]
+mod extent_store_manifest_log;
+use extent_store_manifest_log::{ExtentStoreManifestLog, ManifestScanIntegrity};
+
 #[cfg(feature = "gds")]
 use std::ffi::CString;
 use std::fs::{File as ExtentStoreFile, OpenOptions};
@@ -25,6 +29,10 @@ use super::extent_store_format::{
 };
 
 const EXTENT_STORE_DENSE_COALESCE_MAX_VALUE_LEN: u64 = 4 * 1024;
+// Records are allocated in alignment-sized slots, but only the header sector
+// and the payload carry data. Sector-granular I/O keeps the zero gap between
+// them, and the zero tail after the payload, off the media.
+const EXTENT_STORE_WRITE_SECTOR_BYTES: u64 = 512;
 const EXTENT_STORE_PACKED_BLOCK_TARGET_BYTES: u64 = 320 * 1024;
 const EXTENT_STORE_PACKED_BLOCK_MAX_ENTRIES: u64 = 64;
 const EXTENT_STORE_PACKED_BLOCK_MAX_PAYLOAD_BYTES: u64 = EXTENT_STORE_PACKED_BLOCK_TARGET_BYTES / 2;
@@ -70,6 +78,14 @@ const EXTENT_STORE_IOURING_READS_ENV: &str = "MC_STORE_RS_EXTENT_IOURING_READS";
 const EXTENT_STORE_DELETE_JOURNAL_MAGIC: u32 = 0x4d45_5344; // MESD
 const EXTENT_STORE_DELETE_JOURNAL_VERSION: u16 = 1;
 const EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN: usize = 64;
+const EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_MAX_RECORDS: usize = 256;
+const EXTENT_STORE_DELETE_JOURNAL_MAX_PENDING_RECORDS: usize = 4096;
+/// Collection window for one delete-journal group commit. Concurrent deletes
+/// that arrive in this window share one write and sync. A delete that finds no
+/// other record still waits out the window, so a shorter delay favors serial
+/// latency and a longer delay favors sharing the sync.
+const EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(5);
 const DEFAULT_EXTENT_STORE_SEGMENT_SIZE: u64 = 1024 * 1024 * 1024;
 const DEFAULT_EXTENT_STORE_EXPANSION_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_EXTENT_STORE_IO_WORKER_READ_PIPELINE_MAX_INFLIGHT_OPS: usize = 32;
@@ -159,6 +175,7 @@ struct ExtentStoreIoUringRsrcUpdate2 {
 
 struct ExtentStoreEngine {
     root: ExtentStorePathBuf,
+    sector_writes: bool,
     io: ExtentStoreIo,
     io_priority: ExtentStoreIoPriority,
     local_read_lanes: ExtentStoreLocalReadLanes,
@@ -879,7 +896,8 @@ struct ExtentStoreEngineInner {
     generation: u64,
     segments: BTreeMap<u64, ExtentStoreSegment>,
     free_extents: ExtentStoreFreeExtents,
-    delete_journal: ExtentStoreDeleteJournal,
+    pending_deletes: BTreeMap<(u64, u64, u64), ExtentStorePendingDelete>,
+    delete_journal: Arc<ExtentStoreDeleteJournal>,
 }
 
 struct ExtentStoreSegment {
@@ -893,6 +911,10 @@ struct ExtentStoreSegment {
     dead_bytes: u64,
     deleted_extents: BTreeSet<ExtentStoreDeletedExtent>,
     packed_blocks: BTreeMap<(u64, u64), PackedBlockLiveState>,
+    // Payload checksum mismatches found during recovery. The slot stays occupied,
+    // so an append cannot land on it, and reads treat the payload as absent.
+    // Delete removes the mark and only then returns the slot to the free list.
+    corrupt_records: BTreeSet<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -900,6 +922,12 @@ struct ExtentStoreDeletedExtent {
     offset: u64,
     len: u64,
     generation: u64,
+}
+
+#[derive(Default)]
+struct ExtentStorePendingDelete {
+    waiters: usize,
+    free_extent: bool,
 }
 
 // Keep reuse exact-size for now: recovery still scans segment records linearly,
@@ -1091,7 +1119,28 @@ struct PackedBlockLiveState {
 }
 
 struct ExtentStoreDeleteJournal {
-    file: ExtentStoreFile,
+    state: Mutex<ExtentStoreDeleteJournalState>,
+    commit_cv: Condvar,
+}
+
+struct ExtentStoreDeleteJournalState {
+    file: Option<ExtentStoreFile>,
+    pending: Vec<(u64, [u8; EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN])>,
+    next_sequence: u64,
+    durable_sequence: u64,
+    failed_through_sequence: u64,
+    last_error: Option<String>,
+    /// Sticky failure. A later successful batch must not move the durable
+    /// watermark past sequences whose records were discarded.
+    terminal_error: Option<String>,
+    flushing: bool,
+    commit_delay: std::time::Duration,
+    #[cfg(test)]
+    fail_next_persists: u32,
+    #[cfg(test)]
+    committed_batch_sizes: Vec<usize>,
+    #[cfg(test)]
+    leader_elections: u64,
 }
 
 struct ExtentStoreWrite<'a> {
@@ -1108,6 +1157,14 @@ struct EncodedExtentStoreRecord<'a> {
     prefix: ExtentStoreBufferLease,
     payload: EncodedExtentStorePayload<'a>,
     suffix_padding: ExtentStoreBufferLease,
+    /// Sector-granular layout: the header chunk and the payload chunk are
+    /// written separately, so the padding around them never reaches the disk.
+    sector_writes: bool,
+    /// Prefix bytes carrying the header (and packed index), rounded up to the
+    /// write granularity.
+    header_len: usize,
+    /// Payload bytes rounded up to the write granularity.
+    payload_written_len: usize,
 }
 
 enum EncodedExtentStorePayload<'a> {
@@ -1149,6 +1206,8 @@ struct ExtentStoreRead<'a> {
     locator: &'a str,
     expected_len: u64,
     dst: &'a mut [u8],
+    allow_intermediate_buffer: bool,
+    allow_padded_direct_read: bool,
 }
 
 struct ReservedExtentStoreRead<'a> {
@@ -1156,6 +1215,8 @@ struct ReservedExtentStoreRead<'a> {
     file: Arc<ExtentStoreFile>,
     direct_file: Option<Arc<ExtentStoreFile>>,
     dst: &'a mut [u8],
+    allow_intermediate_buffer: bool,
+    allow_padded_direct_read: bool,
 }
 
 struct ReservedExtentStorePinnedRead {
@@ -1166,12 +1227,13 @@ struct ReservedExtentStorePinnedRead {
     packed: bool,
 }
 
-type ExtentStoreReadFiles = (Arc<ExtentStoreFile>, Option<Arc<ExtentStoreFile>>);
+type ExtentStoreReadFiles = (Arc<ExtentStoreFile>, Option<Arc<ExtentStoreFile>>, bool);
 type ReservedExtentStoreReadWithFiles = (
     usize,
     ExtentStoreLocator,
     Arc<ExtentStoreFile>,
     Option<Arc<ExtentStoreFile>>,
+    bool,
 );
 
 impl ExtentStoreEngine {
@@ -1192,6 +1254,7 @@ impl ExtentStoreEngine {
                 segments_dir.display()
             ))
         })?;
+        let sector_writes = extent_store_sector_writes_supported(&segments_dir);
         let inner = recover_extent_store_segments(&root, segment_size.max(EXTENT_STORE_ALIGNMENT))?;
         let io_counters = std::sync::Arc::new(ExtentStoreIoCounters::default());
         let buffer_pool = std::sync::Arc::new(ExtentStoreBufferPool::new(io_counters.clone()));
@@ -1256,6 +1319,7 @@ impl ExtentStoreEngine {
         };
         Ok(Self {
             root,
+            sector_writes,
             io,
             io_priority: ExtentStoreIoPriority::new(),
             local_read_lanes: ExtentStoreLocalReadLanes::from_env(&io_counters),
@@ -1358,7 +1422,8 @@ impl ExtentStoreEngine {
         record_stage("engine_write_init", init_started.elapsed());
 
         let encode_packed_started = std::time::Instant::now();
-        let packed_records = encode_packed_extent_store_records(writes, &self.buffer_pool);
+        let packed_records =
+            encode_packed_extent_store_records(writes, &self.buffer_pool, self.sector_writes);
         let packed_indices = packed_records
             .iter()
             .flat_map(|record| record.result_locators.iter().map(|(index, _)| *index))
@@ -1381,6 +1446,7 @@ impl ExtentStoreEngine {
                         write.payload,
                         write.checksum,
                         &self.buffer_pool,
+                        self.sector_writes,
                     ),
                 )
             })
@@ -1414,6 +1480,7 @@ impl ExtentStoreEngine {
                     reserved: &mut reserved,
                     dead_non_active_segments: &mut dead_non_active_segments,
                     record_stage,
+                    sector_writes: self.sector_writes,
                 };
                 reserve_encoded_extent_store_record(
                     &mut reserve_context,
@@ -1440,6 +1507,7 @@ impl ExtentStoreEngine {
                     reserved: &mut reserved,
                     dead_non_active_segments: &mut dead_non_active_segments,
                     record_stage,
+                    sector_writes: self.sector_writes,
                 };
                 reserve_encoded_extent_store_record(
                     &mut reserve_context,
@@ -1529,6 +1597,8 @@ impl ExtentStoreEngine {
             locator,
             expected_len,
             dst,
+            allow_intermediate_buffer: false,
+            allow_padded_direct_read: false,
         };
         self.get_batch_into(&mut [read])
             .into_iter()
@@ -1618,14 +1688,14 @@ impl ExtentStoreEngine {
         let reserved_results = self.reserve_reads(&ordered);
         let mut reserved = Vec::new();
         for ((index, locator), reserve_result) in ordered.iter().copied().zip(reserved_results) {
-            let (file, direct_file) = match reserve_result {
+            let (file, direct_file, packed) = match reserve_result {
                 Ok(files) => files,
                 Err(error) => {
                     results[index] = Err(error);
                     continue;
                 }
             };
-            reserved.push((index, locator, file, direct_file));
+            reserved.push((index, locator, file, direct_file, packed));
         }
         record_stage("engine_reserve_reads", reserve_started.elapsed());
 
@@ -1710,6 +1780,13 @@ impl ExtentStoreEngine {
                         continue;
                     }
                 };
+                if segment
+                    .corrupt_records
+                    .contains(&(locator.offset, locator.record_len))
+                {
+                    results[index] = Err(discarded_extent_store_record_error(locator.segment_id));
+                    continue;
+                }
                 if extent_store_locator_deleted(segment, &locator) {
                     results[index] = Err(StoreError::NotFound(format!(
                         "extent store locator in segment {} was deleted",
@@ -1901,30 +1978,26 @@ impl ExtentStoreEngine {
             (segment.file.clone(), segment.direct_file.clone())
         };
         let value_len = locator.value_len as usize;
-        let (file, fixed_file_key) = direct_file
+        let direct_len = direct_file
             .as_ref()
-            .filter(|_| {
-                direct_reads_enabled()
-                    && direct_payload_io_compatible(
-                        locator.offset + locator.value_offset,
-                        &dst[..value_len],
-                    )
-            })
-            .map(|file| {
-                (
-                    file,
-                    ExtentStoreFixedFileKey::for_direct(locator.segment_id),
-                )
-            })
-            .unwrap_or((
+            .and_then(|_| direct_read_len(locator, dst, false));
+        let (file, fixed_file_key, read_len) = match (direct_file.as_ref(), direct_len) {
+            (Some(file), Some(direct_len)) => (
+                file,
+                ExtentStoreFixedFileKey::for_direct(locator.segment_id),
+                direct_len,
+            ),
+            _ => (
                 &file,
                 ExtentStoreFixedFileKey::for_buffered(locator.segment_id),
-            ));
+                value_len,
+            ),
+        };
         self.read_exact_at(
             file,
             fixed_file_key,
             locator.offset + locator.value_offset,
-            &mut dst[..value_len],
+            &mut dst[..read_len],
         )?;
         Ok(())
     }
@@ -1934,7 +2007,8 @@ impl ExtentStoreEngine {
         reads: &[(usize, ExtentStoreLocator)],
     ) -> Vec<Result<ExtentStoreReadFiles>> {
         let inner = self.inner.lock();
-        let mut files = BTreeMap::<u64, Result<ExtentStoreReadFiles>>::new();
+        let mut files =
+            BTreeMap::<u64, Result<(Arc<ExtentStoreFile>, Option<Arc<ExtentStoreFile>>)>>::new();
         reads
             .iter()
             .map(|(_, locator)| -> Result<ExtentStoreReadFiles> {
@@ -1945,12 +2019,14 @@ impl ExtentStoreEngine {
                     ))
                 })?;
                 validate_extent_store_locator(segment, locator)?;
-                if let Some(files) = files.get(&locator.segment_id) {
-                    return files.clone();
-                }
-                let files_for_segment = Ok((segment.file.clone(), segment.direct_file.clone()));
-                files.insert(locator.segment_id, files_for_segment.clone());
-                files_for_segment
+                let files_for_segment = files
+                    .entry(locator.segment_id)
+                    .or_insert_with(|| Ok((segment.file.clone(), segment.direct_file.clone())))
+                    .clone()?;
+                let packed = segment
+                    .packed_blocks
+                    .contains_key(&(locator.offset, locator.record_len));
+                Ok((files_for_segment.0, files_for_segment.1, packed))
             })
             .collect()
     }
@@ -1961,13 +2037,21 @@ impl ExtentStoreEngine {
         reserved: Vec<ReservedExtentStoreReadWithFiles>,
         f: impl FnOnce(&mut [(usize, ReservedExtentStoreRead<'_>)]) -> Vec<Result<()>>,
     ) -> Vec<((usize, ExtentStoreLocator), Result<()>)> {
+        let allow_intermediate_buffers = reads
+            .iter()
+            .map(|read| read.allow_intermediate_buffer)
+            .collect::<Vec<_>>();
+        let allow_padded_direct_reads = reads
+            .iter()
+            .map(|read| read.allow_padded_direct_read)
+            .collect::<Vec<_>>();
         let mut slots = reads
             .iter_mut()
             .map(|read| Some(&mut *read.dst))
             .collect::<Vec<_>>();
         let mut reserved_reads = reserved
             .into_iter()
-            .map(|(index, locator, file, direct_file)| {
+            .map(|(index, locator, file, direct_file, packed)| {
                 let dst = slots[index]
                     .take()
                     .expect("each extent store batch read index should be unique");
@@ -1978,6 +2062,8 @@ impl ExtentStoreEngine {
                         file,
                         direct_file,
                         dst,
+                        allow_intermediate_buffer: allow_intermediate_buffers[index],
+                        allow_padded_direct_read: allow_padded_direct_reads[index] && !packed,
                     },
                 )
             })
@@ -2056,11 +2142,9 @@ impl ExtentStoreEngine {
     }
 
     fn delete_decoded(&self, locator: &ExtentStoreLocator) -> Result<bool> {
-        let _permit = self.io_priority.enter_write();
-        let mut removed_segment = None;
-        {
+        let pending_key = (locator.segment_id, locator.offset, locator.record_len);
+        let (journal, next_generation) = {
             let mut inner = self.inner.lock();
-            let active_segment_id = inner.active_segment_id;
             let Some(segment) = inner.segments.get(&locator.segment_id) else {
                 return Ok(false);
             };
@@ -2071,32 +2155,44 @@ impl ExtentStoreEngine {
                 return Ok(false);
             }
             let next_generation = next_extent_store_generation_after(locator.generation)?;
-            append_delete_journal_record(&mut inner.delete_journal, locator)?;
-            inner.generation = inner.generation.max(next_generation);
-            let delete_result = {
-                let Some(segment) = inner.segments.get_mut(&locator.segment_id) else {
-                    return Ok(false);
-                };
-                let Some(delete_result) = apply_delete_to_segment(segment, locator) else {
-                    return Ok(false);
-                };
-                if segment.live_bytes == 0 && locator.segment_id != active_segment_id {
-                    removed_segment = inner.segments.remove(&locator.segment_id);
+            let pending = inner.pending_deletes.entry(pending_key).or_default();
+            pending.waiters = pending.waiters.checked_add(1).ok_or_else(|| {
+                StoreError::InvalidState("extent store pending delete overflow".to_string())
+            })?;
+            (inner.delete_journal.clone(), next_generation)
+        };
+        // Commit outside the engine lock so concurrent deletes can share a
+        // journal write. The extent remains allocated until the journal is
+        // durable, so a failed commit cannot make the object disappear.
+        let journal_result = append_delete_journal_record(&journal, locator);
+
+        let _permit = self.io_priority.enter_write();
+        let mut apply_error = None;
+        let (applied, removed_segment) = {
+            let mut inner = self.inner.lock();
+            let (applied_now, freed_extent) = if journal_result.is_ok() {
+                match apply_committed_delete_locked(&mut inner, locator, next_generation) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        apply_error = Some(error);
+                        (false, false)
+                    }
                 }
-                delete_result
+            } else {
+                (false, false)
             };
-            if removed_segment.is_some() {
-                inner.free_extents.remove_segment(locator.segment_id);
-            } else if let Some((offset, len)) = delete_result.free_extent {
-                inner
-                    .free_extents
-                    .insert_exact(locator.segment_id, offset, len);
-            }
+            let removed_segment =
+                complete_pending_delete_locked(&mut inner, pending_key, freed_extent);
+            (applied_now, removed_segment)
+        };
+        if let Some((segment_id, segment)) = removed_segment {
+            self.remove_segment_file(segment_id, segment)?;
         }
-        if let Some(segment) = removed_segment {
-            self.remove_segment_file(locator.segment_id, segment)?;
+        if let Some(error) = apply_error {
+            return Err(error);
         }
-        Ok(true)
+        journal_result?;
+        Ok(applied)
     }
 
     fn is_extent_store_locator(value: &str) -> bool {
@@ -2152,65 +2248,11 @@ impl ExtentStoreEngine {
     ) -> Vec<Result<()>> {
         match &self.io {
             ExtentStoreIo::WorkerPair(pair) => {
-                // Keep buffered writes separate without splitting Direct and
-                // DirectScratch into separate synchronous submissions. Bound
-                // the materialized records in each direct-family run so the
-                // producer cannot stage an arbitrarily large batch before the
-                // worker's own inflight limit takes effect.
-                let mut results = Vec::with_capacity(writes.len());
-                let mut cursor = 0;
-                while cursor < writes.len() {
-                    let lane = write_lane(&writes[cursor].1);
-                    let direct_family = !matches!(lane, ExtentStoreWriteLane::Buffered);
-                    let mut staged_bytes = if matches!(lane, ExtentStoreWriteLane::DirectScratch) {
-                        writes[cursor].1.record.record_len as usize
-                    } else {
-                        0
-                    };
-                    let mut end = cursor + 1;
-                    while end < writes.len() {
-                        let next_lane = write_lane(&writes[end].1);
-                        if (!matches!(next_lane, ExtentStoreWriteLane::Buffered)) != direct_family {
-                            break;
-                        }
-                        if !direct_family {
-                            end += 1;
-                            continue;
-                        }
-                        let next_staged =
-                            if matches!(next_lane, ExtentStoreWriteLane::DirectScratch) {
-                                writes[end].1.record.record_len as usize
-                            } else {
-                                0
-                            };
-                        if staged_bytes != 0
-                            && staged_bytes.saturating_add(next_staged)
-                                > EXTENT_STORE_IO_WORKER_WRITE_PIPELINE_MAX_INFLIGHT_BYTES
-                        {
-                            break;
-                        }
-                        staged_bytes = staged_bytes.saturating_add(next_staged);
-                        end += 1;
-                    }
-                    let lane_results = if !direct_family {
-                        let run = &mut writes[cursor..end];
-                        let bytes = run
-                            .iter()
-                            .map(|(_, write)| write.record.record_len as usize)
-                            .sum::<usize>();
-                        self.io_counters
-                            .buffered_write_ops
-                            .fetch_add(run.len() as u64, AtomicOrdering::Relaxed);
-                        self.io_counters
-                            .record_buffered_write_blocking_batch(run.len(), bytes);
-                        write_buffered_batch_blocking(run)
-                    } else {
-                        submit_write_batch_io_worker(&pair.write_worker, &mut writes[cursor..end])
-                    };
-                    results.extend(lane_results);
-                    cursor = end;
-                }
-                results
+                // The worker owns both direct and buffered Writev submissions.
+                // Keep borrowed iovecs on the async path so unaligned records
+                // avoid payload staging without sacrificing queue depth or
+                // worker backpressure.
+                submit_write_batch_io_worker(&pair.write_worker, writes)
             }
             ExtentStoreIo::Blocking(lock) => {
                 let _blocking = lock.lock();
@@ -2281,7 +2323,12 @@ impl ExtentStoreEngine {
             .iter()
             .enumerate()
             .filter(|(_, (_, read))| {
-                read.locator.value_len <= EXTENT_STORE_PACKED_BLOCK_READ_MAX_ENTRY_BYTES
+                let value_len = read.locator.value_len as usize;
+                read.allow_intermediate_buffer
+                    && read.locator.value_len <= EXTENT_STORE_PACKED_BLOCK_READ_MAX_ENTRY_BYTES
+                    && direct_read_len(&read.locator, read.dst, read.allow_padded_direct_read)
+                        .is_none()
+                    && value_len <= read.dst.len()
             })
             .fold(
                 BTreeMap::<(u64, u64, u64), Vec<PackedExtentStoreReadEntry>>::new(),
@@ -2334,27 +2381,26 @@ impl ExtentStoreEngine {
                 continue;
             }
             let value_len = read.locator.value_len as usize;
-            let (file, fixed_file_key) = match read.direct_file.as_ref().filter(|_| {
-                direct_reads_enabled()
-                    && direct_payload_io_compatible(
-                        read.locator.offset + read.locator.value_offset,
-                        &read.dst[..value_len],
-                    )
-            }) {
-                Some(file) => (
+            let direct_len = read.direct_file.as_ref().and_then(|_| {
+                direct_read_len(&read.locator, read.dst, read.allow_padded_direct_read)
+            });
+            let (file, fixed_file_key, read_len) = match (read.direct_file.as_ref(), direct_len) {
+                (Some(file), Some(direct_len)) => (
                     file,
                     ExtentStoreFixedFileKey::for_direct(read.locator.segment_id),
+                    direct_len,
                 ),
-                None => (
+                _ => (
                     &read.file,
                     ExtentStoreFixedFileKey::for_buffered(read.locator.segment_id),
+                    value_len,
                 ),
             };
             results[index] = self.read_exact_at(
                 file,
                 fixed_file_key,
                 read.locator.offset + read.locator.value_offset,
-                &mut read.dst[..value_len],
+                &mut read.dst[..read_len],
             );
         }
         record_stage("engine_read_fallback_values", fallback_started.elapsed());
@@ -2635,10 +2681,16 @@ impl ExtentStoreEngine {
                                     .direct_file
                                     .as_ref()
                                     .expect("direct read lane requires direct file");
+                                let direct_len = direct_read_len(
+                                    &read.locator,
+                                    read.dst,
+                                    read.allow_padded_direct_read,
+                                )
+                                .expect("direct read lane requires compatible destination");
                                 read_exact_direct_at_blocking(
                                     file,
                                     read.locator.offset + read.locator.value_offset,
-                                    &mut read.dst[..value_len],
+                                    &mut read.dst[..direct_len],
                                 )
                             }
                             ExtentStoreLocalReadLane::IoUringDirectScratch => {
@@ -2742,10 +2794,22 @@ impl ExtentStoreEngine {
     }
 }
 
+fn discarded_extent_store_record_error(segment_id: u64) -> StoreError {
+    StoreError::NotFound(format!(
+        "extent store record in segment {segment_id} was discarded after a payload checksum mismatch"
+    ))
+}
+
 fn validate_extent_store_locator(
     segment: &ExtentStoreSegment,
     locator: &ExtentStoreLocator,
 ) -> Result<()> {
+    if segment
+        .corrupt_records
+        .contains(&(locator.offset, locator.record_len))
+    {
+        return Err(discarded_extent_store_record_error(locator.segment_id));
+    }
     if extent_store_locator_deleted(segment, locator) {
         return Err(StoreError::NotFound(format!(
             "extent store locator in segment {} was deleted",
@@ -2837,6 +2901,11 @@ fn apply_delete_to_segment(
     segment: &mut ExtentStoreSegment,
     locator: &ExtentStoreLocator,
 ) -> Option<ExtentStoreDeleteResult> {
+    // The discarded mark is only a recovery-time read barrier. Once the
+    // locator is deleted, the slot is the free list's to reuse.
+    segment
+        .corrupt_records
+        .remove(&(locator.offset, locator.record_len));
     if segment
         .packed_blocks
         .contains_key(&(locator.offset, locator.record_len))
@@ -2876,6 +2945,67 @@ fn apply_delete_to_segment(
     })
 }
 
+fn apply_committed_delete_locked(
+    inner: &mut ExtentStoreEngineInner,
+    locator: &ExtentStoreLocator,
+    next_generation: u64,
+) -> Result<(bool, bool)> {
+    inner.generation = inner.generation.max(next_generation);
+    let Some(segment) = inner.segments.get(&locator.segment_id) else {
+        return Ok((false, false));
+    };
+    if extent_store_locator_deleted(segment, locator) {
+        return Ok((false, false));
+    }
+    if !extent_store_locator_within_segment(segment, locator)? {
+        return Ok((false, false));
+    }
+    let Some(segment) = inner.segments.get_mut(&locator.segment_id) else {
+        return Ok((false, false));
+    };
+    let Some(delete_result) = apply_delete_to_segment(segment, locator) else {
+        return Ok((false, false));
+    };
+    Ok((true, delete_result.free_extent.is_some()))
+}
+
+fn complete_pending_delete_locked(
+    inner: &mut ExtentStoreEngineInner,
+    key: (u64, u64, u64),
+    free_extent: bool,
+) -> Option<(u64, ExtentStoreSegment)> {
+    let pending = inner
+        .pending_deletes
+        .get_mut(&key)
+        .expect("pending extent store delete should be registered");
+    pending.free_extent |= free_extent;
+    debug_assert!(pending.waiters > 0);
+    pending.waiters -= 1;
+    if pending.waiters != 0 {
+        return None;
+    }
+    let pending = inner
+        .pending_deletes
+        .remove(&key)
+        .expect("completed extent store delete should be registered");
+    if !pending.free_extent {
+        return None;
+    }
+    let (segment_id, offset, len) = key;
+    let segment = inner.segments.get(&segment_id)?;
+    if segment.live_bytes == 0 && segment_id != inner.active_segment_id {
+        let segment = inner
+            .segments
+            .remove(&segment_id)
+            .expect("dead extent store segment should be open");
+        inner.free_extents.remove_segment(segment_id);
+        Some((segment_id, segment))
+    } else {
+        inner.free_extents.insert_exact(segment_id, offset, len);
+        None
+    }
+}
+
 struct EncodedExtentStoreRecordReservation<'a> {
     encoded: EncodedExtentStoreRecord<'a>,
     result_locators: Vec<(usize, ExtentStoreLocator)>,
@@ -2900,6 +3030,7 @@ struct ExtentStoreRecordReservationContext<'a, 'b> {
     reserved: &'a mut Vec<(usize, ReservedExtentStoreWrite<'b>)>,
     dead_non_active_segments: &'a mut Vec<u64>,
     record_stage: &'a mut dyn FnMut(&'static str, std::time::Duration),
+    sector_writes: bool,
 }
 
 struct ExtentStoreRecordAllocation {
@@ -2922,6 +3053,31 @@ fn reserve_extent_store_generation(inner: &mut ExtentStoreEngineInner) -> Result
     Ok(generation)
 }
 
+/// Sector-granular writes leave the slot padding unwritten, so the file length
+/// has to be extended to the slot end explicitly: readers still address whole
+/// slots and would otherwise stop at EOF. Extending the length moves no data,
+/// so the padding stays a hole instead of a written zero range.
+fn ensure_sector_write_slot_len(segment: &ExtentStoreSegment, slot_end: u64) -> Result<()> {
+    let current_len = segment
+        .file
+        .metadata()
+        .map_err(|error| {
+            StoreError::Transport(format!(
+                "failed to stat extent store segment {}: {error}",
+                segment.path.display()
+            ))
+        })?
+        .len();
+    if current_len >= slot_end {
+        return Ok(());
+    }
+    segment.file.set_len(slot_end).map_err(|error| {
+        StoreError::Transport(format!(
+            "failed to extend extent store segment {}: {error}",
+            segment.path.display()
+        ))
+    })
+}
 fn reserve_extent_store_record_space(
     inner: &mut ExtentStoreEngineInner,
     root: &ExtentStorePath,
@@ -2929,6 +3085,7 @@ fn reserve_extent_store_record_space(
     dead_non_active_segments: &mut Vec<u64>,
     record_stage: &mut dyn FnMut(&'static str, std::time::Duration),
     record_len: u64,
+    sector_writes: bool,
 ) -> Result<ExtentStoreRecordAllocation> {
     if let Some((segment_id, offset)) = inner.free_extents.take_exact_aligned(record_len) {
         if !inner.segments.contains_key(&segment_id) {
@@ -3011,6 +3168,9 @@ fn reserve_extent_store_record_space(
             inner.segment_size,
             segment_preallocate_enabled(),
         )?;
+        if sector_writes {
+            ensure_sector_write_slot_len(segment, write_end)?;
+        }
     }
     let generation = reserve_extent_store_generation(inner)?;
     inner.active_offset = write_end;
@@ -3045,6 +3205,7 @@ fn reserve_encoded_extent_store_record<'record>(
         context.dead_non_active_segments,
         context.record_stage,
         encoded.record_len,
+        context.sector_writes,
     ) {
         Ok(allocation) => allocation,
         Err(error) => {
@@ -3121,6 +3282,8 @@ fn with_disjoint_cold_read_buffers(
                 *index,
                 reads[*index].cold_backing.object_locator.clone(),
                 reads[*index].cold_backing.length,
+                reads[*index].allow_intermediate_buffer,
+                reads[*index].allow_padded_direct_read,
             )
         })
         .collect::<Vec<_>>();
@@ -3130,26 +3293,36 @@ fn with_disjoint_cold_read_buffers(
         .collect::<Vec<_>>();
     let mut read_requests = metadata
         .iter()
-        .map(|(index, locator, expected_len)| {
-            let dst = slots[*index]
-                .take()
-                .expect("each cold backend batch read index should be unique");
-            ExtentStoreRead {
+        .map(
+            |(
+                index,
                 locator,
-                expected_len: *expected_len,
-                dst,
-            }
-        })
+                expected_len,
+                allow_intermediate_buffer,
+                allow_padded_direct_read,
+            )| {
+                let dst = slots[*index]
+                    .take()
+                    .expect("each cold backend batch read index should be unique");
+                ExtentStoreRead {
+                    locator,
+                    expected_len: *expected_len,
+                    dst,
+                    allow_intermediate_buffer: *allow_intermediate_buffer,
+                    allow_padded_direct_read: *allow_padded_direct_read,
+                }
+            },
+        )
         .collect::<Vec<_>>();
     let results = f(&mut read_requests);
     metadata
         .into_iter()
         .zip(results)
-        .map(|((index, _, _), result)| (index, result))
+        .map(|((index, _, _, _, _), result)| (index, result))
         .collect()
 }
 
-struct AlignedExtentStoreBuffer {
+pub(super) struct AlignedExtentStoreBuffer {
     ptr: *mut u8,
     len: usize,
 }
@@ -3165,7 +3338,7 @@ impl AlignedExtentStoreBuffer {
         Ok(buffer)
     }
 
-    fn uninitialized(len: usize) -> Result<Self> {
+    pub(super) fn uninitialized(len: usize) -> Result<Self> {
         if len == 0 {
             return Ok(Self {
                 ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
@@ -3274,10 +3447,10 @@ fn direct_file_for_write<'a>(
 }
 
 fn write_lane(write: &ReservedExtentStoreWrite<'_>) -> ExtentStoreWriteLane {
-    if direct_record_io_compatible(write.locator.offset, &write.record) {
+    if write.direct_file.is_some()
+        && direct_record_io_compatible(write.locator.offset, &write.record)
+    {
         ExtentStoreWriteLane::Direct
-    } else if direct_file_for_write(write).is_some() {
-        ExtentStoreWriteLane::DirectScratch
     } else {
         ExtentStoreWriteLane::Buffered
     }
@@ -3285,15 +3458,49 @@ fn write_lane(write: &ReservedExtentStoreWrite<'_>) -> ExtentStoreWriteLane {
 
 #[cfg_attr(test, allow(dead_code))]
 fn direct_record_io_compatible(offset: u64, record: &EncodedExtentStoreRecord<'_>) -> bool {
+    let granularity = record.write_granularity();
     is_aligned_u64(offset)
         && is_aligned_u64(record.record_len)
-        && direct_iovec_compatible(&record.prefix)
-        && record.payload.direct_io_compatible()
-        && direct_iovec_compatible(&record.suffix_padding)
+        && write_iovec_compatible(record.header_window(), granularity)
+        && record.payload.io_compatible(granularity)
+        && write_iovec_compatible(record.tail_padding(), granularity)
+}
+
+fn write_iovec_compatible(buffer: &[u8], granularity: u64) -> bool {
+    buffer.is_empty()
+        || (is_aligned_usize(buffer.as_ptr() as usize)
+            && (buffer.len() as u64).is_multiple_of(granularity))
 }
 
 fn direct_payload_io_compatible(offset: u64, payload: &[u8]) -> bool {
     is_aligned_u64(offset) && direct_iovec_compatible(payload)
+}
+
+fn direct_read_len(
+    locator: &ExtentStoreLocator,
+    dst: &[u8],
+    allow_padded_direct_read: bool,
+) -> Option<usize> {
+    if !direct_reads_enabled() || !is_aligned_usize(dst.as_ptr() as usize) {
+        return None;
+    }
+    let payload_start = locator.offset.checked_add(locator.value_offset)?;
+    if !is_aligned_u64(payload_start) {
+        return None;
+    }
+    let aligned_len = align_up(locator.value_len, EXTENT_STORE_ALIGNMENT);
+    let aligned_len = usize::try_from(aligned_len).ok()?;
+    if locator.value_len as usize != aligned_len && !allow_padded_direct_read {
+        return None;
+    }
+    if dst.len() < aligned_len {
+        return None;
+    }
+    let physical_available = locator.record_len.checked_sub(locator.value_offset)?;
+    if aligned_len as u64 > physical_available {
+        return None;
+    }
+    Some(aligned_len)
 }
 
 fn direct_iovec_compatible(buffer: &[u8]) -> bool {
@@ -3627,18 +3834,27 @@ fn write_all_at_blocking(
 
 fn write_vectored_all_at_blocking(
     file: &ExtentStoreFile,
-    mut offset: u64,
+    offset: u64,
     record: &EncodedExtentStoreRecord<'_>,
 ) -> Result<()> {
+    write_chunks_at_blocking(file, offset, record, false)
+}
+
+fn write_chunks_at_blocking(
+    file: &ExtentStoreFile,
+    offset: u64,
+    record: &EncodedExtentStoreRecord<'_>,
+    direct: bool,
+) -> Result<()> {
     let mut written = 0usize;
-    while written < record.record_len as usize {
-        let iovecs = record.iovecs_from(written);
+    while let Some((delta, chunk_len, skip)) = record.chunk_at(written) {
+        let iovecs = record.chunk_iovecs(delta, skip);
         let result = unsafe {
             libc::pwritev(
                 file.as_raw_fd(),
                 iovecs.as_ptr(),
                 iovecs.len() as i32,
-                offset as libc::off_t,
+                (offset + delta + skip as u64) as libc::off_t,
             )
         };
         if result < 0 {
@@ -3653,50 +3869,25 @@ fn write_vectored_all_at_blocking(
             ));
         }
         let result = result as usize;
+        if direct
+            && result < chunk_len - skip
+            && !result.is_multiple_of(record.write_granularity() as usize)
+        {
+            return Err(StoreError::Transport(format!(
+                "extent store blocking direct write completed at unaligned boundary: {result} bytes"
+            )));
+        }
         written = written.saturating_add(result);
-        offset = offset.saturating_add(result as u64);
     }
     Ok(())
 }
 
 fn write_vectored_all_direct_at_blocking(
     file: &ExtentStoreFile,
-    mut offset: u64,
+    offset: u64,
     record: &EncodedExtentStoreRecord<'_>,
 ) -> Result<()> {
-    let mut written = 0usize;
-    while written < record.record_len as usize {
-        let remaining = record.record_len as usize - written;
-        let iovecs = record.iovecs_from(written);
-        let result = unsafe {
-            libc::pwritev(
-                file.as_raw_fd(),
-                iovecs.as_ptr(),
-                iovecs.len() as i32,
-                offset as libc::off_t,
-            )
-        };
-        if result < 0 {
-            return Err(StoreError::Transport(format!(
-                "extent store blocking direct pwritev failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        if result == 0 {
-            return Err(StoreError::Transport(
-                "extent store direct write completed with zero bytes".to_string(),
-            ));
-        }
-        let result = result as usize;
-        if result < remaining && !result.is_multiple_of(EXTENT_STORE_ALIGNMENT as usize) {
-            return Err(StoreError::Transport(format!(
-                "extent store blocking direct write completed at unaligned boundary: {result} bytes"
-            )));
-        }
-        written = written.saturating_add(result);
-        offset = offset.saturating_add(result as u64);
-    }
-    Ok(())
+    write_chunks_at_blocking(file, offset, record, true)
 }
 
 fn read_exact_with_scratch_at_blocking(
@@ -3762,6 +3953,76 @@ fn read_exact_at_blocking(
 }
 
 impl<'a> EncodedExtentStoreRecord<'a> {
+    fn write_granularity(&self) -> u64 {
+        if self.sector_writes {
+            EXTENT_STORE_WRITE_SECTOR_BYTES
+        } else {
+            EXTENT_STORE_ALIGNMENT
+        }
+    }
+
+    /// Bytes the write actually puts on the device.
+    fn written_len(&self) -> usize {
+        if self.sector_writes {
+            self.header_len + self.payload_written_len
+        } else {
+            self.record_len as usize
+        }
+    }
+
+    fn header_window(&self) -> &[u8] {
+        &self.prefix[..self.header_len]
+    }
+
+    fn tail_padding(&self) -> &[u8] {
+        let pad = if self.sector_writes {
+            self.payload_written_len
+                .saturating_sub(self.value_len as usize)
+        } else {
+            self.suffix_padding.len()
+        };
+        &self.suffix_padding[..pad]
+    }
+
+    /// Next chunk to submit for a write that already pushed `written` bytes.
+    /// Returns `(offset delta from the slot start, chunk length, bytes of the
+    /// chunk already written)`.
+    fn chunk_at(&self, written: usize) -> Option<(u64, usize, usize)> {
+        if !self.sector_writes {
+            let total = self.record_len as usize;
+            return (written < total).then_some((0, total, written));
+        }
+        if written < self.header_len {
+            return Some((0, self.header_len, written));
+        }
+        let payload_written = written - self.header_len;
+        (payload_written < self.payload_written_len).then_some((
+            self.value_offset,
+            self.payload_written_len,
+            payload_written,
+        ))
+    }
+
+    fn chunk_iovecs(&self, delta: u64, skip: usize) -> Vec<libc::iovec> {
+        if !self.sector_writes {
+            return self.iovecs_from(skip);
+        }
+        let mut remaining_skip = skip;
+        let mut iovecs = Vec::with_capacity(2 + self.payload.slice_count());
+        if delta == 0 {
+            push_iovec_after_skip(
+                &mut iovecs,
+                &self.prefix[..self.header_len],
+                &mut remaining_skip,
+            );
+        } else {
+            self.payload
+                .push_iovecs_after_skip(&mut iovecs, &mut remaining_skip);
+            push_iovec_after_skip(&mut iovecs, self.tail_padding(), &mut remaining_skip);
+        }
+        iovecs
+    }
+
     fn iovecs_from(&self, written: usize) -> Vec<libc::iovec> {
         let mut remaining_skip = written;
         let mut iovecs = Vec::with_capacity(2 + self.payload.slice_count());
@@ -3778,6 +4039,15 @@ impl<'a> EncodedExtentStorePayload<'a> {
         match self {
             Self::Borrowed(_) => 1,
             Self::BorrowedSlices(slices) => slices.len(),
+        }
+    }
+
+    fn io_compatible(&self, granularity: u64) -> bool {
+        match self {
+            Self::Borrowed(payload) => write_iovec_compatible(payload, granularity),
+            Self::BorrowedSlices(payloads) => payloads
+                .iter()
+                .all(|payload| write_iovec_compatible(payload, granularity)),
         }
     }
 
@@ -3848,6 +4118,7 @@ struct PackedExtentStoreRecord<'a> {
 fn encode_packed_extent_store_records<'a>(
     writes: &[ExtentStoreWrite<'a>],
     buffer_pool: &std::sync::Arc<ExtentStoreBufferPool>,
+    sector_writes: bool,
 ) -> Vec<PackedExtentStoreRecord<'a>> {
     let mut records = Vec::new();
     let mut cursor = 0usize;
@@ -3887,6 +4158,7 @@ fn encode_packed_extent_store_records<'a>(
             start,
             cursor,
             buffer_pool,
+            sector_writes,
         ));
     }
     records
@@ -3902,6 +4174,7 @@ fn encode_packed_extent_store_record<'a>(
     start: usize,
     end: usize,
     buffer_pool: &std::sync::Arc<ExtentStoreBufferPool>,
+    sector_writes: bool,
 ) -> PackedExtentStoreRecord<'a> {
     let entry_count = (end - start) as u32;
     let index_len = entry_count as u64 * EXTENT_STORE_PACKED_ENTRY_INDEX_LEN;
@@ -3977,6 +4250,18 @@ fn encode_packed_extent_store_record<'a>(
             prefix,
             payload: EncodedExtentStorePayload::BorrowedSlices(payload_slices),
             suffix_padding,
+            sector_writes,
+            header_len: extent_store_header_window_len(
+                EXTENT_STORE_HEADER_LEN
+                    + entry_count as usize * EXTENT_STORE_PACKED_ENTRY_INDEX_LEN as usize,
+                value_offset,
+                sector_writes,
+            ),
+            payload_written_len: extent_store_payload_window_len(
+                value_len,
+                record_len - value_offset,
+                sector_writes,
+            ),
         })
     })();
     PackedExtentStoreRecord {
@@ -4011,6 +4296,7 @@ fn encode_extent_store_record<'a>(
     payload: &'a [u8],
     checksum: Option<u64>,
     buffer_pool: &std::sync::Arc<ExtentStoreBufferPool>,
+    sector_writes: bool,
 ) -> Result<EncodedExtentStoreRecord<'a>> {
     let logical_locator = logical_locator.as_bytes();
     let record_header = ExtentStoreRecordHeader::single(
@@ -4043,7 +4329,68 @@ fn encode_extent_store_record<'a>(
         prefix,
         payload: EncodedExtentStorePayload::Borrowed(payload),
         suffix_padding: zeroed_extent_store_pool_buffer(buffer_pool, suffix_len)?,
+        sector_writes,
+        header_len: extent_store_header_window_len(
+            EXTENT_STORE_HEADER_LEN + logical_locator.len(),
+            value_offset,
+            sector_writes,
+        ),
+        payload_written_len: extent_store_payload_window_len(
+            value_len,
+            record_len - value_offset,
+            sector_writes,
+        ),
     })
+}
+
+fn extent_store_write_granularity(sector_writes: bool) -> u64 {
+    if sector_writes {
+        EXTENT_STORE_WRITE_SECTOR_BYTES
+    } else {
+        EXTENT_STORE_ALIGNMENT
+    }
+}
+
+fn extent_store_header_window_len(
+    header_used: usize,
+    value_offset: u64,
+    sector_writes: bool,
+) -> usize {
+    let granularity = extent_store_write_granularity(sector_writes) as usize;
+    let rounded = header_used.div_ceil(granularity) * granularity;
+    rounded.min(value_offset as usize)
+}
+
+fn extent_store_payload_window_len(value_len: u64, capacity: u64, sector_writes: bool) -> usize {
+    align_up(value_len, extent_store_write_granularity(sector_writes)).min(capacity) as usize
+}
+
+/// Probes whether the segment filesystem accepts O_DIRECT I/O at device-sector
+/// granularity. Slots stay alignment-sized either way; the probe only decides
+/// whether the padding around the header and the payload can stay unwritten.
+fn extent_store_sector_writes_supported(segments_dir: &ExtentStorePath) -> bool {
+    if env_u64("MC_STORE_RS_EXTENT_SECTOR_WRITES", 1) == 0 {
+        return false;
+    }
+    let probe = segments_dir.join(".sector-write-probe");
+    let Ok(file) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&probe)
+    else {
+        return false;
+    };
+    let supported = AlignedExtentStoreBuffer::zeroed(EXTENT_STORE_WRITE_SECTOR_BYTES as usize)
+        .map(|buffer| {
+            file.write_at(&buffer[..], 0)
+                .map(|written| written == EXTENT_STORE_WRITE_SECTOR_BYTES as usize)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&probe);
+    supported
 }
 
 fn zeroed_extent_store_pool_buffer(
@@ -4403,6 +4750,8 @@ mod extent_store_engine_tests {
                 locator,
                 expected_len: case.payload.len() as u64,
                 dst: buffer.as_mut_slice(),
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
             })
             .collect::<Vec<_>>();
 
@@ -4489,6 +4838,8 @@ mod extent_store_engine_tests {
                 locator,
                 expected_len: payload.len() as u64,
                 dst: buffer.as_mut_slice(),
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
             })
             .collect::<Vec<_>>();
         let before_coalesced_read = engine.io_stats();
@@ -4571,6 +4922,8 @@ mod extent_store_engine_tests {
                 locator,
                 expected_len: payload.len() as u64,
                 dst: buffer.as_mut_slice(),
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
             })
             .collect::<Vec<_>>();
         let packed_results = engine.get_batch_into(&mut packed_reads);
@@ -4678,6 +5031,8 @@ mod extent_store_engine_tests {
             .map(|(cold_backing, buffer)| ColdObjectRead {
                 cold_backing,
                 dst: buffer,
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
             })
             .collect::<Vec<_>>();
         let read_results = backend.get_objects_into_batch(&mut reads);
@@ -4703,6 +5058,79 @@ mod extent_store_engine_tests {
             assert!(!backend
                 .delete_object(cold_backing)
                 .expect("second backend delete should succeed"));
+        }
+    }
+
+    #[test]
+    fn extent_store_recovery_reads_legacy_manifest_until_log_covers_it() {
+        let root = test_extent_store_root("legacy-manifest");
+        let segment_size = 1024 * 1024;
+        let payload = b"legacy-manifest-payload";
+        let materialized = {
+            let backend =
+                ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+                    .expect("backend should start");
+            backend
+                .put_object(&kvcache_cold_backing("legacy-key", payload), payload)
+                .expect("put should succeed")
+        };
+        let manifest = ColdObjectManifest {
+            key: ObjectKey::new("tenant::legacy-key".to_string()),
+            namespace: None,
+            logical_key: Some("legacy-key".to_string()),
+            canonical_key: Some("tenant/default/default/legacy-key".to_string()),
+            sharing_scope: None,
+            qos_tier: None,
+            route_version: RouteVersion(1),
+            cold_tier_id: "kvcache-extent".to_string(),
+            object_locator: materialized.object_locator.clone(),
+            length: payload.len() as u64,
+            checksum: materialized.checksum,
+        };
+        let encoded = encode_cold_object_manifest(&manifest).expect("manifest should encode");
+        let directory = root.path().join("manifests");
+        std::fs::create_dir_all(&directory).expect("legacy manifest directory should be created");
+        let file_name = format!("{}.bin", encode_backend_component(&manifest.object_locator));
+        std::fs::write(directory.join(file_name), encoded)
+            .expect("legacy manifest should be written");
+
+        let device = legacy_manifest_device(root.path());
+        let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+            .expect("backend should restart");
+        let (recovered, clean) = backend
+            .scan_recovered_objects(&device)
+            .expect("legacy manifest should scan");
+        assert!(clean);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(
+            recovered[0].manifest.object_locator,
+            materialized.object_locator
+        );
+
+        backend
+            .delete_object(&materialized)
+            .expect("delete should succeed");
+        drop(backend);
+        let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
+            .expect("backend should restart after delete");
+        let (recovered, clean) = backend
+            .scan_recovered_objects(&device)
+            .expect("scan after delete should succeed");
+        assert!(clean);
+        assert!(recovered.is_empty());
+    }
+
+    fn legacy_manifest_device(root: &std::path::Path) -> ResolvedColdTierTarget {
+        ResolvedColdTierTarget {
+            cold_tier_id: "kvcache-extent".to_string(),
+            kind: ColdTierKind::Ssd,
+            target: mooncake_store_core::ColdTierTargetSpec::Directory {
+                path: root.display().to_string(),
+            },
+            root_dir: root.to_path_buf(),
+            ssd_engine: ColdTierSsdEngine::ExtentStore,
+            capacity_override_bytes: None,
+            tags: Vec::new(),
         }
     }
 
@@ -5068,6 +5496,74 @@ mod extent_store_engine_tests {
         assert!(!packed_extent_store_write_eligible(&write));
     }
 
+    #[test]
+    fn sector_writes_send_only_header_and_payload() {
+        let counters = std::sync::Arc::new(ExtentStoreIoCounters::default());
+        let pool = std::sync::Arc::new(ExtentStoreBufferPool::new(counters));
+        let payload = vec![0x5au8; 1024];
+        let sector = encode_extent_store_record("kv/sector", &payload, None, &pool, true)
+            .expect("record should encode");
+        let legacy = encode_extent_store_record("kv/sector", &payload, None, &pool, false)
+            .expect("record should encode");
+
+        // The slot stays alignment-sized; only the header sector and the
+        // payload reach the device.
+        assert_eq!(sector.record_len, 2 * EXTENT_STORE_ALIGNMENT);
+        assert_eq!(sector.value_offset, EXTENT_STORE_ALIGNMENT);
+        assert_eq!(sector.written_len(), 1536);
+        assert_eq!(sector.chunk_at(0), Some((0, 512, 0)));
+        assert_eq!(
+            sector.chunk_at(512),
+            Some((EXTENT_STORE_ALIGNMENT, 1024, 0))
+        );
+        assert_eq!(sector.chunk_at(1536), None);
+        assert_eq!(
+            sector
+                .chunk_iovecs(EXTENT_STORE_ALIGNMENT, 0)
+                .iter()
+                .map(|iov| iov.iov_len)
+                .sum::<usize>(),
+            1024
+        );
+
+        // Without sector-granular I/O the whole slot is still written.
+        assert_eq!(legacy.value_offset, EXTENT_STORE_ALIGNMENT);
+        assert_eq!(legacy.written_len(), legacy.record_len as usize);
+        assert_eq!(legacy.chunk_at(0), Some((0, legacy.record_len as usize, 0)));
+    }
+
+    #[test]
+    fn sector_writes_round_trip_through_engine() {
+        let root = test_extent_store_root("sector-writes-roundtrip");
+        let payload = vec![0x5au8; 1024];
+        let locator = {
+            let engine = ExtentStoreEngine::new(root.path()).expect("extent store should start");
+            let locator = engine
+                .put("kv/sector-rt", &payload)
+                .expect("sector write should succeed");
+            let decoded = ExtentStoreLocator::decode(&locator).expect("locator should decode");
+            assert_eq!(decoded.value_offset, EXTENT_STORE_ALIGNMENT);
+            assert_eq!(decoded.record_len, 2 * EXTENT_STORE_ALIGNMENT);
+            let mut read_back = vec![0u8; payload.len()];
+            engine
+                .get_decoded_into(&decoded, payload.len() as u64, &mut read_back)
+                .expect("sector read should succeed");
+            assert_eq!(read_back, payload);
+            locator
+        };
+
+        // A restarted engine probes again and must read the record written
+        // with that same probe result.
+        let engine = ExtentStoreEngine::new(root.path()).expect("extent store should restart");
+        let decoded = ExtentStoreLocator::decode(&locator).expect("locator should decode");
+        let mut read_back = vec![0u8; payload.len()];
+        engine
+            .get_decoded_into(&decoded, payload.len() as u64, &mut read_back)
+            .expect("restarted read should succeed");
+        assert_eq!(read_back, payload);
+        assert!(engine.delete(&locator).expect("delete should succeed"));
+    }
+
     // --- direct_iovec_compatible ---
 
     #[test]
@@ -5080,7 +5576,7 @@ mod extent_store_engine_tests {
         let counters = std::sync::Arc::new(ExtentStoreIoCounters::default());
         let pool = std::sync::Arc::new(ExtentStoreBufferPool::new(counters));
         let payload = vec![0x5au8; EXTENT_STORE_ALIGNMENT as usize + 17];
-        let record = encode_extent_store_record("unaligned/key", &payload, None, &pool)
+        let record = encode_extent_store_record("unaligned/key", &payload, None, &pool, false)
             .expect("record should encode");
 
         assert_eq!(record.value_len, payload.len() as u64);
@@ -5117,7 +5613,7 @@ mod extent_store_engine_tests {
             let key = "k".repeat(key_len);
             for value_len in value_lengths {
                 let payload = vec![0xabu8; value_len];
-                let record = encode_extent_store_record(&key, &payload, None, &pool)
+                let record = encode_extent_store_record(&key, &payload, None, &pool, false)
                     .expect("boundary record should encode");
                 let expected_value_offset = align_up(
                     (EXTENT_STORE_HEADER_LEN + key_len) as u64,
@@ -5197,7 +5693,7 @@ mod extent_store_engine_tests {
         let key = "k".repeat(max_bytes - EXTENT_STORE_HEADER_LEN);
 
         assert!(matches!(
-            encode_extent_store_record(&key, &[0x5a], None, &pool),
+            encode_extent_store_record(&key, &[0x5a], None, &pool, false),
             Err(StoreError::Backpressure(_))
         ));
         assert!(pool.state.lock().allocated_bytes <= max_bytes);
@@ -5221,7 +5717,7 @@ mod extent_store_engine_tests {
                 checksum: None,
             },
         ];
-        let mut packed = encode_packed_extent_store_records(&writes, &pool);
+        let mut packed = encode_packed_extent_store_records(&writes, &pool, false);
         let record = packed
             .pop()
             .expect("writes should form one packed record")
@@ -5242,7 +5738,7 @@ mod extent_store_engine_tests {
     }
 
     #[test]
-    fn packed_unaligned_payloads_use_one_direct_scratch_write() {
+    fn packed_unaligned_payloads_use_buffered_write_without_staging() {
         let root = test_extent_store_root("packed-direct-scratch-write");
         let engine =
             ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 64)
@@ -5275,11 +5771,11 @@ mod extent_store_engine_tests {
         let locators = engine
             .put_batch(&writes)
             .into_iter()
-            .map(|result| result.expect("packed direct scratch write should succeed"))
+            .map(|result| result.expect("packed buffered write should succeed"))
             .collect::<Vec<_>>();
         let delta = engine.io_stats().delta_since(before);
-        assert_eq!(delta.direct_scratch_write_ops, 1);
-        assert_eq!(delta.buffered_write_ops, 0);
+        assert_eq!(delta.direct_scratch_write_ops, 0);
+        assert_eq!(delta.buffered_write_ops, 1);
         for ((locator, write), expected) in
             locators.iter().zip(writes.iter()).zip([&first, &second])
         {
@@ -5365,7 +5861,7 @@ mod extent_store_engine_tests {
     }
 
     #[test]
-    fn direct_and_direct_scratch_share_one_worker_batch() {
+    fn unaligned_record_does_not_stage_or_downgrade_aligned_records() {
         let root = test_extent_store_root("direct-family-single-batch");
         let engine =
             ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 512)
@@ -5408,14 +5904,17 @@ mod extent_store_engine_tests {
         }
         let delta = engine.io_stats().delta_since(before);
         assert_eq!(delta.direct_write_ops, 2);
-        assert_eq!(delta.direct_scratch_write_ops, 1);
-        assert_eq!(delta.buffered_write_ops, 0);
-        assert_eq!(delta.worker_write_batches, 1);
-        assert_eq!(delta.worker_write_batch_ops, 3);
+        assert_eq!(delta.direct_scratch_write_ops, 0);
+        assert_eq!(delta.buffered_write_ops, 1);
+        // Sector-granular writes submit the header and the payload separately.
+        assert_eq!(
+            delta.worker_write_batch_ops,
+            if engine.sector_writes { 6 } else { 3 }
+        );
     }
 
     #[test]
-    fn unaligned_payload_uses_direct_scratch_write() {
+    fn unaligned_payload_uses_buffered_io_without_staging() {
         let root = test_extent_store_root("direct-scratch-write");
         let engine =
             ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 512)
@@ -5436,16 +5935,16 @@ mod extent_store_engine_tests {
             .put("direct/scratch/unaligned", &payload)
             .expect("unaligned payload should write");
         let delta = engine.io_stats().delta_since(before);
-        assert_eq!(delta.direct_scratch_write_ops, 1);
-        assert_eq!(delta.buffered_write_ops, 0);
+        assert_eq!(delta.direct_scratch_write_ops, 0);
+        assert_eq!(delta.buffered_write_ops, 1);
         let mut destination = vec![0u8; payload.len()];
         let before_read = engine.io_stats();
         engine
             .get_into(&locator, payload.len() as u64, &mut destination)
             .expect("unaligned payload should read");
         let read_delta = engine.io_stats().delta_since(before_read);
-        assert_eq!(read_delta.direct_scratch_read_ops, 1);
-        assert_eq!(read_delta.buffered_read_ops, 0);
+        assert_eq!(read_delta.direct_scratch_read_ops, 0);
+        assert_eq!(read_delta.buffered_read_ops, 1);
         assert_eq!(destination, payload);
         assert_eq!(
             engine
@@ -5457,8 +5956,8 @@ mod extent_store_engine_tests {
     }
 
     #[test]
-    fn blocking_direct_scratch_reads_unaligned_lengths() {
-        let root = test_extent_store_root("blocking-direct-scratch-read");
+    fn blocking_unaligned_reads_use_final_buffer_without_staging() {
+        let root = test_extent_store_root("blocking-unaligned-final-buffer");
         let mut engine =
             ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 64)
                 .expect("engine should start");
@@ -5472,6 +5971,7 @@ mod extent_store_engine_tests {
             return;
         }
         engine.io = ExtentStoreIo::Blocking(Mutex::new(ExtentStoreBlockingIo));
+        let before = engine.io_stats();
 
         for value_len in [1usize, 4095, 4097] {
             let payload = vec![(value_len % 251) as u8; value_len];
@@ -5487,6 +5987,160 @@ mod extent_store_engine_tests {
             );
             assert_eq!(destination, payload);
         }
+        let delta = engine.io_stats().delta_since(before);
+        assert_eq!(delta.direct_scratch_write_ops, 0);
+        assert_eq!(delta.direct_scratch_read_ops, 0);
+        assert_eq!(delta.buffered_write_ops, 3);
+        assert_eq!(delta.buffered_read_ops, 3);
+    }
+
+    #[test]
+    fn padded_final_buffer_reads_unaligned_logical_length_with_direct_io() {
+        let root = test_extent_store_root("direct-padded-final-buffer");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 64)
+                .expect("engine should start");
+        if !matches!(&engine.io, ExtentStoreIo::WorkerPair(_))
+            || engine
+                .inner
+                .lock()
+                .segments
+                .values()
+                .any(|segment| segment.direct_file.is_none())
+        {
+            return;
+        }
+        let payload = vec![0x6du8; EXTENT_STORE_ALIGNMENT as usize + 17];
+        let locator = engine
+            .put("direct/padded-final-buffer", &payload)
+            .expect("payload should write");
+        let io_len = align_up(payload.len() as u64, EXTENT_STORE_ALIGNMENT) as usize;
+        let mut destination =
+            AlignedExtentStoreBuffer::uninitialized(io_len).expect("destination should allocate");
+        destination.fill(0xcd);
+        let before = engine.io_stats();
+
+        assert_eq!(
+            engine
+                .get_batch_into(&mut [ExtentStoreRead {
+                    locator: &locator,
+                    expected_len: payload.len() as u64,
+                    dst: &mut destination,
+                    allow_intermediate_buffer: false,
+                    allow_padded_direct_read: true,
+                }])
+                .pop()
+                .expect("padded direct read should return a result")
+                .expect("padded direct read should succeed"),
+            Some(payload.len())
+        );
+
+        let delta = engine.io_stats().delta_since(before);
+        assert_eq!(&destination[..payload.len()], payload.as_slice());
+        assert_eq!(delta.direct_read_ops, 1);
+        assert_eq!(delta.direct_scratch_read_ops, 0);
+        assert_eq!(delta.buffered_read_ops, 0);
+    }
+
+    #[test]
+    fn get_into_preserves_oversized_aligned_destination_tail() {
+        let root = test_extent_store_root("direct-read-tail");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 64)
+                .expect("engine should start");
+        let payload = vec![0x4au8; EXTENT_STORE_ALIGNMENT as usize + 17];
+        let locator = engine
+            .put("direct/read-tail", &payload)
+            .expect("payload should write");
+        let io_len = align_up(payload.len() as u64, EXTENT_STORE_ALIGNMENT) as usize;
+        let mut destination =
+            AlignedExtentStoreBuffer::uninitialized(io_len).expect("destination should allocate");
+        destination.fill(0xcd);
+
+        assert_eq!(
+            engine
+                .get_into(&locator, payload.len() as u64, &mut destination)
+                .expect("logical get should succeed"),
+            Some(payload.len())
+        );
+        assert_eq!(&destination[..payload.len()], payload.as_slice());
+        assert!(destination[payload.len()..]
+            .iter()
+            .all(|byte| *byte == 0xcd));
+    }
+
+    #[test]
+    fn packed_restore_reads_each_final_buffer_without_coalescing_copy() {
+        let root = test_extent_store_root("packed-final-buffers");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 64)
+                .expect("engine should start");
+        if !matches!(&engine.io, ExtentStoreIo::WorkerPair(_))
+            || engine
+                .inner
+                .lock()
+                .segments
+                .values()
+                .any(|segment| segment.direct_file.is_none())
+        {
+            return;
+        }
+        let first = vec![0x31u8; 1536];
+        let second = vec![0x72u8; 2049];
+        let writes = [
+            ExtentStoreWrite {
+                logical_locator: "packed/final/a",
+                payload: &first,
+                checksum: None,
+            },
+            ExtentStoreWrite {
+                logical_locator: "packed/final/b",
+                payload: &second,
+                checksum: None,
+            },
+        ];
+        let locators = engine
+            .put_batch(&writes)
+            .into_iter()
+            .map(|result| result.expect("packed payload should write"))
+            .collect::<Vec<_>>();
+        let mut first_dst =
+            AlignedExtentStoreBuffer::uninitialized(EXTENT_STORE_ALIGNMENT as usize)
+                .expect("first destination should allocate");
+        let mut second_dst =
+            AlignedExtentStoreBuffer::uninitialized(EXTENT_STORE_ALIGNMENT as usize)
+                .expect("second destination should allocate");
+        first_dst.fill(0xcd);
+        second_dst.fill(0xcd);
+        let mut reads = [
+            ExtentStoreRead {
+                locator: &locators[0],
+                expected_len: first.len() as u64,
+                dst: &mut first_dst,
+                allow_intermediate_buffer: false,
+                allow_padded_direct_read: false,
+            },
+            ExtentStoreRead {
+                locator: &locators[1],
+                expected_len: second.len() as u64,
+                dst: &mut second_dst,
+                allow_intermediate_buffer: false,
+                allow_padded_direct_read: false,
+            },
+        ];
+        let before = engine.io_stats();
+
+        let results = engine.get_batch_into(&mut reads);
+
+        assert!(results.into_iter().all(|result| result.is_ok()));
+        assert_eq!(&first_dst[..first.len()], first.as_slice());
+        assert_eq!(&second_dst[..second.len()], second.as_slice());
+        assert!(first_dst[first.len()..].iter().all(|byte| *byte == 0xcd));
+        assert!(second_dst[second.len()..].iter().all(|byte| *byte == 0xcd));
+        let delta = engine.io_stats().delta_since(before);
+        assert_eq!(delta.direct_scratch_read_ops, 0);
+        assert_eq!(delta.coalesced_read_groups, 0);
+        assert_eq!(delta.direct_read_ops + delta.buffered_read_ops, 2);
     }
 
     #[test]
@@ -5558,9 +6212,18 @@ mod extent_store_engine_tests {
             .expect("small scratch payload should write");
 
         let mut large_dst = vec![0u8; large.len()];
+        let mut large_reads = [ExtentStoreRead {
+            locator: &large_locator,
+            expected_len: large.len() as u64,
+            dst: &mut large_dst,
+            allow_intermediate_buffer: true,
+            allow_padded_direct_read: false,
+        }];
         assert_eq!(
             engine
-                .get_into(&large_locator, large.len() as u64, &mut large_dst)
+                .get_batch_into(&mut large_reads)
+                .pop()
+                .expect("large scratch read should return a result")
                 .expect("large scratch payload should read"),
             Some(large.len())
         );
@@ -5568,9 +6231,18 @@ mod extent_store_engine_tests {
 
         let before = engine.io_stats();
         let mut small_dst = vec![0u8; small.len()];
+        let mut small_reads = [ExtentStoreRead {
+            locator: &small_locator,
+            expected_len: small.len() as u64,
+            dst: &mut small_dst,
+            allow_intermediate_buffer: true,
+            allow_padded_direct_read: false,
+        }];
         assert_eq!(
             engine
-                .get_into(&small_locator, small.len() as u64, &mut small_dst)
+                .get_batch_into(&mut small_reads)
+                .pop()
+                .expect("small scratch read should return a result")
                 .expect("small scratch payload should read"),
             Some(small.len())
         );
@@ -5742,8 +6414,8 @@ mod extent_store_engine_tests {
     }
 
     #[test]
-    fn fatal_ring_error_closes_worker_before_releasing_direct_scratch() {
-        let root = test_extent_store_root("direct-scratch-fatal-ring-error");
+    fn fatal_ring_error_closes_worker_after_direct_write_failure() {
+        let root = test_extent_store_root("direct-fatal-ring-error");
         let engine =
             ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 64)
                 .expect("engine should start");
@@ -5755,16 +6427,16 @@ mod extent_store_engine_tests {
             .queue
             .fail_after_submit
             .store(true, AtomicOrdering::SeqCst);
-        let payload = vec![0x5au8; EXTENT_STORE_ALIGNMENT as usize + 17];
+        let payload = aligned_kvcache_payload(EXTENT_STORE_ALIGNMENT as usize, 0x5a);
 
         assert!(matches!(
-            engine.put("fatal-ring/first", &payload),
+            engine.put("fatal-ring/first", payload.as_slice()),
             Err(StoreError::Transport(_))
         ));
         assert!(worker.queue.state.lock().shutdown);
         assert_eq!(worker.scratch_arena.state.lock().leased_bytes, 0);
         assert!(matches!(
-            engine.put("fatal-ring/second", &payload),
+            engine.put("fatal-ring/second", payload.as_slice()),
             Err(StoreError::Transport(_))
         ));
     }
@@ -5815,7 +6487,7 @@ mod extent_store_engine_tests {
         let delta = engine.io_stats().delta_since(before);
         assert_eq!(delta.direct_write_ops, 2);
         assert_eq!(delta.buffered_write_ops, 1);
-        assert_eq!(delta.buffered_write_blocking_batches, 1);
+        assert_eq!(delta.buffered_write_blocking_batches, 0);
         for (locator, write) in locators.iter().zip(writes.iter()) {
             let decoded = ExtentStoreLocator::decode(locator).expect("mixed locator should decode");
             assert_eq!(decoded.value_len, write.payload.len() as u64);
@@ -5900,11 +6572,15 @@ mod extent_store_engine_tests {
                 locator: &valid,
                 expected_len: payload.len() as u64,
                 dst: &mut valid_dst,
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
             },
             ExtentStoreRead {
                 locator: &invalid,
                 expected_len: 1,
                 dst: &mut invalid_dst,
+                allow_intermediate_buffer: true,
+                allow_padded_direct_read: false,
             },
         ];
 
@@ -6099,6 +6775,89 @@ mod extent_store_engine_tests {
             .expect("single get should not use stale packed state")
             .expect("single payload should exist");
         assert_eq!(data, single_payload);
+    }
+
+    #[test]
+    fn engine_pending_delete_defers_extent_reuse_until_waiters_finish() {
+        let root = test_extent_store_root("pending-delete-reuse");
+        let engine =
+            ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 8)
+                .expect("engine should start");
+        let packed = [
+            ExtentStoreWrite {
+                logical_locator: "pending/a",
+                payload: b"pending-a",
+                checksum: None,
+            },
+            ExtentStoreWrite {
+                logical_locator: "pending/b",
+                payload: b"pending-b",
+                checksum: None,
+            },
+        ];
+        let packed_locators = engine.put_batch(&packed);
+        let first_locator = packed_locators[0]
+            .as_ref()
+            .expect("first packed put should succeed");
+        let first_decoded = ExtentStoreLocator::decode(first_locator).expect("decode first");
+        let pending_key = (
+            first_decoded.segment_id,
+            first_decoded.offset,
+            first_decoded.record_len,
+        );
+        engine.inner.lock().pending_deletes.insert(
+            pending_key,
+            ExtentStorePendingDelete {
+                waiters: 1,
+                free_extent: false,
+            },
+        );
+
+        assert!(engine
+            .delete(first_locator)
+            .expect("delete first packed entry"));
+        assert!(engine
+            .delete(
+                packed_locators[1]
+                    .as_ref()
+                    .expect("second packed put should succeed")
+            )
+            .expect("delete second packed entry"));
+        {
+            let inner = engine.inner.lock();
+            assert_eq!(inner.pending_deletes[&pending_key].waiters, 1);
+            assert!(inner
+                .free_extents
+                .exact_offsets_by_len
+                .get(&first_decoded.record_len)
+                .is_none_or(|offsets| !offsets.contains(&(pending_key.0, pending_key.1))));
+        }
+
+        {
+            let mut inner = engine.inner.lock();
+            assert!(complete_pending_delete_locked(&mut inner, pending_key, false).is_none());
+            assert!(inner
+                .free_extents
+                .exact_offsets_by_len
+                .get(&first_decoded.record_len)
+                .is_some_and(|offsets| offsets.contains(&(pending_key.0, pending_key.1))));
+        }
+
+        let single_payload = vec![7u8; first_decoded.value_len as usize * 2];
+        let single_locator = engine
+            .put("pending/reuse", &single_payload)
+            .expect("single put should reuse released packed extent");
+        let single_decoded = ExtentStoreLocator::decode(&single_locator).expect("decode single");
+        assert_eq!(single_decoded.segment_id, first_decoded.segment_id);
+        assert_eq!(single_decoded.offset, first_decoded.offset);
+        assert_eq!(single_decoded.record_len, first_decoded.record_len);
+        assert_eq!(
+            engine
+                .get(&single_locator, single_payload.len() as u64)
+                .expect("single get should succeed")
+                .expect("single payload should exist"),
+            single_payload
+        );
     }
 
     #[test]

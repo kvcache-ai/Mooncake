@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <tuple>
 #include <type_traits>
@@ -63,7 +65,10 @@ class PooledHandler<Method, Service, std::tuple<Params...>> {
 // goes back to reading.
 class RpcWorkerPool {
    public:
-    explicit RpcWorkerPool(size_t thread_count) : threads_(thread_count) {}
+    // asio starts no threads for a count of 0, which would leave every
+    // pooled call queued forever, so at least one worker is started.
+    explicit RpcWorkerPool(size_t thread_count)
+        : threads_(std::max<size_t>(thread_count, 1)) {}
     // Waits for the calls already queued. Destroy it after the server has
     // stopped and before the service the handlers call into.
     ~RpcWorkerPool() { threads_.join(); }
@@ -71,15 +76,16 @@ class RpcWorkerPool {
     RpcWorkerPool(const RpcWorkerPool&) = delete;
     RpcWorkerPool& operator=(const RpcWorkerPool&) = delete;
 
-    // Registers Method under the route key coro_rpc derives from its name,
-    // so clients call it exactly as before.
+    // Registers Method under route_key (defaults to the route key coro_rpc
+    // derives from Method's name; pass an explicit contract route key to bind
+    // an adapter method without changing wire IDs).
     template <auto Method, typename Service>
-    void Register(coro_rpc::coro_rpc_server& server, Service& service) {
+    void Register(coro_rpc::coro_rpc_server& server, Service& service,
+                  uint32_t route_key = coro_rpc::func_id<Method>()) {
         using Handler = rpc_worker_pool_detail::PooledHandler<Method, Service>;
         auto handler =
             std::make_shared<Handler>(service, threads_.get_executor());
-        server.register_handler<&Handler::Handle>(handler.get(),
-                                                  coro_rpc::func_id<Method>());
+        server.register_handler<&Handler::Handle>(handler.get(), route_key);
         handlers_.push_back(std::move(handler));
     }
 
