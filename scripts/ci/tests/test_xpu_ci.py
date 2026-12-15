@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -618,6 +619,7 @@ class InstalledWheelTest(unittest.TestCase):
                 self.modules[f"mooncake.{filename[:-3]}"] = SimpleNamespace(
                     __file__=str(path)
                 )
+        (self.package / "pg.py").write_text("")
         (self.package / "_pg_jit").mkdir()
         for name in VERIFY.PG_JIT_SOURCES:
             (self.package / "_pg_jit" / name).write_text(name)
@@ -684,6 +686,19 @@ class InstalledWheelTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Wheel lacks"):
                     VERIFY.main()
                 moved.rename(self.package / name)
+
+    def test_accepts_wheel_built_without_pg(self):
+        # build_wheel.sh ships none of these when WITH_PG is off.
+        shutil.rmtree(self.package / "_pg_jit")
+        for name in ("pg.py", "libmooncake_pg.so", "libmooncake_pg_device.so"):
+            (self.package / name).unlink()
+        VERIFY.main()
+        self.popen.terminate.assert_called_once()
+        VERIFY.subprocess.run.assert_called_once_with(
+            [str(self.package / "mooncake_master"), "--version"],
+            check=True,
+            timeout=15,
+        )
 
     def test_rejects_pg_device_library_needing_a_bundled_library(self):
         self.set_pg_device_needs("libglog.so.2", "libsycl.so.9")

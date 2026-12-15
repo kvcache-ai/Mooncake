@@ -194,6 +194,12 @@ def library_stem(name: str) -> str:
 
 
 def verify_pg_payload(package_dir: Path, records) -> None:
+    # build_wheel.sh leaves mooncake/pg.py out of a wheel built without
+    # WITH_PG, so a wheel without it has no PG to check. A wheel that ships
+    # the module must ship everything it loads.
+    if not (package_dir / "pg.py").is_file():
+        print("Wheel has no mooncake.pg; skipped the PG payload checks")
+        return
     for name in PG_JIT_SOURCES:
         require(
             (package_dir / "_pg_jit" / name).is_file(),
