@@ -1381,8 +1381,8 @@ class BucketStorageBackend : public StorageBackendInterface {
      * @param write_keys Keys of the incoming bucket; empty for callers that
      *        only drive eviction (they pass the drain amount as
      *        @p required_size).
-     * @param disk_hint Restrict selection to this disk (>= 0). Used by
-     *        watermark eviction and retries on the same disk.
+     * @param disk_hint Pin watermark eviction to one disk (>= 0). Writes
+     *        pass -1 to try eligible disks in round-robin order.
      * @param excluded Buckets refused earlier in this eviction pass.
      * @param files Unrounded lengths of the files written under this
      *        reservation.
@@ -1404,19 +1404,11 @@ class BucketStorageBackend : public StorageBackendInterface {
         const std::optional<PendingBucketFiles>& files,
         std::vector<std::string>* evicted_keys = nullptr);
 
-    /**
-     * @brief Pick the disk that should receive an incoming bucket.
-     * Must be called with mutex_ held (exclusive).
-     *
-     * Round-robin, deliberately not "most free space wins": once the disks
-     * fill up and eviction kicks in, the disk that was just evicted from
-     * regains headroom and would win every comparison, so the other disks
-     * would stay full and frozen forever.
-     *
-     * @param required_size Bytes the disk must be able to hold.
-     * @return disk index, or NO_AVAILABLE_DISK if no disk qualifies.
-     */
-    tl::expected<int, ErrorCode> SelectDiskForWrite(int64_t required_size);
+    // Called under mutex_ (exclusive). On failure no reservation remains.
+    tl::expected<PendingEviction, ErrorCode> PrepareEvictionOnDiskLocked(
+        int64_t required_size, const std::vector<std::string>& write_keys,
+        int disk_index, const std::unordered_set<int64_t>& excluded,
+        const std::optional<PendingBucketFiles>& files);
 
     void RestorePreparedEviction(PendingEviction&& pending);
 
@@ -1595,7 +1587,7 @@ class BucketStorageBackend : public StorageBackendInterface {
     // Per-disk quotas, accounting and eviction indexes, indexed in lockstep
     // with disk_paths_. Never resized after construction.
     mutable std::vector<DiskState> GUARDED_BY(mutex_) disks_;
-    // Round-robin cursor for SelectDiskForWrite: the disk to try first on the
+    // Round-robin cursor for write admission: the disk to try first on the
     // next write.
     int rr_cursor_ GUARDED_BY(mutex_) = 0;
     ShardedMap<std::string, StorageObjectMetadata> GUARDED_BY(mutex_)

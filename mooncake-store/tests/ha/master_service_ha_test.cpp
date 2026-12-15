@@ -7902,6 +7902,52 @@ TEST_F(MasterServiceHATest, EvictDiskReplicaReleasesLocalDiskAfterDurable) {
     EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment_name));
 }
 
+TEST_F(MasterServiceHATest, RemovedReplicaDoesNotVetoBucketBeforeCleanup) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_enable_offload(true)
+                      .set_default_kv_lease_ttl(11000)
+                      .set_cluster_id("bucket_eviction_pending_cleanup")
+                      .build();
+    MasterService service(config);
+    auto* writer =
+        InstallGatedWriter(service, std::make_shared<FakeBatchHaKvBackend>());
+    const std::string segment = "bucket_segment";
+    const auto owner = PrepareSimpleSegment(service, segment).client_id;
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, false));
+    StorageObjectMetadata metadata;
+    metadata.data_size = 128;
+    metadata.transport_endpoint = segment;
+    for (const auto* key : {"hot", "cold"}) {
+        OffloadTaskItem task{.tenant_id = kDefaultTenant.value(),
+                             .key = key,
+                             .size = 128,
+                             .token = {}};
+        ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {task}, {metadata}));
+    }
+    auto hits = service.BatchExistKey({"hot"}, kDefaultTenant);
+    ASSERT_EQ(1u, hits.size());
+    ASSERT_TRUE(hits.front().value_or(false));
+
+    // The old API hides the leased copy before its durable callback erases it.
+    writer->HoldCallbacks();
+    auto removed = service.EvictDiskReplica(owner, "hot", kDefaultTenant,
+                                            ReplicaType::LOCAL_DISK);
+    auto hidden = service.GetReplicaList("hot", kDefaultTenant);
+    auto results =
+        service.BatchEvictLocalDiskBuckets(owner, {"hot", "cold"}, {2});
+    writer->ResumeCallbacks();
+    ASSERT_TRUE(removed);
+    ASSERT_FALSE(hidden);
+    EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, hidden.error());
+    ASSERT_EQ(1u, results.size());
+    ASSERT_TRUE(results.front());
+    // Mount, two disk registrations, then one removal for each key.
+    ASSERT_TRUE(writer->RunCallbacksThrough(5));
+    EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment));
+}
+
 TEST_F(MasterServiceHATest, BucketEvictionIgnoresUnknownCallbackKey) {
     auto config = MasterServiceConfig::builder()
                       .set_enable_ha(true)

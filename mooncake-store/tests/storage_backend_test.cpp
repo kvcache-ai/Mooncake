@@ -5326,6 +5326,105 @@ TEST_F(StorageBackendTest, BucketWriteSkipsBusyBucketsAndReleasesReservation) {
     EXPECT_TRUE(ReadsBack(backend, 3));
 }
 
+TEST_F(StorageBackendTest, BucketWriteAndWatermarkSkipBackpressuredFifoHead) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    std::vector<std::string> seen;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        seen.insert(seen.end(), keys.begin(), keys.end());
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        if (!results.empty() && !keys.empty() &&
+            keys.front() == EvictReadKey(0)) {
+            results[0] =
+                tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr));
+    }
+    EXPECT_EQ(seen,
+              (std::vector<std::string>{EvictReadKey(0), EvictReadKey(1)}));
+    EXPECT_EQ(LoadError(backend, 1), ErrorCode::INVALID_KEY);
+
+    // The next pass can try 0 again. After the mixed reply for 0 and 2,
+    // only 3 should be submitted to reach the low watermark.
+    seen.clear();
+    auto evicted = backend.EvictAboveDiskWatermark(0.85, 0.40);
+    ASSERT_TRUE(evicted);
+    EXPECT_EQ(seen, (std::vector<std::string>{EvictReadKey(0), EvictReadKey(2),
+                                              EvictReadKey(3)}));
+    EXPECT_EQ(*evicted,
+              (std::vector<std::string>{EvictReadKey(2), EvictReadKey(3)}));
+    EXPECT_TRUE(ReadsBack(backend, 0));
+}
+
+TEST_F(StorageBackendTest, BucketWatermarkBoundsBackpressurePerDisk) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path + "/disk0," + data_path + "/disk1";
+    auto opts = EvictReadBucketConfig();
+    opts.max_total_size = 40 * 1024;
+    BucketStorageBackend backend(config, opts);
+    size_t blocked = 0;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        EXPECT_EQ(ends, (std::vector<uint32_t>{1}));
+        if (keys == std::vector<std::string>{EvictReadKey(1)}) {
+            return std::vector<tl::expected<void, ErrorCode>>(ends.size());
+        }
+        ++blocked;
+        return std::vector<tl::expected<void, ErrorCode>>(
+            ends.size(),
+            tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED));
+    });
+    ASSERT_TRUE(backend.Init());
+    // Round robin puts six buckets on each disk. Each needs to free one.
+    for (int i = 0; i < 12; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr));
+    }
+    auto evicted = backend.EvictAboveDiskWatermark(0.85, 0.80);
+    ASSERT_TRUE(evicted);
+    EXPECT_GT(blocked, 0u);
+    EXPECT_LT(blocked, 6u);
+    EXPECT_EQ(*evicted, (std::vector<std::string>{EvictReadKey(1)}));
+    EXPECT_EQ(LoadError(backend, 1), ErrorCode::INVALID_KEY);
+    for (int i = 0; i < 12; i += 2) {
+        EXPECT_TRUE(ReadsBack(backend, i));
+    }
+}
+
+TEST_F(StorageBackendTest, BucketWriteFallsBackFromLeasedDisk) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path + "/disk0";
+    {
+        BucketStorageBackend first(config, EvictReadBucketConfig());
+        ASSERT_TRUE(first.Init());
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_TRUE(OffloadEvictReadKey(first, i, nullptr));
+        }
+    }
+
+    config.storage_filepath += "," + data_path + "/disk1";
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    std::set<std::string> refused;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        for (const auto& key : keys) {
+            EXPECT_TRUE(refused.insert(key).second);
+        }
+        return std::vector<tl::expected<void, ErrorCode>>(
+            ends.size(), tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE));
+    });
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 3, nullptr));
+    EXPECT_FALSE(refused.empty());
+    EXPECT_EQ(CountDataFiles(data_path + "/disk0"), 6);
+    EXPECT_EQ(CountDataFiles(data_path + "/disk1"), 2);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_TRUE(ReadsBack(backend, i));
+    }
+}
+
 TEST_F(StorageBackendTest, StandaloneBucketEvictionNeedsNoHandler) {
     FileStorageConfig config;
     config.storage_filepath = data_path;

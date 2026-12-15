@@ -2812,7 +2812,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
         // Warn, but do not refuse to start, when a disk's quota is smaller
         // than the largest bucket it could ever be asked to hold:
         // bucket_size_limit is an upper bound, not the typical bucket size,
-        // and SelectDiskForWrite admits a disk on the incoming bucket's real
+        // and PrepareEviction admits a disk on the incoming bucket's real
         // size — so such a disk still serves every smaller bucket.
         if (eviction_enabled) {
             for (size_t i = 0; i < disks_.size(); ++i) {
@@ -3908,12 +3908,21 @@ BucketStorageBackend::SelectEvictionCandidate(
     }
 }
 
-tl::expected<int, ErrorCode> BucketStorageBackend::SelectDiskForWrite(
-    int64_t required_size) {
-    // Must be called with mutex_ held (exclusive).
+tl::expected<BucketStorageBackend::PendingEviction, ErrorCode>
+BucketStorageBackend::PrepareEviction(
+    int64_t required_size, const std::vector<std::string>& write_keys,
+    int disk_hint, const std::unordered_set<int64_t>& excluded,
+    const std::optional<PendingBucketFiles>& files) {
+    // Select and reserve under the same lock. A watermark target only
+    // describes the disk that crossed its high watermark.
+    SharedMutexLocker lock(&mutex_);
     const int disk_count = static_cast<int>(disks_.size());
-    if (disk_count == 0) {
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_DISK);
+    if (disk_hint >= disk_count) {
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    if (disk_hint >= 0) {
+        return PrepareEvictionOnDiskLocked(required_size, write_keys, disk_hint,
+                                           excluded, files);
     }
 
     const bool eviction_enabled =
@@ -3935,8 +3944,13 @@ tl::expected<int, ErrorCode> BucketStorageBackend::SelectDiskForWrite(
                 required_size) {
             continue;
         }
+        // A disk can have enough nominal capacity but no reclaimable
+        // buckets. Try each eligible disk once before denying admission.
+        auto result = PrepareEvictionOnDiskLocked(required_size, write_keys,
+                                                  index, excluded, files);
+        if (!result && result.error() == ErrorCode::NO_AVAILABLE_DISK) continue;
         rr_cursor_ = (index + 1) % disk_count;
-        return index;
+        return result;
     }
     return tl::make_unexpected(ErrorCode::NO_AVAILABLE_DISK);
 }
@@ -4014,33 +4028,11 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked(int disk_index) const {
 }
 
 tl::expected<BucketStorageBackend::PendingEviction, ErrorCode>
-BucketStorageBackend::PrepareEviction(
+BucketStorageBackend::PrepareEvictionOnDiskLocked(
     int64_t required_size, const std::vector<std::string>& write_keys,
-    int disk_hint, const std::unordered_set<int64_t>& excluded,
+    int disk_index, const std::unordered_set<int64_t>& excluded,
     const std::optional<PendingBucketFiles>& files) {
     PendingEviction result;
-    SharedMutexLocker lock(&mutex_);
-
-    // Pick the disk first: the quota, the drain target and the free-space
-    // check that follow are all properties of one specific disk. Doing it
-    // under the same lock that reserves the write means a concurrent writer
-    // cannot pick the same disk based on free space this call is about to
-    // consume.
-    int disk_index = disk_hint;
-    if (disk_index >= static_cast<int>(disks_.size())) {
-        LOG(ERROR) << "PrepareEviction called with out-of-range disk hint "
-                   << disk_hint;
-        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    if (disk_index < 0) {
-        auto disk_result = SelectDiskForWrite(required_size);
-        if (!disk_result) {
-            LOG(ERROR) << "No disk can hold an incoming bucket of "
-                       << required_size << " bytes";
-            return tl::make_unexpected(disk_result.error());
-        }
-        disk_index = disk_result.value();
-    }
     result.disk_index = disk_index;
     auto& disk = disks_[disk_index];
 
@@ -4298,6 +4290,8 @@ BucketStorageBackend::ReserveAndEvict(
     // A busy disk can acquire new leased objects throughout the pass. Bound
     // retries even then, and never submit an already refused bucket again.
     constexpr size_t kMaxPasses = 64;
+    constexpr size_t kMaxThrottledPasses = 2;
+    size_t throttled_passes = 0;
     std::unordered_set<int64_t> excluded;
     for (size_t pass = 0; pass < kMaxPasses; ++pass) {
         auto prepared = PrepareEviction(required_size, write_keys, disk_hint,
@@ -4305,7 +4299,6 @@ BucketStorageBackend::ReserveAndEvict(
         if (!prepared) return tl::make_unexpected(prepared.error());
         PendingEviction pending = std::move(*prepared);
         if (pending.buckets.empty()) return pending;
-        disk_hint = pending.disk_index;
 
         std::vector<tl::expected<void, ErrorCode>> decisions;
         ErrorCode failure = ErrorCode::OK;
@@ -4314,9 +4307,10 @@ BucketStorageBackend::ReserveAndEvict(
                 decisions =
                     bucket_eviction_handler_(pending.keys, pending.bucket_ends);
                 if (decisions.size() != pending.buckets.size()) {
-                    LOG(ERROR) << "Invalid eviction reply on disk " << disk_hint
-                               << ": " << decisions.size() << " results for "
-                               << pending.buckets.size() << " buckets";
+                    LOG(ERROR) << "Invalid eviction reply on disk "
+                               << pending.disk_index << ": " << decisions.size()
+                               << " results for " << pending.buckets.size()
+                               << " buckets";
                     failure = ErrorCode::INTERNAL_ERROR;
                 }
             } else if (eviction_handler && !pending.keys.empty()) {
@@ -4324,7 +4318,8 @@ BucketStorageBackend::ReserveAndEvict(
                 if (!result) failure = result.error();
             }
         } catch (...) {
-            LOG(ERROR) << "Eviction handler threw on disk " << disk_hint;
+            LOG(ERROR) << "Eviction handler threw on disk "
+                       << pending.disk_index;
             failure = ErrorCode::INTERNAL_ERROR;
         }
         if (failure != ErrorCode::OK) {
@@ -4344,14 +4339,19 @@ BucketStorageBackend::ReserveAndEvict(
         // A successful decision already removed the master's records. Never
         // replay it or roll it back when another bucket failed.
         PendingEviction approved, retained;
-        approved.disk_index = retained.disk_index = disk_hint;
+        approved.disk_index = retained.disk_index = pending.disk_index;
+        size_t throttled = 0;
         size_t next = 0;
         for (size_t i = 0; i < decisions.size(); ++i) {
             auto& dst = decisions[i] ? approved : retained;
             if (!decisions[i]) {
                 const auto error = decisions[i].error();
-                if (error == ErrorCode::OBJECT_HAS_LEASE ||
-                    error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+                if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+                    // Journal pressure says nothing about recency.
+                    excluded.insert(pending.buckets[i].first);
+                    ++throttled;
+                } else if (error == ErrorCode::OBJECT_HAS_LEASE ||
+                           error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
                     auto& [id, meta] = pending.buckets[i];
                     excluded.insert(id);
                     const auto now = std::chrono::steady_clock::now();
@@ -4377,6 +4377,12 @@ BucketStorageBackend::ReserveAndEvict(
         RestorePreparedEviction(std::move(retained));
         if (!approved.buckets.empty()) commit(approved);
         if (failure != ErrorCode::OK) return tl::make_unexpected(failure);
+
+        // Try another candidate once when the entire round was throttled.
+        // If the journal stays full, yield to the next write or heartbeat.
+        throttled_passes =
+            throttled == decisions.size() ? throttled_passes + 1 : 0;
+        if (throttled_passes >= kMaxThrottledPasses) break;
     }
     // Watermark eviction is best-effort. A write cannot proceed without an
     // actual reservation on the chosen disk.

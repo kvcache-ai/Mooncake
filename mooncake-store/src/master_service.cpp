@@ -7222,7 +7222,9 @@ MasterService::BatchEvictLocalDiskBuckets(
     }
 
     const auto target = [&client_id](const Replica& r) {
-        return r.get_local_disk_client_id() == client_id;
+        // A previous eviction owns the durable cleanup of a removed replica.
+        return r.status() != ReplicaStatus::REMOVED &&
+               r.get_local_disk_client_id() == client_id;
     };
     auto evict = [&](size_t begin, size_t end) -> Result {
         if (begin == end) return {};
@@ -7266,7 +7268,7 @@ MasterService::BatchEvictLocalDiskBuckets(
                 return tl::make_unexpected(
                     ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             }
-            if (!meta.IsLeaseExpired() &&
+            if (!meta.IsLeaseExpired() && HasReadableReplica(meta) &&
                 !meta.HasReplica([&](const Replica& r) {
                     return !target(r) && IsReplicaReadable(r);
                 })) {
