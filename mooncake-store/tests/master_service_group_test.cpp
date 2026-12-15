@@ -775,6 +775,52 @@ TEST_F(MasterServiceTest, GroupLeaseIsSharedAndExtendsOnMemberRead) {
     EXPECT_FALSE(lease_b->IsExpired(std::chrono::system_clock::now()));
 }
 
+// The read flag shares a byte with the group lease tag, so setting it on a
+// read or clearing it on an in-place overwrite must keep the lease attached.
+TEST_F(MasterServiceTest, ReadFlagKeepsGroupLeaseAttached) {
+    std::unique_ptr<MasterService> service_(new MasterService());
+    [[maybe_unused]] const auto context = PrepareSimpleSegment(*service_);
+    const UUID client_id = generate_uuid();
+    const auto tenant = TenantId::Default();
+    const std::string key = "read_flag_group_key";
+    const std::string group_id = key + "_group";
+
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.group_ids = std::vector<std::string>{group_id};
+    PutCompletedObject(*service_, client_id, key, config);
+    const auto lease = GetGroupLeaseForTest(*service_, group_id);
+    ASSERT_NE(nullptr, lease);
+    auto read_since_written = [&] {
+        MasterServiceTestPeer::MetadataAccessorRO accessor(
+            service_.get(), MasterServiceTestPeer::ObjectIdentity{tenant, key});
+        return accessor.Exists() && accessor.Get().ReadSinceWritten();
+    };
+
+    ASSERT_TRUE(service_->GetReplicaList(key, tenant).has_value());
+    EXPECT_TRUE(read_since_written());
+    EXPECT_EQ(lease.get(), GetGroupLeaseForTest(*service_, group_id).get());
+
+    // Let the read lease run out so the upsert overwrites in place.
+    {
+        MasterServiceTestPeer::MetadataAccessorRW accessor(
+            service_.get(), MasterServiceTestPeer::ObjectIdentity{tenant, key});
+        ASSERT_TRUE(accessor.Exists());
+        accessor.Get().SetLeaseDeadline(std::chrono::system_clock::now() -
+                                        std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(service_->UpsertStart(client_id, key, tenant, 1024, config));
+    ASSERT_TRUE(
+        service_->UpsertEnd(client_id, key, tenant, ReplicaType::MEMORY));
+    EXPECT_FALSE(read_since_written());
+    EXPECT_EQ(lease.get(), GetGroupLeaseForTest(*service_, group_id).get());
+
+    ASSERT_TRUE(service_->GetReplicaList(key, tenant).has_value());
+    EXPECT_TRUE(read_since_written());
+    EXPECT_FALSE(lease->IsExpired(std::chrono::system_clock::now()));
+    EXPECT_EQ(lease.get(), GetGroupLeaseForTest(*service_, group_id).get());
+}
+
 TEST_F(MasterServiceTest, RemoveAllLeasedObject) {
     const uint64_t kv_lease_ttl = 50;
     auto service_config = MasterServiceConfig::builder()

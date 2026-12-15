@@ -2305,10 +2305,21 @@ class MasterService {
     // Task manager
     ClientTaskManager task_manager_;
 
+    // Drains move objects read since they were written first, latest lease
+    // deadline first, then the rest, most recently written first.
+    struct DrainPriority {
+        bool read_since_written{false};
+        std::chrono::system_clock::time_point last_use{};
+
+        auto operator<=>(const DrainPriority&) const = default;
+    };
+
     struct DrainCandidate {
         TenantId tenant_id;
         route::ObjectRef object;
         size_t source_index;
+        // Set by the walk that finds it.
+        DrainPriority priority{};
         uint32_t failed_attempts{0};
         std::chrono::steady_clock::time_point retry_at{};
         bool blocked{false};
@@ -2339,7 +2350,8 @@ class MasterService {
     struct DrainPlan {
         // Indexed by the source's position in CreateDrainJobRequest::segments.
         std::vector<DrainSourceProgress> sources;
-        std::deque<DrainCandidate> ready;
+        // Max-heap by LowerDrainPriority.
+        std::vector<DrainCandidate> ready;
         std::deque<DrainCandidate> delayed;
         uint64_t blocked_units{0};
     };
@@ -2396,12 +2408,19 @@ class MasterService {
     bool RecordDrainFailure(DrainJob& job, DrainCandidate& candidate);
     void DelayDrainCandidate(DrainPlan& plan, DrainCandidate candidate,
                              bool blocked);
+    static bool LowerDrainPriority(const DrainCandidate& lhs,
+                                   const DrainCandidate& rhs) {
+        return lhs.priority < rhs.priority;
+    }
+    // Puts the candidate back on ready by its priority.
+    void RequeueDrainCandidate(DrainPlan& plan, DrainCandidate candidate);
     void RequestDrainTaskCancellation(DrainJob& job);
     void FinishDrainJobCancellation(DrainJob& job);
     void ScheduleDrainJobTasks(DrainJob& job);
     std::vector<bool> ScanDrainSources(
         DrainJob& job, const std::vector<size_t>& source_indices);
     bool MaybeCompleteDrainJob(DrainJob& job);
+    DrainPriority GetDrainPriority(const ObjectMetadata& metadata) const;
     tl::expected<DrainMove, ErrorCode> PlanDrainMove(
         DrainCandidate& candidate, const CreateDrainJobRequest& request);
     std::optional<std::string> SelectDrainTargetForKey(
