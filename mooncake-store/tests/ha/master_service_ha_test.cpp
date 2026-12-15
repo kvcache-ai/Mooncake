@@ -7892,8 +7892,8 @@ TEST_F(MasterServiceHATest, EvictDiskReplicaReleasesLocalDiskAfterDurable) {
     EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment_name));
 
     writer->HoldCallbacks();
-    Replica bucket_disk_replica(mounted.client_id, 1024,
-                                "local_disk_endpoint", ReplicaStatus::COMPLETE);
+    Replica bucket_disk_replica(mounted.client_id, 1024, "local_disk_endpoint",
+                                ReplicaStatus::COMPLETE);
     ASSERT_TRUE(service
                     .AddReplica(mounted.client_id, key, kDefaultTenant,
                                 bucket_disk_replica)
