@@ -776,9 +776,8 @@ int TransferEngine::init(const std::string& metadata_conn_string,
         if (globalConfig().ascend_agent_mode) {
             config->set("transports/ascend_direct/agent_mode", true);
         }
-        if (globalConfig().ascend_standalone_single_segment) {
-            config->set("transports/ascend_direct/standalone_single_segment",
-                        true);
+        if (globalConfig().ascend_standalone_pairwise) {
+            config->set("transports/ascend_direct/standalone_pairwise", true);
         }
         if (globalConfig().ascend_store_te_init) {
             config->set("transports/ascend_direct/store_te_init", true);
@@ -1411,6 +1410,11 @@ std::string TransferEngine::showLinks(bool json) const {
 #endif
 
 namespace mooncake {
+
+void TransferEngine::releaseFailedRegistrationBuffer(OwnedBuffer buffer) {
+    if (!use_tent_ && impl_)
+        impl_->releaseFailedRegistrationBuffer(std::move(buffer));
+}
 
 bool TransferEngine::isBatchSubmitEligible(size_t count) const {
 #ifdef USE_TENT

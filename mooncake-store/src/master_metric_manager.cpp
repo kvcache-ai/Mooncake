@@ -161,6 +161,12 @@ MasterMetricManager::MasterMetricManager()
                        "Total number of Remove requests received"),
       remove_failures_("master_remove_failures_total",
                        "Total number of failed Remove requests"),
+      remove_by_prefixes_requests_(
+          "master_remove_by_prefixes_requests_total",
+          "Total number of RemoveByPrefixes requests received"),
+      remove_by_prefixes_failures_(
+          "master_remove_by_prefixes_failures_total",
+          "Total number of failed RemoveByPrefixes requests"),
       remove_by_regex_requests_(
           "master_remove_by_regex_requests_total",
           "Total number of RemoveByRegex requests received"),
@@ -716,6 +722,8 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     exist_key_failures_.inc(0);
     remove_requests_.inc(0);
     remove_failures_.inc(0);
+    remove_by_prefixes_requests_.inc(0);
+    remove_by_prefixes_failures_.inc(0);
     remove_by_regex_requests_.inc(0);
     remove_by_regex_failures_.inc(0);
     remove_all_requests_.inc(0);
@@ -1319,6 +1327,12 @@ void MasterMetricManager::inc_remove_requests(int64_t val) {
 }
 void MasterMetricManager::inc_remove_failures(int64_t val) {
     remove_failures_.inc(val);
+}
+void MasterMetricManager::inc_remove_by_prefixes_requests(int64_t val) {
+    remove_by_prefixes_requests_.inc(val);
+}
+void MasterMetricManager::inc_remove_by_prefixes_failures(int64_t val) {
+    remove_by_prefixes_failures_.inc(val);
 }
 void MasterMetricManager::inc_remove_by_regex_requests(int64_t val) {
     remove_by_regex_requests_.inc(val);
@@ -2449,6 +2463,8 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(get_replica_list_by_regex_failures_);
     serialize_metric(remove_requests_);
     serialize_metric(remove_failures_);
+    serialize_metric(remove_by_prefixes_requests_);
+    serialize_metric(remove_by_prefixes_failures_);
     serialize_metric(remove_by_regex_requests_);
     serialize_metric(remove_by_regex_failures_);
     serialize_metric(remove_all_requests_);

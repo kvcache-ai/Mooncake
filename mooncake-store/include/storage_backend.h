@@ -29,6 +29,7 @@
 #include "types.h"
 
 namespace mooncake {
+class ThreadPool;
 struct FileRecord {
     std::string path;
     uint64_t size;
@@ -355,6 +356,9 @@ struct FileStorageConfig {
     // Use io_uring for file I/O instead of POSIX pread/pwrite
     bool use_uring = false;
 
+    // Bucket backend offload parallelism; one retains serial execution.
+    uint32_t offload_write_workers = 1;  // Valid range: [1, 16].
+
     // DFS control-plane mode. Enabled for filesystem-mode distributed storage
     // and KVCS; other object stores use the regular offload control plane.
     bool enable_dfs = false;
@@ -406,6 +410,19 @@ class StorageBackendInterface {
         const std::vector<std::string>&, std::vector<StorageObjectMetadata>&)>;
 
     virtual tl::expected<void, ErrorCode> Init() = 0;
+
+    // Synchronous: joins all started callbacks before returning or throwing.
+    // false stops new claims. Callbacks may run concurrently and must not
+    // retain batch state. The caller serializes execution and shutdown.
+    virtual void ExecuteOffloadBatches(
+        size_t count, const std::function<bool(size_t)>& process) {
+        for (size_t i = 0; i < count; ++i) {
+            if (!process(i)) break;
+        }
+    }
+
+    // Called after the owner stops dispatching, before staging is unregistered.
+    virtual void StopOffloadWorkers() {}
 
     // The caller serializes streaming and batch writes. The writer must write
     // exactly size bytes before returning success.
@@ -942,6 +959,13 @@ struct DiskState {
     int64_t total_size = 0;
     int64_t pending_write_size = 0;
     int64_t pending_eviction_size = 0;
+    struct PendingPhysicalWrite {
+        int64_t reserved_bytes;
+        int64_t scanned_bytes = 0;
+    };
+    uint64_t physical_block_size = 0;
+    std::unordered_map<std::string, PendingPhysicalWrite>
+        pending_physical_writes;
     // FIFO eviction index: bucket ids on this disk, ascending = oldest first.
     // buckets_ alone is not enough once buckets live on several disks, since
     // its begin() may point at a bucket on a different disk.
@@ -949,8 +973,7 @@ struct DiskState {
     // LRU eviction index: {last_access_ns, bucket_id} for buckets on this
     // disk. Maintained lazily; SelectEvictionCandidate() repairs stale entries.
     std::set<std::pair<int64_t, int64_t>> lru_index;
-    // Cached result of ActualDiskBytesUsedLocked() for this disk and when it
-    // was taken. Per-disk because each root is scanned on its own.
+    // Cached physical usage for this disk and when it was measured.
     int64_t cached_disk_bytes = -1;
     std::chrono::steady_clock::time_point cached_disk_bytes_at;
 };
@@ -961,6 +984,10 @@ class BucketStorageBackend : public StorageBackendInterface {
                          const BucketBackendConfig& bucket_backend_config_);
 
     ~BucketStorageBackend();
+
+    void ExecuteOffloadBatches(
+        size_t count, const std::function<bool(size_t)>& process) override;
+    void StopOffloadWorkers() override;
 
     tl::expected<int64_t, ErrorCode> OffloadStream(
         const std::string& key, uint64_t size, const StreamWriter& writer,
@@ -1065,6 +1092,9 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     tl::expected<bool, ErrorCode> IsEnableOffloading() override;
 
+    // True only when the committed disk quotas rule out every retry object.
+    bool IsOffloadRetryBlocked(size_t min_payload_size);
+
     void RemoveAll() override;
 
     /**
@@ -1080,12 +1110,21 @@ class BucketStorageBackend : public StorageBackendInterface {
      * caller must keep their offload tasks alive across the deferral — a key
      * re-emitted from the pool arrives without a task otherwise
      * (neuralwatt: the silent deferred-tail loss, upstream #3006).
+     * @param key_order Optional: keys of offloading_objects in the order to
+     * pack them, so that consecutive keys share a bucket. FileStorage passes
+     * the order in which the master delivered the tasks. Entries that are
+     * not in offloading_objects are ignored; keys it does not list follow in
+     * the map's iteration order, which is the whole order when it is null. A
+     * deferred tail still opens the next call's first bucket, ahead of that
+     * call's keys. Only bucket membership follows the order; the layout
+     * inside a bucket file is unchanged.
      * @return tl::expected<void, ErrorCode> indicating operation status.
      */
     tl::expected<void, ErrorCode> AllocateOffloadingBuckets(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
         std::vector<std::vector<std::string>>& buckets_keys,
-        std::vector<std::string>* deferred_keys = nullptr);
+        std::vector<std::string>* deferred_keys = nullptr,
+        const std::vector<std::string>* key_order = nullptr);
 
     void ClearUngroupedOffloadingObjects();
 
@@ -1246,7 +1285,8 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<void, ErrorCode> GroupOffloadingKeysByBucket(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
         std::vector<std::vector<std::string>>& buckets_keys,
-        std::vector<std::string>* deferred_keys = nullptr);
+        std::vector<std::string>* deferred_keys = nullptr,
+        const std::vector<std::string>* key_order = nullptr);
 
     // @p skipped_not_owned: see BucketScan.
     tl::expected<void, ErrorCode> HandleNext(
@@ -1299,11 +1339,18 @@ class BucketStorageBackend : public StorageBackendInterface {
         std::vector<std::string> skipped_keys;
         int64_t evicted_size = 0;
         int64_t write_size = 0;
+        int64_t write_bucket_id = -1;
         // Disk this reservation belongs to. PrepareEviction picks it before
         // reserving anything, and every Restore/Commit/Release step credits
         // that same disk's counters. -1 only ever survives on a default-
         // constructed instance, which indexes no disk.
         int disk_index = -1;
+    };
+
+    struct PendingBucketFiles {
+        int64_t id;
+        uint64_t data_bytes;
+        uint64_t metadata_bytes;
     };
 
     /**
@@ -1324,15 +1371,17 @@ class BucketStorageBackend : public StorageBackendInterface {
      *        @p required_size).
      * @param disk_hint Restrict selection to this disk (>= 0). Used by
      *        watermark eviction, which drives one disk at a time.
-     * @return PendingEviction with all keys and bucket metadata removed
-     *         (still readable through evicting_objects_ until the eviction
-     *         is committed or restored);
-     *         NO_AVAILABLE_DISK if no disk can hold the incoming bucket;
-     *         FILE_WRITE_FAIL if the quota is still exceeded afterwards.
+     * @param files Unrounded lengths of the files written under this
+     *        reservation.
+     * @return PendingEviction with victims removed from the live index but
+     *         readable through evicting_objects_ until commit or restoration;
+     *         NO_AVAILABLE_DISK if no disk has capacity for the incoming
+     *         bucket, including space reserved by writes or pending eviction.
      */
     tl::expected<PendingEviction, ErrorCode> PrepareEviction(
         int64_t required_size, const std::vector<std::string>& write_keys = {},
-        int disk_hint = -1);
+        int disk_hint = -1,
+        std::optional<PendingBucketFiles> files = std::nullopt);
 
     /**
      * @brief Pick the disk that should receive an incoming bucket.
@@ -1360,7 +1409,13 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     void ReleasePreparedWrite(const PendingEviction& pending);
 
-    void ReleasePreparedWriteLocked(const PendingEviction& pending);
+    void ReleasePreparedWriteLocked(
+        const PendingEviction& pending,
+        std::optional<int64_t> written_bytes = std::nullopt);
+
+    int64_t ReadBucketPhysicalBytes(int64_t bucket_id, int disk_index) const;
+
+    void InvalidatePhysicalUsage(int disk_index);
 
     /**
      * @brief Select the next bucket to evict on the given disk, according to
@@ -1476,6 +1531,7 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     void ReleaseDiskOwnerLocks();
 
+    std::unique_ptr<ThreadPool> offload_write_pool_;
     std::atomic<bool> test_datasync_failure_{false};
     std::atomic<size_t> last_aligned_copy_bytes_{0};
     std::atomic<bool> test_direct_io_unavailable_{false};

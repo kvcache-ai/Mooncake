@@ -16,6 +16,7 @@
 #include <new>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -29,6 +30,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -2559,6 +2561,257 @@ TEST_F(StorageBackendTest, BucketStorageBackend_PartialFlushRespectsLimits) {
     }
 }
 
+// With a key order (FileStorage passes the delivery order), consecutive keys
+// share a bucket. Order entries that are not objects, and repeated entries,
+// are ignored; objects the order does not list follow it.
+TEST_F(StorageBackendTest, BucketStorageBackend_OrderedPackingFollowsKeyOrder) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 4;
+    bucket_config.bucket_size_limit = 1024 * 1024;
+    bucket_config.flush_partial_buckets = true;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    // Request order req7, req2, req9, ... is neither name nor hash order.
+    std::unordered_map<std::string, int64_t> objects;
+    std::vector<std::string> order;
+    for (int i = 0; i < 12; ++i) {
+        order.push_back("req" + std::to_string((i * 7 + 7) % 12));
+        objects.emplace(order.back(), 1000);
+    }
+    std::vector<std::string> key_order = order;
+    key_order.insert(key_order.begin() + 5, "not_an_object");
+    key_order.push_back(order[0]);
+    objects.emplace("unlisted", 1000);
+
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    ASSERT_TRUE(backend.AllocateOffloadingBuckets(objects, buckets, &deferred,
+                                                  &key_order));
+    EXPECT_TRUE(deferred.empty());
+    ASSERT_EQ(buckets.size(), 4u);
+    for (size_t b = 0; b < 3; ++b) {
+        EXPECT_EQ(buckets[b],
+                  std::vector<std::string>(order.begin() + 4 * b,
+                                           order.begin() + 4 * (b + 1)))
+            << "bucket " << b;
+    }
+    EXPECT_EQ(buckets[3], std::vector<std::string>{"unlisted"});
+}
+
+// The tail of one call is deferred and opens the next call's first bucket,
+// ahead of that call's keys, which keep their order.
+TEST_F(StorageBackendTest,
+       BucketStorageBackend_OrderedPackingCarriesTailAcrossCalls) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 4;
+    bucket_config.bucket_size_limit = 1024 * 1024;
+    ASSERT_FALSE(bucket_config.flush_partial_buckets);
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    auto key = [](int i) { return "req" + std::to_string((i * 5) % 16); };
+    auto allocate = [&](int begin, int end,
+                        std::vector<std::vector<std::string>>& buckets,
+                        std::vector<std::string>& deferred) {
+        std::unordered_map<std::string, int64_t> objects;
+        std::vector<std::string> order;
+        for (int i = begin; i < end; ++i) {
+            objects.emplace(key(i), 1000);
+            order.push_back(key(i));
+        }
+        return backend.AllocateOffloadingBuckets(objects, buckets, &deferred,
+                                                 &order);
+    };
+
+    // First heartbeat: one full bucket, a deferred tail of two.
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    ASSERT_TRUE(allocate(0, 6, buckets, deferred));
+    ASSERT_EQ(buckets.size(), 1u);
+    EXPECT_EQ(buckets[0],
+              (std::vector<std::string>{key(0), key(1), key(2), key(3)}));
+    EXPECT_EQ(std::set<std::string>(deferred.begin(), deferred.end()),
+              (std::set<std::string>{key(4), key(5)}));
+    EXPECT_EQ(backend.UngroupedOffloadingObjectsSize(), 2u);
+
+    // Second heartbeat: the tail and the first two new keys share a bucket.
+    buckets.clear();
+    deferred.clear();
+    ASSERT_TRUE(allocate(6, 14, buckets, deferred));
+    ASSERT_EQ(buckets.size(), 2u);
+    ASSERT_EQ(buckets[0].size(), 4u);
+    EXPECT_EQ(std::set<std::string>(buckets[0].begin(), buckets[0].begin() + 2),
+              (std::set<std::string>{key(4), key(5)}));
+    EXPECT_EQ(
+        std::vector<std::string>(buckets[0].begin() + 2, buckets[0].end()),
+        (std::vector<std::string>{key(6), key(7)}));
+    EXPECT_EQ(buckets[1],
+              (std::vector<std::string>{key(8), key(9), key(10), key(11)}));
+    EXPECT_EQ(std::set<std::string>(deferred.begin(), deferred.end()),
+              (std::set<std::string>{key(12), key(13)}));
+    EXPECT_EQ(backend.UngroupedOffloadingObjectsSize(), 2u);
+}
+
+// A bucket closes when the next key in the order does not fit by size, or
+// once it is exactly full; that key opens the next bucket. An object over
+// bucket_size_limit is skipped without breaking the order.
+TEST_F(StorageBackendTest, BucketStorageBackend_OrderedPackingTruncatesBySize) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 8;
+    bucket_config.bucket_size_limit = 1000;
+    bucket_config.flush_partial_buckets = true;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    const std::vector<std::pair<std::string, int64_t>> queued{
+        {"q7", 400}, {"q2", 400}, {"q9", 300}, {"q0", 2000},
+        {"q5", 700}, {"q1", 200}, {"q8", 100},
+    };
+    std::unordered_map<std::string, int64_t> objects;
+    std::vector<std::string> order;
+    for (const auto& [key, size] : queued) {
+        objects.emplace(key, size);
+        order.push_back(key);
+    }
+
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    ASSERT_TRUE(
+        backend.AllocateOffloadingBuckets(objects, buckets, &deferred, &order));
+    EXPECT_EQ(buckets, (std::vector<std::vector<std::string>>{
+                           {"q7", "q2"}, {"q9", "q5"}, {"q1", "q8"}}));
+    EXPECT_TRUE(deferred.empty());
+}
+
+// Keys already persisted on this backend are skipped; the others keep their
+// order and fill the buckets.
+TEST_F(StorageBackendTest,
+       BucketStorageBackend_OrderedPackingSkipsPersistedKeys) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 3;
+    bucket_config.bucket_size_limit = 1024 * 1024;
+    bucket_config.flush_partial_buckets = true;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    const std::string value(64, 'p');
+    std::unordered_map<std::string, std::vector<Slice>> persisted;
+    for (const char* key : {"p1", "p2"}) {
+        persisted.emplace(
+            key, std::vector<Slice>{
+                     Slice{const_cast<char*>(value.data()), value.size()}});
+    }
+    ASSERT_TRUE(backend.BatchOffload(
+        persisted,
+        [](const std::vector<std::string>&,
+           std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; }));
+    ASSERT_TRUE(backend.IsExist("p1").value_or(false));
+    ASSERT_TRUE(backend.IsExist("p2").value_or(false));
+
+    const std::vector<std::string> order{"n5", "p1", "n3", "n0",
+                                         "p2", "n4", "n1"};
+    std::unordered_map<std::string, int64_t> objects;
+    for (const auto& key : order) objects.emplace(key, 64);
+
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    ASSERT_TRUE(
+        backend.AllocateOffloadingBuckets(objects, buckets, &deferred, &order));
+    EXPECT_EQ(buckets, (std::vector<std::vector<std::string>>{
+                           {"n5", "n3", "n0"}, {"n4", "n1"}}));
+    EXPECT_TRUE(deferred.empty());
+}
+
+// A carried key that the next heartbeat delivers again (re-put while
+// deferred): FileStorage drops its pooled copy and passes it with the new
+// keys, but not the other carried keys. The carried keys open the first
+// bucket and the re-delivered key takes its new place in the order.
+TEST_F(StorageBackendTest,
+       BucketStorageBackend_OrderedPackingRedrainedCarriedKey) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 4;
+    bucket_config.bucket_size_limit = 1024 * 1024;
+    ASSERT_FALSE(bucket_config.flush_partial_buckets);
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    auto key = [](int i) { return "req" + std::to_string((i * 7) % 16); };
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    {
+        std::unordered_map<std::string, int64_t> objects;
+        std::vector<std::string> order;
+        for (int i = 0; i < 6; ++i) {
+            objects.emplace(key(i), 1000);
+            order.push_back(key(i));
+        }
+        ASSERT_TRUE(backend.AllocateOffloadingBuckets(objects, buckets,
+                                                      &deferred, &order));
+    }
+    ASSERT_EQ(buckets.size(), 1u);
+    ASSERT_EQ(std::set<std::string>(deferred.begin(), deferred.end()),
+              (std::set<std::string>{key(4), key(5)}));
+
+    // Next heartbeat: key(5) comes again, between key(6) and key(7).
+    ASSERT_TRUE(backend.RemoveUngroupedOffloadingObject(key(5)));
+    const std::vector<std::string> order{key(6), key(5),  key(7), key(8),
+                                         key(9), key(10), key(11)};
+    std::unordered_map<std::string, int64_t> objects{{key(4), 1000}};
+    for (const auto& k : order) objects.emplace(k, 1000);
+    buckets.clear();
+    deferred.clear();
+    ASSERT_TRUE(
+        backend.AllocateOffloadingBuckets(objects, buckets, &deferred, &order));
+    EXPECT_EQ(buckets, (std::vector<std::vector<std::string>>{
+                           {key(4), key(6), key(5), key(7)},
+                           {key(8), key(9), key(10), key(11)}}));
+    EXPECT_TRUE(deferred.empty());
+    EXPECT_EQ(backend.UngroupedOffloadingObjectsSize(), 0u);
+}
+
+// Without a key order, the buckets are consecutive runs of the map's
+// iteration order, as before.
+TEST_F(StorageBackendTest,
+       BucketStorageBackend_UnorderedPackingKeepsHashOrder) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 4;
+    bucket_config.bucket_size_limit = 1024 * 1024;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    std::unordered_map<std::string, int64_t> objects;
+    for (int i = 0; i < 14; ++i) objects.emplace("req" + std::to_string(i), 1);
+    std::vector<std::string> iteration_order;
+    for (const auto& [key, _] : objects) iteration_order.push_back(key);
+
+    std::vector<std::vector<std::string>> buckets;
+    std::vector<std::string> deferred;
+    ASSERT_TRUE(backend.AllocateOffloadingBuckets(objects, buckets, &deferred));
+    ASSERT_EQ(buckets.size(), 3u);
+    for (size_t b = 0; b < 3; ++b) {
+        EXPECT_EQ(buckets[b], std::vector<std::string>(
+                                  iteration_order.begin() + 4 * b,
+                                  iteration_order.begin() + 4 * (b + 1)))
+            << "bucket " << b;
+    }
+    EXPECT_EQ(std::set<std::string>(deferred.begin(), deferred.end()),
+              std::set<std::string>(iteration_order.begin() + 12,
+                                    iteration_order.end()));
+}
+
 TEST_F(StorageBackendTest, BucketStorageBackend_DuplicateKeyIdempotentSkip) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
@@ -4604,7 +4857,7 @@ TEST_F(StorageBackendTest,
 
     ASSERT_TRUE(concurrent_result.has_value());
     ASSERT_FALSE(concurrent_result->has_value());
-    EXPECT_EQ(concurrent_result->error(), ErrorCode::FILE_WRITE_FAIL);
+    EXPECT_EQ(concurrent_result->error(), ErrorCode::NO_AVAILABLE_DISK);
     ASSERT_FALSE(failed_eviction_result.has_value());
     EXPECT_EQ(failed_eviction_result.error(), ErrorCode::INTERNAL_ERROR);
 
@@ -7523,16 +7776,18 @@ namespace {
 // Writes one bucket holding a single key of `size` bytes. bucket_keys_limit=1
 // in these tests makes every call produce exactly one bucket, so the number of
 // .meta files per directory equals the number of buckets routed to that disk.
-tl::expected<int64_t, ErrorCode> OffloadOneKey(BucketStorageBackend& backend,
-                                               const std::string& key,
-                                               size_t size, char fill = 'a') {
+tl::expected<int64_t, ErrorCode> OffloadOneKey(
+    BucketStorageBackend& backend, const std::string& key, size_t size,
+    char fill = 'a',
+    StorageBackendInterface::EvictionHandler eviction = nullptr) {
     std::vector<char> value(size, fill);
     std::unordered_map<std::string, std::vector<Slice>> batch;
     batch.emplace(key, std::vector<Slice>{Slice{value.data(), value.size()}});
-    return backend.BatchOffload(batch, [](const std::vector<std::string>&,
-                                          std::vector<StorageObjectMetadata>&) {
-        return ErrorCode::OK;
-    });
+    return backend.BatchOffload(
+        batch,
+        [](const std::vector<std::string>&,
+           std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; },
+        std::move(eviction));
 }
 
 int CountMetaFiles(const std::string& dir) {
@@ -8542,6 +8797,212 @@ TEST_F(StorageBackendTest, AlignedDirectBucketBatchLoadWithUring) {
     }
 }
 #endif
+
+TEST_F(StorageBackendTest, OffloadWriteNonePolicyRespectsConcurrentLimits) {
+    for (bool key_limit : {true, false}) {
+        FileStorageConfig config;
+        config.storage_filepath = data_path + "/none0," + data_path + "/none1";
+        config.total_keys_limit = key_limit ? 1 : 100;
+        config.total_size_limit = key_limit ? 1024 * 1024 : 48 * 1024;
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_size_limit = 40 * 1024;
+        bucket_config.bucket_keys_limit = 1;
+        bucket_config.eviction_policy = BucketEvictionPolicy::NONE;
+        BucketStorageBackend backend(config, bucket_config);
+        ASSERT_TRUE(backend.Init());
+        std::promise<void> start;
+        auto gate = start.get_future().share();
+        std::vector<std::future<tl::expected<int64_t, ErrorCode>>> jobs;
+        for (int worker = 0; worker < 4; ++worker) {
+            jobs.push_back(std::async(std::launch::async, [&, worker] {
+                gate.wait();
+                return OffloadOneKey(backend, "w" + std::to_string(worker),
+                                     32 * 1024);
+            }));
+        }
+        start.set_value();
+        int succeeded = 0;
+        for (auto& job : jobs) {
+            auto result = job.get();
+            succeeded += result.has_value();
+            if (!result) {
+                EXPECT_TRUE(result.error() == ErrorCode::KEYS_ULTRA_LIMIT ||
+                            result.error() == ErrorCode::NO_AVAILABLE_DISK);
+            }
+        }
+        EXPECT_EQ(succeeded, 1);
+        auto metadata = backend.GetStoreMetadata();
+        ASSERT_TRUE(metadata);
+        EXPECT_EQ(metadata->total_keys, 1);
+        EXPECT_LE(metadata->total_size, config.total_size_limit);
+        backend.RemoveAll();
+    }
+}
+
+static BucketStorageBackend MakePhysicalCapBackend(const std::string& path,
+                                                   int64_t cap,
+                                                   int64_t cache_ms = 0) {
+    FileStorageConfig config;
+    config.storage_filepath = path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 1;
+    bucket_config.bucket_size_limit = 4 * kMB;
+    bucket_config.max_total_size = 64 * kMB;
+    bucket_config.max_physical_bytes = cap;
+    bucket_config.disk_scan_cache_ms = cache_ms;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    return BucketStorageBackend(config, bucket_config);
+}
+
+static StorageBackendInterface::EvictionHandler CountEvictions(size_t& count) {
+    return [&count](const auto& keys) -> tl::expected<void, ErrorCode> {
+        count += keys.size();
+        return {};
+    };
+}
+
+TEST_F(StorageBackendTest, OffloadWritePhysicalCapCountsPendingWriters) {
+    auto backend = MakePhysicalCapBackend(data_path, 56 * kKB);
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadOneKey(backend, "old", 32 * 1024));
+    std::promise<void> entered, release;
+    auto ready = entered.get_future();
+    auto gate = release.get_future().share();
+    auto writing = std::async(std::launch::async, [&] {
+        return OffloadOneKey(
+            backend, "first", 32 * 1024, 'a',
+            [&](const auto&) -> tl::expected<void, ErrorCode> {
+                entered.set_value();
+                gate.wait();  // The incoming reservation is still in flight.
+                return tl::make_unexpected(ErrorCode::RPC_FAIL);
+            });
+    });
+    const auto status = ready.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(status, std::future_status::ready);
+    if (status == std::future_status::ready) {
+        auto blocked = OffloadOneKey(backend, "second", 8 * 1024);
+        EXPECT_EQ(blocked ? ErrorCode::OK : blocked.error(),
+                  ErrorCode::NO_AVAILABLE_DISK);
+    }
+    release.set_value();
+    auto failed = writing.get();
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error(), ErrorCode::RPC_FAIL);
+    EXPECT_TRUE(backend.IsExist("old").value());
+    // Failed notification must release the reservation, allowing a small write.
+    EXPECT_TRUE(OffloadOneKey(backend, "second", 8 * 1024));
+}
+
+TEST_F(StorageBackendTest, PhysicalCapDoesNotCountVisibleReservationTwice) {
+    auto backend = MakePhysicalCapBackend(data_path, 13 * kMB);
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadOneKey(backend, "resident", 4 * kMB));
+
+    std::promise<void> written, release;
+    auto visible = written.get_future();
+    auto resume = release.get_future();
+    const std::string payload(4 * kMB, 'x');
+    auto writer = std::async(std::launch::async, [&] {
+        return backend.OffloadStream(
+            "inflight", payload.size(),
+            [&](int fd, uint64_t offset,
+                uint64_t size) -> tl::expected<void, ErrorCode> {
+                const size_t first = 3 * kMB;
+                if (pwrite(fd, payload.data(), first, offset) !=
+                        static_cast<ssize_t>(first) ||
+                    fdatasync(fd) != 0) {
+                    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                }
+                written.set_value();
+                if (resume.wait_for(std::chrono::seconds(10)) !=
+                        std::future_status::ready ||
+                    pwrite(fd, payload.data() + first, size - first,
+                           offset + first) !=
+                        static_cast<ssize_t>(size - first)) {
+                    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                }
+                return {};
+            },
+            AcceptAll);
+    });
+    const bool ready =
+        visible.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    size_t evicted = 0;
+    if (ready) {
+        EXPECT_TRUE(OffloadOneKey(backend, "new", 4 * kMB, 'y',
+                                  CountEvictions(evicted)));
+    }
+    release.set_value();
+    ASSERT_TRUE(writer.get());
+    ASSERT_TRUE(ready);
+    EXPECT_EQ(evicted, 0u);
+    for (const char* key : {"resident", "inflight", "new"})
+        EXPECT_TRUE(backend.IsExist(key).value()) << key;
+}
+
+TEST_F(StorageBackendTest, PhysicalCapAccountsForCommitsInCachedScan) {
+    auto backend = MakePhysicalCapBackend(data_path, 6 * kMB, 60000);
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadOneKey(backend, "before_remove_all", 4 * kMB));
+    backend.RemoveAll();
+    ASSERT_TRUE(OffloadOneKey(backend, "old", 4 * kMB));
+    ASSERT_TRUE(OffloadOneKey(backend, "new", 4 * kMB));
+    EXPECT_FALSE(backend.IsExist("old").value());
+    EXPECT_TRUE(backend.IsExist("new").value());
+}
+
+TEST_F(StorageBackendTest, PhysicalCapReservesDataAndMetadataBlocks) {
+    struct statvfs space{};
+    ASSERT_EQ(statvfs(data_path.c_str(), &space), 0);
+    const size_t block = space.f_frsize != 0 ? space.f_frsize : space.f_bsize;
+    ASSERT_GT(block, 64u);
+    // A block-sized payload plus its key uses two blocks, and metadata uses
+    // one.
+    const auto bucket_bytes = 3 * block;
+    for (bool fits : {true, false}) {
+        SCOPED_TRACE(fits);
+        const auto path = data_path + (fits ? "/fit" : "/tight");
+        const auto cap = 2 * bucket_bytes - (fits ? 0 : block);
+        auto backend = MakePhysicalCapBackend(path, cap);
+        ASSERT_TRUE(backend.Init());
+        ASSERT_TRUE(OffloadOneKey(backend, "old", block));
+
+        size_t evicted = 0;
+        ASSERT_TRUE(
+            OffloadOneKey(backend, "new", block, 'b', CountEvictions(evicted)));
+        EXPECT_EQ(evicted, fits ? 0u : 1u);
+        EXPECT_EQ(backend.IsExist("old").value(), fits);
+        EXPECT_TRUE(backend.IsExist("new").value());
+        int64_t used = 0;
+        for (const auto& entry : fs::directory_iterator(path)) {
+            struct stat file{};
+            ASSERT_EQ(stat(entry.path().c_str(), &file), 0);
+            used += static_cast<int64_t>(file.st_blocks) * 512;
+        }
+        EXPECT_LE(used, cap);
+    }
+}
+
+TEST_F(StorageBackendTest, PhysicalCapReusesSpaceAfterOffloadRollback) {
+    auto backend = MakePhysicalCapBackend(data_path, 10 * kMB, 60000);
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadOneKey(backend, "resident", 4 * kMB));
+
+    std::string payload(4 * kMB, 'x');
+    const auto rejected = backend.BatchOffload(
+        {{"rejected", {{payload.data(), payload.size()}}}},
+        [](const auto&, auto&) { return ErrorCode::INVALID_PARAMS; }, nullptr);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(backend.IsExist("rejected").value());
+
+    size_t evicted = 0;
+    ASSERT_TRUE(
+        OffloadOneKey(backend, "next", 4 * kMB, 'b', CountEvictions(evicted)));
+    EXPECT_EQ(evicted, 0u);
+    EXPECT_TRUE(backend.IsExist("resident").value());
+    EXPECT_TRUE(backend.IsExist("next").value());
+}
 
 TEST_F(StorageBackendTest, BucketIndexGrowthPreservesRollbackAndRecovery) {
     FileStorageConfig config;
