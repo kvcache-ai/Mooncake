@@ -23,7 +23,6 @@ void RealClient::register_dummy_rpc_handlers() {
     server.register_handler<&RealClient::get_buffer_info_dummy_helper>(this);
     server.register_handler<&RealClient::batch_put_from_dummy_helper>(this);
     server.register_handler<&RealClient::batch_get_into_dummy_helper>(this);
-    server.register_handler<&RealClient::map_shm_internal>(this);
     server.register_handler<&RealClient::unmap_shm_internal>(this);
     server.register_handler<&RealClient::unregister_shm_buffer_internal>(this);
     server.register_handler<&RealClient::service_ready_internal>(this);
