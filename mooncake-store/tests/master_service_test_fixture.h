@@ -71,8 +71,7 @@ class MasterServiceTest : public ::testing::Test {
             MasterServiceTestPeer::ClientSessions(service), client_id);
     }
 
-    // Stop publishing and delivering transitions, leaving residual offboarding
-    // running.
+    // Stop expiry and close retirement publication so offboarding can drain.
     void QuiesceClientSessionsForTest(MasterService& service) {
         MasterServiceTestPeer::ClientSessions(service).Stop();
     }
@@ -572,7 +571,7 @@ class MasterServiceTest : public ::testing::Test {
         return members;
     }
 
-    std::shared_ptr<Lease> GetGroupLeaseForTest(
+    std::shared_ptr<const Lease> GetGroupLeaseForTest(
         MasterService& service, const std::string& group_id,
         const std::string& tenant_id = "default") {
         const TenantId normalized_tenant =
@@ -587,7 +586,7 @@ class MasterServiceTest : public ::testing::Test {
         }
         for (const auto& member_key : ns->objects.GroupMembers(group_id)) {
             if (auto hold = ns->objects.Read(member_key)) {
-                return hold->metadata().lease_;
+                return hold->metadata().GroupLeaseShared();
             }
         }
         return nullptr;
