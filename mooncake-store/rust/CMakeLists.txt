@@ -50,7 +50,7 @@ add_custom_command(
   COMMENT "Building mooncake_store Rust tests"
   VERBATIM)
 
-# Maintainer target: regenerate the committed dlopen bindings from store_c.h
+# Regenerate the dlopen bindings from native/master_rpc.h and store_c.h
 # (run after the C ABI changes). CI should run this then `git diff --exit-code`.
 add_custom_target(generate_store_rust_dlopen_bindings)
 add_custom_command(

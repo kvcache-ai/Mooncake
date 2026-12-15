@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "store_c.h"
+#include "master_rpc.h"
 
 #include <cstring>
 #include <span>
@@ -159,8 +159,6 @@ struct Select {
         return fn;
     }
 };
-
-}  // namespace
 
 int invokeMasterRpc(MasterClient &master, std::string_view method, Bytes args,
                     mooncake_rpc_buffer_t buffer, void *context) {
@@ -327,4 +325,23 @@ int invokeMasterRpc(MasterClient &master, std::string_view method, Bytes args,
 #undef RPC
     return toInt(ErrorCode::RPC_NOT_SUPPORTED);
 }
+}  // namespace
 }  // namespace mooncake::rust
+
+extern "C" int mooncake_store_master_rpc_v1(mooncake_store_t store,
+                                            const char *method,
+                                            const uint8_t *args, size_t size,
+                                            mooncake_rpc_buffer_t buffer,
+                                            void *context) {
+    using mooncake::ErrorCode;
+    if (!method || (size && !args) || !buffer)
+        return toInt(ErrorCode::INVALID_PARAMS);
+    try {
+        auto master = mooncake::StoreMasterRpc::acquire(store);
+        if (!master) return toInt(ErrorCode::INVALID_PARAMS);
+        return mooncake::rust::invokeMasterRpc(*master, method, {args, size},
+                                               buffer, context);
+    } catch (...) {
+        return toInt(ErrorCode::INTERNAL_ERROR);
+    }
+}

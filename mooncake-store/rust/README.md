@@ -22,20 +22,22 @@ takes precedence:
   mooncake_store = { version = "0.1", default-features = false, features = ["dlopen"] }
   ```
 
-  Build the loadable library with `cmake -DWITH_STORE_C_SHARED=ON` (emits a
-  `libmooncake_store.so` exporting only the `store_c.h` C ABI). At run time it is
-  located via the `MOONCAKE_STORE_LIBRARY` environment variable (default
+  Build `libmooncake_store.so` with `cmake -DWITH_STORE_C_SHARED=ON`. It exports
+  the Store C ABI and the Rust RPC entry point. At run time it is located
+  via the `MOONCAKE_STORE_LIBRARY` environment variable (default
   `libmooncake_store.so`, resolved through the OS loader search path), or pin an
   explicit path with `mooncake_store::load_library(path)` before creating a
   store. The public API is identical to the `link` backend.
 
-  Regenerate the committed bindings after the C ABI (`store_c.h`) changes:
+  The crate ships `native/master_rpc.h` for the Rust-specific RPC entry point.
+  It includes the SDK's public `store_c.h` from `MOONCAKE_STORE_INCLUDE_DIR`
+  (default `../include`). Regenerate the committed bindings when either header changes.
 
   ```bash
   cargo run --example generate_dlopen_bindings   # or: cmake --build build --target generate_store_rust_dlopen_bindings
   ```
 
-  A pre-commit hook (on `store_c.h`/generator changes) and CI both enforce this
+  A pre-commit hook (on header or generator changes) and CI both enforce this
   via `git diff --exit-code`, so stale bindings cannot merge. CI additionally
   builds the packaged `.crate` with `--features dlopen` to confirm a published
   consumer stays independent of `store_c.h`.

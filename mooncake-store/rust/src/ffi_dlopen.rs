@@ -14,11 +14,10 @@
 
 //! Runtime `dlopen` bindings for the Mooncake Store C API (`store_c.h`).
 //!
-//! The raw loader (types, layout checks and required C symbols) is
-//! bindgen-generated from `store_c.h` (`dynamic_library_name`, see build.rs), so
-//! the ABI is never hand-maintained; this module wraps it in a process-global
-//! plus free-function shims so `crate::store` is backend-agnostic. The library
-//! loads lazily on first store creation from `MOONCAKE_STORE_LIBRARY` (default
+//! Bindgen generates the loader from `native/master_rpc.h` and `store_c.h`.
+//! The original Store functions are required at load time. The Master RPC
+//! extension is resolved on first use for compatibility with older libraries.
+//! The library loads on first store creation from `MOONCAKE_STORE_LIBRARY` (default
 //! `libmooncake_store.so`), or eagerly via [`load_library`].
 
 use std::ffi::{OsStr, OsString};

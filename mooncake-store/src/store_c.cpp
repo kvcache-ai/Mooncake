@@ -21,10 +21,10 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "../rust/native/master_rpc.h"
 #include "real_client.h"
 #include "replica.h"
 #include "types.h"
@@ -758,35 +758,10 @@ int mooncake_store_list_drain_jobs(
 }  // extern "C"
 
 namespace mooncake {
-struct StoreMasterRpc {
-    static std::shared_ptr<MasterClient> acquire(mooncake_store_t store) {
-        if (!store) return {};
-        auto client = as_client(store)->client_;
-        if (!client) return {};
-        return {client, &client->master_client_};
-    }
-};
-
-namespace rust {
-int invokeMasterRpc(MasterClient &master, std::string_view method,
-                    std::span<const uint8_t> args, mooncake_rpc_buffer_t buffer,
-                    void *context);
-}  // namespace rust
-}  // namespace mooncake
-
-extern "C" int mooncake_store_master_rpc_v1(mooncake_store_t store,
-                                            const char *method,
-                                            const uint8_t *args, size_t size,
-                                            mooncake_rpc_buffer_t buffer,
-                                            void *context) {
-    if (!method || (size && !args) || !buffer)
-        return toInt(ErrorCode::INVALID_PARAMS);
-    try {
-        auto master = mooncake::StoreMasterRpc::acquire(store);
-        if (!master) return toInt(ErrorCode::INVALID_PARAMS);
-        return mooncake::rust::invokeMasterRpc(*master, method, {args, size},
-                                               buffer, context);
-    } catch (...) {
-        return toInt(ErrorCode::INTERNAL_ERROR);
-    }
+std::shared_ptr<MasterClient> StoreMasterRpc::acquire(mooncake_store_t store) {
+    if (!store) return {};
+    auto client = as_client(store)->client_;
+    if (!client) return {};
+    return {client, &client->master_client_};
 }
+}  // namespace mooncake
