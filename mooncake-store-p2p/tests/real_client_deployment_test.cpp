@@ -1148,6 +1148,180 @@ TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
     EXPECT_TRUE(real.unmap_shm_internal(id));
 }
 
+TEST_F(RealClientDeploymentTest,
+       CloseBeforeAdmissionRejectsBytesAndKeepsReadHandle) {
+    ClientOwner owner;
+    auto config = DeploymentConfig();
+    config.enable_metric_collection = true;
+    auto& real = *owner.client;
+    ASSERT_EQ(real.setup(config), 0);
+    const std::string value = "still readable after close";
+    const auto local = LocalWriteConfig();
+    ASSERT_EQ(real.put("before", value, local), 0);
+    auto handle = real.get_buffer("before");
+    ASSERT_NE(handle, nullptr);
+
+    // A caller can hold the Service reference without having entered it yet.
+    auto service = RealClientTestHelper::NativeClient(real);
+    ASSERT_NE(service, nullptr);
+    ASSERT_NE(service->GetMetrics(), nullptr);
+    EXPECT_EQ(service->GetMetrics()->total_request.inflight.value(), 0);
+    EXPECT_EQ(real.tearDownAll(), 0);
+    EXPECT_EQ(service->GetHealthStatus(), "STOPPED");
+    EXPECT_EQ(RealClientTestHelper::NativeClient(real), nullptr);
+    EXPECT_EQ(real.get_hostname(), "");
+    EXPECT_EQ(real.put("late", value, local), toInt(ErrorCode::SHUTTING_DOWN));
+    EXPECT_EQ(real.batchIsExist({"late", "before"}),
+              std::vector<int>(2, toInt(ErrorCode::SHUTTING_DOWN)));
+
+    const std::span<const char> bytes(value);
+    auto late = service->Put("late", {&bytes, 1}, local);
+    ASSERT_FALSE(late);
+    EXPECT_EQ(late.error(), ErrorCode::SHUTTING_DOWN);
+    auto writes = service->BatchPut({"one", "two"}, {bytes, bytes}, local);
+    const std::span<const char> parts[] = {bytes, bytes};
+    const ClientServiceImpl::ValueParts values[] = {parts, parts};
+    auto segmented = service->BatchPut({"one", "two"}, values, local);
+    auto reads = service->BatchGet({"before", "late"});
+    ASSERT_EQ(writes.size(), 2u);
+    ASSERT_EQ(segmented.size(), 2u);
+    ASSERT_EQ(reads.size(), 2u);
+    for (size_t i = 0; i < writes.size(); ++i) {
+        ASSERT_FALSE(writes[i]);
+        ASSERT_FALSE(segmented[i]);
+        ASSERT_FALSE(reads[i]);
+        EXPECT_EQ(writes[i].error(), ErrorCode::SHUTTING_DOWN);
+        EXPECT_EQ(segmented[i].error(), ErrorCode::SHUTTING_DOWN);
+        EXPECT_EQ(reads[i].error(), ErrorCode::SHUTTING_DOWN);
+    }
+    EXPECT_EQ(service->GetMetrics()->total_request.inflight.value(), 0);
+    std::weak_ptr<ClientServiceImpl> lifetime = service;
+    service.reset();
+    EXPECT_TRUE(lifetime.expired());
+    EXPECT_EQ(std::string(static_cast<char*>(handle->ptr()), handle->size()),
+              value);
+}
+
+TEST_F(RealClientDeploymentTest, OnlyServiceCountsAndDrainsRealRead) {
+    PausedReadMaster master(master_.GetWrapped());
+    ASSERT_TRUE(master.Start());
+    ClientOwner owner;
+    auto config = DeploymentConfig();
+    config.master_server_entry = master.Address();
+    config.enable_metric_collection = true;
+    auto& real = *owner.client;
+    ASSERT_EQ(real.setup(config), 0);
+    auto native = RealClientTestHelper::NativeClient(real);
+    ASSERT_NE(native, nullptr);
+    ASSERT_NE(native->GetMetrics(), nullptr);
+    auto& inflight = native->GetMetrics()->total_request.inflight;
+    auto invalid = LocalWriteConfig();
+    invalid.local_write_waterline = 0.0;
+    EXPECT_EQ(real.put("invalid", std::string("payload"), invalid),
+              toInt(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(inflight.value(), 0);
+
+    auto read = std::async(std::launch::async,
+                           [&] { return real.get_buffer("paused_read"); });
+    if (!master.WaitForRead()) {
+        master.Release();
+        read.get();
+        FAIL() << "Real read did not reach Master";
+    }
+    EXPECT_EQ(inflight.value(), 1);
+    auto closed =
+        std::async(std::launch::async, [&] { return real.tearDownAll(); });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    // STOPPING is published just before the tracker closes admission.
+    while (native->local_inflight_tracker_.is_running() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_FALSE(native->local_inflight_tracker_.is_running());
+    EXPECT_EQ(native->GetHealthStatus(), "STOPPING");
+    // The public reference is gone even while the old service is draining.
+    EXPECT_EQ(RealClientTestHelper::NativeClient(real), nullptr);
+    auto late = std::async(std::launch::async, [&] {
+        EXPECT_EQ(real.isExist("late"), toInt(ErrorCode::SHUTTING_DOWN));
+        auto result = native->Get("late");
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::SHUTTING_DOWN);
+    });
+    EXPECT_EQ(late.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    EXPECT_EQ(closed.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+    master.Release();
+    late.get();
+    EXPECT_EQ(read.get(), nullptr);
+    EXPECT_EQ(closed.get(), 0);
+    EXPECT_EQ(inflight.value(), 0);
+}
+
+TEST_F(RealClientDeploymentTest, CloseKeepsShmUntilPendingRpcLeaves) {
+    SharedFile file;
+    ASSERT_NO_FATAL_FAILURE(file.Init());
+    const auto id = generate_uuid();
+    ClientOwner owner;
+    auto& real = *owner.client;
+    auto config = DeploymentConfig();
+    config.start_local_only = true;
+    config.enable_metric_collection = true;
+    config.ipc_socket_path = "ipc_lookup_" + std::to_string(id.first);
+    ASSERT_TRUE(real.setup_internal(config, true, 2, 0));
+    ASSERT_NO_FATAL_FAILURE(
+        RegisterShm(config.ipc_socket_path, file.fd(), id, 0x100000));
+    auto native = RealClientTestHelper::NativeClient(real);
+    ASSERT_NE(native, nullptr);
+    ASSERT_NE(native->GetMetrics(), nullptr);
+    ShmRpcPeer peer;
+    ASSERT_TRUE(peer.Connect(RealClientTestHelper::DummyRpcPort(real)));
+    const auto context = RealClientTestHelper::FindShmContext(real, id);
+    ASSERT_NE(context, nullptr);
+
+    // This peer has no heartbeat. Only the reader can take another reference
+    // before it blocks on the context lock, before address translation.
+    std::unique_lock<SharedMutex> pause(context->mutex_);
+    const auto owners = context.use_count();
+    auto read = std::async(std::launch::async, [&] {
+        return peer.Read({"late"}, {0x100000}, {SharedFile::kSize}, id);
+    });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (context.use_count() == owners &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_GT(context.use_count(), owners);
+    EXPECT_EQ(native->GetMetrics()->total_request.inflight.value(), 0);
+    auto closed =
+        std::async(std::launch::async, [&] { return real.tearDownAll(); });
+    const auto stop_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (native->GetHealthStatus() != "STOPPED" &&
+           std::chrono::steady_clock::now() < stop_deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(native->GetHealthStatus(), "STOPPED");
+    EXPECT_EQ(closed.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+    EXPECT_EQ(RealClientTestHelper::FindShmContext(real, id), context);
+    EXPECT_EQ(context->mapped_shms_.size(), 1);
+    pause.unlock();
+    // Closing the connection may discard the rejection response.
+    auto response = read.get();
+    EXPECT_EQ(closed.get(), 0);
+    if (response) {
+        ASSERT_EQ(response->size(), 1u);
+        ASSERT_FALSE(response->front());
+        EXPECT_EQ(response->front().error(), ErrorCode::SHUTTING_DOWN);
+    }
+    EXPECT_TRUE(RealClientTestHelper::ShmMappingsEmpty(*context));
+    EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::kSize),
+              std::string(SharedFile::kSize, 0x5a));
+}
+
 TEST_F(RealClientDeploymentTest, DummyRpcStopWaitsBeforeNativeEntry) {
     CheckDummyRpcDrain(DeploymentConfig(), LocalWriteConfig(), false);
 }
@@ -1164,9 +1338,19 @@ TEST_F(RealClientDeploymentTest, CloseDrainsNativeReadBeforeStoppingDummyRpc) {
     DummyDeployment deployment;
     ASSERT_NO_FATAL_FAILURE(deployment.Init(config));
     auto& real = *deployment.real.client;
+    auto& dummy = deployment.dummy;
+    const auto local = LocalWriteConfig();
+    const std::string part = "part";
+    // Exercise both write RPCs before shutdown and again during drain.
+    ASSERT_EQ(dummy.put_parts("parts", {part, part}, local), 0);
+    ASSERT_EQ(dummy.batch_put_from({"buffer"}, {deployment.host_buffer},
+                                   {part.size()}, local),
+              std::vector<int>{0});
+
     auto read = std::async(std::launch::async, [&] {
-        return deployment.dummy.batch_get_into(
-            {"paused_read"}, {deployment.host_buffer}, {SharedFile::kSize});
+        return dummy.batch_get_into({"paused_read"},
+                                    {deployment.host_buffer + part.size()},
+                                    {SharedFile::kSize - part.size()});
     });
     if (!master.WaitForRead()) {
         master.Release();
@@ -1186,13 +1370,20 @@ TEST_F(RealClientDeploymentTest, CloseDrainsNativeReadBeforeStoppingDummyRpc) {
               std::future_status::timeout);
     // A late production RPC must still return a business rejection while
     // native drain is blocked; a stopped server would fail at the transport.
-    auto late = std::async(std::launch::async,
-                           [&] { return deployment.dummy.isExist("late"); });
+    auto late = std::async(std::launch::async, [&] {
+        const auto rejected = toInt(ErrorCode::SHUTTING_DOWN);
+        EXPECT_EQ(dummy.isExist("late"), rejected);
+        EXPECT_EQ(dummy.put_parts("late_parts", {part, part}, local), rejected);
+        EXPECT_EQ(
+            dummy.batch_put_from({"late_buffer"}, {deployment.host_buffer},
+                                 {part.size()}, local),
+            std::vector<int>{rejected});
+    });
     EXPECT_EQ(late.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
     // Release the native request even if a regression blocked the late call.
     master.Release();
-    EXPECT_EQ(late.get(), toInt(ErrorCode::SHUTTING_DOWN));
+    late.get();
     auto results = read.get();
     EXPECT_EQ(closed.get(), 0);
     ASSERT_EQ(results.size(), 1);
