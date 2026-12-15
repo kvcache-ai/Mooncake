@@ -1240,12 +1240,8 @@ DistributedStorageBackend::BatchReadOnce(
         const auto bytes = CalculateSliceBytes(request.slices);
         // Ops are collected for every request, not only for the batched
         // path: the fan-out below drains them from a shared cursor.
-        ops.push_back(DfsIoOp{i,
-                              request_indices[i],
-                              request.key,
-                              request.descriptor,
-                              std::move(iovs),
-                              *bytes,
+        ops.push_back(DfsIoOp{i, request_indices[i], request.key,
+                              request.descriptor, std::move(iovs), *bytes,
                               static_cast<int64_t>(request.descriptor.offset +
                                                    request.value_offset)});
     }
@@ -1321,9 +1317,8 @@ DistributedStorageBackend::BatchReadOnce(
     // so every one of them arrives here as a leader, and two workers writing
     // one buffer is a data race. The caller alone drains the cursor then.
     bool aliased = false;
-    ShareableReadDestinations(requests,
-                              std::vector<bool>(requests.size(), true),
-                              &aliased);
+    ShareableReadDestinations(
+        requests, std::vector<bool>(requests.size(), true), &aliased);
     if (aliased) pool_workers = 0;
     // Helper jobs waiting in the pool queue are bounded across calls, and a
     // job frees its slot as soon as a worker picks it up. The bound is a
