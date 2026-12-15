@@ -1316,6 +1316,15 @@ DistributedStorageBackend::BatchReadOnce(
     if (bucket_mode) {
         pool_workers = std::min(pool_workers, kMaxOpenBucketsPerBatch - 1);
     }
+    // Reads whose destinations overlap cannot run concurrently: only the serial
+    // loop orders them. BatchRead keeps such requests out of read coalescing,
+    // so every one of them arrives here as a leader, and two workers writing
+    // one buffer is a data race. The caller alone drains the cursor then.
+    bool aliased = false;
+    ShareableReadDestinations(requests,
+                              std::vector<bool>(requests.size(), true),
+                              &aliased);
+    if (aliased) pool_workers = 0;
     // Helper jobs waiting in the pool queue are bounded across calls, and a
     // job frees its slot as soon as a worker picks it up. The bound is a
     // safeguard rather than a scheduling knob: once it is reached, later calls

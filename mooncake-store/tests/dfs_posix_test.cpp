@@ -3220,6 +3220,50 @@ TEST(DfsBackendParallelTest, MapsPerIndexErrorsByDescriptor) {
     EXPECT_EQ(std::memcmp(out[5]->data(), payload.data(), kSize), 0);
 }
 
+// Two requests may name one destination buffer. BatchRead keeps aliased
+// requests out of read coalescing, so both reach the fan-out as leaders and
+// would write that buffer from two threads. Only the serial loop orders them,
+// so the later request must win.
+TEST(DfsBackendParallelTest, AliasedDestinationsKeepRequestOrder) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    env.Set("MOONCAKE_DFS_READ_THREADS", "8");
+
+    TempDir tmp("dfs_parallel_alias");
+    constexpr int kShardCount = 4;
+    auto backend = MakePosixBackend(tmp, kShardCount);
+    ASSERT_NE(backend, nullptr);
+
+    constexpr int kSize = 4096;
+    AlignedBuffer first_payload(kSize), second_payload(kSize);
+    ASSERT_NE(first_payload.data(), nullptr);
+    ASSERT_NE(second_payload.data(), nullptr);
+    first_payload.Fill('A');
+    second_payload.Fill('B');
+    const DistributedFSDescriptor first_desc{
+        ParallelShardPath(tmp, 0, kShardCount), 0, kSize, kSize, 0};
+    const DistributedFSDescriptor second_desc{
+        ParallelShardPath(tmp, 0, kShardCount), kSize, kSize, kSize, 0};
+    auto w = backend->BatchWrite(
+        {{"first", first_desc, {{first_payload.data(), kSize}}},
+         {"second", second_desc, {{second_payload.data(), kSize}}}});
+    ASSERT_EQ(w.size(), 2u);
+    ASSERT_TRUE(w[0].has_value());
+    ASSERT_TRUE(w[1].has_value());
+
+    AlignedBuffer shared(kSize);
+    ASSERT_NE(shared.data(), nullptr);
+    std::vector<DfsReadRequest> reads{
+        {"first", first_desc, {{shared.data(), kSize}}},
+        {"second", second_desc, {{shared.data(), kSize}}},
+    };
+    auto r = backend->BatchRead(reads);
+    ASSERT_EQ(r.size(), 2u);
+    EXPECT_TRUE(r[0].has_value());
+    EXPECT_TRUE(r[1].has_value());
+    EXPECT_EQ(std::memcmp(shared.data(), second_payload.data(), kSize), 0);
+}
+
 // Empty and single-request batches must be handled even with the pool enabled
 // (n <= 1 falls back to the serial path).
 TEST(DfsBackendParallelTest, EmptyAndSingleRequestWithPoolEnabled) {
