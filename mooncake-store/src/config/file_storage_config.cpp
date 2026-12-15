@@ -1,9 +1,11 @@
 #include "storage_backend.h"
 
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <limits>
 #include <locale>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -60,6 +62,20 @@ bool ParseStrictBoolOr(const std::string& raw_value, bool default_value) {
         .value_or(default_value);
 }
 
+// MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE is off when unset; an unparsable value
+// is ignored with a warning, like MC_STORE_MADV_HUGEPAGE.
+bool ParseStagingUseHugepage(const std::string& value) {
+    if (value.empty()) return false;
+    const std::optional<bool> parsed = TryParseBool(value);
+    if (!parsed.has_value()) {
+        LOG(WARNING)
+            << "Ignoring invalid MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE='"
+            << value << "'; accepted values: 1/0, true/false, yes/no, on/off";
+        return false;
+    }
+    return *parsed;
+}
+
 }  // namespace
 
 FileStorageConfig FileStorageConfig::FromEnvironment() {
@@ -98,6 +114,8 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     if (globalConfig().ascend_use_fabric_mem) {
         config.local_buffer_size = AlignUpToOneGiB(config.local_buffer_size);
     }
+    config.staging_use_hugepage = ParseStagingUseHugepage(Environ::ReadOr(
+        Variables::MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE, std::string{}));
 
     config.pinned_restore_arena_size =
         Environ::ReadOr(Variables::MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES,
@@ -120,6 +138,12 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     config.heartbeat_interval_seconds =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS,
                         config.heartbeat_interval_seconds);
+    config.reclaim_interval_seconds =
+        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_RECLAIM_INTERVAL_SECONDS,
+                        config.reclaim_interval_seconds);
+    config.reclaim_cycle_seconds =
+        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_RECLAIM_CYCLE_SECONDS,
+                        config.reclaim_cycle_seconds);
     config.client_buffer_gc_interval_seconds = Environ::ReadOr(
         Variables::MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS,
         config.client_buffer_gc_interval_seconds);
@@ -164,6 +188,16 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     const auto use_uring = Environ::ReadOr(
         Variables::MOONCAKE_OFFLOAD_USE_URING, legacy_use_uring);
     config.use_uring = ParseStrictBoolOr(use_uring, false);
+
+    const auto workers = Environ::ReadOr(
+        Variables::MOONCAKE_OFFLOAD_WRITE_WORKERS, std::string{"1"});
+    const auto [end, error] =
+        std::from_chars(workers.data(), workers.data() + workers.size(),
+                        config.offload_write_workers);
+    if (error != std::errc{} || end != workers.data() + workers.size()) {
+        config.offload_write_workers =
+            0;  // Validate() rejects malformed input.
+    }
 
     return config;
 }
@@ -230,6 +264,17 @@ bool FileStorageConfig::ValidatePath(std::string path) const {
 }
 
 bool FileStorageConfig::Validate() const {
+    if (offload_write_workers < 1 || offload_write_workers > 16) {
+        LOG(ERROR) << "MOONCAKE_OFFLOAD_WRITE_WORKERS must be in [1,16]";
+        return false;
+    }
+    if (offload_write_workers > 1 &&
+        (enable_dfs || storage_backend_type != StorageBackendType::kBucket)) {
+        LOG(ERROR) << "Parallel offload requires local bucket storage with DFS "
+                      "disabled";
+        return false;
+    }
+
     // storage_filepath may be a comma-separated multi-disk list. ValidatePath
     // stats a single path and would reject the raw list string (stat of
     // "/d0,/d1" is ENOENT), so validate each root on its own. Distributed

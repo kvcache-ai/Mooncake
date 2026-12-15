@@ -29,6 +29,37 @@ make -j
 sudo make install
 ```
 
+When the Go-based etcd wrapper or Kubernetes Lease backend is enabled, CMake
+prepares Go dependencies during configuration using copies of `go.mod` and
+`go.sum` in the build directory. CMake prefers Go on `PATH`, then checks the
+default installer location. Use `-DGO_EXECUTABLE=/path/to/go` to select a specific
+binary, or set `MOONCAKE_GO_INSTALL_PREFIX` for a custom installation prefix.
+Uncached modules or toolchains require network access. If you clear the Go
+module cache or switch Go versions, rerun CMake configuration before rebuilding
+so the Go wrapper build steps can use the prepared dependencies.
+Other optional Go components can still download during build.
+
+(build-with-hpe-slingshot-cxi)=
+### Build with HPE Slingshot (CXI)
+
+In addition to the common dependencies above, install the site's CXI drivers,
+libcxi, and libfabric with the CXI provider. Check the provider before building:
+
+```bash
+fi_info -p cxi
+cmake -S . -B build-cxi -DUSE_CXI=ON -DUSE_EFA=OFF -DUSE_TENT=OFF
+cmake --build build-cxi -j
+sudo cmake --install build-cxi
+```
+
+If libfabric is outside the default search paths, pass
+`-DLIBFABRIC_INCLUDE_DIR=/path/to/libfabric/include` and
+`-DLIBFABRIC_LIBRARY=/path/to/libfabric/lib/libfabric.so` (or `lib64`), and make
+that library directory available to the runtime linker. For GPU buffers, add
+`-DUSE_CUDA=ON` or `-DUSE_HIP=ON` and use the matching libfabric memory support.
+See {ref}`HPE Slingshot (CXI) <hpe-slingshot-cxi>` for protocol
+selection, device discovery, and current limitations.
+
 ### Build with VRAM Segment
 
 To enable VRAM Segment, install CUDA toolkit and build Mooncake with
@@ -295,6 +326,19 @@ Adjust the parallel job count for the available memory. The example uses four
 jobs because optimized C++ and Python binding translation units can each need
 several gigabytes of memory on RISC-V.
 
+### Build a Python Wheel with the Stable ABI
+
+For each target platform, a single wheel containing the Transfer Engine and
+Store supports GIL-enabled CPython 3.12 and newer. Build the wheel with
+CPython 3.12 and CMake 3.26 or newer. Run this command from the repository root:
+
+```bash
+uv build --wheel -Cwheel.py-api=cp312 -Ccmake.define.WITH_CONDUCTOR=OFF
+```
+
+The resulting wheel has the `cp312-abi3` tag. If you need the EP, Conductor, or
+TENT Python extensions, build a regular wheel for each target CPython version.
+
 ### Hardware Backend Setup
 
 Run `sudo bash dependencies.sh` before using any of these backend-specific build
@@ -409,11 +453,42 @@ For the container to use the host's network resources, you need to add the `--de
 
 ```
 # In host
-sudo docker build -f docker/mooncake.Dockerfile -t mooncake:from-source .
+sudo docker build -f docker/mooncake.Dockerfile -t mooncake:from-source \
+    --build-arg "PYBIND11_COMMIT=$(git rev-parse HEAD:extern/pybind11)" .
 sudo docker run --net=host --device=/dev/infiniband/uverbs0 --device=/dev/infiniband/rdma_cm --ulimit memlock=-1 -t -i mooncake:from-source /bin/bash
 # Run transfer engine in container
 cd /Mooncake-main/build/mooncake-transfer-engine/example
 ./transfer_engine_bench --device_name=ibp6s0 --metadata_server=10.1.101.3:2379 --mode=target --local_server_name=10.1.100.3
+```
+
+Both Docker build commands cache the verified YLT archive and pinned pybind11
+submodule before copying the source tree. The compilation stage runs without
+network access. `./docker/build-mooncake.sh` enables BuildKit, forwards proxy
+environment variables, reads the pybind11 commit from the checkout, and tags the
+image `mooncake:from-source` and `mooncake:<git short id>`. Direct `docker build`
+requires BuildKit (the default since Docker 23.0) and the pinned commit in
+`PYBIND11_COMMIT`, as shown above. Set `GH_MIRROR` when calling the helper or pass
+`--build-arg GH_MIRROR=...` directly to use a GitHub URL prefix for dependency
+downloads.
+Use Docker build arguments to override the Python or Torch version for both
+builder and runtime, or to change `MOONCAKE_WORK_DIR`, `MOONCAKE_DEPS_DIR` and
+`MOONCAKE_GO_INSTALL_PREFIX`.
+
+To include the optional KVCS low-level backend, pass `--build-arg WITH_KVCS=1` when building the image. The build installs `libkvcs-dev` from the signed KVCacheStore apt repository, and the runtime image installs the matching `libkvcs`. The build fails if the built wheel does not link `libkvcs`. The SDK packages are vendor binaries distributed under their own terms, not the Mooncake license.
+
+```bash
+sudo docker build -f docker/mooncake.Dockerfile --build-arg WITH_KVCS=1 \
+    --build-arg "PYBIND11_COMMIT=$(git rev-parse HEAD:extern/pybind11)" -t mooncake:kvcs .
+```
+
+`KVCS_VERSION` selects the exact apt package version installed in both stages. It defaults to `0.6.0`; the value must match a version published in the repository:
+
+```bash
+sudo docker build -f docker/mooncake.Dockerfile \
+  --build-arg WITH_KVCS=1 \
+  --build-arg KVCS_VERSION=<version> \
+  --build-arg "PYBIND11_COMMIT=$(git rev-parse HEAD:extern/pybind11)" \
+  -t mooncake:kvcs .
 ```
 
 For SGLang HiCache deployments inside Docker, reserve HugeTLB pages on the host before starting the container and pass the allocator settings through the container environment:
@@ -514,6 +589,7 @@ The following options can be passed to `cmake ..`.
 | Option | Default | Description |
 | --- | --- | --- |
 | `-DUSE_EFA=ON/OFF` | `OFF` | Enable AWS Elastic Fabric Adapter transport via libfabric. See [EFA Transport](../design/transfer-engine/transport/efa_transport.md). |
+| `-DUSE_CXI=ON/OFF` | Disabled unless set | Enable HPE Slingshot Cassini transport via libfabric's CXI provider. See {ref}`Build with HPE Slingshot <build-with-hpe-slingshot-cxi>`. |
 | `-DUSE_NOF=ON/OFF` | `OFF` | Build Mooncake Store with NVMe-oF SSD pool support. Use `sudo bash dependencies.sh --with-spdk` before enabling it. |
 | `-DUSE_REDIS=ON/OFF` | `OFF` | Enable Redis-based metadata service for Transfer Engine. Requires hiredis. |
 | `-DUSE_HTTP=ON/OFF` | `ON` | Enable HTTP-based metadata service. |

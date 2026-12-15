@@ -2,6 +2,7 @@
 #include "client_service.h"
 #include "client_buffer.h"
 #include "common/client_buffer_allocation.h"
+#include "common/prefix_matcher.h"
 #include "count_min_sketch.h"
 #include "device/accelerator_registry.h"
 #include "local_hot_cache.h"
@@ -106,7 +107,9 @@ class LocalHotCacheTest : public ::testing::Test {
 
     void SetUp() override {}
 
-    void TearDown() override {}
+    void TearDown() override {
+        if (test_client_) CleanupTestClient(*test_client_);
+    }
 
     // Helper to create a slice with test data
     Slice CreateSlice(size_t size, char fill_char = 'A') {
@@ -170,9 +173,9 @@ class LocalHotCacheTest : public ::testing::Test {
     // Helper to setup client with hot cache enabled and mount segment
     struct TestClientContext {
         std::shared_ptr<Client> client;
-        void* segment_ptr;
-        size_t segment_size;
-        const char* original_env;
+        void* segment_ptr = nullptr;
+        size_t segment_size = 0;
+        std::optional<std::string> original_env;
     };
 
     // Helper to create client with common parameters
@@ -189,9 +192,12 @@ class LocalHotCacheTest : public ::testing::Test {
     static std::string master_address_;
     static std::string metadata_url_;
 
-    TestClientContext SetupTestClientWithHotCache() {
-        TestClientContext ctx;
-        ctx.original_env = std::getenv("MC_STORE_LOCAL_HOT_CACHE_SIZE");
+    TestClientContext& SetupTestClientWithHotCache() {
+        auto& ctx = test_client_.emplace();
+        if (const char* previous =
+                std::getenv("MC_STORE_LOCAL_HOT_CACHE_SIZE")) {
+            ctx.original_env = previous;
+        }
         setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", "33554432",
                1);  // 32MB = 2 blocks
 
@@ -233,7 +239,8 @@ class LocalHotCacheTest : public ::testing::Test {
             free_memory("", ctx.segment_ptr);
         }
         if (ctx.original_env) {
-            setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", ctx.original_env, 1);
+            setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", ctx.original_env->c_str(),
+                   1);
         } else {
             unsetenv("MC_STORE_LOCAL_HOT_CACHE_SIZE");
         }
@@ -248,11 +255,11 @@ class LocalHotCacheTest : public ::testing::Test {
         std::vector<Slice> put_slices;
         put_slices.emplace_back(Slice{put_buffer.data(), data.size()});
         auto put_result = client->Put(key, put_slices, config);
-        (void)put_result;  // Suppress unused variable warning
-        // If Put fails, the test will fail when trying to Get the data
+        ASSERT_TRUE(put_result.has_value()) << toString(put_result.error());
     }
 
    private:
+    std::optional<TestClientContext> test_client_;
     std::vector<std::vector<char>> test_data_;  // Keep test data alive
 };
 
@@ -260,6 +267,112 @@ class LocalHotCacheTest : public ::testing::Test {
 mooncake::testing::InProcMaster LocalHotCacheTest::master_;
 std::string LocalHotCacheTest::master_address_;
 std::string LocalHotCacheTest::metadata_url_;
+
+TEST_F(LocalHotCacheTest, PrefixRemovalInvalidatesOnlyMatchingCachedKeys) {
+    LocalHotCache cache(4096, 1024, false);
+    const auto slice = CreateSlice(32, 'A');
+    for (const auto& key :
+         {"session.1/a", "session.1/b", "session.10/a", "keep/a"}) {
+        ASSERT_TRUE(PutHotKeyHelper(cache, key, slice));
+    }
+    const auto matcher =
+        PrefixMatcher::Create({"session.1/a", "session.1/", "session.1/"});
+    ASSERT_TRUE(matcher);
+    EXPECT_EQ(cache.RemoveHotKeysByPrefixes(*matcher), 2u);
+    EXPECT_FALSE(cache.HasHotKey("session.1/a"));
+    EXPECT_FALSE(cache.HasHotKey("session.1/b"));
+    EXPECT_TRUE(cache.HasHotKey("session.10/a"));
+    EXPECT_TRUE(cache.HasHotKey("keep/a"));
+    const auto token = cache.AcquirePutToken("keep/a");
+    EXPECT_EQ(cache.RemoveHotKeysByPrefixes(*PrefixMatcher::Create({})), 0u);
+    EXPECT_TRUE(cache.IsPutTokenValid("keep/a", token));
+}
+
+TEST_F(LocalHotCacheTest, ClientPrefixRemovalReachesMasterAndInvalidatesCache) {
+    auto& ctx = SetupTestClientWithHotCache();
+    ASSERT_NE(ctx.client, nullptr);
+    ASSERT_NE(ctx.segment_ptr, nullptr);
+    const std::string target = "prefix-delete/session.1/chunk";
+    const std::string keep = "prefix-delete/session.10/chunk";
+    PutTestData(ctx.client.get(), target, "target");
+    PutTestData(ctx.client.get(), keep, std::string(32, 'B'));
+    auto cache = ctx.client->GetHotCache();
+    ASSERT_NE(cache, nullptr);
+    ASSERT_TRUE(PutHotKeyHelper(*cache, target, CreateSlice(32, 'A')));
+    ASSERT_TRUE(PutHotKeyHelper(*cache, keep, CreateSlice(32, 'B')));
+    const auto result =
+        ctx.client->RemoveByPrefixes({"prefix-delete/session.1/"}, true);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, 1);
+    EXPECT_FALSE(cache->HasHotKey(target));
+    EXPECT_TRUE(cache->HasHotKey(keep));
+    EXPECT_FALSE(ctx.client->Query(target).has_value());
+    EXPECT_TRUE(ctx.client->Query(keep).has_value());
+    const auto invalid =
+        ctx.client->RemoveByPrefixes({"prefix-delete/", ""}, true);
+    ASSERT_FALSE(invalid.has_value());
+    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_TRUE(ctx.client->Query(keep).has_value());
+
+    // A peer deletes the remaining key. A zero-count prefix cleanup must still
+    // invalidate this client's cached value before the peer reuses the key.
+    auto peer = CreateTestClient(getLocalIpAddress() + ":12346");
+    ASSERT_TRUE(peer.has_value());
+    ASSERT_TRUE((*peer)->Remove(keep, true).has_value());
+    const auto empty = ctx.client->RemoveByPrefixes({"prefix-delete/"}, true);
+    ASSERT_TRUE(empty.has_value());
+    EXPECT_EQ(*empty, 0);
+    EXPECT_FALSE(cache->HasHotKey(keep));
+
+    const std::string replacement(32, 'C');
+    PutTestData(peer->get(), keep, replacement);
+    std::string readback(replacement.size(), ' ');
+    std::vector<Slice> slices{{readback.data(), readback.size()}};
+    ASSERT_TRUE(ctx.client->Get(keep, slices).has_value());
+    EXPECT_EQ(readback, replacement);
+}
+
+TEST_F(LocalHotCacheTest, PrefixRemovalRejectsFillFromEarlierRemoteRead) {
+    auto& writer = SetupTestClientWithHotCache();
+    ASSERT_NE(writer.segment_ptr, nullptr);
+    auto reader = CreateTestClient(getLocalIpAddress() + ":12346");
+    ASSERT_TRUE(reader);
+    auto cache = (*reader)->GetHotCache();
+    ASSERT_TRUE(cache);
+
+    const std::string key = "pending-fill/chunk";
+    PutTestData(writer.client.get(), key, "old");
+    const auto single = (*reader)->Query(key);
+    const auto batch = (*reader)->BatchQuery({key});
+    ASSERT_TRUE(single);
+    ASSERT_EQ(batch.size(), 1u);
+    ASSERT_TRUE(batch[0]);
+    ASSERT_TRUE(cache->IsPutTokenValid(key, single->hot_cache_token));
+    ASSERT_TRUE(cache->IsPutTokenValid(key, batch[0]->hot_cache_token));
+
+    // The ranged Get copies the remote bytes without automatically submitting
+    // a fill. This lets us run prefix removal exactly between copy and submit.
+    std::string bytes(3, ' ');
+    std::vector<Slice> slices{{bytes.data(), bytes.size()}};
+    ASSERT_TRUE((*reader)->Get(key, *single, slices, 0));
+    ASSERT_EQ(bytes, "old");
+    ASSERT_FALSE(cache->HasHotKey(key));
+    const auto removed = (*reader)->RemoveByPrefixes({"pending-fill/"}, true);
+    ASSERT_TRUE(removed);
+    ASSERT_EQ(*removed, 1);
+    PutTestData(writer.client.get(), key, "new");
+
+    {
+        LocalHotCacheHandler handler(cache, 1);
+        ASSERT_TRUE(
+            handler.SubmitPutTask(key, slices[0], single->hot_cache_token));
+        ASSERT_TRUE(
+            handler.SubmitPutTask(key, slices[0], batch[0]->hot_cache_token));
+    }  // Joining the worker ensures both fills attempted publication.
+    EXPECT_FALSE(cache->HasHotKey(key));
+    ASSERT_TRUE((*reader)->Get(key, slices));
+    EXPECT_EQ(bytes, "new");
+}
 
 // Test LocalHotCache construction
 TEST_F(LocalHotCacheTest, Construction) {
@@ -648,7 +761,8 @@ TEST_F(LocalHotCacheTest, LocalHotCacheHandlerBasic) {
     slice.size = slice_size;
 
     // Submit task
-    EXPECT_TRUE(handler.SubmitPutTask("async_key", slice));
+    EXPECT_TRUE(handler.SubmitPutTask("async_key", slice,
+                                      cache->AcquirePutToken("async_key")));
 
     // Wait a bit for async processing
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -669,7 +783,7 @@ TEST_F(LocalHotCacheTest, LocalHotCacheHandlerNullCache) {
     slice.size = 1024;
 
     // Should return false since hot_cache_ is null
-    EXPECT_FALSE(handler.SubmitPutTask("key", slice));
+    EXPECT_FALSE(handler.SubmitPutTask("key", slice, {}));
 }
 
 // Regression test: a block recycled from the LRU must still accept objects up
@@ -700,7 +814,8 @@ TEST_F(LocalHotCacheTest, RecycledBlockAcceptsLargerObject) {
     // 1) Cache a small object. The block's logical size shrinks to small_size.
     const size_t small_size = 1024;  // 1KB
     Slice small_slice = CreateSlice(small_size, 'S');
-    ASSERT_TRUE(handler.SubmitPutTask("small_key", small_slice));
+    ASSERT_TRUE(handler.SubmitPutTask("small_key", small_slice,
+                                      cache->AcquirePutToken("small_key")));
     ASSERT_TRUE(wait_for_key("small_key"));
 
     // 2) Cache a larger object that still fits the block. This forces
@@ -708,7 +823,8 @@ TEST_F(LocalHotCacheTest, RecycledBlockAcceptsLargerObject) {
     //    fix this returned false (large_size > stale block->size of 1KB).
     const size_t large_size = 32 * 1024;  // 32KB: > small_size, <= block_size
     Slice large_slice = CreateSlice(large_size, 'L');
-    EXPECT_TRUE(handler.SubmitPutTask("large_key", large_slice));
+    EXPECT_TRUE(handler.SubmitPutTask("large_key", large_slice,
+                                      cache->AcquirePutToken("large_key")));
     ASSERT_TRUE(wait_for_key("large_key"));
 
     // The larger object is fully cached with the correct length and data, and
@@ -1639,21 +1755,89 @@ TEST_F(LocalHotCacheTest, CountMinSketchBasic) {
     EXPECT_EQ(sketch.count("key_b"), 0);  // 1 >> 1 = 0
 }
 
+// decay() halves every counter, whether the row is shorter than, equal to
+// or longer than a group of eight.
+TEST_F(LocalHotCacheTest, CountMinSketchDecayHalvesEveryCounter) {
+    bool saw_odd = false;
+    for (size_t width : {5, 8, 13, 64}) {
+        CountMinSketch sketch(width, 1);
+        std::vector<std::string> keys;
+        for (int i = 0; i < 300; ++i) {
+            keys.push_back("key-" + std::to_string(i));
+            sketch.increment(keys.back());
+        }
+        std::vector<uint8_t> before;
+        for (const auto& key : keys) {
+            before.push_back(sketch.count(key));
+            saw_odd = saw_odd || (before.back() & 1);
+        }
+
+        sketch.decay();
+
+        for (size_t i = 0; i < keys.size(); ++i) {
+            ASSERT_EQ(sketch.count(keys[i]), before[i] >> 1)
+                << "width " << width << ", key " << i;
+        }
+    }
+    // An odd counter is what could leak into its neighbour.
+    EXPECT_TRUE(saw_odd);
+}
+
 TEST_F(LocalHotCacheTest, CountMinSketchAutoDecay) {
-    // Small sketch: width=8, depth=2 → auto-decay threshold = 16
+    // Small sketch: width=8 → auto-decay every 4 increments
     CountMinSketch sketch(8, 2);
 
-    // Increment one key 15 times (below threshold)
-    for (int i = 0; i < 15; ++i) {
+    // Increment one key 3 times (below threshold)
+    for (int i = 0; i < 3; ++i) {
         sketch.increment("hot_key");
     }
-    EXPECT_EQ(sketch.count("hot_key"), 15);
+    EXPECT_EQ(sketch.count("hot_key"), 3);
 
-    // The 16th increment triggers auto-decay: increment returns the
-    // pre-decay count (16), but afterwards counters are halved.
+    // The 4th increment triggers auto-decay: increment returns the
+    // pre-decay count (4), but afterwards counters are halved.
     uint8_t ret = sketch.increment("hot_key");
-    EXPECT_EQ(ret, 16);
-    EXPECT_EQ(sketch.count("hot_key"), 8);  // 16 >> 1 = 8
+    EXPECT_EQ(ret, 4);
+    EXPECT_EQ(sketch.count("hot_key"), 2);  // 4 >> 1 = 2
+}
+
+// The gate both users apply is increment(key) >= 2. A key that has never
+// been seen must stay below it, even when every access is a new key.
+TEST_F(LocalHotCacheTest, CountMinSketchKeepsNeverSeenKeysBelowTwo) {
+    CountMinSketch sketch;
+
+    constexpr int kWarmup = 300000;
+    constexpr int kMeasured = 100000;
+    int reached_two = 0;
+    for (int i = 0; i < kWarmup + kMeasured; ++i) {
+        const bool at_two = sketch.increment("once-" + std::to_string(i)) >= 2;
+        if (i >= kWarmup && at_two) {
+            ++reached_two;
+        }
+    }
+    // Not zero: four cells that other keys have already bumped read as a
+    // first touch. The share stays at a few percent.
+    EXPECT_LT(reached_two, kMeasured / 20);
+}
+
+// A key read again after 1000 other new keys is on its second touch.
+TEST_F(LocalHotCacheTest, CountMinSketchCountsASecondTouchAfterOtherKeys) {
+    CountMinSketch sketch;
+
+    constexpr int kKeys = 400000;
+    constexpr int kGap = 1000;
+    int second_touches = 0;
+    int reached_two = 0;
+    for (int i = 0; i < kKeys; ++i) {
+        sketch.increment("key-" + std::to_string(i));
+        if (i >= kGap && i % 100 == 0) {
+            ++second_touches;
+            if (sketch.increment("key-" + std::to_string(i - kGap)) >= 2) {
+                ++reached_two;
+            }
+        }
+    }
+    // A decay between the two touches drops the first one, so a few miss.
+    EXPECT_GT(reached_two, second_touches * 95 / 100);
 }
 
 TEST_F(LocalHotCacheTest, CountMinSketchZeroDimensions) {

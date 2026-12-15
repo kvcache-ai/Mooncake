@@ -26,6 +26,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <thread>
@@ -35,6 +36,7 @@
 #ifdef USE_CUDA
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include "tent/platform/cuda_utils.h"
 #endif
 
 #include "ib_link_speed.h"
@@ -299,11 +301,15 @@ RdmaContext::RdmaContext(RdmaTransport& transport)
       status_(DEVICE_UNINIT),
       verbs_(IbvLoader::Instance().sym()) {
     static std::once_flag g_once_flag;
-    auto fork_init = [&]() {
-        int ret = verbs_.ibv_fork_init();
-        if (ret) PLOG(FATAL) << "ibv_fork_init";
-    };
-    std::call_once(g_once_flag, fork_init);
+    std::call_once(g_once_flag, [this]() { initForkCompatibility(verbs_); });
+}
+
+void RdmaContext::initForkCompatibility(const IbvSymbols& verbs) {
+    // ibv_fork_init() returns its error code; errno is not set.
+    const int ret = verbs.ibv_fork_init();
+    if (ret)
+        LOG(ERROR) << "ibv_fork_init failed: " << strerror(ret) << " (" << ret
+                   << "); continuing without libibverbs fork protection";
 }
 
 RdmaContext::~RdmaContext() {
@@ -547,13 +553,14 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
     }
 
 #ifdef USE_CUDA
-    // Ensure CUDA context is current for GPU memory registration
-    // This is needed for worker threads or callers from non-CUDA threads
+    // Keep the existing NVIDIA peer-memory preference and explicit override.
     CUmemorytype memType;
     CUresult result = cuPointerGetAttribute(
         &memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)addr);
 
-    if (result == CUDA_SUCCESS && memType == CU_MEMORYTYPE_DEVICE) {
+    const bool cuda_device =
+        result == CUDA_SUCCESS && memType == CU_MEMORYTYPE_DEVICE;
+    auto register_cuda_mr = [&]() -> MemReg {
         // Get device ordinal and set primary context current
         unsigned int devOrd = 0;
         result = cuPointerGetAttribute(
@@ -601,7 +608,8 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
         mr_set_.insert(entry);
         mr_set_mutex_.unlock();
         return entry;
-    }
+    };
+    if (cuda_device && useCudaPeerMemoryModule()) return register_cuda_mr();
 #endif
 
     // Register exported device memory so the NIC DMAs to VRAM directly.
@@ -649,10 +657,18 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
         }
     }
 
-    // MLU memory must not reach the plain MR path when dma-buf verbs or export
-    // are unavailable. The engine may still use a separate host stage buffer.
+#ifdef USE_CUDA
+    // No DMA-BUF registration was available for this buffer. Only now
+    // consider the additional PPU peer-memory provider.
+    if (cuda_device && useCudaPeerMemoryModule(/*dmabuf_unavailable=*/true))
+        return register_cuda_mr();
+#endif
+
+    // Device memory without peer-memory must not reach the plain host MR path
+    // when dma-buf verbs or export are unavailable. The engine may still use a
+    // separate host stage buffer.
     const auto memory_type = Platform::getLoader().getMemoryType(addr);
-    if (memory_type == MTYPE_MLU) return nullptr;
+    if (memory_type == MTYPE_MLU || memory_type == MTYPE_CUDA) return nullptr;
 
     // Standard CPU memory registration
     ibv_mr* entry = verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);

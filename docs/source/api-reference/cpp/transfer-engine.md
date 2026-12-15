@@ -181,6 +181,32 @@ Recycles `BatchID`, and subsequent operations on `submitTransfer` and `getTransf
 
 For the RDMA transfer process, the source pointer `TransferRequest::source` must be registered in advance as an RDMA readable/writable Memory Region space, that is, included as part of the RAM Segment of the current process. Therefore, the following functions are needed:
 
+(memory-registration-reuse)=
+
+#### TransferEngine::enableMemoryRegistrationReuse
+
+```cpp
+int enableMemoryRegistrationReuse();
+```
+
+Do not call concurrently with memory registration. Classic TE only; TENT and
+explicit `mp_*` registration are unsupported. Returns `0` on success.
+The `nvmeof` and `barex` transports are unsupported. Each existing registration
+becomes one registration at its start address; one registered without remote
+access cannot be reused.
+Identical or contained regions with matching locations reuse a registration;
+partial overlaps remain errors. Register whole allocations before their views.
+Reused registrations are always remote-accessible and published, regardless of
+`remote_accessible` or `update_metadata`.
+
+Release each registration at its requested start address. Keep the allocation
+alive until all users release it, and finish transfers before release. Failed
+cleanup can be retried; affected regions cannot be acquired until it succeeds.
+If a failed registration cannot be rolled back, the engine keeps the region
+and retries the rollback on later registrations and releases; keep the
+allocation alive while `checkOverlap` still reports it. Store clients must
+still use their own buffer registration API.
+
 #### TransferEngine::registerLocalMemory
 
 ```cpp
@@ -492,6 +518,9 @@ Notifications are sent only when requested through the APIs below. For classic T
 
 - `MC_RDMA_NOTIFY_ENABLED=1` (default) enables RDMA notifications for both `rdma` and
   `rdma_twosided`; set it to `0` before initialization to use TCP.
+  An engine that Mooncake Store creates for itself keeps them off whatever the
+  variable says, because the Store does not use notifications. An engine passed
+  to the Store follows the variable.
 - Ordinary `rdma` supports up to 65528 combined bytes of `name` and `msg`. Unsupported
   peers or larger messages fall back to TCP when `MC_RDMA_NOTIFY_OOB_FALLBACK=1`
   (default); set it to `0` to return an error instead.
@@ -541,6 +570,17 @@ int sendNotifyByName(std::string remote_agent, TransferMetadata::NotifyDesc noti
 
 Sends a notification to a remote agent by name.
 - Typical use: best-effort coordination when you only know the peer's name (segment name), not the handle.
+
+#### TransferEngine::setRdmaNotifyEnabled
+
+```cpp
+void setRdmaNotifyEnabled(bool enabled);
+```
+
+Overrides `MC_RDMA_NOTIFY_ENABLED` for the `rdma` and `rdma_twosided` transports of this engine. Other engines in the process keep following the variable.
+
+- Call it before `init()`; a later call logs an error and changes nothing.
+- Typical use: an engine that never sends or reads notifications turns them off, which saves the registered memory ordinary `rdma` keeps per endpoint.
 
 ### Segment Cache and Metadata Access
 

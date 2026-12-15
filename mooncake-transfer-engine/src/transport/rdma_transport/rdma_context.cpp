@@ -56,6 +56,15 @@
 #include "transport/rdma_transport/worker_pool.h"
 #include "transport/transport.h"
 
+#if defined(USE_MACA)
+// MACA 3.8.2 exports this extension although its public header omits it.
+extern "C" mcError_t mcMemGetHandleForAddressRangeExt(void *handle, void *dptr,
+                                                      size_t size,
+                                                      int handle_type,
+                                                      unsigned long long flags,
+                                                      size_t *offset);
+#endif
+
 namespace mooncake {
 static int isNullGid(union ibv_gid *gid) {
     for (int i = 0; i < 16; ++i) {
@@ -380,8 +389,8 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
         cq_list_[i].native = cq;
     }
 
-    native_notify_enabled_ = globalConfig().rdma_notify_enabled &&
-                             std::string(engine_.getName()) == "rdma";
+    native_notify_enabled_ =
+        engine_.notifyEnabled() && std::string(engine_.getName()) == "rdma";
     if (native_notify_enabled_) {
         notify_cq_ = ibv_create_cq(context_, globalConfig().max_cqe, nullptr,
                                    nullptr, 0);
@@ -578,16 +587,23 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
     CUresult result = cuPointerGetAttribute(
         &memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)addr);
 
+#if defined(USE_MACA)
+    const bool is_gpu_memory =
+        memType == CU_MEMORYTYPE_DEVICE || memType == CU_MEMORYTYPE_UNIFIED;
+#else
+    const bool is_gpu_memory = memType == CU_MEMORYTYPE_DEVICE;
+#endif
+
     if (result != CUDA_SUCCESS || memType == CU_MEMORYTYPE_HOST) {
         out.method = DmabufExport::Method::kHostReg;
-#if defined(USE_CUDA) || defined(USE_SUPA)
-    } else if (memType == CU_MEMORYTYPE_DEVICE &&
-               globalConfig().with_nvidia_peermem && !data_direct) {
+#if defined(USE_CUDA) || defined(USE_SUPA) || defined(USE_MACA)
+    } else if (is_gpu_memory && globalConfig().with_nvidia_peermem &&
+               !data_direct) {
         // WITH_NVIDIA_PEERMEM env var is set: use ibv_reg_mr() directly for
         // GPU memory (requires the nvidia-peermem kernel module to be loaded).
         out.method = DmabufExport::Method::kHostReg;
 #endif
-    } else if (memType == CU_MEMORYTYPE_DEVICE) {
+    } else if (is_gpu_memory) {
 #if defined(USE_CUDA) || defined(USE_SUPA)
         // Ensure a CUDA context is current — worker threads or callers
         // from non-CUDA threads may lack one.
@@ -630,6 +646,24 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
         }
 
         int dmabuf_fd;
+        // Without Data Direct, flags must be 0: the PCIE-BAR1 mapping flag is
+        // rejected (error 801) on some GPU/driver combinations (e.g. B200).
+        unsigned long long export_flags = 0;
+#if defined(USE_MACA)
+        // dmabuf allocation offset for maca platform
+        size_t dmabuf_fd_offset = 0;
+        // MACA attaches a non-zero offset to a DMA-BUF exported from a
+        // finegrained allocation. ibv_reg_dmabuf_mr() needs that offset, so
+        // the legacy export API cannot be used here.
+        result = mcMemGetHandleForAddressRangeExt(
+            &dmabuf_fd, reinterpret_cast<void *>(allocBase), allocSize,
+            mcMemHandleTypePosixFileDescriptor, export_flags,
+            &dmabuf_fd_offset);
+        CUdeviceptr exportBase = allocBase;
+        size_t exportSize = allocSize;
+        uint64_t exportOffset =
+            (uintptr_t)addr - (uintptr_t)allocBase + dmabuf_fd_offset;
+#else
         // cuMemGetAddressRange() only reports the mapping that contains addr.
         // For memory allocated through the CUDA virtual memory management API
         // (cuMemCreate + cuMemMap), as used by PyTorch's
@@ -681,10 +715,6 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
                        " expandable_segments, and for sub-ranges of a larger"
                        " allocation.";
         }
-
-        // Without Data Direct, flags must be 0: the PCIE-BAR1 mapping flag is
-        // rejected (error 801) on some GPU/driver combinations (e.g. B200).
-        unsigned long long export_flags = 0;
 #ifdef USE_CUDA
         if (data_direct)
             export_flags = CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE;
@@ -692,6 +722,7 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
         result = cuMemGetHandleForAddressRange(
             &dmabuf_fd, exportBase, exportSize,
             CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, export_flags);
+#endif
         if (result != CUDA_SUCCESS) {
             const char *errStr;
             cuGetErrorString(result, &errStr);
@@ -901,11 +932,16 @@ int RdmaContext::registerMemoryRegionInternal(void *addr, size_t length,
     mrMeta.mr = ibv_reg_mr(pd_, addr, length, access);
 #endif
     if (!mrMeta.mr) {
+        // Capture errno before PLOG touches it: the transport needs to tell
+        // the HugeTLB sub-view EINVAL apart from every other failure so it can
+        // retry with a widened range (see
+        // RdmaTransport::registerLocalMemoryInternal).
+        const int saved_errno = errno;
         PLOG(ERROR) << "Failed to register memory " << addr << " length "
                     << length << " dmabuf_offset " << exp.offset << " on "
                     << device_name_ << " MC_RDMA_DATA_DIRECT="
                     << globalConfig().rdma_data_direct;
-        return ERR_CONTEXT;
+        return saved_errno == EINVAL ? ERR_CONTEXT_EINVAL : ERR_CONTEXT;
     }
     return 0;
 }
@@ -1000,6 +1036,8 @@ int RdmaContext::preTouchMemory(void *addr, size_t length) {
     // safe and does not affect the subsequent dereg.
     closeDmabufExport(exp);
     if (ret != 0) {
+        // Propagates ERR_CONTEXT_EINVAL unchanged: the fault-in attempt runs
+        // before any MR is recorded, so the transport can retry it widened.
         return ret;
     }
     if (!mrMeta.mr) return 0;  // skipped on a non-paired Data Direct NIC
@@ -1647,23 +1685,45 @@ int RdmaContext::openRdmaDevice(const std::string &device_name, uint8_t port,
 
         updateGlobalConfig(device_attr);
         supports_rdma_atomic_ = device_attr.atomic_cap != IBV_ATOMIC_NONE;
-        max_qp_rd_atom_ = clampRdAtomicDepth(device_attr.max_qp_rd_atom);
-        max_qp_init_rd_atom_ =
-            clampRdAtomicDepth(device_attr.max_qp_init_rd_atom);
+        {
+            // Scoped so the gotos to cleanup_context_and_devices below do not
+            // jump past this initialization.
+            const auto &config = globalConfig();
+            max_qp_rd_atom_ = resolveRdAtomicDepth(config.max_dest_rd_atomic,
+                                                   device_attr.max_qp_rd_atom);
+            max_qp_init_rd_atom_ = resolveRdAtomicDepth(
+                config.max_rd_atomic, device_attr.max_qp_init_rd_atom);
+            if (config.max_rd_atomic > 0 || config.max_dest_rd_atomic > 0) {
+                LOG(INFO) << "Device " << device_name
+                          << " RD-atomic depth: max_rd_atomic="
+                          << max_qp_init_rd_atom_
+                          << " (MC_MAX_RD_ATOMIC=" << config.max_rd_atomic
+                          << ", device max_qp_init_rd_atom="
+                          << device_attr.max_qp_init_rd_atom
+                          << "), max_dest_rd_atomic=" << max_qp_rd_atom_
+                          << " (MC_MAX_DEST_RD_ATOMIC="
+                          << config.max_dest_rd_atomic
+                          << ", device max_qp_rd_atom="
+                          << device_attr.max_qp_rd_atom << ")";
+            }
+        }
         if (!supports_rdma_atomic_) {
             LOG(INFO) << "RNIC " << device_name
                       << " reports no RDMA atomic; data QPs will not request "
                          "IBV_ACCESS_REMOTE_ATOMIC";
         }
-        if (max_qp_rd_atom_ < kIdealRdAtomicDepth ||
-            max_qp_init_rd_atom_ < kIdealRdAtomicDepth) {
+        if (clampRdAtomicDepth(device_attr.max_qp_rd_atom) <
+                kIdealRdAtomicDepth ||
+            clampRdAtomicDepth(device_attr.max_qp_init_rd_atom) <
+                kIdealRdAtomicDepth) {
             LOG(WARNING)
                 << "Device " << device_name
                 << " advertises a reduced RD-atomic depth: max_qp_rd_atom="
-                << max_qp_rd_atom_
-                << ", max_qp_init_rd_atom=" << max_qp_init_rd_atom_
-                << "; QPs on this NIC will use those "
-                << "values instead of the default " << kIdealRdAtomicDepth;
+                << device_attr.max_qp_rd_atom
+                << ", max_qp_init_rd_atom=" << device_attr.max_qp_init_rd_atom
+                << "; QPs on this NIC will use max_dest_rd_atomic="
+                << max_qp_rd_atom_ << ", max_rd_atomic=" << max_qp_init_rd_atom_
+                << " instead of the default " << kIdealRdAtomicDepth;
         }
         GidNetworkState gid_state;
         auto_gid_selection_enabled_ = gid_index < 0;

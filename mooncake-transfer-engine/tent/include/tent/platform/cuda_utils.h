@@ -17,7 +17,11 @@
 
 #include <cuda.h>
 
+#include <cstdlib>
+#include <filesystem>
 #include <mutex>
+
+#include "tent/common/config.h"
 
 namespace mooncake {
 namespace tent {
@@ -33,6 +37,21 @@ inline CUresult cudaDriverInitResult() {
 
 inline bool ensureCudaDriverInit() {
     return cudaDriverInitResult() == CUDA_SUCCESS;
+}
+
+// ibv_reg_mr() on CUDA device memory requires a loaded peer-memory module
+// unless WITH_NVIDIA_PEERMEM explicitly overrides the selection.
+// alixpu_peermem is an additional provider, not a reason to skip DMA-BUF.
+inline bool useCudaPeerMemoryModule(
+    bool dmabuf_unavailable = false,
+    const std::filesystem::path& modules = "/sys/module",
+    const char* override_value = std::getenv("WITH_NVIDIA_PEERMEM")) {
+    const bool loaded = std::filesystem::exists(modules / "nvidia_peermem") ||
+                        std::filesystem::exists(modules / "nv_peer_mem") ||
+                        (dmabuf_unavailable &&
+                         std::filesystem::exists(modules / "alixpu_peermem"));
+    return override_value ? ConfigHelper::parseBool(override_value, loaded)
+                          : loaded;
 }
 
 enum class CudaMemoryKind { Unknown, Host, Device, Managed };

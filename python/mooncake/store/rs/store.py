@@ -29,12 +29,13 @@ except ModuleNotFoundError as exc:
 _logger = logging.getLogger("mooncake.store.rs.store")
 BufferPool = _native.BufferPool
 RegisteredBufferPool = BufferPool
+NOF_ENABLED = getattr(_native, "NOF_ENABLED", False)
 
+_CONFIG_UNSET = object()
 _CACHE_STATUS = "status"
 _CACHE_STATUS_LIST = "status_list"
 _CACHE_BYTES = "bytes"
 _CACHE_BYTES_LIST = "bytes_list"
-_CACHE_BOOL = "bool"
 
 # Python compatibility policy: cache data-plane failures degrade to misses or
 # failed cache operations. Non-cache control-plane methods stay strict.
@@ -55,11 +56,12 @@ _CACHE_COMPAT_POLICY = {
     "batch_get_into_multi_buffers": _CACHE_STATUS_LIST,
     "get": _CACHE_BYTES,
     "get_into": _CACHE_STATUS,
-    "is_exist": _CACHE_BOOL,
+    "is_exist": _CACHE_STATUS,
     "batch_is_exist": _CACHE_STATUS_LIST,
     "get_size": _CACHE_STATUS,
     "remove": _CACHE_STATUS,
     "batch_remove": _CACHE_STATUS_LIST,
+    "remove_all": _CACHE_STATUS,
 }
 
 
@@ -69,8 +71,6 @@ def _cache_compat_fallback(name: str, count: int | None = None):
         return -1
     if kind == _CACHE_BYTES:
         return b""
-    if kind == _CACHE_BOOL:
-        return False
     if count is None:
         raise ValueError(f"{name} soft-fail fallback requires an item count")
     if kind == _CACHE_STATUS_LIST:
@@ -91,6 +91,9 @@ def _normalize_hugepage_size(value) -> int | None:
             "2m": 2 * 1024 * 1024,
             "2mb": 2 * 1024 * 1024,
             "2097152": 2 * 1024 * 1024,
+            "512m": 512 * 1024 * 1024,
+            "512mb": 512 * 1024 * 1024,
+            "536870912": 512 * 1024 * 1024,
             "1g": 1024 * 1024 * 1024,
             "1gb": 1024 * 1024 * 1024,
             "1073741824": 1024 * 1024 * 1024,
@@ -98,7 +101,7 @@ def _normalize_hugepage_size(value) -> int | None:
         if normalized in mapping:
             return mapping[normalized]
     raise ValueError(
-        f"unsupported hugepage size {value!r}; supported values are 2MB and 1GB"
+        f"unsupported hugepage size {value!r}; supported values are 2MB, 512MB and 1GB"
     )
 
 
@@ -159,12 +162,15 @@ class MooncakeHostMemAllocator:
         self,
         use_hugepage: bool | None = None,
         hugepage_size: int | str | None = None,
+        *,
+        madv_hugepage: bool | None = None,
     ) -> None:
         self._use_hugepage = use_hugepage
         self._hugepage_size = _normalize_hugepage_size(hugepage_size)
         self._native_allocator = _native.MooncakeHostMemAllocator(
             use_hugepage=self._use_hugepage,
             hugepage_size=self._hugepage_size,
+            madv_hugepage=madv_hugepage,
         )
 
     def alloc(self, size: int) -> int:
@@ -276,12 +282,13 @@ class MooncakeDistributedStore:
         self._worker = None
         self._lock = threading.RLock()
         self._registered_buffers: dict[int, int] = {}
-        self._tracked_keys: set[tuple[str | None, str | None, str | None, str]] = set()
         self._default_domain: str | None = None
         self._default_object_set: str | None = None
 
     def __getattr__(self, name: str):
-        if name.startswith("_"):
+        if name.startswith("_") or not callable(
+            getattr(_native.MooncakeDistributedStore, name, None)
+        ):
             raise AttributeError(name)
         return lambda *args, **kwargs: self._invoke(name, *args, **kwargs)
 
@@ -304,7 +311,7 @@ class MooncakeDistributedStore:
                 "replica_count=%s route_topk=%s transport_rpc_port=%s "
                 "transport_backend=%s domain=%s object_set=%s "
                 "local_segment_name=%s expires_at_ms=%s use_hugepage=%s "
-                "hugepage_size=%s route_control=%s",
+                "hugepage_size=%s madv_hugepage=%s route_control=%s",
                 local_hostname,
                 metadata_url,
                 transport_metadata_url,
@@ -327,6 +334,7 @@ class MooncakeDistributedStore:
                 setup_kwargs.get("expires_at_ms"),
                 setup_kwargs.get("use_hugepage"),
                 setup_kwargs.get("hugepage_size"),
+                setup_kwargs.get("madv_hugepage"),
                 setup_kwargs.get("route_control"),
             )
             keyspace = setup_kwargs.get("keyspace")
@@ -436,7 +444,6 @@ class MooncakeDistributedStore:
     def close(self) -> None:
         with self._lock:
             self._registered_buffers.clear()
-            self._tracked_keys.clear()
         try:
             self._invoke("close")
         finally:
@@ -468,8 +475,6 @@ class MooncakeDistributedStore:
             tenant=tenant,
             **_replication_kwargs(config),
         )
-        if result == 0:
-            self._track_keys([key], tenant=tenant)
         return result
 
     def put_from(
@@ -489,8 +494,6 @@ class MooncakeDistributedStore:
             tenant=tenant,
             **_replication_kwargs(config),
         )
-        if result == 0:
-            self._track_keys([key], tenant=tenant)
         return result
 
     def batch_put(
@@ -509,8 +512,6 @@ class MooncakeDistributedStore:
             tenant=tenant,
             **_replication_kwargs(config),
         )
-        if result == 0:
-            self._track_keys([key for key, _ in normalized], tenant=tenant)
         return result
 
     def put_batch(
@@ -523,7 +524,8 @@ class MooncakeDistributedStore:
     ):
         return self.batch_put(keys=keys, values=values, tenant=tenant, config=config)
 
-    def batch_put_from(self, *args, tenant: str | None = None, config=None):
+    def batch_put_from(self, *args, tenant: str | None = None, config=_CONFIG_UNSET):
+        args, config = _split_raw_put_config(args, config)
         if len(args) == 1:
             items = _normalize_pointer_items(args[0])
             result = self._invoke_cache(
@@ -534,9 +536,6 @@ class MooncakeDistributedStore:
                 **_replication_kwargs(config),
             )
             statuses = _coerce_batch_status_result(result, len(items))
-            self._track_successful_keys(
-                [key for key, _, _ in items], statuses, tenant=tenant
-            )
             return statuses
         if len(args) == 3:
             keys, buffer_ptrs, sizes = _normalize_raw_batch_args(*args)
@@ -550,7 +549,6 @@ class MooncakeDistributedStore:
                 **_replication_kwargs(config),
             )
             statuses = _coerce_batch_status_result(result, len(keys))
-            self._track_successful_keys(keys, statuses, tenant=tenant)
             return statuses
         raise TypeError(
             "batch_put_from expects either items or (keys, buffer_ptrs, sizes)"
@@ -560,8 +558,9 @@ class MooncakeDistributedStore:
         self,
         *args,
         tenant: str | None = None,
-        config=None,
+        config=_CONFIG_UNSET,
     ):
+        args, config = _split_raw_put_config(args, config)
         if len(args) == 1:
             items = list(args[0])
             if _items_use_bytes_payloads(items):
@@ -1049,17 +1048,72 @@ class MooncakeDistributedStore:
 
     # ─── End Tensor API ───────────────────────────────────────────────────
 
-    def is_exist(self, key: str, *, tenant: str | None = None) -> bool:
-        return bool(self._invoke_cache("is_exist", key, tenant=tenant))
+    def is_exist(self, key: str, *, tenant: str | None = None) -> int:
+        result = self._invoke_cache("is_exist", key, tenant=tenant)
+        if type(result) is int:
+            if result <= 1:
+                return result
+            _logger.error(
+                "MooncakeDistributedStore.is_exist returned invalid status %r; "
+                "returning compat fallback status code",
+                result,
+            )
+            return -1
+        if type(result) is bool:
+            if result:
+                return 1
+            # Legacy native extensions collapsed dummy errors and empty replies
+            # into False; recheck once via batch_is_exist to distinguish a true
+            # miss (0) from a failure (<0) or malformed reply.
+            statuses = self._invoke_cache(
+                "batch_is_exist",
+                [key],
+                fallback_count=1,
+                tenant=tenant,
+            )
+            if (
+                isinstance(statuses, Sequence)
+                and not isinstance(statuses, (str, bytes, bytearray))
+                and len(statuses) == 1
+                and type(statuses[0]) is int
+                and statuses[0] <= 1
+            ):
+                return statuses[0]
+            _logger.error(
+                "MooncakeDistributedStore.batch_is_exist fallback for legacy False "
+                "returned invalid statuses %r; returning compat fallback status code",
+                statuses,
+            )
+            return -1
+        _logger.error(
+            "MooncakeDistributedStore.is_exist returned invalid status %r; "
+            "returning compat fallback status code",
+            result,
+        )
+        return -1
 
     def batch_is_exist(self, keys: Sequence[str], *, tenant: str | None = None):
         key_list = list(keys)
-        return self._invoke_cache(
+        result = self._invoke_cache(
             "batch_is_exist",
             key_list,
             fallback_count=len(key_list),
             tenant=tenant,
         )
+        if (
+            isinstance(result, Sequence)
+            and not isinstance(result, (str, bytes, bytearray))
+            and len(result) == len(key_list)
+            and all(type(item) is int and item <= 1 for item in result)
+        ):
+            return list(result)
+        _logger.error(
+            "MooncakeDistributedStore.batch_is_exist returned invalid statuses %r "
+            "for %d keys; returning compat fallback status codes",
+            result,
+            len(key_list),
+        )
+        return [-1] * len(key_list)
 
     def get_hostname(self) -> str:
         return self._invoke("get_hostname")
@@ -1069,8 +1123,6 @@ class MooncakeDistributedStore:
 
     def remove(self, key: str, *, force: bool = False, tenant: str | None = None):
         result = self._invoke_cache("remove", key, force=force, tenant=tenant)
-        if result == 0:
-            self._forget_keys([key], tenant=tenant)
         return result
 
     def batch_remove(
@@ -1088,41 +1140,16 @@ class MooncakeDistributedStore:
             force=force,
             tenant=tenant,
         )
-        for key, status in zip(key_list, result):
-            if int(status) == 0:
-                self._forget_keys([key], tenant=tenant)
         return result
 
     def remove_all(self, force: bool = False):
-        try:
-            removed = self._invoke("remove_all", force=force)
-            if int(removed) >= 0:
-                self._tracked_keys.clear()
-            return removed
-        except Exception:
-            pass
-        removed = 0
-        for (tenant, domain, object_set), keys in self._group_tracked_keys().items():
-            original_domain = self._default_domain
-            original_object_set = self._default_object_set
-            self._default_domain = domain
-            self._default_object_set = object_set
-            try:
-                statuses = self._invoke_cache(
-                    "batch_remove",
-                    keys,
-                    fallback_count=len(keys),
-                    force=force,
-                    tenant=tenant,
-                )
-                for key, status in zip(keys, statuses):
-                    if int(status) == 0:
-                        self._forget_keys([key], tenant=tenant)
-                        removed += 1
-            finally:
-                self._default_domain = original_domain
-                self._default_object_set = original_object_set
-        return removed
+        """Run the native storage owner's evict-all operation.
+
+        Returns the evicted replica count on success and ``-1`` when the
+        optional cache operation fails. Cold data is retained. ``force`` does
+        not alter eviction policy.
+        """
+        return self._invoke_cache("remove_all", force=force)
 
     def start_metrics_server(self, bind_addr: str = "127.0.0.1:0") -> str:
         return self._invoke("start_metrics_server", bind_addr)
@@ -1142,41 +1169,6 @@ class MooncakeDistributedStore:
                     "buffer size is required for unknown pointers; call register_buffer first or pass size explicitly"
                 )
             return self._registered_buffers[int(buffer_ptr)]
-
-    def _track_keys(self, keys: Iterable[str], *, tenant: str | None = None) -> None:
-        with self._lock:
-            for key in keys:
-                self._tracked_keys.add(
-                    (tenant, self._default_domain, self._default_object_set, str(key))
-                )
-
-    def _forget_keys(self, keys: Iterable[str], *, tenant: str | None = None) -> None:
-        with self._lock:
-            for key in keys:
-                self._tracked_keys.discard(
-                    (tenant, self._default_domain, self._default_object_set, str(key))
-                )
-
-    def _track_successful_keys(
-        self,
-        keys: Iterable[str],
-        statuses: Iterable[int],
-        *,
-        tenant: str | None = None,
-    ) -> None:
-        self._track_keys(
-            (key for key, status in zip(keys, statuses) if int(status) == 0),
-            tenant=tenant,
-        )
-
-    def _group_tracked_keys(
-        self,
-    ) -> dict[tuple[str | None, str | None, str | None], list[str]]:
-        grouped: dict[tuple[str | None, str | None, str | None], list[str]] = {}
-        with self._lock:
-            for tenant, domain, object_set, key in self._tracked_keys:
-                grouped.setdefault((tenant, domain, object_set), []).append(key)
-        return grouped
 
     def _setup_from_config_dict(self, config: Mapping[str, object]):
         config = _apply_setup_env_defaults(dict(config))
@@ -1254,11 +1246,18 @@ class MooncakeDistributedStore:
             expires_at_ms=_coerce_optional_int(config.get("expires_at_ms")),
             use_hugepage=_coerce_optional_bool(config.get("use_hugepage")),
             hugepage_size=_normalize_hugepage_size(config.get("hugepage_size")),
+            madv_hugepage=_coerce_optional_bool(config.get("madv_hugepage")),
             eviction_high_watermark_percent=_coerce_optional_int(
                 config.get("eviction_high_watermark_percent")
             ),
             eviction_low_watermark_percent=_coerce_optional_int(
                 config.get("eviction_low_watermark_percent")
+            ),
+            max_pending_publications=_coerce_optional_int(
+                config.get("max_pending_publications")
+            ),
+            max_pending_publication_bytes=_coerce_optional_int(
+                config.get("max_pending_publication_bytes")
             ),
             route_control=str(config.get("route_control", "embedded_wrh")),
         )
@@ -1423,6 +1422,14 @@ def _normalize_key_value_items(
     return list(zip(keys, values))
 
 
+def _split_raw_put_config(args, config):
+    if len(args) == 4:
+        if config is not _CONFIG_UNSET:
+            raise TypeError("multiple values for argument 'config'")
+        return args[:3], args[3]
+    return args, None if config is _CONFIG_UNSET else config
+
+
 def _normalize_raw_batch_args(
     keys: Sequence[str],
     buffer_ptrs: Sequence[int],
@@ -1528,6 +1535,14 @@ _SETUP_ENV_DEFAULTS = {
     ),
     "eviction_low_watermark_percent": (
         "MC_STORE_RS_EVICTION_LOW_WATERMARK_PERCENT",
+        _coerce_optional_int,
+    ),
+    "max_pending_publications": (
+        "MC_STORE_RS_MAX_PENDING_PUBLICATIONS",
+        _coerce_optional_int,
+    ),
+    "max_pending_publication_bytes": (
+        "MC_STORE_RS_MAX_PENDING_PUBLICATION_BYTES",
         _coerce_optional_int,
     ),
     "route_control": ("MC_STORE_RS_ROUTE_CONTROL", _coerce_optional_str),
@@ -1697,6 +1712,7 @@ READ_MODE_SHARD = _native.READ_MODE_SHARD()
 READ_MODE_FULL = _native.READ_MODE_FULL()
 
 __all__ = [
+    "NOF_ENABLED",
     "MooncakeDistributedStore",
     "MooncakeHostMemAllocator",
     "BufferPool",

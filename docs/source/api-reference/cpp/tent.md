@@ -92,6 +92,7 @@ For users migrating from Transfer Engine, the following table shows how TE APIs 
 | `checkOverlap(addr, length)` | *Not available* | — |
 | `setAutoDiscover(auto_discover)` | *Not available* | Always enabled (ignored under `MC_USE_TENT`) |
 | `setWhitelistFilters(filters)` | *Not available* | Configure via `Config` |
+| `setRdmaNotifyEnabled(enabled)` | *Not available* | Ignored under `MC_USE_TENT` |
 | `numContexts()` | *Not available* | — |
 | *Not available* | `available()` | TENT-only: check if engine initialized successfully |
 | *Not available* | `getSegmentName()` | TENT-only: get local segment name |
@@ -113,6 +114,35 @@ Passing a NIC priority matrix through `installTransport(..., args)` is **not** s
 For standard TCP, `transports/tcp/max_concurrent_tasks` controls the worker
 thread count and must be greater than zero. A zero value makes TCP installation
 return `InvalidArgument`; it does not select an automatic worker count.
+
+Standard TCP data RPCs use process and buffer-registration identities. Legacy
+v1 clients cannot send those identities, so a new server rejects v1 data RPCs
+by default. A TENT peer normally acts as both client and server, so a rolling
+upgrade requires two passes. In the first pass, set
+`transports/tcp/allow_unsafe_legacy_data_rpc` to `true` on each upgraded peer
+and restart or reinstall TENT on that peer. After every peer supports v2, set
+the option back to `false` and perform a second rolling restart or reinstall.
+The option is read by `TcpTransport::install()`; changing the configuration
+alone does not affect a running transport.
+Compatibility mode still requires every server-local buffer to have a current
+TCP registration and holds its lease for the full copy; it relaxes wire
+identity only, not unregister lifetime safety.
+
+### NVLink CUDA IPC Compatibility
+
+TENT `NVLinkTransport` encodes CUDA IPC segment metadata (`base_ptr`,
+`alloc_size`, and the serialized `cudaIpcMemHandle_t`) as JSON in
+`BufferDesc::transport_attrs[NVLINK]`, leaving `BufferDesc::addr` and
+`BufferDesc::length` as the registered logical range. Upgraded importers still
+accept legacy descriptors that store the IPC handle in `BufferDesc::shm_path`.
+Older importers cannot read descriptors from upgraded exporters because they
+route any non-empty `transport_attrs[NVLINK]` entry to `mapVmmMemory()` (which
+expects a `<pid>-<fd>` VMM handle) and use `BufferDesc::addr` as the
+`cudaMalloc` base address for IPC offset arithmetic.
+
+Upgrade all same-host TENT NVLink peers together, or upgrade all importers
+before any exporter when those roles are strictly separate. Mixed-version
+transfers from an upgraded exporter to an older importer are not supported.
 
 (custom-nic-priority-matrix)=
 ### Custom NIC Priority Matrix
