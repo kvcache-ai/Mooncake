@@ -133,6 +133,8 @@ class RdmaTransport : public Transport {
 
     bool supportsParallelBatchSubmit() const override { return true; }
 
+    bool supportsCompletionNotification() const override { return true; }
+
    private:
     // Builds context_set_ with one slot per NicID; returns how many RNICs
     // came up. Remaining slots hold inert contexts.

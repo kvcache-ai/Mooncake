@@ -1154,3 +1154,25 @@ add_executable(tent_c_status_test c_status_test.cpp status_c_api_smoke.c)
 target_link_libraries(tent_c_status_test PRIVATE tent_shared tent_interface
                                                  gtest gtest_main)
 add_test(NAME tent_c_status_test COMMAND tent_c_status_test)
+
+add_executable(tent_completion_fd_test tent_completion_fd_test.cpp)
+target_link_libraries(tent_completion_fd_test PRIVATE gtest gtest_main
+                                                      tent_link_group)
+if(TARGET asio_shared)
+  target_link_libraries(tent_completion_fd_test PRIVATE asio_shared)
+endif()
+target_include_directories(tent_completion_fd_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME tent_completion_fd_test COMMAND tent_completion_fd_test)
+set_tests_properties(tent_completion_fd_test PROPERTIES TIMEOUT 120)
+
+# Manual microbenchmark comparing epoll(completionFd()) vs polling baselines.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(tent_completion_fd_bench tent_completion_fd_bench.cpp)
+  target_link_libraries(tent_completion_fd_bench PRIVATE tent_link_group)
+  if(TARGET asio_shared)
+    target_link_libraries(tent_completion_fd_bench PRIVATE asio_shared)
+  endif()
+  target_include_directories(tent_completion_fd_bench
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+endif()

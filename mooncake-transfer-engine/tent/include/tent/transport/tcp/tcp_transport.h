@@ -53,6 +53,7 @@ struct TcpTask {
     Request request;
     BatchID progress_batch_id{0};
     std::function<void(BatchID)> notify_progress;
+    TaskCompleteCallback on_task_complete;
     std::atomic<TransferStatusEnum> status_word{TransferStatusEnum::PENDING};
     std::atomic<size_t> transferred_bytes{0};
     bool non_replayable_failure{false};  // Published by status_word.
@@ -63,6 +64,7 @@ struct TcpTask {
         : request(std::move(other.request)),
           progress_batch_id(other.progress_batch_id),
           notify_progress(std::move(other.notify_progress)),
+          on_task_complete(std::move(other.on_task_complete)),
           status_word(other.status_word.load(std::memory_order_relaxed)),
           transferred_bytes(
               other.transferred_bytes.load(std::memory_order_relaxed)),
@@ -120,6 +122,8 @@ class TcpTransport : public Transport {
     virtual Status receiveNotification(std::vector<Notification> &notify_list);
 
     bool supportsParallelBatchSubmit() const override { return true; }
+
+    bool supportsCompletionNotification() const override { return true; }
 
    private:
     Status uninstallImpl(bool force);

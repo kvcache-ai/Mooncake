@@ -193,7 +193,7 @@ class RdmaContext {
 
     RdmaCQ *cq(int index);
 
-    int cqCount() const { return params_->device.num_cq_list; }
+    int cqCount() const { return params_ ? params_->device.num_cq_list : 0; }
 
     RdmaParams &params() const { return *params_.get(); }
 

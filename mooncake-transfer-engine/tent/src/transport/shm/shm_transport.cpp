@@ -144,9 +144,10 @@ void ShmTransport::startTransfer(ShmTask *task, ShmSubBatch *batch) {
         task->transferred_bytes = task->request.length;
         task->status_word = TransferStatusEnum::COMPLETED;
     } else {
+        task->transferred_bytes = 0;
         task->status_word = TransferStatusEnum::FAILED;
     }
-    batch->notifyProgress();
+    batch->notifyTaskComplete(task->status_word, task->transferred_bytes);
 }
 
 Status ShmTransport::getTransferStatus(SubBatchRef batch, int task_id,
