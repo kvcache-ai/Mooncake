@@ -4763,6 +4763,10 @@ RealClient::batch_get_buffer_internal(
         }
         FanOutDuplicates(dup_jobs, op_status);
 
+        std::vector<std::string> fallback_keys;
+        std::unordered_map<std::string, size_t> fallback_query_indices;
+        std::vector<std::pair<size_t, size_t>> fallback_ops;
+
         // 4. Process results and create BufferHandles. Duplicates copied from
         // their primary above, before any handle is moved out here.
         for (size_t i = 0; i < valid_ops.size(); ++i) {
@@ -4776,7 +4780,20 @@ RealClient::batch_get_buffer_internal(
                            .query_result.replicas.front()
                            .is_memory_replica()) {
                 auto &op = valid_ops[i];
-                auto disk_query = client_->Query(op.key);
+                auto [entry, inserted] = fallback_query_indices.try_emplace(
+                    op.key, fallback_keys.size());
+                if (inserted) {
+                    fallback_keys.push_back(op.key);
+                }
+                fallback_ops.emplace_back(i, entry->second);
+            }
+        }
+
+        if (!fallback_keys.empty()) {
+            auto disk_queries = client_->BatchQuery(fallback_keys);
+            for (const auto &[op_index, query_index] : fallback_ops) {
+                auto &op = valid_ops[op_index];
+                const auto &disk_query = disk_queries[query_index];
                 if (!disk_query) {
                     continue;
                 }

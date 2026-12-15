@@ -148,6 +148,9 @@ same-sized `LOCAL_DISK` replica with a fresh lease, using the existing SSD
 checksum and lease checks. This fallback preserves the memory replica's route, so an
 owner that recovers can serve subsequent reads. It starts after the memory
 transfer has failed or timed out; it does not shorten the transport timeout.
+While the master still advertises an unreachable memory replica, each later
+read may repeat that timeout before falling back to SSD. Batch reads refresh
+failed keys together, querying each distinct key once.
 
 ### Failed-Disk Tier Fencing
 

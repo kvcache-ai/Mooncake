@@ -15,6 +15,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from urllib.request import urlopen
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--master", required=True, type=Path, help="Master binary")
@@ -95,6 +96,10 @@ def receive(p, timeout=90):
 def command(p, label, op, key="", **kwargs):
     if op == "get" and args.read_mode == "batch":
         op = "get_batch"
+        keys = ["mixed", "mixed-second", "mixed"] if key == "mixed" else [key, key]
+        kwargs.update(
+            keys=keys, bytes=[43 if k == "mixed-second" else 42 for k in keys]
+        )
     p.stdin.write(json.dumps(dict(op=op, key=key, **kwargs)) + "\n")
     p.stdin.flush()
     reply = receive(p)
@@ -127,7 +132,31 @@ def read_ok(p, label, key):
     assert (
         result.get("found") and result.get("matches") and result.get("length") == 4096
     ), result
+    if args.read_mode == "batch":
+        expected = ["mixed", "mixed-second", "mixed"] if key == "mixed" else [key, key]
+        assert [item["key"] for item in result["items"]] == expected, result
+        assert all(
+            item["found"] and item["matches"] and item["length"] == 4096
+            for item in result["items"]
+        ), result
     return result
+
+
+def query_counts():
+    names = (
+        "master_get_replica_list_requests_total",
+        "master_batch_get_replica_list_requests_total",
+        "master_batch_get_replica_list_items_total",
+    )
+    with urlopen(
+        "http://127.0.0.1:" + str(metrics_port) + "/metrics", timeout=5
+    ) as response:
+        samples = {}
+        for line in response.read().decode().splitlines():
+            fields = line.split()
+            if len(fields) == 2 and fields[0] in names:
+                samples[fields[0]] = fields[1]
+    return {name: int(float(samples[name])) for name in names}
 
 
 env = dict(os.environ, GLOG_logtostderr="1")
@@ -148,6 +177,7 @@ crash = args.fault == "crash"
 try:
     mp = port()
     master_addr = "127.0.0.1:" + str(mp)
+    metrics_port = port()
     master = launch(
         "master",
         [
@@ -160,7 +190,7 @@ try:
             "--promotion_on_hit=false",
             "--client_active_ttl_sec=300",
             "--client_suspicion_ttl_sec=300",
-            "--metrics_port=" + str(port()),
+            "--metrics_port=" + str(metrics_port),
             "--http_metadata_server_port=" + str(port()),
         ],
         env,
@@ -194,16 +224,28 @@ try:
     reader, _ = node("reader")
     assert command(reader, "put_control", "put", "ssd-control")["rc"] == 0
     hot, _ = node("hot", storage=True)
-    assert command(reader, "put_mixed", "put", "mixed", replicas=2)["rc"] == 0
+    mixed_keys = ["mixed", "mixed-second"] if args.read_mode == "batch" else ["mixed"]
+    for key in mixed_keys:
+        assert (
+            command(
+                reader,
+                "put_" + key,
+                "put",
+                key,
+                replicas=2,
+                byte=43 if key == "mixed-second" else 42,
+            )["rc"]
+            == 0
+        )
     deadline = time.monotonic() + 90
     while True:
         qc = query(reader, "poll_control", "ssd-control")
-        qm = query(reader, "poll_mixed", "mixed")
-        if types(qc) == ["LOCAL_DISK", "MEMORY"] and types(qm) == [
-            "LOCAL_DISK",
-            "MEMORY",
-            "MEMORY",
-        ]:
+        mixed = [query(reader, "poll_" + key, key) for key in mixed_keys]
+        if types(qc) == ["LOCAL_DISK", "MEMORY"] and all(
+            types(q) == ["LOCAL_DISK", "MEMORY", "MEMORY"]
+            and all(r["complete"] for r in q["replicas"])
+            for q in mixed
+        ):
             break
         assert time.monotonic() < deadline, "SSD offload did not complete"
         time.sleep(1)
@@ -212,8 +254,10 @@ try:
     assert types(control) == ["LOCAL_DISK"], control
     control_disk = control["replicas"][0]
     assert control_disk["complete"] and control_disk["bytes"] == 4096, control
-    routes = mixed_routes(query(reader, "mixed_hot_and_disk", "mixed"))
-    assert routes["LOCAL_DISK"][0] == control_disk["endpoint"], routes
+    routes = {}
+    for key in mixed_keys:
+        routes[key] = mixed_routes(query(reader, key + "_hot_and_disk", key))
+        assert routes[key]["LOCAL_DISK"][0] == control_disk["endpoint"], routes
     read_ok(reader, "healthy_control", "ssd-control")
     os.kill(cold.pid, signal.SIGSTOP)
     try:
@@ -224,9 +268,18 @@ try:
     if crash:
         hot.wait(timeout=10)
     record("hot_crashed" if crash else "hot_stopped", {"pid": hot.pid})
-    mixed_routes(query(reader, "master_before_read", "mixed"), routes)
-    result = command(reader, "get_with_hot_stopped", "get", "mixed")
-    mixed_routes(query(reader, "master_after_read", "mixed"), routes)
+    for key in mixed_keys:
+        mixed_routes(query(reader, "master_before_read_" + key, key), routes[key])
+    before_counts = query_counts() if args.read_mode == "batch" else None
+    result = read_ok(reader, "get_with_hot_stopped", "mixed")
+    if before_counts is not None:
+        after_counts = query_counts()
+        delta = {
+            name: after_counts[name] - before_counts[name] for name in before_counts
+        }
+        record("fallback_query_rpc_delta", delta)
+    for key in mixed_keys:
+        mixed_routes(query(reader, "master_after_read_" + key, key), routes[key])
     read_ok(reader, "control_while_hot_stopped", "ssd-control")
     if not crash:
         os.kill(hot.pid, signal.SIGCONT)
@@ -236,10 +289,24 @@ try:
             read_ok(reader, "recovered_hot_read", "mixed")
         finally:
             os.kill(cold.pid, signal.SIGCONT)
-        mixed_routes(query(reader, "master_after_recovery", "mixed"), routes)
+        for key in mixed_keys:
+            mixed_routes(
+                query(reader, "master_after_recovery_" + key, key), routes[key]
+            )
         assert command(hot, "unmount_hot_memory", "unmount")["rc"] == 0
-        assert types(query(reader, "same_key_disk_only", "mixed")) == ["LOCAL_DISK"]
+        for key in mixed_keys:
+            disk_only = query(reader, "same_key_disk_only_" + key, key)
+            assert types(disk_only) == ["LOCAL_DISK"], disk_only
+            replica = disk_only["replicas"][0]
+            assert replica["complete"] and replica["bytes"] == 4096, disk_only
+            assert (replica["endpoint"], replica["id"]) == routes[key][
+                "LOCAL_DISK"
+            ], disk_only
         read_ok(reader, "same_key_ssd_read", "mixed")
+    if before_counts is not None:
+        assert delta["master_get_replica_list_requests_total"] == 0, delta
+        assert delta["master_batch_get_replica_list_requests_total"] == 2, delta
+        assert delta["master_batch_get_replica_list_items_total"] == 5, delta
     record(
         "verdict",
         {

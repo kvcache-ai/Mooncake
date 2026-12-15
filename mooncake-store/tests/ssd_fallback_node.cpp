@@ -134,27 +134,48 @@ int main(int argc, char** argv) {
                 }
             } else if (op == "get_batch") {
                 const auto start = std::chrono::steady_clock::now();
-                auto values = client->batch_get_buffer({key, key});
+                std::vector<std::string> keys{key, key};
+                if (request.isMember("keys")) {
+                    keys.clear();
+                    for (const auto& item : request["keys"])
+                        keys.push_back(item.asString());
+                }
+                auto values = client->batch_get_buffer(keys);
                 result["elapsed_ms"] =
                     std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - start)
                         .count();
-                bool found = values.size() == 2;
+                bool found = !keys.empty() && values.size() == keys.size();
                 bool matches = found;
-                const auto byte = request.get("byte", 42).asUInt();
-                for (const auto& value : values) {
-                    if (!value) {
-                        found = false;
-                        matches = false;
-                        continue;
+                result["items"] = Json::Value(Json::arrayValue);
+                for (size_t i = 0; i < values.size(); ++i) {
+                    const auto& value = values[i];
+                    Json::Value item;
+                    item["key"] = keys.at(i);
+                    item["found"] = static_cast<bool>(value);
+                    item["length"] =
+                        static_cast<Json::UInt64>(value ? value->size() : 0);
+                    bool item_matches = false;
+                    if (value) {
+                        const auto* data =
+                            static_cast<const unsigned char*>(value->ptr());
+                        const auto byte =
+                            request["bytes"].isArray()
+                                ? request["bytes"]
+                                         [static_cast<Json::ArrayIndex>(i)]
+                                             .asUInt()
+                                : request.get("byte", 42).asUInt();
+                        item_matches =
+                            value->size() == 4096 &&
+                            std::all_of(data, data + value->size(),
+                                        [byte](unsigned char actual) {
+                                            return actual == byte;
+                                        });
                     }
-                    const auto* data =
-                        static_cast<const unsigned char*>(value->ptr());
-                    matches = matches && value->size() == 4096 &&
-                              std::all_of(data, data + value->size(),
-                                          [byte](unsigned char actual) {
-                                              return actual == byte;
-                                          });
+                    item["matches"] = item_matches;
+                    found = found && static_cast<bool>(value);
+                    matches = matches && item_matches;
+                    result["items"].append(item);
                 }
                 result["found"] = found;
                 result["matches"] = matches;
