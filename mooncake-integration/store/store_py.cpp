@@ -1330,9 +1330,11 @@ class MooncakeStorePyWrapper {
         const std::string &key, py::object tensor,
         const ReplicateConfig &config = ReplicateConfig{}, int tp_rank = 0,
         int tp_size = 1, int split_dim = 0) {
-        // Group and HCA hints are per shard. Session, residency affinity and
-        // KV cache kind describe the source tensor.
+        // Group and HCA hints are per shard. Session, residency affinity, KV
+        // cache kind and the flat write hint describe the source tensor; a
+        // single flat write hint applies to every shard.
         if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1) ||
+            !config.ValidFlatWriteHints(1) ||
             (config.residency_affinity_ids &&
              config.residency_affinity_ids->size() != 1))
             return to_py_ret(ErrorCode::INVALID_PARAMS);
@@ -2572,6 +2574,19 @@ NB_MODULE(_store, m) {
         .value("LINEAR", KVCacheKind::LINEAR)
         .export_values();
 
+    py::enum_<FlatTargetMedia>(m, "FlatTargetMedia")
+        .value("AUTO", FlatTargetMedia::AUTO)
+        .value("PREFER_DRAM", FlatTargetMedia::PREFER_DRAM)
+        .value("PREFER_SSD", FlatTargetMedia::PREFER_SSD);
+
+    py::class_<FlatWriteHint>(m, "FlatWriteHint")
+        .def(py::init<>())
+        .def_rw("target_media", &FlatWriteHint::target_media)
+        .def_rw("prefix_refcount", &FlatWriteHint::prefix_refcount)
+        .def_rw("uncached_tokens", &FlatWriteHint::uncached_tokens)
+        .def_rw("session_context_tokens",
+                &FlatWriteHint::session_context_tokens);
+
     py::enum_<SoftPinAction>(m, "SoftPinAction")
         .value("PRESERVE", SoftPinAction::PRESERVE)
         .value("ENABLE", SoftPinAction::ENABLE)
@@ -2614,6 +2629,18 @@ NB_MODULE(_store, m) {
                std::optional<std::vector<KVCacheKind>> kinds) {
                 config.kv_cache_kinds.reset();
                 if (kinds) config.kv_cache_kinds = std::move(*kinds);
+            })
+        .def_prop_rw(
+            "flat_write_hints",
+            [](const ReplicateConfig &config)
+                -> std::optional<std::vector<FlatWriteHint>> {
+                if (!config.flat_write_hints) return std::nullopt;
+                return *config.flat_write_hints;
+            },
+            [](ReplicateConfig &config,
+               std::optional<std::vector<FlatWriteHint>> hints) {
+                config.flat_write_hints.reset();
+                if (hints) config.flat_write_hints = std::move(*hints);
             })
         .def_rw("group_ids", &ReplicateConfig::group_ids)
         .def_prop_rw(

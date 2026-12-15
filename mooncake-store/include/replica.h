@@ -20,6 +20,7 @@
 #include <string_view>
 #include <ostream>
 
+#include "flat_placement.h"
 #include "kv_cache_kind.h"
 #include "types.h"
 #include "allocator.h"
@@ -147,7 +148,8 @@ struct ReplicateConfig {
 
     bool HasPerKeyHints() const {
         return group_ids || session_ids || residency_affinity_ids ||
-               per_key_preferred_hca_names || kv_cache_kinds;
+               per_key_preferred_hca_names || kv_cache_kinds ||
+               flat_write_hints;
     }
 
     bool ValidKVCacheKinds(size_t key_count) const {
@@ -172,7 +174,33 @@ struct ReplicateConfig {
                 residency_affinity_ids->size() == key_count) &&
                (!per_key_preferred_hca_names ||
                 per_key_preferred_hca_names->size() == key_count) &&
-               ValidKVCacheKinds(key_count);
+               ValidKVCacheKinds(key_count) && ValidFlatWriteHints(key_count);
+    }
+
+    // Empty means no hints, one hint applies to every key, and key_count
+    // hints follow the key order.
+    bool ValidFlatWriteHints(size_t key_count) const {
+        if (!flat_write_hints) return true;
+        const size_t size = flat_write_hints->size();
+        return (size == 0 || size == 1 || size == key_count) &&
+               std::all_of(flat_write_hints->begin(), flat_write_hints->end(),
+                           [](const FlatWriteHint& hint) {
+                               return IsKnownFlatTargetMedia(hint.target_media);
+                           });
+    }
+
+    // The hint for one key, or nullopt when none was sent.
+    std::optional<FlatWriteHint> FlatWriteHintForKey(size_t key_index) const {
+        if (!flat_write_hints || flat_write_hints->empty()) {
+            return std::nullopt;
+        }
+        if (flat_write_hints->size() == 1) {
+            return flat_write_hints->front();
+        }
+        if (key_index >= flat_write_hints->size()) {
+            return std::nullopt;
+        }
+        return flat_write_hints->at(key_index);
     }
 
     ReplicateConfig ForKeySubset(const std::vector<size_t>& indices) const {
@@ -207,6 +235,12 @@ struct ReplicateConfig {
                 result.kv_cache_kinds->push_back(kv_cache_kinds->at(index));
             }
         }
+        if (flat_write_hints && flat_write_hints->size() > 1) {
+            result.flat_write_hints = std::vector<FlatWriteHint>{};
+            for (auto index : indices) {
+                result.flat_write_hints->push_back(flat_write_hints->at(index));
+            }
+        }
         return result;
     }
 
@@ -232,6 +266,10 @@ struct ReplicateConfig {
     // Version 5 is physical placement on main, so the kind is the next
     // extension and stays behind those fields on the wire.
     struct_pack::compatible<std::vector<KVCacheKind>, 6> kv_cache_kinds;
+    // Write-time placement hints for --allocation_strategy=flat: one entry
+    // for the whole request or one per key. Older peers drop the field and
+    // place without hints.
+    struct_pack::compatible<std::vector<FlatWriteHint>, 7> flat_write_hints;
 
     bool ValidSessionIds(size_t key_count) const {
         return !session_ids ||
@@ -280,6 +318,9 @@ struct ReplicateConfig {
             kv_cache_kinds = std::vector<KVCacheKind>{
                 batch_config.kv_cache_kinds->at(key_index)};
         }
+        if (auto hint = batch_config.FlatWriteHintForKey(key_index)) {
+            flat_write_hints = std::vector<FlatWriteHint>{*hint};
+        }
     }
 
     ReplicateConfig ForSingleKey(size_t key_index) const {
@@ -327,6 +368,14 @@ struct ReplicateConfig {
             for (size_t i = 0; i < config.kv_cache_kinds->size(); ++i) {
                 os << config.kv_cache_kinds->at(i);
                 if (i + 1 < config.kv_cache_kinds->size()) os << ", ";
+            }
+            os << "]";
+        }
+        if (config.flat_write_hints.has_value()) {
+            os << ", flat_write_hints: [";
+            for (size_t i = 0; i < config.flat_write_hints->size(); ++i) {
+                os << config.flat_write_hints->at(i);
+                if (i + 1 < config.flat_write_hints->size()) os << ", ";
             }
             os << "]";
         }

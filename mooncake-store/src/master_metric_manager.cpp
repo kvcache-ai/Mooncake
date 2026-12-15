@@ -133,6 +133,16 @@ MasterMetricManager::MasterMetricManager()
           "master_put_start_partial_allocations_total",
           "Total number of PutStart requests that succeeded with fewer "
           "replicas than requested (best-effort degradation)"),
+      flat_placement_dram_decisions_(
+          "master_flat_placement_dram_decisions_total",
+          "Total number of flat-placement writes assigned to DRAM"),
+      flat_placement_ssd_decisions_(
+          "master_flat_placement_ssd_decisions_total",
+          "Total number of flat-placement writes assigned to SSD"),
+      flat_ssd_fallback_to_dram_(
+          "master_flat_ssd_fallback_to_dram_total",
+          "Total number of SSD-assigned flat-placement writes placed in DRAM "
+          "because direct SSD placement is unavailable"),
       put_end_requests_("master_put_end_requests_total",
                         "Total number of PutEnd requests received"),
       put_end_failures_("master_put_end_failures_total",
@@ -710,6 +720,9 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     put_start_object_already_exists_.inc(0);
     put_start_alloc_failures_.inc(0);
     put_start_partial_allocations_.inc(0);
+    flat_placement_dram_decisions_.inc(0);
+    flat_placement_ssd_decisions_.inc(0);
+    flat_ssd_fallback_to_dram_.inc(0);
     put_end_requests_.inc(0);
     put_end_failures_.inc(0);
     put_revoke_requests_.inc(0);
@@ -1298,6 +1311,15 @@ void MasterMetricManager::inc_put_start_alloc_failures(int64_t val) {
 void MasterMetricManager::inc_put_start_partial_allocations(int64_t val) {
     put_start_partial_allocations_.inc(val);
 }
+void MasterMetricManager::inc_flat_placement_dram_decisions(int64_t val) {
+    flat_placement_dram_decisions_.inc(val);
+}
+void MasterMetricManager::inc_flat_placement_ssd_decisions(int64_t val) {
+    flat_placement_ssd_decisions_.inc(val);
+}
+void MasterMetricManager::inc_flat_ssd_fallback_to_dram(int64_t val) {
+    flat_ssd_fallback_to_dram_.inc(val);
+}
 void MasterMetricManager::inc_put_end_requests(int64_t val) {
     put_end_requests_.inc(val);
 }
@@ -1759,6 +1781,15 @@ int64_t MasterMetricManager::get_put_start_alloc_failures() {
 
 int64_t MasterMetricManager::get_put_start_partial_allocations() {
     return put_start_partial_allocations_.value();
+}
+int64_t MasterMetricManager::get_flat_placement_dram_decisions() {
+    return flat_placement_dram_decisions_.value();
+}
+int64_t MasterMetricManager::get_flat_placement_ssd_decisions() {
+    return flat_placement_ssd_decisions_.value();
+}
+int64_t MasterMetricManager::get_flat_ssd_fallback_to_dram() {
+    return flat_ssd_fallback_to_dram_.value();
 }
 
 int64_t MasterMetricManager::get_put_end_requests() {
@@ -2453,6 +2484,9 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(put_start_object_already_exists_);
     serialize_metric(put_start_alloc_failures_);
     serialize_metric(put_start_partial_allocations_);
+    serialize_metric(flat_placement_dram_decisions_);
+    serialize_metric(flat_placement_ssd_decisions_);
+    serialize_metric(flat_ssd_fallback_to_dram_);
     serialize_metric(put_end_requests_);
     serialize_metric(put_end_failures_);
     serialize_metric(put_revoke_requests_);

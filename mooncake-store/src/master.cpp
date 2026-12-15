@@ -494,7 +494,22 @@ DEFINE_string(memory_allocator, "offset",
 DEFINE_string(
     allocation_strategy, "random",
     "Allocation strategy for segments, random | free_ratio_first | cxl | "
-    "ssd_free_ratio_first | local_first");
+    "ssd_free_ratio_first | local_first | flat");
+DEFINE_string(flat_placement_policy, "heuristic",
+              "Write-time media policy for --allocation_strategy=flat: "
+              "heuristic | latency_first (DRAM first) | capacity_first (SSD "
+              "first)");
+DEFINE_uint64(flat_short_write_threshold_tokens,
+              mooncake::kDefaultFlatShortWriteThresholdTokens,
+              "Heuristic flat placement: writes with fewer uncached tokens "
+              "stay in DRAM");
+DEFINE_uint64(flat_agent_context_threshold_tokens,
+              mooncake::kDefaultFlatAgentContextThresholdTokens,
+              "Heuristic flat placement: sessions with at least this many "
+              "context tokens go to SSD");
+DEFINE_bool(flat_fallback_on_full, true,
+            "Flat placement: place a write on the other medium when the "
+            "chosen one cannot take it, instead of failing the PutStart");
 DEFINE_bool(enable_http_metadata_server, false,
             "Enable HTTP metadata server instead of etcd");
 DEFINE_int32(http_metadata_server_port, 8080,
@@ -851,6 +866,18 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetString("allocation_strategy",
                              &master_config.allocation_strategy,
                              FLAGS_allocation_strategy);
+    default_config.GetString("flat_placement_policy",
+                             &master_config.flat_placement_policy,
+                             FLAGS_flat_placement_policy);
+    default_config.GetUInt64("flat_short_write_threshold_tokens",
+                             &master_config.flat_short_write_threshold_tokens,
+                             FLAGS_flat_short_write_threshold_tokens);
+    default_config.GetUInt64("flat_agent_context_threshold_tokens",
+                             &master_config.flat_agent_context_threshold_tokens,
+                             FLAGS_flat_agent_context_threshold_tokens);
+    default_config.GetBool("flat_fallback_on_full",
+                           &master_config.flat_fallback_on_full,
+                           FLAGS_flat_fallback_on_full);
     default_config.GetBool("enable_http_metadata_server",
                            &master_config.enable_http_metadata_server,
                            FLAGS_enable_http_metadata_server);
@@ -1449,6 +1476,30 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.allocation_strategy = FLAGS_allocation_strategy;
+    }
+    if ((google::GetCommandLineFlagInfo("flat_placement_policy", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.flat_placement_policy = FLAGS_flat_placement_policy;
+    }
+    if ((google::GetCommandLineFlagInfo("flat_short_write_threshold_tokens",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.flat_short_write_threshold_tokens =
+            FLAGS_flat_short_write_threshold_tokens;
+    }
+    if ((google::GetCommandLineFlagInfo("flat_agent_context_threshold_tokens",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.flat_agent_context_threshold_tokens =
+            FLAGS_flat_agent_context_threshold_tokens;
+    }
+    if ((google::GetCommandLineFlagInfo("flat_fallback_on_full", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.flat_fallback_on_full = FLAGS_flat_fallback_on_full;
     }
     if ((google::GetCommandLineFlagInfo("enable_http_metadata_server", &info) &&
          !info.is_default) ||

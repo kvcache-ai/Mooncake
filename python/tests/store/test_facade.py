@@ -38,6 +38,8 @@ _CPP_PUBLIC_NAMES = {
     "KeyProber",
     "ObjectDataType",
     "KVCacheKind",
+    "FlatTargetMedia",
+    "FlatWriteHint",
     "SoftPinAction",
     "ReplicateConfig",
     "ExistOptions",

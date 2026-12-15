@@ -556,6 +556,7 @@ add_store_test(mmap_arena_test mmap_arena_test.cpp)
 add_store_test(mmap_arena_config_test mmap_arena_config_test.cpp)
 add_store_test(mmap_arena_fallback_test mmap_arena_fallback_test.cpp)
 add_store_test(object_data_type_test object_data_type_test.cpp)
+add_store_test(flat_placement_test flat_placement_test.cpp)
 add_test(
   NAME kv_cache_kind_cli_test
   COMMAND

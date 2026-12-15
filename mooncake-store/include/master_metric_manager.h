@@ -176,6 +176,9 @@ class MasterMetricManager {
     void inc_put_start_object_already_exists(int64_t val = 1);
     void inc_put_start_alloc_failures(int64_t val = 1);
     void inc_put_start_partial_allocations(int64_t val = 1);
+    void inc_flat_placement_dram_decisions(int64_t val = 1);
+    void inc_flat_placement_ssd_decisions(int64_t val = 1);
+    void inc_flat_ssd_fallback_to_dram(int64_t val = 1);
     void inc_put_end_requests(int64_t val = 1);
     void inc_put_end_failures(int64_t val = 1);
     void inc_put_revoke_requests(int64_t val = 1);
@@ -254,6 +257,9 @@ class MasterMetricManager {
     int64_t get_put_start_object_already_exists();
     int64_t get_put_start_alloc_failures();
     int64_t get_put_start_partial_allocations();
+    int64_t get_flat_placement_dram_decisions();
+    int64_t get_flat_placement_ssd_decisions();
+    int64_t get_flat_ssd_fallback_to_dram();
     int64_t get_put_end_requests();
     int64_t get_put_end_failures();
     int64_t get_put_revoke_requests();
@@ -717,6 +723,9 @@ class MasterMetricManager {
     ylt::metric::counter_t put_start_object_already_exists_;
     ylt::metric::counter_t put_start_alloc_failures_;
     ylt::metric::counter_t put_start_partial_allocations_;
+    ylt::metric::counter_t flat_placement_dram_decisions_;
+    ylt::metric::counter_t flat_placement_ssd_decisions_;
+    ylt::metric::counter_t flat_ssd_fallback_to_dram_;
     ylt::metric::counter_t put_end_requests_;
     ylt::metric::counter_t put_end_failures_;
     ylt::metric::counter_t put_revoke_requests_;

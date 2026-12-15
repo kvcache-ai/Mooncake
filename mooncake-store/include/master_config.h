@@ -10,6 +10,7 @@
 #include "config/metrics_bootstrap_config.h"
 #include "config/offload_config.h"
 #include "config_helper.h"
+#include "flat_placement.h"
 #include "ha/oplog/oplog_batch_config.h"
 #include "types.h"
 
@@ -160,6 +161,13 @@ struct MasterConfig {
     int64_t global_file_segment_size;
     std::string memory_allocator;
     std::string allocation_strategy;
+    // --allocation_strategy=flat settings; other strategies ignore them.
+    std::string flat_placement_policy = "heuristic";
+    uint64_t flat_short_write_threshold_tokens =
+        kDefaultFlatShortWriteThresholdTokens;
+    uint64_t flat_agent_context_threshold_tokens =
+        kDefaultFlatAgentContextThresholdTokens;
+    bool flat_fallback_on_full = true;
 
     // HTTP metadata server configuration
     bool enable_http_metadata_server;
@@ -258,6 +266,26 @@ struct MasterConfig {
     uint32_t kv_events_queue_capacity = 65536;
 };
 
+inline FlatPlacementConfig FlatPlacementConfigFromMasterConfig(
+    const MasterConfig& config) {
+    FlatPlacementConfig flat;
+    if (auto policy = ParseFlatPlacementPolicy(config.flat_placement_policy)) {
+        flat.policy = *policy;
+    } else {
+        LOG(WARNING) << "Unrecognized flat_placement_policy value: '"
+                     << config.flat_placement_policy
+                     << "'. Defaulting to 'heuristic'. Valid options are: "
+                        "heuristic, latency_first, capacity_first "
+                        "(case-sensitive)";
+    }
+    flat.short_write_threshold_tokens =
+        config.flat_short_write_threshold_tokens;
+    flat.agent_context_threshold_tokens =
+        config.flat_agent_context_threshold_tokens;
+    flat.fallback_on_full = config.flat_fallback_on_full;
+    return flat;
+}
+
 class MasterServiceSupervisorConfig {
    public:
     // no default values (required parameters) - using RequiredParam
@@ -324,6 +352,7 @@ class MasterServiceSupervisorConfig {
     BufferAllocatorType memory_allocator = BufferAllocatorType::OFFSET;
     AllocationStrategyType allocation_strategy_type =
         AllocationStrategyType::RANDOM;
+    FlatPlacementConfig flat_placement{};
     uint64_t put_start_discard_timeout_sec = DEFAULT_PUT_START_DISCARD_TIMEOUT;
     uint64_t put_start_release_timeout_sec = DEFAULT_PUT_START_RELEASE_TIMEOUT;
     bool enable_disk_eviction = true;
@@ -502,15 +531,18 @@ class MasterServiceSupervisorConfig {
                 AllocationStrategyType::SSD_FREE_RATIO_FIRST;
         } else if (config.allocation_strategy == "local_first") {
             allocation_strategy_type = AllocationStrategyType::LOCAL_FIRST;
+        } else if (config.allocation_strategy == "flat") {
+            allocation_strategy_type = AllocationStrategyType::FLAT;
         } else {
             LOG(WARNING) << "Unrecognized allocation_strategy value: '"
                          << config.allocation_strategy
                          << "'. Defaulting to 'random'. "
                          << "Valid options are: random, free_ratio_first, cxl, "
-                            "ssd_free_ratio_first, local_first "
+                            "ssd_free_ratio_first, local_first, flat "
                             "(case-sensitive)";
             allocation_strategy_type = AllocationStrategyType::RANDOM;
         }
+        flat_placement = FlatPlacementConfigFromMasterConfig(config);
 
         put_start_discard_timeout_sec = config.put_start_discard_timeout_sec;
         put_start_release_timeout_sec = config.put_start_release_timeout_sec;
@@ -693,6 +725,7 @@ class WrappedMasterServiceConfig {
     BufferAllocatorType memory_allocator = BufferAllocatorType::OFFSET;
     AllocationStrategyType allocation_strategy_type =
         AllocationStrategyType::RANDOM;
+    FlatPlacementConfig flat_placement{};
     uint64_t put_start_discard_timeout_sec = DEFAULT_PUT_START_DISCARD_TIMEOUT;
     uint64_t put_start_release_timeout_sec = DEFAULT_PUT_START_RELEASE_TIMEOUT;
     bool enable_disk_eviction = true;
@@ -830,15 +863,18 @@ class WrappedMasterServiceConfig {
                 AllocationStrategyType::SSD_FREE_RATIO_FIRST;
         } else if (config.allocation_strategy == "local_first") {
             allocation_strategy_type = AllocationStrategyType::LOCAL_FIRST;
+        } else if (config.allocation_strategy == "flat") {
+            allocation_strategy_type = AllocationStrategyType::FLAT;
         } else {
             LOG(WARNING) << "Unrecognized allocation_strategy value: '"
                          << config.allocation_strategy
                          << "'. Defaulting to 'random'. "
                          << "Valid options are: random, free_ratio_first, cxl, "
-                            "ssd_free_ratio_first, local_first "
+                            "ssd_free_ratio_first, local_first, flat "
                             "(case-sensitive)";
             allocation_strategy_type = AllocationStrategyType::RANDOM;
         }
+        flat_placement = FlatPlacementConfigFromMasterConfig(config);
 
         put_start_discard_timeout_sec = config.put_start_discard_timeout_sec;
         put_start_release_timeout_sec = config.put_start_release_timeout_sec;
@@ -950,6 +986,7 @@ class WrappedMasterServiceConfig {
         global_file_segment_size = config.global_file_segment_size;
         memory_allocator = config.memory_allocator;
         allocation_strategy_type = config.allocation_strategy_type;
+        flat_placement = config.flat_placement;
         enable_disk_eviction = config.enable_disk_eviction;
         quota_bytes = config.quota_bytes;
         enable_multi_tenants = config.enable_multi_tenants;
@@ -1032,6 +1069,7 @@ class MasterServiceConfigBuilder {
     BufferAllocatorType memory_allocator_ = BufferAllocatorType::OFFSET;
     AllocationStrategyType allocation_strategy_type_ =
         AllocationStrategyType::RANDOM;
+    FlatPlacementConfig flat_placement_{};
     bool enable_disk_eviction_ = true;
     uint64_t quota_bytes_ = 0;
     bool enable_multi_tenants_ = false;
@@ -1284,6 +1322,11 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_flat_placement(FlatPlacementConfig flat) {
+        flat_placement_ = flat;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_enable_multi_tenants(bool enable) {
         enable_multi_tenants_ = enable;
         return *this;
@@ -1466,6 +1509,7 @@ class MasterServiceConfig {
     BufferAllocatorType memory_allocator = BufferAllocatorType::OFFSET;
     AllocationStrategyType allocation_strategy_type =
         AllocationStrategyType::RANDOM;
+    FlatPlacementConfig flat_placement{};
     uint64_t put_start_discard_timeout_sec = DEFAULT_PUT_START_DISCARD_TIMEOUT;
     uint64_t put_start_release_timeout_sec = DEFAULT_PUT_START_RELEASE_TIMEOUT;
     bool enable_disk_eviction = true;
@@ -1577,6 +1621,7 @@ class MasterServiceConfig {
         memory_allocator =
             config.enable_cxl ? cxl_allocator_type : config.memory_allocator;
         allocation_strategy_type = config.allocation_strategy_type;
+        flat_placement = config.flat_placement;
         enable_disk_eviction = config.enable_disk_eviction;
         quota_bytes = config.quota_bytes;
         enable_multi_tenants = config.enable_multi_tenants;
@@ -1669,6 +1714,7 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.global_file_segment_size = global_file_segment_size_;
     config.memory_allocator = memory_allocator_;
     config.allocation_strategy_type = allocation_strategy_type_;
+    config.flat_placement = flat_placement_;
     config.put_start_discard_timeout_sec = put_start_discard_timeout_sec_;
     config.put_start_release_timeout_sec = put_start_release_timeout_sec_;
     config.enable_disk_eviction = enable_disk_eviction_;
