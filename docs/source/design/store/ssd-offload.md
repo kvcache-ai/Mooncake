@@ -250,7 +250,7 @@ Eviction is split into two phases so the master is notified before files are del
 
 **Between phases** — notify master:
 
-The caller invokes `eviction_handler` with the full list of evicted keys, which sends one batched `MasterClient::BatchEvictDiskReplica` RPC. If master notification fails, the prepared bucket metadata is restored.
+The caller invokes the bucket eviction handler (`MasterClient::EvictLocalDiskBucket`, or `eviction_handler` when running standalone), authorizing each physical bucket atomically before files are deleted. If master notification fails with a transport/internal error, unapproved prepared bucket metadata is restored while any already-approved buckets finalize cleanly. If the master rejects a bucket with `UNAVAILABLE_IN_CURRENT_STATUS` (for example, because a key holds an active read lease without another readable replica or belongs to a managed weight group), that bucket stays on disk, rotates its LRU timestamp and per-disk FIFO sequence behind cold entries, and is skipped for the remainder of the pass (falling back to remaining disks on multi-disk writes).
 
 **Phase 2 — `FinalizeEviction(pending)`** (called after master notification):
 

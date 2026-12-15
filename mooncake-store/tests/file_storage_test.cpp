@@ -1904,6 +1904,16 @@ class FileStorageTest : public ::testing::Test {
         return fileStorage.NotifyEvictedDiskReplicas(evicted_keys);
     }
 
+    std::shared_ptr<StorageBackendInterface> GetStorageBackend(
+        FileStorage& fileStorage) {
+        return fileStorage.storage_backend_;
+    }
+
+    tl::expected<void, ErrorCode> FileStorageRunDiskWatermarkEviction(
+        FileStorage& fileStorage) {
+        return fileStorage.RunDiskWatermarkEviction();
+    }
+
     tl::expected<void, ErrorCode> FileStorageGroupOffloadingKeysByBucket(
         FileStorage& fileStorage,
         const std::unordered_map<std::string, int64_t>& offloading_objects,
@@ -3828,6 +3838,71 @@ TEST_F(FileStorageTest, NotifyEvictedDiskReplicasUsesTenantScopedKeys) {
         ASSERT_FALSE(after[0].has_value());
         EXPECT_EQ(after[0].error(), ErrorCode::OBJECT_NOT_FOUND);
     }
+}
+
+TEST_F(FileStorageTest,
+       BucketWatermarkEvictionPreservesLeasedMultiKeyBucketEndToEnd) {
+    ScopedEnv keys_limit("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "2");
+    ScopedEnv size_limit("MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES", "16384");
+    ScopedEnv max_total("MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE", "32768");
+
+    testing::InProcMaster master;
+    auto master_config = InProcMasterConfigBuilder()
+                             .set_enable_offload(true)
+                             .set_default_kv_lease_ttl(5000)
+                             .build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path + "/e2e_leased_bucket";
+    config.enable_disk_watermark_eviction = true;
+    config.disk_eviction_high_watermark_ratio = 0.50;
+    config.disk_eviction_low_watermark_ratio = 0.30;
+    fs::create_directories(config.storage_filepath);
+    FileStorage file_storage(config, client.value(), local_rpc_addr);
+    auto backend = GetStorageBackend(file_storage);
+    ASSERT_TRUE(backend->Init().has_value());
+
+    std::string payload(4096, 'K');
+    auto offload_pair = [&](const std::string& k0, const std::string& k1) {
+        std::unordered_map<std::string, std::vector<Slice>> batch{
+            {k0, {{payload.data(), payload.size()}}},
+            {k1, {{payload.data(), payload.size()}}}};
+        return backend->BatchOffload(
+            batch, [&](const std::vector<std::string>& keys,
+                       std::vector<StorageObjectMetadata>& metadatas) {
+                for (auto& m : metadatas) {
+                    m.transport_endpoint = local_rpc_addr;
+                }
+                auto res =
+                    client.value()->NotifyOffloadSuccess(keys, metadatas);
+                return res ? ErrorCode::OK : res.error();
+            });
+    };
+
+    ASSERT_TRUE(offload_pair("leased_k0", "cold_k1").has_value());
+    ASSERT_TRUE(offload_pair("cold_k2", "cold_k3").has_value());
+
+    // Grant an active read lease on leased_k0 only; cold_k1 shares its bucket.
+    ASSERT_TRUE(client.value()->Query("leased_k0").has_value());
+
+    ASSERT_TRUE(FileStorageRunDiskWatermarkEviction(file_storage).has_value());
+    EXPECT_TRUE(client.value()->QueryReadOnly("leased_k0").has_value());
+    EXPECT_TRUE(client.value()->QueryReadOnly("cold_k1").has_value());
+    EXPECT_TRUE(backend->IsExist("leased_k0").value_or(false));
+    EXPECT_TRUE(backend->IsExist("cold_k1").value_or(false));
+    EXPECT_FALSE(client.value()->QueryReadOnly("cold_k2").has_value());
+    EXPECT_FALSE(client.value()->QueryReadOnly("cold_k3").has_value());
+    EXPECT_FALSE(backend->IsExist("cold_k2").value_or(true));
+    EXPECT_FALSE(backend->IsExist("cold_k3").value_or(true));
 }
 
 // Regression test for issue #2827: under concurrent/repeat offload of the same

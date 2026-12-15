@@ -7907,6 +7907,12 @@ TEST_F(MasterServiceHATest, EvictDiskReplicaReleasesLocalDiskAfterDurable) {
                     .has_value());
     backend->AllowTxn();
     ReadBatchEventually(storage, 6, batch);
+    // Re-evicting while the durable callback is still held must ignore the
+    // already-REMOVED replica rather than re-journaling or vetoing the bucket.
+    ASSERT_TRUE(service
+                    .EvictLocalDiskBucket(mounted.client_id,
+                                          {kDefaultTenant.MakeScopedKey(key)})
+                    .has_value());
     ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
     EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment_name));
 }

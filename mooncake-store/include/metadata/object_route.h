@@ -474,12 +474,17 @@ class ObjectRoute {
     }
     // Nonblocking key-lock admission for background range eviction. Finding
     // the slot still takes its stripe lock; no key lock is waited on.
-    [[nodiscard]] std::optional<WriteGuard> TryWrite(std::string_view key) {
+    [[nodiscard]] std::optional<WriteGuard> TryWrite(
+        std::string_view key, bool* out_contended = nullptr) {
+        if (out_contended != nullptr) *out_contended = false;
         SlotHandle slot = FindSlot(key);
         if (!slot) return std::nullopt;
         WriteGuard guard(this, std::move(slot), std::try_to_lock);
-        if (!guard.lock_.owns_lock() || !guard.has_object())
+        if (!guard.lock_.owns_lock()) {
+            if (out_contended != nullptr) *out_contended = true;
             return std::nullopt;
+        }
+        if (!guard.has_object()) return std::nullopt;
         return std::optional<WriteGuard>(std::move(guard).HandOut());
     }
     // The same, only while `ref` is still the key's current publication.

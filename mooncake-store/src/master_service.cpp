@@ -7223,7 +7223,8 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchEvictDiskReplica(
 tl::expected<void, ErrorCode> MasterService::EvictLocalDiskBucket(
     const UUID& client_id, const std::vector<std::string>& scoped_keys) {
     const auto target = [&client_id](const Replica& r) {
-        return r.get_local_disk_client_id() == client_id;
+        return r.status() != ReplicaStatus::REMOVED &&
+               r.get_local_disk_client_id() == client_id;
     };
     std::vector<std::pair<TenantId, std::string>> keys;
     keys.reserve(scoped_keys.size());
@@ -7238,19 +7239,23 @@ tl::expected<void, ErrorCode> MasterService::EvictLocalDiskBucket(
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 
     std::shared_lock state_lock(master_state_mutex_);
-    std::vector<MetadataAccessorRW> victims;
-    victims.reserve(keys.size());
+    std::deque<MetadataAccessorRW> victims;
     for (const auto& [tenant, key] : keys) {
         auto* ns = namespaces_.Lookup(tenant);
-        if (!ns || !ns->objects.Contains(key)) continue;
-        auto guard = ns->objects.TryWrite(key);
+        if (!ns) continue;
+        bool contended = false;
+        auto guard = ns->objects.TryWrite(key, &contended);
         if (!guard) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            if (contended) {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            continue;
         }
         if (!guard->metadata().HasReplica(target)) continue;
         victims.emplace_back(this, *ns, std::move(*guard));
     }
+    if (victims.empty()) return {};
     for (auto& victim : victims) {
         const auto& meta = victim.Get();
         if (weight_manager_.IsManagedGroup(meta.group_id) ||
@@ -7272,7 +7277,7 @@ tl::expected<void, ErrorCode> MasterService::EvictLocalDiskBucket(
 }
 
 tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
-    std::vector<MetadataAccessorRW>& victims,
+    std::deque<MetadataAccessorRW>& victims,
     const std::function<bool(const Replica&)>& target) {
     auto reservation = ha_journal_.Reserve(victims.size());
     if (!reservation) return tl::make_unexpected(reservation.error());
@@ -7304,12 +7309,22 @@ tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
         std::move(entries), [this, removed](const OpLogEntry& entry) {
             const auto key =
                 TenantId(entry.tenant_id).MakeScopedKey(entry.object_key);
-            FinalizeRemovedReplicasAfterDurable(entry, removed->at(key));
+            if (const auto it = removed->find(key); it != removed->end()) {
+                FinalizeRemovedReplicasAfterDurable(entry, it->second);
+            }
         });
     if (!committed) {
         for (auto& victim : victims) {
-            victim.Get().VisitReplicas(target,
-                                       [](Replica& r) { r.cancel_remove(); });
+            const auto key =
+                victim.GetTenantId().MakeScopedKey(victim.GetKey());
+            if (const auto it = removed->find(key); it != removed->end()) {
+                for (const ReplicaID id : it->second) {
+                    if (auto* replica = victim.Get().GetReplicaByID(id);
+                        replica != nullptr) {
+                        replica->cancel_remove();
+                    }
+                }
+            }
         }
         return tl::make_unexpected(committed.error());
     }
