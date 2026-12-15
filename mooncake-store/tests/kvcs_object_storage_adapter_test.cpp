@@ -64,7 +64,7 @@ extern "C" int pthread_join(pthread_t thread, void** result) {
 namespace mooncake {
 namespace {
 
-class MemoryDriver final : public KvcsDriver {
+class MemoryDriver : public KvcsDriver {
    public:
     explicit MemoryDriver(std::vector<KvcsMountpointStat> stats = {})
         : stats_(std::move(stats)) {}
@@ -132,14 +132,40 @@ class MemoryDriver final : public KvcsDriver {
         return results;
     }
 
+    KvcsIoResults BatchQuery(std::span<const ObjectKey> keys) override {
+        KvcsIoResults results;
+        for (const auto& key : keys) {
+            results.emplace_back(
+                values_.contains(key)
+                    ? tl::expected<void, ErrorCode>()
+                    : tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
+        }
+        return results;
+    }
+
     size_t put_calls() const { return put_calls_; }
     const std::vector<ObjectKey>& deleted_keys() const { return deleted_keys_; }
 
-   private:
+   protected:
     size_t put_calls_ = 0;
     std::map<ObjectKey, std::string> values_;
     std::vector<KvcsMountpointStat> stats_;
     std::vector<ObjectKey> deleted_keys_;
+};
+
+// EFC-style provider: deletes are deferred (recorded, data stays
+// queryable) and duplicate writes are rejected. MemoryDriver already
+// rejects duplicates in BatchPut, so only BatchDelete differs.
+class TombstoneDriver final : public MemoryDriver {
+   public:
+    KvcsIoResults BatchDelete(std::span<const ObjectKey> keys) override {
+        KvcsIoResults results;
+        for (const auto& key : keys) {
+            deleted_keys_.push_back(key);
+            results.emplace_back();
+        }
+        return results;
+    }
 };
 
 // Each key has an independent gate; no device timing is used for completion
@@ -947,18 +973,43 @@ TEST(KvcsObjectStorageAdapterTest, GetRejectsMasterSizeMismatch) {
     EXPECT_EQ(result[0].error(), ErrorCode::FILE_READ_FAIL);
 }
 
-TEST(KvcsObjectStorageAdapterTest, PutOverwritesAndKeepsErrorsIsolated) {
-    auto adapter = MakeAdapter();
+TEST(KvcsObjectStorageAdapterTest, PutDoesNotDeleteBeforeWrite) {
+    auto driver = std::make_unique<MemoryDriver>();
+    auto* driver_ptr = driver.get();
+    KvcsObjectStorageAdapter adapter(std::move(driver));
     ASSERT_TRUE(adapter.Init());
+
+    std::string value = "value";
+    iovec put_iov{value.data(), value.size()};
+    ASSERT_TRUE(adapter.PutBatch({{"key", &put_iov, 1}})[0]);
+    ASSERT_TRUE(adapter.PutBatch({{"fresh", &put_iov, 1}})[0]);
+    // The old delete-then-write path deleted every key before writing it.
+    // Providers with deferred deletes reject the re-write of the just
+    // tombstoned chunk as a duplicate, so the offload dropped the key; puts
+    // must reach the provider without a preceding delete.
+    EXPECT_TRUE(driver_ptr->deleted_keys().empty());
+}
+
+TEST(KvcsObjectStorageAdapterTest, DuplicatePutIsSkippedWhenStored) {
+    auto driver = std::make_unique<MemoryDriver>();
+    auto* driver_ptr = driver.get();
+    KvcsObjectStorageAdapter adapter(std::move(driver));
+    ASSERT_TRUE(adapter.Init());
+
     std::string first = "one";
     iovec first_iov{first.data(), first.size()};
     ASSERT_TRUE(adapter.PutBatch({{"key", &first_iov, 1}})[0]);
+    const size_t puts_after_first = driver_ptr->put_calls();
     std::string replacement = "new";
     iovec replacement_iov{replacement.data(), replacement.size()};
+    // A stored key is skipped instead of re-written: the provider rejects
+    // duplicate writes, so the pre-check must answer before it does.
     ASSERT_TRUE(adapter.PutBatch({{"key", &replacement_iov, 1}})[0]);
-    std::string output(replacement.size(), '\0');
+    EXPECT_EQ(driver_ptr->put_calls(), puts_after_first);
+    EXPECT_TRUE(driver_ptr->deleted_keys().empty());
+    std::string output(first.size(), '\0');
     ASSERT_TRUE(adapter.GetBatch({{"key", output.data(), output.size()}})[0]);
-    EXPECT_EQ(output, replacement);
+    EXPECT_EQ(output, first);
 
     std::string second = "two";
     iovec invalid_iov{nullptr, second.size()};
@@ -971,6 +1022,25 @@ TEST(KvcsObjectStorageAdapterTest, PutOverwritesAndKeepsErrorsIsolated) {
     ASSERT_FALSE(invalid[0]);
     EXPECT_EQ(invalid[0].error(), ErrorCode::INVALID_PARAMS);
     ASSERT_TRUE(invalid[1]);
+}
+
+TEST(KvcsObjectStorageAdapterTest, ReputAfterDeferredDeleteKeepsKey) {
+    auto driver = std::make_unique<TombstoneDriver>();
+    auto* driver_ptr = driver.get();
+    KvcsObjectStorageAdapter adapter(std::move(driver));
+    ASSERT_TRUE(adapter.Init());
+
+    std::string value = "value";
+    iovec put_iov{value.data(), value.size()};
+    ASSERT_TRUE(adapter.PutBatch({{"key", &put_iov, 1}})[0]);
+    ASSERT_TRUE(adapter.Delete("key"));
+
+    // Delete-then-write dropped this key: the deferred tombstone kept the
+    // chunk, the provider rejected the re-write, and the offload failed
+    // the put. The existence pre-check skips the stored copy instead.
+    ASSERT_TRUE(adapter.PutBatch({{"key", &put_iov, 1}})[0]);
+    EXPECT_EQ(driver_ptr->put_calls(), 1u);
+    EXPECT_EQ(driver_ptr->deleted_keys().size(), 1u);
 }
 
 TEST(KvcsObjectStorageAdapterTest, RejectsInvalidRequests) {

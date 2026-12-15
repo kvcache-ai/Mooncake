@@ -90,6 +90,13 @@ class KvcsDriver {
     }
     virtual KvcsIoResults BatchDelete(
         std::span<const ObjectKey> logical_keys) = 0;
+    // Existence probe: success means the provider reports the key as
+    // stored; any error means absent or unknown, and callers fall back to
+    // the write path.
+    virtual KvcsIoResults BatchQuery(std::span<const ObjectKey> keys) {
+        return KvcsIoResults(keys.size(),
+                             tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
+    }
 };
 
 }  // namespace mooncake

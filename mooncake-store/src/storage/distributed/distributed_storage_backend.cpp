@@ -552,7 +552,15 @@ tl::expected<int64_t, ErrorCode> DistributedStorageBackend::BatchOffload(
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i]) {
+        if (results[i]) {
+        } else if (results[i].error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
+            // Duplicate write rejected: keys are content-addressed, so the
+            // stored copy is the data. Re-register its metadata instead of
+            // failing the offload.
+            LOG_EVERY_N(INFO, 100)
+                << "Offload duplicate write rejected; treating key as stored: "
+                << requests[i].logical_key;
+        } else {
             LOG(WARNING) << "Failed to offload key " << requests[i].logical_key
                          << ": " << static_cast<int>(results[i].error());
             continue;

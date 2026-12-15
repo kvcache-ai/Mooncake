@@ -143,6 +143,10 @@ ErrorCode ItemError(int status) {
         case ENOSPC:
         case ENOMEM:
             return ErrorCode::NO_AVAILABLE_HANDLE;
+        case EAGAIN:
+            // Deferred-delete tombstone window: retryable pressure, not a
+            // permanent failure.
+            return ErrorCode::NO_AVAILABLE_HANDLE;
         case ENODEV:
             return ErrorCode::DFS_SERVICE_UNAVAILABLE;
         case ETIMEDOUT:
@@ -266,6 +270,7 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         auto valid_indices = CollectValidIndices(
             requests, [this](const auto& request) { return Valid(request); },
             results);
+        if (valid_indices.empty()) return results;
 
         const size_t limit = static_cast<size_t>(config_.max_keys_per_batch);
         for (size_t begin = 0; begin < valid_indices.size(); begin += limit) {
@@ -421,6 +426,46 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                               tl::make_unexpected(error))
                         : tl::expected<void, ErrorCode>();
             }
+        }
+        return results;
+    }
+
+    KvcsIoResults BatchQuery(std::span<const ObjectKey> keys) override {
+        if (!client_)
+            return Errors<KvcsIoResults>(keys.size(),
+                                         ErrorCode::INTERNAL_ERROR);
+        KvcsIoResults results(keys.size());
+        auto valid_indices = CollectValidIndices(
+            keys,
+            [this](const ObjectKey& key) {
+                return IsKvcsKeyStringSafe(key, config_.max_key_size);
+            },
+            results);
+        const size_t limit = static_cast<size_t>(config_.max_keys_per_batch);
+        for (size_t begin = 0; begin < valid_indices.size(); begin += limit) {
+            const size_t count = std::min(limit, valid_indices.size() - begin);
+            std::vector<const char*> probe_keys(count);
+            for (size_t i = 0; i < count; ++i)
+                probe_keys[i] = keys[valid_indices[begin + i]].c_str();
+            std::vector<kvcs_query_result_t> probe(count);
+            const int query_call = kvcs_ll_batch_query(
+                client_, probe_keys.data(), static_cast<int>(count),
+                probe.data(), static_cast<int>(count),
+                DeadlineNs(config_.operation_timeout_ms), &options_);
+            if (query_call < 0) {
+                SetBatchError(results, valid_indices, begin, count,
+                              CallError(query_call));
+                continue;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                const size_t result_index = valid_indices[begin + i];
+                results[result_index] =
+                    std::strcmp(probe[i].status, "ok") == 0
+                        ? tl::expected<void, ErrorCode>()
+                        : tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+            }
+            kvcs_query_result_free(probe.data(),
+                                   static_cast<int>(probe.size()));
         }
         return results;
     }
