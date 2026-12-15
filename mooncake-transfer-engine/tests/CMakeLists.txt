@@ -20,7 +20,7 @@ add_test(NAME barex_planning_test COMMAND barex_planning_test)
 # real Slice / TransferTask / BatchDesc state machine from transfer_engine.
 add_executable(barex_completion_test ${WORKSPACE}/barex_completion_test.cpp)
 target_link_libraries(barex_completion_test PRIVATE transfer_engine gtest
-                                                gtest_main pthread)
+                                                    gtest_main pthread)
 add_test(NAME barex_completion_test COMMAND barex_completion_test)
 
 if(MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL)
@@ -188,6 +188,13 @@ add_executable(rdma_posted_fifo_test ${WORKSPACE}/rdma_posted_fifo_test.cpp)
 target_link_libraries(rdma_posted_fifo_test PUBLIC transfer_engine gtest
                                                    gtest_main)
 add_test(NAME rdma_posted_fifo_test COMMAND rdma_posted_fifo_test)
+
+add_executable(rdma_dc_test ${WORKSPACE}/rdma_dc_test.cpp)
+target_link_libraries(rdma_dc_test PUBLIC transfer_engine gtest gtest_main)
+if(USE_MLX5DV)
+  target_compile_definitions(rdma_dc_test PRIVATE USE_MLX5DV)
+endif()
+add_test(NAME rdma_dc_test COMMAND rdma_dc_test)
 
 # Hardware-free regression tests for peer-rail pausing and the local-WC context
 # breaker. Both are plain per-worker-pool state, so this runs on every CI runner

@@ -1,0 +1,319 @@
+// Copyright 2026 KVCache.AI
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef RDMA_DC_CONTEXT_H
+#define RDMA_DC_CONTEXT_H
+
+#include <infiniband/verbs.h>
+
+#include <atomic>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "config.h"
+#include "error.h"
+#include "transport/transport.h"
+
+namespace mooncake {
+
+class RdmaContext;
+struct RailCounters;
+
+// Parses a colon-separated 16-byte GID string (e.g. "0000:0000:...").
+// Returns 0 on success, ERR_INVALID_ARGUMENT on malformed input.
+int parseRdmaGidString(const std::string &gid_str, ibv_gid &gid_out);
+
+// Generates a non-zero 64-bit random DCT access key for an RNIC context.
+uint64_t generateRandomDcKey();
+
+// Selects a DCI index for a worker. For ROUND_ROBIN, rr_counter is owned
+// exclusively by the calling worker thread and advanced on each selection.
+size_t selectDciIndex(RdmaDcDciSelection policy,
+                      const std::string &peer_nic_path, size_t num_dci,
+                      uint64_t &rr_counter);
+
+inline constexpr size_t kMaxDciPerWorker = 64;
+
+struct DciBatchAssignment {
+    size_t dci_index{0};
+    size_t start{0};
+    size_t count{0};
+};
+
+// Computes per-DCI slice assignments for a single submitPostSend batch.
+// PEER_HASH assigns up to available_dcis[0] (preserving peer affinity);
+// ROUND_ROBIN stripes evenly across available_dcis (matching RdmaEndPoint
+// multi-QP striping). Writes at most max_out entries and returns count.
+size_t planDciBatchStriping(RdmaDcDciSelection policy,
+                            const std::pair<size_t, int> *available_dcis,
+                            size_t available_count, size_t requested,
+                            int cq_remaining, DciBatchAssignment *out,
+                            size_t max_out);
+
+enum class DciState : uint8_t {
+    HEALTHY = 0,
+    NEEDS_DRAIN = 1,
+    DRAINING = 2,
+    RECOVERING = 3,
+};
+
+struct DcPeerKey {
+    uint32_t lid{0};
+    std::string gid;
+    uint32_t dct_num{0};
+    uint64_t dc_key{0};
+    int local_gid_index{-1};
+
+    bool operator==(const DcPeerKey &other) const = default;
+};
+
+struct DcPeerTarget {
+    std::string peer_nic_path;
+    DcPeerKey key;
+    ibv_ah *ah{nullptr};
+    uint64_t inflight{0};
+    bool retired{false};
+    RailCounters *rail_counters{nullptr};
+    Transport::SegmentID target_id{0};
+    bool has_target_id{false};
+};
+
+// Per-worker peer AH cache. Accessed exclusively from the owning transfer
+// worker thread during normal operation and torn down in deconstruct() after
+// workers have joined, so no internal mutex is required. An ibv_ah is never
+// destroyed while inflight > 0; superseded entries move to retired_ until
+// their last outstanding WR completes.
+class DcPeerCache {
+   public:
+    using AhCreator =
+        std::function<ibv_ah *(const DcPeerKey &, const ibv_gid &)>;
+    using AhDestroyer = std::function<int(ibv_ah *)>;
+
+    DcPeerCache();
+    DcPeerCache(AhCreator creator, AhDestroyer destroyer);
+    ~DcPeerCache();
+
+    DcPeerCache(const DcPeerCache &) = delete;
+    DcPeerCache &operator=(const DcPeerCache &) = delete;
+
+    // Hot-path lookup: returns the active non-retired target for
+    // peer_nic_path when its cached target_id matches (zero locks, zero
+    // metadata or GID parsing). Returns nullptr on miss.
+    DcPeerTarget *findActive(const std::string &peer_nic_path,
+                             Transport::SegmentID target_id) const;
+
+    // Returns a cached target matching key, or creates a new ibv_ah (retiring
+    // any stale entry for peer_nic_path). Returns nullptr on AH failure.
+    DcPeerTarget *getOrResolve(const std::string &peer_nic_path,
+                               const DcPeerKey &key, const ibv_gid &peer_gid,
+                               RailCounters *rail_counters = nullptr,
+                               Transport::SegmentID target_id = 0);
+
+    void onPost(DcPeerTarget *target);
+    void onComplete(DcPeerTarget *target);
+
+    void invalidatePeer(const std::string &peer_nic_path);
+    void invalidateAll(uint64_t new_generation);
+    void syncGeneration(uint64_t global_generation);
+    void clearForce();
+
+    size_t activeCount() const { return active_.size(); }
+    size_t retiredCount() const { return retired_.size(); }
+    uint64_t observedGeneration() const { return observed_generation_; }
+
+   private:
+    using ActiveMap =
+        std::unordered_map<std::string, std::unique_ptr<DcPeerTarget>>;
+
+    void retireEntry(ActiveMap::iterator it);
+    void destroyAh(ibv_ah *ah) const;
+
+    AhCreator ah_creator_;
+    AhDestroyer ah_destroyer_;
+    ActiveMap active_;
+    std::vector<std::unique_ptr<DcPeerTarget>> retired_;
+    uint64_t observed_generation_{0};
+};
+
+// Lock-free per-worker, per-DCI recovery state table. requestDrain() may be
+// called from any thread (async event, CQ poller, monitor disconnect);
+// processWorker() runs exclusively on the owning worker thread.
+class DciRecoveryTable {
+   public:
+    DciRecoveryTable() = default;
+    DciRecoveryTable(int num_workers, size_t num_dci_per_worker);
+
+    DciRecoveryTable(const DciRecoveryTable &) = delete;
+    DciRecoveryTable &operator=(const DciRecoveryTable &) = delete;
+
+    void reset(int num_workers, size_t num_dci_per_worker);
+
+    int numWorkers() const { return static_cast<int>(num_workers_); }
+    size_t numDciPerWorker() const { return num_dci_; }
+
+    DciState state(int worker_id, size_t dci_idx) const;
+    bool isHealthy(int worker_id, size_t dci_idx) const;
+    bool requestDrain(int worker_id, size_t dci_idx);
+    void requestDrainAll();
+    bool hasPendingRecovery(int worker_id) const;
+
+    template <typename MoveToErrFn, typename ResetToRtsFn>
+    int processWorker(int worker_id,
+                      const std::function<int(size_t)> &get_depth,
+                      MoveToErrFn &&move_to_err, ResetToRtsFn &&reset_to_rts) {
+        if (worker_id < 0 || static_cast<size_t>(worker_id) >= num_workers_) {
+            return ERR_INVALID_ARGUMENT;
+        }
+        int ret = 0;
+        for (size_t d = 0; d < num_dci_; ++d) {
+            auto &cell = states_[index(worker_id, d)];
+            const DciState st =
+                static_cast<DciState>(cell.load(std::memory_order_acquire));
+            if (st == DciState::HEALTHY) continue;
+
+            if (st == DciState::NEEDS_DRAIN) {
+                if (get_depth(d) > 0) {
+                    move_to_err(d);
+                    cell.store(static_cast<uint8_t>(DciState::DRAINING),
+                               std::memory_order_release);
+                    continue;
+                }
+                cell.store(static_cast<uint8_t>(DciState::RECOVERING),
+                           std::memory_order_release);
+                const int rc = reset_to_rts(d);
+                if (rc == 0) {
+                    cell.store(static_cast<uint8_t>(DciState::HEALTHY),
+                               std::memory_order_release);
+                } else {
+                    cell.store(static_cast<uint8_t>(DciState::NEEDS_DRAIN),
+                               std::memory_order_release);
+                    ret = rc < 0 ? rc : ERR_ENDPOINT;
+                }
+            } else if (st == DciState::DRAINING) {
+                if (get_depth(d) == 0) {
+                    cell.store(static_cast<uint8_t>(DciState::RECOVERING),
+                               std::memory_order_release);
+                    const int rc = reset_to_rts(d);
+                    if (rc == 0) {
+                        cell.store(static_cast<uint8_t>(DciState::HEALTHY),
+                                   std::memory_order_release);
+                    } else {
+                        cell.store(static_cast<uint8_t>(DciState::NEEDS_DRAIN),
+                                   std::memory_order_release);
+                        ret = rc < 0 ? rc : ERR_ENDPOINT;
+                    }
+                }
+            } else if (st == DciState::RECOVERING) {
+                if (get_depth(d) > 0) {
+                    cell.store(static_cast<uint8_t>(DciState::DRAINING),
+                               std::memory_order_release);
+                    continue;
+                }
+                const int rc = reset_to_rts(d);
+                if (rc == 0) {
+                    cell.store(static_cast<uint8_t>(DciState::HEALTHY),
+                               std::memory_order_release);
+                } else {
+                    cell.store(static_cast<uint8_t>(DciState::NEEDS_DRAIN),
+                               std::memory_order_release);
+                    ret = rc < 0 ? rc : ERR_ENDPOINT;
+                }
+            }
+        }
+        return ret;
+    }
+
+   private:
+    bool validIndices(int worker_id, size_t dci_idx) const {
+        return worker_id >= 0 &&
+               static_cast<size_t>(worker_id) < num_workers_ &&
+               dci_idx < num_dci_;
+    }
+
+    size_t index(int worker_id, size_t dci_idx) const {
+        return static_cast<size_t>(worker_id) * num_dci_ + dci_idx;
+    }
+
+    size_t num_workers_{0};
+    size_t num_dci_{0};
+    std::unique_ptr<std::atomic<uint8_t>[]> states_;
+};
+
+// Manages per-context mlx5 Dynamically Connected resources: one shared DCT
+// for incoming remote RDMA READ/WRITE requests and per-worker DCI QP pools.
+// Owned by RdmaContext.
+class RdmaDcContext {
+   public:
+    explicit RdmaDcContext(RdmaContext &context);
+    ~RdmaDcContext();
+
+    RdmaDcContext(const RdmaDcContext &) = delete;
+    RdmaDcContext &operator=(const RdmaDcContext &) = delete;
+
+    int construct(int num_workers, size_t num_dci_per_worker);
+    int deconstruct();
+
+    bool initialized() const {
+        return initialized_.load(std::memory_order_acquire);
+    }
+    uint32_t dctNum() const { return dct_num_.load(std::memory_order_acquire); }
+    uint64_t dcKey() const { return dc_key_; }
+    size_t getTotalQPNumber() const;
+
+    int submitPostSend(int worker_id, const std::string &peer_nic_path,
+                       std::vector<Transport::Slice *> &slice_list,
+                       std::vector<Transport::Slice *> &failed_slice_list,
+                       size_t max_count = SIZE_MAX);
+
+    void onSliceCompleted(int worker_id, Transport::Slice *slice);
+    void onDciWcError(int worker_id, int dci_index,
+                      const std::string &peer_nic_path);
+    void processDciRecovery(int worker_id);
+    bool hasPendingRecovery(int worker_id) const;
+
+    // Recreates the local DCT under dct_mutex_ after GID changes and bumps
+    // peer_cache_generation_ so workers rebuild peer AHs lazily.
+    int refreshLocalDct(int gid_index, const ibv_gid &local_gid);
+    void invalidateAllPeers();
+    int drainAllDcis();
+    void onQpFatalAsyncEvent(uint32_t qp_num);
+
+#ifdef WITH_METRICS
+    RailCounters *railCountersForSlice(const Transport::Slice *slice) const;
+#endif
+
+   private:
+    struct Impl;
+
+    RdmaContext &context_;
+    std::atomic<bool> initialized_{false};
+    std::atomic<uint32_t> dct_num_{0};
+    uint64_t dc_key_{0};
+    std::atomic<uint64_t> peer_cache_generation_{0};
+    mutable std::mutex
+        dct_mutex_;  // Protects dct_qp_/dct_srq_/dct_cq_ lifecycle
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace mooncake
+
+#endif  // RDMA_DC_CONTEXT_H
