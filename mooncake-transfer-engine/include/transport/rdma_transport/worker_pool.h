@@ -101,7 +101,8 @@ class WorkerPool {
     ~WorkerPool();
 
     // Add slices to queue, called by Transport
-    int submitPostSend(const std::vector<Transport::Slice *> &slice_list);
+    int submitPostSend(const std::vector<Transport::Slice *> &slice_list,
+                       LastPeerDevice *last_peer = nullptr);
 
     void trackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
                            size_t first, size_t count);

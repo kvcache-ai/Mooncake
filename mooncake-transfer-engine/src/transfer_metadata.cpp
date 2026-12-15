@@ -1799,6 +1799,8 @@ TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
                                              segment_desc)) {
             return old_desc;
         }
+        if (old_desc)
+            segment_desc->topology.continueRoundRobinFrom(old_desc->topology);
         segment_id_to_desc_map_[segment_id] = segment_desc;
         return segment_id_to_desc_map_[segment_id];
     } else {
