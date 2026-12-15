@@ -7296,16 +7296,22 @@ tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
                 meta, remaining);
         }
     }
+    for (auto& victim : victims) {
+        victim.Get().VisitReplicas(target,
+                                   [](Replica& r) { r.mark_removed(); });
+    }
     auto committed = reservation->Commit(
         std::move(entries), [this, removed](const OpLogEntry& entry) {
             const auto key =
                 TenantId(entry.tenant_id).MakeScopedKey(entry.object_key);
             FinalizeRemovedReplicasAfterDurable(entry, removed->at(key));
         });
-    if (!committed) return tl::make_unexpected(committed.error());
-    for (auto& victim : victims) {
-        victim.Get().VisitReplicas(target,
-                                   [](Replica& r) { r.mark_removed(); });
+    if (!committed) {
+        for (auto& victim : victims) {
+            victim.Get().VisitReplicas(target,
+                                       [](Replica& r) { r.cancel_remove(); });
+        }
+        return tl::make_unexpected(committed.error());
     }
     return {};
 }

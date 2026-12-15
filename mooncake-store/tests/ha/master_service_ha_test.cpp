@@ -7845,6 +7845,7 @@ TEST_F(MasterServiceHATest, EvictDiskReplicaReleasesLocalDiskAfterDurable) {
                               .build();
     MasterService service(service_config);
     auto* writer = InstallGatedWriter(service, backend);
+    writer->HoldCallbacks();
 
     const std::string segment_name = "batch_disk_evict_finalize_segment";
     auto mounted = PrepareSimpleSegment(service, segment_name);
@@ -7867,7 +7868,6 @@ TEST_F(MasterServiceHATest, EvictDiskReplicaReleasesLocalDiskAfterDurable) {
                                 local_disk_replica)
                     .has_value());
     ReadBatchEventually(storage, 3, batch);
-    ASSERT_TRUE(writer->PauseCallbacksAfter(batch.last_seq));
     SetLocalDiskUsedBytesForTesting(service, mounted.client_id, 1024);
 
     backend->BlockTxn();
@@ -7888,6 +7888,25 @@ TEST_F(MasterServiceHATest, EvictDiskReplicaReleasesLocalDiskAfterDurable) {
     backend->AllowTxn();
     ReadBatchEventually(storage, 4, batch);
     EXPECT_EQ(1024, GetLocalDiskUsedBytesForTesting(service, segment_name));
+    ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
+    EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment_name));
+
+    writer->HoldCallbacks();
+    Replica bucket_disk_replica(mounted.client_id, 1024,
+                                "local_disk_endpoint", ReplicaStatus::COMPLETE);
+    ASSERT_TRUE(service
+                    .AddReplica(mounted.client_id, key, kDefaultTenant,
+                                bucket_disk_replica)
+                    .has_value());
+    ReadBatchEventually(storage, 5, batch);
+    SetLocalDiskUsedBytesForTesting(service, mounted.client_id, 1024);
+    backend->BlockTxn();
+    ASSERT_TRUE(service
+                    .EvictLocalDiskBucket(mounted.client_id,
+                                          {kDefaultTenant.MakeScopedKey(key)})
+                    .has_value());
+    backend->AllowTxn();
+    ReadBatchEventually(storage, 6, batch);
     ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
     EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment_name));
 }

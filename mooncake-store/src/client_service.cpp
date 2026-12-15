@@ -2898,7 +2898,10 @@ void Client::healDanglingLocalDiskBatchStarts(
     std::vector<std::vector<uint64_t>> retry_slices;
     std::vector<size_t> retry_positions;
     std::vector<size_t> retry_config_indices;
-    for (size_t j = 0; j < evict_keys.size(); ++j) {
+    // Bound synchronous healing work on the batch put path; a later put can
+    // retry any remaining dangling replicas.
+    const size_t heal_count = std::min<size_t>(evict_keys.size(), 64);
+    for (size_t j = 0; j < heal_count; ++j) {
         auto evicted = master_client_.EvictDiskReplicaIfCurrent(
             evict_keys[j], evict_tenants[j], ReplicaType::LOCAL_DISK,
             evict_replica_ids[j]);
