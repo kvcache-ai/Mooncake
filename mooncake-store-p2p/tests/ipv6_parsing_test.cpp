@@ -7,13 +7,15 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "common.h"
-#include "client/client_resources.h"
+
+#define private public
+#include "client/p2p_client_service.h"
+#undef private
 
 namespace mooncake {
 namespace testing {
@@ -37,6 +39,7 @@ TEST_F(IPv6ParsingTest, ResourceAddressInitialization) {
         const char* input;
         const char* host;
         uint16_t port;
+        const char* device_suffix = "";
     } cases[] = {
         {"127.0.0.1", "127.0.0.1", 0},
         {"127.0.0.1:0", "127.0.0.1", 0},
@@ -56,10 +59,10 @@ TEST_F(IPv6ParsingTest, ResourceAddressInitialization) {
         {"[fe80::1%eth0]:12345", "fe80::1%eth0", 12345},
         {"fe80::1%eth0:12345", "fe80::1%eth0", 12345},
         {"fe80::1%eth0:0", "fe80::1%eth0", 0},
-        {"127.0.0.1:12345:npu_2", "127.0.0.1", 12345},
-        {"localhost:65535:npu_0", "localhost", 65535},
-        {"[::1]:12345:npu_3", "::1", 12345},
-        {"127.0.0.1:0:npu_2", "127.0.0.1", 0},
+        {"127.0.0.1:12345:npu_2", "127.0.0.1", 12345, ":npu_2"},
+        {"localhost:65535:npu_0", "localhost", 65535, ":npu_0"},
+        {"[::1]:12345:npu_3", "::1", 12345, ":npu_3"},
+        {"127.0.0.1:0:npu_2", "127.0.0.1", 0, ":npu_2"},
         // Preserve the existing invalid-port fallback; do not add validation.
         {"localhost:", "localhost", 0},
         {"localhost:abc", "localhost", 0},
@@ -67,22 +70,20 @@ TEST_F(IPv6ParsingTest, ResourceAddressInitialization) {
         {"localhost:65536", "localhost", 0},
         {"localhost:123abc", "localhost", 0},
         {"[::1]:abc", "::1", 0},
-        {"localhost:abc:npu_2", "localhost", 0},
+        {"localhost:abc:npu_2", "localhost", 0, ":npu_2"},
         {"", "", 0},
     };
     for (const auto& entry : cases) {
         SCOPED_TRACE(entry.input);
-        ClientResources resources;
-        // Initialize address state without creating transports or listeners.
-        ASSERT_EQ(resources.InitTransferEngine(entry.input, "P2PHANDSHAKE",
-                                               "rpc_only", std::nullopt),
-                  ErrorCode::OK);
-        EXPECT_EQ(resources.GetTransferEngine(), nullptr);
-        EXPECT_EQ(resources.GetLocalIp(), entry.host);
-        const auto [host, port] =
-            parseHostNameWithPort(resources.GetLocalEndpoint());
+        const auto [host, port, device_suffix] =
+            P2PClientService::ParseTransferEngineAddress(entry.input);
         EXPECT_EQ(host, entry.host);
         EXPECT_EQ(port, entry.port);
+        EXPECT_EQ(device_suffix, entry.device_suffix);
+        const auto [parsed_host, parsed_port] =
+            parseHostNameWithPort(buildHostNameWithPort(host, port));
+        EXPECT_EQ(parsed_host, entry.host);
+        EXPECT_EQ(parsed_port, entry.port);
     }
 }
 

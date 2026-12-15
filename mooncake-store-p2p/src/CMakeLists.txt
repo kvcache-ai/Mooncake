@@ -50,7 +50,6 @@ set(MOONCAKE_STORE_P2P_CLIENT_SOURCES
     config/client_auto_port_config.cpp
     common/posix_file.cpp
     client_buffer.cpp
-    client/client_resources.cpp
     client/shm_helper.cpp
     master/p2p_master_client.cpp
     client/p2p_client_config_builder.cpp
