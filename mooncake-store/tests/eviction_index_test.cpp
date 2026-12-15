@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -217,6 +218,52 @@ TEST_F(LeaseEvictionIndexTest, AReadLeavesTheKeyAndStillAtCatchesIt) {
     EXPECT_EQ(DueKeys(t0_ + seconds(11)),
               (std::vector<std::string>{"unmoved", "k"}));
 }
+
+class ReadRefiledCrossShardTest : public LeaseEvictionIndexTest,
+                                  public ::testing::WithParamInterface<bool> {};
+
+TEST_P(ReadRefiledCrossShardTest, VisitsBeforeNewerShardAndBoundsLookahead) {
+    const bool with_trailing_bucket = GetParam();
+    Publish("refiled", t0_);
+    if (with_trailing_bucket) {
+        Publish("trailing", t0_ + seconds(4));
+    }
+    {
+        auto guard = ns_.objects.Read("refiled");
+        ASSERT_TRUE(guard.has_value());
+        SetDeadline(guard->metadata(), t0_ + seconds(1));
+    }
+    std::thread([&] { Publish("newer_other", t0_ + seconds(2)); }).join();
+
+    auto cursor = ns_.eviction_index().Scan(t0_ + seconds(5));
+    std::vector<std::string> eligible;
+    int refiled_visits = 0;
+    while (auto entry = cursor->Next()) {
+        const std::string key(entry->keys.front());
+        auto guard = ns_.objects.Write(key);
+        ASSERT_TRUE(guard.has_value());
+        if (key == "refiled" && ++refiled_visits == 2 &&
+            !with_trailing_bucket) {
+            if (cursor->StillAt(*guard, *entry)) {
+                eligible.push_back(key);
+            }
+            SetDeadline(guard->metadata(), t0_ + seconds(3));
+            continue;
+        }
+        if (cursor->StillAt(*guard, *entry)) {
+            eligible.push_back(key);
+        }
+    }
+    EXPECT_EQ(refiled_visits, 2);
+    std::vector<std::string> expected{"refiled", "newer_other"};
+    if (with_trailing_bucket) {
+        expected.push_back("trailing");
+    }
+    EXPECT_EQ(eligible, expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(WithAndWithoutTrailingBucket,
+                         ReadRefiledCrossShardTest, ::testing::Bool());
 
 TEST_F(LeaseEvictionIndexTest, KeyLeavesTheIndexWithItsObjectOrItsLastMemory) {
     Publish("torn_down", t0_);

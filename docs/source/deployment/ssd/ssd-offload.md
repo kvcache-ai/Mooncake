@@ -122,6 +122,7 @@ These flags control when the master asks clients to persist objects to SSD, whet
 | `--offload_on_evict_async` | `false` | Asynchronous offload-on-evict, see {ref}`below <ssd-offload-async-offload-on-evict>`. Needs `--offload_on_evict=true` and no OpLog |
 | `--offload_on_evict_stall_ms` | `30000` | Async offload-on-evict: a store that has reported none of its copies in flight for this long is stalled. Must be greater than `0` |
 | `--offload_on_evict_backoff_ms` | `200` | Async offload-on-evict: how long a cycle that queued and freed nothing holds back the next one |
+| `--offload_ordered_buckets` | `false` | Hand each client its offload tasks in the order they were queued instead of hash order, so that objects queued together share a bucket. Takes effect with `--enable_offload=true` — see {ref}`Ordered bucket packing <ssd-offload-ordered-buckets>` |
 | `--promotion_on_hit` | `false` | Promote SSD-resident objects back to DRAM after read hits |
 | `--promotion_admission_threshold` | `2` | Minimum CountMinSketch count before promotion is admitted. Set `1` to disable second-touch gating |
 | `--promotion_max_per_heartbeat` | `1` | Maximum promotion tasks returned to one client per heartbeat. Keep conservative for large objects because each task does SSD read plus memory write |
@@ -255,6 +256,25 @@ The staging buffer is registered with the NIC so that remote readers can fetch S
 - If the pages are not available, client setup fails with an error naming the page size and count; the staging buffer does not fall back to base pages.
 - Without `MC_STORE_USE_HUGEPAGE`, or with a protocol that allocates the staging buffer itself (`ascend`, `ubshmem`, `sunrise_link`), the switch is ignored with a warning. `MC_STORE_USE_HUGEPAGE` alone does not change the staging buffer.
 
+### Read chunking
+
+These settings apply on the reading client (the process that calls `batch_get_into`, `batch_get_into_multi_buffers` or `batch_get_buffer`), not on the owner. They are read when the client is created. Chunking is off by default.
+
+| Environment Variable | Default | Description |
+|---|---|---|
+| `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES` | `0` (off) | Maximum bytes per owner RPC when a batch read gets LOCAL_DISK objects from one owner. `0` sends all of an owner's objects in one RPC |
+| `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY` | `4` | Chunks of one owner's read in flight at once, from `1` to `64`; a number outside that range is clamped with a warning. Used only when `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES` is set |
+
+The owner stages each SSD read in its staging buffer (`MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES`) until the reader has pulled the data. If all of a batch's objects on one owner go in one RPC and add up to more than the free part of that buffer, the RPC fails with `BUFFER_OVERFLOW` for all of them. With chunking, each chunk is its own RPC, transfer and release, so one batch read holds at most about `MOONCAKE_OFFLOAD_READ_CHUNK_CONCURRENCY` x `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES` of an owner's buffer (an object larger than the cap is read as a chunk of its own). A batch whose objects on an owner fit in one chunk is still read with one RPC.
+
+Turn chunking on when a batch's objects on one owner can add up to more than that owner's staging buffer. A starting point is `MOONCAKE_OFFLOAD_READ_CHUNK_BYTES=67108864` (64 MiB) with the default concurrency of `4`, which holds at most about 256 MiB of an owner's buffer per batch read. When several readers share an owner, keep the sum of their concurrency x chunk bytes well below the owner's buffer size.
+
+With `MOONCAKE_OFFLOAD_USE_URING=true`, the owner pads each object's staging allocation for O_DIRECT reads: the object is rounded up to 4 KiB, plus 8 KiB. A chunk of many small objects therefore takes more of the staging buffer than its byte count, so leave room for the padding when you choose the chunk size.
+
+The objects of a read are put into chunks in key order, so concurrent readers of the same batch send the same chunks. The owner reads a chunk that several readers request at the same time from SSD once for all of them, as it does for identical unchunked batches.
+
+When a chunk fails with an error about the owner or the read as a whole (for example `RPC_FAIL`, `TRANSFER_FAIL`, `BUFFER_OVERFLOW`, `OBJECT_HAS_LEASE` or `LEASE_EXPIRED`), the owner's chunks that have not started are not sent, and the chunks in flight finish. A chunk that fails because the owner could not find or read its objects (`INVALID_KEY`, `OBJECT_NOT_FOUND`, `BUCKET_NOT_FOUND`, `FILE_NOT_FOUND`, `FILE_OPEN_FAIL` or `FILE_READ_FAIL`) fails only its own objects, and the read goes on. Objects from chunks that were read keep their data. A failed chunk's objects fail with its error, and the unsent objects fail with the error of the failed chunk with the lowest index among those that stopped the read. The master lease of each object is checked right after its chunk is read: an object whose lease has run out fails with `LEASE_EXPIRED`, and no further chunk is sent. Single-key reads (`get_buffer`, `get_into`, ranged reads) and Get Session range reads are not chunked.
+
 ### Bucket backend settings
 
 Applies when `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend`.
@@ -264,6 +284,7 @@ Applies when `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend
 | `MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES` | `268435456` (256 MB) | Max size per bucket |
 | `MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT` | `500` | Max keys per bucket |
 | `MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS` | `false` | Flush trailing partial buckets in the same offload cycle instead of retaining them across heartbeats |
+| `MOONCAKE_OFFLOAD_WRITE_WORKERS` | `1` | Number of concurrent bucket offload workers (1–16). Values above 1 require local bucket storage with DFS disabled. For GPU-sourced buckets, estimate in-flight pinned host memory as one bucket payload per active worker (about 4 GiB when 16 workers each stage a full bucket at the default size). |
 | `MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE` | `0` | Write mode: `0`/`false` keeps buffered writes; `packed` enables packed O_DIRECT/io_uring writes (`true`/`1` are aliases). Packed writes require a build with io_uring support and `MOONCAKE_OFFLOAD_USE_URING=true`; otherwise writes remain buffered. `aligned` enables aligned O_DIRECT writes, which do not need io_uring (see below). Unknown values fail backend initialization. `.meta` writes stay buffered with their exact protobuf length. |
 | `MOONCAKE_OFFLOAD_BUCKET_COPY_THREADS` | `1` | Threads used only by `packed` direct writes, clamped to 1–8; invalid values use 1. Buckets smaller than 16 MiB always use one thread. |
 | `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` | `0` | Eviction threshold in bytes, applied **per disk** when `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST` is empty. When set to `0` and an eviction policy (`lru` or `fifo`) is active, each disk defaults to **90% of its physical disk capacity**; with `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=none`, no 90% default quota is synthesized. |
@@ -290,6 +311,22 @@ rate using the same replay and settings, changing only the eviction policy.
 Per-drive host-write counters can reveal uneven writes and help assess each
 SSD's endurance budget; this client counter does not measure physical NAND
 writes or device-internal garbage collection.
+
+To enable four workers with buffered writes, set these variables before
+starting the offload owner.
+
+```bash
+export MOONCAKE_OFFLOAD_WRITE_WORKERS=4
+export MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=0
+```
+
+Buffered and aligned writes support multiple workers with or without io_uring.
+Packed writes also support multiple workers when io_uring is enabled.
+
+Capacity checks include all in-flight write reservations on the selected disk,
+even with one worker. With eviction disabled (`none`), node-wide limits and
+per-disk quotas both apply. Capacity-blocked buckets may be retried once after
+the in-flight writes finish.
 
 For `packed` direct bucket writes, each writing thread retains a 4096-byte-aligned buffer
 that grows to fit its largest bucket and is released when the thread exits.
@@ -328,6 +365,37 @@ size of written buckets count only keys and values, so it suits large values.
 Offloaded data is not left in the page cache. Where the filesystem refuses
 `O_DIRECT`, the same aligned writes go through the page cache. Buckets written
 this way remain readable with the option off.
+
+(ssd-offload-ordered-buckets)=
+
+### Ordered bucket packing
+
+A client packs the objects of one heartbeat into buckets in the order the
+master hands them over. By default that is the hash order of the master's
+offload queue, so a bucket holds an arbitrary subset of the objects queued for
+the client between two heartbeats. Objects written together, such as the KV
+blocks of one prefix, end up in several buckets. Reading them back then touches
+several bucket files, and with `lru` eviction a read also refreshes the
+unrelated objects that share those buckets.
+
+Start the master with `--offload_ordered_buckets=true` (or
+`offload_ordered_buckets: true` in its config file) to keep the order. The
+clients need no setting:
+
+- The master hands each client its offload tasks in the order they were
+  queued: at `PutEnd`, or by eviction with `--offload_on_evict=true`. A task
+  removed before the heartbeat is skipped; one queued again takes its new
+  place.
+- The client packs buckets in that order. With
+  `MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS=0` (the default), the partial last
+  bucket of one heartbeat opens the first bucket of the next, so objects
+  queued on either side of a heartbeat still share a bucket.
+
+Only which objects share a bucket follows the order; the layout of the objects
+inside a bucket file is unchanged. The master logs a line at startup when the
+flag is on. The on-disk format does not change, and buckets written either way
+stay readable. A real client's in-process master (`enable_embedded_master`)
+cannot turn ordered delivery on, so its clients keep hash order.
 
 (ssd-offload-multiple-disks)=
 
