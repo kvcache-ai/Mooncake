@@ -153,33 +153,6 @@ pub struct MooncakeStore {
 unsafe impl Send for MooncakeStore {}
 unsafe impl Sync for MooncakeStore {}
 
-unsafe extern "C" fn reserve_master_result(context: *mut c_void, size: usize) -> *mut u8 {
-    // SAFETY: the synchronous call below exclusively borrows this Vec.
-    let out = unsafe { &mut *context.cast::<Vec<u8>>() };
-    if out.try_reserve_exact(size).is_err() {
-        return std::ptr::null_mut();
-    }
-    out.resize(size, 0);
-    out.as_mut_ptr()
-}
-
-macro_rules! master_methods {
-    ($($op:ident => $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
-        $(
-            #[doc = concat!("Call the C++ MasterClient operation `", stringify!($op), "`.")]
-            pub fn $name(&self, $($arg: $ty),*) -> RpcResult<$ret> {
-                #[allow(unused_mut)]
-                let mut args = Vec::new();
-                $($arg.encode(&mut args);)*
-                let method: &CStr = CStr::from_bytes_with_nul(
-                    concat!(stringify!($op), "\0").as_bytes()
-                ).unwrap();
-                self.master_call(stringify!($op), method, &args)
-            }
-        )*
-    }
-}
-
 impl MooncakeStore {
     // -----------------------------------------------------------------------
     // Lifecycle
@@ -767,9 +740,139 @@ impl MooncakeStore {
             .collect()
     }
 
-    // -----------------------------------------------------------------------
-    // MasterClient RPCs
-    // -----------------------------------------------------------------------
+    /// Convert an `Option<&ReplicateConfig>` into a C-compatible value,
+    /// returning the owning objects that keep the data alive.
+    ///
+    /// The caller must bind the returned tuple to a named variable in its own
+    /// stack frame *before* taking a raw pointer to the
+    /// `Option<mooncake_replicate_config_t>`, so that the pointer is valid for
+    /// the duration of the C call.
+    #[allow(clippy::type_complexity)]
+    fn prepare_config(
+        config: Option<&ReplicateConfig>,
+    ) -> Result<
+        (
+            Option<ffi::mooncake_replicate_config_t>,
+            Vec<CString>,
+            Vec<*const libc::c_char>,
+        ),
+        StoreError,
+    > {
+        match config {
+            None => Ok((None, Vec::new(), Vec::new())),
+            Some(cfg) => {
+                let (c_config, strings, ptrs) = cfg.to_ffi()?;
+                Ok((Some(c_config), strings, ptrs))
+            }
+        }
+    }
+}
+
+impl Drop for MooncakeStore {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::mooncake_store_destroy(self.handle);
+        }
+    }
+}
+
+unsafe extern "C" fn reserve_master_result(context: *mut c_void, size: usize) -> *mut u8 {
+    // SAFETY: the synchronous call below exclusively borrows this Vec.
+    let out = unsafe { &mut *context.cast::<Vec<u8>>() };
+    if out.try_reserve_exact(size).is_err() {
+        return std::ptr::null_mut();
+    }
+    out.resize(size, 0);
+    out.as_mut_ptr()
+}
+
+macro_rules! master_methods {
+    ($($(#[$attr:meta])* $op:ident => $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(
+            #[doc = concat!("Call the C++ MasterClient operation `", stringify!($op), "`.")]
+            $(#[$attr])*
+            pub fn $name(&self, $($arg: $ty),*) -> RpcResult<$ret> {
+                #[allow(unused_mut)]
+                let mut args = Vec::new();
+                $($arg.encode(&mut args);)*
+                let method: &CStr = CStr::from_bytes_with_nul(
+                    concat!(stringify!($op), "\0").as_bytes()
+                ).unwrap();
+                self.master_call(stringify!($op), method, &args)
+            }
+        )*
+    }
+}
+
+/// Direct RPC connection to the Master, independent of [`MooncakeStore`].
+///
+/// The client owns its ID and has no transfer engine, local cache or task poller.
+/// Raw removal only updates Master metadata. Coordinate other clients' caches
+/// and backing storage explicitly, or use [`MooncakeStore::remove`] for managed I/O.
+/// Weight RPCs and [`Self::list_tasks`] use the connected tenant even when
+/// the request contains another tenant. A single-tenant Master maps these
+/// operations to `default`.
+///
+/// Raw batch deletion is intentionally unavailable on a managed Store.
+///
+/// ```compile_fail,E0599
+/// fn raw_delete(store: &mooncake_store::MooncakeStore) {
+///     let _ = store.batch_remove(&["key"], true);
+/// }
+/// ```
+pub struct MasterClient {
+    client: ffi::mooncake_master_client_t,
+}
+
+// SAFETY: the connected C++ MasterClient uses shared thread-safe RPC pools.
+// Its ID and tenant are immutable. Each call owns its buffers and borrows
+// the client, so destruction cannot race an in-flight call.
+unsafe impl Send for MasterClient {}
+unsafe impl Sync for MasterClient {}
+
+impl MasterClient {
+    /// Connect to `host:port` with a fresh UUID. Use `"default"` for the default tenant.
+    pub fn connect(address: &str, tenant: &str) -> RpcResult<Self> {
+        Self::open(address, tenant, None)
+    }
+
+    /// Use an existing client identity. Coordinate [`Self::fetch_tasks`] with
+    /// any worker or Store poller using this ID to avoid competing for work.
+    pub fn connect_with_id(address: &str, tenant: &str, id: master::Uuid) -> RpcResult<Self> {
+        Self::open(address, tenant, Some([id.0, id.1]))
+    }
+
+    fn open(address: &str, tenant: &str, id: Option<[u64; 2]>) -> RpcResult<Self> {
+        let address = CString::new(address)?;
+        let tenant = CString::new(tenant)?;
+        #[cfg(feature = "link")]
+        let connect = ffi::mooncake_store_master_connect_v1;
+        #[cfg(all(feature = "dlopen", not(feature = "link")))]
+        let connect = ffi::master_connect()?.ok_or(StoreError::NullHandle)?;
+        let mut out = std::mem::MaybeUninit::uninit();
+        // SAFETY: all inputs live through Connect. A zero return initializes
+        // the entire output and transfers sole ownership of the native client.
+        let rc = unsafe {
+            connect(
+                address.as_ptr(),
+                tenant.as_ptr(),
+                id.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+                out.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(StoreError::OperationFailed(rc));
+        }
+        Ok(Self {
+            client: unsafe { out.assume_init() },
+        })
+    }
+
+    /// The UUID used for client-scoped RPCs, including task assignment.
+    pub fn client_id(&self) -> master::Uuid {
+        let [first, second] = self.client.client_id;
+        (first, second)
+    }
 
     master_methods! {
         PublishGatherEndpoint => publish_gather_endpoint(owner: &str, endpoint: &str, remove: bool) -> ();
@@ -811,11 +914,13 @@ impl MooncakeStore {
         UpsertRevoke => upsert_revoke(key: &str, replica_type: master::ReplicaType) -> ();
         BatchUpsertRevoke => batch_upsert_revoke(keys: &[&str]) -> Vec<RpcResult<()>>;
 
-        Remove => master_remove(key: &str, force: bool) -> ();
+        /// Metadata only. Coordinate cache invalidation and backend cleanup with Store clients.
+        Remove => remove(key: &str, force: bool) -> ();
         RemoveByPrefixes => remove_by_prefixes(prefixes: &[&str], force: bool) -> i64;
-        RemoveByRegex => master_remove_by_regex(pattern: &str, force: bool) -> i64;
-        RemoveAll => master_remove_all(force: bool) -> i64;
+        RemoveByRegex => remove_by_regex(pattern: &str, force: bool) -> i64;
+        RemoveAll => remove_all(force: bool) -> i64;
         BatchUpdateSoftPin => batch_update_soft_pin(keys: &[&str], ttl_ms: u64) -> Vec<RpcResult<()>>;
+        /// Like [`Self::remove`], this bypasses Store cache and backend cleanup.
         BatchRemove => batch_remove(keys: &[&str], force: bool) -> Vec<RpcResult<()>>;
 
         MountSegment => mount_segment(segment: &master::Segment) -> ();
@@ -885,6 +990,7 @@ impl MooncakeStore {
         QueryTask => query_task(task_id: master::Uuid) -> master::QueryTaskResponse;
         CancelTask => cancel_task(task_id: master::Uuid) -> ();
         IsTaskCancellationRequested => is_task_cancellation_requested(task_id: master::Uuid) -> bool;
+        /// Uses the connected tenant even if `request.tenant_id` differs.
         ListTasks => list_tasks(request: master::TaskListRequest) -> master::ListTasksResponse;
 
         CreateDrainJob => create_drain_job(request: &master::CreateDrainJobRequest) -> master::Uuid;
@@ -893,6 +999,9 @@ impl MooncakeStore {
         ListDrainJobs => list_drain_jobs(request: &master::DrainJobListRequest) -> master::ListDrainJobsResponse;
         CancelDrainJob => cancel_drain_job(job_id: master::Uuid) -> ();
 
+        /// Dequeues work for this client ID and marks it processing. Report the outcome
+        /// of each assignment with [`Self::mark_task_to_complete`]. Coordinate consumers
+        /// if another worker uses the same ID.
         FetchTasks => fetch_tasks(batch_size: u64) -> Vec<master::TaskAssignment>;
         MarkTaskToComplete => mark_task_to_complete(task_complete: &master::TaskCompleteRequest) -> ();
 
@@ -914,17 +1023,13 @@ impl MooncakeStore {
         method: &CStr,
         args: &[u8],
     ) -> RpcResult<T> {
-        #[cfg(feature = "link")]
-        let call = ffi::mooncake_store_master_rpc_v1;
-        #[cfg(all(feature = "dlopen", not(feature = "link")))]
-        let call = ffi::master_rpc()?.ok_or(StoreError::NullHandle)?;
-
+        let call = self.client.call.ok_or(StoreError::NullHandle)?;
         let mut out = Vec::<u8>::new();
         // SAFETY: the handle is live and all borrowed arguments outlive the
         // synchronous native operation, including the result buffer callback.
         let rc = unsafe {
             call(
-                self.handle,
+                self.client.handle,
                 method.as_ptr(),
                 args.as_ptr(),
                 args.len(),
@@ -940,39 +1045,13 @@ impl MooncakeStore {
             .filter(|_| bytes.is_empty())
             .ok_or(StoreError::InvalidRpcResponse(name))
     }
-
-    /// Convert an `Option<&ReplicateConfig>` into a C-compatible value,
-    /// returning the owning objects that keep the data alive.
-    ///
-    /// The caller must bind the returned tuple to a named variable in its own
-    /// stack frame *before* taking a raw pointer to the
-    /// `Option<mooncake_replicate_config_t>`, so that the pointer is valid for
-    /// the duration of the C call.
-    #[allow(clippy::type_complexity)]
-    fn prepare_config(
-        config: Option<&ReplicateConfig>,
-    ) -> Result<
-        (
-            Option<ffi::mooncake_replicate_config_t>,
-            Vec<CString>,
-            Vec<*const libc::c_char>,
-        ),
-        StoreError,
-    > {
-        match config {
-            None => Ok((None, Vec::new(), Vec::new())),
-            Some(cfg) => {
-                let (c_config, strings, ptrs) = cfg.to_ffi()?;
-                Ok((Some(c_config), strings, ptrs))
-            }
-        }
-    }
 }
 
-impl Drop for MooncakeStore {
+impl Drop for MasterClient {
     fn drop(&mut self) {
-        unsafe {
-            ffi::mooncake_store_destroy(self.handle);
+        // SAFETY: only a successful connection creates this non-cloneable owner.
+        if let Some(destroy) = self.client.destroy {
+            unsafe { destroy(self.client.handle) };
         }
     }
 }
@@ -981,6 +1060,14 @@ impl Drop for MooncakeStore {
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn master_connect_rejects_embedded_nul() {
+        assert!(matches!(
+            MasterClient::connect("127.0.0.1:50051", "a\0b"),
+            Err(StoreError::InvalidString(_))
+        ));
+    }
 
     #[test]
     fn replicate_config_to_ffi_empty_segments() {

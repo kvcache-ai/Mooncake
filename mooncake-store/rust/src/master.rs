@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Request and response types for [`MooncakeStore`](crate::MooncakeStore)
+//! Request and response types for [`MasterClient`](crate::MasterClient)
 //! methods that operate directly on Master metadata.
 //! In particular, a put start/end pair does not transfer any data.
 //! Use the existing high-level put/get methods for ordinary object I/O.
 //!
 //! A batch returns one status per input, including errors. Weight operations
 //! preserve both the outer RPC error and the inner management result.
+//! Weight RPCs and `list_tasks` use the tenant bound at connection time,
+//! overriding the tenant field on the request.
 //! Methods ending in `_for_tenant` take the explicit C++ tenant overload.
 //! A read-only replica lookup never grants a lease.
 

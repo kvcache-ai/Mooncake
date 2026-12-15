@@ -15,6 +15,7 @@
 #include "master_rpc.h"
 
 #include <cstring>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -325,22 +326,42 @@ int invokeMasterRpc(MasterClient &master, std::string_view method, Bytes args,
 #undef RPC
     return toInt(ErrorCode::RPC_NOT_SUPPORTED);
 }
+
+int callMaster(void *handle, const char *method, const uint8_t *args,
+               size_t size, mooncake_rpc_buffer_t buffer, void *context) {
+    if (!handle || !method || (size && !args) || !buffer)
+        return toInt(ErrorCode::INVALID_PARAMS);
+    try {
+        return invokeMasterRpc(*static_cast<MasterClient *>(handle), method,
+                               {args, size}, buffer, context);
+    } catch (...) {
+        return toInt(ErrorCode::INTERNAL_ERROR);
+    }
+}
+
+void destroyMaster(void *handle) { delete static_cast<MasterClient *>(handle); }
 }  // namespace
 }  // namespace mooncake::rust
 
-extern "C" int mooncake_store_master_rpc_v1(mooncake_store_t store,
-                                            const char *method,
-                                            const uint8_t *args, size_t size,
-                                            mooncake_rpc_buffer_t buffer,
-                                            void *context) {
+extern "C" int mooncake_store_master_connect_v1(const char *address,
+                                                const char *tenant,
+                                                const uint64_t *client_id,
+                                                mooncake_master_client_t *out) {
     using mooncake::ErrorCode;
-    if (!method || (size && !args) || !buffer)
+    if (!out || !address || !*address || !tenant)
         return toInt(ErrorCode::INVALID_PARAMS);
     try {
-        auto master = mooncake::StoreMasterRpc::acquire(store);
-        if (!master) return toInt(ErrorCode::INVALID_PARAMS);
-        return mooncake::rust::invokeMasterRpc(*master, method, {args, size},
-                                               buffer, context);
+        const auto id = client_id ? mooncake::UUID{client_id[0], client_id[1]}
+                                  : mooncake::generate_uuid();
+        auto client =
+            std::make_unique<mooncake::MasterClient>(id, nullptr, tenant);
+        const auto status = client->Connect(address);
+        if (status != ErrorCode::OK) return toInt(status);
+        *out = {client.release(),
+                {id.first, id.second},
+                mooncake::rust::callMaster,
+                mooncake::rust::destroyMaster};
+        return 0;
     } catch (...) {
         return toInt(ErrorCode::INTERNAL_ERROR);
     }

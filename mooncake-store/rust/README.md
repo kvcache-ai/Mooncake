@@ -3,6 +3,12 @@
 This directory contains the Rust bindings, examples, benchmarks, and smoke tests
 for Mooncake Store.
 
+Use `MooncakeStore` for managed object I/O and removal. For direct metadata
+RPCs, `MasterClient::connect("127.0.0.1:50051", "default")` creates a separate
+client with its own UUID and tenant. Raw deletes bypass Store cache invalidation
+and backend cleanup. See the [Master RPC guide](../../docs/source/api-reference/rust/mooncake-store.md#master-rpcs)
+for tenant selection and task ownership.
+
 ## Backends (features)
 
 The crate has two backends. Enable at least one; if both are enabled, `link`
@@ -27,7 +33,7 @@ takes precedence:
   via the `MOONCAKE_STORE_LIBRARY` environment variable (default
   `libmooncake_store.so`, resolved through the OS loader search path), or pin an
   explicit path with `mooncake_store::load_library(path)` before creating a
-  store. The public API is identical to the `link` backend.
+  store or Master client. The public API is identical to the `link` backend.
 
   The crate ships `native/master_rpc.h` for the Rust-specific RPC entry point.
   It includes the SDK's public `store_c.h` from `MOONCAKE_STORE_INCLUDE_DIR`
@@ -114,6 +120,11 @@ MC_RUST_STORE_PROTOCOL=tcp \
 MC_RUST_STORE_DEVICE_NAME= \
 cargo test --test minimal_smoke -- --nocapture
 ```
+
+To check tenant isolation, run the Master with `--enable_multi_tenants=true`
+and a quota policy containing `default` and a second tenant. Set
+`MC_RUST_STORE_TEST_TENANT` to that second tenant when running the tests.
+The weight test checks that a client bound to `default` cannot read its revision.
 
 ## Benchmark Smoke Test
 

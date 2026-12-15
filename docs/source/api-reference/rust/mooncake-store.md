@@ -49,20 +49,18 @@ fn main() -> Result<(), mooncake_store::StoreError> {
 
 ## Master RPCs
 
-The existing `MooncakeStore` handle also exposes the RPC methods of the
-C++ `MasterClient`. Both the `link` and `dlopen` features use the same native
-client, connection policy and tenant as the store. For metadata-only access,
-use `rpc_only` with zero segment and buffer sizes. The metadata argument is
-required by setup but no transfer engine is started.
+Use `MasterClient` for direct metadata RPCs with either `link` or `dlopen`.
+It owns a separate C++ client and returns a handle only after the Master
+connection succeeds. No Store setup, transfer engine, mounted memory or
+background task poller is needed.
 
 ```rust
-use mooncake_store::{master::ReplicaLocation, MooncakeStore, StoreError};
+use mooncake_store::{master::ReplicaLocation, MasterClient, StoreError};
 
 fn lookup() -> Result<(), StoreError> {
-    let store = MooncakeStore::new()?;
-    store.setup("127.0.0.1", "P2PHANDSHAKE", 0, 0, "rpc_only", "", "127.0.0.1:50051")?;
+    let master = MasterClient::connect("127.0.0.1:50051", "default")?;
     let keys = ["block-0", "block-1"];
-    let results = store.batch_get_replica_list_read_only(&keys)?;
+    let results = master.batch_get_replica_list_read_only(&keys)?;
     for (key, result) in keys.iter().zip(results) {
         match result {
             Ok(response) => {
@@ -93,9 +91,19 @@ no worker endpoint.
 - C++ method names use snake case in Rust. Explicit tenant overloads end in
   `_for_tenant`. The task-based offload notification is
   `notify_offload_success_for_tasks`. Pass C++ default arguments explicitly.
-- `master_remove`, `master_remove_all` and `master_remove_by_regex` expose the
-  direct RPCs alongside the existing high-level removal methods. Batch calls
-  such as `batch_remove(&keys, true)` and `batch_update_soft_pin(&keys, ttl_ms)`
+- Use `MooncakeStore::remove` for managed removal. Direct calls such as
+  `MasterClient::remove` and `batch_remove` only update Master metadata.
+  They bypass local hot-cache invalidation and KVCS cleanup. Coordinate these
+  with other clients and storage backends before reusing a key.
+- Weight RPCs and `list_tasks` use the tenant passed to `connect`, overriding
+  any tenant in the request. Use a separate connection for each tenant.
+  Tenant isolation requires a multi-tenant Master. A single-tenant Master
+  maps these operations to `default` regardless of the client setting.
+- `connect` generates a fresh client UUID. `fetch_tasks` dequeues assignments
+  for that ID and marks them processing. Report each outcome with
+  `mark_task_to_complete`. If you use `connect_with_id` to share an ID with a
+  Store worker, coordinate consumption with its background poller.
+- Batch calls such as `batch_remove(&keys, true)` and `batch_update_soft_pin(&keys, ttl_ms)`
   preserve individual results in input order. A TTL of zero clears a soft pin.
 - `mooncake_store::master` contains the typed parameters and results for
   segments, placement, offload, promotion, cold writes, copy/move tasks,

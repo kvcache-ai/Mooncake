@@ -24,7 +24,6 @@
 #include <utility>
 #include <vector>
 
-#include "master_rpc.h"
 #include "real_client.h"
 #include "replica.h"
 #include "types.h"
@@ -756,12 +755,3 @@ int mooncake_store_list_drain_jobs(
 }
 
 }  // extern "C"
-
-namespace mooncake {
-std::shared_ptr<MasterClient> StoreMasterRpc::acquire(mooncake_store_t store) {
-    if (!store) return {};
-    auto client = as_client(store)->client_;
-    if (!client) return {};
-    return {client, &client->master_client_};
-}
-}  // namespace mooncake

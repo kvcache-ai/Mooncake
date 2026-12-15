@@ -18,8 +18,6 @@
 #include "store_c.h"
 
 #ifdef __cplusplus
-#include <memory>
-
 extern "C" {
 #endif
 
@@ -31,21 +29,23 @@ extern "C" {
  * A negative return is an ErrorCode. Never retry a mutation on a buffer error.
  */
 typedef uint8_t *(*mooncake_rpc_buffer_t)(void *context, size_t size);
-typedef int mooncake_master_rpc_fn(mooncake_store_t store, const char *method,
-                                   const uint8_t *args, size_t size,
-                                   mooncake_rpc_buffer_t buffer, void *context);
-mooncake_master_rpc_fn mooncake_store_master_rpc_v1;
+typedef struct {
+    void *handle;
+    uint64_t client_id[2];
+    int (*call)(void *handle, const char *method, const uint8_t *args,
+                size_t size, mooncake_rpc_buffer_t buffer, void *context);
+    void (*destroy)(void *handle);
+} mooncake_master_client_t;
+
+// A null client_id requests a new UUID. Otherwise pass both 64-bit halves.
+// On success the caller owns the handle and must destroy it exactly once.
+typedef int mooncake_master_connect_fn(const char *address, const char *tenant,
+                                       const uint64_t *client_id,
+                                       mooncake_master_client_t *out);
+mooncake_master_connect_fn mooncake_store_master_connect_v1;
 
 #ifdef __cplusplus
 }  // extern "C"
-
-namespace mooncake {
-class MasterClient;
-
-struct StoreMasterRpc {
-    static std::shared_ptr<MasterClient> acquire(mooncake_store_t store);
-};
-}  // namespace mooncake
 #endif
 
 #endif  // MOONCAKE_STORE_RUST_MASTER_RPC_H
