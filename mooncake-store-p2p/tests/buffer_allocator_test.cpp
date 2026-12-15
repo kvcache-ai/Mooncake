@@ -62,8 +62,8 @@ TEST_F(BufferAllocatorTest, UsageObserversTrackSuccessfulAllocationsOnly) {
         SCOPED_TRACE(static_cast<int>(type));
         int64_t allocated = 0;
         int64_t deallocated = 0;
-        auto allocator = CreateTestAllocator(
-            "accounting", 0, 32 * 1024 * 1024, type);
+        auto allocator =
+            CreateTestAllocator("accounting", 0, 32 * 1024 * 1024, type);
         allocator->set_usage_observers(
             [&](int64_t bytes) { allocated += bytes; },
             [&](int64_t bytes) { deallocated += bytes; });
@@ -95,8 +95,8 @@ TEST_F(BufferAllocatorTest, UsageObserversRetireOutstandingHandlesOnce) {
         SCOPED_TRACE(static_cast<int>(type));
         int64_t allocated = 0;
         int64_t deallocated = 0;
-        auto allocator = CreateTestAllocator(
-            "retired", 0, 32 * 1024 * 1024, type);
+        auto allocator =
+            CreateTestAllocator("retired", 0, 32 * 1024 * 1024, type);
         allocator->set_usage_observers(
             [&](int64_t bytes) { allocated += bytes; },
             [&](int64_t bytes) { deallocated += bytes; });
