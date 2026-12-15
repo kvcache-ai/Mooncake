@@ -439,6 +439,13 @@ export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST=$((200 * 1024 * 1024 * 1024))
 - **Writes are spread round-robin** across the disks that can admit the incoming
   bucket, so all drives stay in use. Selection is not free-space-greedy: that
   collapses onto a single disk once the drives equalize.
+- **Reads run in parallel across active disks.** When more than one root is
+  configured, `BucketStorageBackend::Init()` creates a dedicated read I/O pool
+  of `min(max(4, 2 * disk_count), 16)` persistent threads, separate from
+  `MOONCAKE_OFFLOAD_WRITE_WORKERS`. Batches touching multiple disks group
+  bucket reads by disk and open at most one bucket file per disk at a time.
+  Single-root deployments allocate zero read-pool threads, and batches hitting
+  only one disk run inline on the caller thread.
 - **Adding disks to a node that already has data is a gradual rebalance, not an
   instant one.** Round-robin only steers *new* writes; it does not move
   existing buckets. The original disk keeps serving its existing buckets and
