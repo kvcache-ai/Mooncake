@@ -383,8 +383,9 @@ void UbWorkerPool::performPostSend(int thread_id) {
             continue;
         }
         if (!endpoint->connected()) {
-            if (endpoint->tryBeginActiveSetup()) {
-                asio::post(peer_rpc_pool_, [endpoint] {
+            if (auto generation = endpoint->tryBeginActiveSetup()) {
+                asio::post(peer_rpc_pool_, [endpoint, gen = *generation,
+                                            peer = entry.first] {
                     int rc = ERR_ENDPOINT;
                     try {
                         rc = endpoint->setupConnectionsByActive();
@@ -392,7 +393,11 @@ void UbWorkerPool::performPostSend(int thread_id) {
                         LOG(ERROR)
                             << "UB active handshake failed: " << e.what();
                     }
-                    endpoint->finishActiveSetup(rc);
+                    if (rc != 0) {
+                        LOG(ERROR) << "UB active handshake failed for " << peer
+                                   << ", rc=" << rc;
+                    }
+                    endpoint->finishActiveSetup(gen, rc);
                 });
             }
             continue;

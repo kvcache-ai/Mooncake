@@ -14,6 +14,9 @@
 
 #ifndef UB_ENDPOINT_H
 #define UB_ENDPOINT_H
+
+#include <optional>
+
 #include "common.h"
 #include "config.h"
 #include "transfer_metadata.h"
@@ -57,19 +60,18 @@ class UbEndPoint {
         return setupConnectionsByActive();
     }
 
-    bool tryBeginActiveSetup() {
-        if (setup_pending_.load(std::memory_order_relaxed)) return false;
+    std::optional<uint64_t> tryBeginActiveSetup() {
+        if (setup_pending_.load(std::memory_order_relaxed)) return std::nullopt;
         bool idle = false;
-        if (!setup_pending_.compare_exchange_strong(idle, true)) return false;
+        if (!setup_pending_.compare_exchange_strong(idle, true))
+            return std::nullopt;
         RWSpinlock::ReadGuard guard(lock_);
-        setup_generation_ = generation_;
-        return true;
+        return generation_;
     }
 
-    void finishActiveSetup(int result) {
+    void finishActiveSetup(uint64_t generation, int result) {
         RWSpinlock::WriteGuard guard(lock_);
-        if (result && generation_ == setup_generation_ && active_ &&
-            !connected()) {
+        if (result && generation_ == generation && active_ && !connected()) {
             inactive_time_ = getCurrentTimeInNano();
             active_ = false;
         }
@@ -90,7 +92,7 @@ class UbEndPoint {
     }
 
     bool connected() const {
-        return status_.load(std::memory_order_relaxed) == CONNECTED;
+        return status_.load(std::memory_order_acquire) == CONNECTED;
     }
 
     void disconnect() {
@@ -103,7 +105,6 @@ class UbEndPoint {
 
    protected:
     uint64_t generation_ = 0;  // Protected by lock_.
-    uint64_t setup_generation_ = 0;
     std::atomic<bool> setup_pending_{false};
     std::atomic<uint64_t> inactive_time_{};
     std::atomic<bool> active_{};

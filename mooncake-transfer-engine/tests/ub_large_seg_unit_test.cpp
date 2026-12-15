@@ -59,6 +59,11 @@ class UbTransportTestPeer {
         transport.context_list_.push_back(std::move(context));
     }
 
+    static void replaceFirstContext(UbTransport& transport,
+                                    std::shared_ptr<UbContext> context) {
+        transport.context_list_.front() = std::move(context);
+    }
+
     static int allocateLocalSegmentID(UbTransport& transport) {
         return transport.allocateLocalSegmentID();
     }
@@ -488,7 +493,9 @@ class WorkerTestEndpoint : public UbEndPoint {
     }
     int setupConnectionsByPassive(const HandShakeDesc&,
                                   HandShakeDesc&) override {
-        return ERR_ENDPOINT;
+        if (!active()) return ERR_ENDPOINT;
+        status_ = CONNECTED;
+        return 0;
     }
     bool hasOutstandingSlice() const override { return false; }
     const std::string toString() const override { return peer_nic_path_; }
@@ -532,6 +539,31 @@ class WorkerTestContext : public FakeUbContext {
     }
     std::atomic<Transport::Slice*> posted_{nullptr};
 };
+
+TEST_F(UbLargeSegUnitTest, PassiveHandshakeRecoversAfterActiveFailure) {
+    auto context = std::make_shared<WorkerTestContext>(
+        *transport_, topology_->getHcaList().front(), 0);
+    ASSERT_EQ(context->doConstruct(globalConfig()), 0);
+    UbTransportTestPeer::replaceFirstContext(*transport_, context);
+
+    TransferMetadata::HandShakeDesc peer{}, local{};
+    peer.local_nic_path = MakeNicPath("slow-peer", "ub_0");
+    peer.peer_nic_path = context->nicPath();
+    auto failed = context->endpoint(peer.local_nic_path);
+    ASSERT_NE(failed, nullptr);
+    auto generation = failed->tryBeginActiveSetup();
+    ASSERT_TRUE(generation.has_value());
+    failed->finishActiveSetup(*generation, ERR_ENDPOINT);
+    ASSERT_FALSE(failed->active());
+
+    // No outgoing transfer or retry delay should be needed for recovery.
+    ASSERT_EQ(transport_->onSetupConnections(peer, local), 0);
+    auto current = context->endpoint(peer.local_nic_path);
+    ASSERT_NE(current, nullptr);
+    EXPECT_NE(current, failed);
+    EXPECT_TRUE(current->connected());
+    EXPECT_FALSE(failed->active());
+}
 
 TEST_F(UbLargeSegUnitTest, PostingAndPollingContinueDuringPeerRpcs) {
     auto storage = std::make_shared<GatedStorage>();

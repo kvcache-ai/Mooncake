@@ -833,6 +833,12 @@ int UbTransport::onSetupConnections(const HandShakeDesc& peer_desc,
     if (context->deleteEndpoint(peer_desc.local_nic_path)) return ERR_ENDPOINT;
 #endif
     auto endpoint = context->endpoint(peer_desc.local_nic_path);
+    // A failed active handshake can leave an inactive endpoint cached
+    // indefinitely if this side never posts another transfer to the peer.
+    if (endpoint && !endpoint->active()) {
+        context->deleteEndpointByPtr(endpoint.get());
+        endpoint = context->endpoint(peer_desc.local_nic_path);
+    }
     if (!endpoint) return ERR_ENDPOINT;
     return endpoint->setupConnectionsByPassive(peer_desc, local_desc);
 }

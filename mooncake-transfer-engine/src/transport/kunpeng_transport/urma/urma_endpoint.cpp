@@ -837,6 +837,8 @@ int UrmaEndpoint::setupConnectionsByActive() {
                 if (nic.name == context_->deviceName())
                     return doSetupConnection(nic.eid, local_desc.jetty_num);
         }
+        LOG(ERROR) << "Peer NIC " << context_->deviceName()
+                   << " not found in localhost";
         return ERR_DEVICE_NOT_FOUND;
     }
 
@@ -929,10 +931,16 @@ void UrmaEndpoint::disconnectUnlocked() {
 
 int UrmaEndpoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
                                             HandShakeDesc& local_desc) {
+    auto reject_stale = [&] {
+        local_desc.reply_msg =
+            "Inactive or stale UB endpoint for " + peer_desc.local_nic_path;
+        LOG(ERROR) << local_desc.reply_msg;
+        return ERR_ENDPOINT;
+    };
     uint64_t generation;
     {
         RWSpinlock::ReadGuard guard(lock_);
-        if (!active_) return ERR_ENDPOINT;
+        if (!active_) return reject_stale();
         generation = generation_;
         if (peer_desc.peer_nic_path != context_->nicPath() ||
             peer_desc.local_nic_path != peer_nic_path_) {
@@ -957,7 +965,7 @@ int UrmaEndpoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
     auto segment_desc =
         context_->engine().meta()->getSegmentDescByName(peer_server_name);
     RWSpinlock::WriteGuard guard(lock_);
-    if (!active_ || generation_ != generation) return ERR_ENDPOINT;
+    if (!active_ || generation_ != generation) return reject_stale();
     if (connected()) {
         LOG(WARNING) << "Re-establish connection: " << toString();
         disconnectUnlocked();
@@ -1092,7 +1100,7 @@ int UrmaEndpoint::doSetupConnection(const std::string& peer_eid,
         if (ret) return ret;
     }
 
-    status_.store(CONNECTED, std::memory_order_relaxed);
+    status_.store(CONNECTED, std::memory_order_release);
     return 0;
 }
 
