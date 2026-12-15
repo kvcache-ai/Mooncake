@@ -1263,7 +1263,9 @@ void RdmaTransport::releaseSliceRegistrationLease(Slice *slice) {
     RdmaRegistrationLeases::release(entry);
 }
 
-bool RdmaTransport::acquireSliceRegistrationLease(Slice *slice) {
+bool RdmaTransport::acquireSliceRegistrationLease(Slice *slice,
+                                                  bool *needs_revalidate) {
+    if (needs_revalidate) *needs_revalidate = false;
     if (!slice || !slice->source_addr || slice->length == 0) return true;
     RdmaRegistrationLeases::Entry *entry = nullptr;
     if (!registration_leases_.tryAcquire(
@@ -1271,10 +1273,36 @@ bool RdmaTransport::acquireSliceRegistrationLease(Slice *slice) {
             &entry)) {
         return false;
     }
-    if (!entry) return true;
+    if (!entry) {
+        // Nothing tracked: a completed unregister may have removed the entry
+        // between the descriptor snapshot and here, so the caller has to
+        // re-validate the buffer it resolved.
+        if (needs_revalidate) *needs_revalidate = true;
+        return true;
+    }
     slice->cleanup_arg = entry;
     slice->cleanup_callback = &RdmaTransport::releaseSliceRegistrationLease;
     return true;
+}
+
+bool RdmaTransport::localBufferStillRegistered(const Slice *slice,
+                                               int device_id) {
+    if (!slice || !slice->source_addr || !metadata_) return false;
+    auto desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    if (!desc) return false;
+    const uint64_t addr = reinterpret_cast<uint64_t>(slice->source_addr);
+    const uint64_t end = addr + slice->length;
+    if (end < addr) return false;
+    for (const auto &buffer : desc->buffers) {
+        if (addr < buffer.addr || end > buffer.addr + buffer.length) continue;
+        if (device_id < 0 ||
+            static_cast<size_t>(device_id) >= buffer.lkey.size()) {
+            continue;
+        }
+        if (buffer.lkey[device_id] != slice->rdma.source_lkey) continue;
+        return true;
+    }
+    return false;
 }
 
 int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
@@ -1284,12 +1312,44 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
     // Drain in-flight slices that hold this MR before any ibv_dereg_mr. A
     // busy buffer returns ERR_BATCH_BUSY without touching verbs so the caller
     // can retry (#5481). The lease entry stays draining until forget() after
-    // verbs teardown so a submit that already resolved source_lkey cannot
-    // take the missing-lease allow path. Pending-republish retries have
-    // already deregistered.
+    // verbs teardown, so a submit that already resolved source_lkey is
+    // rejected instead of posting against a dead MR; once forget() has run,
+    // submit re-validates the resolved buffer (see
+    // localBufferStillRegistered). Any exit that cannot finish hands the gate
+    // back through the guard below. Pending-republish retries have already
+    // deregistered.
     const uint64_t lease_base = (uint64_t)addr;
-    auto forget_lease = [&]() { registration_leases_.forget(lease_base); };
-    if (!lookupPendingRepublish(lease_base) && !hasPendingDereg(lease_base)) {
+    bool lease_drained = false;
+    bool lease_released = false;
+    auto forget_lease = [&]() {
+        registration_leases_.forget(lease_base);
+        lease_released = true;
+    };
+    // Every exit that does not reach forget() has to hand the draining gate
+    // back: the MRs may still be live (metadata removal or ibv_dereg_mr
+    // failed), submits must work again, and a retry must be able to re-drain.
+    // Without this the base stays permanently un-submittable and drain()'s
+    // fail-fast wedges every retry.
+    struct LeaseGateGuard {
+        RdmaRegistrationLeases *leases;
+        uint64_t base;
+        bool *drained;
+        bool *released;
+        ~LeaseGateGuard() {
+            if (*drained && !*released) leases->abandon(base);
+        }
+    } lease_gate_guard{&registration_leases_, lease_base, &lease_drained,
+                       &lease_released};
+    if (lookupPendingRepublish(lease_base)) {
+        // The MRs are already gone: nothing to wait for, but the gate must
+        // stay closed until the metadata cleanup finishes so submits cannot
+        // lease an entry whose MR no longer exists. A failed cleanup leaves
+        // the gate closed on purpose; the retry takes this branch again.
+        registration_leases_.closeGate(lease_base);
+    } else {
+        // Also covers hasPendingDereg: a previous attempt removed the metadata
+        // entry but left MRs behind, so in-flight slices still have to be
+        // waited for before those MRs are deregistered again.
         int busy =
             registration_leases_.drain(lease_base, kUnregisterDrainTimeoutMs);
         if (busy) {
@@ -1298,6 +1358,7 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
                        << addr;
             return busy;
         }
+        lease_drained = true;
     }
 
     // Finish a cleanup whose MRs are already gone and whose final publish was
@@ -2249,13 +2310,28 @@ Status RdmaTransport::submitTransferTask(
                 }
                 slice->rdma.source_lkey =
                     local_segment_desc->buffers[buffer_id].lkey[device_id];
-                if (!acquireSliceRegistrationLease(slice)) {
+                bool needs_revalidate = false;
+                if (!acquireSliceRegistrationLease(slice, &needs_revalidate)) {
                     fail_task_and_cleanup(task, slice, current_task_index);
                     LOG(ERROR) << "unregisterLocalMemory in progress; refusing "
                                   "submit for buffer still draining addr="
                                << slice->source_addr;
                     return Status::BatchBusy(
                         "RdmaTransport: local MR is draining for unregister");
+                }
+                if (needs_revalidate &&
+                    !localBufferStillRegistered(slice, device_id)) {
+                    // No registration entry covered this slice, so nothing
+                    // stopped an unregister from finishing between the
+                    // descriptor snapshot and the lease. Posting the resolved
+                    // lkey now would hit a deregistered MR.
+                    fail_task_and_cleanup(task, slice, current_task_index);
+                    LOG(ERROR) << "local MR was unregistered during submit "
+                                  "addr="
+                               << slice->source_addr;
+                    return Status::AddressNotRegistered(
+                        "RdmaTransport: local MR was unregistered during "
+                        "submit");
                 }
                 if (globalConfig().log_rdma_slice_affinity) {
                     slice->source_location = resolveBufferLocation(

@@ -323,10 +323,15 @@ class Transport {
             __atomic_fetch_add(&t->success_slice_count, 1, __ATOMIC_ACQ_REL);
             // Second CQ RMW: handshake word. success_slice_count stays for
             // getTransferStatus; packing both into one word is a follow-up.
+            // Release transport-side resources before the terminal publish:
+            // a waiter that observes COMPLETED may immediately call
+            // unregisterLocalMemory (or tear the engine down), and that must
+            // not race the lease/event release. The CQ has already completed
+            // the WR at this point.
+            invokeCleanupOnce();
             const uint64_t state =
                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
             finishIfComplete(t, state);
-            invokeCleanupOnce();
         }
 
         void markFailed() {
@@ -344,10 +349,12 @@ class Transport {
                 toBatchDesc(t->batch_id)
                     .has_failure.store(true, std::memory_order_release);
             }
+            // Same ordering as markSuccess: cleanup before the terminal
+            // publish.
+            invokeCleanupOnce();
             const uint64_t state =
                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
             finishIfComplete(t, state, /*record_failure=*/!event_batch);
-            invokeCleanupOnce();
         }
 
         void invokeCleanupOnce() {
@@ -861,6 +868,10 @@ class Transport {
                                     bool remote_accessible,
                                     bool update_metadata = true) = 0;
 
+    // Returns ERR_BATCH_BUSY when a transport still has transfers in flight
+    // for this region (the caller may retry). Note that the engine tries each
+    // transport in turn, so a busy transport can leave the region still
+    // registered there while other transports have already released it.
     virtual int unregisterLocalMemory(void *addr,
                                       bool update_metadata = true) = 0;
 
