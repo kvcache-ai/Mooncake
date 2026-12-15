@@ -3234,6 +3234,7 @@ mod owner_page_contract_tests {
 
     fn route(key: &str) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key),
             namespace: None,
             logical_key: None,
@@ -3313,6 +3314,7 @@ mod owner_page_contract_tests {
 
     fn test_route(key: &str, owner: &ClientRuntimeId) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             nof_backing: None,
             key: ObjectKey::new(key.to_string()),
             namespace: None,
@@ -5865,6 +5867,7 @@ mod snapshot_tests {
 
     fn test_route(key: &str, owner: &ClientRuntimeId) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key.to_string()),
             namespace: None,
             logical_key: None,

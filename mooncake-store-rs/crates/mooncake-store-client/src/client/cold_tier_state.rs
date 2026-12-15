@@ -12,6 +12,8 @@ pub enum ColdTierShutdownMode {
     /// Full cleanup: delete all owned routes and SSD data.
     /// On Drop: remove our DRAM replicas, delete cold-only routes, delete SSD files,
     /// mark devices Unregistered.
+    /// Hard pinning does not preserve this owner's replicas during decommission.
+    /// Use `Restart` to preserve cold data, or migrate it before retiring the owner.
     Decommission,
 }
 
