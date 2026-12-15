@@ -544,6 +544,9 @@ local existing_reservation_payload = redis.call('GET', reservation_key)
 if existing_reservation_payload then
     local reservation = cjson.decode(existing_reservation_payload)
     local existing_expected = reservation['expected_object_version']
+    if existing_expected == cjson.null then
+        existing_expected = nil
+    end
     if reservation['state'] == 'Pending'
         and reservation['scope']['tenant'] == cjson.decode(scope_payload)['tenant']
         and reservation['key'] == object_storage_key
@@ -554,7 +557,7 @@ if existing_reservation_payload then
         local object_payload = redis.call('GET', object_key)
         return {1, quota_payload or '', object_payload or '', existing_reservation_payload}
     end
-    return {-2, existing_reservation_payload}
+    return {-2, existing_reservation_payload, '', ''}
 end
 
 local object_payload = redis.call('GET', object_key)
@@ -687,11 +690,11 @@ end
 
 local reservation_payload = redis.call('GET', reservation_key)
 if not reservation_payload then
-    return {-1, ''}
+    return {-1, '', '', ''}
 end
 local reservation = cjson.decode(reservation_payload)
 if reservation['reservation_id'] ~= reservation_id then
-    return {-2, reservation_payload}
+    return {-2, reservation_payload, '', ''}
 end
 if reservation['state'] == 'Finalized' then
     local quota_payload = redis.call('GET', quota_key)
@@ -699,7 +702,7 @@ if reservation['state'] == 'Finalized' then
     return {1, quota_payload or '', object_payload or '', reservation_payload}
 end
 if reservation['state'] == 'Aborted' then
-    return {-3, reservation_payload}
+    return {-3, reservation_payload, '', ''}
 end
 
 local object_payload = redis.call('GET', object_key)
@@ -714,17 +717,20 @@ end
 local expected_object = parse_optional_number(expected_object_version)
 if expected_object == nil then
     expected_object = reservation['expected_object_version']
+    if expected_object == cjson.null then
+        expected_object = nil
+    end
 end
 if actual_object_version ~= expected_object then
-    return {-4, object_payload or ''}
+    return {-4, object_payload or '', '', ''}
 end
 if object and object['scope']['tenant'] ~= reservation['scope']['tenant'] then
-    return {-5, object_payload}
+    return {-5, object_payload, '', ''}
 end
 
 local quota_payload = redis.call('GET', quota_key)
 if not quota_payload then
-    return {-6, ''}
+    return {-6, '', '', ''}
 end
 local quota = cjson.decode(quota_payload)
 local positive_bytes = positive(tonumber(reservation['delta_bytes']))
@@ -734,7 +740,7 @@ quota['pending_reserved_objects'] = apply_signed(tonumber(quota['pending_reserve
 quota['used_bytes'] = apply_signed(tonumber(quota['used_bytes']), tonumber(reservation['delta_bytes']))
 quota['used_objects'] = apply_signed(tonumber(quota['used_objects']), tonumber(reservation['delta_objects']))
 if quota['pending_reserved_bytes'] == nil or quota['pending_reserved_objects'] == nil or quota['used_bytes'] == nil or quota['used_objects'] == nil then
-    return {-7, quota_payload}
+    return {-7, quota_payload, '', ''}
 end
 quota['version'] = tonumber(quota['version']) + 1
 quota['updated_at_ms'] = updated_at_ms
@@ -2938,6 +2944,11 @@ impl MetadataBackend for RedisMetadataBackend {
                     "redis finalize tenant quota",
                 )?,
             }),
+            -1 => Err(StoreError::NotFound(request.reservation_id.clone())),
+            -2 => Err(StoreError::InvalidState(format!(
+                "tenant quota reservation {} id mismatch",
+                request.reservation_id
+            ))),
             -3 => Err(StoreError::Conflict(format!(
                 "tenant quota reservation {} is already aborted",
                 request.reservation_id
@@ -3012,6 +3023,11 @@ impl MetadataBackend for RedisMetadataBackend {
                     "redis abort tenant quota",
                 )?,
             }),
+            -1 => Err(StoreError::NotFound(reservation_id.to_string())),
+            -2 => Err(StoreError::InvalidState(format!(
+                "tenant quota reservation {} id mismatch",
+                reservation_id
+            ))),
             -3 => Err(StoreError::Conflict(format!(
                 "tenant quota reservation {} is already finalized",
                 reservation_id
@@ -5906,6 +5922,183 @@ mod tests {
             .expect("negative-delta finalize should succeed");
         assert_eq!(deleted.quota.used_bytes, 0);
         assert_eq!(deleted.quota.used_objects, 0);
+    }
+
+    #[test]
+    fn tenant_quota_lua_scripts_match_expected_return_tuple_arities() {
+        fn assert_return_arity(script_name: &str, script: &str, expected_arity: usize) {
+            let mut found = 0usize;
+            for line in script.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("return {") {
+                    let inner = rest
+                        .strip_suffix('}')
+                        .expect("lua return table should close on same line");
+                    let arity = inner.split(',').count();
+                    assert_eq!(
+                        arity, expected_arity,
+                        "{script_name} return statement `{trimmed}` must return {expected_arity} elements"
+                    );
+                    found += 1;
+                }
+            }
+            assert!(found > 0, "{script_name} must contain return tuples");
+        }
+
+        assert_return_arity(
+            "RESERVE_TENANT_QUOTA_SCRIPT",
+            super::RESERVE_TENANT_QUOTA_SCRIPT,
+            4,
+        );
+        assert_return_arity(
+            "FINALIZE_TENANT_QUOTA_SCRIPT",
+            super::FINALIZE_TENANT_QUOTA_SCRIPT,
+            4,
+        );
+        assert_return_arity(
+            "ABORT_TENANT_QUOTA_SCRIPT",
+            super::ABORT_TENANT_QUOTA_SCRIPT,
+            3,
+        );
+    }
+
+    #[test]
+    fn redis_backend_tenant_quota_error_paths_return_typed_errors() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url())
+                .keyspace(MetadataKeyspace::new("test/redis-tenant-quota-errors")),
+        )
+        .expect("redis backend should initialize");
+        let scope = TenantPolicyScope::new("tenant-errors", None::<String>, None::<String>);
+        let key = ObjectKey::new("tenant-errors::alpha");
+        let writer = ClientRuntimeId::new("writer", ClientEpoch(1));
+
+        // 1. Conflicting reserve_tenant_quota (-2) must decode as StoreError::Conflict.
+        backend
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-conflict".to_string(),
+                scope: scope.clone(),
+                key: key.clone(),
+                expected_object_version: None,
+                delta_bytes: 32,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(256),
+                    max_objects: Some(8),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 10,
+                writer_runtime: writer.clone(),
+            })
+            .expect("initial reserve should succeed");
+        let conflict_err = backend
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-conflict".to_string(),
+                scope: scope.clone(),
+                key: key.clone(),
+                expected_object_version: None,
+                delta_bytes: 64,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(256),
+                    max_objects: Some(8),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 11,
+                writer_runtime: writer.clone(),
+            })
+            .expect_err("mismatched replay must return conflict");
+        assert!(matches!(conflict_err, StoreError::Conflict(_)));
+
+        // 2. Finalizing an already-aborted reservation (-3) must return StoreError::Conflict.
+        backend
+            .abort_tenant_quota("resv-conflict")
+            .expect("abort should succeed");
+        let aborted_err = backend
+            .finalize_tenant_quota(&TenantQuotaFinalizeRequest {
+                reservation_id: "resv-conflict".to_string(),
+                expected_object_version: None,
+                committed_length: Some(32),
+                route_version: None,
+                state: TenantObjectAccountingState::Active,
+                updated_at_ms: 20,
+                updated_by: "writer".to_string(),
+            })
+            .expect_err("finalize after abort must return conflict");
+        assert!(matches!(aborted_err, StoreError::Conflict(_)));
+
+        // 3. Finalizing with stale expected_object_version (-4) must return StoreError::Conflict.
+        backend
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-ver".to_string(),
+                scope: scope.clone(),
+                key: key.clone(),
+                expected_object_version: None,
+                delta_bytes: 16,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(256),
+                    max_objects: Some(8),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 25,
+                writer_runtime: writer.clone(),
+            })
+            .expect("version test reserve should succeed");
+        let version_err = backend
+            .finalize_tenant_quota(&TenantQuotaFinalizeRequest {
+                reservation_id: "resv-ver".to_string(),
+                expected_object_version: Some(99),
+                committed_length: Some(16),
+                route_version: None,
+                state: TenantObjectAccountingState::Active,
+                updated_at_ms: 30,
+                updated_by: "writer".to_string(),
+            })
+            .expect_err("version mismatch must return conflict");
+        assert!(matches!(version_err, StoreError::Conflict(_)));
+        backend
+            .abort_tenant_quota("resv-ver")
+            .expect("cleanup abort should succeed");
+
+        // 4. Finalizing with used_bytes underflow (-7) must return StoreError::InvalidState
+        // and leave the reservation Pending and abortable.
+        backend
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-underflow".to_string(),
+                scope: scope.clone(),
+                key: key.clone(),
+                expected_object_version: None,
+                delta_bytes: -64,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(256),
+                    max_objects: Some(8),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 35,
+                writer_runtime: writer,
+            })
+            .expect("underflow test reserve should succeed");
+        let underflow_err = backend
+            .finalize_tenant_quota(&TenantQuotaFinalizeRequest {
+                reservation_id: "resv-underflow".to_string(),
+                expected_object_version: None,
+                committed_length: Some(16),
+                route_version: None,
+                state: TenantObjectAccountingState::Active,
+                updated_at_ms: 40,
+                updated_by: "writer".to_string(),
+            })
+            .expect_err("underflow must return invalid state");
+        assert!(matches!(underflow_err, StoreError::InvalidState(_)));
+        let aborted = backend
+            .abort_tenant_quota("resv-underflow")
+            .expect("abort after failed finalize should succeed");
+        assert_eq!(aborted.quota.pending_reserved_objects, 0);
     }
 
     #[test]
