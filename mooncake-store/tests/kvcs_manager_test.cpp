@@ -230,8 +230,7 @@ struct LocalKvcsHarness {
         const auto past =
             std::chrono::system_clock::now() - std::chrono::seconds(10);
         guard.Publish(client_id, past, size, std::move(replicas));
-        SpinLocker locker(&guard.metadata().lock);
-        guard.metadata().lease_->SetDeadline(past);
+        guard.metadata().SetLeaseDeadline(past);
     }
 
     size_t DfsReplicaCount(const std::string& key) {
