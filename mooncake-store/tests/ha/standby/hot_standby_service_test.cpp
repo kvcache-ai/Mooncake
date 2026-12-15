@@ -735,18 +735,18 @@ TEST_F(NamespaceGateTest,
 
     OpLogBatchStorage producer(cluster_id_, *backend_);
     ASSERT_EQ(ErrorCode::OK, producer.ClaimProducerView(8));
-    ASSERT_EQ(ErrorCode::OK,
-              producer.WriteBatchAndAdvancePrefix(MakeBatch(2, 2, 2),
-                                                 {1, 1}, 8));
-    for (int i = 0; i < 100 && service_->GetLatestAppliedSequenceId() < 2; ++i) {
+    ASSERT_EQ(ErrorCode::OK, producer.WriteBatchAndAdvancePrefix(
+                                 MakeBatch(2, 2, 2), {1, 1}, 8));
+    for (int i = 0; i < 100 && service_->GetLatestAppliedSequenceId() < 2;
+         ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     ASSERT_EQ(2u, service_->GetLatestAppliedSequenceId());
 
     // Invalidate the namespace after the standby has applied a later batch.
     std::string durable_prefix;
-    ASSERT_EQ(ErrorCode::OK,
-              backend_->Get(BuildDurablePrefixKey(cluster_id_), durable_prefix));
+    ASSERT_EQ(ErrorCode::OK, backend_->Get(BuildDurablePrefixKey(cluster_id_),
+                                           durable_prefix));
     backend_->Erase(BuildDurablePrefixKey(cluster_id_));
     StandbySnapshot snapshot;
     EXPECT_NE(ErrorCode::OK, service_->PromoteAndExportSnapshot(snapshot));
@@ -756,8 +756,8 @@ TEST_F(NamespaceGateTest,
     service_->MarkAppliedCursorForRestart();
     service_->Stop();
 
-    ASSERT_EQ(ErrorCode::OK,
-              backend_->Put(BuildDurablePrefixKey(cluster_id_), durable_prefix));
+    ASSERT_EQ(ErrorCode::OK, backend_->Put(BuildDurablePrefixKey(cluster_id_),
+                                           durable_prefix));
     ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
     EXPECT_EQ(StandbyState::WATCHING, service_->GetState());
 }

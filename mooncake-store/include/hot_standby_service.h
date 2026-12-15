@@ -255,8 +255,8 @@ class HotStandbyService {
                                      const CancelPredicate& cancelled);
     ErrorCode ValidateNamespace() const;
     void ClearRestoreStateLocked();
-    ErrorCode PrepareBootstrapBaselineLocked(
-        uint64_t& baseline_seq_id, const CancelPredicate& cancelled);
+    ErrorCode PrepareBootstrapBaselineLocked(uint64_t& baseline_seq_id,
+                                             const CancelPredicate& cancelled);
     ErrorCode LoadSnapshotBaselineLocked(uint64_t& baseline_seq_id);
     ErrorCode LoadBatchOpLogSnapshotBaselineLocked(
         uint64_t& baseline_seq_id, const CancelPredicate& cancelled);

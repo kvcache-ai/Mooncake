@@ -779,15 +779,15 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // OpLog writer owned by the service invokes a callback that uses it.
         detail::ServingStateGate serving_state;
         auto serving_service =
-            ConstructServingService(wrapped_config,
-                                    config.http_metadata_server,
+            ConstructServingService(wrapped_config, config.http_metadata_server,
                                     config.http_metadata_remote_url);
         if (!serving_service) {
             return_to_standby(leadership_session->view);
             if (HandleLeadershipPhaseError(
                     "serving service construction failure",
-                    "construct serving service", release_term("serve_construct"),
-                    serving_service.error(), spec.type)) {
+                    "construct serving service",
+                    release_term("serve_construct"), serving_service.error(),
+                    spec.type)) {
                 return -1;
             }
             continue;

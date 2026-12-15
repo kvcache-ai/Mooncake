@@ -370,8 +370,8 @@ NamespaceInitResult OpLogBatchStorage::ValidateNamespaceState(
         if (error != ErrorCode::OK) {
             if (before != after &&
                 (immutable_controls_changed ||
-                 error == ErrorCode::ETCD_TRANSACTION_FAIL ||
-                 !advanced_valid || !controls_match_prefix())) {
+                 error == ErrorCode::ETCD_TRANSACTION_FAIL || !advanced_valid ||
+                 !controls_match_prefix())) {
                 continue;
             }
             cold_start_required_ = true;
@@ -465,7 +465,7 @@ NamespaceInitResult OpLogBatchStorage::EnsureNamespaceReady(
     NamespaceMarkerCompare expected_marker;
     NamespaceResetCompare expected_reset;
     auto result = ValidateNamespaceState(expected_marker, nullptr, true,
-                                        &expected_reset, cancelled);
+                                         &expected_reset, cancelled);
     if (result.disposition == Disposition::kValidatedExisting) {
         const auto error = BindNamespaceMarker(expected_marker.value);
         if (!observed_marker || expected_marker.value != *observed_marker)
@@ -496,9 +496,8 @@ NamespaceInitResult OpLogBatchStorage::EnsureNamespaceReady(
     const std::string initialized =
         EncodeNamespaceMarker({.cluster_id = cluster_id_,
                                .incarnation = UuidToString(generate_uuid())});
-    const auto reset = backend_.ResetNamespace(cluster_id_, expected_marker,
-                                              expected_reset, initialized,
-                                              cancelled);
+    const auto reset = backend_.ResetNamespace(
+        cluster_id_, expected_marker, expected_reset, initialized, cancelled);
     if (reset.error == ErrorCode::ETCD_CTX_CANCELLED) {
         return finish({Disposition::kRetryableFailure, reset.error},
                       "reset-cancelled");

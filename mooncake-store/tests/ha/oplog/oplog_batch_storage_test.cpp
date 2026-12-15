@@ -1771,8 +1771,7 @@ TEST(OpLogNamespaceTest, CancellationStopsBetweenHistoryPages) {
         if (++pages == 2) cancelled = true;
     };
     OpLogBatchStorage storage("clusterA", backend);
-    const auto result =
-        storage.EnsureNamespaceReady([&] { return cancelled; });
+    const auto result = storage.EnsureNamespaceReady([&] { return cancelled; });
     EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED, result.error);
     EXPECT_EQ(NamespaceInitDisposition::kRetryableFailure, result.disposition);
     EXPECT_EQ(2u, pages);

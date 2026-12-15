@@ -102,8 +102,8 @@ TEST(RedisHaKvBackendTest, ResetRejectsInvalidNamespaceBeforeConnecting) {
 
 TEST(RedisHaKvBackendTest, ResetHonorsCancellationBeforeClaim) {
     RedisHaKvBackend backend;
-    const auto result = backend.ResetNamespace(
-        "valid", {}, {}, "new", [] { return true; });
+    const auto result =
+        backend.ResetNamespace("valid", {}, {}, "new", [] { return true; });
     EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED, result.error);
 }
 
@@ -166,10 +166,9 @@ std::vector<std::vector<std::string>> CaptureResetMutations(
          ":1\r\n", "*1\r\n:1\r\n", ":1\r\n", "*1\r\n:1\r\n", ":1\r\n"});
     RedisHaKvBackend backend;
     EXPECT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
-    EXPECT_EQ(KvWriteStatus::kCommitted,
-              backend
-                  .ResetNamespace(cluster, {}, {}, initialized_marker)
-                  .status);
+    EXPECT_EQ(
+        KvWriteStatus::kCommitted,
+        backend.ResetNamespace(cluster, {}, {}, initialized_marker).status);
     peer.Join();
     std::vector<std::vector<std::string>> commands;
     for (size_t i : {0u, 3u, 5u, 7u}) {
@@ -370,9 +369,9 @@ TEST_F(RedisOpLogBackendTest, DanglingIndexEntryMakesRangeIncompleteCatchUp) {
     const std::string prefix = "/oplog/" + cluster_id_ + "/batches/";
     const std::string key1 = prefix + "00000000000000000001";
     const std::string key2 = prefix + "00000000000000000002";
-    const std::string physical =
-        "mooncake-store/{" + cluster_id_ + "}/oplog/batches/"
-        "00000000000000000001";
+    const std::string physical = "mooncake-store/{" + cluster_id_ +
+                                 "}/oplog/batches/"
+                                 "00000000000000000001";
     ASSERT_EQ(ErrorCode::OK, backend_->Put(key1, "a"));
     ASSERT_EQ(ErrorCode::OK, backend_->Put(key2, "b"));
     testing::RedisReplyPtr del(static_cast<redisReply*>(redisCommand(
@@ -435,9 +434,9 @@ TEST_F(RedisOpLogBackendTest, WrongTypedValueMakesRangeIncompleteCatchUp) {
     testing::RedisReplyPtr del(static_cast<redisReply*>(redisCommand(
         context.value().get(), "DEL %b", physical.data(), physical.size())));
     ASSERT_NE(nullptr, del);
-    testing::RedisReplyPtr hset(static_cast<redisReply*>(redisCommand(
-        context.value().get(), "HSET %b field value", physical.data(),
-        physical.size())));
+    testing::RedisReplyPtr hset(static_cast<redisReply*>(
+        redisCommand(context.value().get(), "HSET %b field value",
+                     physical.data(), physical.size())));
     ASSERT_NE(nullptr, hset);
 
     std::vector<KvPair> page;
@@ -613,10 +612,9 @@ TEST_F(RedisOpLogBackendTest,
                  first.status == KvWriteStatus::kCompareFailed));
     const auto key = "/oplog/" + cluster_id_ + "/live";
     ASSERT_EQ(ErrorCode::OK, backend_->Put(key, "live"));
-    EXPECT_EQ(KvWriteStatus::kCompareFailed,
-              contender
-                  .ResetNamespace(cluster_id_, {}, {}, "stale-ready")
-                  .status);
+    EXPECT_EQ(
+        KvWriteStatus::kCompareFailed,
+        contender.ResetNamespace(cluster_id_, {}, {}, "stale-ready").status);
     EXPECT_EQ(KvWriteStatus::kCompareFailed,
               contender
                   .ResetNamespace(cluster_id_,
@@ -702,8 +700,8 @@ TEST_F(RedisOpLogBackendTest, InterruptedResetTakeoverFencesExpiredOwner) {
         backend_
             ->ResetNamespace(cluster_id_,
                              {.kind = NamespaceMarkerCompare::Kind::kValue,
-                              .value = sentinel}, {},
-                             "new-ready")
+                              .value = sentinel},
+                             {}, "new-ready")
             .status);
     EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
               backend_->Get(logical + "remaining", value));
@@ -723,15 +721,14 @@ TEST_F(RedisOpLogBackendTest, InterruptedResetTakeoverFencesExpiredOwner) {
     EXPECT_EQ("new-ready", value);
 }
 
-TEST_F(RedisOpLogBackendTest,
-       StaleResetClaimCannotDeletePublishedNamespace) {
+TEST_F(RedisOpLogBackendTest, StaleResetClaimCannotDeletePublishedNamespace) {
     auto context = testing::ConnectRedisForTest(FLAGS_redis_endpoint);
     ASSERT_TRUE(context.has_value());
     const auto physical = "mooncake-store/{" + cluster_id_ + "}/oplog/";
     const auto logical = "/oplog/" + cluster_id_ + "/";
-    const auto prepared = EncodeNamespaceMarker(
-        {.cluster_id = cluster_id_,
-         .incarnation = "published-before-stale-claim"});
+    const auto prepared =
+        EncodeNamespaceMarker({.cluster_id = cluster_id_,
+                               .incarnation = "published-before-stale-claim"});
     ASSERT_EQ(ErrorCode::OK, backend_->Put(logical + "old", "old"));
     const auto commands =
         CaptureResetMutations(cluster_id_, physical + "old", prepared);
@@ -788,8 +785,7 @@ TEST_F(RedisOpLogBackendTest,
     EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
               backend_->Get(logical + "new", value));
 }
-TEST_F(RedisOpLogBackendTest,
-       ServingConstructionReportsNamespaceFenceError) {
+TEST_F(RedisOpLogBackendTest, ServingConstructionReportsNamespaceFenceError) {
     const auto old_marker = EncodeNamespaceMarker(
         {.cluster_id = cluster_id_, .incarnation = "serving-old"});
     const auto new_marker = EncodeNamespaceMarker(
@@ -875,8 +871,8 @@ TEST_F(RedisOpLogBackendTest,
         backend_
             ->ResetNamespace(cluster_id_,
                              {.kind = NamespaceMarkerCompare::Kind::kValue,
-                              .value = sentinel}, {},
-                             "new-ready")
+                              .value = sentinel},
+                             {}, "new-ready")
             .status);
     EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
               backend_->Get(logical + "first", value));

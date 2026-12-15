@@ -2128,11 +2128,10 @@ TEST_F(RedisHaKvProtocolTest, ResetClaimCarriesObservedResetGate) {
     ASSERT_EQ(ErrorCode::OK, backend.Connect(peer.endpoint()));
     EXPECT_EQ(KvWriteStatus::kCompareFailed,
               backend
-                  .ResetNamespace(
-                      "resetGate", {},
-                      {.kind = NamespaceResetCompare::Kind::kValue,
-                       .value = "owner:run-id"},
-                      "ready")
+                  .ResetNamespace("resetGate", {},
+                                  {.kind = NamespaceResetCompare::Kind::kValue,
+                                   .value = "owner:run-id"},
+                                  "ready")
                   .status);
     peer.Join();
     ASSERT_EQ(1u, peer.commands().size());
@@ -2216,9 +2215,9 @@ TEST_F(RedisHaKvProtocolTest, Redis62WrappedWrongTypeIsIncompleteCatchUp) {
         std::string value;
         std::vector<KvPair> records;
         const auto error =
-            range ? backend.Range("/oplog/types/a", "/oplog/types/z", 1,
-                                  records)
-                  : backend.Get("/oplog/types/namespace-marker", value);
+            range
+                ? backend.Range("/oplog/types/a", "/oplog/types/z", 1, records)
+                : backend.Get("/oplog/types/namespace-marker", value);
         EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, error);
         EXPECT_TRUE(records.empty());
         peer.Join();

@@ -1114,9 +1114,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
                 /*require_fenced_writer=*/view_version_ > 0);
             if (err != ErrorCode::OK) {
                 throw MasterServiceInitError(
-                    err, fmt::format(
-                             "failed to create HA batch-record OpLog writer: {}",
-                             toString(err)));
+                    err,
+                    fmt::format(
+                        "failed to create HA batch-record OpLog writer: {}",
+                        toString(err)));
             }
         }
     }
