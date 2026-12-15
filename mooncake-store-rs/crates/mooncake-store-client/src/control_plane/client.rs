@@ -156,9 +156,10 @@ fn decode_route_batch_cas_reply(
             .map(|entry| {
                 decode_error(entry.error)?;
                 let result = entry.result.ok_or_else(|| {
-                    StoreError::Transport(format!("{context} reply is missing result"))
+                    StoreError::RouteCasUnknown(format!("{context} reply is missing result"))
                 })?;
                 try_cas_result(result)
+                    .map_err(|error| StoreError::RouteCasUnknown(error.to_string()))
             })
             .collect(),
     ))
@@ -498,42 +499,105 @@ impl ControlPlaneClient {
                 })
                 .collect(),
         };
-        match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
+        let reply = match self.stream_request(lease, |request_id| pb::ControlStreamRequest {
             request_id,
             body: Some(pb::control_stream_request::Body::RouteCas(request.clone())),
         }) {
             Ok(reply) => {
                 decode_error(reply.error)?;
-                let pb::control_stream_reply::Body::RouteCas(reply) =
-                    reply.body.ok_or_else(|| {
-                        StoreError::Transport(
-                            "control stream batch_compare_and_swap_routes reply is missing body"
-                                .to_string(),
-                        )
-                    })?
-                else {
-                    return Err(StoreError::Transport(
-                        "control stream batch_compare_and_swap_routes reply type mismatch"
-                            .to_string(),
+                let Some(pb::control_stream_reply::Body::RouteCas(reply)) = reply.body else {
+                    return Err(StoreError::RouteCasUnknown(
+                        "invalid stream CAS reply".into(),
                     ));
                 };
-                return decode_route_batch_cas_reply(reply, "control stream batch cas");
+                reply
             }
-            Err(error) => {
-                warn!(
-                    authority = %authority,
-                    items = requests.len(),
-                    error = %error,
-                    "control stream batch_compare_and_swap_routes failed; falling back to unary batch rpc"
+            Err(error @ StoreError::RouteCasUnknown(_)) => {
+                return self.confirm_route_publications(
+                    lease,
+                    request.namespace,
+                    authority,
+                    requests,
+                    error,
                 );
             }
+            Err(_) => {
+                let channel = self.channel_for(lease)?;
+                let namespace = request.namespace.clone();
+                let result = self.rpc(
+                    move |mut client| async move {
+                        client
+                            .batch_compare_and_swap_routes(Request::new(request))
+                            .await
+                    },
+                    channel,
+                );
+                self.invalidate_on_transport_error(lease, &result);
+                match result {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        return self.confirm_route_publications(
+                            lease,
+                            namespace,
+                            authority,
+                            requests,
+                            StoreError::RouteCasUnknown(error.to_string()),
+                        );
+                    }
+                }
+            }
+        };
+        if reply.replies.len() != requests.len() {
+            return Err(StoreError::RouteCasUnknown("incomplete CAS reply".into()));
         }
-        let reply = self.rpc_for_lease(lease, move |mut client| async move {
-            client
-                .batch_compare_and_swap_routes(Request::new(request))
-                .await
-        })?;
-        decode_route_batch_cas_reply(reply, "control plane batch cas")
+        decode_route_batch_cas_reply(reply, "route batch cas")
+    }
+
+    // A second CAS could apply an entry that originally conflicted. Only read
+    // from the same authority after losing a dispatched batch's reply.
+    fn confirm_route_publications(
+        &self,
+        lease: &ClientLease,
+        namespace: String,
+        authority: ClientStableId,
+        requests: Vec<RouteCasRequest>,
+        unknown: StoreError,
+    ) -> Result<RouteControlResponse> {
+        let keys = requests.iter().map(|request| request.key.clone()).collect();
+        let Ok(RouteControlResponse::BatchGet(records)) =
+            self.send_route_batch_get(lease, namespace, authority, keys)
+        else {
+            return Err(unknown);
+        };
+        if records.len() != requests.len() {
+            return Err(unknown);
+        }
+        let results = requests
+            .into_iter()
+            .zip(records)
+            .map(|(request, record)| {
+                let record = record.map_err(|_| unknown.clone())?;
+                let Some(next) = request.next else {
+                    return Err(unknown.clone());
+                };
+                if next.state == mooncake_store_core::RouteState::Tombstone
+                    || request
+                        .expected
+                        .is_some_and(|version| version >= next.version)
+                    || record.delete_version.is_some()
+                    || record.route.as_ref() != Some(&next)
+                {
+                    return Err(unknown.clone());
+                }
+                Ok(CasResult {
+                    applied: true,
+                    current: record.route,
+                    delete_version: None,
+                    version_floor: None,
+                })
+            })
+            .collect();
+        Ok(RouteControlResponse::BatchCompareAndSwap(results))
     }
 
     fn send_route_list_by_replica_owner(
@@ -1502,6 +1566,10 @@ impl ControlPlaneClient {
             let (tx, rx) = oneshot::channel();
             session.pending.lock().insert(request_id, tx);
             let request = build(request_id);
+            let route_cas = matches!(
+                request.body,
+                Some(pb::control_stream_request::Body::RouteCas(_))
+            );
             let sender = session.sender.clone();
             let send_result = sender.send(request).await.map_err(|error| {
                 StoreError::Transport(format!("control stream send failed: {error}"))
@@ -1522,41 +1590,29 @@ impl ControlPlaneClient {
             }
             let request_timeout = self.request_timeout;
             let reply = tokio::time::timeout(request_timeout, rx).await;
-            let reply = match reply {
-                Ok(reply) => reply.map_err(|_| {
-                    StoreError::Transport("control stream response channel closed".to_string())
-                })?,
+            let error = match reply {
+                Ok(Ok(Ok(reply))) => return Ok(reply),
+                Ok(Ok(Err(error))) => error,
+                Ok(Err(_)) => {
+                    let error =
+                        StoreError::Transport("control stream response channel closed".into());
+                    if !route_cas {
+                        return Err(error);
+                    }
+                    error
+                }
                 Err(_) => {
                     session.pending.lock().remove(&request_id);
-                    session.closed.store(true, Ordering::Relaxed);
-                    self.invalidate_stream_session(&address);
-                    let error = control_timeout_error("control stream request", request_timeout);
-                    debug!(
-                        address,
-                        request_id,
-                        attempt,
-                        error = %error,
-                        "control stream request timed out; invalidating session"
-                    );
-                    last_error = Some(error);
-                    continue;
+                    control_timeout_error("control stream request", request_timeout)
                 }
             };
-            match reply {
-                Ok(reply) => return Ok(reply),
-                Err(error) => {
-                    session.closed.store(true, Ordering::Relaxed);
-                    self.invalidate_stream_session(&address);
-                    debug!(
-                        address,
-                        request_id,
-                        attempt,
-                        error = %error,
-                        "control stream reply failed; invalidating session"
-                    );
-                    last_error = Some(error);
-                }
+            session.closed.store(true, Ordering::Relaxed);
+            self.invalidate_stream_session(&address);
+            if route_cas {
+                return Err(StoreError::RouteCasUnknown(error.to_string()));
             }
+            debug!(address, request_id, attempt, error = %error, "control stream reply failed; invalidating session");
+            last_error = Some(error);
         }
         Err(last_error
             .unwrap_or_else(|| StoreError::Transport("control stream request failed".to_string())))
