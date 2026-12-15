@@ -4,13 +4,19 @@
 namespace mooncake {
 
 namespace {
+// ACL memory location types for aclrtPtrAttributes::location.type:
+//   0 = ACL host memory, 1 = device memory, 2 = regular CPU memory (malloc)
+static constexpr int kDeviceMemoryLocationType = 1;
+
 bool isCpuMemory(void *addr) {
     aclrtPtrAttributes attributes{};
     if (int ret = aclrtPointerGetAttributes(addr, &attributes)) {
-        LOG(ERROR) << "aclrtPointrtGetAttributes error, ret: " << ret;
-        return false;
+        // If ACL cannot identify the pointer, treat it as regular CPU memory.
+        LOG(WARNING) << "aclrtPointerGetAttributes failed for addr " << addr
+                     << ", ret: " << ret << ". Treating as CPU memory.";
+        return true;
     }
-    return (attributes.location.type == 0);
+    return (attributes.location.type != kDeviceMemoryLocationType);
 }
 }  // namespace
 
@@ -84,7 +90,7 @@ void HeterogeneousRdmaTransport::transferLoop() {
             host_offset_ += request.length;
         }
 
-        s = transport_->submitTransferTask(task_list);
+        s = transport_->submitTransferTaskWithSeal(task_list);
         if (!s.ok()) {
             LOG(ERROR)
                 << "HeterogeneousRdmaTransport: Rdma submitTransferTask error";
@@ -202,16 +208,18 @@ int HeterogeneousRdmaTransport::registerLocalMemoryBatch(
 
 int HeterogeneousRdmaTransport::unregisterLocalMemoryBatch(
     const std::vector<void *> &addr_list) {
+    int first_error = 0;
     for (auto &addr : addr_list) {
         int ret = unregisterLocalMemory(addr, false);
         if (ret) {
             LOG(ERROR) << "HeterogeneousRdmaTransport "
                           "unregisterLocalMemoryBatch error, ret: "
                        << ret;
-            return ret;
+            if (!first_error) first_error = ret;
         }
     }
-    return metadata_->updateLocalSegmentDesc();
+    int metadata_ret = metadata_->updateLocalSegmentDesc();
+    return first_error ? first_error : metadata_ret;
 }
 
 int HeterogeneousRdmaTransport::checkAndCreateStreamCopy() {
@@ -336,7 +344,7 @@ Status HeterogeneousRdmaTransport::noAggTransport(
             "batch id: ");
     }
 
-    return transport_->submitTransferTask(task_list);
+    return transport_->submitTransferTaskWithSeal(task_list);
 }
 
 Status HeterogeneousRdmaTransport::aggTransport(
@@ -417,7 +425,7 @@ Status HeterogeneousRdmaTransport::submitTransferTask(
     auto &request = *task.request;
 
     if (isCpuMemory(request.source)) {
-        return transport_->submitTransferTask(task_list);
+        return transport_->submitTransferTaskWithSeal(task_list);
     }
 
     auto ret = checkAndCreateStreamCopy();

@@ -1,0 +1,671 @@
+# Mooncake Transfer Engine Benchmark Tool (`tebench`) Guide
+
+`tebench` is an end-to-end benchmarking tool for the Mooncake Transfer Engine.
+It evaluates **bandwidth and latency** across different `(block_size, batch_size, concurrency)` combinations, and supports both the **classic TE** backend and the **new TENT** backend.
+
+## 1. Build and Deployment
+
+### 1.1 Prerequisites
+
+* A C++ toolchain capable of building the project
+* Optional: GPU(s) and corresponding transport stacks (RDMA, shared memory, io_uring, etc.)
+
+> Exact dependencies (CUDA / OFED / io_uring / etc.) depend on the transport backend being used.
+
+### 1.2 Build with TENT Enabled
+
+Typical out-of-tree build:
+
+```bash
+mkdir -p build
+cd build
+cmake .. -DUSE_TENT=ON
+cmake --build . -j
+```
+
+## 2. Execution Model
+
+`tebench` runs in **two roles**:
+
+* **Target (receiver)**: creates a memory segment and waits for connections
+* **Initiator (sender)**: connects to a target and executes benchmark cases
+
+### Role Selection
+
+* If `--target_seg_name` is **empty** → Target mode
+* If `--target_seg_name` is **set** → Initiator mode
+
+### Backend Selection
+
+* `--backend=classic` → classic TE implementation
+* `--backend=tent` → TENT implementation
+
+## 3. Quick Start
+
+### 3.1 Start Target (First)
+
+On the target machine:
+
+```bash
+./tebench \
+  --seg_type=DRAM \
+  --backend=tent
+```
+
+The program will print a command containing a generated segment name:
+
+```text
+To start initiators, run
+  ./tebench --target_seg_name=<SEG_NAME> --seg_type=DRAM --backend=tent
+Press Ctrl-C to terminate
+```
+
+Copy the printed `--target_seg_name` to the initiator side.
+
+### 3.2 Start Initiator
+
+On the initiator machine:
+
+```bash
+./tebench \
+  --target_seg_name=<SEG_NAME_FROM_TARGET> \
+  --seg_type=DRAM \
+  --backend=tent \
+  --op_type=read \
+  --duration=5
+```
+
+### 3.3 Request Pacing
+
+Use `--request_interval_us=<N>` to add a per-thread delay before each
+transfer batch. The value is in microseconds; `0` disables pacing.
+
+Pacing is closed loop: each thread waits the interval after its previous
+transfer completes, then issues the next one. The per-thread request rate is
+therefore at most `1 / (interval + transfer latency)`, not `1 / interval`, and
+it drops as latency grows. The wait spins with `yield`, so each paced thread
+keeps a CPU core busy, which can compete with transport polling threads.
+
+When pacing is enabled, `Avg Lat (us)` includes the pacing gap because it is
+computed from wall-clock runtime, while `Avg Tx (us)` and Tx percentiles only
+measure transfer execution time.
+
+### 3.4 MLU Device Memory
+
+Build with `USE_TENT=ON`, `USE_MLU=ON`, `USE_CUDA=OFF` and
+`BUILD_BENCHMARK=ON`. Set `NEUWARE_ROOT` to the installed Neuware SDK.
+In this build, `--backend=tent --seg_type=VRAM` allocates MLU memory.
+`--local_gpu_id=N` selects a visible MLU ordinal; `-1` allocates a buffer on
+each visible MLU. `--seg_type_mix=dram,vram` includes both host and MLU buffers.
+
+Start the target:
+
+```bash
+./tebench --backend=tent --metadata_type=p2p --seg_type=VRAM \
+  --local_gpu_id=0 --xport_type=tcp --total_buffer_size=33554432
+```
+
+Use the printed segment name on the initiator:
+
+```bash
+./tebench --backend=tent --metadata_type=p2p --seg_type=VRAM \
+  --local_gpu_id=0 --xport_type=tcp --total_buffer_size=33554432 \
+  --target_seg_name=<SEG_NAME_FROM_TARGET> \
+  --start_block_size=65536 --max_block_size=65536 \
+  --start_batch_size=1 --max_batch_size=1 \
+  --start_num_threads=1 --max_num_threads=1 \
+  --check_consistency=true --duration=5
+```
+
+For separate hosts, configure `rpc_server_hostname` in `MC_TENT_CONF` with an
+address reachable from the peer. MLU transfers over TCP or HP TCP use host
+staging, which requires both the network transport and the MLU local-copy
+transport. For VRAM or mixed DRAM/VRAM runs, an explicit `--xport_type`
+also enables the MLU local-copy transport in the benchmark configuration.
+`--check_consistency` performs WRITE/READ round trips and copies the
+result back to host memory for comparison. For throughput measurements without
+payload checks, use `--check_consistency=false --op_type=read` or `write`.
+
+### 3.5 Intel XPU Device Memory and File Targets
+
+Build with `USE_TENT=ON`, `USE_XPU=ON` and `BUILD_BENCHMARK=ON`, using the
+Intel DPC++ compiler (`CXX=icpx`). In this build,
+`--backend=tent --seg_type=VRAM` allocates XPU device memory. `--local_gpu_id`
+works as in Section 3.4.
+
+A `file://<path>` target segment name makes the initiator transfer to and from
+a local file, so no target process is needed. Create the file first; it must
+cover `--target_offset` plus `max_num_threads * max_block_size *
+max_batch_size` bytes. Select the file transport with `--xport_type`:
+
+```bash
+fallocate -l 1G /mnt/nvme/tebench.dat
+./tebench --backend=tent --metadata_type=p2p --seg_type=VRAM \
+  --local_gpu_id=0 --xport_type=iouring --total_buffer_size=268435456 \
+  --target_seg_name=file:///mnt/nvme/tebench.dat \
+  --start_block_size=1048576 --max_block_size=1048576 \
+  --start_batch_size=1 --max_batch_size=1 \
+  --start_num_threads=1 --max_num_threads=8 \
+  --op_type=write --duration=10
+```
+
+To check the data, run once with `--op_type=write_seed` and then with
+`--op_type=read_verify` (Section 5.4).
+
+## 4. Output Metrics
+
+Each output row corresponds to one benchmark configuration.
+
+| Column         | Description                                         |
+| -------------- | --------------------------------------------------- |
+| `BlkSize (B)`  | Block size per request (bytes)                      |
+| `Batch`        | Number of requests per submission                   |
+| `BW (GB/S)`    | Throughput (total bytes / total time)               |
+| `Avg Inst GB/s` | Average per-transfer instantaneous bandwidth       |
+| `Avg Lat (us)` | Average wall-clock per-operation latency, including pacing or scheduling gaps (scaled by thread count) |
+| `Avg Tx (us)`  | Average per-transfer execution time, excluding gaps |
+| `P99 Tx (us)`  | P99 transfer latency                                |
+| `P999 Tx (us)` | P999 transfer latency                               |
+
+`BW` is the throughput of the requested workload: total bytes divided by the
+pooled average worker duration of the measurement phase. It therefore includes
+work done inside the loop on request, such as `--request_interval_us` pacing
+and the data fill and verify of `--check_consistency`. `Avg Tx`, `P99 Tx`,
+`P999 Tx`, and `Avg Inst GB/s` time only the transfer itself, from submit to
+completion.
+
+Each case warms up for `--warmup_ms` milliseconds (1000 by default) before
+measurements begin. Use `--warmup_ms=0` to measure without warmup, including
+the cost of the first transfer. All worker threads still synchronize before
+starting the measured workload.
+
+### 4.1 QoS Metrics Baseline
+
+Use `--qos_classes` to partition a fixed number of worker threads into QoS
+classes:
+
+```text
+name:threads:slo_us:weight[:isolated_gbps],...
+```
+
+For readability, the same contract can be supplied as JSON with
+`--qos_classes_json`:
+
+```json
+[
+  {"name": "foreground", "threads": 4, "slo_us": 1000, "weight": 4, "isolated_gbps": 12.5},
+  {"name": "checkpoint", "threads": 12, "slo_us": 0, "weight": 1, "isolated_gbps": 10.0}
+]
+```
+
+Use only one of `--qos_classes` and `--qos_classes_json`.
+
+For example, the following closed-loop mixed workload assigns four workers to
+an SLO-constrained foreground class and twelve workers to a best-effort
+checkpoint class:
+
+```bash
+./tebench \
+  --target_seg_name=<SEG> \
+  --backend=tent \
+  --start_num_threads=16 \
+  --max_num_threads=16 \
+  --qos_classes=foreground:4:1000:4:12.5,checkpoint:12:0:1:10.0 \
+  --qos_link_capacity_gbps=25 \
+  --qos_output_jsonl=qos-results.jsonl
+```
+
+The class thread counts must add up to the fixed `start_num_threads` value.
+An `slo_us` of zero marks a best-effort class. The SLO is a reporting threshold:
+QoS baseline mode measures whether each completed transfer meets it, without
+changing request scheduling policy on either backend.
+
+The human-readable summary and the optional versioned JSONL record report:
+
+| Metric | Definition |
+| ------ | ---------- |
+| `slo_attainment` | Fraction of completed batches whose measured end-to-end transfer time is at most `slo_us` |
+| `p99_us` | P99 end-to-end batch transfer latency for the class |
+| `goodput_gbps` | Class throughput multiplied by SLO attainment; best-effort classes use attainment 1 |
+| `weighted_goodput_gbps` | Sum of `weight × goodput_gbps` |
+| `jain_fairness` | Jain index over per-class `throughput_gbps / weight` |
+| `isolation_leakage` | `max(0, 1 - mixed_throughput / isolated_throughput)` |
+| `total_utilization` | Aggregate measured throughput divided by `qos_link_capacity_gbps` |
+
+Isolation leakage requires a matching class-only baseline, supplied as the
+optional fifth class field. Total utilization requires
+`--qos_link_capacity_gbps`. Missing baselines are emitted as `N/A` in text and
+`null` in JSON rather than being inferred from the mixed run. Run isolated and
+mixed cases with the same block size, batch size, transport, memory type, and
+host pair. JSONL records retain `isolated_throughput_gbps` and
+`link_capacity_gbps` alongside the derived values so every metric can be
+recomputed from one record.
+
+### 4.2 Mixed Foreground/Background Traffic
+
+The QoS class flags above use one block size, batch size, and request intent for
+all workers. Use `--workload_classes_json` when classes must generate different
+transfer shapes concurrently, for example latency-sensitive reads competing
+with a bulk KV migration:
+
+```bash
+./tebench \
+  --target_seg_name=<SEG> \
+  --backend=tent \
+  --start_num_threads=8 \
+  --max_num_threads=8 \
+  --workload_classes_json='[
+    {"name":"foreground","threads":2,"block_size":4096,"batch_size":1,
+     "intent_type":"foreground_get","deadline_us":250,"slo_us":300,"weight":4},
+    {"name":"migration","threads":6,"block_size":4194304,"batch_size":2,
+     "intent_type":"migration","slo_us":0,"weight":1}
+  ]' \
+  --qos_link_capacity_gbps=25 \
+  --qos_output_jsonl=mixed-traffic.jsonl
+```
+
+This mode runs one fixed workload instead of sweeping the global block and
+batch size flags. Class thread counts must add up to the fixed benchmark thread
+count. `deadline_us` is optional and controls TENT deadline tagging;
+`slo_us` remains the independent reporting threshold. Per-class
+`transferred_bytes` is included in text and JSONL output so throughput is
+computed from each class's actual transfer size.
+
+`--workload_classes_json` is mutually exclusive with `--qos_classes`,
+`--qos_classes_json`, and the global `--tent_intent_type`. Non-default
+per-class intents and deadlines require the TENT backend.
+
+### 4.3 Per-Target Metrics
+
+Multi-target runs print one `[target-summary]` line per target. Use
+`--result_output_jsonl=<path>` to also append a schema-versioned JSON record for
+each benchmark configuration. The record keeps the aggregate operation, byte,
+and throughput totals plus each target's segment name, assigned thread count,
+completed operations, transferred bytes, throughput, and latency distribution.
+The aggregate throughput uses the pooled average worker duration, matching the
+existing `BW (GB/s)` table calculation.
+
+Targets with no assigned worker are retained with zero-valued metrics. This
+makes an under-provisioned run (`threads < targets`) visible instead of silently
+dropping targets from the result.
+
+### 4.4 Submit/Wait Split Log
+
+`Avg Tx` is submit plus completion wait in one timer. To separate those
+phases, pass `--split_output_jsonl=<path>` on the **initiator**. Default is
+empty: the transfer loop is unchanged, with no extra clocks or I/O.
+
+When set, each completed transfer appends one JSON line:
+
+```json
+{"block_size":4096,"batch_size":1,"warmup":false,"submit_us":2.613,"wait_us":10.874,"polls":901}
+```
+
+| Field | Meaning |
+| ----- | ------- |
+| `block_size`, `batch_size` | Shape of the transfer, identifying the sweep point |
+| `warmup` | `true` for transfers in the configured warmup before measurement |
+| `submit_us` | Time in `submitTransfer`, in microseconds with ns precision |
+| `wait_us` | Time from submit return until the batch reports COMPLETED, in microseconds with ns precision |
+| `polls` | Number of status polls in that wait |
+
+The file is opened once as `std::ofstream` and written with stream buffering.
+Filter on `warmup` when summarizing; warmup includes one-time costs such as
+connection setup. This log is for
+control-path analysis. Do not treat `wait_us` or table `BW` as a substitute
+for an application poll interval.
+
+```bash
+./tebench \
+  --target_seg_name=<SEG> \
+  --backend=classic \
+  --op_type=read \
+  --split_output_jsonl=submit-wait.jsonl
+```
+
+## 5. Runtime Configuration
+
+This section summarizes the key runtime options that control workload behavior,
+resource usage, and backend selection.
+
+### 5.1 Workload Mode (`--op_type`)
+
+Controls the transfer pattern executed by the initiator:
+
+* `read`  — repeated READ transfers
+* `write` — repeated WRITE transfers
+* `mix`   — alternating WRITE followed by READ (both recorded)
+
+Example:
+
+```bash
+--op_type=write
+```
+
+### 5.2 Data Consistency Check (`--check_consistency`)
+
+When enabled, the benchmark runs and reports `mix` mode, including when
+`--op_type=read` or `--op_type=write` is requested. The `op_type` field in
+`--result_output_jsonl` records this effective mode. Both WRITE and READ
+batches contribute latency samples and transferred bytes:
+
+* Source buffers are filled with a known pattern before WRITE
+* Data is READ back and verified on the initiator
+
+Example:
+
+```bash
+./tebench --target_seg_name=<SEG> --op_type=mix --check_consistency=true
+```
+
+> Consistency checking introduces CPU-side overhead and should be disabled for pure performance measurements.
+
+### 5.3 Notification Feature (`--notifi`)
+
+When enabled, the benchmark sends a notification message along with each transfer batch:
+
+* The notification contains the `target_addr` as the message payload
+* The peer can verify the notification was received correctly by checking the message
+* Useful for testing notification delivery and end-to-end communication
+
+Example:
+
+```bash
+./tebench --target_seg_name=<SEG> --notifi=true
+```
+
+> This feature is primarily for testing notification mechanisms. The notification message contains the target address for verification purposes.
+
+### 5.4 Segment, Concurrency, and Memory Layout
+
+**Segment and role**
+
+* `--seg_name` : local segment name (typically left empty)
+* `--seg_type` : `DRAM | VRAM` (default: `DRAM`)
+* `--seg_type_mix` : comma-separated segment types for mixed DRAM+VRAM runs,
+  e.g. `dram,vram`. When set, the target registers buffers of each listed
+  type in one segment, and initiator threads round-robin across them so a
+  single tebench process drives traffic over multiple memory types
+  concurrently. Empty falls back to `--seg_type`. See Section 5.8 for
+  transport configuration examples.
+* `--target_seg_name` : target segment name (empty → Target mode).
+  A comma-separated list enables multi-target initiator mode, and worker
+  threads are distributed across all listed target segments.
+
+**Scan ranges**
+
+* `--total_buffer_size` : total buffer limit (bytes)
+* `--start_block_size`, `--max_block_size` : block size sweep (powers of two)
+* `--start_batch_size`, `--max_batch_size` : batch size sweep (powers of two)
+* `--start_num_threads`, `--max_num_threads` : thread sweep (powers of two)
+* `--duration` : measurement time per case (seconds)
+* `--warmup_ms` : warmup time per case (milliseconds; default 1000, 0 disables)
+
+Each thread owns one fixed region in its local buffer and one in its target
+buffer, sized for the largest operation (`max_block_size × max_batch_size`, or
+`--target_window_size` on the target side; see Section 5.5 for which buffer a
+thread uses). A test case is skipped when some thread's region does not fit in its local
+buffer (`--total_buffer_size`) or its target buffer (the buffer length after
+`--target_offset`, and `--target_range_size` if set). Because the layout only
+depends on the thread count, all block and batch sizes of a thread count either
+run or are skipped together. If every case is skipped, tebench exits
+with an error so that a misconfigured run does not look like a pass.
+
+**Multi-target initiator**
+
+Use a comma-separated `--target_seg_name` value when one initiator process
+should send traffic to multiple target segments:
+
+```bash
+./tebench \
+  --backend=tent \
+  --metadata_type=p2p \
+  --target_seg_name=<SEG_A>,<SEG_B>,<SEG_C> \
+  --op_type=read \
+  --start_num_threads=3 \
+  --max_num_threads=3
+```
+
+Thread `i` selects target `i % target_count`. Within the selected target, the
+local target-thread index is `i / target_count`, so increasing the thread count
+spreads traffic across targets before advancing to the next buffer slot inside
+each target. `--target_gpu_id` shifts the per-target buffer slot and does not
+change the target selection order.
+
+For multi-node benchmarks, tebench intentionally stays at the endpoint level:
+each process publishes its own segment, and an external launcher decides which
+target segment list each initiator receives. This keeps M-to-N, fan-out,
+incast, and all-to-all topologies as different launch configurations over the
+same comma-separated `--target_seg_name` primitive.
+
+For multiple initiator processes sharing the same target segment, use
+`--target_offset` and `--target_range_size` to partition the remote address
+space. The range size is relative to each initiator; tebench also validates that
+`target_offset + relative_offset + transfer_size` stays inside the actual target
+buffer.
+
+```bash
+# Initiator 0 uses [0, 512MiB)
+./tebench --target_seg_name=<SEG> --target_offset=0 --target_range_size=536870912
+
+# Initiator 1 uses [512MiB, 1GiB)
+./tebench --target_seg_name=<SEG> --target_offset=536870912 --target_range_size=536870912
+```
+
+By default every operation of a thread uses the same target offset. That
+suits memory targets and isolating transport overhead, but on file targets
+the results depend heavily on the storage device: repeated writes to the
+same blocks can hit a device rewrite penalty, and repeated reads can be
+served from the device's cache. Use `--target_access=random` for results
+comparable with storage benchmarks that use random offsets. It cannot be
+combined with `write_seed` / `read_verify`.
+
+Each thread owns its own region of the target, its window. Thread `i`'s
+window starts at `i x window size`, so threads never touch each other's
+blocks. With `random`, each operation (block size x batch size bytes) goes
+to a random operation-aligned offset in the window, never the same one twice
+in a row. Set the window with `--target_window_size`, normally the file size
+divided by the thread count; it must be a multiple of 4096 (file targets
+use `O_DIRECT`), at least `max_block_size x max_batch_size`, and is accepted
+only with `random`.
+Without it, the window is `max_block_size x max_batch_size` bytes, which at
+the largest block and batch size holds a single operation, so the offset
+stays fixed. `fixed` mode is unchanged: one offset per thread, spaced
+`max_block_size x max_batch_size` apart.
+
+```bash
+# 8 threads, random 4 KiB writes across a 1 GiB file:
+# window = 1 GiB / 8 = 128 MiB = 134217728 bytes, 32768 slots of 4 KiB
+./tebench --target_seg_name=file:///path/to/file --op_type=write \
+  --start_num_threads=8 --max_num_threads=8 --start_block_size=4096 \
+  --max_block_size=4096 --target_access=random --target_window_size=134217728
+```
+
+For read-only verification with multiple readers, first write deterministic data
+using `--op_type=write_seed`, then run readers with `--op_type=read_verify`
+against the same target range. `read_verify` performs pure READs and validates
+the local buffer without modifying the remote data. Do not combine these modes
+with `--check_consistency`; `--check_consistency` remains the existing
+WRITE→READ self-check mode.
+
+#### Multi-node orchestration
+
+`benchmark/scripts/run_tebench_multinode.sh` launches targets and initiators
+over SSH, discovers the target segment names, releases all initiators from a
+start barrier, and collects each process's log and result JSONL.
+
+The script is an orchestration layer over the existing endpoint-level
+multi-target interface. It does not add a new `peer` mode to `tebench`; an
+all-to-all node runs separate target and initiator processes. Weighted targets,
+hotspot routing, and arbitrary custom target plans remain outside this
+launcher's scope.
+
+Every host must provide Bash and `setsid`, and the same absolute `tebench` path
+must exist on each host. The launcher host also needs Python 3 to combine
+results. SSH public-key authentication and host-key verification
+must already be configured. Use the literal host name `local` for a role that
+should run without SSH.
+
+`--env` entries are passed unchanged to every host. For per-host settings such
+as `rpc_server_hostname` or `topology/rdma_whitelist`, place a host-local TENT
+config file at the same path on each host and pass `--env=MC_TENT_CONF=<path>`.
+
+```bash
+./mooncake-transfer-engine/benchmark/scripts/run_tebench_multinode.sh \
+  --topology=m2n \
+  --targets=target-a,target-b \
+  --initiators=initiator-a,initiator-b \
+  --tebench=/opt/mooncake/bin/tebench \
+  --backend=tent \
+  --xport-type=rdma \
+  --num-threads=4 \
+  --duration=30 \
+  --range-policy=per_initiator
+```
+
+Supported topologies are:
+
+| Topology | Target plan |
+| -------- | ----------- |
+| `fanout` | One initiator accesses every target. |
+| `incast` | Every initiator accesses one target. |
+| `m2n` | Every initiator accesses every target. |
+| `all_to_all` | Every node publishes a segment and accesses every other node. |
+
+Use `--range-policy=per_initiator` when multiple writers share a target. The
+script divides `--total-buffer-size` into non-overlapping ranges and passes the
+corresponding `--target_offset` and `--target_range_size` to each initiator.
+`--range-policy=shared` leaves every initiator on the same range and is useful
+for read-only fan-out or incast measurements.
+
+`--verify-data` runs two synchronized phases while the targets stay alive:
+`write_seed` followed by `read_verify`. This validates the same deterministic
+target ranges used by the performance run without relying on application data.
+
+Use `--dry-run` to validate topology expansion, target lists, thread counts,
+and range assignments without connecting to any host. Each run stores logs and
+per-target JSONL files under a new local `tebench-multinode-*` directory.
+The directory also contains `results.json`, a single JSON object with
+`schema_version`, `run_id`, `topology`, `backend`, and a `results` array.
+Each entry identifies the `host`, `phase`, `initiator_index`, and `exit_code`,
+and includes the original JSONL objects in `records`, preserving all per-target
+metrics. Failed runs include available records; an unavailable exit code is
+`null`. Invalid JSON causes collection to fail instead of publishing a partial
+summary. Original logs and JSONL files are retained.
+An existing run directory is rejected; use a new `--run-id` when rerunning with
+`--keep-remote`.
+
+---
+
+### 5.5 GPU Affinity
+
+* `--local_gpu_id`  : initiator GPU; `-1` allocates a buffer on every GPU
+* `--target_gpu_id` : first target buffer used, as an index into the target's
+  buffer list
+
+Worker thread `i` uses local buffer `i % local_buffers` and target buffer
+`(target_gpu_id + i / target_count) % target_buffers`.
+
+---
+
+### 5.6 Backend, Transport, and Metadata
+
+**Backend**
+
+* `--backend` : `classic | tent` (default: `tent`)
+
+**Transport (TENT only)**
+
+* `--xport_type` : selects the benchmark transport, such as `tcp`, `hp_tcp`,
+  `rdma`, `shm`, or `nvlink`, and disables the other selectable transports.
+  MLU VRAM runs also enable the local-copy transport needed for host staging.
+  Empty means no transport
+  is explicitly enabled or disabled by tebench — the engine reads the
+  transport enable list from the `MC_TENT_CONF` config file (see Section
+  5.8 for multi-transport scenarios).
+  Classic `--backend=classic --xport_type=shm` also uses this flag: DRAM
+  buffers come from POSIX shm and are `mbind`'d onto the same NUMA node as
+  `numa_alloc_onnode` before registering `cpu:<node>`.
+* `--tent_intent_type` : attach a standard transfer intent to every request,
+  such as `foreground_get`, `background_prefetch`, or `checkpoint`. This is
+  useful for validating intent-specific transport and QoS policy selection.
+
+**Metadata service**
+
+* `--metadata_type` : `p2p | etcd | redis | http` (default: `p2p`)
+* `--metadata_url_list` : comma-separated URLs (ignored in `p2p` mode)
+
+### 5.7 QoS Reporting
+
+* `--qos_classes` : class/thread/SLO/weight contract described in Section 4.1
+* `--workload_classes_json` : class-specific transfer shape, intent, deadline,
+  and QoS contract described in Section 4.2
+* `--qos_link_capacity_gbps` : measured usable link capacity in decimal GB/s
+* `--qos_output_jsonl` : append one schema-versioned JSON object per benchmark
+  configuration
+* `--result_output_jsonl` : append aggregate and per-target metrics for each
+  benchmark configuration
+* `--split_output_jsonl` : initiator-only per-transfer submit/wait JSONL
+  described in Section 4.4; empty disables it
+
+QoS mode intentionally requires a fixed thread count. Sweep offered load by
+running explicit cases with different class thread allocations so every output
+record has an unambiguous workload contract.
+
+### 5.8 Mixed DRAM+VRAM and Multi-Transport
+
+By default, tebench allocates buffers of a single `--seg_type`.
+`--seg_type_mix=dram,vram` allocates both host and device buffers. In a
+`USE_MLU` build, combine it with `--xport_type=tcp` or `hp_tcp` to transfer
+both memory types using host staging for MLU buffers; see Section 3.4.
+
+The following CUDA example uses SHM for DRAM→DRAM and NVLink for VRAM→VRAM
+within one process. It requires `USE_CUDA=ON` and enables multiple transports
+through `MC_TENT_CONF`:
+
+1. **Enable multiple transports via `MC_TENT_CONF`** — point it at a JSON
+   config file (or inline JSON string) that enables the transports you want
+   active:
+
+   ```json
+   {
+       "transports": {
+           "shm":    {"enable": true},
+           "nvlink": {"enable": true}
+       }
+   }
+   ```
+
+   Leave `--xport_type` empty so tebench does not override the config's
+   enable list. `MC_TENT_CONF` is read by the engine's `ConfigHelper` and
+   applies to both target and initiator.
+
+2. **Register a mixed DRAM+VRAM segment via `--seg_type_mix`**:
+
+   ```bash
+   # Target: mixed DRAM+VRAM segment, all GPUs
+   MC_TENT_CONF=/path/to/config.json ./tebench --backend=tent \
+     --metadata_type=p2p --seg_name=tgtmix --seg_type_mix=dram,vram \
+     --local_gpu_id=-1 &
+
+   # Initiator: mixed DRAM+VRAM, 8 threads (4 DRAM→SHM, 4 VRAM→NVLink)
+   MC_TENT_CONF=/path/to/config.json ./tebench --backend=tent \
+     --metadata_type=p2p --target_seg_name=<SEG> --seg_type_mix=dram,vram \
+     --local_gpu_id=-1 --op_type=write --duration=30 \
+     --start_num_threads=8 --max_num_threads=8
+   ```
+
+   Initiator threads round-robin across the listed seg_types by
+   `thread_id / target_count` (with one target: even→DRAM, odd→VRAM), and use
+   the same seg_type on the local and the target side. The engine selects transport based on the target
+   buffer's location — SHM for `cpu:N` buffers, NVLink for `cuda:N` buffers —
+   so `/metrics` will show both `transport="shm"` and `transport="nvlink"`
+   labels with non-zero counts from a single metrics endpoint.
+
+3. **`--local_gpu_id=-1`** is recommended for VRAM so each worker thread
+   gets its own GPU buffer. With the default `--local_gpu_id=0`, all VRAM
+   threads share one GPU buffer and contend, which underrepresents NVLink
+   throughput.
+
+Use `--start_num_threads` ≥ 2 to exercise both memory types. When
+`--seg_type_mix` is empty, tebench uses `--seg_type` for all buffers.

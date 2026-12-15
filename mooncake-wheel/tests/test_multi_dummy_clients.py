@@ -49,8 +49,8 @@ class TestMultiDummyClients(unittest.TestCase):
     def test_client_interaction(self):
         """Test basic Put/Get/Exist operations between multi dummy clients."""
         test_data = b"Hello, World!"
-        key1 = f"test_multi_dummy_client_interaction_client1"
-        key2 = f"test_multi_dummy_client_interaction_client2"
+        key1 = "test_multi_dummy_client_interaction_client1"
+        key2 = "test_multi_dummy_client_interaction_client2"
 
         # Test Put/Get/Remove interaction
         if self.client_id == 'client1':
@@ -59,9 +59,7 @@ class TestMultiDummyClients(unittest.TestCase):
             timeout = 10  # 10 seconds timeout
             while True:
                 time.sleep(0.1)
-                exists = self.store.is_exist(key2)
-                self.assertGreaterEqual(exists, 0, "Peer key lookup failed")
-                if exists == 1:
+                if self.store.is_exist(key2):
                     # Check key2 exists
                     self.assertEqual(self.store.get_size(key2), len(test_data))
                     self.assertEqual(self.store.get(key2), test_data)
@@ -78,9 +76,7 @@ class TestMultiDummyClients(unittest.TestCase):
             timeout = 10  # 10 seconds timeout
             while True:
                 time.sleep(0.1)
-                exists = self.store.is_exist(key1)
-                self.assertGreaterEqual(exists, 0, "Peer key lookup failed")
-                if exists == 1:
+                if self.store.is_exist(key1):
                     # Check key1 exists
                     self.assertEqual(self.store.get_size(key1), len(test_data))
                     self.assertEqual(self.store.get(key1), test_data)

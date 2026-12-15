@@ -4,13 +4,14 @@
 #include <unordered_map>
 #include <sys/uio.h>
 #include <cstdio>
-#include <span>
-#include <ylt/util/tl/expected.hpp>
-
-#include "common_types.h"
+#include "types.h"
+#include "mutex.h"
 #include <atomic>
 #include <thread>
 #include <sys/file.h>
+#ifdef USE_URING
+#include <liburing.h>
+#endif
 
 namespace mooncake {
 class FileLockRAII {
@@ -31,10 +32,10 @@ class FileLockRAII {
         }
     }
 
-    FileLockRAII(const FileLockRAII&) = delete;
-    FileLockRAII& operator=(const FileLockRAII&) = delete;
+    FileLockRAII(const FileLockRAII &) = delete;
+    FileLockRAII &operator=(const FileLockRAII &) = delete;
 
-    FileLockRAII(FileLockRAII&& other) noexcept
+    FileLockRAII(FileLockRAII &&other) noexcept
         : fd_(other.fd_), locked_(other.locked_) {
         other.locked_ = false;
     }
@@ -55,7 +56,7 @@ class FileLockRAII {
  */
 class StorageFile {
    public:
-    StorageFile(const std::string& filename, int fd)
+    StorageFile(const std::string &filename, int fd)
         : filename_(filename),
           fd_(fd),
           error_code_(ErrorCode::OK),
@@ -64,6 +65,11 @@ class StorageFile {
      * @brief Destructor
      * @note Automatically closes the file and releases resources
      */
+    virtual tl::expected<void, ErrorCode> datasync() { return {}; }
+
+    // Prevent destructor from unlinking the arena file on write failure.
+    void SetDeleteOnWriteFail(bool v) { delete_on_write_fail_ = v; }
+
     virtual ~StorageFile() = default;
 
     /**
@@ -74,7 +80,7 @@ class StorageFile {
      * written on success, or ErrorCode on failure
      * @note Thread-safe operation with write locking
      */
-    virtual tl::expected<size_t, ErrorCode> write(const std::string& buffer,
+    virtual tl::expected<size_t, ErrorCode> write(const std::string &buffer,
                                                   size_t length) = 0;
 
     /**
@@ -96,7 +102,7 @@ class StorageFile {
      * on success, or ErrorCode on failure
      * @note Thread-safe operation with read locking
      */
-    virtual tl::expected<size_t, ErrorCode> read(std::string& buffer,
+    virtual tl::expected<size_t, ErrorCode> read(std::string &buffer,
                                                  size_t length) = 0;
 
     /**
@@ -108,7 +114,7 @@ class StorageFile {
      * success, or ErrorCode on failure
      * @note Thread-safe operation with write locking
      */
-    virtual tl::expected<size_t, ErrorCode> vector_write(const iovec* iov,
+    virtual tl::expected<size_t, ErrorCode> vector_write(const iovec *iov,
                                                          int iovcnt,
                                                          off_t offset) = 0;
 
@@ -121,7 +127,7 @@ class StorageFile {
      * success, or ErrorCode on failure
      * @note Thread-safe operation with read locking
      */
-    virtual tl::expected<size_t, ErrorCode> vector_read(const iovec* iov,
+    virtual tl::expected<size_t, ErrorCode> vector_read(const iovec *iov,
                                                         int iovcnt,
                                                         off_t offset) = 0;
 
@@ -130,6 +136,9 @@ class StorageFile {
         error_code_ = code;
         return tl::make_unexpected(code);
     }
+
+    // errno of the first failed syscall; 0 for logical failures (e.g. EOF).
+    int sys_errno() const { return sys_errno_; }
 
     /**
      * @brief file locking mechanism
@@ -149,31 +158,116 @@ class StorageFile {
     ErrorCode get_error_code() { return error_code_; }
 
    protected:
+    void record_sys_errno(int err) {
+        if (sys_errno_ == 0) sys_errno_ = err;
+    }
+
+    bool delete_on_write_fail_ = true;
     std::string filename_;
     int fd_;
     ErrorCode error_code_{ErrorCode::OK};
+    int sys_errno_ = 0;
     std::atomic<bool> is_locked_{false};
 };
 
 class PosixFile : public StorageFile {
    public:
-    PosixFile(const std::string& filename, int fd);
+    PosixFile(const std::string &filename, int fd);
+
+    tl::expected<void, ErrorCode> datasync() override;
     ~PosixFile() override;
 
-    tl::expected<size_t, ErrorCode> write(const std::string& buffer,
+    tl::expected<size_t, ErrorCode> write(const std::string &buffer,
                                           size_t length) override;
     tl::expected<size_t, ErrorCode> write(std::span<const char> data,
                                           size_t length) override;
-    tl::expected<size_t, ErrorCode> read(std::string& buffer,
+    tl::expected<size_t, ErrorCode> read(std::string &buffer,
                                          size_t length) override;
-    tl::expected<size_t, ErrorCode> vector_write(const iovec* iov, int iovcnt,
+    tl::expected<size_t, ErrorCode> vector_write(const iovec *iov, int iovcnt,
                                                  off_t offset) override;
-    tl::expected<size_t, ErrorCode> vector_read(const iovec* iov, int iovcnt,
+    tl::expected<size_t, ErrorCode> vector_read(const iovec *iov, int iovcnt,
                                                 off_t offset) override;
 };
 
-}  // namespace mooncake
+#ifdef USE_URING
+/**
+ * @class UringFile
+ * @brief StorageFile backed by a thread-local io_uring ring.
+ *
+ * UringFile instances used by the same thread share one ring. Each thread
+ * lazily creates its own ring, avoiding cross-thread submission locks and
+ * per-file io_uring_queue_init / io_uring_queue_exit.
+ */
+class UringFile : public StorageFile {
+   public:
+    UringFile(const std::string &filename, int fd, unsigned queue_depth = 32,
+              bool use_direct_io = false);
+    ~UringFile() override;
 
-#ifdef USE_3FS
-#include <hf3fs/hf3fs.h>
-#endif
+    tl::expected<size_t, ErrorCode> write(const std::string &buffer,
+                                          size_t length) override;
+    tl::expected<size_t, ErrorCode> write(std::span<const char> data,
+                                          size_t length) override;
+    tl::expected<size_t, ErrorCode> read(std::string &buffer,
+                                         size_t length) override;
+    tl::expected<size_t, ErrorCode> vector_write(const iovec *iov, int iovcnt,
+                                                 off_t offset) override;
+    tl::expected<size_t, ErrorCode> vector_read(const iovec *iov, int iovcnt,
+                                                off_t offset) override;
+
+    // Zero-copy interface for O_DIRECT: caller must provide aligned buffer
+    tl::expected<size_t, ErrorCode> read_aligned(void *buffer, size_t length,
+                                                 off_t offset = 0);
+    tl::expected<size_t, ErrorCode> write_aligned(const void *buffer,
+                                                  size_t length,
+                                                  off_t offset = 0);
+
+    // Batch read: submit up to 32 independent reads at once (each at its own
+    // offset) before waiting for completions, giving NVMe queue depth > 1.
+    // Use in BatchLoadBucket instead of per-key read_aligned() loops.
+    struct ReadDesc {
+        void *buf;
+        size_t len;
+        off_t off;
+        size_t bytes_read = 0;
+        ErrorCode error = ErrorCode::OK;
+        bool completed = false;
+    };
+    tl::expected<void, ErrorCode> batch_read(ReadDesc *descs, int cnt);
+
+    // Flush data to stable storage via IORING_FSYNC_DATASYNC.
+    // Must be called after write_aligned and before writing dependent metadata.
+    tl::expected<void, ErrorCode> datasync() override;
+
+    // Buffer registration — delegates to the shared ring (process-wide).
+    // Static variant: no file instance needed. Must be called once from a
+    // single thread before I/O threads begin. Other threads lazily pick up
+    // the registration on their first I/O call via ensure_buf_registered().
+    static bool register_global_buffer(void *buffer, size_t length);
+    // Unpins the buffer: releases the shared registration and every I/O
+    // thread's clone of it. Call after all I/O on the buffer has stopped and
+    // before the buffer is freed.
+    static void unregister_global_buffer();
+
+    bool register_buffer(void *buffer, size_t length);
+    void unregister_buffer();
+    bool is_buffer_registered() const;
+
+   private:
+    bool use_direct_io_;
+    static constexpr size_t ALIGNMENT_ = 4096;
+
+    /// After a failed ring call: keep the errno of its first failed CQE.
+    void record_ring_errno();
+
+    /// Allocate / free an O_DIRECT aligned bounce buffer.
+    void *alloc_aligned_buffer(size_t size) const;
+    void free_aligned_buffer(void *ptr) const;
+
+    /// Return true if @p buf falls entirely within the shared registered
+    /// buffer.
+    bool in_registered_buffer(const void *buf, size_t len) const;
+};
+#endif  // USE_URING
+
+}  // namespace mooncake

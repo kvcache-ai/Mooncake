@@ -2,8 +2,48 @@
 # Script to build the mooncake wheel package
 # Usage: ./scripts/build_wheel.sh [python_version] [output_dir]
 # Example: ./scripts/build_wheel.sh 3.10 dist-3.10
-# Select an independent CMake build with BUILD_DIR (default: build).
-# Example: BUILD_DIR=build-p2p ./scripts/build_wheel.sh 3.10 dist-p2p
+
+cleanup_build_directory() {
+    DEVICE_STAGING_TEMP=""
+    if [ "$FREE_BUILD_DIR" != "0" ] && { [ "$CI" = "true" ] || [ "$FREE_BUILD_DIR" = "1" ]; }; then
+        for device_library in "${DEVICE_LIBRARY_BASENAMES[@]}"; do
+            if [ -f "${DEVICE_STAGING_DIR}/${device_library}" ]; then
+                if [ -z "$DEVICE_STAGING_TEMP" ]; then
+                    DEVICE_STAGING_TEMP=$(mktemp -d)
+                fi
+                cp "${DEVICE_STAGING_DIR}/${device_library}" "$DEVICE_STAGING_TEMP/"
+            fi
+        done
+        if [ -n "$DEVICE_STAGING_TEMP" ]; then
+            echo "Preserved selected EP/PG device libraries to ${DEVICE_STAGING_TEMP} before build-dir cleanup"
+            if [ "$WITH_EP_BUILD" = "1" ] && [ "$USE_XPU_BUILD" != "1" ] && [ -d "$CUDA_EP_JIT_DIR" ]; then
+                cp -r "$CUDA_EP_JIT_DIR" "$DEVICE_STAGING_TEMP/"
+                CUDA_EP_JIT_DIR="${DEVICE_STAGING_TEMP}/mooncake_ep_jit"
+                echo "Preserved EP JIT headers to ${CUDA_EP_JIT_DIR} before build-dir cleanup"
+            fi
+        fi
+        echo "Freeing disk space: removing build directory (artifacts already copied)"
+        rm -rf "${BUILD_DIR}/"
+    fi
+}
+
+# XPU wheels leave the SYCL and Intel compiler runtimes to the user's PyTorch
+# XPU environment (see the auditwheel excludes below). Print the directories
+# $1 resolves them from, so the wheel smoke client can load them without
+# inheriting build-tree library paths.
+intel_runtime_library_path() {
+    ldd "$1" | awk '
+        $2 == "=>" && $3 ~ "^/" && $1 ~ "^lib(sycl|svml|imf|irng|intlc)[.]so" {
+            dir = $3; sub("/[^/]*$", "", dir)
+            if (!seen[dir]++) dirs = dirs (dirs ? ":" : "") dir
+        }
+        END { if (dirs) print dirs }'
+}
+
+# Sourcing exposes the helpers above without starting a wheel build.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    return 0
+fi
 
 set -e  # Exit immediately if a command exits with a non-zero status
 set -x
@@ -12,97 +52,251 @@ set -x
 PYTHON_VERSION=${PYTHON_VERSION:-${1:-$(python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")}}
 # Get output directory from environment variable or argument
 OUTPUT_DIR=${OUTPUT_DIR:-${2:-"dist"}}
-# CMake build directory containing the enabled Store components.
+# CMake build directory (default: build). EP and PG device extensions share
+# the existing staging directory and are selected from the CMake cache below.
 BUILD_DIR="${BUILD_DIR:-build}"
-BUILD_DIR_ABS="$(pwd)/${BUILD_DIR}"
-
-# Detect CUDA version (env wins, then nvcc, then /usr/local/cuda/version.txt, else 0.0)
-CUDA_VERSION=${CUDA_VERSION:-$(nvcc --version 2>/dev/null | grep -o "release [0-9][0-9]*\.[0-9]*" | awk '{print $2}' || true)}
-if [ -z "$CUDA_VERSION" ] && [ -f /usr/local/cuda/version.txt ]; then
-    CUDA_VERSION=$(grep -Eo "[0-9]+\.[0-9]+" /usr/local/cuda/version.txt | head -n1)
+BUILD_DIR_ABS="$(cd "$BUILD_DIR" && pwd)"
+# Release wheels expose mooncake.conductor in every supported variant. Fail
+# before touching staging files if the native API was not built.
+if ! compgen -G "${BUILD_DIR}/mooncake-integration/_conductor.*.so" >/dev/null; then
+    echo "Error: missing _conductor extension; configure with -DWITH_CONDUCTOR=ON and build it" >&2
+    exit 1
 fi
-CUDA_VERSION=${CUDA_VERSION:-"0.0"}
+INCLUDE_STORE_RS="${INCLUDE_STORE_RS:-0}"
+INCLUDE_STORE_P2P="${INCLUDE_STORE_P2P:-0}"
+BUILD_ROOT="$(pwd)"
+CMAKE_CACHE="${BUILD_DIR_ABS}/CMakeCache.txt"
+
+if [ ! -f "$CMAKE_CACHE" ]; then
+    echo "Error: CMake cache not found at ${CMAKE_CACHE}; configure the build before packaging"
+    exit 1
+fi
+
+cmake_option_enabled() {
+    local option_name="$1"
+    local option_value
+    option_value=$(sed -n "s/^${option_name}:[^=]*=//p" "$CMAKE_CACHE" | tail -n 1)
+    # Match CMake's case-insensitive false constants; NOTFOUND suffix matching is case-sensitive.
+    case "${option_value^^}" in
+        ""|0|OFF|NO|FALSE|N|IGNORE) return 1 ;;
+    esac
+    [[ "$option_value" != NOTFOUND && "$option_value" != *-NOTFOUND ]]
+}
+
+if ! grep -q '^WITH_EP:' "$CMAKE_CACHE"; then
+    echo "Error: WITH_EP is missing from ${CMAKE_CACHE}; configure with the current CMake files"
+    exit 1
+fi
+WITH_EP_BUILD=0
+if cmake_option_enabled WITH_EP; then WITH_EP_BUILD=1; fi
+USE_XPU_BUILD=0
+if cmake_option_enabled USE_XPU; then USE_XPU_BUILD=1; fi
+if grep -q '^WITH_PG:' "$CMAKE_CACHE"; then
+    WITH_PG_BUILD=0
+    if cmake_option_enabled WITH_PG; then WITH_PG_BUILD=1; fi
+else
+    # Before WITH_PG existed, non-XPU WITH_EP builds always included PG.
+    WITH_PG_BUILD="$WITH_EP_BUILD"
+    if [ "$USE_XPU_BUILD" = "1" ]; then WITH_PG_BUILD=0; fi
+fi
+
+DEVICE_STAGING_DIR="${BUILD_DIR_ABS}/ep_pg_staging"
+PG_JIT_STAGING_DIR="${DEVICE_STAGING_DIR}/_pg_jit"
+DEVICE_LIBRARY_BASENAMES=()
+if [ "$WITH_EP_BUILD" = "1" ] && [ "$USE_XPU_BUILD" != "1" ]; then
+    DEVICE_LIBRARY_BASENAMES+=(libmooncake_ep_device.so)
+fi
+if [ "$WITH_PG_BUILD" = "1" ]; then
+    DEVICE_LIBRARY_BASENAMES+=(libmooncake_pg_device.so)
+fi
+
 echo "Building wheel for Python ${PYTHON_VERSION} with output directory ${OUTPUT_DIR}"
-echo "Detected CUDA version ${CUDA_VERSION}"
+echo "CMake components: WITH_EP=${WITH_EP_BUILD}, WITH_PG=${WITH_PG_BUILD}"
 
 # Ensure LD_LIBRARY_PATH includes /usr/local/lib
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${BUILD_DIR_ABS}/mooncake-asio:${BUILD_DIR_ABS}/mooncake-common/etcd:${BUILD_DIR_ABS}/mooncake-common/k8s-lease:${BUILD_DIR_ABS}/ep_pg_staging:/usr/local/lib
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${BUILD_DIR_ABS}/mooncake-common:${BUILD_DIR_ABS}/mooncake-common/etcd:${BUILD_DIR_ABS}/mooncake-common/k8s-lease:${DEVICE_STAGING_DIR}:/usr/local/lib
 
 echo "Cleaning wheel-build directory"
 rm -rf mooncake-wheel/mooncake_transfer_engine*
 rm -rf mooncake-wheel/build/
 rm -f mooncake-wheel/mooncake/*.so
-# Remove native commands left by a previous component build.
-rm -f mooncake-wheel/mooncake/mooncake_master mooncake-wheel/mooncake/mooncake_client \
-      mooncake-wheel/mooncake/mooncake_p2p_master mooncake-wheel/mooncake/mooncake_p2p_client
+rm -rf mooncake-wheel/mooncake/_pg_jit
+
+if [ "$INCLUDE_STORE_RS" = "1" ]; then
+    STORE_RS_PYTHON_PREFIX=${STORE_RS_PYTHON_PREFIX:?STORE_RS_PYTHON_PREFIX must name the Store-RS CMake install prefix}
+    STORE_RS_PACKAGE_DIR="${STORE_RS_PYTHON_PREFIX}/mooncake"
+    store_rs_extensions=("${STORE_RS_PACKAGE_DIR}"/_store_rs.*.so)
+    if [ "${#store_rs_extensions[@]}" -ne 1 ] || [ ! -f "${store_rs_extensions[0]}" ]; then
+        echo "Error: expected one Store-RS extension under ${STORE_RS_PACKAGE_DIR}"
+        exit 1
+    fi
+    STORE_RS_EXPECTED_EXTENSION="_store_rs$("python${PYTHON_VERSION}" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
+    if [ "$(basename "${store_rs_extensions[0]}")" != "${STORE_RS_EXPECTED_EXTENSION}" ]; then
+        echo "Error: Store-RS extension was built for a different Python ABI: ${store_rs_extensions[0]}"
+        exit 1
+    fi
+    for artifact in \
+        "${store_rs_extensions[0]}" \
+        "${STORE_RS_PACKAGE_DIR}/libmooncake_classic_shim.so" \
+        "${STORE_RS_PACKAGE_DIR}/libmooncake_tent_shim.so" \
+        "${STORE_RS_PACKAGE_DIR}/libtent_shared.so" \
+        "${STORE_RS_PACKAGE_DIR}/mooncake-store-rs-client" \
+        "${STORE_RS_PACKAGE_DIR}/mooncake-store-rs-admin" \
+        "${STORE_RS_PACKAGE_DIR}/mooncake-store-rs-bench"; do
+        if [ ! -f "$artifact" ]; then
+            echo "Error: Store-RS CMake install is missing ${artifact}"
+            exit 1
+        fi
+        cp -a "$artifact" mooncake-wheel/mooncake/
+    done
+fi
+
+if [ "$INCLUDE_STORE_P2P" = "1" ]; then
+    STORE_P2P_PYTHON_PREFIX=${STORE_P2P_PYTHON_PREFIX:?STORE_P2P_PYTHON_PREFIX must name the P2P CMake install prefix}
+    STORE_P2P_PACKAGE_DIR="${STORE_P2P_PYTHON_PREFIX}/mooncake"
+    store_p2p_extensions=("${STORE_P2P_PACKAGE_DIR}"/_store_p2p.*.so)
+    if [ "${#store_p2p_extensions[@]}" -ne 1 ] || [ ! -f "${store_p2p_extensions[0]}" ]; then
+        echo "Error: expected one P2P extension under ${STORE_P2P_PACKAGE_DIR}" >&2
+        exit 1
+    fi
+    STORE_P2P_EXPECTED_EXTENSION="_store_p2p$("python${PYTHON_VERSION}" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
+    if [ "$(basename "${store_p2p_extensions[0]}")" != "${STORE_P2P_EXPECTED_EXTENSION}" ]; then
+        echo "Error: P2P extension was built for a different Python ABI: ${store_p2p_extensions[0]}" >&2
+        exit 1
+    fi
+    for command in mooncake_p2p_master mooncake_p2p_client; do
+        if [ ! -x "${STORE_P2P_PACKAGE_DIR}/${command}" ]; then
+            echo "Error: expected executable ${STORE_P2P_PACKAGE_DIR}/${command}" >&2
+            exit 1
+        fi
+    done
+    cp -a "${store_p2p_extensions[0]}" \
+        "${STORE_P2P_PACKAGE_DIR}"/mooncake_p2p_{master,client} mooncake-wheel/mooncake/
+    for library in libmooncake_store_p2p.so libtent_metrics.so; do
+        if [ -f "${STORE_P2P_PACKAGE_DIR}/${library}" ]; then
+            cp -a "${STORE_P2P_PACKAGE_DIR}/${library}" mooncake-wheel/mooncake/
+        fi
+    done
+fi
+
+if [ "$WITH_PG_BUILD" = "1" ] && [ -d "$PG_JIT_STAGING_DIR" ]; then
+    cp -R "$PG_JIT_STAGING_DIR" mooncake-wheel/mooncake/
+fi
 
 echo "Creating directory structure..."
 
+# Copy shared allocator helper used by both CUDA and Ascend pluggable allocators.
+cp mooncake-integration/fabric_allocator_utils.py mooncake-wheel/mooncake/fabric_allocator_utils.py
+
 # Copy engine.so to mooncake directory (will be imported by transfer module)
-cp "${BUILD_DIR}"/mooncake-integration/engine.*.so mooncake-wheel/mooncake/engine.so
+cp ${BUILD_DIR}/mooncake-integration/engine.*.so mooncake-wheel/mooncake/engine.so
 
-# TODO(UPG-T0004, replace-in=UPG2.3): Collect U's TE/TENT/Asio, EP/PG,
-# Conductor, and Reshard artifacts from their real providers.
-# Source: management 3 UPG1-F01-3.1, registered in UPG0.3 (Management 4).
-# 8e6f32a1957b0ccfe082f4add18d55260a08fc08:scripts/build_wheel.sh.
-cp "${BUILD_DIR}/mooncake-asio/libasio.so" mooncake-wheel/mooncake/libasio.so
+# Copy the host-only PG core to mooncake directory only for a PG build.
+if [ "$WITH_PG_BUILD" = "1" ] && [ -f "${BUILD_DIR}/mooncake-pg/src/libmooncake_pg.so" ]; then
+    echo "Copying libmooncake_pg.so..."
+    cp "${BUILD_DIR}/mooncake-pg/src/libmooncake_pg.so" mooncake-wheel/mooncake/libmooncake_pg.so
+fi
 
-# Copy each Store backend whose extension exists in the build directory.
-# TODO(UPG-T0044, replace-in=UPG1.4): Verify artifact collection and imports
-# in both wheel entry points for each enabled Store configuration.
-# Source: management 3 UPG1-F01-3.1, registered in UPG0.3 (Management 4).
-# 8e6f32a1957b0ccfe082f4add18d55260a08fc08:scripts/build_wheel.sh.
-copy_store_backend() {
-    local module=$1 native_dir=$2 master=$3 client=$4 library=$5
-    if ! compgen -G "${BUILD_DIR}/mooncake-integration/${module}.*.so" >/dev/null; then
-        return 0
-    fi
-    cp "${BUILD_DIR}/mooncake-integration/${module}".*.so mooncake-wheel/mooncake/
-    cp "${BUILD_DIR}/${native_dir}/src/${master}" "${BUILD_DIR}/${native_dir}/src/${client}" mooncake-wheel/mooncake/
-    if [ -f "${BUILD_DIR}/${native_dir}/src/${library}.so" ]; then
-        cp "${BUILD_DIR}/${native_dir}/src/${library}.so" mooncake-wheel/mooncake/
-    fi
-}
+# Copy the native EP host binding to mooncake directory before auditwheel.
+# CUDA EP device libraries remain in EP staging and are injected after auditwheel.
+EP_HOST_SO=""
+if [ "$WITH_EP_BUILD" = "1" ]; then
+    EP_HOST_SO=$(compgen -G "${BUILD_DIR}/mooncake-ep/src/_ep.*.so" | head -1 || true)
+fi
+if [ -n "$EP_HOST_SO" ]; then
+    echo "Copying native EP host extension..."
+    cp "$EP_HOST_SO" mooncake-wheel/mooncake/
+fi
 
-copy_store_backend _store mooncake-store mooncake_master mooncake_client libmooncake_store
-copy_store_backend _store_p2p mooncake-store-p2p mooncake_p2p_master mooncake_p2p_client libmooncake_store_p2p
+# Copy the shared segment wrapper, which builds on engine.so
+cp mooncake-integration/shared_segment.py mooncake-wheel/mooncake/shared_segment.py
 
-# Copy libmooncake_common.so (only when BUILD_SHARED_LIBS is set).
-if [ -f "${BUILD_DIR}/mooncake-common/src/libmooncake_common.so" ]; then
+# Copy libasio.so to mooncake directory (runtime dependency of engine.so)
+cp ${BUILD_DIR}/mooncake-common/libasio.so mooncake-wheel/mooncake/libasio.so
+
+# Copy the private centralized Store extension to the mooncake package.
+if compgen -G "${BUILD_DIR}/mooncake-integration/_store.*.so" >/dev/null; then
+    echo "Copying _store extension..."
+    cp ${BUILD_DIR}/mooncake-integration/_store.*.so mooncake-wheel/mooncake/
+    echo "Copying master binary..."
+    # Copy master binary
+    cp ${BUILD_DIR}/mooncake-store/src/mooncake_master mooncake-wheel/mooncake/
+    # Copy client binary
+    cp ${BUILD_DIR}/mooncake-store/src/mooncake_client mooncake-wheel/mooncake/
+    # Stage the canonical async Store client for the legacy wheel builder.
+    cp python/mooncake/async_store.py mooncake-wheel/mooncake/async_store.py
+else
+    echo "Skipping _store extension (not built - likely WITH_STORE is set to OFF)"
+fi
+
+# Copy _conductor.so to mooncake directory (client API for mooncake.conductor)
+if compgen -G "${BUILD_DIR}/mooncake-integration/_conductor.*.so" >/dev/null; then
+    echo "Copying _conductor.so..."
+    cp ${BUILD_DIR}/mooncake-integration/_conductor.*.so mooncake-wheel/mooncake/
+    CONDUCTOR_CLIENT_LD_LIBRARY_PATH=$(intel_runtime_library_path ${BUILD_DIR}/mooncake-integration/_conductor.*.so)
+else
+    echo "Error: required _conductor extension disappeared during staging" >&2
+    exit 1
+fi
+
+# Copy libmooncake_store.so to mooncake directory (only when BUILD_SHARED_LIBS is set)
+if [ -f ${BUILD_DIR}/mooncake-store/src/libmooncake_store.so ]; then
+    echo "Copying libmooncake_store.so..."
+    cp ${BUILD_DIR}/mooncake-store/src/libmooncake_store.so mooncake-wheel/mooncake/libmooncake_store.so
+fi
+
+# Copy libmooncake_common.so to mooncake directory (only when BUILD_SHARED_LIBS is set)
+if [ -f ${BUILD_DIR}/mooncake-common/src/libmooncake_common.so ]; then
     echo "Copying libmooncake_common.so..."
-    cp "${BUILD_DIR}/mooncake-common/src/libmooncake_common.so" mooncake-wheel/mooncake/libmooncake_common.so
+    cp ${BUILD_DIR}/mooncake-common/src/libmooncake_common.so mooncake-wheel/mooncake/libmooncake_common.so
 fi
 
-# Copy the Go etcd runtime used by TE metadata or Store HA.
-if [ -f "${BUILD_DIR}/mooncake-common/etcd/libetcd_wrapper.so" ]; then
+# Copy libtransfer_engine.so to mooncake directory (only when USE_ETCD is set)
+if [ -f ${BUILD_DIR}/mooncake-common/etcd/libetcd_wrapper.so ]; then
     echo "Copying libetcd_wrapper.so..."
-    cp "${BUILD_DIR}/mooncake-common/etcd/libetcd_wrapper.so" mooncake-wheel/mooncake/libetcd_wrapper.so
+    cp ${BUILD_DIR}/mooncake-common/etcd/libetcd_wrapper.so mooncake-wheel/mooncake/libetcd_wrapper.so
 fi
 
-# TODO(UPG-T0014, replace-in=UPG2.2): Collect U's K8s lease runtime when
-# the centralized lease provider is enabled.
-# Source: management 3 UPG1-F01-3.1, registered in UPG0.3 (Management 4).
-# 8e6f32a1957b0ccfe082f4add18d55260a08fc08:scripts/build_wheel.sh.
+# Copy libk8s_lease_wrapper.so to mooncake directory (only when STORE_USE_K8S_LEASE is set)
+if [ -f ${BUILD_DIR}/mooncake-common/k8s-lease/libk8s_lease_wrapper.so ]; then
+    echo "Copying libk8s_lease_wrapper.so..."
+    cp ${BUILD_DIR}/mooncake-common/k8s-lease/libk8s_lease_wrapper.so mooncake-wheel/mooncake/libk8s_lease_wrapper.so
+fi
 
 # Copy libtransfer_engine.so to mooncake directory (only when BUILD_SHARED_LIBS is set)
-if [ -f "${BUILD_DIR}/mooncake-transfer-engine/src/libtransfer_engine.so" ]; then
+if [ -f ${BUILD_DIR}/mooncake-transfer-engine/src/libtransfer_engine.so ]; then
     echo "Copying libtransfer_engine.so..."
-    cp "${BUILD_DIR}/mooncake-transfer-engine/src/libtransfer_engine.so" mooncake-wheel/mooncake/libtransfer_engine.so
+    cp ${BUILD_DIR}/mooncake-transfer-engine/src/libtransfer_engine.so mooncake-wheel/mooncake/libtransfer_engine.so
 fi
 
-# Copy ascend_transport.so to mooncake directory (only when USE_ASCEND_DIRECT is set)
-if [ -f "${BUILD_DIR}/mooncake-transfer-engine/src/transport/ascend_transport/ascend_transport.so" ]; then
+# Copy TENT artifacts for the memfabric wheel.
+if [ "${MEMFABRIC_BUILD:-0}" = "1" ]; then
+    echo "Copying TENT libraries and Python extension..."
+    cp "${BUILD_DIR}/mooncake-transfer-engine/tent/src/libtent_shared.so" mooncake-wheel/mooncake/
+    cp "${BUILD_DIR}/mooncake-transfer-engine/tent/src/metrics/libtent_metrics.so" mooncake-wheel/mooncake/
+    cp "${BUILD_DIR}"/mooncake-transfer-engine/tent/src/python/tent.cpython-*.so mooncake-wheel/mooncake/
+fi
+
+# Copy ascend_transport.so to mooncake directory (only when USE_ASCEND_DIRECT or USE_ASCEND is set)
+if [ -f ${BUILD_DIR}/mooncake-transfer-engine/src/transport/ascend_transport/ascend_transport.so ]; then
     echo "Copying ascend_transport.so..."
-    cp "${BUILD_DIR}/mooncake-transfer-engine/src/transport/ascend_transport/ascend_transport.so" mooncake-wheel/mooncake/ascend_transport.so
+    cp ${BUILD_DIR}/mooncake-transfer-engine/src/transport/ascend_transport/ascend_transport.so mooncake-wheel/mooncake/ascend_transport.so
+fi
+
+# Copy ascend_allocator.so (classic store allocator, ContextManager and the
+# shared bound-runner registry). TENT links the same library.
+if [ -f ${BUILD_DIR}/mooncake-transfer-engine/allocator/ascend_allocator/ascend_allocator.so ]; then
+    echo "Copying ascend_allocator.so..."
+    cp ${BUILD_DIR}/mooncake-transfer-engine/allocator/ascend_allocator/ascend_allocator.so mooncake-wheel/mooncake/ascend_allocator.so
 fi
 
 # Copy nvlink-allocator.so to mooncake directory (only if it exists - CUDA builds only)
-if [ -f "${BUILD_DIR}/mooncake-transfer-engine/nvlink-allocator/nvlink_allocator.so" ] \
+if [ -f ${BUILD_DIR}/mooncake-transfer-engine/nvlink-allocator/nvlink_allocator.so ] \
    || [ -f /usr/lib/libaccl_barex.so ] \
    || [ -f /usr/lib64/libaccl_barex.so ]; then
-    if [ -f "${BUILD_DIR}/mooncake-transfer-engine/nvlink-allocator/nvlink_allocator.so" ]; then
+    if [ -f ${BUILD_DIR}/mooncake-transfer-engine/nvlink-allocator/nvlink_allocator.so ]; then
      echo "Copying CUDA nvlink_allocator.so..."
-     cp "${BUILD_DIR}/mooncake-transfer-engine/nvlink-allocator/nvlink_allocator.so" mooncake-wheel/mooncake/nvlink_allocator.so
+     cp ${BUILD_DIR}/mooncake-transfer-engine/nvlink-allocator/nvlink_allocator.so mooncake-wheel/mooncake/nvlink_allocator.so
     fi
     echo "Copying allocator libraries..."
     # Copy allocator.py
@@ -111,81 +305,122 @@ else
     echo "Skipping nvlink_allocator.so (not built - likely ARM64 or non-CUDA build)"
 fi
 
+# Copy ubshmem_fabric_allocator.so to mooncake directory (only if it exists - NPU builds only)
+if [ -f ${BUILD_DIR}/mooncake-transfer-engine/ubshmem-allocator/ubshmem_fabric_allocator.so ]; then
+    echo "Copying NPU ubshmem_fabric_allocator.so..."
+    cp ${BUILD_DIR}/mooncake-transfer-engine/ubshmem-allocator/ubshmem_fabric_allocator.so mooncake-wheel/mooncake/ubshmem_fabric_allocator.so
+    echo "Copying NPU allocator libraries..."
+    # Copy allocator_ascend_npu.py
+    cp mooncake-integration/allocator_ascend_npu.py mooncake-wheel/mooncake/allocator_ascend_npu.py
+else
+    echo "Skipping ubshmem_fabric_allocator.so (not built - likely CUDA or non-NPU build)"
+fi
+
 echo "Copying transfer_engine_bench..."
 # Copy transfer_engine_bench
-cp "${BUILD_DIR}/mooncake-transfer-engine/example/transfer_engine_bench" mooncake-wheel/mooncake/
+cp ${BUILD_DIR}/mooncake-transfer-engine/example/transfer_engine_bench mooncake-wheel/mooncake/
 
-if [ -f "${BUILD_DIR}/mooncake-transfer-engine/src/transport/ascend_transport/hccl_transport/ascend_transport_c/libascend_transport_mem.so" ]; then
-    cp "${BUILD_DIR}/mooncake-transfer-engine/src/transport/ascend_transport/hccl_transport/ascend_transport_c/libascend_transport_mem.so" mooncake-wheel/mooncake/
-    echo "Copying ascend_transport_mem libraries..."
+# EP/PG extensions are built during the CMake build according to the cached
+# component options. Host extensions are repaired by auditwheel; device
+# libraries remain in post-repair staging so patchelf never touches CUDA fatbins.
+# Use an absolute path: the script later `cd`s into mooncake-wheel/ and a
+# relative path would silently point to the wrong location.
+# Preserve the Conductor server and its build-local runtime dependency before
+# CI deletes build/. These files are only for the E2E server, not wheel contents.
+CONDUCTOR_SMOKE_DIR=$(mktemp -d)
+cleanup_conductor_smoke() {
+    rm -rf "$CONDUCTOR_SMOKE_DIR"
+}
+trap cleanup_conductor_smoke EXIT
+cp "${BUILD_DIR_ABS}/mooncake-conductor/mooncake_conductor" "$CONDUCTOR_SMOKE_DIR/"
+cp "${BUILD_DIR_ABS}/mooncake-common/libasio.so" "$CONDUCTOR_SMOKE_DIR/"
+# Kernel header tree the CUDA EP JIT compiles against at runtime.
+CUDA_EP_JIT_DIR="${BUILD_DIR_ABS}/mooncake_ep_jit"
+
+# CI only: remove build/ to free disk before python -m build.
+# FREE_BUILD_DIR=1 enables local cleanup; 0 preserves build dependencies and tests.
+# If EP/PG .so files were staged inside the build directory, preserve them in a
+# temporary location so they survive the cleanup.
+cleanup_build_directory
+
+# Release builds still compile with -g (ENABLE_DEBUG_SYMBOLS defaults to ON),
+# and DWARF made up most of each wheel, pushing the CUDA wheels past the
+# 100 MiB per-file upload limit of PyPI/TestPyPI. The CI wheel profiles pass
+# -DENABLE_DEBUG_SYMBOLS=OFF, so this strip is the safety net for callers that
+# still build with -g. It runs before auditwheel: patchelf has to run after
+# strip, never before. --strip-debug keeps .symtab, so stack traces still
+# resolve function names. The CUDA device libraries injected after repair are
+# not touched.
+#
+# Strip by default in CI only: local developer builds keep the line tables
+# ENABLE_DEBUG_SYMBOLS=ON compiled in. KEEP_DEBUG_SYMBOLS=1 opts out
+# everywhere (including the NPU --strip-unneeded pass); STRIP overrides the
+# tool for cross/container toolchains.
+WHEEL_PACKAGE_DIR="$(pwd)/mooncake-wheel/mooncake"
+if [ "${KEEP_DEBUG_SYMBOLS:-0}" != "1" ] && [ "${CI:-false}" = "true" ]; then
+    STRIP="${STRIP:-strip}"
+    if ! command -v "$STRIP" >/dev/null 2>&1; then
+        echo "Error: '$STRIP' not found; install binutils or set STRIP to the target strip tool"
+        exit 1
+    fi
+    if [ "$NPU_BUILD" = "1" ]; then
+        echo "Stripping staged shared libraries to reduce wheel size (set KEEP_DEBUG_SYMBOLS=1 to keep them)..."
+        find "$WHEEL_PACKAGE_DIR" -type f -name "*.so" -exec "$STRIP" --strip-unneeded {} +
+    else
+        if ! command -v file >/dev/null 2>&1; then
+            echo "Error: 'file' not found; it is needed to detect staged ELF files"
+            exit 1
+        fi
+        echo "Stripping debug info from staged ELF files (set KEEP_DEBUG_SYMBOLS=1 to keep it)..."
+        find "$WHEEL_PACKAGE_DIR" -type f \( -name '*.so*' -o -perm -111 \) \
+            -exec sh -c 'file "$1" | grep -q ELF' _ {} \; \
+            -exec "$STRIP" --strip-debug {} +
+    fi
 else
-    echo "Skipping libascend_transport_mem.so (not built - Ascend disabled)"
+    echo "Keeping debug symbols in staged files (KEEP_DEBUG_SYMBOLS=${KEEP_DEBUG_SYMBOLS:-0}, CI=${CI:-false})"
 fi
 
-if [ "$BUILD_WITH_EP" = "1" ]; then
-    echo "Building Mooncake EP"
-    cd mooncake-ep
-    if [ -z "$EP_TORCH_VERSIONS" ]; then
-        python setup.py build_ext --build-lib .
-    else
-        for version in ${EP_TORCH_VERSIONS//;/ }; do
-            cuda_major=${CUDA_VERSION%%.*}
-            if [ "$cuda_major" -ge 13 ]; then
-                pip install torch==$version --index-url https://download.pytorch.org/whl/cu130
-            else
-                pip install torch==$version
-            fi
-            python setup.py build_ext --build-lib . --force  # Force build when torch version changes
-        done
-    fi
-    cp mooncake/*.so ../mooncake-wheel/mooncake/
-    cd ..
-fi
-
-if [ "$BUILD_WITH_EP" = "1" ]; then
-    echo "Building Mooncake PG"
-    cd mooncake-pg
-    if [ -z "$EP_TORCH_VERSIONS" ]; then
-        python setup.py build_ext --build-lib .
-    else
-        for version in ${EP_TORCH_VERSIONS//;/ }; do
-            cuda_major=${CUDA_VERSION%%.*}
-            if [ "$cuda_major" -ge 13 ]; then
-                pip install torch==$version --index-url https://download.pytorch.org/whl/cu130
-            else
-                pip install torch==$version
-            fi
-            python setup.py build_ext --build-lib . --force  # Force build when torch version changes
-        done
-    fi
-    cp mooncake/*.so ../mooncake-wheel/mooncake/
-    cd ..
-fi
+# Make the post-repair device library discoverable while auditwheel resolves
+# the host extension.  It is explicitly excluded below and injected later.
+export LD_LIBRARY_PATH="${DEVICE_STAGING_DIR}:${DEVICE_STAGING_TEMP}:${LD_LIBRARY_PATH}"
 
 echo "Building wheel package..."
-# Stage migrated Python modules from their canonical source tree.
+# Stage migrated root Python modules and the legacy Reshard package for the
+# combined-wheel builder. Each tracked source remains in its authoritative tree.
 MIGRATED_PYTHON_SOURCE_DIR="python/mooncake"
 MIGRATED_PYTHON_STAGING_DIR="$(pwd)/mooncake-wheel/mooncake"
 STORE_FACADE_SOURCE_DIR="python/mooncake/store"
 STORE_FACADE_STAGING_DIR="${MIGRATED_PYTHON_STAGING_DIR}/store"
 MIGRATED_PYTHON_INIT_BACKUP=""
-# TODO(UPG-T0003, replace-in=UPG2.2): Collect the central BufferPool wrapper.
-# TODO(UPG-T0006, replace-in=UPG2.2): Collect the central structured Store wrapper.
-# TODO(UPG-T0010, replace-in=UPG2.2): Collect U's central _structured_ranges module.
-# TODO(UPG-T0011, replace-in=UPG2.2): Stage U's _fast_copy source and build its extension.
-# TODO(UPG-T0046, replace-in=UPG1.4): Collect NoF tools only with the enabled central provider.
-# Source: management 3 UPG1-F01-3.1, registered in UPG0.3 (Management 4).
-# 8e6f32a1957b0ccfe082f4add18d55260a08fc08:scripts/build_wheel.sh.
 MIGRATED_PYTHON_MODULES=(
     __init__.py
     py.typed
+    engine.pyi
+    structured_object_store.py
+    _structured_ranges.py
+    _fast_copy.c
     http_metadata_server.py
     _launcher.py
     cli.py
+    cli_bench.py
     cli_client.py
-    async_store.py
+    conductor.py
+    transfer_engine_topology_dump.py
+    buffer_pool.py
     mooncake_config.py
+    ep.py
+    mooncake_ep_buffer.py
+    mooncake_ep_tcpstore.py
+    mooncake_elastic_buffer.py
+    _administration.py
+    mooncake_ssd_register.py
+    mooncake_ssd_unregister.py
+    spdk_tgt_create.py
 )
+RESHARD_SOURCE_DIR="mooncake-reshard/python/mooncake/reshard"
+RESHARD_STAGING_DIR="$(pwd)/mooncake-wheel/mooncake/reshard"
+PG_MODULE_SOURCE="${BUILD_ROOT}/mooncake-wheel/mooncake/pg.py"
+PG_MODULE_BACKUP=""
 cleanup_migrated_python_staging() {
     for module in "${MIGRATED_PYTHON_MODULES[@]}"; do
         if [ "${module}" = "__init__.py" ]; then
@@ -198,10 +433,19 @@ cleanup_migrated_python_staging() {
         rm -f "${MIGRATED_PYTHON_INIT_BACKUP}"
         MIGRATED_PYTHON_INIT_BACKUP=""
     fi
+    if [ -n "${PG_MODULE_BACKUP}" ] && [ -f "${PG_MODULE_BACKUP}" ]; then
+        mv "${PG_MODULE_BACKUP}" "${PG_MODULE_SOURCE}"
+        PG_MODULE_BACKUP=""
+    fi
     rm -rf "${STORE_FACADE_STAGING_DIR}"
+    rm -rf "${RESHARD_STAGING_DIR}"
 }
-trap cleanup_migrated_python_staging EXIT
+trap 'cleanup_migrated_python_staging; cleanup_conductor_smoke' EXIT
 cleanup_migrated_python_staging
+if [ "$WITH_PG_BUILD" != "1" ] && [ -f "$PG_MODULE_SOURCE" ]; then
+    PG_MODULE_BACKUP=$(mktemp)
+    mv "$PG_MODULE_SOURCE" "$PG_MODULE_BACKUP"
+fi
 MIGRATED_PYTHON_INIT_BACKUP=$(mktemp)
 cp "${MIGRATED_PYTHON_STAGING_DIR}/__init__.py" "${MIGRATED_PYTHON_INIT_BACKUP}"
 for module in "${MIGRATED_PYTHON_MODULES[@]}"; do
@@ -209,6 +453,10 @@ for module in "${MIGRATED_PYTHON_MODULES[@]}"; do
        "${MIGRATED_PYTHON_STAGING_DIR}/${module}"
 done
 cp -R "${STORE_FACADE_SOURCE_DIR}" "${STORE_FACADE_STAGING_DIR}"
+cp -R "${RESHARD_SOURCE_DIR}" "${RESHARD_STAGING_DIR}"
+if [ "$INCLUDE_STORE_P2P" = "1" ]; then
+    cp -R "${STORE_P2P_PACKAGE_DIR}/store/p2p/conf" "${STORE_FACADE_STAGING_DIR}/p2p/"
+fi
 
 # Build the wheel package
 cd mooncake-wheel
@@ -224,14 +472,11 @@ cleanup_wheel_metadata_state() {
     [[ -f "${WHEEL_DIR}/pyproject.toml.backup" ]] && mv "${WHEEL_DIR}/pyproject.toml.backup" "${WHEEL_DIR}/pyproject.toml"
     rm -f "${WHEEL_DIR}/README.md"
     cleanup_migrated_python_staging
+    cleanup_conductor_smoke
 }
 trap cleanup_wheel_metadata_state EXIT
 
-# TODO(UPG-T0047, replace-in=UPG1.5): Apply the approved Python/platform
-# wheel matrix, including platform tools, library exclusions, and NPU ELF repair.
-# Source: management 3 UPG1-F01-3.1, registered in UPG0.3 (Management 4).
-# 8e6f32a1957b0ccfe082f4add18d55260a08fc08:scripts/build_wheel.sh.
-BUILD_VARIANTS="NON_CUDA_BUILD CU13_BUILD"
+BUILD_VARIANTS="NON_CUDA_BUILD CU13_BUILD NPU_BUILD MEMFABRIC_BUILD MUSA_BUILD HIP_BUILD XPU_BUILD"
 BUILD_VARIANT_COUNT=0
 for build_variant in $BUILD_VARIANTS; do
     if [ "${!build_variant}" = "1" ]; then
@@ -272,8 +517,94 @@ elif [ "$CU13_BUILD" = "1" ]; then
     sed -i 's/^description = "\(.*\)"$/description = "\1 (CUDA 13 version)"/' pyproject.toml
     sed -i 's/^keywords = \[\(.*\)\]$/keywords = [\1, "cuda13"]/' pyproject.toml
     echo "Package name modified to: mooncake-transfer-engine-cuda13"
+elif [ "$NPU_BUILD" = "1" ]; then
+    echo "Modifying package name for Ascend NPU build"
+    # Backup original pyproject.toml
+    cp pyproject.toml pyproject.toml.backup
+    # Replace package name and description
+    sed -i 's/name = "mooncake-transfer-engine"/name = "mooncake-transfer-engine-npu"/' pyproject.toml
+    sed -i 's/^description = "\(.*\)"$/description = "\1 (Ascend NPU version)"/' pyproject.toml
+    sed -i 's/^keywords = \[\(.*\)\]$/keywords = [\1, "ascend", "npu"]/' pyproject.toml
+    sed -i 's/^requires-python = ">=3.10"$/requires-python = ">=3.9"/' pyproject.toml
+    sed -i 's|"Environment :: GPU :: NVIDIA CUDA"|"Environment :: GPU"|' pyproject.toml
+    sed -i 's|"Programming Language :: Python :: 3.10"|"Programming Language :: Python :: 3.9", "Programming Language :: Python :: 3.10"|' pyproject.toml
+    echo "Package name modified to: mooncake-transfer-engine-npu"
+elif [ "${MEMFABRIC_BUILD:-0}" = "1" ]; then
+    echo "Modifying package name for memfabric build"
+    # Backup original pyproject.toml
+    cp pyproject.toml pyproject.toml.backup
+    # Replace package name and description
+    sed -i 's/name = "mooncake-transfer-engine"/name = "mooncake-transfer-engine-memfabric"/' pyproject.toml
+    sed -i 's/^description = "\(.*\)"$/description = "\1 (memfabric version)"/' pyproject.toml
+    sed -i 's/^keywords = \[\(.*\)\]$/keywords = [\1, "memfabric"]/' pyproject.toml
+    sed -i 's/^requires-python = ">=3.10"$/requires-python = ">=3.9"/' pyproject.toml
+    sed -i 's|"Environment :: GPU :: NVIDIA CUDA"|"Environment :: GPU"|' pyproject.toml
+    sed -i 's|"Programming Language :: Python :: 3.10"|"Programming Language :: Python :: 3.9", "Programming Language :: Python :: 3.10"|' pyproject.toml
+    echo "Package name modified to: mooncake-transfer-engine-memfabric"
+elif [ "$MUSA_BUILD" = "1" ]; then
+    echo "Modifying package name for MUSA build"
+    # Backup original pyproject.toml
+    cp pyproject.toml pyproject.toml.backup
+    # Replace package name and description
+    sed -i 's/name = "mooncake-transfer-engine"/name = "mooncake-transfer-engine-musa"/' pyproject.toml
+    sed -i 's/^description = "\(.*\)"$/description = "\1 (MUSA version)"/' pyproject.toml
+    sed -i 's/^keywords = \[\(.*\)\]$/keywords = [\1, "musa", "moore-threads"]/' pyproject.toml
+    sed -i 's/^requires-python = ">=3.10"$/requires-python = ">=3.9"/' pyproject.toml
+    sed -i 's|"Environment :: GPU :: NVIDIA CUDA"|"Environment :: GPU"|' pyproject.toml
+    sed -i 's|"Programming Language :: Python :: 3.10"|"Programming Language :: Python :: 3.9", "Programming Language :: Python :: 3.10"|' pyproject.toml
+    echo "Package name modified to: mooncake-transfer-engine-musa"
+elif [ "$HIP_BUILD" = "1" ]; then
+    echo "Modifying package name for AMD ROCm/HIP build"
+    # Backup original pyproject.toml
+    cp pyproject.toml pyproject.toml.backup
+    # Replace package name and description
+    sed -i 's/name = "mooncake-transfer-engine"/name = "mooncake-transfer-engine-rocm"/' pyproject.toml
+    sed -i 's/^description = "\(.*\)"$/description = "\1 (AMD ROCm version)"/' pyproject.toml
+    sed -i 's/^keywords = \[\(.*\)\]$/keywords = [\1, "rocm", "amd", "hip"]/' pyproject.toml
+    sed -i 's|"Environment :: GPU :: NVIDIA CUDA"|"Environment :: GPU"|' pyproject.toml
+    echo "Package name modified to: mooncake-transfer-engine-rocm"
+elif [ "$XPU_BUILD" = "1" ]; then
+    echo "Modifying package name for Intel XPU build"
+    cp pyproject.toml pyproject.toml.backup
+    sed -i 's/name = "mooncake-transfer-engine"/name = "mooncake-transfer-engine-xpu"/' pyproject.toml
+    sed -i 's/^description = "\(.*\)"$/description = "\1 (Intel XPU version)"/' pyproject.toml
+    sed -i 's/^keywords = \[\(.*\)\]$/keywords = [\1, "intel", "xpu", "sycl"]/' pyproject.toml
+    sed -i 's|"Environment :: GPU :: NVIDIA CUDA"|"Environment :: GPU"|' pyproject.toml
+    echo "Package name modified to: mooncake-transfer-engine-xpu"
 else
     echo "Using standard package name: mooncake-transfer-engine"
+fi
+
+if [ "$INCLUDE_STORE_RS" = "1" ]; then
+    # The legacy wheel metadata intentionally omits Store-RS commands from
+    # ordinary release wheels. Preserve the pristine metadata (unless a build
+    # variant already did so), then add the Store-RS-only entry points and
+    # native executables for this opt-in wheel build. The EXIT trap above
+    # restores pyproject.toml even when the build fails.
+    if [ ! -f pyproject.toml.backup ]; then
+        cp pyproject.toml pyproject.toml.backup
+    fi
+    sed -i '/^transfer_engine_bench = /a\mooncake-store-rs-client = "mooncake._launcher:store_rs_client"\nmooncake-store-rs-admin = "mooncake._launcher:store_rs_admin"\nmooncake-store-rs-bench = "mooncake._launcher:store_rs_bench"' pyproject.toml
+    sed -i 's/"transfer_engine_bench",/"transfer_engine_bench", "mooncake-store-rs-client", "mooncake-store-rs-admin", "mooncake-store-rs-bench",/' pyproject.toml
+    if ! grep -q '^mooncake-store-rs-client = ' pyproject.toml || \
+       ! grep -q '"mooncake-store-rs-client"' pyproject.toml; then
+        echo "Error: failed to add Store-RS metadata to the legacy wheel"
+        exit 1
+    fi
+fi
+
+if [ "$INCLUDE_STORE_P2P" = "1" ]; then
+    if [ ! -f pyproject.toml.backup ]; then
+        cp pyproject.toml pyproject.toml.backup
+    fi
+    sed -i '/^transfer_engine_bench = /a\mooncake_p2p_master = "mooncake._launcher:store_p2p_master"\nmooncake_p2p_client = "mooncake._launcher:store_p2p_client"' pyproject.toml
+    sed -i 's|"transfer_engine_bench",|"transfer_engine_bench", "mooncake_p2p_master", "mooncake_p2p_client", "store/p2p/conf/*.json", "store/p2p/conf/*.yaml",|' pyproject.toml
+    if ! grep -q '^mooncake_p2p_master = ' pyproject.toml ||
+       ! grep -q '^mooncake_p2p_client = ' pyproject.toml ||
+       ! grep -Fq '"store/p2p/conf/*.yaml"' pyproject.toml; then
+        echo "Error: failed to add P2P metadata to the legacy wheel" >&2
+        exit 1
+    fi
 fi
 
 echo "Cleaning up previous build artifacts..."
@@ -286,7 +617,27 @@ echo "Installing required build packages"
 # rocm/musa CI images built on it) is 0.14.3, which makes `auditwheel repair`
 # abort. The PyPI wheel lands ahead of /usr/bin on PATH and works everywhere
 # the Python toolchain does.
-if command -v pip &>/dev/null; then
+if [ "$NPU_BUILD" = "1" ]; then
+    PYTHON_CMD="python${PYTHON_VERSION}"
+    if ! command -v "$PYTHON_CMD" &>/dev/null; then
+        echo "Error: $PYTHON_CMD not found for NPU wheel build"
+        exit 1
+    fi
+    max_attempts=3
+    attempt=1
+    while [ $attempt -le $max_attempts ]; do
+        if "$PYTHON_CMD" -m pip install --upgrade pip build setuptools wheel auditwheel patchelf numpy; then
+            break
+        fi
+        echo "pip install attempt $attempt/$max_attempts failed, retrying in 5s..."
+        sleep 5
+        attempt=$((attempt + 1))
+    done
+    if [ $attempt -gt $max_attempts ]; then
+        echo "Error: pip install failed after $max_attempts attempts"
+        exit 1
+    fi
+elif command -v pip &>/dev/null; then
     python${PYTHON_VERSION} -m pip install --upgrade pip build setuptools wheel auditwheel patchelf
 elif command -v uv &>/dev/null; then
     uv pip install --upgrade pip
@@ -294,6 +645,27 @@ elif command -v uv &>/dev/null; then
 else
     echo "Error: Neither python${PYTHON_VERSION}, pip nor uv found"
     exit 1
+fi
+
+# Keep the existing NPU repair layout. Other builds must retain their build-time
+# RPATH until auditwheel resolves external dependencies, including Conda's
+# libyaml-cpp.so.0.7 in the manylinux CUDA images. Replacing it with only $ORIGIN
+# makes those libraries undiscoverable. Strip debug info without changing RPATH.
+# Run after installing patchelf above so the supported version is used.
+if [ "$NPU_BUILD" = "1" ]; then
+    echo "Pre-setting RPATH=\$ORIGIN on NPU ELF files..."
+    find "$WHEEL_PACKAGE_DIR" -type f -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0 | xargs -0 patchelf --force-rpath --set-rpath '$ORIGIN'
+fi
+
+# Prioritize the package directory for sibling-library lookup while preserving
+# build-time dependency paths needed by auditwheel.
+if [ "${MEMFABRIC_BUILD:-0}" = "1" ]; then
+    echo "Prioritizing package-local RPATH for memfabric ELF files..."
+    while IFS= read -r -d '' elf_file; do
+        existing_rpath=$(patchelf --print-rpath "$elf_file")
+        patchelf --set-rpath "\$ORIGIN${existing_rpath:+:$existing_rpath}" "$elf_file"
+    done < <(find "$WHEEL_PACKAGE_DIR" -type f \
+        -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0)
 fi
 
 # Create directory for repaired wheels
@@ -355,14 +727,43 @@ echo "Detected glibc version: $GLIBC_VERSION"
 echo "Using platform tag: $PLATFORM_TAG"
 
 echo "Repairing wheel with auditwheel for platform: $PLATFORM_TAG"
-python${PYTHON_VERSION} -m build --wheel --outdir ${OUTPUT_DIR}
-AUDITWHEEL_CMD="auditwheel"
+if [ "$NPU_BUILD" = "1" ]; then
+    python${PYTHON_VERSION} -m build --wheel --no-isolation --outdir ${OUTPUT_DIR}
+    AUDITWHEEL_CMD="python${PYTHON_VERSION} -m auditwheel"
+else
+    python${PYTHON_VERSION} -m build --wheel --outdir ${OUTPUT_DIR}
+    AUDITWHEEL_CMD="auditwheel"
+fi
 
 # Bundle OpenSSL when required: the OSS adapter links libcrypto directly, and
 # target systems may not provide the OpenSSL ABI used by the wheel builder.
 # Keep libssl eligible too, so auditwheel can repair its libcrypto dependency.
+#
+# `--exclude libmpcomm.so*` below is deliberate, not an oversight. MPComm ships
+# its own wheel / CMake install and is upgraded independently of Mooncake, so
+# engine.so keeps its DT_NEEDED on libmpcomm.so.<N> and the dynamic linker
+# resolves it at run time (e.g. LD_LIBRARY_PATH=$MPCOMM_ROOT/lib). Vendoring it
+# would: (a) freeze one MPComm build inside the wheel, where the RPATH injected
+# by auditwheel outranks LD_LIBRARY_PATH and would silently shadow any newer
+# libmpcomm.so; and (b) let patchelf rewrite a library carrying CUDA fatbins
+# (MPComm builds TMA kernels with USE_CUDA_KERNELS=ON by default), the same
+# corruption risk the EP/PG extensions are kept away from below.
+#
+# The SYCL, Level Zero and Intel compiler runtimes of an XPU build are
+# excluded too: the XPU EP runs on PyTorch's own sycl::queue, so it must share
+# the one SYCL runtime that PyTorch XPU installs (intel-sycl-rt,
+# intel-cmplr-lib-rt) rather than carry a second copy.
 ${AUDITWHEEL_CMD} repair ${OUTPUT_DIR}/*.whl \
+    --exclude libsycl.so* \
+    --exclude libze_loader.so* \
+    --exclude libsvml.so* \
+    --exclude libimf.so* \
+    --exclude libirng.so* \
+    --exclude libintlc.so* \
     --exclude libcurl.so* \
+    --exclude libfabric.so* \
+    --exclude libefa.so* \
+    --exclude libhwloc.so* \
     --exclude libibverbs.so* \
     --exclude libmlx5.so* \
     --exclude libnuma.so* \
@@ -401,6 +802,15 @@ ${AUDITWHEEL_CMD} repair ${OUTPUT_DIR}/*.whl \
     --exclude libffi.so* \
     --exclude libcuda.so* \
     --exclude libcudart.so* \
+    --exclude libmooncake_ep_device.so* \
+    --exclude libmooncake_pg_device.so* \
+    --exclude libnccl.so* \
+    --exclude libmusa.so* \
+    --exclude libmusart.so* \
+    --exclude libamdhip64.so* \
+    --exclude libgalaxyhip.so* \
+    --exclude libhsa-runtime64.so* \
+    --exclude librocprofiler-register.so* \
     --exclude libc10.so* \
     --exclude libc10_cuda.so* \
     --exclude libtorch.so* \
@@ -440,13 +850,136 @@ ${AUDITWHEEL_CMD} repair ${OUTPUT_DIR}/*.whl \
     --exclude libmetadef*.so \
     --exclude libllm_datadist*.so \
     --exclude ascend_transport*.so \
+    --exclude ascend_allocator*.so \
     --exclude libaccl_barex.so* \
+    --exclude liburma.so* \
+    --exclude libmpcomm.so* \
     -w ${REPAIRED_DIR}/ --plat ${PLATFORM_TAG}
+
+# Inject only the selected EP and PG device libraries after auditwheel.
+# patchelf can corrupt CUDA fatbins, so these .so files stay out of repair.
+DEVICE_LIBRARY_SOURCE_DIR="$DEVICE_STAGING_DIR"
+if [ -n "$DEVICE_STAGING_TEMP" ]; then
+    DEVICE_LIBRARY_SOURCE_DIR="$DEVICE_STAGING_TEMP"
+fi
+HAS_SELECTED_DEVICE_LIBRARY=0
+for device_library in "${DEVICE_LIBRARY_BASENAMES[@]}"; do
+    if [ -f "${DEVICE_LIBRARY_SOURCE_DIR}/${device_library}" ]; then
+        HAS_SELECTED_DEVICE_LIBRARY=1
+    fi
+done
+if [ "$HAS_SELECTED_DEVICE_LIBRARY" = "1" ]; then
+    REPAIRED_WHEEL=$(ls ${REPAIRED_DIR}/*.whl 2>/dev/null | head -1)
+    if [ -n "$REPAIRED_WHEEL" ]; then
+        echo "Injecting selected EP/PG device libraries into repaired wheel..."
+        WHEEL_UNPACK_DIR=$(mktemp -d)
+        python${PYTHON_VERSION} -m wheel unpack "$REPAIRED_WHEEL" -d "$WHEEL_UNPACK_DIR"
+        UNPACKED_PKG_DIR=$(find "$WHEEL_UNPACK_DIR" -mindepth 1 -maxdepth 1 -type d | head -1)
+        for device_library in "${DEVICE_LIBRARY_BASENAMES[@]}"; do
+            if [ -f "${DEVICE_LIBRARY_SOURCE_DIR}/${device_library}" ]; then
+                echo "  Adding ${device_library}"
+                cp "${DEVICE_LIBRARY_SOURCE_DIR}/${device_library}" \
+                   "$UNPACKED_PKG_DIR/mooncake/${device_library}"
+            fi
+        done
+        # Kernel headers for the EP JIT (runtime nvcc).
+        if [ "$WITH_EP_BUILD" = "1" ] && [ -d "$CUDA_EP_JIT_DIR" ]; then
+            echo "  Adding EP JIT header tree"
+            cp -r "$CUDA_EP_JIT_DIR" "$UNPACKED_PKG_DIR/mooncake/"
+        fi
+        # The host EP extension is repaired before the device library is
+        # injected.  auditwheel therefore only adds its vendored .libs path;
+        # add the package directory as well so the sibling device library is
+        # found at runtime.
+        for ep_host_so in "$UNPACKED_PKG_DIR"/mooncake/_ep*.so; do
+            if [ -f "$ep_host_so" ]; then
+                patchelf --add-rpath '$ORIGIN' "$ep_host_so"
+            fi
+        done
+        rm "$REPAIRED_WHEEL"
+        python${PYTHON_VERSION} -m wheel pack "$UNPACKED_PKG_DIR" -d "${REPAIRED_DIR}/"
+        rm -rf "$WHEEL_UNPACK_DIR"
+    fi
+else
+    echo "No selected EP/PG device libraries found; skipping device-library injection"
+fi
+
+# Clean up the temporary device staging copy (used when FREE_BUILD_DIR or CI wiped the build dir).
+if [ -n "$DEVICE_STAGING_TEMP" ]; then
+    rm -rf "$DEVICE_STAGING_TEMP"
+fi
+# NPU only: move auditwheel-vendored .libs into mooncake/ and set RPATH=$ORIGIN
+# on all ELF files so everything resolves from a single directory.
+if [ "$NPU_BUILD" = "1" ]; then
+    REPAIRED_WHEEL=$(ls ${REPAIRED_DIR}/*.whl 2>/dev/null | head -1)
+    if [ -n "$REPAIRED_WHEEL" ]; then
+        WHEEL_UNPACK_DIR=$(mktemp -d)
+        python${PYTHON_VERSION} -m wheel unpack "$REPAIRED_WHEEL" -d "$WHEEL_UNPACK_DIR"
+        UNPACKED_PKG_DIR=$(find "$WHEEL_UNPACK_DIR" -mindepth 1 -maxdepth 1 -type d | head -1)
+        VENDORED_LIBS_DIR=$(find "$UNPACKED_PKG_DIR" -mindepth 1 -maxdepth 1 -type d -name "*.libs" | head -1)
+        if [ -n "$VENDORED_LIBS_DIR" ]; then
+            echo "Moving vendored libraries into mooncake/..."
+            cp "$VENDORED_LIBS_DIR"/*.so* "${UNPACKED_PKG_DIR}/mooncake/" 2>/dev/null || true
+            rm -rf "$VENDORED_LIBS_DIR"
+            rm -f "${UNPACKED_PKG_DIR}/$(basename "$VENDORED_LIBS_DIR").pth"
+        fi
+        echo "Setting RPATH=\$ORIGIN for all ELF files..."
+        find "${UNPACKED_PKG_DIR}/mooncake/" -type f -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0 | xargs -0 patchelf --force-rpath --set-rpath '$ORIGIN'
+        echo "Verifying RPATH..."
+        verify_failed=0
+        while IFS= read -r -d '' f; do
+            rpath=$(patchelf --print-rpath "$f")
+            if [ "$rpath" != '$ORIGIN' ]; then
+                echo "Error: RPATH verification failed for $(basename "$f"): got '${rpath}'"
+                verify_failed=1
+            fi
+        done < <(find "${UNPACKED_PKG_DIR}/mooncake/" -type f -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0)
+        if [ "$verify_failed" -ne 0 ]; then
+            exit 1
+        fi
+        rm "$REPAIRED_WHEEL"
+        python${PYTHON_VERSION} -m wheel pack "$UNPACKED_PKG_DIR" -d "${REPAIRED_DIR}/"
+        rm -rf "$WHEEL_UNPACK_DIR"
+    fi
+fi
 
 # Replace original wheel with repaired wheel
 rm -f ${OUTPUT_DIR}/*.whl
 mv ${REPAIRED_DIR}/*.whl ${OUTPUT_DIR}/
 
+# PyPI and TestPyPI reject files above 100 MiB by default. Gate here, next to
+# OUTPUT_DIR, so every caller of this script is covered (CI, nightly,
+# pre-release and release; CUDA, EFA, NPU, MUSA and ROCm alike) instead of
+# only the _build-wheel.yaml workflow. Only CI builds fail: local and Docker
+# builds may intentionally exceed the limit (e.g. KEEP_DEBUG_SYMBOLS=1) and
+# never upload to an index.
+wheels=("${OUTPUT_DIR}"/*.whl)
+if [ ! -e "${wheels[0]}" ]; then
+    echo "Error: no wheel found in ${OUTPUT_DIR}/ after auditwheel repair"
+    exit 1
+fi
+size_limit=$((100 * 1024 * 1024))
+for wheel in "${wheels[@]}"; do
+    size=$(stat -c %s "$wheel")
+    size_mib=$(awk -v size="$size" 'BEGIN { printf "%.1f", size / 1048576 }')
+    echo "$(basename "$wheel"): ${size_mib} MiB"
+    if [ "$size" -gt "$size_limit" ]; then
+        message="$(basename "$wheel") is ${size_mib} MiB, above the 100 MiB per-file upload limit of PyPI/TestPyPI"
+        if [ "${CI:-false}" = "true" ]; then
+            echo "Error: $message"
+            exit 1
+        fi
+        echo "Warning: $message (not enforced outside CI)"
+    fi
+done
+
+WHEEL_OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 cd ..
+
+# Validate the final repaired artifact, not the build tree.
+CONDUCTOR_CLIENT_LD_LIBRARY_PATH="${CONDUCTOR_CLIENT_LD_LIBRARY_PATH}" \
+CONDUCTOR_SERVER_LD_LIBRARY_PATH="${CONDUCTOR_SMOKE_DIR}:${LD_LIBRARY_PATH}" \
+    python${PYTHON_VERSION} scripts/smoke_conductor_wheel.py "${WHEEL_OUTPUT_DIR}"/*.whl \
+    --server "${CONDUCTOR_SMOKE_DIR}/mooncake_conductor"
 
 echo "Wheel package built and repaired successfully!"

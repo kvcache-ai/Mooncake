@@ -1,22 +1,12 @@
-set(source_dir "${STORE_TEST_SOURCE_DIR}/e2e")
-add_store_clientctl(clientctl_p2p mooncake_store_p2p p2p_client_wrapper.cpp)
+add_executable(clientctl_p2p clientctl.cpp process_handler.cpp p2p_client_wrapper.cpp)
+target_link_libraries(clientctl_p2p PRIVATE mooncake_store_p2p gflags::gflags pthread)
 
 if(STORE_USE_REDIS)
     add_executable(redis_chaos_test
-        "${source_dir}/redis_chaos_test.cpp"
-        "${source_dir}/process_handler.cpp"
-        "${source_dir}/p2p_client_wrapper.cpp"
-    )
-    target_link_libraries(redis_chaos_test PRIVATE ${HIREDIS_LIB})
-    target_link_libraries(redis_chaos_test PUBLIC
-        mooncake_store_p2p
-        transfer_engine
-        cachelib_memory_allocator
-        glog
-        gtest
-        pthread
-        ${ETCD_WRAPPER_LIB}
-    )
+        redis_chaos_test.cpp process_handler.cpp p2p_client_wrapper.cpp)
+    target_link_libraries(redis_chaos_test PRIVATE
+        mooncake_store_p2p gflags::gflags gtest pthread)
+    add_dependencies(redis_chaos_test mooncake_p2p_master clientctl_p2p)
     add_test(NAME redis_chaos_test COMMAND redis_chaos_test
         --master_path=$<TARGET_FILE:mooncake_p2p_master>
         --clientctl_path=$<TARGET_FILE:clientctl_p2p>

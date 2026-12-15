@@ -2,21 +2,41 @@
 #define BUFFER_ALLOCATOR_H
 
 #include <atomic>
-#include <functional>
+#include <cstdint>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <string>
+#include <vector>
+
+#include <ylt/util/tl/expected.hpp>
 
 #include "cachelib_memory_allocator/MemoryAllocator.h"
+#include "client_liveness.h"
 #include "offset_allocator/offset_allocator.h"
-#include "common_types.h"
-#include <ylt/reflection/user_reflect_macro.hpp>
+#include "storage_usage.h"
+#include "types.h"
 
 using facebook::cachelib::MemoryAllocator;
 using facebook::cachelib::PoolId;
 
 namespace mooncake {
+
+/**
+ * @brief Type of buffer allocator used in the system
+ */
+enum class ReplicaType {
+    MEMORY = 0,      // Memory replica
+    DISK = 1,        // Disk replica
+    LOCAL_DISK = 2,  // Local disk replica
+    NOF_SSD = 3,     // Nvme-oF SSD replica
+    ALL = 4,         // All synchronous replicas in put finalize path
+    DFS = 100,       // Distributed filesystem page-offset replica
+};
+
+struct LiveAllocation {
+    uint64_t offset_from_base{0};
+    uint64_t requested_size{0};
+};
 
 // Constant for unknown free space in allocators that don't track it precisely
 static constexpr size_t kAllocatorUnknownFreeSpace =
@@ -24,6 +44,35 @@ static constexpr size_t kAllocatorUnknownFreeSpace =
 
 // Forward declarations
 class BufferAllocatorBase;
+class Replica;
+class SegmentAllocatorRegistration;
+
+// Shared ownership of a segment incarnation, including its client session.
+// Copies retain the current generation, not future session replacements.
+// This is the state a buffer carries: which incarnation it belongs to and
+// whether that incarnation is still alive. Whether the segment currently
+// accepts new allocations belongs to SegmentAllocatorRegistration instead.
+// Default construction yields an unbound lifetime with no heap allocation for
+// standalone buffers whose validity follows their allocator alone.
+class SegmentLifetime {
+   public:
+    SegmentLifetime() noexcept = default;
+    explicit SegmentLifetime(ClientSessionSharedPtr session);
+
+    // Resource validity is independent of whether the owner currently serves.
+    // SUSPECTED sessions retain valid resources for recovery.
+    [[nodiscard]] bool isValid() const noexcept;
+    [[nodiscard]] bool isServing() const noexcept;
+
+   private:
+    friend class AllocatedBuffer;
+    friend class SegmentAllocatorRegistration;
+    struct State;
+    [[nodiscard]] const ClientSessionSharedPtr& getClientSession()
+        const noexcept;
+    void Invalidate() noexcept;
+    std::shared_ptr<State> state_;
+};
 
 class AllocatedBuffer {
    public:
@@ -32,14 +81,15 @@ class AllocatedBuffer {
     // Forward declaration of the descriptor struct
     struct Descriptor;
 
+    // A buffer carved from an allocator advertises the allocator's transport
+    // protocol.
     AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
                     void* buffer_ptr, std::size_t size,
                     std::optional<offset_allocator::OffsetAllocationHandle>&&
-                        offset_handle = std::nullopt)
-        : allocator_(std::move(allocator)),
-          buffer_ptr_(buffer_ptr),
-          size_(size),
-          offset_handle_(std::move(offset_handle)) {}
+                        offset_handle = std::nullopt);
+
+    AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
+                    const Descriptor& descriptor);
 
     ~AllocatedBuffer();
 
@@ -53,13 +103,40 @@ class AllocatedBuffer {
     [[nodiscard]] std::size_t size() const noexcept { return this->size_; }
 
     [[nodiscard]] bool isAllocatorValid() const {
-        return !allocator_.expired();
+        return !allocator_.expired() && segment_lifetime_.isValid();
+    }
+
+    [[nodiscard]] std::shared_ptr<BufferAllocatorBase> getAllocator() const {
+        return allocator_.lock();
+    }
+
+    [[nodiscard]] bool isAvailable() const {
+        return !allocator_.expired() && segment_lifetime_.isServing();
+    }
+
+    // Bind before publication, or while excluding readers of this buffer.
+    // Later session changes update the registration, not this fixed snapshot.
+    void bindSegmentLifetime(SegmentLifetime lifetime) {
+        segment_lifetime_ = std::move(lifetime);
+    }
+
+    // Preserve the owning session's identity for replica affiliation checks
+    // and source admission; a client UUID alone cannot distinguish
+    // re-registers.
+    [[nodiscard]] const ClientSessionSharedPtr& getClientSession()
+        const noexcept {
+        return segment_lifetime_.getClientSession();
     }
 
     // Serialize the buffer into a descriptor for transfer
-    [[nodiscard]] Descriptor get_descriptor() const;
+    [[nodiscard]] Descriptor get_descriptor(
+        std::optional<SegmentLocality>* locality = nullptr) const;
 
     [[nodiscard]] std::string getSegmentName() const noexcept;
+
+    // The endpoint a reader transfers from, as get_descriptor() reports it.
+    [[nodiscard]] std::string getTransportEndpoint(
+        std::optional<SegmentLocality>* locality = nullptr) const;
 
     // Friend declaration for operator<<
     friend std::ostream& operator<<(std::ostream& os,
@@ -80,13 +157,21 @@ class AllocatedBuffer {
 
    private:
     std::weak_ptr<BufferAllocatorBase> allocator_;
+    // Set before publication; its validity is atomic and its owner session is
+    // immutable.
+    SegmentLifetime segment_lifetime_;
     std::string segment_name_;
     void* buffer_ptr_{nullptr};
     std::size_t size_{0};
-    std::string protocol{"tcp"};
+    // The protocol a reader routes by, as get_descriptor() reports it: the
+    // mounted segment's protocol, or "cxl" once change_to_cxl() ran.
+    std::string protocol;
     // RAII handle for buffer allocated by offset allocator
     std::optional<offset_allocator::OffsetAllocationHandle> offset_handle_{
         std::nullopt};
+
+    friend class Replica;
+    friend class SegmentAllocatorRegistration;
 };
 
 /**
@@ -97,20 +182,37 @@ class BufferAllocatorBase {
    public:
     virtual ~BufferAllocatorBase() = default;
 
-    // Neutral allocation observers let each architecture own its accounting.
-    using UsageObserver = std::function<void(int64_t)>;
-    void set_usage_observers(UsageObserver on_allocated,
-                             UsageObserver on_deallocated) {
-        on_allocated_ = std::move(on_allocated);
-        on_deallocated_ = std::move(on_deallocated);
-    }
-
     virtual std::unique_ptr<AllocatedBuffer> allocate(size_t size) = 0;
     virtual void deallocate(AllocatedBuffer* handle) = 0;
     virtual size_t capacity() const = 0;
     virtual size_t size() const = 0;
+    virtual uintptr_t base() const = 0;
     virtual std::string getSegmentName() const = 0;
     virtual std::string getTransportEndpoint() const = 0;
+    // The protocol the segment was mounted with; every buffer allocated from
+    // this allocator advertises it to readers.
+    virtual std::string getTransportProtocol() const = 0;
+
+    // Publish an immutable value; legacy remounts may enrich unknown locality.
+    void SetLocality(std::optional<SegmentLocality> locality) {
+        std::atomic_store_explicit(
+            &locality_,
+            locality
+                ? std::make_shared<const SegmentLocality>(std::move(*locality))
+                : nullptr,
+            std::memory_order_release);
+        // Monotonic: a concurrent clear must not hide a later publication.
+        if (locality) has_locality_.store(true, std::memory_order_release);
+    }
+    std::shared_ptr<const SegmentLocality> GetLocalityHandle() const {
+        if (!has_locality_.load(std::memory_order_acquire)) return nullptr;
+        return std::atomic_load_explicit(&locality_, std::memory_order_acquire);
+    }
+    std::optional<SegmentLocality> GetLocality() const {
+        const auto locality = GetLocalityHandle();
+        return locality ? std::optional<SegmentLocality>(*locality)
+                        : std::nullopt;
+    }
 
     /**
      * Returns the largest free region available in this allocator.
@@ -123,21 +225,71 @@ class BufferAllocatorBase {
      */
     virtual size_t getLargestFreeRegion() const = 0;
 
+    /**
+     * Attach this allocator to a domain usage tracker exactly once, before it
+     * is published. Registration is immutable afterward and is released by
+     * RAII when the last shared_ptr to the allocator is dropped.
+     */
+    void AttachUsageTracker(
+        const std::shared_ptr<StorageUsageTracker>& usage_tracker);
+
    protected:
-    UsageObserver on_allocated_;
-    UsageObserver on_deallocated_;
+    [[nodiscard]] size_t GetUsageBytes() const noexcept {
+        return cur_size_.load(std::memory_order_relaxed);
+    }
+    void RecordAllocation(size_t bytes) noexcept;
+    void RecordDeallocation(size_t bytes) noexcept;
+    void SetUsageBytesForRestore(size_t bytes) noexcept {
+        cur_size_.store(bytes, std::memory_order_relaxed);
+    }
+
+   private:
+    std::atomic_size_t cur_size_{0};
+    std::unique_ptr<StorageUsageRegistration> usage_registration_;
+    std::shared_ptr<const SegmentLocality> locality_;
+    std::atomic<bool> has_locality_{false};
+};
+
+/**
+ * A no-op buffer allocator used only for keeping standby promotion metadata
+ * alive. It does not actually allocate memory - replicas constructed from
+ * this allocator are invalid for actual I/O but preserve endpoint info.
+ */
+class DummyBufferAllocator final : public BufferAllocatorBase {
+   public:
+    explicit DummyBufferAllocator(std::string segment_name,
+                                  std::string transport_endpoint)
+        : segment_name_(std::move(segment_name)),
+          transport_endpoint_(std::move(transport_endpoint)) {}
+
+    std::unique_ptr<AllocatedBuffer> allocate(size_t size) override {
+        return nullptr;
+    }
+    void deallocate(AllocatedBuffer* handle) override {}
+    size_t capacity() const override { return kAllocatorUnknownFreeSpace; }
+    size_t getLargestFreeRegion() const override {
+        return kAllocatorUnknownFreeSpace;
+    }
+    size_t size() const override { return 0; }
+    uintptr_t base() const override { return 0; }
+    std::string getSegmentName() const override { return segment_name_; }
+    std::string getTransportEndpoint() const override {
+        return transport_endpoint_;
+    }
+    // Never allocates, so its replicas keep the protocol of the descriptors
+    // they were restored from.
+    std::string getTransportProtocol() const override { return {}; }
+
+   private:
+    std::string segment_name_;
+    std::string transport_endpoint_;
 };
 
 /**
  * CachelibBufferAllocator manages memory allocation using CacheLib's slab
  * allocation strategy.
  *
- * Important alignment requirements:
- * 1. Base address must be at least 8-byte aligned (CacheLib requirement)
- * 2. Base address should be 4MB aligned since the total size must be a multiple
- * of 4MB
- * 3. Use sufficiently high base addresses (e.g., 0x100000000 for 4GB) to avoid
- * memory conflicts
+ * The base address and size must both be aligned to CacheLib's slab size.
  *
  * Example usage:
  * ```cpp
@@ -145,7 +297,7 @@ class BufferAllocatorBase {
  * const size_t base = 0x100000000;  // 4GB aligned
  * const size_t base = 0x200000000;  // 8GB aligned
  *
- * // Bad - will likely crash
+ * // Bad - Create() returns ErrorCode::INVALID_PARAMS
  * const size_t base = 0x1234;       // Too low, unaligned
  * const size_t base = 0x100000001;  // Not 4MB aligned
  * ```
@@ -154,8 +306,10 @@ class CachelibBufferAllocator
     : public BufferAllocatorBase,
       public std::enable_shared_from_this<CachelibBufferAllocator> {
    public:
-    CachelibBufferAllocator(std::string segment_name, size_t base, size_t size,
-                            std::string transport_endpoint);
+    static tl::expected<std::shared_ptr<CachelibBufferAllocator>, ErrorCode>
+    Create(std::string segment_name, size_t base, size_t size,
+           std::string transport_endpoint, std::string transport_protocol,
+           ReplicaType replica_type = ReplicaType::MEMORY);
 
     ~CachelibBufferAllocator() override;
 
@@ -164,10 +318,14 @@ class CachelibBufferAllocator
     void deallocate(AllocatedBuffer* handle) override;
 
     size_t capacity() const override { return total_size_; }
-    size_t size() const override { return cur_size_.load(); }
+    size_t size() const override { return GetUsageBytes(); }
+    uintptr_t base() const override { return base_; }
     std::string getSegmentName() const override { return segment_name_; }
     std::string getTransportEndpoint() const override {
         return transport_endpoint_;
+    }
+    std::string getTransportProtocol() const override {
+        return transport_protocol_;
     }
 
     /**
@@ -180,12 +338,20 @@ class CachelibBufferAllocator
     }
 
    private:
+    CachelibBufferAllocator(std::string segment_name, size_t base, size_t size,
+                            std::string transport_endpoint,
+                            std::string transport_protocol,
+                            ReplicaType replica_type);
+
+    std::unique_ptr<AllocatedBuffer> adoptImportedBuffer(
+        const LiveAllocation& allocation);
     // metadata
     const std::string segment_name_;
     const size_t base_;
     const size_t total_size_;
-    std::atomic_size_t cur_size_;
     const std::string transport_endpoint_;
+    const std::string transport_protocol_;
+    const ReplicaType replica_type_;
 
     // metrics - removed allocated_bytes_ member
     // ylt::metric::gauge_t* allocated_bytes_{nullptr};
@@ -194,7 +360,26 @@ class CachelibBufferAllocator
     size_t header_region_size_;
     std::unique_ptr<facebook::cachelib::MemoryAllocator> memory_allocator_;
     facebook::cachelib::PoolId pool_id_;
+
+    friend struct RestoredCachelibBufferAllocator;
+    friend std::optional<struct RestoredCachelibBufferAllocator>
+    ImportCachelibBufferAllocator(
+        std::string segment_name, size_t base, size_t size,
+        std::string transport_endpoint, std::string transport_protocol,
+        const std::vector<LiveAllocation>& allocations,
+        ReplicaType replica_type);
 };
+
+struct RestoredCachelibBufferAllocator {
+    std::shared_ptr<CachelibBufferAllocator> allocator;
+    std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
+};
+
+std::optional<RestoredCachelibBufferAllocator> ImportCachelibBufferAllocator(
+    std::string segment_name, size_t base, size_t size,
+    std::string transport_endpoint, std::string transport_protocol,
+    const std::vector<LiveAllocation>& allocations,
+    ReplicaType replica_type = ReplicaType::MEMORY);
 
 /**
  * OffsetBufferAllocator manages memory allocation using the OffsetAllocator
@@ -206,7 +391,9 @@ class OffsetBufferAllocator
       public std::enable_shared_from_this<OffsetBufferAllocator> {
    public:
     OffsetBufferAllocator(std::string segment_name, size_t base, size_t size,
-                          std::string transport_endpoint);
+                          std::string transport_endpoint,
+                          std::string transport_protocol,
+                          ReplicaType replica_type = ReplicaType::MEMORY);
 
     ~OffsetBufferAllocator() override;
 
@@ -215,10 +402,14 @@ class OffsetBufferAllocator
     void deallocate(AllocatedBuffer* handle) override;
 
     size_t capacity() const override { return total_size_; }
-    size_t size() const override { return cur_size_.load(); }
+    size_t size() const override { return GetUsageBytes(); }
+    uintptr_t base() const override { return base_; }
     std::string getSegmentName() const override { return segment_name_; }
     std::string getTransportEndpoint() const override {
         return transport_endpoint_;
+    }
+    std::string getTransportProtocol() const override {
+        return transport_protocol_;
     }
 
     /**
@@ -226,17 +417,45 @@ class OffsetBufferAllocator
      */
     size_t getLargestFreeRegion() const override;
 
+    // Public method to get offset_allocator
+    std::shared_ptr<offset_allocator::OffsetAllocator> getOffsetAllocator()
+        const {
+        return offset_allocator_;
+    }
+
    private:
     // metadata
     const std::string segment_name_;
     const size_t base_;
     const size_t total_size_;
-    std::atomic_size_t cur_size_;
     const std::string transport_endpoint_;
+    const std::string transport_protocol_;
+    const ReplicaType replica_type_;
 
     // offset allocator implementation
     std::shared_ptr<offset_allocator::OffsetAllocator> offset_allocator_;
 };
+
+struct RestoredOffsetBufferAllocator {
+    std::shared_ptr<OffsetBufferAllocator> allocator;
+    std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
+};
+
+// Reconstructs an empty OffsetBufferAllocator from final live allocations.
+// The returned buffers follow allocation input order. No state is exposed on
+// validation or allocation failure.
+std::optional<RestoredOffsetBufferAllocator> ImportOffsetBufferAllocator(
+    std::string segment_name, size_t base, size_t size,
+    std::string transport_endpoint, std::string transport_protocol,
+    const std::vector<LiveAllocation>& allocations,
+    ReplicaType replica_type = ReplicaType::MEMORY);
+
+tl::expected<std::shared_ptr<BufferAllocatorBase>, ErrorCode>
+CreateBufferAllocator(BufferAllocatorType allocator_type,
+                      std::string segment_name, size_t base, size_t size,
+                      std::string transport_endpoint,
+                      std::string transport_protocol,
+                      ReplicaType replica_type = ReplicaType::MEMORY);
 
 // The main difference is that it allocates real memory and returns it, while
 // BufferAllocator allocates an address

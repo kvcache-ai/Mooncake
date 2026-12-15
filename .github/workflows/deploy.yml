@@ -4,8 +4,14 @@ on:
   # Runs on pushes targeting the default branch
   push:
     branches: ["main"]
+    paths:
+      - 'docs/**'
+      - 'docs/requirements-docs.txt'
+      - '.github/workflows/deploy.yml'
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * *"
 
 # Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
 permissions:
@@ -31,31 +37,43 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        
+        with:
+          persist-credentials: false
+
       - name: Setup Python
         uses: actions/setup-python@v4
         with:
           python-version: '3.x'  # Choose the specific version as needed
-          
+
       - name: Install dependencies
         run: |
-          pip install -r requirements_docs.txt
-          
+          pip install -r docs/requirements-docs.txt
+
+      - name: Restore download statistics
+        uses: actions/cache@v4
+        with:
+          path: docs/source/_static/pypi-downloads.json
+          key: pypi-downloads-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: pypi-downloads-v1-
+
+      - name: Refresh download statistics
+        run: python docs/scripts/update_pypi_downloads.py
+
       - name: Build documentation
         run: |
           cd docs
           make clean
           make html
-          
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
-        
+
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
           # Upload only the build directory
           path: './docs/build/html'
-          
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

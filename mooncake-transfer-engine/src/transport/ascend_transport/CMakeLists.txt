@@ -1,27 +1,31 @@
-if (USE_ASCEND)
-    file(GLOB ASCEND_SOURCES "hccl_transport/*.cpp")
-    add_subdirectory(hccl_transport/ascend_transport_c)
-elseif (USE_ASCEND_HETEROGENEOUS)
+if (USE_ASCEND_HETEROGENEOUS)
 	file(GLOB ASCEND_SOURCES "heterogeneous_rdma_transport/*.cpp")
 elseif (USE_UBSHMEM)
-    file(GLOB ASCEND_SOURCES "ubshmem_transport/*.cpp")
+    # utils.cpp holds the protocol_desc parser the host allocator calls.
+    file(GLOB ASCEND_SOURCES "ubshmem_transport/*.cpp" "*.cpp"
+         "ascend_direct_transport/utils.cpp")
 else ()
-    file(GLOB ASCEND_SOURCES "ascend_direct_transport/*.cpp")
+    # Ascend Direct transport. USE_ASCEND selects the same transport (see
+    # mooncake-common/common.cmake); the HCCL transport is no longer built.
+    file(GLOB ASCEND_SOURCES "ascend_direct_transport/*.cpp" "*.cpp")
 endif ()
 
-if (USE_ASCEND_DIRECT)
-    set(ADXL_HEADER_PATH "${ASCEND_INCLUDE_DIR}/adxl/adxl_engine.h")
-    if(EXISTS "${ADXL_HEADER_PATH}")
-        file(READ "${ADXL_HEADER_PATH}" ADXL_CONTENT)
-        if("${ADXL_CONTENT}" MATCHES "Status TransferAsync")
-            message(STATUS "Check TransferAsync method exist.")
-            add_compile_definitions(EXIST_ADXL_ASYNC_METHOD)
+if (USE_ASCEND_DIRECT OR USE_UBSHMEM)
+    set(ACL_RUNTIME_HEADER_PATH "${ASCEND_INCLUDE_DIR}/acl/acl_rt.h")
+    if(EXISTS "${ACL_RUNTIME_HEADER_PATH}")
+        file(READ "${ACL_RUNTIME_HEADER_PATH}" ACL_RUNTIME_CONTENT)
+        if("${ACL_RUNTIME_CONTENT}" MATCHES "aclrtMemRetainAllocationHandle")
+            message(STATUS "Ascend support fabric mem.")
+            add_compile_definitions(ASCEND_SUPPORT_FABRIC_MEM)
         else()
-            message(STATUS "TransferAsync method is not exist.")
+            message(STATUS "Ascend do not support fabric mem.")
         endif()
     else()
-        message(WARNING "Ascend direct header file is not exist")
+        message(WARNING "Acl runtime header file is not exist")
     endif()
+endif()
+
+if (USE_ASCEND_DIRECT OR USE_UBSHMEM)
     add_library(ascend_transport SHARED ${ASCEND_SOURCES})
     find_library(
             FOUND_METADEF
@@ -36,14 +40,17 @@ if (USE_ASCEND_DIRECT)
     else()
         target_link_libraries(ascend_transport PRIVATE ascendcl llm_datadist graph_base graph)
     endif()
+    # utils.cpp parses ASCEND_GLOBAL_RESOURCE_CONFIG, and the host allocator
+    # calls into it, so the shared transport carries the jsoncpp include dirs
+    # and library (classic has no TENT vendored JSON).
+    target_link_libraries(ascend_transport PRIVATE JsonCpp::JsonCpp
+                                                  ascend_allocator)
     install(TARGETS ascend_transport DESTINATION lib)
 else()
     add_library(ascend_transport OBJECT ${ASCEND_SOURCES})
 endif()
 
-if (USE_ASCEND)
-    target_link_libraries(ascend_transport PRIVATE ascend_transport_mem)
-endif()
+target_link_libraries(ascend_transport PRIVATE glog::glog)
 
 if (USE_UBSHMEM)
     target_link_libraries(ascend_transport PRIVATE ascendcl)
@@ -56,7 +63,7 @@ set_target_properties(ascend_transport
 
 target_compile_options(ascend_transport PRIVATE
                        -O2
-                       -Xlinker -export-dynamic     
+                       -Xlinker -export-dynamic
                     )
 
 target_link_options(ascend_transport PRIVATE

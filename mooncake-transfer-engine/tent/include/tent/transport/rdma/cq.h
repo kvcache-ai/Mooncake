@@ -19,6 +19,8 @@
 #include <glog/logging.h>
 #include <infiniband/verbs.h>
 
+#include <atomic>
+
 #include "tent/common/status.h"
 
 namespace mooncake {
@@ -29,6 +31,10 @@ class RdmaContext;
 class RdmaCQ {
    public:
     RdmaCQ() : cq_(nullptr), cqe_now_(0), cqe_limit_(-1), context_(nullptr) {}
+    RdmaCQ(const RdmaCQ &) = delete;
+    RdmaCQ &operator=(const RdmaCQ &) = delete;
+    RdmaCQ(RdmaCQ &&) = delete;
+    RdmaCQ &operator=(RdmaCQ &&) = delete;
 
     ~RdmaCQ();
 
@@ -38,16 +44,18 @@ class RdmaCQ {
     // ibv_post_send to HW. if there are no available CQEs, the function returns
     // false.
     //
-    // TODO handling work requests without IBV_SEND_SIGNALED
+    // Data QPs reserve quota for every posted WR, including unsignaled WRs,
+    // because a QP error can generate a flush CQE for each outstanding WR.
+    // Normal signaled completions release quota for their whole prefix.
     bool reserveQuota(int num_entries = 1);
 
     void cancelQuota(int num_entries);
 
-    int getQuota() const { return cqe_now_; }
+    int getQuota() const { return cqe_now_.load(std::memory_order_relaxed); }
 
     int maxCqe() const { return cqe_limit_; }
 
-    bool empty() const { return cqe_now_ == 0; }
+    bool empty() const { return cqe_now_.load(std::memory_order_relaxed) == 0; }
 
     int poll(int num_entries, ibv_wc *wc);
 
@@ -57,7 +65,7 @@ class RdmaCQ {
 
    private:
     ibv_cq *cq_;
-    volatile int cqe_now_;
+    std::atomic<int> cqe_now_;
     int cqe_limit_;
     RdmaContext *context_;
 };

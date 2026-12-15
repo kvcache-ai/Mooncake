@@ -1,5 +1,7 @@
 #include "common/network.h"
 
+#include "random.h"
+
 #include <cerrno>
 #include <cstring>
 #include <ifaddrs.h>
@@ -7,9 +9,9 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
-#include <random>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <vector>
 
 #include <ylt/coro_http/coro_http_client.hpp>
 
@@ -35,17 +37,9 @@ bool isPortAvailable(int port) {
 
 // AutoPortBinder implementation
 AutoPortBinder::AutoPortBinder(int min_port, int max_port)
-    : socket_fd_(-1), port_(-1), min_port_(min_port), max_port_(max_port) {
-    tryBindPort();
-}
-
-int AutoPortBinder::tryBindPort() {
-    static std::random_device rand_gen;
-    std::mt19937 gen(rand_gen());
-    std::uniform_int_distribution<> rand_dist(min_port_, max_port_);
-
+    : socket_fd_(-1), port_(-1) {
     for (int attempt = 0; attempt < 20; ++attempt) {
-        int port = rand_dist(gen);
+        int port = randomUniform(min_port, max_port);
 
         socket_fd_ = socket(AF_INET, SOCK_STREAM, 0);
         if (socket_fd_ < 0) continue;
@@ -57,22 +51,12 @@ int AutoPortBinder::tryBindPort() {
 
         if (bind(socket_fd_, (sockaddr *)&addr, sizeof(addr)) == 0) {
             port_ = port;
-            return port;
+            break;
         } else {
             close(socket_fd_);
             socket_fd_ = -1;
         }
     }
-    return -1;
-}
-
-int AutoPortBinder::rebind() {
-    if (socket_fd_ >= 0) {
-        close(socket_fd_);
-        socket_fd_ = -1;
-    }
-    port_ = -1;
-    return tryBindPort();
 }
 
 AutoPortBinder::~AutoPortBinder() {
@@ -88,6 +72,23 @@ tl::expected<std::string, int> httpGet(const std::string &url) {
         return std::string(res.resp_body);
     }
     return tl::unexpected(res.status);
+}
+
+tl::expected<void, std::string> httpDelete(const std::string &url,
+                                           std::chrono::milliseconds timeout) {
+    coro_http::coro_http_client client;
+    client.set_conn_timeout(timeout);
+    client.set_req_timeout(timeout);
+    auto res = async_simple::coro::syncAwait(
+        client.async_delete(url, "", coro_http::req_content_type::none));
+    if (res.net_err) {
+        return tl::unexpected("network error: " + res.net_err.message());
+    }
+    if (res.status != 200) {
+        return tl::unexpected("http=" + std::to_string(res.status) +
+                              " body: " + std::string(res.resp_body));
+    }
+    return {};
 }
 
 tl::expected<std::string, std::string> GetInterfaceIPv4Address(
@@ -164,6 +165,40 @@ int getFreeTcpPort() {
     int port = ntohs(addr.sin_port);
     ::close(sock);
     return port;
+}
+
+std::vector<int> getFreeTcpPorts(int count) {
+    std::vector<int> ports;
+    std::vector<int> sockets;
+    ports.reserve(count);
+    sockets.reserve(count);
+
+    for (int i = 0; i < count; ++i) {
+        int sock = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (sock < 0) break;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(0);
+        if (::bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) !=
+            0) {
+            ::close(sock);
+            break;
+        }
+        socklen_t len = sizeof(addr);
+        if (::getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &len) !=
+            0) {
+            ::close(sock);
+            break;
+        }
+        ports.push_back(ntohs(addr.sin_port));
+        sockets.push_back(sock);
+    }
+
+    for (int sock : sockets) {
+        ::close(sock);
+    }
+    return ports;
 }
 
 }  // namespace mooncake

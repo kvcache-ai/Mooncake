@@ -40,15 +40,33 @@ class RedisReplyGuard {
     redisReply *reply_;
 };
 
-RedisMetaStore::RedisMetaStore() {}
+RedisMetaStore::RedisMetaStore() : connected_(false), client_(nullptr) {}
+
+redisReply *RedisMetaStore::command(const char *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    redisReply *reply = runCommand(format, ap);
+    va_end(ap);
+    return reply;
+}
+
+redisReply *RedisMetaStore::runCommand(const char *format, va_list ap) {
+    return static_cast<redisReply *>(redisvCommand(client_, format, ap));
+}
 
 RedisMetaStore::~RedisMetaStore() { disconnect(); }
 
 Status RedisMetaStore::connect(const std::string &endpoint) {
-    return connect(endpoint, "", 0);
+    return connect(endpoint, "", "", 0);
 }
 
 Status RedisMetaStore::connect(const std::string &endpoint,
+                               const std::string &password, uint8_t db_index) {
+    return connect(endpoint, "", password, db_index);
+}
+
+Status RedisMetaStore::connect(const std::string &endpoint,
+                               const std::string &username,
                                const std::string &password, uint8_t db_index) {
     if (connected_) {
         return Status::MetadataError(
@@ -85,9 +103,15 @@ Status RedisMetaStore::connect(const std::string &endpoint,
 
     // Authenticate if password is provided
     if (!password.empty()) {
-        // Use binary-safe authentication to prevent password leakage
-        redisReply *reply = (redisReply *)redisCommand(
-            client_, "AUTH %b", password.data(), password.size());
+        redisReply *reply = nullptr;
+        if (!username.empty()) {
+            reply = (redisReply *)redisCommand(
+                client_, "AUTH %b %b", username.data(), username.size(),
+                password.data(), password.size());
+        } else {
+            reply = (redisReply *)redisCommand(
+                client_, "AUTH %b", password.data(), password.size());
+        }
         RedisReplyGuard reply_guard(reply);
 
         if (!reply || reply->type == REDIS_REPLY_ERROR) {
@@ -159,13 +183,13 @@ Status RedisMetaStore::handleRedisReply(redisReply *reply,
 }
 
 Status RedisMetaStore::get(const std::string &key, std::string &value) {
+    std::lock_guard<std::mutex> lock(client_mutex_);
     if (!connected_) {
         return Status::MetadataError("Redis connection not available" LOC_MARK);
     }
 
     // Use binary-safe formatting to prevent command injection
-    redisReply *resp =
-        (redisReply *)redisCommand(client_, "GET %b", key.data(), key.size());
+    redisReply *resp = command("GET %b", key.data(), key.size());
     RedisReplyGuard reply_guard(resp);
 
     Status status = handleRedisReply(resp, "GET '" + key + "'");
@@ -177,32 +201,33 @@ Status RedisMetaStore::get(const std::string &key, std::string &value) {
         return Status::InvalidEntry(key);
     }
 
-    value = std::string(resp->str);
+    // Use (str, len): redis values are binary-safe and may contain NULs.
+    value = std::string(resp->str, resp->len);
     return Status::OK();
 }
 
 Status RedisMetaStore::set(const std::string &key, const std::string &value) {
+    std::lock_guard<std::mutex> lock(client_mutex_);
     if (!connected_) {
         return Status::MetadataError("Redis connection not available" LOC_MARK);
     }
 
     // Use binary-safe formatting to prevent command injection
-    redisReply *resp =
-        (redisReply *)redisCommand(client_, "SET %b %b", key.data(), key.size(),
-                                   value.data(), value.size());
+    redisReply *resp = command("SET %b %b", key.data(), key.size(),
+                               value.data(), value.size());
     RedisReplyGuard reply_guard(resp);
 
     return handleRedisReply(resp, "SET '" + key + "'");
 }
 
 Status RedisMetaStore::remove(const std::string &key) {
+    std::lock_guard<std::mutex> lock(client_mutex_);
     if (!connected_) {
         return Status::MetadataError("Redis connection not available" LOC_MARK);
     }
 
     // Use binary-safe formatting to prevent command injection
-    redisReply *resp =
-        (redisReply *)redisCommand(client_, "DEL %b", key.data(), key.size());
+    redisReply *resp = command("DEL %b", key.data(), key.size());
     RedisReplyGuard reply_guard(resp);
 
     return handleRedisReply(resp, "DEL '" + key + "'");

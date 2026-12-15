@@ -1,48 +1,69 @@
 #pragma once
 
 #include <atomic>
-#include <csignal>
-#include <async_simple/Future.h>
 #include <boost/lockfree/queue.hpp>
-#include <boost/functional/hash.hpp>
+#include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <functional>
+#include <map>
 #include <memory>
-#include <future>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
-#include <ylt/coro_rpc/coro_rpc_server.hpp>
 
-#include "pyclient.h"
-#include "client_service.h"
+#include "common/client_buffer_allocation.h"
 #include "client_buffer.h"
+#include "client_service.h"
+#include "device/cuda_ipc_buffer_handle.h"
 #include "mutex.h"
-#include "utils.h"
+#include "common/network.h"
+#include "pyclient.h"
+#include "nof/nof_runtime.h"
+#include "rpc_types.h"
+#include "ssd_prefetcher.h"
+#if defined(USE_SUNRISE)
+#include "sunrise_allocator.h"
+#endif
+#include <ylt/coro_http/coro_http_server.hpp>
+#include <ylt/coro_rpc/coro_rpc_server.hpp>
+#include <ylt/coro_io/coro_io.hpp>
+#include <async_simple/coro/Lazy.h>
 
 namespace mooncake {
 
-struct CentralizedClientConfig;
-
-using ClientServiceImpl = Client;
-using ClientConfig = CentralizedClientConfig;
-
 class RealClient;
+
+namespace test {
+class PrefetchTeardownTest;
+}  // namespace test
+class NvlinkHostNumaAllocation;
+struct EgmStorePoolConfig;
+class RegisteredPinnedRegion;
+class UdsAcceptor;
+class UdsConnection;
 
 // Global resource tracker to handle cleanup on abnormal termination
 class ResourceTracker {
    public:
     // Get the singleton instance
-    static ResourceTracker& getInstance();
+    static ResourceTracker &getInstance();
 
     // Register a DistributedObjectStore instance for cleanup
-    void registerInstance(const std::shared_ptr<PyClient>& instance);
+    void registerInstance(const std::shared_ptr<PyClient> &instance);
 
    private:
     ResourceTracker();
     ~ResourceTracker();
 
     // Prevent copying
-    ResourceTracker(const ResourceTracker&) = delete;
-    ResourceTracker& operator=(const ResourceTracker&) = delete;
+    ResourceTracker(const ResourceTracker &) = delete;
+    ResourceTracker &operator=(const ResourceTracker &) = delete;
 
     // Cleanup all registered resources
     void cleanupAllResources();
@@ -73,59 +94,90 @@ class RealClient : public PyClient {
     // Factory to create shared instances and auto-register to ResourceTracker
     static std::shared_ptr<RealClient> create();
 
-    int setup(const ClientConfig& config);
+    int setup_real(
+        const std::string &local_hostname, const std::string &metadata_server,
+        size_t global_segment_size = 1024 * 1024 * 16,
+        size_t local_buffer_size = 1024 * 1024 * 16,
+        const std::string &protocol = "tcp",
+        const std::string &rdma_devices = "",
+        const std::string &master_server_addr = "127.0.0.1:50051",
+        const std::shared_ptr<TransferEngine> &transfer_engine = nullptr,
+        const std::string &ipc_socket_path = "",
+        bool enable_ssd_offload = false,
+        const std::string &ssd_offload_path = "",
+        const std::string &tenant_id = "default",
+        bool enable_client_http_server = false,
+        int client_http_port = DEFAULT_CLIENT_HTTP_PORT);
 
-    int wait_dummy_rpc_server();
+    int setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
+                    const std::string &server_address,
+                    const std::string &ipc_socket_path) {
+        // Real client does not support dummy setup
+        return -1;
+    };
 
-    int initAll(const std::string& protocol, const std::string& device_name,
-                size_t mount_segment_size = 1024 * 1024 * 16) override;
+    int initAll(const std::string &protocol, const std::string &device_name,
+                size_t mount_segment_size = 1024 * 1024 * 16);  // Default 16MB
 
-    uint64_t alloc_from_mem_pool(size_t size) override { return 0; };
+    uint64_t alloc_from_mem_pool(size_t size) { return 0; };
 
-    // Local readiness check used by the Python wrapper.
-    bool is_initialized() const override {
-        return state_.load(std::memory_order_acquire) == State::READY;
-    }
-    // Compile-time architecture, independent of setup or shutdown.
-    DeploymentMode deployment_mode() const override;
-    std::shared_ptr<ClientBufferAllocator> GetBufferAllocator() const;
+    int put(const std::string &key, std::span<const char> value,
+            const ReplicateConfig &config = ReplicateConfig{});
 
-    int put(const std::string& key, std::span<const char> value,
-            const std::optional<WriteConfig>& config = std::nullopt) override;
+    int register_buffer(void *buffer, size_t size);
 
-    int register_buffer(void* buffer, size_t size) override;
+    int unregister_buffer(void *buffer);
 
-    int unregister_buffer(void* buffer) override;
+    struct WritableBufferRegion {
+        void *base{nullptr};
+        size_t size{0};
+        size_t offset{0};
+    };
+
+    std::optional<WritableBufferRegion> resolve_writable_buffer_region(
+        void *buffer) const;
 
     /**
      * @brief Get object data directly into a pre-allocated buffer
      * @param key Key of the object to get
-     * @param buffer Pointer to the pre-allocated buffer (must be registered
-     * with register_buffer)
+     * @param buffer Pointer to a writable Store buffer
      * @param size Size of the buffer
      * @return Number of bytes read on success, negative value on error
-     * @note The buffer address must be previously registered with
-     * register_buffer() for zero-copy operations
+     * @note Direct RDMA reads require register_buffer() or the setup-time local
+     * buffer. NVLink can read directly into an ordinary device allocation.
      */
-    int64_t get_into(
-        const std::string& key, void* buffer, size_t size,
-        const std::optional<ReadConfig>& config = std::nullopt) override;
+    int64_t get_into(const std::string &key, void *buffer, size_t size);
+
+    std::vector<std::vector<std::vector<int64_t>>> get_into_ranges(
+        const std::vector<void *> &buffers,
+        const std::vector<std::vector<std::string>> &all_keys,
+        const std::vector<std::vector<std::vector<size_t>>> &all_dst_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
+        const QueryResultCache *query_result_cache = nullptr) override;
+
+    // Read only from the supplied snapshot. Never re-query a key or renew a
+    // lease: an expired snapshot fails with LEASE_EXPIRED.
+    std::vector<std::vector<std::vector<int64_t>>>
+    get_into_ranges_from_snapshot(
+        const std::vector<void *> &buffers,
+        const std::vector<std::vector<std::string>> &all_keys,
+        const std::vector<std::vector<std::vector<size_t>>> &all_dst_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
+        const QueryResultCache &query_result_cache) override;
 
     /**
-     * @brief Get object data directly into pre-allocated buffers for multiple
-     * keys (batch version)
-     * @param keys Vector of keys of the objects to get
-     * @param buffers Vector of pointers to the pre-allocated buffers
-     * @param sizes Vector of sizes of the buffers
-     * @return Vector of 64-bit integers, where each element is the number of
-     * bytes read on success, or a negative value on error
-     * @note The buffer addresses must be previously registered with
-     * register_buffer() for zero-copy operations
+     * @brief Batch query object placement/lease metadata for later read reuse
+     * @param keys Vector of keys to query
+     * @return Vector of query results in the same order as keys
      */
-    std::vector<int64_t> batch_get_into(
-        const std::vector<std::string>& keys, const std::vector<void*>& buffers,
-        const std::vector<size_t>& sizes,
-        const std::optional<ReadConfig>& config = std::nullopt) override;
+    std::vector<tl::expected<QueryResult, ErrorCode>> batch_query(
+        const std::vector<std::string> &keys) override;
+
+    std::vector<int64_t> batch_get_into(const std::vector<std::string> &keys,
+                                        const std::vector<void *> &buffers,
+                                        const std::vector<size_t> &sizes);
 
     /**
      * @brief Get object data directly into pre-allocated buffers for multiple
@@ -134,51 +186,51 @@ class RealClient : public PyClient {
      * @param all_buffers Vector of vectors of pointers to the pre-allocated
      * buffers
      * @param all_sizes Vector of vectors of sizes of the buffers
+     * @param prefer_alloc_in_same_node Group exact-size memory replicas on
+     * one segment into one transfer. A size mismatch stays on the per-key
+     * path. Ascend and ascend_direct group even when this flag is false.
      * @return Vector of integers, where each element is the number of bytes
      * read on success, or a negative value on error
-     * @note The buffer addresses must be previously registered with
-     * register_buffer() for zero-copy operations
+     * @note The buffer addresses must resolve to Store-managed registered
+     * memory, either explicit register_buffer() regions or the setup-time local
+     * buffer
      */
     std::vector<int> batch_get_into_multi_buffers(
-        const std::vector<std::string>& keys,
-        const std::vector<std::vector<void*>>& all_buffers,
-        const std::vector<std::vector<size_t>>& all_sizes,
-        bool aggregate_same_segment_task,
-        const std::optional<ReadConfig>& config = std::nullopt) override;
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        bool prefer_alloc_in_same_node);
 
     /**
      * @brief Put object data directly from a pre-allocated buffer
      * @param key Key of the object to put
-     * @param buffer Pointer to the buffer containing data (must be registered
-     * with register_buffer)
+     * @param buffer Pointer to Store-managed registered memory, either
+     * explicitly registered with register_buffer() or inside the setup-time
+     * local buffer
      * @param size Size of the data to put
      * @return 0 on success, negative value on error
-     * @note The buffer address must be previously registered with
-     * register_buffer() for zero-copy operations
+     * @note The buffer address must resolve to Store-managed registered memory,
+     * either an explicit register_buffer() region or the setup-time local
+     * buffer
      */
-    int put_from(
-        const std::string& key, void* buffer, size_t size,
-        const std::optional<WriteConfig>& config = std::nullopt) override;
+    int put_from(const std::string &key, void *buffer, size_t size,
+                 const ReplicateConfig &config = ReplicateConfig{});
 
     /**
-     * @brief Put object data directly from pre-allocated buffers for multiple
-     * keys(metadata version, better not be directly used in Python)
-     * @param keys Vector of keys of the objects to put
-     * @param buffers Vector of pointers to the pre-allocated buffers
-     * @param metadata_buffers Vector of pointers to the pre-allocated metadata
-     * buffers
-     * @param size Number of sizes of the buffers
-     * @param metadata_size Number of sizes of the metadata buffers
+     * @brief Put one object directly from a registered data buffer plus a
+     * registered metadata buffer
+     * @param key Key of the object to put
+     * @param buffer Pointer to the registered data buffer
+     * @param metadata_buffer Pointer to the registered metadata buffer
+     * @param size Size of the data buffer in bytes
+     * @param metadata_size Size of the metadata buffer in bytes
      * @param config Replication configuration
-     * @return Vector of integers, where each element is 0 on success, or a
-     * negative value on error
-     * @note The buffer addresses must be previously registered with
-     * register_buffer() for zero-copy operations
+     * @return 0 on success, negative value on error
      */
     int put_from_with_metadata(
-        const std::string& key, void* buffer, void* metadata_buffer,
+        const std::string &key, void *buffer, void *metadata_buffer,
         size_t size, size_t metadata_size,
-        const std::optional<WriteConfig>& config = std::nullopt) override;
+        const ReplicateConfig &config = ReplicateConfig{});
 
     /**
      * @brief Put object data directly from pre-allocated buffers for multiple
@@ -189,15 +241,15 @@ class RealClient : public PyClient {
      * @param config Replication configuration
      * @return Vector of integers, where each element is 0 on success, or a
      * negative value on error
-     * @note The buffer addresses must be previously registered with
-     * register_buffer() for zero-copy operations
+     * @note The buffer addresses must resolve to Store-managed registered
+     * memory, either explicit register_buffer() regions or the setup-time local
+     * buffer
      */
 
     std::vector<int> batch_put_from(
-        const std::vector<std::string>& keys, const std::vector<void*>& buffers,
-        const std::vector<size_t>& sizes,
-        const std::optional<WriteConfig>& config = std::nullopt,
-        WriteOperation operation = WriteOperation::Put) override;
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config = ReplicateConfig{});
 
     /**
      * @brief Put object data directly from multiple pre-allocated buffers for
@@ -209,26 +261,86 @@ class RealClient : public PyClient {
      * @param config Replication configuration
      * @return Vector of integers, where each element is 0 on success, or a
      * negative value on error
-     * @note The buffer addresses must be previously registered with
-     * register_buffer() for zero-copy operations
+     * @note The buffer addresses must resolve to Store-managed registered
+     * memory, either explicit register_buffer() regions or the setup-time local
+     * buffer
      */
     std::vector<int> batch_put_from_multi_buffers(
-        const std::vector<std::string>& keys,
-        const std::vector<std::vector<void*>>& all_buffers,
-        const std::vector<std::vector<size_t>>& all_sizes,
-        const std::optional<WriteConfig>& config = std::nullopt) override;
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const ReplicateConfig &config = ReplicateConfig{});
+    std::vector<int> batch_put_from_multi_buffers(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const ReplicateConfig &config, bool stage_nonlocal);
 
-    int put_parts(const std::string& key,
+    std::vector<int> batch_get_session_start(
+        const std::vector<std::string> &keys) override;
+
+    std::vector<int> batch_get_into_multi_buffer_ranges(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_src_offsets) override;
+
+    int batch_get_session_end(const std::vector<std::string> &keys) override;
+
+    std::vector<int> batch_put_session_start(
+        const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config = ReplicateConfig{}) override;
+
+    std::vector<int> batch_put_from_multi_buffer_ranges(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_dst_offsets) override;
+
+    std::vector<int> batch_put_session_end(
+        const std::vector<std::string> &keys) override;
+
+    std::vector<int> batch_put_session_revoke(
+        const std::vector<std::string> &keys) override;
+
+    int put_parts(const std::string &key,
                   std::vector<std::span<const char>> values,
-                  const std::optional<WriteConfig>& config = std::nullopt,
-                  WriteOperation operation = WriteOperation::Put) override;
+                  const ReplicateConfig &config = ReplicateConfig{});
 
-    int put_batch(
-        const std::vector<std::string>& keys,
-        const std::vector<std::span<const char>>& values,
-        const std::optional<WriteConfig>& config = std::nullopt) override;
+    int put_batch(const std::vector<std::string> &keys,
+                  const std::vector<std::span<const char>> &values,
+                  const ReplicateConfig &config = ReplicateConfig{});
 
-    [[nodiscard]] std::string get_hostname() const override;
+    int upsert(const std::string &key, std::span<const char> value,
+               const ReplicateConfig &config = ReplicateConfig{});
+
+    int upsert_from(const std::string &key, void *buffer, size_t size,
+                    const ReplicateConfig &config = ReplicateConfig{});
+    std::vector<int> batch_upsert_from(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config = ReplicateConfig{});
+
+    std::vector<int> batch_upsert_from_multi_buffers(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const ReplicateConfig &config = ReplicateConfig{});
+    std::vector<int> batch_upsert_from_multi_buffers(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const ReplicateConfig &config, bool stage_nonlocal);
+
+    int upsert_parts(const std::string &key,
+                     std::vector<std::span<const char>> values,
+                     const ReplicateConfig &config = ReplicateConfig{});
+
+    int upsert_batch(const std::vector<std::string> &keys,
+                     const std::vector<std::span<const char>> &values,
+                     const ReplicateConfig &config = ReplicateConfig{});
+
+    [[nodiscard]] std::string get_hostname() const;
 
     /**
      * @brief Get a buffer containing the data for a key
@@ -236,18 +348,7 @@ class RealClient : public PyClient {
      * @return std::shared_ptr<BufferHandle> Buffer containing the data, or
      * nullptr if error
      */
-    std::shared_ptr<BufferHandle> get_buffer(
-        const std::string& key,
-        const std::optional<ReadConfig>& config = std::nullopt) override;
-
-    /**
-     * @brief Get buffer information (address and size) for a key
-     * @param key Key to get buffer information for
-     * @return Tuple containing buffer address and size, or (0, 0) if error
-     */
-    std::tuple<uint64_t, size_t> get_buffer_info(
-        const std::string& key,
-        const std::optional<ReadConfig>& config = std::nullopt) override;
+    std::shared_ptr<BufferHandle> get_buffer(const std::string &key);
 
     /**
      * @brief Get buffers containing the data for multiple keys (batch version)
@@ -256,27 +357,41 @@ class RealClient : public PyClient {
      * data, or nullptr for each key if error
      */
     std::vector<std::shared_ptr<BufferHandle>> batch_get_buffer(
-        const std::vector<std::string>& keys,
-        const std::optional<ReadConfig>& config = std::nullopt) override;
+        const std::vector<std::string> &keys);
 
-    int remove(const std::string& key, bool force = false) override;
+    int remove(const std::string &key, bool force = false);
 
-    long removeByRegex(const std::string& str, bool force = false) override;
+    long removeByRegex(const std::string &str, bool force = false);
 
-    long removeAll(bool force = false) override;
+    long removeAll(bool force = false);
 
-    long removeAllLocal() override;
+    std::vector<int> batchRemove(const std::vector<std::string> &keys,
+                                 bool force = false);
 
-    int removeLocal(const std::string& key) override;
+    int tearDownAll();
 
-    int tearDownAll() override;
+    // Test-only seam: when set, setup_internal() builds the NoF runtime from
+    // this factory instead of CreateNofRuntime(). Not thread-safe; set before
+    // setup and reset (pass nullptr) after the test.
+    static void SetNofRuntimeFactoryForTesting(
+        std::function<NofRuntime()> factory);
+
+    // Test-only seam: when set, unregister_buffer_internal() calls this hook
+    // instead of Client::unregisterLocalMemory, so a test can replay a TE
+    // failure sequence (e.g. partial deregistration failure followed by
+    // NOT_REGISTERED) that TCP cannot produce. Not thread-safe; reset (pass
+    // nullptr) after the test.
+    static void SetTeUnregisterHookForTesting(
+        std::function<tl::expected<void, ErrorCode>(void *)> hook);
+
+    int health_check() override;
 
     /**
      * @brief Check if an object exists
      * @param key Key to check
      * @return 1 if exists, 0 if not exists, -1 if error
      */
-    int isExist(const std::string& key) override;
+    int isExist(const std::string &key);
 
     /**
      * @brief Check if multiple objects exist
@@ -284,7 +399,59 @@ class RealClient : public PyClient {
      * @return Vector of existence results: 1 if exists, 0 if not exists, -1 if
      * error
      */
-    std::vector<int> batchIsExist(const std::vector<std::string>& keys);
+    std::vector<int> batchIsExist(const std::vector<std::string> &keys);
+
+    WeightRpcResult<WeightRevisionMetadata> begin_weight_import(
+        const BeginWeightImportRequest &request) override;
+    WeightRpcResult<WeightRevisionMetadata> commit_weight_import(
+        const CommitWeightImportRequest &request) override;
+    WeightRpcResult<WeightRevisionMetadata> abort_weight_import(
+        const AbortWeightImportRequest &request) override;
+    WeightRpcResult<WeightRevisionView> get_weight_revision(
+        const GetWeightRevisionRequest &request) override;
+    WeightRpcResult<ListWeightRevisionsResponse> list_weight_revisions(
+        const ListWeightRevisionsRequest &request) override;
+    WeightRpcResult<WeightRevisionLease> acquire_weight_revision_lease(
+        const AcquireWeightRevisionLeaseRequest &request) override;
+    WeightRpcResult<WeightRevisionLease> renew_weight_revision_lease(
+        const RenewWeightRevisionLeaseRequest &request) override;
+    WeightRpcResult<void> release_weight_revision_lease(
+        const ReleaseWeightRevisionLeaseRequest &request) override;
+    WeightRpcResult<WeightResidencyOperation> start_weight_residency_operation(
+        const StartWeightResidencyOperationRequest &request) override;
+    WeightRpcResult<WeightResidencyOperation> query_weight_operation(
+        const QueryWeightOperationRequest &request) override;
+    WeightRpcResult<WeightRevisionMetadata> delete_weight_revision(
+        const DeleteWeightRevisionRequest &request) override;
+
+    /**
+     * @brief Point-in-time existence check that grants no read lease
+     * @param key Key to check
+     * @return 1 if exists, 0 if not exists, -1 if error. The object may
+     * still be evicted before a subsequent get.
+     */
+    int probeKey(const std::string &key);
+
+    /**
+     * @brief Probe multiple objects, optionally leasing the last complete
+     * candidate.
+     * @param keys Vector of keys to check
+     * @return Per-key existence results. LastHitOnly leases the last all-1
+     * candidate. Negative values indicate errors.
+     */
+    std::vector<int> batchProbeKey(const std::vector<std::string> &keys,
+                                   const GrantLeasePolicy &policy = {});
+
+    /**
+     * @brief isExist / batchIsExist with options. With
+     * ExistOptions.prefetch_to_memory and enable_ssd_prefetch configured,
+     * existing keys that turn out SSD-only get a best-effort asynchronous
+     * SSD->DRAM promotion so a later get() can hit DRAM. The synchronous
+     * path does no extra RPC (a throttle dedup plus a thread-pool enqueue).
+     */
+    int isExist(const std::string &key, const ExistOptions &options) override;
+    std::vector<int> batchIsExist(const std::vector<std::string> &keys,
+                                  const ExistOptions &options) override;
 
     /**
      * @brief Get the size of an object
@@ -292,7 +459,7 @@ class RealClient : public PyClient {
      * @return Size of the object in bytes, or -1 if error or object doesn't
      * exist
      */
-    int64_t getSize(const std::string& key) override;
+    int64_t getSize(const std::string &key);
 
     /**
      * @brief Create a copy task to replicate an object's data to target
@@ -303,8 +470,7 @@ class RealClient : public PyClient {
      * failure
      */
     tl::expected<UUID, ErrorCode> create_copy_task(
-        const std::string& key,
-        const std::vector<std::string>& targets) override;
+        const std::string &key, const std::vector<std::string> &targets);
 
     /**
      * @brief Create a move task to move an object's replica from source segment
@@ -315,9 +481,9 @@ class RealClient : public PyClient {
      * @return tl::expected<UUID, ErrorCode> Task ID on success, ErrorCode on
      * failure
      */
-    tl::expected<UUID, ErrorCode> create_move_task(
-        const std::string& key, const std::string& source,
-        const std::string& target) override;
+    tl::expected<UUID, ErrorCode> create_move_task(const std::string &key,
+                                                   const std::string &source,
+                                                   const std::string &target);
 
     /**
      * @brief Query a task by task id
@@ -325,249 +491,1037 @@ class RealClient : public PyClient {
      * @return tl::expected<QueryTaskResponse, ErrorCode> Task basic info
      * on success, ErrorCode on failure
      */
-    tl::expected<QueryTaskResponse, ErrorCode> query_task(
-        const UUID& task_id) override;
+    tl::expected<QueryTaskResponse, ErrorCode> query_task(const UUID &task_id);
 
-    // Dummy client helper functions that return tl::expected
-    tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
-    get_buffer_info_dummy_helper(const std::string& key,
-                                 const std::optional<ReadConfig>& config,
-                                 const UUID& client_id);
+    tl::expected<UUID, ErrorCode> create_drain_job(
+        const CreateDrainJobRequest &request) override;
+
+    tl::expected<UUID, ErrorCode> create_timed_drain_job(
+        const CreateDrainJobRequest &request, uint64_t timeout_ms) override;
+
+    tl::expected<QueryJobResponse, ErrorCode> query_drain_job(
+        const UUID &job_id) override;
+
+    tl::expected<void, ErrorCode> cancel_drain_job(const UUID &job_id) override;
+
+    tl::expected<ListDrainJobsResponse, ErrorCode> list_drain_jobs(
+        const DrainJobListRequest &request) override;
+
+    tl::expected<ListTasksResponse, ErrorCode> list_tasks(
+        const TaskListRequest &request) override;
+
+    tl::expected<void, ErrorCode> cancel_task(const UUID &task_id) override;
+
+    // Hot cache acquire: returns (offset, size) within the shm region.
+    // Increments ref_count to prevent eviction.
+    tl::expected<std::tuple<uint64_t, size_t>, ErrorCode> acquire_hot_cache(
+        const std::string &key);
+
+    // Hot cache release: decrements ref_count after dummy is done reading.
+    tl::expected<void, ErrorCode> release_hot_cache(const std::string &key);
+
+    // Batch hot cache acquire: returns vector of (offset, size).
+    // SIZE_MAX offset indicates cache miss for that key.
+    std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>>
+    batch_acquire_hot_cache(const std::vector<std::string> &keys);
+
+    // Batch hot cache release.
+    tl::expected<void, ErrorCode> batch_release_hot_cache(
+        const std::vector<std::string> &keys);
+
+    // Allocator-backed buffer acquire: allocates + fills, keeps handle alive.
+    // Returns (dummy_addr, size).
+    tl::expected<std::tuple<uint64_t, size_t>, ErrorCode> acquire_buffer_dummy(
+        const std::string &key, const UUID &client_id);
+
+    // Allocator-backed buffer release: frees the handle held by acquire.
+    tl::expected<void, ErrorCode> release_buffer_dummy(uint64_t dummy_addr,
+                                                       const UUID &client_id);
+
+    // Batch allocator-backed buffer acquire.
+    // Returns vector of (dummy_addr, size) per key.
+    std::vector<tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>>
+    batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
+                               const UUID &client_id);
+
+    tl::expected<std::tuple<uint64_t, size_t>, ErrorCode> allocate_buffer_dummy(
+        size_t size, const UUID &client_id);
 
     tl::expected<void, ErrorCode> put_dummy_helper(
-        const std::string& key, std::span<const char> value,
-        const std::optional<WriteConfig>& config, const UUID& client_id);
+        const std::string &key, std::span<const char> value,
+        const ReplicateConfig &config, const UUID &client_id);
+
+    tl::expected<void, ErrorCode> upsert_dummy_helper(
+        const std::string &key, std::span<const char> value,
+        const ReplicateConfig &config, const UUID &client_id);
+
+    tl::expected<void, ErrorCode> upsert_parts_dummy_helper(
+        const std::string &key, std::vector<std::span<const char>> values,
+        const ReplicateConfig &config, const UUID &client_id);
+
+    tl::expected<void, ErrorCode> upsert_from_dummy_helper(
+        const std::string &key, uint64_t dummy_buffer, size_t size,
+        const ReplicateConfig &config, const UUID &client_id);
+
+    std::vector<tl::expected<void, ErrorCode>> batch_upsert_from_dummy_helper(
+        const std::vector<std::string> &keys,
+        const std::vector<uint64_t> &dummy_buffers,
+        const std::vector<size_t> &sizes, const ReplicateConfig &config,
+        const UUID &client_id);
+
+    tl::expected<void, ErrorCode> upsert_batch_dummy_helper(
+        const std::vector<std::string> &keys,
+        const std::vector<std::span<const char>> &values,
+        const ReplicateConfig &config, const UUID &client_id);
 
     tl::expected<void, ErrorCode> put_batch_dummy_helper(
-        const std::vector<std::string>& keys,
-        const std::vector<std::span<const char>>& values,
-        const std::optional<WriteConfig>& config, const UUID& client_id);
+        const std::vector<std::string> &keys,
+        const std::vector<std::span<const char>> &values,
+        const ReplicateConfig &config, const UUID &client_id);
 
     tl::expected<void, ErrorCode> put_parts_dummy_helper(
-        const std::string& key, std::vector<std::span<const char>> values,
-        const std::optional<WriteConfig>& config, const UUID& client_id,
-        WriteOperation operation = WriteOperation::Put);
+        const std::string &key, std::vector<std::span<const char>> values,
+        const ReplicateConfig &config, const UUID &client_id);
 
-    std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_dummy_helper(
-        const std::vector<std::string>& keys,
-        const std::vector<uint64_t>& buffers, const std::vector<size_t>& sizes,
-        const std::optional<ReadConfig>& config, const UUID& client_id);
+    async_simple::coro::Lazy<std::vector<tl::expected<int64_t, ErrorCode>>>
+    batch_get_into_dummy_helper(const std::vector<std::string> &keys,
+                                const std::vector<uint64_t> &buffers,
+                                const std::vector<size_t> &sizes,
+                                int32_t device_id, const UUID &client_id);
 
     std::vector<tl::expected<void, ErrorCode>> batch_put_from_dummy_helper(
-        const std::vector<std::string>& keys,
-        const std::vector<uint64_t>& dummy_buffers,
-        const std::vector<size_t>& sizes,
-        const std::optional<WriteConfig>& config, const UUID& client_id,
-        WriteOperation operation = WriteOperation::Put);
+        const std::vector<std::string> &keys,
+        const std::vector<uint64_t> &dummy_buffers,
+        const std::vector<size_t> &sizes, const ReplicateConfig &config,
+        int32_t device_id, const UUID &client_id);
 
-    tl::expected<void, ErrorCode> unmap_shm_internal(const UUID& client_id);
+    std::vector<tl::expected<void, ErrorCode>>
+    batch_put_from_multi_buffers_dummy_helper(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const ReplicateConfig &config, int32_t device_id,
+        const UUID &client_id);
 
-    tl::expected<void, ErrorCode> unregister_shm_buffer_internal(
-        uint64_t dummy_base_addr, const UUID& client_id);
+    std::vector<tl::expected<void, ErrorCode>>
+    batch_put_from_cuda_ipc_dummy_helper(
+        const std::vector<CudaIpcWriteRequest> &requests,
+        const ReplicateConfig &config, const UUID &client_id);
 
-    // Dummy connection handshake: readiness and deployment architecture.
-    tl::expected<DeploymentMode, ErrorCode> service_ready_internal();
+    std::vector<tl::expected<void, ErrorCode>>
+    batch_upsert_from_cuda_ipc_dummy_helper(
+        const std::vector<CudaIpcWriteRequest> &requests,
+        const ReplicateConfig &config, const UUID &client_id);
 
-    // Standalone deployment enables both Dummy RPC and heartbeat monitoring.
-    tl::expected<void, ErrorCode> setup_internal(
-        const ClientConfig& config, bool enable_dummy_service = false,
-        size_t rpc_thread_count = 1, uint16_t rpc_port = 50052);
+    std::vector<tl::expected<int64_t, ErrorCode>>
+    batch_get_into_cuda_ipc_dummy_helper(
+        const std::vector<CudaIpcReadRequest> &requests, const UUID &client_id);
 
-    tl::expected<void, ErrorCode> remove_internal(const std::string& key,
-                                                  bool force = false);
+    std::vector<tl::expected<void, ErrorCode>>
+    batch_upsert_from_multi_buffers_dummy_helper(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const ReplicateConfig &config, int32_t device_id,
+        const UUID &client_id);
 
-    tl::expected<long, ErrorCode> removeByRegex_internal(const std::string& str,
-                                                         bool force = false);
+    std::vector<tl::expected<int64_t, ErrorCode>>
+    batch_get_into_multi_buffers_dummy_helper(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        bool prefer_alloc_in_same_node, int32_t device_id,
+        const UUID &client_id);
 
-    tl::expected<int64_t, ErrorCode> removeAll_internal(bool force = false);
+    tl::expected<int64_t, ErrorCode> get_into_range_shm_helper(
+        const std::string &key, uint64_t buffer, size_t dst_offset,
+        size_t src_offset, size_t size, bool size_is_buffer_capacity,
+        bool verify_checksum, const UUID &client_id);
 
-    tl::expected<int64_t, ErrorCode> removeAllLocal_internal();
+    std::vector<std::vector<std::vector<tl::expected<int64_t, ErrorCode>>>>
+    get_into_ranges_shm_helper(
+        const std::vector<uint64_t> &dummy_buffers,
+        const std::vector<std::vector<std::string>> &all_keys,
+        const std::vector<std::vector<std::vector<size_t>>> &all_dst_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
+        const std::map<std::string, CachedQueryResultResponse>
+            &cached_query_results,
+        int32_t device_id, const UUID &client_id);
 
-    tl::expected<void, ErrorCode> removeLocal_internal(const std::string& key);
+    std::vector<std::vector<std::vector<tl::expected<int64_t, ErrorCode>>>>
+    get_into_ranges_staged_shm_helper(
+        const std::vector<uint64_t> &dummy_buffers,
+        const std::vector<size_t> &dummy_buffer_sizes,
+        const std::vector<std::vector<std::string>> &all_keys,
+        const std::vector<std::vector<std::vector<size_t>>> &all_dst_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
+        const std::map<std::string, CachedQueryResultResponse>
+            &cached_query_results,
+        int32_t device_id, const UUID &client_id);
 
-    tl::expected<bool, ErrorCode> isExist_internal(const std::string& key);
-
-    std::vector<tl::expected<bool, ErrorCode>> batchIsExist_internal(
-        const std::vector<std::string>& keys);
-
-    tl::expected<int64_t, ErrorCode> getSize_internal(const std::string& key);
-
-    std::map<std::string, std::vector<ObjectDescriptor>> batch_get_replica_desc(
-        const std::vector<std::string>& keys);
-    std::vector<ObjectDescriptor> get_replica_desc(const std::string& key);
-
-    tl::expected<DummyHeartbeatResponse, ErrorCode> ping(const UUID& client_id);
-
-   private:
-    friend struct RealClientTestHelper;
-
-    struct MappedShm {
-        std::string shm_name_;
-        // Offset = real_base - dummy_base
-        uintptr_t shm_addr_offset_ = 0;
-        void* shm_buffer_ = nullptr;
-        size_t shm_size_ = 0;
-        uintptr_t dummy_base_addr_ = 0;
-    };
-
-    struct ShmContext {
-        mutable SharedMutex mutex_;
-        std::vector<MappedShm> mapped_shms_ GUARDED_BY(mutex_);
-        std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_
-            GUARDED_BY(mutex_) = nullptr;
-    };
-
-    // boost lockfree queue requires trivial assignment operator
-    struct PodUUID {
-        uint64_t first_;
-        uint64_t second_;
-    };
-
-    // Internal implementations returning native results.
     // Share mem management for dummy client
     // Modified: map_shm_internal now takes fd instead of just name
     tl::expected<void, ErrorCode> map_shm_internal(int fd,
                                                    uint64_t shm_base_addr,
                                                    size_t shm_size,
                                                    bool is_local_buffer,
-                                                   const UUID& client_id);
+                                                   const UUID &client_id);
+    tl::expected<void, ErrorCode> map_shm_internal_with_device(
+        int fd, uint64_t shm_base_addr, size_t shm_size, bool is_local_buffer,
+        int32_t physical_device_id, const UUID &client_id);
+
+    tl::expected<void, ErrorCode> unmap_shm_internal(const UUID &client_id);
+
+    tl::expected<void, ErrorCode> ascend_shm_internal(
+        uint64_t dummy_base_addr, size_t vmm_size, bool is_local_buffer,
+        const std::string &shareable_handle_bytes, int32_t device_id,
+        const UUID &client_id);
+
+    tl::expected<void, ErrorCode> ascend_ipc_shm_internal(
+        uint64_t dummy_base_addr, size_t mem_size, bool is_local_buffer,
+        const std::string &ipc_key_bytes, int32_t device_id,
+        const UUID &client_id);
+
+    tl::expected<void, ErrorCode> ascend_unmap_shm_internal(
+        const UUID &client_id);
+
+    tl::expected<bool, ErrorCode> is_shm_mapped_internal(
+        uint64_t dummy_base_addr, const UUID &client_id);
+
+    tl::expected<void, ErrorCode> unregister_shm_buffer_internal(
+        uint64_t dummy_base_addr, const UUID &client_id);
+
+    // Internal versions that return tl::expected
+    tl::expected<void, ErrorCode> service_ready_internal() { return {}; }
+
+    tl::expected<void, ErrorCode> setup_internal(
+        const std::string &local_hostname, const std::string &metadata_server,
+        size_t global_segment_size = 1024 * 1024 * 16,
+        size_t local_buffer_size = 1024 * 1024 * 16,
+        const std::string &protocol = "tcp",
+        const std::string &rdma_devices = "",
+        const std::string &master_server_addr = "127.0.0.1:50051",
+        const std::shared_ptr<TransferEngine> &transfer_engine = nullptr,
+        const std::string &ipc_socket_path = "", int local_rpc_port = 50052,
+        bool enable_ssd_offload = false, bool start_offload_rpc_server = false,
+        const std::string &ssd_offload_path = "",
+        const std::string &tenant_id = "default",
+        bool enable_client_http_server = false,
+        int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
+        bool enable_embedded_master = false);
+
+    // Overload that accepts a configuration dictionary
+    tl::expected<void, ErrorCode> setup_internal(const ConfigDict &config);
 
     tl::expected<void, ErrorCode> initAll_internal(
-        const std::string& protocol, const std::string& device_name,
+        const std::string &protocol, const std::string &device_name,
         size_t mount_segment_size = 1024 * 1024 * 16);
 
-    tl::expected<void, ErrorCode> unregister_buffer_internal(void* buffer);
+    tl::expected<void, ErrorCode> unregister_buffer_internal(void *buffer);
 
     tl::expected<void, ErrorCode> put_internal(
-        const std::string& key, std::span<const char> value,
-        const std::optional<WriteConfig>& config,
-        std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
+        const std::string &key, std::span<const char> value,
+        const ReplicateConfig &config = ReplicateConfig{},
+        const std::shared_ptr<ClientBufferAllocator> &client_buffer_allocator =
             nullptr);
 
-    tl::expected<void, ErrorCode> register_buffer_internal(void* buffer,
+    tl::expected<void, ErrorCode> register_buffer_internal(void *buffer,
                                                            size_t size);
 
-    tl::expected<int64_t, ErrorCode> get_into_internal(
-        const std::string& key, void* buffer, size_t size,
-        const std::optional<ReadConfig>& config = std::nullopt);
+    struct RangedReadMetadata {
+        QueryResult query_result;
+        Replica::Descriptor replica;
+        uint64_t total_size;
+    };
+
+    tl::expected<RangedReadMetadata, ErrorCode>
+    build_ranged_read_metadata_from_query_result(
+        const std::string &key,
+        tl::expected<QueryResult, ErrorCode> query_result);
+
+    tl::expected<RangedReadMetadata, ErrorCode> resolve_ranged_read_metadata(
+        const std::string &key,
+        const QueryResultCache *query_result_cache = nullptr,
+        bool allow_query_refresh = true);
+
+    tl::expected<int64_t, ErrorCode> execute_ranged_read(
+        const std::string &key, void *buffer, size_t dst_offset,
+        size_t src_offset, size_t size, const RangedReadMetadata &metadata,
+        bool size_is_buffer_capacity, bool verify_checksum);
+
+    tl::expected<int64_t, ErrorCode> get_into_range_internal(
+        const std::string &key, void *buffer, size_t dst_offset,
+        size_t src_offset, size_t size, bool size_is_buffer_capacity,
+        bool verify_checksum);
+
+    std::vector<std::vector<std::vector<tl::expected<int64_t, ErrorCode>>>>
+    get_into_ranges_internal(
+        const std::vector<void *> &buffers,
+        const std::vector<std::vector<std::string>> &all_keys,
+        const std::vector<std::vector<std::vector<size_t>>> &all_dst_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
+        const std::vector<size_t> *buffer_capacities = nullptr,
+        const QueryResultCache *query_result_cache = nullptr,
+        bool allow_query_refresh = true);
 
     std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_internal(
-        const std::vector<std::string>& keys, const std::vector<void*>& buffers,
-        const std::vector<size_t>& sizes,
-        const std::optional<ReadConfig>& config = std::nullopt);
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes);
+
+    using LocalDiskOffloadObjects =
+        std::unordered_map<std::string, std::vector<Slice>>;
+    using LocalDiskOffloadReader = std::function<tl::expected<void, ErrorCode>(
+        const std::string &, LocalDiskOffloadObjects &)>;
+
+    // Dependency-injected overload used to verify routing decisions without
+    // requiring multiple live SSD offload servers.
+    std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_internal(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results,
+        const LocalDiskOffloadReader &local_disk_reader);
 
     std::vector<tl::expected<int64_t, ErrorCode>>
     batch_get_into_multi_buffers_internal(
-        const std::vector<std::string>& keys,
-        const std::vector<std::vector<void*>>& all_buffers,
-        const std::vector<std::vector<size_t>>& all_sizes,
-        bool aggregate_same_segment_task,
-        const std::optional<ReadConfig>& config = std::nullopt);
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        bool prefer_alloc_in_same_node);
+
+    // Demand-side kick, shared by all get paths: a get headed for LOCAL_DISK
+    // fires one promotion attempt for those keys (best-effort, non-blocking,
+    // one dedup lookup + one pool enqueue; no RPC on the caller's thread).
+    // ignore_cooldown bypasses only this client's throttle backoff — never a
+    // master-side gate (the in-flight cap, holder check, and dedup TTL still
+    // apply). No-op unless enable_ssd_prefetch_ and the prefetcher is set up.
+    void KickPrefetchForDiskHeadedKeys(
+        const std::vector<std::string> &keys,
+        const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results,
+        const std::unordered_set<std::string> &local_endpoints);
 
     tl::expected<void, ErrorCode> put_from_internal(
-        const std::string& key, void* buffer, size_t size,
-        const std::optional<WriteConfig>& config = std::nullopt);
+        const std::string &key, void *buffer, size_t size,
+        const ReplicateConfig &config = ReplicateConfig{});
 
-    std::vector<tl::expected<void, ErrorCode>> batch_put_from_internal(
-        const std::vector<std::string>& keys, const std::vector<void*>& buffers,
-        const std::vector<size_t>& sizes,
-        const std::optional<WriteConfig>& config = std::nullopt,
-        WriteOperation operation = WriteOperation::Put);
-
-    std::vector<tl::expected<void, ErrorCode>>
-    batch_put_from_multi_buffers_internal(
-        const std::vector<std::string>& keys,
-        const std::vector<std::vector<void*>>& all_buffers,
-        const std::vector<std::vector<size_t>>& all_sizes,
-        const std::optional<WriteConfig>& config = std::nullopt);
-
-    tl::expected<void, ErrorCode> put_parts_internal(
-        const std::string& key, std::vector<std::span<const char>> values,
-        const std::optional<WriteConfig>& config,
-        std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
-            nullptr,
-        WriteOperation operation = WriteOperation::Put);
-
-    tl::expected<void, ErrorCode> put_batch_internal(
-        const std::vector<std::string>& keys,
-        const std::vector<std::span<const char>>& values,
-        const std::optional<WriteConfig>& config,
+    tl::expected<void, ErrorCode> upsert_internal(
+        const std::string &key, std::span<const char> value,
+        const ReplicateConfig &config = ReplicateConfig{},
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
             nullptr);
 
+    tl::expected<void, ErrorCode> upsert_from_internal(
+        const std::string &key, void *buffer, size_t size,
+        const ReplicateConfig &config = ReplicateConfig{});
+    std::vector<tl::expected<void, ErrorCode>> batch_upsert_from_internal(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config = ReplicateConfig{});
+
+    std::vector<tl::expected<void, ErrorCode>>
+    batch_upsert_from_multi_buffers_internal(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const ReplicateConfig &config = ReplicateConfig{},
+        bool stage_nonlocal = false);
+
+    tl::expected<void, ErrorCode> upsert_parts_internal(
+        const std::string &key, std::vector<std::span<const char>> values,
+        const ReplicateConfig &config = ReplicateConfig{},
+        std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
+            nullptr);
+
+    tl::expected<void, ErrorCode> upsert_batch_internal(
+        const std::vector<std::string> &keys,
+        const std::vector<std::span<const char>> &values,
+        const ReplicateConfig &config = ReplicateConfig{},
+        std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
+            nullptr);
+
+    std::vector<tl::expected<void, ErrorCode>> batch_put_from_internal(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config = ReplicateConfig{});
+
+    std::vector<tl::expected<void, ErrorCode>>
+    batch_put_from_multi_buffers_internal(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const ReplicateConfig &config = ReplicateConfig{},
+        bool stage_nonlocal = false);
+
+    tl::expected<void, ErrorCode> put_parts_internal(
+        const std::string &key,
+        const std::vector<std::span<const char>> &values,
+        const ReplicateConfig &config = ReplicateConfig{},
+        const std::shared_ptr<ClientBufferAllocator> &client_buffer_allocator =
+            nullptr);
+
+    tl::expected<void, ErrorCode> put_batch_internal(
+        const std::vector<std::string> &keys,
+        const std::vector<std::span<const char>> &values,
+        const ReplicateConfig &config = ReplicateConfig{},
+        const std::shared_ptr<ClientBufferAllocator> &client_buffer_allocator =
+            nullptr);
+
+    tl::expected<void, ErrorCode> remove_internal(const std::string &key,
+                                                  bool force = false);
+
+    tl::expected<long, ErrorCode> removeByRegex_internal(const std::string &str,
+                                                         bool force = false);
+
+    tl::expected<int64_t, ErrorCode> removeAll_internal(bool force = false);
+
+    std::vector<tl::expected<void, ErrorCode>> batchRemove_internal(
+        const std::vector<std::string> &keys, bool force = false);
+
     tl::expected<void, ErrorCode> tearDownAll_internal();
 
+    // Idempotently releases this client's NoF registrations for all recorded
+    // user buffers; failures keep their records and latch
+    // nof_buffer_cleanup_failed_.
+    ErrorCode CleanupNofRegisteredBuffers();
+
+    tl::expected<bool, ErrorCode> isExist_internal(const std::string &key);
+
+    std::vector<tl::expected<bool, ErrorCode>> batchIsExist_internal(
+        const std::vector<std::string> &keys);
+
+    tl::expected<bool, ErrorCode> probeKey_internal(const std::string &key);
+
+    std::vector<tl::expected<bool, ErrorCode>> batchProbeKey_internal(
+        const std::vector<std::string> &keys, const GrantLeasePolicy &policy);
+
+    tl::expected<int64_t, ErrorCode> getSize_internal(const std::string &key);
+
+    // Whether a failed LOCAL_DISK read was healed: the owner proved the
+    // backing file gone and the replica was evicted (kEvicted), the file is
+    // actually present so the failure was transient (kPresent), or nothing
+    // could be determined (kUnknown).
+    enum class DiskReadHealResult { kEvicted, kPresent, kUnknown };
+
+    // Read-side counterpart of the Put-path heal: ask the (possibly remote)
+    // replica owner over the offload RPC to verify the backing file; the
+    // owner evicts its own replica when the file is proven gone (the master
+    // scopes LOCAL_DISK eviction to the owning client). A present or
+    // undetermined answer never evicts. resolved_tenant_id is the tenant scope
+    // the master resolved for the query that produced this replica, forwarded
+    // to the owner so it probes and evicts under the exact write scope.
+    DiskReadHealResult heal_disk_replica_for_read(
+        const std::string &key, const Replica::Descriptor &local_disk_replica,
+        const std::optional<std::string> &resolved_tenant_id = std::nullopt);
+
     std::shared_ptr<BufferHandle> get_buffer_internal(
-        const std::string& key,
-        std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
+        const std::string &key,
+        const std::shared_ptr<ClientBufferAllocator> &client_buffer_allocator =
             nullptr,
-        const std::optional<ReadConfig>& config = std::nullopt);
+        bool heal_dangling_disk_replica = true);
 
     std::vector<std::shared_ptr<BufferHandle>> batch_get_buffer_internal(
-        const std::vector<std::string>& keys,
-        const std::optional<ReadConfig>& config = std::nullopt);
+        const std::vector<std::string> &keys,
+        const std::shared_ptr<ClientBufferAllocator> &client_buffer_allocator =
+            nullptr,
+        // The dangling-replica heal retry calls back into this function;
+        // it passes false here so a replica whose file exists but keeps
+        // failing to read surfaces its error instead of recursing forever.
+        bool heal_dangling_disk_replica = true);
 
-    std::shared_ptr<ShmContext> find_shm_context(const UUID& client_id);
+    std::map<std::string, std::vector<Replica::Descriptor>>
+    batch_get_replica_desc(const std::vector<std::string> &keys);
+    std::vector<CachedQueryResultResponse> batch_get_query_results(
+        const std::vector<std::string> &keys);
+    std::vector<Replica::Descriptor> get_replica_desc(const std::string &key);
 
-    void dummy_client_monitor_func();
-    ErrorCode start_dummy_client_monitor();
-    ErrorCode stop_dummy_client_monitor();
+    std::vector<std::string> batch_replica_clear(
+        const std::vector<std::string> &keys,
+        const std::string &segment_name = "") override;
 
-    ErrorCode start_ipc_server();
-    ErrorCode stop_ipc_server();
-    void ipc_server_func(int server_sock);
+    tl::expected<PingResponse, ErrorCode> ping(const UUID &client_id);
 
-    ErrorCode start_dummy_rpc_server(size_t thread_count, uint16_t port);
+    async_simple::coro::Lazy<
+        tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
+    batch_get_offload_object(const std::vector<std::string> &keys,
+                             const std::vector<int64_t> &sizes);
 
-    static tl::expected<void, ErrorCode> ValidateWriteOperation(
-        WriteOperation operation, const std::optional<WriteConfig>& config);
+    async_simple::coro::Lazy<
+        tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
+    batch_get_offload_object_ranges(const std::vector<std::string> &keys,
+                                    const std::vector<int64_t> &offsets,
+                                    const std::vector<int64_t> &sizes,
+                                    const std::vector<int64_t> &object_sizes);
 
-    // Preserve the six legacy write-entry restrictions without constraining
-    // native Put/BatchPut or the multi-buffer write entry.
-    static tl::expected<void, ErrorCode> ValidateWriteEntryConfig(
-        const std::optional<WriteConfig>& config);
+    /**
+     * @brief Releases buffer associated with a specific batch_id.
+     * Called by remote client after transfer completion.
+     * @param batch_id The unique identifier of the batch to release
+     * @return true if batch was found and released, false otherwise
+     */
+    bool release_offload_buffer(uint64_t batch_id);
 
-    static tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode>
-    CreateService(const ClientConfig& config);
+    /**
+     * @brief RPC handler: a remote requester asks this node (the LOCAL_DISK
+     * holder) to prefetch-promote the given keys into DRAM. Best-effort and
+     * asynchronous; returns false when prefetch is disabled or SSD offload
+     * is not set up here.
+     */
+    bool prefetch_offload_object(const std::vector<std::string> &keys,
+                                 const std::vector<int64_t> &sizes,
+                                 const std::string &tenant_id);
 
-    void register_dummy_rpc_handlers();
+    /**
+     * @brief Verifies each key's backing offload file on this (the replica
+     * owner's) disk and evicts this client's own replica when the file is
+     * proven gone. Called by a reader over the offload RPC when a read failed
+     * against one of this client's LOCAL_DISK replicas; the eviction has to
+     * happen here because the master scopes replica eviction to the owning
+     * client.
+     * @param request The reader's tenant (the write path scopes offload
+     * files by the object's recorded tenant, which the reader necessarily
+     * shares) and the object keys to verify
+     * @return Per-key tri-state in request order (present, evicted,
+     * undetermined)
+     */
+    async_simple::coro::Lazy<tl::expected<VerifyDiskReplicaResponse, ErrorCode>>
+    verify_disk_replica(const VerifyDiskReplicaRequest &request);
 
-   private:
-    std::string protocol_;
+    /**
+     * @brief Retrieves multiple stored objects from a remote service.
+     * @param target_rpc_service_addr Address of the remote RPC service (e.g.,
+     "ip:port").
 
-    mutable SharedMutex dummy_client_mutex_;
-    std::unordered_map<UUID, std::shared_ptr<ShmContext>, boost::hash<UUID>>
-        shm_contexts_ GUARDED_BY(dummy_client_mutex_);
+     */
+    struct OffloadReadRange {
+        uint64_t source_offset;
+        int64_t object_size;
+    };
+
+    tl::expected<void, ErrorCode> batch_get_into_offload_object_internal(
+        const std::string &target_rpc_service_addr,
+        std::unordered_map<std::string, std::vector<Slice>> &objects,
+        const OffloadReadRange *read_range = nullptr);
+
+    // Owner restore for LOCAL_DISK: RPC batch_get_offload_object or
+    // BatchGetLocal. Callers copy out of the restored arena (sequential
+    // BatchGetOffloadObject or session BatchTransferReadOffloadRanges) while
+    // the returned lease is alive; the destructor releases the owner buffer.
+    // allow_pinned: sequential memcpy may restore into the unregistered pinned
+    // arena. Session scatter is TE-only, so it must pass false and land in the
+    // owner's registered client buffer.
+    class OffloadRestoreLease;
+    tl::expected<std::unique_ptr<OffloadRestoreLease>, ErrorCode>
+    restore_offload_objects(
+        const std::string &target_rpc_service_addr,
+        const std::vector<std::string> &keys,
+        const std::vector<int64_t> &restore_sizes,
+        const std::unordered_map<std::string, std::vector<Slice>> &objects,
+        bool allow_pinned = true,
+        const std::vector<int64_t> *value_offsets = nullptr,
+        const std::vector<int64_t> *object_sizes = nullptr);
+
+    bool can_use_pinned_restore_arena(
+        const std::string &target_rpc_service_addr,
+        const std::unordered_map<std::string, std::vector<Slice>> &objects)
+        const;
+
+    int64_t get_offload_rpc_read_count() const {
+        return offload_rpc_read_count_.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * @brief Mount a shared memory file region and return segment ids.
+     *        Protocols with a registration limit split larger regions into
+     *        multiple chunks. RealClient will open(path) + mmap internally
+     *        for each chunk.
+     */
+    int mountSegment(const std::string &path, size_t offset, size_t size,
+                     const std::string &protocol, const std::string &location,
+                     std::vector<std::string> &out_segment_ids);
+
+    /**
+     * @brief Unmount segments by their ids and clean up local mmap/fd.
+     * @param grace_period_seconds 0 = immediate unmount (legacy behavior).
+     */
+    int unmountSegment(const std::vector<std::string> &segment_ids,
+                       uint64_t grace_period_seconds = 0);
+
+    /**
+     * @brief Allocate memory internally and mount segments to master.
+     *        Protocols with a registration limit split larger regions.
+     *        Memory is allocated via allocate_buffer_allocator_memory.
+     *        The actual allocated size (aligned up to Slab::kSize) is written
+     *        to out_allocated_size if non-null.
+     */
+    int allocateAndMountSegment(size_t size, const std::string &protocol,
+                                const std::string &location,
+                                std::vector<std::string> &out_segment_ids,
+                                size_t *out_allocated_size = nullptr);
+
+    /**
+     * @brief Unmount segments by their ids and free locally allocated memory.
+     * @param grace_period_seconds 0 = immediate unmount (legacy behavior).
+     */
+    int unmountAndFreeSegment(const std::vector<std::string> &segment_ids,
+                              uint64_t grace_period_seconds = 0);
+
+    /**
+     * @brief Deregister this store's disk tier from the master and wait out a
+     * grace period, so a planned shutdown stops being advertised as an owner
+     * of offloaded keys before it stops serving them. No-op when SSD offload
+     * is not enabled on this client.
+     */
+    int drainLocalDiskSegment(uint64_t grace_period_seconds = 0);
+
+    struct MountedSegmentRecord {
+        void *mmap_base = nullptr;
+        size_t size = 0;
+        std::string path;
+    };
+
+    struct AllocatedSegmentRecord {
+        void *base = nullptr;
+        size_t size = 0;
+        std::string protocol;
+        std::shared_ptr<RegisteredPinnedRegion> pinned_region;
+    };
+
+    void FreeAllocatedStoreSegment(AllocatedSegmentRecord &record);
+
+    std::vector<tl::expected<void, ErrorCode>>
+    batch_write_from_cuda_ipc_dummy_helper(
+        const std::vector<CudaIpcWriteRequest> &requests,
+        const ReplicateConfig &config, const UUID &client_id, bool is_upsert);
+
+    std::unique_ptr<AutoPortBinder> port_binder_ = nullptr;
+
+    struct SegmentDeleter {
+        void operator()(void *ptr) {
+            if (ptr) {
+                free(ptr);
+            }
+        }
+    };
+
+    struct HugepageSegmentDeleter {
+        size_t size = 0;
+        void operator()(void *ptr) const {
+            if (ptr && size > 0) {
+                free_buffer_mmap_memory(ptr, size);
+            }
+        }
+    };
+
+    struct AscendSegmentDeleter {
+        std::string protocol = "ascend";
+        void operator()(void *ptr) {
+            if (ptr) {
+                free_memory(protocol.c_str(), ptr);
+            }
+        }
+    };
+
+    struct UbSegmentDeleter {
+        size_t size = 0;
+        std::string protocol = "ub";
+        void operator()(void *ptr) const {
+            if (ptr && size > 0) {
+                free_memory(protocol.c_str(), ptr);
+            }
+        }
+    };
+
+#ifdef USE_VRAM_SEGMENT
+    struct VRAMSegmentDeleter {
+        void operator()(void *ptr) {
+            if (ptr) {
+                free_memory("vram", ptr);
+            }
+        }
+    };
+#endif
+
+#if defined(USE_SUNRISE)
+    struct SunriseSegmentDeleter {
+        void operator()(void *ptr) {
+            if (ptr) {
+                sunrise_free_memory(ptr);
+            }
+        }
+    };
+#endif
+
+#ifdef USE_MEMFABRIC
+    struct MemFabricSegmentDeleter {
+        std::string protocol = "ascend";
+        void operator()(void *ptr) {
+            if (ptr) {
+                free_memory(protocol.c_str(), ptr);
+            }
+        }
+    };
+#endif
+
+    std::vector<std::unique_ptr<void, HugepageSegmentDeleter>>
+        hugepage_segment_ptrs_;
+    std::vector<std::unique_ptr<void, SegmentDeleter>> segment_ptrs_;
+    std::vector<std::unique_ptr<void, AscendSegmentDeleter>>
+        ascend_segment_ptrs_;
+#ifdef USE_MEMFABRIC
+    std::vector<std::unique_ptr<void, MemFabricSegmentDeleter>>
+        memfabric_segment_ptrs_;
+#endif
+    std::vector<std::unique_ptr<void, UbSegmentDeleter>> ub_segment_ptrs_;
+#ifdef USE_VRAM_SEGMENT
+    std::vector<std::unique_ptr<void, VRAMSegmentDeleter>> vram_segment_ptrs_;
+#endif
+#if defined(USE_SUNRISE)
+    std::vector<std::unique_ptr<void, SunriseSegmentDeleter>>
+        sunrise_segment_ptrs_;
+#endif
+    std::vector<std::shared_ptr<RegisteredPinnedRegion>>
+        setup_segment_pinned_regions_;
+    bool setup_segment_memory_must_leak_ = false;
+    std::string protocol;
+    std::string device_name;
+    std::string local_hostname;
+    std::string local_rpc_addr;
+    std::unique_ptr<coro_rpc::coro_rpc_server> offload_rpc_server_;
+    int offload_rpc_port_ = 0;
+
+    // SSD prefetch (best-effort SSD->DRAM promotion on exist probes). Off
+    // unless enable_ssd_prefetch is set in the config; knobs are read from
+    // the config dict in setup_internal. See
+    // docs/source/design/store/ssd-prefetch.md.
+    std::unique_ptr<SsdPrefetcher> prefetcher_;
+    bool enable_ssd_prefetch_ = false;
+    int64_t ssd_prefetch_cooldown_sec_ = DEFAULT_SSD_PREFETCH_COOLDOWN_SEC;
+    int64_t ssd_prefetch_dedup_ttl_sec_ = DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC;
+    bool use_hugepage_ = false;
+    // NoF runtime (initiator + DMA allocator) created during setup_internal.
+    // Both components are additionally owned by client_ /
+    // client_buffer_allocator_ (in the PyClient base), so member declaration
+    // order is not load-bearing.
+    NofRuntime nof_runtime_{};
+
+    struct MappedShm {
+        std::string shm_name;
+        // Offset = real_base - dummy_base
+        uintptr_t shm_addr_offset = 0;
+        void *shm_buffer = nullptr;
+        size_t shm_size = 0;
+        uintptr_t dummy_base_addr = 0;
+        // Whether this receiver-side mapping was registered with SPDK for NoF
+        // zero-copy (see RealClient::map_shm_internal_with_device). Must be
+        // unregistered before munmap on every teardown path.
+        bool spdk_registered = false;
+        // Set when the transfer engine's unregisterLocalMemory() failed during
+        // teardown: TE still holds this region (RdmaTransport does not
+        // deregister the MR when the metadata update fails, and
+        // TransferEngineImpl keeps its region record), so the mapping must not
+        // be munmapped until a later retry releases it (see
+        // RetryQuarantinedShmsLocked).
+        bool te_unregister_pending = false;
+        bool is_ascend = false;
+        bool is_ipc = false;
+        // Ascend physical device id from dummy (dummy-real RPC).
+        int32_t device_id = kInvalidPhysicalDeviceId;
+        uint64_t vmm_handle = 0;
+        std::string ipc_key_data;
+    };
+
+    struct ShmContext {
+        // List of all mapped shared memory for this client
+        std::vector<MappedShm> mapped_shms;
+        std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
+            nullptr;
+        // Buffers held by dummy via acquire_buffer; keyed by dummy address
+        // Acquires pin mappings with dummy_client_mutex_ shared during I/O.
+        // Serialize their inserts here; other accesses hold
+        // dummy_client_mutex_ exclusively.
+        std::mutex handles_mutex;
+        std::unordered_map<uint64_t, std::shared_ptr<BufferHandle>>
+            active_handles;
+    };
+    mutable std::shared_mutex dummy_client_mutex_;
+    std::unordered_map<UUID, ShmContext, boost::hash<UUID>> shm_contexts_;
+
+    mutable std::shared_mutex registered_buffer_mutex_;
+    struct BufferRegistrationRecord {
+        size_t size;
+    };
+    // A present record means "registered OR cleanup-pending": a record is
+    // retained when NoF/TE cleanup failed, in which case the buffer must
+    // stay mapped until the cleanup retry succeeds (or process exit).
+    std::unordered_map<void *, BufferRegistrationRecord>
+        registered_buffer_sizes_;
+    std::optional<WritableBufferRegion> local_buffer_region_;
+
+    // KV transfer sessions (process-local; not shared with DummyClient).
+    // get_sessions_ stores a FilterQueryResult'd QueryResult (single complete
+    // supported replica + lease); ranges only compare lease locally (no
+    // Master). MEMORY uses BatchTransferReadRanges; DFS reads through
+    // request-scoped staging; LOCAL_DISK restores on the owner then
+    // BatchTransferReadOffloadRanges; DISK BatchGets into a temp buffer then
+    // scatters by src_offset.
+    // Put sessions track writable + inflight so end/revoke can seal the
+    // session and wait for outstanding range writes before finalize/free.
+    struct PutSessionEntry {
+        std::vector<Replica::Descriptor> replicas;
+        uint64_t object_size{0};
+        ReplicaWriteMode write_mode{ReplicaWriteMode::SINGLE_REPLICA};
+        bool writable{true};
+        size_t inflight_transfers{0};
+    };
+    mutable std::mutex session_mutex_;
+    std::condition_variable session_cv_;
+    std::unordered_map<std::string, QueryResult> get_sessions_;
+    std::unordered_map<std::string, PutSessionEntry> put_sessions_;
+
+    void wait_session_put_idle(std::unique_lock<std::mutex> &lock,
+                               const std::vector<std::string> &keys);
+
+    // Dummy VA -> real VA using mapped_shms; last_hit_shm caches locality.
+    bool map_dummy_range_in_shm(const MappedShm &shm, uint64_t dummy_addr,
+                                size_t offset, size_t size,
+                                void *&out_real) const;
+
+    bool map_dummy_buffer_to_real(const ShmContext &shm_ctx,
+                                  uint64_t dummy_addr, size_t buf_size,
+                                  const MappedShm *&last_hit_shm,
+                                  void *&out_real,
+                                  size_t *out_capacity = nullptr) const;
+
+    bool map_dummy_buffer_range_to_real(const ShmContext &shm_ctx,
+                                        uint64_t dummy_addr, size_t dst_offset,
+                                        size_t size, void *&out_real) const;
+
+    std::vector<std::vector<std::vector<tl::expected<int64_t, ErrorCode>>>>
+    get_into_ranges_shm_helper_impl(
+        const std::vector<uint64_t> &dummy_buffers,
+        const std::vector<size_t> &dummy_buffer_sizes,
+        const std::vector<size_t> *buffer_capacities,
+        const std::vector<std::vector<std::string>> &all_keys,
+        const std::vector<std::vector<std::vector<size_t>>> &all_dst_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
+        const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
+        const std::map<std::string, CachedQueryResultResponse>
+            &cached_query_results,
+        int32_t device_id, const UUID &client_id);
+
+    tl::expected<std::vector<void *>, ErrorCode> map_dummy_addrs_to_real_ptrs(
+        const ShmContext &context, const std::vector<uint64_t> &dummy_addrs,
+        const std::vector<size_t> &sizes, const UUID &client_id,
+        std::vector<size_t> *capacities = nullptr) const;
+
+    tl::expected<std::vector<std::vector<void *>>, ErrorCode>
+    map_dummy_nested_addrs_to_real_ptrs(
+        const ShmContext &context,
+        const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::string> &keys, const UUID &client_id) const;
+
+    // Reject new work once teardown begins; cleanup calls serialize to
+    // completion
+    std::atomic<bool> closed_{false};
+
+    // Latched when teardown's NoF buffer cleanup failed: repeat teardown
+    // calls retry the cleanup and keep reporting the failure until it heals.
+    std::atomic<bool> nof_buffer_cleanup_failed_{false};
+
+    // Counts every LOCAL_DISK read served via peer offload-RPC.
+    std::atomic<int64_t> offload_rpc_read_count_{0};
 
     // Dummy Client manage related members
+    void dummy_client_monitor_func();
+    int start_dummy_client_monitor();
+    void stop_dummy_client_monitor();
     std::thread dummy_client_monitor_thread_;
     std::atomic<bool> dummy_client_monitor_running_{false};
     static constexpr uint64_t kDummyClientMonitorSleepMs =
         1000;  // 1000 ms sleep between client monitor checks
+    // boost lockfree queue requires trivial assignment operator
+    struct PodUUID {
+        uint64_t first;
+        uint64_t second;
+    };
     static constexpr size_t kDummyClientPingQueueSize =
         128 * 1024;  // Size of the client ping queue
     boost::lockfree::queue<PodUUID> dummy_client_ping_queue_{
         kDummyClientPingQueueSize};
-    const int64_t dummy_client_live_ttl_sec_ =
-        DEFAULT_DUMMY_CLIENT_LIVE_TTL_SEC;
+    const int64_t dummy_client_live_ttl_sec_ = DEFAULT_CLIENT_LIVE_TTL_SEC;
+    int64_t view_version_ = 0;
 
     // IPC Server members for receiving FD from Dummy Clients
     std::string ipc_socket_path_;
-    std::jthread ipc_thread_;
-    std::atomic<bool> ipc_running_{false};
+    std::unique_ptr<UdsAcceptor> uds_acceptor_;
+    int start_ipc_server();
+    int stop_ipc_server();
+    // Embedded HTTP server for health-check / metrics
+    std::unique_ptr<coro_http::coro_http_server> http_server_;
+    int start_http_server(int port);
+    void stop_http_server();
 
-    // The alias names the native class itself, not a forwarding wrapper.
-    std::shared_ptr<ClientServiceImpl> client_service_;
+    void handle_ipc_shm_register(UdsConnection &connection);
+    void handle_ipc_shm_fd_request(UdsConnection &connection);
 
-    // Serializes setup/teardown, including resource initialization and cleanup.
-    // Only setup/teardown holds this mutex.
-    std::mutex lifecycle_mutex_;
-    enum class State { UNINITIALIZED, READY, CLOSING, CLOSED };
-    // Publishes lifecycle state for status queries and deployment management
-    // without taking the lifecycle mutex.
-    std::atomic<State> state_{State::UNINITIALIZED};
-    std::unique_ptr<coro_rpc::coro_rpc_server> dummy_rpc_server_;
-    async_simple::Future<coro_rpc::err_code> dummy_rpc_exit_{nullptr};
+    void teardown_ascend_shm_buffer(MappedShm &shm);
+    tl::expected<void, ErrorCode> setup_ascend_internal(
+        size_t local_buffer_size);
+
+   private:
+    tl::expected<std::string, ErrorCode> StartEmbeddedMaster(
+        bool enable_ssd_offload);
+
+    std::mutex teardown_mutex_;
+    ErrorCode storage_shutdown_error_ = ErrorCode::OK;
+    RpcDrainGuard offload_rpc_drain_;
+    friend class RealClientShutdownTestPeer;
+    std::unique_ptr<class EmbeddedMaster> embedded_master_;
+
+    struct SessionRangeReadRequest {
+        std::string object_key;
+        size_t result_index;
+        Replica::Descriptor selected_replica;
+        QueryResult cached_query_result;
+        std::vector<void *> destination_buffers;
+        std::vector<size_t> range_sizes;
+        std::vector<size_t> source_offsets;
+        size_t transferred_bytes;
+        std::chrono::steady_clock::time_point lease_deadline;
+    };
+
+    struct SessionRangeReadPlan {
+        std::vector<SessionRangeReadRequest> memory_requests;
+        std::vector<SessionRangeReadRequest> dfs_requests;
+        std::vector<SessionRangeReadRequest> local_disk_requests;
+        std::vector<SessionRangeReadRequest> disk_requests;
+    };
+
+    struct DfsSessionStagingArena {
+        std::shared_ptr<BufferHandle> staging_buffer;
+        std::unordered_map<std::string, size_t> object_offsets;
+        std::vector<std::string> object_keys;
+        std::vector<QueryResult> cached_query_results;
+        std::unordered_map<std::string, std::vector<Slice>> object_slices;
+        std::unordered_map<std::string, uint64_t> window_offsets;
+        std::unordered_map<std::string, uint64_t> window_lengths;
+    };
+
+    bool validate_session_range_batch_arguments(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_src_offsets) const;
+
+    std::vector<SessionRangeReadRequest> prepare_session_range_read_requests(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_src_offsets,
+        std::vector<int> &results);
+
+    SessionRangeReadPlan classify_session_range_read_requests(
+        std::vector<SessionRangeReadRequest> requests,
+        std::vector<int> &results);
+
+    void execute_session_memory_range_reads(
+        const std::vector<SessionRangeReadRequest> &requests,
+        std::vector<int> &results);
+
+    DfsSessionStagingArena build_dfs_session_staging_arena(
+        const std::vector<SessionRangeReadRequest> &requests,
+        std::vector<int> &results);
+
+    bool session_range_requests_target_device(
+        const std::vector<SessionRangeReadRequest> &requests) const;
+
+    void execute_session_dfs_range_reads(
+        const std::vector<SessionRangeReadRequest> &requests,
+        std::vector<int> &results);
+
+    void execute_session_local_disk_range_reads(
+        const std::vector<SessionRangeReadRequest> &requests,
+        std::vector<int> &results);
+
+    void execute_session_disk_range_reads(
+        const std::vector<SessionRangeReadRequest> &requests,
+        std::vector<int> &results);
+
+    tl::expected<void, ErrorCode> scatter_session_range_read(
+        const SessionRangeReadRequest &request, const void *staging_buffer,
+        uint64_t window_offset) const;
+
+    void complete_staged_session_range_read(
+        const SessionRangeReadRequest &request, const void *staging_buffer,
+        uint64_t window_offset, std::vector<int> &results);
+
+    bool invalidate_expired_get_session(const SessionRangeReadRequest &request,
+                                        std::vector<int> &results);
+
+    void mark_get_session_lease_expired_locked(
+        const SessionRangeReadRequest &request, std::vector<int> &results);
+
+    static void fail_file_backed_requests_for_key(
+        const std::vector<SessionRangeReadRequest> &requests,
+        const std::string &object_key, ErrorCode error,
+        std::vector<int> &results);
+
+    tl::expected<void, ErrorCode> setup_internal(
+        const EgmStorePoolConfig &egm_config, const std::string &local_hostname,
+        const std::string &metadata_server, size_t global_segment_size,
+        size_t local_buffer_size, const std::string &protocol,
+        const std::string &rdma_devices, const std::string &master_server_addr,
+        const std::shared_ptr<TransferEngine> &transfer_engine,
+        const std::string &ipc_socket_path, int local_rpc_port,
+        bool enable_ssd_offload, bool start_offload_rpc_server,
+        const std::string &ssd_offload_path, const std::string &tenant_id,
+        bool enable_client_http_server, int client_http_port,
+        bool enable_embedded_master);
+
+    friend class DirectGpuReadTest;
+    friend class test::PrefetchTeardownTest;
+    friend class RangedDiskLeaseTest;
+
+    bool can_use_direct_memory_read(const Replica::Descriptor &replica,
+                                    void *buffer, size_t size) const;
+
+    // DFS replicas whose fs adapter accepts arbitrary host read buffers are
+    // read straight into host destinations; device destinations, more than
+    // IOV_MAX destinations and other DFS adapters keep the staging buffer.
+    bool can_use_direct_dfs_read(const Replica::Descriptor &replica,
+                                 const std::vector<void *> &buffers) const;
+
+    std::unordered_map<std::string, MountedSegmentRecord>
+        mounted_segment_records_;
+    std::mutex mounted_segment_records_mutex_;
+
+    std::unordered_map<std::string, AllocatedSegmentRecord>
+        allocated_segment_records_;
+    std::mutex allocated_segment_records_mutex_;
+
+    // Owners awaiting teardown, including mounts without a Client record.
+    std::vector<std::unique_ptr<NvlinkHostNumaAllocation>> egm_segment_ptrs_;
+
+    void ReleaseMountedSegmentRecord(const std::string &segment_id);
+    void ReleaseAllMountedSegmentRecords();
+    void ReleaseAllocatedSegmentRecord(const std::string &segment_id);
+    void ReleaseAllAllocatedSegmentRecords();
+
+    // MappedShm whose spdk_mem_unregister() (spdk_registered) or transfer
+    // engine unregisterLocalMemory() (te_unregister_pending) failed during
+    // teardown. The mapping is deliberately retained (never munmapped) so
+    // neither SPDK nor the transfer engine keeps a registration to a
+    // freed/reused VA; retried on later teardown entry points. Guarded by
+    // dummy_client_mutex_.
+    std::vector<MappedShm> quarantine_shms_;
+
+    // Re-attempt TE + SPDK unregister and munmap of quarantine_shms_. Caller
+    // must hold dummy_client_mutex_. Failures stay quarantined; returns OK
+    // only when nothing remains quarantined.
+    ErrorCode RetryQuarantinedShmsLocked();
 };
 
 }  // namespace mooncake

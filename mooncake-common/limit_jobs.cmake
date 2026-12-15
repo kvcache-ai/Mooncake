@@ -1,10 +1,15 @@
-# Limit compile/link parallelism by memory and CPU; cap hosted runners at 3.
-# Overrides: PARALLEL_COMPILE_JOBS, PARALLEL_LINK_JOBS,
-# MAX_COMPILER_MEMORY_MB (1500), MAX_LINKER_MEMORY_MB (4000).
-# TODO(F02-T006, replace-in=UPG2-F01-public-build): Reconcile this implementation
-# with fixed U during UPG2 public-build merge review, before UPG2 reception.
-# receiver=UPG2-F01-public-build; retain required limits and verify consumers.
-# Source: F02-B05 audit, Codex, 2026-11-12; replaces legacy MAIN-001.1.
+# limit_jobs.cmake — Memory-aware build parallelism
+#
+# Auto-detects available memory and CPU count, calculates safe parallel job
+# limits for compilation and linking separately. With Ninja, creates job pools
+# so compilation uses many cores while memory-heavy linking is restricted.
+# On GitHub-hosted runners compile jobs are capped at 3 and link jobs at 1.
+#
+# User overrides (cmake -D...):
+#   PARALLEL_COMPILE_JOBS  — override compile parallelism
+#   PARALLEL_LINK_JOBS     — override link parallelism
+#   MAX_COMPILER_MEMORY_MB — per-compile-job memory estimate (default: 1500)
+#   MAX_LINKER_MEMORY_MB   — per-link-job memory estimate (default: 4000)
 
 set(MAX_COMPILER_MEMORY_MB "1500" CACHE STRING
     "Estimated peak memory per compile job in MB")
@@ -52,16 +57,21 @@ if(_link_jobs GREATER _nproc)
     set(_link_jobs ${_nproc})
 endif()
 
-# Cap hosted-runner concurrency; self-hosted runners keep the computed limits.
-set(_github_hosted_max_jobs 3)
+# GitHub-hosted runners (4 vCPUs, 16 GB) have been killed mid-build with exit
+# code 137 while four heavy translation units compiled at once. Self-hosted
+# runners report RUNNER_ENVIRONMENT=self-hosted and keep the limits above.
+set(_github_hosted_max_compile_jobs 3)
+set(_github_hosted_max_link_jobs 1)
 if("$ENV{RUNNER_ENVIRONMENT}" STREQUAL "github-hosted")
-    foreach(_jobs_var _compile_jobs _link_jobs)
-        if(${_jobs_var} GREATER _github_hosted_max_jobs)
-            set(${_jobs_var} ${_github_hosted_max_jobs})
-        endif()
-    endforeach()
-    message(STATUS "[limit_jobs] GitHub-hosted runner: capping jobs at "
-        "${_github_hosted_max_jobs}")
+    if(_compile_jobs GREATER _github_hosted_max_compile_jobs)
+        set(_compile_jobs ${_github_hosted_max_compile_jobs})
+    endif()
+    if(_link_jobs GREATER _github_hosted_max_link_jobs)
+        set(_link_jobs ${_github_hosted_max_link_jobs})
+    endif()
+    message(STATUS "[limit_jobs] GitHub-hosted runner: capping compile jobs at "
+        "${_github_hosted_max_compile_jobs}, link jobs at "
+        "${_github_hosted_max_link_jobs}")
 endif()
 
 # Use auto-detected values unless user explicitly overrides with -D

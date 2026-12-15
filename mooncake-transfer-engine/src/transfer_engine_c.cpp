@@ -14,11 +14,16 @@
 
 #include "transfer_engine_c.h"
 
+#include <cstdio>
 #include <cstdint>
 #include <memory>
 
 #include "transfer_engine.h"
+#include "common/adaptive_congestion_control/task_congestion_c_projection.h"
 #include "transport/transport.h"
+#ifdef USE_EFA
+#include "transport/efa_transport/efa_transport.h"
+#endif
 
 using namespace mooncake;
 
@@ -36,10 +41,15 @@ transfer_engine_t createTransferEngine(const char *metadata_conn_string,
     return (transfer_engine_t)native;
 }
 
+int discoverTopology(transfer_engine_t engine) {
+    TransferEngine *native = (TransferEngine *)engine;
+    return native->getLocalTopology()->discover({});
+}
+
 int getLocalIpAndPort(transfer_engine_t engine, char *buf_out, size_t buf_len) {
     TransferEngine *native = (TransferEngine *)engine;
     auto str = native->getLocalIpAndPort();
-    strncpy(buf_out, str.c_str(), buf_len);
+    snprintf(buf_out, buf_len, "%s", str.c_str());
     return 0;
 }
 
@@ -75,6 +85,21 @@ segment_id_t openSegmentNoCache(transfer_engine_t engine,
 int closeSegment(transfer_engine_t engine, segment_id_t segment_id) {
     TransferEngine *native = (TransferEngine *)engine;
     return native->closeSegment(segment_id);
+}
+
+int warmupEfaSegment(transfer_engine_t engine, const char *segment_name) {
+#ifdef USE_EFA
+    TransferEngine *native = (TransferEngine *)engine;
+    auto *t = native->getTransport("efa");
+    if (!t) return 0;  // Non-EFA build or EFA not installed; nothing to do.
+    auto *efa = dynamic_cast<EfaTransport *>(t);
+    if (!efa) return 0;
+    return efa->warmupSegment(segment_name ? segment_name : "");
+#else
+    (void)engine;
+    (void)segment_name;
+    return 0;
+#endif
 }
 
 int removeLocalSegment(transfer_engine_t engine, const char *segment_name) {
@@ -118,12 +143,17 @@ int unregisterLocalMemoryBatch(transfer_engine_t engine, void **addr_list,
 }
 
 batch_id_t allocateBatchID(transfer_engine_t engine, size_t batch_size) {
+    if (!engine) return INVALID_BATCH;
     TransferEngine *native = (TransferEngine *)engine;
     return (batch_id_t)native->allocateBatchID(batch_size);
 }
 
 int submitTransfer(transfer_engine_t engine, batch_id_t batch_id,
                    struct transfer_request *entries, size_t count) {
+    if (!engine || (!entries && count > 0) ||
+        !Transport::isValidBatchID(batch_id)) {
+        return static_cast<int>(Status::Code::kInvalidArgument);
+    }
     TransferEngine *native = (TransferEngine *)engine;
     std::vector<Transport::TransferRequest> native_entries;
     native_entries.resize(count);
@@ -143,6 +173,10 @@ int submitTransfer(transfer_engine_t engine, batch_id_t batch_id,
 int submitTransferWithNotify(transfer_engine_t engine, batch_id_t batch_id,
                              struct transfer_request *entries, size_t count,
                              notify_msg_t notify_msg) {
+    if (!engine || (!entries && count > 0) ||
+        !Transport::isValidBatchID(batch_id)) {
+        return static_cast<int>(Status::Code::kInvalidArgument);
+    }
     TransferEngine *native = (TransferEngine *)engine;
     std::vector<Transport::TransferRequest> native_entries;
     native_entries.resize(count);
@@ -164,6 +198,9 @@ int submitTransferWithNotify(transfer_engine_t engine, batch_id_t batch_id,
 
 int getTransferStatus(transfer_engine_t engine, batch_id_t batch_id,
                       size_t task_id, struct transfer_status *status) {
+    if (!engine || !status || !Transport::isValidBatchID(batch_id)) {
+        return static_cast<int>(Status::Code::kInvalidArgument);
+    }
     TransferEngine *native = (TransferEngine *)engine;
     Transport::TransferStatus native_status;
     Status s = native->getTransferStatus((Transport::BatchID)batch_id, task_id,
@@ -175,13 +212,60 @@ int getTransferStatus(transfer_engine_t engine, batch_id_t batch_id,
     return (int)s.code();
 }
 
+int getBatchTransferStatus(transfer_engine_t engine, batch_id_t batch_id,
+                           struct transfer_status *status) {
+    if (!engine || !status || !Transport::isValidBatchID(batch_id)) {
+        return static_cast<int>(Status::Code::kInvalidArgument);
+    }
+    auto *native = static_cast<TransferEngine *>(engine);
+    Transport::TransferStatus native_status;
+    Status result = native->getBatchTransferStatus(batch_id, native_status);
+    if (result.ok()) {
+        status->status = static_cast<int>(native_status.s);
+        status->transferred_bytes = native_status.transferred_bytes;
+    }
+    return static_cast<int>(result.code());
+}
+
+int getTaskCongestionState(transfer_engine_t engine, batch_id_t batch_id,
+                           size_t task_id, int *state) {
+    if (!engine || !state) return (int)Status::Code::kInvalidArgument;
+    TaskCongestionState native_state;
+    Status status =
+        ((TransferEngine *)engine)
+            ->getTaskCongestionState(batch_id, task_id, native_state);
+    if (status.ok()) *state = taskCongestionCState(native_state);
+    return (int)status.code();
+}
+
+int getTaskCongestionDetail(transfer_engine_t engine, batch_id_t batch_id,
+                            size_t task_id, task_congestion_detail_t *detail,
+                            char *path_buf, size_t path_capacity,
+                            size_t *required_path_length) {
+    if (!engine || !detail || !required_path_length ||
+        (path_capacity && !path_buf))
+        return (int)Status::Code::kInvalidArgument;
+    TaskCongestionDetail native_detail;
+    Status status =
+        ((TransferEngine *)engine)
+            ->getTaskCongestionDetail(batch_id, task_id, native_detail);
+    if (!status.ok()) return (int)status.code();
+    projectTaskCongestionDetail(native_detail, *detail);
+    if (!copyTaskCongestionPath(native_detail, path_buf, path_capacity,
+                                *required_path_length))
+        return (int)Status::Code::kInvalidArgument;
+    return 0;
+}
+
 notify_msg_t *getNotifsFromEngine(transfer_engine_t engine, int *size) {
     TransferEngine *native = (TransferEngine *)engine;
     std::vector<TransferMetadata::NotifyDesc> notifies_desc;
     native->getNotifies(notifies_desc);
     *size = notifies_desc.size();
+    if (*size == 0) return nullptr;
     notify_msg_t *notifies =
         (notify_msg_t *)malloc(*size * sizeof(notify_msg_t));
+    if (!notifies) return nullptr;
     memset(notifies, 0, *size * sizeof(notify_msg_t));
     for (int i = 0; i < *size; i++) {
         notifies[i].name = (char *)malloc(notifies_desc[i].name.size() + 1);
@@ -216,6 +300,9 @@ int genNotifyInEngine(transfer_engine_t engine, uint64_t target_id,
 }
 
 int freeBatchID(transfer_engine_t engine, batch_id_t batch_id) {
+    if (!engine || !Transport::isValidBatchID(batch_id)) {
+        return static_cast<int>(Status::Code::kInvalidArgument);
+    }
     TransferEngine *native = (TransferEngine *)engine;
     Status s = native->freeBatchID(batch_id);
     return (int)s.code();
@@ -224,4 +311,37 @@ int freeBatchID(transfer_engine_t engine, batch_id_t batch_id) {
 int syncSegmentCache(transfer_engine_t engine) {
     TransferEngine *native = (TransferEngine *)engine;
     return native->syncSegmentCache();
+}
+
+void enableGracefulShutdown(transfer_engine_t engine) {
+    TransferEngine *native = (TransferEngine *)engine;
+    native->enableGracefulShutdown();
+}
+
+int getNicLoadStats(transfer_engine_t engine, nic_load_stat_t *stats,
+                    size_t *count) {
+    if (!engine || !stats || !count) return -1;
+    TransferEngine *native = (TransferEngine *)engine;
+    std::vector<NicLoadStats> native_stats;
+    Status s = native->getNicLoadStats(native_stats);
+    if (!s.ok()) return (int)s.code();
+    size_t to_copy = std::min(native_stats.size(), *count);
+    for (size_t i = 0; i < to_copy; ++i) {
+        snprintf(stats[i].device_name, sizeof(stats[i].device_name), "%s",
+                 native_stats[i].device_name.c_str());
+        stats[i].inflight_bytes = native_stats[i].inflight_bytes;
+        stats[i].ewma_bandwidth_bps = native_stats[i].ewma_bandwidth_bps;
+    }
+    *count = native_stats.size();
+    return 0;
+}
+
+int showLinks(transfer_engine_t engine, char *buf_out, size_t buf_len,
+              int json) {
+    if (!engine || !buf_out || buf_len == 0) return -1;
+
+    TransferEngine *native = (TransferEngine *)engine;
+    auto result = native->showLinks(json != 0);
+    snprintf(buf_out, buf_len, "%s", result.c_str());
+    return 0;
 }

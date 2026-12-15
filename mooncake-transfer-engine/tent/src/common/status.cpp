@@ -63,6 +63,8 @@ std::string_view Status::CodeToString(Status::Code code) {
             return "InvalidEntry";
         case Code::kInvalidMetadataType:
             return "InvalidMetadataType";
+        case Code::kNeedsRefreshCache:
+            return "NeedsRefreshCache";
         case Code::kRdmaError:
             return "RdmaError";
         case Code::kCudaError:
@@ -71,12 +73,18 @@ std::string_view Status::CodeToString(Status::Code code) {
             return "MetadataError";
         case Code::kRpcServiceError:
             return "RpcServiceError";
+        case Code::kRpcConnectionError:
+            return "RpcConnectionError";
+        case Code::kRpcFunctionNotFound:
+            return "RpcFunctionNotFound";
         case Code::kMalformedJson:
             return "MalformedJson";
         case Code::kInternalError:
             return "InternalError";
         case Code::kNotImplemented:
             return "NotImplemented";
+        case Code::kTimedOut:
+            return "TimedOut";
         default:
             LOG(ERROR) << "Unknown code: " << static_cast<uint16_t>(code);
             return "UnknownCode";

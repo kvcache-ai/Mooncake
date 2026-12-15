@@ -2,7 +2,6 @@
 
 #include <boost/functional/hash.hpp>
 #include <deque>
-#include <queue>
 #include <vector>
 #include <string>
 #include <unordered_map>
@@ -11,6 +10,7 @@
 #include "types.h"
 #include "mutex.h"
 #include "master_config.h"
+#include "tenant_id.h"
 
 namespace mooncake {
 enum class TaskType {
@@ -38,10 +38,12 @@ enum class TaskStatus {
     PROCESSING,
     FAILED,
     SUCCESS,
+    CANCELED,
 };
 
 inline bool is_finished_status(TaskStatus status) {
-    return status == TaskStatus::FAILED || status == TaskStatus::SUCCESS;
+    return status == TaskStatus::FAILED || status == TaskStatus::SUCCESS ||
+           status == TaskStatus::CANCELED;
 }
 
 inline std::ostream& operator<<(std::ostream& os, const TaskStatus& status) {
@@ -57,6 +59,9 @@ inline std::ostream& operator<<(std::ostream& os, const TaskStatus& status) {
             break;
         case TaskStatus::SUCCESS:
             os << "SUCCESS";
+            break;
+        case TaskStatus::CANCELED:
+            os << "CANCELED";
             break;
         default:
             os << "UNKNOWN_TASK_STATUS";
@@ -75,6 +80,12 @@ struct Task {
 
     std::string message;
     UUID assigned_client;
+    uint32_t max_retry_attempts;
+
+    bool cancellation_requested = false;
+    // A drain must observe the final result before this task can be pruned.
+    // In particular, a processing timeout is not proof that its worker stopped.
+    bool retained_by_drain = false;
 
     bool is_finished() const { return is_finished_status(status); }
 
@@ -90,18 +101,43 @@ struct Task {
     }
 };
 
-struct ReplicaCopyPayload {
-    std::string key;
-    std::vector<std::string> targets;
+struct TaskListRequest {
+    std::string tenant_id = "default";
+    std::optional<TaskStatus> status;
+    std::optional<TaskType> type;
+    std::optional<UUID> assigned_client;
+    std::optional<std::string> key;
+    std::string page_token;
+    uint32_t limit = 100;
 };
-YLT_REFL(ReplicaCopyPayload, key, targets);
+YLT_REFL(TaskListRequest, tenant_id, status, type, assigned_client, key,
+         page_token, limit);
+
+struct TaskListPage {
+    std::vector<Task> tasks;
+    std::string next_page_token;
+};
+
+struct ReplicaCopyPayload {
+    std::string tenant_id = "default";
+    std::string key;
+    std::string source;
+    std::vector<std::string> targets;
+    uint64_t dynamic_replication_lease_id_high{0};
+    uint64_t dynamic_replication_lease_id_low{0};
+    uint64_t dynamic_replication_version_epoch{0};
+};
+YLT_REFL(ReplicaCopyPayload, tenant_id, key, source, targets,
+         dynamic_replication_lease_id_high, dynamic_replication_lease_id_low,
+         dynamic_replication_version_epoch);
 
 struct ReplicaMovePayload {
+    std::string tenant_id = "default";
     std::string key;
     std::string source;
     std::string target;
 };
-YLT_REFL(ReplicaMovePayload, key, source, target);
+YLT_REFL(ReplicaMovePayload, tenant_id, key, source, target);
 
 template <TaskType T>
 struct TaskPayloadTraits;
@@ -137,6 +173,23 @@ class ScopedTaskReadAccess {
 
     std::optional<Task> find_task_by_id(const UUID& task_id) const;
 
+    tl::expected<bool, ErrorCode> is_cancellation_requested(
+        const UUID& client_id, const UUID& task_id) const;
+
+    // Lists currently retained tasks in UUID order. Continuations are live
+    // reads, so pruning and state changes can affect subsequent pages.
+    tl::expected<TaskListPage, ErrorCode> list_tasks(
+        const TaskListRequest& request) const;
+
+    using task_iterator =
+        std::unordered_map<UUID, Task, boost::hash<UUID>>::const_iterator;
+
+    task_iterator begin() const;
+
+    task_iterator end() const;
+
+    size_t size() const;
+
    private:
     const ClientTaskManager* manager_;
     SharedMutexLocker lock_;
@@ -153,15 +206,23 @@ class ScopedTaskWriteAccess {
     template <TaskType Type>
     tl::expected<UUID, ErrorCode> submit_task_typed(
         const UUID& client_id,
-        const typename TaskPayloadTraits<Type>::type& payload) {
+        const typename TaskPayloadTraits<Type>::type& payload,
+        bool retained_by_drain = false) {
         std::string json = serialize_payload(payload);
-        return submit_task(client_id, Type, json);
+        return submit_task(client_id, Type, json, retained_by_drain);
     }
 
     std::vector<Task> pop_tasks(const UUID& client_id, size_t batch_size);
 
     ErrorCode complete_task(const UUID& client_id, const UUID& task_id,
                             TaskStatus status, const std::string& message);
+
+    ErrorCode cancel_task(const UUID& task_id, const TenantId& tenant_id);
+
+    void release_drain_task(const UUID& task_id);
+
+    ErrorCode fail_task_if_pending(const UUID& task_id,
+                                   const std::string& message);
 
     void prune_finished_tasks();
 
@@ -170,7 +231,8 @@ class ScopedTaskWriteAccess {
    private:
     tl::expected<UUID, ErrorCode> submit_task(const UUID& client_id,
                                               TaskType type,
-                                              const std::string& payload);
+                                              const std::string& payload,
+                                              bool retained_by_drain);
 
     ClientTaskManager* manager_;
     SharedMutexLocker lock_;
@@ -186,7 +248,8 @@ class ClientTaskManager {
           max_total_pending_tasks_(config.max_total_pending_tasks),
           max_total_processing_tasks_(config.max_total_processing_tasks),
           pending_task_timeout_sec_(config.pending_task_timeout_sec),
-          processing_task_timeout_sec_(config.processing_task_timeout_sec) {}
+          processing_task_timeout_sec_(config.processing_task_timeout_sec),
+          max_retry_attempts_(config.max_retry_attempts) {}
 
     ~ClientTaskManager() = default;
 
@@ -208,6 +271,7 @@ class ClientTaskManager {
     // 0 = no timeout
     uint64_t pending_task_timeout_sec_;
     uint64_t processing_task_timeout_sec_;
+    uint32_t max_retry_attempts_;
 
     size_t total_pending_tasks_ GUARDED_BY(mutex_) = 0;
     size_t total_processing_tasks_ GUARDED_BY(mutex_) = 0;
@@ -218,7 +282,7 @@ class ClientTaskManager {
 
     // Dispatch Queue (Pending)
     // Map: client_id -> queue of pending task_ids
-    std::unordered_map<UUID, std::queue<UUID>, boost::hash<UUID>> pending_tasks_
+    std::unordered_map<UUID, std::deque<UUID>, boost::hash<UUID>> pending_tasks_
         GUARDED_BY(mutex_);
 
     // Active Set (Processing)
@@ -231,4 +295,5 @@ class ClientTaskManager {
     // Used to implement LRU eviction for completed tasks
     std::deque<UUID> finished_task_history_ GUARDED_BY(mutex_);
 };
+
 }  // namespace mooncake
