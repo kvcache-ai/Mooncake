@@ -220,35 +220,35 @@ int RdmaEndPoint::construct(RdmaContext* context, EndPointParams* params,
 }
 
 int RdmaEndPoint::deconstruct() {
-    RWSpinlock::WriteGuard guard(lock_);
-    if (status_.load(std::memory_order_relaxed) == EP_DESTROYED) return 0;
-    // Synchronous terminal destruction includes the retirement transition so
-    // callers cannot tear down live QPs without first blocking submissions,
-    // unpublishing notification state and waking notification senders.
-    beginDestroyNoLock();
-    return deconstructUnlocked();
+    std::vector<DeferredTaskNotification> deferred;
+    int ret = 0;
+    {
+        RWSpinlock::WriteGuard guard(lock_);
+        if (status_.load(std::memory_order_relaxed) == EP_DESTROYED) return 0;
+        // Synchronous terminal destruction includes the retirement transition
+        // so callers cannot tear down live QPs without first blocking
+        // submissions, unpublishing notification state and waking notification
+        // senders.
+        (void)beginDestroyNoLock();
+        ret = deconstructUnlocked(&deferred);
+    }
+    for (auto& n : deferred) n.invoke();
+    return ret;
 }
 
-int RdmaEndPoint::deconstructUnlocked() {
+int RdmaEndPoint::deconstructUnlocked(
+    std::vector<DeferredTaskNotification>* deferred) {
     auto current_status = status_.load(std::memory_order_relaxed);
     // Idempotent, including delayed destruction through an external shared_ptr.
     if (current_status == EP_DESTROYED) return 0;
-
-    // Preserve the worst-case CQE accounting before draining the queues: each
-    // outstanding send WR can generate a CQE during QP flush, whether it was
-    // signaled during normal operation or not.
-    std::vector<size_t> cqe_counts(qp_list_.size());
-    for (size_t i = 0; i < cqe_counts.size(); ++i) {
-        if (i < slice_queue_.size()) cqe_counts[i] += slice_queue_[i].count;
-        if (i < recv_cqe_counts_.size()) cqe_counts[i] += recv_cqe_counts_[i];
-    }
-    resetInflightSlices();
-    peer_qp_num_list_.clear();
 
     // A default-constructed endpoint owns no verbs resources. A partially
     // constructed endpoint has context_ set and must be cleaned below even
     // though it never reached EP_HANDSHAKING.
     if (!context_) {
+        resetInflightSlices(deferred);
+        peer_qp_num_list_.clear();
+        data_qps_fenced_ = true;
         status_.store(EP_DESTROYED, std::memory_order_release);
         return 0;
     }
@@ -296,26 +296,55 @@ int RdmaEndPoint::deconstructUnlocked() {
         }
     }
 
+    // Destroy data QPs BEFORE resolving inflight slices so an unfenced QP
+    // whose modify-to-ERR and destroy both failed never resolves slices or
+    // emits completion notifications while NIC DMA may still run.
+    if (qp_err_fenced_.size() < qp_list_.size()) {
+        qp_err_fenced_.resize(qp_list_.size(), 0);
+    }
+    if (pending_cq_quota_.size() < qp_list_.size()) {
+        pending_cq_quota_.resize(qp_list_.size(), 0);
+    }
     bool all_qps_destroyed = true;
     for (size_t i = 0; i < qp_list_.size(); ++i) {
-        if (wr_depth_list_) {
-            const int outstanding =
-                wr_depth_list_[i].value.load(std::memory_order_relaxed);
-            if (outstanding != 0) {
-                const int cqe_count = i < cqe_counts.size() ? cqe_counts[i] : 0;
-                cancelQuota(i, outstanding, cqe_count);
+        bool qp_destroyed = (qp_list_[i] == nullptr);
+        if (qp_list_[i]) {
+            if (context_->verbs_.ibv_destroy_qp(qp_list_[i])) {
+                PLOG(ERROR) << "Failed to destroy data QP[" << i << "]";
+                result = -1;
+                all_qps_destroyed = false;
+            } else {
+                qp_list_[i] = nullptr;
+                qp_destroyed = true;
+                qp_err_fenced_[i] = 1;
             }
         }
-        if (!qp_list_[i]) continue;
-        if (context_->verbs_.ibv_destroy_qp(qp_list_[i])) {
-            PLOG(ERROR) << "Failed to destroy data QP[" << i << "]";
-            result = -1;
-            all_qps_destroyed = false;
-        } else {
-            qp_list_[i] = nullptr;
+        const bool qp_fenced =
+            qp_destroyed || qp_err_fenced_[i] != 0 || data_qps_fenced_;
+        if (qp_fenced && i < slice_queue_.size()) {
+            // Preserve the popped send-WR CQE count across retries if
+            // ibv_destroy_qp() failed on this pass.
+            pending_cq_quota_[i] +=
+                resetInflightSlicesForQp(static_cast<int>(i), deferred);
+        }
+        if (qp_destroyed && wr_depth_list_) {
+            const int outstanding =
+                wr_depth_list_[i].value.load(std::memory_order_relaxed);
+            size_t cqe_to_release = pending_cq_quota_[i];
+            if (i < recv_cqe_counts_.size()) {
+                cqe_to_release += recv_cqe_counts_[i];
+                recv_cqe_counts_[i] = 0;
+            }
+            pending_cq_quota_[i] = 0;
+            if (outstanding != 0 || cqe_to_release != 0) {
+                cancelQuota(i, outstanding, static_cast<int>(cqe_to_release));
+            }
         }
     }
     if (all_qps_destroyed) {
+        data_qps_fenced_ = true;
+        resetInflightSlices(deferred);
+        peer_qp_num_list_.clear();
         // Once every data QP is gone, none of its queued WRs can produce a
         // flush CQE. Release their probes now; timeout marking alone must keep
         // ownership until this point or the completion is handled.
@@ -326,6 +355,8 @@ int RdmaEndPoint::deconstructUnlocked() {
         }
         pending_probe_cancellations_.clear();
         qp_list_.clear();
+        qp_err_fenced_.clear();
+        pending_cq_quota_.clear();
         slice_queue_.clear();
         delete[] queue_lock_list_;
         queue_lock_list_ = nullptr;
@@ -346,102 +377,148 @@ int RdmaEndPoint::deconstructUnlocked() {
     return -1;
 }
 
-void RdmaEndPoint::beginDestroy() {
+bool RdmaEndPoint::beginDestroy() {
     RWSpinlock::WriteGuard guard(lock_);
-    beginDestroyNoLock();
+    return beginDestroyNoLock();
 }
 
-void RdmaEndPoint::beginDestroyNoLock() {
+bool RdmaEndPoint::beginDestroyNoLock() {
     auto current_status = status_.load(std::memory_order_relaxed);
-    if (current_status == EP_DESTROYING || current_status == EP_DESTROYED)
-        return;
-
-    destroy_start_time_ = getCurrentTimeInNano();
-    status_.store(EP_DESTROYING, std::memory_order_release);
-
-    // The notify QP stays published until deconstruct(): notifications that
-    // already landed (the sender saw them acked) may still sit in the CQ
-    // unpolled, and the worker can only hand them out while it can find
-    // this endpoint. The flushes that follow the ERR transition stay quiet
-    // because the endpoint is no longer ready; deconstruct() unpublishes
-    // under notify_resource_mutex_ before it frees the buffers.
-    {
-        std::lock_guard<std::mutex> notify_guard(notify_send_mutex_);
-        notify_connected_ = false;
-        notify_send_cv_.notify_all();
+    if (current_status == EP_DESTROYED) {
+        data_qps_fenced_ = true;
+        return true;
+    }
+    if (current_status == EP_DESTROYING && data_qps_fenced_) {
+        return true;
     }
 
-    // Only EP_READY can own submitted WRs. QPs in EP_UNINIT/EP_HANDSHAKING may
-    // still be RESET/INIT, where a transition to ERR is invalid on providers.
-    if (current_status != EP_READY) return;
+    if (current_status != EP_DESTROYING) {
+        destroy_start_time_ = getCurrentTimeInNano();
+        status_.store(EP_DESTROYING, std::memory_order_release);
 
-    // Transition QPs to ERR state so hardware flushes inflight WRs to CQ
+        // The notify QP stays published until deconstruct(): notifications that
+        // already landed (the sender saw them acked) may still sit in the CQ
+        // unpolled, and the worker can only hand them out while it can find
+        // this endpoint. The flushes that follow the ERR transition stay quiet
+        // because the endpoint is no longer ready; deconstruct() unpublishes
+        // under notify_resource_mutex_ before it frees the buffers.
+        {
+            std::lock_guard<std::mutex> notify_guard(notify_send_mutex_);
+            notify_connected_ = false;
+            notify_send_cv_.notify_all();
+        }
+
+        // Only EP_READY can own submitted WRs. QPs in EP_UNINIT/EP_HANDSHAKING
+        // may still be RESET/INIT, where a transition to ERR is invalid on
+        // providers.
+        if (current_status != EP_READY) {
+            data_qps_fenced_ = true;
+            return true;
+        }
+        need_qp_err_transition_ = true;
+    }
+
+    if (!need_qp_err_transition_) {
+        data_qps_fenced_ = true;
+        return true;
+    }
+
+    // Transition QPs to ERR state so hardware flushes inflight WRs to CQ.
     ibv_qp_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.qp_state = IBV_QPS_ERR;
 
+    if (qp_err_fenced_.size() < qp_list_.size()) {
+        qp_err_fenced_.resize(qp_list_.size(), 0);
+    }
+    bool all_fenced = true;
     for (size_t i = 0; i < qp_list_.size(); ++i) {
-        if (!qp_list_[i]) continue;
+        if (!qp_list_[i] || qp_err_fenced_[i] != 0) {
+            qp_err_fenced_[i] = 1;
+            continue;
+        }
         int ret =
             context_->verbs_.ibv_modify_qp(qp_list_[i], &attr, IBV_QP_STATE);
         if (ret) {
-            PLOG(ERROR) << "Failed to modify QP to ERR in beginDestroy";
+            PLOG_EVERY_N(ERROR, 100)
+                << "Failed to modify QP to ERR in beginDestroy";
+            all_fenced = false;
+        } else {
+            qp_err_fenced_[i] = 1;
         }
     }
     if (notify_qp_ &&
         context_->verbs_.ibv_modify_qp(notify_qp_, &attr, IBV_QP_STATE)) {
-        PLOG(ERROR) << "Failed to modify notification QP to ERR in "
-                       "beginDestroy";
+        PLOG_EVERY_N(ERROR, 100) << "Failed to modify notification QP to ERR "
+                                    "in beginDestroy";
     }
+    if (all_fenced) {
+        data_qps_fenced_ = true;
+    }
+    return data_qps_fenced_;
 }
 
 bool RdmaEndPoint::finishDestroy() {
-    RWSpinlock::WriteGuard guard(lock_);
-    auto current_status = status_.load(std::memory_order_relaxed);
+    std::vector<DeferredTaskNotification> deferred;
+    bool destroyed = false;
+    {
+        RWSpinlock::WriteGuard guard(lock_);
+        auto current_status = status_.load(std::memory_order_relaxed);
 
-    // Gate 1: already done
-    if (current_status == EP_DESTROYED) return true;
+        // Gate 1: already done
+        if (current_status == EP_DESTROYED) return true;
 
-    if (current_status != EP_DESTROYING) {
-        LOG(ERROR) << "finishDestroy requires EP_DESTROYING, got "
-                   << statusToString(current_status);
-        return false;
-    }
-
-    // Wait for inflight WRs to drain via CQ polling. If the transition to ERR
-    // failed, enforce a timeout so cleanup can still make progress.
-    bool has_outstanding = false;
-    for (size_t i = 0; wr_depth_list_ && i < qp_list_.size(); ++i) {
-        if (wr_depth_list_[i].value.load(std::memory_order_relaxed) != 0) {
-            has_outstanding = true;
-            break;
-        }
-    }
-    // The notify QP counts too. Destroying it takes its completions with it,
-    // including notifications the peer already saw acknowledged, so the ERR
-    // transition must be given the time to flush them out first. A QP that
-    // never completes them (a provider that drops WRs on RESET) is covered by
-    // the timeout below.
-    if (!has_outstanding && notifyInflight() != 0) has_outstanding = true;
-    if (has_outstanding) {
-        double elapsed = (getCurrentTimeInNano() - destroy_start_time_) / 1e9;
-        if (elapsed < kFinishDestroyTimeoutSec) {
+        if (current_status != EP_DESTROYING) {
+            LOG(ERROR) << "finishDestroy requires EP_DESTROYING, got "
+                       << statusToString(current_status);
             return false;
         }
-        LOG(WARNING) << "finishDestroy timed out after " << elapsed
-                     << "s with outstanding WRs, forcing destruction";
-    }
 
-    int ret = deconstructUnlocked();
-    if (ret) {
-        destroy_error_count_++;
-        if (destroy_error_count_ <= kMaxDestroyErrorLogs) {
-            LOG(ERROR) << "Failed to finish destroying endpoint (attempt "
-                       << destroy_error_count_ << "): " << ret;
+        // If an earlier beginDestroy() failed to fence one or more data QPs to
+        // ERR, retry the transition here so hardware flushes can make progress.
+        if (!data_qps_fenced_) {
+            (void)beginDestroyNoLock();
         }
-        return false;
+
+        // Wait for inflight WRs to drain via CQ polling. If the transition to
+        // ERR failed, enforce a timeout so cleanup can still make progress.
+        bool has_outstanding = false;
+        for (size_t i = 0; wr_depth_list_ && i < qp_list_.size(); ++i) {
+            if (wr_depth_list_[i].value.load(std::memory_order_relaxed) != 0) {
+                has_outstanding = true;
+                break;
+            }
+        }
+        // The notify QP counts too. Destroying it takes its completions with
+        // it, including notifications the peer already saw acknowledged, so the
+        // ERR transition must be given the time to flush them out first. A QP
+        // that never completes them (a provider that drops WRs on RESET) is
+        // covered by the timeout below.
+        if (!has_outstanding && notifyInflight() != 0) has_outstanding = true;
+        if (has_outstanding) {
+            double elapsed =
+                (getCurrentTimeInNano() - destroy_start_time_) / 1e9;
+            if (elapsed < kFinishDestroyTimeoutSec) {
+                return false;
+            }
+            LOG(WARNING) << "finishDestroy timed out after " << elapsed
+                         << "s with outstanding WRs, forcing destruction";
+        }
+
+        int ret = deconstructUnlocked(&deferred);
+        if (ret) {
+            destroy_error_count_++;
+            if (destroy_error_count_ <= kMaxDestroyErrorLogs) {
+                LOG(ERROR) << "Failed to finish destroying endpoint (attempt "
+                           << destroy_error_count_ << "): " << ret;
+            }
+            destroyed = false;
+        } else {
+            destroyed = true;
+        }
     }
-    return true;
+    for (auto& n : deferred) n.invoke();
+    return destroyed;
 }
 
 Status RdmaEndPoint::connect(const std::string& peer_server_name,
@@ -732,23 +809,35 @@ int RdmaEndPoint::resetConnection(const std::string& reason) {
     // they are never reused. The endpoint store will create a new endpoint
     // for future connections.
     RdmaEndPoint* endpoint_ptr = this;
+    bool fenced = true;
 
     {
         RWSpinlock::WriteGuard guard(lock_);
         auto curr_status = status_.load(std::memory_order_acquire);
-        if (curr_status == EP_DESTROYING || curr_status == EP_DESTROYED)
+        if (curr_status == EP_DESTROYED) return 0;
+        if (curr_status == EP_DESTROYING) {
+            fenced = beginDestroyNoLock();
+        } else if (curr_status == EP_HANDSHAKING || curr_status == EP_READY) {
+            fenced = beginDestroyNoLock();
+            LOG(INFO) << "Endpoint marked for destruction: " << reason;
+        } else {
             return 0;
-        if (curr_status != EP_HANDSHAKING && curr_status != EP_READY) return 0;
-
-        beginDestroyNoLock();
-        LOG(INFO) << "Endpoint marked for destruction: " << reason;
+        }
     }
 
     // Delete from endpoint store so endpoint() won't return this endpoint.
     // Store removal happens after releasing lock_ so remove() can safely take
     // the endpoint lock and remains valid for async-event callers too.
-    context_->endpointStore()->remove(endpoint_ptr);
-    return 0;
+    if (context_ && context_->endpointStore()) {
+        context_->endpointStore()->remove(endpoint_ptr);
+    }
+    if (!fenced) {
+        // endpointStore()->remove() invokes beginDestroy() and may have
+        // recovered a transient QP ERR transition failure; recheck/retry under
+        // lock_ so callers observe the current fence state.
+        fenced = beginDestroy();
+    }
+    return fenced ? 0 : -1;
 }
 
 const QpPoolSegment* RdmaEndPoint::poolForQp(int qp_index) const {
@@ -931,29 +1020,53 @@ int RdmaEndPoint::submitRecvImmDataRequest(int qp_index, uint64_t id) {
     return 1;
 }
 
-void RdmaEndPoint::resetInflightSlices() {
+size_t RdmaEndPoint::resetInflightSlicesForQp(
+    int qp_index, std::vector<DeferredTaskNotification>* deferred) {
+    if (qp_index < 0 || qp_index >= static_cast<int>(slice_queue_.size()))
+        return 0;
+    auto& queue = slice_queue_[qp_index];
+    size_t popped = 0;
+    while (!queue.empty()) {
+        auto current = queue.pop();
+        ++popped;
+        const auto token =
+            current->rail_probe_token.exchange(0, std::memory_order_acq_rel);
+        if (token != 0 && current->rail_monitor) {
+            pending_probe_cancellations_.push_back(
+                {current->rail_monitor, current->source_dev_id,
+                 current->target_dev_id, token});
+        }
+        updateSliceStatus(current, TransferStatusEnum::CANCELED, deferred);
+    }
+    return popped;
+}
+
+void RdmaEndPoint::resetInflightSlices(
+    std::vector<DeferredTaskNotification>* deferred) {
     // qp_list_ is sized up front, while slice_queue_ grows after each
     // successful QP creation. Use the latter during partial-construction
     // cleanup to avoid indexing queues that were never created.
     for (int qp_index = 0; qp_index < (int)slice_queue_.size(); ++qp_index) {
-        auto& queue = slice_queue_[qp_index];
-        while (!queue.empty()) {
-            auto current = queue.pop();
-            const auto token = current->rail_probe_token.exchange(
-                0, std::memory_order_acq_rel);
-            if (token != 0 && current->rail_monitor) {
-                pending_probe_cancellations_.push_back(
-                    {current->rail_monitor, current->source_dev_id,
-                     current->target_dev_id, token});
-            }
-            updateSliceStatus(current, TransferStatusEnum::CANCELED);
-        }
+        resetInflightSlicesForQp(qp_index, deferred);
     }
+}
+
+bool RdmaEndPoint::containsInflightSlice(RdmaSlice* slice) {
+    if (!slice) return false;
+    RWSpinlock::ReadGuard guard(lock_);
+    const auto qp_index = slice->qp_index;
+    if (qp_index < 0 || qp_index >= static_cast<int>(slice_queue_.size()) ||
+        !queue_lock_list_) {
+        return false;
+    }
+    std::lock_guard<TicketLock> qp_guard(queue_lock_list_[qp_index]);
+    return slice_queue_[qp_index].contains(slice);
 }
 
 size_t RdmaEndPoint::acknowledge(
     RdmaSlice* slice, TransferStatusEnum status,
-    const std::function<void(RdmaSlice*)>& on_each) {
+    const std::function<void(RdmaSlice*)>& on_each,
+    std::vector<DeferredTaskNotification>* deferred) {
     RWSpinlock::ReadGuard guard(lock_);
     auto qp_index = slice->qp_index;
     if (qp_index < 0 || qp_index >= (int)slice_queue_.size()) return 0;
@@ -971,7 +1084,7 @@ size_t RdmaEndPoint::acknowledge(
         num_entries++;
         cqe_entries++;
         if (on_each) on_each(current);
-        updateSliceStatus(current, status);
+        updateSliceStatus(current, status, deferred);
     } while (current != slice);
     cancelQuota(qp_index, num_entries, cqe_entries);
     return num_entries;
@@ -979,7 +1092,8 @@ size_t RdmaEndPoint::acknowledge(
 
 size_t RdmaEndPoint::markPrefix(
     RdmaSlice* slice, TransferStatusEnum status,
-    const std::function<void(RdmaSlice*)>& on_each) {
+    const std::function<void(RdmaSlice*)>& on_each,
+    std::vector<DeferredTaskNotification>* deferred) {
     RWSpinlock::ReadGuard guard(lock_);
     const auto qp_index = slice->qp_index;
     if (qp_index < 0 || qp_index >= static_cast<int>(slice_queue_.size()))
@@ -991,7 +1105,7 @@ size_t RdmaEndPoint::markPrefix(
     for (size_t offset = 0; offset < queue.count; ++offset) {
         auto* current = queue.entries[(queue.head + offset) % queue.capacity];
         if (on_each) on_each(current);
-        updateSliceStatus(current, status);
+        updateSliceStatus(current, status, deferred);
         ++num_entries;
         if (current == slice) break;
     }
@@ -1048,8 +1162,12 @@ void RdmaEndPoint::cancelQuota(int qp_index, int wr_entries, int cqe_entries) {
     wr_depth_list_[qp_index].value.fetch_sub(wr_entries,
                                              std::memory_order_acq_rel);
     inflight_slices_.fetch_sub(wr_entries, std::memory_order_acq_rel);
-    auto cq = context_->cq(qp_index % context_->cqCount());
-    cq->cancelQuota(cqe_entries);
+    if (!context_) return;
+    const int cq_count = context_->cqCount();
+    if (cq_count <= 0) return;
+    if (auto* cq = context_->cq(qp_index % cq_count)) {
+        cq->cancelQuota(cqe_entries);
+    }
 }
 
 int RdmaEndPoint::setupOneQP(int qp_index, const std::string& peer_gid,

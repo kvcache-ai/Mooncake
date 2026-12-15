@@ -115,6 +115,8 @@ class Status final {
 
         kNotImplemented = 200,
         kTimedOut = 201,
+        kCompletionNotificationUnsupported = 202,
+        kBatchCleanupDeferred = 203,
         kMaxCode
     };
 
@@ -178,6 +180,8 @@ class Status final {
 
     TYPE_CHECK(NotImplemented);
     TYPE_CHECK(TimedOut);
+    TYPE_CHECK(CompletionNotificationUnsupported);
+    TYPE_CHECK(BatchCleanupDeferred);
 
     // Return a combination of the error code name and message.
     std::string ToString() const;

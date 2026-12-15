@@ -76,6 +76,8 @@ class ShmTransport : public Transport {
 
     bool supportsParallelBatchSubmit() const override { return true; }
 
+    bool supportsCompletionNotification() const override { return true; }
+
    private:
     friend class ShmTransportTestPeer;
 
