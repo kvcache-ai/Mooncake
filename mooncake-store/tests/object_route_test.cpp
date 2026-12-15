@@ -1,4 +1,5 @@
 #include "metadata/namespace.h"
+#include "common/shrink_buckets.h"
 #include "metadata/object_route.h"
 #include "object_test_helpers.h"
 
@@ -8,6 +9,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <future>
+#include <latch>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -15,6 +18,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -741,6 +745,16 @@ TEST(ObjectRouteTest, KeptSlotIsReusedByTheNextPublication) {
     kept.reset();
     EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 1u);
     EXPECT_TRUE(route.Contains("k1"));
+}
+
+TEST(ObjectRouteTest, EmptySmallStripeReleasesItsBuckets) {
+    ObjectRoute route;
+    const std::string key = "small_empty_stripe";
+    ASSERT_NE(PublishObject(route, key), 0u);
+    const size_t stripe = ObjectRouteTestPeer::StripeIndex(key);
+    ASSERT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 16u);
+    ASSERT_TRUE(TearDownKey(route, key));
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 0u);
 }
 
 TEST(ObjectRouteTest, AStripeGivesItsBucketsBackAsItsSlotsGo) {
@@ -1644,6 +1658,272 @@ TEST(ObjectRouteTest, BatchReadNotifiesObserverWhenReportReadsEnabled) {
     route.BatchRead(keys, [&](size_t, const ObjectMetadata&) { ++hits; });
     EXPECT_EQ(hits, 3);
     EXPECT_EQ(observer.read_releases.load(), 3);
+}
+
+std::vector<std::string> CollectKeysInStripe(size_t stripe,
+                                             std::string_view prefix,
+                                             size_t count) {
+    std::vector<std::string> keys;
+    keys.reserve(count);
+    for (size_t i = 0; keys.size() < count; ++i) {
+        std::string key = std::string(prefix) + std::to_string(i);
+        if (ObjectRouteTestPeer::StripeIndex(key) == stripe) {
+            keys.push_back(std::move(key));
+        }
+    }
+    return keys;
+}
+
+TEST(ObjectRouteTest,
+     IncrementalLinearHashingPreservesSlotAddressesAndReclaimsBuckets) {
+    ObjectRoute route;
+    const size_t stripe = ObjectRouteTestPeer::StripeIndex("linear_0");
+    constexpr size_t kKeys = 3200;
+    const auto keys = CollectKeysInStripe(stripe, "linear_", kKeys);
+
+    std::unordered_map<std::string,
+                       std::pair<const route::KeySlot*, const std::string*>>
+        recorded_addrs;
+    bool observed_partial_split = false;
+
+    for (size_t i = 0; i < kKeys; ++i) {
+        ASSERT_NE(PublishObject(route, keys[i]), 0u);
+        auto guard = route.Read(keys[i]);
+        ASSERT_TRUE(guard.has_value());
+        recorded_addrs.emplace(keys[i],
+                               std::make_pair(&guard->slot(), &guard->key()));
+
+        const size_t bc = ObjectRouteTestPeer::StripeBucketCount(route, stripe);
+        const size_t sc = ObjectRouteTestPeer::StripeSplitCount(route, stripe);
+        if (!observed_partial_split && bc >= 2048u && sc < bc) {
+            observed_partial_split = true;
+            std::vector<std::string> inserted(keys.begin(),
+                                              keys.begin() + i + 1);
+            std::vector<int> hits(inserted.size(), 0);
+            route.BatchRead(inserted, [&](size_t idx, const ObjectMetadata&) {
+                ++hits[idx];
+            });
+            for (size_t j = 0; j < inserted.size(); ++j) {
+                EXPECT_EQ(hits[j], 1);
+            }
+            std::unordered_set<std::string> cursor_seen;
+            for (auto object : route.ReadCursor()) {
+                EXPECT_TRUE(cursor_seen.insert(object.key()).second);
+            }
+            EXPECT_EQ(cursor_seen.size(), inserted.size());
+        }
+    }
+    EXPECT_TRUE(observed_partial_split);
+    const size_t high_water =
+        ObjectRouteTestPeer::StripeBucketCount(route, stripe);
+    EXPECT_GE(high_water, 4096u);
+    const auto [non_empty, max_chain] =
+        ObjectRouteTestPeer::StripeBucketStats(route, stripe);
+    const size_t active_buckets =
+        ObjectRouteTestPeer::StripeSplitCount(route, stripe);
+    EXPECT_GT(non_empty, active_buckets / 3);
+    EXPECT_LT(max_chain, 20u);
+
+    // Every published slot must retain its exact KeySlot* and key* addresses.
+    for (const auto& k : keys) {
+        auto guard = route.Read(k);
+        ASSERT_TRUE(guard.has_value());
+        EXPECT_EQ(&guard->slot(), recorded_addrs.at(k).first);
+        EXPECT_EQ(&guard->key(), recorded_addrs.at(k).second);
+    }
+
+    // Arm grow_backoff to verify grow OOM backoff does not block shrinks.
+    ObjectRouteTestPeer::SetStripeGrowBackoff(route, stripe,
+                                              route::Stripe::kOomBackoffOps);
+
+    constexpr size_t kKeep = 64;
+    bool observed_partial_shrink = false;
+    for (size_t i = kKeep; i < kKeys; ++i) {
+        ASSERT_TRUE(TearDownKey(route, keys[i]));
+        const size_t bc = ObjectRouteTestPeer::StripeBucketCount(route, stripe);
+        const size_t sc = ObjectRouteTestPeer::StripeSplitCount(route, stripe);
+        if (!observed_partial_shrink && bc >= 2048u && sc > bc / 2 && sc < bc) {
+            observed_partial_shrink = true;
+            // Verify reads and cursor stay exact mid-shrink, then re-insert
+            // a few keys to confirm mid-shrink growth works seamlessly.
+            std::unordered_set<std::string> mid_seen;
+            for (auto object : route.ReadCursor()) {
+                EXPECT_TRUE(mid_seen.insert(object.key()).second);
+            }
+            EXPECT_EQ(mid_seen.size(), route.ObjectCount());
+            for (size_t r = kKeep; r < kKeep + 16 && r <= i; ++r) {
+                ASSERT_NE(PublishObject(route, keys[r]), 0u);
+                ASSERT_TRUE(route.Read(keys[r]).has_value());
+            }
+            for (size_t r = kKeep; r < kKeep + 16 && r <= i; ++r) {
+                ASSERT_TRUE(TearDownKey(route, keys[r]));
+            }
+        }
+    }
+    EXPECT_TRUE(observed_partial_shrink);
+    EXPECT_EQ(route.ObjectCount(), kKeep);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), kKeep);
+    EXPECT_LT(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 512u);
+    EXPECT_LT(ObjectRouteTestPeer::StripeBucketCount(route, stripe),
+              high_water / 2);
+
+    for (size_t i = 0; i < kKeep; ++i) {
+        auto guard = route.Read(keys[i]);
+        ASSERT_TRUE(guard.has_value());
+        EXPECT_EQ(&guard->slot(), recorded_addrs.at(keys[i]).first);
+        EXPECT_EQ(&guard->key(), recorded_addrs.at(keys[i]).second);
+    }
+
+    // Draining the last keys reclaims buckets completely to 0 and clears OOM
+    // backoff so a freshly rebuilt table grows normally right away.
+    for (size_t i = 0; i < kKeep; ++i) {
+        ASSERT_TRUE(TearDownKey(route, keys[i]));
+    }
+    EXPECT_EQ(route.ObjectCount(), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 0u);
+
+    for (size_t i = 0; i < 64; ++i) {
+        ASSERT_NE(PublishObject(route, keys[i]), 0u);
+    }
+    EXPECT_GE(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 64u);
+    for (size_t i = 0; i < 64; ++i) {
+        ASSERT_TRUE(TearDownKey(route, keys[i]));
+    }
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 0u);
+}
+
+TEST(ObjectRouteTest, StaggeredThresholdsSpreadAcrossStripes) {
+    ObjectRoute route;
+    uint16_t min_grow = std::numeric_limits<uint16_t>::max();
+    uint16_t max_grow = 0;
+    uint16_t min_shrink = std::numeric_limits<uint16_t>::max();
+    uint16_t max_shrink = 0;
+    for (size_t i = 0; i < ObjectRoute::kStripeCount; ++i) {
+        const uint16_t g = ObjectRouteTestPeer::StripeGrowLoadNum(route, i);
+        const uint16_t s = ObjectRouteTestPeer::StripeShrinkLoadNum(route, i);
+        min_grow = std::min(min_grow, g);
+        max_grow = std::max(max_grow, g);
+        min_shrink = std::min(min_shrink, s);
+        max_shrink = std::max(max_shrink, s);
+    }
+    EXPECT_EQ(min_grow, route::Stripe::kGrowLoadNumMin);
+    EXPECT_EQ(max_grow, route::Stripe::kGrowLoadNumMax);
+    EXPECT_EQ(min_shrink, route::Stripe::kShrinkLoadNumMin);
+    EXPECT_EQ(max_shrink, route::Stripe::kShrinkLoadNumMax);
+    EXPECT_NE(ObjectRouteTestPeer::StripeGrowLoadNum(route, 0),
+              ObjectRouteTestPeer::StripeGrowLoadNum(route, 1));
+    EXPECT_NE(ObjectRouteTestPeer::StripeShrinkLoadNum(route, 0),
+              ObjectRouteTestPeer::StripeShrinkLoadNum(route, 1));
+}
+
+TEST(ObjectRouteTest,
+     ConcurrentGrowShrinkReadsAndCursorsAcrossIncrementalLinearHashing) {
+    ObjectRoute route;
+    const size_t target_stripe = ObjectRouteTestPeer::StripeIndex("conc_lin_0");
+    constexpr size_t kKeys = 2800;
+    const auto keys = CollectKeysInStripe(target_stripe, "conc_lin_", kKeys);
+
+    // Publish an anchor key and record its stable slot/key addresses.
+    ASSERT_NE(PublishObject(route, keys[0]), 0u);
+    const route::KeySlot* anchor_slot = nullptr;
+    const std::string* anchor_key_ptr = nullptr;
+    {
+        auto g = route.Read(keys[0]);
+        ASSERT_TRUE(g.has_value());
+        anchor_slot = &g->slot();
+        anchor_key_ptr = &g->key();
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> reader_passes{0};
+    std::atomic<size_t> scanner_passes{0};
+    std::latch bg_ready(2);
+
+    std::thread reader([&]() {
+        bg_ready.count_down();
+        do {
+            size_t hits = 0;
+            bool saw_anchor = false;
+            route.BatchRead(keys, [&](size_t idx, const ObjectMetadata&) {
+                ++hits;
+                if (idx == 0) {
+                    saw_anchor = true;
+                }
+            });
+            EXPECT_TRUE(saw_anchor);
+            EXPECT_LE(hits, keys.size());
+            reader_passes.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        } while (!stop.load(std::memory_order_acquire));
+    });
+
+    std::thread scanner([&]() {
+        bg_ready.count_down();
+        do {
+            std::unordered_set<std::string> seen;
+            for (auto object : route.ReadCursor()) {
+                EXPECT_TRUE(seen.insert(object.key()).second)
+                    << "duplicate key visited by cursor: " << object.key();
+            }
+            EXPECT_TRUE(seen.contains(keys[0]));
+            scanner_passes.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        } while (!stop.load(std::memory_order_acquire));
+    });
+
+    bg_ready.wait();
+    std::vector<std::thread> workers;
+    for (int w = 0; w < 2; ++w) {
+        workers.emplace_back([&]() {
+            for (size_t i = 1; i < keys.size(); ++i) {
+                (void)PublishObject(route, keys[i]);
+            }
+        });
+    }
+    for (int c = 0; c < 2; ++c) {
+        workers.emplace_back([&, c]() {
+            for (int round = 0; round < 3; ++round) {
+                for (size_t i = 1 + static_cast<size_t>(c); i < keys.size();
+                     i += 2) {
+                    (void)TearDownKey(route, keys[i]);
+                }
+                for (size_t i = 1 + static_cast<size_t>(c); i < keys.size();
+                     i += 2) {
+                    (void)PublishObject(route, keys[i]);
+                }
+            }
+        });
+    }
+
+    for (auto& t : workers) {
+        t.join();
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    scanner.join();
+
+    EXPECT_GT(reader_passes.load(std::memory_order_relaxed), 0u);
+    EXPECT_GT(scanner_passes.load(std::memory_order_relaxed), 0u);
+
+    {
+        auto g = route.Read(keys[0]);
+        ASSERT_TRUE(g.has_value());
+        EXPECT_EQ(&g->slot(), anchor_slot);
+        EXPECT_EQ(&g->key(), anchor_key_ptr);
+    }
+
+    for (const auto& k : keys) {
+        (void)PublishObject(route, k);
+    }
+    EXPECT_EQ(route.ObjectCount(), keys.size());
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), keys.size());
+    for (const auto& k : keys) {
+        ASSERT_TRUE(TearDownKey(route, k));
+    }
+    EXPECT_EQ(route.ObjectCount(), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, target_stripe), 0u);
 }
 
 }  // namespace
