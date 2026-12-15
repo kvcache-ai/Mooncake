@@ -15,6 +15,8 @@ namespace mooncake {
 namespace {
 
 constexpr int kMaxCufileIoThreads = 1024;
+constexpr uint64_t kMaxCufileGatherBytes = 1ULL << 30;
+constexpr uint64_t kCufileGatherAlignment = 4096;
 
 bool ValidateEvictionSettings(const DistributedStorageConfig& config) {
     if (config.eviction_low_watermark < 0.0 ||
@@ -101,6 +103,15 @@ bool DistributedStorageConfig::Validate() const {
         LOG(ERROR) << "DistributedStorageConfig: cufile_io_threads must be in "
                    << "[0, " << kMaxCufileIoThreads
                    << "], got: " << cufile_io_threads;
+        return false;
+    }
+    if (fs_adapter_type == "cufile" && cufile_gather_bytes != 0 &&
+        (cufile_gather_bytes > kMaxCufileGatherBytes ||
+         cufile_gather_bytes % kCufileGatherAlignment != 0)) {
+        LOG(ERROR) << "DistributedStorageConfig: cufile_gather_bytes must be "
+                   << "0 or a multiple of " << kCufileGatherAlignment
+                   << " up to " << kMaxCufileGatherBytes
+                   << ", got: " << cufile_gather_bytes;
         return false;
     }
     const auto parsed_allocator = ParseDfsAllocatorType(allocator_type);
@@ -212,6 +223,9 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
         static_cast<int>(config.eviction_check_interval.count())));
     config.cufile_io_threads = Environ::ReadOr(
         Variables::MOONCAKE_DFS_CUFILE_IO_THREADS, config.cufile_io_threads);
+    config.cufile_gather_bytes =
+        Environ::ReadOr(Variables::MOONCAKE_DFS_CUFILE_GATHER_BYTES,
+                        config.cufile_gather_bytes);
     return config;
 }
 
@@ -232,7 +246,8 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", eviction_check_interval_seconds="
         << eviction_check_interval.count()
         << ", object_storage_config_path=" << object_storage_config_path
-        << ", cufile_io_threads=" << cufile_io_threads;
+        << ", cufile_io_threads=" << cufile_io_threads
+        << ", cufile_gather_bytes=" << cufile_gather_bytes;
     return oss.str();
 }
 

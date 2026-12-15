@@ -111,8 +111,62 @@ class CufileFsAdapter::DeviceFile {
     bool registered_ = false;
 };
 
-CufileFsAdapter::CufileFsAdapter(int io_threads)
-    : io_threads_(std::max(io_threads, 0)) {}
+// Device staging buffer for gathered reads, with the stream its
+// device-to-device copies run on. Registered with cuFile when possible so
+// cuFileRead() writes into it directly; an unregistered buffer still works
+// through cuFile's internal bounce buffers. The destructor deregisters,
+// destroys the stream and frees the memory on the buffer's device.
+class CufileFsAdapter::StagingBuffer {
+   public:
+    static std::unique_ptr<StagingBuffer> Create(int device, size_t size) {
+        ScopedCudaDevice device_guard(device);
+        if (!device_guard.ok()) return nullptr;
+        auto buffer = std::make_unique<StagingBuffer>(device, size);
+        if (cudaMalloc(&buffer->ptr_, size) != cudaSuccess) {
+            cudaGetLastError();
+            buffer->ptr_ = nullptr;
+            return nullptr;
+        }
+        if (cudaStreamCreateWithFlags(&buffer->stream_,
+                                      cudaStreamNonBlocking) != cudaSuccess) {
+            cudaGetLastError();
+            buffer->stream_ = nullptr;
+            return nullptr;
+        }
+        auto status = cuFileBufRegister(buffer->ptr_, size, 0);
+        buffer->registered_ = status.err == CU_FILE_SUCCESS;
+        LOG_IF(WARNING, !buffer->registered_)
+            << "cuFileBufRegister failed for a DFS staging buffer on device "
+            << device << ": " << CUFILE_ERRSTR(status.err)
+            << "; reads use cuFile bounce buffers";
+        return buffer;
+    }
+
+    StagingBuffer(int device, size_t size) : device_(device), size_(size) {}
+    ~StagingBuffer() {
+        ScopedCudaDevice device_guard(device_);
+        if (registered_) cuFileBufDeregister(ptr_);
+        if (stream_) cudaStreamDestroy(stream_);
+        if (ptr_) cudaFree(ptr_);
+    }
+    StagingBuffer(const StagingBuffer&) = delete;
+    StagingBuffer& operator=(const StagingBuffer&) = delete;
+
+    int device() const { return device_; }
+    char* data() const { return static_cast<char*>(ptr_); }
+    size_t size() const { return size_; }
+    cudaStream_t stream() const { return stream_; }
+
+   private:
+    const int device_;
+    const size_t size_;
+    void* ptr_ = nullptr;
+    cudaStream_t stream_ = nullptr;
+    bool registered_ = false;
+};
+
+CufileFsAdapter::CufileFsAdapter(int io_threads, size_t gather_bytes)
+    : io_threads_(std::max(io_threads, 0)), gather_bytes_(gather_bytes) {}
 
 CufileFsAdapter::~CufileFsAdapter() = default;
 
@@ -153,7 +207,8 @@ tl::expected<void, ErrorCode> CufileFsAdapter::Init(
               << std::hex << props.nvfs.dstatusflags << std::dec
               << ", compat_mode=" << (compat_allowed ? "allowed" : "disallowed")
               << (compat_forced ? " (forced)" : "")
-              << ", io_threads=" << io_threads_;
+              << ", io_threads=" << io_threads_
+              << ", gather_bytes=" << gather_bytes_;
     // Compatibility mode reads into host memory and copies to the device:
     // correct, but not GPUDirect. Make that visible instead of silent.
     if (compat_forced) {
@@ -172,15 +227,21 @@ tl::expected<void, ErrorCode> CufileFsAdapter::Init(
 tl::expected<void, ErrorCode> CufileFsAdapter::Shutdown() {
     std::unordered_map<int, std::shared_ptr<DeviceFile>> device_files;
     std::shared_ptr<ThreadPool> pool;
+    std::unordered_map<int, std::vector<std::unique_ptr<StagingBuffer>>>
+        staging;
     {
         std::lock_guard lock(mutex_);
         device_files.swap(device_files_);
         pool.swap(io_pool_);
+        staging.swap(idle_staging_);
     }
     // Joins the pool threads unless a batch still holds the pool; that batch
     // then releases it when it returns.
     pool.reset();
     device_files.clear();
+    // Buffers still in use are returned to idle_staging_ afterwards and freed
+    // with the adapter.
+    staging.clear();
     return PosixFsAdapter::Shutdown();
 }
 
@@ -254,14 +315,128 @@ tl::expected<size_t, ErrorCode> CufileFsAdapter::ReadDevice(int fd, int device,
     return static_cast<size_t>(result);
 }
 
+std::unique_ptr<CufileFsAdapter::StagingBuffer> CufileFsAdapter::AcquireStaging(
+    int device) {
+    {
+        std::lock_guard lock(mutex_);
+        auto it = idle_staging_.find(device);
+        if (it != idle_staging_.end() && !it->second.empty()) {
+            auto buffer = std::move(it->second.back());
+            it->second.pop_back();
+            return buffer;
+        }
+    }
+    // Allocate outside the lock; cudaMalloc can take long.
+    auto buffer = StagingBuffer::Create(device, gather_bytes_);
+    LOG_IF_EVERY_N(WARNING, !buffer, 1000)
+        << "Failed to allocate a " << gather_bytes_
+        << "-byte DFS staging buffer on device " << device
+        << "; reading each device iovec separately";
+    return buffer;
+}
+
+void CufileFsAdapter::ReleaseStaging(std::unique_ptr<StagingBuffer> buffer) {
+    if (!buffer) return;
+    const int device = buffer->device();
+    std::lock_guard lock(mutex_);
+    idle_staging_[device].push_back(std::move(buffer));
+}
+
+tl::expected<size_t, ErrorCode> CufileFsAdapter::GatherDevice(
+    int fd, int device, const iovec* iov, int iovcnt, int64_t offset) {
+    auto read_each = [&]() -> tl::expected<size_t, ErrorCode> {
+        size_t total = 0;
+        for (int i = 0; i < iovcnt; ++i) {
+            auto read = ReadDevice(fd, device, iov[i].iov_base, iov[i].iov_len,
+                                   offset + static_cast<int64_t>(total));
+            if (!read) return tl::make_unexpected(read.error());
+            total += *read;
+            if (*read < iov[i].iov_len) break;
+        }
+        return total;
+    };
+    auto file = GetDeviceFile(fd);
+    if (!file) return tl::make_unexpected(file.error());
+    auto staging = AcquireStaging(device);
+    if (!staging) return read_each();
+
+    ScopedCudaDevice device_guard(device);
+    if (!device_guard.ok()) {
+        ReleaseStaging(std::move(staging));
+        LOG(ERROR) << "Failed to select CUDA device " << device
+                   << " for a DFS cuFile read";
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    }
+    size_t run_bytes = 0;
+    for (int i = 0; i < iovcnt; ++i) run_bytes += iov[i].iov_len;
+
+    // Fill the staging buffer from the file, then copy each overlapping part
+    // of the destination iovecs out of it. The copies must finish before the
+    // next cuFileRead() overwrites the buffer and before returning, since
+    // the caller reads the destinations without synchronizing with our
+    // stream.
+    size_t total = 0;
+    int index = 0;          // First iovec not yet filled completely.
+    size_t index_done = 0;  // Bytes of iov[index] already filled.
+    tl::expected<size_t, ErrorCode> result = size_t{0};
+    while (total < run_bytes) {
+        const size_t want = std::min(staging->size(), run_bytes - total);
+        const ssize_t got = cuFileRead((*file)->handle(), staging->data(), want,
+                                       static_cast<off_t>(offset + total), 0);
+        if (got < 0) {
+            LOG(WARNING) << "cuFile read failed, fd=" << fd
+                         << ", offset=" << offset + total << ", size=" << want
+                         << ", error=" << CufileErrorString(got);
+            result = tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            break;
+        }
+        size_t copied = 0;
+        while (copied < static_cast<size_t>(got)) {
+            const size_t n = std::min(iov[index].iov_len - index_done,
+                                      static_cast<size_t>(got) - copied);
+            if (cudaMemcpyAsync(
+                    static_cast<char*>(iov[index].iov_base) + index_done,
+                    staging->data() + copied, n, cudaMemcpyDeviceToDevice,
+                    staging->stream()) != cudaSuccess) {
+                cudaGetLastError();
+                result = tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                break;
+            }
+            copied += n;
+            index_done += n;
+            if (index_done == iov[index].iov_len) {
+                ++index;
+                index_done = 0;
+            }
+        }
+        if (cudaStreamSynchronize(staging->stream()) != cudaSuccess) {
+            cudaGetLastError();
+            result = tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        }
+        if (!result) {
+            LOG(WARNING) << "Device copy from a DFS staging buffer failed, fd="
+                         << fd << ", device=" << device;
+            break;
+        }
+        total += static_cast<size_t>(got);
+        // A short read is the end of the file, as with preadv().
+        if (static_cast<size_t>(got) < want) break;
+    }
+    ReleaseStaging(std::move(staging));
+    if (!result) return result;
+    return total;
+}
+
 tl::expected<size_t, ErrorCode> CufileFsAdapter::ReadAt(int fd, iovec* iov,
                                                         int iovcnt,
                                                         int64_t offset) {
     if (fd < 0 || offset < 0 || iovcnt < 0 || (iovcnt > 0 && !iov)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    // Consecutive host iovecs go to one preadv(); each device iovec is one
-    // cuFileRead(). A short transfer ends the read, as preadv() would.
+    // Consecutive host iovecs go to one preadv(). Consecutive device iovecs
+    // of one GPU go through a staging buffer (GatherDevice) when there are
+    // several and gathering is enabled; a single one is one cuFileRead().
+    // A short transfer ends the read, as preadv() would.
     size_t total = 0;
     int host_begin = 0;
     for (int i = 0; i <= iovcnt; ++i) {
@@ -282,12 +457,28 @@ tl::expected<size_t, ErrorCode> CufileFsAdapter::ReadAt(int fd, iovec* iov,
             if (*read < host_bytes) return total;
         }
         if (i == iovcnt) break;
-        auto read = ReadDevice(fd, *device, iov[i].iov_base, iov[i].iov_len,
-                               offset + static_cast<int64_t>(total));
+        // Extend the run over following device iovecs of the same GPU;
+        // empty iovecs inside the run are harmless.
+        int end = i + 1;
+        size_t run_bytes = iov[i].iov_len;
+        if (gather_bytes_ > 0) {
+            while (end < iovcnt && (iov[end].iov_len == 0 ||
+                                    DeviceOf(iov[end].iov_base) == device)) {
+                run_bytes += iov[end].iov_len;
+                ++end;
+            }
+        }
+        tl::expected<size_t, ErrorCode> read =
+            end - i > 1
+                ? GatherDevice(fd, *device, iov + i, end - i,
+                               offset + static_cast<int64_t>(total))
+                : ReadDevice(fd, *device, iov[i].iov_base, iov[i].iov_len,
+                             offset + static_cast<int64_t>(total));
         if (!read) return tl::make_unexpected(read.error());
         total += *read;
-        if (*read < iov[i].iov_len) return total;
-        host_begin = i + 1;
+        if (*read < run_bytes) return total;
+        host_begin = end;
+        i = end - 1;
     }
     return total;
 }

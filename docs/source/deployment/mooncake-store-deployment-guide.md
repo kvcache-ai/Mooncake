@@ -1164,6 +1164,7 @@ is required.
 | `MOONCAKE_DFS_DEFERRED_FREE_SECONDS` | Master | `30` | Delay before a freed shard range may be reused. |
 | `MOONCAKE_DFS_EVICTION_CHECK_INTERVAL` | Master | `5` | Eviction check interval in seconds. |
 | `MOONCAKE_DFS_CUFILE_IO_THREADS` | Clients using `cufile` | `16` | Read threads that the `cufile` adapter shares across batches, `0`–`1024`; `0` reads each batch in order on the calling thread. See [GPUDirect Storage reads](#dfs-cufile-reads). |
+| `MOONCAKE_DFS_CUFILE_GATHER_BYTES` | Clients using `cufile` | `16777216` (16 MiB) | Size of a device staging buffer that reads consecutive device destinations of one GPU with one cuFile read; `0` or a multiple of 4096 up to 1 GiB; `0` reads each destination separately. See [GPUDirect Storage reads](#dfs-cufile-reads). |
 
 (dfs-cufile-reads)=
 #### GPUDirect Storage reads (`cufile` adapter)
@@ -1202,6 +1203,16 @@ all batches of the process share; the calling thread also reads.
 `0`–`1024`; `0` reads each batch in order on the calling thread). With this
 adapter, I/O on a shard is not serialized per shard, and a failed read or
 write on a shard is not retried through a reopened descriptor.
+
+One object is often read into many small destinations, for example one per
+layer of a KV cache block. Reading each with its own cuFile read issues many
+small synchronous reads, so the adapter reads consecutive device destinations
+of one GPU with one cuFile read into a device staging buffer and copies them
+into place device-to-device. `MOONCAKE_DFS_CUFILE_GATHER_BYTES` sets the
+buffer size (default 16 MiB; `0` reads each destination separately). Each
+reading thread holds at most one buffer per GPU while it reads, so the adapter
+uses up to that many buffers of device memory per GPU; if a buffer cannot be
+allocated, the read falls back to one cuFile read per destination.
 
 #### Growing DFS capacity online
 

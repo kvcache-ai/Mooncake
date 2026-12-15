@@ -103,7 +103,10 @@ bool HasCudaDevice() {
 class CufileFsAdapterTest : public ::testing::Test {
    protected:
     CufileFsAdapterTest() = default;
-    explicit CufileFsAdapterTest(int io_threads) : adapter_(io_threads) {}
+    explicit CufileFsAdapterTest(
+        int io_threads,
+        size_t gather_bytes = CufileFsAdapter::kDefaultGatherBytes)
+        : adapter_(io_threads, gather_bytes) {}
 
     void SetUp() override {
         if (!HasCudaDevice()) GTEST_SKIP() << "No CUDA device";
@@ -224,6 +227,75 @@ TEST_F(CufileFsAdapterTest, ReusedFdNumberDoesNotReuseDeviceHandle) {
     EXPECT_EQ(*read, 4096U);
     EXPECT_EQ(device.Read(0, 4096), other.substr(0, 4096));
 }
+
+// Many small device iovecs (one object scattered over per-layer buffers) are
+// read through a staging buffer. A staging buffer of 4096 bytes forces chunks
+// that end inside an iovec; 0 disables gathering. Every setting must place the
+// same bytes, including around host iovecs and gaps between destinations.
+class CufileGatherReadTest : public CufileFsAdapterTest,
+                             public ::testing::WithParamInterface<size_t> {
+   protected:
+    CufileGatherReadTest()
+        : CufileFsAdapterTest(CufileFsAdapter::kDefaultIoThreads, GetParam()) {}
+};
+
+TEST_P(CufileGatherReadTest, ScattersConsecutiveFileBytesIntoDeviceIovecs) {
+    constexpr size_t kSlice = 5000;
+    constexpr size_t kGap = 100;
+    constexpr int kSlices = 40;
+    DeviceBuffer device(kSlices * (kSlice + kGap));
+    ASSERT_NE(device.data(), nullptr);
+    ASSERT_EQ(cudaMemset(device.data(), 0x5a, kSlices * (kSlice + kGap)),
+              cudaSuccess);
+    std::vector<char> host(3000);
+    std::vector<iovec> iovs;
+    for (int i = 0; i < kSlices; ++i) {
+        iovs.push_back({device.data() + i * (kSlice + kGap), kSlice});
+        // A host iovec and an empty one split the device runs.
+        if (i == 20) iovs.push_back({host.data(), host.size()});
+        if (i == 30) iovs.push_back({host.data(), 0});
+    }
+    const int64_t offset = 123;
+    auto read = adapter_.ReadAt(fd_, iovs.data(), iovs.size(), offset);
+    ASSERT_TRUE(read);
+    ASSERT_EQ(*read, kSlices * kSlice + host.size());
+
+    size_t file_pos = offset;
+    for (int i = 0; i < kSlices; ++i) {
+        ASSERT_EQ(device.Read(i * (kSlice + kGap), kSlice),
+                  content_.substr(file_pos, kSlice))
+            << "slice " << i;
+        // Gaps between destinations stay untouched.
+        EXPECT_EQ(device.Read(i * (kSlice + kGap) + kSlice, kGap),
+                  std::string(kGap, '\x5a'))
+            << "gap after slice " << i;
+        file_pos += kSlice;
+        if (i == 20) {
+            EXPECT_EQ(std::string(host.data(), host.size()),
+                      content_.substr(file_pos, host.size()));
+            file_pos += host.size();
+        }
+    }
+}
+
+TEST_P(CufileGatherReadTest, StopsGatheredReadAtEndOfFile) {
+    DeviceBuffer device(3 * 4096);
+    ASSERT_NE(device.data(), nullptr);
+    std::vector<iovec> iovs{{device.data(), 4096},
+                            {device.data() + 4096, 4096},
+                            {device.data() + 8192, 4096}};
+    const int64_t offset = kFileSize - 6000;
+    auto read = adapter_.ReadAt(fd_, iovs.data(), iovs.size(), offset);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(*read, 6000U);
+    EXPECT_EQ(device.Read(0, 6000), content_.substr(offset));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GatherBytes, CufileGatherReadTest,
+    ::testing::Values(size_t{0}, size_t{4096},
+                      CufileFsAdapter::kDefaultGatherBytes),
+    [](const auto& info) { return "Gather" + std::to_string(info.param); });
 
 // A batch larger than the pool, over two files, with device, host and mixed
 // destinations and one failing request: every result lands at its own index.
