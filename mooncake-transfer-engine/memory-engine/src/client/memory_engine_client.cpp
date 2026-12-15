@@ -43,6 +43,8 @@ constexpr char TENT_MEMFABRIC_ENABLED[] = "transports/memfabric/enable";
 constexpr char TENT_GVA_CONFIG[] = "transports/memfabric/gva";
 constexpr char MEMFABRIC_PEER_CONTROL_READY_KEY[] =
     "transports/memfabric/gva/peer_control_ready";
+constexpr char MEMFABRIC_DIRECT_PEER_KEY[] =
+    "transports/memfabric/gva/direct_peer_access";
 #endif
 
 struct ClientOptions {
@@ -212,6 +214,7 @@ struct MemoryEngine::Impl {
     bool mRegistrationAttempted{};
     bool mJoinAttempted{};
     bool mJoined{};
+    bool mDirectPeerAccess{};
     bool mLeaving{};
     std::unordered_map<uint32_t, PeerMapping> mPeers;
     std::map<uint64_t, RemoteCopyRegion> mRemoteCopyRegions;
@@ -351,6 +354,7 @@ Status MemoryEngine::Impl::CreateTransferEngine(const Config &config,
     }
     native->set(MEMFABRIC_GVA_RESERVE_BASE_KEY, gvaBase);
     native->set(MEMFABRIC_PEER_CONTROL_READY_KEY, false);
+    native->set(MEMFABRIC_DIRECT_PEER_KEY, false);
 
     auto tent = std::unique_ptr<TransferEngine>(new (std::nothrow)
                                                     TransferEngine(native));
@@ -383,6 +387,7 @@ Status MemoryEngine::Impl::CreateTransferEngine(const Config &config,
     }
 
     std::lock_guard lock(mPeerMutex);
+    mDirectPeerAccess = native->get(MEMFABRIC_DIRECT_PEER_KEY, false);
     mTent = std::move(tent);
     return Status::OK();
 #endif
@@ -1162,6 +1167,22 @@ Status MemoryEngine::Allocate(size_t size, MemoryEngineMemType type,
 }
 
 Status MemoryEngine::Free(void *address) { return mImpl->Free(address); }
+
+Status MemoryEngine::ValidateDeviceMapping(const void *base,
+                                           size_t bytes) const {
+    std::shared_lock apiLock(mImpl->mApiMutex);
+    if (!mImpl->mJoined)
+        return Status::InvalidEntry("Join MemoryEngine before direct access");
+    std::lock_guard peerLock(mImpl->mPeerMutex);
+    if (!mImpl->mDirectPeerAccess)
+        return Status::NotImplemented("No direct peer device mapping");
+    const auto region =
+        mImpl->mRemoteCopyRegions.find(reinterpret_cast<uint64_t>(base));
+    if (!bytes || region == mImpl->mRemoteCopyRegions.end() ||
+        bytes > region->second.size)
+        return Status::InvalidArgument("Invalid MemoryEngine peer allocation");
+    return Status::OK();
+}
 
 Status MemoryEngine::BatchCopy(
     const std::vector<MemoryEngineCopyEntry> &entries,

@@ -47,6 +47,9 @@ class MemoryEngine {
     Status Allocate(size_t size, MemoryEngineMemType type, void **address);
     // Stop direct access on all participants before freeing the region.
     Status Free(void *address);
+    // Check a peer allocation before passing its GVA to a device kernel.
+    // This is a snapshot. Keep the owner and allocation alive until completion.
+    Status ValidateDeviceMapping(const void *base, size_t bytes) const;
     // TENT determines whether the submitted copy can be executed.
     // Entries must be independent and buffers must remain valid through
     // completion.

@@ -352,7 +352,12 @@ Status MemFabricTransport::install(std::string& local_segment_name,
     }
     if (gva_config_.enabled) {
         CHECK_STATUS(finishInstall());
-        if (peer_control_) conf->set(MEMFABRIC_PEER_CONTROL_READY_KEY, true);
+        if (peer_control_) {
+            conf->set(MEMFABRIC_PEER_CONTROL_READY_KEY, true);
+            // Only SDMA checks device reachability and identity VA on import.
+            conf->set("transports/memfabric/gva/direct_peer_access",
+                      gva_config_.protocol == "device_sdma");
+        }
         return Status::OK();
     }
 
