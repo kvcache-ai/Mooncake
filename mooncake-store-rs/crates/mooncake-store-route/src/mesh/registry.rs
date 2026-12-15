@@ -521,6 +521,7 @@ mod gauge_tests {
 
     fn route() -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("tenant-a::shared-key"),
             namespace: None,
             logical_key: None,
