@@ -2150,6 +2150,52 @@ TEST(BarexPortAllocationTest, ValidatesAccPortRangeBounds) {
 }
 #endif
 
+// startHandshakeDaemon() is a public entry point and must not dereference a
+// null handshake_plugin_. The plugin is only assigned by the conn-string
+// constructor (transfer_metadata.cpp:333); the metadata-plugin-only test seam
+// leaves it null, which makes the case reachable here.
+//
+// Plain TEST, not TEST_F: TransferMetadataTest::SetUp() builds a
+// TransferMetadata from MC_METADATA_SERVER and needs a live backend.
+TEST(TransferMetadataHandshakeGuardTest,
+     StartHandshakeDaemonWithoutPluginReturnsError) {
+    google::InitGoogleLogging("TransferMetadataHandshakeGuardTest");
+    FLAGS_logtostderr = 1;
+
+    TestableTransferMetadata metadata(
+        std::make_shared<FakeMetadataStoragePlugin>());
+
+    // Ask the kernel for a free port. The guard returns before any bind(), so
+    // a collision would not matter, but keep the call realistic.
+    int probe_fd = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(probe_fd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    ASSERT_EQ(bind(probe_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)),
+              0);
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(
+        getsockname(probe_fd, reinterpret_cast<sockaddr *>(&addr), &addr_len),
+        0);
+    const uint16_t port = ntohs(addr.sin_port);
+    close(probe_fd);
+    ASSERT_NE(port, 0u);
+
+    // Before the guard this dereferenced null and crashed.
+    EXPECT_EQ(metadata.startHandshakeDaemon(
+                  [](const TransferMetadata::HandShakeDesc &,
+                     TransferMetadata::HandShakeDesc &local) {
+                      local.payload.clear();
+                      return 0;
+                  },
+                  port, -1),
+              ERR_METADATA);
+
+    google::ShutdownGoogleLogging();
+}
+
 }  // namespace mooncake
 
 int main(int argc, char **argv) {
