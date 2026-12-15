@@ -667,9 +667,6 @@ mod low_level {
                     .iter()
                     .find(|stat| stat.index == self.config.mountpoint_index)
             }) else {
-                // Backends such as the local filesystem report no kvcachestore mountpoint.
-                // The data path is still usable, so capacity stays unknown instead of
-                // making the target unavailable.
                 return Ok(NofStorageHealth::default());
             };
             if stat.total_bytes == 0 {
