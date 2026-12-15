@@ -132,6 +132,7 @@ void RegisterClientRpcService(coro_rpc::coro_rpc_server &server,
     server.register_handler<&RealClient::batch_get_offload_object_ranges>(
         &real_client);
     server.register_handler<&RealClient::release_offload_buffer>(&real_client);
+    server.register_handler<&RealClient::verify_disk_replica>(&real_client);
     server.register_handler<&RealClient::prefetch_offload_object>(&real_client);
 }
 }  // namespace mooncake
