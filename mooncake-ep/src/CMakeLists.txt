@@ -204,6 +204,10 @@ if(USE_CUDA)
     configure_file("${MOONCAKE_EP_JIT_TRANSFER_ENGINE_SOURCE_DIR}/${header}"
                    "${MOONCAKE_EP_JIT_STAGE_ROOT}/${header}" COPYONLY)
   endforeach()
+  # cuda_alike.h includes this common header from the wheel at JIT time.
+  configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-common/include/cuda_driver.h"
+    "${MOONCAKE_EP_JIT_STAGE_ROOT}/include/cuda_driver.h" COPYONLY)
 
   configure_file("${CMAKE_CURRENT_SOURCE_DIR}/jit/jit_config.h.in"
                  "${MOONCAKE_EP_JIT_GENERATED_DIR}/jit/jit_config.h" @ONLY)

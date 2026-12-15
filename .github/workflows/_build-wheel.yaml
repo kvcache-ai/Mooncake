@@ -321,6 +321,19 @@ jobs:
 
           "$smoke_venv/bin/mooncake_master" --version
 
+          if [ "${VARIANT_FLAG:-}" != "NON_CUDA_BUILD" ]; then
+            # The build also installs headers in /usr/local/include, which
+            # could mask a missing header in the wheel during compilation.
+            ep_dir="$site_packages/mooncake"
+            jit_include="$ep_dir/mooncake_ep_jit/include"
+            cmp mooncake-common/include/cuda_driver.h "$jit_include/cuda_driver.h"
+            [ -d /usr/local/cuda ] && export CUDA_HOME=/usr/local/cuda
+            g++ -std=c++17 -Imooncake-ep/include mooncake-ep/tests/wheel_jit_smoke.cpp \
+              "$ep_dir/libmooncake_ep_device.so" -o "$smoke_venv/wheel_jit_smoke"
+            LD_LIBRARY_PATH="$ep_dir:$LD_LIBRARY_PATH" \
+              "$smoke_venv/wheel_jit_smoke" "$jit_include" "$smoke_venv"
+          fi
+
           if [ "${{ inputs.use-store-rs }}" = "true" ]; then
             MOONCAKE_STORE_BACKEND=rs "$smoke_venv/bin/python" - <<'PY'
           import ctypes
