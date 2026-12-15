@@ -366,6 +366,7 @@ TransferMetadata::TransferMetadata(
 
 TransferMetadata::~TransferMetadata() {
     stopMetadataRefreshPollingThread();
+    closeTmpFd();
     handshake_plugin_.reset();
     if (local_rpc_meta_.sockfd >= 0) close(local_rpc_meta_.sockfd);
     storage_plugin_.reset();
@@ -739,6 +740,16 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
             endpointsJSON.append(endpoint);
         }
         rankInfoJSON["endpoints"] = endpointsJSON;
+        if (!desc.rank_info.endpoint_physical_ids.empty()) {
+            Json::Value endpointPhyIdsJSON(Json::arrayValue);
+            for (int32_t phy_id : desc.rank_info.endpoint_physical_ids) {
+                endpointPhyIdsJSON.append(phy_id);
+            }
+            rankInfoJSON["endpointPhyIds"] = endpointPhyIdsJSON;
+        }
+        if (!desc.rank_info.boot_id.empty()) {
+            rankInfoJSON["bootId"] = desc.rank_info.boot_id;
+        }
 
         segmentJSON["rank_info"] = rankInfoJSON;
     } else if (segmentJSON["protocol"] == "nvlink" ||
@@ -1312,6 +1323,19 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                         endpointJSON.asString());
                 }
             }
+        }
+        if (rankInfoJSON.isMember("endpointPhyIds") &&
+            rankInfoJSON["endpointPhyIds"].isArray()) {
+            for (const auto &phyIdJSON : rankInfoJSON["endpointPhyIds"]) {
+                if (phyIdJSON.isInt()) {
+                    desc->rank_info.endpoint_physical_ids.push_back(
+                        phyIdJSON.asInt());
+                }
+            }
+        }
+        if (rankInfoJSON.isMember("bootId") &&
+            rankInfoJSON["bootId"].isString()) {
+            desc->rank_info.boot_id = rankInfoJSON["bootId"].asString();
         }
     } else if (desc->protocol == "cxl") {
         desc->cxl_name = segmentJSON["cxl_name"].asString();

@@ -208,6 +208,11 @@ struct GlobalConfig {
     // Set via MC_HIP_KFD_PIN_FIX=0|1|force.
     HipKfdPinFix hip_kfd_pin_fix = HipKfdPinFix::PROBE;
     size_t eic_max_block_size = 64UL * 1024 * 1024;
+    // Maximum number of slices per transfer request. BarexTransport slices a
+    // request with a small fixed block size (64KB) so that it spreads over
+    // several NICs; this caps the resulting slice count and lets the block
+    // size grow back when a request is very large.
+    size_t eic_max_slices = 64;
     EndpointStoreType endpoint_store_type = EndpointStoreType::SIEVE;
     int ib_traffic_class = -1;
     // InfiniBand Service Level (SL), 0-15. -1 = use default (0).
@@ -253,8 +258,9 @@ struct GlobalConfig {
     int ib_pci_relaxed_ordering_mode = 1;
     bool ascend_use_fabric_mem = false;
     bool ascend_agent_mode = false;
-    // Share each standalone Store allocation across all local NPU engines.
-    bool ascend_standalone_single_segment = false;
+    // Register each standalone Store segment onto all local NPU engines for
+    // pairwise remote connections.
+    bool ascend_standalone_pairwise = false;
     bool sunrise_use_device_mem = false;
     // Transient flag scoped to a single TE init: set true by the Store entry
     // (Client::InitTransferEngine) before installing the ascend transport, and

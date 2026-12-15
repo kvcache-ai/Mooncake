@@ -436,9 +436,8 @@ TEST_F(MasterServiceSSDTest, LocalDiskLeaseVetoesOnlyItsPhysicalBucket) {
     {
         auto hot = MasterServiceTestPeer::WriteObject(service, {tenant, "hot"});
         ASSERT_TRUE(hot);
-        auto& metadata = hot->metadata();
-        SpinLocker lock(&metadata.lock);
-        metadata.lease_->SetDeadline(std::chrono::system_clock::time_point{});
+        hot->metadata().SetLeaseDeadline(
+            std::chrono::system_clock::time_point{});
     }
     results = service.BatchEvictLocalDiskBuckets(owner, {"cold", "hot"}, {2});
     ASSERT_EQ(results.size(), 1u);

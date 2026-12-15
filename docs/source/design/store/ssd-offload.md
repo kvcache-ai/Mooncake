@@ -242,17 +242,19 @@ For `BucketStorageBackend`, write-time eviction and watermark eviction both use 
 
 Eviction is split into two phases so the master is notified before files are deleted and no in-flight reads are interrupted.
 
-**Phase 1 — `PrepareEviction(required_size, disk_index)`** (called under exclusive lock):
+**Phase 1 — `PrepareEviction()`** (under the exclusive metadata lock)
 
-1. Repeatedly call `SelectEvictionCandidate()` on the target disk until projected post-eviction usage is within every configured cap: `disk.total_size + required_size <= disk.max_total_size` (logical), and — when `max_physical_bytes > 0` — `physical_used_start + required_size - accumulated_freed_space <= max_physical_bytes` (physical), where `physical_used_start` is the `ActualDiskBytesUsedLocked()` snapshot taken once at the start of the call. If candidates are exhausted before the caps are satisfied, the write is rejected with `FILE_WRITE_FAIL`.
-2. For each selected whole bucket: remove it from `buckets_`, the disk's FIFO/LRU index, and `object_bucket_map_`, and subtract its logical size from `disk.total_size` (and `total_size_`).
-3. Collect all evicted keys and bucket metadata into a `PendingEviction` struct and return it — no file I/O at this point.
+1. Reserve the incoming write's keys and logical bytes. When a physical cap is enabled, also reserve the block-rounded sizes of its data and metadata files. Watermark eviction uses a logical target without reserving a write.
+2. Select whole buckets on the target disk. The logical quota includes pending writes and space awaiting eviction decisions from other rounds. The physical projection adds pending reservations to the disk scan, avoids counting bytes already visible in the scan twice, and subtracts the space the selected buckets would free.
+3. Move matching keys into the pending read index and record each bucket's boundary in `PendingEviction`. If the selection cannot bring a write within both limits, restore the buckets, release the reservation, and return `NO_AVAILABLE_DISK`.
 
 **Between phases** — notify master:
 
 `FileStorage` sends the matched tenant-scoped keys and exclusive bucket ends in one `BatchEvictLocalDiskBuckets` RPC per selection. The master holds the target keys while checking leases and removing replicas. A live read lease protects the last readable copy. One protected or busy key defers its entire bucket without blocking independent buckets. Pending keys remain readable and visible to local file probes until the decision arrives.
 
-The backend restores deferred buckets and skips them when selecting replacements in the same pass. It never resubmits approved buckets. Upgrade the master first. An older master cannot approve the new RPC, so the new store restores pending buckets and can run out of write space. Older stores continue to use the per-key RPC and do not gain lease protection.
+The backend restores deferred buckets and skips them when selecting replacements in the same pass. It releases the write reservation before retrying so each round checks the current capacity. It never resubmits approved buckets.
+
+Upgrade the master first. An older master cannot approve the new RPC, so the new store restores pending buckets and can run out of write space. Older stores continue to use the per-key RPC and do not gain lease protection.
 
 **Phase 2 — `FinalizeEviction(pending)`** (called after master notification):
 

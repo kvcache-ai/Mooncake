@@ -942,7 +942,7 @@ void ObjectRoute::ReadKeyInLockedStripe(Stripe& stripe, size_t index,
         return;
     }
     if (slot.record_.has_value()) {
-        on_hit(index, slot.record_->metadata);
+        on_hit(index, std::as_const(slot.record_->metadata));
     }
 }
 
@@ -953,7 +953,7 @@ void ObjectRoute::ResolveDeferredReads(std::vector<DeferredRead>& deferred,
         KeySlot& slot = *item.slot;
         std::shared_lock<std::shared_mutex> slot_lock(slot.mutex_);
         if (slot.record_.has_value()) {
-            on_hit(item.index, slot.record_->metadata);
+            on_hit(item.index, std::as_const(slot.record_->metadata));
         }
     }
     deferred.clear();
@@ -1098,8 +1098,7 @@ Generation ObjectRoute::PublishLocked(KeySlot& slot, Args&&... metadata_args) {
         // AddMember returns null only for an empty group_id.
         auto lease = groups_.AddMember(metadata.group_id, slot.key());
         assert(lease != nullptr);
-        SpinLocker locker(&metadata.lock);
-        metadata.lease_ = std::move(lease);
+        metadata.SetGroupLease(std::move(lease));
     }
     object_count_.fetch_add(1, std::memory_order_relaxed);
     return generation;
@@ -1151,8 +1150,7 @@ inline void ObjectRoute::RebuildGroupState() {
         if (it != max_deadline_by_group.end()) {
             lease->ExtendTo(it->second);
         }
-        SpinLocker locker(&object.metadata().lock);
-        object.metadata().lease_ = std::move(lease);
+        object.metadata().SetGroupLease(std::move(lease));
     }
 }
 
