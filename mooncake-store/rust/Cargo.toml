@@ -15,7 +15,7 @@ name = "basic_usage"
 path = "examples/basic_usage.rs"
 
 # Maintainer tool: regenerates src/generated/ffi_dlopen_bindings.rs from
-# native/master_rpc.h and store_c.h. Requires `link` to keep bindgen out of a
+# store_c.h. Gated on `link` so it (and its bindgen dep) are not built for a
 # plain `dlopen` build. Run via `cargo run --example generate_dlopen_bindings`.
 [[example]]
 name = "generate_dlopen_bindings"
