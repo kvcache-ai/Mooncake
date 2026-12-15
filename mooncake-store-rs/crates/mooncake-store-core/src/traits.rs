@@ -980,6 +980,7 @@ mod tests {
 
     fn sample_route(key: &str) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key),
             namespace: None,
             logical_key: None,

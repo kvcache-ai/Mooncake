@@ -156,6 +156,12 @@ message NofBackingReplica {
   string object_locator = 3;
 }
 
+message ObjectStoragePolicy {
+  bool with_hard_pin = 1;
+  repeated string group_ids = 2;
+  string data_type = 3;
+}
+
 message ObjectRoute {
   string key = 1;
   uint64 version = 2;
@@ -172,6 +178,7 @@ message ObjectRoute {
   ColdBackingRoute cold_backing = 13;
   reserved 14;
   NofBackingRoute nof_backing = 15;
+  ObjectStoragePolicy storage_policy = 16;
 }
 
 message CasResult {

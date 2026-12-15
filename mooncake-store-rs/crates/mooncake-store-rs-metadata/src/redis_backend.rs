@@ -3424,6 +3424,7 @@ mod tests {
 
     fn sample_route(version: u64) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("object-a"),
             namespace: None,
             logical_key: None,

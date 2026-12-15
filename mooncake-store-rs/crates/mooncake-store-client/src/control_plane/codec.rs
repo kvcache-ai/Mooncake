@@ -368,6 +368,14 @@ pub(super) fn try_replica_route(replica: pb::ReplicaRoute) -> Result<ReplicaRout
 
 pub(super) fn pb_object_route(route: &ObjectRoute) -> pb::ObjectRoute {
     pb::ObjectRoute {
+        storage_policy: route
+            .storage_policy
+            .as_ref()
+            .map(|policy| pb::ObjectStoragePolicy {
+                with_hard_pin: policy.with_hard_pin,
+                group_ids: policy.group_ids.clone(),
+                data_type: policy.data_type.clone(),
+            }),
         key: route.key.0.clone(),
         tenant: route
             .namespace
@@ -420,6 +428,13 @@ pub(super) fn try_object_route(route: pb::ObjectRoute) -> Result<ObjectRoute> {
     let sharing_scope = (!route.sharing_scope.is_empty()).then_some(route.sharing_scope.clone());
     let qos_tier = (!route.qos_tier.is_empty()).then_some(route.qos_tier.clone());
     let route = ObjectRoute {
+        storage_policy: route.storage_policy.map(|policy| {
+            Box::new(mooncake_store_core::ObjectStoragePolicy {
+                with_hard_pin: policy.with_hard_pin,
+                group_ids: policy.group_ids,
+                data_type: policy.data_type,
+            })
+        }),
         key: ObjectKey::new(route.key),
         namespace,
         logical_key,

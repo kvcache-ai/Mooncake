@@ -459,6 +459,11 @@ impl StoreClient {
                     Err(StoreError::NotFound(format!("tenant={tenant} key={key}")))
                 };
             };
+            if route.is_hard_pinned() && !force {
+                return Err(StoreError::Conflict(format!(
+                    "snapshot object requires explicit force removal: tenant={tenant} key={key}"
+                )));
+            }
             let has_nof = !self.storage_owner.cold_tier_devices.nof_targets.is_empty();
             let has_cold_backing = route.cold_backing.is_some();
             if route.state != RouteState::Active
