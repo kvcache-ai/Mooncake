@@ -27,13 +27,13 @@
 #include <vector>
 
 #include "config.h"
-#include "environ.h"
 #include "client/client_resources.h"
 #include "client/shm_helper.h"
 #include "real_client_test_helper.h"
 #include "client/p2p_client_config_builder.h"
 #include "client/p2p_dummy_client.h"
 #include "client/p2p_uds_transport.h"
+#include "environ.h"
 #include "test_p2p_server_helpers.h"
 
 namespace mooncake::testing {
