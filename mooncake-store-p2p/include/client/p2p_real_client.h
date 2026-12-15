@@ -14,6 +14,7 @@
 
 #include "client/p2p_pyclient.h"
 #include "client/p2p_client_service.h"
+#include "client/p2p_uds_transport.h"
 #include "client_buffer.h"
 #include "common/mutex.h"
 #include "common/utils.h"
@@ -479,7 +480,6 @@ class RealClient : public PyClient {
 
     ErrorCode start_ipc_server();
     ErrorCode stop_ipc_server();
-    void ipc_server_func(int server_sock);
 
     ErrorCode start_dummy_rpc_server(size_t thread_count, uint16_t port);
 
@@ -517,8 +517,7 @@ class RealClient : public PyClient {
 
     // IPC Server members for receiving FD from Dummy Clients
     std::string ipc_socket_path_;
-    std::jthread ipc_thread_;
-    std::atomic<bool> ipc_running_{false};
+    p2p_uds::Acceptor ipc_acceptor_;
 
     // The alias names the native class itself, not a forwarding wrapper.
     std::shared_ptr<ClientServiceImpl> client_service_;
