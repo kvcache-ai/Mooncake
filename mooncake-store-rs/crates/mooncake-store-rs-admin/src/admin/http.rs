@@ -788,6 +788,15 @@ fn query_param(path: &str, key: &str) -> Option<String> {
     None
 }
 
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode_component(value: &str) -> Option<String> {
     if !value.contains('%') && !value.contains('+') {
         return Some(value.to_string());
@@ -803,12 +812,9 @@ fn percent_decode_component(value: &str) -> Option<String> {
                 index += 1;
             }
             b'%' => {
-                if index + 2 >= bytes.len() {
-                    return None;
-                }
-                let hex = &value[index + 1..index + 3];
-                let byte = u8::from_str_radix(hex, 16).ok()?;
-                decoded.push(byte);
+                let hi = decode_hex_nibble(*bytes.get(index + 1)?)?;
+                let lo = decode_hex_nibble(*bytes.get(index + 2)?)?;
+                decoded.push((hi << 4) | lo);
                 index += 3;
             }
             byte => {
@@ -2493,6 +2499,11 @@ mod tests {
         );
         assert_eq!(percent_decode_component("bad%"), None);
         assert_eq!(percent_decode_component("bad%ZZ"), None);
+        assert_eq!(percent_decode_component("%中"), None);
+        assert_eq!(percent_decode_component("%aé"), None);
+        assert_eq!(percent_decode_component("%+A"), None);
+        assert_eq!(percent_decode_component("%+0"), None);
+        assert_eq!(percent_decode_component("%c3%a9").as_deref(), Some("é"));
         let parsed = parse_policy_scope_path("/v1/tenant-policies/tenant-a/domain-a/set-a")
             .expect("policy path should parse");
         assert_eq!(parsed.tenant, "tenant-a");
