@@ -473,12 +473,17 @@ void loadGlobalConfig(GlobalConfig& config) {
     const char* handshake_recv_timeout =
         std::getenv("MC_HANDSHAKE_RECV_TIMEOUT");
     if (handshake_recv_timeout) {
-        int val = atoi(handshake_recv_timeout);
-        if (val > 0 && val < 3600)
-            config.handshake_recv_timeout = val;
-        else
-            LOG(WARNING) << "Ignore value from environment variable "
-                            "MC_HANDSHAKE_RECV_TIMEOUT";
+        uint16_t seconds = 0;
+        const char* end =
+            handshake_recv_timeout + strlen(handshake_recv_timeout);
+        auto [ptr, ec] = std::from_chars(handshake_recv_timeout, end, seconds);
+        if (ec == std::errc() && ptr == end && seconds > 0 && seconds < 3600) {
+            config.handshake_recv_timeout = seconds;
+        } else {
+            LOG(WARNING) << "Ignoring MC_HANDSHAKE_RECV_TIMEOUT="
+                         << handshake_recv_timeout
+                         << ". Expected an integer from 1 to 3599 seconds";
+        }
     }
 
     const char* rdma_rail_pause_seconds =

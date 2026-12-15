@@ -1277,9 +1277,12 @@ void WorkerPool::performPostSend(int thread_id) {
     SliceList failed_slice_list;
     for (auto &entry : local_slice_queue) {
         if (entry.second.empty()) continue;
-        failCancelledSlices(entry.second);
-        if (entry.second.empty()) continue;
 
+        if (Transport::BatchDesc::cancelled_batches.load(
+                std::memory_order_relaxed)) {
+            failCancelledSlices(entry.second);
+            if (entry.second.empty()) continue;
+        }
 #ifdef USE_FAKE_POST_SEND
         for (auto &slice : entry.second) slice->markSuccess();
         processed_slice_count_.fetch_add(entry.second.size());
@@ -1449,8 +1452,6 @@ void WorkerPool::performPostSend(int thread_id) {
             }
             continue;
         }
-        failCancelledSlices(entry.second);
-        if (entry.second.empty()) continue;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         if (adaptive_congestion_control_.enabled()) {
             adaptive_congestion_control_.prepare(entry.second, entry.first);
@@ -1487,6 +1488,13 @@ void WorkerPool::performPostSend(int thread_id) {
             }
 #endif
             context_.deleteEndpointByPtr(endpoint.get());
+        }
+        // This includes short posts, a rejected chain, and zero CQ credit.
+        // No terminal callbacks under the endpoint lifecycle lock.
+        if (!entry.second.empty()) {
+            if (endpoint_lifecycle_lock.owns_lock())
+                endpoint_lifecycle_lock.unlock();
+            failCancelledSlices(entry.second);
         }
 #endif
     }
@@ -1999,7 +2007,8 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
     if (!handoff_to_local_worker && !metadata_ready) {
         auto &pending = pending_redispatch_[thread_id];
         for (auto *slice : slice_list) {
-            if (slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt) {
+            if (Transport::isSliceCancelled(slice) ||
+                slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt) {
                 slice->markFailed();
                 processed_slice_count_++;
                 continue;
@@ -2163,6 +2172,13 @@ void WorkerPool::performPendingRedispatch(int thread_id) {
     auto &pending = pending_redispatch_[thread_id];
     for (auto it = pending.begin(); it != pending.end();) {
         auto &retry = it->second;
+        // The RPC owns only metadata. A cancelled batch need not retain
+        // slices while an unrelated or stalled lookup runs.
+        failCancelledSlices(retry.slices);
+        if (retry.slices.empty()) {
+            it = pending.erase(it);
+            continue;
+        }
         if (!retry.result.valid()) {
             if (std::chrono::steady_clock::now() >= retry.deadline) {
                 for (auto *slice : retry.slices) slice->markFailed();
@@ -2802,23 +2818,20 @@ bool WorkerPool::shouldRetrySlice(Transport::Slice *slice) {
 }
 
 size_t WorkerPool::failCancelledSlices(SliceList &slice_list) {
-    size_t kept = 0;
-    size_t dropped = 0;
-    for (size_t i = 0; i < slice_list.size(); ++i) {
-        auto *slice = slice_list[i];
-        if (Transport::isSliceCancelled(slice)) {
-            slice->markFailed();
-            ++dropped;
-        } else {
-            slice_list[kept++] = slice;
-        }
-    }
+    auto end = std::remove_if(slice_list.begin(), slice_list.end(),
+                              [](Transport::Slice *slice) {
+                                  if (!Transport::isSliceCancelled(slice))
+                                      return false;
+                                  slice->markFailed();
+                                  return true;
+                              });
+    const size_t dropped = slice_list.end() - end;
     if (!dropped) return 0;
-    slice_list.resize(kept);
+    slice_list.erase(end, slice_list.end());
     processed_slice_count_.fetch_add(dropped);
-    LOG(WARNING) << "Worker: dropped " << dropped
-                 << " not-yet-posted slice(s) of cancelled batches on "
-                 << context_.deviceName();
+    LOG_EVERY_N(WARNING, 100)
+        << "Worker: dropped " << dropped << " unposted cancelled slices on "
+        << context_.deviceName();
     return dropped;
 }
 

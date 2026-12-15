@@ -14,8 +14,11 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <glog/logging.h>
@@ -67,6 +70,19 @@ class WorkerPoolTestPeer {
         pool.redispatch(list, 1, true);
     }
 
+    static void redispatchRemote(WorkerPool &pool,
+                                 std::vector<Transport::Slice *> &list) {
+        pool.redispatch(list, 0);
+    }
+
+    static auto &pending(WorkerPool &pool) {
+        return pool.pending_redispatch_.at(0);
+    }
+
+    static void pollPending(WorkerPool &pool) {
+        pool.performPendingRedispatch(0);
+    }
+
     static uint64_t processedSliceCount(WorkerPool &pool) {
         return pool.processed_slice_count_.load();
     }
@@ -83,20 +99,22 @@ struct FakeBatch {
         auto &task = desc.task_list.emplace_back();
         task.batch_id = desc.id;
         for (size_t i = 0; i < slices; ++i) {
-            auto *slice = new Transport::Slice();
+            auto slice = std::make_unique<Transport::Slice>();
             slice->task = &task;
             slice->status = Transport::Slice::PENDING;
             slice->length = 0;
+            slice->target_id = 42;
             slice->rdma.retry_cnt = 0;
             slice->rdma.max_retry_cnt = 9;
-            task.slice_list.push_back(slice);
+            task.slice_list.push_back(slice.get());
+            slice.release();  // TransferTask returns it to the slice cache.
             ++task.slice_count;
         }
     }
 
     Transport::TransferTask &task() { return desc.task_list.front(); }
     Transport::Slice *slice(size_t i) { return task().slice_list[i]; }
-    void cancel() { desc.cancelled.store(true); }
+    void cancel() { desc.markCancelled(); }
 
     Transport::BatchDesc desc;
 };
@@ -132,6 +150,8 @@ TEST(BatchCancelTest, MultiTransportCancelBatchSetsFlagAndKeepsBusyBatch) {
     EXPECT_FALSE(transport.cancelBatch(0).ok());
     EXPECT_TRUE(transport.cancelBatch(batch_id).ok());
     EXPECT_TRUE(desc.cancelled.load());
+    EXPECT_TRUE(transport.cancelBatch(batch_id).ok());
+    EXPECT_FALSE(transport.submitTransfer(batch_id, {}).ok());
 
     EXPECT_TRUE(transport.freeBatchID(batch_id).IsBatchCleanupDeferred());
     __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
@@ -146,7 +166,7 @@ class WorkerPoolCancelTest : public ::testing::Test {
         transport_ = std::make_unique<RdmaTransport>();
         RdmaTransportTestPeer::bindMetadata(*transport_, metadata_,
                                             "batch-cancel-test");
-        context_ = std::make_unique<RdmaContext>(*transport_, "unused");
+        context_ = std::make_shared<RdmaContext>(*transport_, "unused");
         context_->construct();
         worker_pool_ = std::make_unique<WorkerPool>(*context_);
         WorkerPoolTestPeer::stopWorkers(*worker_pool_);
@@ -162,9 +182,35 @@ class WorkerPoolCancelTest : public ::testing::Test {
     int previous_min_log_level_ = 0;
     std::shared_ptr<TransferMetadata> metadata_;
     std::unique_ptr<RdmaTransport> transport_;
-    std::unique_ptr<RdmaContext> context_;
+    std::shared_ptr<RdmaContext> context_;
     std::unique_ptr<WorkerPool> worker_pool_;
 };
+
+TEST_F(WorkerPoolCancelTest, CancelWaitsForAdmittedPost) {
+    using namespace std::chrono_literals;
+    RdmaTransportTestPeer::addContext(*transport_, context_);
+    std::string name = "local";
+    MultiTransport multi(nullptr, name);
+    auto id = multi.allocateBatchID(1);
+    auto &desc = Transport::toBatchDesc(id);
+    auto &task = desc.task_list.emplace_back();
+    task.batch_id = id;
+    task.transport_ = transport_.get();
+
+    auto gate = context_->lockEndpointLifecycle("peer@nic");
+    ASSERT_TRUE(gate.owns_lock());
+    auto cancel =
+        std::async(std::launch::async, [&] { return multi.cancelBatch(id); });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!desc.cancelled.load() &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_TRUE(desc.cancelled.load());
+    EXPECT_EQ(cancel.wait_for(20ms), std::future_status::timeout);
+    gate.unlock();
+    EXPECT_TRUE(cancel.get().ok());
+    EXPECT_TRUE(multi.freeBatchID(id).ok());
+}
 
 TEST_F(WorkerPoolCancelTest, FailCancelledSlicesDropsOnlyCancelledBatches) {
     FakeBatch live(2);
@@ -215,6 +261,41 @@ TEST_F(WorkerPoolCancelTest, RedispatchFailsCancelledSlices) {
                                             cancelled.slice(1)};
     WorkerPoolTestPeer::redispatchLocal(*worker_pool_, list);
     EXPECT_EQ(static_cast<uint64_t>(cancelled.task().failed_slice_count), 2u);
+}
+
+TEST_F(WorkerPoolCancelTest, CancelBeforeRemoteRedispatchSkipsMetadata) {
+    FakeBatch batch(1);
+    batch.cancel();
+    std::vector<Transport::Slice *> slices{batch.slice(0)};
+    WorkerPoolTestPeer::redispatchRemote(*worker_pool_, slices);
+    EXPECT_TRUE(WorkerPoolTestPeer::pending(*worker_pool_).empty());
+    EXPECT_EQ(batch.task().failed_slice_count, 1u);
+    EXPECT_EQ(WorkerPoolTestPeer::processedSliceCount(*worker_pool_), 1u);
+}
+
+TEST_F(WorkerPoolCancelTest, PendingMetadataOnlyRetainsLiveSlices) {
+    FakeBatch first(1), second(1);
+    std::vector<Transport::Slice *> slices{first.slice(0), second.slice(0)};
+    auto &pool = *worker_pool_;
+    WorkerPoolTestPeer::redispatchRemote(pool, slices);
+    auto &pending = WorkerPoolTestPeer::pending(pool);
+    ASSERT_EQ(pending.size(), 1u);
+    std::promise<int> lookup;
+    pending.begin()->second.result = lookup.get_future();
+    first.cancel();
+    WorkerPoolTestPeer::pollPending(pool);
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_EQ(pending.begin()->second.slices,
+              std::vector<Transport::Slice *>{second.slice(0)});
+    EXPECT_EQ(first.task().failed_slice_count, 1u);
+    EXPECT_EQ(second.task().failed_slice_count, 0u);
+    second.cancel();
+    WorkerPoolTestPeer::pollPending(pool);
+    EXPECT_TRUE(pending.empty());
+    lookup.set_value(ERR_METADATA);
+    WorkerPoolTestPeer::pollPending(pool);
+    EXPECT_EQ(second.task().failed_slice_count, 1u);
+    EXPECT_EQ(WorkerPoolTestPeer::processedSliceCount(pool), 2u);
 }
 
 }  // namespace

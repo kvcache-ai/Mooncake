@@ -329,6 +329,12 @@ class TransferEngine {
     // cleanup means in-flight transport work may still own transfer buffers.
     Status freeBatchID(BatchID batch_id);
 
+    // Best-effort cancellation of a live batch. Classic TE returns OK and
+    // closes the batch to new submissions. Only RDMA observes the flag:
+    // unposted slices finish as FAILED and posted WRs can still complete.
+    // Other transports continue normally. TENT returns NotImplemented.
+    // Serialize with submit/free. Drain every task before reusing buffers
+    // or calling freeBatchID. Repeated cancellation is safe.
     Status cancelBatch(BatchID batch_id);
 
     int getNotifies(std::vector<TransferMetadata::NotifyDesc>& notifies);
