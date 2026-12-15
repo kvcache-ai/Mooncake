@@ -47,6 +47,15 @@ class RdmaRegistrationLeases {
         entry->base = base;
         entry->length = length;
         std::lock_guard<std::mutex> lock(mu_);
+        // Replace any leftover draining entry from a failed unregister so a
+        // re-register at the same base does not face two covers.
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if ((*it)->base == base) {
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
         entries_.push_back(std::move(entry));
     }
 
@@ -85,16 +94,19 @@ class RdmaRegistrationLeases {
 
     static void release(Entry *entry) {
         if (!entry) return;
-        {
-            std::lock_guard<std::mutex> lock(entry->mu);
-            if (entry->inflight > 0) --entry->inflight;
-        }
+        // Notify under the lock so a woken drain() cannot destroy Entry
+        // (via forget) before notify_all runs on this thread.
+        std::lock_guard<std::mutex> lock(entry->mu);
+        if (entry->inflight > 0) --entry->inflight;
         entry->cv.notify_all();
     }
 
-    // Mark matching registrations draining, wait until inflight == 0, then
-    // drop them. On timeout clear draining and return ERR_BATCH_BUSY so the
-    // caller can retry without having deregistered.
+    // Mark matching registrations draining and wait until inflight == 0.
+    // Leaves the entries in the table with draining == true so a submit that
+    // already resolved source_lkey cannot take the missing-lease allow path
+    // and post against a dead MR. Caller must forget(base) after
+    // ibv_dereg_mr / metadata teardown. On timeout clear draining and return
+    // ERR_BATCH_BUSY.
     int drain(uint64_t base, int64_t timeout_ms) {
         std::vector<std::shared_ptr<Entry>> targets;
         {
@@ -108,17 +120,28 @@ class RdmaRegistrationLeases {
         const auto deadline =
             std::chrono::steady_clock::now() +
             std::chrono::milliseconds(timeout_ms < 0 ? 0 : timeout_ms);
-        for (const auto &entry : targets) {
+        for (size_t i = 0; i < targets.size(); ++i) {
+            const auto &entry = targets[i];
             std::unique_lock<std::mutex> lock(entry->mu);
             entry->draining = true;
             if (!entry->cv.wait_until(lock, deadline,
                                       [&] { return entry->inflight == 0; })) {
                 entry->draining = false;
                 entry->cv.notify_all();
+                lock.unlock();
+                for (size_t j = 0; j < i; ++j) {
+                    std::lock_guard<std::mutex> earlier(targets[j]->mu);
+                    targets[j]->draining = false;
+                    targets[j]->cv.notify_all();
+                }
                 return ERR_BATCH_BUSY;
             }
         }
+        return 0;
+    }
 
+    // Drop drained entries for base after verbs/metadata teardown.
+    void forget(uint64_t base) {
         std::lock_guard<std::mutex> lock(mu_);
         for (auto it = entries_.begin(); it != entries_.end();) {
             if ((*it)->base == base) {
@@ -127,7 +150,6 @@ class RdmaRegistrationLeases {
                 ++it;
             }
         }
-        return 0;
     }
 
     // Test-only: current inflight for a registration base, or -1 if absent.

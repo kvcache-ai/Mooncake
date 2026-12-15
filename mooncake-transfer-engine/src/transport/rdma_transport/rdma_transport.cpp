@@ -1283,11 +1283,15 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
                                                  bool defer_publish_to_caller) {
     // Drain in-flight slices that hold this MR before any ibv_dereg_mr. A
     // busy buffer returns ERR_BATCH_BUSY without touching verbs so the caller
-    // can retry (#5481). Pending-republish retries have already deregistered.
-    if (!lookupPendingRepublish((uint64_t)addr) &&
-        !hasPendingDereg((uint64_t)addr)) {
-        int busy = registration_leases_.drain((uint64_t)addr,
-                                              kUnregisterDrainTimeoutMs);
+    // can retry (#5481). The lease entry stays draining until forget() after
+    // verbs teardown so a submit that already resolved source_lkey cannot
+    // take the missing-lease allow path. Pending-republish retries have
+    // already deregistered.
+    const uint64_t lease_base = (uint64_t)addr;
+    auto forget_lease = [&]() { registration_leases_.forget(lease_base); };
+    if (!lookupPendingRepublish(lease_base) && !hasPendingDereg(lease_base)) {
+        int busy =
+            registration_leases_.drain(lease_base, kUnregisterDrainTimeoutMs);
         if (busy) {
             LOG(ERROR) << "unregisterLocalMemory: buffer still in flight, "
                           "refusing deregister addr="
@@ -1319,6 +1323,8 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
             markPendingRepublish((uint64_t)addr, std::move(remaining));
             return first_err;
         }
+        // MRs were already gone when we entered this branch.
+        forget_lease();
         if (update_metadata) {
             int rc = metadata_->updateLocalSegmentDesc();
             if (rc) {
@@ -1446,7 +1452,13 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
                     }
                 }
         }
-        if (!mr_err) releaseKfdPinAnchor(addr);
+        if (!mr_err) {
+            releaseKfdPinAnchor(addr);
+            // MRs are gone; drop the draining lease so a re-register at this
+            // base can add a fresh entry. Late submits still racing lkey→
+            // acquire see draining until this point.
+            forget_lease();
+        }
         if (!first_err) first_err = mr_err;
 
         // The chunk addresses are the MR bases (a chunked registration is
@@ -1568,6 +1580,7 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
         return dereg_err;
     }
     releaseKfdPinAnchor(addr);
+    forget_lease();
 
     {
         // Every MR is gone at this point, so the registry entries describing

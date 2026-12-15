@@ -32,7 +32,7 @@
 namespace mooncake {
 namespace {
 
-TEST(RdmaRegistrationLeases, DrainWaitsForInflightThenRemoves) {
+TEST(RdmaRegistrationLeases, DrainWaitsForInflightThenKeepsDraining) {
     RdmaRegistrationLeases leases;
     alignas(64) unsigned char region[4096];
     const auto base = reinterpret_cast<uint64_t>(region);
@@ -57,6 +57,15 @@ TEST(RdmaRegistrationLeases, DrainWaitsForInflightThenRemoves) {
     RdmaRegistrationLeases::release(entry);
     drainer.join();
     EXPECT_EQ(drain_rc.load(), 0);
+    // Entry stays draining until forget() so a late acquire cannot take the
+    // missing-lease allow path during verbs teardown.
+    EXPECT_TRUE(leases.drainingForTest(base));
+    EXPECT_EQ(leases.inflightForTest(base), 0);
+
+    RdmaRegistrationLeases::Entry *late = nullptr;
+    EXPECT_FALSE(leases.tryAcquire(base + 64, 16, &late));
+
+    leases.forget(base);
     EXPECT_EQ(leases.inflightForTest(base), -1);
 }
 
@@ -80,6 +89,8 @@ TEST(RdmaRegistrationLeases, DrainTimeoutClearsDraining) {
     RdmaRegistrationLeases::release(again);
     RdmaRegistrationLeases::release(entry);
     EXPECT_EQ(leases.drain(base, /*timeout_ms=*/100), 0);
+    leases.forget(base);
+    EXPECT_EQ(leases.inflightForTest(base), -1);
 }
 
 TEST(RdmaRegistrationLeaseTransport, SliceCleanupReleasesInflight) {
@@ -129,6 +140,13 @@ TEST(RdmaRegistrationLeaseTransport, DrainBusyWhileSliceHoldsLease) {
     EXPECT_EQ(RdmaTransportTestPeer::drainRegistrationLease(transport, region,
                                                             /*timeout_ms=*/100),
               0);
+    EXPECT_TRUE(RdmaTransportTestPeer::leaseDraining(transport, region));
+    Transport::Slice late{};
+    late.source_addr = region + 8;
+    late.length = 16;
+    EXPECT_FALSE(RdmaTransportTestPeer::acquireSliceLease(transport, &late));
+
+    RdmaTransportTestPeer::forgetRegistrationLease(transport, region);
     EXPECT_EQ(RdmaTransportTestPeer::leaseInflight(transport, region), -1);
 }
 

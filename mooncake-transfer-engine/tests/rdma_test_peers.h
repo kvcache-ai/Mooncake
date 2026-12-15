@@ -114,6 +114,10 @@ class RdmaTransportTestPeer {
             reinterpret_cast<uint64_t>(addr), timeout_ms);
     }
 
+    static void forgetRegistrationLease(RdmaTransport &transport, void *addr) {
+        transport.registration_leases_.forget(reinterpret_cast<uint64_t>(addr));
+    }
+
     static bool acquireSliceLease(RdmaTransport &transport,
                                   Transport::Slice *slice) {
         return transport.acquireSliceRegistrationLease(slice);
