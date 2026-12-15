@@ -76,13 +76,17 @@ PGResult<RecursiveDoublingPlan> RecursiveDoublingAlgorithm::buildPlan(
                       view.buffer_size, nullptr},
     };
     if (count == 1) return plan;
-    PG_VALIDATE_STATE((count & (count - 1)) == 0,
-                      "Recursive doubling requires a power-of-two group");
     for (size_t participant = 0; participant < count; ++participant) {
-        PG_VALIDATE_STATE(
-            view.participants[participant].in_group_rank ==
-                static_cast<InGroupRank>(participant),
-            "Recursive doubling requires dense active in-group ranks");
+        plan.use_ring |= view.participants[participant].in_group_rank !=
+                         static_cast<InGroupRank>(participant);
+    }
+    plan.use_ring |= (count & (count - 1)) != 0;
+    if (plan.use_ring) {
+        const auto& successor = view.participants[(index + 1) % count];
+        PG_TRY(plan.workspace,
+               simple_.bindWorkspace(workspace_, successor.global_rank,
+                                     view.buffer_size));
+        return plan;
     }
     for (size_t span = 1; span < count; span <<= 1) {
         const auto& peer = view.participants[index ^ span];

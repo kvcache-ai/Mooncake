@@ -10,6 +10,7 @@ namespace mooncake {
 struct RecursiveDoublingPlan {
     DevicePlanStatus status = DevicePlanStatus::Unavailable;
     SimpleWorkspace workspace;
+    bool use_ring = false;
 };
 
 struct alignas(256) RecursiveDoublingDeviceState {

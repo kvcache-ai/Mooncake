@@ -1,5 +1,6 @@
 #include "device_comm/device_collective/algorithms/recursive_doubling/recursive_doubling_algorithm.cuh"
 
+#include "device_comm/device_collective/algorithms/ring/ring_all_gather.cuh"
 #include "device_comm/device_collective/device_collective_kernel.cuh"
 #include "device_comm/device_collective/protocols/simple/simple_primitives.cuh"
 #include "device_comm/device_utils/device_utils.cuh"
@@ -18,7 +19,14 @@ runRecursiveDoubling(const AllGatherRequest& request, uint64_t rank_bytes,
     const auto& view = *state->collective.group_view;
     const auto count = view.participant_count;
     const auto self = static_cast<uint32_t>(view.self_active_index);
-    PG_ASSERT(self < count && (count & (count - 1)) == 0);
+    PG_ASSERT(self < count);
+    if (state->plan.use_ring) {
+        return runRingChannel(request, rank_bytes, state->collective,
+                              *state->simple, state->plan.workspace,
+                              (self + count - 1) % count, (self + 1) % count, 0,
+                              1, block);
+    }
+    PG_ASSERT((count & (count - 1)) == 0);
     const auto rank = view.participants[self].in_group_rank;
     const auto* input = static_cast<const uint8_t*>(request.send_buffer);
     auto* output = static_cast<uint8_t*>(request.recv_buffer);
