@@ -441,12 +441,17 @@ bool IsBucketPackedDirectWriteEnv() {
     return val == "packed" || val == "true" || val == "1";
 }
 
+bool IsBucketAlignedDirectWriteEnv() {
+    const char* raw = std::getenv("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE");
+    return raw && std::string_view(raw) == "aligned";
+}
+
 bool EffectiveUseUring(CacheMode cache_mode) {
     return FLAGS_use_uring || cache_mode == CacheMode::DIRECT;
 }
 
 bool EffectiveBucketAlignedDirectWrite(CacheMode cache_mode) {
-    if (FLAGS_bucket_aligned_direct_write) {
+    if (FLAGS_bucket_aligned_direct_write || IsBucketAlignedDirectWriteEnv()) {
         return true;
     }
     return cache_mode == CacheMode::DIRECT && !IsBucketPackedDirectWriteEnv();
