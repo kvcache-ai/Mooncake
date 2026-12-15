@@ -208,7 +208,7 @@ Mooncake Store provides multiple built-in allocation strategies to control how s
 ./build/mooncake-store/src/mooncake_master --allocation_strategy=free_ratio_first
 ```
 
-Valid values are: `random` (default), `free_ratio_first`, `ssd_free_ratio_first`, `cxl`, `local_first` (case-sensitive).
+Valid values are: `random` (default), `free_ratio_first`, `ssd_free_ratio_first`, `cxl`, `local_first`, `flat` (case-sensitive).
 
 #### How to Choose
 
@@ -219,6 +219,7 @@ Valid values are: `random` (default), `free_ratio_first`, `ssd_free_ratio_first`
 | `ssd_free_ratio_first` | SSD-aware memory allocation when SSD offloading is enabled | Depends on SSD usage metrics; falls back to random allocation when needed |
 | `cxl` | CXL memory hardware | CXL-specific; single-replica only |
 | `local_first` | Colocated inference workers and memory store segments | Requires stable host identity from `MOONCAKE_HOST_ID` or `local_hostname`; single memory replica only |
+| `flat` | Write-once LLM KV cache with DRAM and SSD as peer media | Direct SSD placement is not available yet: SSD-assigned writes are placed in DRAM (or rejected with `--flat_fallback_on_full=false`) |
 
 **Use `random`** (default) when your cluster is relatively stable (segments rarely join or leave) and you want the highest possible allocation throughput.
 
@@ -229,6 +230,8 @@ Valid values are: `random` (default), `free_ratio_first`, `ssd_free_ratio_first`
 **Use `ssd_free_ratio_first`** when SSD offloading is enabled and you want memory allocation to prefer segments whose backing SSD still has more free capacity.
 
 **Use `cxl`** only when your hardware includes CXL (Compute Express Link) memory devices and you want to allocate data exclusively on CXL segments.
+
+**Use `flat`** when clients pass write-time hints for LLM KV cache and you want each write placed once on DRAM or SSD by its reuse pattern instead of migrating between tiers. See [RFC #6197](https://github.com/kvcache-ai/Mooncake/issues/6197).
 
 **Use `local_first`** when inference workers and Mooncake Store memory segments are colocated and you want writes to prefer the writer's host before falling back to other hosts. For this strategy to work correctly, all writer and store processes on the same physical or logical host must use the same stable, globally unique `MOONCAKE_HOST_ID`. When the variable is unset or empty, Mooncake derives the host identity from `local_hostname` by removing the port.
 
@@ -272,6 +275,25 @@ Host-aware local-first allocation reuses the normal preferred-segment flow. The 
 The C++ client reads `MOONCAKE_HOST_ID` as an explicit deployment override for the client identity carried in allocation requests and the identity recorded for mounted segments. This lets containerized deployments keep `local_hostname` as a routable per-pod transfer endpoint while using a shared node-level placement identity. Loopback and wildcard overrides are rejected; an empty override preserves the derived-hostname behavior.
 
 This strategy currently applies to memory allocation with `replica_num == 1`. Explicit `preferred_segment` or `preferred_segments` in `ReplicateConfig` are still tried first; if they are unavailable or full, allocation continues with the local-first ordered fallback list.
+
+**`flat` — Write-time media placement**
+
+Chooses DRAM or SSD once at `PutStart` and never migrates the object afterwards. Clients may pass one `FlatWriteHint` for the whole request or one per key in `ReplicateConfig.flat_write_hints` (RPC version 7; older peers drop it and place without hints):
+
+| Field | Meaning |
+|---|---|
+| `target_media` | `AUTO` (apply the policy), `PREFER_DRAM`, or `PREFER_SSD`; an explicit medium always wins |
+| `prefix_refcount` | Radix-tree reference count of the prefix the block belongs to |
+| `uncached_tokens` | Tokens newly written in this turn |
+| `session_context_tokens` | Accumulated session context after this turn |
+
+`--flat_placement_policy` selects the policy:
+
+- `heuristic` (default): applies the first matching rule — DRAM above the eviction high watermark → SSD; `session_context_tokens >= --flat_agent_context_threshold_tokens` (default `65536`) → SSD; `prefix_refcount > 1` → DRAM; `uncached_tokens < --flat_short_write_threshold_tokens` (default `8192`) → DRAM; otherwise → SSD. Writes without a hint go to DRAM.
+- `latency_first`: DRAM first.
+- `capacity_first`: SSD first.
+
+Within DRAM, segments are chosen as in `free_ratio_first`, honoring preferred segments and requester placement. Direct SSD placement is not available yet: with `--flat_fallback_on_full=true` (default) an SSD-assigned write is placed in DRAM, otherwise its `PutStart` fails with `NO_AVAILABLE_HANDLE`. The master counts decisions in `master_flat_placement_dram_decisions_total` and `master_flat_placement_ssd_decisions_total`, and SSD-assigned writes placed in DRAM in `master_flat_ssd_fallback_to_dram_total`.
 
 **HCA-local NUMA placement**
 

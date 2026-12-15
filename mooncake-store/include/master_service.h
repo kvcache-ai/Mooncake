@@ -2231,6 +2231,14 @@ class MasterService {
         cold_write_endpoints_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
+    // Read only under AllocationStrategyType::FLAT.
+    const FlatPlacementConfig flat_placement_;
+
+    // Picks the medium for one flat-placement write. Direct SSD placement
+    // is not available yet, so an SSD decision is served from DRAM when
+    // fallback_on_full allows it and fails the PutStart otherwise.
+    tl::expected<void, ErrorCode> ResolveFlatPlacement(
+        const std::string& key, const ReplicateConfig& config) const;
 
     tl::expected<std::vector<Replica>, ErrorCode> AllocateMemoryReplicas(
         const ReplicaAllocationRequest& request,

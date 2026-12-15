@@ -931,7 +931,11 @@ mooncake_master \
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--allocation_strategy` | `random` | Allocation strategy: `random` (pure random, fastest), `free_ratio_first` (best memory load balance), `ssd_free_ratio_first` (SSD-aware free-ratio-first), `cxl` (prefer CXL memory), or `local_first` (prefer local host memory segments before ordered remote fallback) |
+| `--allocation_strategy` | `random` | Allocation strategy: `random` (pure random, fastest), `free_ratio_first` (best memory load balance), `ssd_free_ratio_first` (SSD-aware free-ratio-first), `cxl` (prefer CXL memory), `local_first` (prefer local host memory segments before ordered remote fallback), or `flat` (write-time DRAM/SSD media placement) |
+| `--flat_placement_policy` | `heuristic` | Media policy for `--allocation_strategy=flat`: `heuristic`, `latency_first` (DRAM first), or `capacity_first` (SSD first) |
+| `--flat_short_write_threshold_tokens` | `8192` | `heuristic`: writes with fewer uncached tokens go to DRAM |
+| `--flat_agent_context_threshold_tokens` | `65536` | `heuristic`: sessions with at least this many context tokens go to SSD |
+| `--flat_fallback_on_full` | `true` | Place a flat write on the other medium when the chosen one cannot take it, instead of failing `PutStart` |
 
 ### PutStart Timeouts
 

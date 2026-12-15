@@ -3541,6 +3541,112 @@ TEST_F(MasterServiceTest, PutStartPartialAllocationIsObservable) {
     ASSERT_EQ(metrics.get_put_start_partial_allocations(), partial_before + 1);
 }
 
+ReplicateConfig FlatHintConfig(std::optional<FlatWriteHint> hint) {
+    ReplicateConfig config;
+    if (hint) config.flat_write_hints = std::vector<FlatWriteHint>{*hint};
+    return config;
+}
+
+FlatWriteHint FlatHintForWrite(uint64_t uncached_tokens) {
+    FlatWriteHint hint;
+    hint.prefix_refcount = 1;
+    hint.uncached_tokens = uncached_tokens;
+    hint.session_context_tokens = uncached_tokens;
+    return hint;
+}
+
+TEST_F(MasterServiceTest, FlatPlacementServesSsdDecisionsFromDram) {
+    MasterService service(
+        MasterServiceConfig::builder()
+            .set_allocation_strategy_type(AllocationStrategyType::FLAT)
+            .build());
+    const UUID client_id = generate_uuid();
+    ASSERT_TRUE(
+        service
+            .MountSegment(MakeSegment("flat", 0x300000000, 64 * 1024 * 1024),
+                          client_id)
+            .has_value());
+
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t dram_before = metrics.get_flat_placement_dram_decisions();
+    const int64_t ssd_before = metrics.get_flat_placement_ssd_decisions();
+    const int64_t fallback_before = metrics.get_flat_ssd_fallback_to_dram();
+
+    // Short write: DRAM.
+    auto short_write =
+        service.PutStart(client_id, "short", TenantId::Default(), 1024,
+                         FlatHintConfig(FlatHintForWrite(100)));
+    ASSERT_TRUE(short_write.has_value());
+    EXPECT_EQ(metrics.get_flat_placement_dram_decisions(), dram_before + 1);
+
+    // Long write: SSD, served from DRAM until direct SSD placement exists.
+    auto long_write =
+        service.PutStart(client_id, "long", TenantId::Default(), 1024,
+                         FlatHintConfig(FlatHintForWrite(20000)));
+    ASSERT_TRUE(long_write.has_value());
+    ASSERT_EQ(long_write->size(), 1u);
+    EXPECT_TRUE(long_write->front().is_memory_replica());
+    EXPECT_EQ(metrics.get_flat_placement_ssd_decisions(), ssd_before + 1);
+    EXPECT_EQ(metrics.get_flat_ssd_fallback_to_dram(), fallback_before + 1);
+
+    // No hint: DRAM.
+    ASSERT_TRUE(service
+                    .PutStart(client_id, "plain", TenantId::Default(), 1024,
+                              FlatHintConfig(std::nullopt))
+                    .has_value());
+    EXPECT_EQ(metrics.get_flat_placement_dram_decisions(), dram_before + 2);
+    EXPECT_EQ(metrics.get_flat_placement_ssd_decisions(), ssd_before + 1);
+}
+
+TEST_F(MasterServiceTest, FlatPlacementWithoutFallbackRejectsSsdWrites) {
+    FlatPlacementConfig flat;
+    flat.fallback_on_full = false;
+    MasterService service(
+        MasterServiceConfig::builder()
+            .set_allocation_strategy_type(AllocationStrategyType::FLAT)
+            .set_flat_placement(flat)
+            .build());
+    const UUID client_id = generate_uuid();
+    ASSERT_TRUE(
+        service
+            .MountSegment(MakeSegment("flat", 0x300000000, 64 * 1024 * 1024),
+                          client_id)
+            .has_value());
+
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t fallback_before = metrics.get_flat_ssd_fallback_to_dram();
+    auto rejected =
+        service.PutStart(client_id, "long", TenantId::Default(), 1024,
+                         FlatHintConfig(FlatHintForWrite(20000)));
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(metrics.get_flat_ssd_fallback_to_dram(), fallback_before);
+
+    EXPECT_TRUE(service
+                    .PutStart(client_id, "short", TenantId::Default(), 1024,
+                              FlatHintConfig(FlatHintForWrite(100)))
+                    .has_value());
+}
+
+TEST_F(MasterServiceTest, PutStartRejectsInvalidFlatWriteHints) {
+    MasterService service(
+        MasterServiceConfig::builder()
+            .set_allocation_strategy_type(AllocationStrategyType::FLAT)
+            .build());
+    const UUID client_id = generate_uuid();
+    ASSERT_TRUE(
+        service
+            .MountSegment(MakeSegment("flat", 0x300000000, 64 * 1024 * 1024),
+                          client_id)
+            .has_value());
+    ReplicateConfig config;
+    config.flat_write_hints = std::vector<FlatWriteHint>(2);
+    auto result =
+        service.PutStart(client_id, "bad", TenantId::Default(), 1024, config);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+}
+
 TEST_F(MasterServiceTest, UnmountSegmentPerformance) {
     std::unique_ptr<MasterService> service_(new MasterService());
     constexpr size_t kBufferAddress = 0x300000000;

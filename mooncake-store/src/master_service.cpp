@@ -785,6 +785,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
       allocation_strategy_type_(config.enable_cxl
                                     ? AllocationStrategyType::CXL
                                     : config.allocation_strategy_type),
+      flat_placement_(config.flat_placement),
       put_start_discard_timeout_sec_(config.put_start_discard_timeout_sec),
       put_start_release_timeout_sec_(config.put_start_release_timeout_sec),
       task_manager_(config.task_manager_config),
@@ -5200,6 +5201,7 @@ MasterService::AllocateMemoryReplicas(const ReplicaAllocationRequest& request,
                                       PlacementDiagnostics* diagnostics) const {
     switch (allocation_strategy_type_) {
         case AllocationStrategyType::FREE_RATIO_FIRST:
+        case AllocationStrategyType::FLAT:
             return segment_pool_.AllocateReplicas(
                 request, FreeRatioFirstPlacementPolicy{}, diagnostics);
         case AllocationStrategyType::CXL:
@@ -5251,6 +5253,34 @@ MasterService::AllocateNoFReplicas(
 }
 #endif
 
+tl::expected<void, ErrorCode> MasterService::ResolveFlatPlacement(
+    const std::string& key, const ReplicateConfig& config) const {
+    const bool dram_above_high_watermark =
+        segment_pool_.GetMemoryUsage().used_ratio() >
+        eviction_high_watermark_ratio_;
+    const FlatPlacementDecision decision =
+        DecideFlatPlacement(flat_placement_, config.FlatWriteHintForKey(0),
+                            dram_above_high_watermark);
+    auto& metrics = MasterMetricManager::instance();
+    if (decision.media == FlatMedia::DRAM) {
+        metrics.inc_flat_placement_dram_decisions();
+        return {};
+    }
+    metrics.inc_flat_placement_ssd_decisions();
+    if (!flat_placement_.fallback_on_full) {
+        VLOG(1) << "key=" << key << ", action=flat_ssd_placement_unavailable"
+                << ", reason=" << static_cast<int>(decision.reason);
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+    LOG_FIRST_N(INFO, 1) << "Flat placement chose SSD for key=" << key
+                         << "; direct SSD placement is not available yet, "
+                            "so SSD-bound writes are placed in DRAM";
+    metrics.inc_flat_ssd_fallback_to_dram();
+    VLOG(1) << "key=" << key << ", action=flat_ssd_fallback_to_dram"
+            << ", reason=" << static_cast<int>(decision.reason);
+    return {};
+}
+
 auto MasterService::AllocateReplicas(
     const std::string& key, uint64_t value_length,
     const ReplicateConfig& config, const std::string& writer_host_id,
@@ -5266,6 +5296,13 @@ auto MasterService::AllocateReplicas(
     bool should_request_memory_eviction = false;
 
     if (config.replica_num > 0) {
+        if (allocation_strategy_type_ == AllocationStrategyType::FLAT) {
+            auto flat = ResolveFlatPlacement(key, config);
+            if (!flat) {
+                MasterMetricManager::instance().inc_put_start_alloc_failures();
+                return tl::make_unexpected(flat.error());
+            }
+        }
         auto resolved = ResolvePlacementRequest(config);
         if (!resolved) {
             return tl::make_unexpected(resolved.error());
@@ -5632,7 +5669,8 @@ auto MasterService::PrepareWriteStart(
     VLOG(1) << "key=" << key << ", value_length=" << slice_length
             << ", config=" << config << ", action=" << action << "_begin";
 
-    if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1)) {
+    if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1) ||
+        !config.ValidFlatWriteHints(1)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto group_id = GetGroupIdForKey(config, 1, 0);
