@@ -25,7 +25,11 @@
 
 #include "common/network.h"
 #include "client/p2p_client_config_builder.h"
+
+#define private public
 #include "client/p2p_client_service.h"
+#undef private
+
 #include "test_p2p_server_helpers.h"
 #include "common/types.h"
 
@@ -160,6 +164,20 @@ TEST_F(P2PClientHttpEndpointsTest, HttpPutThenGet) {
     ASSERT_EQ(get_resp.status, 200) << "GET failed: status=" << get_resp.status
                                     << " body=" << get_resp.resp_body;
     EXPECT_EQ(get_resp.resp_body, body);
+}
+
+TEST_F(P2PClientHttpEndpointsTest, HttpPutRecoversAfterPoolExhaustion) {
+    const auto url = Url("/put", "key=http_pool_full");
+    {
+        const auto& pool = client_->local_buffer_allocator_;
+        ASSERT_NE(pool, nullptr);
+        auto held = pool->allocate(pool->size());
+        ASSERT_TRUE(held);
+        EXPECT_EQ(HttpPost(url, "value").status, 400);
+        EXPECT_EQ(HttpPost(url, "").status, 400);
+    }
+    EXPECT_EQ(HttpPost(url, "value").status, 200);
+    EXPECT_EQ(HttpGet(Url("/get", "key=http_pool_full")).resp_body, "value");
 }
 
 TEST_F(P2PClientHttpEndpointsTest, HttpGetMissingKeyParam) {

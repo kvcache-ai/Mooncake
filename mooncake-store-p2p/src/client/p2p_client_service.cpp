@@ -388,8 +388,34 @@ void P2PClientService::initTeEndpoint() {
 
 ErrorCode P2PClientService::InitLocalBufferAllocator(
     size_t pool_size, const std::string& protocol, bool use_hugepage) {
-    return resources_.InitLocalBufferAllocator(
-        pool_size, protocol, use_hugepage, TransferBuffersNeedRemoteAccess());
+    if (pool_size == 0) {
+        LOG(INFO) << "Local buffer size is 0, skip registering local memory";
+        return ErrorCode::OK;
+    }
+    try {
+        local_buffer_allocator_ =
+            ClientBufferAllocator::create(pool_size, protocol, use_hugepage);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Failed to allocate local buffer, size=" << pool_size
+                   << ", protocol=" << protocol << ": " << e.what();
+        return ErrorCode::INTERNAL_ERROR;
+    }
+    if (local_buffer_allocator_) {
+        auto result = RegisterTransferBuffer(local_buffer_allocator_->getBase(),
+                                             local_buffer_allocator_->size(),
+                                             "*", /*update_metadata=*/true);
+        if (!result) {
+            LOG(ERROR) << "Failed to register buffer allocator memory: "
+                       << toString(result.error());
+            local_buffer_allocator_.reset();
+            return result.error();
+        }
+        LOG(INFO) << "Buffer allocator initialized: " << pool_size << " bytes";
+        return ErrorCode::OK;
+    }
+    LOG(ERROR) << "Failed to create local buffer allocator, size=" << pool_size
+               << ", protocol=" << protocol;
+    return ErrorCode::INTERNAL_ERROR;
 }
 
 bool P2PClientService::TransferBuffersNeedRemoteAccess() const {
@@ -402,6 +428,11 @@ bool P2PClientService::TransferBuffersNeedRemoteAccess() const {
 tl::expected<void, ErrorCode> P2PClientService::RegisterLocalMemory(
     void* addr, size_t length, const std::string& location,
     bool remote_accessible, bool update_metadata) {
+    auto guard = AcquireInflightGuard();
+    if (!guard.is_valid()) {
+        LOG(ERROR) << "Cannot register memory during shutdown";
+        return tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    }
     return resources_.RegisterLocalMemory(addr, length, location,
                                           remote_accessible, update_metadata);
 }
@@ -416,6 +447,7 @@ tl::expected<void, ErrorCode> P2PClientService::RegisterTransferBuffer(
 
 tl::expected<void, ErrorCode> P2PClientService::unregisterLocalMemory(
     void* addr, bool update_metadata) {
+    // Cleanup (including SHM rollback) must still work after admission closes.
     return resources_.unregisterLocalMemory(addr, update_metadata);
 }
 
@@ -441,7 +473,34 @@ void P2PClientService::Destroy() {
     }
     data_manager_.reset();
 
+    const auto error = ReleaseLocalBuffer();
+    if (error != ErrorCode::OK) {
+        LOG(ERROR) << "Destroy: local buffer release failed, error=" << error;
+    }
+
     LOG(INFO) << "P2PClientService::Destroy() — complete";
+}
+
+ErrorCode P2PClientService::ReleaseLocalBuffer() {
+    if (!local_buffer_allocator_) {
+        return ErrorCode::OK;
+    }
+    try {
+        auto result = unregisterLocalMemory(local_buffer_allocator_->getBase(),
+                                            /*update_metadata=*/true);
+        local_buffer_allocator_.reset();
+        if (!result) {
+            LOG(ERROR) << "ReleaseLocalBuffer: unregister memory failed, error="
+                       << result.error();
+            return result.error();
+        }
+        return ErrorCode::OK;
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "ReleaseLocalBuffer failed: " << e.what();
+    } catch (...) {
+        LOG(ERROR) << "ReleaseLocalBuffer failed with unknown exception";
+    }
+    return ErrorCode::INTERNAL_ERROR;
 }
 
 P2PClientService::~P2PClientService() {
@@ -1296,15 +1355,6 @@ ErrorCode P2PClientService::HandleStopEvent() {
     if (data_manager_) {
         data_manager_->Stop();
     }
-    // Match U local-buffer teardown: unregister with metadata updates enabled.
-    auto buffer_error = resources_.ReleaseLocalBuffer(true);
-    if (buffer_error != ErrorCode::OK) {
-        LOG(ERROR) << "Stop event: local buffer release failed, error="
-                   << buffer_error;
-        if (error == ErrorCode::OK) {
-            error = buffer_error;
-        }
-    }
     {
         MutexLocker lk(&lifecycle_mutex_);
         PublishServiceState(P2PClientServiceState::STOPPED,
@@ -1348,6 +1398,46 @@ DummyClientStatus P2PClientService::GetServiceStatus() const {
 // Put Operations
 // ============================================================================
 
+namespace {
+
+// Copy the byte ranges in `parts` in order into one registered buffer from
+// `allocator`. Replace `slices` with non-owning views into that buffer and
+// append its handle to `buffers` to keep the views valid until the write
+// completes.
+ErrorCode CopyPutValue(std::span<const std::span<const char>> parts,
+                       ClientBufferAllocator& allocator,
+                       std::vector<BufferHandle>& buffers,
+                       std::vector<Slice>& slices) {
+    size_t size = 0;
+    for (const auto part : parts) {
+        if (part.size() > std::numeric_limits<size_t>::max() - size) {
+            LOG(ERROR) << "Put size overflow, size=" << part.size();
+            return ErrorCode::INVALID_PARAMS;
+        }
+        size += part.size();
+    }
+    if (size == 0 || size > allocator.size()) {
+        LOG(ERROR) << "Invalid put allocation, size=" << size;
+        return ErrorCode::NO_AVAILABLE_HANDLE;
+    }
+    auto buffer = allocator.allocate(size);
+    if (!buffer) {
+        LOG(ERROR) << "Failed to allocate put buffer size=" << size;
+        return ErrorCode::NO_AVAILABLE_HANDLE;
+    }
+    char* dst = static_cast<char*>(buffer->ptr());
+    for (const auto part : parts) {
+        if (part.empty()) continue;
+        std::memcpy(dst, part.data(), part.size());
+        dst += part.size();
+    }
+    slices = split_into_slices(*buffer);
+    buffers.emplace_back(std::move(*buffer));
+    return ErrorCode::OK;
+}
+
+}  // namespace
+
 tl::expected<void, ErrorCode> P2PClientService::Put(
     const ObjectKey& key, std::vector<Slice>& slices,
     const std::optional<P2PWriteRouteConfig>& config) {
@@ -1361,10 +1451,105 @@ tl::expected<void, ErrorCode> P2PClientService::Put(
     return result[0];
 }
 
+tl::expected<void, ErrorCode> P2PClientService::Put(
+    const ObjectKey& key, std::span<const std::span<const char>> parts,
+    const std::optional<P2PWriteRouteConfig>& config,
+    std::shared_ptr<ClientBufferAllocator> allocator) {
+    std::vector<std::vector<Slice>> slices(1);
+    auto prepare = [&](std::vector<BufferHandle>& buffers) {
+        const auto& pool = allocator ? allocator : local_buffer_allocator_;
+        if (!pool) {
+            LOG(ERROR) << "Client buffer allocator is not provided";
+            return ErrorCode::INVALID_PARAMS;
+        }
+        const auto error =
+            CopyPutValue(parts, *pool, buffers, slices.front());
+        return error == ErrorCode::NO_AVAILABLE_HANDLE
+                   ? ErrorCode::INVALID_PARAMS
+                   : error;
+    };
+    return BatchPutImpl({key}, slices, config, prepare).front();
+}
+
 std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
     const std::optional<P2PWriteRouteConfig>& config_opt) {
+    // The caller already owns registered slices. No allocation or copy.
+    return BatchPutImpl(keys, batched_slices, config_opt,
+                        [](auto&) { return ErrorCode::OK; });
+}
+
+std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
+    const std::vector<ObjectKey>& keys,
+    const std::vector<std::span<const char>>& values,
+    const std::optional<P2PWriteRouteConfig>& config,
+    std::shared_ptr<ClientBufferAllocator> allocator) {
+    std::vector<std::vector<Slice>> slices(values.size());
+    auto prepare = [&](std::vector<BufferHandle>& buffers) {
+        const auto& pool = allocator ? allocator : local_buffer_allocator_;
+        if (!pool) {
+            LOG(ERROR) << "Client buffer allocator is not provided";
+            return ErrorCode::INVALID_PARAMS;
+        }
+        buffers.reserve(keys.size());
+        // Preserve the existing first-value behavior for duplicate keys.
+        std::unordered_map<std::string_view, size_t> first;
+        first.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto error = CopyPutValue({&values[i], 1}, *pool,
+                                            buffers, slices[i]);
+            if (error != ErrorCode::OK) return ErrorCode::INVALID_PARAMS;
+            auto [it, inserted] = first.emplace(keys[i], i);
+            if (!inserted) slices[i] = slices[it->second];
+        }
+        return ErrorCode::OK;
+    };
+    return BatchPutImpl(keys, slices, config, prepare);
+}
+
+std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
+    const std::vector<ObjectKey>& keys, std::span<const ValueParts> values,
+    const std::optional<P2PWriteRouteConfig>& config) {
+    std::vector<std::vector<Slice>> slices(values.size());
+    auto prepare = [&](std::vector<BufferHandle>& buffers) {
+        if (!local_buffer_allocator_) {
+            LOG(ERROR) << "Client buffer allocator is not provided";
+            return ErrorCode::INVALID_PARAMS;
+        }
+        buffers.reserve(keys.size());
+        // Preserve the last value for duplicate keys in segmented batches.
+        std::unordered_map<std::string_view, size_t> last;
+        last.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto error = CopyPutValue(values[i], *local_buffer_allocator_,
+                                            buffers, slices[i]);
+            if (error != ErrorCode::OK) {
+                LOG(ERROR) << "BatchPut preparation failed, key=" << keys[i]
+                           << ", error=" << error;
+                return ErrorCode::INVALID_PARAMS;
+            }
+            last[keys[i]] = i;
+        }
+        if (last.size() != keys.size()) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const size_t source = last.at(keys[i]);
+                if (source != i) slices[i] = slices[source];
+            }
+        }
+        return ErrorCode::OK;
+    };
+    return BatchPutImpl(keys, slices, config, prepare);
+}
+
+template <typename Prepare>
+std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPutImpl(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const std::optional<P2PWriteRouteConfig>& config_opt, Prepare&& prepare) {
+    auto guard = AcquireInflightGuard();
+    // Release the temporary buffers before retiring the request.
+    std::vector<BufferHandle> buffers;
     P2PWriteRouteConfig default_config;
     if (!config_opt) {
         default_config = runtime_config_store_->getDefaultWriteConfig();
@@ -1382,7 +1567,6 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
     // recording. Empty on invalid-input paths.
     std::vector<size_t> sizes;
 
-    auto guard = AcquireInflightGuard();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         std::fill(results.begin(), results.end(),
@@ -1395,12 +1579,24 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
         LOG(ERROR) << "invalid P2PWriteRouteConfig: " << config;
         std::fill(results.begin(), results.end(),
                   tl::unexpected(ErrorCode::INVALID_PARAMS));
+    } else if (GetServiceState() == P2PClientServiceState::INITIALIZING) {
+        LOG(ERROR) << "Client is not initialized";
+        std::fill(results.begin(), results.end(),
+                  tl::unexpected(ErrorCode::INVALID_PARAMS));
+    } else if (auto error = prepare(buffers); error != ErrorCode::OK) {
+        LOG(ERROR) << "BatchPut preparation failed, batch_size=" << keys.size()
+                   << ", error=" << error;
+        std::fill(results.begin(), results.end(), tl::unexpected(error));
     } else {
         sizes.resize(keys.size());
         for (size_t i = 0; i < keys.size(); ++i) {
             sizes[i] = CalculateSliceSize(batched_slices[i]);
         }
-        results = InnerBatchPut(keys, batched_slices, sizes, config);
+        if (IsLocalWrite(config)) {
+            results = InnerBatchPutLocalOnly(keys, batched_slices, sizes);
+        } else {
+            results = InnerBatchPutNormal(keys, batched_slices, sizes, config);
+        }
     }
 
     // Record batch-level metric and count successes in one pass.
@@ -1475,16 +1671,6 @@ bool P2PClientService::IsBelowLocalWaterline(
     if (total == 0) return false;
     const double utilization = 1.0 - static_cast<double>(free) / total;
     return utilization < cfg.local_write_waterline;
-}
-
-std::vector<tl::expected<void, ErrorCode>> P2PClientService::InnerBatchPut(
-    const std::vector<ObjectKey>& keys,
-    std::vector<std::vector<Slice>>& batched_slices,
-    const std::vector<size_t>& sizes, const P2PWriteRouteConfig& route_config) {
-    if (IsLocalWrite(route_config)) {
-        return InnerBatchPutLocalOnly(keys, batched_slices, sizes);
-    }
-    return InnerBatchPutNormal(keys, batched_slices, sizes, route_config);
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -1970,9 +2156,9 @@ async_simple::coro::Lazy<void> P2PClientService::RunWriteWithRetry(
 // ============================================================================
 
 tl::expected<std::shared_ptr<BufferHandle>, ErrorCode> P2PClientService::Get(
-    const std::string& key, std::shared_ptr<ClientBufferAllocator> allocator,
-    const std::optional<P2PReadRouteConfig>& config) {
-    return std::move(BatchGet({key}, allocator, config)[0]);
+    const std::string& key, const std::optional<P2PReadRouteConfig>& config,
+    std::shared_ptr<ClientBufferAllocator> allocator) {
+    return std::move(BatchGet({key}, config, std::move(allocator))[0]);
 }
 
 tl::expected<int64_t, ErrorCode> P2PClientService::Get(
@@ -1983,16 +2169,18 @@ tl::expected<int64_t, ErrorCode> P2PClientService::Get(
 }
 
 std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
-P2PClientService::BatchGet(
-    const std::vector<std::string>& keys,
-    std::shared_ptr<ClientBufferAllocator> allocator,
-    const std::optional<P2PReadRouteConfig>& config_opt) {
+P2PClientService::BatchGet(const std::vector<std::string>& keys,
+                           const std::optional<P2PReadRouteConfig>& config_opt,
+                           std::shared_ptr<ClientBufferAllocator> allocator) {
     P2PReadRouteConfig default_config;
     if (!config_opt) {
         default_config = runtime_config_store_->getDefaultReadConfig();
     }
     const auto& config = config_opt ? *config_opt : default_config;
 
+    if (!allocator) {
+        allocator = local_buffer_allocator_;
+    }
     if (!allocator) {
         LOG(ERROR) << "Client buffer allocator is not provided";
         return std::vector<
@@ -2065,9 +2253,8 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
 
     std::vector<tl::expected<ResultT, ErrorCode>> results(
         keys.size(), tl::unexpected(ErrorCode::INTERNAL_ERROR));
-    std::vector<tl::expected<ReadTaskHandle, ErrorCode>> handles;
-
     auto guard = AcquireInflightGuard();
+    std::vector<tl::expected<ReadTaskHandle, ErrorCode>> handles;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         std::fill(results.begin(), results.end(),
@@ -3639,13 +3826,7 @@ void P2PClientService::RegisterBusinessHttpMethods() {
             }
             std::string key(key_view);
 
-            if (!resources_.GetBufferAllocator()) {
-                resp.set_status_and_content(status_type::service_unavailable,
-                                            "buffer allocator not initialized");
-                return;
-            }
-
-            auto result = Get(key, resources_.GetBufferAllocator(), {});
+            auto result = Get(key);
             if (!result) {
                 resp.set_status_and_content(
                     ErrorToHttpStatus(result.error()),
@@ -3672,30 +3853,14 @@ void P2PClientService::RegisterBusinessHttpMethods() {
             std::string key(key_view);
             auto body = req.get_body();
 
-            if (!resources_.GetBufferAllocator()) {
-                resp.set_status_and_content(status_type::service_unavailable,
-                                            "buffer allocator not initialized");
-                return;
-            } else if (body.size() == 0) {
+            if (body.empty()) {
                 resp.set_status_and_content(status_type::bad_request,
                                             "Missing body");
                 return;
             }
 
-            auto alloc_result =
-                resources_.GetBufferAllocator()->allocate(body.size());
-            if (!alloc_result) {
-                resp.set_status_and_content(status_type::service_unavailable,
-                                            "buffer pool exhausted");
-                return;
-            }
-            auto& buf_handle = *alloc_result;
-            memcpy(buf_handle.ptr(), body.data(), body.size());
-
-            Slice slice{static_cast<char*>(buf_handle.ptr()), body.size()};
-            std::vector<Slice> slices{slice};
-            auto result = Put(key, slices, P2PWriteRouteConfig{});
-
+            const std::span<const char> bytes(body.data(), body.size());
+            auto result = Put(key, {&bytes, 1}, P2PWriteRouteConfig{});
             if (!result) {
                 resp.set_status_and_content(
                     ErrorToHttpStatus(result.error()),
