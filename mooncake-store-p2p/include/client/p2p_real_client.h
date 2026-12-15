@@ -518,8 +518,8 @@ class RealClient : public PyClient {
     std::jthread ipc_thread_;
     std::atomic<bool> ipc_running_{false};
 
-    // Publish only after startup. Each caller keeps its own reference.
-    std::atomic<std::shared_ptr<ClientServiceImpl>> client_service_{nullptr};
+    // Use the shared_ptr atomic free functions for all access (GCC 11).
+    std::shared_ptr<ClientServiceImpl> client_service_;
 
     // Serializes setup/teardown, including resource initialization and cleanup.
     // Only setup/teardown holds this mutex.

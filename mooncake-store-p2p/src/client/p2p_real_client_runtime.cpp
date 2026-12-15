@@ -229,7 +229,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                     rpc_thread_count, rpc_port)) != ErrorCode::OK) {
         LOG(ERROR) << "Failed to start Dummy RPC server: " << startup_result;
     } else {
-        client_service_.store(std::move(*client), std::memory_order_release);
+        std::atomic_store_explicit(&client_service_, std::move(*client),
+                                   std::memory_order_release);
         state_.store(State::READY, std::memory_order_release);
         return {};
     }
@@ -309,7 +310,9 @@ tl::expected<void, ErrorCode> RealClient::DestroyLocked(
 
     state_.store(State::CLOSING, std::memory_order_release);
     if (!service) {
-        service = client_service_.exchange(nullptr, std::memory_order_acq_rel);
+        service = std::atomic_exchange_explicit(
+            &client_service_, std::shared_ptr<ClientServiceImpl>{},
+            std::memory_order_acq_rel);
     }
 
     // Keep Dummy connections and SHM alive while native calls drain.

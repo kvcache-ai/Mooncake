@@ -32,7 +32,8 @@ void RealClient::register_dummy_rpc_handlers() {
 
 tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode>
 RealClient::GetService() const {
-    auto service = client_service_.load(std::memory_order_acquire);
+    auto service =
+        std::atomic_load_explicit(&client_service_, std::memory_order_acquire);
     if (service) return service;
 
     const auto state = state_.load(std::memory_order_acquire);

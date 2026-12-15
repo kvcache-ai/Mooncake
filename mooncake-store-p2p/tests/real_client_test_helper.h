@@ -44,7 +44,7 @@ struct RealClientTestHelper {
     }
 
     static auto NativeClient(const RealClient& client) {
-        return client.client_service_.load();
+        return std::atomic_load(&client.client_service_);
     }
 
     static uint16_t DummyRpcPort(const RealClient& client) {
