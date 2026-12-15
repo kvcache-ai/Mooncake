@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-#include "../rust/native/master_rpc.h"
+#include "master_rpc.h"
 #include "real_client.h"
 #include "replica.h"
 #include "types.h"

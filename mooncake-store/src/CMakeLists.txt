@@ -658,8 +658,9 @@ add_library(mooncake_store_client_objects OBJECT
 set_target_properties(mooncake_store_client_objects
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(
-  mooncake_store_client_objects PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS}
-                                        ${CMAKE_CURRENT_SOURCE_DIR})
+  mooncake_store_client_objects
+  PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}
+          ${CMAKE_CURRENT_SOURCE_DIR}/../rust/native)
 target_link_libraries(
   mooncake_store_client_objects
   PRIVATE mooncake_store_shared_objects
