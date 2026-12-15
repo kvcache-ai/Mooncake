@@ -218,7 +218,7 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
                            << ", detail=" << result.error().msg;
                 co_return tl::make_unexpected(err_code);
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 
@@ -270,7 +270,7 @@ std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
                 }
                 co_return error_results;
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 

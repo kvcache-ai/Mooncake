@@ -11422,7 +11422,7 @@ tl::expected<ReturnType, ErrorCode> ClientRequester::invoke_rpc(
                            << ", detail=" << result.error().msg;
                 co_return tl::make_unexpected(err_code);
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 }  // namespace mooncake
