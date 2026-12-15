@@ -24,8 +24,13 @@
 #include "config.h"
 #include "client/client_resources.h"
 #include "client/shm_helper.h"
-#include "real_client_test_helper.h"
 #include "client/p2p_client_config_builder.h"
+
+#define private public
+#include "client/p2p_client_service.h"
+#undef private
+
+#include "real_client_test_helper.h"
 #include "client/p2p_dummy_client.h"
 #include "test_p2p_server_helpers.h"
 
@@ -981,6 +986,77 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
 }
 
 }  // namespace
+
+TEST_F(RealClientDeploymentTest, ByteBatchFailureReleasesAllTemporaryBuffers) {
+    ClientOwner owner;
+    auto config = DeploymentConfig();
+    config.enable_metric_collection = true;
+    auto& real = *owner.client;
+    ASSERT_EQ(real.setup(config), 0);
+    auto service = RealClientTestHelper::NativeClient(real);
+    ASSERT_NE(service, nullptr);
+    ASSERT_NE(service->GetMetrics(), nullptr);
+    auto& metrics = service->GetMetrics()->total_request;
+    const auto local = LocalWriteConfig();
+    const std::string full(config.local_buffer_size, 'a');
+    const std::string next = "second value";
+    const std::vector<std::string> keys{"first", "second"};
+    const auto before = metrics.put_requests.value();
+    EXPECT_EQ(real.put_batch(keys, {full, next}, local),
+              toInt(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(metrics.inflight.value(), 0);
+    EXPECT_EQ(metrics.put_requests.value(), before + 2);
+    EXPECT_EQ(real.batchIsExist(keys), std::vector<int>(2, 0));
+    const auto& pool = service->local_buffer_allocator_;
+    ASSERT_NE(pool, nullptr);
+    EXPECT_TRUE(pool->allocate(pool->size()).has_value());
+    ASSERT_EQ(real.put_parts("merged", {next, next}, local), 0);
+    auto result = service->Get("merged");
+    ASSERT_TRUE(result);
+    EXPECT_EQ(
+        std::string(static_cast<char*>((*result)->ptr()), (*result)->size()),
+        next + next);
+    EXPECT_EQ(metrics.inflight.value(), 0);
+}
+
+TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
+    SharedFile file;
+    ASSERT_NO_FATAL_FAILURE(file.Init());
+    const auto id = generate_uuid();
+    ClientOwner owner;
+    auto& real = *owner.client;
+    auto config = DeploymentConfig();
+    config.start_local_only = true;
+    config.ipc_socket_path = "ipc_external_pool_" + std::to_string(id.first);
+    ASSERT_EQ(real.setup(config), 0);
+    constexpr uint64_t base = 0x100000;
+    ASSERT_NO_FATAL_FAILURE(
+        RegisterShm(config.ipc_socket_path, file.fd(), id, base, true));
+    auto service = RealClientTestHelper::NativeClient(real);
+    ASSERT_NE(service, nullptr);
+    const auto& pool = service->local_buffer_allocator_;
+    ASSERT_NE(pool, nullptr);
+    auto held = pool->allocate(pool->size());
+    ASSERT_TRUE(held);
+    const std::string value = "SHM data";
+    const std::span<const char> bytes(value);
+    const auto local = LocalWriteConfig();
+    EXPECT_EQ(real.put("full", bytes, local), toInt(ErrorCode::INVALID_PARAMS));
+    ASSERT_TRUE(real.put_dummy_helper("single", bytes, local, id));
+    ASSERT_TRUE(real.put_batch_dummy_helper({"batch"}, {bytes}, local, id));
+    ASSERT_TRUE(
+        real.put_parts_dummy_helper("parts", {bytes, bytes}, local, id));
+    auto result = real.get_buffer_info_dummy_helper("parts", std::nullopt, id);
+    ASSERT_TRUE(result);
+    const auto [address, size] = *result;
+    ASSERT_EQ(size, 2 * value.size());
+    ASSERT_GE(address, base);
+    ASSERT_LE(address - base, SharedFile::kSize - size);
+    EXPECT_EQ(
+        std::string(static_cast<char*>(file.data) + (address - base), size),
+        value + value);
+    EXPECT_TRUE(real.unmap_shm_internal(id));
+}
 
 TEST_F(RealClientDeploymentTest, DummyRpcStopWaitsBeforeNativeEntry) {
     CheckDummyRpcDrain(DeploymentConfig(), LocalWriteConfig(), false);

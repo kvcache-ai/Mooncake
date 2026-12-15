@@ -384,22 +384,8 @@ tl::expected<void, ErrorCode> RealClient::put_internal(
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
     }
-    if (!client_buffer_allocator) {
-        LOG(ERROR) << "Client buffer allocator is not provided";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    auto alloc_result = client_buffer_allocator->allocate(value.size_bytes());
-    if (!alloc_result) {
-        LOG(ERROR) << "Failed to allocate buffer for put operation, key: "
-                   << key << ", value size: " << value.size();
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    auto& buffer_handle = *alloc_result;
-    memcpy(buffer_handle.ptr(), value.data(), value.size_bytes());
-
-    std::vector<Slice> slices = split_into_slices(buffer_handle);
-
-    auto put_result = (*service)->Put(key, slices, config);
+    auto put_result = (*service)->Put(key, {&value, 1}, config,
+                                      std::move(client_buffer_allocator));
     if (!put_result) {
         LOG(ERROR) << "Put failed, key=" << key
                    << ", error=" << put_result.error();
@@ -426,12 +412,17 @@ tl::expected<void, ErrorCode> RealClient::put_dummy_helper(
     }
     auto& context = *context_ptr;
     SharedMutexLocker lock(&context.mutex_, shared_lock);
+    if (!context.client_buffer_allocator_) {
+        LOG(ERROR) << "Missing SHM buffer allocator for client_id="
+                   << client_id;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     return put_internal(key, value, config, context.client_buffer_allocator_);
 }
 
 int RealClient::put(const std::string& key, std::span<const char> value,
                     const std::optional<WriteConfig>& config) {
-    return to_py_ret(put_internal(key, value, config, GetBufferAllocator()));
+    return to_py_ret(put_internal(key, value, config));
 }
 
 tl::expected<void, ErrorCode> RealClient::put_batch_internal(
@@ -453,47 +444,8 @@ tl::expected<void, ErrorCode> RealClient::put_batch_internal(
         LOG(ERROR) << "Key and value size mismatch";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (!client_buffer_allocator) {
-        LOG(ERROR) << "Client buffer allocator is not provided";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    std::vector<BufferHandle> buffer_handles;
-    std::unordered_map<std::string, std::vector<Slice>> batched_slices;
-    batched_slices.reserve(keys.size());
-
-    for (size_t i = 0; i < keys.size(); ++i) {
-        auto& key = keys[i];
-        auto& value = values[i];
-        auto alloc_result =
-            client_buffer_allocator->allocate(value.size_bytes());
-        if (!alloc_result) {
-            LOG(ERROR)
-                << "Failed to allocate buffer for put_batch operation, key: "
-                << key << ", value size: " << value.size();
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        auto& buffer_handle = *alloc_result;
-        memcpy(buffer_handle.ptr(), value.data(), value.size_bytes());
-        auto slices = split_into_slices(buffer_handle);
-        buffer_handles.emplace_back(std::move(*alloc_result));
-        batched_slices.emplace(key, std::move(slices));
-    }
-
-    // Convert unordered_map to vector format expected by BatchPut
-    std::vector<std::vector<mooncake::Slice>> ordered_batched_slices;
-    ordered_batched_slices.reserve(keys.size());
-    for (const auto& key : keys) {
-        auto it = batched_slices.find(key);
-        if (it != batched_slices.end()) {
-            ordered_batched_slices.emplace_back(it->second);
-        } else {
-            LOG(ERROR) << "Missing slices for key: " << key;
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
-    }
-
-    auto results =
-        (*service)->BatchPut(keys, ordered_batched_slices, config);
+    auto results = (*service)->BatchPut(keys, values, config,
+                                        std::move(client_buffer_allocator));
 
     // Check if any operations failed
     for (size_t i = 0; i < results.size(); ++i) {
@@ -517,6 +469,11 @@ tl::expected<void, ErrorCode> RealClient::put_batch_dummy_helper(
     }
     auto& context = *context_ptr;
     SharedMutexLocker lock(&context.mutex_, shared_lock);
+    if (!context.client_buffer_allocator_) {
+        LOG(ERROR) << "Missing SHM buffer allocator for client_id="
+                   << client_id;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     return put_batch_internal(keys, values, config,
                               context.client_buffer_allocator_);
 }
@@ -524,8 +481,7 @@ tl::expected<void, ErrorCode> RealClient::put_batch_dummy_helper(
 int RealClient::put_batch(const std::vector<std::string>& keys,
                           const std::vector<std::span<const char>>& values,
                           const std::optional<WriteConfig>& config) {
-    return to_py_ret(
-        put_batch_internal(keys, values, config, GetBufferAllocator()));
+    return to_py_ret(put_batch_internal(keys, values, config));
 }
 
 tl::expected<void, ErrorCode> RealClient::put_parts_internal(
@@ -548,45 +504,14 @@ tl::expected<void, ErrorCode> RealClient::put_parts_internal(
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
     }
-    if (!client_buffer_allocator) {
-        LOG(ERROR) << "Client buffer allocator is not provided";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    // Calculate total size needed
-    size_t total_size = 0;
-    for (const auto& value : values) {
-        total_size += value.size_bytes();
-    }
-
-    if (total_size == 0) {
+    // The existing parts API treats an empty concatenation as a no-op.
+    if (std::all_of(values.begin(), values.end(),
+                    [](auto part) { return part.empty(); })) {
         LOG(WARNING) << "Attempting to put empty data for key: " << key;
         return {};
     }
-
-    // Allocate buffer using the new allocator
-    auto alloc_result = client_buffer_allocator->allocate(total_size);
-    if (!alloc_result) {
-        LOG(ERROR) << "Failed to allocate buffer for put_parts operation, key: "
-                   << key << ", total size: " << total_size;
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    auto& buffer_handle = *alloc_result;
-
-    // Copy all parts into the contiguous buffer
-    size_t offset = 0;
-    for (const auto& value : values) {
-        memcpy(static_cast<char*>(buffer_handle.ptr()) + offset, value.data(),
-               value.size_bytes());
-        offset += value.size_bytes();
-    }
-
-    // Split into slices
-    std::vector<Slice> slices = split_into_slices(buffer_handle);
-
-    // Perform the put operation - buffer_handle will be automatically released
-    auto put_result = (*service)->Put(key, slices, config);
+    auto put_result = (*service)->Put(key, values, config,
+                                      std::move(client_buffer_allocator));
     if (!put_result) {
         LOG(ERROR) << "Put operation failed with error: "
                    << toString(put_result.error());
@@ -607,6 +532,11 @@ tl::expected<void, ErrorCode> RealClient::put_parts_dummy_helper(
     }
     auto& context = *context_ptr;
     SharedMutexLocker lock(&context.mutex_, shared_lock);
+    if (!context.client_buffer_allocator_) {
+        LOG(ERROR) << "Missing SHM buffer allocator for client_id="
+                   << client_id;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     return put_parts_internal(key, values, config,
                               context.client_buffer_allocator_, operation);
 }
@@ -615,8 +545,8 @@ int RealClient::put_parts(const std::string& key,
                           std::vector<std::span<const char>> values,
                           const std::optional<WriteConfig>& config,
                           WriteOperation operation) {
-    return to_py_ret(put_parts_internal(key, values, config,
-                                        GetBufferAllocator(), operation));
+    return to_py_ret(
+        put_parts_internal(key, values, config, nullptr, operation));
 }
 
 tl::expected<void, ErrorCode> RealClient::remove_internal(

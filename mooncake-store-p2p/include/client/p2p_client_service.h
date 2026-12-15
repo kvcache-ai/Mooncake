@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -118,6 +119,18 @@ class P2PClientService final {
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
         const std::optional<P2PWriteRouteConfig>& config = std::nullopt);
+
+    tl::expected<void, ErrorCode> Put(
+        const ObjectKey& key, std::span<const std::span<const char>> parts,
+        const std::optional<P2PWriteRouteConfig>& config = std::nullopt,
+        std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
+
+    // Prepare all values before submitting any writes.
+    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::span<const char>>& values,
+        const std::optional<P2PWriteRouteConfig>& config = std::nullopt,
+        std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
 
     /**
      * @brief Gets object metadata without transferring data
@@ -369,11 +382,11 @@ class P2PClientService final {
     bool IsLocalWrite(const P2PWriteRouteConfig& cfg) const;
     bool IsBelowLocalWaterline(const P2PWriteRouteConfig& cfg) const;
 
-    std::vector<tl::expected<void, ErrorCode>> InnerBatchPut(
+    template <typename Prepare>
+    std::vector<tl::expected<void, ErrorCode>> BatchPutImpl(
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
-        const std::vector<size_t>& sizes,
-        const P2PWriteRouteConfig& route_config);
+        const std::optional<P2PWriteRouteConfig>& config, Prepare&& prepare);
 
     std::vector<tl::expected<void, ErrorCode>> InnerBatchPutLocalOnly(
         const std::vector<ObjectKey>& keys,
