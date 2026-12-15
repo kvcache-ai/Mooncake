@@ -12,22 +12,54 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Unit coverage for RdmaRegistrationLeases: mid-flight unregister must wait
-// for Slice leases (#5481 / #5482), matching the per-MR inflight pattern used
-// by classic TCP (#6006) and TENT TCP (#5253).
-//
-// These tests are hardware-free: they do not construct RdmaTransport (its
-// constructor probes verbs and can fault when no RNIC is present).
+// Unit + fake-verbs coverage for RdmaRegistrationLeases / mid-flight
+// unregister (#5481 / #5482). Pure lease tests need no RDMA device. Transport
+// tests interpose ibv_reg_mr / ibv_dereg_mr the same way as
+// rdma_memory_location_test.cpp so unregisterLocalMemory can run without an
+// RNIC.
 
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <thread>
 
+#include "config.h"
 #include "error.h"
+#include "memory_location.h"
+#include "rdma_test_peers.h"
 #include "transport/rdma_transport/rdma_registration_leases.h"
+#include "transport/rdma_transport/rdma_transport.h"
 #include "transport/transport.h"
+
+namespace {
+int registered_regions = 0;
+ibv_pd test_pd{};
+}  // namespace
+
+#undef ibv_reg_mr
+extern "C" ibv_mr *ibv_reg_mr(ibv_pd *, void *addr, size_t length, int) {
+    auto *mr = new ibv_mr{};
+    mr->addr = addr;
+    mr->length = length;
+    mr->lkey = 1;
+    mr->rkey = 2;
+    ++registered_regions;
+    return mr;
+}
+
+extern "C" ibv_mr *ibv_reg_mr_iova2(ibv_pd *pd, void *addr, size_t length,
+                                    uint64_t, unsigned int access) {
+    return ibv_reg_mr(pd, addr, length, static_cast<int>(access));
+}
+
+extern "C" int ibv_dereg_mr(ibv_mr *mr) {
+    --registered_regions;
+    delete mr;
+    return 0;
+}
 
 namespace mooncake {
 namespace {
@@ -112,70 +144,138 @@ TEST(RdmaRegistrationLeases, AddKeepsInflightEntryAfterDrainTimeout) {
     EXPECT_EQ(leases.inflightForTest(base), -1);
 }
 
-// Mirrors RdmaTransport::releaseSliceRegistrationLease + markFailed cleanup
-// without opening verbs (RdmaTransport ctor probes the RNIC).
-TEST(RdmaRegistrationLeases, SliceTerminalPublishReleasesInflight) {
-    RdmaRegistrationLeases leases;
-    alignas(64) unsigned char region[2048];
-    const auto base = reinterpret_cast<uint64_t>(region);
-    leases.add(base, sizeof(region));
+class RdmaRegistrationLeaseFakeVerbsTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        registered_regions = 0;
+        old_chunk_limit_ = globalConfig().max_mr_size;
+        old_parallel_ = globalConfig().parallel_reg_mr;
+        globalConfig().parallel_reg_mr = 0;
+
+        metadata_ = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+        auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+        desc->name = "lease-fake-verbs";
+        desc->protocol = "rdma";
+        ASSERT_EQ(metadata_->addLocalSegment(
+                      LOCAL_SEGMENT_ID, "lease-fake-verbs", std::move(desc)),
+                  0);
+        transport_ = std::make_unique<RdmaTransport>();
+        RdmaTransportTestPeer::bindMetadata(*transport_, metadata_,
+                                            "lease-fake-verbs");
+        auto context =
+            std::make_shared<RdmaContext>(*transport_, "lease-fake-nic");
+        RdmaContextTestPeer::bindProtectionDomain(*context, &test_pd);
+        RdmaTransportTestPeer::addContext(*transport_, std::move(context));
+
+        buffer_ = mmap(nullptr, pagesize, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(buffer_, MAP_FAILED);
+    }
+
+    void TearDown() override {
+        if (buffer_ != MAP_FAILED) {
+            // Best-effort; tests that already unregistered are fine.
+            (void)transport_->unregisterLocalMemory(buffer_, false);
+            munmap(buffer_, pagesize);
+            buffer_ = MAP_FAILED;
+        }
+        transport_.reset();
+        EXPECT_EQ(registered_regions, 0);
+        globalConfig().max_mr_size = old_chunk_limit_;
+        globalConfig().parallel_reg_mr = old_parallel_;
+    }
+
+    void *buffer_ = MAP_FAILED;
+    uint64_t old_chunk_limit_ = 0;
+    int old_parallel_ = 0;
+    std::shared_ptr<TransferMetadata> metadata_;
+    std::unique_ptr<RdmaTransport> transport_;
+};
+
+TEST_F(RdmaRegistrationLeaseFakeVerbsTest, SliceCleanupReleasesInflight) {
+    RdmaTransportTestPeer::addRegistrationLease(*transport_, buffer_, pagesize);
+    EXPECT_EQ(RdmaTransportTestPeer::leaseInflight(*transport_, buffer_), 0);
 
     Transport::TransferTask task;
     __atomic_store_n(&task.slice_count, 1, __ATOMIC_RELAXED);
     Transport::Slice slice{};
-    slice.source_addr = region + 64;
+    slice.source_addr = static_cast<char *>(buffer_) + 64;
     slice.length = 128;
     slice.task = &task;
-
-    RdmaRegistrationLeases::Entry *entry = nullptr;
-    ASSERT_TRUE(leases.tryAcquire(base + 64, 128, &entry));
-    ASSERT_NE(entry, nullptr);
-    slice.cleanup_arg = entry;
-    slice.cleanup_callback = [](Transport::Slice *s) {
-        auto *e = static_cast<RdmaRegistrationLeases::Entry *>(s->cleanup_arg);
-        s->cleanup_arg = nullptr;
-        RdmaRegistrationLeases::release(e);
-    };
-    EXPECT_EQ(leases.inflightForTest(base), 1);
+    ASSERT_TRUE(RdmaTransportTestPeer::acquireSliceLease(*transport_, &slice));
+    EXPECT_EQ(RdmaTransportTestPeer::leaseInflight(*transport_, buffer_), 1);
+    EXPECT_NE(slice.cleanup_callback, nullptr);
+    EXPECT_NE(slice.cleanup_arg, nullptr);
 
     slice.markFailed();
-    EXPECT_EQ(leases.inflightForTest(base), 0);
+    EXPECT_EQ(RdmaTransportTestPeer::leaseInflight(*transport_, buffer_), 0);
     EXPECT_EQ(slice.cleanup_callback, nullptr);
     EXPECT_EQ(slice.cleanup_arg, nullptr);
+
+    RdmaTransportTestPeer::forgetRegistrationLease(*transport_, buffer_);
 }
 
-TEST(RdmaRegistrationLeases, LateAcquireRejectedUntilForget) {
-    RdmaRegistrationLeases leases;
-    alignas(64) unsigned char region[2048];
-    const auto base = reinterpret_cast<uint64_t>(region);
-    leases.add(base, sizeof(region));
+TEST_F(RdmaRegistrationLeaseFakeVerbsTest, DrainBusyWhileSliceHoldsLease) {
+    RdmaTransportTestPeer::addRegistrationLease(*transport_, buffer_, pagesize);
 
     Transport::TransferTask task;
     __atomic_store_n(&task.slice_count, 1, __ATOMIC_RELAXED);
     Transport::Slice slice{};
-    slice.source_addr = region;
+    slice.source_addr = buffer_;
     slice.length = 64;
     slice.task = &task;
+    ASSERT_TRUE(RdmaTransportTestPeer::acquireSliceLease(*transport_, &slice));
 
-    RdmaRegistrationLeases::Entry *entry = nullptr;
-    ASSERT_TRUE(leases.tryAcquire(base, 64, &entry));
-    slice.cleanup_arg = entry;
-    slice.cleanup_callback = [](Transport::Slice *s) {
-        auto *e = static_cast<RdmaRegistrationLeases::Entry *>(s->cleanup_arg);
-        s->cleanup_arg = nullptr;
-        RdmaRegistrationLeases::release(e);
-    };
+    EXPECT_EQ(RdmaTransportTestPeer::drainRegistrationLease(
+                  *transport_, buffer_, /*timeout_ms=*/30),
+              ERR_BATCH_BUSY);
 
-    EXPECT_EQ(leases.drain(base, /*timeout_ms=*/30), ERR_BATCH_BUSY);
     slice.markSuccess();
-    EXPECT_EQ(leases.drain(base, /*timeout_ms=*/100), 0);
-    EXPECT_TRUE(leases.drainingForTest(base));
+    EXPECT_EQ(RdmaTransportTestPeer::drainRegistrationLease(
+                  *transport_, buffer_, /*timeout_ms=*/100),
+              0);
+    EXPECT_TRUE(RdmaTransportTestPeer::leaseDraining(*transport_, buffer_));
+    Transport::Slice late{};
+    late.source_addr = static_cast<char *>(buffer_) + 8;
+    late.length = 16;
+    EXPECT_FALSE(RdmaTransportTestPeer::acquireSliceLease(*transport_, &late));
 
-    RdmaRegistrationLeases::Entry *late = nullptr;
-    EXPECT_FALSE(leases.tryAcquire(base + 8, 16, &late));
+    RdmaTransportTestPeer::forgetRegistrationLease(*transport_, buffer_);
+    EXPECT_EQ(RdmaTransportTestPeer::leaseInflight(*transport_, buffer_), -1);
+}
 
-    leases.forget(base);
-    EXPECT_EQ(leases.inflightForTest(base), -1);
+// End-to-end unregisterLocalMemory with interposed verbs: an inflight Slice
+// must block dereg; releasing the lease lets drain finish and ibv_dereg_mr run.
+TEST_F(RdmaRegistrationLeaseFakeVerbsTest,
+       UnregisterWaitsForInflightThenDeregisters) {
+    ASSERT_EQ(transport_->registerLocalMemory(buffer_, pagesize, "cpu:0", true,
+                                              false),
+              0);
+    EXPECT_EQ(registered_regions, 1);
+    EXPECT_EQ(RdmaTransportTestPeer::leaseInflight(*transport_, buffer_), 0);
+
+    Transport::TransferTask task;
+    __atomic_store_n(&task.slice_count, 1, __ATOMIC_RELAXED);
+    Transport::Slice slice{};
+    slice.source_addr = buffer_;
+    slice.length = 64;
+    slice.task = &task;
+    ASSERT_TRUE(RdmaTransportTestPeer::acquireSliceLease(*transport_, &slice));
+    EXPECT_EQ(RdmaTransportTestPeer::leaseInflight(*transport_, buffer_), 1);
+
+    std::atomic<int> unregister_rc{-1};
+    std::thread unregistrar([&] {
+        unregister_rc.store(transport_->unregisterLocalMemory(buffer_, false));
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(RdmaTransportTestPeer::leaseDraining(*transport_, buffer_));
+    EXPECT_EQ(registered_regions, 1);
+
+    slice.markSuccess();
+    unregistrar.join();
+    EXPECT_EQ(unregister_rc.load(), 0);
+    EXPECT_EQ(registered_regions, 0);
+    EXPECT_EQ(RdmaTransportTestPeer::leaseInflight(*transport_, buffer_), -1);
 }
 
 }  // namespace
