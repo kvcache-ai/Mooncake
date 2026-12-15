@@ -40,18 +40,22 @@ impl<F: FnOnce() -> Result<()>> HotCachePins<F> {
         Self(Some(release))
     }
 
-    fn release(mut self) -> Result<()> {
-        self.0.take().expect("pins have not been released")()
+    fn release(mut self) {
+        self.release_once();
     }
-}
 
-impl<F: FnOnce() -> Result<()>> Drop for HotCachePins<F> {
-    fn drop(&mut self) {
+    fn release_once(&mut self) {
         if let Some(release) = self.0.take() {
             if let Err(error) = release() {
                 tracing::warn!(%error, "failed to release dummy hot cache pins");
             }
         }
+    }
+}
+
+impl<F: FnOnce() -> Result<()>> Drop for HotCachePins<F> {
+    fn drop(&mut self) {
+        self.release_once();
     }
 }
 
@@ -379,39 +383,37 @@ impl DummySession {
                 misses.push((index, key.clone(), *ptr, *size));
             }
         }
-        pins.release()?;
-
-        if misses.is_empty() {
-            return Ok(lengths);
-        }
-
-        let request = pb::BatchGetIntoRequest {
-            client_id_hi: self.client_id.high,
-            client_id_lo: self.client_id.low,
-            tenant: tenant.unwrap_or_default().to_string(),
-            items: misses
-                .iter()
-                .map(|(_, key, ptr, size)| {
-                    let region = resolve_shared_region(*ptr, *size)?;
-                    self.ensure_region_registered(region.base)?;
-                    Ok(pb::SharedGetItem {
-                        key: key.clone(),
-                        buffer: Some(pb::SharedBufferRef {
-                            region_id: region.region_id,
-                            offset: region.offset as u64,
-                            length: region.len as u64,
-                        }),
+        if !misses.is_empty() {
+            let request = pb::BatchGetIntoRequest {
+                client_id_hi: self.client_id.high,
+                client_id_lo: self.client_id.low,
+                tenant: tenant.unwrap_or_default().to_string(),
+                items: misses
+                    .iter()
+                    .map(|(_, key, ptr, size)| {
+                        let region = resolve_shared_region(*ptr, *size)?;
+                        self.ensure_region_registered(region.base)?;
+                        Ok(pb::SharedGetItem {
+                            key: key.clone(),
+                            buffer: Some(pb::SharedBufferRef {
+                                region_id: region.region_id,
+                                offset: region.offset as u64,
+                                length: region.len as u64,
+                            }),
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>>>()?,
-        };
-        let miss_lengths = self
-            .rpc(|mut client| async move { client.batch_get_into(request).await })?
-            .into_inner()
-            .lengths;
-        for ((index, _, _, _), length) in misses.into_iter().zip(miss_lengths) {
-            lengths[index] = length;
+                    .collect::<Result<Vec<_>>>()?,
+            };
+            let miss_lengths = self
+                .rpc(|mut client| async move { client.batch_get_into(request).await })?
+                .into_inner()
+                .lengths;
+            for ((index, _, _, _), length) in misses.into_iter().zip(miss_lengths) {
+                lengths[index] = length;
+            }
         }
+
+        pins.release();
         Ok(lengths)
     }
 
@@ -441,38 +443,38 @@ impl DummySession {
                 misses.push((index, key.clone(), buffers.clone()));
             }
         }
-        pins.release()?;
-
-        if misses.is_empty() {
-            return Ok(lengths);
-        }
-
-        let request = pb::BatchGetIntoMultiBuffersRequest {
-            client_id_hi: self.client_id.high,
-            client_id_lo: self.client_id.low,
-            tenant: tenant.unwrap_or_default().to_string(),
-            items: misses
-                .iter()
-                .map(|(_, key, buffers)| {
-                    Ok(pb::SharedMultiGetItem {
-                        key: key.clone(),
-                        buffers: Some(pb::SharedBufferGroup {
-                            buffers: buffers
-                                .iter()
-                                .map(|(ptr, size)| self.shared_buffer_ref(*ptr, *size))
-                                .collect::<Result<Vec<_>>>()?,
-                        }),
+        if !misses.is_empty() {
+            let request = pb::BatchGetIntoMultiBuffersRequest {
+                client_id_hi: self.client_id.high,
+                client_id_lo: self.client_id.low,
+                tenant: tenant.unwrap_or_default().to_string(),
+                items: misses
+                    .iter()
+                    .map(|(_, key, buffers)| {
+                        Ok(pb::SharedMultiGetItem {
+                            key: key.clone(),
+                            buffers: Some(pb::SharedBufferGroup {
+                                buffers: buffers
+                                    .iter()
+                                    .map(|(ptr, size)| self.shared_buffer_ref(*ptr, *size))
+                                    .collect::<Result<Vec<_>>>()?,
+                            }),
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>>>()?,
-        };
-        let miss_lengths = self
-            .rpc(|mut client| async move { client.batch_get_into_multi_buffers(request).await })?
-            .into_inner()
-            .lengths;
-        for ((index, _, _), length) in misses.into_iter().zip(miss_lengths) {
-            lengths[index] = length;
+                    .collect::<Result<Vec<_>>>()?,
+            };
+            let miss_lengths = self
+                .rpc(
+                    |mut client| async move { client.batch_get_into_multi_buffers(request).await },
+                )?
+                .into_inner()
+                .lengths;
+            for ((index, _, _), length) in misses.into_iter().zip(miss_lengths) {
+                lengths[index] = length;
+            }
         }
+
+        pins.release();
         Ok(lengths)
     }
 
@@ -651,7 +653,7 @@ impl DummySession {
         };
         let pins = HotCachePins::new(|| self.release_hot_cache_handle(&reply));
         let value = self.copy_hot_cache_reply_to_vec(&reply)?;
-        pins.release()?;
+        pins.release();
         Ok(Some(value))
     }
 
@@ -943,8 +945,9 @@ mod tests {
             let output = command.output().unwrap();
             assert!(
                 output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             );
             return;
         }
@@ -1044,5 +1047,165 @@ mod tests {
             *dummy.hot_cache_region.lock() = original;
             result.map(|_| ())
         });
+    }
+
+    #[test]
+    fn hot_cache_miss_validation_error_releases_all_hits() {
+        check_failed_copy(|dummy, ptr| {
+            let items = [
+                ("a".into(), ptr, 4),
+                ("b".into(), ptr + 4, 4),
+                ("c".into(), ptr + 8, 4),
+                ("miss".into(), usize::MAX, 4),
+            ];
+            dummy.batch_get_into(&items, None).map(|_| ())
+        });
+    }
+
+    #[test]
+    fn hot_cache_mixed_batch_fills_misses_and_releases_hits() {
+        with_dummy(true, |dummy| {
+            let ptr = crate::allocate_shared_region(64).unwrap();
+            dummy.register_buffer(ptr, 64).unwrap();
+            for (key, value) in [
+                ("a", b"aaaa"),
+                ("b", b"bbbb"),
+                ("c", b"cccc"),
+                ("d", b"dddd"),
+                ("e", b"eeee"),
+            ] {
+                assert_eq!(dummy.put(key, value, None, None).unwrap(), 0);
+            }
+            // Warm two blocks in the 3-block cache so a mixed batch has 2 hits + 2 misses.
+            let warm = [("a".into(), ptr, 4), ("b".into(), ptr + 4, 4)];
+            assert_eq!(dummy.batch_get_into(&warm, None).unwrap(), [4, 4]);
+
+            let mixed = [
+                ("a".into(), ptr, 4),
+                ("c".into(), ptr + 4, 4),
+                ("b".into(), ptr + 8, 4),
+                ("d".into(), ptr + 12, 4),
+            ];
+            assert_eq!(dummy.batch_get_into(&mixed, None).unwrap(), [4, 4, 4, 4]);
+            let copied = unsafe { std::slice::from_raw_parts(ptr as *const u8, 16) };
+            assert_eq!(copied, b"aaaaccccbbbbdddd");
+
+            // Also verify mixed hits + misses on multi-buffer batch reads.
+            let multi_mixed = [
+                ("a".into(), vec![(ptr + 16, 2), (ptr + 18, 2)]),
+                ("e".into(), vec![(ptr + 20, 2), (ptr + 22, 2)]),
+                ("b".into(), vec![(ptr + 24, 2), (ptr + 26, 2)]),
+                ("c".into(), vec![(ptr + 28, 2), (ptr + 30, 2)]),
+            ];
+            assert_eq!(
+                dummy
+                    .batch_get_into_multi_buffers(&multi_mixed, None)
+                    .unwrap(),
+                [4, 4, 4, 4]
+            );
+            let multi_copied = unsafe { std::slice::from_raw_parts((ptr + 16) as *const u8, 16) };
+            assert_eq!(multi_copied, b"aaaaeeeebbbbcccc");
+
+            // Also verify all 3 cache blocks pinned as hits + 1 miss succeeds without
+            // error or deadlock even when no block is evictable during miss fallback.
+            let fill_all = [
+                ("a".into(), ptr, 4),
+                ("b".into(), ptr + 4, 4),
+                ("c".into(), ptr + 8, 4),
+            ];
+            assert_eq!(dummy.batch_get_into(&fill_all, None).unwrap(), [4, 4, 4]);
+            let all_pinned_plus_miss = [
+                ("a".into(), ptr, 4),
+                ("b".into(), ptr + 4, 4),
+                ("c".into(), ptr + 8, 4),
+                ("d".into(), ptr + 12, 4),
+            ];
+            assert_eq!(
+                dummy.batch_get_into(&all_pinned_plus_miss, None).unwrap(),
+                [4, 4, 4, 4]
+            );
+            let all_pinned_copied = unsafe { std::slice::from_raw_parts(ptr as *const u8, 16) };
+            assert_eq!(all_pinned_copied, b"aaaabbbbccccdddd");
+
+            // All 3 cache blocks must be unpinned and reusable after the mixed batches.
+            let replacements = ["x", "y", "z"];
+            for key in replacements {
+                assert_eq!(dummy.put(key, b"data", None, None).unwrap(), 0);
+            }
+            let items = replacements.map(|key| (key.to_string(), ptr, 4));
+            assert_eq!(dummy.batch_get_into(&items, None).unwrap(), [4; 3]);
+            for key in replacements {
+                let hit = dummy
+                    .acquire_hot_cache(key, None)
+                    .unwrap()
+                    .expect("replacement should be cached");
+                dummy.release_hot_cache_handle(&hit).unwrap();
+            }
+
+            dummy.unregister_buffer(ptr, None).unwrap();
+            crate::free_shared_region(ptr).unwrap();
+        });
+    }
+
+    #[test]
+    fn hot_cache_pins_releases_once_without_replay_on_error() {
+        use std::cell::Cell;
+
+        // Explicit release runs once and subsequent Drop does not run again.
+        let attempts = Cell::new(0usize);
+        {
+            let pins = HotCachePins::new(|| {
+                attempts.set(attempts.get() + 1);
+                Ok(())
+            });
+            pins.release();
+        }
+        assert_eq!(attempts.get(), 1);
+
+        // On an ambiguous transport error after server-side decrement (two concurrent
+        // readers holding the same block/generation), explicit release must not replay
+        // and steal the other reader's pin.
+        let attempts = Cell::new(0usize);
+        let shared_pins = Cell::new(2usize);
+        {
+            let pins = HotCachePins::new(|| {
+                attempts.set(attempts.get() + 1);
+                shared_pins.set(shared_pins.get() - 1);
+                Err(StoreError::Transport(
+                    "release reply lost after server decrement".into(),
+                ))
+            });
+            pins.release();
+        }
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(shared_pins.get(), 1);
+
+        // Server rejection also logs and continues after a single attempt.
+        let attempts = Cell::new(0usize);
+        {
+            let pins = HotCachePins::new(|| {
+                attempts.set(attempts.get() + 1);
+                Err(StoreError::InvalidState(
+                    "dummy hot cache release failed with status -1".into(),
+                ))
+            });
+            pins.release();
+        }
+        assert_eq!(attempts.get(), 1);
+
+        // Drop path likewise attempts release once without replaying on transport error.
+        let attempts = Cell::new(0usize);
+        let shared_pins = Cell::new(2usize);
+        {
+            let _pins = HotCachePins::new(|| {
+                attempts.set(attempts.get() + 1);
+                shared_pins.set(shared_pins.get() - 1);
+                Err(StoreError::Transport(
+                    "drop release reply lost after server decrement".into(),
+                ))
+            });
+        }
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(shared_pins.get(), 1);
     }
 }
