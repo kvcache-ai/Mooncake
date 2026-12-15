@@ -301,9 +301,7 @@ Status NVLinkTransport::install(std::string& local_segment_name,
     conf_ = conf;
     machine_id_ = metadata->segmentManager().getLocal()->machine_id;
     installed_ = true;
-    // Copies below this size use cudaMemcpy and a default-stream wait instead
-    // of the async stream + completion-event pipeline (see startTransfer).
-    // KiB units; 0 disables the sync fast path.
+    // Single-copy threshold in KiB. Zero disables the synchronous fast path.
     async_memcpy_threshold_ =
         conf_->get("transports/nvlink/async_memcpy_threshold", 2048) * 1024;
     host_register_ = conf_->get("transports/nvlink/host_register", false);
@@ -515,9 +513,8 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
                                     NVLinkSubBatch* batch) {
     if (tasks.empty()) return;
 
-    // Single small copies use the default stream and wait for completion.
-    // Multi-task batches and sizes at/above async_memcpy_threshold_ use the
-    // async stream and completion-event pipeline.
+    // Use the batch's nonblocking stream for a single small copy. The legacy
+    // default stream would also wait for unrelated work on blocking streams.
     if (async_memcpy_threshold_ > 0 && tasks.size() == 1 &&
         tasks[0]->request.length < async_memcpy_threshold_) {
         NVLinkTask* task = tasks[0];
@@ -547,11 +544,11 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
                 return;
             }
         }
-        auto err =
-            cudaMemcpy(dst, src, task->request.length, cudaMemcpyDefault);
+        const auto stream = batch->sync_stream.get();
+        auto err = cudaMemcpyAsync(dst, src, task->request.length,
+                                   cudaMemcpyDefault, stream);
         if (err == cudaSuccess) {
-            // Device-to-device cudaMemcpy may return before the copy completes.
-            err = cudaStreamSynchronize(nullptr);
+            err = cudaStreamSynchronize(stream);
         }
         if (saved_device >= 0 && saved_device != batch->stream_device_id) {
             cudaSetDevice(saved_device);
@@ -560,7 +557,7 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
             task->transferred_bytes = task->request.length;
             task->status_word = TransferStatusEnum::COMPLETED;
         } else {
-            LOG(ERROR) << "NVLinkTransport: cudaMemcpy or stream wait failed: "
+            LOG(ERROR) << "NVLinkTransport: small copy or stream wait failed: "
                        << cudaGetErrorString(err);
             task->status_word = TransferStatusEnum::FAILED;
         }

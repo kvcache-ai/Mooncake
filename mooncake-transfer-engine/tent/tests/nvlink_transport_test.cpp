@@ -578,7 +578,7 @@ TEST(NVLinkTransportTest, SmallCopyIsVisibleWhenCompleted) {
     Request req{Request::WRITE, buf.src,     LOCAL_SEGMENT_ID, base + len, len,
                 PRIO_HIGH,      std::nullopt};
 
-    // Delay the default-stream copy without delaying the nonblocking reader.
+    // Expose early completion if the copy uses the legacy default stream.
     ASSERT_EQ(cudaMemsetAsync(dst + len, 1, scratch, buf.work), cudaSuccess);
     ASSERT_TRUE(transport.submitTransferTasks(&batch, {req}).ok());
     TransferStatus status{};
