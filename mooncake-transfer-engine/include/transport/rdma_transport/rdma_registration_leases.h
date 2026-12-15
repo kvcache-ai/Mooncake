@@ -47,14 +47,25 @@ class RdmaRegistrationLeases {
         entry->base = base;
         entry->length = length;
         std::lock_guard<std::mutex> lock(mu_);
-        // Replace any leftover draining entry from a failed unregister so a
-        // re-register at the same base does not face two covers.
+        // Drop only idle same-base leftovers (e.g. a successful drain that
+        // forgot to forget, or a drained entry with inflight==0). Never erase
+        // an entry with inflight>0: Slice::cleanup_arg holds a raw Entry* and
+        // a timed-out drain leaves such an entry for the live WRs.
         for (auto it = entries_.begin(); it != entries_.end();) {
-            if ((*it)->base == base) {
-                it = entries_.erase(it);
-            } else {
+            if ((*it)->base != base) {
                 ++it;
+                continue;
             }
+            bool busy = false;
+            {
+                std::lock_guard<std::mutex> entry_lock((*it)->mu);
+                busy = (*it)->inflight > 0;
+            }
+            if (busy) {
+                ++it;
+                continue;
+            }
+            it = entries_.erase(it);
         }
         entries_.push_back(std::move(entry));
     }
@@ -152,7 +163,7 @@ class RdmaRegistrationLeases {
         }
     }
 
-    // Test-only: current inflight for a registration base, or -1 if absent.
+    // Test-only: sum of inflight across same-base entries, or -1 if absent.
     int inflightForTest(uint64_t base) const {
         std::vector<std::shared_ptr<Entry>> candidates;
         {
@@ -162,8 +173,12 @@ class RdmaRegistrationLeases {
             }
         }
         if (candidates.empty()) return -1;
-        std::lock_guard<std::mutex> lock(candidates.front()->mu);
-        return candidates.front()->inflight;
+        int total = 0;
+        for (const auto &entry : candidates) {
+            std::lock_guard<std::mutex> lock(entry->mu);
+            total += entry->inflight;
+        }
+        return total;
     }
 
     bool drainingForTest(uint64_t base) const {
@@ -174,9 +189,11 @@ class RdmaRegistrationLeases {
                 if (entry->base == base) candidates.push_back(entry);
             }
         }
-        if (candidates.empty()) return false;
-        std::lock_guard<std::mutex> lock(candidates.front()->mu);
-        return candidates.front()->draining;
+        for (const auto &entry : candidates) {
+            std::lock_guard<std::mutex> lock(entry->mu);
+            if (entry->draining) return true;
+        }
+        return false;
     }
 
    private:
