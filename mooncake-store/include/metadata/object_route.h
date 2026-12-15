@@ -48,6 +48,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <span>
@@ -61,6 +62,7 @@
 #include <boost/intrusive/list.hpp>
 #include <glog/logging.h>
 
+#include "allocator_metric.h"
 #include "common/shrink_buckets.h"
 #include "common/transparent_string_hash.h"
 #include "metadata/group_index.h"
@@ -224,8 +226,80 @@ class KeySlot {
 
 // Each slot is built in its map node and stays there while the map grows, so a
 // slot's address and its key's are stable.
-using SlotMap = std::unordered_map<std::string, KeySlot, TransparentStringHash,
-                                   std::equal_to<>>;
+// Non-noexcept transparent hash so libstdc++ caches _M_hash_code in the map
+// node (552B -> 560B, same 640B jemalloc bin, 0B extra RSS), avoiding string
+// dereference & rehashing during large-table rehash.
+struct SlotKeyHash final {
+    using is_transparent = void;
+    size_t operator()(std::string_view value) const {
+        return TransparentStringHash{}(value);
+    }
+    size_t operator()(const std::string& value) const {
+        return TransparentStringHash{}(value);
+    }
+    size_t operator()(const char* value) const {
+        return TransparentStringHash{}(value);
+    }
+    size_t operator()(const PrehashedStringView& value) const {
+        return value.hash;
+    }
+};
+
+template <typename T>
+struct SlotArenaAllocator {
+    using value_type = T;
+    using is_always_equal = std::true_type;
+    static_assert(alignof(T) <= alignof(std::max_align_t));
+
+    // Route long-lived map nodes to dedicated arenas; keep transient bucket
+    // arrays on the default allocator so bucket frees cannot create decay holes
+    // inside node hugepages.
+    static constexpr bool kUseDedicatedArena =
+        !std::is_pointer_v<T> && sizeof(T) >= sizeof(KeySlot);
+
+    SlotArenaAllocator() noexcept = default;
+    template <typename U>
+    constexpr SlotArenaAllocator(const SlotArenaAllocator<U>&) noexcept {}
+
+    [[nodiscard]] T* allocate(std::size_t n) {
+        if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+            throw std::bad_array_new_length();
+        }
+        const std::size_t bytes = n * sizeof(T);
+        if constexpr (kUseDedicatedArena) {
+            if (const auto* hooks = mooncake::g_slot_arena_hooks.load(
+                    std::memory_order_acquire)) {
+                return static_cast<T*>(hooks->alloc(bytes));
+            }
+        }
+        return static_cast<T*>(::operator new(bytes));
+    }
+
+    void deallocate(T* p, std::size_t n) noexcept {
+        if (!p) {
+            return;
+        }
+        const std::size_t bytes = n * sizeof(T);
+        if constexpr (kUseDedicatedArena) {
+            if (const auto* hooks = mooncake::g_slot_arena_hooks.load(
+                    std::memory_order_acquire)) {
+                hooks->dealloc(p, bytes);
+                return;
+            }
+        }
+        ::operator delete(p);
+    }
+};
+
+template <typename T, typename U>
+inline bool operator==(const SlotArenaAllocator<T>&,
+                       const SlotArenaAllocator<U>&) noexcept {
+    return true;
+}
+
+using SlotMap = std::unordered_map<
+    std::string, KeySlot, SlotKeyHash, std::equal_to<>,
+    SlotArenaAllocator<std::pair<const std::string, KeySlot>>>;
 
 // One of a route's stripes: a share of its slots under one lock.
 // Cacheline-aligned so adjacent stripes do not false-share their shared_mutex.
