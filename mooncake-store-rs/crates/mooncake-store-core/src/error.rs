@@ -34,6 +34,9 @@ pub enum StoreError {
     #[error("metadata error: {0}")]
     Metadata(String),
 
+    #[error("route CAS outcome unknown: {0}")]
+    RouteCasUnknown(String),
+
     #[error("transport error: {0}")]
     Transport(String),
 
