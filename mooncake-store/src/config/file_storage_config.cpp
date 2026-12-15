@@ -1,5 +1,6 @@
 #include "storage_backend.h"
 
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <limits>
@@ -188,6 +189,16 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
         Variables::MOONCAKE_OFFLOAD_USE_URING, legacy_use_uring);
     config.use_uring = ParseStrictBoolOr(use_uring, false);
 
+    const auto workers = Environ::ReadOr(
+        Variables::MOONCAKE_OFFLOAD_WRITE_WORKERS, std::string{"1"});
+    const auto [end, error] =
+        std::from_chars(workers.data(), workers.data() + workers.size(),
+                        config.offload_write_workers);
+    if (error != std::errc{} || end != workers.data() + workers.size()) {
+        config.offload_write_workers =
+            0;  // Validate() rejects malformed input.
+    }
+
     auto& stream = config.streaming_read;
     const auto& proc_env = Environ::Process();
     if (proc_env.Get(Variables::MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ.name)
@@ -308,6 +319,16 @@ bool FileStorageConfig::ValidatePath(std::string path) const {
 }
 
 bool FileStorageConfig::Validate() const {
+    if (offload_write_workers < 1 || offload_write_workers > 16) {
+        LOG(ERROR) << "MOONCAKE_OFFLOAD_WRITE_WORKERS must be in [1,16]";
+        return false;
+    }
+    if (offload_write_workers > 1 &&
+        (enable_dfs || storage_backend_type != StorageBackendType::kBucket)) {
+        LOG(ERROR) << "Parallel offload requires local bucket storage with DFS "
+                      "disabled";
+        return false;
+    }
     if (streaming_read.enabled &&
         storage_backend_type == StorageBackendType::kBucket) {
         if (local_buffer_size <= 0 ||

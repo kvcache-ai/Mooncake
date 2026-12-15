@@ -626,6 +626,7 @@ mod state_store_tests {
 
     fn test_route(key: &str, runtime: &ClientRuntimeId) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey(key.to_string()),
             namespace: None,
             logical_key: None,
@@ -1979,7 +1980,7 @@ impl StorageOwnerState {
                 || route.cold_backing.as_ref().is_some_and(|backing| {
                     backing.state == mooncake_store_core::ColdBackingState::PendingOffload
                 });
-            if route.state != RouteState::Active {
+            if route.state != RouteState::Active || route.is_hard_pinned() {
                 if self.evict_candidate(&victim)? {
                     reclaimed = reclaimed.saturating_add(1);
                 }
@@ -2680,7 +2681,7 @@ impl StorageOwnerState {
                 .mark_hot_keys(std::slice::from_ref(&victim.route_key));
             return Ok(EvictionAttempt::default());
         };
-        if route.state != RouteState::Active {
+        if route.state != RouteState::Active || route.is_hard_pinned() {
             self.hot_replicas
                 .clock
                 .lock()
@@ -3120,6 +3121,14 @@ impl StorageOwnerState {
                 offset_bytes: token.identity.offset_bytes,
                 length_bytes: token.identity.length_bytes,
             }) {
+                // An offload pin can keep an already-released allocation in the
+                // allocator, so reconciliation may confirm it a second time.
+                Some(current)
+                    if current == token.identity
+                        && allocator.release_deferred_until_unpin(&self.runtime, &current) =>
+                {
+                    Ok("already_deferred")
+                }
                 Some(current) if current == token.identity => allocator
                     .release(
                         &self.runtime,
@@ -3178,7 +3187,9 @@ impl StorageOwnerState {
             route_deleted = token.kind == PendingEvictionKind::RouteCas && token.next_route.is_none(),
             "dram_eviction_complete"
         );
-        Ok(true)
+        // Cleanup above still runs, but a duplicate of an accepted deferred
+        // release must not be reported as another reclaim.
+        Ok(release_outcome != "already_deferred")
     }
 
     fn defer_pending_eviction(&self, identity: &AllocationIdentity, phase: PendingEvictionPhase) {

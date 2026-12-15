@@ -459,6 +459,11 @@ impl StoreClient {
                     Err(StoreError::NotFound(format!("tenant={tenant} key={key}")))
                 };
             };
+            if route.is_hard_pinned() && !force {
+                return Err(StoreError::Conflict(format!(
+                    "snapshot object requires explicit force removal: tenant={tenant} key={key}"
+                )));
+            }
             let has_nof = !self.storage_owner.cold_tier_devices.nof_targets.is_empty();
             let has_cold_backing = route.cold_backing.is_some();
             if route.state != RouteState::Active
@@ -1243,6 +1248,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
             return result;
         }
         let primary = self.segment_name()?;
+        let page_mode = self.local_memory.page_mode()?;
         let mut announcements = Vec::new();
         for plan in self.storage_segment_plans(storage_bytes)? {
             let attach_primary = {
@@ -1274,8 +1280,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
                         tags: self.local_memory.tags.clone(),
                         location: plan.location,
                         alignment: self.local_memory.alignment,
-                        hugepage_enabled: self.local_memory.hugepage_enabled,
-                        hugepage_size_bytes: self.local_memory.hugepage_size_bytes,
+                        page_mode,
                     },
                 )?;
                 if !attach_primary {
@@ -1460,30 +1465,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
         tenant: &str,
         keys: &[&str],
     ) -> Result<ReadQueryResultCache> {
-        let tracker = OperationTracker::new("route_lookup_many")
-            .scope("route_lookup")
-            .attribute_u64("mooncake.item_count", keys.len() as u64);
-        let result = (|| {
-            self.ensure_control_plane_tenant(tenant)?;
-            let object_keys = keys
-                .iter()
-                .map(|key| {
-                    let object_id = LogicalObjectId::new(
-                        NamespaceScope::with_defaults(Some(tenant), None, None),
-                        *key,
-                    );
-                    ObjectKey::from_logical_id(&object_id)
-                })
-                .collect::<Vec<_>>();
-            let routes = self.route_ops().load_routes(&object_keys)?;
-            let mut cache = ReadQueryResultCache::default();
-            for (object_key, route) in object_keys.into_iter().zip(routes) {
-                cache.entries.insert(object_key, route);
-            }
-            Ok(cache)
-        })();
-        tracker.finish(&result, result.as_ref().map(|cache| cache.len()).unwrap_or(0) as u64);
-        result
+        self.batch_query_read_cache_in_scope(
+            &NamespaceScope::with_defaults(Some(tenant), None, None),
+            keys,
+        )
     }
 
     fn list_routes_in_scope(&self, scope: &NamespaceScope) -> Result<Vec<ObjectRoute>> {
@@ -1635,22 +1620,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
     }
 
     fn remove_in_tenant(&self, tenant: &str, key: &str, force: bool) -> Result<()> {
-        let _span = info_span!(
-            "store.remove",
-            runtime = %self.lease.runtime,
-            tenant,
-            key,
-            force
-        )
-        .entered();
-        let tracker = OperationTracker::new("remove");
-        self.ensure_control_plane_tenant(tenant)?;
-        let object_id = mooncake_store_core::scoped_logical_object_id(tenant, key);
-        let object_key = mooncake_store_core::ObjectKey::from_logical_id(&object_id);
-        let result = self.remove_object_route_with_retry(&object_id, &object_key, force);
-        let _ = self.flush_due_reclaims();
-        tracker.finish(&result, 0);
-        result
+        self.remove_in_scope(&NamespaceScope::with_defaults(Some(tenant), None, None), key, force)
     }
 
     fn batch_remove(&self, objects: &[ObjectRef<'_>], force: bool) -> Result<()> {
@@ -1947,23 +1917,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
     }
 
     fn get_into_in_tenant(&self, tenant: &str, key: &str, buffer: &mut [u8]) -> Result<usize> {
-        let _span = info_span!(
-            "store.get_into",
-            runtime = %self.lease.runtime,
-            tenant,
-            key,
-            buffer_capacity = buffer.len()
-        )
-        .entered();
-        let tracker = OperationTracker::new("get_into")
-            .attribute_str("mooncake.tenant", tenant)
-            .attribute_u64("mooncake.item_count", 1)
-            .attribute_u64("mooncake.buffer_capacity", buffer.len() as u64);
-        let mut requests = [GetRequest::new(key, buffer).tenant(tenant)];
-        let result = Self::expect_exactly_one(self.batch_get_into(&mut requests)?, "batch_get_into");
-        let bytes_out = result.as_ref().copied().unwrap_or(0) as u64;
-        tracker.finish(&result, bytes_out);
-        result
+        self.get_into_request(GetRequest::new(key, buffer).tenant(tenant))
     }
 
     fn batch_get(&self, objects: &[ObjectRef<'_>]) -> Result<Vec<Vec<u8>>> {
@@ -2071,22 +2025,38 @@ impl MooncakeCompatibilityFacade for StoreClient {
         &self,
         requests: &mut [MultiBufferGetRequest<'_>],
     ) -> Result<Vec<usize>> {
+        // Record the operation from this single entry point: the direct path
+        // finishes it on success, and the payload fallback reuses the same
+        // tracker instead of creating a second one. A second tracker would
+        // double the in-flight gauge while both are alive (0 -> 1 -> 2 -> 1
+        // -> 0) and leave the entry tracker to be dropped unfinished, which
+        // shows up in traces as a "dropped" span for the same request.
+        let tracker = OperationTracker::new("batch_get_into_multi_buffers")
+            .attribute_u64("mooncake.item_count", requests.len() as u64);
         match self.batch_get_into_multi_buffers_direct(requests) {
-            Ok(sizes) => Ok(sizes),
+            Ok(sizes) => {
+                let bytes_out = sizes.iter().copied().sum::<usize>() as u64;
+                let result = Ok(sizes.len());
+                tracker.finish(&result, bytes_out);
+                Ok(sizes)
+            }
             Err(error) => {
                 // The payload fallback copies through the CPU into the caller's
                 // buffers; that is invalid for NPU device memory. Surface the
                 // original error instead of corrupting the device buffer.
                 if multi_buffer_requests_have_device_targets(requests) {
-                    return Err(error);
+                    let result: Result<Vec<usize>> = Err(error.clone());
+                    tracker.finish(&result, 0);
+                    Err(error)
+                } else {
+                    debug!(
+                        runtime = %self.lease.runtime,
+                        items = requests.len(),
+                        error = %error,
+                        "direct multi-buffer read unavailable, falling back to payload path"
+                    );
+                    self.batch_get_into_multi_buffers_payload(requests, tracker)
                 }
-                debug!(
-                    runtime = %self.lease.runtime,
-                    items = requests.len(),
-                    error = %error,
-                    "direct multi-buffer read unavailable, falling back to payload path"
-                );
-                self.batch_get_into_multi_buffers_payload(requests)
             }
         }
     }
@@ -2195,6 +2165,108 @@ impl MooncakeCompatibilityFacade for StoreClient {
         all_sizes: &[&[&[usize]]],
         query_cache: Option<&ReadQueryResultCache>,
     ) -> Vec<Vec<Vec<i64>>> {
+        self.get_into_ranges_in_scope_with_query_cache(
+            &NamespaceScope::with_defaults(Some(tenant), None, None),
+            buffer_ptrs,
+            buffer_sizes,
+            all_keys,
+            all_dst_offsets,
+            all_src_offsets,
+            all_sizes,
+            query_cache,
+        )
+    }
+}
+
+impl StoreClient {
+    pub fn batch_query_read_cache_in_scope(
+        &self,
+        scope: &NamespaceScope,
+        keys: &[&str],
+    ) -> Result<ReadQueryResultCache> {
+        let tracker = OperationTracker::new("route_lookup_many")
+            .scope("route_lookup")
+            .attribute_u64("mooncake.item_count", keys.len() as u64);
+        let result = (|| {
+            self.ensure_control_plane_tenant(&scope.tenant)?;
+            let object_keys = keys
+                .iter()
+                .map(|key| ObjectKey::from_scope(scope, key))
+                .collect::<Vec<_>>();
+            let routes = self.route_ops().load_routes(&object_keys)?;
+            let mut cache = ReadQueryResultCache::default();
+            for (object_key, route) in object_keys.into_iter().zip(routes) {
+                cache.entries.insert(object_key, route);
+            }
+            Ok(cache)
+        })();
+        tracker.finish(&result, result.as_ref().map(|cache| cache.len()).unwrap_or(0) as u64);
+        result
+    }
+
+    pub fn remove_in_scope(&self, scope: &NamespaceScope, key: &str, force: bool) -> Result<()> {
+        let tenant = scope.tenant.as_str();
+        let _span = info_span!(
+            "store.remove",
+            runtime = %self.lease.runtime,
+            tenant,
+            key,
+            force
+        )
+        .entered();
+        let tracker = OperationTracker::new("remove");
+        self.ensure_control_plane_tenant(tenant)?;
+        let object_id = LogicalObjectId::new(scope.clone(), key);
+        let object_key = mooncake_store_core::ObjectKey::from_logical_id(&object_id);
+        let result = self.remove_object_route_with_retry(&object_id, &object_key, force);
+        let _ = self.flush_due_reclaims();
+        tracker.finish(&result, 0);
+        result
+    }
+
+    pub fn get_into_request(&self, mut request: GetRequest<'_>) -> Result<usize> {
+        let tenant = request.tenant.unwrap_or(self.default_tenant());
+        let key = request.key;
+        let buffer_capacity = request.buffer.len();
+        let _span = info_span!(
+            "store.get_into",
+            runtime = %self.lease.runtime,
+            tenant,
+            key,
+            buffer_capacity
+        )
+        .entered();
+        let tracker = OperationTracker::new("get_into")
+            .attribute_str("mooncake.tenant", tenant)
+            .attribute_u64("mooncake.item_count", 1)
+            .attribute_u64("mooncake.buffer_capacity", buffer_capacity as u64);
+        let result = Self::expect_exactly_one(
+            self.batch_get_into(std::slice::from_mut(&mut request))?,
+            "batch_get_into",
+        );
+        let bytes_out = result.as_ref().copied().unwrap_or(0) as u64;
+        tracker.finish(&result, bytes_out);
+        result
+    }
+
+    /// Read fragments using the same namespace for cached and fresh route lookups.
+    ///
+    /// # Safety
+    /// Each destination must be writable for its advertised size and registered
+    /// for RDMA transfer. All nested slices must match the shape of `all_keys`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn get_into_ranges_in_scope_with_query_cache(
+        &self,
+        scope: &NamespaceScope,
+        buffer_ptrs: &[*mut u8],
+        buffer_sizes: &[usize],
+        all_keys: &[&[&str]],
+        all_dst_offsets: &[&[&[usize]]],
+        all_src_offsets: &[&[&[usize]]],
+        all_sizes: &[&[&[usize]]],
+        query_cache: Option<&ReadQueryResultCache>,
+    ) -> Vec<Vec<Vec<i64>>> {
+        let tenant = scope.tenant.as_str();
         const RANGE_READ_ERROR: i64 = -1;
 
         let buffer_count = buffer_ptrs.len();
@@ -2264,7 +2336,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 }
 
                 let resolved = metadata_cache.entry(key).or_insert_with(|| {
-                    let object_key = self.scoped_object_key_for_tenant(tenant, key);
+                    let object_key = ObjectKey::from_scope(scope, key);
                     if let Some(cached) =
                         query_cache.and_then(|cache| cache.entries.get(&object_key))
                     {
@@ -2486,6 +2558,10 @@ impl StoreClient {
     fn batch_get_into_multi_buffers_payload(
         &self,
         requests: &mut [MultiBufferGetRequest<'_>],
+        // Reuse the caller's tracker so a fallback records exactly one
+        // operation, starting from the entry point (including the direct
+        // attempt). See `batch_get_into_multi_buffers`.
+        tracker: OperationTracker,
     ) -> Result<Vec<usize>> {
         let _span = info_span!(
             "store.batch_get_into_multi_buffers",
@@ -2493,8 +2569,6 @@ impl StoreClient {
             items = requests.len()
         )
         .entered();
-        let tracker = OperationTracker::new("batch_get_into_multi_buffers")
-            .attribute_u64("mooncake.item_count", requests.len() as u64);
         let objects = requests
             .iter()
             .map(|request| {

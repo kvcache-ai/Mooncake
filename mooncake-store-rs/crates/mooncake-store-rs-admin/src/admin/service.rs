@@ -3330,6 +3330,7 @@ mod tests {
             });
         }
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(format!("tenant-a::{key}")),
             namespace: Some(NamespaceScope::with_defaults(
                 Some("tenant-a"),
@@ -3503,6 +3504,7 @@ mod tests {
     fn admin_service_lists_debug_routes_from_root_backend_with_tenant_filter() {
         let shared = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("tenant-a/default/default/object-a"),
             namespace: Some(NamespaceScope::with_defaults(
                 Some("tenant-a"),
@@ -3574,6 +3576,7 @@ mod tests {
     fn admin_service_lists_debug_routes_when_tenant_is_only_encoded_in_key() {
         let shared = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("default::ns/default/default/object-a"),
             namespace: None,
             logical_key: Some("object-a".to_string()),
@@ -3767,6 +3770,7 @@ mod tests {
                 &ObjectKey::new("tenant-a::object-visible"),
                 None,
                 Some(&ObjectRoute {
+                    storage_policy: None,
                     key: ObjectKey::new("tenant-a::object-visible"),
                     namespace: Some(NamespaceScope::with_defaults(
                         Some("tenant-a"),

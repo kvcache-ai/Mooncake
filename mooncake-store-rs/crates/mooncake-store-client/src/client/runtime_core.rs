@@ -925,6 +925,7 @@ impl StoreClient {
             Self::resolve_preferred_segments(&hint_preferred_segments, false)?;
 
         Ok(ResolvedReplicationPolicy {
+            storage_policy: policy.storage_policy.clone(),
             replica_count,
             required_preferred_segments: if policy.with_soft_pin {
                 Vec::new()
@@ -942,6 +943,29 @@ impl StoreClient {
                 .resolve_preferred_storage_owners(&policy.preferred_storage_owners)?,
             prefer_local: policy.prefer_local || policy.prefer_alloc_in_same_node,
         })
+    }
+
+    fn existing_snapshot_matches(
+        &self,
+        route: &ObjectRoute,
+        policy: &mooncake_store_core::ObjectStoragePolicy,
+        length: usize,
+    ) -> bool {
+        let existing_length = route
+            .replicas
+            .iter()
+            .min_by_key(|replica| replica.priority)
+            .map(|replica| replica.length)
+            .or_else(|| route.cold_backing.as_ref().map(|backing| backing.length))
+            .or_else(|| route.nof_backing.as_ref().map(|backing| backing.length));
+        policy.with_hard_pin
+            && route.storage_policy.as_deref() == Some(policy)
+            && route.state == RouteState::Active
+            && existing_length == Some(length as u64)
+            && mooncake_store_route::route_has_readable_replicas(
+                &self.metadata.route_namespace(),
+                route,
+            )
     }
 
     fn resolve_preferred_segments(
