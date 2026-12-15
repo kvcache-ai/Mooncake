@@ -227,6 +227,7 @@ Caveats:
 | `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | `1342177280` (1.25 GB) | Client-side staging buffer size |
 | `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` | unset (off) | Set `1` to allocate the staging buffer from HugeTLB pages. Requires `MC_STORE_USE_HUGEPAGE`; the page size is `MC_STORE_HUGEPAGE_SIZE`. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`). See below |
 | `MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES` | `0` | Size of the additional preallocated pinned-host arena for same-process SSD-to-GPU restores and DFS ranged-session reads into device memory. See the constraints below |
+| `MC_OFFLOAD_PARALLEL_WORKERS` | `8` | Worker threads the client uses to read a batch's LOCAL_DISK endpoints in parallel. See the note below |
 | `MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT` | `20000` | Max keys processed per iteration when scanning existing SSD metadata on startup |
 | `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | `2199023255552` (2 TB) | Maximum disk usage |
 | `MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT` | `10000000` | Maximum number of objects on disk |
@@ -243,6 +244,8 @@ failed probe is not cached across instances. Falling back to POSIX also allows
 pinned SSD restore to initialize when its arena is configured and local memcpy
 is available. Direct callers of `CreateStorageBackend()` must select a supported
 I/O mode themselves; the automatic fallback is provided by `FileStorage`.
+
+A batch whose LOCAL_DISK replicas live on several peers groups its keys by transport endpoint and reads the groups through `MC_OFFLOAD_PARALLEL_WORKERS` workers, so the batch waits for the slowest endpoint instead of the sum of all of them. The workers spend their time blocked on the peer RPC rather than on CPU, and the useful upper bound is however many peers a single batch spans; a batch confined to one endpoint is unaffected. Values that are not a positive integer are ignored with a warning and the default is used.
 
 The `MOONCAKE_OFFLOAD_*` watermark names are preferred. Short aliases `MOONCAKE_DISK_EVICTION_HIGH_WATERMARK_RATIO` and `MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO` are also accepted. The high watermark must be greater than the low watermark.
 

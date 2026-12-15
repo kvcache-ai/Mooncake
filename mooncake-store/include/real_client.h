@@ -9,7 +9,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <exception>
 #include <functional>
+#include <glog/logging.h>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -17,6 +19,7 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -28,6 +31,7 @@
 #include "device/cuda_ipc_buffer_handle.h"
 #include "mutex.h"
 #include "common/network.h"
+#include "parallel_for.h"
 #include "pyclient.h"
 #include "nof/nof_runtime.h"
 #include "rpc_types.h"
@@ -35,6 +39,7 @@
 #if defined(USE_SUNRISE)
 #include "sunrise_allocator.h"
 #endif
+#include "thread_pool.h"
 #include <ylt/coro_http/coro_http_server.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include <ylt/coro_io/coro_io.hpp>
@@ -786,6 +791,8 @@ class RealClient : public PyClient {
         std::unordered_map<std::string, std::vector<Slice>>;
     using LocalDiskOffloadReader = std::function<tl::expected<void, ErrorCode>(
         const std::string &, LocalDiskOffloadObjects &)>;
+    using LocalDiskOffloadObjectsByEndpoint =
+        std::unordered_map<std::string, LocalDiskOffloadObjects>;
 
     // Dependency-injected overload used to verify routing decisions without
     // requiring multiple live SSD offload servers. An empty local_disk_reader
@@ -1057,6 +1064,34 @@ class RealClient : public PyClient {
         // that were read before a later chunk took the batch past its lease.
         bool lease_checked = false;
     };
+
+    // One endpoint's batch paired with the outcome of reading it.
+    struct LocalDiskEndpointRead {
+        const std::string *endpoint;
+        LocalDiskOffloadObjects *objects;
+        LocalDiskReadResult result;
+    };
+
+    /**
+     * @brief Reads each endpoint's LOCAL_DISK batch, the endpoints in
+     *        parallel.
+     *
+     * The batches are independent, so reading them one at a time would add up
+     * their latencies. Endpoints with nothing to read are skipped. Only the
+     * reads happen here: checksum verification and result bookkeeping stay
+     * with the caller, on the caller's thread.
+     *
+     * @param objects_by_endpoint Per-endpoint batches; the reader fills the
+     *        destination slices in place.
+     * @param lease_expired Checks each key after its chunk is read.
+     * @param read_chunk Optional concurrent reader for individual chunks.
+     * @return One entry per non-empty endpoint, each pointing into
+     *         objects_by_endpoint and carrying that read's status.
+     */
+    std::vector<LocalDiskEndpointRead> read_local_disk_endpoints(
+        LocalDiskOffloadObjectsByEndpoint &objects_by_endpoint,
+        const LocalDiskLeaseCheck &lease_expired,
+        const LocalDiskOffloadReader *read_chunk = nullptr);
 
     // Reads the LOCAL_DISK objects of one owner for a batch get. A read
     // larger than offload_read_chunk_config_.chunk_bytes is split into
@@ -1456,6 +1491,12 @@ class RealClient : public PyClient {
     // Counts every LOCAL_DISK read served via peer offload-RPC.
     std::atomic<int64_t> offload_rpc_read_count_{0};
 
+    // Workers for the per-endpoint LOCAL_DISK reads of one batch. Sized from
+    // MC_OFFLOAD_PARALLEL_WORKERS and kept for the client's lifetime: these
+    // reads are on the per-request path, where spawning threads per batch
+    // would cost more than the overlap saves.
+    std::unique_ptr<ThreadPool> offload_parallel_pool_;
+
     // Dummy Client manage related members
     void dummy_client_monitor_func();
     int start_dummy_client_monitor();
@@ -1535,6 +1576,69 @@ class RealClient : public PyClient {
     struct ColdWriteRuntime;
     std::shared_ptr<ColdWriteRuntime> cold_write_runtime_;
     std::unique_ptr<class EmbeddedMaster> embedded_master_;
+
+    friend class OwnerReadTest;
+
+    /**
+     * @brief Read independent owners and return per-owner results in input
+     * order.
+     * @param owners One group per owner. A single group runs on the caller.
+     * @param read Concurrent reader returning tl::expected<T, ErrorCode>.
+     * @return Exceptions fail only the affected owner. After dispatch failure,
+     *         the caller finishes unstarted groups once all workers have
+     * joined.
+     */
+    template <typename T, typename F>
+    auto parallel_read_owners(const std::vector<T> &owners, F &&read) {
+        return parallel_read_owners(owners, read, *offload_parallel_pool_);
+    }
+
+    template <typename T, typename F, typename Pool>
+    static auto parallel_read_owners(const std::vector<T> &owners, F &&read,
+                                     Pool &pool) {
+        using Result = std::invoke_result_t<F &, const T &>;
+        std::vector<Result> results(
+            owners.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+        auto read_owner = [&](size_t i) {
+            try {
+                results[i] = read(owners[i]);
+            } catch (const std::exception &e) {
+                LOG(ERROR) << "Owner read " << i << " failed: " << e.what();
+            } catch (...) {
+                LOG(ERROR) << "Owner read " << i
+                           << " failed with unknown exception";
+            }
+        };
+        if (owners.size() == 1) {
+            read_owner(0);
+            return results;
+        }
+
+        // Even a failed read may have modified its destination. Use separate
+        // bytes so concurrent workers never update a shared bit word.
+        std::vector<uint8_t> started(owners.size());
+        auto error = ParallelFor(pool, owners.size(), [&](size_t i) {
+            started[i] = 1;
+            read_owner(i);
+            return LoopControl::Continue;
+        });
+        if (error) {
+            try {
+                std::rethrow_exception(error);
+            } catch (const std::exception &e) {
+                LOG(WARNING) << "Owner read dispatch failed: " << e.what();
+            } catch (...) {
+                LOG(WARNING)
+                    << "Owner read dispatch failed with unknown exception";
+            }
+            for (size_t i = 0; i < owners.size(); ++i) {
+                if (!started[i]) {
+                    read_owner(i);
+                }
+            }
+        }
+        return results;
+    }
 
     struct SessionRangeReadRequest {
         std::string object_key;

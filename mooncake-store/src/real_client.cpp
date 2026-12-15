@@ -41,6 +41,7 @@
 #include "replica_selection.h"
 #include "batch_read_fanout.h"
 #include "offload_read_scheduler.h"
+#include "config/offload_parallel_worker_pool_config.h"
 #include "common.h"
 #include "config.h"
 #include "config/distributed_storage_config.h"
@@ -944,6 +945,8 @@ RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
     // Initialize logging severity (leave as before)
     mooncake::init_ylt_log_level();
     use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
+    offload_parallel_pool_ = std::make_unique<ThreadPool>(static_cast<size_t>(
+        OffloadParallelWorkerPoolConfig::FromEnvironment().worker_count));
 }
 
 RealClient::~RealClient() {
@@ -4791,11 +4794,11 @@ RealClient::batch_get_buffer_internal(
             return IsLocalDiskMasterLeaseExpired(
                 disk_ops[disk_key_to_idx.at(key)].query_result, key);
         };
-        for (auto &[endpoint, objects] : offload_objects) {
-            if (objects.empty()) continue;
-            const auto read =
-                read_local_disk_objects(endpoint, objects, lease_expired);
-            for (auto &[key, slices] : objects) {
+        for (auto &batch :
+             read_local_disk_endpoints(offload_objects, lease_expired)) {
+            const auto &read = batch.result;
+            const auto &endpoint = *batch.endpoint;
+            for (auto &[key, slices] : *batch.objects) {
                 auto idx_it = disk_key_to_idx.find(key);
                 if (idx_it == disk_key_to_idx.end()) continue;
                 auto &op = disk_ops[idx_it->second];
@@ -7472,19 +7475,18 @@ RealClient::batch_get_into_internal(
             return IsLocalDiskMasterLeaseExpired(
                 valid_local_disk_operations.at(key).query_result, key);
         };
-    for (auto &offload_objects_it : offload_objects) {
-        offload_object_count += offload_objects_it.second.size();
-        const auto read = read_local_disk_objects(
-            offload_objects_it.first, offload_objects_it.second, lease_expired,
-            local_disk_reader ? &local_disk_reader : nullptr);
+    for (auto &batch : read_local_disk_endpoints(
+             offload_objects, lease_expired,
+             local_disk_reader ? &local_disk_reader : nullptr)) {
+        const auto &read = batch.result;
+        offload_object_count += batch.objects->size();
         if (!read.failed_keys.empty()) {
-            LOG(ERROR) << "Batch get store object from "
-                       << offload_objects_it.first << " failed for "
-                       << read.failed_keys.size() << " of "
-                       << offload_objects_it.second.size() << " keys ("
+            LOG(ERROR) << "Batch get store object from " << *batch.endpoint
+                       << " failed for " << read.failed_keys.size() << " of "
+                       << batch.objects->size() << " keys ("
                        << FormatOffloadReadErrorCounts(read.failed_keys) << ")";
         }
-        for (const auto &offload_object_it : offload_objects_it.second) {
+        for (const auto &offload_object_it : *batch.objects) {
             const auto &op =
                 valid_local_disk_operations.at(offload_object_it.first);
             if (auto failed = read.failed_keys.find(offload_object_it.first);
@@ -9471,10 +9473,10 @@ RealClient::batch_get_into_multi_buffers_internal(
                     return IsLocalDiskMasterLeaseExpired(
                         valid_local_disk_ops.at(key).query_result, key);
                 };
-            for (auto &[endpoint, objects] : offload_objects) {
-                if (objects.empty()) continue;
-                const auto read =
-                    read_local_disk_objects(endpoint, objects, lease_expired);
+            for (auto &batch :
+                 read_local_disk_endpoints(offload_objects, lease_expired)) {
+                const auto &read = batch.result;
+                auto &objects = *batch.objects;
                 // On success: results[original_index] was already pre-filled
                 // with total_size when valid_local_disk_ops was built; nothing
                 // to update. Only overwrite on failure.
@@ -11190,6 +11192,43 @@ RealClient::LocalDiskReadResult RealClient::read_local_disk_objects(
         endpoint, objects, config.chunk_bytes, config.chunk_concurrency,
         read_chunk ? *read_chunk : owner_reader, check_lease);
     return LocalDiskReadResult{std::move(read.failed_keys), read.keys_checked};
+}
+
+std::vector<RealClient::LocalDiskEndpointRead>
+RealClient::read_local_disk_endpoints(
+    LocalDiskOffloadObjectsByEndpoint &objects_by_endpoint,
+    const LocalDiskLeaseCheck &lease_expired,
+    const LocalDiskOffloadReader *read_chunk) {
+    std::vector<LocalDiskEndpointRead> reads;
+    reads.reserve(objects_by_endpoint.size());
+    for (auto &[endpoint, objects] : objects_by_endpoint) {
+        if (objects.empty()) {
+            continue;
+        }
+        reads.push_back({&endpoint, &objects, {}});
+    }
+    if (reads.empty()) {
+        return reads;
+    }
+
+    auto statuses = parallel_read_owners(
+        reads,
+        [this, &lease_expired, read_chunk](const LocalDiskEndpointRead &read)
+            -> tl::expected<LocalDiskReadResult, ErrorCode> {
+            return read_local_disk_objects(*read.endpoint, *read.objects,
+                                           lease_expired, read_chunk);
+        });
+    for (size_t i = 0; i < reads.size(); ++i) {
+        if (statuses[i]) {
+            reads[i].result = std::move(*statuses[i]);
+        } else {
+            for (const auto &entry : *reads[i].objects) {
+                reads[i].result.failed_keys.emplace(entry.first,
+                                                    statuses[i].error());
+            }
+        }
+    }
+    return reads;
 }
 
 tl::expected<void, ErrorCode>
