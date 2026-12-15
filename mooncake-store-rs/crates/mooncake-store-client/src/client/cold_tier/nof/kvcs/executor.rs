@@ -638,7 +638,7 @@ mod low_level {
                 .collect::<Vec<_>>();
             let capacity = c_int::try_from(stats.len()).expect("KVCS mountpoint limit fits c_int");
             let mut count = 0;
-            let status = unsafe {
+            let mut status = unsafe {
                 kvcs_ll_mp_stat(
                     client,
                     stats.as_mut_ptr(),
@@ -647,6 +647,25 @@ mod low_level {
                     self.tuning.deadline_ns(),
                 )
             };
+            if status == -(KVCS_BUFFER_TOO_SMALL as c_int) {
+                let needed = usize::try_from(count).map_err(|_| {
+                    StoreError::InvalidState(
+                        "KVCS returned a negative mountpoint count".to_string(),
+                    )
+                })?;
+                stats.resize(needed, unsafe { std::mem::zeroed::<KvcsMountpointStat>() });
+                let capacity =
+                    c_int::try_from(stats.len()).expect("KVCS mountpoint count fits c_int");
+                status = unsafe {
+                    kvcs_ll_mp_stat(
+                        client,
+                        stats.as_mut_ptr(),
+                        capacity,
+                        &mut count,
+                        self.tuning.deadline_ns(),
+                    )
+                };
+            }
             if status != 0 {
                 return Err(map_call_status(status, "low-level mountpoint capacity"));
             }
@@ -655,18 +674,15 @@ mod low_level {
             })?;
             if count > stats.len() {
                 return Err(StoreError::InvalidState(format!(
-                    "KVCS returned {count} mountpoints above the SDK limit {}",
+                    "KVCS returned {count} mountpoints above the buffer capacity {}",
                     stats.len()
                 )));
             }
             stats.truncate(count);
-            let Some(stat) = (if self.config.mountpoint_index == 0 && stats.len() == 1 {
-                stats.first()
-            } else {
-                stats
-                    .iter()
-                    .find(|stat| stat.index == self.config.mountpoint_index)
-            }) else {
+            let Some(stat) = stats
+                .iter()
+                .find(|stat| stat.index == self.config.mountpoint_index)
+            else {
                 return Ok(NofStorageHealth::default());
             };
             if stat.total_bytes == 0 {

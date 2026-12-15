@@ -1,4 +1,4 @@
-const SUPPORTED_KVCS_SDK_VERSION: &str = "0.6.0";
+const SUPPORTED_KVCS_SDK_VERSIONS: &[&str] = &["0.6.0", "1.0.1-dev.g5ec3cda7"];
 const DEFAULT_KVCS_SDK_ROOT: &str = "/opt/kvcs-sdk/latest";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -37,20 +37,18 @@ fn configure_kvcs_capi() -> Result<(), Box<dyn std::error::Error>> {
     let target_os = cargo_target_value("CARGO_CFG_TARGET_OS")?;
     let target_env = cargo_target_value("CARGO_CFG_TARGET_ENV")?;
     if target_os != "linux" || target_env != "gnu" {
-        return Err(format!(
-            "KVCS SDK {SUPPORTED_KVCS_SDK_VERSION} requires a Linux GNU target; got {target_os}-{target_env}"
-        )
-        .into());
+        return Err(
+            format!("KVCS SDK requires a Linux GNU target; got {target_os}-{target_env}").into(),
+        );
     }
     let target_arch = cargo_target_value("CARGO_CFG_TARGET_ARCH")?;
     let expected_sdk_arch = match target_arch.as_str() {
         "x86_64" => "x86_64",
         "aarch64" => "aarch64",
         _ => {
-            return Err(format!(
-                "KVCS SDK {SUPPORTED_KVCS_SDK_VERSION} supports only x86_64 and aarch64; got {target_arch}"
+            return Err(
+                format!("KVCS SDK supports only x86_64 and aarch64; got {target_arch}").into(),
             )
-            .into())
         }
     };
 
@@ -70,9 +68,9 @@ fn configure_kvcs_capi() -> Result<(), Box<dyn std::error::Error>> {
             package_metadata.display()
         )
     })?;
-    if version != SUPPORTED_KVCS_SDK_VERSION {
+    if !SUPPORTED_KVCS_SDK_VERSIONS.contains(&version) {
         return Err(format!(
-            "unsupported KVCS SDK version {version}; this adapter requires {SUPPORTED_KVCS_SDK_VERSION}"
+            "unsupported KVCS SDK version {version}; this adapter requires {SUPPORTED_KVCS_SDK_VERSIONS:?}"
         )
         .into());
     }

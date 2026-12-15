@@ -23,7 +23,7 @@ use sdk_ffi::{
     kvcs_ll_config_t as KvcsLlConfig, kvcs_ll_create, kvcs_ll_get_item_t as KvcsLlGetItem,
     kvcs_ll_mp_stat, kvcs_ll_put_item_t as KvcsLlPutItem,
     kvcs_mountpoint_stat_t as KvcsMountpointStat, kvcs_put_result_t as KvcsPutResult,
-    KVCS_MOUNTPOINT_MAX,
+    kvcs_status_t::KVCS_BUFFER_TOO_SMALL, KVCS_MOUNTPOINT_MAX,
 };
 
 impl Default for sdk_ffi::kvcs_ll_config_t {
