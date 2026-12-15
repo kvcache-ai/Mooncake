@@ -9238,7 +9238,7 @@ TEST_F(StorageBackendTest, StreamWriteLargePayloadsAcrossNativeFormats) {
 }
 
 TEST_F(StorageBackendTest,
-       OffsetAllocatorStorageBackend_RejectsMultiPathAndEmptyPath) {
+       OffsetAllocatorStorageBackend_RejectsMultiPathEmptyAndPaddedPath) {
     namespace fs = std::filesystem;
 
     const fs::path d0 = fs::path(data_path) / "oa_disk0";
@@ -9265,11 +9265,41 @@ TEST_F(StorageBackendTest,
     };
     const auto entries_before = list_entries(data_path);
 
-    const std::string multi_path = d0.string() + "," + d1.string();
-    for (const std::string& bad_path :
-         {multi_path, d0.string() + " , " + d1.string(),
-          d0.string() + "," + d0.string(), d0.string() + ",", "," + d0.string(),
-          std::string(""), std::string("   ")}) {
+    const std::string whitespace = " \t\n\r\v\f";
+    const fs::path cwd = fs::current_path();
+    std::vector<std::pair<fs::path, bool>> cwd_pad_probes;
+    cwd_pad_probes.reserve(whitespace.size() + 3);
+    for (char ch : whitespace) {
+        const fs::path probe = cwd / std::string(1, ch);
+        cwd_pad_probes.emplace_back(probe, fs::exists(probe));
+    }
+    for (const char* literal : {" \t", "   ", ","}) {
+        const fs::path probe = cwd / literal;
+        cwd_pad_probes.emplace_back(probe, fs::exists(probe));
+    }
+
+    std::vector<std::string> bad_paths = {
+        d0.string() + "," + d1.string(),
+        d0.string() + " , " + d1.string(),
+        d0.string() + "," + d0.string(),
+        d0.string() + ",",
+        "," + d0.string(),
+        d0.string() + ",," + d1.string(),
+        ",",
+        std::string(""),
+        std::string("   "),
+        " \t" + d0.string() + "\r\n",
+    };
+    for (char ch : whitespace) {
+        const std::string pad(1, ch);
+        bad_paths.push_back(pad);
+        bad_paths.push_back(pad + d0.string());
+        bad_paths.push_back(d0.string() + pad);
+        bad_paths.push_back(pad + d0.string() + pad);
+    }
+
+    for (const std::string& bad_path : bad_paths) {
+        SCOPED_TRACE(::testing::PrintToString(bad_path));
         FileStorageConfig config;
         config.storage_backend_type = StorageBackendType::kOffsetAllocator;
         config.storage_filepath = bad_path;
@@ -9280,22 +9310,51 @@ TEST_F(StorageBackendTest,
 
         OffsetAllocatorStorageBackend backend(config);
         auto res = backend.Init();
-        ASSERT_FALSE(res.has_value()) << "Expected failure for: " << bad_path;
-        EXPECT_EQ(res.error(), ErrorCode::INVALID_PARAMS);
+        EXPECT_FALSE(res.has_value());
+        if (!res.has_value()) {
+            EXPECT_EQ(res.error(), ErrorCode::INVALID_PARAMS);
+        }
 
         // Retrying Init() after rejection must fail consistently.
         auto retry_res = backend.Init();
-        ASSERT_FALSE(retry_res.has_value());
-        EXPECT_EQ(retry_res.error(), ErrorCode::INVALID_PARAMS);
+        EXPECT_FALSE(retry_res.has_value());
+        if (!retry_res.has_value()) {
+            EXPECT_EQ(retry_res.error(), ErrorCode::INVALID_PARAMS);
+        }
     }
 
-    // Rejecting invalid paths must not create literal comma directories or
-    // touch existing data.
+    // Persistence-enabled Init() must also reject padded paths before
+    // attempting recovery or touching disk.
+    {
+        FileStorageConfig config;
+        config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+        config.storage_filepath = " " + d0.string();
+        config.storage_paths = {d0.string()};
+        config.total_size_limit = 16 * 1024 * 1024;
+        config.total_keys_limit = 1000;
+
+        OffsetAllocatorBackendConfig oa_config;
+        oa_config.persist_mode = OffsetPersistMode::kRelaxed;
+        OffsetAllocatorStorageBackend backend(config, oa_config);
+        auto res = backend.Init();
+        EXPECT_FALSE(res.has_value());
+        if (!res.has_value()) {
+            EXPECT_EQ(res.error(), ErrorCode::INVALID_PARAMS);
+        }
+    }
+
+    // Rejecting invalid paths must not create literal comma/whitespace
+    // directories (in data_path or cwd) or touch existing data.
     EXPECT_EQ(list_entries(data_path), entries_before);
-    EXPECT_FALSE(fs::exists(d0 / "kv_cache.data"));
-    EXPECT_FALSE(fs::exists(d0 / "kv_cache.meta"));
-    EXPECT_FALSE(fs::exists(d1 / "kv_cache.data"));
-    EXPECT_FALSE(fs::exists(d1 / "kv_cache.meta"));
+    for (const auto& [probe, existed_before] : cwd_pad_probes) {
+        SCOPED_TRACE(::testing::PrintToString(probe.string()));
+        EXPECT_EQ(fs::exists(probe), existed_before);
+    }
+    for (const auto& root : {d0, d1}) {
+        EXPECT_FALSE(fs::exists(root / "kv_cache.data"));
+        EXPECT_FALSE(fs::exists(root / "kv_cache.meta"));
+        EXPECT_FALSE(fs::exists(root / "kv_cache.meta.tmp"));
+    }
     {
         std::ifstream in(sentinel);
         std::string content;
@@ -9303,21 +9362,36 @@ TEST_F(StorageBackendTest,
         EXPECT_EQ(content, "keep");
     }
 
-    // Valid single path still initializes cleanly (even with stale
-    // storage_paths cache).
+    // Valid single paths (including trailing slash and interior spaces) still
+    // initialize cleanly even with a stale multi-entry storage_paths cache.
     const fs::path single_dir = fs::path(data_path) / "oa_single";
+    const fs::path trailing_slash_dir = fs::path(data_path) / "oa_slash";
+    const fs::path interior_space_dir = fs::path(data_path) / "oa single space";
     fs::create_directories(single_dir);
+    fs::create_directories(trailing_slash_dir);
+    fs::create_directories(interior_space_dir);
     ASSERT_TRUE(fs::is_directory(single_dir));
-    FileStorageConfig valid_config;
-    valid_config.storage_backend_type = StorageBackendType::kOffsetAllocator;
-    valid_config.storage_filepath = single_dir.string();
-    valid_config.storage_paths = {d0.string(), d1.string()};
-    valid_config.total_size_limit = 16 * 1024 * 1024;
-    valid_config.total_keys_limit = 1000;
+    ASSERT_TRUE(fs::is_directory(trailing_slash_dir));
+    ASSERT_TRUE(fs::is_directory(interior_space_dir));
 
-    OffsetAllocatorStorageBackend valid_backend(valid_config);
-    ASSERT_TRUE(valid_backend.Init());
-    EXPECT_TRUE(fs::exists(single_dir / "kv_cache.data"));
+    for (const auto& [configured_path, expected_dir] :
+         std::vector<std::pair<std::string, fs::path>>{
+             {single_dir.string(), single_dir},
+             {trailing_slash_dir.string() + "/", trailing_slash_dir},
+             {interior_space_dir.string(), interior_space_dir}}) {
+        SCOPED_TRACE(::testing::PrintToString(configured_path));
+        FileStorageConfig valid_config;
+        valid_config.storage_backend_type =
+            StorageBackendType::kOffsetAllocator;
+        valid_config.storage_filepath = configured_path;
+        valid_config.storage_paths = {d0.string(), d1.string()};
+        valid_config.total_size_limit = 16 * 1024 * 1024;
+        valid_config.total_keys_limit = 1000;
+
+        OffsetAllocatorStorageBackend valid_backend(valid_config);
+        ASSERT_TRUE(valid_backend.Init());
+        EXPECT_TRUE(fs::exists(expected_dir / "kv_cache.data"));
+    }
 }
 
 }  // namespace mooncake::test

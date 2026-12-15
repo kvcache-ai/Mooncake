@@ -4964,8 +4964,10 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
         }
 
         // OffsetAllocatorStorageBackend currently manages a single data/meta
-        // file pair. Reject comma-separated multi-disk lists (and empty paths)
-        // before creating any directory on disk.
+        // file pair under storage_path_. Reject comma-separated multi-disk
+        // lists, empty paths, and leading/trailing ASCII whitespace before
+        // touching the filesystem so OffsetAllocator and FileStorage's
+        // ResolveOffloadDiskPaths() callers always agree on the same root.
         const auto disk_paths = ResolveOffloadDiskPaths(storage_path_);
         if (disk_paths.size() > 1) {
             LOG(ERROR) << "Invalid storage_filepath for "
@@ -4979,6 +4981,12 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
             LOG(ERROR) << "Invalid storage_filepath for "
                           "OffsetAllocatorStorageBackend: path must not be "
                           "empty";
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        if (disk_paths[0] != storage_path_) {
+            LOG(ERROR) << "Invalid storage_filepath for "
+                          "OffsetAllocatorStorageBackend: path must not have "
+                          "leading or trailing ASCII whitespace";
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
 
