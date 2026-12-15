@@ -227,8 +227,6 @@ tl::expected<void, ErrorCode> TieredBackend::Init(
                     tier_config["allocator_type"].asString();
                 if (allocator_str == "OFFSET") {
                     allocator_type = BufferAllocatorType::OFFSET;
-                } else if (allocator_str == "CACHELIB") {
-                    allocator_type = BufferAllocatorType::CACHELIB;
                 } else {
                     LOG(WARNING) << "Unknown allocator_type '" << allocator_str
                                  << "', using default OFFSET";

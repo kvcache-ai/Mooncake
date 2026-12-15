@@ -68,6 +68,9 @@ accept `arenas`, and SSD/STORAGE/NVME tiers accept `devices`, each a non-empty
 array. An array does not add logical tiers: one `tiers[]` entry still has one
 UUID, Master segment and block/eviction index.
 
+V2 ignores the tier-level `allocator_type` field and uses the offset allocator
+for all DRAM arenas.
+
 Every target must provide its own positive `capacity`. The tier-level
 `capacity` is optional with arrays; if present, it must equal the sum of target
 capacities. Overflowing sums are rejected.

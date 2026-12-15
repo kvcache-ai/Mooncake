@@ -222,21 +222,13 @@ DramCacheTier::CreateAllocator() {
     std::string segment_name = "dram_tier_" + std::to_string(tier_id_.first) +
                                "-" + std::to_string(tier_id_.second);
 
-    std::shared_ptr<BufferAllocatorBase> allocator;
     switch (allocator_type_) {
         case BufferAllocatorType::OFFSET:
-            allocator = std::make_shared<OffsetBufferAllocator>(
+            return std::make_shared<OffsetBufferAllocator>(
                 segment_name, base_address, capacity_, segment_name);
-            break;
-        case BufferAllocatorType::CACHELIB:
-            allocator = std::make_shared<CachelibBufferAllocator>(
-                segment_name, base_address, capacity_, segment_name);
-            break;
-        default:
-            LOG(ERROR) << "Unsupported allocator type for DramCacheTier";
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return allocator;
+    LOG(ERROR) << "Invalid allocator_type for DRAM tier";
+    return tl::unexpected(ErrorCode::INVALID_PARAMS);
 }
 
 tl::expected<void, ErrorCode> DramCacheTier::Init(TieredBackend* backend,
