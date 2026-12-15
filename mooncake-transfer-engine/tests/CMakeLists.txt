@@ -337,7 +337,7 @@ if(UNIX
                                                      gtest_main)
   target_link_options(
     rdma_notify_wait_test PRIVATE "-Wl,--wrap=ibv_get_cq_event"
-    "-Wl,--wrap=ibv_ack_cq_events" "-Wl,--wrap=poll")
+    "-Wl,--wrap=ibv_ack_cq_events" "-Wl,--wrap=poll" "-Wl,--wrap=__poll_chk")
   add_test(NAME rdma_notify_wait_test COMMAND rdma_notify_wait_test)
 endif()
 

@@ -262,9 +262,11 @@ void RdmaTwoSidedTransport::stopCtrlWorker() {
 }
 
 void RdmaTwoSidedTransport::ctrlWorkerLoop() {
+    const auto &contexts = getContextList();
+    if (contexts.empty()) return;
     // Every CtrlChannel CQ is created on the first context. Without its
     // completion channel the worker polls every 100 us, as before.
-    RdmaContext &context = *getContextList().front();
+    RdmaContext &context = *contexts.front();
     pollfd fds[2] = {
         {ctrl_wakeup_fd_, POLLIN, 0},
         {context.notifyChannel() ? context.notifyChannel()->fd : -1, POLLIN,

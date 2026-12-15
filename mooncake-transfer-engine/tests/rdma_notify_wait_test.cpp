@@ -162,6 +162,13 @@ extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int timeout_ms) {
     return __real_poll(fds, count, timeout_ms);
 }
 
+// With _FORTIFY_SOURCE, which Ubuntu's GCC turns on when optimizing, the
+// worker's poll() can compile to this call instead.
+extern "C" int __wrap___poll_chk(pollfd *fds, nfds_t count, int timeout_ms,
+                                 size_t) {
+    return __wrap_poll(fds, count, timeout_ms);
+}
+
 namespace mooncake {
 
 class RdmaTransportTestPeer {

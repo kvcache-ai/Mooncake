@@ -471,6 +471,7 @@ int RdmaContext::pollNotificationCq() {
 }
 
 void RdmaContext::ackNotifyEvents() {
+    if (!notify_channel_) return;
     ibv_cq *cq = nullptr;
     void *cq_context = nullptr;
     // An event that is read and not acknowledged blocks ibv_destroy_cq().
