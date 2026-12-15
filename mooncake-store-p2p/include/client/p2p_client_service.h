@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,7 +25,6 @@
 
 #include "client/async_metadata_notifier.h"
 #include "client_buffer.h"
-#include "client/client_resources.h"
 #include "common/p2p_rpc_types.h"
 #include "client/p2p_client_config_builder.h"
 #include "common/mutex.h"
@@ -45,6 +45,9 @@
 #include "client/task_handle.h"
 
 namespace mooncake {
+
+class AutoPortBinder;
+struct ClientAutoPortConfig;
 
 class P2PClientService final {
    public:
@@ -267,7 +270,7 @@ class P2PClientService final {
     RuntimeConfigStore& getRuntimeConfigStore() {
         return *runtime_config_store_;
     }
-    std::string local_endpoint() const { return resources_.GetLocalEndpoint(); }
+    std::string local_endpoint() const;
     UUID GetClientID() const { return client_id_; }
 
    private:
@@ -630,14 +633,21 @@ class P2PClientService final {
     async_simple::Executor* GetCoroExecutor() const;
 
    private:
-    // Keep the former base entrypoints; common resource bodies are delegated.
+    ErrorCode InitTransferEngine(const P2PClientConfig& config);
+    std::shared_ptr<TransferEngine> CreateTransferEngine(
+        const P2PClientConfig& config, const std::string& host,
+        const std::string& device_suffix,
+        const ClientAutoPortConfig* auto_ports,
+        std::unique_ptr<AutoPortBinder>& reservation, ErrorCode& error) const;
+
+    // Return the host, configured port (zero for automatic selection) and
+    // the optional device suffix, including its leading colon.
+    static std::tuple<std::string, uint16_t, std::string>
+    ParseTransferEngineAddress(const std::string& hostname);
     ErrorCode InitLocalBufferAllocator(size_t pool_size,
                                        const std::string& protocol,
                                        bool use_hugepage = false);
     ErrorCode ReleaseLocalBuffer();
-    bool TransferBuffersNeedRemoteAccess() const;
-    void initTeEndpoint();
-    const std::string& get_te_endpoint() const { return te_endpoint_; }
 
     tl::expected<ViewVersionId, ErrorCode> RegisterClient()
         EXCLUDES(lifecycle_mutex_);
@@ -661,9 +671,15 @@ class P2PClientService final {
         size_t limit = 0);
 
    private:
-    // Technical resources outlive every business member declared below.
-    ClientResources resources_;
+    // Reverse destruction order keeps the engine alive through pool teardown
+    // and holds the automatic port reservation through engine teardown.
+    std::unique_ptr<AutoPortBinder> port_binder_;
+    std::shared_ptr<TransferEngine> transfer_engine_;
     std::shared_ptr<ClientBufferAllocator> local_buffer_allocator_;
+    std::string local_ip_;
+    uint16_t te_port_ = 0;
+    // Handshake mode advertises the engine's actual listening endpoint.
+    std::string te_endpoint_;
 
     struct MasterDiscoveryConfig {
         std::string cluster_id = DEFAULT_CLUSTER_ID;
@@ -682,7 +698,6 @@ class P2PClientService final {
    private:
     const UUID client_id_;
     std::unique_ptr<RuntimeConfigStore> runtime_config_store_;
-    std::string te_endpoint_;
     const std::string metadata_connstring_;
 
     std::thread heartbeat_thread_ GUARDED_BY(lifecycle_mutex_);

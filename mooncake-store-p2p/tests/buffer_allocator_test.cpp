@@ -34,9 +34,6 @@ class BufferAllocatorTest : public ::testing::Test {
         BufferAllocatorType allocator_type) {
         const size_t base = 0x100000000ULL + base_offset;  // 4GB + offset
         switch (allocator_type) {
-            case BufferAllocatorType::CACHELIB:
-                return std::make_shared<CachelibBufferAllocator>(
-                    segment_name, base, size, segment_name);
             case BufferAllocatorType::OFFSET:
                 return std::make_shared<OffsetBufferAllocator>(
                     segment_name, base, size, segment_name);
@@ -57,7 +54,7 @@ class BufferAllocatorTest : public ::testing::Test {
     }
 
     std::vector<BufferAllocatorType> allocator_types_ = {
-        BufferAllocatorType::CACHELIB, BufferAllocatorType::OFFSET};
+        BufferAllocatorType::OFFSET};
 };
 
 TEST_F(BufferAllocatorTest, UsageObserversTrackSuccessfulAllocationsOnly) {
@@ -65,9 +62,8 @@ TEST_F(BufferAllocatorTest, UsageObserversTrackSuccessfulAllocationsOnly) {
         SCOPED_TRACE(static_cast<int>(type));
         int64_t allocated = 0;
         int64_t deallocated = 0;
-        // The two allocation classes each need a separate slab.
-        auto allocator = CreateTestAllocator(
-            "accounting", 0, 2 * facebook::cachelib::Slab::kSize, type);
+        auto allocator =
+            CreateTestAllocator("accounting", 0, 32 * 1024 * 1024, type);
         allocator->set_usage_observers(
             [&](int64_t bytes) { allocated += bytes; },
             [&](int64_t bytes) { deallocated += bytes; });
@@ -99,8 +95,8 @@ TEST_F(BufferAllocatorTest, UsageObserversRetireOutstandingHandlesOnce) {
         SCOPED_TRACE(static_cast<int>(type));
         int64_t allocated = 0;
         int64_t deallocated = 0;
-        auto allocator = CreateTestAllocator(
-            "retired", 0, 2 * facebook::cachelib::Slab::kSize, type);
+        auto allocator =
+            CreateTestAllocator("retired", 0, 32 * 1024 * 1024, type);
         allocator->set_usage_observers(
             [&](int64_t bytes) { allocated += bytes; },
             [&](int64_t bytes) { deallocated += bytes; });
@@ -242,9 +238,7 @@ TEST_F(BufferAllocatorTest, ParallelAllocation) {
         }
 
         LOG(INFO) << "Completed parallel allocation/deallocation test for "
-                  << (allocator_type == BufferAllocatorType::CACHELIB
-                          ? "CACHELIB"
-                          : "OFFSET");
+                  << allocator_type;
     }
 }
 

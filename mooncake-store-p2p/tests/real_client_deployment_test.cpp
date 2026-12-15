@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "config.h"
-#include "client/client_resources.h"
+#include "transfer_engine.h"
 #include "client/shm_helper.h"
 #include "client/p2p_client_config_builder.h"
 
@@ -1501,12 +1501,13 @@ TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
     ASSERT_NO_FATAL_FAILURE(file.Init());
     auto config = DeploymentConfig();
     {
-        ClientResources transport;
-        ASSERT_EQ(transport.InitTransferEngine("127.0.0.1", "P2PHANDSHAKE",
-                                               "tcp", std::nullopt),
-                  ErrorCode::OK);
-        config.transfer_engine = transport.GetTransferEngine();
-        config.local_hostname = transport.GetLocalEndpoint();
+        auto engine = std::make_shared<TransferEngine>();
+        ASSERT_EQ(engine->init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+        if (!engine->isUsingTent()) {
+            ASSERT_NE(engine->installTransport("tcp", nullptr), nullptr);
+        }
+        config.local_hostname = engine->getLocalIpAndPort();
+        config.transfer_engine = std::move(engine);
     }
     const auto id = generate_uuid();
     config.ipc_socket_path = "ipc_publish_" + std::to_string(getpid()) + "_" +
@@ -1516,12 +1517,10 @@ TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
     std::weak_ptr<ClientServiceImpl> native =
         RealClientTestHelper::NativeClient(*owner.client);
     std::weak_ptr<TransferEngine> engine = config.transfer_engine;
-    auto metadata = config.transfer_engine->getMetadata();
-    // Let native own TE through shutdown; the test only observes its lifetime.
+    std::vector<SegmentBufferInfo> before;
+    ASSERT_EQ(
+        config.transfer_engine->getSegmentBuffers(LOCAL_SEGMENT_ID, before), 0);
     config.transfer_engine.reset();
-    ASSERT_NE(metadata, nullptr);
-    auto before = metadata->getSegmentDescByID(LOCAL_SEGMENT_ID);
-    ASSERT_NE(before, nullptr);
     Socket peer(ConnectIpc(config.ipc_socket_path));
     ASSERT_GE(peer.fd, 0);
 
@@ -1538,18 +1537,19 @@ TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (registered_addr == 0 &&
            std::chrono::steady_clock::now() < deadline) {
-        // TCP registration publishes an immutable descriptor snapshot.
-        auto current = metadata->getSegmentDescByID(LOCAL_SEGMENT_ID);
-        if (current) {
-            for (const auto& buffer : current->buffers) {
-                if (buffer.length == SharedFile::kSize &&
-                    std::none_of(before->buffers.begin(), before->buffers.end(),
-                                 [&](const auto& old) {
-                                     return old.addr == buffer.addr;
-                                 })) {
-                    registered_addr = buffer.addr;
-                    break;
-                }
+        // Classic and TENT expose the same snapshot. Drop the observation
+        // reference before starting close so only native code owns the TE.
+        auto observer = engine.lock();
+        ASSERT_NE(observer, nullptr);
+        std::vector<SegmentBufferInfo> current;
+        ASSERT_EQ(observer->getSegmentBuffers(LOCAL_SEGMENT_ID, current), 0);
+        for (const auto& buffer : current) {
+            if (buffer.length == SharedFile::kSize &&
+                std::none_of(
+                    before.begin(), before.end(),
+                    [&](const auto& old) { return old.addr == buffer.addr; })) {
+                registered_addr = buffer.addr;
+                break;
             }
         }
         if (registered_addr == 0) std::this_thread::yield();

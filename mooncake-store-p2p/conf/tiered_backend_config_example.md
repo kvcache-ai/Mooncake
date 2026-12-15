@@ -64,7 +64,7 @@ Allocates memory directly from DRAM. Fastest tier; typically assigned the highes
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `allocator_type` | string | `"OFFSET"` | Buffer allocator implementation. `"OFFSET"` (offset allocator) or `"CACHELIB"` (Facebook CacheLib allocator). |
+| `allocator_type` | string | `"OFFSET"` | V1 defaults to `"OFFSET"`. For an unrecognized string, V1 logs a warning and falls back to `"OFFSET"`. V2 ignores this field and uses the offset allocator. |
 | `numa_node` | integer | *(none)* | Pin allocation to a specific NUMA node via `numa_alloc_onnode`. Negative values are ignored and allocation falls back to the system default. |
 
 ---

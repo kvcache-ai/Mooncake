@@ -14,7 +14,6 @@
 
 #include <boost/functional/hash.hpp>
 
-#include "cachelib_memory_allocator/Slab.h"
 #include <ylt/reflection/user_reflect_macro.hpp>
 
 namespace mooncake {
@@ -22,10 +21,8 @@ namespace mooncake {
 // Shared value types and allocation facilities used by both architectures.
 static constexpr int64_t DEFAULT_CLIENT_LIVE_TTL_SEC = 10;  // in seconds
 constexpr const char* DEFAULT_CLUSTER_ID = "mooncake_cluster";
-static const size_t DEFAULT_CXL_BASE = 0x100000000ULL;
 
 class BufferAllocatorBase;
-class CachelibBufferAllocator;
 class OffsetBufferAllocator;
 class AllocatedBuffer;
 
@@ -194,26 +191,20 @@ struct StorageObjectMetadata {
              transport_endpoint);
 };
 
-const static uint64_t kMinSliceSize = facebook::cachelib::Slab::kMinAllocSize;
-const static uint64_t kMaxSliceSize =
-    facebook::cachelib::Slab::kSize - 16;  // should be lower than limit
+inline constexpr size_t kMinSliceSize = 64;
+inline constexpr size_t kMaxSliceSize = 16 * 1024 * 1024 - 16;
 
 enum class BufferAllocatorType {
-    CACHELIB = 0,  // CachelibBufferAllocator
-    OFFSET = 1,    // OffsetBufferAllocator
+    OFFSET = 1,  // OffsetBufferAllocator
 };
 
-/**
- * @brief Stream operator for BufferAllocatorType
- */
 inline std::ostream& operator<<(std::ostream& os,
                                 const BufferAllocatorType& type) noexcept {
-    static const std::unordered_map<BufferAllocatorType, std::string_view>
-        type_strings{{BufferAllocatorType::CACHELIB, "CACHELIB"},
-                     {BufferAllocatorType::OFFSET, "OFFSET"}};
-
-    os << (type_strings.count(type) ? type_strings.at(type) : "UNKNOWN");
-    return os;
+    switch (type) {
+        case BufferAllocatorType::OFFSET:
+            return os << "OFFSET";
+    }
+    return os << "UNKNOWN";
 }
 
 enum class DeploymentMode {

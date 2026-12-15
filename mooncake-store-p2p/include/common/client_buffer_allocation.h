@@ -5,12 +5,11 @@
 #include <linux/memfd.h>
 #include <linux/mman.h>
 
-#include "cachelib_memory_allocator/Slab.h"
-
 namespace mooncake {
 
 constexpr size_t SZ_2MB = 2 * 1024 * 1024;
 constexpr size_t SZ_1GB = 1024 * 1024 * 1024;
+inline constexpr size_t kDefaultBufferAlignment = 16 * 1024 * 1024;
 
 /**
  * @brief Allocates memory for the `BufferAllocator` class.
@@ -19,7 +18,7 @@ constexpr size_t SZ_1GB = 1024 * 1024 * 1024;
  */
 void* allocate_buffer_allocator_memory(
     size_t total_size, const std::string& protocol = "",
-    size_t alignment = facebook::cachelib::Slab::kSize);
+    size_t alignment = kDefaultBufferAlignment);
 
 void free_memory(const std::string& protocol, void* ptr);
 

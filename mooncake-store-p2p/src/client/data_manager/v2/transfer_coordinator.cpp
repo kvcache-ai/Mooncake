@@ -11,7 +11,7 @@
 #include <glog/logging.h>
 #include <ylt/coro_io/coro_io.hpp>
 
-#include "client/client_resources.h"
+#include "util/transfer_engine_utils.h"
 #include "transport/transport.h"
 
 namespace mooncake::v2 {
@@ -410,7 +410,7 @@ tl::expected<void, ErrorCode> TransferCoordinator::Transfer(
                    << "local buffer is " << total_size;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (!ClientResources::IsTransferEngineReady(*transfer_engine_)) {
+    if (!IsTransferEngineReady(*transfer_engine_)) {
         LOG(ERROR) << "TransferEngine is not initialized";
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
@@ -458,7 +458,7 @@ TransferCoordinator::TransferAsync(void* local_base, size_t total_size,
                    << "local buffer is " << total_size;
         return MakeReadyFuture(tl::make_unexpected(ErrorCode::INVALID_PARAMS));
     }
-    if (!ClientResources::IsTransferEngineReady(*transfer_engine_)) {
+    if (!IsTransferEngineReady(*transfer_engine_)) {
         LOG(ERROR) << "TransferEngine is not initialized";
         return MakeReadyFuture(tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
     }
