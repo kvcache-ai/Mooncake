@@ -71,8 +71,7 @@ class MasterServiceTest : public ::testing::Test {
             MasterServiceTestPeer::ClientSessions(service), client_id);
     }
 
-    // Stop publishing and delivering transitions, leaving residual offboarding
-    // running.
+    // Stop expiry and close retirement publication so offboarding can drain.
     void QuiesceClientSessionsForTest(MasterService& service) {
         MasterServiceTestPeer::ClientSessions(service).Stop();
     }

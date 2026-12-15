@@ -25,6 +25,8 @@ namespace mooncake {
 // Each method is mapped via refvalue::qualified_name_of below to its legacy
 // "mooncake::WrappedMasterService::<Method>" wire identifier so coro_rpc
 // func_id values remain bit-for-bit compatible across mixed-version peers.
+// When adding an RPC, pin its request and response type codes in
+// tests/master_rpc_contract_isolation_test.cpp.
 class MasterRpcContract {
    public:
     MasterRpcContract() = delete;

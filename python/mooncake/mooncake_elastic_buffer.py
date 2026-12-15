@@ -438,6 +438,7 @@ class ElasticBuffer:
     _NUM_MAX_RANKS = 1024
     _NUM_MAX_EXPERTS = 2048
     _NUM_MAX_CHANNELS = 8 * 160
+    _NUM_MAX_SCALEUP_RANKS = 64
     _NUM_BARRIER_TAGS = 16
     _NUM_MAX_INFLIGHT_AGRS = 32
     _NCCL_UNIQUE_ID_WORDS = 32
@@ -2134,25 +2135,69 @@ class ElasticBuffer:
         except Exception:
             pass
 
-        num_topk = max(1, num_topk)
-        dtype_bytes = 1 if use_fp8_dispatch else 2
-        scale_bytes = _ceil_div(hidden, 128) * 4 if use_fp8_dispatch else 0
-        token_bytes = _align(hidden * dtype_bytes, 32) + _align(scale_bytes, 32)
-        metadata_bytes = _align(num_topk * (4 + 4) + (1 + num_topk) * 4, 32)
-        per_slot_bytes = token_bytes + metadata_bytes
-
-        # Direct elastic send/recv buffers plus room for combine reduce buffers.
-        dispatch_bytes = (
-            num_ranks * num_max_tokens_per_rank * num_topk * per_slot_bytes * 2
-        )
-        combine_factor = 3 if allow_multiple_reduction else 4
-        combine_bytes = dispatch_bytes * combine_factor
-        hybrid_factor = 2 if allow_hybrid_mode and num_ranks > 1 else 1
-        return int(
+        prefix_bytes = (
             ElasticBuffer._workspace_num_bytes()
             + ElasticBuffer._atomic_scratch_num_bytes()
-            + hybrid_factor * (dispatch_bytes + combine_bytes)
         )
+        ranks = max(0, int(num_ranks))
+        max_tokens = max(0, int(num_max_tokens_per_rank))
+        if ranks == 0 or max_tokens == 0:
+            return int(prefix_bytes)
+
+        hidden_elems = max(0, int(hidden))
+        num_topk = max(1, int(num_topk))
+
+        dispatch_dtype_bytes = 1 if use_fp8_dispatch else 2
+        dispatch_scale_bytes = (
+            _ceil_div(hidden_elems, 128) * 4 if use_fp8_dispatch else 0
+        )
+        dispatch_metadata_bytes = num_topk * (4 + 4) + (1 + num_topk) * 4
+        dispatch_token_bytes = (
+            _align(hidden_elems * dispatch_dtype_bytes, 32)
+            + _align(dispatch_scale_bytes, 32)
+            + _align(dispatch_metadata_bytes, 32)
+        )
+
+        # Combine and hybrid_combine always transfer nv_bfloat16 tokens without
+        # scale factors or dispatch-only metadata (with_metadata=False).
+        combine_metadata_bytes = num_topk * (4 + 4)
+        combine_token_bytes = _align(hidden_elems * 2, 32) + _align(
+            combine_metadata_bytes, 32
+        )
+
+        send_mult = 1 if allow_multiple_reduction else num_topk
+        direct_recv_slots = (
+            min(ranks, num_topk) if allow_multiple_reduction else num_topk
+        )
+        direct_dispatch_bytes = (ranks + 1) * max_tokens * dispatch_token_bytes
+        direct_combine_bytes = (
+            (direct_recv_slots + ranks * send_mult) * max_tokens * combine_token_bytes
+        )
+        max_payload_bytes = max(direct_dispatch_bytes, direct_combine_bytes)
+
+        if allow_hybrid_mode and ranks > 1:
+            padded_tokens = max(
+                channels * _ceil_div(max_tokens, channels)
+                for channels in range(1, ElasticBuffer._NUM_MAX_CHANNELS + 1)
+            )
+            max_scaleup_ranks = min(ranks - 1, ElasticBuffer._NUM_MAX_SCALEUP_RANKS)
+            for su in range(1, max_scaleup_ranks + 1):
+                so = _ceil_div(ranks, su)
+                hybrid_dispatch_bytes = (
+                    (so * su + 1) * max_tokens + so * padded_tokens
+                ) * dispatch_token_bytes
+                su_slots = min(su, num_topk) if allow_multiple_reduction else num_topk
+                so_slots = min(so, num_topk) if allow_multiple_reduction else num_topk
+                hybrid_combine_bytes = (
+                    (su_slots * so + so_slots) * max_tokens
+                    + send_mult * so * padded_tokens
+                ) * combine_token_bytes
+                max_payload_bytes = max(
+                    max_payload_bytes,
+                    hybrid_dispatch_bytes,
+                    hybrid_combine_bytes,
+                )
+        return int(prefix_bytes + max_payload_bytes)
 
     @staticmethod
     def get_engram_storage_size_hint(

@@ -61,6 +61,28 @@ class CudaPointerTest : public testing::Test {
 };
 }  // namespace
 
+TEST(CudaPeerMemoryTest, DetectsPeerMemoryProvidersAndHonorsOverride) {
+    std::string dir = testing::TempDir() + "/tent-peermem-XXXXXX";
+    ASSERT_NE(mkdtemp(dir.data()), nullptr);
+    const std::filesystem::path modules(dir);
+    for (bool no_dmabuf : {false, true}) {
+        EXPECT_FALSE(useCudaPeerMemoryModule(no_dmabuf, modules, nullptr));
+        EXPECT_TRUE(useCudaPeerMemoryModule(no_dmabuf, modules, "1"));
+    }
+    for (const auto* name :
+         {"nvidia_peermem", "nv_peer_mem", "alixpu_peermem"}) {
+        SCOPED_TRACE(name);
+        EXPECT_TRUE(std::filesystem::create_directory(modules / name));
+        // Only the NVIDIA providers take precedence over DMA-BUF.
+        EXPECT_EQ(useCudaPeerMemoryModule(false, modules, nullptr),
+                  std::string(name) != "alixpu_peermem");
+        EXPECT_TRUE(useCudaPeerMemoryModule(true, modules, nullptr));
+        EXPECT_FALSE(useCudaPeerMemoryModule(true, modules, "0"));
+        EXPECT_TRUE(std::filesystem::remove(modules / name));
+    }
+    EXPECT_TRUE(std::filesystem::remove(modules));
+}
+
 extern "C" {
 CUresult __wrap_cuInit(unsigned int) {
     if (std::getenv("TENT_TEST_CUDA_NO_DEVICE")) return CUDA_ERROR_NO_DEVICE;
