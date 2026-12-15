@@ -9,8 +9,6 @@
 #include "ha/snapshot/batch_oplog/codec.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
-#include "hot_standby_service.h"
-
 #include "ha_metric_manager.h"
 
 namespace mooncake {
@@ -50,78 +48,122 @@ tl::expected<void, std::string> VerifyObject(SnapshotObjectStore& object_store,
     return {};
 }
 
+void CleanupCandidatePrefix(SnapshotObjectStore& object_store,
+                            const std::string& prefix) {
+    auto cleanup = object_store.DeleteObjectsWithPrefix(prefix);
+    if (!cleanup) {
+        LOG(WARNING) << "Failed to clean snapshot candidate " << prefix << ": "
+                     << cleanup.error();
+    }
+}
+
 }  // namespace
 
-tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
-    HotStandbyService& standby, BatchOpLogSnapshotCapture& capture,
-    const std::string& snapshot_root, const std::string& snapshot_id,
-    size_t chunk_object_count, int64_t created_at_ms) {
-    HAMetricManager::SnapshotOperationTimer metric_timer(
-        HAMetricManager::SnapshotOperation::Upload);
-    bool capture_active = true;
+tl::expected<StagedBatchOpLogSnapshot, BatchOpLogStageError>
+BatchOpLogSnapshotWriter::Stage(const BatchOpLogSnapshotSource& source,
+                                const std::string& snapshot_root,
+                                const std::string& snapshot_id,
+                                size_t chunk_object_count,
+                                int64_t created_at_ms,
+                                const BatchOpLogStageOptions& options) {
+    const auto started_at = std::chrono::steady_clock::now();
     bool candidate_touched = false;
+    bool was_cancelled = false;
+    bool succeeded = false;
     const std::string prefix =
         ha::BuildBatchOpLogSnapshotArtifactPrefix(snapshot_root, snapshot_id);
 
-    auto end_capture = [&] {
-        if (capture_active) {
-            standby.EndBatchOpLogSnapshotCapture(capture);
-            capture_active = false;
-        }
+    auto is_cancelled = [&options] {
+        return options.is_cancelled && options.is_cancelled();
     };
-    auto fail =
-        [&](std::string error) -> tl::expected<std::string, std::string> {
-        end_capture();
-        if (candidate_touched) {
-            auto cleanup = object_store_.DeleteObjectsWithPrefix(prefix);
-            if (!cleanup) {
-                LOG(WARNING) << "Failed to clean snapshot candidate " << prefix
-                             << ": " << cleanup.error();
+    struct StageCleanupGuard {
+        SnapshotObjectStore& store;
+        const std::string& prefix;
+        bool& candidate_touched;
+        bool& was_cancelled;
+        bool& succeeded;
+        bool cleanup_on_failure;
+        std::chrono::steady_clock::time_point started_at;
+
+        ~StageCleanupGuard() {
+            if (succeeded) {
+                return;
+            }
+            if (candidate_touched && cleanup_on_failure && !prefix.empty()) {
+                CleanupCandidatePrefix(store, prefix);
+            }
+            if (!was_cancelled) {
+                HAMetricManager::instance().record_snapshot_operation(
+                    HAMetricManager::SnapshotOperation::Upload, -1, started_at);
             }
         }
-        return tl::make_unexpected(std::move(error));
+    } stage_guard{object_store_, prefix,    candidate_touched,
+                  was_cancelled, succeeded, options.cleanup_on_failure,
+                  started_at};
+
+    auto fail = [&](std::string error, bool cancelled)
+        -> tl::expected<StagedBatchOpLogSnapshot, BatchOpLogStageError> {
+        was_cancelled = cancelled;
+        return tl::make_unexpected(BatchOpLogStageError{
+            .message = std::move(error),
+            .cancelled = cancelled,
+            .candidate_touched = candidate_touched,
+        });
     };
 
     const std::string expected_id_prefix =
-        std::to_string(capture.last_included_batch_id) + "-";
+        std::to_string(source.cursor.batch_id) + "-";
     if (prefix.empty() || !snapshot_id.starts_with(expected_id_prefix) ||
-        (capture.last_included_seq == 0) !=
-            (capture.last_included_batch_id == 0) ||
-        capture.producer_view_version < 0 || chunk_object_count == 0 ||
+        (source.cursor.last_seq == 0) != (source.cursor.batch_id == 0) ||
+        source.producer_view_version < 0 || chunk_object_count == 0 ||
         created_at_ms < 0) {
-        return fail("Invalid batch OpLog snapshot writer arguments");
+        return fail("Invalid batch OpLog snapshot writer arguments", false);
+    }
+
+    if (is_cancelled()) {
+        return fail("Batch OpLog snapshot stage was cancelled", true);
     }
 
     std::vector<std::string> existing;
     auto list = object_store_.ListObjectsWithPrefix(prefix, existing);
     if (!list) {
-        return fail("Failed to check snapshot candidate prefix: " +
-                    list.error());
+        return fail(
+            "Failed to check snapshot candidate prefix: " + list.error(),
+            false);
     }
     if (!existing.empty()) {
-        return fail("Snapshot candidate prefix already exists: " + prefix);
+        return fail("Snapshot candidate prefix already exists: " + prefix,
+                    false);
     }
 
+    const WeightMetadataSnapshot weight_metadata =
+        source.metadata_store.SnapshotWeightMetadata();
+    const ObjectReplicaSnapshot object_storage =
+        source.metadata_store.SnapshotObjectReplicas();
+
     ha::BatchOpLogSnapshotManifest manifest;
-    const bool has_weight_state =
-        capture.weight_metadata != WeightMetadataSnapshot{} ||
-        capture.object_storage.target.has_value();
+    const bool has_weight_state = weight_metadata != WeightMetadataSnapshot{} ||
+                                  object_storage.target.has_value();
     if (has_weight_state) {
         manifest.schema_version = ha::kBatchOpLogWeightSnapshotSchemaVersion;
         manifest.snapshot_format = ha::kBatchOpLogWeightSnapshotFormat;
     }
-    if (capture.object_storage.target) {
+    if (object_storage.target) {
         manifest.schema_version = ha::kBatchOpLogObjectSnapshotSchemaVersion;
         manifest.snapshot_format = ha::kBatchOpLogObjectSnapshotFormat;
     }
     manifest.snapshot_id = snapshot_id;
-    manifest.last_included_seq = capture.last_included_seq;
-    manifest.last_included_batch_id = capture.last_included_batch_id;
-    manifest.producer_view_version = capture.producer_view_version;
+    manifest.last_included_seq = source.cursor.last_seq;
+    manifest.last_included_batch_id = source.cursor.batch_id;
+    manifest.producer_view_version = source.producer_view_version;
+
+    if (is_cancelled()) {
+        return fail("Batch OpLog snapshot stage was cancelled", true);
+    }
 
     const std::string segments_key =
         ha::BuildBatchOpLogSnapshotSegmentsKey(snapshot_root, snapshot_id);
-    auto segments = EncodeBatchOpLogSnapshotSegments(capture.segments);
+    auto segments = EncodeBatchOpLogSnapshotSegments(source.segments);
     manifest.segments = {
         .key = segments_key,
         .stored_size = segments.size(),
@@ -130,16 +172,19 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     candidate_touched = true;
     auto upload = object_store_.UploadBuffer(segments_key, segments);
     if (!upload) {
-        return fail("Failed to upload snapshot segments: " + upload.error());
+        return fail("Failed to upload snapshot segments: " + upload.error(),
+                    false);
     }
     std::vector<uint8_t>().swap(segments);
 
     if (has_weight_state) {
+        if (is_cancelled()) {
+            return fail("Batch OpLog snapshot stage was cancelled", true);
+        }
         const std::string weights_key =
             ha::BuildBatchOpLogSnapshotWeightMetadataKey(snapshot_root,
                                                          snapshot_id);
-        auto weights =
-            EncodeBatchOpLogSnapshotWeightMetadata(capture.weight_metadata);
+        auto weights = EncodeBatchOpLogSnapshotWeightMetadata(weight_metadata);
         manifest.weight_metadata = ha::BatchOpLogSnapshotObjectDescriptor{
             .key = weights_key,
             .stored_size = weights.size(),
@@ -147,35 +192,47 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
         };
         upload = object_store_.UploadBuffer(weights_key, weights);
         if (!upload) {
-            return fail("Failed to upload snapshot weight metadata: " +
-                        upload.error());
+            return fail(
+                "Failed to upload snapshot weight metadata: " + upload.error(),
+                false);
         }
         std::vector<uint8_t>().swap(weights);
     }
 
-    if (capture.object_storage.target) {
-        auto bytes = struct_pack::serialize<std::vector<uint8_t>>(
-            capture.object_storage);
+    if (object_storage.target) {
+        if (is_cancelled()) {
+            return fail("Batch OpLog snapshot stage was cancelled", true);
+        }
+        auto bytes =
+            struct_pack::serialize<std::vector<uint8_t>>(object_storage);
         const auto key = ha::BuildBatchOpLogSnapshotObjectStorageKey(
             snapshot_root, snapshot_id);
         manifest.object_storage = ha::BatchOpLogSnapshotObjectDescriptor{
             .key = key,
             .stored_size = bytes.size(),
-            .crc32c = Crc32cValue(bytes.data(), bytes.size())};
+            .crc32c = Crc32cValue(bytes.data(), bytes.size()),
+        };
         upload = object_store_.UploadBuffer(key, bytes);
-        if (!upload)
-            return fail("Failed to upload object storage state: " +
-                        upload.error());
+        if (!upload) {
+            return fail(
+                "Failed to upload object storage state: " + upload.error(),
+                false);
+        }
     }
+
+    auto cursor = source.metadata_store.BeginSnapshotTraversal();
     uint64_t chunk_index = 0;
-    while (!capture.done()) {
+    while (!cursor.done()) {
+        if (is_cancelled()) {
+            return fail("Batch OpLog snapshot stage was cancelled", true);
+        }
         std::vector<StandbyObjectEntry> objects;
-        if (!standby.CopyNextBatchOpLogSnapshotChunk(chunk_object_count,
-                                                     capture, objects)) {
-            return fail("Batch OpLog snapshot capture was cancelled");
+        if (!source.metadata_store.CopyNextSnapshotChunk(chunk_object_count,
+                                                         cursor, objects)) {
+            return fail("Batch OpLog snapshot traversal failed", false);
         }
         if (objects.empty()) {
-            return fail("Batch OpLog snapshot capture returned an empty chunk");
+            return fail("Batch OpLog snapshot returned an empty chunk", false);
         }
 
         const size_t object_count = objects.size();
@@ -192,14 +249,50 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
         };
         upload = object_store_.UploadBuffer(key, encoded);
         if (!upload) {
-            return fail("Failed to upload snapshot object chunk: " +
-                        upload.error());
+            return fail(
+                "Failed to upload snapshot object chunk: " + upload.error(),
+                false);
         }
         manifest.object_chunks.push_back(std::move(descriptor));
         ++chunk_index;
     }
-    end_capture();
 
+    if (is_cancelled()) {
+        return fail("Batch OpLog snapshot stage was cancelled", true);
+    }
+
+    succeeded = true;
+    return StagedBatchOpLogSnapshot{
+        .snapshot_root = snapshot_root,
+        .snapshot_id = snapshot_id,
+        .artifact_prefix = prefix,
+        .created_at_ms = created_at_ms,
+        .started_at = started_at,
+        .manifest = std::move(manifest),
+    };
+}
+
+tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Commit(
+    const StagedBatchOpLogSnapshot& staged) {
+    struct CommitGuard {
+        SnapshotObjectStore& store;
+        const std::string& prefix;
+        std::chrono::steady_clock::time_point started_at;
+        int64_t error{-1};
+        ~CommitGuard() {
+            if (error != 0 && !prefix.empty()) {
+                CleanupCandidatePrefix(store, prefix);
+            }
+            HAMetricManager::instance().record_snapshot_operation(
+                HAMetricManager::SnapshotOperation::Upload, error, started_at);
+        }
+    } metric_guard{object_store_, staged.artifact_prefix, staged.started_at};
+    auto fail =
+        [&](std::string error) -> tl::expected<std::string, std::string> {
+        return tl::make_unexpected(std::move(error));
+    };
+
+    const auto& manifest = staged.manifest;
     auto verify =
         VerifyObject(object_store_, manifest.segments.key,
                      manifest.segments.stored_size, manifest.segments.crc32c);
@@ -228,13 +321,13 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
         }
     }
 
-    const std::string manifest_key =
-        ha::BuildBatchOpLogSnapshotManifestKey(snapshot_root, snapshot_id);
+    const std::string manifest_key = ha::BuildBatchOpLogSnapshotManifestKey(
+        staged.snapshot_root, staged.snapshot_id);
     const std::string manifest_json =
         ha::EncodeBatchOpLogSnapshotManifest(manifest);
     const uint32_t manifest_crc32c =
         Crc32cValue(manifest_json.data(), manifest_json.size());
-    upload = object_store_.UploadString(manifest_key, manifest_json);
+    auto upload = object_store_.UploadString(manifest_key, manifest_json);
     if (!upload) {
         return fail("Failed to upload snapshot manifest: " + upload.error());
     }
@@ -247,19 +340,19 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     ha::BatchOpLogSnapshotDescriptor descriptor;
     descriptor.schema_version = manifest.schema_version;
     descriptor.snapshot_format = manifest.snapshot_format;
-    descriptor.snapshot_id = snapshot_id;
-    descriptor.last_included_seq = capture.last_included_seq;
-    descriptor.last_included_batch_id = capture.last_included_batch_id;
-    descriptor.producer_view_version = capture.producer_view_version;
+    descriptor.snapshot_id = staged.snapshot_id;
+    descriptor.last_included_seq = manifest.last_included_seq;
+    descriptor.last_included_batch_id = manifest.last_included_batch_id;
+    descriptor.producer_view_version = manifest.producer_view_version;
     descriptor.manifest_key = manifest_key;
     descriptor.manifest_size = manifest_json.size();
     descriptor.manifest_crc32c = manifest_crc32c;
-    descriptor.created_at_ms = created_at_ms;
+    descriptor.created_at_ms = staged.created_at_ms;
 
     const std::string descriptor_json =
         ha::EncodeBatchOpLogSnapshotDescriptor(descriptor);
-    const std::string descriptor_key =
-        ha::BuildBatchOpLogSnapshotDescriptorKey(snapshot_root, snapshot_id);
+    const std::string descriptor_key = ha::BuildBatchOpLogSnapshotDescriptorKey(
+        staged.snapshot_root, staged.snapshot_id);
     upload = object_store_.UploadString(descriptor_key, descriptor_json);
     if (!upload) {
         return fail("Failed to upload snapshot descriptor: " + upload.error());
@@ -270,6 +363,7 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     if (!verify) {
         return fail(std::move(verify.error()));
     }
+
     uint64_t chunk_bytes = 0;
     for (const auto& chunk : manifest.object_chunks)
         chunk_bytes += chunk.stored_size;
@@ -284,7 +378,20 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
                                      : 0) +
             manifest_json.size() + descriptor_json.size();
     });
-    return metric_timer.Success(descriptor_json);
+    metric_guard.error = 0;
+    return descriptor_json;
+}
+
+tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
+    const BatchOpLogSnapshotSource& source, const std::string& snapshot_root,
+    const std::string& snapshot_id, size_t chunk_object_count,
+    int64_t created_at_ms) {
+    auto staged = Stage(source, snapshot_root, snapshot_id, chunk_object_count,
+                        created_at_ms);
+    if (!staged) {
+        return tl::make_unexpected(std::move(staged.error().message));
+    }
+    return Commit(*staged);
 }
 
 }  // namespace mooncake

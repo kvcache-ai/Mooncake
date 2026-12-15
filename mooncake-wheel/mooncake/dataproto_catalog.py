@@ -992,10 +992,6 @@ def _concat_field(parts: Sequence[Any]) -> Any:
     if len(parts) == 1:
         return parts[0]
     if isinstance(parts[0], np.ndarray):
-        if parts[0].dtype == object:
-            return np.array(
-                [_owned_row(row) for part in parts for row in part], dtype=object
-            )
         return np.concatenate(parts, axis=0)
     if _is_nested_tensor(parts[0]):
         return _concat_nested(parts)
@@ -1015,7 +1011,11 @@ def _owned_copy(value: Any) -> Any:
     """Return a copy that does not alias a pool-backed source buffer."""
     if isinstance(value, np.ndarray):
         if value.dtype == object:
-            return np.array([_owned_row(row) for row in value], dtype=object)
+            # Reconstructing from a list expands equal-length rows into axes.
+            owned = np.empty(value.shape, dtype=object)
+            for index, row in np.ndenumerate(value):
+                owned[index] = _owned_row(row)
+            return owned
         return np.array(value, copy=True)
     if _is_nested_tensor(value):
         return _concat_nested((value,))
