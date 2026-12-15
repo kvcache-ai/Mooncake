@@ -218,11 +218,13 @@ class Transport {
         std::vector<mr_key_t> dest_rkeys;
         bool from_cache;
 
-        // Optional resource cleanup invoked exactly once before the slice is
-        // deleted or returned to the thread-local cache. The callback must not
-        // delete the slice.
+        // Optional resource cleanup invoked exactly once when the slice
+        // reaches a terminal state (markSuccess/markFailed) or, if still set,
+        // when it is returned to the thread-local cache. The callback must not
+        // delete the slice. cleanup_arg is an opaque transport cookie.
         using CleanupCallback = void (*)(Slice *);
         CleanupCallback cleanup_callback = nullptr;
+        void *cleanup_arg = nullptr;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         adaptive_congestion_control::Permit rdma_congestion_control_permit;
         size_t rdma_congestion_control_slice_ordinal = 0;
@@ -324,6 +326,7 @@ class Transport {
             const uint64_t state =
                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
             finishIfComplete(t, state);
+            invokeCleanupOnce();
         }
 
         void markFailed() {
@@ -344,6 +347,13 @@ class Transport {
             const uint64_t state =
                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
             finishIfComplete(t, state, /*record_failure=*/!event_batch);
+            invokeCleanupOnce();
+        }
+
+        void invokeCleanupOnce() {
+            auto cleanup = cleanup_callback;
+            cleanup_callback = nullptr;
+            if (cleanup) cleanup(this);
         }
 
         static void unsealTaskSubmission(TransferTask *task) {
@@ -516,11 +526,10 @@ class Transport {
         }
 
         void deallocate(Slice *slice) {
-            // Clear before invoking so a cached slice cannot carry a
-            // transport-specific cleanup callback into its next use.
-            auto cleanup = slice->cleanup_callback;
-            slice->cleanup_callback = nullptr;
-            if (cleanup) cleanup(slice);
+            // Terminal markSuccess/markFailed already ran cleanup. This covers
+            // slices that never reached a terminal publish.
+            slice->invokeCleanupOnce();
+            slice->cleanup_arg = nullptr;
             slice->interned_peer_nic_path = nullptr;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
             Transport::releaseCongestionPermit(slice);

@@ -32,6 +32,7 @@
 
 #include "topology.h"
 #include "transfer_metadata.h"
+#include "transport/rdma_transport/rdma_registration_leases.h"
 #include "transport/transport.h"
 
 namespace mooncake {
@@ -126,6 +127,14 @@ class RdmaTransport : public Transport {
     void markPendingDereg(uint64_t addr);
     void markPendingRepublish(uint64_t addr, std::vector<uint64_t> keys);
     void clearPending(uint64_t addr);
+
+    // Slice cleanup_callback: drop the registration lease once the WR finishes
+    // or the slice is discarded on error.
+    static void releaseSliceRegistrationLease(Slice *slice);
+
+    // Attach a lease after source_lkey is resolved. Returns false when the MR
+    // is draining (unregister in progress).
+    bool acquireSliceRegistrationLease(Slice *slice);
 
     // amdgpu before 6.19.14 charges a NIC's dma-buf pin of KFD-allocated VRAM
     // against the KFD free pool a second time; only pins taken through its
@@ -327,6 +336,11 @@ class RdmaTransport : public Transport {
     std::mutex pending_cleanup_mutex_;
     std::unordered_set<uint64_t> pending_dereg_;
     std::unordered_map<uint64_t, std::vector<uint64_t>> pending_republish_;
+
+    // Per-registration inflight leases. submitTransferTask acquires; Slice
+    // completion releases; unregisterLocalMemory drains before ibv_dereg_mr.
+    RdmaRegistrationLeases registration_leases_;
+    static constexpr int64_t kUnregisterDrainTimeoutMs = 5000;
 
     struct KfdPinAnchor {
         ibv_mr *mr = nullptr;

@@ -1237,6 +1237,9 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     // A successful registration supersedes any half-finished unregister of an
     // earlier registration at this address.
     clearPending((uint64_t)addr);
+    // Track the caller's registration range so mid-flight unregister can wait
+    // for slices that still hold this MR (#5481 / #5482).
+    registration_leases_.add((uint64_t)addr, length);
     kfd_pin_anchor.held = false;
     return 0;
 }
@@ -1252,10 +1255,47 @@ int RdmaTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
     return unregisterLocalMemoryInternal(addr, update_metadata, false, false);
 }
 
+void RdmaTransport::releaseSliceRegistrationLease(Slice *slice) {
+    if (!slice) return;
+    auto *entry =
+        static_cast<RdmaRegistrationLeases::Entry *>(slice->cleanup_arg);
+    slice->cleanup_arg = nullptr;
+    RdmaRegistrationLeases::release(entry);
+}
+
+bool RdmaTransport::acquireSliceRegistrationLease(Slice *slice) {
+    if (!slice || !slice->source_addr || slice->length == 0) return true;
+    RdmaRegistrationLeases::Entry *entry = nullptr;
+    if (!registration_leases_.tryAcquire(
+            reinterpret_cast<uint64_t>(slice->source_addr), slice->length,
+            &entry)) {
+        return false;
+    }
+    if (!entry) return true;
+    slice->cleanup_arg = entry;
+    slice->cleanup_callback = &RdmaTransport::releaseSliceRegistrationLease;
+    return true;
+}
+
 int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
                                                  bool update_metadata,
                                                  bool force_sequential,
                                                  bool defer_publish_to_caller) {
+    // Drain in-flight slices that hold this MR before any ibv_dereg_mr. A
+    // busy buffer returns ERR_BATCH_BUSY without touching verbs so the caller
+    // can retry (#5481). Pending-republish retries have already deregistered.
+    if (!lookupPendingRepublish((uint64_t)addr) &&
+        !hasPendingDereg((uint64_t)addr)) {
+        int busy = registration_leases_.drain((uint64_t)addr,
+                                              kUnregisterDrainTimeoutMs);
+        if (busy) {
+            LOG(ERROR) << "unregisterLocalMemory: buffer still in flight, "
+                          "refusing deregister addr="
+                       << addr;
+            return busy;
+        }
+    }
+
     // Finish a cleanup whose MRs are already gone and whose final publish was
     // never delivered. This MUST stay first and MUST NOT touch verbs: a
     // disjoint view of the same range may have registered after our MRs were
@@ -2196,6 +2236,14 @@ Status RdmaTransport::submitTransferTask(
                 }
                 slice->rdma.source_lkey =
                     local_segment_desc->buffers[buffer_id].lkey[device_id];
+                if (!acquireSliceRegistrationLease(slice)) {
+                    fail_task_and_cleanup(task, slice, current_task_index);
+                    LOG(ERROR) << "unregisterLocalMemory in progress; refusing "
+                                  "submit for buffer still draining addr="
+                               << slice->source_addr;
+                    return Status::BatchBusy(
+                        "RdmaTransport: local MR is draining for unregister");
+                }
                 if (globalConfig().log_rdma_slice_affinity) {
                     slice->source_location = resolveBufferLocation(
                         local_segment_desc->buffers[buffer_id],
