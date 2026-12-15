@@ -1749,8 +1749,7 @@ tl::expected<void, ErrorCode> P2PClientService::Put(
             LOG(ERROR) << "Client buffer allocator is not provided";
             return ErrorCode::INVALID_PARAMS;
         }
-        const auto error =
-            CopyPutValue(parts, *pool, buffers, slices.front());
+        const auto error = CopyPutValue(parts, *pool, buffers, slices.front());
         return error == ErrorCode::NO_AVAILABLE_HANDLE
                    ? ErrorCode::INVALID_PARAMS
                    : error;
@@ -1784,8 +1783,8 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
         std::unordered_map<std::string_view, size_t> first;
         first.reserve(keys.size());
         for (size_t i = 0; i < keys.size(); ++i) {
-            const auto error = CopyPutValue({&values[i], 1}, *pool,
-                                            buffers, slices[i]);
+            const auto error =
+                CopyPutValue({&values[i], 1}, *pool, buffers, slices[i]);
             if (error != ErrorCode::OK) return ErrorCode::INVALID_PARAMS;
             auto [it, inserted] = first.emplace(keys[i], i);
             if (!inserted) slices[i] = slices[it->second];
