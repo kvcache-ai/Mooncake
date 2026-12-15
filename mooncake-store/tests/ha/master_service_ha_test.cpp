@@ -1,6 +1,9 @@
 #include "master_service.h"
 #include "master_service/master_service_test_peer.h"
 #include "object_test_helpers.h"
+#include "segment/pool.h"
+#include "segment/pool_read_access.h"
+#include "segment/pool_write_access.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -382,10 +385,6 @@ class RejectOnceOrderedOpLogWriter : public OrderedOpLogWriter {
 
 class MasterServiceHATest : public ::testing::Test {
    protected:
-    static void EnableDfsForTesting(MasterService& service) {
-        MasterServiceTestPeer::EnableDfs(service) = true;
-    }
-
     static WeightMetadataSnapshot ExportWeightMetadata(
         const MasterService& service) {
         return MasterServiceTestPeer::WeightMetadata(service).ExportSnapshot();
@@ -699,7 +698,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<GatedOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static RejectingOrderedOpLogWriter* InstallRejectingWriter(
@@ -714,7 +713,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<RejectingOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static RejectOnceOrderedOpLogWriter* InstallRejectOnceWriter(
@@ -729,7 +728,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<RejectOnceOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static uint64_t TenantUsedBytes(MasterService& service) {
@@ -1053,8 +1052,7 @@ class MasterServiceHATest : public ::testing::Test {
         MasterServiceTestPeer::MetadataAccessorRW accessor(
             &service, MasterServiceTestPeer::ObjectIdentity{tenant_id, key});
         ASSERT_TRUE(accessor.Exists());
-        SpinLocker locker(&accessor.Get().lock);
-        accessor.Get().lease_->SetDeadline(deadline);
+        accessor.Get().SetLeaseDeadline(deadline);
     }
 
     static std::chrono::system_clock::time_point LeaseDeadlineForTesting(
@@ -1066,8 +1064,7 @@ class MasterServiceHATest : public ::testing::Test {
         if (!accessor.Exists()) {
             return {};
         }
-        SpinLocker locker(&accessor.Get().lock);
-        return accessor.Get().lease_->ExpiresAt();
+        return accessor.Get().EvictionDeadline();
     }
 
     static uint64_t EvictNamespaceMemoryForTesting(MasterService& service,
@@ -1105,9 +1102,6 @@ class MasterServiceHATest : public ::testing::Test {
             return false;
         }
 
-        auto segment_lock = std::make_unique<ScopedSegmentAccess>(
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess());
-        auto task = std::async(std::launch::async, std::move(create_task));
         const metadata::Namespace* ns =
             MasterServiceTestPeer::Namespaces(service).Lookup(tenant_id);
         if (ns == nullptr) {
@@ -1125,9 +1119,15 @@ class MasterServiceHATest : public ::testing::Test {
             return false;
         };
 
-        const bool reached_discovery =
-            wait_for_metadata(false, std::chrono::seconds(5));
-        segment_lock.reset();
+        std::future<decltype(create_task())> task;
+        bool reached_discovery = false;
+        {
+            auto segment_lock = MasterServiceTestPeer::GetSegmentPool(service)
+                                    .AcquireWriteAccess();
+            task = std::async(std::launch::async, std::move(create_task));
+            reached_discovery =
+                wait_for_metadata(false, std::chrono::seconds(5));
+        }
         const bool metadata_released =
             reached_discovery &&
             wait_for_metadata(true, std::chrono::seconds(1));
@@ -1146,8 +1146,9 @@ class MasterServiceHATest : public ::testing::Test {
     }
 
     static void StopClientSessionsForTesting(MasterService& service) {
-        // These tests drive residual jobs manually, without live listeners.
+        // These tests drive expiry and offboarding manually.
         MasterServiceTestPeer::ClientSessions(service).Stop();
+        MasterServiceTestPeer::ClientOffboarding(service).Stop();
     }
 
     static ClientSessionRegistry::RestoreBatch RestoreClientsForTesting(
@@ -1158,14 +1159,14 @@ class MasterServiceHATest : public ::testing::Test {
     static size_t SegmentAllocatedSizeForTesting(MasterService& service,
                                                  const std::string& name) {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
-        const auto* allocators =
-            access.getAllocatorManager().getAllocators(name);
-        EXPECT_NE(allocators, nullptr);
-        EXPECT_EQ(allocators == nullptr ? 0 : allocators->size(), 1);
-        const auto allocator = allocators == nullptr || allocators->empty()
-                                   ? nullptr
-                                   : allocators->front()->GetAllocator();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
+        auto regions = access.Catalog().RegionsByName(name);
+        const size_t count = std::distance(regions.begin(), regions.end());
+        EXPECT_EQ(count, 1u);
+        if (count == 0) {
+            return 0;
+        }
+        const auto allocator = access.GetAllocator(regions.begin()->segment.id);
         return allocator ? allocator->size() : 0;
     }
 
@@ -1189,10 +1190,12 @@ class MasterServiceHATest : public ::testing::Test {
     static void PrepareUnmountSegmentForTesting(MasterService& service,
                                                 const UUID& segment_id) {
         auto segment_access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
-        size_t metrics_dec_capacity = 0;
-        ASSERT_EQ(ErrorCode::OK, segment_access.PrepareUnmountSegment(
-                                     segment_id, metrics_dec_capacity));
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
+        const auto* mounted = segment_access.Catalog().Find(segment_id);
+        ASSERT_NE(mounted, nullptr);
+        ASSERT_TRUE(
+            segment_access.PrepareUnmount(segment_id, mounted->client_id)
+                .has_value());
     }
 
     static std::vector<ReplicaID> MarkCompletedReplicasRemovedForTesting(
@@ -1232,8 +1235,8 @@ class MasterServiceHATest : public ::testing::Test {
     static int64_t GetLocalDiskUsedBytesForTesting(
         MasterService& service, const std::string& segment_name) {
         auto access =
-            MasterServiceTestPeer::SegmentManager(service).getAllocatorAccess();
-        auto client_id = access.GetOwnerClientId(segment_name);
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireReadAccess();
+        auto client_id = access.Catalog().FindOwnerClientId(segment_name);
         if (!client_id) {
             return 0;
         }
@@ -2014,9 +2017,47 @@ TEST_F(MasterServiceHATest, RestoreWithChangedEndpointGetsFreshAllocator) {
 }
 
 TEST_F(MasterServiceHATest, RestoreRejectsDfsMode) {
+    struct ScopedEnv {
+        explicit ScopedEnv(const char* name, const char* value) : name_(name) {
+            if (const char* prev = ::getenv(name_.c_str())) {
+                prev_ = prev;
+            }
+            ::setenv(name_.c_str(), value, 1);
+        }
+        ~ScopedEnv() {
+            if (prev_) {
+                ::setenv(name_.c_str(), prev_->c_str(), 1);
+            } else {
+                ::unsetenv(name_.c_str());
+            }
+        }
+        std::string name_;
+        std::optional<std::string> prev_;
+    };
+    struct ScopedTempDir {
+        ScopedTempDir()
+            : path(std::filesystem::temp_directory_path() /
+                   ("ha_restore_rejects_dfs_" + std::to_string(::getpid()))) {
+            std::filesystem::create_directories(path);
+        }
+        ~ScopedTempDir() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+        std::filesystem::path path;
+    };
+
+    ScopedTempDir dir;
+    ScopedEnv enable_dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnv fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnv root_dir("MOONCAKE_DFS_ROOT_DIR", dir.path.c_str());
+    ScopedEnv shard_count("MOONCAKE_DFS_SHARD_COUNT", "1");
+    ScopedEnv shard_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16384");
+    ScopedEnv eviction_enabled("MOONCAKE_DFS_EVICTION_ENABLED", "0");
+
     MasterService service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
-    EnableDfsForTesting(service);
+    ASSERT_TRUE(MasterServiceTestPeer::FilesystemDfsEnabled(service));
 
     auto result = service.RestoreFromStandbySnapshot({}, 0, {});
 
@@ -6925,10 +6966,12 @@ TEST_F(MasterServiceHATest, MountAndRemountRejectBeforeChangingStateWhenFull) {
     if (!remounted) {
         EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, remounted.error());
     }
-    std::string name, endpoint;
-    auto& manager = MasterServiceTestPeer::SegmentManager(service);
-    EXPECT_FALSE(manager.GetSegmentBasicInfo(first.id, name, endpoint));
-    EXPECT_FALSE(manager.GetSegmentBasicInfo(second.id, name, endpoint));
+    auto& pool = MasterServiceTestPeer::GetSegmentPool(service);
+    {
+        auto access = pool.AcquireReadAccess();
+        EXPECT_EQ(access.Catalog().Find(first.id), nullptr);
+        EXPECT_EQ(access.Catalog().Find(second.id), nullptr);
+    }
 
     ASSERT_TRUE(
         service.MountSegment(MakeSegment("waiting-two"), generate_uuid()));
@@ -6939,7 +6982,10 @@ TEST_F(MasterServiceHATest, MountAndRemountRejectBeforeChangingStateWhenFull) {
     if (!result) {
         EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, result.error());
     }
-    EXPECT_FALSE(manager.GetSegmentBasicInfo(mounted.id, name, endpoint));
+    {
+        auto access = pool.AcquireReadAccess();
+        EXPECT_EQ(access.Catalog().Find(mounted.id), nullptr);
+    }
 
     // Rejection left primary state untouched, so normal retries can succeed
     // after the writer drains. The remount is persisted as a complete group.
@@ -6973,10 +7019,10 @@ TEST_F(MasterServiceHATest, InvalidMountLogEntryLeavesNoSegmentOrClient) {
         const auto result = service.MountSegment(segment, client);
         ASSERT_FALSE(result);
         EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
-        std::string name, endpoint;
-        EXPECT_FALSE(
-            MasterServiceTestPeer::SegmentManager(service).GetSegmentBasicInfo(
-                segment.id, name, endpoint));
+        EXPECT_EQ(nullptr, MasterServiceTestPeer::GetSegmentPool(service)
+                               .AcquireReadAccess()
+                               .Catalog()
+                               .Find(segment.id));
         EXPECT_FALSE(MasterServiceTestPeer(service).FindClientRecord(client));
     }
     // The limit itself is legal. Correcting the request must mount and log it,
@@ -7012,10 +7058,12 @@ TEST_F(MasterServiceHATest, InvalidRemountLogEntryRejectsTheWholeGroup) {
     const auto result = service.ReMountSegment({first, second}, client);
     ASSERT_FALSE(result);
     EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
-    std::string name, endpoint;
-    auto& manager = MasterServiceTestPeer::SegmentManager(service);
-    EXPECT_FALSE(manager.GetSegmentBasicInfo(first.id, name, endpoint));
-    EXPECT_FALSE(manager.GetSegmentBasicInfo(second.id, name, endpoint));
+    auto& pool = MasterServiceTestPeer::GetSegmentPool(service);
+    {
+        auto access = pool.AcquireReadAccess();
+        EXPECT_EQ(access.Catalog().Find(first.id), nullptr);
+        EXPECT_EQ(access.Catalog().Find(second.id), nullptr);
+    }
     EXPECT_FALSE(MasterServiceTestPeer(service).FindClientRecord(client));
     second.name.resize(kMaxOpLogObjectKeySize);
     ASSERT_TRUE(service.ReMountSegment({first, second}, client));
@@ -7040,11 +7088,11 @@ TEST_F(MasterServiceHATest, InvalidUnmountLogEntryKeepsTheAllocatorLive) {
     Segment segment = MakeSegment("invalid-unmount-log-entry");
     segment.te_endpoint = std::string(kMaxOpLogObjectKeySize + 1, 'x');
     const UUID client = generate_uuid();
-    auto& manager = MasterServiceTestPeer::SegmentManager(service);
+    auto& pool = MasterServiceTestPeer::GetSegmentPool(service);
     {
         // Seed the registry directly to represent state admitted by an older
         // master that did not validate its mount record before installing it.
-        auto access = manager.getSegmentAccess();
+        auto access = pool.AcquireWriteAccess();
         auto session = std::make_shared<ClientLivenessRecord>(
             client, ClientLivenessRecord::Clock::now());
         ASSERT_EQ(ErrorCode::OK, access.MountSegment(segment, session));
@@ -7053,7 +7101,7 @@ TEST_F(MasterServiceHATest, InvalidUnmountLogEntryKeepsTheAllocatorLive) {
         const auto result = service.UnmountSegment(segment.id, client);
         ASSERT_FALSE(result);
         EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
-        auto access = manager.getSegmentAccess();
+        auto access = pool.AcquireReadAccess();
         EXPECT_NE(nullptr, access.GetAllocator(segment.id));
     }
 }
@@ -7223,6 +7271,30 @@ TEST_F(MasterServiceHATest,
 
     backend->AllowTxn();
     ReadBatchEventually(storage, 2, batch);
+}
+
+TEST_F(MasterServiceHATest, RemoveByPrefixesReportsPartialOpLogFailure) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("prefix_remove_partial_failure")
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallRejectOnceWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    ASSERT_NE(writer, nullptr);
+    const auto segment = PrepareSimpleSegment(service);
+    PutObject(service, segment.client_id, "prefix/a");
+    PutObject(service, segment.client_id, "prefix/b");
+
+    writer->RejectNextCommit();
+    auto result = service.RemoveByPrefixes({"prefix/"}, kDefaultTenant, true);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::PERSISTENT_FAIL);
+    // The other removal was accepted. Retrying should remove just one key.
+    auto retry = service.RemoveByPrefixes({"prefix/"}, kDefaultTenant, true);
+    ASSERT_TRUE(retry.has_value()) << toString(retry.error());
+    EXPECT_EQ(*retry, 1);
 }
 
 TEST_F(MasterServiceHATest, RemoveWritesBatchRecordOpLog) {

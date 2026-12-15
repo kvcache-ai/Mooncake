@@ -152,6 +152,10 @@ class MasterServiceTestPeer {
     bool InEvictionBackoffForTesting() const {
         return service_.memory_coordinator().IsInMemoryNoProgressBackoff();
     }
+    bool IsEvictionWaitingForNextCycleForTesting() const {
+        return service_.memory_coordinator().waiting_.load(
+            std::memory_order_acquire);
+    }
     // Waits out the coordinator's backoff as the eviction thread does (or
     // until a copy ends), for a test that stopped the thread. False if it
     // has not ended by `limit`.
@@ -206,6 +210,8 @@ class MasterServiceTestPeer {
     // Stops and joins the eviction thread, so a test drives every round.
     void StopEvictionThreadForTesting() {
         service_.eviction_running_.store(false, std::memory_order_relaxed);
+        service_.dfs_manager_.Stop();
+        service_.kvcs_manager_.Stop();
         if (service_.eviction_thread_.joinable()) {
             service_.eviction_thread_.join();
         }
@@ -274,18 +280,18 @@ class MasterServiceTestPeer {
 
     size_t SoftPinRegistrationCount() const;
 
-    static auto& AllocationStrategy(MasterService& service) {
-        return service.allocation_strategy_;
+    static SegmentPool& GetSegmentPool(MasterService& service) {
+        return service.segment_pool_;
     }
-    static const auto& AllocationStrategy(const MasterService& service) {
-        return service.allocation_strategy_;
+    static const SegmentPool& GetSegmentPool(const MasterService& service) {
+        return service.segment_pool_;
     }
 
-    static auto& BatchOplogStorage(MasterService& service) {
-        return service.batch_oplog_storage_;
+    static auto* BatchOplogStorage(MasterService& service) {
+        return service.ha_journal_.storage();
     }
-    static const auto& BatchOplogStorage(const MasterService& service) {
-        return service.batch_oplog_storage_;
+    static const auto* BatchOplogStorage(const MasterService& service) {
+        return service.ha_journal_.storage();
     }
 
     static auto& ClientSessions(MasterService& service) {
@@ -326,22 +332,16 @@ class MasterServiceTestPeer {
         return controller.leases_.contains(tenant_id);
     }
 
-    static auto& EnableDfs(MasterService& service) {
-        return service.enable_dfs_;
+    static bool EnableDfs(const MasterService& service) {
+        return service.dfs_manager_.IsEnabled() ||
+               service.kvcs_manager_.IsEnabled();
     }
-    static const auto& EnableDfs(const MasterService& service) {
-        return service.enable_dfs_;
-    }
-
-    static auto& DfsAllocator(MasterService& service) {
-        return service.dfs_allocator_;
-    }
-    static const auto& DfsAllocator(const MasterService& service) {
-        return service.dfs_allocator_;
+    static bool FilesystemDfsEnabled(const MasterService& service) {
+        return service.dfs_manager_.IsEnabled();
     }
 
     static bool UsesKvcs(const MasterService& service) {
-        return service.use_kvcs_;
+        return service.kvcs_manager_.IsEnabled();
     }
 
     static auto& EnableOplog(MasterService& service) {
@@ -367,12 +367,16 @@ class MasterServiceTestPeer {
 
     static void StopEvictionForTesting(MasterService& service) {
         service.eviction_running_.store(false, std::memory_order_relaxed);
+        service.dfs_manager_.Stop();
+        service.kvcs_manager_.Stop();
         if (service.eviction_thread_.joinable()) {
             service.eviction_thread_.join();
         }
     }
 
     static void StartEvictionForTesting(MasterService& service) {
+        service.dfs_manager_.Start();
+        service.kvcs_manager_.Start();
         if (service.eviction_thread_.joinable()) {
             return;
         }
@@ -382,8 +386,7 @@ class MasterServiceTestPeer {
     }
 
     static size_t DfsBucketRecoveryWaiters(const MasterService& service) {
-        return service.dfs_bucket_recovery_waiters_.load(
-            std::memory_order_relaxed);
+        return service.dfs_manager_.BucketRecoveryWaitersForTesting();
     }
 
     static auto& LocalSsdManager(MasterService& service) {
@@ -433,18 +436,11 @@ class MasterServiceTestPeer {
         return service.need_mem_eviction_;
     }
 
-    static auto& NofSegmentManager(MasterService& service) {
-        return service.nof_segment_manager_;
+    static auto* OrderedOplogWriter(MasterService& service) {
+        return service.ha_journal_.writer();
     }
-    static const auto& NofSegmentManager(const MasterService& service) {
-        return service.nof_segment_manager_;
-    }
-
-    static auto& OrderedOplogWriter(MasterService& service) {
-        return service.ordered_oplog_writer_;
-    }
-    static const auto& OrderedOplogWriter(const MasterService& service) {
-        return service.ordered_oplog_writer_;
+    static const auto* OrderedOplogWriter(const MasterService& service) {
+        return service.ha_journal_.writer();
     }
 
     static auto& PromotionAdmissionThreshold(MasterService& service) {
@@ -481,13 +477,6 @@ class MasterServiceTestPeer {
     }
     static const auto& RootFsDir(const MasterService& service) {
         return service.root_fs_dir_;
-    }
-
-    static auto& SegmentManager(MasterService& service) {
-        return service.segment_manager_;
-    }
-    static const auto& SegmentManager(const MasterService& service) {
-        return service.segment_manager_;
     }
 
     static auto& MasterStateMutex(MasterService& service) {
@@ -616,8 +605,18 @@ class MasterServiceTestPeer {
         OpType type, const std::string& tenant_id, const std::string& key,
         const std::string& payload,
         MasterService::DurableFinalizeCallback callback) {
-        return service_.AppendOpLogWithDurableFinalize(
+        auto seq = service_.AppendOpLogWithDurableFinalize(
             type, tenant_id, key, payload, std::move(callback));
+        if (!seq) {
+            return tl::unexpected(seq.error());
+        }
+        OpLogEntry entry;
+        entry.sequence_id = seq.value();
+        entry.op_type = type;
+        entry.tenant_id = tenant_id;
+        entry.object_key = key;
+        entry.payload = payload;
+        return entry;
     }
 
     void CleanupExpiredDynamicReplicationState() {

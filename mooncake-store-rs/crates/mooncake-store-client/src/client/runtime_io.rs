@@ -2492,6 +2492,7 @@ impl StoreClient {
         ))
     }
 
+    #[cfg(test)]
     fn scoped_object_key_for_tenant(&self, tenant: &str, key: &str) -> ObjectKey {
         let object_id =
             LogicalObjectId::new(NamespaceScope::with_defaults(Some(tenant), None, None), key);

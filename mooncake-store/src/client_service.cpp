@@ -5,7 +5,7 @@
 
 #include "ascii_string.h"
 #include "allocator.h"
-#include "segment.h"
+#include "segment/status.h"
 #include "nof/nof_runtime.h"
 
 #include <csignal>
@@ -42,10 +42,12 @@
 #include "transfer_task.h"
 #include "transport/transport.h"
 #include "config.h"
+#include "client_master_address.h"
 #include "ha/leadership/leader_coordinator_factory.h"
 #include "types.h"
 #include "client_buffer.h"
 #include "common/network.h"
+#include "common/prefix_matcher.h"
 #include "config/client_host_identity_config.h"
 #include "config/client_object_checksum_config.h"
 #include "replica_selection.h"
@@ -57,6 +59,7 @@
 #include "gpu_vendor/intra_nvlink.h"
 #endif
 #include "crc_checksum.h"
+#include "error.h"
 #include "config/client_numa_config.h"
 #include "config/shared_nvme_kv_config.h"
 #include "shared_nvme_kv_backend.h"
@@ -728,36 +731,6 @@ static std::vector<std::string> ParseDeviceNames(std::string_view value) {
     return devices;
 }
 
-tl::expected<std::optional<ha::HABackendSpec>, ErrorCode> ParseHABackendSpec(
-    const std::string& master_server_entry) {
-    const auto delimiter_pos = master_server_entry.find("://");
-    if (delimiter_pos == std::string::npos) {
-        return std::optional<ha::HABackendSpec>{std::nullopt};
-    }
-
-    const bool redis_cluster =
-        master_server_entry.substr(0, delimiter_pos) == "redis+cluster";
-    auto backend_type = ha::ParseHABackendType(
-        redis_cluster ? "redis" : master_server_entry.substr(0, delimiter_pos));
-    if (!backend_type.has_value()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    auto availability = ha::ValidateHABackendAvailability(backend_type.value());
-    if (availability != ErrorCode::OK) {
-        return tl::make_unexpected(availability);
-    }
-
-    return std::optional<ha::HABackendSpec>{ha::HABackendSpec{
-        .type = backend_type.value(),
-        .connstring = redis_cluster
-                          ? master_server_entry
-                          : master_server_entry.substr(delimiter_pos + 3),
-        .cluster_namespace = "",
-        .redis_read_only = backend_type.value() == ha::HABackendType::REDIS,
-    }};
-}
-
 tl::expected<void, ErrorCode> CheckRegisterMemoryParams(
     const void* addr, size_t length, const std::string& protocol) {
     if (addr == nullptr) {
@@ -780,7 +753,9 @@ tl::expected<void, ErrorCode> CheckRegisterMemoryParams(
 ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
     auto ha_backend_spec = ParseHABackendSpec(master_server_entry);
     if (!ha_backend_spec) {
-        LOG(ERROR) << "Invalid HA backend entry: " << master_server_entry;
+        // Invalid HA entries may contain credentials; omit the raw input.
+        LOG(ERROR) << "Invalid HA backend entry: error="
+                   << toString(ha_backend_spec.error());
         return ha_backend_spec.error();
     }
 
@@ -789,22 +764,38 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
             ha::CreateLeaderCoordinator(ha_backend_spec.value().value());
         if (!coordinator) {
             LOG(ERROR) << "Failed to create HA backend coordinator: "
-                       << toString(coordinator.error());
+                       << "backend="
+                       << ha::HABackendTypeToString(
+                              ha_backend_spec.value()->type)
+                       << " error=" << toString(coordinator.error());
             return coordinator.error();
         }
 
+        const auto diagnostics = coordinator.value()->GetDiscoveryDiagnostics();
         auto master_view = ha::ReadCurrentViewOrWaitForReady(
             *coordinator.value(), kInitialLeaderReadyTimeout);
         if (!master_view) {
             LOG(ERROR) << "Failed to discover a ready master view: "
-                       << toString(master_view.error());
+                       << "error=" << toString(master_view.error());
+            if (!diagnostics.empty()) {
+                LOG(ERROR) << "HA discovery details: " << diagnostics;
+            }
             return master_view.error();
         }
         if (!master_view->has_value()) {
             // An absent ready view can mean either no elected leader or an
             // elected leader whose endpoint is still hidden during recovery.
-            LOG(ERROR) << "No master became ready within "
-                       << kInitialLeaderReadyTimeout.count() << " seconds";
+            if (diagnostics.empty()) {
+                LOG(ERROR) << "No master became ready within "
+                           << kInitialLeaderReadyTimeout.count() << " seconds";
+            } else {
+                LOG(ERROR) << "No master became ready within "
+                           << kInitialLeaderReadyTimeout.count() << " seconds; "
+                           << diagnostics
+                           << ". Verify the HA endpoints and ensure Master "
+                              "--cluster_id matches client "
+                              "MC_STORE_CLUSTER_ID.";
+            }
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
 
@@ -816,10 +807,6 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
 
         leader_coordinator_ = std::move(coordinator.value());
         direct_master_address_.clear();
-        if (!leader_monitor_running_.exchange(true)) {
-            leader_monitor_thread_ =
-                std::thread([this]() { this->LeaderMonitorThreadMain(); });
-        }
         return ErrorCode::OK;
     } else {
         auto err = ConnectMasterEndpoint(master_server_entry);
@@ -845,13 +832,26 @@ void Client::EnterHaRuntimeMode() {
     // and leader-readiness probes use the separately configured fast-fail
     // control pool once initialization has completed.
     master_client_.EnableHaConnectionPolicy();
+
+    // Failed initialization attempts must not join a blocking backend watch
+    // before RealClient can retry with a different Store endpoint.
+    if (!leader_monitor_running_.exchange(true)) {
+        leader_monitor_thread_ =
+            std::thread([this]() { this->LeaderMonitorThreadMain(); });
+    }
 }
 
 ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
-    if (!metrics_) return master_client_.Connect(address);
-
-    return metrics_->master_heartbeat_metric.ObserveConnect(
-        [this, &address] { return master_client_.Connect(address); });
+    const auto err =
+        metrics_
+            ? metrics_->master_heartbeat_metric.ObserveConnect(
+                  [this, &address] { return master_client_.Connect(address); })
+            : master_client_.Connect(address);
+    if (err != ErrorCode::OK) {
+        LOG(ERROR) << "Master ServiceReady RPC failed: endpoint='" << address
+                   << "' error=" << toString(err);
+    }
+    return err;
 }
 
 ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
@@ -957,8 +957,9 @@ void Client::EnsureStorageControlPlaneStarted() {
 
 ErrorCode Client::InitTransferEngine(
     const std::string& local_hostname, const std::string& metadata_connstring,
-    const std::string& protocol,
-    const std::optional<std::string>& device_names) {
+    const std::string& protocol, const std::optional<std::string>& device_names,
+    bool& retryable_on_new_endpoint) {
+    retryable_on_new_endpoint = false;
     // TEs created through the Store entry (Client::Create ->
     // InitTransferEngine) are tagged so ascend_direct can resolve a per-role
     // link config (e.g. Store=RoCE/D2H, P2P=HCCS/D2D). The flag only needs to
@@ -1031,6 +1032,7 @@ ErrorCode Client::InitTransferEngine(
                                     hostname, port);
     if (rc != 0) {
         LOG(ERROR) << "Failed to initialize transfer engine, rc=" << rc;
+        retryable_on_new_endpoint = rc == ERR_RPC_META_CONFLICT;
         return ErrorCode::INTERNAL_ERROR;
     }
 
@@ -1286,6 +1288,26 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     const std::shared_ptr<TransferEngine>& transfer_engine,
     std::map<std::string, std::string> labels, const std::string& tenant_id,
     std::shared_ptr<NVMeoFInitiator> nof_initiator) {
+    auto result =
+        CreateWithError(local_hostname, metadata_connstring, protocol,
+                        device_names, master_server_entry, transfer_engine,
+                        std::move(labels), tenant_id, std::move(nof_initiator));
+    if (!result) {
+        return std::nullopt;
+    }
+    return std::move(result.value());
+}
+
+tl::expected<std::shared_ptr<Client>, Client::CreateFailure>
+Client::CreateWithError(const std::string& local_hostname,
+                        const std::string& metadata_connstring,
+                        const std::string& protocol,
+                        const std::optional<std::string>& device_names,
+                        const std::string& master_server_entry,
+                        const std::shared_ptr<TransferEngine>& transfer_engine,
+                        std::map<std::string, std::string> labels,
+                        const std::string& tenant_id,
+                        std::shared_ptr<NVMeoFInitiator> nof_initiator) {
     // Reused engines retain their metadata mode. In particular, P2PHANDSHAKE
     // must publish the engine's actual endpoint rather than the Store hostname.
     const auto& resolved_metadata =
@@ -1305,7 +1327,7 @@ std::optional<std::shared_ptr<Client>> Client::Create(
 
     ErrorCode err = client->ConnectToMaster(master_server_entry);
     if (err != ErrorCode::OK) {
-        return std::nullopt;
+        return tl::make_unexpected(CreateFailure{err});
     }
 
     // Initialize storage backend if storage_root_dir is valid
@@ -1336,11 +1358,12 @@ std::optional<std::shared_ptr<Client>> Client::Create(
                         << "Failed to initialize storage backend: " << prep_err
                         << ". Persistence was requested via fsdir but is "
                            "unavailable.";
-                    return std::nullopt;
+                    return tl::make_unexpected(CreateFailure{prep_err});
                 }
             } else {
                 LOG(ERROR) << "Invalid fsdir format: " << dir_string;
-                return std::nullopt;
+                return tl::make_unexpected(
+                    CreateFailure{ErrorCode::INVALID_PARAMS});
             }
         }
     } else {
@@ -1368,11 +1391,12 @@ std::optional<std::shared_ptr<Client>> Client::Create(
                         << "Failed to initialize storage backend: " << prep_err
                         << ". Persistence was requested via storage config "
                            "but is unavailable.";
-                    return std::nullopt;
+                    return tl::make_unexpected(CreateFailure{prep_err});
                 }
             } else {
                 LOG(ERROR) << "Invalid fsdir format: " << config.fsdir;
-                return std::nullopt;
+                return tl::make_unexpected(
+                    CreateFailure{ErrorCode::INVALID_PARAMS});
             }
         }
     }
@@ -1381,24 +1405,27 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     if (!shared_kv) {
         LOG(ERROR) << "Failed to initialize shared NVMe KV: "
                    << shared_kv.error();
-        return std::nullopt;
+        return tl::make_unexpected(CreateFailure{shared_kv.error()});
     }
-    client->EnterHaRuntimeMode();
 
     // this only performs RPC calls
     if (protocol == "rpc_only") {
         LOG(INFO) << "Use rpc only. Skip initializing transfer engine.";
+        client->EnterHaRuntimeMode();
         return client;
     }
 
     // Initialize transfer engine
     if (transfer_engine == nullptr) {
         client->transfer_engine_ = std::make_shared<TransferEngine>();
+        bool retryable_on_new_endpoint = false;
         err = client->InitTransferEngine(local_hostname, metadata_connstring,
-                                         protocol, device_names);
+                                         protocol, device_names,
+                                         retryable_on_new_endpoint);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "Failed to initialize transfer engine";
-            return std::nullopt;
+            return tl::make_unexpected(
+                CreateFailure{err, retryable_on_new_endpoint});
         }
     } else {
         client->transfer_engine_ = transfer_engine;
@@ -1413,6 +1440,7 @@ std::optional<std::shared_ptr<Client>> Client::Create(
         LOG(ERROR) << "Failed to initialize local hot cache";
     }
 
+    client->EnterHaRuntimeMode();
     return client;
 }
 
@@ -1490,6 +1518,8 @@ Client::QueryByRegex(const std::string& str) {
 
 tl::expected<QueryResult, ErrorCode> Client::Query(
     const std::string& object_key) {
+    const auto token = hot_cache_ ? hot_cache_->AcquirePutToken(object_key)
+                                  : HotCachePutToken{};
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
     auto result = master_client_.GetReplicaList(object_key);
@@ -1499,7 +1529,8 @@ tl::expected<QueryResult, ErrorCode> Client::Query(
     return tl::expected<QueryResult, ErrorCode>(
         tl::in_place, std::move(result.value().replicas),
         start_time + std::chrono::milliseconds(result.value().lease_ttl_ms),
-        result.value().object_checksum, result.value().resolved_tenant_id);
+        result.value().object_checksum, result.value().resolved_tenant_id,
+        token);
 }
 
 tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
@@ -1523,6 +1554,8 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
 
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
     const std::vector<std::string>& object_keys, const std::string& tenant_id) {
+    const auto tokens = hot_cache_ ? hot_cache_->AcquirePutTokens(object_keys)
+                                   : std::vector<HotCachePutToken>{};
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
     auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id);
@@ -1548,7 +1581,8 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
                 start_time +
                     std::chrono::milliseconds(response[i].value().lease_ttl_ms),
                 response[i].value().object_checksum,
-                response[i].value().resolved_tenant_id);
+                response[i].value().resolved_tenant_id,
+                tokens.empty() ? HotCachePutToken{} : tokens[i]);
         } else {
             results.emplace_back(tl::unexpected(response[i].error()));
         }
@@ -1753,7 +1787,8 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
     // Skip when cache_used — data was already served from local cache, no need
     // to re-promote or increment the CMS counter.
     if (ShouldAdmitToHotCache(object_key, cache_used)) {
-        ProcessSlicesAsync(object_key, slices, replica);
+        ProcessSlicesAsync(object_key, slices, replica,
+                           query_result.hot_cache_token);
     }
 
     if (query_result.IsLeaseExpired()) {
@@ -2141,12 +2176,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
 
             // Frequency admission: only promote frequently accessed keys.
             // Skip when cache was used (data served from local cache).
-            if (hot_cache_) {
-                auto slices_it = slices.find(key);
-                if (slices_it != slices.end() &&
-                    ShouldAdmitToHotCache(key, cache_used)) {
-                    ProcessSlicesAsync(key, slices_it->second, stored_replica);
-                }
+            if (ShouldAdmitToHotCache(key, cache_used)) {
+                ProcessSlicesAsync(key, slices_it->second, stored_replica,
+                                   query_results[index].hot_cache_token);
             }
         }
     }
@@ -4155,6 +4187,23 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
         hot_cache_->RemoveHotKey(key);
     }
     return {};
+}
+
+tl::expected<long, ErrorCode> Client::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force) {
+    if (prefixes.empty()) return 0L;
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    if (!hot_cache_) return master_client_.RemoveByPrefixes(prefixes, force);
+    const auto matcher = PrefixMatcher::Create(prefixes);
+    if (!matcher) return tl::unexpected(ErrorCode::INVALID_PARAMS);
+
+    hot_cache_->BumpCacheEpoch();
+    auto result = master_client_.RemoveByPrefixes(prefixes, force);
+    // A peer may already have removed the key (zero count), or this RPC
+    // may have deleted some matches before reporting a persistence error.
+    hot_cache_->RemoveHotKeysByPrefixes(*matcher);
+    return result;
 }
 
 tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
@@ -6533,8 +6582,9 @@ void Client::UnregisterLocalHotCacheMemory() {
 
 void Client::ProcessSlicesAsync(const std::string& key,
                                 const std::vector<Slice>& slices,
-                                const Replica::Descriptor& replica) {
-    if (!(hot_cache_ && replica.is_memory_replica())) {
+                                const Replica::Descriptor& replica,
+                                HotCachePutToken token) {
+    if (!token.cache_epoch || !hot_cache_ || !replica.is_memory_replica()) {
         return;
     }
 
@@ -6558,7 +6608,7 @@ void Client::ProcessSlicesAsync(const std::string& key,
             ++device_dest_slices;
             continue;
         }
-        if (!hot_cache_handler_->SubmitPutTask(key, slices[i])) {
+        if (!hot_cache_handler_->SubmitPutTask(key, slices[i], token)) {
             LOG(ERROR) << "Failed to submit hot cache put task for key=" << key
                        << " slice_idx=" << i;
             return;

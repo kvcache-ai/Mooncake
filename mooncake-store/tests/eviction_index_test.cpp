@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -74,8 +75,7 @@ class LeaseEvictionIndexTest : public ::testing::Test {
 
     static void SetDeadline(const ObjectMetadata& metadata,
                             Clock::time_point deadline) {
-        SpinLocker locker(&metadata.lock);
-        metadata.lease_->SetDeadline(deadline);
+        metadata.SetLeaseDeadline(deadline);
     }
 
     // Under `key`'s write lock at t0_, as BatchUpdateSoftPin does: pins it
@@ -221,6 +221,52 @@ TEST_F(LeaseEvictionIndexTest, AReadLeavesTheKeyAndStillAtCatchesIt) {
     EXPECT_EQ(DueKeys(t0_ + seconds(11)),
               (std::vector<std::string>{"unmoved", "k"}));
 }
+
+class ReadRefiledCrossShardTest : public LeaseEvictionIndexTest,
+                                  public ::testing::WithParamInterface<bool> {};
+
+TEST_P(ReadRefiledCrossShardTest, VisitsBeforeNewerShardAndBoundsLookahead) {
+    const bool with_trailing_bucket = GetParam();
+    Publish("refiled", t0_);
+    if (with_trailing_bucket) {
+        Publish("trailing", t0_ + seconds(4));
+    }
+    {
+        auto guard = ns_.objects.Read("refiled");
+        ASSERT_TRUE(guard.has_value());
+        SetDeadline(guard->metadata(), t0_ + seconds(1));
+    }
+    std::thread([&] { Publish("newer_other", t0_ + seconds(2)); }).join();
+
+    auto cursor = ns_.eviction_index().Scan(t0_ + seconds(5));
+    std::vector<std::string> eligible;
+    int refiled_visits = 0;
+    while (auto entry = cursor->Next()) {
+        const std::string key(entry->keys.front());
+        auto guard = ns_.objects.Write(key);
+        ASSERT_TRUE(guard.has_value());
+        if (key == "refiled" && ++refiled_visits == 2 &&
+            !with_trailing_bucket) {
+            if (cursor->StillAt(*guard, *entry)) {
+                eligible.push_back(key);
+            }
+            SetDeadline(guard->metadata(), t0_ + seconds(3));
+            continue;
+        }
+        if (cursor->StillAt(*guard, *entry)) {
+            eligible.push_back(key);
+        }
+    }
+    EXPECT_EQ(refiled_visits, 2);
+    std::vector<std::string> expected{"refiled", "newer_other"};
+    if (with_trailing_bucket) {
+        expected.push_back("trailing");
+    }
+    EXPECT_EQ(eligible, expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(WithAndWithoutTrailingBucket,
+                         ReadRefiledCrossShardTest, ::testing::Bool());
 
 TEST_F(LeaseEvictionIndexTest, KeyLeavesTheIndexWithItsObjectOrItsLastMemory) {
     Publish("torn_down", t0_);
@@ -597,6 +643,46 @@ TEST_F(SoftPinDeferringIndexTest, ASoftPinUpToTheClocksEndFilesTheKeyThere) {
 
     SoftPin("k", SoftPinAction::DISABLE);
     EXPECT_EQ(DueKeys(t0_ + seconds(1)), std::vector<std::string>{"k"});
+}
+
+TEST_F(LeaseEvictionIndexTest,
+       GroupedRestoreAndRebuildRefilesFromStandaloneToGroup) {
+    PublishInGroup("k1", "g1", t0_ + seconds(1));
+    PublishInGroup("k2", "g1", t0_ + seconds(1));
+    ASSERT_EQ(Walk(t0_ + seconds(5)).size(), 1u);
+
+    // Simulate snapshot restore before RebuildGroupState: group memberships
+    // and shared leases are absent, and each member carries its own restored
+    // deadline on `inline_lease_`.
+    test::ObjectRouteTestPeer::DropGroupMemberships(ns_.objects);
+    {
+        auto g1 = ns_.objects.Write("k1");
+        ASSERT_TRUE(g1.has_value());
+        g1->metadata().SetGroupLease(nullptr);
+        g1->metadata().SetLeaseDeadline(t0_ + seconds(1));
+    }
+    {
+        auto g2 = ns_.objects.Write("k2");
+        ASSERT_TRUE(g2.has_value());
+        g2->metadata().SetGroupLease(nullptr);
+        g2->metadata().SetLeaseDeadline(t0_ + seconds(3));
+    }
+    // Unattached grouped members file safely as standalone entries.
+    EXPECT_EQ(Filed(), 2u);
+    EXPECT_EQ(Walk(t0_ + seconds(5)).size(), 2u);
+
+    // RebuildGroupState attaches the shared group lease (max deadline = +3s)
+    // via WriteCursor (which does not run the observer); the next Write on each
+    // key notifies the eviction index to unfile the standalone entry and refile
+    // both keys into one group entry.
+    ns_.objects.RebuildGroupState();
+    ASSERT_TRUE(ns_.objects.Write("k1").has_value());
+    ASSERT_TRUE(ns_.objects.Write("k2").has_value());
+    EXPECT_EQ(Filed(), 2u);
+    EXPECT_TRUE(DueKeys(t0_ + seconds(2)).empty());
+    const auto rebuilt = Walk(t0_ + seconds(5));
+    ASSERT_EQ(rebuilt.size(), 1u);
+    EXPECT_EQ(rebuilt[0].keys.size(), 2u);
 }
 
 // An index that counts what the namespace tells it.
