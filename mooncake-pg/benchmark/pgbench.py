@@ -256,7 +256,13 @@ def _bench_once(
         recv = send if in_place else _alloc_tensor(sendcount, dtype, device)
         init_val = 1.0 if op_name == "prod" else float(rank + 1)
         _fill_tensor(send, init_val)
-        run_collective = partial(_run_all_reduce, send, recv, reduce_op, post_scale if op_name == "avg" else None)
+        run_collective = partial(
+            _run_all_reduce,
+            send,
+            recv,
+            reduce_op,
+            post_scale if op_name == "avg" else None,
+        )
         result = recv
     elif args.collective == "broadcast":
         send = _alloc_tensor(sendcount, dtype, device)
@@ -290,7 +296,10 @@ def _bench_once(
         init_val = 1.0 if op_name == "prod" else float(rank + 1)
         _fill_tensor(input_buf, init_val)
         run_collective = partial(
-            _run_reduce_scatter, output, input_buf, reduce_op,
+            _run_reduce_scatter,
+            output,
+            input_buf,
+            reduce_op,
             post_scale if op_name == "avg" else None,
         )
         result = output
@@ -464,7 +473,9 @@ def _maybe_print_header(args: argparse.Namespace, rank: int) -> None:
     if rank != 0:
         return
     print(
-        format_header(args.report_cputime, args.report_timestamps, args.latency_percentiles),
+        format_header(
+            args.report_cputime, args.report_timestamps, args.latency_percentiles
+        ),
         flush=True,
     )
 
@@ -500,9 +511,7 @@ def _run_worker(local_rank: int, args: argparse.Namespace) -> None:
     if args.latency_percentiles and (
         args.agg_iters != 1 or args.report_cputime or args.iters < 1
     ):
-        raise ValueError(
-            "--latency-percentiles requires -m 1, positive -n, and no -C"
-        )
+        raise ValueError("--latency-percentiles requires -m 1, positive -n, and no -C")
 
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but not available")
