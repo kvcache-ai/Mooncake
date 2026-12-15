@@ -892,7 +892,7 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
         EXPECT_EQ(context->mapped_shms_.size(), 2);
         EXPECT_NE(context->client_buffer_allocator_, nullptr);
         EXPECT_NE(context->client_buffer_allocator_,
-                  native->GetBufferAllocator());
+                  native->local_buffer_allocator_);
     }
     // Exercise the common rejection matrix once; both cases keep their own
     // handler-lifetime and read-result assertions.
@@ -1017,6 +1017,96 @@ TEST_F(RealClientDeploymentTest, ByteBatchFailureReleasesAllTemporaryBuffers) {
         std::string(static_cast<char*>((*result)->ptr()), (*result)->size()),
         next + next);
     EXPECT_EQ(metrics.inflight.value(), 0);
+}
+
+TEST_F(RealClientDeploymentTest, BatchPutConcatenatesVariableLengthParts) {
+    ClientOwner owner;
+    auto config = DeploymentConfig();
+    config.start_local_only = true;
+    ASSERT_EQ(owner.client->setup(config), 0);
+    auto service = RealClientTestHelper::NativeClient(*owner.client);
+    ASSERT_NE(service, nullptr);
+
+    const std::string a = "one", b("t\0wo", 4), c = "three";
+    const std::span<const char> first[] = {a, b, c};
+    const std::span<const char> second[] = {b};
+    const ClientServiceImpl::ValueParts values[] = {first, second};
+    auto writes =
+        service->BatchPut({"first", "second"}, values, LocalWriteConfig());
+    ASSERT_EQ(writes.size(), 2u);
+    ASSERT_TRUE(writes[0]);
+    ASSERT_TRUE(writes[1]);
+    const auto reads = owner.client->batch_get_buffer({"first", "second"});
+    ASSERT_EQ(reads.size(), 2u);
+    ASSERT_NE(reads[0], nullptr);
+    ASSERT_NE(reads[1], nullptr);
+    EXPECT_EQ(
+        std::string(static_cast<char*>(reads[0]->ptr()), reads[0]->size()),
+        a + b + c);
+    EXPECT_EQ(
+        std::string(static_cast<char*>(reads[1]->ptr()), reads[1]->size()), b);
+}
+
+TEST_F(RealClientDeploymentTest, MetadataBatchAbortsOnAllocationFailure) {
+    ClientOwner owner;
+    auto config = DeploymentConfig();
+    config.start_local_only = true;
+    config.enable_metric_collection = true;
+    auto& real = *owner.client;
+    ASSERT_EQ(real.setup(config), 0);
+
+    const std::vector<std::string> keys{"first", "too_big", "empty"};
+    const std::string header("m\0", 2);
+    const std::string value = "data";
+    // The second value fits by itself but not while the first is held.
+    const std::string too_big(config.local_buffer_size - header.size(), 'x');
+    const auto local = LocalWriteConfig();
+    auto results = real.batch_put_with_metadata(
+        keys, {header, header, header},
+        {value, too_big, std::span<const char>{}}, local);
+    EXPECT_EQ(results,
+              std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS)));
+    EXPECT_EQ(real.batchIsExist(keys), std::vector<int>(keys.size(), 0));
+    {
+        auto service = RealClientTestHelper::NativeClient(real);
+        ASSERT_NE(service, nullptr);
+        ASSERT_NE(service->GetMetrics(), nullptr);
+        auto& metrics = service->GetMetrics()->total_request;
+        EXPECT_EQ(metrics.put_requests.value(), 3);
+        EXPECT_EQ(metrics.put_failures.value(), 3);
+        EXPECT_EQ(metrics.put_bytes.value(), 0);
+        const auto& pool = service->local_buffer_allocator_;
+        ASSERT_NE(pool, nullptr);
+        auto held = pool->allocate(pool->size());
+        ASSERT_TRUE(held);
+        EXPECT_EQ(
+            real.batch_put_with_metadata({"blocked"}, {header}, {value}, local),
+            std::vector<int>{toInt(ErrorCode::INVALID_PARAMS)});
+        EXPECT_EQ(metrics.put_requests.value(), 4);
+        EXPECT_EQ(metrics.put_failures.value(), 4);
+        EXPECT_EQ(metrics.put_bytes.value(), 0);
+        EXPECT_EQ(metrics.inflight.value(), 0);
+    }
+    EXPECT_EQ(real.isExist("blocked"), 0);
+    // Retry a valid batch after the failed allocations have been released.
+    const std::vector<std::string> retry_keys{keys[0], keys[2]};
+    results = real.batch_put_with_metadata(
+        retry_keys, {header, header}, {value, std::span<const char>{}}, local);
+    ASSERT_EQ(results, std::vector<int>(retry_keys.size(), 0));
+    auto reads = real.batch_get_buffer(retry_keys);
+    ASSERT_EQ(reads.size(), 2u);
+    ASSERT_NE(reads[0], nullptr);
+    ASSERT_NE(reads[1], nullptr);
+    EXPECT_EQ(
+        std::string(static_cast<char*>(reads[0]->ptr()), reads[0]->size()),
+        header + value);
+    EXPECT_EQ(
+        std::string(static_cast<char*>(reads[1]->ptr()), reads[1]->size()),
+        header);
+
+    ASSERT_EQ(real.tearDownAll(), 0);
+    EXPECT_EQ(real.batch_put_with_metadata({"late"}, {header}, {value}, local),
+              std::vector<int>{toInt(ErrorCode::SHUTTING_DOWN)});
 }
 
 TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {

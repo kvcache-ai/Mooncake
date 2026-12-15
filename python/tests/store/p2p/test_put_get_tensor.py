@@ -166,6 +166,20 @@ class TestDistributedObjectStore(unittest.TestCase):
             self.assertTrue(torch.equal(self.store.get_tensor(key), tensor))
             self.store.remove(key)
 
+    def test_batch_tensor_preserves_positions_after_invalid_input(self):
+        import torch
+
+        keys = [f"p2p_mixed_tensor_{os.getpid()}_{i}" for i in range(3)]
+        first = torch.arange(8, dtype=torch.int32)
+        last = torch.empty((0, 4), dtype=torch.float32)
+        for key in (keys[0], keys[2]):
+            self.addCleanup(self.store.remove, key)
+        results = self.store.batch_put_tensor(keys, [first, None, last])
+        self.assertEqual(results, [0, -600, 0])
+        self.assertTrue(torch.equal(self.store.get_tensor(keys[0]), first))
+        self.assertEqual(self.store.is_exist(keys[1]), 0)
+        self._assert_empty_tensor_equal(last, self.store.get_tensor(keys[2]))
+
     def _assert_empty_tensor_equal(self, expected, actual):
         import torch
 

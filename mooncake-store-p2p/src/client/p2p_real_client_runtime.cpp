@@ -14,6 +14,7 @@
 #include <dlfcn.h>  // for dlsym (Python detection)
 #include <cstdlib>  // for atexit
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <optional>
 #include <exception>
@@ -194,15 +195,6 @@ tl::expected<DeploymentMode, ErrorCode> RealClient::service_ready_internal() {
     return deployment_mode();
 }
 
-std::shared_ptr<ClientBufferAllocator> RealClient::GetBufferAllocator() const {
-    auto service = GetService();
-    if (!service) {
-        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
-        return nullptr;
-    }
-    return (*service)->GetBufferAllocator();
-}
-
 int RealClient::setup(const ClientConfig& config) {
     return to_py_ret(setup_internal(config));
 }
@@ -374,11 +366,6 @@ tl::expected<void, ErrorCode> RealClient::put_internal(
     const std::string& key, std::span<const char> value,
     const std::optional<WriteConfig>& config,
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator) {
-    auto config_result = ValidateWriteEntryConfig(config);
-    if (!config_result) {
-        LOG(ERROR) << "the write config is invalid";
-        return tl::unexpected(config_result.error());
-    }
     auto service = GetService();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
@@ -430,11 +417,6 @@ tl::expected<void, ErrorCode> RealClient::put_batch_internal(
     const std::vector<std::span<const char>>& values,
     const std::optional<WriteConfig>& config,
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator) {
-    auto config_result = ValidateWriteEntryConfig(config);
-    if (!config_result) {
-        LOG(ERROR) << "the write config is invalid";
-        return tl::unexpected(config_result.error());
-    }
     auto service = GetService();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
@@ -478,6 +460,36 @@ tl::expected<void, ErrorCode> RealClient::put_batch_dummy_helper(
                               context.client_buffer_allocator_);
 }
 
+std::vector<int> RealClient::batch_put_with_metadata(
+    const std::vector<std::string>& keys,
+    const std::vector<std::span<const char>>& metadata,
+    const std::vector<std::span<const char>>& values,
+    const std::optional<WriteConfig>& config) {
+    if (keys.size() != metadata.size() || keys.size() != values.size()) {
+        LOG(ERROR) << "Mismatched metadata and value counts for batch put";
+        return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
+    }
+    auto service = GetService();
+    if (!service) {
+        LOG(ERROR) << __func__ << ": no service, error=" << service.error();
+        return std::vector<int>(keys.size(), toInt(service.error()));
+    }
+
+    // Back the borrowed views with stable descriptors for the whole call.
+    std::vector<std::array<std::span<const char>, 2>> parts(keys.size());
+    std::vector<ClientServiceImpl::ValueParts> batch;
+    batch.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        parts[i] = {metadata[i], values[i]};
+        batch.emplace_back(parts[i]);
+    }
+    auto writes = (*service)->BatchPut(keys, batch, config);
+    std::vector<int> results;
+    results.reserve(writes.size());
+    for (const auto& write : writes) results.push_back(to_py_ret(write));
+    return results;
+}
+
 int RealClient::put_batch(const std::vector<std::string>& keys,
                           const std::vector<std::span<const char>>& values,
                           const std::optional<WriteConfig>& config) {
@@ -487,18 +499,7 @@ int RealClient::put_batch(const std::vector<std::string>& keys,
 tl::expected<void, ErrorCode> RealClient::put_parts_internal(
     const std::string& key, std::vector<std::span<const char>> values,
     const std::optional<WriteConfig>& config,
-    std::shared_ptr<ClientBufferAllocator> client_buffer_allocator,
-    WriteOperation operation) {
-    auto operation_result = ValidateWriteOperation(operation, config);
-    if (!operation_result) {
-        LOG(ERROR) << "the write config is invalid";
-        return tl::unexpected(operation_result.error());
-    }
-    auto config_result = ValidateWriteEntryConfig(config);
-    if (!config_result) {
-        LOG(ERROR) << "the write config is invalid";
-        return tl::unexpected(config_result.error());
-    }
+    std::shared_ptr<ClientBufferAllocator> client_buffer_allocator) {
     auto service = GetService();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
@@ -523,8 +524,7 @@ tl::expected<void, ErrorCode> RealClient::put_parts_internal(
 
 tl::expected<void, ErrorCode> RealClient::put_parts_dummy_helper(
     const std::string& key, std::vector<std::span<const char>> values,
-    const std::optional<WriteConfig>& config, const UUID& client_id,
-    WriteOperation operation) {
+    const std::optional<WriteConfig>& config, const UUID& client_id) {
     auto context_ptr = find_shm_context(client_id);
     if (!context_ptr) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
@@ -538,15 +538,13 @@ tl::expected<void, ErrorCode> RealClient::put_parts_dummy_helper(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     return put_parts_internal(key, values, config,
-                              context.client_buffer_allocator_, operation);
+                              context.client_buffer_allocator_);
 }
 
 int RealClient::put_parts(const std::string& key,
                           std::vector<std::span<const char>> values,
-                          const std::optional<WriteConfig>& config,
-                          WriteOperation operation) {
-    return to_py_ret(
-        put_parts_internal(key, values, config, nullptr, operation));
+                          const std::optional<WriteConfig>& config) {
+    return to_py_ret(put_parts_internal(key, values, config));
 }
 
 tl::expected<void, ErrorCode> RealClient::remove_internal(
@@ -1040,10 +1038,10 @@ int64_t RealClient::get_into(const std::string& key, void* buffer, size_t size,
 
 std::vector<int> RealClient::batch_put_from(
     const std::vector<std::string>& keys, const std::vector<void*>& buffers,
-    const std::vector<size_t>& sizes, const std::optional<WriteConfig>& config,
-    WriteOperation operation) {
+    const std::vector<size_t>& sizes,
+    const std::optional<WriteConfig>& config) {
     auto internal_results =
-        batch_put_from_internal(keys, buffers, sizes, config, operation);
+        batch_put_from_internal(keys, buffers, sizes, config);
     std::vector<int> results;
     results.reserve(internal_results.size());
 
@@ -1059,7 +1057,7 @@ RealClient::batch_put_from_dummy_helper(
     const std::vector<std::string>& keys,
     const std::vector<uint64_t>& dummy_buffers,
     const std::vector<size_t>& sizes, const std::optional<WriteConfig>& config,
-    const UUID& client_id, WriteOperation operation) {
+    const UUID& client_id) {
     if (keys.size() != dummy_buffers.size() || keys.size() != sizes.size()) {
         LOG(ERROR) << "Input vector sizes mismatch: keys=" << keys.size()
                    << ", buffers=" << dummy_buffers.size()
@@ -1118,25 +1116,13 @@ RealClient::batch_put_from_dummy_helper(
                 keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
         }
     }
-    return batch_put_from_internal(keys, buffers, sizes, config, operation);
+    return batch_put_from_internal(keys, buffers, sizes, config);
 }
 
 std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
     const std::vector<std::string>& keys, const std::vector<void*>& buffers,
-    const std::vector<size_t>& sizes, const std::optional<WriteConfig>& config,
-    WriteOperation operation) {
-    auto operation_result = ValidateWriteOperation(operation, config);
-    if (!operation_result) {
-        LOG(ERROR) << "the write config is invalid";
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(operation_result.error()));
-    }
-    auto config_result = ValidateWriteEntryConfig(config);
-    if (!config_result) {
-        LOG(ERROR) << "the write config is invalid";
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(config_result.error()));
-    }
+    const std::vector<size_t>& sizes,
+    const std::optional<WriteConfig>& config) {
     auto service = GetService();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
@@ -1200,11 +1186,6 @@ tl::expected<void, ErrorCode> RealClient::put_from_internal(
     const std::optional<WriteConfig>& config) {
     // NOTE: The buffer address must be previously registered with
     // register_buffer() for zero-copy RDMA operations to work correctly
-    auto config_result = ValidateWriteEntryConfig(config);
-    if (!config_result) {
-        LOG(ERROR) << "the write config is invalid";
-        return tl::unexpected(config_result.error());
-    }
     auto service = GetService();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
@@ -1354,11 +1335,6 @@ int RealClient::put_from_with_metadata(
     size_t metadata_size, const std::optional<WriteConfig>& config) {
     // NOTE: The buffer address must be previously registered with
     // register_buffer() for zero-copy RDMA operations to work correctly
-    auto config_result = ValidateWriteEntryConfig(config);
-    if (!config_result) {
-        LOG(ERROR) << "the write config is invalid";
-        return -1;
-    }
     auto service = GetService();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();

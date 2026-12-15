@@ -125,12 +125,18 @@ class P2PClientService final {
         const std::optional<P2PWriteRouteConfig>& config = std::nullopt,
         std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
 
-    // Prepare all values before submitting any writes.
     std::vector<tl::expected<void, ErrorCode>> BatchPut(
         const std::vector<ObjectKey>& keys,
         const std::vector<std::span<const char>>& values,
         const std::optional<P2PWriteRouteConfig>& config = std::nullopt,
         std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
+
+    // Keep each key's ordered ranges and their data valid until BatchPut
+    // returns. If preparation fails for any key, no writes are submitted.
+    using ValueParts = std::span<const std::span<const char>>;
+    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+        const std::vector<ObjectKey>& keys, std::span<const ValueParts> values,
+        const std::optional<P2PWriteRouteConfig>& config = std::nullopt);
 
     /**
      * @brief Gets object metadata without transferring data
@@ -257,11 +263,6 @@ class P2PClientService final {
     uint16_t GetHttpPort() const { return http_port_; }
     uint16_t GetRpcPort() const { return client_rpc_port_; }
     bool IsHttpServerEnabled() const { return http_server_ != nullptr; }
-
-    // Buffers and defaults used by the shared deployment backend.
-    std::shared_ptr<ClientBufferAllocator> GetBufferAllocator() const {
-        return local_buffer_allocator_;
-    }
 
     RuntimeConfigStore& getRuntimeConfigStore() {
         return *runtime_config_store_;

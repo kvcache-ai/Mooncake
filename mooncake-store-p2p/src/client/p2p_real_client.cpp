@@ -72,23 +72,6 @@ std::string RealClient::get_hostname() const {
     return (*service)->local_endpoint();
 }
 
-tl::expected<void, ErrorCode> RealClient::ValidateWriteOperation(
-    WriteOperation operation, const std::optional<WriteConfig>& /*config*/) {
-    if (operation != WriteOperation::Put &&
-        operation != WriteOperation::Publish) {
-        LOG(ERROR) << "Unknown write operation: "
-                   << static_cast<int>(operation);
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return {};
-}
-
-tl::expected<void, ErrorCode> RealClient::ValidateWriteEntryConfig(
-    const std::optional<WriteConfig>& config) {
-    (void)config;
-    return {};
-}
-
 // Implementation of get_buffer_internal method
 std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     const std::string& key,

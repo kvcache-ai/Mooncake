@@ -1508,6 +1508,40 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
     return BatchPutImpl(keys, slices, config, prepare);
 }
 
+std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
+    const std::vector<ObjectKey>& keys, std::span<const ValueParts> values,
+    const std::optional<P2PWriteRouteConfig>& config) {
+    std::vector<std::vector<Slice>> slices(values.size());
+    auto prepare = [&](std::vector<BufferHandle>& buffers) {
+        if (!local_buffer_allocator_) {
+            LOG(ERROR) << "Client buffer allocator is not provided";
+            return ErrorCode::INVALID_PARAMS;
+        }
+        buffers.reserve(keys.size());
+        // Preserve the last value for duplicate keys in segmented batches.
+        std::unordered_map<std::string_view, size_t> last;
+        last.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto error = CopyPutValue(values[i], *local_buffer_allocator_,
+                                            buffers, slices[i]);
+            if (error != ErrorCode::OK) {
+                LOG(ERROR) << "BatchPut preparation failed, key=" << keys[i]
+                           << ", error=" << error;
+                return ErrorCode::INVALID_PARAMS;
+            }
+            last[keys[i]] = i;
+        }
+        if (last.size() != keys.size()) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const size_t source = last.at(keys[i]);
+                if (source != i) slices[i] = slices[source];
+            }
+        }
+        return ErrorCode::OK;
+    };
+    return BatchPutImpl(keys, slices, config, prepare);
+}
+
 template <typename Prepare>
 std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPutImpl(
     const std::vector<ObjectKey>& keys,

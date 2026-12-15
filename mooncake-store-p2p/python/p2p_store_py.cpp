@@ -22,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <span>
 #include <unordered_map>
 
 #include "p2p_store_py_internal.h"
@@ -194,21 +195,6 @@ std::vector<std::vector<void*>> CastAddrs2Ptrs(
 // ErrorCode values are already negative, so just cast to int
 inline int to_py_ret(ErrorCode error_code) {
     return static_cast<int>(error_code);
-}
-
-void apply_tensor_batch_results(std::vector<int>& results,
-                                const std::vector<size_t>& original_indices,
-                                const std::vector<int>& op_results,
-                                const char* operation_name) {
-    if (op_results.size() != original_indices.size()) {
-        LOG(ERROR) << operation_name << " returned unexpected result count";
-        for (size_t index : original_indices) {
-            results[index] = to_py_ret(ErrorCode::INTERNAL_ERROR);
-        }
-        return;
-    }
-    for (size_t i = 0; i < op_results.size(); ++i)
-        results[original_indices[i]] = op_results[i];
 }
 
 }  // namespace
@@ -539,47 +525,37 @@ class MooncakeStorePyWrapper {
                                      config_opt);
     }
 
-    int put_tensor_impl(std::shared_ptr<PyClient> client,
-                        const std::string& key, py::object tensor,
-                        const std::optional<WriteConfig>& config,
-                        WriteOperation operation = WriteOperation::Put) {
-        // Validation & Metadata extraction (GIL Held)
-        auto info = extract_tensor_info(tensor, key);
-        if (!info.valid()) return to_py_ret(ErrorCode::INVALID_PARAMS);
-        return put_tensor_info_impl(client, key, info, config, operation);
-    }
-
-    int put_tensor_info_impl(const std::shared_ptr<PyClient>& client,
-                             const std::string& key, const PyTensorInfo& info,
-                             const std::optional<WriteConfig>& config,
-                             WriteOperation operation) {
-        if (!info.valid()) return to_py_ret(ErrorCode::INVALID_PARAMS);
-        auto results = batch_put_tensor_infos_impl(
-            client, std::vector<std::string>{key},
-            std::vector<PyTensorInfo>{info}, config, operation);
-        if (results.size() != 1) {
-            LOG(ERROR) << "put returned unexpected result count for key "
-                       << key;
-            return to_py_ret(ErrorCode::RPC_FAIL);
-        }
-        return results[0];
-    }
-
-    int put_tensor(const std::string& key, py::object tensor) {
+    int put_tensor(const std::string& key, const py::object& tensor,
+                   const std::optional<WriteConfig>& config = std::nullopt) {
         if (!is_client_initialized() || use_dummy_client_) {
             LOG(ERROR) << "Client not initialized or Dummy client not "
                           "supported for tensors";
             return to_py_ret(ErrorCode::INVALID_PARAMS);
         }
-        return put_tensor_impl(store_, key, tensor, std::nullopt);
+        // Tensor inspection can call back into Python and replace the store.
+        auto client = store_;
+        auto info = extract_tensor_info(tensor, key);
+        auto results =
+            batch_put_tensor_infos_impl(client, {&key, 1}, {&info, 1}, config);
+        if (results.size() != 1) {
+            LOG(ERROR) << "put returned unexpected result count for key "
+                       << key;
+            return to_py_ret(ErrorCode::RPC_FAIL);
+        }
+        return results.front();
     }
 
-    int put_tensor_with_tp_impl(
-        std::shared_ptr<PyClient> client, const std::string& key,
-        py::object tensor,
-        const std::optional<WriteConfig>& config_opt = std::nullopt,
-        int tp_rank = 0, int tp_size = 1, int split_dim = 0,
-        WriteOperation operation = WriteOperation::Put) {
+    int put_tensor_with_tp(
+        const std::string& key, const py::object& tensor, int tp_size,
+        int split_dim,
+        const std::optional<WriteConfig>& config_opt = std::nullopt) {
+        if (tp_size <= 1) return put_tensor(key, tensor, config_opt);
+        if (!is_client_initialized() || use_dummy_client_) {
+            LOG(ERROR) << "Client not initialized or Dummy client not "
+                          "supported for tensors";
+            return to_py_ret(ErrorCode::INVALID_PARAMS);
+        }
+        auto client = store_;
         try {
             std::vector<std::string> tp_keys;
             tp_keys.reserve(tp_size);
@@ -593,7 +569,7 @@ class MooncakeStorePyWrapper {
                 return to_py_ret(ErrorCode::INVALID_PARAMS);
             }
             auto results = batch_put_tensor_infos_impl(client, tp_keys, *infos,
-                                                       config_opt, operation);
+                                                       config_opt);
             for (int ret : results) {
                 if (ret != 0) return ret;
             }
@@ -605,27 +581,18 @@ class MooncakeStorePyWrapper {
         }
     }
 
-    int put_tensor_with_tp(const std::string& key, py::object tensor,
-                           int tp_rank = 0, int tp_size = 1,
-                           int split_dim = 0) {
+    std::vector<int> batch_put_tensor(
+        const std::vector<std::string>& keys, const py::list& tensors_list,
+        const std::optional<WriteConfig>& config_opt = std::nullopt) {
         if (!is_client_initialized() || use_dummy_client_) {
-            LOG(ERROR) << "Client not initialized or Dummy client not "
-                          "supported for tensors";
-            return to_py_ret(ErrorCode::INVALID_PARAMS);
+            LOG(ERROR) << __func__ << " requires an initialized Real client";
+            return std::vector<int>(keys.size(),
+                                    to_py_ret(ErrorCode::INVALID_PARAMS));
         }
-        if (tp_size <= 1) return put_tensor(key, tensor);
 
-        return put_tensor_with_tp_impl(store_, key, tensor, std::nullopt,
-                                       tp_rank, tp_size, split_dim);
-    }
-
-    std::vector<int> batch_put_tensor_impl(
-        std::shared_ptr<PyClient> client, const std::vector<std::string>& keys,
-        const py::list& tensors_list,
-        const std::optional<WriteConfig>& config_opt = std::nullopt,
-        WriteOperation operation = WriteOperation::Put) {
-        if (py::len(tensors_list) != keys.size()) {
-            LOG(ERROR) << "batch_put_tensor keys and tensors size mismatch";
+        auto client = store_;
+        if (keys.size() != tensors_list.size() || keys.empty()) {
+            if (!keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
             return std::vector<int>(keys.size(),
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
         }
@@ -633,16 +600,13 @@ class MooncakeStorePyWrapper {
         for (size_t i = 0; i < keys.size(); ++i) {
             infos[i] = extract_tensor_info(tensors_list[i], keys[i]);
         }
-        return batch_put_tensor_infos_impl(client, keys, infos, config_opt,
-                                           operation);
+        return batch_put_tensor_infos_impl(client, keys, infos, config_opt);
     }
 
     std::vector<int> batch_put_tensor_infos_impl(
         const std::shared_ptr<PyClient>& client,
-        const std::vector<std::string>& keys,
-        const std::vector<PyTensorInfo>& infos,
-        const std::optional<WriteConfig>& config_opt,
-        WriteOperation operation) {
+        std::span<const std::string> keys, std::span<const PyTensorInfo> infos,
+        const std::optional<WriteConfig>& config_opt) {
         if (keys.size() != infos.size()) {
             LOG(ERROR)
                 << "put: keys and tensor infos must have the same length";
@@ -652,111 +616,81 @@ class MooncakeStorePyWrapper {
 
         std::vector<int> results(keys.size(), 0);
 
-        // The P2P writer copies payloads from host memory.
+        std::vector<std::string> valid_keys;
+        std::vector<std::span<const char>> metadata;
+        std::vector<std::span<const char>> values;
+        std::vector<size_t> original_indices;
+        valid_keys.reserve(keys.size());
+        metadata.reserve(keys.size());
+        values.reserve(keys.size());
+        original_indices.reserve(keys.size());
+
+        // Keep the owners in infos alive until the synchronous copy completes.
         for (size_t i = 0; i < infos.size(); ++i) {
             const auto& info = infos[i];
+            if (!info.valid() ||
+                info.metadata.header.data_offset != sizeof(info.metadata)) {
+                LOG(ERROR) << "Invalid tensor metadata for " << keys[i];
+                results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
             if (info.tensor_size != 0 &&
                 py::cast<std::string>(info.owner.attr("device").attr("type")) !=
                     "cpu") {
                 LOG(ERROR) << "Tensor for " << keys[i] << " must be on the CPU";
                 results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
+                continue;
             }
+
+            valid_keys.push_back(keys[i]);
+            metadata.emplace_back(reinterpret_cast<const char*>(&info.metadata),
+                                  sizeof(info.metadata));
+            values.emplace_back(reinterpret_cast<const char*>(info.data_ptr),
+                                info.tensor_size);
+            original_indices.push_back(i);
         }
 
-        // Prepare buffers and execute with the GIL released.
-        {
-            py::gil_scoped_release release_gil;
-
-            // Temporary containers for the batch operation
-            std::vector<std::string> valid_keys;
-            std::vector<void*> buffer_ptrs;
-            std::vector<size_t> buffer_sizes;
-            std::vector<size_t> original_indices;  // Map back to results
-
-            // Note: In batch mode, we need contiguous memory for Metadata +
-            // Data.
-            std::vector<std::unique_ptr<BufferHandle>> temp_allocations;
+        if (!valid_keys.empty()) {
             auto real_client = std::static_pointer_cast<RealClient>(client);
-            auto allocator = real_client->GetBufferAllocator();
-            if (!allocator) {
-                LOG(ERROR) << "Failed to get buffer allocator";
-                return std::vector<int>(keys.size(),
-                                        to_py_ret(ErrorCode::INVALID_PARAMS));
+            py::gil_scoped_release release_gil;
+            auto writes = real_client->batch_put_with_metadata(
+                valid_keys, metadata, values, config_opt);
+            if (writes.size() != original_indices.size()) {
+                LOG(ERROR) << "Batch tensor put returned " << writes.size()
+                           << " results for " << original_indices.size()
+                           << " valid inputs";
+                for (size_t index : original_indices) {
+                    results[index] = to_py_ret(ErrorCode::INTERNAL_ERROR);
+                }
+                return results;
             }
-            for (size_t i = 0; i < infos.size(); ++i) {
-                if (results[i] != 0) continue;
-                if (!infos[i].valid()) {
-                    results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
-                    continue;
-                }
-
-                const size_t data_offset = infos[i].metadata.header.data_offset;
-                const size_t total_size = data_offset + infos[i].tensor_size;
-                auto alloc_result = allocator->allocate(total_size);
-
-                if (!alloc_result) {
-                    LOG(ERROR)
-                        << "Failed to allocate buffer for key: " << keys[i];
-                    results[i] = to_py_ret(ErrorCode::NO_AVAILABLE_HANDLE);
-                    continue;
-                }
-
-                // Copy Metadata & Data
-                char* dst = static_cast<char*>(alloc_result->ptr());
-                std::memcpy(dst, &infos[i].metadata, data_offset);
-                if (infos[i].tensor_size != 0) {
-                    std::memcpy(
-                        dst + data_offset,
-                        reinterpret_cast<const void*>(infos[i].data_ptr),
-                        infos[i].tensor_size);
-                }
-
-                valid_keys.push_back(keys[i]);
-                buffer_ptrs.push_back(alloc_result->ptr());
-                buffer_sizes.push_back(total_size);
-                original_indices.push_back(i);
-
-                // Transfer ownership to temp_allocations so it survives until
-                // the batch write returns
-                temp_allocations.push_back(
-                    std::make_unique<BufferHandle>(std::move(*alloc_result)));
-            }
-
-            if (!valid_keys.empty()) {
-                std::vector<int> op_results = real_client->batch_put_from(
-                    valid_keys, buffer_ptrs, buffer_sizes, config_opt,
-                    operation);
-                apply_tensor_batch_results(results, original_indices,
-                                           op_results, "put");
+            for (size_t i = 0; i < writes.size(); ++i) {
+                results[original_indices[i]] = writes[i];
             }
         }
 
         return results;
     }
 
-    std::vector<int> batch_put_tensor(const std::vector<std::string>& keys,
-                                      const py::list& tensors_list) {
+    std::vector<int> batch_put_tensor_with_tp(
+        const std::vector<std::string>& base_keys, const py::list& tensors_list,
+        int tp_size, int split_dim,
+        const std::optional<WriteConfig>& config_opt = std::nullopt) {
+        if (tp_size <= 1) {
+            return batch_put_tensor(base_keys, tensors_list, config_opt);
+        }
         if (!is_client_initialized() || use_dummy_client_) {
             LOG(ERROR) << __func__ << " requires an initialized Real client";
-            return std::vector<int>(keys.size(),
+            return std::vector<int>(base_keys.size(),
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
         }
 
-        if (keys.size() != tensors_list.size() || keys.empty()) {
-            if (!keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
-            return std::vector<int>(keys.size(),
+        auto client = store_;
+        if (base_keys.size() != tensors_list.size() || base_keys.empty()) {
+            if (!base_keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
+            return std::vector<int>(base_keys.size(),
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
         }
-
-        return batch_put_tensor_impl(store_, keys, tensors_list, std::nullopt);
-    }
-
-    std::vector<int> batch_put_tensor_with_tp_impl(
-        std::shared_ptr<PyClient> client,
-        const std::vector<std::string>& base_keys, const py::list& tensors_list,
-        const std::optional<WriteConfig>& config_opt = std::nullopt,
-        int tp_rank = 0, int tp_size = 1, int split_dim = 0,
-        WriteOperation operation = WriteOperation::Put) {
         std::vector<std::string> all_chunk_keys;
         std::vector<PyTensorInfo> all_chunk_infos;
         std::vector<size_t> processed_indices;
@@ -792,7 +726,7 @@ class MooncakeStorePyWrapper {
             if (all_chunk_keys.empty()) return final_results;
 
             std::vector<int> chunk_results = batch_put_tensor_infos_impl(
-                client, all_chunk_keys, all_chunk_infos, config_opt, operation);
+                client, all_chunk_keys, all_chunk_infos, config_opt);
             if (chunk_results.size() != all_chunk_keys.size()) {
                 LOG(ERROR) << "Batch put with TP returned "
                            << chunk_results.size() << " results, expected "
@@ -824,98 +758,6 @@ class MooncakeStorePyWrapper {
         }
 
         return final_results;
-    }
-
-    std::vector<int> batch_put_tensor_with_tp(
-        const std::vector<std::string>& base_keys, const py::list& tensors_list,
-        int tp_rank = 0, int tp_size = 1, int split_dim = 0) {
-        if (tp_size <= 1) return batch_put_tensor(base_keys, tensors_list);
-        if (!is_client_initialized() || use_dummy_client_) {
-            LOG(ERROR) << __func__ << " requires an initialized Real client";
-            return std::vector<int>(base_keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-        }
-
-        if (base_keys.size() != tensors_list.size() || base_keys.empty()) {
-            if (!base_keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
-            return std::vector<int>(base_keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-        }
-
-        return batch_put_tensor_with_tp_impl(store_, base_keys, tensors_list,
-                                             std::nullopt, tp_rank, tp_size,
-                                             split_dim);
-    }
-
-    int pub_tensor(const std::string& key, py::object tensor,
-                   const std::optional<WriteConfig>& config_opt) {
-        if (!is_client_initialized() || use_dummy_client_) {
-            LOG(ERROR) << "Client not initialized or Dummy client not "
-                          "supported for tensors";
-            return to_py_ret(ErrorCode::INVALID_PARAMS);
-        }
-
-        return put_tensor_impl(store_, key, tensor, config_opt,
-                               WriteOperation::Publish);
-    }
-
-    int pub_tensor_with_tp(
-        const std::string& key, py::object tensor,
-        const std::optional<WriteConfig>& config_opt = std::nullopt,
-        int tp_rank = 0, int tp_size = 1, int split_dim = 0) {
-        if (!is_client_initialized() || use_dummy_client_) {
-            LOG(ERROR) << "Client not initialized or Dummy client not "
-                          "supported for tensors";
-            return to_py_ret(ErrorCode::INVALID_PARAMS);
-        }
-
-        if (tp_size <= 1) return pub_tensor(key, tensor, config_opt);
-
-        return put_tensor_with_tp_impl(store_, key, tensor, config_opt, tp_rank,
-                                       tp_size, split_dim,
-                                       WriteOperation::Publish);
-    }
-
-    std::vector<int> batch_pub_tensor(
-        const std::vector<std::string>& keys, const py::list& tensors_list,
-        const std::optional<WriteConfig>& config_opt = std::nullopt) {
-        if (!is_client_initialized() || use_dummy_client_) {
-            LOG(ERROR) << __func__ << " requires an initialized Real client";
-            return std::vector<int>(keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-        }
-
-        if (keys.size() != tensors_list.size() || keys.empty()) {
-            if (!keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
-            return std::vector<int>(keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-        }
-
-        return batch_put_tensor_impl(store_, keys, tensors_list, config_opt,
-                                     WriteOperation::Publish);
-    }
-
-    std::vector<int> batch_pub_tensor_with_tp(
-        const std::vector<std::string>& base_keys, const py::list& tensors_list,
-        const std::optional<WriteConfig>& config_opt = std::nullopt,
-        int tp_rank = 0, int tp_size = 1, int split_dim = 0) {
-        if (!is_client_initialized() || use_dummy_client_) {
-            LOG(ERROR) << __func__ << " requires an initialized Real client";
-            return std::vector<int>(base_keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-        }
-        if (tp_size <= 1)
-            return batch_pub_tensor(base_keys, tensors_list, config_opt);
-
-        if (base_keys.size() != tensors_list.size() || base_keys.empty()) {
-            if (!base_keys.empty()) LOG(ERROR) << "Size mismatch in batch_put";
-            return std::vector<int>(base_keys.size(),
-                                    to_py_ret(ErrorCode::INVALID_PARAMS));
-        }
-
-        return batch_put_tensor_with_tp_impl(
-            store_, base_keys, tensors_list, config_opt, tp_rank, tp_size,
-            split_dim, WriteOperation::Publish);
     }
 };
 
@@ -1250,53 +1092,95 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
         .def("get_tensor", &MooncakeStorePyWrapper::get_tensor, py::arg("key"),
              py::arg("config") = py::none(),
              "Get a PyTorch tensor from the store")
-        .def("put_tensor_with_tp", &MooncakeStorePyWrapper::put_tensor_with_tp,
-             py::arg("key"), py::arg("tensor"), py::arg("tp_rank") = 0,
-             py::arg("tp_size") = 1, py::arg("split_dim") = 0,
-             "Put a PyTorch tensor into the store, split into shards for "
-             "tensor parallelism.\n"
-             "The tensor is chunked immediately and stored as separate keys "
-             "(e.g., key_tp_0).")
-        .def("batch_put_tensor_with_tp",
-             &MooncakeStorePyWrapper::batch_put_tensor_with_tp,
-             py::arg("base_keys"), py::arg("tensors_list"),
-             py::arg("tp_rank") = 0, py::arg("tp_size") = 1,
-             py::arg("split_dim") = 0,
-             "Put a batch of PyTorch tensors into the store, splitting each "
-             "into shards for tensor parallelism.")
-        .def("put_tensor", &MooncakeStorePyWrapper::put_tensor, py::arg("key"),
-             py::arg("tensor"), "Put a PyTorch tensor into the store")
+        // Writes emit every shard. Keep tp_rank in the Python signatures.
+        .def(
+            "put_tensor_with_tp",
+            [](MooncakeStorePyWrapper& self, const std::string& key,
+               const py::object& tensor, int /*tp_rank*/, int tp_size,
+               int split_dim) {
+                return self.put_tensor_with_tp(key, tensor, tp_size, split_dim);
+            },
+            py::arg("key"), py::arg("tensor"), py::arg("tp_rank") = 0,
+            py::arg("tp_size") = 1, py::arg("split_dim") = 0,
+            "Put a PyTorch tensor into the store, split into shards for "
+            "tensor parallelism.\n"
+            "The tensor is chunked immediately and stored as separate keys "
+            "(e.g., key_tp_0).")
+        .def(
+            "batch_put_tensor_with_tp",
+            [](MooncakeStorePyWrapper& self,
+               const std::vector<std::string>& base_keys,
+               const py::list& tensors_list, int /*tp_rank*/, int tp_size,
+               int split_dim) {
+                return self.batch_put_tensor_with_tp(base_keys, tensors_list,
+                                                     tp_size, split_dim);
+            },
+            py::arg("base_keys"), py::arg("tensors_list"),
+            py::arg("tp_rank") = 0, py::arg("tp_size") = 1,
+            py::arg("split_dim") = 0,
+            "Put a batch of PyTorch tensors into the store, splitting each "
+            "into shards for tensor parallelism.")
+        .def(
+            "put_tensor",
+            [](MooncakeStorePyWrapper& self, const std::string& key,
+               const py::object& tensor) {
+                return self.put_tensor(key, tensor);
+            },
+            py::arg("key"), py::arg("tensor"),
+            "Put a PyTorch tensor into the store")
         .def("batch_get_tensor", &MooncakeStorePyWrapper::batch_get_tensor,
              py::arg("keys"), py::arg("config") = py::none(),
              "Get a batch of PyTorch tensors from the store")
-        .def("batch_put_tensor", &MooncakeStorePyWrapper::batch_put_tensor,
-             py::arg("keys"), py::arg("tensors_list"),
-             "Put a batch of PyTorch tensors into the store")
-        .def("pub_tensor", &MooncakeStorePyWrapper::pub_tensor, py::arg("key"),
+        .def(
+            "batch_put_tensor",
+            [](MooncakeStorePyWrapper& self,
+               const std::vector<std::string>& keys,
+               const py::list& tensors_list) {
+                return self.batch_put_tensor(keys, tensors_list);
+            },
+            py::arg("keys"), py::arg("tensors_list"),
+            "Put a batch of PyTorch tensors into the store")
+        .def("pub_tensor", &MooncakeStorePyWrapper::put_tensor, py::arg("key"),
              py::arg("tensor"), py::arg("config") = py::none(),
              "Publish a PyTorch tensor with configurable replication settings")
-        .def("batch_pub_tensor", &MooncakeStorePyWrapper::batch_pub_tensor,
+        .def("batch_pub_tensor", &MooncakeStorePyWrapper::batch_put_tensor,
              py::arg("keys"), py::arg("tensors_list"),
              py::arg("config") = py::none(),
              "Publish a batch of PyTorch tensors into the store with "
              "configurable replication settings")
-        .def("pub_tensor_with_tp", &MooncakeStorePyWrapper::pub_tensor_with_tp,
-             py::arg("key"), py::arg("tensor"), py::arg("config") = py::none(),
-             py::arg("tp_rank") = 0, py::arg("tp_size") = 1,
-             py::arg("split_dim") = 0,
-             "Publish a PyTorch tensor into the store with configurable "
-             "replication settings, split into shards for "
-             "tensor parallelism.\n"
-             "The tensor is chunked immediately and stored as separate keys "
-             "(e.g., key_tp_0).")
-        .def("batch_pub_tensor_with_tp",
-             &MooncakeStorePyWrapper::batch_pub_tensor_with_tp,
-             py::arg("base_keys"), py::arg("tensors_list"),
-             py::arg("config") = py::none(), py::arg("tp_rank") = 0,
-             py::arg("tp_size") = 1, py::arg("split_dim") = 0,
-             "Publish a batch of PyTorch tensors into the store with "
-             "configurable replication settings, splitting each "
-             "into shards for tensor parallelism.")
+        .def(
+            "pub_tensor_with_tp",
+            [](MooncakeStorePyWrapper& self, const std::string& key,
+               const py::object& tensor,
+               const std::optional<WriteConfig>& config, int /*tp_rank*/,
+               int tp_size, int split_dim) {
+                return self.put_tensor_with_tp(key, tensor, tp_size, split_dim,
+                                               config);
+            },
+            py::arg("key"), py::arg("tensor"), py::arg("config") = py::none(),
+            py::arg("tp_rank") = 0, py::arg("tp_size") = 1,
+            py::arg("split_dim") = 0,
+            "Publish a PyTorch tensor into the store with configurable "
+            "replication settings, split into shards for "
+            "tensor parallelism.\n"
+            "The tensor is chunked immediately and stored as separate keys "
+            "(e.g., key_tp_0).")
+        .def(
+            "batch_pub_tensor_with_tp",
+            [](MooncakeStorePyWrapper& self,
+               const std::vector<std::string>& base_keys,
+               const py::list& tensors_list,
+               const std::optional<WriteConfig>& config, int /*tp_rank*/,
+               int tp_size, int split_dim) {
+                return self.batch_put_tensor_with_tp(
+                    base_keys, tensors_list, tp_size, split_dim, config);
+            },
+            py::arg("base_keys"), py::arg("tensors_list"),
+            py::arg("config") = py::none(), py::arg("tp_rank") = 0,
+            py::arg("tp_size") = 1, py::arg("split_dim") = 0,
+            "Publish a batch of PyTorch tensors into the store with "
+            "configurable replication settings, splitting each "
+            "into shards for tensor parallelism.")
         .def("get_tensor_into", &MooncakeStorePyWrapper::get_tensor_into,
              py::arg("key"), py::arg("buffer_ptr"), py::arg("size"),
              py::arg("config") = py::none(),
