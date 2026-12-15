@@ -36,6 +36,8 @@
 #ifndef _WIN32
 #include <asio.hpp>
 #include <ylt/coro_http/coro_http_server.hpp>
+
+#include "http_body_limit.h"
 #endif
 
 namespace mooncake {
@@ -138,6 +140,8 @@ class TestHttpMetadataServer {
     explicit TestHttpMetadataServer(uint16_t port)
         : port_(port),
           server_(std::make_unique<coro_http::coro_http_server>(1, port)) {
+        // Copied onto each connection at accept time.
+        server_->set_max_http_body_size(kMaxHttpBodyBytes);
         initServer();
     }
 

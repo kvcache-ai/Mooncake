@@ -17,6 +17,7 @@ ci_start_service master "$RUNNER_TEMP/mooncake-master.log" mooncake_master \
   --enable_http_metadata_server=true
 ci_wait_service master 50051 8080
 
+python -m unittest discover -s mooncake-wheel/tests -p test_remove_by_prefixes.py
 python scripts/test_upsert_api.py
 python -m unittest mooncake-wheel.tests.test_weight_snapshot_api
 python python/tests/store/async_store_integration.py

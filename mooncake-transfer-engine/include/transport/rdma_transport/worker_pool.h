@@ -129,6 +129,9 @@ class WorkerPool {
     int performPollCq(int thread_id, bool defer_local_redispatch = false);
     void processCompletions(int thread_id, const std::vector<ibv_wc> &wc_list,
                             bool defer_local_redispatch = false);
+    void processCompletions(int thread_id, const ibv_wc *wc_arr,
+                            size_t wc_count,
+                            bool defer_local_redispatch = false);
 
     void redispatch(std::vector<Transport::Slice *> &slice_list, int thread_id,
                     bool handoff_to_local_worker = false,

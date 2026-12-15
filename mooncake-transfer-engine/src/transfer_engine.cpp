@@ -405,6 +405,10 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
     impl_->setAutoDiscover(config);
 }
 
+void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
+    impl_->setRdmaNotifyEnabled(enabled);
+}
+
 void* TransferEngine::getBaseAddr() { return impl_->getBaseAddr(); }
 
 void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
@@ -1300,6 +1304,10 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
     if (!use_tent_) impl_->setAutoDiscover(config);
 }
 
+void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
+    if (!use_tent_) impl_->setRdmaNotifyEnabled(enabled);
+}
+
 void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
     if (!use_tent_) {
         impl_->setWhitelistFilters(std::move(filters));
@@ -1403,6 +1411,11 @@ std::string TransferEngine::showLinks(bool json) const {
 #endif
 
 namespace mooncake {
+
+void TransferEngine::releaseFailedRegistrationBuffer(OwnedBuffer buffer) {
+    if (!use_tent_ && impl_)
+        impl_->releaseFailedRegistrationBuffer(std::move(buffer));
+}
 
 bool TransferEngine::isBatchSubmitEligible(size_t count) const {
 #ifdef USE_TENT
@@ -1532,15 +1545,13 @@ std::optional<Status> TransferEngine::tryParallelBatchTransfer(
             << " descriptors=" << count;
     int device = -1;
 #ifdef USE_CUDA
-    const auto cuda_status = cudaGetDevice(&device);
-    if (cuda_status == cudaErrorNoDevice ||
-        cuda_status == cudaErrorInsufficientDriver ||
-        cuda_status == cudaErrorInitializationError) {
-        // Host-only transfers also work without an initialized CUDA runtime.
+    // Host-only transfers also work without an initialized CUDA runtime.
+    // A missing GPU, an uninitialized driver, and the CI driver stub all
+    // fail this query with different codes. There is no caller device to
+    // propagate, so the workers skip cudaSetDevice.
+    if (cudaGetDevice(&device) != cudaSuccess) {
         device = -1;
         (void)cudaGetLastError();
-    } else if (cuda_status != cudaSuccess) {
-        return Status::Context("Could not capture batch submit CUDA device");
     }
 #endif
     // Workers mutate distinct vectors; retain every vector until parent join.

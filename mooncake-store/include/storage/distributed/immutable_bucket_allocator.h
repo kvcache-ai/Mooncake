@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <ylt/util/tl/expected.hpp>
@@ -120,6 +121,10 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     PendingEviction PrepareEviction();
     PendingEviction PrepareEvictionForAllocationFailure();
+    // A forced allocation retry ignores the watermarks. Both scans skip
+    // buckets already checked in this pass, even if reads reorder the LRU.
+    PendingEviction PrepareEviction(
+        bool force_one, const std::unordered_set<int64_t>& excluded);
     // Callers coordinating external metadata validate it before committing
     // the allocator state, drop the bucket's replicas from it after, and
     // delete the file only once no metadata refers to it and no reader may
@@ -171,7 +176,6 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
                          BucketEntry& entry);
     void TouchLruLocked(int64_t bucket_id);
     void AbortEvictionLocked(PendingEviction& pending, bool warm);
-    PendingEviction PrepareEvictionLocked(bool force_one);
     uint64_t UsedBytesLocked() const;
 
     std::string fsdir_;

@@ -25,6 +25,7 @@
 
 #include "allocator.h"
 #include "ha_metric_manager.h"
+#include "http_body_limit.h"
 #include "master_metric_manager.h"
 #include "rpc_service.h"
 #include "types.h"
@@ -267,7 +268,10 @@ MasterAdminServer::MasterAdminServer(uint16_t http_port,
     : http_port_(http_port),
       http_host_(std::move(http_host)),
       enable_metric_reporting_(enable_metric_reporting),
-      http_server_(4, http_port, http_host_) {}
+      http_server_(4, http_port, http_host_) {
+    // Copied onto each connection at accept time.
+    http_server_.set_max_http_body_size(kMaxHttpBodyBytes);
+}
 
 MasterAdminServer::~MasterAdminServer() { Stop(); }
 
@@ -334,11 +338,32 @@ void MasterAdminServer::Stop() {
         metric_report_stop_sem_.release();
         metric_report_thread_.join();
     }
+    std::function<ha::MasterRuntimeState()> prev_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_provider = std::move(runtime_state_provider_);
+        runtime_state_provider_ = {};
+    }
 }
 
 void MasterAdminServer::SetRuntimeState(ha::MasterRuntimeState state) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    state_ = state;
+    std::function<ha::MasterRuntimeState()> prev_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_provider = std::move(runtime_state_provider_);
+        runtime_state_provider_ = {};
+        state_ = state;
+    }
+}
+
+void MasterAdminServer::SetRuntimeStateProvider(
+    std::function<ha::MasterRuntimeState()> provider) {
+    std::function<ha::MasterRuntimeState()> prev_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_provider = std::move(runtime_state_provider_);
+        runtime_state_provider_ = std::move(provider);
+    }
 }
 
 void MasterAdminServer::SetObservedLeader(
@@ -378,13 +403,22 @@ void MasterAdminServer::SetServiceAvailable(bool available) {
 }
 
 MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    return RuntimeSnapshot{
-        .state = state_,
-        .leader_view = leader_view_,
-        .service = service_,
-        .service_available = service_available_,
-    };
+    RuntimeSnapshot snapshot;
+    std::function<ha::MasterRuntimeState()> state_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        snapshot = RuntimeSnapshot{
+            .state = state_,
+            .leader_view = leader_view_,
+            .service = service_,
+            .service_available = service_available_,
+        };
+        state_provider = runtime_state_provider_;
+    }
+    if (state_provider) {
+        snapshot.state = state_provider();
+    }
+    return snapshot;
 }
 
 std::string MasterAdminServer::BuildMetricsText() const {
@@ -635,7 +669,8 @@ void MasterAdminServer::HandleQueryKey(coro_http::coro_http_request& req,
                                        coro_http::coro_http_response& resp) {
     WithActiveService(resp, [&](auto service) {
         auto key = req.get_query_value("key");
-        auto get_result = service->GetReplicaList(std::string(key), "default");
+        auto get_result =
+            service->GetReplicaListForAdmin(std::string(key), "default");
         resp.add_header("Content-Type", "application/json; charset=utf-8");
         if (get_result) {
             std::string ss = "{\"success\":true,\"data\":[";
@@ -1407,6 +1442,67 @@ void MasterAdminServer::HandleSoftPin(coro_http::coro_http_request& req,
     });
 }
 
+struct HttpBatchRemoveRequest {
+    std::string tenant_id{"default"};
+    std::vector<std::string> keys;
+};
+YLT_REFL(HttpBatchRemoveRequest, tenant_id, keys);
+
+struct HttpBatchRemoveResult {
+    std::string key;
+    int32_t error_code{0};
+};
+YLT_REFL(HttpBatchRemoveResult, key, error_code);
+
+struct HttpBatchRemoveResponse {
+    std::vector<HttpBatchRemoveResult> results;
+};
+YLT_REFL(HttpBatchRemoveResponse, results);
+
+void MasterAdminServer::HandleBatchRemove(coro_http::coro_http_request& req,
+                                          coro_http::coro_http_response& resp) {
+    HttpBatchRemoveRequest request;
+    try {
+        const auto body = req.get_body();
+        auto cursor = body.begin();
+        auto end = body.end();
+        struct_json::from_json(request, cursor, end);
+        if (!std::all_of(cursor, end, [](char ch) {
+                return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+            })) {
+            WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                               ErrorCode::INVALID_PARAMS,
+                               "Unexpected content after JSON body");
+            return;
+        }
+    } catch (const std::exception& e) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           std::string("Invalid JSON body: ") + e.what());
+        return;
+    }
+    if (request.keys.empty() || request.keys.size() > 4096 ||
+        !TenantId(request.tenant_id).IsValid()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "Expected 1..4096 keys and a valid tenant_id");
+        return;
+    }
+    WithActiveService(resp, [&](auto service) {
+        const auto results = service->BatchRemove(request.keys, /*force=*/false,
+                                                  request.tenant_id);
+        HttpBatchRemoveResponse payload;
+        payload.results.reserve(results.size());
+        for (size_t i = 0; i < results.size(); ++i) {
+            payload.results.push_back(
+                {request.keys[i],
+                 static_cast<int32_t>(results[i] ? ErrorCode::OK
+                                                 : results[i].error())});
+        }
+        WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+    });
+}
+
 struct HttpRemoveAllResponse {
     bool success{true};
     long removed_count{0};
@@ -1561,6 +1657,11 @@ void MasterAdminServer::RegisterHandler() {
         "/batch_query_keys",
         [this](coro_http_request& req, coro_http_response& resp) {
             HandleBatchQueryKeys(req, resp);
+        });
+    http_server_.set_http_handler<POST>(
+        "/api/v1/batch_remove",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleBatchRemove(req, resp);
         });
     http_server_.set_http_handler<POST>(
         "/api/v1/remove_all",

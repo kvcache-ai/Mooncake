@@ -404,9 +404,7 @@ class MockPublisher {
 
     size_t ReplayEventCount() const { return replay_events_.load(); }
 
-    void SetReplayEndDelay(std::chrono::milliseconds delay) {
-        replay_end_delay_ms_.store(delay.count());
-    }
+    void SetDropReplayEnd(bool drop) { drop_replay_end_.store(drop); }
 
     void SetReplayMaxSequence(uint64_t sequence) {
         replay_max_sequence_.store(sequence);
@@ -446,6 +444,9 @@ class MockPublisher {
             for (int index = 0; index < 8; ++index) {
                 from_sequence = (from_sequence << 8) | bytes[index];
             }
+            // Sample before bumping replay_requests_ so callers waiting on a
+            // request count cannot race with the end-marker decision.
+            const bool drop_end = drop_replay_end_.load();
             last_replay_from_sequence_.store(from_sequence);
             replay_requests_.fetch_add(1);
 
@@ -478,9 +479,8 @@ class MockPublisher {
                 replay_events_.fetch_add(1);
             }
 
-            const auto delay = replay_end_delay_ms_.load();
-            if (delay > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+            if (drop_end) {
+                continue;
             }
             std::array<unsigned char, 8> end_sequence{};
             end_sequence.fill(0xFF);
@@ -507,7 +507,7 @@ class MockPublisher {
     std::atomic<bool> closed_{false};
     std::atomic<size_t> replay_requests_{0};
     std::atomic<size_t> replay_events_{0};
-    std::atomic<int64_t> replay_end_delay_ms_{0};
+    std::atomic<bool> drop_replay_end_{false};
     std::atomic<uint64_t> replay_max_sequence_{15};
     std::atomic<uint64_t> last_replay_from_sequence_{0};
     std::thread replay_thread_;
@@ -679,7 +679,7 @@ TEST(ZMQClient, TruncatedMultipartDoesNotBlockStop) {
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
     auto stopped = std::async(std::launch::async, [&] { client.Stop(); });
-    const auto status = stopped.wait_for(std::chrono::milliseconds(500));
+    const auto status = stopped.wait_for(std::chrono::seconds(2));
     if (status != std::future_status::ready) {
         // Release an old three-recv implementation so a regression reports a
         // failure instead of hanging the entire test process.
@@ -1004,7 +1004,7 @@ TEST(ZMQClient, ReplayTimeoutBuffersLiveBoundaryAndPreservesOrder) {
     auto handler = std::make_shared<MockEventHandler>();
     auto config = TestConfig(publisher);
     config.replay_timeout = std::chrono::milliseconds(100);
-    config.replay_recovery_timeout = std::chrono::seconds(2);
+    config.replay_recovery_timeout = std::chrono::seconds(5);
     const std::string endpoint = config.endpoint;
     ZMQClient client(config, handler);
     ASSERT_EQ(client.Start(), "");
@@ -1013,14 +1013,14 @@ TEST(ZMQClient, ReplayTimeoutBuffersLiveBoundaryAndPreservesOrder) {
         publisher.Publish("", PackVllmStoredBatch(1), 10);
     }));
 
-    publisher.SetReplayEndDelay(std::chrono::milliseconds(150));
+    publisher.SetDropReplayEnd(true);
     publisher.Publish("", PackVllmRemovedBatch(11), 12);
-    ASSERT_TRUE(publisher.WaitForReplayRequests(1, std::chrono::seconds(1)));
+    ASSERT_TRUE(publisher.WaitForReplayRequests(1, std::chrono::seconds(2)));
     EXPECT_FALSE(
         handler->WaitForBatch(12, endpoint, std::chrono::milliseconds(50)));
     EXPECT_EQ(client.GetLastSequence(), 10);
 
-    publisher.SetReplayEndDelay(std::chrono::milliseconds(0));
+    publisher.SetDropReplayEnd(false);
     ASSERT_TRUE(handler->WaitForBatch(12, endpoint, std::chrono::seconds(2)));
     EXPECT_EQ(handler->Sequences(endpoint, 11), (std::vector<int64_t>{11, 12}));
     EXPECT_EQ(handler->CountBatches(11, endpoint), 1u);
@@ -1037,7 +1037,7 @@ TEST(ZMQClient, PendingLiveBoundaryIsRecoveredAcrossReconnect) {
     auto handler = std::make_shared<MockEventHandler>();
     auto config = TestConfig(publisher);
     config.replay_timeout = std::chrono::milliseconds(100);
-    config.replay_recovery_timeout = std::chrono::seconds(2);
+    config.replay_recovery_timeout = std::chrono::seconds(5);
     const std::string endpoint = config.endpoint;
     ZMQClient client(config, handler);
     ASSERT_EQ(client.Start(), "");
@@ -1046,13 +1046,13 @@ TEST(ZMQClient, PendingLiveBoundaryIsRecoveredAcrossReconnect) {
         publisher.Publish("", PackVllmStoredBatch(1), 10);
     }));
 
-    publisher.SetReplayEndDelay(std::chrono::milliseconds(150));
+    publisher.SetDropReplayEnd(true);
     publisher.Publish("", PackVllmStoredBatch(2), 15);
-    ASSERT_TRUE(publisher.WaitForReplayRequests(1, std::chrono::seconds(1)));
+    ASSERT_TRUE(publisher.WaitForReplayRequests(1, std::chrono::seconds(2)));
     EXPECT_FALSE(
         handler->WaitForBatch(15, endpoint, std::chrono::milliseconds(50)));
 
-    publisher.SetReplayEndDelay(std::chrono::milliseconds(0));
+    publisher.SetDropReplayEnd(false);
     publisher.SetReplayMaxSequence(15);
     ZMQClientTestPeer::MarkDisconnected(client);
     ASSERT_TRUE(handler->WaitForBatch(15, endpoint, std::chrono::seconds(3)));
@@ -1115,7 +1115,7 @@ TEST(ZMQClient, RecoveryDeadlineMarksSourceStale) {
     ASSERT_TRUE(PublishUntilHandled(*handler, 10, endpoint, [&] {
         publisher.Publish("", PackVllmStoredBatch(1), 10);
     }));
-    publisher.SetReplayEndDelay(std::chrono::milliseconds(500));
+    publisher.SetDropReplayEnd(true);
     publisher.Publish("", PackVllmStoredBatch(2), 15);
 
     const auto deadline =

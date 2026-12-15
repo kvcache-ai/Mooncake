@@ -1329,6 +1329,41 @@ TEST(TransportSelectorTest, ConfigBasedPolicySelection) {
     EXPECT_EQ(selector.select(ctx, transports).transport, HP_TCP);
 }
 
+TEST(TransportSelectorTest, MnnvlPreferenceRequiresExportedPeerBuffer) {
+    auto conf = std::make_shared<Config>();
+    ASSERT_TRUE(conf->load(R"({"policy":[{"name":"peer","segment_type":"memory",
+        "transports":["mnnvl","rdma"]}]})")
+                    .ok());
+    TransportSelector selector(conf);
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    for (auto type : {MNNVL, RDMA}) {
+        auto backend = std::make_shared<FakeTransport>(type);
+        backend->setGpuToGpu(true);
+        transports[type] = backend;
+    }
+    std::vector<TransportType> registered = {RDMA};
+    SelectionContext ctx{};
+    ctx.segment_type = SegmentType::Memory;
+    ctx.local_memory_type = ctx.remote_memory_type = MTYPE_CUDA;
+    ctx.buffer_transports = &registered;
+
+    EXPECT_EQ(selector.select(ctx, transports).transport, RDMA);
+    EXPECT_EQ(selector.select(ctx, transports, 0, MNNVL).transport, UNSPEC);
+    ctx.rdma_device_direct = false;
+    EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC);
+    ctx.rdma_device_direct = true;
+    ctx.same_machine = true;  // A peer process still needs an exported handle.
+    EXPECT_EQ(selector.select(ctx, transports).transport, RDMA);
+    ctx.local_segment = true;  // A process-local copy does not import a handle.
+    EXPECT_EQ(selector.select(ctx, transports).transport, MNNVL);
+
+    ctx.local_segment = ctx.same_machine = false;
+    registered.push_back(MNNVL);
+    EXPECT_EQ(selector.select(ctx, transports).transport, MNNVL);
+    EXPECT_EQ(selector.select(ctx, transports, 1).transport, RDMA);
+}
+
 TEST(TransportSelectorTest, PolicyCanPreferUb) {
     auto conf = std::make_shared<Config>();
     json policy;

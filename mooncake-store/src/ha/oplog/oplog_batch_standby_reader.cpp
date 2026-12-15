@@ -170,7 +170,11 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
     }
     for (const auto& batch : batches) {
         if (batch.batch_id > prefix.batch_id) {
-            break;
+            // Reached a newer batch before seeing prefix.batch_id; fail closed
+            // so PollOnce classifies compaction instead of reporting more
+            // pages.
+            SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, false);
+            return result;
         }
         // Every batch after this one must contain a higher sequence.
         if (batch.last_seq > prefix.last_seq ||

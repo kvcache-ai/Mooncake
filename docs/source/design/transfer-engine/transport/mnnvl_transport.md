@@ -33,6 +33,19 @@ Implementation entry points:
 `NvlinkTransport`. Installing a transport is also distinct from selecting it
 for a particular request.
 
+For example, with both transports enabled and strict mode off, an inline
+`MC_TENT_CONF` policy can prefer MNNVL:
+
+```json
+{"policy":[{"name":"prefer_mnnvl","segment_type":"memory","transports":["mnnvl","rdma"]}]}
+```
+
+With no transport hint, native TENT skips MNNVL if the peer buffer does not
+advertise an MNNVL registration, even for another process on the same host.
+It selects RDMA only if RDMA can serve the transfer. A process-local copy
+needs no remote export; a pinned MNNVL request cannot silently switch to RDMA
+at selection.
+
 The classic path already caches caller-sync events and CUDA streams per thread
 and device. F2 adds a different resource: reusable **completion events** for
 native TENT submission groups, together with shared polling.
