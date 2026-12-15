@@ -797,8 +797,10 @@ fn execute_restore_promotion(client: &StoreClient, task: &RestorePromotionTask) 
     let cas = match cas_result {
         Ok(cas) => cas,
         Err(error) => {
-            client.release_only_legacy_reservations_after_unknown_route_publish(
+            client.handle_route_publish_error(
+                &error,
                 &reservations,
+                None,
                 "restore_promote_route_cas_outcome_unknown",
             );
             return Err(error);
@@ -1579,6 +1581,7 @@ fn promote_materialized_cold_backing(
             release_owner_restore_reservation(storage_owner, route, &reservation, "route_race");
             Ok(None)
         }
+        Err(error @ StoreError::RouteCasUnknown(_)) => Err(error),
         Err(error) => {
             release_owner_restore_reservation(storage_owner, route, &reservation, "error");
             Err(error)
@@ -2344,8 +2347,7 @@ pub(in super::super) struct OwnerColdRestoreStagingContext {
 
 /// Phase 2: route CAS update (not on waiter critical path).
 /// On success the route gains a DRAM replica referencing the segment slot.
-/// On failure the reservation is released (safe: RDMA readers have already
-/// completed by the time CAS round-trips finish, ~2-4ms after publish).
+/// A lost CAS reply may leave the route referencing the reserved segment slot.
 pub(in super::super) fn execute_owner_cold_restore_cas_phase(
     storage_owner: &StorageOwnerState,
     ctx: OwnerColdRestoreCasContext,
@@ -2405,6 +2407,14 @@ pub(in super::super) fn execute_owner_cold_restore_cas_phase(
                 runtime = %storage_owner.runtime,
                 route_key = %ctx.route.key.0,
                 "owner cold restore CAS race — reservation released"
+            );
+        }
+        Err(error @ StoreError::RouteCasUnknown(_)) => {
+            warn!(
+                runtime = %storage_owner.runtime,
+                route_key = %ctx.route.key.0,
+                error = %error,
+                "retaining owner cold restore reservation after unknown CAS outcome"
             );
         }
         Err(error) => {
