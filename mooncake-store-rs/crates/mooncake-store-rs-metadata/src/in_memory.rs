@@ -1350,6 +1350,7 @@ mod tests {
 
     fn sample_route(key_str: &str, owner_id: &str, seg_name: &str) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key_str),
             namespace: None,
             logical_key: None,
