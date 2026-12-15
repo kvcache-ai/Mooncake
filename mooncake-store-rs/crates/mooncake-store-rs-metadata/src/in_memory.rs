@@ -949,29 +949,26 @@ impl MetadataBackend for InMemoryMetadataBackend {
             }
         }
 
-        let mut quota = state
-            .tenant_quota_states
-            .get(&scope)
-            .cloned()
-            .unwrap_or_else(|| TenantQuotaState {
-                scope: scope.clone(),
-                version: 0,
-                used_bytes: 0,
-                used_objects: 0,
-                pending_reserved_bytes: 0,
-                pending_reserved_objects: 0,
-                updated_at_ms: request.created_at_ms,
-                updated_by: request.writer_runtime.to_string(),
-            });
-        quota.validate()?;
+        let (used_bytes, used_objects, pending_reserved_bytes, pending_reserved_objects) =
+            match state.tenant_quota_states.get(&scope) {
+                Some(quota) => {
+                    quota.validate()?;
+                    (
+                        quota.used_bytes,
+                        quota.used_objects,
+                        quota.pending_reserved_bytes,
+                        quota.pending_reserved_objects,
+                    )
+                }
+                None => (0, 0, 0, 0),
+            };
 
         let positive_bytes = non_negative_i64_to_u64(request.delta_bytes.max(0), "delta_bytes")?;
         let positive_objects =
             non_negative_i64_to_u64(request.delta_objects.max(0), "delta_objects")?;
         if let Some(limit) = request.limit.max_bytes.filter(|_| positive_bytes > 0) {
-            let admitted = quota
-                .used_bytes
-                .checked_add(quota.pending_reserved_bytes)
+            let admitted = used_bytes
+                .checked_add(pending_reserved_bytes)
                 .and_then(|value| value.checked_add(positive_bytes))
                 .ok_or_else(|| {
                     StoreError::InvalidState(format!(
@@ -985,8 +982,8 @@ impl MetadataBackend for InMemoryMetadataBackend {
                     message: format!(
                         "tenant quota bytes exceeded for {}: used={} pending={} requested={} limit={}",
                         scope.tenant,
-                        quota.used_bytes,
-                        quota.pending_reserved_bytes,
+                        used_bytes,
+                        pending_reserved_bytes,
                         positive_bytes,
                         limit
                     ),
@@ -1000,9 +997,8 @@ impl MetadataBackend for InMemoryMetadataBackend {
                     scope.tenant
                 ))
             })?;
-            let admitted = quota
-                .used_objects
-                .checked_add(quota.pending_reserved_objects)
+            let admitted = used_objects
+                .checked_add(pending_reserved_objects)
                 .and_then(|value| value.checked_add(positive_objects))
                 .ok_or_else(|| {
                     StoreError::InvalidState(format!(
@@ -1016,8 +1012,8 @@ impl MetadataBackend for InMemoryMetadataBackend {
                     message: format!(
                         "tenant quota objects exceeded for {}: used={} pending={} requested={} limit={}",
                         scope.tenant,
-                        quota.used_objects,
-                        quota.pending_reserved_objects,
+                        used_objects,
+                        pending_reserved_objects,
                         positive_objects,
                         limit
                     ),
@@ -1025,19 +1021,16 @@ impl MetadataBackend for InMemoryMetadataBackend {
             }
         }
 
-        quota.pending_reserved_bytes = apply_positive_delta(
-            quota.pending_reserved_bytes,
+        let next_pending_bytes = apply_positive_delta(
+            pending_reserved_bytes,
             request.delta_bytes,
             "pending_reserved_bytes",
         )?;
-        quota.pending_reserved_objects = apply_positive_delta(
-            quota.pending_reserved_objects,
+        let next_pending_objects = apply_positive_delta(
+            pending_reserved_objects,
             request.delta_objects,
             "pending_reserved_objects",
         )?;
-        quota.version = quota.version.saturating_add(1);
-        quota.updated_at_ms = request.created_at_ms;
-        quota.updated_by = request.writer_runtime.to_string();
 
         let reservation = TenantQuotaReservation {
             reservation_id: request.reservation_id.clone(),
@@ -1053,7 +1046,31 @@ impl MetadataBackend for InMemoryMetadataBackend {
             writer_runtime: request.writer_runtime.clone(),
         };
         reservation.validate()?;
-        state.tenant_quota_states.insert(scope, quota.clone());
+
+        let quota = match state.tenant_quota_states.get_mut(&scope) {
+            Some(quota) => {
+                quota.pending_reserved_bytes = next_pending_bytes;
+                quota.pending_reserved_objects = next_pending_objects;
+                quota.version = quota.version.saturating_add(1);
+                quota.updated_at_ms = request.created_at_ms;
+                quota.updated_by = request.writer_runtime.to_string();
+                quota.clone()
+            }
+            None => {
+                let quota = TenantQuotaState {
+                    scope: scope.clone(),
+                    version: 1,
+                    used_bytes: 0,
+                    used_objects: 0,
+                    pending_reserved_bytes: next_pending_bytes,
+                    pending_reserved_objects: next_pending_objects,
+                    updated_at_ms: request.created_at_ms,
+                    updated_by: request.writer_runtime.to_string(),
+                };
+                state.tenant_quota_states.insert(scope, quota.clone());
+                quota
+            }
+        };
         state
             .tenant_quota_reservations
             .insert(request.reservation_id.clone(), reservation.clone());
@@ -2280,6 +2297,65 @@ mod tests {
             .abort_tenant_quota("")
             .expect_err("empty reservation_id must be rejected");
         assert!(matches!(err, StoreError::InvalidState(_)));
+    }
+
+    #[test]
+    fn tenant_quota_abort_underflow_is_atomic_and_preserves_state() {
+        let metadata = InMemoryMetadataBackend::new();
+        let scope =
+            TenantPolicyScope::new("tenant-abort-underflow", None::<String>, None::<String>);
+        let writer = ClientRuntimeId::new("writer", ClientEpoch(1));
+
+        metadata
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-abort-underflow".to_string(),
+                scope: scope.clone(),
+                key: ObjectKey::new("tenant-abort-underflow::key"),
+                expected_object_version: None,
+                delta_bytes: 32,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(1024),
+                    max_objects: Some(10),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 10,
+                writer_runtime: writer,
+            })
+            .expect("reservation should succeed");
+
+        // Force pending_reserved_objects underflow while pending_reserved_bytes has enough room.
+        metadata
+            .state
+            .write()
+            .tenant_quota_states
+            .get_mut(&scope)
+            .expect("quota state should exist")
+            .pending_reserved_objects = 0;
+
+        let err = metadata
+            .abort_tenant_quota("resv-abort-underflow")
+            .expect_err("pending_reserved_objects underflow must fail abort");
+        assert!(matches!(err, StoreError::InvalidState(_)));
+
+        let quota = metadata
+            .get_tenant_quota_state(&scope)
+            .expect("lookup should succeed")
+            .expect("quota state should exist");
+        assert_eq!(
+            quota.pending_reserved_bytes, 32,
+            "failed abort must not partially decrement pending_reserved_bytes"
+        );
+        assert_eq!(quota.pending_reserved_objects, 0);
+        assert_eq!(quota.version, 1);
+        assert_eq!(
+            metadata
+                .get_tenant_quota_reservation("resv-abort-underflow")
+                .expect("lookup should succeed")
+                .expect("reservation should remain")
+                .state,
+            TenantQuotaReservationState::Pending
+        );
     }
 
     fn make_lease(stable_id: &str, epoch: u64) -> ClientLease {
