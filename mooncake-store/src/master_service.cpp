@@ -5301,16 +5301,6 @@ std::string_view ExtractPreferredMemorySegment(
     return preferred;
 }
 
-ReplicateConfig BuildSingleKeyFallbackConfig(
-    const ReplicateConfig& config, size_t key_index,
-    const std::string& preferred_segment) {
-    ReplicateConfig key_config = config.ForSingleKey(key_index);
-    if (!preferred_segment.empty()) {
-        key_config.preferred_segment = preferred_segment;
-    }
-    return key_config;
-}
-
 }  // namespace
 
 struct MasterService::KeyWriteHints {
@@ -6284,12 +6274,18 @@ MasterService::BatchPutStart(const UUID& client_id,
         ns = nullptr;
         if (shared_lock.owns_lock()) shared_lock.unlock();
     };
+    std::optional<ReplicateConfig> fallback_config;
     auto delegate_to_put_start = [&](size_t index) -> PutStartResult {
         release();
+        if (!fallback_config) {
+            fallback_config.emplace(config);
+        }
+        fallback_config->SetKeyIds(config, index);
+        if (!same_node_preferred_segment.empty()) {
+            fallback_config->preferred_segment = same_node_preferred_segment;
+        }
         return PutStart(client_id, keys[index], normalized_tenant,
-                        slice_lengths[index],
-                        BuildSingleKeyFallbackConfig(
-                            config, index, same_node_preferred_segment));
+                        slice_lengths[index], *fallback_config);
     };
 
     for (size_t i = 0; i < keys.size(); ++i) {

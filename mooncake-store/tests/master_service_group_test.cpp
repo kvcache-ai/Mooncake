@@ -519,6 +519,148 @@ TEST_F(MasterServiceTest, WrappedBatchPutStartMixedGroupIdsPreservesOrder) {
     }
 }
 
+TEST_F(MasterServiceTest, BatchPutStartDelegatesManagedWeightGroupAndRelocks) {
+    MasterService service;
+    const UUID client_id = generate_uuid();
+    const auto tenant = TenantId::Default();
+    ASSERT_TRUE(service
+                    .MountSegment(MakeSegment("managed_batch_seg_a",
+                                              0x300000000ULL, 16 * 1024 * 1024),
+                                  client_id)
+                    .has_value());
+    ASSERT_TRUE(service
+                    .MountSegment(MakeSegment("managed_batch_seg_b",
+                                              0x400000000ULL, 16 * 1024 * 1024),
+                                  client_id)
+                    .has_value());
+
+    const WeightRevisionIdentity identity{
+        .tenant_id = "default",
+        .name_space = "production",
+        .resource_id = "batch-managed-delegate",
+        .revision = "step-1",
+        .weight_generation = 1,
+    };
+    const std::string manifest_key = MakeWeightManifestKey(identity);
+    const std::string managed_a = "batch-managed-payload-a";
+    const std::string managed_b = "batch-managed-payload-b";
+    auto importing = service.BeginWeightImport(BeginWeightImportRequest{
+        .identity = identity,
+        .payload_group_id = {},
+        .expected_payload_count = 2,
+        .expected_logical_bytes = 2048,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 2,
+                .affinity_digest = ComputeWeightAffinityMappingSha256(
+                    {{managed_a, 1024, "unit-a"}, {managed_b, 1024, "unit-b"}}),
+            },
+    });
+    ASSERT_TRUE(importing.has_value());
+    const std::string& managed_group = importing->manifest.payload_group_id;
+
+    // Keep all four keys inside one batch chunk so the unlock/relock and
+    // ns=nullptr refresh are driven specifically by managed-group delegation.
+    const std::vector<std::string> keys = {
+        "batch-ordinary-before",
+        managed_a,
+        managed_b,
+        "batch-ordinary-after",
+    };
+    const std::vector<uint64_t> sizes(keys.size(), 1024);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.prefer_alloc_in_same_node = true;
+    config.group_ids =
+        std::vector<std::string>{"", managed_group, managed_group, ""};
+    config.residency_affinity_ids =
+        std::vector<std::string>{"aff-before", "unit-a", "unit-b", "aff-after"};
+    config.session_ids =
+        std::vector<std::string>{"sess-0", "sess-1", "sess-2", "sess-3"};
+
+    auto start_results =
+        service.BatchPutStart(client_id, keys, tenant, sizes, config);
+    ASSERT_EQ(start_results.size(), keys.size());
+    std::string pinned_segment;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_TRUE(start_results[i].has_value())
+            << keys[i] << ": " << toString(start_results[i].error());
+        ASSERT_EQ(1u, start_results[i]->size());
+        const auto& seg = start_results[i]
+                              ->front()
+                              .get_memory_descriptor()
+                              .buffer_descriptor.transport_endpoint_;
+        if (i == 0) {
+            pinned_segment = seg;
+            ASSERT_FALSE(pinned_segment.empty());
+        } else {
+            EXPECT_EQ(pinned_segment, seg) << keys[i];
+        }
+    }
+
+    auto end_results =
+        service.BatchPutEnd(client_id, MakeObjectMetas(keys), tenant);
+    ASSERT_EQ(end_results.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_TRUE(end_results[i].has_value()) << keys[i];
+        MasterServiceTestPeer::MetadataAccessorRO accessor(
+            &service, MasterServiceTestPeer::ObjectIdentity{tenant, keys[i]});
+        ASSERT_TRUE(accessor.Exists()) << keys[i];
+        EXPECT_EQ((*config.group_ids)[i], accessor.Get().group_id) << keys[i];
+        EXPECT_EQ((*config.residency_affinity_ids)[i],
+                  accessor.Get().residency_affinity_id)
+            << keys[i];
+        EXPECT_EQ((*config.session_ids)[i], accessor.Get().session_id)
+            << keys[i];
+    }
+
+    ReplicateConfig manifest_config;
+    manifest_config.replica_num = 1;
+    manifest_config.data_type = ObjectDataType::METADATA;
+    manifest_config.group_ids = std::vector<std::string>{managed_group};
+    PutCompletedObject(service, client_id, manifest_key, manifest_config, 128);
+    auto committed = service.CommitWeightImport(CommitWeightImportRequest{
+        .identity = identity,
+        .expected_metadata_generation = importing->metadata_generation,
+        .manifest =
+            WeightManifestReference{
+                .manifest_key = manifest_key,
+                .manifest_sha256 = std::string(64, 'a'),
+                .payload_group_id = managed_group,
+                .payload_keys_sha256 =
+                    ComputeWeightPayloadKeysSha256({managed_a, managed_b}),
+                .payload_count = 2,
+                .logical_bytes = 2048,
+            },
+    });
+    ASSERT_TRUE(committed.has_value());
+    EXPECT_EQ(WeightAvailabilityState::READY, committed->availability);
+
+    // Once READY, managed-group keys must still hit PutStart's mutation guard
+    // while an ordinary sibling key in the same batch succeeds after relock.
+    const std::vector<std::string> post_commit_keys = {
+        "batch-managed-rejected",
+        "batch-ordinary-post-commit",
+    };
+    ReplicateConfig post_commit_config;
+    post_commit_config.replica_num = 1;
+    post_commit_config.data_type = ObjectDataType::WEIGHT;
+    post_commit_config.group_ids = std::vector<std::string>{managed_group, ""};
+    auto post_commit_results = service.BatchPutStart(
+        client_id, post_commit_keys, tenant, {1024, 1024}, post_commit_config);
+    ASSERT_EQ(post_commit_results.size(), post_commit_keys.size());
+    ASSERT_FALSE(post_commit_results[0].has_value());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
+              post_commit_results[0].error());
+    ASSERT_TRUE(post_commit_results[1].has_value());
+}
+
 TEST_F(MasterServiceTest, TryEvictLeasedObject) {
     // set a large kv_lease_ttl so the granted lease will not quickly expire
     const uint64_t kv_lease_ttl = 500;

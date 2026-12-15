@@ -400,4 +400,108 @@ TEST_F(ManagedWeightDfsEvictionTest,
     EXPECT_EQ(2u, manifest->replicas.size());
 }
 
+TEST(MasterServiceDfsScenarioTest,
+     BatchPutStartRecoversDfsExhaustionAndRelocks) {
+    // 3 buckets x 8 KiB = 24 KiB capacity (two 4 KiB objects per bucket).
+    // Stop background eviction so only synchronous TryReclaimOnExhaustion via
+    // BatchPutStart's delegate_to_put_start fallback can free space.
+    const ScopedDfsEnvironment dfs("batch_put_dfs_exhaustion", "24576");
+    const ScopedEnvVar allocator("MOONCAKE_DFS_ALLOCATOR", "bucket");
+    const ScopedEnvVar bucket_size("MOONCAKE_DFS_BUCKET_CAPACITY", "8192");
+    const ScopedEnvVar bucket_count("MOONCAKE_DFS_MAX_BUCKET_COUNT", "3");
+    const ScopedEnvVar high("MOONCAKE_DFS_EVICTION_HIGH_WATERMARK", "0.9");
+    const ScopedEnvVar low("MOONCAKE_DFS_EVICTION_LOW_WATERMARK", "0.5");
+    const ScopedEnvVar enabled("MOONCAKE_DFS_EVICTION_ENABLED", "1");
+    const ScopedEnvVar interval("MOONCAKE_DFS_EVICTION_CHECK_INTERVAL", "60");
+    MasterService service(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build());
+    MasterServiceTestPeer::StopEvictionForTesting(service);
+    const auto tenant = TenantId::Default();
+    const UUID client = generate_uuid();
+
+    // Seed 5 completed objects: buckets 0 and 1 are sealed & evictable, and
+    // bucket 2 has one 4 KiB slot left.
+    ReplicateConfig seed_config;
+    seed_config.replica_num = 0;
+    seed_config.dfs_replica_num = 1;
+    seed_config.data_type = ObjectDataType::KVCACHE;
+    for (size_t i = 0; i < 5; ++i) {
+        const std::string key = "dfs_seed_" + std::to_string(i);
+        ASSERT_TRUE(service.PutStart(client, key, tenant, 4096, seed_config))
+            << key;
+        ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::DFS))
+            << key;
+    }
+
+    // All 4 keys fit in one batch chunk:
+    // - k0 fills bucket 2 in-lock.
+    // - k1 hits exhaustion -> delegates to PutStart (unlocks, creates lazy
+    //   fallback config, evicts bucket 0).
+    // - k2 sees ns == nullptr -> relocks and fills the reclaimed bucket.
+    // - k3 hits exhaustion -> delegates again (reuses fallback config via
+    //   SetKeyIds, evicts bucket 1).
+    const std::vector<std::string> keys = {
+        "dfs_batch_0_inlock",
+        "dfs_batch_1_exhaust",
+        "dfs_batch_2_relock",
+        "dfs_batch_3_exhaust",
+    };
+    const std::vector<uint64_t> sizes(keys.size(), 4096);
+    ReplicateConfig batch_config;
+    batch_config.replica_num = 0;
+    batch_config.dfs_replica_num = 1;
+    batch_config.data_type = ObjectDataType::KVCACHE;
+    batch_config.session_ids =
+        std::vector<std::string>{"dfs-s0", "dfs-s1", "dfs-s2", "dfs-s3"};
+    batch_config.residency_affinity_ids =
+        std::vector<std::string>{"dfs-a0", "dfs-a1", "dfs-a2", "dfs-a3"};
+    batch_config.kv_cache_kinds =
+        std::vector<KVCacheKind>{KVCacheKind::FULL, KVCacheKind::SWA,
+                                 KVCacheKind::MAMBA, KVCacheKind::FULL};
+
+    auto start_results =
+        service.BatchPutStart(client, keys, tenant, sizes, batch_config);
+    ASSERT_EQ(start_results.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_TRUE(start_results[i].has_value())
+            << keys[i] << ": " << toString(start_results[i].error());
+        ASSERT_EQ(1u, start_results[i]->size()) << keys[i];
+        EXPECT_TRUE(start_results[i]->front().is_dfs_replica()) << keys[i];
+    }
+
+    std::vector<ObjectMeta> metas;
+    metas.reserve(keys.size());
+    for (const auto& key : keys) {
+        metas.push_back({key, std::nullopt});
+    }
+    auto end_results =
+        service.BatchPutEnd(client, metas, tenant, ReplicaType::DFS);
+    ASSERT_EQ(end_results.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_TRUE(end_results[i].has_value()) << keys[i];
+        MasterServiceTestPeer::MetadataAccessorRO accessor(
+            &service, MasterServiceTestPeer::ObjectIdentity{tenant, keys[i]});
+        ASSERT_TRUE(accessor.Exists()) << keys[i];
+        EXPECT_EQ((*batch_config.session_ids)[i], accessor.Get().session_id)
+            << keys[i];
+        EXPECT_EQ((*batch_config.residency_affinity_ids)[i],
+                  accessor.Get().residency_affinity_id)
+            << keys[i];
+        EXPECT_EQ((*batch_config.kv_cache_kinds)[i],
+                  accessor.Get().kv_cache_kind)
+            << keys[i];
+    }
+
+    // Both sealed seed buckets (0..3) were reclaimed on exhaustion, while
+    // dfs_seed_4 shared bucket 2 with dfs_batch_0_inlock and survives.
+    for (size_t i = 0; i < 4; ++i) {
+        auto exists = service.ProbeKey("dfs_seed_" + std::to_string(i), tenant);
+        ASSERT_TRUE(exists.has_value());
+        EXPECT_FALSE(*exists) << "dfs_seed_" << i;
+    }
+    auto survivor = service.ProbeKey("dfs_seed_4", tenant);
+    ASSERT_TRUE(survivor.has_value());
+    EXPECT_TRUE(*survivor);
+}
+
 }  // namespace mooncake::test
