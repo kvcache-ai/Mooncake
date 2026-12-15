@@ -1769,7 +1769,7 @@ fn soft_get_status(error: &StoreError) -> i64 {
         StoreError::NotFound(_) => -1,
         StoreError::InvalidState(_) => -2,
         StoreError::Metadata(_) => -3,
-        StoreError::Transport(_) => -4,
+        StoreError::Transport(_) | StoreError::RouteCasUnknown(_) => -4,
         StoreError::Conflict(_) | StoreError::QuotaExceeded { .. } => -5,
         StoreError::StaleEpoch(_) => -6,
         StoreError::Unsupported(_) => -7,

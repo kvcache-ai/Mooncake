@@ -853,6 +853,7 @@ fn http_store_error(error: StoreError) -> String {
         StoreError::InvalidState(message) => http_error_response("400 Bad Request", &message),
         StoreError::Backpressure(message) => http_error_response("429 Too Many Requests", &message),
         StoreError::Metadata(message)
+        | StoreError::RouteCasUnknown(message)
         | StoreError::Transport(message)
         | StoreError::Allocator(message) => {
             http_error_response("500 Internal Server Error", &message)
