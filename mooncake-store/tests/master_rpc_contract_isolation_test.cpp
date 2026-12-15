@@ -211,6 +211,7 @@ TEST(MasterRpcContractIsolationTest, RegisteredRpcPayloadsMatchWireBaseline) {
     ExpectPayloadCodes<&Rpc::EvictDiskReplicaIfCurrent>(2713804912u,
                                                         2431123666u);
     ExpectPayloadCodes<&Rpc::BatchEvictDiskReplica>(3508869234u, 972837582u);
+    ExpectPayloadCodes<&Rpc::EvictLocalDiskBucket>(1478386084u, 2938661068u);
 }
 
 }  // namespace

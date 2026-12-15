@@ -865,6 +865,11 @@ class MasterClient {
                           const std::string& tenant_id,
                           ReplicaType replica_type);
 
+    // A leased last copy vetoes its entire physical bucket, even across
+    // tenants.
+    [[nodiscard]] tl::expected<void, ErrorCode> EvictLocalDiskBucket(
+        const std::vector<std::string>& scoped_keys);
+
    private:
     /**
      * @brief Generic RPC invocation helper for single-result operations

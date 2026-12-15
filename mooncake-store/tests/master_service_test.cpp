@@ -576,6 +576,65 @@ TEST_F(MasterServiceTest, KvcsMissEvictsOnlyTheObservedDfsReplica) {
     EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
+TEST_F(MasterServiceTest, EvictDiskReplicaRespectsReadableLeaseProtection) {
+    MasterService service;
+    const UUID owner{1, 1}, alternate_owner{2, 2};
+    for (const auto* key : {"leased", "cold", "alternative"}) {
+        Replica target(owner, 128, "", ReplicaStatus::COMPLETE);
+        StandbyObjectMetadata metadata;
+        metadata.client_id = owner;
+        metadata.size = 128;
+        metadata.replicas = {target.get_descriptor()};
+        if (std::string(key) == "alternative") {
+            metadata.replicas.push_back(
+                Replica(alternate_owner, 128, "", ReplicaStatus::COMPLETE)
+                    .get_descriptor());
+        }
+        ASSERT_TRUE(service.RestoreFromStandbySnapshot(
+            {{std::string(TenantId::kDefaultValue), key, metadata}}, 0, {}));
+    }
+    auto write = [&](const char* key) {
+        auto hold = MasterServiceTestPeer::WriteObject(
+            service, {TenantId::Default(), key});
+        EXPECT_TRUE(hold);
+        return hold;
+    };
+    write("leased")->metadata().GrantReadLease(std::chrono::hours(1));
+    {
+        auto alternative = write("alternative");
+        alternative->metadata().GrantReadLease(std::chrono::hours(1));
+        auto* unavailable = alternative->metadata().GetFirstReplica(
+            [&](const Replica& replica) {
+                return replica.get_descriptor()
+                           .get_local_disk_descriptor()
+                           .client_id == alternate_owner;
+            });
+        ASSERT_NE(unavailable, nullptr);
+        unavailable->bindLocalDiskSession(nullptr);
+    }
+    auto result = service.EvictDiskReplica(
+        owner, "alternative", TenantId::Default(), ReplicaType::LOCAL_DISK);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_TRUE(service.GetReplicaList("alternative", TenantId::Default()));
+
+    const std::vector<std::string> keys = {
+        TenantId::Default().MakeScopedKey("leased"),
+        TenantId::Default().MakeScopedKey("cold")};
+    auto bucket = service.EvictLocalDiskBucket(owner, keys);
+    ASSERT_FALSE(bucket);
+    EXPECT_EQ(bucket.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_TRUE(service.GetReplicaListForAdmin("leased", TenantId::Default()));
+    EXPECT_TRUE(service.GetReplicaListForAdmin("cold", TenantId::Default()));
+    write("leased")->metadata().SetLeaseDeadline(
+        std::chrono::system_clock::now() - std::chrono::hours(1));
+    ASSERT_TRUE(service.EvictLocalDiskBucket(owner, keys));
+    for (const auto* key : {"leased", "cold"}) {
+        EXPECT_EQ(service.GetReplicaList(key, TenantId::Default()).error(),
+                  ErrorCode::OBJECT_NOT_FOUND);
+    }
+}
+
 TEST(TenantScopedStorageKeyTest, RoundTripsAndParsesLegacyKeys) {
     const auto scoped =
         TenantId("tenant:with:colon").MakeScopedKey("path/key:with:colon");

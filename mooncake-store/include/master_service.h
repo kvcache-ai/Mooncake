@@ -611,6 +611,9 @@ class MasterService {
         const UUID& client_id, const std::vector<std::string>& keys,
         const TenantId& tenant_id, ReplicaType replica_type);
 
+    tl::expected<void, ErrorCode> EvictLocalDiskBucket(
+        const UUID& client_id, const std::vector<std::string>& scoped_keys);
+
     /**
      * @brief Start a copy operation
      *
@@ -1379,6 +1382,9 @@ class MasterService {
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata);
     class MetadataAccessorRW;
+    tl::expected<void, ErrorCode> JournalLocalDiskBucketEviction(
+        std::vector<MetadataAccessorRW>& victims,
+        const std::function<bool(const Replica&)>& target);
     size_t EraseReplicasWithCacheTotalAccounting(
         MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
@@ -1866,6 +1872,10 @@ class MasterService {
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
                                     : ns_->objects.Write(ref)) {}
 
+        MetadataAccessorRW(MasterService* service, metadata::Namespace& ns,
+                           route::WriteGuard&& guard)
+            : service_(service), ns_(&ns), guard_(std::move(guard)) {}
+        MetadataAccessorRW(MetadataAccessorRW&&) noexcept = default;
         MetadataAccessorRW(const MetadataAccessorRW&) = delete;
         MetadataAccessorRW& operator=(const MetadataAccessorRW&) = delete;
 

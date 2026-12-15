@@ -1608,6 +1608,18 @@ WrappedMasterService::BatchEvictDiskReplica(
     return results;
 }
 
+tl::expected<void, ErrorCode> WrappedMasterService::EvictLocalDiskBucket(
+    const UUID& client_id, const std::vector<std::string>& scoped_keys) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.inc_evict_disk_replica_requests();
+    auto result = master_service_.EvictLocalDiskBucket(client_id, scoped_keys);
+    if (!result && result.error() != ErrorCode::OBJECT_HAS_LEASE &&
+        result.error() != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+        metrics.inc_evict_disk_replica_failures();
+    }
+    return result;
+}
+
 tl::expected<UUID, ErrorCode> WrappedMasterService::CreateCopyTask(
     const std::string& key, const std::string& tenant_id,
     const std::vector<std::string>& targets) {
@@ -2335,6 +2347,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplica);
     MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplicaIfCurrent);
     MOONCAKE_REGISTER_POOLED_RPC(BatchEvictDiskReplica);
+    MOONCAKE_REGISTER_POOLED_RPC(EvictLocalDiskBucket);
     MOONCAKE_REGISTER_POOLED_RPC(PollRemoveAll);
     MOONCAKE_REGISTER_POOLED_RPC(CreateCopyTask);
     MOONCAKE_REGISTER_POOLED_RPC(CreateMoveTask);

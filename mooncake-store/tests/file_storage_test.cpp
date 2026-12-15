@@ -1897,7 +1897,8 @@ class FileStorageTest : public ::testing::Test {
         return file_storage.config_.enable_dfs;
     }
 
-    tl::expected<void, ErrorCode> FileStorageNotifyEvictedDiskReplicas(
+    tl::expected<StorageBackendInterface::EvictionResults, ErrorCode>
+    FileStorageNotifyEvictedDiskReplicas(
         FileStorage& fileStorage,
         const std::vector<std::string>& evicted_keys) {
         return fileStorage.NotifyEvictedDiskReplicas(evicted_keys);
@@ -3817,6 +3818,9 @@ TEST_F(FileStorageTest, NotifyEvictedDiskReplicasUsesTenantScopedKeys) {
         file_storage, {TenantId("tenant_a").MakeScopedKey(key),
                        TenantId("tenant_b").MakeScopedKey(key)});
     ASSERT_TRUE(notify_result.has_value());
+    ASSERT_EQ(notify_result->size(), 2);
+    EXPECT_TRUE((*notify_result)[0]);
+    EXPECT_TRUE((*notify_result)[1]);
 
     for (const auto& task : tasks) {
         auto after = client.value()->BatchQueryReadOnly({key}, task.tenant_id);

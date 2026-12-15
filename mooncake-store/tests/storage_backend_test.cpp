@@ -1022,6 +1022,47 @@ TEST_F(BucketRecoveryOwnershipTest, EvictionAndRemovalLeaveNestedFilesIntact) {
     }
 }
 
+TEST_F(StorageBackendTest, BucketLeaseRefusalSkipsWholeBucket) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 2;
+    bucket_config.bucket_size_limit = 13 * 1024;
+    bucket_config.max_total_size = 26 * 1024;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    std::string value(4 * 1024, 'V');
+    auto batch = [&](std::initializer_list<const char*> keys) {
+        std::unordered_map<std::string, std::vector<Slice>> result;
+        for (const auto* key : keys)
+            result[key] = {{value.data(), value.size()}};
+        return result;
+    };
+    ASSERT_TRUE(
+        backend.BatchOffload(batch({"leased", "cold_sibling"}), nullptr));
+    ASSERT_TRUE(backend.BatchOffload(batch({"cold_0", "cold_1"}), nullptr));
+    std::vector<std::vector<std::string>> decisions;
+    backend.SetBucketEvictionHandler([&](const auto& keys) {
+        decisions.push_back(keys);
+        return std::find(keys.begin(), keys.end(), "leased") != keys.end()
+                   ? tl::make_unexpected(
+                         ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS)
+                   : tl::expected<void, ErrorCode>{};
+    });
+    ASSERT_TRUE(backend.BatchOffload(batch({"cold_2", "cold_3"}), nullptr));
+    value.resize(6 * 1024);
+    ASSERT_TRUE(backend.BatchOffload(batch({"new_0", "new_1"}), nullptr));
+    EXPECT_EQ(decisions.size(), 3u);
+    EXPECT_EQ(backend.IsExist("leased").value_or(false), true);
+    EXPECT_EQ(backend.IsExist("cold_sibling").value_or(false), true);
+    EXPECT_EQ(backend.IsExist("cold_0").value_or(true), false);
+    EXPECT_EQ(backend.IsExist("cold_1").value_or(true), false);
+    EXPECT_EQ(backend.IsExist("cold_2").value_or(true), false);
+    EXPECT_EQ(backend.IsExist("cold_3").value_or(true), false);
+    EXPECT_TRUE(backend.IsExist("new_0").value_or(false));
+    backend.RemoveAll();
+}
+
 TEST_F(StorageBackendTest, BucketNotificationPendingBlocksEviction) {
     for (auto policy :
          {BucketEvictionPolicy::FIFO, BucketEvictionPolicy::LRU}) {
@@ -5397,7 +5438,8 @@ TEST_F(StorageBackendTest,
     auto offload_c = OffloadEvictReadKey(
         backend, 4,
         [&](const std::vector<std::string>& keys)
-            -> tl::expected<void, ErrorCode> {
+            -> tl::expected<StorageBackendInterface::EvictionResults,
+                            ErrorCode> {
             answer_a.set_value();
             EXPECT_EQ(
                 evict_a.get().value_or(std::vector<std::string>{}),
@@ -5664,7 +5706,7 @@ TEST_F(StorageBackendTest,
 //-----------------------------------------------------------------------------
 
 TEST_F(StorageBackendTest,
-       OffsetAllocatorStorageBackend_Eviction_NotificationFailureRollback) {
+       OffsetAllocatorStorageBackend_Eviction_MixedResultsDoNotResurrect) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
     config.storage_backend_type = StorageBackendType::kOffsetAllocator;
@@ -5673,10 +5715,10 @@ TEST_F(StorageBackendTest,
 
     OffsetAllocatorBackendConfig evict_cfg;
     evict_cfg.eviction_policy = OffsetEvictionPolicy::FIFO;
-    // Three 4K-aligned records (5096 B each) fit below high; the fourth
-    // crosses it and eviction drives back to low (one victim).
+    // The fourth record selects all three prior records in one callback.
     evict_cfg.high_watermark_bytes = 16384;
-    evict_cfg.low_watermark_bytes = 15288;
+    evict_cfg.low_watermark_bytes = 1024;
+    evict_cfg.fallback_evict_batch = 3;
 
     OffsetAllocatorStorageBackend storage_backend(config, evict_cfg);
     ASSERT_TRUE(storage_backend.Init());
@@ -5700,22 +5742,26 @@ TEST_F(StorageBackendTest,
     }
 
     std::vector<std::string> failed_evictions;
-    auto failing_eviction_handler =
+    auto mixed_eviction_handler =
         [&failed_evictions](const std::vector<std::string>& keys)
-        -> tl::expected<void, ErrorCode> {
+        -> tl::expected<StorageBackendInterface::EvictionResults, ErrorCode> {
         failed_evictions = keys;
-        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        return StorageBackendInterface::EvictionResults{
+            {},
+            tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS),
+            tl::make_unexpected(ErrorCode::INTERNAL_ERROR)};
     };
 
     auto batch = MakeSingleKeyBatch("key_d", data, buffers);
     auto failed_result = storage_backend.BatchOffload(batch, complete_handler,
-                                                      failing_eviction_handler);
+                                                      mixed_eviction_handler);
     ASSERT_FALSE(failed_result.has_value());
     EXPECT_EQ(failed_result.error(), ErrorCode::INTERNAL_ERROR);
-    ASSERT_FALSE(failed_evictions.empty());
-    EXPECT_EQ(failed_evictions.front(), "key_a");
+    EXPECT_EQ(failed_evictions,
+              (std::vector<std::string>{"key_a", "key_b", "key_c"}));
+    EXPECT_FALSE(storage_backend.IsExist("key_a").value_or(true));
 
-    for (const auto& key : failed_evictions) {
+    for (const auto& key : {"key_b", "key_c"}) {
         auto exists = storage_backend.IsExist(key);
         ASSERT_TRUE(exists.has_value());
         EXPECT_TRUE(exists.value()) << "key=" << key;
@@ -5736,73 +5782,17 @@ TEST_F(StorageBackendTest,
         retry_evictions = keys;
         return {};
     };
-    auto retry_result = storage_backend.BatchOffload(batch, complete_handler,
-                                                     retry_eviction_handler);
+    auto retry_batch = MakeSingleKeyBatch("key_d", data, buffers);
+    retry_batch.merge(MakeSingleKeyBatch("key_e", data, buffers));
+    auto retry_result = storage_backend.BatchOffload(
+        retry_batch, complete_handler, retry_eviction_handler);
     ASSERT_TRUE(retry_result.has_value());
-    EXPECT_EQ(retry_evictions, failed_evictions);
-    for (const auto& key : retry_evictions) {
-        EXPECT_FALSE(storage_backend.IsExist(key).value_or(true))
-            << "key=" << key;
-    }
+    EXPECT_EQ(retry_evictions, (std::vector<std::string>{"key_c", "key_b"}));
+    EXPECT_FALSE(storage_backend.IsExist("key_a").value_or(true));
+    EXPECT_FALSE(storage_backend.IsExist("key_b").value_or(true));
+    EXPECT_FALSE(storage_backend.IsExist("key_c").value_or(true));
     EXPECT_TRUE(storage_backend.IsExist("key_d").value_or(false));
-}
-
-//-----------------------------------------------------------------------------
-
-TEST_F(StorageBackendTest,
-       OffsetAllocatorStorageBackend_Eviction_ProtectedVictimRotatesFifo) {
-    FileStorageConfig config;
-    config.storage_filepath = data_path;
-    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
-    config.total_size_limit = 18 * 1024;
-    config.total_keys_limit = 100;
-
-    OffsetAllocatorBackendConfig evict_cfg;
-    evict_cfg.eviction_policy = OffsetEvictionPolicy::FIFO;
-    evict_cfg.high_watermark_bytes = 16384;
-    evict_cfg.low_watermark_bytes = 15288;
-    evict_cfg.fallback_evict_batch = 1;
-
-    OffsetAllocatorStorageBackend storage_backend(config, evict_cfg);
-    ASSERT_TRUE(storage_backend.Init());
-
-    auto complete_handler = [](const std::vector<std::string>&,
-                               std::vector<StorageObjectMetadata>&) {
-        return ErrorCode::OK;
-    };
-    auto allow_all =
-        [](const std::vector<std::string>&) -> tl::expected<void, ErrorCode> {
-        return {};
-    };
-
-    std::string data(1000, 'z');
-    std::vector<std::unique_ptr<char[]>> buffers;
-    for (const auto& key : {"leased_a", "unleased_b", "unleased_c"}) {
-        auto batch = MakeSingleKeyBatch(key, data, buffers);
-        ASSERT_TRUE(
-            storage_backend.BatchOffload(batch, complete_handler, allow_all)
-                .has_value());
-    }
-
-    auto lease_guard_handler = [](const std::vector<std::string>& keys)
-        -> tl::expected<void, ErrorCode> {
-        for (const auto& key : keys) {
-            if (key == "leased_a") {
-                return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-            }
-        }
-        return {};
-    };
-
-    auto batch = MakeSingleKeyBatch("key_d", data, buffers);
-    auto offload_result = storage_backend.BatchOffload(batch, complete_handler,
-                                                       lease_guard_handler);
-    ASSERT_TRUE(offload_result.has_value());
-    EXPECT_TRUE(storage_backend.IsExist("leased_a").value_or(false));
-    EXPECT_FALSE(storage_backend.IsExist("unleased_b").value_or(true));
-    EXPECT_TRUE(storage_backend.IsExist("unleased_c").value_or(false));
-    EXPECT_TRUE(storage_backend.IsExist("key_d").value_or(false));
+    EXPECT_TRUE(storage_backend.IsExist("key_e").value_or(false));
 }
 
 //-----------------------------------------------------------------------------

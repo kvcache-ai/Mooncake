@@ -7123,7 +7123,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
 
     if (expected_replica_id == nullptr && !metadata.IsLeaseExpired() &&
         !metadata.HasReplica([&](const Replica& r) {
-            return !target_pred(r) && r.status() == ReplicaStatus::COMPLETE;
+            return !target_pred(r) && IsReplicaReadable(r);
         })) {
         VLOG(1) << "key=" << key
                 << ", tenant_id=" << object_id.tenant_id.value()
@@ -7218,6 +7218,96 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchEvictDiskReplica(
             EvictDiskReplica(client_id, key, tenant_id, replica_type));
     }
     return results;
+}
+
+tl::expected<void, ErrorCode> MasterService::EvictLocalDiskBucket(
+    const UUID& client_id, const std::vector<std::string>& scoped_keys) {
+    const auto target = [&client_id](const Replica& r) {
+        return r.get_local_disk_client_id() == client_id;
+    };
+    std::vector<std::pair<TenantId, std::string>> keys;
+    keys.reserve(scoped_keys.size());
+    for (const auto& scoped_key : scoped_keys) {
+        auto [tenant, key] = TenantId::ParseScopedKey(scoped_key);
+        if (!tenant.IsValid() || key.empty()) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        keys.emplace_back(ResolveRequestTenantId(tenant), std::move(key));
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+
+    std::shared_lock state_lock(master_state_mutex_);
+    std::vector<MetadataAccessorRW> victims;
+    victims.reserve(keys.size());
+    for (const auto& [tenant, key] : keys) {
+        auto* ns = namespaces_.Lookup(tenant);
+        if (!ns || !ns->objects.Contains(key)) continue;
+        auto guard = ns->objects.TryWrite(key);
+        if (!guard) {
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        if (!guard->metadata().HasReplica(target)) continue;
+        victims.emplace_back(this, *ns, std::move(*guard));
+    }
+    for (auto& victim : victims) {
+        const auto& meta = victim.Get();
+        if (weight_manager_.IsManagedGroup(meta.group_id) ||
+            (!meta.IsLeaseExpired() && !meta.HasReplica([&](const Replica& r) {
+                return !target(r) && IsReplicaReadable(r);
+            }))) {
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+    }
+    if (ha_journal_.IsActive()) {
+        return JournalLocalDiskBucketEviction(victims, target);
+    }
+    for (auto& victim : victims) {
+        EraseReplicasWithCacheTotalAccounting(victim, target);
+        if (!victim.Get().IsValid()) victim.Erase();
+    }
+    return {};
+}
+
+tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
+    std::vector<MetadataAccessorRW>& victims,
+    const std::function<bool(const Replica&)>& target) {
+    auto reservation = ha_journal_.Reserve(victims.size());
+    if (!reservation) return tl::make_unexpected(reservation.error());
+    std::vector<OpLogEntry> entries;
+    entries.reserve(victims.size());
+    auto removed = std::make_shared<
+        std::unordered_map<std::string, std::vector<ReplicaID>>>();
+    for (auto& victim : victims) {
+        const auto& meta = victim.Get();
+        auto& entry = entries.emplace_back();
+        entry.tenant_id = victim.GetTenantId().value();
+        entry.object_key = victim.GetKey();
+        auto& ids =
+            (*removed)[victim.GetTenantId().MakeScopedKey(entry.object_key)];
+        meta.VisitReplicas(target,
+                           [&](const Replica& r) { ids.push_back(r.id()); });
+        auto remaining = BuildRemainingReplicaDescriptors(meta, target);
+        entry.op_type = remaining.empty() ? OpType::REMOVE : OpType::PUT_END;
+        if (!remaining.empty()) {
+            entry.payload = SerializeMetadataForOpLogFromReplicaDescriptors(
+                meta, remaining);
+        }
+    }
+    auto committed = reservation->Commit(
+        std::move(entries), [this, removed](const OpLogEntry& entry) {
+            const auto key =
+                TenantId(entry.tenant_id).MakeScopedKey(entry.object_key);
+            FinalizeRemovedReplicasAfterDurable(entry, removed->at(key));
+        });
+    if (!committed) return tl::make_unexpected(committed.error());
+    for (auto& victim : victims) {
+        victim.Get().VisitReplicas(target,
+                                   [](Replica& r) { r.mark_removed(); });
+    }
+    return {};
 }
 
 tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(

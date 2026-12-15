@@ -450,6 +450,11 @@ struct RpcNameTraits<&MasterRpcContract::BatchEvictDiskReplica> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::EvictLocalDiskBucket> {
+    static constexpr const char* value = "EvictLocalDiskBucket";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::PollRemoveAll> {
     static constexpr const char* value = "PollRemoveAll";
 };
@@ -1827,6 +1832,12 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
             keys.size(), client_id_, keys, tenant_id, replica_type);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
+}
+
+tl::expected<void, ErrorCode> MasterClient::EvictLocalDiskBucket(
+    const std::vector<std::string>& scoped_keys) {
+    return invoke_rpc<&MasterRpcContract::EvictLocalDiskBucket, void>(
+        client_id_, scoped_keys);
 }
 
 tl::expected<void, ErrorCode> MasterClient::PublishGatherEndpoint(

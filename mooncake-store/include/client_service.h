@@ -519,6 +519,10 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const std::vector<std::string>& keys, const std::string& tenant_id,
         ReplicaType replica_type);
+    tl::expected<void, ErrorCode> EvictLocalDiskBucket(
+        const std::vector<std::string>& scoped_keys) {
+        return master_client_.EvictLocalDiskBucket(scoped_keys);
+    }
 
     /**
      * @brief Registers a memory segment to master for allocation

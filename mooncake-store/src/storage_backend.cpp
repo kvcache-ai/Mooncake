@@ -88,7 +88,12 @@ tl::expected<void, ErrorCode> NotifyBucketEviction(
     const StorageBackendInterface::EvictionHandler& handler,
     const std::vector<std::string>& keys) {
     try {
-        return handler(keys);
+        auto results = handler(keys);
+        if (!results) return tl::make_unexpected(results.error());
+        for (const auto& result : *results) {
+            if (!result) return tl::make_unexpected(result.error());
+        }
+        return {};
     } catch (...) {
         LOG(ERROR) << "Bucket eviction handler threw";
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
@@ -1128,6 +1133,77 @@ tl::expected<void, ErrorCode> StorageBackend::DeleteEvictedFile(
     return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
 }
 
+tl::expected<void, ErrorCode> StorageBackend::AuthorizeEviction(
+    std::vector<FileRecord>& pending, std::vector<std::string>& keys,
+    const StorageBackendInterface::EvictionHandler& handler) {
+    auto results = handler(keys);
+    if (!results &&
+        results.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS &&
+        std::all_of(pending.begin(), pending.end(),
+                    [](const auto& file) { return !file.key.empty(); })) {
+        StorageBackendInterface::EvictionResults decisions;
+        if (pending.size() == 1) {
+            decisions.emplace_back(tl::make_unexpected(results.error()));
+        }
+        for (const auto& file : pending) {
+            if (pending.size() == 1) break;
+            auto result = handler({file.key});
+            decisions.emplace_back(
+                !result ? tl::make_unexpected(result.error())
+                : result->size() == 1
+                    ? std::move((*result)[0])
+                    : tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+        }
+        results = std::move(decisions);
+    }
+    if (!results || results->size() != keys.size()) {
+        const auto error =
+            results ? ErrorCode::INTERNAL_ERROR : results.error();
+        for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
+            RestoreFileToWriteQueueFront(*it);
+        }
+        return tl::make_unexpected(error);
+    }
+
+    std::vector<FileRecord> approved, protected_files, failed;
+    size_t index = 0;
+    std::optional<ErrorCode> notification_error;
+    for (const auto& file : pending) {
+        if (file.key.empty()) {
+            approved.push_back(file);
+            continue;
+        }
+        const auto& result = (*results)[index++];
+        if (result) {
+            approved.push_back(file);
+        } else if (result.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+            protected_files.push_back(file);
+        } else {
+            failed.push_back(file);
+            if (!notification_error) notification_error = result.error();
+        }
+    }
+    for (const auto& file : protected_files)
+        RestoreFileToWriteQueue(file, false);
+    for (auto it = failed.rbegin(); it != failed.rend(); ++it)
+        RestoreFileToWriteQueueFront(*it);
+    if (notification_error) {
+        for (auto it = approved.rbegin(); it != approved.rend(); ++it)
+            RestoreFileToWriteQueueFront(*it);
+        keys.clear();
+        return tl::make_unexpected(*notification_error);
+    }
+    pending = std::move(approved);
+    keys.clear();
+    for (const auto& file : pending) {
+        if (!file.key.empty()) keys.push_back(file.key);
+    }
+    if (pending.empty()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    return {};
+}
+
 tl::expected<std::vector<std::string>, ErrorCode>
 StorageBackend::EnsureDiskSpace(
     size_t required_size,
@@ -1183,14 +1259,9 @@ StorageBackend::EnsureDiskSpace(
     }
 
     if (eviction_handler && !evicted_keys.empty()) {
-        auto notify_result = eviction_handler(evicted_keys);
-        if (!notify_result) {
-            for (auto it = pending_evictions.rbegin();
-                 it != pending_evictions.rend(); ++it) {
-                RestoreFileToWriteQueueFront(*it);
-            }
-            return tl::make_unexpected(notify_result.error());
-        }
+        auto authorized = AuthorizeEviction(pending_evictions, evicted_keys,
+                                            eviction_handler);
+        if (!authorized) return tl::make_unexpected(authorized.error());
     }
 
     bool deletion_failed = false;
@@ -1279,59 +1350,9 @@ StorageBackend::EvictAboveDiskWatermark(
     }
 
     if (eviction_handler && !evicted_keys.empty()) {
-        auto notify_result = eviction_handler(evicted_keys);
-        if (!notify_result) {
-            auto restore_all = [&] {
-                for (auto it = pending_evictions.rbegin();
-                     it != pending_evictions.rend(); ++it) {
-                    RestoreFileToWriteQueueFront(*it);
-                }
-            };
-            if (notify_result.error() !=
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-                restore_all();
-                return tl::make_unexpected(notify_result.error());
-            }
-
-            // A protected file must not pin unrelated orphan files. Retry
-            // authorization per physical file only after an explicit refusal.
-            // Keep all records pending until every retry finishes so an RPC
-            // failure can still roll back the entire physical deletion batch.
-            std::vector<FileRecord> approved;
-            std::vector<FileRecord> retained;
-            evicted_keys.clear();
-            for (const auto& pending : pending_evictions) {
-                if (pending.key.empty()) {
-                    retained.push_back(pending);
-                    continue;
-                }
-                auto result = eviction_handler({pending.key});
-                if (result) {
-                    approved.push_back(pending);
-                    evicted_keys.push_back(pending.key);
-                } else if (result.error() ==
-                           ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-                    retained.push_back(pending);
-                } else {
-                    restore_all();
-                    return tl::make_unexpected(result.error());
-                }
-            }
-            for (auto it = retained.rbegin(); it != retained.rend(); ++it) {
-                if (it->key.empty()) RestoreFileToWriteQueueFront(*it);
-            }
-            // Rotate confirmed protected files so later heartbeat batches
-            // can reach ordinary files behind a protected FIFO prefix.
-            for (const auto& record : retained) {
-                if (!record.key.empty()) {
-                    RestoreFileToWriteQueue(record, false);
-                }
-            }
-            pending_evictions = std::move(approved);
-            if (pending_evictions.empty()) {
-                return tl::make_unexpected(notify_result.error());
-            }
-        }
+        auto authorized = AuthorizeEviction(pending_evictions, evicted_keys,
+                                            eviction_handler);
+        if (!authorized) return tl::make_unexpected(authorized.error());
     }
 
     bool deletion_failed = false;
@@ -2014,35 +2035,15 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         files = PendingBucketFiles{bucket_id, physical_data_bytes,
                                    serialized_meta.size()};
     }
-    auto prepare_result = PrepareEviction(required_size, bucket->keys,
-                                          /*disk_hint=*/-1, files);
+    auto prepare_result =
+        ReserveAndEvict(required_size, bucket->keys, /*disk_hint=*/-1,
+                        eviction_handler, nullptr, std::move(files));
     if (!prepare_result) {
         return tl::make_unexpected(prepare_result.error());
     }
     PendingEviction pending = std::move(prepare_result.value());
     const int disk_index = pending.disk_index;
     bucket->disk_index = disk_index;
-
-    // Notify master about evicted keys BEFORE touching the files.
-    if (eviction_handler && !pending.keys.empty()) {
-        auto notify_result =
-            NotifyBucketEviction(eviction_handler, pending.keys);
-        if (!notify_result) {
-            RestorePreparedEviction(std::move(pending));
-            return tl::make_unexpected(notify_result.error());
-        }
-    }
-    CommitPreparedEviction(pending);
-
-    // Phase 2: delete evicted files NOW, before writing the new bucket, so
-    // that the freed disk space is available for the incoming write.
-    auto finalize_result = FinalizeEviction(pending);
-    if (!finalize_result) {
-        LOG(ERROR)
-            << "FinalizeEviction failed after master committed eviction; "
-               "continuing BatchOffload: "
-            << finalize_result.error();
-    }
 
     auto write_bucket_result = WriteBucket(bucket_id, bucket, iovs, disk_index,
                                            serialized_meta, writer);
@@ -3837,7 +3838,8 @@ void BucketStorageBackend::RollbackCommittedBucket(
 }
 
 std::map<int64_t, std::shared_ptr<BucketMetadata>>::iterator
-BucketStorageBackend::SelectEvictionCandidate(int disk_index) {
+BucketStorageBackend::SelectEvictionCandidate(
+    int disk_index, const std::unordered_set<int64_t>& excluded) {
     // Must be called with mutex_ held (exclusive).
     //
     // Only picks the candidate; the caller removes it from fifo_index and
@@ -3863,7 +3865,8 @@ BucketStorageBackend::SelectEvictionCandidate(int disk_index) {
                 // A bucket is not evictable while its offload notification is
                 // pending, or while a scan batch has copied it but not yet
                 // registered its keys with the master (scan_pins_).
-                if (bucket_it->second->offload_notification_pending_) {
+                if (bucket_it->second->offload_notification_pending_ ||
+                    excluded.count(*pos)) {
                     ++pos;
                     continue;
                 }
@@ -3902,7 +3905,8 @@ BucketStorageBackend::SelectEvictionCandidate(int disk_index) {
                     it = lru_index.erase(it);
                     continue;
                 }
-                if (bucket_it->second->offload_notification_pending_) {
+                if (bucket_it->second->offload_notification_pending_ ||
+                    excluded.count(id)) {
                     ++it;
                     continue;
                 }
@@ -4040,7 +4044,8 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked(int disk_index) const {
 tl::expected<BucketStorageBackend::PendingEviction, ErrorCode>
 BucketStorageBackend::PrepareEviction(
     int64_t required_size, const std::vector<std::string>& write_keys,
-    int disk_hint, std::optional<PendingBucketFiles> files) {
+    int disk_hint, const std::unordered_set<int64_t>& excluded,
+    std::optional<PendingBucketFiles> files) {
     PendingEviction result;
     SharedMutexLocker lock(&mutex_);
 
@@ -4177,6 +4182,12 @@ BucketStorageBackend::PrepareEviction(
     uint64_t accumulated_freed_space = 0;
     const int64_t synthetic_required_size =
         write_keys.empty() ? required_size : 0;
+    const auto required_space = [&] {
+        if (!write_keys.empty()) return int64_t{0};
+        const int64_t remaining = std::max<int64_t>(
+            0, disk.total_size - (disk.max_total_size - required_size));
+        return std::min(required_size, remaining);
+    };
     const auto physical_cap = bucket_backend_config_.max_physical_bytes;
     const auto physical_used_start =
         physical_cap > 0 ? ActualDiskBytesUsedLocked(disk_index) : 0;
@@ -4199,10 +4210,12 @@ BucketStorageBackend::PrepareEviction(
     const int64_t quota_limit = disk.max_total_size;
 
     while (!buckets_.empty() && evict_count < kMaxEvictionBuckets) {
-        bool quota_exceeded = disk.total_size + disk.pending_eviction_size +
-                                  disk.pending_write_size +
-                                  synthetic_required_size >
-                              quota_limit;
+        bool quota_exceeded =
+            disk.total_size + disk.pending_write_size +
+                (bucket_eviction_handler_
+                     ? required_space()
+                     : disk.pending_eviction_size + synthetic_required_size) >
+            quota_limit;
 
         bool disk_still_full =
             initial_disk_full && (accumulated_freed_space < deficit);
@@ -4223,7 +4236,7 @@ BucketStorageBackend::PrepareEviction(
                       << " disk_full=" << initial_disk_full;
         }
 
-        auto evict_it = SelectEvictionCandidate(disk_index);
+        auto evict_it = SelectEvictionCandidate(disk_index, excluded);
         if (evict_it == buckets_.end()) break;
 
         int64_t evict_id = evict_it->first;
@@ -4266,18 +4279,24 @@ BucketStorageBackend::PrepareEviction(
             static_cast<uint64_t>(evict_meta->meta_size);
         result.buckets.emplace_back(evict_id, std::move(evict_meta));
         evict_count++;
+        // The master RPC authorizes one physical bucket atomically. Preserve
+        // the legacy handler's all-candidates reservation and read visibility.
+        if (bucket_eviction_handler_) break;
     }
 
-    const bool quota_exceeded = disk.total_size + disk.pending_eviction_size +
-                                    disk.pending_write_size +
-                                    synthetic_required_size >
-                                quota_limit;
+    const bool quota_exceeded =
+        disk.total_size + disk.pending_write_size +
+            (bucket_eviction_handler_
+                 ? required_space()
+                 : disk.pending_eviction_size + synthetic_required_size) >
+        quota_limit;
     // Physical cap still exceeded after evicting up to kMaxEvictionBuckets:
     // reject admission without reporting an I/O failure
     // rather than overrun the disk quota and get OOM-evicted.
     const bool phys_exceeded = phys_over_cap(accumulated_freed_space);
     disk.pending_eviction_size += result.evicted_size;
-    if (!result.write_keys.empty() && (quota_exceeded || phys_exceeded)) {
+    if (!result.write_keys.empty() && (quota_exceeded || phys_exceeded) &&
+        (!bucket_eviction_handler_ || result.buckets.empty())) {
         RestorePreparedEvictionLocked(std::move(result));
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_DISK);
     }
@@ -4290,6 +4309,52 @@ BucketStorageBackend::PrepareEviction(
     }
 
     return result;
+}
+
+tl::expected<BucketStorageBackend::PendingEviction, ErrorCode>
+BucketStorageBackend::ReserveAndEvict(
+    int64_t required_size, const std::vector<std::string>& write_keys,
+    int disk_hint, const EvictionHandler& eviction_handler,
+    std::vector<std::string>* evicted_keys,
+    std::optional<PendingBucketFiles> files) {
+    // Approved buckets leave the indexes; refused buckets are excluded here.
+    std::unordered_set<int64_t> excluded;
+    for (;;) {
+        auto prepared = PrepareEviction(required_size, write_keys, disk_hint,
+                                        excluded, files);
+        if (!prepared) return tl::make_unexpected(prepared.error());
+        PendingEviction pending = std::move(*prepared);
+        if (pending.buckets.empty()) return pending;
+        disk_hint = pending.disk_index;
+
+        tl::expected<void, ErrorCode> decision =
+            bucket_eviction_handler_ ? bucket_eviction_handler_(pending.keys)
+            : !pending.keys.empty() && eviction_handler
+                ? NotifyBucketEviction(eviction_handler, pending.keys)
+                : tl::expected<void, ErrorCode>{};
+        if (!decision) {
+            const auto error = decision.error();
+            const auto bucket_id = pending.buckets.front().first;
+            RestorePreparedEviction(std::move(pending));
+            if (error != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
+                !bucket_eviction_handler_) {
+                return tl::make_unexpected(error);
+            }
+            excluded.insert(bucket_id);
+            continue;
+        }
+
+        CommitPreparedEviction(pending);
+        if (evicted_keys) {
+            evicted_keys->insert(evicted_keys->end(), pending.keys.begin(),
+                                 pending.keys.end());
+        }
+        if (auto result = FinalizeEviction(pending); !result) {
+            LOG(ERROR) << "FinalizeEviction failed after master commit: "
+                       << result.error();
+        }
+        if (!bucket_eviction_handler_) return pending;
+    }
 }
 
 void BucketStorageBackend::RestorePreparedEviction(PendingEviction&& pending) {
@@ -4589,32 +4654,10 @@ BucketStorageBackend::EvictAboveDiskWatermark(
         const auto target_total_size =
             static_cast<int64_t>(max_total_size * low_watermark_ratio);
         const auto synthetic_required_size = max_total_size - target_total_size;
-        auto prepare_result =
-            PrepareEviction(synthetic_required_size, /*write_keys=*/{},
-                            /*disk_hint=*/static_cast<int>(index));
-        if (!prepare_result) {
-            return tl::make_unexpected(prepare_result.error());
-        }
-        PendingEviction pending = std::move(prepare_result.value());
-        evicted_keys.insert(evicted_keys.end(), pending.keys.begin(),
-                            pending.keys.end());
-
-        if (eviction_handler && !pending.keys.empty()) {
-            auto notify_result =
-                NotifyBucketEviction(eviction_handler, pending.keys);
-            if (!notify_result) {
-                RestorePreparedEviction(std::move(pending));
-                return tl::make_unexpected(notify_result.error());
-            }
-        }
-        CommitPreparedEviction(pending);
-        auto finalize_result = FinalizeEviction(pending);
-        if (!finalize_result) {
-            LOG(ERROR)
-                << "FinalizeEviction failed after master committed eviction; "
-                   "returning evicted keys: "
-                << finalize_result.error();
-        }
+        auto result = ReserveAndEvict(
+            synthetic_required_size, /*write_keys=*/{}, static_cast<int>(index),
+            eviction_handler, &evicted_keys);
+        if (!result) return tl::make_unexpected(result.error());
     }
     return evicted_keys;
 }
@@ -6342,69 +6385,53 @@ void OffsetAllocatorStorageBackend::RecordEvictionTombstones(
     metadata_dirty_.store(true, std::memory_order_relaxed);
 }
 
-tl::expected<OffsetAllocatorStorageBackend::EvictionCommitResult, ErrorCode>
+tl::expected<void, ErrorCode>
 OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
     const EvictionHandler& eviction_handler, PendingEviction& pending) {
-    if (pending.objects.empty()) return EvictionCommitResult{};
+    if (pending.objects.empty()) return {};
     if (!eviction_handler) {
-        const size_t committed_count = pending.objects.size();
         RecordEvictionTombstones(pending);
         pending.objects.clear();
-        return EvictionCommitResult{committed_count, 0};
+        return {};
     }
 
-    std::vector<std::string> evicted_keys;
-    evicted_keys.reserve(pending.objects.size());
-    for (const auto& [key, _] : pending.objects) {
-        evicted_keys.push_back(key);
+    std::vector<std::string> keys;
+    keys.reserve(pending.objects.size());
+    for (const auto& [key, entry] : pending.objects) keys.push_back(key);
+    auto results = eviction_handler(keys);
+    if (!results || results->size() != pending.objects.size()) {
+        const auto error =
+            results ? ErrorCode::INTERNAL_ERROR : results.error();
+        RestorePreparedEviction(std::move(pending));
+        return tl::make_unexpected(error);
     }
 
-    auto notify_result = eviction_handler(evicted_keys);
-    if (!notify_result) {
-        const ErrorCode error = notify_result.error();
-        if (error != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-            RestorePreparedEviction(std::move(pending), /*rotate_fifo=*/false);
-            return tl::make_unexpected(error);
+    PendingEviction approved, protected_objects, failed;
+    for (size_t i = 0; i < pending.objects.size(); ++i) {
+        auto* destination = &approved;
+        if (!(*results)[i]) {
+            const ErrorCode error = (*results)[i].error();
+            destination = error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS
+                              ? &protected_objects
+                              : &failed;
         }
-        if (pending.objects.size() == 1) {
-            RestorePreparedEviction(std::move(pending), /*rotate_fifo=*/true);
-            return EvictionCommitResult{0, 1};
-        }
-
-        std::vector<bool> keep_local(pending.objects.size(), false);
-        for (size_t i = 0; i < pending.objects.size(); ++i) {
-            auto per_key = eviction_handler({pending.objects[i].first});
-            if (!per_key) {
-                if (per_key.error() !=
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-                    RestorePreparedEviction(std::move(pending),
-                                            /*rotate_fifo=*/false);
-                    return tl::make_unexpected(per_key.error());
-                }
-                keep_local[i] = true;
-            }
-        }
-
-        PendingEviction approved, retained;
-        for (size_t i = 0; i < pending.objects.size(); ++i) {
-            (keep_local[i] ? retained : approved)
-                .objects.push_back(std::move(pending.objects[i]));
-        }
-        pending.objects.clear();
-
-        EvictionCommitResult stats{approved.objects.size(),
-                                   retained.objects.size()};
-        if (!approved.objects.empty()) RecordEvictionTombstones(approved);
-        if (!retained.objects.empty()) {
-            RestorePreparedEviction(std::move(retained), /*rotate_fifo=*/true);
-        }
-        return stats;
+        destination->objects.push_back(std::move(pending.objects[i]));
     }
-
-    const size_t committed_count = pending.objects.size();
-    RecordEvictionTombstones(pending);
     pending.objects.clear();
-    return EvictionCommitResult{committed_count, 0};
+    pending.rotated = protected_objects.objects.size();
+    if (!approved.objects.empty()) RecordEvictionTombstones(approved);
+    if (!protected_objects.objects.empty()) {
+        RestorePreparedEviction(std::move(protected_objects), true);
+    }
+    if (!failed.objects.empty()) RestorePreparedEviction(std::move(failed));
+    // Committed evictions stay final when another key has a transport error.
+    for (const auto& result : *results) {
+        if (!result &&
+            result.error() != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+            return tl::make_unexpected(result.error());
+        }
+    }
+    return {};
 }
 
 //-----------------------------------------------------------------------------
@@ -6519,10 +6546,10 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
 
     const bool eviction_on =
         (cfg_.eviction_policy != OffsetEvictionPolicy::NONE) &&
-        (eviction_handler != nullptr);
+        eviction_handler;
 
     if (cfg_.eviction_policy != OffsetEvictionPolicy::NONE &&
-        eviction_handler == nullptr) {
+        !eviction_handler) {
         LOG_FIRST_N(WARNING, 1)
             << "Eviction policy is " << static_cast<int>(cfg_.eviction_policy)
             << " but eviction_handler is null; eviction is disabled. "
@@ -6650,15 +6677,16 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                 EvictToMakeRoom(static_cast<int64_t>(record_size), min_v,
                                 batch_keys, pending_eviction);
                 if (pending_eviction.objects.empty()) break;
+                // Notify before allocation: committed records may set
+                // tombstones.
                 proactive_evicted += pending_eviction.objects.size();
-
                 auto notify_result = NotifyAndCommitPreparedEviction(
                     eviction_handler, pending_eviction);
                 if (!notify_result) {
                     return tl::make_unexpected(notify_result.error());
                 }
-                rotated_so_far += notify_result->rotated;
-                if (notify_result->rotated == 0 ||
+                rotated_so_far += pending_eviction.rotated;
+                if (pending_eviction.rotated == 0 ||
                     rotated_so_far >= max_rotations) {
                     break;
                 }
@@ -6683,7 +6711,6 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                 size_t evicted_this_turn = pending_eviction.objects.size();
                 fallback_total_evicted += evicted_this_turn;
 
-                EvictionCommitResult commit_stats{};
                 // Notify master of fallback victims before retrying.
                 if (!pending_eviction.objects.empty()) {
                     auto notify_result = NotifyAndCommitPreparedEviction(
@@ -6691,14 +6718,14 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                     if (!notify_result) {
                         return tl::make_unexpected(notify_result.error());
                     }
-                    commit_stats = *notify_result;
-                    rotated_so_far += commit_stats.rotated;
+                    rotated_so_far += pending_eviction.rotated;
                 }
 
                 uint64_t now_largest =
                     allocator_->get_metrics().largest_free_region_;
                 if (evicted_this_turn == 0) break;  // no victims at all
-                if (commit_stats.committed == 0 && commit_stats.rotated > 0) {
+                if (evicted_this_turn == pending_eviction.rotated &&
+                    pending_eviction.rotated > 0) {
                     if (rotated_so_far >= max_rotations) break;
                     continue;
                 }

@@ -401,8 +401,37 @@ class StorageBackendInterface {
         : file_storage_config_(config) {}
     virtual ~StorageBackendInterface() = default;
 
-    using EvictionHandler = std::function<tl::expected<void, ErrorCode>(
-        const std::vector<std::string>& evicted_keys)>;
+    using EvictionResults = std::vector<tl::expected<void, ErrorCode>>;
+
+    class EvictionHandler {
+       public:
+        using Result = tl::expected<EvictionResults, ErrorCode>;
+        EvictionHandler(std::nullptr_t = nullptr) {}
+
+        template <typename F, typename = std::enable_if_t<!std::is_same_v<
+                                  std::decay_t<F>, EvictionHandler>>>
+        EvictionHandler(F handler) {
+            function_ =
+                [handler = std::move(handler)](
+                    const std::vector<std::string>& keys) mutable -> Result {
+                if constexpr (std::is_same_v<decltype(handler(keys)), Result>) {
+                    return handler(keys);
+                } else {
+                    auto result = handler(keys);
+                    if (!result) return tl::make_unexpected(result.error());
+                    return EvictionResults(keys.size());
+                }
+            };
+        }
+
+        explicit operator bool() const { return bool(function_); }
+        Result operator()(const std::vector<std::string>& keys) const {
+            return function_(keys);
+        }
+
+       private:
+        std::function<Result(const std::vector<std::string>&)> function_;
+    };
 
     using StreamWriter = std::function<tl::expected<void, ErrorCode>(
         int fd, uint64_t payload_offset, uint64_t size)>;
@@ -742,6 +771,9 @@ class StorageBackend {
 
     FileRecord PopFileToEvictByFIFO();
 
+    tl::expected<void, ErrorCode> AuthorizeEviction(
+        std::vector<FileRecord>& pending, std::vector<std::string>& keys,
+        const StorageBackendInterface::EvictionHandler& handler);
     void RestoreFileToWriteQueueFront(const FileRecord& record);
     void RestoreFileToWriteQueue(const FileRecord& record, bool to_front);
 
@@ -988,6 +1020,11 @@ class BucketStorageBackend : public StorageBackendInterface {
     void ExecuteOffloadBatches(
         size_t count, const std::function<bool(size_t)>& process) override;
     void StopOffloadWorkers() override;
+    using BucketEvictionHandler = std::function<tl::expected<void, ErrorCode>(
+        const std::vector<std::string>&)>;
+    void SetBucketEvictionHandler(BucketEvictionHandler handler) {
+        bucket_eviction_handler_ = std::move(handler);
+    }
 
     tl::expected<int64_t, ErrorCode> OffloadStream(
         const std::string& key, uint64_t size, const StreamWriter& writer,
@@ -1380,7 +1417,13 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     tl::expected<PendingEviction, ErrorCode> PrepareEviction(
         int64_t required_size, const std::vector<std::string>& write_keys = {},
-        int disk_hint = -1,
+        int disk_hint = -1, const std::unordered_set<int64_t>& excluded = {},
+        std::optional<PendingBucketFiles> files = std::nullopt);
+
+    tl::expected<PendingEviction, ErrorCode> ReserveAndEvict(
+        int64_t required_size, const std::vector<std::string>& write_keys,
+        int disk_hint, const EvictionHandler& eviction_handler,
+        std::vector<std::string>* evicted_keys = nullptr,
         std::optional<PendingBucketFiles> files = std::nullopt);
 
     /**
@@ -1426,7 +1469,8 @@ class BucketStorageBackend : public StorageBackendInterface {
      *         buckets_.end() if that disk has no candidate.
      */
     std::map<int64_t, std::shared_ptr<BucketMetadata>>::iterator
-    SelectEvictionCandidate(int disk_index);
+    SelectEvictionCandidate(int disk_index,
+                            const std::unordered_set<int64_t>& excluded);
 
     /**
      * @brief Actual on-disk bytes of one disk's offload directory, measured
@@ -1602,6 +1646,7 @@ class BucketStorageBackend : public StorageBackendInterface {
         mutex_) buckets_;
     int64_t GUARDED_BY(mutex_) next_bucket_ = -1;
     BucketBackendConfig bucket_backend_config_;
+    BucketEvictionHandler bucket_eviction_handler_;
 
     mutable Mutex offloading_mutex_;
     std::unordered_map<std::string, int64_t> GUARDED_BY(offloading_mutex_)
@@ -1956,6 +2001,7 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // accepts the replica-removal notification.
     struct PendingEviction {
         std::vector<std::pair<std::string, ObjectEntry>> objects;
+        size_t rotated = 0;
     };
 
     // Returns full path to data file: {storage_path_}/kv_cache.data
@@ -2050,11 +2096,6 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     int64_t high_watermark_keys_ = 0;
     int64_t low_watermark_keys_ = 0;
 
-    struct EvictionCommitResult {
-        size_t committed = 0;
-        size_t rotated = 0;
-    };
-
     // Evict keys from the FIFO index until both byte and key-count watermarks
     // are satisfied (or until the eviction cap is reached). Allocations remain
     // pinned in out_pending until notification succeeds.
@@ -2071,9 +2112,8 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // Notify the master, then release prepared allocations on success, rotate
     // UNAVAILABLE_IN_CURRENT_STATUS victims behind ordinary FIFO entries, or
     // restore their metadata unchanged on failure.
-    tl::expected<EvictionCommitResult, ErrorCode>
-    NotifyAndCommitPreparedEviction(const EvictionHandler& eviction_handler,
-                                    PendingEviction& pending);
+    tl::expected<void, ErrorCode> NotifyAndCommitPreparedEviction(
+        const EvictionHandler& eviction_handler, PendingEviction& pending);
 
     // Record restart-persistence tombstones for prepared victims whose
     // eviction has become final.  No-op when persistence is disabled.
