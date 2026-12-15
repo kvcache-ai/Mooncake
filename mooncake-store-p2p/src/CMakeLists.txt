@@ -1,5 +1,3 @@
-add_subdirectory(cachelib_memory_allocator)
-
 option(USE_ASCEND_CACHE_TIER "Enable Ascend NPU cache tier support" OFF)
 option(USE_ASCEND_DRAM_TIER "Enable Ascend ACL host memory for the DRAM tier" OFF)
 
@@ -129,8 +127,7 @@ target_include_directories(
                                                    ${ETCD_WRAPPER_INCLUDE})
 target_link_libraries(
   mooncake_store_p2p_shared_objects
-  PRIVATE cachelib_memory_allocator_p2p
-          glog::glog
+  PRIVATE glog::glog
           gflags::gflags
           mooncake_common
           $<$<PLATFORM_ID:Linux>:numa>
@@ -150,7 +147,6 @@ target_include_directories(mooncake_store_p2p_master_objects BEFORE
 target_link_libraries(
   mooncake_store_p2p_master_objects
   PRIVATE Mooncake::xxhash
-          cachelib_memory_allocator_p2p
           glog::glog
           gflags::gflags
           JsonCpp::JsonCpp
@@ -169,7 +165,6 @@ target_include_directories(mooncake_store_p2p_client_objects BEFORE
 target_link_libraries(
   mooncake_store_p2p_client_objects
   PRIVATE transfer_engine
-          cachelib_memory_allocator_p2p
           glog::glog
           gflags::gflags
           JsonCpp::JsonCpp
@@ -193,7 +188,6 @@ target_include_directories(mooncake_store_p2p_master BEFORE
                            PUBLIC ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
 target_link_libraries(
   mooncake_store_p2p_master
-  PUBLIC cachelib_memory_allocator_p2p
   PRIVATE ${ETCD_WRAPPER_LIB} Mooncake::xxhash mooncake_common glog::glog
           gflags::gflags $<$<PLATFORM_ID:Linux>:numa>)
 
@@ -207,7 +201,7 @@ target_include_directories(mooncake_store_p2p BEFORE
                            PUBLIC ${MOONCAKE_STORE_P2P_INCLUDE_DIRS})
 target_link_libraries(
   mooncake_store_p2p
-  PUBLIC cachelib_memory_allocator_p2p glog::glog mooncake_common asio_shared
+  PUBLIC glog::glog mooncake_common asio_shared
          transfer_engine yalantinglibs::yalantinglibs
   PRIVATE ${ETCD_WRAPPER_LIB} Mooncake::xxhash gflags::gflags
           $<$<PLATFORM_ID:Linux>:numa>)
