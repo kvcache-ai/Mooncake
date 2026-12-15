@@ -56,6 +56,32 @@ class TestP2PUninitializedStore(unittest.TestCase):
         self.assert_unavailable(store)
 
 
+class TestP2PStoreLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.store = MooncakeDistributedStore()
+        self.addCleanup(lambda: self.assertEqual(self.store.close(), 0))
+        self.config = {
+            "local_hostname": "127.0.0.1",
+            "metadata_server": "P2PHANDSHAKE",
+            "client_rpc_port": 0,
+            "start_local_only": True,
+            "enable_http_server": False,
+            "enable_metric_collection": False,
+            "tiered_backend_config": {
+                "tiers": [{"type": "DRAM", "capacity": 64 << 20, "priority": 100}]
+            },
+        }
+
+    def test_buffer_handle_survives_close(self):
+        store = self.store
+        self.assertEqual(store.setup(self.config), 0)
+        self.assertEqual(store.put("live", b"data"), 0)
+        handle = store.get_buffer("live")
+        self.assertIsNotNone(handle)
+        self.assertEqual(store.close(), 0)
+        self.assertEqual(bytes(handle), b"data")
+
+
 class TestP2PDistributedObjectStore(unittest.TestCase):
     LOCAL_TRANSFER_MODE = "te"
 

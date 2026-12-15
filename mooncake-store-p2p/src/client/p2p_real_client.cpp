@@ -99,12 +99,8 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return nullptr;
     }
-    if (!client_buffer_allocator) {
-        LOG(ERROR) << "Client buffer allocator is not provided";
-        return nullptr;
-    }
-
-    auto result = (*service)->Get(key, client_buffer_allocator, config);
+    auto result =
+        (*service)->Get(key, config, std::move(client_buffer_allocator));
     if (!result) {
         if (result.error() != ErrorCode::OBJECT_NOT_FOUND) {
             LOG(ERROR) << "Get failed for key: " << key
@@ -132,8 +128,7 @@ RealClient::batch_get_buffer_internal(const std::vector<std::string>& keys,
         return final_results;
     }
 
-    auto results = (*service)->BatchGet(
-        keys, (*service)->GetBufferAllocator(), config);
+    auto results = (*service)->BatchGet(keys, config);
 
     for (size_t i = 0; i < keys.size(); ++i) {
         if (results[i]) {

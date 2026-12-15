@@ -144,13 +144,13 @@ class P2PClientService final {
 
     tl::expected<std::shared_ptr<BufferHandle>, ErrorCode> Get(
         const std::string& key,
-        std::shared_ptr<ClientBufferAllocator> allocator,
-        const std::optional<P2PReadRouteConfig>& config = std::nullopt);
+        const std::optional<P2PReadRouteConfig>& config = std::nullopt,
+        std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
 
     std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
     BatchGet(const std::vector<std::string>& keys,
-             std::shared_ptr<ClientBufferAllocator> allocator,
-             const std::optional<P2PReadRouteConfig>& config = std::nullopt);
+             const std::optional<P2PReadRouteConfig>& config = std::nullopt,
+             std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
 
     tl::expected<int64_t, ErrorCode> Get(
         const std::string& key, const std::vector<void*>& buffers,

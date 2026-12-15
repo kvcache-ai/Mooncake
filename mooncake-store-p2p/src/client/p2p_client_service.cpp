@@ -2020,9 +2020,9 @@ async_simple::coro::Lazy<void> P2PClientService::RunWriteWithRetry(
 // ============================================================================
 
 tl::expected<std::shared_ptr<BufferHandle>, ErrorCode> P2PClientService::Get(
-    const std::string& key, std::shared_ptr<ClientBufferAllocator> allocator,
-    const std::optional<P2PReadRouteConfig>& config) {
-    return std::move(BatchGet({key}, allocator, config)[0]);
+    const std::string& key, const std::optional<P2PReadRouteConfig>& config,
+    std::shared_ptr<ClientBufferAllocator> allocator) {
+    return std::move(BatchGet({key}, config, std::move(allocator))[0]);
 }
 
 tl::expected<int64_t, ErrorCode> P2PClientService::Get(
@@ -2033,16 +2033,18 @@ tl::expected<int64_t, ErrorCode> P2PClientService::Get(
 }
 
 std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
-P2PClientService::BatchGet(
-    const std::vector<std::string>& keys,
-    std::shared_ptr<ClientBufferAllocator> allocator,
-    const std::optional<P2PReadRouteConfig>& config_opt) {
+P2PClientService::BatchGet(const std::vector<std::string>& keys,
+                           const std::optional<P2PReadRouteConfig>& config_opt,
+                           std::shared_ptr<ClientBufferAllocator> allocator) {
     P2PReadRouteConfig default_config;
     if (!config_opt) {
         default_config = runtime_config_store_->getDefaultReadConfig();
     }
     const auto& config = config_opt ? *config_opt : default_config;
 
+    if (!allocator) {
+        allocator = local_buffer_allocator_;
+    }
     if (!allocator) {
         LOG(ERROR) << "Client buffer allocator is not provided";
         return std::vector<
@@ -2115,9 +2117,8 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
 
     std::vector<tl::expected<ResultT, ErrorCode>> results(
         keys.size(), tl::unexpected(ErrorCode::INTERNAL_ERROR));
-    std::vector<tl::expected<ReadTaskHandle, ErrorCode>> handles;
-
     auto guard = AcquireInflightGuard();
+    std::vector<tl::expected<ReadTaskHandle, ErrorCode>> handles;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         std::fill(results.begin(), results.end(),
@@ -3689,13 +3690,7 @@ void P2PClientService::RegisterBusinessHttpMethods() {
             }
             std::string key(key_view);
 
-            if (!local_buffer_allocator_) {
-                resp.set_status_and_content(status_type::service_unavailable,
-                                            "buffer allocator not initialized");
-                return;
-            }
-
-            auto result = Get(key, local_buffer_allocator_, {});
+            auto result = Get(key);
             if (!result) {
                 resp.set_status_and_content(
                     ErrorToHttpStatus(result.error()),

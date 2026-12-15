@@ -1000,12 +1000,12 @@ tl::expected<void, ErrorCode> RealClient::unregister_shm_buffer_internal(
 
 std::shared_ptr<BufferHandle> RealClient::get_buffer(
     const std::string& key, const std::optional<ReadConfig>& config) {
-    return get_buffer_internal(key, GetBufferAllocator(), config);
+    return get_buffer_internal(key, nullptr, config);
 }
 
 std::tuple<uint64_t, size_t> RealClient::get_buffer_info(
     const std::string& key, const std::optional<ReadConfig>& config) {
-    auto buffer_handle = get_buffer_internal(key, GetBufferAllocator(), config);
+    auto buffer_handle = get_buffer_internal(key, nullptr, config);
     if (!buffer_handle) {
         LOG(ERROR) << "Failed to get buffer for key: " << key;
         return std::make_tuple(0, 0);
@@ -1026,6 +1026,11 @@ RealClient::get_buffer_info_dummy_helper(
     }
     ShmContext& context = *context_ptr;
     SharedMutexLocker lock(&context.mutex_, shared_lock);
+    if (!context.client_buffer_allocator_) {
+        LOG(ERROR) << "Missing SHM buffer allocator for client_id="
+                   << client_id;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
 
     auto buffer_handle =
         get_buffer_internal(key, context.client_buffer_allocator_, config);
