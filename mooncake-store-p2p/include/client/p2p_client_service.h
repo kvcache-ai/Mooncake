@@ -247,7 +247,7 @@ class P2PClientService final {
 
     // Buffers and defaults used by the shared deployment backend.
     std::shared_ptr<ClientBufferAllocator> GetBufferAllocator() const {
-        return resources_.GetBufferAllocator();
+        return local_buffer_allocator_;
     }
 
     RuntimeConfigStore& getRuntimeConfigStore() {
@@ -620,6 +620,7 @@ class P2PClientService final {
     ErrorCode InitLocalBufferAllocator(size_t pool_size,
                                        const std::string& protocol,
                                        bool use_hugepage = false);
+    ErrorCode ReleaseLocalBuffer();
     bool TransferBuffersNeedRemoteAccess() const;
     void initTeEndpoint();
     const std::string& get_te_endpoint() const { return te_endpoint_; }
@@ -648,6 +649,7 @@ class P2PClientService final {
    private:
     // Technical resources outlive every business member declared below.
     ClientResources resources_;
+    std::shared_ptr<ClientBufferAllocator> local_buffer_allocator_;
 
     struct MasterDiscoveryConfig {
         std::string cluster_id = DEFAULT_CLUSTER_ID;

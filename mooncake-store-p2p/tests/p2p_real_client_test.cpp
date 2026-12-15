@@ -14,7 +14,8 @@
 #include <string>
 #include <vector>
 
-#include "client/client_resources.h"
+#include "client_buffer.h"
+#include "transfer_engine.h"
 #include "client/p2p_client_config_builder.h"
 #include "client/peer_client.h"
 #include "real_client_test_helper.h"
@@ -435,18 +436,21 @@ TEST_F(P2PRealClientTest, PeerReadRequiresExactTransferLength) {
     PeerClient peer;
     ASSERT_TRUE(peer.Connect(descriptors.front().ip_address + ":" +
                              std::to_string(descriptors.front().rpc_port)));
-    ClientResources receiver;
-    ASSERT_EQ(receiver.InitTransferEngine("127.0.0.1", "P2PHANDSHAKE", "tcp",
-                                          std::nullopt),
-              ErrorCode::OK);
-    ASSERT_EQ(receiver.InitLocalBufferAllocator(2 * 1024 * 1024, "tcp", false),
-              ErrorCode::OK);
-    ASSERT_NE(receiver.GetBufferAllocator(), nullptr);
-    auto destination = receiver.GetBufferAllocator()->allocate(1024 * 1024);
+    auto pool = ClientBufferAllocator::create(2 * 1024 * 1024, "tcp");
+    auto destination = pool->allocate(1024 * 1024);
     ASSERT_TRUE(destination.has_value());
+    // Keep the allocation alive through engine teardown on assertion failure.
+    TransferEngine receiver;
+    ASSERT_EQ(receiver.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    if (!receiver.isUsingTent()) {
+        ASSERT_NE(receiver.installTransport("tcp", nullptr), nullptr);
+    }
+    ASSERT_EQ(receiver.registerLocalMemory(pool->getBase(), pool->size(), "*",
+                                           /*remote_accessible=*/false),
+              0);
     RemoteReadRequest request;
     request.key = key;
-    request.dest_buffers = {{receiver.GetTransferEngine()->getLocalIpAndPort(),
+    request.dest_buffers = {{receiver.getLocalIpAndPort(),
                              reinterpret_cast<uint64_t>(destination->ptr()),
                              value.size()}};
     // Public Get clips capacity using metadata. The peer RPC retains exact
@@ -465,6 +469,7 @@ TEST_F(P2PRealClientTest, PeerReadRequiresExactTransferLength) {
         EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
         ExpectSentinel(*destination);
     }
+    EXPECT_EQ(receiver.unregisterLocalMemory(pool->getBase()), 0);
 }
 
 TEST_F(P2PRealClientTest, StaleReadRouteCannotReportUnwrittenBytes) {

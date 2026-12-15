@@ -388,8 +388,34 @@ void P2PClientService::initTeEndpoint() {
 
 ErrorCode P2PClientService::InitLocalBufferAllocator(
     size_t pool_size, const std::string& protocol, bool use_hugepage) {
-    return resources_.InitLocalBufferAllocator(
-        pool_size, protocol, use_hugepage, TransferBuffersNeedRemoteAccess());
+    if (pool_size == 0) {
+        LOG(INFO) << "Local buffer size is 0, skip registering local memory";
+        return ErrorCode::OK;
+    }
+    try {
+        local_buffer_allocator_ =
+            ClientBufferAllocator::create(pool_size, protocol, use_hugepage);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Failed to allocate local buffer, size=" << pool_size
+                   << ", protocol=" << protocol << ": " << e.what();
+        return ErrorCode::INTERNAL_ERROR;
+    }
+    if (local_buffer_allocator_) {
+        auto result = RegisterTransferBuffer(local_buffer_allocator_->getBase(),
+                                             local_buffer_allocator_->size(),
+                                             "*", /*update_metadata=*/true);
+        if (!result) {
+            LOG(ERROR) << "Failed to register buffer allocator memory: "
+                       << toString(result.error());
+            local_buffer_allocator_.reset();
+            return result.error();
+        }
+        LOG(INFO) << "Buffer allocator initialized: " << pool_size << " bytes";
+        return ErrorCode::OK;
+    }
+    LOG(ERROR) << "Failed to create local buffer allocator, size=" << pool_size
+               << ", protocol=" << protocol;
+    return ErrorCode::INTERNAL_ERROR;
 }
 
 bool P2PClientService::TransferBuffersNeedRemoteAccess() const {
@@ -402,6 +428,11 @@ bool P2PClientService::TransferBuffersNeedRemoteAccess() const {
 tl::expected<void, ErrorCode> P2PClientService::RegisterLocalMemory(
     void* addr, size_t length, const std::string& location,
     bool remote_accessible, bool update_metadata) {
+    auto guard = AcquireInflightGuard();
+    if (!guard.is_valid()) {
+        LOG(ERROR) << "Cannot register memory during shutdown";
+        return tl::unexpected(ErrorCode::SHUTTING_DOWN);
+    }
     return resources_.RegisterLocalMemory(addr, length, location,
                                           remote_accessible, update_metadata);
 }
@@ -416,6 +447,7 @@ tl::expected<void, ErrorCode> P2PClientService::RegisterTransferBuffer(
 
 tl::expected<void, ErrorCode> P2PClientService::unregisterLocalMemory(
     void* addr, bool update_metadata) {
+    // Cleanup (including SHM rollback) must still work after admission closes.
     return resources_.unregisterLocalMemory(addr, update_metadata);
 }
 
@@ -441,7 +473,34 @@ void P2PClientService::Destroy() {
     }
     data_manager_.reset();
 
+    const auto error = ReleaseLocalBuffer();
+    if (error != ErrorCode::OK) {
+        LOG(ERROR) << "Destroy: local buffer release failed, error=" << error;
+    }
+
     LOG(INFO) << "P2PClientService::Destroy() — complete";
+}
+
+ErrorCode P2PClientService::ReleaseLocalBuffer() {
+    if (!local_buffer_allocator_) {
+        return ErrorCode::OK;
+    }
+    try {
+        auto result = unregisterLocalMemory(local_buffer_allocator_->getBase(),
+                                            /*update_metadata=*/true);
+        local_buffer_allocator_.reset();
+        if (!result) {
+            LOG(ERROR) << "ReleaseLocalBuffer: unregister memory failed, error="
+                       << result.error();
+            return result.error();
+        }
+        return ErrorCode::OK;
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "ReleaseLocalBuffer failed: " << e.what();
+    } catch (...) {
+        LOG(ERROR) << "ReleaseLocalBuffer failed with unknown exception";
+    }
+    return ErrorCode::INTERNAL_ERROR;
 }
 
 P2PClientService::~P2PClientService() {
@@ -1295,15 +1354,6 @@ ErrorCode P2PClientService::HandleStopEvent() {
     }
     if (data_manager_) {
         data_manager_->Stop();
-    }
-    // Match U local-buffer teardown: unregister with metadata updates enabled.
-    auto buffer_error = resources_.ReleaseLocalBuffer(true);
-    if (buffer_error != ErrorCode::OK) {
-        LOG(ERROR) << "Stop event: local buffer release failed, error="
-                   << buffer_error;
-        if (error == ErrorCode::OK) {
-            error = buffer_error;
-        }
     }
     {
         MutexLocker lk(&lifecycle_mutex_);
@@ -3639,13 +3689,13 @@ void P2PClientService::RegisterBusinessHttpMethods() {
             }
             std::string key(key_view);
 
-            if (!resources_.GetBufferAllocator()) {
+            if (!local_buffer_allocator_) {
                 resp.set_status_and_content(status_type::service_unavailable,
                                             "buffer allocator not initialized");
                 return;
             }
 
-            auto result = Get(key, resources_.GetBufferAllocator(), {});
+            auto result = Get(key, local_buffer_allocator_, {});
             if (!result) {
                 resp.set_status_and_content(
                     ErrorToHttpStatus(result.error()),
@@ -3672,7 +3722,7 @@ void P2PClientService::RegisterBusinessHttpMethods() {
             std::string key(key_view);
             auto body = req.get_body();
 
-            if (!resources_.GetBufferAllocator()) {
+            if (!local_buffer_allocator_) {
                 resp.set_status_and_content(status_type::service_unavailable,
                                             "buffer allocator not initialized");
                 return;
@@ -3682,8 +3732,7 @@ void P2PClientService::RegisterBusinessHttpMethods() {
                 return;
             }
 
-            auto alloc_result =
-                resources_.GetBufferAllocator()->allocate(body.size());
+            auto alloc_result = local_buffer_allocator_->allocate(body.size());
             if (!alloc_result) {
                 resp.set_status_and_content(status_type::service_unavailable,
                                             "buffer pool exhausted");

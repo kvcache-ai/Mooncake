@@ -682,6 +682,7 @@ TEST_F(RealClientDeploymentTest, FailedLocalPoolRegistrationRejectsSetup) {
         ScopedMaxMrSize limit(1);
         EXPECT_EQ(client->setup(config), toInt(ErrorCode::INVALID_PARAMS));
         EXPECT_FALSE(client->is_initialized());
+        EXPECT_EQ(RealClientTestHelper::NativeClient(*client), nullptr);
     }
     EXPECT_EQ(client->tearDownAll(), 0);
     // Recovery uses a fresh object after restoring the registration limit.
