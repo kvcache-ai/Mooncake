@@ -686,10 +686,16 @@ void OffsetAllocator::freeAllocation(const OffsetAllocation& allocation,
                                      uint64_t size) {
     MutexLocker lock(&m_mutex);
     if (m_allocator) {
+        const bool was_out_of_nodes =
+            m_allocator->m_freeOffset == m_allocator->m_max_capacity;
         const uint64_t freed_region =
             static_cast<uint64_t>(m_allocator->free(allocation))
             << m_multiplier_bits;
-        if (m_largest_free_region_tightened) {
+        if (m_largest_free_region_tightened && was_out_of_nodes &&
+            freed_region != 0) {
+            // A newly available metadata slot also exposes unrelated free bins.
+            refreshLargestFreeRegion();
+        } else if (m_largest_free_region_tightened) {
             // Before free, the hint is an upper bound for every existing free
             // region. Only the newly merged region can raise that bound.
             const uint64_t current_hint =

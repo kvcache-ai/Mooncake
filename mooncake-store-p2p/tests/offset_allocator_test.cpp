@@ -5,12 +5,15 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <barrier>
 #include <chrono>
 #include <future>
 #include <limits>
 #include <map>
 #include <memory>
 #include <random>
+#include <thread>
 
 namespace mooncake::offset_allocator {
 
@@ -745,6 +748,137 @@ TEST_F(OffsetAllocatorTest, FastFailMatchesAllocatorWithMultipliers) {
         ASSERT_FALSE(canAllocateWithoutFastFail(allocator, request_size));
         EXPECT_FALSE(allocator->allocate(request_size).has_value());
     }
+}
+
+TEST_F(OffsetAllocatorTest, HandleDoesNotKeepAllocatorAlive) {
+    auto allocator = OffsetAllocator::create(0, 128, 4, 4);
+    auto handle = allocator->allocate(64);
+    ASSERT_TRUE(handle.has_value());
+    ASSERT_TRUE(handle->isValid());
+
+    std::weak_ptr<OffsetAllocator> owner = allocator;
+    allocator.reset();
+    EXPECT_TRUE(owner.expired());
+    EXPECT_FALSE(handle->isValid());
+    handle.reset();
+}
+
+TEST_F(OffsetAllocatorTest, MoveAssignmentReturnsEachAllocationOnce) {
+    auto first = OffsetAllocator::create(0, 128, 4, 4);
+    auto second = OffsetAllocator::create(4096, 128, 4, 4);
+    auto dst = first->allocate(17);
+    auto src = second->allocate(31);
+    ASSERT_TRUE(dst.has_value());
+    ASSERT_TRUE(src.has_value());
+    ASSERT_FALSE(first->allocate(128).has_value());
+
+    *dst = std::move(*src);
+    EXPECT_FALSE(src->isValid());
+    src.reset();
+    EXPECT_EQ(first->get_metrics().allocated_size_, 0);
+    EXPECT_EQ(first->get_metrics().allocated_num_, 0);
+    EXPECT_TRUE(first->allocate(128).has_value());
+    EXPECT_EQ(dst->address(), 4096);
+    EXPECT_EQ(dst->size(), 31);
+    EXPECT_EQ(second->get_metrics().allocated_size_, 31);
+    EXPECT_EQ(second->get_metrics().allocated_num_, 1);
+
+    dst.reset();
+    EXPECT_EQ(second->get_metrics().allocated_size_, 0);
+    EXPECT_EQ(second->get_metrics().allocated_num_, 0);
+    EXPECT_TRUE(second->allocate(128).has_value());
+}
+
+TEST_F(OffsetAllocatorTest, FragmentedFailurePreservesBalanceAndAllowsReuse) {
+    auto allocator = OffsetAllocator::create(0, 192, 4, 4);
+    auto left = allocator->allocate(64);
+    auto middle = allocator->allocate(64);
+    ASSERT_TRUE(left.has_value());
+    ASSERT_TRUE(middle.has_value());
+    left.reset();
+
+    const auto before = allocator->get_metrics();
+    ASSERT_EQ(before.total_free_space_, 128);
+    ASSERT_EQ(before.largest_free_region_, 64);
+    EXPECT_FALSE(allocator->allocate(128).has_value());
+    EXPECT_EQ(allocator->getLargestFreeRegion(), 64);
+    EXPECT_FALSE(allocator->allocate(65).has_value());
+    const auto after = allocator->get_metrics();
+    EXPECT_EQ(after.allocated_size_, before.allocated_size_);
+    EXPECT_EQ(after.allocated_num_, before.allocated_num_);
+    EXPECT_EQ(after.total_free_space_, before.total_free_space_);
+    EXPECT_EQ(after.largest_free_region_, before.largest_free_region_);
+
+    auto exact = allocator->allocate(64);
+    ASSERT_TRUE(exact.has_value());
+    exact.reset();
+    middle.reset();
+    EXPECT_EQ(allocator->storageReport().largestFreeRegion, 192);
+    EXPECT_TRUE(allocator->allocate(192).has_value());
+}
+
+TEST_F(OffsetAllocatorTest, ReleasingMetadataExposesLargerFreeTail) {
+    auto allocator = OffsetAllocator::create(0, 1024, 1, 4);
+    auto first = allocator->allocate(64);
+    auto second = allocator->allocate(64);
+    auto third = allocator->allocate(64);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(second.has_value());
+    ASSERT_TRUE(third.has_value());
+    ASSERT_FALSE(allocator->allocate(1).has_value());
+
+    // The isolated first block still occupies a metadata slot.
+    first.reset();
+    EXPECT_EQ(allocator->getLargestFreeRegion(), 0);
+    EXPECT_EQ(allocator->get_metrics().allocated_size_, 128);
+    EXPECT_EQ(allocator->get_metrics().allocated_num_, 2);
+
+    // Merging the first two blocks unlocks the independent 832-byte tail.
+    second.reset();
+    ASSERT_EQ(allocator->storageReport().largestFreeRegion, 832);
+    EXPECT_EQ(allocator->getLargestFreeRegion(), 832);
+    auto tail = allocator->allocate(832);
+    ASSERT_TRUE(tail.has_value());
+    EXPECT_EQ(tail->address(), 192);
+    tail.reset();
+    third.reset();
+    EXPECT_TRUE(allocator->allocate(1024).has_value());
+}
+
+TEST_F(OffsetAllocatorTest, ConcurrentFillFailureAndReuse) {
+    constexpr size_t workers = 4;
+    constexpr size_t block_size = 64;
+    constexpr size_t capacity = workers * block_size;
+    auto allocator = OffsetAllocator::create(0, capacity, 8, 8);
+    std::barrier phase(workers);
+    std::array<uint64_t, workers> addresses{};
+    std::vector<std::jthread> threads;
+    for (size_t i = 0; i < workers; ++i) {
+        threads.emplace_back([&, i] {
+            for (int round = 0; round < 32; ++round) {
+                auto handle = allocator->allocate(block_size);
+                EXPECT_TRUE(handle.has_value());
+                addresses[i] = handle ? handle->address() : capacity;
+                phase.arrive_and_wait();
+                for (size_t j = 0; j < i; ++j) {
+                    EXPECT_NE(addresses[i], addresses[j]);
+                }
+                EXPECT_FALSE(allocator->allocate(1).has_value());
+                phase.arrive_and_wait();
+                handle.reset();
+                phase.arrive_and_wait();
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    const auto metrics = allocator->get_metrics();
+    EXPECT_EQ(metrics.allocated_size_, 0);
+    EXPECT_EQ(metrics.allocated_num_, 0);
+    EXPECT_EQ(metrics.total_free_space_, capacity);
+    EXPECT_EQ(metrics.largest_free_region_, capacity);
+    EXPECT_TRUE(allocator->allocate(capacity).has_value());
 }
 
 // Test multiple allocations
