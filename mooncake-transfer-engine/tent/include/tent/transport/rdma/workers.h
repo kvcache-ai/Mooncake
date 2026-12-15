@@ -28,6 +28,7 @@
 #include <numeric>
 
 #include "context.h"
+#include "quota.h"
 #include "rail_monitor.h"
 #include "tent/common/utils/os.h"
 #include "tent/common/concurrent/bounded_mpsc_queue.h"
@@ -185,6 +186,13 @@ class Workers {
     void releaseSliceQuota(RdmaSlice* slice, uint64_t now_ns,
                            double latency = 0.0);
 
+    // releaseSliceQuota() for a completion polled in the pass `worker` is
+    // running: the slice gives up its devices at once, and its bytes join
+    // the pass's release, settled per device by settleReleases().
+    void releaseSliceQuotaInPass(WorkerContext& worker, RdmaSlice* slice,
+                                 uint64_t now_ns, double latency);
+    void settleReleases(WorkerContext& worker);
+
     // Record that `slice` has reached its source device's hardware. Its
     // submit_ts opens the device's busy stretch when nothing else was
     // posted to it.
@@ -195,6 +203,10 @@ class Workers {
     // set entry. Runs inside submitSlices, before ibv_post_send, so a
     // completion polled on a shared queue pair finds all three in place.
     void markPosted(WorkerContext& worker, RdmaSlice* slice, uint64_t post_ts);
+
+    // Charge the bytes markPosted() gathered for one submitSlices() call to
+    // their device's posted backlog in one step, before the post.
+    void flushPostCharge(WorkerContext& worker);
 
     void monitorThread();
 
@@ -541,6 +553,33 @@ class Workers {
         // by an endpoint through delayed teardown.
         std::unordered_map<std::string, std::shared_ptr<RailMonitor>> rails;
         PerfMetricSummary perf;
+        // The device selector's per-slice bookkeeping, done for a run of
+        // slices at a time so a lane writes the counters every lane shares
+        // once per device instead of once per slice:
+        // - the devices of the slices one asyncPostSend() round resolves
+        //   (DeviceSelector::SliceRound);
+        DeviceSelector::SliceRound sel_round;
+        // - the bytes one submitSlices() call posts to its device: gathered
+        //   by markPosted() and charged by flushPostCharge(), before the
+        //   post;
+        struct PostCharge {
+            bool active = false;
+            int dev = -1;
+            uint64_t bytes = 0;
+            uint64_t ts = 0;
+        } post_charge;
+        // - the releases of one completion pass (asyncPollCq() over one
+        //   completion queue), settled per device by settleReleases().
+        struct ReleaseRun {
+            bool active = false;
+            uint64_t now_ns = 0;
+            int ended_dev = -1;
+            uint64_t ended_bytes = 0;
+            int released_dev = -1;
+            uint64_t released_bytes = 0;
+            uint32_t samples = 0;
+            double sum_observed_bps = 0.0;
+        } release_run;
         uint64_t padding[15];
     };
 
