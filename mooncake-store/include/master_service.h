@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <stop_token>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -33,7 +34,6 @@
 #include "background_worker.h"
 #include "client_liveness.h"
 #include "client_offboarding.h"
-#include "client_session_event.h"
 #include "client_session_registry.h"
 #include "count_min_sketch.h"
 #include "deadline_scheduler.h"
@@ -59,11 +59,14 @@
 #include "rpc_types.h"
 #include "replica.h"
 #include "shared_nvme_kv_id_allocator.h"
+#include "storage/dfs_manager.h"
+#include "storage/kvcs_manager.h"
 #include "ha/ha_types.h"
 #include "ha/orphaned_segments.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
 #include "task_manager.h"
 #include "kv_event/kv_event_publisher.h"
+#include "ha/oplog/ha_journal.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "allocator.h"
@@ -71,22 +74,15 @@
 
 namespace mooncake {
 
-class ShardAllocator;
-class DfsAllocatorInterface;
-class ImmutableBucketAllocator;
-class KvcsCapacityProvider;
 namespace eviction {
 class EvictionCoordinator;
 class Evictor;
 }  // namespace eviction
 
 // Forward declarations
-class HaKvBackend;
+class KvcsCapacityProvider;
 class HttpMetadataServer;
 class NVMeoFInitiator;
-class OpLogBatchStorage;
-class OrderedOpLogWriter;
-class BatchOpLogPruningWorker;
 
 namespace test {
 class MasterServiceTestPeer;
@@ -125,11 +121,8 @@ class MasterService {
     using NoFProbeFn =
         std::function<bool(const std::string&, uint32_t, std::string*)>;
     using NoFProbeReleaseFn = std::function<void(const std::string&)>;
-    using DurableFinalizeCallback =
-        std::function<void(const OpLogEntry& durable_entry)>;
-    using BatchOpLogWriterFactory =
-        std::function<std::unique_ptr<OrderedOpLogWriter>(
-            OrderedOpLogWriterConfig, OrderedOpLogWriter::WriteBatchFn)>;
+    using DurableFinalizeCallback = HaJournal::DurableCallback;
+    using BatchOpLogWriterFactory = HaJournal::WriterFactory;
 
     MasterService();
     MasterService(const MasterServiceConfig& config);
@@ -1255,7 +1248,6 @@ class MasterService {
     // metadata is swept.
     tl::expected<void, ErrorCode> ClearStaleHandles(
         const std::function<bool(const Replica&)>& is_stale);
-    void OnClientSessionChanged(const ClientSessionEvent& event);
     bool ProcessClientOffboardingJob(ClientOffboardingJob& job);
     // We need to clean up finished tasks periodically to avoid memory leak
     // And also we can add some task ttl mechanism in the future
@@ -1540,10 +1532,10 @@ class MasterService {
     // Allocate the physical replicas without changing object metadata.  This
     // is used by leased upserts to prove that replacement storage is available
     // before the old metadata is removed.
-    auto AllocateReplicas(const std::string& key, uint64_t value_length,
-                          const ReplicateConfig& config,
-                          const std::string& writer_host_id,
-                          bool* dfs_allocation_failed = nullptr)
+    auto AllocateReplicas(
+        const std::string& key, uint64_t value_length,
+        const ReplicateConfig& config, const std::string& writer_host_id,
+        std::optional<uint64_t>* dfs_exhaustion_epoch = nullptr)
         -> tl::expected<std::vector<Replica>, ErrorCode>;
 
     // Publishes a new object under the key `accessor` holds, which must hold
@@ -1571,7 +1563,7 @@ class MasterService {
         const ResolvedSoftPinRequest& soft_pin_request,
         std::optional<std::chrono::system_clock::time_point>
             committed_soft_pin_timeout = std::nullopt,
-        bool* dfs_allocation_failed = nullptr)
+        std::optional<uint64_t>* dfs_exhaustion_epoch = nullptr)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
     // What PutStart and UpsertStart settle before they take the key.
@@ -1598,11 +1590,10 @@ class MasterService {
     // with OBJECT_ALREADY_EXISTS.
     auto CleanupStaleBeforeWrite(const char* why, MetadataAccessorRW& accessor)
         -> tl::expected<void, ErrorCode>;
-    // Runs a write's admission, which reports through its argument whether
-    // DFS allocation itself ran out of capacity. Only then is the admission
-    // retried: once behind any recovery already running, then once more
-    // after one forced bucket eviction. Memory or NoF exhaustion is left to
-    // the background eviction, so it cannot delete unrelated DFS data. Each
+    // Runs a write's admission, which reports a DFS bucket exhaustion reclaim
+    // epoch if bucket allocation hits NO_AVAILABLE_HANDLE. Only then is the
+    // admission retried after DfsManager::TryReclaimOnExhaustion() releases key
+    // locks and reclaims one frozen bucket via single-flight recovery. Each
     // attempt takes the key afresh, since recovery evicts other keys.
     template <typename Admit>
     auto AdmitWithDfsRecovery(const ReplicateConfig& config, const Admit& admit)
@@ -1616,16 +1607,10 @@ class MasterService {
     uint64_t DiscardExpiredProcessingReplicas(
         const metadata::Namespace& ns,
         const std::chrono::system_clock::time_point& now);
-    void FreeDfsReplicas(const std::string& key,
-                         std::span<const Replica> replicas);
-    void RunDfsEviction();
-    void RunShardDfsEviction();
-    void RunBucketDfsEviction();
-    void InitKvcsDfsEviction();
-    void RefreshKvcsDfsUsage();
-    void RunKvcsDfsEviction(const DfsUsageSnapshot& usage);
-    bool RunBucketDfsEvictionInternal(bool force_one);
-    bool TryRecoverDfsSpaceAfterAllocationFailure();
+    StorageEvictionHost MakeStorageEvictionHost();
+    void ConfigureKvcsForTesting(std::unique_ptr<KvcsCapacityProvider> provider,
+                                 bool eviction_enabled, double high_watermark,
+                                 double low_watermark);
     void InitDfsAllocatorFromEnvironment(const MasterServiceConfig& config);
     /**
      * @brief Helper to release space of expired discarded replicas.
@@ -1743,7 +1728,6 @@ class MasterService {
     DeadlineScheduler<GracefulUnmountDeadlineRecord>
         graceful_unmount_scheduler_;
     BackgroundWorker replica_cleanup_worker_;
-    BackgroundWorker kvcs_capacity_refresh_worker_;
     const bool enable_async_segment_cleanup_;
 
     /**
@@ -1810,8 +1794,6 @@ class MasterService {
     // starts.
     struct MemoryEviction;
     std::unique_ptr<MemoryEviction> memory_eviction_;
-    struct KvcsDfsEviction;
-    std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
     // Eviction thread related members
     std::thread eviction_thread_;
@@ -2111,10 +2093,6 @@ class MasterService {
 
     ViewVersionId view_version_;
 
-    // Client session plane, declared in dependency order so the registry is
-    // destroyed before the offboarding worker its listener feeds. Resource
-    // coordination is a session listener, not a session responsibility.
-    ClientOffboardingWorker client_offboarding_worker_;
     ClientSessionRegistry client_sessions_;
     const std::chrono::seconds nof_heartbeat_interval_sec_;
     const std::chrono::milliseconds nof_heartbeat_probe_timeout_ms_;
@@ -2216,7 +2194,6 @@ class MasterService {
 
     const bool enable_oplog_;
     const bool weight_management_mutations_enabled_;
-    const uint32_t oplog_batch_max_entries_;
     const uint64_t restore_repair_durable_timeout_ms_;
 
     // cluster id for persistent sub directory
@@ -2259,23 +2236,6 @@ class MasterService {
     void cleanupHttpMetadata(const std::string& segment_name);
 
     bool use_disk_replica_{false};
-    bool enable_dfs_{false};
-    bool use_kvcs_{false};
-    std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
-    std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
-    bool dfs_kvcs_eviction_enabled_{false};
-    double dfs_kvcs_eviction_high_watermark_{0.9};
-    double dfs_kvcs_eviction_low_watermark_{0.7};
-    mutable std::mutex dfs_kvcs_usage_mutex_;
-    DfsUsageSnapshot dfs_kvcs_usage_;
-    std::unique_ptr<DfsAllocatorInterface> dfs_allocator_;
-    ShardAllocator* shard_allocator_{nullptr};
-    ImmutableBucketAllocator* bucket_allocator_{nullptr};
-    // Serializes allocation-failure recovery so concurrent writers can reuse
-    // capacity made available by the first recovery instead of each evicting
-    // a different frozen bucket.
-    std::mutex dfs_bucket_recovery_mutex_;
-    std::atomic<size_t> dfs_bucket_recovery_waiters_{0};
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
@@ -2547,40 +2507,24 @@ class MasterService {
                           const route::WriteGuard& guard);
     void PublishKvCleared(const TenantId& tenant_id);
 
-    // OpLog publishing
-    std::shared_ptr<HaKvBackend> batch_oplog_kv_backend_;
-    std::unique_ptr<OpLogBatchStorage> batch_oplog_storage_;
-    std::unique_ptr<OrderedOpLogWriter> ordered_oplog_writer_;
-    std::unique_ptr<BatchOpLogPruningWorker> batch_oplog_pruning_worker_;
-    // Serializes the pruning worker's pointer publication with asynchronous
-    // stop requests. The stop latch belongs to this service instance and is
-    // intentionally not cleared by a later worker Start().
-    std::mutex batch_oplog_pruning_mutex_;
-    bool batch_oplog_pruning_stop_requested_{false};
-    BatchOpLogWriterFactory batch_oplog_writer_factory_;
+    // OpLog publishing substrate (Layer 0)
+    HaJournal ha_journal_;
 
-    // OpLog publishing helpers
+    // OpLog publishing helpers (ObjectMetadata serialization stays in
+    // MasterService / future ObjectStore to keep HaJournal domain-agnostic)
     std::string SerializeMetadataForOpLog(const ObjectMetadata& metadata) const;
     std::string SerializeMetadataForOpLogFromReplicaDescriptors(
         const ObjectMetadata& metadata,
         const std::vector<Replica::Descriptor>& replicas) const;
-    ErrorCode InitializeBatchOpLogWriter(std::shared_ptr<HaKvBackend> backend,
-                                         bool require_fenced_writer);
     tl::expected<uint64_t, ErrorCode> AppendOpLogVisibleBeforeDurable(
         OpType type, const std::string& tenant_id, const std::string& key,
         const std::string& payload);
-    tl::expected<OpLogEntry, ErrorCode> AppendOpLogWithDurableFinalize(
+    tl::expected<uint64_t, ErrorCode> AppendOpLogWithDurableFinalize(
         OpType type, const std::string& tenant_id, const std::string& key,
         const std::string& payload, DurableFinalizeCallback callback);
-    // Commit a set of entries as one indivisible batch record, so a durable
-    // prefix either covers the whole set or none of it. Returns the last
-    // assigned sequence id on success.
-    tl::expected<uint64_t, ErrorCode> AppendOpLogBatchWithDurableFinalize(
-        std::vector<OpLogEntry> entries, DurableFinalizeCallback callback);
-    tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
-    ReserveBatchOpLogSlot();
-    tl::expected<OpLogEntry, ErrorCode> AppendReservedOpLogWithDurableFinalize(
-        OrderedOpLogWriter::Reservation&& reservation, OpType type,
+    tl::expected<HaJournal::Reservation, ErrorCode> ReserveBatchOpLogSlot();
+    tl::expected<uint64_t, ErrorCode> AppendReservedOpLogWithDurableFinalize(
+        HaJournal::Reservation&& reservation, OpType type,
         const std::string& tenant_id, const std::string& key,
         const std::string& payload, DurableFinalizeCallback callback);
 
@@ -2643,7 +2587,7 @@ class MasterService {
      * Does not wait for durability; commit failures are returned to the caller.
      */
     tl::expected<void, ErrorCode> PersistSegmentOpForHA(
-        const char* why, OrderedOpLogWriter::Reservation&& reservation,
+        const char* why, HaJournal::Reservation&& reservation,
         const OpLogEntry& entry, DurableFinalizeCallback callback = nullptr);
 
     /**
@@ -2662,6 +2606,16 @@ class MasterService {
     std::vector<Replica::Descriptor> BuildRemainingReplicaDescriptors(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& should_remove) const;
+
+    // Join before destroying the registry or the resources offboarding uses.
+    ClientOffboardingWorker client_offboarding_worker_;
+
+    // Declared last so exception unwinding in MasterService's ctor destroys
+    // and joins these background-thread managers before any host member
+    // (namespaces_, memory_eviction_, master_state_mutex_, lifecycle_state_,
+    // kv_event_publisher_, etc.) is torn down.
+    DfsManager dfs_manager_;
+    KvcsManager kvcs_manager_;
 };
 
 }  // namespace mooncake

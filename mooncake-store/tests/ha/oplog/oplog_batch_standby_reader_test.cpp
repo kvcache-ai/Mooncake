@@ -207,6 +207,65 @@ TEST(OpLogBatchStandbyReaderTest, FloorAdvancingDuringPollRequiresRebootstrap) {
     EXPECT_EQ(2u, applier.GetExpectedSequenceId());
 }
 
+TEST(OpLogBatchStandbyReaderTest,
+     FloorAdvancingPastPrefixWithNewerBatchesRequiresRebootstrap) {
+    FakeHaKvBackend backend;
+    backend.Put(BuildDurablePrefixKey("clusterA"),
+                EncodeDurablePrefix({.batch_id = 3, .last_seq = 3}));
+    backend.Put(BuildBatchRecordKey("clusterA", 4),
+                EncodeOpLogBatchRecord(MakeBatch(4, 4, 4)));
+    backend.Put(BuildBatchRecordKey("clusterA", 5),
+                EncodeOpLogBatchRecord(MakeBatch(5, 5, 5)));
+    bool compacted = false;
+    backend.before_range = [&] {
+        if (compacted) return;
+        compacted = true;
+        backend.Put("/oplog/clusterA/snapshot/compaction_floor", "3");
+    };
+    MockMetadataStore metadata;
+    OpLogApplier applier(&metadata, "clusterA");
+    applier.Recover(1);
+    OpLogBatchStandbyReader reader("clusterA", backend, applier);
+    ASSERT_EQ(ErrorCode::OK,
+              reader.SetBaselineCursor({.batch_id = 1, .last_seq = 1}));
+    const auto result = reader.PollOnce(/*max_batches=*/2);
+    EXPECT_EQ(OpLogBatchStandbyPollDisposition::REBOOTSTRAP_REQUIRED,
+              result.disposition);
+    EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, result.error);
+    EXPECT_EQ(3u, result.compaction_floor);
+    EXPECT_FALSE(result.has_more_pages);
+    EXPECT_EQ(0u, result.applied_batches);
+    EXPECT_EQ(2u, applier.GetExpectedSequenceId());
+}
+
+TEST(OpLogBatchStandbyReaderTest, FailsWhenRangeSkipsPastDurablePrefix) {
+    for (const auto mode : {OpLogBatchStandbyReadMode::SERIALIZABLE,
+                            OpLogBatchStandbyReadMode::LINEARIZABLE}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        FakeHaKvBackend backend;
+        backend.Put(BuildDurablePrefixKey("clusterA"),
+                    EncodeDurablePrefix({.batch_id = 3, .last_seq = 3}));
+        backend.Put(BuildBatchRecordKey("clusterA", 2),
+                    EncodeOpLogBatchRecord(MakeBatch(2, 2, 2)));
+        backend.Put(BuildBatchRecordKey("clusterA", 4),
+                    EncodeOpLogBatchRecord(MakeBatch(4, 4, 4)));
+        backend.Put(BuildBatchRecordKey("clusterA", 5),
+                    EncodeOpLogBatchRecord(MakeBatch(5, 5, 5)));
+        MockMetadataStore metadata;
+        OpLogApplier applier(&metadata, "clusterA");
+        applier.Recover(1);
+        OpLogBatchStandbyReader reader("clusterA", backend, applier);
+        ASSERT_EQ(ErrorCode::OK,
+                  reader.SetBaselineCursor({.batch_id = 1, .last_seq = 1}));
+        const auto result = reader.PollOnce(/*max_batches=*/2, mode);
+        EXPECT_EQ(OpLogBatchStandbyPollDisposition::FATAL, result.disposition);
+        EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, result.error);
+        EXPECT_FALSE(result.has_more_pages);
+        EXPECT_EQ(1u, result.applied_batches);
+        EXPECT_EQ(3u, applier.GetExpectedSequenceId());
+    }
+}
+
 TEST(OpLogBatchStandbyReaderTest, FloorDoesNotHideUnknownSuffixGap) {
     FakeHaKvBackend backend;
     backend.Put("/oplog/clusterA/snapshot/compaction_floor", "1");

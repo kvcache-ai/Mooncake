@@ -43,18 +43,12 @@
 // non-USE_NOF builds); MasterService::DefaultProbeNofSegment relies on that.
 #include "nof/nof_runtime.h"
 #include "ha/ha_types.h"
-#include "ha/kv/ha_kv_backend_factory.h"
-#include "ha/oplog/oplog_batch_storage.h"
-#include "ha/oplog/batch_oplog_pruning_worker.h"
-#include "ha/oplog/ordered_oplog_writer.h"
+#include "ha/oplog/oplog_types.h"
 #include "types.h"
 #include "common/zstd_util.h"
 #include "common/file_util.h"
-#include "storage/distributed/shard_allocator.h"
-#include "storage/distributed/distributed_storage_backend.h"
-#include "storage/distributed/immutable_bucket_allocator.h"
+#include "config/distributed_storage_config.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
-#include "storage/distributed/kvcs/kvcs_efc_target.h"
 #include "random.h"
 #include "kv_event/kv_event_config.h"
 #include "ha_metric_manager.h"
@@ -468,6 +462,8 @@ struct MasterService::MemoryEviction {
         : service(service),
           async(settings.async),
           policy(service, settings.allow_evict_soft_pinned),
+          dfs_policy(service, settings.allow_evict_soft_pinned,
+                     ReplicaKind::kKvcsDfs),
           immediate(service),
           oplog(service),
           offload_queue(service, *this),
@@ -696,6 +692,7 @@ struct MasterService::MemoryEviction {
     MasterService& service;
     const AsyncOffload async;
     Policy policy;
+    Policy dfs_policy;
     ImmediateReclaimer immediate;
     OpLogReclaimer oplog;
     OffloadQueue offload_queue;
@@ -705,54 +702,6 @@ struct MasterService::MemoryEviction {
     // Last, so everything it refers to is built first.
     eviction::Evictor evictor;
     eviction::EvictionCoordinator coordinator;
-};
-
-// KVCS reuses the common replica evictor above. Provider deletion and the DFS
-// metadata mutation run under the same key lock, so a concurrent Put/Upsert
-// cannot publish a replacement between them. A failed delete leaves metadata
-// unchanged for the next capacity refresh to retry.
-struct MasterService::KvcsDfsEviction {
-    class Reclaimer final : public eviction::Reclaimer {
-       public:
-        explicit Reclaimer(MasterService& service)
-            : service_(service), metadata_(service) {}
-
-        tl::expected<eviction::Effect, ErrorCode> Apply(
-            metadata::Namespace& ns, const route::WriteGuard& hold,
-            const eviction::Plan& plan,
-            const eviction::Report& report) override {
-            auto deleted =
-                service_.dfs_kvcs_capacity_provider_->DeleteObject(hold.key());
-            if (deleted) return metadata_.Apply(ns, hold, plan, report);
-            ++failures_;
-            LOG(ERROR) << "KVCS DFS watermark provider delete failed, key="
-                       << hold.key() << ", error=" << toString(deleted.error());
-            return tl::make_unexpected(deleted.error());
-        }
-
-        void TearDown(metadata::Namespace& ns,
-                      const route::WriteGuard& hold) override {
-            metadata_.TearDown(ns, hold);
-        }
-
-        size_t TakeFailures() { return std::exchange(failures_, 0); }
-
-       private:
-        MasterService& service_;
-        MemoryEviction::ImmediateReclaimer metadata_;
-        size_t failures_{0};
-    };
-
-    KvcsDfsEviction(MasterService& service, bool allow_soft_pinned)
-        : policy(service, allow_soft_pinned,
-                 MemoryEviction::ReplicaKind::kKvcsDfs),
-          reclaimer(service),
-          evictor(service.namespaces_, policy, reclaimer, {&metrics}) {}
-
-    MemoryEviction::Policy policy;
-    Reclaimer reclaimer;
-    eviction::MetricsObserver metrics;
-    eviction::Evictor evictor;
 };
 
 namespace {
@@ -804,7 +753,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
               ClearInvalidHandles();
           }
       }),
-      kvcs_capacity_refresh_worker_([this] { RefreshKvcsDfsUsage(); }),
       enable_async_segment_cleanup_(!config.enable_ha && !config.enable_cxl),
       default_kv_lease_ttl_(config.default_kv_lease_ttl),
       default_kv_soft_pin_ttl_(config.default_kv_soft_pin_ttl),
@@ -818,9 +766,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
       nof_eviction_high_watermark_ratio_(
           config.nof_eviction_high_watermark_ratio),
       view_version_(config.view_version),
-      client_offboarding_worker_([this](ClientOffboardingJob& job) {
-          return ProcessClientOffboardingJob(job);
-      }),
       client_sessions_(std::chrono::seconds(config.client_active_ttl_sec),
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
                        [this] { return AdmitsBusinessWorkers(); }),
@@ -840,7 +785,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
       weight_management_mutations_enabled_(
           !enable_oplog_ ||
           config.weight_management_oplog_capability_confirmed),
-      oplog_batch_max_entries_(config.oplog_batch_max_entries),
       restore_repair_durable_timeout_ms_(
           config.restore_repair_durable_timeout_ms),
       cluster_id_(config.cluster_id),
@@ -862,12 +806,21 @@ MasterService::MasterService(const MasterServiceConfig& config)
       drain_job_deadline_scheduler_([this](const std::weak_ptr<DrainJob>& job) {
           HandleDrainJobTimeout(job);
       }),
-      batch_oplog_writer_factory_(
-          [](OrderedOpLogWriterConfig writer_config,
-             OrderedOpLogWriter::WriteBatchFn write_batch) {
-              return std::make_unique<OrderedOpLogWriter>(
-                  std::move(writer_config), std::move(write_batch));
-          }) {
+      ha_journal_(HaJournalConfig{
+          .enabled = enable_oplog_,
+          .multi_tenant = config.enable_multi_tenants,
+          .cluster_id = config.cluster_id,
+          .max_entries_per_batch = config.oplog_batch_max_entries,
+          .view_version = config.view_version,
+          .ha_backend_type = config.ha_backend_type,
+          .ha_backend_connstring = config.ha_backend_connstring,
+          .ha_redis_expected_replicas_per_shard =
+              config.ha_redis_expected_replicas_per_shard,
+      }),
+      client_offboarding_worker_(client_sessions_,
+                                 [this](ClientOffboardingJob& job) {
+                                     return ProcessClientOffboardingJob(job);
+                                 }) {
     if (default_kv_soft_pin_ttl_ > max_kv_soft_pin_ttl_) {
         LOG(ERROR) << "Invalid soft-pin TTL configuration: default="
                    << default_kv_soft_pin_ttl_
@@ -1096,45 +1049,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
     kv_events_enabled_ = kv_event_publisher_ && kv_event_publisher_->enabled();
     kv_track_tenant_epochs_ = kv_events_enabled_;
 
-    if (enable_oplog_ && !cluster_id_.empty()) {
-        if (config.ha_backend_connstring.empty()) {
-            LOG(INFO) << "Skipping automatic batch-record OpLog writer "
-                         "initialization; no HA backend connstring configured";
-        } else {
-            auto backend_type = ha::ParseHABackendType(config.ha_backend_type);
-            if (!backend_type.has_value()) {
-                throw std::runtime_error(
-                    "failed to create HA batch-record OpLog writer: invalid "
-                    "HA backend");
-            }
-            auto backend = CreateHaKvBackend(ha::HABackendSpec{
-                .type = backend_type.value(),
-                .connstring = config.ha_backend_connstring,
-                .cluster_namespace = cluster_id_,
-                .ha_redis_expected_replicas_per_shard =
-                    config.ha_redis_expected_replicas_per_shard,
-            });
-            if (!backend) {
-                throw std::runtime_error(fmt::format(
-                    "failed to create HA batch-record OpLog writer: {}",
-                    toString(backend.error())));
-            }
-            // Direct MasterService construction has no leadership session;
-            // supervisor-created services carry a non-zero acquired view.
-            ErrorCode err = InitializeBatchOpLogWriter(
-                std::move(backend.value()),
-                /*require_fenced_writer=*/view_version_ > 0);
-            if (err != ErrorCode::OK) {
-                throw std::runtime_error(fmt::format(
-                    "failed to create HA batch-record OpLog writer: {}",
-                    toString(err)));
-            }
-        }
+    if (ErrorCode err = ha_journal_.Initialize(); err != ErrorCode::OK) {
+        throw std::runtime_error(
+            fmt::format("failed to create HA batch-record OpLog writer: {}",
+                        toString(err)));
     }
 
-    CHECK(client_sessions_.AddListener([this](const ClientSessionEvent& event) {
-        OnClientSessionChanged(event);
-    }));
     // Start these owned lifecycles before any raw std::thread so a startup
     // failure can unwind the constructor normally instead of encountering
     // joinable thread destructors. Cleanup must be able to accept work before
@@ -1142,7 +1062,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
     client_offboarding_worker_.Start();
     client_sessions_.Start();
     VLOG(1) << "action=start_client_session_plane";
-    if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
+    kvcs_manager_.Start();
+    dfs_manager_.Start();
 
     eviction_running_ = true;
     eviction_thread_ = std::thread(&MasterService::EvictionThreadFunc, this);
@@ -1201,17 +1122,63 @@ MasterService::MasterService(const MasterServiceConfig& config)
 }
 
 tl::expected<int, ErrorCode> MasterService::GetDfsShardCount() const {
-    if (!shard_allocator_ || !shard_allocator_->IsInitialized()) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
-    return shard_allocator_->GetShardCount();
+    return dfs_manager_.GetShardCount();
 }
 
 tl::expected<int, ErrorCode> MasterService::ExpandDfsShards(int shard_count) {
-    if (!shard_allocator_ || !shard_allocator_->IsInitialized()) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
-    return shard_allocator_->ExpandShards(shard_count);
+    return dfs_manager_.ExpandShards(shard_count);
+}
+
+StorageEvictionHost MasterService::MakeStorageEvictionHost() {
+    return StorageEvictionHost{
+        .namespaces = &namespaces_,
+        .policy = &memory_eviction_->dfs_policy,
+        .decide_dfs =
+            [this](const metadata::ObjectView& object,
+                   std::chrono::system_clock::time_point now, bool fallback) {
+                const ObjectMetadata& metadata = object.metadata();
+                if (metadata.IsGrouped() &&
+                    weight_manager_.IsManagedGroup(metadata.group_id)) {
+                    return DfsEvictionDecision::kReject;
+                }
+                if (IsSoftPinActive(object, now) &&
+                    !allow_evict_soft_pinned_objects_) {
+                    return DfsEvictionDecision::kReject;
+                }
+                const auto control = KindEvictControl(metadata);
+                if (control == KVCacheEvictControl::PROTECT) {
+                    return DfsEvictionDecision::kReject;
+                }
+                if (control == KVCacheEvictControl::DEFER && !fallback) {
+                    return DfsEvictionDecision::kDefer;
+                }
+                return DfsEvictionDecision::kAccept;
+            },
+        .tear_down =
+            [this](metadata::Namespace& ns, const route::WriteGuard& hold) {
+                EraseMetadata(ns, hold, EraseMode::kFull);
+            },
+        .admits_workers = [this] { return AdmitsBusinessWorkers(); },
+        .with_state_read_lock =
+            [this](const std::function<void()>& fn) {
+                std::shared_lock<std::shared_mutex> shared_lock(
+                    master_state_mutex_);
+                if (!AdmitsBusinessWorkers()) {
+                    return false;
+                }
+                fn();
+                return true;
+            },
+    };
+}
+
+void MasterService::ConfigureKvcsForTesting(
+    std::unique_ptr<KvcsCapacityProvider> provider, bool eviction_enabled,
+    double high_watermark, double low_watermark) {
+    kvcs_manager_.ConfigureForTesting(
+        std::move(provider), MakeStorageEvictionHost(),
+        memory_eviction_->immediate, eviction_enabled, high_watermark,
+        low_watermark, !enable_oplog_);
 }
 
 void MasterService::InitDfsAllocatorFromEnvironment(
@@ -1219,15 +1186,14 @@ void MasterService::InitDfsAllocatorFromEnvironment(
     const auto dfs_config = DistributedStorageConfig::FromEnvironment();
     // KVCS is an object-storage backend and does not use the filesystem DFS
     // allocator, but it still enables the distributed-storage path.
-    enable_dfs_ =
+    const bool enable_dfs =
         DfsEnablementConfig::FromEnvironment().enabled || dfs_config.UsesKvcs();
-    if (!enable_dfs_) return;
+    if (!enable_dfs) return;
 
     const bool recovery_enabled = enable_oplog_;
     if (!dfs_config.Validate()) {
         LOG(ERROR) << "Invalid distributed storage config: {"
                    << dfs_config.FormatStr() << "}";
-        enable_dfs_ = false;
         if (recovery_enabled) {
             throw std::invalid_argument(
                 "Invalid distributed storage config in recovery mode");
@@ -1237,7 +1203,6 @@ void MasterService::InitDfsAllocatorFromEnvironment(
     if (!dfs_config.single_tenant) {
         LOG(ERROR) << "Currently, DFS backend is not supported in "
                       "multi-tenant mode";
-        enable_dfs_ = false;
         if (recovery_enabled) {
             throw std::invalid_argument(
                 "Distributed storage recovery requires single-tenant mode");
@@ -1246,39 +1211,9 @@ void MasterService::InitDfsAllocatorFromEnvironment(
     }
 
     if (dfs_config.UsesKvcs()) {
-        use_kvcs_ = true;
-        auto target = LoadKvcsEfcTarget(dfs_config.object_storage_config_path);
-        if (!target) {
-            LOG(ERROR) << "Failed to load KVCS target capacity source";
-            enable_dfs_ = false;
-            use_kvcs_ = false;
-            return;
-        }
-        auto provider = CreateKvcsCapacityProvider(*target);
-        if (!provider) {
-            if (provider.error() == ErrorCode::NOT_SUPPORTED) {
-                LOG(WARNING) << "KVCS SDK is unavailable; capacity refresh "
-                                "is disabled";
-                LOG(INFO) << "KVCS distributed object storage initialized "
-                             "without DFS extent allocator, config={"
-                          << dfs_config.FormatStr() << "}";
-                return;
-            }
-            LOG(ERROR) << "Failed to create KVCS capacity provider: "
-                       << toString(provider.error());
-            enable_dfs_ = false;
-            use_kvcs_ = false;
-            return;
-        }
-        dfs_kvcs_capacity_provider_ = std::move(*provider);
-        dfs_kvcs_capacity_check_interval_ = dfs_config.eviction_check_interval;
-        dfs_kvcs_eviction_enabled_ = dfs_config.eviction_enabled;
-        dfs_kvcs_eviction_high_watermark_ = dfs_config.eviction_high_watermark;
-        dfs_kvcs_eviction_low_watermark_ = dfs_config.eviction_low_watermark;
-        InitKvcsDfsEviction();
-        LOG(INFO) << "KVCS distributed object storage initialized without "
-                     "DFS extent allocator, config={"
-                  << dfs_config.FormatStr() << "}";
+        (void)kvcs_manager_.Init(dfs_config, MakeStorageEvictionHost(),
+                                 memory_eviction_->immediate,
+                                 /*allow_eviction=*/!enable_oplog_);
         return;
     }
 
@@ -1289,48 +1224,20 @@ void MasterService::InitDfsAllocatorFromEnvironment(
             "Filesystem DFS is incompatible with snapshot/oplog recovery");
     }
 
-    shard_allocator_ = nullptr;
-    bucket_allocator_ = nullptr;
-    if (dfs_config.allocator_type == "bucket") {
-        auto allocator = std::make_unique<ImmutableBucketAllocator>();
-        bucket_allocator_ = allocator.get();
-        dfs_allocator_ = std::move(allocator);
-    } else {
-        auto allocator = std::make_unique<ShardAllocator>();
-        shard_allocator_ = allocator.get();
-        dfs_allocator_ = std::move(allocator);
-    }
-    auto init_result = dfs_allocator_->Init(dfs_config);
-    if (!init_result) {
-        LOG(ERROR) << "Failed to initialize DFS allocator, error="
-                   << init_result.error() << ", config={"
-                   << dfs_config.FormatStr() << "}";
-        dfs_allocator_.reset();
-        shard_allocator_ = nullptr;
-        bucket_allocator_ = nullptr;
-        enable_dfs_ = false;
-        return;
-    }
-
-    LOG(INFO) << "DFS allocator initialized, type="
-              << ToString(dfs_allocator_->Type()) << ", config={"
-              << dfs_config.FormatStr() << "}"
-              << (shard_allocator_ != nullptr
-                      ? ", ready_shard_count=" +
-                            std::to_string(shard_allocator_->GetShardCount())
-                      : "");
+    (void)dfs_manager_.Init(dfs_config, MakeStorageEvictionHost());
 }
 
 MasterService::~MasterService() {
-    StopBatchOpLogPruningWorker();
+    ha_journal_.RequestStop();
+    dfs_manager_.Stop();
+    kvcs_manager_.Stop();
     // Stop and join the threads
     eviction_running_ = false;
     if (memory_eviction_) {
         memory_eviction_->coordinator.Stop();
     }
-    // Stop publishing transitions and deliver what is already queued, while
-    // the offboarding worker can still accept the resulting jobs and the
-    // members the listener touches are still alive.
+    // Close publication after the final expiry pass. Offboarding can
+    // continue processing retirements while journal waiters are released.
     client_sessions_.Stop();
 
     task_cleanup_running_ = false;
@@ -1344,13 +1251,10 @@ MasterService::~MasterService() {
     // before joining workers that may be waiting for an OpLog publication.
     // This releases publication waiters; in-flight backend I/O still follows
     // the writer's shutdown contract and is not cancelled by the worker flag.
-    if (ordered_oplog_writer_) {
-        ordered_oplog_writer_->Stop();
-    }
+    ha_journal_.Stop();
     drain_job_deadline_scheduler_.Stop();
     graceful_unmount_scheduler_.Stop();
     replica_cleanup_worker_.Stop();
-    kvcs_capacity_refresh_worker_.Stop();
 #ifdef USE_NOF
     nof_heartbeat_running_ = false;
 #endif
@@ -1395,52 +1299,21 @@ MasterService::~MasterService() {
 
 void MasterService::SetBatchOpLogTerminalCallback(
     OrderedOpLogWriter::TerminalCallback callback) {
-    if (ordered_oplog_writer_) {
-        ordered_oplog_writer_->SetTerminalCallback(std::move(callback));
-    }
+    ha_journal_.SetTerminalCallback(std::move(callback));
 }
 
 ErrorCode MasterService::StartBatchOpLogPruningWorker(
     uint64_t chunk_batch_count, uint64_t max_batches_per_second) {
-    std::lock_guard lock(batch_oplog_pruning_mutex_);
-    if (batch_oplog_pruning_stop_requested_) {
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-    }
-    if (chunk_batch_count == 0 || max_batches_per_second == 0 ||
-        !batch_oplog_storage_) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (!batch_oplog_pruning_worker_) {
-        batch_oplog_pruning_worker_ = std::make_unique<BatchOpLogPruningWorker>(
-            *batch_oplog_storage_, chunk_batch_count, max_batches_per_second);
-    }
-    return batch_oplog_pruning_worker_->Start();
+    return ha_journal_.StartPruning(chunk_batch_count, max_batches_per_second);
 }
 
 void MasterService::RequestStopBatchOpLogPruningWorker() {
-    std::lock_guard lock(batch_oplog_pruning_mutex_);
-    batch_oplog_pruning_stop_requested_ = true;
-    if (batch_oplog_pruning_worker_) {
-        batch_oplog_pruning_worker_->RequestStop();
-    }
+    ha_journal_.RequestStop();
 }
 
-void MasterService::StopBatchOpLogPruningWorker() {
-    std::unique_ptr<BatchOpLogPruningWorker> worker;
-    {
-        std::lock_guard lock(batch_oplog_pruning_mutex_);
-        batch_oplog_pruning_stop_requested_ = true;
-        if (batch_oplog_pruning_worker_) {
-            batch_oplog_pruning_worker_->RequestStop();
-            worker = std::move(batch_oplog_pruning_worker_);
-        }
-    }
-    if (worker) worker->Stop();
-}
+void MasterService::StopBatchOpLogPruningWorker() { ha_journal_.Stop(); }
 
-void MasterService::StopBatchOpLogWriter() {
-    if (ordered_oplog_writer_) ordered_oplog_writer_->Stop();
-}
+void MasterService::StopBatchOpLogWriter() { ha_journal_.Stop(); }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
     TieredStorageUsageSnapshot snapshot;
@@ -1461,17 +1334,8 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
             });
     }
     snapshot.nof = segment_pool_.GetNoFUsageSnapshot();
-    if (enable_dfs_ && dfs_allocator_ && dfs_allocator_->IsInitialized()) {
-        snapshot.dfs = {
-            .enabled = true,
-            .used_bytes = dfs_allocator_->GetUsedBytes(),
-            .capacity_bytes = dfs_allocator_->GetTotalCapacity(),
-            .file_count = dfs_allocator_->GetFileCount(),
-        };
-    } else if (enable_dfs_ && dfs_kvcs_capacity_provider_) {
-        std::lock_guard lock(dfs_kvcs_usage_mutex_);
-        snapshot.dfs = dfs_kvcs_usage_;
-    }
+    snapshot.dfs = kvcs_manager_.IsEnabled() ? kvcs_manager_.Usage()
+                                             : dfs_manager_.Usage();
     return snapshot;
 }
 
@@ -1479,9 +1343,9 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
     // Reject writer backpressure before installing a segment. Otherwise the
     // primary can report success for a mount that standby replay never sees.
-    std::optional<OrderedOpLogWriter::Reservation> reservation;
+    std::optional<HaJournal::Reservation> reservation;
     std::optional<OpLogEntry> entry;
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         // A reservation guarantees capacity, not entry validity. Validate the
         // exact record before installing state that an idempotent retry skips.
         auto prepared =
@@ -1792,16 +1656,16 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     -> tl::expected<void, ErrorCode> {
     // A remount can contain several segments. Admit the complete event group
     // before rebinding any of them, rather than silently logging only a prefix.
-    std::optional<OrderedOpLogWriter::Reservation> reservation;
+    std::optional<HaJournal::Reservation> reservation;
     std::vector<OpLogEntry> entries;
-    if (enable_oplog_ && ordered_oplog_writer_ && !segments.empty()) {
+    if (ha_journal_.IsActive() && !segments.empty()) {
         entries.reserve(segments.size());
         for (const auto& segment : segments) {
             auto prepared = BuildSegmentMountOpLogEntry(segment, segment.name);
             if (!prepared) return tl::make_unexpected(prepared.error());
             entries.push_back(std::move(*prepared));
         }
-        auto reserved = ordered_oplog_writer_->ReserveBatch(segments.size());
+        auto reserved = ha_journal_.Reserve(segments.size());
         if (!reserved) return tl::make_unexpected(reserved.error());
         reservation.emplace(std::move(reserved.value()));
     }
@@ -1849,8 +1713,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     }
 
     if (reservation) {
-        auto persisted = ordered_oplog_writer_->CommitBatch(
-            std::move(*reservation), std::move(entries), nullptr);
+        auto persisted = reservation->Commit(std::move(entries), nullptr);
         if (!persisted) return tl::make_unexpected(persisted.error());
     }
     NotifyPolicyCapacityChanged();
@@ -2278,7 +2141,7 @@ size_t MasterService::EraseReplicasWithCacheTotalAccounting(
     // Release SSD/local-disk usage for any local-disk replicas being removed.
     // No-op for memory/noF replicas, so it is safe to call unconditionally.
     ReleaseLocalDiskUsage(erased_replicas);
-    FreeDfsReplicas(accessor.GetKey(), erased_replicas);
+    dfs_manager_.FreeReplicas(accessor.GetKey(), erased_replicas);
     return erased_replicas.size();
 }
 
@@ -2316,7 +2179,7 @@ void MasterService::FinalizeRemovedReplicasAfterDurable(
     }
     dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
     ReleaseLocalDiskUsage(erased_replicas);
-    FreeDfsReplicas(accessor.GetKey(), erased_replicas);
+    dfs_manager_.FreeReplicas(accessor.GetKey(), erased_replicas);
     CancelPromotionTaskForRemovedReplicas(accessor, erased_replica_ids);
     if (!metadata.IsValid()) {
         accessor.Erase();
@@ -2357,7 +2220,7 @@ void MasterService::FinalizeExpiredProcessingReplicasAfterDurable(
         metadata, &Replica::fn_is_processing);
     if (!replicas.empty()) {
         ReleaseLocalDiskUsage(replicas);
-        FreeDfsReplicas(accessor.GetKey(), replicas);
+        dfs_manager_.FreeReplicas(accessor.GetKey(), replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(std::move(replicas), ttl);
     }
@@ -2409,7 +2272,7 @@ void MasterService::FinalizeExpiredReplicationTaskAfterDurable(
                               dynamic_replication_version_epoch != 0;
     dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
     if (!replicas.empty()) {
-        FreeDfsReplicas(accessor.GetKey(), replicas);
+        dfs_manager_.FreeReplicas(accessor.GetKey(), replicas);
         ReleaseLocalDiskUsage(replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(std::move(replicas), ttl);
@@ -2598,7 +2461,7 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
     promotion_candidates_.EraseLocked(tenant_id, key, state);
 
     ReleaseLocalDiskUsage(metadata.GetAllReplicas());
-    FreeDfsReplicas(key, metadata.GetAllReplicas());
+    dfs_manager_.FreeReplicas(key, metadata.GetAllReplicas());
     AccountCacheTotalRemoval(metadata);
     if (metadata.GetCommittedSoftPinTimeout()) {
         soft_pin_deadline_index_.Remove(tenant_id.MakeScopedKey(key));
@@ -2845,27 +2708,6 @@ void MasterService::CleanupExpiredSoftPins(
     }
 }
 
-void MasterService::OnClientSessionChanged(const ClientSessionEvent& event) {
-    if (event.current != ClientLivenessState::OFFLINE) {
-        return;
-    }
-    const auto& client_id = event.client_id;
-    // The registry has already dropped its own state for this incarnation.
-    // Cancel graceful-unmount deadlines before terminal cleanup prepares the
-    // same segments. Everything that needs the snapshot or segment locks is
-    // the job's, so a long remount cannot stall event delivery.
-    graceful_unmount_scheduler_.RemoveIf(
-        [&client_id](const GracefulUnmountDeadlineRecord& pending) {
-            return pending.client_id == client_id;
-        });
-    // Only the job's completion removes the OFFLINE session and lifts the
-    // snapshot barrier.
-    ClientOffboardingJob job;
-    job.client_id = client_id;
-    job.retired_session = event.session;
-    client_offboarding_worker_.Schedule(std::move(job));
-}
-
 void MasterService::ClearInvalidHandles() {
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     ClearInvalidHandlesLocked();
@@ -2961,6 +2803,14 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
 }
 
 bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
+    if (job.retry_count == 0) {
+        // Cancel deadlines before terminal cleanup prepares the same segments.
+        graceful_unmount_scheduler_.RemoveIf(
+            [&job](const GracefulUnmountDeadlineRecord& pending) {
+                return pending.client_id == job.client_id;
+            });
+    }
+
     std::unordered_set<UUID, boost::hash<UUID>> prepared_segment_ids;
     prepared_segment_ids.reserve(job.prepared_segments.size());
     for (const auto& prepared : job.prepared_segments) {
@@ -3096,8 +2946,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
             }
             it->unmount_txn.reset();
 
-            if (enable_oplog_ && ordered_oplog_writer_ &&
-                !it->transport_endpoint.empty()) {
+            if (ha_journal_.IsActive() && !it->transport_endpoint.empty()) {
                 SegmentUnmountOp op{it->transport_endpoint};
                 auto bytes = struct_pack::serialize(op);
                 auto persist_result = AppendOpLogVisibleBeforeDurable(
@@ -3220,9 +3069,9 @@ auto MasterService::UnmountSegmentImpl(
     // Capacity must be available before PrepareUnmount releases the allocator.
     // Returning an error afterwards would make retries unable to recover the
     // missing retirement event from an already-deleted segment.
-    std::optional<OrderedOpLogWriter::Reservation> reservation;
+    std::optional<HaJournal::Reservation> reservation;
     std::optional<OpLogEntry> entry;
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         auto reserved = ReserveBatchOpLogSlot();
         if (!reserved) return tl::make_unexpected(reserved.error());
         reservation.emplace(std::move(reserved.value()));
@@ -3957,7 +3806,8 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                     ctx.owners.FindOrCreate(local_disk_desc.client_id)));
             } else if (desc.is_dfs_replica()) {
                 const auto& dfs_desc = desc.get_dfs_descriptor();
-                if (!use_kvcs_ || dfs_desc.object_size != standby_meta.size) {
+                if (!kvcs_manager_.IsEnabled() ||
+                    dfs_desc.object_size != standby_meta.size) {
                     NoteLegacyStandbyRejection(ctx, entry,
                                                "invalid_dfs_descriptor");
                     construction_ok = false;
@@ -4262,7 +4112,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
     std::optional<ReplicaID> expected_max_replica_id,
     const WeightMetadataSnapshot* legacy_weight_metadata) {
-    if (enable_dfs_ && !use_kvcs_) {
+    if (dfs_manager_.IsEnabled()) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: DFS allocator state "
                       "restoration is not supported";
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -4553,7 +4403,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         restore.FindOrCreate(local_disk_desc.client_id)));
                 } else if (desc.is_dfs_replica()) {
                     const auto& dfs_desc = desc.get_dfs_descriptor();
-                    if (!use_kvcs_ ||
+                    if (!kvcs_manager_.IsEnabled() ||
                         dfs_desc.object_size != standby_meta.size) {
                         LOG(ERROR)
                             << "RestoreFromStandbySnapshot: invalid DFS "
@@ -4687,7 +4537,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // backend connection string), a filtered discard would be silently
     // unrepaired, so the restore fails explicitly instead.
     if ((!repair_remove_keys.empty() || !repair_canonical_keys.empty()) &&
-        enable_oplog_ && !ordered_oplog_writer_) {
+        ha_journal_.IsEnabled() && !ha_journal_.IsActive()) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: conflict discards need "
                       "durable repair but no OpLog writer is available; "
                       "failing the restore";
@@ -4695,7 +4545,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     if ((!repair_remove_keys.empty() || !repair_canonical_keys.empty()) &&
-        enable_oplog_ && ordered_oplog_writer_) {
+        ha_journal_.IsActive()) {
         std::vector<OpLogEntry> repair_entries;
         repair_entries.reserve(repair_remove_keys.size() +
                                repair_canonical_keys.size());
@@ -4724,41 +4574,68 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         }
 
         const size_t total = repair_entries.size();
-        auto remaining = std::make_shared<std::atomic<size_t>>(total);
-        auto done = std::make_shared<std::promise<void>>();
-        std::future<void> durable_future = done->get_future();
-        auto on_durable = [remaining, done](const OpLogEntry&) {
-            if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                done->set_value();
+        struct RepairWaitState {
+            std::mutex mutex;
+            std::condition_variable cv;
+            size_t remaining{0};
+            bool failed{false};
+            ErrorCode error{ErrorCode::OK};
+        };
+        auto wait_state = std::make_shared<RepairWaitState>();
+        wait_state->remaining = total;
+        auto on_durable = [wait_state](const OpLogEntry&) {
+            std::lock_guard lock(wait_state->mutex);
+            if (wait_state->remaining > 0 && --wait_state->remaining == 0) {
+                wait_state->cv.notify_all();
             }
         };
 
         ErrorCode repair_err = ErrorCode::OK;
-        auto appended = AppendOpLogBatchWithDurableFinalize(
-            std::move(repair_entries), on_durable);
-        if (!appended) {
-            repair_err = appended.error();
+        uint64_t last_seq = 0;
+        auto reservation = ha_journal_.Reserve(total);
+        if (!reservation) {
+            repair_err = reservation.error();
+        } else {
+            auto committed = reservation->Commit(std::move(repair_entries),
+                                                 std::move(on_durable));
+            if (!committed) {
+                repair_err = committed.error();
+            } else {
+                last_seq = committed.value();
+            }
         }
         if (repair_err == ErrorCode::OK) {
-            // Wait on the writer's durability callback. 0 means no cap: a
-            // slow backend should not turn a recoverable delay into a
-            // promotion failure. A positive timeout still fail-closes, and
-            // a later durable completion is left in the log for the retry
-            // to observe rather than rolling it back locally.
-            std::future_status durable_status = std::future_status::ready;
+            // Unblock immediately if Stop() or a terminal writer error prevents
+            // durability from ever completing.
+            [[maybe_unused]] auto failure_watch =
+                ha_journal_.AwaitDurable(last_seq).thenValue(
+                    [wait_state](ErrorCode err) {
+                        if (err != ErrorCode::OK) {
+                            std::lock_guard lock(wait_state->mutex);
+                            wait_state->failed = true;
+                            wait_state->error = err;
+                            wait_state->cv.notify_all();
+                        }
+                    });
+            std::unique_lock lock(wait_state->mutex);
+            const auto done = [&wait_state] {
+                return wait_state->remaining == 0 || wait_state->failed;
+            };
             if (restore_repair_durable_timeout_ms_ == 0) {
-                durable_future.wait();
-            } else {
-                durable_status =
-                    durable_future.wait_for(std::chrono::milliseconds(
-                        restore_repair_durable_timeout_ms_));
-            }
-            if (durable_status != std::future_status::ready) {
+                wait_state->cv.wait(lock, done);
+            } else if (!wait_state->cv.wait_for(
+                           lock,
+                           std::chrono::milliseconds(
+                               restore_repair_durable_timeout_ms_),
+                           done)) {
                 LOG(ERROR) << "RestoreFromStandbySnapshot: repair batch not "
                               "durable within "
                            << restore_repair_durable_timeout_ms_
                            << "ms, failing the restore";
                 repair_err = ErrorCode::INTERNAL_ERROR;
+            }
+            if (repair_err == ErrorCode::OK && wait_state->failed) {
+                repair_err = wait_state->error;
             }
         }
         if (repair_err != ErrorCode::OK) {
@@ -5001,7 +4878,7 @@ auto MasterService::BatchReplicaClear(
                             replica.mark_removed();
                         });
 
-                    tl::expected<OpLogEntry, ErrorCode> persist_result;
+                    tl::expected<uint64_t, ErrorCode> persist_result;
                     if (remaining.empty()) {
                         persist_result = AppendReservedOpLogWithDurableFinalize(
                             std::move(reservation.value()), OpType::REMOVE,
@@ -5174,13 +5051,8 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                                     ReadFollowUps& follow_ups)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
     auto replica_list = GetReadableReplicaDescriptors(metadata);
-    if (dfs_allocator_) {
-        for (const auto& replica : replica_list) {
-            if (replica.is_dfs_replica()) {
-                const auto& desc = replica.get_dfs_descriptor();
-                dfs_allocator_->UpdateAccess(key, desc);
-            }
-        }
+    if (dfs_manager_.IsEnabled()) {
+        dfs_manager_.TouchReplicas(key, replica_list);
     }
 
     if (replica_list.empty()) {
@@ -5395,14 +5267,13 @@ MasterService::AllocateNoFReplicas(
 }
 #endif
 
-auto MasterService::AllocateReplicas(const std::string& key,
-                                     uint64_t value_length,
-                                     const ReplicateConfig& config,
-                                     const std::string& writer_host_id,
-                                     bool* dfs_allocation_failed)
+auto MasterService::AllocateReplicas(
+    const std::string& key, uint64_t value_length,
+    const ReplicateConfig& config, const std::string& writer_host_id,
+    std::optional<uint64_t>* dfs_exhaustion_epoch)
     -> tl::expected<std::vector<Replica>, ErrorCode> {
-    if (dfs_allocation_failed != nullptr) {
-        *dfs_allocation_failed = false;
+    if (dfs_exhaustion_epoch != nullptr) {
+        dfs_exhaustion_epoch->reset();
     }
     std::vector<Replica> replicas;
     const auto write_mode = DetermineReplicaWriteMode(config);
@@ -5549,35 +5420,13 @@ auto MasterService::AllocateReplicas(const std::string& key,
     }
 
     if (config.dfs_replica_num > 0) {
-        if (use_kvcs_) {
-            DistributedFSDescriptor descriptor;
-            descriptor.object_size = value_length;
-            descriptor.aligned_size = value_length;
-            descriptor.shard_idx = -1;
-            replicas.emplace_back(std::move(descriptor),
+        if (kvcs_manager_.IsEnabled()) {
+            replicas.emplace_back(kvcs_manager_.MakeDescriptor(value_length),
                                   ReplicaStatus::PROCESSING);
-        } else if (!dfs_allocator_ || !dfs_allocator_->IsInitialized()) {
-            LOG(ERROR) << "Failed to allocate DFS replica for key=" << key
-                       << ", error=dfs_allocator_not_initialized";
-            return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         } else {
-            auto alloc = dfs_allocator_->Allocate(key, value_length);
+            auto alloc =
+                dfs_manager_.Allocate(key, value_length, dfs_exhaustion_epoch);
             if (!alloc) {
-                // NO_AVAILABLE_HANDLE is a capacity failure that can repeat
-                // for every PutStart and is returned to the caller, so log it
-                // like memory exhaustion above.
-                if (alloc.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
-                    VLOG(1) << "Failed to allocate DFS replica for key=" << key
-                            << ", error=" << alloc.error();
-                } else {
-                    LOG(ERROR)
-                        << "Failed to allocate DFS replica for key=" << key
-                        << ", error=" << alloc.error();
-                }
-                if (dfs_allocation_failed != nullptr) {
-                    *dfs_allocation_failed =
-                        alloc.error() == ErrorCode::NO_AVAILABLE_HANDLE;
-                }
                 return tl::make_unexpected(alloc.error());
             }
             replicas.emplace_back(std::move(*alloc), ReplicaStatus::PROCESSING);
@@ -5588,7 +5437,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
     if (config.shared_nvme_kv_replica_num > 0) {
         auto allocation_id = shared_kv_id_allocator_.Allocate();
         if (!allocation_id) {
-            FreeDfsReplicas(key, replicas);
+            dfs_manager_.FreeReplicas(key, replicas);
             LOG(ERROR) << "Shared KV ID allocation failed: "
                        << toString(allocation_id.error());
             return tl::make_unexpected(allocation_id.error());
@@ -5685,7 +5534,7 @@ auto MasterService::AllocateAndInsertMetadata(
     const ResolvedSoftPinRequest& soft_pin_request,
     std::optional<std::chrono::system_clock::time_point>
         committed_soft_pin_timeout,
-    bool* dfs_allocation_failed)
+    std::optional<uint64_t>* dfs_exhaustion_epoch)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     assert(!accessor.IsPublished());
     const std::string& key = accessor.GetKey();
@@ -5697,7 +5546,7 @@ auto MasterService::AllocateAndInsertMetadata(
     }
 
     auto allocation_result = AllocateReplicas(
-        key, value_length, config, writer_host_id, dfs_allocation_failed);
+        key, value_length, config, writer_host_id, dfs_exhaustion_epoch);
     if (!allocation_result) {
         return tl::make_unexpected(allocation_result.error());
     }
@@ -5749,9 +5598,8 @@ auto MasterService::PrepareWriteStart(
                    << ", error=dfs_currently_requires_default_tenant";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (config.dfs_replica_num > 0 &&
-        (!enable_dfs_ || (!use_kvcs_ && (!dfs_allocator_ ||
-                                         !dfs_allocator_->IsInitialized())))) {
+    if (config.dfs_replica_num > 0 && !kvcs_manager_.IsEnabled() &&
+        !dfs_manager_.IsEnabled()) {
         LOG(ERROR) << "key=" << key
                    << ", dfs_replica_num=" << config.dfs_replica_num
                    << ", error=dfs_service_unavailable";
@@ -5856,33 +5704,21 @@ template <typename Admit>
 auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
                                          const Admit& admit)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-    // Set by AllocateReplicas only when DFS allocation itself failed with
-    // capacity exhaustion; gates the forced bucket eviction retry below so
-    // memory/NoF exhaustion cannot delete unrelated DFS data.
-    bool dfs_allocation_failed = false;
-    auto result = admit(&dfs_allocation_failed);
-    // Eviction locks keys one by one, so recover only after admit releases
-    // the key. Serialize recovery and re-admit before deciding whether this
-    // request still needs to evict one bucket.
-    if (!result && dfs_allocation_failed && config.dfs_replica_num > 0 &&
-        bucket_allocator_ != nullptr) {
-        struct ScopedRecoveryWaiter {
-            std::atomic<size_t>& waiters;
-            explicit ScopedRecoveryWaiter(std::atomic<size_t>& w) : waiters(w) {
-                waiters.fetch_add(1, std::memory_order_relaxed);
-            }
-            ~ScopedRecoveryWaiter() {
-                waiters.fetch_sub(1, std::memory_order_relaxed);
-            }
-        } waiter(dfs_bucket_recovery_waiters_);
-        std::lock_guard recovery_lock(dfs_bucket_recovery_mutex_);
-        dfs_allocation_failed = false;
-        result = admit(&dfs_allocation_failed);
-        if (!result && dfs_allocation_failed &&
-            TryRecoverDfsSpaceAfterAllocationFailure()) {
-            dfs_allocation_failed = false;
-            result = admit(&dfs_allocation_failed);
+    // Reclaim at most twice: once behind any concurrent bucket eviction already
+    // in flight, then once more if the newly freed bucket was claimed first.
+    constexpr size_t kMaxRecoveryAttempts = 2;
+    std::optional<uint64_t> exhaustion_epoch;
+    auto result = admit(&exhaustion_epoch);
+    for (size_t attempt = 0;
+         attempt < kMaxRecoveryAttempts && !result &&
+         exhaustion_epoch.has_value() && config.dfs_replica_num > 0;
+         ++attempt) {
+        const uint64_t observed_epoch = *exhaustion_epoch;
+        if (!dfs_manager_.TryReclaimOnExhaustion(observed_epoch)) {
+            break;
         }
+        exhaustion_epoch.reset();
+        result = admit(&exhaustion_epoch);
     }
     return result;
 }
@@ -5935,7 +5771,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
     }
 
-    auto admit = [&](bool* dfs_allocation_failed)
+    auto admit = [&](std::optional<uint64_t>* dfs_exhaustion_epoch)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
         auto now = std::chrono::system_clock::now();
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
@@ -5967,7 +5803,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                     return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
             }
-            if (enable_oplog_ && ordered_oplog_writer_) {
+            if (ha_journal_.IsActive()) {
                 auto err = PersistRemoveForHA("PutStart(stale cleanup REMOVE)",
                                               object_id.tenant_id, key);
                 if (!err) {
@@ -5977,7 +5813,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
             auto replicas = PopReplicasWithCacheTotalAccounting(
                 metadata, &Replica::fn_is_processing);
             if (!replicas.empty()) {
-                FreeDfsReplicas(key, replicas);
+                dfs_manager_.FreeReplicas(key, replicas);
                 ReleaseLocalDiskUsage(replicas);
                 std::lock_guard lock(discarded_replicas_mutex_);
                 discarded_replicas_.emplace_back(
@@ -6014,7 +5850,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         return AllocateAndInsertMetadata(
             accessor, client_id, slice_length, config, plan->writer_host_id,
             plan->group_id, plan->residency_affinity_id, now,
-            plan->soft_pin_request, std::nullopt, dfs_allocation_failed);
+            plan->soft_pin_request, std::nullopt, dfs_exhaustion_epoch);
     };
 
     // Tenant over-quota remains a background-eviction concern. Bucket-count
@@ -6160,7 +5996,7 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
         return {};
     Replica recovered(owner, token.size, cold_write_endpoints_.at(owner),
                       ReplicaStatus::COMPLETE, owner_guard->Session());
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         std::vector<Replica::Descriptor> post;
         for (const auto& replica : metadata.GetAllReplicas())
             if (!replica.is_local_disk_replica() && replica.is_completed())
@@ -6277,23 +6113,13 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         return tl::make_unexpected(import_write.error());
     }
 
-    if (bucket_allocator_ != nullptr && (replica_type == ReplicaType::ALL ||
-                                         replica_type == ReplicaType::DFS)) {
-        std::vector<DistributedFSDescriptor> pending_descriptors;
-        metadata.VisitReplicas(
-            [](const Replica& replica) {
-                return replica.is_dfs_replica() && replica.is_processing();
-            },
-            [&pending_descriptors](const Replica& replica) {
-                pending_descriptors.push_back(replica.get_dfs_descriptor());
-            });
-        for (const auto& descriptor : pending_descriptors) {
-            if (!bucket_allocator_->MarkCommitted(key, descriptor)) {
-                LOG(ERROR) << "key=" << key
-                           << ", error=dfs_runtime_commit_failed, bucket_id="
-                           << descriptor.shard_idx;
-                return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
-            }
+    if (dfs_manager_.UsesImmutableBuckets() &&
+        (replica_type == ReplicaType::ALL ||
+         replica_type == ReplicaType::DFS)) {
+        auto committed =
+            dfs_manager_.CommitPendingReplicas(key, metadata.GetAllReplicas());
+        if (!committed) {
+            return tl::make_unexpected(committed.error());
         }
     }
 
@@ -6315,9 +6141,8 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             }
             metadata.CommitSessionTag(replica.id());
             replica.mark_complete();
-            if (replica.is_dfs_replica() && dfs_allocator_) {
-                const auto& desc = replica.get_dfs_descriptor();
-                dfs_allocator_->UpdateAccess(key, desc);
+            if (replica.is_dfs_replica()) {
+                dfs_manager_.Touch(key, replica.get_dfs_descriptor());
             }
         });
 
@@ -6380,7 +6205,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     metadata.GrantReadLease(std::chrono::milliseconds::zero());
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         std::string payload = SerializeMetadataForOpLog(metadata);
         auto result = AppendOpLogVisibleBeforeDurable(
             OpType::PUT_END, object_id.tenant_id.value(), key, payload);
@@ -6459,7 +6284,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     const bool replacing_existing =
         metadata.HasReplica(&Replica::fn_is_local_disk_replica);
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         std::vector<Replica::Descriptor> post;
         for (const auto& existing : metadata.GetAllReplicas()) {
             if (existing.status() != ReplicaStatus::COMPLETE) continue;
@@ -6584,7 +6409,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         return r.type() == replica_type;
     };
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         // DISK here is an unwritten file reservation. Once the OpLog update
         // has been queued, remove it under the key lock so a subsequent
         // PutEnd(MEMORY) and Remove see no outstanding DISK replica.
@@ -6736,7 +6561,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     std::string allocation_residency_affinity_id = residency_affinity_id;
     std::optional<std::chrono::system_clock::time_point>
         allocation_committed_soft_pin_timeout;
-    auto admit = [&](bool* dfs_allocation_failed)
+    auto admit = [&](std::optional<uint64_t>* dfs_exhaustion_epoch)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
         auto now = std::chrono::system_clock::now();
         {
@@ -6895,7 +6720,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     metadata.ClearPendingSoftPinAction();
                     metadata.pending_session_tag.reset();
                     if (!processing_replicas.empty()) {
-                        FreeDfsReplicas(key, processing_replicas);
+                        dfs_manager_.FreeReplicas(key, processing_replicas);
                         std::lock_guard lock(discarded_replicas_mutex_);
                         discarded_replicas_.emplace_back(
                             std::move(processing_replicas),
@@ -6930,7 +6755,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     writer_host_id, allocation_group_id,
                     allocation_residency_affinity_id, now, soft_pin_request,
                     allocation_committed_soft_pin_timeout,
-                    dfs_allocation_failed);
+                    dfs_exhaustion_epoch);
                 if (result) {
                     accessor.Get().session_id = allocation_session_id;
                 }
@@ -6962,7 +6787,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         const size_t existing_nof_replicas =
                             metadata.CountReplicas(&Replica::fn_is_nof_replica);
                         restore_missing_bucket_dfs =
-                            bucket_allocator_ != nullptr &&
+                            dfs_manager_.UsesImmutableBuckets() &&
                             existing_memory_replicas == config.replica_num &&
                             existing_nof_replicas == config.nof_replica_num &&
                             existing_dfs_replicas == 0 &&
@@ -6998,7 +6823,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 }
 
                 const bool has_bucket_dfs_replica =
-                    bucket_allocator_ != nullptr &&
+                    dfs_manager_.UsesImmutableBuckets() &&
                     metadata.HasReplica(&Replica::fn_is_dfs_replica);
                 if (metadata.TotalLength() == slice_length && !has_read_lease &&
                     !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
@@ -7084,7 +6909,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     }
                     auto allocation_result =
                         AllocateReplicas(key, slice_length, allocation_config,
-                                         writer_host_id, dfs_allocation_failed);
+                                         writer_host_id, dfs_exhaustion_epoch);
                     if (!allocation_result) {
                         return tl::make_unexpected(allocation_result.error());
                     }
@@ -7107,7 +6932,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 auto old_replicas =
                     PopReplicasWithCacheTotalAccounting(metadata);
                 if (!old_replicas.empty()) {
-                    FreeDfsReplicas(key, old_replicas);
+                    dfs_manager_.FreeReplicas(key, old_replicas);
                     std::lock_guard lock(discarded_replicas_mutex_);
                     discarded_replicas_.emplace_back(std::move(old_replicas),
                                                      release_at);
@@ -7136,7 +6961,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                   allocation_residency_affinity_id, now,
                                   soft_pin_request,
                                   allocation_committed_soft_pin_timeout,
-                                  dfs_allocation_failed);
+                                  dfs_exhaustion_epoch);
                 if (allocate_result && accessor.IsPublished()) {
                     accessor.Get().session_id = allocation_session_id;
                 }
@@ -7276,7 +7101,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
 
     const bool supports_dfs_condition = replica_type == ReplicaType::DFS &&
                                         expected_replica_id != nullptr &&
-                                        use_kvcs_;
+                                        kvcs_manager_.IsEnabled();
     if (replica_type != ReplicaType::DISK &&
         replica_type != ReplicaType::LOCAL_DISK && !supports_dfs_condition) {
         LOG(ERROR) << "key=" << key
@@ -7293,8 +7118,9 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
                    r.get_descriptor().get_local_disk_descriptor().client_id ==
                        client_id;
         } else if (replica_type == ReplicaType::DFS) {
-            return use_kvcs_ && expected_replica_id != nullptr &&
-                   r.is_dfs_replica() && r.id() == *expected_replica_id;
+            return kvcs_manager_.IsEnabled() &&
+                   expected_replica_id != nullptr && r.is_dfs_replica() &&
+                   r.id() == *expected_replica_id;
         }
         return false;
     };
@@ -7311,7 +7137,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return false;
     }
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         auto remaining =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
         auto reservation = ReserveBatchOpLogSlot();
@@ -7324,7 +7150,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
             replica.mark_removed();
         });
 
-        tl::expected<OpLogEntry, ErrorCode> persist_result;
+        tl::expected<uint64_t, ErrorCode> persist_result;
         if (remaining.empty()) {
             persist_result = AppendReservedOpLogWithDurableFinalize(
                 std::move(reservation.value()), OpType::REMOVE,
@@ -7677,7 +7503,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
         }
     }
 
-    std::optional<OrderedOpLogWriter::Reservation> batch_reservation;
+    std::optional<HaJournal::Reservation> batch_reservation;
     if (enable_ha_ && enable_oplog_) {
         auto reservation = ReserveBatchOpLogSlot();
         if (!reservation) {
@@ -7707,7 +7533,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
     dynamic_replication_.ClearPendingLocked(accessor.GetTenantId(), key,
                                             accessor.GetState());
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         std::vector<Replica::Descriptor> post;
         metadata.VisitReplicas(&Replica::fn_is_completed,
                                [&post](const Replica& replica) {
@@ -8044,7 +7870,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         }
     }
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         // Build post-mutation descriptors:
         //   - existing COMPLETE replicas, except the source (about to be
         //   popped)
@@ -8063,7 +7889,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
             }
         }
 
-        tl::expected<OpLogEntry, ErrorCode> persist_result;
+        tl::expected<uint64_t, ErrorCode> persist_result;
         auto reservation = ReserveBatchOpLogSlot();
         if (!reservation) {
             return tl::make_unexpected(reservation.error());
@@ -8099,7 +7925,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
                 return replica.id() == source_id;
             });
         if (!source_replica.empty()) {
-            FreeDfsReplicas(key, source_replica);
+            dfs_manager_.FreeReplicas(key, source_replica);
             std::lock_guard lock(discarded_replicas_mutex_);
             discarded_replicas_.emplace_back(std::move(source_replica),
                                              release_at);
@@ -8597,412 +8423,6 @@ bool MasterService::CleanupStaleHandles(
 
     // Return true if no valid replicas remain after cleanup
     return !accessor.Get().IsValid();
-}
-
-void MasterService::FreeDfsReplicas(const std::string& key,
-                                    std::span<const Replica> replicas) {
-    if (!dfs_allocator_) return;
-    for (const auto& replica : replicas) {
-        if (!replica.is_dfs_replica()) continue;
-        const auto& desc = replica.get_dfs_descriptor();
-        dfs_allocator_->Free(key, desc);
-    }
-}
-
-void MasterService::RunBucketDfsEviction() {
-    (void)RunBucketDfsEvictionInternal(false);
-}
-
-bool MasterService::TryRecoverDfsSpaceAfterAllocationFailure() {
-    if (bucket_allocator_ == nullptr ||
-        !bucket_allocator_->IsEvictionEnabled()) {
-        return false;
-    }
-    LOG(WARNING) << "DFS bucket allocation exhausted; forcing one validated "
-                    "whole-bucket eviction";
-    return RunBucketDfsEvictionInternal(true);
-}
-
-bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
-    if (bucket_allocator_ == nullptr) return false;
-    const size_t retried = bucket_allocator_->RetryFailedEvictions();
-    bool evicted = retried > 0;
-    if (force_one && retried > 0) return evicted;
-
-    const TenantId tenant_id = TenantId::Default();
-    std::unordered_set<int64_t> excluded;
-    std::vector<int64_t> deferred_buckets;
-    bool fallback = false;
-    while (true) {
-        auto pending = bucket_allocator_->PrepareEviction(force_one, excluded);
-        if (pending.Empty()) {
-            if (evicted || deferred_buckets.empty()) return evicted;
-            // Reopen only the buckets that passed every check except DEFER.
-            // Reclaiming an ordinary bucket leaves fallback for a later round.
-            for (const auto id : deferred_buckets) excluded.erase(id);
-            deferred_buckets.clear();
-            fallback = true;
-            continue;
-        }
-
-        const auto& candidates = pending.Candidates();
-
-        auto matches_candidate =
-            [](const Replica& replica,
-               const DfsAllocatorInterface::EvictionCandidate& candidate) {
-                if (!replica.is_dfs_replica()) return false;
-                const auto& descriptor = replica.get_dfs_descriptor();
-                return descriptor.shard_idx == candidate.descriptor.shard_idx &&
-                       descriptor.offset == candidate.descriptor.offset &&
-                       descriptor.object_size ==
-                           candidate.descriptor.object_size &&
-                       descriptor.aligned_size ==
-                           candidate.descriptor.aligned_size &&
-                       descriptor.file_path == candidate.descriptor.file_path;
-            };
-
-        // The bucket goes as a whole: every member is validated before the
-        // allocator commits the bucket, and one member that may not be evicted
-        // aborts the attempt. A prepared eviction keeps the bucket's extents
-        // out of allocation until it is committed or aborted, so no member
-        // gains a replica in it meanwhile, and each member is validated under
-        // its own key rather than all of them under one lock. A member read
-        // after it was validated still loses its replica once the bucket is
-        // committed, but its reader holds a lease: the file is kept until the
-        // last lease seen on a member that drops a replica has run out.
-        bool all_accepted = true;
-        bool deferred = false;
-        ImmutableBucketAllocator::EvictedBucket evicted_bucket;
-        bool logical_committed = false;
-        std::chrono::system_clock::time_point keep_until{};
-        {
-            std::shared_lock<std::shared_mutex> snapshot_lock(
-                master_state_mutex_);
-            auto now = std::chrono::system_clock::now();
-            for (const auto& candidate : candidates) {
-                MetadataAccessorRO accessor(
-                    this, ObjectIdentity{tenant_id, candidate.key});
-                if (!accessor.IsPublished()) continue;
-                const auto& metadata = accessor.Get();
-                // A key without the candidate replica has already released
-                // the extent from the master's side.
-                if (!metadata.HasReplica([&](const Replica& replica) {
-                        return matches_candidate(replica, candidate);
-                    })) {
-                    continue;
-                }
-
-                const bool processing =
-                    metadata.HasReplica([&](const Replica& replica) {
-                        return matches_candidate(replica, candidate) &&
-                               replica.is_processing();
-                    });
-                if (processing || accessor.InProcessing() ||
-                    metadata.IsHardPinned() || !metadata.IsLeaseExpired(now) ||
-                    (IsSoftPinActive(accessor.View(), now) &&
-                     !allow_evict_soft_pinned_objects_)) {
-                    all_accepted = false;
-                    break;
-                }
-                const auto control = KindEvictControl(metadata);
-                if (control == KVCacheEvictControl::PROTECT) {
-                    all_accepted = false;
-                    break;
-                }
-                if (control == KVCacheEvictControl::DEFER && !fallback) {
-                    deferred = true;
-                }
-            }
-
-            if (all_accepted && !deferred) {
-                auto logical = bucket_allocator_->CommitEvictionLogical(
-                    std::move(pending));
-                if (logical) {
-                    evicted_bucket = std::move(*logical);
-                    logical_committed = true;
-                } else {
-                    LOG(ERROR) << "DFS bucket eviction logical commit failed, "
-                                  "error="
-                               << logical.error();
-                }
-            }
-
-            // The bucket is committed, so the members that still carry one of
-            // its replicas drop it now. Each key is resolved again: a member
-            // may have been republished since it was validated, and the
-            // replica is matched by its descriptor, not by the publication.
-            if (logical_committed) {
-                for (const auto& candidate : candidates) {
-                    MetadataAccessorRW accessor(
-                        this, ObjectIdentity{tenant_id, candidate.key},
-                        MetadataAccessorRW::AsIs{});
-                    if (!accessor.IsPublished()) continue;
-                    auto& metadata = accessor.Get();
-                    const auto lease_deadline = metadata.EvictionDeadline();
-                    const size_t erased =
-                        metadata.EraseReplicas([&](const Replica& replica) {
-                            return matches_candidate(replica, candidate);
-                        });
-                    if (erased > 0) {
-                        keep_until = std::max(keep_until, lease_deadline);
-                        if (!metadata.IsValid()) {
-                            accessor.Erase();
-                        }
-                    }
-                }
-            }
-        }
-
-        if (!logical_committed) {
-            excluded.insert(pending.bucket_id());
-            if (all_accepted && deferred) {
-                deferred_buckets.push_back(pending.bucket_id());
-            }
-            bucket_allocator_->AbortEviction(std::move(pending));
-            continue;
-        }
-        // The bucket's space comes back only once the file is deleted, so a
-        // forced eviction goes on to another bucket.
-        if (keep_until > std::chrono::system_clock::now()) {
-            VLOG(1) << "DFS bucket eviction deferred until a member's lease "
-                       "runs out, bucket_id="
-                    << evicted_bucket.bucket_id();
-            bucket_allocator_->DeferDeletion(std::move(evicted_bucket),
-                                             keep_until);
-            continue;
-        }
-
-        auto deleted =
-            bucket_allocator_->DeleteEvictedBucket(std::move(evicted_bucket));
-        if (!deleted) {
-            LOG(ERROR) << "DFS bucket data deletion failed; capacity remains "
-                          "reserved for runtime retry, error="
-                       << deleted.error();
-            return evicted;
-        } else {
-            evicted = true;
-            if (force_one) return true;
-        }
-    }
-}
-
-void MasterService::RunDfsEviction() {
-    if (!dfs_allocator_) return;
-    if (bucket_allocator_ != nullptr) {
-        RunBucketDfsEviction();
-        return;
-    }
-    RunShardDfsEviction();
-}
-
-void MasterService::RefreshKvcsDfsUsage() {
-    if (!AdmitsBusinessWorkers() || !dfs_kvcs_capacity_provider_) return;
-
-    auto capacity = dfs_kvcs_capacity_provider_->GetCapacity();
-    if (capacity) {
-        {
-            std::lock_guard lock(dfs_kvcs_usage_mutex_);
-            dfs_kvcs_usage_ = *capacity;
-        }
-        RunKvcsDfsEviction(*capacity);
-    } else {
-        // Do not let a stale success drive a later watermark decision.
-        std::lock_guard lock(dfs_kvcs_usage_mutex_);
-        dfs_kvcs_usage_ = {};
-        VLOG(1) << "KVCS DFS capacity is unknown: "
-                << toString(capacity.error());
-    }
-}
-
-void MasterService::InitKvcsDfsEviction() {
-    if (!kvcs_dfs_eviction_) {
-        kvcs_dfs_eviction_ = std::make_unique<KvcsDfsEviction>(
-            *this, allow_evict_soft_pinned_objects_);
-    }
-}
-
-void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
-    if (!dfs_kvcs_capacity_provider_ || !kvcs_dfs_eviction_ ||
-        !dfs_kvcs_eviction_enabled_ || !usage.enabled ||
-        usage.capacity_bytes == 0) {
-        return;
-    }
-    if (enable_oplog_) {
-        VLOG(1) << "KVCS DFS watermark eviction is disabled with OpLog";
-        return;
-    }
-
-    const long double high_bytes =
-        static_cast<long double>(usage.capacity_bytes) *
-        dfs_kvcs_eviction_high_watermark_;
-    if (static_cast<long double>(usage.used_bytes) <= high_bytes) return;
-
-    const uint64_t low_bytes =
-        static_cast<uint64_t>(static_cast<long double>(usage.capacity_bytes) *
-                              dfs_kvcs_eviction_low_watermark_);
-    const uint64_t target_bytes = usage.used_bytes - low_bytes;
-    eviction::Report report;
-    {
-        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        if (!AdmitsBusinessWorkers()) return;
-        report = kvcs_dfs_eviction_->evictor.Run(
-            TenantId::Default(),
-            eviction::ByteGoal{.target_bytes = target_bytes});
-    }
-
-    const size_t failed = kvcs_dfs_eviction_->reclaimer.TakeFailures();
-
-    auto& metrics = MasterMetricManager::instance();
-    if (report.MadeProgress()) {
-        metrics.inc_eviction_success(
-            static_cast<int64_t>(report.evicted_objects),
-            static_cast<int64_t>(std::min<uint64_t>(
-                report.released_bytes,
-                static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))));
-    } else if (report.filed > 0) {
-        metrics.inc_eviction_fail();
-    }
-    LOG(INFO) << "action=kvcs_dfs_watermark_eviction"
-              << ", used_bytes=" << usage.used_bytes
-              << ", capacity_bytes=" << usage.capacity_bytes
-              << ", target_bytes=" << target_bytes
-              << ", evicted_objects=" << report.evicted_objects
-              << ", released_bytes=" << report.released_bytes
-              << ", provider_delete_failures=" << failed;
-}
-
-void MasterService::RunShardDfsEviction() {
-    if (!shard_allocator_) return;
-
-    const TenantId tenant_id = TenantId::Default();
-    using CandidateIdentity = std::tuple<std::string, int, uint64_t>;
-    std::set<CandidateIdentity> attempted;
-    bool fallback = false;
-    bool saw_deferred = false;
-
-    while (true) {
-        auto pending = shard_allocator_->PrepareEviction();
-        if (pending.Empty()) return;
-
-        const auto candidates = pending.Candidates();
-        std::vector<bool> accepted(candidates.size(), false);
-        std::vector<bool> considered(candidates.size(), false);
-        bool saw_repeated_candidate = false;
-
-        // Prepared allocator extents stay unavailable until
-        // ResolvePreparedEviction(), so each candidate is validated and removed
-        // under its own key rather than in one transaction across keys.
-        std::vector<size_t> candidate_indexes;
-        candidate_indexes.reserve(candidates.size());
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            const auto& candidate = candidates[i];
-            if (!attempted
-                     .emplace(candidate.key, candidate.shard_idx,
-                              candidate.offset)
-                     .second) {
-                saw_repeated_candidate = true;
-                continue;
-            }
-            considered[i] = true;
-            candidate_indexes.push_back(i);
-        }
-
-        auto matches_candidate = [](const Replica& replica,
-                                    const auto& candidate) {
-            return replica.is_dfs_replica() &&
-                   replica.get_dfs_descriptor().shard_idx ==
-                       candidate.shard_idx &&
-                   replica.get_dfs_descriptor().offset == candidate.offset;
-        };
-
-        auto now = std::chrono::system_clock::now();
-        {
-            std::shared_lock<std::shared_mutex> snapshot_lock(
-                master_state_mutex_);
-
-            // Validate and remove each candidate under the same key lock. Once
-            // a candidate has been seen in this cycle, it is excluded above;
-            // encountering it again means the LRU scan has wrapped.
-            for (const size_t i : candidate_indexes) {
-                const auto& candidate = candidates[i];
-                MetadataAccessorRW accessor(
-                    this, ObjectIdentity{tenant_id, candidate.key},
-                    MetadataAccessorRW::AsIs{});
-                if (!accessor.IsPublished()) {
-                    accepted[i] = true;
-                    continue;
-                }
-
-                auto& metadata = accessor.Get();
-                const bool has_candidate =
-                    metadata.HasReplica([&](const Replica& replica) {
-                        return matches_candidate(replica, candidate);
-                    });
-                if (!has_candidate) {
-                    accepted[i] = true;
-                    continue;
-                }
-
-                const bool candidate_is_processing =
-                    metadata.HasReplica([&](const Replica& replica) {
-                        return matches_candidate(replica, candidate) &&
-                               replica.is_processing();
-                    });
-                const bool managed_weight =
-                    weight_manager_.IsManagedGroup(metadata.group_id);
-                accepted[i] = !managed_weight && !candidate_is_processing &&
-                              !accessor.InProcessing() &&
-                              !metadata.IsHardPinned() &&
-                              metadata.IsLeaseExpired(now) &&
-                              (!IsSoftPinActive(accessor.View(), now) ||
-                               allow_evict_soft_pinned_objects_);
-                if (!accepted[i]) continue;
-                const auto control = KindEvictControl(metadata);
-                if (control == KVCacheEvictControl::PROTECT ||
-                    (control == KVCacheEvictControl::DEFER && !fallback)) {
-                    saw_deferred |= control == KVCacheEvictControl::DEFER;
-                    accepted[i] = false;
-                    continue;
-                }
-
-                // A missing descriptor was accepted above and is already
-                // evicted from the master's point of view. Otherwise remove
-                // the accepted descriptor before its allocator extent can be
-                // committed and reused.
-                const size_t erased =
-                    metadata.EraseReplicas([&](const Replica& replica) {
-                        return matches_candidate(replica, candidate) &&
-                               !replica.is_processing();
-                    });
-                if (erased > 0) {
-                    if (!metadata.IsValid()) {
-                        accessor.Erase();
-                    }
-                }
-            }
-        }
-
-        shard_allocator_->ResolvePreparedEviction(std::move(pending), accepted);
-
-        // A protected allocation stays live, but moving it to the MRU side
-        // lets this cycle inspect colder candidates behind it. The attempted
-        // set bounds the scan when every remaining allocation is protected.
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            if (considered[i] && !accepted[i]) {
-                shard_allocator_->UpdateAccess(candidates[i].key,
-                                               candidates[i].shard_idx,
-                                               candidates[i].offset);
-            }
-        }
-
-        if (saw_repeated_candidate) {
-            if (fallback || !saw_deferred) return;
-            // The normal scan wrapped. One fallback pass may take deferred
-            // kinds after ordinary objects have had a turn.
-            fallback = true;
-            attempted.clear();
-        }
-    }
 }
 
 size_t MasterService::GetKeyCount() const {
@@ -10262,12 +9682,26 @@ auto MasterService::PromotionAllocStart(
     if (!preferred_segments.empty()) {
         request.placement.preferred_segment_names = preferred_segments;
     }
-    auto allocation_result = AllocateMemoryReplicas(request);
+    PlacementDiagnostics diagnostics;
+    auto allocation_result = AllocateMemoryReplicas(request, &diagnostics);
+    auto request_memory_eviction_if_helpful = [&]() {
+        if (diagnostics.has_sufficient_active_entry_count &&
+            diagnostics.has_serving_capacity_for_size) {
+            need_mem_eviction_ = true;
+            if (eviction_ratio_ > 0.0) {
+                memory_eviction_->coordinator.NotifyMemoryAllocFailure();
+            }
+        }
+    };
     if (!allocation_result) {
+        if (allocation_result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
+            request_memory_eviction_if_helpful();
+        }
         return tl::make_unexpected(allocation_result.error());
     }
     staged_replicas = std::move(allocation_result.value());
     if (staged_replicas.empty()) {
+        request_memory_eviction_if_helpful();
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
 
@@ -10299,6 +9733,10 @@ auto MasterService::PromotionAllocStart(
     // during which the reaper's erase-by-allocation branch is a no-op.
     promotion_task->alloc_id = new_id;
     promotion_task->start_time = std::chrono::system_clock::now();
+    if (segment_pool_.GetMemoryUsage().used_ratio() >
+        eviction_high_watermark_ratio_) {
+        memory_eviction_->coordinator.NotifyMemoryHighWatermark();
+    }
     return PromotionAllocStartResponse{std::move(desc)};
 }
 
@@ -10339,7 +9777,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
     Replica* staged = metadata.GetReplicaByID(promotion_task->alloc_id);
     if (staged != nullptr && staged->is_memory_replica() &&
         staged->is_processing()) {
-        std::optional<OrderedOpLogWriter::Reservation> batch_reservation;
+        std::optional<HaJournal::Reservation> batch_reservation;
         if (enable_ha_ && enable_oplog_) {
             auto reservation = ReserveBatchOpLogSlot();
             if (!reservation) {
@@ -10349,7 +9787,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
         }
         staged->mark_complete();
         committed = true;
-        if (enable_oplog_ && ordered_oplog_writer_) {
+        if (ha_journal_.IsActive()) {
             std::vector<Replica::Descriptor> post;
             metadata.VisitReplicas(&Replica::fn_is_completed,
                                    [&post](const Replica& replica) {
@@ -10525,12 +9963,11 @@ void MasterService::EvictionThreadFunc() {
     auto last_discard_time = std::chrono::system_clock::now();
     AsyncSweeps async_sweeps{.all = last_discard_time,
                              .offloads = last_discard_time};
-    auto next_dfs_eviction_time = std::chrono::steady_clock::now();
 #ifdef USE_NOF
     auto next_nof_eviction_time = std::chrono::steady_clock::now();
 #endif
     while (eviction_running_) {
-        // RFC #4700 slice 1: eviction, tenant watermark eviction, DFS/NoF
+        // RFC #4700 slice 1: eviction, tenant watermark eviction, NoF
         // eviction, expired-processing discard and promotion retry all
         // mutate business metadata, so none of them runs while a promotion
         // restore is in flight.
@@ -10607,24 +10044,6 @@ void MasterService::EvictionThreadFunc() {
         }
 #endif
 
-        if ((dfs_allocator_ && dfs_allocator_->IsEvictionEnabled()) ||
-            dfs_kvcs_capacity_provider_) {
-            const auto steady_now = std::chrono::steady_clock::now();
-            if (steady_now >= next_dfs_eviction_time) {
-                const auto interval =
-                    dfs_kvcs_capacity_provider_
-                        ? dfs_kvcs_capacity_check_interval_
-                        : dfs_allocator_->GetEvictionCheckInterval();
-                if (dfs_kvcs_capacity_provider_) {
-                    kvcs_capacity_refresh_worker_.Schedule();
-                } else {
-                    RunDfsEviction();
-                }
-                next_dfs_eviction_time =
-                    std::chrono::steady_clock::now() + interval;
-            }
-        }
-
         if (!promotion_candidates_.Empty()) {
             RunPromotionCandidateRetry();
         }
@@ -10685,8 +10104,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                 metadata, &Replica::fn_is_processing);
             const bool would_invalidate = post_descriptors.empty();
 
-            if (had_complete_replica && enable_oplog_ &&
-                ordered_oplog_writer_) {
+            if (had_complete_replica && ha_journal_.IsActive()) {
                 // The discard is applied once it is durable.
                 auto persist_result = AppendOpLogWithDurableFinalize(
                     would_invalidate ? OpType::REMOVE : OpType::PUT_END,
@@ -10716,7 +10134,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             metadata.ClearSessionTagIfNoViableReplica();
             if (!replicas.empty()) {
                 ReleaseLocalDiskUsage(replicas);
-                FreeDfsReplicas(key, replicas);
+                dfs_manager_.FreeReplicas(key, replicas);
                 discarded_replicas.emplace_back(std::move(replicas), ttl);
             }
             if (!metadata.IsValid()) {
@@ -10756,7 +10174,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             BuildRemainingReplicaDescriptors(metadata, target_pred);
         const bool would_invalidate = post_descriptors.empty();
 
-        if (had_complete_replica && enable_oplog_ && ordered_oplog_writer_) {
+        if (had_complete_replica && ha_journal_.IsActive()) {
             // The discard is applied once it is durable.
             task->durable_cleanup_pending = true;
             auto persist_result = AppendOpLogWithDurableFinalize(
@@ -10799,7 +10217,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             task->dynamic_replication_version_epoch != 0;
         dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
         if (!replicas.empty()) {
-            FreeDfsReplicas(key, replicas);
+            dfs_manager_.FreeReplicas(key, replicas);
             discarded_replicas.emplace_back(std::move(replicas), ttl);
         }
         if (dynamic_task) {
@@ -11226,7 +10644,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
 
         // HA strong consistency: persist BEFORE erasing NoF replicas.
         // Skip the key on persist failure.
-        if (enable_oplog_ && ordered_oplog_writer_) {
+        if (ha_journal_.IsActive()) {
             auto remaining = BuildRemainingReplicaDescriptors(
                 metadata, is_evictable_nof_replica);
             auto reservation = ReserveBatchOpLogSlot();
@@ -11245,7 +10663,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                                        replica.mark_removed();
                                    });
             const size_t removed_count = removed_ids.size();
-            tl::expected<OpLogEntry, ErrorCode> persist_result;
+            tl::expected<uint64_t, ErrorCode> persist_result;
             if (remaining.empty()) {
                 persist_result = AppendReservedOpLogWithDurableFinalize(
                     std::move(reservation.value()), OpType::REMOVE,
@@ -13072,192 +12490,46 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     return std::string(result.begin(), result.end());
 }
 
-ErrorCode MasterService::InitializeBatchOpLogWriter(
-    std::shared_ptr<HaKvBackend> backend, bool require_fenced_writer) {
-    if (!backend || !backend->SupportsTxn()) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (require_fenced_writer && view_version_ == 0) {
-        LOG(ERROR) << "Fenced batch OpLog writer requires a non-zero acquired "
-                      "producer view";
-        return ErrorCode::INVALID_PARAMS;
-    }
-
-    auto storage = std::make_unique<OpLogBatchStorage>(cluster_id_, *backend);
-    DurablePrefix durable_prefix;
-    ErrorCode err = storage->InitDurablePrefix(durable_prefix);
-    if (err != ErrorCode::OK) {
-        return err;
-    }
-    if (require_fenced_writer) {
-        err = storage->ClaimProducerView(view_version_);
-        if (err != ErrorCode::OK) {
-            LOG(ERROR) << "Failed to claim producer view for batch OpLog "
-                       << "writer: " << toString(err);
-            return err;
-        }
-    }
-
-    OrderedOpLogWriterConfig writer_config;
-    writer_config.max_entries_per_batch = oplog_batch_max_entries_;
-    writer_config.initial_durable_prefix = durable_prefix;
-    OpLogBatchStorage* storage_ptr = storage.get();
-    const ViewVersionId producer_view_version = view_version_;
-    OrderedOpLogWriter::WriteBatchFn write_batch =
-        [storage_ptr, require_fenced_writer, producer_view_version](
-            const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
-            if (require_fenced_writer) {
-                return storage_ptr->WriteBatchAndAdvancePrefix(
-                    batch, expected_prefix, producer_view_version);
-            }
-            return storage_ptr->WriteBatchAndAdvancePrefix(batch,
-                                                           expected_prefix);
-        };
-    auto writer =
-        batch_oplog_writer_factory_(writer_config, std::move(write_batch));
-    if (!writer) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (!writer->IsAccepting()) {
-        return writer->LastError();
-    }
-    writer->Start();
-
-    if (ordered_oplog_writer_) {
-        ordered_oplog_writer_->Stop();
-    }
-    batch_oplog_kv_backend_ = std::move(backend);
-    batch_oplog_storage_ = std::move(storage);
-    ordered_oplog_writer_ = std::move(writer);
-    ordered_oplog_writer_->ActivateRuntimeMetrics();
-    return ErrorCode::OK;
-}
-
 tl::expected<uint64_t, ErrorCode>
 MasterService::AppendOpLogVisibleBeforeDurable(OpType type,
                                                const std::string& tenant_id,
                                                const std::string& key,
                                                const std::string& payload) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-
-    const TenantId resolved_tenant(enable_multi_tenants_
-                                       ? tenant_id
-                                       : std::string(TenantId::kDefaultValue));
-    if (!resolved_tenant.IsValid()) {
-        return tl::unexpected(ErrorCode::TENANT_NOT_REGISTERED);
-    }
-
-    auto reservation = ordered_oplog_writer_->Reserve();
-    if (!reservation) {
-        return tl::unexpected(reservation.error());
-    }
     OpLogEntry entry;
     entry.op_type = type;
-    entry.tenant_id = resolved_tenant.value();
+    entry.tenant_id = tenant_id;
     entry.object_key = key;
     entry.payload = payload;
-    auto pending = ordered_oplog_writer_->Commit(std::move(reservation.value()),
-                                                 std::move(entry), nullptr);
-    if (!pending) {
-        return tl::unexpected(pending.error());
-    }
-    return pending.value().sequence_id();
+    return ha_journal_.Append(std::move(entry), nullptr);
 }
 
-tl::expected<OpLogEntry, ErrorCode>
-MasterService::AppendOpLogWithDurableFinalize(
+tl::expected<uint64_t, ErrorCode> MasterService::AppendOpLogWithDurableFinalize(
     OpType type, const std::string& tenant_id, const std::string& key,
     const std::string& payload, DurableFinalizeCallback callback) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    auto reservation = ReserveBatchOpLogSlot();
-    if (!reservation) {
-        return tl::unexpected(reservation.error());
-    }
-    return AppendReservedOpLogWithDurableFinalize(
-        std::move(reservation.value()), type, tenant_id, key, payload,
-        std::move(callback));
+    OpLogEntry entry;
+    entry.op_type = type;
+    entry.tenant_id = tenant_id;
+    entry.object_key = key;
+    entry.payload = payload;
+    return ha_journal_.Append(std::move(entry), std::move(callback));
 }
 
-tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
+tl::expected<HaJournal::Reservation, ErrorCode>
 MasterService::ReserveBatchOpLogSlot() {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    return ordered_oplog_writer_->Reserve();
+    return ha_journal_.Reserve();
 }
 
 tl::expected<uint64_t, ErrorCode>
-MasterService::AppendOpLogBatchWithDurableFinalize(
-    std::vector<OpLogEntry> entries, DurableFinalizeCallback callback) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    if (entries.empty()) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    for (auto& entry : entries) {
-        const TenantId resolved_tenant(
-            enable_multi_tenants_ ? entry.tenant_id
-                                  : std::string(TenantId::kDefaultValue));
-        if (!resolved_tenant.IsValid()) {
-            return tl::unexpected(ErrorCode::TENANT_NOT_REGISTERED);
-        }
-        entry.tenant_id = resolved_tenant.value();
-    }
-    auto reservation = ordered_oplog_writer_->ReserveBatch(entries.size());
-    if (!reservation) {
-        return tl::unexpected(reservation.error());
-    }
-    auto pending = ordered_oplog_writer_->CommitBatch(
-        std::move(reservation.value()), std::move(entries),
-        std::move(callback));
-    if (!pending) {
-        return tl::unexpected(pending.error());
-    }
-    return pending.value().back().sequence_id();
-}
-
-tl::expected<OpLogEntry, ErrorCode>
 MasterService::AppendReservedOpLogWithDurableFinalize(
-    OrderedOpLogWriter::Reservation&& reservation, OpType type,
+    HaJournal::Reservation&& reservation, OpType type,
     const std::string& tenant_id, const std::string& key,
     const std::string& payload, DurableFinalizeCallback callback) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    const TenantId resolved_tenant(enable_multi_tenants_
-                                       ? tenant_id
-                                       : std::string(TenantId::kDefaultValue));
-    if (!resolved_tenant.IsValid()) {
-        return tl::unexpected(ErrorCode::TENANT_NOT_REGISTERED);
-    }
     OpLogEntry entry;
     entry.op_type = type;
-    entry.tenant_id = resolved_tenant.value();
+    entry.tenant_id = tenant_id;
     entry.object_key = key;
     entry.payload = payload;
-    auto pending = ordered_oplog_writer_->Commit(std::move(reservation), entry,
-                                                 std::move(callback));
-    if (!pending) {
-        return tl::unexpected(pending.error());
-    }
-    entry.sequence_id = pending.value().sequence_id();
-    return entry;
+    return reservation.Commit(std::move(entry), std::move(callback));
 }
 
 tl::expected<void, ErrorCode> MasterService::PersistRemoveForHA(
@@ -13273,7 +12545,7 @@ tl::expected<void, ErrorCode> MasterService::PersistRemoveForHA(
 }
 
 tl::expected<void, ErrorCode> MasterService::PersistSegmentOpForHA(
-    const char* why, OrderedOpLogWriter::Reservation&& reservation,
+    const char* why, HaJournal::Reservation&& reservation,
     const OpLogEntry& entry, DurableFinalizeCallback callback) {
     auto result = AppendReservedOpLogWithDurableFinalize(
         std::move(reservation), entry.op_type, entry.tenant_id,
