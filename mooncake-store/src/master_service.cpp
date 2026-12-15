@@ -5335,15 +5335,12 @@ MasterService::AllocateNoFReplicas(
 }
 #endif
 
-auto MasterService::AllocateReplicas(
-    const std::string& key, uint64_t value_length,
-    const ReplicateConfig& config, const std::string& writer_host_id,
-    std::optional<uint64_t>* dfs_exhaustion_epoch,
-    bool require_exact_memory_replicas)
-    -> tl::expected<std::vector<Replica>, ErrorCode> {
-    if (dfs_exhaustion_epoch != nullptr) {
-        dfs_exhaustion_epoch->reset();
-    }
+auto MasterService::AllocateReplicas(const std::string& key,
+                                     uint64_t value_length,
+                                     const ReplicateConfig& config,
+                                     const std::string& writer_host_id,
+                                     bool require_exact_memory_replicas)
+    -> tl::expected<std::vector<Replica>, AllocationError> {
     std::vector<Replica> replicas;
     const auto write_mode = DetermineReplicaWriteMode(config);
     size_t allocated_memory_replicas = 0;
@@ -5498,8 +5495,7 @@ auto MasterService::AllocateReplicas(
             replicas.emplace_back(kvcs_manager_.MakeDescriptor(value_length),
                                   ReplicaStatus::PROCESSING);
         } else {
-            auto alloc =
-                dfs_manager_.Allocate(key, value_length, dfs_exhaustion_epoch);
+            auto alloc = dfs_manager_.Allocate(key, value_length);
             if (!alloc) {
                 return tl::make_unexpected(alloc.error());
             }
@@ -5607,9 +5603,8 @@ auto MasterService::AllocateAndInsertMetadata(
     const std::chrono::system_clock::time_point& now,
     const ResolvedSoftPinRequest& soft_pin_request,
     std::optional<std::chrono::system_clock::time_point>
-        committed_soft_pin_timeout,
-    std::optional<uint64_t>* dfs_exhaustion_epoch)
-    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+        committed_soft_pin_timeout)
+    -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
     assert(!accessor.IsPublished());
     const std::string& key = accessor.GetKey();
 
@@ -5619,8 +5614,8 @@ auto MasterService::AllocateAndInsertMetadata(
         return tl::make_unexpected(grown.error());
     }
 
-    auto allocation_result = AllocateReplicas(
-        key, value_length, config, writer_host_id, dfs_exhaustion_epoch);
+    auto allocation_result =
+        AllocateReplicas(key, value_length, config, writer_host_id);
     if (!allocation_result) {
         return tl::make_unexpected(allocation_result.error());
     }
@@ -5781,20 +5776,21 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
     // Reclaim at most twice: once behind any concurrent bucket eviction already
     // in flight, then once more if the newly freed bucket was claimed first.
     constexpr size_t kMaxRecoveryAttempts = 2;
-    std::optional<uint64_t> exhaustion_epoch;
-    auto result = admit(&exhaustion_epoch);
-    for (size_t attempt = 0;
-         attempt < kMaxRecoveryAttempts && !result &&
-         exhaustion_epoch.has_value() && config.dfs_replica_num > 0;
+    auto result = admit();
+    for (size_t attempt = 0; attempt < kMaxRecoveryAttempts && !result &&
+                             result.error().dfs_exhaustion_epoch.has_value() &&
+                             config.dfs_replica_num > 0;
          ++attempt) {
-        const uint64_t observed_epoch = *exhaustion_epoch;
-        if (!dfs_manager_.TryReclaimOnExhaustion(observed_epoch)) {
+        if (!dfs_manager_.TryReclaimOnExhaustion(
+                *result.error().dfs_exhaustion_epoch)) {
             break;
         }
-        exhaustion_epoch.reset();
-        result = admit(&exhaustion_epoch);
+        result = admit();
     }
-    return result;
+    if (!result) {
+        return tl::make_unexpected(result.error().code);
+    }
+    return std::move(*result);
 }
 
 bool MasterService::IsProcessingWriteExpired(
@@ -5904,12 +5900,11 @@ auto MasterService::BeginPieceWriteLocked(
     }
     auto allocation_result = AllocateReplicas(
         accessor.GetKey(), target.total_size, config, plan.writer_host_id,
-        /*dfs_exhaustion_epoch=*/nullptr,
         /*require_exact_memory_replicas=*/true);
     if (!allocation_result || allocation_result->size() != config.replica_num) {
         return tl::make_unexpected(allocation_result
                                        ? ErrorCode::NO_AVAILABLE_HANDLE
-                                       : allocation_result.error());
+                                       : allocation_result.error().code);
     }
 
     auto inserted =
@@ -6266,8 +6261,8 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
     }
 
-    auto admit = [&](std::optional<uint64_t>* dfs_exhaustion_epoch)
-        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    auto admit = [&]()
+        -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
         auto now = std::chrono::system_clock::now();
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         // The accessor holds the key across the stale cleanup and the
@@ -6340,7 +6335,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         return AllocateAndInsertMetadata(
             accessor, client_id, slice_length, config, plan->writer_host_id,
             plan->group_id, plan->residency_affinity_id, now,
-            plan->soft_pin_request, std::nullopt, dfs_exhaustion_epoch);
+            plan->soft_pin_request, std::nullopt);
     };
 
     // Tenant over-quota remains a background-eviction concern. Bucket-count
@@ -7070,8 +7065,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     std::string allocation_residency_affinity_id = residency_affinity_id;
     std::optional<std::chrono::system_clock::time_point>
         allocation_committed_soft_pin_timeout;
-    auto admit = [&](std::optional<uint64_t>* dfs_exhaustion_epoch)
-        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    auto admit = [&]()
+        -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
         auto now = std::chrono::system_clock::now();
         {
             // --- Lock acquisition ---
@@ -7260,8 +7255,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     accessor, client_id, slice_length, allocation_config,
                     writer_host_id, allocation_group_id,
                     allocation_residency_affinity_id, now, soft_pin_request,
-                    allocation_committed_soft_pin_timeout,
-                    dfs_exhaustion_epoch);
+                    allocation_committed_soft_pin_timeout);
                 if (result) {
                     accessor.Get().session_id = allocation_session_id;
                 }
@@ -7413,9 +7407,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     if (!grown) {
                         return tl::make_unexpected(grown.error());
                     }
-                    auto allocation_result =
-                        AllocateReplicas(key, slice_length, allocation_config,
-                                         writer_host_id, dfs_exhaustion_epoch);
+                    auto allocation_result = AllocateReplicas(
+                        key, slice_length, allocation_config, writer_host_id);
                     if (!allocation_result) {
                         return tl::make_unexpected(allocation_result.error());
                     }
@@ -7450,24 +7443,24 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
 
                 VLOG(1) << "key=" << key
                         << ", action=upsert_start_case_c_reallocate";
-                tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
+                tl::expected<std::vector<Replica::Descriptor>, AllocationError>
                     allocate_result =
                         replacement_replicas.has_value()
-                            ? InsertMetadata(
+                            ? tl::expected<std::vector<Replica::Descriptor>,
+                                           AllocationError>(InsertMetadata(
                                   accessor, client_id, slice_length,
                                   allocation_config, allocation_group_id,
                                   allocation_residency_affinity_id, now,
                                   soft_pin_request,
                                   std::move(*replacement_replicas),
-                                  allocation_committed_soft_pin_timeout)
+                                  allocation_committed_soft_pin_timeout))
                             : AllocateAndInsertMetadata(
                                   accessor, client_id, slice_length,
                                   allocation_config, writer_host_id,
                                   allocation_group_id,
                                   allocation_residency_affinity_id, now,
                                   soft_pin_request,
-                                  allocation_committed_soft_pin_timeout,
-                                  dfs_exhaustion_epoch);
+                                  allocation_committed_soft_pin_timeout);
                 if (allocate_result && accessor.IsPublished()) {
                     accessor.Get().session_id = allocation_session_id;
                 }

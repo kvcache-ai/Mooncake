@@ -1543,15 +1543,27 @@ class MasterService {
     // write cannot straddle a deregistration.
     bool HasMountedLocalDiskSegment(const UUID& client_id);
 
+    // Internal write-admission error carrying optional DFS bucket exhaustion
+    // context so AdmitWithDfsRecovery can reclaim after releasing key locks.
+    struct AllocationError {
+        ErrorCode code{ErrorCode::OK};
+        std::optional<uint64_t> dfs_exhaustion_epoch;
+
+        constexpr AllocationError(
+            ErrorCode c, std::optional<uint64_t> epoch = std::nullopt) noexcept
+            : code(c), dfs_exhaustion_epoch(epoch) {}
+        constexpr AllocationError(const DfsManager::AllocateError& err) noexcept
+            : code(err.code), dfs_exhaustion_epoch(err.exhaustion_epoch) {}
+    };
+
     // Allocate the physical replicas without changing object metadata.  This
     // is used by leased upserts to prove that replacement storage is available
     // before the old metadata is removed.
-    auto AllocateReplicas(
-        const std::string& key, uint64_t value_length,
-        const ReplicateConfig& config, const std::string& writer_host_id,
-        std::optional<uint64_t>* dfs_exhaustion_epoch = nullptr,
-        bool require_exact_memory_replicas = false)
-        -> tl::expected<std::vector<Replica>, ErrorCode>;
+    auto AllocateReplicas(const std::string& key, uint64_t value_length,
+                          const ReplicateConfig& config,
+                          const std::string& writer_host_id,
+                          bool require_exact_memory_replicas = false)
+        -> tl::expected<std::vector<Replica>, AllocationError>;
 
     // Publishes a new object under the key `accessor` holds, which must hold
     // none.
@@ -1577,9 +1589,8 @@ class MasterService {
         const std::chrono::system_clock::time_point& now,
         const ResolvedSoftPinRequest& soft_pin_request,
         std::optional<std::chrono::system_clock::time_point>
-            committed_soft_pin_timeout = std::nullopt,
-        std::optional<uint64_t>* dfs_exhaustion_epoch = nullptr)
-        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+            committed_soft_pin_timeout = std::nullopt)
+        -> tl::expected<std::vector<Replica::Descriptor>, AllocationError>;
 
     // What PutStart and UpsertStart settle before they take the key.
     struct WriteStartPlan {
