@@ -317,6 +317,9 @@ class CentralizedCoordinatorStateMachine : public CoordinatorStateMachine {
     //   BootstrapSyncing -> Ready (when all active ranks have ACKed)
     //
     // Called after every state-changing operation.
+    PGResult<void> refreshHierarchicalLeaders(GroupView& view,
+                                              bool allow_single_host) const;
+
     void checkGroupTransitions(std::vector<CoordinatorEffect>& effects);
 
     void processGroupRegistration(const RegisterGroupRequest& request,

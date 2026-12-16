@@ -1,4 +1,5 @@
 #include "control_plane/coordinator.h"
+#include "control_plane/hierarchical_oneshot_ring_topology.h"
 
 #include <algorithm>
 #include <iterator>
@@ -823,6 +824,9 @@ void CentralizedCoordinatorStateMachine::handleTimedOutAgent(
         }
 
         if (view_changed) {
+            if (auto status = refreshHierarchicalLeaders(view, true); !status) {
+                LOG(WARNING) << "[COORD] " << status.error().message;
+            }
             view.epoch++;
             effects.push_back(PushViewUpdate{view});
         }
@@ -1116,6 +1120,9 @@ void CentralizedCoordinatorStateMachine::applyAutoDeactivate(
             }
         }
         if (!deactivated_ranks.empty()) {
+            if (auto status = refreshHierarchicalLeaders(view, true); !status) {
+                LOG(WARNING) << "[COORD] " << status.error().message;
+            }
             view.epoch++;
             effects.push_back(PushViewUpdate{view});
             LOG(INFO) << "[COORD] auto_deactivate view update group="
@@ -1252,6 +1259,12 @@ void CentralizedCoordinatorStateMachine::tryAdmitPendingProposals(
                               std::move(valid).error().message);
                 continue;
             }
+        }
+
+        if (auto valid = refreshHierarchicalLeaders(candidate, !req.is_activation);
+            !valid) {
+            reply_and_pop(ProposalStatus::Rejected, std::move(valid).error().message);
+            continue;
         }
 
         auto required_acks = computeBarrierAckSet(view, candidate);
@@ -1411,6 +1424,36 @@ CentralizedCoordinatorStateMachine::installedTransferRoutesFor(
     return installed_transfer_routes_;
 }
 
+PGResult<void> CentralizedCoordinatorStateMachine::refreshHierarchicalLeaders(
+    GroupView& view, bool allow_single_host) const {
+    view.hierarchical_leaders.clear();
+    if (std::none_of(view.collective_algorithm_choices.begin(),
+                     view.collective_algorithm_choices.end(),
+                     [](const auto& choice) {
+                         return choice.algorithm == DeviceCollectiveAlgorithm::HierarchicalOneShotRing;
+                     })) return {};
+
+    std::vector<GlobalRank> active;
+    for (const auto rank : view.rank_order) {
+        if (view.members[rank].isActive()) active.push_back(rank);
+    }
+    if (active.empty()) return {};
+    PG_VALIDATE_STATE(installed_transfer_endpoints_,
+                      "hierarchical_oneshot_ring requires installed endpoints");
+    const auto topology = planHierarchicalOneShotRing(
+        active, *installed_transfer_endpoints_, installedTransferRoutesFor(view),
+        allow_single_host);
+    PG_VALIDATE_STATE(topology,
+                      "hierarchical_oneshot_ring requires a supported host layout, local LL routes, and reachable leader Ring links");
+    view.hierarchical_leaders.resize(active.size());
+    for (const auto& node : topology->nodes) {
+        for (const auto index : node) {
+            view.hierarchical_leaders[index] = active[node.front()];
+        }
+    }
+    return {};
+}
+
 void CentralizedCoordinatorStateMachine::checkGroupTransitions(
     std::vector<CoordinatorEffect>& effects) {
     for (auto& [group_id, view] : group_views_) {
@@ -1450,6 +1493,14 @@ void CentralizedCoordinatorStateMachine::checkGroupTransitions(
                     view.gpu_collective_backend = (*selection)->backend;
                     view.collective_algorithm_choices =
                         std::move((*selection)->algorithm_choices);
+                    if (auto valid = refreshHierarchicalLeaders(view, false); !valid) {
+                        view.gpu_collective_backend.reset();
+                        view.collective_algorithm_choices.clear();
+                        LOG(WARNING) << "[COORD] Collective selection blocked bootstrap"
+                                     << " group=" << group_id << " "
+                                     << valid.error().message;
+                        continue;
+                    }
                 }
 
                 // Transition to BootstrapSyncing and initiate a barrier.
