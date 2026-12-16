@@ -202,7 +202,7 @@ class P2PClientService final {
     /**
      * @brief Removes objects from the store whose keys match a regex pattern.
      * @param str The regular expression string to match against object keys.
-     * @param force If true, skip lease and replication task checks.
+     * @param force Ignored in P2P mode.
      * @return An expected object containing the number of removed objects on
      * success, or an ErrorCode on failure.
      */

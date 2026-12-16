@@ -96,6 +96,13 @@ struct RemoteRemoveAllRequest {
 };
 YLT_REFL(RemoteRemoveAllRequest, client_id);
 
+struct RemoteRemoveByRegexRequest {
+    // Borrows the pattern bytes until the RPC completes.
+    std::string_view pattern;
+    UUID client_id{0, 0};
+};
+YLT_REFL(RemoteRemoveByRegexRequest, pattern, client_id);
+
 struct PreWriteRequest {
     std::string_view key;
     uint64_t size_bytes = 0;

@@ -249,6 +249,32 @@ PeerClient::AsyncRemoveAllRemoteData(const RemoteRemoveAllRequest& request) {
     co_return result->result();
 }
 
+async_simple::coro::Lazy<tl::expected<long, ErrorCode>>
+PeerClient::AsyncRemoveByRegexRemoteData(
+    const RemoteRemoveByRegexRequest& request) {
+    if (!client_pool_) {
+        LOG(ERROR) << "AsyncRemoveByRegexRemoteData: no client pool";
+        co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    }
+    auto ret = co_await client_pool_->send_request(
+        [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
+            return client
+                .send_request<&ClientRpcService::RemoveByRegexRemoteData>(
+                    request);
+        });
+    if (!ret.has_value()) {
+        LOG(ERROR) << "AsyncRemoveByRegexRemoteData: client not available";
+        co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    }
+    auto result = co_await std::move(ret.value());
+    if (!result) {
+        LOG(ERROR) << "AsyncRemoveByRegexRemoteData: RPC failed: "
+                   << result.error().msg;
+        co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    }
+    co_return result->result();
+}
+
 tl::expected<void, ErrorCode> PeerClient::ReadRemoteData(
     const RemoteReadRequest& request) {
     return async_simple::coro::syncAwait(AsyncReadRemoteData(request));

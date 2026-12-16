@@ -14,6 +14,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -3516,17 +3517,82 @@ tl::expected<void, ErrorCode> P2PClientService::Remove(const ObjectKey& key,
 }
 
 tl::expected<long, ErrorCode> P2PClientService::RemoveByRegex(
-    const ObjectKey& str, bool force) {
-    // TODO(v6 S2-12): Implement regex deletion through replica owners.
-    // Define distinct-key counts, partial failures, and force semantics,
-    // then re-enable the P2P async regression test (UPG-T0057).
+    const ObjectKey& pattern, bool /*force*/) {
     auto guard = AcquireInflightGuard();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
     }
-    LOG(WARNING) << "RemoveByRegex is not supported in P2P mode";
-    return tl::unexpected(ErrorCode::NOT_IMPLEMENTED);
+    if (!data_manager_) {
+        LOG(ERROR) << "RemoveByRegex: data manager is not initialized";
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+
+    std::regex regex;
+    try {
+        regex.assign(pattern, std::regex::ECMAScript);
+    } catch (const std::regex_error& e) {
+        LOG(ERROR) << "RemoveByRegex: invalid regex: " << e.what();
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (IsLocalService()) {
+        return data_manager_->RemoveByRegex(regex);
+    }
+
+    auto clients = master_client_.ListClients();
+    if (!clients) {
+        LOG(ERROR) << "RemoveByRegex: failed to discover clients, error="
+                   << clients.error();
+        return tl::unexpected(clients.error());
+    }
+
+    // Report peer errors in client ID order.
+    std::sort(
+        clients->begin(), clients->end(),
+        [](const auto& a, const auto& b) { return a.client_id < b.client_id; });
+    std::vector<RemoteRemoveByRegexRequest> requests;
+    std::vector<async_simple::coro::Lazy<tl::expected<long, ErrorCode>>> tasks;
+    requests.reserve(clients->size());
+    tasks.reserve(clients->size());
+    for (const auto& client : *clients) {
+        if (client.client_id == client_id_) continue;
+        auto& peer = GetOrCreatePeerClient(
+            buildHostNameWithPort(client.ip_address, client.rpc_port));
+        requests.push_back({pattern, client.client_id});
+        tasks.push_back(peer.AsyncRemoveByRegexRemoteData(requests.back()));
+    }
+    auto results = async_simple::coro::syncAwait(
+        async_simple::coro::collectAllPara(std::move(tasks))
+            .via(GetCoroExecutor()));
+
+    long removed = 0;
+    ErrorCode first_error = ErrorCode::OK;
+    auto record = [&](const UUID& id,
+                      const tl::expected<long, ErrorCode>& result) {
+        if (result) {
+            removed += *result;
+            return;
+        }
+        LOG(ERROR) << "RemoveByRegex failed, client_id=" << id
+                   << ", error=" << result.error();
+        if (first_error == ErrorCode::OK) first_error = result.error();
+    };
+    for (size_t i = 0; i < results.size(); ++i) {
+        auto& result = results[i];
+        if (result.hasError()) {
+            record(requests[i].client_id,
+                   tl::unexpected(ErrorCode::INTERNAL_ERROR));
+        } else {
+            record(requests[i].client_id, result.value());
+        }
+    }
+    record(client_id_, data_manager_->RemoveByRegex(regex));
+    if (first_error != ErrorCode::OK) {
+        LOG(ERROR) << "RemoveByRegex incomplete, confirmed_removed_keys="
+                   << removed << ", error=" << first_error;
+        return tl::unexpected(first_error);
+    }
+    return removed;
 }
 
 tl::expected<long, ErrorCode> P2PClientService::RemoveAll(bool force) {

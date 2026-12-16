@@ -888,6 +888,14 @@ TEST_F(PeerClientTest, SyncWriteRevokeClearsPending) {
 // Not Connected Error Tests
 // ============================================================================
 
+TEST_F(PeerClientTest, AsyncRegexDeleteWithoutConnect) {
+    PeerClient unconnected_client;
+    auto result = async_simple::coro::syncAwait(
+        unconnected_client.AsyncRemoveByRegexRemoteData({"key", {1, 2}}));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
+}
+
 TEST_F(PeerClientTest, AsyncReadWithoutConnect) {
     PeerClient unconnected_client;
     auto result =

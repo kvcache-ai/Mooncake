@@ -3,6 +3,7 @@
 
 #include <utility>
 #include <exception>
+#include <regex>
 
 #include <glog/logging.h>
 #include <async_simple/coro/Dispatch.h>
@@ -583,12 +584,50 @@ ClientRpcService::RemoveAllRemoteData(const RemoteRemoveAllRequest& request) {
     co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
 }
 
+async_simple::coro::Lazy<tl::expected<long, ErrorCode>>
+ClientRpcService::RemoveByRegexRemoteData(
+    const RemoteRemoveByRegexRequest& request) {
+    auto inflight_handle = normal_op_tracker_.Enter();
+    if (!inflight_handle.is_valid() ||
+        !ready_.load(std::memory_order_acquire)) {
+        LOG(ERROR) << "RemoveByRegexRemoteData: client not ready or stopping";
+        co_return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    if (request.client_id != client_id_) {
+        LOG(ERROR) << "RemoveByRegexRemoteData: client mismatch, expected="
+                   << request.client_id << ", actual=" << client_id_;
+        co_return tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
+    }
+
+    try {
+        co_await async_simple::coro::dispatch(data_manager_.GetCoroExecutor());
+        const std::regex regex(request.pattern.begin(), request.pattern.end(),
+                               std::regex::ECMAScript);
+        auto result = data_manager_.RemoveByRegex(regex);
+        if (!result) {
+            LOG(ERROR) << "RemoveByRegexRemoteData failed, error="
+                       << result.error();
+        }
+        co_return result;
+    } catch (const std::regex_error& e) {
+        LOG(ERROR) << "RemoveByRegexRemoteData: regex error: " << e.what();
+        co_return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "RemoveByRegexRemoteData exception: " << e.what();
+    } catch (...) {
+        LOG(ERROR) << "RemoveByRegexRemoteData unknown exception";
+    }
+    co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+}
+
 void RegisterClientRpcService(coro_rpc::coro_rpc_server& server,
                               ClientRpcService& service) {
     server.register_handler<&ClientRpcService::ReadRemoteData>(&service);
     server.register_handler<&ClientRpcService::WriteRemoteData>(&service);
     server.register_handler<&ClientRpcService::RemoveRemoteData>(&service);
     server.register_handler<&ClientRpcService::RemoveAllRemoteData>(&service);
+    server.register_handler<&ClientRpcService::RemoveByRegexRemoteData>(
+        &service);
     server.register_handler<&ClientRpcService::PreWrite>(&service);
     server.register_handler<&ClientRpcService::WriteCommit>(&service);
     server.register_handler<&ClientRpcService::WriteRevoke>(&service);

@@ -479,6 +479,85 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllReplicasOfOneKey) {
     }
 }
 
+TEST_F(P2PClientCrossProcessTest, RegexDeleteCountsEachOwnerAndSkipsOtherKeys) {
+    const std::string shared = "p2p_regex_drop_1";
+    const std::string remote = "p2p_regex_drop_2";
+    const std::string keep = "p2p_regex_keep";
+    const std::string pattern = "regex_drop_[0-9]$";
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    auto& master = client_->GetMasterClient();
+    for (bool force : {false, true}) {
+        for (const auto& owner : {client_, client2_}) {
+            auto data = MakeBuffer(owner, "regex payload");
+            std::vector<Slice> slices{{data.data(), data.size()}};
+            ASSERT_TRUE(owner->Put(shared, slices, local).has_value());
+            if (owner == client2_) {
+                ASSERT_TRUE(owner->Put(remote, slices, local).has_value());
+                ASSERT_TRUE(owner->Put(keep, slices, local).has_value());
+            }
+        }
+        // A route-only scan would miss this remote key.
+        auto route = master.GetReadRoute(remote, P2PReadRouteConfig{});
+        ASSERT_TRUE(route.has_value());
+        ASSERT_EQ(route->size(), 1u);
+        P2PWithdrawRouteRequest hide{remote, client2_->GetClientID(),
+                                     route->front().segment_id};
+        ASSERT_TRUE(master.WithdrawRoute(hide).has_value());
+        auto hidden = master.ExistKey(remote);
+        ASSERT_TRUE(hidden.has_value());
+        ASSERT_FALSE(*hidden);
+
+        auto invalid = client_->RemoveByRegex("[", force);
+        ASSERT_FALSE(invalid.has_value());
+        EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+        ASSERT_TRUE(client_->data_manager_->Exist(shared));
+        ASSERT_TRUE(client2_->data_manager_->Exist(shared));
+        ASSERT_TRUE(client2_->data_manager_->Exist(remote));
+
+        auto removed = client_->RemoveByRegex(pattern, force);
+        ASSERT_TRUE(removed.has_value()) << removed.error();
+        EXPECT_EQ(*removed, 3);
+        EXPECT_FALSE(client_->data_manager_->Exist(shared));
+        EXPECT_FALSE(client2_->data_manager_->Exist(shared));
+        EXPECT_FALSE(client2_->data_manager_->Exist(remote));
+        auto published = master.ExistKey(shared);
+        ASSERT_TRUE(published.has_value());
+        EXPECT_FALSE(*published);
+        auto retry = client_->RemoveByRegex(pattern, force);
+        ASSERT_TRUE(retry.has_value());
+        EXPECT_EQ(*retry, 0);
+        ASSERT_TRUE(client2_->RemoveLocal(keep).has_value());
+    }
+}
+
+TEST_F(P2PClientCrossProcessTest, RegexDeleteReportsStalePeer) {
+    const std::string key = "p2p_regex_partial";
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    for (const auto& owner : {client_, client2_}) {
+        auto data = MakeBuffer(owner, "partial");
+        std::vector<Slice> slices{{data.data(), data.size()}};
+        ASSERT_TRUE(owner->Put(key, slices, local).has_value());
+    }
+    // The endpoint now belongs to a different client.
+    auto& master = client_->GetMasterClient();
+    P2PRegisterClientRequest stale;
+    stale.client_id = generate_uuid();
+    stale.ip_address = client2_->local_ip_;
+    stale.rpc_port = client2_->GetRpcPort();
+    ASSERT_TRUE(master.RegisterClient(stale).has_value());
+    auto result = client_->RemoveByRegex(key);
+    ASSERT_TRUE(master.UnregisterClient(stale.client_id).has_value());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::CLIENT_NOT_FOUND);
+    EXPECT_FALSE(client_->data_manager_->Exist(key));
+    EXPECT_FALSE(client2_->data_manager_->Exist(key));
+    auto retry = client_->RemoveByRegex(key);
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_EQ(*retry, 0);
+}
+
 TEST_F(P2PClientCrossProcessTest, RemoveAllCountsKeysOnBothClients) {
     // The existing fixture shares clients between cases.
     ASSERT_TRUE(client_->RemoveAllLocal().has_value());

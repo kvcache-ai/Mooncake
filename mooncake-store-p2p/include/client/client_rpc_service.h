@@ -80,6 +80,8 @@ class ClientRpcService {
         const RemoteRemoveRequest& request);
     async_simple::coro::Lazy<tl::expected<long, ErrorCode>> RemoveAllRemoteData(
         const RemoteRemoveAllRequest& request);
+    async_simple::coro::Lazy<tl::expected<long, ErrorCode>>
+    RemoveByRegexRemoteData(const RemoteRemoveByRegexRequest& request);
 
     tl::expected<PreWriteResponse, ErrorCode> PreWrite(
         const PreWriteRequest& request);
@@ -105,8 +107,7 @@ class ClientRpcService {
         metrics_;  // Optional: shared from P2PClientService
 
     std::atomic<bool> ready_{false};
-    // Normal operation RPCs: ReadRemoteData, WriteRemoteData, PreWrite and
-    // PinKey, RemoveRemoteData and RemoveAllRemoteData.
+    // Reads, writes, deletes, PreWrite and PinKey.
     InflightTracker normal_op_tracker_;
     // RPCs that complete or release existing leases: WriteCommit, WriteRevoke
     // and UnPinKey. Keep accepting them while new operations are draining,
