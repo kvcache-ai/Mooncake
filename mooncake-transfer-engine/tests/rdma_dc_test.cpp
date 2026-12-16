@@ -866,6 +866,54 @@ TEST(RdmaDcUnitTest, PeerCacheBoundedEvictionDefersInflightAh) {
     EXPECT_EQ(destroyed_ids[1], created_ids[1]);
 }
 
+namespace {
+std::vector<uintptr_t> *g_destroyed_dci_qps = nullptr;
+int fakeDestroyDciQp(ibv_qp *qp) {
+    if (g_destroyed_dci_qps) {
+        g_destroyed_dci_qps->push_back(reinterpret_cast<uintptr_t>(qp));
+    }
+    return 0;
+}
+ibv_qp *fakeQpHandle(uintptr_t id) { return reinterpret_cast<ibv_qp *>(id); }
+}  // namespace
+
+TEST(RdmaDcUnitTest, OwnedDciQpReleasesOnPartialInitFailure) {
+    std::vector<uintptr_t> destroyed;
+    g_destroyed_dci_qps = &destroyed;
+
+    {
+        std::vector<std::unique_ptr<OwnedDciQp>> partial_worker_dcis;
+        for (size_t d = 0; d < 3; ++d) {
+            auto owned = std::make_unique<OwnedDciQp>(fakeQpHandle(500 + d),
+                                                      &fakeDestroyDciQp);
+            if (d == 2) {
+                // Simulate failure after creating the 3rd DCI QP before
+                // committing it to worker storage.
+                break;
+            }
+            partial_worker_dcis.push_back(std::move(owned));
+        }
+        // Only the uncommitted 3rd QP was destroyed on early exit so far.
+        ASSERT_EQ(destroyed.size(), 1u);
+        EXPECT_EQ(destroyed[0], 502u);
+
+        // Move transfer preserves single ownership without double destruction.
+        OwnedDciQp moved(std::move(*partial_worker_dcis[0]));
+        EXPECT_FALSE(static_cast<bool>(*partial_worker_dcis[0]));
+        EXPECT_EQ(moved.get(), fakeQpHandle(500));
+        EXPECT_EQ(destroyed.size(), 1u);
+        EXPECT_EQ(moved.reset(), 0);
+        EXPECT_EQ(moved.reset(), 0);  // Idempotent on null.
+        ASSERT_EQ(destroyed.size(), 2u);
+        EXPECT_EQ(destroyed[1], 500u);
+    }
+
+    // Remaining committed QPs in partial_worker_dcis are released on teardown.
+    ASSERT_EQ(destroyed.size(), 3u);
+    EXPECT_EQ(destroyed[2], 501u);
+    g_destroyed_dci_qps = nullptr;
+}
+
 #ifndef USE_MLX5DV
 TEST(RdmaDcBuildModeTest, ConstructReturnsNotImplementedWhenDisabled) {
     auto plugin = std::make_shared<InMemoryMetadataPlugin>();

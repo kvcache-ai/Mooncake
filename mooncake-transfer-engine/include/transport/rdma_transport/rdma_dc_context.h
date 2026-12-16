@@ -273,6 +273,32 @@ class DciRecoveryTable {
     std::unique_ptr<std::atomic<uint8_t>[]> states_;
 };
 
+// Non-copyable RAII guard for a DCI verbs QP handle. Ensures partial worker
+// initialization failures release previously created QPs automatically.
+class OwnedDciQp {
+   public:
+    using Destroyer = int (*)(ibv_qp *);
+
+    OwnedDciQp() = default;
+    explicit OwnedDciQp(ibv_qp *qp, Destroyer destroyer = &ibv_destroy_qp);
+    ~OwnedDciQp();
+
+    OwnedDciQp(const OwnedDciQp &) = delete;
+    OwnedDciQp &operator=(const OwnedDciQp &) = delete;
+
+    OwnedDciQp(OwnedDciQp &&other) noexcept;
+    OwnedDciQp &operator=(OwnedDciQp &&other) noexcept;
+
+    ibv_qp *get() const { return qp_; }
+    explicit operator bool() const { return qp_ != nullptr; }
+
+    int reset(ibv_qp *new_qp = nullptr);
+
+   private:
+    ibv_qp *qp_{nullptr};
+    Destroyer destroyer_{&ibv_destroy_qp};
+};
+
 // Manages per-context mlx5 Dynamically Connected resources: one shared DCT
 // for incoming remote RDMA READ/WRITE requests and per-worker DCI QP pools.
 // Owned by RdmaContext.

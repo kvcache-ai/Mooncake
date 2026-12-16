@@ -466,11 +466,58 @@ bool DciRecoveryTable::hasPendingRecovery(int worker_id) const {
     return false;
 }
 
+OwnedDciQp::OwnedDciQp(ibv_qp *qp, Destroyer destroyer)
+    : qp_(qp), destroyer_(destroyer ? destroyer : &ibv_destroy_qp) {}
+
+OwnedDciQp::~OwnedDciQp() { (void)reset(); }
+
+OwnedDciQp::OwnedDciQp(OwnedDciQp &&other) noexcept
+    : qp_(other.qp_),
+      destroyer_(other.destroyer_ ? other.destroyer_ : &ibv_destroy_qp) {
+    other.qp_ = nullptr;
+}
+
+OwnedDciQp &OwnedDciQp::operator=(OwnedDciQp &&other) noexcept {
+    if (this != &other) {
+        (void)reset();
+        qp_ = other.qp_;
+        destroyer_ = other.destroyer_ ? other.destroyer_ : &ibv_destroy_qp;
+        other.qp_ = nullptr;
+    }
+    return *this;
+}
+
+int OwnedDciQp::reset(ibv_qp *new_qp) {
+    int ret = 0;
+    ibv_qp *old = qp_;
+    qp_ = new_qp;
+    if (old && old != new_qp) {
+        const Destroyer fn = destroyer_ ? destroyer_ : &ibv_destroy_qp;
+        if (fn(old) != 0) {
+            PLOG(ERROR) << "RDMA DC: Failed to destroy DCI QP ("
+                        << static_cast<const void *>(old) << ")";
+            ret = ERR_CONTEXT;
+        }
+    }
+    return ret;
+}
+
 #ifdef USE_MLX5DV
 
 struct RdmaDcContext::Impl {
     struct DciSlot {
-        ibv_qp *qp{nullptr};
+        DciSlot() = default;
+        ~DciSlot() { (void)destroy(); }
+        DciSlot(const DciSlot &) = delete;
+        DciSlot &operator=(const DciSlot &) = delete;
+
+        int destroy() {
+            qpx = nullptr;
+            mqpx = nullptr;
+            return qp.reset();
+        }
+
+        OwnedDciQp qp;
         ibv_qp_ex *qpx{nullptr};
         mlx5dv_qp_ex *mqpx{nullptr};
         uint32_t qp_num{0};
@@ -728,6 +775,9 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
         }
 
         worker->dcis.reserve(num_dci_per_worker);
+        auto &worker_ref = *worker;
+        impl_->workers[static_cast<size_t>(w)] = std::move(worker);
+
         for (size_t d = 0; d < num_dci_per_worker; ++d) {
             auto slot = std::make_unique<Impl::DciSlot>();
 
@@ -754,41 +804,40 @@ int RdmaDcContext::construct(int num_workers, size_t num_dci_per_worker) {
             dv_attr.create_flags = MLX5DV_QP_CREATE_DISABLE_SCATTER_TO_CQE;
             dv_attr.dc_init_attr.dc_type = MLX5DV_DCTYPE_DCI;
 
-            slot->qp = mlx5dv_create_qp(context_.context(), &qp_attr, &dv_attr);
+            slot->qp.reset(
+                mlx5dv_create_qp(context_.context(), &qp_attr, &dv_attr));
             if (!slot->qp) {
                 const int err = errno;
                 LOG(ERROR) << "RDMA DC: failed to create DCI (worker=" << w
                            << ", dci=" << d << ") on " << context_.deviceName()
                            << ": " << strerror(err);
+                slot.reset();
                 deconstruct();
                 return err == EOPNOTSUPP ? ERR_NOT_IMPLEMENTED : ERR_CONTEXT;
             }
 
-            slot->qpx = ibv_qp_to_qp_ex(slot->qp);
+            slot->qpx = ibv_qp_to_qp_ex(slot->qp.get());
             slot->mqpx =
                 slot->qpx ? mlx5dv_qp_ex_from_ibv_qp_ex(slot->qpx) : nullptr;
             if (!slot->qpx || !slot->mqpx || !slot->mqpx->wr_set_dc_addr) {
                 LOG(ERROR) << "RDMA DC: DCI does not expose mlx5dv_qp_ex DC "
                               "send ops on "
                            << context_.deviceName();
-                ibv_destroy_qp(slot->qp);
-                slot->qp = nullptr;
+                slot.reset();
                 deconstruct();
                 return ERR_NOT_IMPLEMENTED;
             }
-            slot->qp_num = slot->qp->qp_num;
+            slot->qp_num = slot->qp.get()->qp_num;
 
-            const int rts_ret = transitionDciToRts(context_, slot->qp, d);
+            const int rts_ret = transitionDciToRts(context_, slot->qp.get(), d);
             if (rts_ret != 0) {
-                ibv_destroy_qp(slot->qp);
-                slot->qp = nullptr;
+                slot.reset();
                 deconstruct();
                 return rts_ret;
             }
 
-            worker->dcis.push_back(std::move(slot));
+            worker_ref.dcis.push_back(std::move(slot));
         }
-        impl_->workers[static_cast<size_t>(w)] = std::move(worker);
     }
 
     initialized_.store(true, std::memory_order_release);
@@ -804,16 +853,10 @@ int RdmaDcContext::deconstruct() {
     for (auto &worker : impl_->workers) {
         if (!worker) continue;
         for (auto &slot : worker->dcis) {
-            if (slot && slot->qp) {
-                if (ibv_destroy_qp(slot->qp)) {
-                    PLOG(ERROR)
-                        << "RDMA DC: Failed to destroy DCI qp_num="
-                        << slot->qp_num << " on " << context_.deviceName();
-                    ret = ERR_CONTEXT;
-                }
-                slot->qp = nullptr;
-                slot->qpx = nullptr;
-                slot->mqpx = nullptr;
+            if (slot && slot->destroy() != 0) {
+                LOG(ERROR) << "RDMA DC: Failed to destroy DCI qp_num="
+                           << slot->qp_num << " on " << context_.deviceName();
+                ret = ERR_CONTEXT;
             }
         }
         worker->dcis.clear();
@@ -1279,8 +1322,8 @@ void RdmaDcContext::processDciRecovery(int worker_id) {
             }
             ibv_qp_attr attr = {};
             attr.qp_state = IBV_QPS_ERR;
-            const int ret =
-                ibv_modify_qp(worker->dcis[dci_idx]->qp, &attr, IBV_QP_STATE);
+            const int ret = ibv_modify_qp(worker->dcis[dci_idx]->qp.get(),
+                                          &attr, IBV_QP_STATE);
             if (ret && ret != EINVAL) {
                 LOG(WARNING) << "RDMA DC: failed to transition DCI qpn="
                              << worker->dcis[dci_idx]->qp_num << " to ERR on "
@@ -1293,7 +1336,7 @@ void RdmaDcContext::processDciRecovery(int worker_id) {
                 return ERR_INVALID_ARGUMENT;
             }
             const int rc = transitionDciToRts(
-                context_, worker->dcis[dci_idx]->qp, dci_idx);
+                context_, worker->dcis[dci_idx]->qp.get(), dci_idx);
             worker->dcis[dci_idx]->last_recovery_failed = (rc != 0);
             return rc;
         });
