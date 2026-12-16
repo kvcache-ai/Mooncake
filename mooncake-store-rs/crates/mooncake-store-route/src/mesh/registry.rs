@@ -16,6 +16,9 @@ use crate::{
     RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
 };
 
+#[cfg(test)]
+mod readable_filter_tests;
+
 pub(crate) fn bind_local_authority_service(
     namespace: &str,
     authority: &ClientStableId,
@@ -114,6 +117,20 @@ pub(crate) fn authority_contains_many(
     keys: &[ObjectKey],
 ) -> Result<Vec<bool>> {
     let mesh = route_mesh(namespace);
+    let filter_disabled = mesh.readable_filter.lock().is_none();
+    if filter_disabled {
+        let slot = mesh
+            .authorities
+            .get(&authority.0)
+            .ok_or_else(|| not_attached(authority))?;
+        if slot.ref_count == 0 {
+            return Err(not_attached(authority));
+        }
+        // Recheck membership under the table guard before taking the read-only path.
+        if mesh.readable_filter.lock().is_none() && !slot.table.has_suspects(keys) {
+            return Ok(slot.table.contains_many(keys));
+        }
+    }
     let mut slot = mesh
         .authorities
         .get_mut(&authority.0)

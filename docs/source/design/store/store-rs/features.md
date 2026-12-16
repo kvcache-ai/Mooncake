@@ -149,6 +149,10 @@ the route suspect instead of immediately deleting it. A later check clears the
 mark when membership recovers. The route and its version remain available to
 the existing read and recovery paths.
 
+With the readable filter disabled, existence probes use a shared table guard
+unless one of the queried keys has a suspect mark to clear. That cleanup
+reacquires an exclusive guard and rechecks the current membership snapshot.
+
 Each authority keeps a FIFO with a 128 MiB estimated retained-route budget,
 using the existing route indexes and delete-marker mechanism. Repeated failures
 and identical mirrored updates do not renew an entry's position. When the

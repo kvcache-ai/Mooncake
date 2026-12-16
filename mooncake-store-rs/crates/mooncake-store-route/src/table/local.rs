@@ -199,6 +199,10 @@ impl LocalRouteTable {
         }
     }
 
+    pub(crate) fn has_suspects(&self, keys: &[ObjectKey]) -> bool {
+        keys.iter().any(|key| self.suspects.contains_key(key))
+    }
+
     pub(crate) fn clear_suspects(&mut self, keys: &[ObjectKey]) {
         for key in keys {
             self.clear_suspect(key);
