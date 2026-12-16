@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -56,6 +57,18 @@ class TransferEngineImplTestPeer {
         const auto local = engine.metadata_->segmentManager().getLocal();
         return std::get<tent::MemorySegmentDesc>(local->detail).buffers;
     }
+    static tent::Status freeStageBuffers(tent::ProxyManager& proxy,
+                                         const std::string& location) {
+        return proxy.freeStageBuffers(location);
+    }
+    static size_t allocatedMemoryCount(tent::TransferEngineImpl& engine) {
+        std::lock_guard<std::mutex> lock(engine.mutex_);
+        return engine.allocated_memory_.size();
+    }
+    static size_t deferredStageBufferCount(tent::TransferEngineImpl& engine) {
+        std::lock_guard<std::recursive_mutex> lock(engine.progress_mutex_);
+        return engine.deferred_stage_teardown_.stage_buffers.size();
+    }
 };
 
 namespace tent {
@@ -86,8 +99,9 @@ class FailOnceFreeTransport : public Transport {
 
 class FailOnceRemoveTransport : public Transport {
    public:
-    explicit FailOnceRemoveTransport(TransportType type, bool fail = false)
-        : type(type), fail(fail) {}
+    explicit FailOnceRemoveTransport(TransportType type, bool fail = false,
+                                     bool fail_free = false)
+        : type(type), fail(fail), fail_free(fail_free) {}
     Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
         desc.transports.push_back(type);
         return Status::OK();
@@ -109,12 +123,15 @@ class FailOnceRemoveTransport : public Transport {
     }
     Status freeLocalMemory(void* addr, size_t) override {
         ++free_calls;
+        if (std::exchange(fail_free, false))
+            return Status::InternalError("injected free failure");
         std::free(addr);
         return Status::OK();
     }
     const char* getName() const override { return "fail-once-remove"; }
     TransportType type;
     bool fail;
+    bool fail_free;
     int remove_calls = 0, allocate_calls = 0, free_calls = 0;
 };
 
@@ -567,6 +584,135 @@ TEST(LocalMemoryLifecycle, StagePoolSelectsAllocatorFromLocalTransports) {
         EXPECT_EQ(tcp->remove_calls, 1);
         EXPECT_EQ(mlu->remove_calls, with_mlu ? 1 : 0);
     }
+}
+
+TEST(LocalMemoryLifecycle, ProxyDeconstructRetainsAndRetriesFailedUnregister) {
+    TransferEngineImpl engine(makeConfig());
+    ASSERT_TRUE(engine.available());
+    auto tcp = std::make_shared<FailOnceRemoveTransport>(TCP);
+    auto mlu = std::make_shared<FailOnceRemoveTransport>(MLU, /*fail=*/true);
+    engine.swapTransportForTest(TCP, tcp);
+    engine.swapTransportForTest(MLU, mlu);
+
+    ProxyManager proxy(&engine, 4096, 2);
+    uint64_t addr = 0;
+    ASSERT_TRUE(proxy.pinStageBuffer("cpu:0", addr).ok());
+    ASSERT_TRUE(proxy.unpinStageBuffer(addr).ok());
+
+    EXPECT_FALSE(proxy.deconstruct().ok());
+    EXPECT_EQ(tcp->remove_calls, 1);
+    EXPECT_EQ(mlu->remove_calls, 1);
+    EXPECT_EQ(mlu->free_calls, 0);
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(engine), 1u);
+    const auto retained = TransferEngineImplTestPeer::localBuffers(engine);
+    ASSERT_EQ(retained.size(), 1u);
+    EXPECT_EQ(retained.front().transports, std::vector<TransportType>{MLU});
+
+    // Post-shutdown pins must fail instead of creating a new pool.
+    uint64_t post_shutdown_addr = 0;
+    EXPECT_FALSE(proxy.pinStageBuffer("cpu:0", post_shutdown_addr).ok());
+
+    ASSERT_TRUE(proxy.deconstruct().ok());
+    EXPECT_EQ(tcp->remove_calls, 1);
+    EXPECT_EQ(mlu->remove_calls, 2);
+    EXPECT_EQ(mlu->free_calls, 1);
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(engine), 0u);
+    EXPECT_TRUE(proxy.deconstruct().ok());
+}
+
+TEST(LocalMemoryLifecycle, ProxyDeconstructRetainsAndRetriesFailedFree) {
+    TransferEngineImpl engine(makeConfig());
+    ASSERT_TRUE(engine.available());
+    auto tcp = std::make_shared<FailOnceRemoveTransport>(TCP, /*fail=*/false,
+                                                         /*fail_free=*/true);
+    engine.swapTransportForTest(TCP, tcp);
+
+    ProxyManager proxy(&engine, 4096, 2);
+    uint64_t addr = 0;
+    ASSERT_TRUE(proxy.pinStageBuffer("cpu:0", addr).ok());
+    ASSERT_TRUE(proxy.unpinStageBuffer(addr).ok());
+
+    EXPECT_FALSE(proxy.deconstruct().ok());
+    EXPECT_EQ(tcp->remove_calls, 1);
+    EXPECT_EQ(tcp->free_calls, 1);
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(engine), 1u);
+
+    ASSERT_TRUE(proxy.deconstruct().ok());
+    EXPECT_EQ(tcp->remove_calls, 1);
+    EXPECT_EQ(tcp->free_calls, 2);
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(engine), 0u);
+}
+
+TEST(LocalMemoryLifecycle,
+     ProxyFreeStageBuffersDetachesAndRetriesFailedUnregister) {
+    TransferEngineImpl engine(makeConfig());
+    ASSERT_TRUE(engine.available());
+    auto tcp = std::make_shared<FailOnceRemoveTransport>(TCP);
+    auto mlu = std::make_shared<FailOnceRemoveTransport>(MLU, /*fail=*/true);
+    engine.swapTransportForTest(TCP, tcp);
+    engine.swapTransportForTest(MLU, mlu);
+
+    ProxyManager proxy(&engine, 4096, 2);
+    uint64_t first = 0;
+    ASSERT_TRUE(proxy.pinStageBuffer("cpu:0", first).ok());
+    ASSERT_TRUE(proxy.unpinStageBuffer(first).ok());
+
+    EXPECT_FALSE(
+        TransferEngineImplTestPeer::freeStageBuffers(proxy, "cpu:0").ok());
+    EXPECT_EQ(tcp->remove_calls, 1);
+    EXPECT_EQ(mlu->remove_calls, 1);
+    EXPECT_EQ(mlu->free_calls, 0);
+
+    // The half-unregistered arena was detached, so a new pin allocates a fresh
+    // arena rather than reusing it.
+    uint64_t second = 0;
+    ASSERT_TRUE(proxy.pinStageBuffer("cpu:0", second).ok());
+    EXPECT_EQ(mlu->allocate_calls, 2);
+    EXPECT_TRUE(second < first || second >= first + 8192);
+    ASSERT_TRUE(proxy.unpinStageBuffer(second).ok());
+
+    ASSERT_TRUE(
+        TransferEngineImplTestPeer::freeStageBuffers(proxy, "cpu:0").ok());
+    EXPECT_EQ(tcp->remove_calls, 2);
+    EXPECT_EQ(mlu->remove_calls, 3);
+    EXPECT_EQ(mlu->free_calls, 2);
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(engine), 0u);
+    EXPECT_TRUE(TransferEngineImplTestPeer::freeStageBuffers(proxy, "cpu:0")
+                    .IsInvalidArgument());
+}
+
+TEST(LocalMemoryLifecycle,
+     ProxyDestructorAdoptsDeferredTeardownWhenUnregisterFails) {
+    auto engine = std::make_unique<TransferEngineImpl>(makeConfig());
+    ASSERT_TRUE(engine->available());
+    auto tcp = std::make_shared<FailOnceRemoveTransport>(TCP);
+    auto mlu = std::make_shared<FailOnceRemoveTransport>(MLU, /*fail=*/true);
+    engine->swapTransportForTest(TCP, tcp);
+    engine->swapTransportForTest(MLU, mlu);
+
+    {
+        ProxyManager proxy(engine.get(), 4096, 2);
+        uint64_t addr = 0;
+        ASSERT_TRUE(proxy.pinStageBuffer("cpu:0", addr).ok());
+        ASSERT_TRUE(proxy.unpinStageBuffer(addr).ok());
+    }
+
+    EXPECT_EQ(tcp->remove_calls, 1);
+    EXPECT_EQ(mlu->remove_calls, 1);
+    EXPECT_EQ(mlu->free_calls, 0);
+    EXPECT_EQ(TransferEngineImplTestPeer::deferredStageBufferCount(*engine),
+              1u);
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(*engine), 1u);
+    ASSERT_EQ(TransferEngineImplTestPeer::localBuffers(*engine).size(), 1u);
+
+    // Engine teardown retries deregistration without freeing the deferred
+    // arena through a transport whose cleanup failed.
+    engine.reset();
+    EXPECT_EQ(mlu->remove_calls, 2);
+    EXPECT_EQ(mlu->free_calls, 0);
 }
 
 }  // namespace
