@@ -39,6 +39,111 @@ impl BatchPutReserveStageError {
     }
 }
 
+struct BatchCandidateCursor<'a> {
+    ranked_indices: &'a [usize],
+    next_shared: usize,
+    next_ranked: usize,
+    local_fallback_pending: bool,
+    emitted_ranked_owners: Option<BTreeSet<ClientRuntimeId>>,
+}
+
+impl<'a> BatchCandidateCursor<'a> {
+    fn new(
+        ranked_indices: &'a [usize],
+        local_fallback_allowed: bool,
+        local_in_shared: bool,
+        dedup_ranked_owners: bool,
+    ) -> Self {
+        Self {
+            ranked_indices,
+            next_shared: 0,
+            next_ranked: 0,
+            local_fallback_pending: local_fallback_allowed && !local_in_shared,
+            emitted_ranked_owners: dedup_ranked_owners.then(BTreeSet::new),
+        }
+    }
+
+    fn advance_ranked(
+        &mut self,
+        ranked_owners: &[ClientRuntimeId],
+        shared_seen: &BTreeSet<ClientRuntimeId>,
+        suspect_runtimes: &BTreeSet<ClientRuntimeId>,
+        mut on_suspect: impl FnMut(&ClientRuntimeId),
+    ) {
+        while let Some(&owner_index) = self.ranked_indices.get(self.next_ranked) {
+            let owner = &ranked_owners[owner_index];
+            if !suspect_runtimes.is_empty() && suspect_runtimes.contains(owner) {
+                on_suspect(owner);
+                self.next_ranked += 1;
+                continue;
+            }
+            if (!shared_seen.is_empty() && shared_seen.contains(owner))
+                || self
+                    .emitted_ranked_owners
+                    .as_ref()
+                    .is_some_and(|seen| seen.contains(owner))
+            {
+                self.next_ranked += 1;
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn has_remaining_candidate(
+        &mut self,
+        shared_candidates: &[ReplicaPlacementCandidate],
+        ranked_owners: &[ClientRuntimeId],
+        shared_seen: &BTreeSet<ClientRuntimeId>,
+        suspect_runtimes: &BTreeSet<ClientRuntimeId>,
+        on_suspect: impl FnMut(&ClientRuntimeId),
+    ) -> bool {
+        if self.next_shared < shared_candidates.len() {
+            return true;
+        }
+        self.advance_ranked(ranked_owners, shared_seen, suspect_runtimes, on_suspect);
+        self.next_ranked < self.ranked_indices.len() || self.local_fallback_pending
+    }
+
+    fn take_next_candidate(
+        &mut self,
+        shared_candidates: &[ReplicaPlacementCandidate],
+        ranked_owners: &[ClientRuntimeId],
+        shared_seen: &BTreeSet<ClientRuntimeId>,
+        suspect_runtimes: &BTreeSet<ClientRuntimeId>,
+        local_runtime: &ClientRuntimeId,
+        on_suspect: impl FnMut(&ClientRuntimeId),
+    ) -> Option<ReplicaPlacementCandidate> {
+        if let Some(candidate) = shared_candidates.get(self.next_shared) {
+            self.next_shared += 1;
+            return Some(candidate.clone());
+        }
+        self.advance_ranked(ranked_owners, shared_seen, suspect_runtimes, on_suspect);
+        if let Some(&owner_index) = self.ranked_indices.get(self.next_ranked) {
+            self.next_ranked += 1;
+            let owner = &ranked_owners[owner_index];
+            if owner == local_runtime {
+                self.local_fallback_pending = false;
+            }
+            if let Some(seen) = self.emitted_ranked_owners.as_mut() {
+                seen.insert(owner.clone());
+            }
+            return Some(ReplicaPlacementCandidate {
+                target: ReplicaPlacementTarget::StorageRuntime(owner.clone()),
+                soft: true,
+            });
+        }
+        if self.local_fallback_pending {
+            self.local_fallback_pending = false;
+            return Some(ReplicaPlacementCandidate {
+                target: ReplicaPlacementTarget::StorageRuntime(local_runtime.clone()),
+                soft: true,
+            });
+        }
+        None
+    }
+}
+
 #[derive(Clone, Debug)]
 struct BatchPutItem<'a> {
     tenant: Option<&'a str>,
@@ -607,17 +712,21 @@ impl StoreClient {
             self.flush_due_reclaims_best_effort();
 
             let rank_tracker = OperationTracker::new("batch_put_stage_rank");
-            let rank_result = planner.rank_many(self, &object_refs);
+            let rank_result = planner.rank_many_indexed(self, &object_refs);
             rank_tracker.finish(&rank_result, 0);
-            let plans = rank_result?;
+            let indexed_plans = rank_result?;
             if write_attempt == 1 {
-                let ranked_candidate_count =
-                    plans.iter().map(|plan| plan.owners.len()).max().unwrap_or(0);
+                let ranked_candidate_count = if requests.is_empty() {
+                    0
+                } else {
+                    indexed_plans.runtimes.len()
+                };
                 max_write_attempts =
                     self.write_retry_limit(&resolved_policy, ranked_candidate_count);
             }
+            let ranked_owners = &indexed_plans.runtimes;
 
-            struct PendingBatchReservation<'a> {
+            struct PendingBatchReservation<'a, 'b> {
                 tenant: &'a str,
                 object_id: LogicalObjectId,
                 qos_tier: Option<&'a str>,
@@ -628,13 +737,12 @@ impl StoreClient {
                 checksum: Option<u64>,
                 registered_source: Option<*mut c_void>,
                 quota_reservation: Option<TenantQuotaReservationRequest>,
-                candidates: Vec<ReplicaPlacementCandidate>,
-                next_candidate: usize,
+                candidates: BatchCandidateCursor<'b>,
                 targets: Vec<ReplicaWriteTarget>,
                 reservations: Vec<mooncake_store_core::SegmentReservation>,
             }
 
-            let release_pending = |entries: &[PendingBatchReservation<'_>], context: &str| {
+            let release_pending = |entries: &[PendingBatchReservation<'_, '_>], context: &str| {
                 for entry in entries {
                     self.release_reservations_or_enqueue(&entry.reservations, context);
                     let _ = self.abort_tenant_quota_reservation(
@@ -654,6 +762,7 @@ impl StoreClient {
                 Vec<PreparedObjectWrite<'_>>,
                 BatchPutReserveStageError,
             > {
+                let can_prefer_local = self.can_prefer_local_storage_for_write_mode();
                 let mut shared_candidates = Vec::new();
                 let mut shared_seen = BTreeSet::new();
                 let add_preferred_segments = |
@@ -739,7 +848,7 @@ impl StoreClient {
                 });
             }
             if resolved_policy.prefer_local
-                && self.can_prefer_local_storage_for_write_mode()
+                && can_prefer_local
                 && shared_seen.insert(self.lease.runtime.clone())
             {
                 shared_candidates.push(ReplicaPlacementCandidate {
@@ -771,12 +880,25 @@ impl StoreClient {
                 vec![None; requests.len()]
             };
 
+            let suspect_runtimes = self.suspect_runtime_snapshot();
+            let log_skipped_suspect_ranked = |key: &str, owner: &ClientRuntimeId| {
+                debug!(
+                    key = %key,
+                    storage_runtime = %owner,
+                    "batch put is skipping suspect ranked storage owner"
+                );
+            };
+            let local_in_shared =
+                !shared_seen.is_empty() && shared_seen.contains(&self.lease.runtime);
+            // `placement_candidates_snapshot` sorts candidate leases by runtime ID,
+            // so adjacent comparison detects any duplicate runtime entries in O(N).
+            let dedup_ranked_owners = ranked_owners.windows(2).any(|pair| pair[0] == pair[1]);
             let mut pending = Vec::with_capacity(requests.len());
-            for (((request, plan), object_ref), current) in requests
+            for (object_index, ((request, object_ref), current)) in requests
                 .iter()
-                .zip(plans.iter())
                 .zip(object_refs.iter())
                 .zip(current_routes)
+                .enumerate()
             {
                 let tenant = request.tenant.unwrap_or(self.default_tenant());
                 if current.as_ref().is_some_and(|route| {
@@ -787,38 +909,24 @@ impl StoreClient {
                         format!("object already exists for key {}", request.key),
                     )));
                 }
-                let mut candidates = shared_candidates.clone();
-                let mut seen = shared_seen.clone();
-                for owner in &plan.owners {
-                    if self.runtime_is_suspect(owner) {
-                        debug!(
-                            key = %self.scoped_key(tenant, request.key).0,
-                            storage_runtime = %owner,
-                            "batch put is skipping suspect ranked storage owner"
-                        );
-                        continue;
-                    }
-                    if seen.insert(owner.clone()) {
-                        candidates.push(ReplicaPlacementCandidate {
-                            target: ReplicaPlacementTarget::StorageRuntime(owner.clone()),
-                            soft: true,
-                        });
-                    }
-                }
                 // C++ Store always has a master-chosen segment. A masterless
                 // client can race peer announcements, so keep the local
                 // segment as a last resort instead of failing the whole put.
-                if self.can_prefer_local_storage_for_write_mode()
-                    && seen.insert(self.lease.runtime.clone())
-                {
-                    candidates.push(ReplicaPlacementCandidate {
-                        target: ReplicaPlacementTarget::StorageRuntime(
-                            self.lease.runtime.clone(),
-                        ),
-                        soft: true,
-                    });
-                }
-                if candidates.is_empty() {
+                let mut candidates = BatchCandidateCursor::new(
+                    indexed_plans.row(object_index),
+                    can_prefer_local,
+                    local_in_shared,
+                    dedup_ranked_owners,
+                );
+                if !candidates.has_remaining_candidate(
+                    &shared_candidates,
+                    ranked_owners,
+                    &shared_seen,
+                    &suspect_runtimes,
+                    |owner| {
+                        log_skipped_suspect_ranked(&self.scoped_key(tenant, request.key).0, owner);
+                    },
+                ) {
                     return Err(BatchPutReserveStageError::retryable(
                         StoreError::InvalidState(format!(
                             "no placement candidates available for tenant={} key={}",
@@ -854,7 +962,6 @@ impl StoreClient {
                     registered_source: request.registered_source,
                     quota_reservation: None,
                     candidates,
-                    next_candidate: 0,
                     targets: Vec::with_capacity(resolved_policy.replica_count),
                     reservations: Vec::with_capacity(resolved_policy.replica_count),
                 });
@@ -862,14 +969,11 @@ impl StoreClient {
 
             let mut last_backpressure = None;
 
-            let mut reservation_order = pending
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| (index, entry.scoped_key.0.clone()))
-                .collect::<Vec<_>>();
-            reservation_order.sort_by(|left, right| left.1.cmp(&right.1));
+            let mut reservation_order = (0..pending.len()).collect::<Vec<_>>();
+            reservation_order
+                .sort_by(|left, right| pending[*left].scoped_key.0.cmp(&pending[*right].scoped_key.0));
             let mut reserved_indices = Vec::with_capacity(reservation_order.len());
-            for (index, _key) in reservation_order {
+            for index in reservation_order {
                 let reserve_result = {
                     let entry = &pending[index];
                     self.reserve_tenant_quota_for_put(
@@ -908,11 +1012,18 @@ impl StoreClient {
                     if entry.targets.len() >= resolved_policy.replica_count {
                         continue;
                     }
-                    let Some(candidate) = entry.candidates.get(entry.next_candidate).cloned() else {
+                    let scoped_key = &entry.scoped_key.0;
+                    let Some(candidate) = entry.candidates.take_next_candidate(
+                        &shared_candidates,
+                        ranked_owners,
+                        &shared_seen,
+                        &suspect_runtimes,
+                        &self.lease.runtime,
+                        |owner| log_skipped_suspect_ranked(scoped_key, owner),
+                    ) else {
                         exhausted_key = Some(entry.scoped_key.0.clone());
                         break;
                     };
-                    entry.next_candidate += 1;
                     let storage_runtime = candidate.target.storage_runtime().clone();
                     let segment_name = match &candidate.target {
                         ReplicaPlacementTarget::StorageRuntime(_) => None,
@@ -983,9 +1094,18 @@ impl StoreClient {
                 if exhausted_candidates == 0 {
                     continue;
                 }
-                if pending.iter().all(|entry| {
-                    entry.targets.len() >= resolved_policy.replica_count
-                        || entry.next_candidate >= entry.candidates.len()
+                if pending.iter_mut().all(|entry| {
+                    if entry.targets.len() >= resolved_policy.replica_count {
+                        return true;
+                    }
+                    let scoped_key = &entry.scoped_key.0;
+                    !entry.candidates.has_remaining_candidate(
+                        &shared_candidates,
+                        ranked_owners,
+                        &shared_seen,
+                        &suspect_runtimes,
+                        |owner| log_skipped_suspect_ranked(scoped_key, owner),
+                    )
                 }) {
                     release_pending(&pending, "batch_put_reserve_failed");
                     if let Some(error) = last_backpressure {

@@ -567,6 +567,10 @@ impl StoreClient {
         self.suspect_runtime_cache.lock().contains(runtime)
     }
 
+    fn suspect_runtime_snapshot(&self) -> BTreeSet<ClientRuntimeId> {
+        self.suspect_runtime_cache.lock().snapshot()
+    }
+
     fn readable_runtime_set(&self, force_refresh: bool) -> Result<BTreeSet<ClientRuntimeId>> {
         Ok(self
             .available_compatible_live_clients(force_refresh)?

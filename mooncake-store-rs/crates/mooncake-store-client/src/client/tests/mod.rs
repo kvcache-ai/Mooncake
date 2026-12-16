@@ -7912,6 +7912,473 @@ fn routed_batch_put_from_mixed_batch_keeps_live_targets_when_one_ranked_runtime_
 }
 
 #[test]
+fn batch_candidate_cursor_take_next_candidate_ordering_and_fallback() {
+    use super::{BatchCandidateCursor, ReplicaPlacementCandidate, ReplicaPlacementTarget};
+
+    let req_owner = ClientRuntimeId::new("req-owner", ClientEpoch(1));
+    let hint_owner = ClientRuntimeId::new("hint-owner", ClientEpoch(1));
+    let pref_owner = ClientRuntimeId::new("pref-owner", ClientEpoch(1));
+    let local_owner = ClientRuntimeId::new("local-owner", ClientEpoch(1));
+    let ranked_ok_a = ClientRuntimeId::new("ranked-a", ClientEpoch(1));
+    let ranked_suspect = ClientRuntimeId::new("ranked-suspect", ClientEpoch(1));
+    let ranked_ok_b = ClientRuntimeId::new("ranked-b", ClientEpoch(1));
+
+    let ranked_owners = vec![
+        hint_owner.clone(),
+        local_owner.clone(),
+        pref_owner.clone(),
+        ranked_ok_a.clone(),
+        ranked_ok_b.clone(),
+        ranked_suspect.clone(),
+        req_owner.clone(),
+    ];
+    let suspect_runtimes = BTreeSet::from([ranked_suspect.clone()]);
+
+    // Case 1: required preferred segment -> soft tenant policy hint -> preferred runtime
+    // -> preferred local -> ranked owners (skipping shared & suspect, no duplicate local fallback).
+    let shared_with_local = vec![
+        ReplicaPlacementCandidate {
+            target: ReplicaPlacementTarget::Segment {
+                storage_runtime: req_owner.clone(),
+                segment_name: SegmentName::new("seg-req"),
+            },
+            soft: false,
+        },
+        ReplicaPlacementCandidate {
+            target: ReplicaPlacementTarget::Segment {
+                storage_runtime: hint_owner.clone(),
+                segment_name: SegmentName::new("seg-hint"),
+            },
+            soft: true,
+        },
+        ReplicaPlacementCandidate {
+            target: ReplicaPlacementTarget::StorageRuntime(pref_owner.clone()),
+            soft: true,
+        },
+        ReplicaPlacementCandidate {
+            target: ReplicaPlacementTarget::StorageRuntime(local_owner.clone()),
+            soft: true,
+        },
+    ];
+    let shared_seen_with_local = BTreeSet::from([
+        req_owner.clone(),
+        hint_owner.clone(),
+        pref_owner.clone(),
+        local_owner.clone(),
+    ]);
+    let mut cursor = BatchCandidateCursor::new(
+        &[6, 5, 3, 1, 0, 4, 2],
+        true,
+        shared_seen_with_local.contains(&local_owner),
+        false,
+    );
+    let mut skipped_suspects = Vec::new();
+    let mut emitted = Vec::new();
+    while let Some(candidate) = cursor.take_next_candidate(
+        &shared_with_local,
+        &ranked_owners,
+        &shared_seen_with_local,
+        &suspect_runtimes,
+        &local_owner,
+        |owner| skipped_suspects.push(owner.clone()),
+    ) {
+        emitted.push((candidate.target.storage_runtime().clone(), candidate.soft));
+    }
+    assert_eq!(
+        emitted,
+        vec![
+            (req_owner.clone(), false),
+            (hint_owner.clone(), true),
+            (pref_owner.clone(), true),
+            (local_owner.clone(), true),
+            (ranked_ok_a.clone(), true),
+            (ranked_ok_b.clone(), true),
+        ]
+    );
+    assert_eq!(skipped_suspects, vec![ranked_suspect.clone()]);
+    assert!(!cursor.has_remaining_candidate(
+        &shared_with_local,
+        &ranked_owners,
+        &shared_seen_with_local,
+        &suspect_runtimes,
+        |_| {},
+    ));
+
+    // Case 2: prefer_local=false -> local fallback emitted after ranked when local not in ranked.
+    let shared_without_local = shared_with_local[..3].to_vec();
+    let shared_seen_without_local =
+        BTreeSet::from([req_owner.clone(), hint_owner.clone(), pref_owner.clone()]);
+    let mut cursor_fallback = BatchCandidateCursor::new(&[5, 3, 4], true, false, false);
+    let mut emitted_fallback = Vec::new();
+    while let Some(candidate) = cursor_fallback.take_next_candidate(
+        &shared_without_local,
+        &ranked_owners,
+        &shared_seen_without_local,
+        &suspect_runtimes,
+        &local_owner,
+        |_| {},
+    ) {
+        emitted_fallback.push((candidate.target.storage_runtime().clone(), candidate.soft));
+    }
+    assert_eq!(
+        emitted_fallback,
+        vec![
+            (req_owner.clone(), false),
+            (hint_owner.clone(), true),
+            (pref_owner.clone(), true),
+            (ranked_ok_a.clone(), true),
+            (ranked_ok_b.clone(), true),
+            (local_owner.clone(), true),
+        ]
+    );
+
+    // Case 3: local present in ranked & healthy -> emitted in ranked position, not duplicated at end.
+    let mut cursor_local_ranked = BatchCandidateCursor::new(&[3, 1, 4], true, false, false);
+    let mut emitted_local_ranked = Vec::new();
+    while let Some(candidate) = cursor_local_ranked.take_next_candidate(
+        &[],
+        &ranked_owners,
+        &BTreeSet::new(),
+        &suspect_runtimes,
+        &local_owner,
+        |_| {},
+    ) {
+        emitted_local_ranked.push(candidate.target.storage_runtime().clone());
+    }
+    assert_eq!(
+        emitted_local_ranked,
+        vec![
+            ranked_ok_a.clone(),
+            local_owner.clone(),
+            ranked_ok_b.clone()
+        ]
+    );
+
+    // Case 4: local present in ranked AND marked suspect -> skipped in ranked, still emitted as fallback.
+    let suspect_including_local = BTreeSet::from([local_owner.clone()]);
+    let mut cursor_local_suspect = BatchCandidateCursor::new(&[1, 3], true, false, false);
+    let mut emitted_local_suspect = Vec::new();
+    while let Some(candidate) = cursor_local_suspect.take_next_candidate(
+        &[],
+        &ranked_owners,
+        &BTreeSet::new(),
+        &suspect_including_local,
+        &local_owner,
+        |_| {},
+    ) {
+        emitted_local_suspect.push(candidate.target.storage_runtime().clone());
+    }
+    assert_eq!(
+        emitted_local_suspect,
+        vec![ranked_ok_a.clone(), local_owner.clone()]
+    );
+
+    // Case 5: all ranked suspect and local fallback disabled -> has_remaining_candidate is false.
+    let mut cursor_empty = BatchCandidateCursor::new(&[5], false, false, false);
+    assert!(!cursor_empty.has_remaining_candidate(
+        &[],
+        &ranked_owners,
+        &BTreeSet::new(),
+        &suspect_runtimes,
+        |_| {},
+    ));
+
+    // Case 6: dedup_ranked_owners=true deduplicates repeated runtime entries in ranked order.
+    let dup_owners = vec![
+        ranked_ok_a.clone(),
+        ranked_ok_a.clone(),
+        ranked_ok_b.clone(),
+        ranked_ok_b.clone(),
+    ];
+    let mut cursor_dedup = BatchCandidateCursor::new(&[0, 2, 1, 3], false, false, true);
+    let mut emitted_dedup = Vec::new();
+    while let Some(candidate) = cursor_dedup.take_next_candidate(
+        &[],
+        &dup_owners,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &local_owner,
+        |_| {},
+    ) {
+        emitted_dedup.push(candidate.target.storage_runtime().clone());
+    }
+    assert_eq!(emitted_dedup, vec![ranked_ok_a, ranked_ok_b]);
+}
+
+#[test]
+fn routed_rank_many_indexed_matches_rank_many_and_batch_put_owners() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let store_a_transport = Arc::new(TestTransport::new("rank-indexed-store-a-segment"));
+    let store_b_transport = Arc::new(store_a_transport.peer("rank-indexed-store-b-segment"));
+    let store_c_transport = Arc::new(store_a_transport.peer("rank-indexed-store-c-segment"));
+    let writer_transport = Arc::new(store_a_transport.peer("rank-indexed-writer-segment"));
+    let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
+
+    let store_a = StoreClientBuilder::new(metadata.clone(), "rank-indexed-store-a")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .transport(store_a_transport)
+        .local_memory(storage_config_with_bytes(64 * 1024))
+        .build(test_future_expiry_ms())
+        .expect("store-a build should succeed");
+    let store_b = StoreClientBuilder::new(metadata.clone(), "rank-indexed-store-b")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .transport(store_b_transport)
+        .local_memory(storage_config_with_bytes(64 * 1024))
+        .build(test_future_expiry_ms())
+        .expect("store-b build should succeed");
+    let store_c = StoreClientBuilder::new(metadata.clone(), "rank-indexed-store-c")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .transport(store_c_transport)
+        .local_memory(storage_config_with_bytes(64 * 1024))
+        .build(test_future_expiry_ms())
+        .expect("store-c build should succeed");
+    let writer = StoreClientBuilder::new(metadata.clone(), "rank-indexed-writer")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .route_control(RouteControlMode::MetadataOnly)
+        .transport(writer_transport)
+        .local_memory(rw_only_config())
+        .routed_writes(planner.clone(), 2)
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+    store_a
+        .register_local_memory()
+        .expect("store-a memory should register");
+    store_b
+        .register_local_memory()
+        .expect("store-b memory should register");
+    store_c
+        .register_local_memory()
+        .expect("store-c memory should register");
+    writer
+        .register_local_memory()
+        .expect("writer memory should register");
+    wait_for_membership_convergence(&[&store_a, &store_b, &store_c, &writer]);
+
+    let keys: Vec<String> = (0..64)
+        .map(|idx| format!("indexed-put-key-{idx}"))
+        .collect();
+    let payloads: Vec<Vec<u8>> = (0..64)
+        .map(|idx| vec![(idx as u8).wrapping_mul(7).wrapping_add(13); 128])
+        .collect();
+    let refs: Vec<ObjectRef<'_>> = keys.iter().map(|key| ObjectRef::new(key)).collect();
+
+    let expected_plans = planner
+        .rank_many(&writer, &refs)
+        .expect("rank_many should succeed");
+    let indexed = planner
+        .rank_many_indexed(&writer, &refs)
+        .expect("rank_many_indexed should succeed");
+    for (object_index, expected) in expected_plans.iter().enumerate() {
+        let materialized: Vec<ClientRuntimeId> = indexed
+            .row(object_index)
+            .iter()
+            .map(|&idx| indexed.runtimes[idx].clone())
+            .collect();
+        assert_eq!(materialized, expected.owners);
+    }
+
+    let policy = ReplicationPolicy::new()
+        .replica_count(2)
+        .prefer_local(false);
+    let requests: Vec<PutRequest<'_>> = keys
+        .iter()
+        .zip(payloads.iter())
+        .map(|(key, value)| {
+            PutRequest::new(key.as_str(), value.as_slice()).replication(policy.clone())
+        })
+        .collect();
+    let routes = writer
+        .batch_put(&requests)
+        .expect("routed batch_put should succeed");
+    assert_eq!(routes.len(), keys.len());
+    for ((route, expected), (key, payload)) in routes
+        .iter()
+        .zip(expected_plans.iter())
+        .zip(keys.iter().zip(payloads.iter()))
+    {
+        let owners: Vec<ClientRuntimeId> = route
+            .replicas
+            .iter()
+            .map(|replica| replica.owner.clone())
+            .collect();
+        assert_eq!(owners, expected.owners[..2].to_vec());
+        assert_eq!(
+            writer
+                .get(key.as_str())
+                .expect("get should read back value"),
+            *payload
+        );
+    }
+}
+
+fn assert_hard_pin_recovers_suspect_owner_during_segment_lookup(with_alternate_owner: bool) {
+    let suffix = if with_alternate_owner {
+        "two-owners"
+    } else {
+        "single-owner"
+    };
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let store_a_transport = Arc::new(TestTransport::new(&format!(
+        "hard-pin-recover-{suffix}-a-segment"
+    )));
+    let writer_transport =
+        Arc::new(store_a_transport.peer(&format!("hard-pin-recover-{suffix}-writer-segment")));
+    let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
+
+    let store_a = StoreClientBuilder::new(
+        metadata.clone(),
+        format!("hard-pin-recover-{suffix}-store-a"),
+    )
+    .state(ClientLifecycleState::Active)
+    .label("pool", "pool-a")
+    .label("storage", "true")
+    .route_control(RouteControlMode::MetadataOnly)
+    .live_client_sync_interval(Duration::from_secs(60))
+    .transport(store_a_transport.clone())
+    .local_memory(storage_config())
+    .build(test_future_expiry_ms())
+    .expect("store-a build should succeed");
+    store_a
+        .register_local_memory()
+        .expect("store-a memory should register");
+
+    let store_b = with_alternate_owner.then(|| {
+        let store_b_transport =
+            Arc::new(store_a_transport.peer(&format!("hard-pin-recover-{suffix}-b-segment")));
+        let client = StoreClientBuilder::new(
+            metadata.clone(),
+            format!("hard-pin-recover-{suffix}-store-b"),
+        )
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(store_b_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("store-b build should succeed");
+        client
+            .register_local_memory()
+            .expect("store-b memory should register");
+        client
+    });
+
+    let writer = StoreClientBuilder::new(
+        metadata.clone(),
+        format!("hard-pin-recover-{suffix}-writer"),
+    )
+    .state(ClientLifecycleState::Active)
+    .label("pool", "pool-a")
+    .label("storage", "false")
+    .route_control(RouteControlMode::MetadataOnly)
+    .live_client_sync_interval(Duration::from_secs(60))
+    .transport(writer_transport)
+    .local_memory(rw_only_config())
+    .routed_writes(planner, 1)
+    .build(test_future_expiry_ms())
+    .expect("writer build should succeed");
+    writer
+        .register_local_memory()
+        .expect("writer memory should register");
+
+    if let Some(store_b) = store_b.as_ref() {
+        wait_for_membership_convergence(&[&store_a, store_b, &writer]);
+    } else {
+        wait_for_membership_convergence(&[&store_a, &writer]);
+    }
+
+    let store_a_segment = store_a
+        .segment_name()
+        .expect("store-a segment name should exist");
+    let stale_lease = store_a.lease();
+
+    // Mark store-a suspect with an already-elapsed quarantine while keeping its stale lease
+    // inside `writer.live_client_cache`. During `batch_put`:
+    // 1. `rank_many_indexed` reconciles against the cached `stale_lease`, keeping store-a
+    //    suspect and excluding it from ranked candidates.
+    // 2. `lookup_preferred_segment` misses store-a on its cached pass, then force-refreshes
+    //    metadata, observes `renewed_lease`, and clears store-a's suspect entry.
+    let elapsed = Instant::now() - Duration::from_millis(1);
+    writer.suspect_runtime_cache.lock().mark(
+        store_a.runtime_id().clone(),
+        elapsed,
+        Some(&stale_lease),
+    );
+    let mut cached_leases = vec![stale_lease.clone(), writer.lease()];
+    if let Some(store_b) = store_b.as_ref() {
+        cached_leases.push(store_b.lease());
+    }
+    writer.live_client_cache.lock().store(cached_leases);
+
+    // Renew store-a's lease in metadata so the forced refresh clears the suspect entry.
+    let mut renewed_lease = stale_lease;
+    renewed_lease.expires_at_ms = renewed_lease.expires_at_ms.saturating_add(1);
+    metadata
+        .upsert_client_lease(&renewed_lease)
+        .expect("renewed store-a lease should upsert");
+    assert!(
+        writer.runtime_is_suspect(store_a.runtime_id()),
+        "store-a must remain suspect before batch_put ({suffix})"
+    );
+
+    let key = format!("hard-pin-recover-key-{suffix}");
+    let payload = b"hard-pin-recovered-payload";
+    let policy = ReplicationPolicy::new()
+        .replica_count(1)
+        .prefer_local(false)
+        .with_soft_pin(false)
+        .preferred_segment(store_a_segment.0.as_str());
+    let routes = writer
+        .batch_put(&[PutRequest::new(key.as_str(), payload.as_slice()).replication(policy)])
+        .unwrap_or_else(|err| {
+            panic!(
+                "batch_put should resolve and write to the recovered hard-pinned segment ({suffix}): {err}"
+            )
+        });
+
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].replicas.len(), 1);
+    assert_eq!(
+        routes[0].replicas[0].owner,
+        *store_a.runtime_id(),
+        "hard-pinned batch_put must route to recovered store-a ({suffix})"
+    );
+    assert_eq!(routes[0].replicas[0].segment_name, store_a_segment);
+    assert!(
+        !writer.runtime_is_suspect(store_a.runtime_id()),
+        "suspect entry should be cleared after forced refresh observes renewed lease ({suffix})"
+    );
+    assert_eq!(
+        writer
+            .get(key.as_str())
+            .expect("reader should fetch recovered hard-pinned payload"),
+        payload
+    );
+}
+
+#[test]
+fn routed_batch_put_hard_pin_recovers_suspect_owner_during_segment_lookup() {
+    assert_hard_pin_recovers_suspect_owner_during_segment_lookup(true);
+}
+
+#[test]
+fn routed_batch_put_hard_pin_recovers_only_suspect_owner_during_segment_lookup() {
+    assert_hard_pin_recovers_suspect_owner_during_segment_lookup(false);
+}
+
+#[test]
 fn routed_batch_put_from_retries_after_reserve_phase_membership_refresh_and_uses_new_runtime() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let store_a_transport = Arc::new(TestTransport::new("batch-put-reserve-retry-a-segment"));
