@@ -89,24 +89,31 @@ defaultDeviceCollectiveAlgorithmChoices() {
             {OpType::Barrier, max_bytes, DeviceCollectiveAlgorithm::Ring}};
 }
 
-bool groupHasDirectAtomicsRoutes(
+struct DirectAtomicsRouteFailure {
+    size_t source;
+    size_t destination;
+    const DeviceTransferRouteInfo* route;
+};
+
+std::optional<DirectAtomicsRouteFailure> firstDirectAtomicsRouteFailure(
     std::span<const size_t> active,
     const DeviceTransferRouteTable& installed_routes) {
     // Direct-memory kernels access each peer's memory in both directions.
     for (const auto source : active) {
-        if (source >= installed_routes.size()) return false;
-        const auto& routes = installed_routes[source];
         for (const auto destination : active) {
             if (source == destination) continue;
-            if (destination >= routes.size()) return false;
-            const auto& route = routes[destination];
+            if (source >= installed_routes.size() ||
+                destination >= installed_routes[source].size()) {
+                return DirectAtomicsRouteFailure{source, destination, nullptr};
+            }
+            const auto& route = installed_routes[source][destination];
             if (!route.reachable || !route.directly_addressable ||
                 !route.native_atomics) {
-                return false;
+                return DirectAtomicsRouteFailure{source, destination, &route};
             }
         }
     }
-    return true;
+    return std::nullopt;
 }
 
 // Returns whether OneShot can be selected for the group's active members.
@@ -135,7 +142,7 @@ bool groupSupportsOneShot(const GroupView& view,
     }
     if (active.empty()) return false;
     if (active.size() == 1) return true;
-    return groupHasDirectAtomicsRoutes(active, installed_routes);
+    return !firstDirectAtomicsRouteFailure(active, installed_routes);
 }
 
 std::vector<DeviceCollectiveAlgorithmChoice> selectDeviceCollectiveAlgorithms(
@@ -271,13 +278,27 @@ PGResult<void> validateAlgorithmChoices(
             }
         }
         if (requiresDirectAtomics(choice.algorithm) && active.size() > 1 &&
-            installed_routes != nullptr &&
-            !groupHasDirectAtomicsRoutes(active, *installed_routes)) {
+            installed_routes != nullptr) {
+            const auto failure =
+                firstDirectAtomicsRouteFailure(active, *installed_routes);
+            if (!failure) continue;
+            std::string detail = "rank " + std::to_string(failure->source) +
+                                 " -> " + std::to_string(failure->destination);
+            if (const auto* route = failure->route) {
+                detail +=
+                    ": reachable=" + std::to_string(route->reachable) +
+                    ", directly_addressable=" +
+                    std::to_string(route->directly_addressable) +
+                    ", native_atomics=" + std::to_string(route->native_atomics);
+            } else {
+                detail += ": no installed route entry";
+            }
             return makePGError(
                 PGErrorCode::NotSupported,
                 "algorithm '" + name +
                     "' requires reachable, directly addressable routes with "
-                    "native atomics in both directions");
+                    "native atomics in both directions; " +
+                    detail);
         }
     }
     return {};

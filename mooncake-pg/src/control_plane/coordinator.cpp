@@ -1249,7 +1249,9 @@ void CentralizedCoordinatorStateMachine::tryAdmitPendingProposals(
                     candidate, &installedTransferRoutesFor(candidate));
                 !valid) {
                 reply_and_pop(ProposalStatus::Rejected,
-                              std::move(valid).error().message);
+                              "group '" + group_id + "' at epoch " +
+                                  std::to_string(view.epoch) + ": " +
+                                  std::move(valid).error().message);
                 continue;
             }
         }
