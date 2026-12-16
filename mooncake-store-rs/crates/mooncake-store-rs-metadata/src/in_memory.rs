@@ -11,8 +11,8 @@ use mooncake_store_core::{
     ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate, ColdTierPutDeviceResult,
     ColdTierUsageDelta, HandoffPlan, MetadataBackend, ObjectKey, ObjectRoute, Result, RoutePolicy,
     RoutePolicyDomain, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    SegmentReservation, StoreError, TenantObjectAccounting, TenantObjectAccountingState,
-    TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
+    StoreError, TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy,
+    TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
     TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
     TenantQuotaReservationRequest, TenantQuotaReservationState, TenantQuotaState,
 };
@@ -516,39 +516,6 @@ impl MetadataBackend for InMemoryMetadataBackend {
             .ok_or_else(|| StoreError::NotFound(key.clone()))?;
         segment_state.announcement.state = next;
         Ok(())
-    }
-
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> Result<SegmentReservation> {
-        let mut state = self.state.write();
-        let key = self.segment_key(owner, segment);
-        let scoped_owner = self.scoped_runtime(owner);
-        let segment_state = state
-            .segments
-            .get_mut(&key)
-            .ok_or_else(|| StoreError::NotFound(key.clone()))?;
-        segment_state.reserve(&scoped_owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> Result<()> {
-        let mut state = self.state.write();
-        let key = self.segment_key(owner, segment);
-        let scoped_owner = self.scoped_runtime(owner);
-        let segment_state = state
-            .segments
-            .get_mut(&key)
-            .ok_or_else(|| StoreError::NotFound(key.clone()))?;
-        segment_state.release(&scoped_owner, segment, offset_bytes, length_bytes)
     }
 
     fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
@@ -1527,114 +1494,6 @@ mod tests {
     }
 
     #[test]
-    fn segment_reservation_is_aligned_and_monotonic() {
-        let metadata = InMemoryMetadataBackend::new();
-        let owner = ClientRuntimeId::new("node-a", ClientEpoch(1));
-        metadata
-            .upsert_client_lease(&ClientLease {
-                runtime: owner.clone(),
-                state: ClientLifecycleState::Active,
-                compatibility: CompatibilityDescriptor::default(),
-                endpoints: Default::default(),
-                expires_at_ms: now_ms() + 10_000,
-            })
-            .expect("lease should upsert");
-        metadata
-            .publish_segment(&SegmentAnnouncement {
-                owner: owner.clone(),
-                segment_name: SegmentName::new("seg-a"),
-                transport_endpoint: None,
-                transport_segment_descriptor: None,
-                capacity_bytes: 1024,
-                used_bytes: 0,
-                target_chunks: Vec::new(),
-                state: SegmentLifecycleState::Active,
-                alignment_bytes: 64,
-                tags: vec![],
-            })
-            .expect("segment should publish");
-
-        let first = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg-a"), 17)
-            .expect("first reserve should work");
-        let second = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg-a"), 17)
-            .expect("second reserve should work");
-
-        assert_eq!(first.offset_bytes, 0);
-        assert_eq!(second.offset_bytes, 64);
-    }
-
-    #[test]
-    fn segment_reservation_rejects_exhaustion() {
-        let metadata = InMemoryMetadataBackend::new();
-        let owner = ClientRuntimeId {
-            stable_id: ClientStableId::new("node-b"),
-            epoch: ClientEpoch(1),
-        };
-        metadata
-            .publish_segment(&SegmentAnnouncement {
-                owner: owner.clone(),
-                segment_name: SegmentName::new("seg-b"),
-                transport_endpoint: None,
-                transport_segment_descriptor: None,
-                capacity_bytes: 32,
-                used_bytes: 0,
-                target_chunks: Vec::new(),
-                state: SegmentLifecycleState::Active,
-                alignment_bytes: 1,
-                tags: vec![],
-            })
-            .expect("segment should publish");
-
-        let error = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg-b"), 64)
-            .expect_err("reserve should fail");
-        assert!(error.to_string().contains("segment capacity exhausted"));
-    }
-
-    #[test]
-    fn released_segment_space_is_reused() {
-        let metadata = InMemoryMetadataBackend::new();
-        let owner = ClientRuntimeId::new("node-c", ClientEpoch(1));
-        metadata
-            .publish_segment(&SegmentAnnouncement {
-                owner: owner.clone(),
-                segment_name: SegmentName::new("seg-c"),
-                transport_endpoint: None,
-                transport_segment_descriptor: None,
-                capacity_bytes: 256,
-                used_bytes: 0,
-                target_chunks: Vec::new(),
-                state: SegmentLifecycleState::Active,
-                alignment_bytes: 64,
-                tags: vec![],
-            })
-            .expect("segment should publish");
-
-        let first = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg-c"), 33)
-            .expect("first reserve should work");
-        metadata
-            .release_segment(
-                &owner,
-                &SegmentName::new("seg-c"),
-                first.offset_bytes,
-                first.length_bytes,
-            )
-            .expect("release should work");
-        let second = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg-c"), 17)
-            .expect("second reserve should work");
-
-        assert_eq!(second.offset_bytes, first.offset_bytes);
-        let segments = metadata
-            .list_segments(Some(&owner))
-            .expect("list should work");
-        assert_eq!(segments[0].used_bytes, 64);
-    }
-
-    #[test]
     fn route_policy_put_if_absent_is_domain_scoped() {
         let metadata = InMemoryMetadataBackend::new();
         let creator = ClientRuntimeId::new("route-owner", ClientEpoch(7));
@@ -2329,41 +2188,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_segment_reserves_are_serialized_without_oversubscribing() {
-        use std::sync::Arc;
-        use std::thread;
-
-        let metadata = Arc::new(InMemoryMetadataBackend::new());
-        let owner = ClientRuntimeId::new("reserve-node", ClientEpoch(1));
-        metadata
-            .upsert_client_lease(&active_lease("reserve-node", 1))
-            .unwrap();
-        metadata
-            .publish_segment(&sample_segment(&owner, "seg", 640))
-            .unwrap();
-
-        let mut handles = Vec::new();
-        for _ in 0..10 {
-            let md = Arc::clone(&metadata);
-            let o = owner.clone();
-            handles.push(thread::spawn(move || {
-                md.reserve_segment(&o, &SegmentName::new("seg"), 64)
-            }));
-        }
-        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        let ok = results.iter().filter(|r| r.is_ok()).count();
-        assert_eq!(
-            ok, 10,
-            "capacity is exactly 10x64 — all reserves must succeed"
-        );
-
-        let no_room = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg"), 1)
-            .expect_err("segment is exhausted");
-        assert!(matches!(no_room, StoreError::Allocator(_)));
-    }
-
-    #[test]
     fn publish_segment_is_idempotent() {
         let metadata = InMemoryMetadataBackend::new();
         let owner = ClientRuntimeId::new("node", ClientEpoch(1));
@@ -2412,32 +2236,6 @@ mod tests {
         metadata
             .unpublish_segment(&owner, &SegmentName::new("nonexistent"))
             .expect("unpublishing unknown segment is a no-op");
-    }
-
-    #[test]
-    fn reserve_on_unpublished_segment_returns_not_found() {
-        let metadata = InMemoryMetadataBackend::new();
-        let owner = ClientRuntimeId::new("node", ClientEpoch(1));
-        let err = metadata
-            .reserve_segment(&owner, &SegmentName::new("missing"), 64)
-            .expect_err("reserve on missing segment must fail");
-        assert!(matches!(err, StoreError::NotFound(_)));
-    }
-
-    #[test]
-    fn reserve_on_retired_segment_is_rejected() {
-        let metadata = InMemoryMetadataBackend::new();
-        let owner = ClientRuntimeId::new("node", ClientEpoch(1));
-        let mut ann = sample_segment(&owner, "retired-seg", 1024);
-        ann.state = SegmentLifecycleState::Retired;
-        metadata.publish_segment(&ann).unwrap();
-        let err = metadata
-            .reserve_segment(&owner, &SegmentName::new("retired-seg"), 64)
-            .expect_err("retired segment must reject");
-        assert!(matches!(
-            err,
-            StoreError::InvalidState(_) | StoreError::NotFound(_)
-        ));
     }
 
     #[test]

@@ -11,11 +11,11 @@ use mooncake_store_core::{
     ColdBackingRouteFilter, ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate,
     ColdTierPutDeviceResult, ColdTierUsageDelta, HandoffPlan, MetadataBackend,
     NofBackingRouteFilter, ObjectKey, ObjectRoute, Result, RoutePolicy, RoutePolicyDomain,
-    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentReservation,
-    StoreError, TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy,
-    TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
-    TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
-    TenantQuotaReservationRequest, TenantQuotaState,
+    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy, TenantPolicyScope,
+    TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest,
+    TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaReservationRequest,
+    TenantQuotaState,
 };
 use parking_lot::{Mutex, MutexGuard};
 use redis::cmd;
@@ -85,163 +85,6 @@ for i = 1, new_nof_index_count do
     redis.call('SADD', KEYS[new_nof_index_offset + i], key)
 end
 return {1, payload}
-"#;
-
-const RESERVE_SEGMENT_SCRIPT: &str = r#"
-local key = KEYS[1]
-local field = ARGV[1]
-local requested = tonumber(ARGV[2])
-
-local payload = redis.call('HGET', key, field)
-if not payload then
-    return {0, -1}
-end
-
-local state = cjson.decode(payload)
-local announcement = state["announcement"]
-if announcement["state"] ~= "Active" then
-    return {0, -2}
-end
-
-local alignment = tonumber(announcement["alignment_bytes"] or 1)
-if alignment < 1 then
-    alignment = 1
-end
-
-local function align_up(value, align)
-    if align <= 1 then
-        return value
-    end
-    local rem = value % align
-    if rem == 0 then
-        return value
-    end
-    return value + (align - rem)
-end
-
-local reserved = align_up(requested, alignment)
-local offset = nil
-local free_spans = state["free_spans"] or {}
-for index, span in ipairs(free_spans) do
-    if tonumber(span["length_bytes"]) >= reserved then
-        offset = tonumber(span["offset_bytes"])
-        local remaining = tonumber(span["length_bytes"]) - reserved
-        if remaining > 0 then
-            span["offset_bytes"] = offset + reserved
-            span["length_bytes"] = remaining
-        else
-            table.remove(free_spans, index)
-        end
-        break
-    end
-end
-
-if offset == nil then
-    local cursor = tonumber(state["cursor_bytes"] or 0)
-    offset = align_up(cursor, alignment)
-    local next_cursor = offset + reserved
-    local capacity = tonumber(announcement["capacity_bytes"])
-    if next_cursor > capacity then
-        return {0, capacity - offset}
-    end
-    state["cursor_bytes"] = next_cursor
-end
-
-announcement["used_bytes"] = tonumber(announcement["used_bytes"] or 0) + reserved
-state["announcement"] = announcement
-state["free_spans"] = free_spans
-
-local next_payload = cjson.encode(state)
-redis.call('HSET', key, field, next_payload)
-return {1, offset}
-"#;
-
-const RELEASE_SEGMENT_SCRIPT: &str = r#"
-local key = KEYS[1]
-local field = ARGV[1]
-local offset = tonumber(ARGV[2])
-local requested = tonumber(ARGV[3])
-
-local payload = redis.call('HGET', key, field)
-if not payload then
-    return {0, -1}
-end
-
-local state = cjson.decode(payload)
-local announcement = state["announcement"]
-local alignment = tonumber(announcement["alignment_bytes"] or 1)
-if alignment < 1 then
-    alignment = 1
-end
-
-local function align_up(value, align)
-    if align <= 1 then
-        return value
-    end
-    local rem = value % align
-    if rem == 0 then
-        return value
-    end
-    return value + (align - rem)
-end
-
-local reserved = align_up(requested, alignment)
-local capacity = tonumber(announcement["capacity_bytes"])
-if offset + reserved > capacity then
-    return {0, -2}
-end
-
-local free_spans = state["free_spans"] or {}
-table.insert(free_spans, { offset_bytes = offset, length_bytes = reserved })
-table.sort(free_spans, function(left, right)
-    return tonumber(left["offset_bytes"]) < tonumber(right["offset_bytes"])
-end)
-
-local merged = {}
-for _, span in ipairs(free_spans) do
-    local current_offset = tonumber(span["offset_bytes"])
-    local current_length = tonumber(span["length_bytes"])
-    local previous = merged[#merged]
-    if previous then
-        local previous_end = tonumber(previous["offset_bytes"]) + tonumber(previous["length_bytes"])
-        if previous_end >= current_offset then
-            local merged_end = math.max(previous_end, current_offset + current_length)
-            previous["length_bytes"] = merged_end - tonumber(previous["offset_bytes"])
-        else
-            table.insert(merged, { offset_bytes = current_offset, length_bytes = current_length })
-        end
-    else
-        table.insert(merged, { offset_bytes = current_offset, length_bytes = current_length })
-    end
-end
-
-local cursor = tonumber(state["cursor_bytes"] or 0)
-while #merged > 0 do
-    local last = merged[#merged]
-    local last_end = tonumber(last["offset_bytes"]) + tonumber(last["length_bytes"])
-    if last_end ~= cursor then
-        break
-    end
-    cursor = tonumber(last["offset_bytes"])
-    table.remove(merged, #merged)
-end
-
-local used = tonumber(announcement["used_bytes"] or 0) - reserved
-if used < 0 then
-    used = 0
-end
-announcement["used_bytes"] = used
-if used == 0 then
-    cursor = 0
-    merged = {}
-end
-
-state["announcement"] = announcement
-state["cursor_bytes"] = cursor
-state["free_spans"] = merged
-local next_payload = cjson.encode(state)
-redis.call('HSET', key, field, next_payload)
-return {1, used}
 "#;
 
 const PRUNE_MISSING_TENANT_POLICY_INDEX_SCRIPT: &str = r#"
@@ -2010,68 +1853,6 @@ impl MetadataBackend for RedisMetadataBackend {
         })
     }
 
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> Result<SegmentReservation> {
-        let mut connection = self.connection("redis reserve segment")?;
-        let key = self.keyspace.client(owner);
-        let field = self.keyspace.client_segment_field(segment);
-        let result = Script::new(RESERVE_SEGMENT_SCRIPT)
-            .key(&key)
-            .arg(field)
-            .arg(length_bytes)
-            .invoke::<(i32, i64)>(&mut connection)
-            .map_err(|error| metadata_error("redis reserve segment", error))?;
-        match result.0 {
-            1 => Ok(SegmentReservation {
-                owner: owner.clone(),
-                segment_name: segment.clone(),
-                offset_bytes: result.1 as u64,
-                length_bytes,
-                allocation_id: 0,
-            }),
-            _ if result.1 == -1 => Err(StoreError::NotFound(key)),
-            _ if result.1 == -2 => Err(StoreError::InvalidState(format!(
-                "segment {}:{} is not active",
-                owner, segment.0
-            ))),
-            _ => Err(StoreError::Allocator(format!(
-                "segment capacity exhausted for {}:{} requested={} remaining={}",
-                owner, segment.0, length_bytes, result.1
-            ))),
-        }
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> Result<()> {
-        let mut connection = self.connection("redis release segment")?;
-        let key = self.keyspace.client(owner);
-        let field = self.keyspace.client_segment_field(segment);
-        let result = Script::new(RELEASE_SEGMENT_SCRIPT)
-            .key(&key)
-            .arg(field)
-            .arg(offset_bytes)
-            .arg(length_bytes)
-            .invoke::<(i32, i64)>(&mut connection)
-            .map_err(|error| metadata_error("redis release segment", error))?;
-        match result.0 {
-            1 => Ok(()),
-            _ if result.1 == -1 => Err(StoreError::NotFound(key)),
-            _ => Err(StoreError::Allocator(format!(
-                "segment release rejected for {}:{} offset={} len={}",
-                owner, segment.0, offset_bytes, length_bytes
-            ))),
-        }
-    }
-
     fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
         let key = self.keyspace.object(key);
         let payload: Option<String> =
@@ -3647,19 +3428,6 @@ mod tests {
             .expect("segment listing should succeed");
         assert_eq!(listed, vec![segment.clone()]);
 
-        let reservation = backend
-            .reserve_segment(&segment.owner, &segment.segment_name, 13)
-            .expect("segment reservation should succeed");
-        assert_eq!(reservation.offset_bytes, 0);
-        backend
-            .release_segment(
-                &segment.owner,
-                &segment.segment_name,
-                reservation.offset_bytes,
-                reservation.length_bytes,
-            )
-            .expect("segment release should succeed");
-
         backend
             .update_segment_state(
                 &segment.owner,
@@ -3667,10 +3435,11 @@ mod tests {
                 SegmentLifecycleState::Draining,
             )
             .expect("segment state update should succeed");
-        assert!(matches!(
-            backend.reserve_segment(&segment.owner, &segment.segment_name, 8),
-            Err(StoreError::InvalidState(_))
-        ));
+        let draining = backend
+            .get_segment(&segment.owner, &segment.segment_name)
+            .expect("segment lookup should succeed")
+            .expect("segment should still exist");
+        assert_eq!(draining.state, SegmentLifecycleState::Draining);
         backend
             .unpublish_segment(&segment.owner, &segment.segment_name)
             .expect("segment unpublish should succeed");
@@ -3678,10 +3447,6 @@ mod tests {
             .list_segments(Some(&segment.owner))
             .expect("segment listing after delete should succeed")
             .is_empty());
-        assert!(matches!(
-            backend.release_segment(&segment.owner, &segment.segment_name, 0, 1),
-            Err(StoreError::NotFound(_))
-        ));
 
         let route_key = ObjectKey::new("object-a");
         assert!(backend
@@ -3931,31 +3696,10 @@ mod tests {
             .publish_segment(&segment)
             .expect("segment publish should succeed");
 
-        let reservation = backend
-            .reserve_segment(&segment.owner, &segment.segment_name, 13)
-            .expect("segment reservation should succeed");
-        assert_eq!(reservation.offset_bytes, 0);
-
-        let reserved_segments = backend
+        let listed = backend
             .list_segments(Some(&segment.owner))
-            .expect("segment listing after reserve should succeed");
-        assert_eq!(reserved_segments.len(), 1);
-        assert!(reserved_segments[0].tags.is_empty());
-        assert_eq!(reserved_segments[0].used_bytes, 16);
-
-        backend
-            .release_segment(
-                &segment.owner,
-                &segment.segment_name,
-                reservation.offset_bytes,
-                reservation.length_bytes,
-            )
-            .expect("segment release should succeed");
-
-        let released_segments = backend
-            .list_segments(Some(&segment.owner))
-            .expect("segment listing after release should succeed");
-        assert_eq!(released_segments, vec![segment]);
+            .expect("segment listing should succeed");
+        assert_eq!(listed, vec![segment]);
     }
 
     #[test]
@@ -6578,7 +6322,7 @@ mod tests {
     }
 
     #[test]
-    fn redis_backend_segment_draining_rejects_new_reservations() {
+    fn redis_backend_update_segment_state_persists_draining() {
         let Some(server) = RedisTestServer::start() else {
             return;
         };
@@ -6609,55 +6353,10 @@ mod tests {
         backend
             .update_segment_state(&owner, &segment_name, SegmentLifecycleState::Draining)
             .unwrap();
-
-        let err = backend
-            .reserve_segment(&owner, &segment_name, 64)
-            .expect_err("draining segment must reject new reservations");
-        assert!(matches!(
-            err,
-            StoreError::InvalidState(_) | StoreError::NotFound(_)
-        ));
-    }
-
-    #[test]
-    fn redis_backend_segment_exhaustion_returns_error() {
-        let Some(server) = RedisTestServer::start() else {
-            return;
-        };
-        let backend = RedisMetadataBackend::new(
-            RedisMetadataConfig::new(server.url())
-                .keyspace(MetadataKeyspace::new("test/redis-seg-exhaust")),
-        )
-        .expect("redis backend");
-
-        let owner = sample_runtime();
-        backend
-            .upsert_client_lease(&active_lease_for(&owner))
-            .unwrap();
-        backend
-            .publish_segment(&SegmentAnnouncement {
-                owner: owner.clone(),
-                segment_name: SegmentName::new("tiny-seg"),
-                transport_endpoint: None,
-                transport_segment_descriptor: None,
-                capacity_bytes: 64,
-                used_bytes: 0,
-                target_chunks: Vec::new(),
-                state: SegmentLifecycleState::Active,
-                alignment_bytes: 1,
-                tags: vec![],
-            })
-            .unwrap();
-
-        backend
-            .reserve_segment(&owner, &SegmentName::new("tiny-seg"), 32)
-            .unwrap();
-        backend
-            .reserve_segment(&owner, &SegmentName::new("tiny-seg"), 32)
-            .unwrap();
-        let err = backend
-            .reserve_segment(&owner, &SegmentName::new("tiny-seg"), 1)
-            .expect_err("must reject reserve past capacity");
-        assert!(matches!(err, StoreError::Allocator(_)));
+        let updated = backend
+            .get_segment(&owner, &segment_name)
+            .unwrap()
+            .expect("segment should exist");
+        assert_eq!(updated.state, SegmentLifecycleState::Draining);
     }
 }

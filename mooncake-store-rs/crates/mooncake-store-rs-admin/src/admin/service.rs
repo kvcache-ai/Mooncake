@@ -2400,26 +2400,6 @@ mod tests {
             self.inner.update_segment_state(owner, segment, next)
         }
 
-        fn reserve_segment(
-            &self,
-            owner: &ClientRuntimeId,
-            segment: &mooncake_store_core::SegmentName,
-            length_bytes: u64,
-        ) -> mooncake_store_core::Result<mooncake_store_core::SegmentReservation> {
-            self.inner.reserve_segment(owner, segment, length_bytes)
-        }
-
-        fn release_segment(
-            &self,
-            owner: &ClientRuntimeId,
-            segment: &mooncake_store_core::SegmentName,
-            offset_bytes: u64,
-            length_bytes: u64,
-        ) -> mooncake_store_core::Result<()> {
-            self.inner
-                .release_segment(owner, segment, offset_bytes, length_bytes)
-        }
-
         fn get_object_route(
             &self,
             key: &ObjectKey,
