@@ -13,9 +13,6 @@ Build with `-DWITH_STORE=ON` and `-DSTORE_USE_COMPRESSION=ON` (zlib only) or
 provisioned DC-capable VF, qatlib headers, `libqat` and `libusdm`. A failed QAT
 operation raises; there is no silent software retry.
 
-The original `STORE_USE_KV_CODEC` flag and `put_kv`, `get_kv`, `put_kv_batch`,
-`get_kv_batch` and `kv_storage_key` names remain compatibility aliases.
-
 The C++ API in `compression/block_codec.h` accepts arbitrary byte strings.
 `mooncake::compression::Encode` and `Decode` return
 `tl::expected<std::string, ErrorCode>`. Check the result before accessing it.

@@ -4811,14 +4811,6 @@ NB_MODULE(_store, m) {
         "Bind the current thread and memory allocation preference to the "
         "specified NUMA node");
 
-#ifdef MOONCAKE_STORE_COMPRESSION
-    store_cls.attr("put_kv") = store_cls.attr("put_compressed");
-    store_cls.attr("get_kv") = store_cls.attr("get_compressed");
-    store_cls.attr("put_kv_batch") = store_cls.attr("put_compressed_batch");
-    store_cls.attr("get_kv_batch") = store_cls.attr("get_compressed_batch");
-    store_cls.def_static("kv_storage_key", &compressed_storage_key,
-                         py::arg("key"));
-#endif
     m.def("get_alloc_func_addr", &get_alloc_func_addr);
     m.def("get_free_func_addr", &get_free_func_addr);
 

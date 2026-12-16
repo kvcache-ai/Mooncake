@@ -1,9 +1,6 @@
 option(STORE_USE_COMPRESSION "Enable host object compression" OFF)
 option(STORE_USE_QAT "Enable Intel qatlib for host object compression" OFF)
-if(NOT
-   (STORE_USE_COMPRESSION
-    OR STORE_USE_KV_CODEC
-    OR STORE_USE_QAT))
+if(NOT (STORE_USE_COMPRESSION OR STORE_USE_QAT))
   return()
 endif()
 
