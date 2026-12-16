@@ -255,8 +255,8 @@ ErrorCode SegmentPool::WriteAccess::MountSegment(
                             /*account_capacity_metrics=*/true);
 }
 
-ErrorCode SegmentPool::WriteAccess::ValidateRemountSegment(
-    const Segment& segment, const UUID& client_id) const {
+ErrorCode RegionCatalog::ValidateRemountSegment(const Segment& segment,
+                                                const UUID& client_id) const {
     if (segment.locality && segment.locality->numa_node < 0) {
         return ErrorCode::INVALID_PARAMS;
     }
@@ -264,7 +264,7 @@ ErrorCode SegmentPool::WriteAccess::ValidateRemountSegment(
         (!segment.physical_placement || !segment.physical_placement->Valid())) {
         return ErrorCode::INVALID_PARAMS;
     }
-    const auto* mounted = catalog_.Find(segment.id);
+    const auto* mounted = Find(segment.id);
     if (!mounted) {
         return ErrorCode::OK;
     }
@@ -287,7 +287,7 @@ ErrorCode SegmentPool::WriteAccess::ApplyRemountSegments(
             return ErrorCode::INVALID_PARAMS;
         }
         const ErrorCode validation =
-            ValidateRemountSegment(*spec.segment, client_id);
+            catalog_.ValidateRemountSegment(*spec.segment, client_id);
         if (validation != ErrorCode::OK) {
             return validation;
         }

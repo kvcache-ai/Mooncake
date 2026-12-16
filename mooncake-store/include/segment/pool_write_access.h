@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string_view>
 #include <utility>
@@ -13,6 +14,15 @@
 
 namespace mooncake {
 
+// All inputs for one segment travel together, including the generation
+// observed before any lock-free standby allocator preparation.
+struct RemountSegmentSpec {
+    const Segment* segment = nullptr;
+    std::shared_ptr<BufferAllocatorBase> prebuilt_allocator;
+    std::vector<std::unique_ptr<AllocatedBuffer>>* buffers = nullptr;
+    std::optional<uint64_t> expected_generation{};
+};
+
 class SegmentPool::WriteAccess final {
     struct TransactionKey {
         explicit TransactionKey() = default;
@@ -20,12 +30,6 @@ class SegmentPool::WriteAccess final {
 
    public:
     class RegionUnmountTxn;
-
-    struct RemountSegmentSpec {
-        const Segment* segment = nullptr;
-        std::shared_ptr<BufferAllocatorBase> prebuilt_allocator;
-        std::vector<std::unique_ptr<AllocatedBuffer>>* buffers = nullptr;
-    };
 
     WriteAccess(AccessKey, SegmentPool& segment_pool);
 
@@ -35,8 +39,6 @@ class SegmentPool::WriteAccess final {
                            std::shared_ptr<BufferAllocatorBase> allocator,
                            bool account_capacity_metrics);
 
-    ErrorCode ValidateRemountSegment(const Segment& segment,
-                                     const UUID& client_id) const;
     ErrorCode ApplyRemountSegments(const std::vector<RemountSegmentSpec>& specs,
                                    const ClientSessionSharedPtr& owner_session);
     void BindClientSession(const ClientSessionSharedPtr& owner_session);

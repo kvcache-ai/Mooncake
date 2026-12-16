@@ -9,6 +9,9 @@
 #include <barrier>
 #include <chrono>
 #include <future>
+#include <filesystem>
+#include <fstream>
+#include "tenant/quota_policy_store.h"
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -644,12 +647,16 @@ TEST_F(MasterServiceSSDTest,
 // construction instead of hoping a scheduler produces it.
 class LocalDiskUnmountInterleavingTest : public MasterServiceSSDTest {
    protected:
-    static void DeregisterHalf(MasterService& service, const UUID& client_id) {
+    LocalSsdManager::Mount retired_;
+    void DeregisterHalf(MasterService& service, const UUID& client_id) {
+        retired_ = MasterServiceTestPeer::LocalSsdManager(service).FindMount(
+            client_id);
         MasterServiceTestPeer(service).UnregisterLocalSsdClient(client_id);
     }
 
-    static void SweepHalf(MasterService& service, const UUID& client_id) {
-        MasterServiceTestPeer(service).ClearLocalDiskHandlesOwnedBy(client_id);
+    void SweepHalf(MasterService& service, const UUID& client_id) {
+        MasterServiceTestPeer(service).ClearLocalDiskHandlesOwnedBy(client_id,
+                                                                    retired_);
     }
 };
 
@@ -980,8 +987,8 @@ TEST_F(MasterServiceSSDTest, UnmountGateForOneClientDoesNotBlockOtherClients) {
 
 TEST_F(MasterServiceSSDTest, ColdPutRechecksEndpointAfterMountChange) {
     auto service = CreateSsdAwareOffloadService();
-    const UUID first{1, 1}, blocker{1, 2}, owner{1, 3};
-    for (const auto& client : {first, blocker, owner}) {
+    const UUID first{1, 1}, owner{1, 3};
+    for (const auto& client : {first, owner}) {
         ASSERT_TRUE(service->MountLocalDiskSegment(client, true, "old"));
     }
     ASSERT_TRUE(service->ReportSsdCapacity(owner, 400));
@@ -1005,20 +1012,20 @@ TEST_F(MasterServiceSSDTest, ColdPutRechecksEndpointAfterMountChange) {
         std::vector<std::string>{importing->manifest.payload_group_id};
     config.residency_affinity_ids = std::vector<std::string>{"key"};
 
-    // PutStart acquires sessions in UUID order. Once it holds the first
+    // PutStart tries the writer first. Once it holds the first
     // session, discovery is complete but it cannot yet reach the only owner
     // with capacity. Change that owner's mount in this window.
     auto& sessions = MasterServiceTestPeer::ClientSessions(*service);
     const auto first_slot =
         ClientSessionRegistryTestPeer::FindSlot(sessions, first);
-    const auto blocker_slot =
-        ClientSessionRegistryTestPeer::FindSlot(sessions, blocker);
     ASSERT_TRUE(first_slot);
-    ASSERT_TRUE(blocker_slot);
+
     auto put_during = [&](auto change_mount) {
-        auto gate = blocker_slot->AcquireExclusive();
+        auto gate =
+            MasterServiceTestPeer::LocalSsdMountLock(*service).LockExclusive(
+                first);
         auto put = std::async(std::launch::async, [&] {
-            return service->PutStart(owner, "key", TenantId::Default(), 400,
+            return service->PutStart(first, "key", TenantId::Default(), 400,
                                      config);
         });
         const auto deadline =
@@ -1029,7 +1036,7 @@ TEST_F(MasterServiceSSDTest, ColdPutRechecksEndpointAfterMountChange) {
         }
         EXPECT_FALSE(first_slot->AcquireExclusive(/*try_lock=*/true));
         change_mount();
-        gate.reset();
+        gate = {};
         return put.get();
     };
 
@@ -1054,6 +1061,177 @@ TEST_F(MasterServiceSSDTest, ColdPutRechecksEndpointAfterMountChange) {
     ASSERT_TRUE(updated->front().is_local_disk_replica());
     EXPECT_EQ(updated->front().get_local_disk_descriptor().transport_endpoint,
               "new");
+}
+
+TEST_F(MasterServiceSSDTest, ColdReservationCannotCrossSameClientRemount) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID owner{1, 1};
+    ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, "owner"));
+    ASSERT_TRUE(service->ReportSsdCapacity(owner, 800));
+    const std::vector<WeightAffinityMappingEntry> layout{{"key", 400, "key"}};
+    auto importing = service->BeginWeightImport({
+        .identity = {"default", "test", "model", "rev", 1},
+        .payload_group_id = {},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 400,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(importing);
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"key"};
+    auto first =
+        service->PutStart(owner, "key", TenantId::Default(), 400, config);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->size(), 1u);
+    ColdWriteRequest req{owner, owner, first->front().id, "default",
+                         "key", 400,   INT64_MAX,         std::nullopt};
+    ASSERT_TRUE(service->ValidateColdWrite(req));
+    ASSERT_TRUE(service->UnmountLocalDiskSegment(owner));
+    ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, "new"));
+    ASSERT_TRUE(service->ReportSsdCapacity(owner, 800));
+    OffloadTaskItem task{.tenant_id = "default",
+                         .key = req.key,
+                         .size = 400,
+                         .token = {},
+                         .managed_weight = true};
+    StorageObjectMetadata md;
+    md.data_size = 400;
+    md.transport_endpoint = "new";
+    // The old writer may have passed preflight before the mount changed.
+    auto stale = service->PutEnd(req.writer, ObjectMeta{req.key, req.checksum},
+                                 TenantId(req.tenant), ReplicaType::LOCAL_DISK,
+                                 req.reservation);
+    EXPECT_FALSE(stale);
+    // A rescan must not rebind the old reservation to the new mount.
+    auto report = service->NotifyOffloadSuccess(owner, {task}, {md});
+    ASSERT_FALSE(report);
+    EXPECT_EQ(report.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_FALSE(service->FinishColdWrite(req));
+    auto usage =
+        MasterServiceTestPeer::LocalSsdManager(*service).GetUsage(owner);
+    ASSERT_TRUE(usage);
+    EXPECT_EQ(usage->used_bytes, 0);
+}
+
+TEST_F(MasterServiceSSDTest, ColdPutShouldNotWaitForUnusedMount) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID owner{1, 1}, other{1, 2};
+    ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, "owner"));
+    ASSERT_TRUE(service->MountLocalDiskSegment(other, true, "other"));
+    ASSERT_TRUE(service->ReportSsdCapacity(owner, 800));
+    ASSERT_TRUE(service->ReportSsdCapacity(other, 0));
+    const std::vector<WeightAffinityMappingEntry> layout{{"key", 400, "key"}};
+    auto importing = service->BeginWeightImport({
+        .identity = {"default", "test", "model", "rev", 1},
+        .payload_group_id = {},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 400,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(importing);
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"key"};
+    auto& locks = MasterServiceTestPeer::LocalSsdMountLock(*service);
+    auto hold = locks.LockExclusive(other);
+    auto put = std::async(std::launch::async, [&] {
+        return service->PutStart(owner, "key", TenantId::Default(), 400,
+                                 config);
+    });
+    auto status = put.wait_for(std::chrono::seconds(3));
+    hold = {};
+    auto result = put.get();
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_EQ(result->front().get_local_disk_descriptor().client_id, owner);
+    EXPECT_EQ(status, std::future_status::ready);
+}
+
+TEST_F(MasterServiceSSDTest, SameIdRemountDuringPublicUnmount) {
+    TenantQuotaPolicySnapshot policy;
+    policy.tenant_quotas.emplace("tenant-a", 1048576);
+    policy.tenant_quotas.emplace("tenant-b", 1048576);
+    const auto path = (std::filesystem::temp_directory_path() /
+                       (UuidToString(generate_uuid()) + ".yaml"))
+                          .string();
+    std::ofstream(path) << FormatTenantQuotaPolicyYaml(policy);
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_multi_tenants(true)
+                      .set_tenant_quota_connector_type("file")
+                      .set_tenant_quota_connector_uri(path)
+                      .set_default_kv_lease_ttl(0)
+                      .build();
+    config.offload_config.enable_offload = true;
+    MasterService service(config);
+    std::filesystem::remove(path);
+    const UUID client = generate_uuid();
+    MountMemoryAndLocalDisk(service, client, "node-a", 0x1800000000);
+    auto report = [&](const TenantId& tenant, std::string key, int64_t size) {
+        StorageObjectMetadata md;
+        md.data_size = size;
+        md.transport_endpoint = "node-a";
+        OffloadTaskItem item{
+            .tenant_id = tenant.value(), .key = key, .size = size};
+        return service.NotifyOffloadSuccess(client, {item}, {md});
+    };
+    ASSERT_TRUE(report(TenantId("tenant-a"), "old-key", 64));
+    ASSERT_TRUE(report(TenantId("tenant-b"), "old-key", 64));
+    std::vector<TenantId> order;
+    MasterServiceTestPeer(service).VisitNamespaces(
+        [&](const TenantId& t, metadata::Namespace&) { order.push_back(t); });
+    ASSERT_EQ(order.size(), 2u);
+    auto& manager = MasterServiceTestPeer::LocalSsdManager(service);
+    auto check = [&](const char* phase) {
+        auto replicas = service.GetReplicaList("new-key", order.back());
+        auto usage = manager.GetUsage(client);
+        ASSERT_TRUE(usage);
+        SCOPED_TRACE(phase);
+        EXPECT_TRUE(replicas);
+        EXPECT_EQ(usage->used_bytes, 256);
+    };
+    // Delay the old sweep in its first namespace until a new mount has
+    // published into the second one. Neither publication may block the other.
+    std::promise<void> blocked, release;
+    auto holder = std::async(std::launch::async, [&] {
+        auto guard = MasterServiceTestPeer::WriteObject(
+            service, {order.front(), "old-key"});
+        EXPECT_TRUE(guard);
+        blocked.set_value();
+        release.get_future().wait();
+    });
+    blocked.get_future().wait();
+    auto unmount = std::async(std::launch::async, [&] {
+        return service.UnmountLocalDiskSegment(client);
+    });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (manager.HasClient(client) &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_FALSE(manager.HasClient(client));
+    EXPECT_TRUE(service.MountLocalDiskSegment(client, true));
+    EXPECT_TRUE(service.ReportSsdCapacity(client, 8192));
+    EXPECT_TRUE(report(order.back(), "new-key", 256));
+    check("before old sweep");
+    release.set_value();
+    holder.get();
+    ASSERT_TRUE(unmount.get());
+    check("after old sweep");
 }
 
 TEST_F(MasterServiceSSDTest,

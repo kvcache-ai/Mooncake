@@ -45,7 +45,8 @@ void MasterServiceTestPeer::RunNoFBatchEvictForTesting(
 }
 
 void MasterServiceTestPeer::RunDfsEvictionForTesting() {
-    service_.dfs_manager_.RunEvictionForTesting();
+    StoragePool::TestAccess::Dfs(service_.storage_pool_)
+        .RunEvictionForTesting();
 }
 
 void MasterServiceTestPeer::ConfigureKvcsCapacityForTesting(
@@ -56,7 +57,8 @@ void MasterServiceTestPeer::ConfigureKvcsCapacityForTesting(
 }
 
 void MasterServiceTestPeer::RefreshKvcsDfsUsageForTesting() {
-    service_.kvcs_manager_.RefreshAndEvictForTesting();
+    StoragePool::TestAccess::Kvcs(service_.storage_pool_)
+        .RefreshAndEvictForTesting();
 }
 
 void MasterServiceTestPeer::CleanupHttpMetadataForTesting(
@@ -72,7 +74,7 @@ size_t MasterServiceTestPeer::HttpMetadataCleanupQueueSizeForTesting() const {
 void MasterServiceTestPeer::RunTenantEvictForTesting() {
     // The policy throttles its pass; a test asks for one now.
     service_.tenant_quota_policy_->next_eviction_check_ = {};
-    service_.tenant_quota_policy_->OnMaintenance();
+    service_.RunTenantEviction();
 }
 
 void MasterServiceTestPeer::SetKvTenantEpochTrackingForTesting(bool enabled) {
@@ -108,7 +110,8 @@ void MasterServiceTestPeer::SetNoFProbeFnForTesting(
 }
 
 size_t MasterServiceTestPeer::GetMountedNoFSegmentCountForTesting() {
-    return service_.segment_pool_.AcquireReadAccess()
+    return StoragePool::TestAccess::Segments(service_.storage_pool_)
+        .AcquireReadAccess()
         .SnapshotNoFRegions()
         .size();
 }
@@ -116,7 +119,9 @@ size_t MasterServiceTestPeer::GetMountedNoFSegmentCountForTesting() {
 bool MasterServiceTestPeer::IsNoFSegmentMountedForTesting(
     const UUID& segment_id) {
     const auto mounted_segments =
-        service_.segment_pool_.AcquireReadAccess().SnapshotNoFRegions();
+        StoragePool::TestAccess::Segments(service_.storage_pool_)
+            .AcquireReadAccess()
+            .SnapshotNoFRegions();
     return std::any_of(
         mounted_segments.begin(), mounted_segments.end(),
         [&segment_id](const MountedNoFSegmentSnapshot& snapshot) {

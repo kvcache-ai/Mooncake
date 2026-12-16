@@ -95,40 +95,6 @@ bool IsForegroundWrite(ReplicaType type) {
            type == ReplicaType::ALL;
 }
 
-// Decides whether PutStart may proceed with the replicas that were
-// actually allocated. Three deliberately different policies apply:
-//
-//  - Memory-only (nof_replica_num == 0): best-effort. Fewer than
-//    config.replica_num replicas (but at least one) still succeed, even
-//    though DetermineReplicaWriteMode() classifies such configs as
-//    RELIABLE_MULTI_REPLICA. The shortfall is surfaced via a WARNING log
-//    (action=put_start_partial_allocation) and the
-//    master_put_start_partial_allocations_total metric.
-//  - FLEXIBLE_DUAL_REPLICA (1 memory + 1 NoF): allocating either side
-//    alone is sufficient.
-//  - Any other config with nof_replica_num > 0: strict. Both replica
-//    types must match the requested counts exactly, otherwise PutStart
-//    fails with NO_AVAILABLE_HANDLE.
-//
-// The "reliable" guarantee of RELIABLE_MULTI_REPLICA is enforced at the
-// transfer stage (all allocated replicas must complete or the put is
-// revoked), not at the allocation stage for memory-only configs.
-bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
-                                  size_t allocated_memory_replicas,
-                                  size_t allocated_nof_replicas) {
-    if (config.nof_replica_num == 0 && config.dfs_replica_num == 0 &&
-        config.shared_nvme_kv_replica_num == 0) {
-        return allocated_memory_replicas > 0;
-    }
-    if (DetermineReplicaWriteMode(config) ==
-        ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
-        return allocated_memory_replicas + allocated_nof_replicas > 0 ||
-               config.shared_nvme_kv_replica_num > 0;
-    }
-    return allocated_memory_replicas == config.replica_num &&
-           allocated_nof_replicas == config.nof_replica_num;
-}
-
 tl::expected<std::string, ErrorCode> GetGroupIdForKey(
     const ReplicateConfig& config, size_t key_count, size_t key_index) {
     if (!config.group_ids.has_value()) {
@@ -557,7 +523,8 @@ struct MasterService::MemoryEviction {
     // allocation, the round only frees what is already on disk
     // (kWaitForLandings). Pacing and backoff are the coordinator's.
     AsyncRound RunAsyncRound() {
-        const StorageUsage usage = service.segment_pool_.GetMemoryUsage();
+        const StorageUsage usage =
+            service.storage_pool_.Usage(RegionMedia::MEMORY);
         if (usage.capacity_bytes == 0) {
             return {};
         }
@@ -573,8 +540,7 @@ struct MasterService::MemoryEviction {
             capacity;
         const double high_watermark = service.eviction_high_watermark_ratio_;
         const bool allocation_failed =
-            service.need_mem_eviction_.load(std::memory_order_relaxed) &&
-            service.eviction_ratio_ > 0.0;
+            service.NeedsMemoryEviction() && service.eviction_ratio_ > 0.0;
         // With force_evict, usage halfway from the watermark to full is
         // pressure too: the landings are not keeping up and the next puts
         // would fail.
@@ -612,8 +578,6 @@ struct MasterService::MemoryEviction {
                                /*queue_offloads=*/!wait);
         LOG(INFO) << "[EVICT-DONE] BatchEvict execution completed.";
         if (wait) {
-            // The next failed allocation raises the flag again.
-            service.need_mem_eviction_.store(false, std::memory_order_relaxed);
             metrics.inc_offload_evict_round_skipped("wait_for_landings");
             metrics.inc_offload_evict_waited_for_frees();
             return {.tick = AsyncEvictionTick::kWaitForLandings,
@@ -635,7 +599,7 @@ struct MasterService::MemoryEviction {
         // memory left has nothing to free.
         if (!metadata.HasReplica([](const Replica& replica) {
                 return replica.is_local_disk_replica() &&
-                       replica.is_completed();
+                       replica.is_completed() && replica.is_available();
             }) ||
             !metadata.HasReplica(&Replica::fn_is_memory_replica)) {
             return {};
@@ -718,7 +682,11 @@ RegionDriverRegistry CreateMasterRegionDrivers(
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
-    : weight_manager_(weight_backend_,
+    : storage_pool_(CreateMasterRegionDrivers(config),
+                    config.enable_cxl ? AllocationStrategyType::CXL
+                                      : config.allocation_strategy_type,
+                    config.root_fs_dir, config.cluster_id),
+      weight_manager_(weight_backend_,
                       config.weight_migration_max_members_per_round,
                       config.weight_migration_max_bytes_per_round),
       graceful_unmount_deadlines_(
@@ -774,7 +742,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
       quota_bytes_(config.quota_bytes),
       enable_multi_tenants_(config.enable_multi_tenants),
       offload_config_(config.offload_config),
-      segment_pool_(CreateMasterRegionDrivers(config)),
       local_ssd_task_dispatcher_(config.offload_config.enable_offload &&
                                  config.offload_config.offload_ordered_buckets),
       memory_allocator_type_(config.memory_allocator),
@@ -855,7 +822,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // so it is in place before the first one is.
     if (enable_multi_tenants_) {
         tenant_quota_policy_ = std::make_unique<TenantQuotaPolicy>(
-            policy_store_access_,
+            [&pool = std::as_const(storage_pool_)] {
+                return pool.AllocatableMemoryBytes();
+            },
             TenantQuotaPolicy::Options{
                 .eviction_high_watermark_ratio =
                     config.tenant_eviction_high_watermark_ratio,
@@ -1024,7 +993,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
                   << ")";
     }
 
-    InitDfsAllocatorFromEnvironment(config);
+    InitDfsAllocatorFromEnvironment();
     kv_event_publisher_ =
         std::make_unique<KvEventPublisher>(BuildKvEventConfig(config));
     kv_events_enabled_ = kv_event_publisher_ && kv_event_publisher_->enabled();
@@ -1051,8 +1020,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     client_offboarding_worker_.Start();
     client_sessions_.Start();
     VLOG(1) << "action=start_client_session_plane";
-    kvcs_manager_.Start();
-    dfs_manager_.Start();
+    storage_pool_.Start();
 
     eviction_running_ = true;
     eviction_thread_ = std::thread(&MasterService::EvictionThreadFunc, this);
@@ -1114,7 +1082,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
     });
 
     if (!root_fs_dir_.empty()) {
-        use_disk_replica_ = true;
         if (config.global_file_segment_size ==
             std::numeric_limits<int64_t>::max()) {
             MasterMetricManager::instance().set_dfs_capacity_unlimited(true);
@@ -1127,7 +1094,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     if (enable_oplog_) {
         piece_put_unsupported_reason_ =
             "HA OpLog mode is not supported by BatchPiecePutStart";
-    } else if (use_disk_replica_) {
+    } else if (!root_fs_dir_.empty()) {
         piece_put_unsupported_reason_ =
             "disk replica mode (root_fs_dir) is not supported by "
             "BatchPiecePutStart";
@@ -1138,11 +1105,11 @@ MasterService::MasterService(const MasterServiceConfig& config)
 }
 
 tl::expected<int, ErrorCode> MasterService::GetDfsShardCount() const {
-    return dfs_manager_.GetShardCount();
+    return storage_pool_.DfsShards().GetShardCount();
 }
 
 tl::expected<int, ErrorCode> MasterService::ExpandDfsShards(int shard_count) {
-    return dfs_manager_.ExpandShards(shard_count);
+    return storage_pool_.DfsShards().ExpandShards(shard_count);
 }
 
 StorageEvictionHost MasterService::MakeStorageEvictionHost() {
@@ -1191,14 +1158,13 @@ StorageEvictionHost MasterService::MakeStorageEvictionHost() {
 void MasterService::ConfigureKvcsForTesting(
     std::unique_ptr<KvcsCapacityProvider> provider, bool eviction_enabled,
     double high_watermark, double low_watermark) {
-    kvcs_manager_.ConfigureForTesting(
+    storage_pool_.ConfigureKvcsForTesting(
         std::move(provider), MakeStorageEvictionHost(),
         memory_eviction_->immediate, eviction_enabled, high_watermark,
         low_watermark, !enable_oplog_);
 }
 
-void MasterService::InitDfsAllocatorFromEnvironment(
-    const MasterServiceConfig& config) {
+void MasterService::InitDfsAllocatorFromEnvironment() {
     const auto dfs_config = DistributedStorageConfig::FromEnvironment();
     // KVCS is an object-storage backend and does not use the filesystem DFS
     // allocator, but it still enables the distributed-storage path.
@@ -1226,27 +1192,19 @@ void MasterService::InitDfsAllocatorFromEnvironment(
         return;
     }
 
-    if (dfs_config.UsesKvcs()) {
-        (void)kvcs_manager_.Init(dfs_config, MakeStorageEvictionHost(),
-                                 memory_eviction_->immediate,
-                                 /*allow_eviction=*/!enable_oplog_);
-        return;
-    }
-
-    if (recovery_enabled) {
+    if (!dfs_config.UsesKvcs() && recovery_enabled) {
         LOG(ERROR) << "Filesystem DFS cannot be enabled with snapshot or oplog "
                       "recovery until allocator state restoration is supported";
         throw std::invalid_argument(
             "Filesystem DFS is incompatible with snapshot/oplog recovery");
     }
-
-    (void)dfs_manager_.Init(dfs_config, MakeStorageEvictionHost());
+    storage_pool_.InitDistributed(dfs_config, MakeStorageEvictionHost(),
+                                  memory_eviction_->immediate, !enable_oplog_);
 }
 
 MasterService::~MasterService() {
     ha_journal_.RequestStop();
-    dfs_manager_.Stop();
-    kvcs_manager_.Stop();
+    storage_pool_.RequestStop();
     // Stop and join the threads
     eviction_running_ = false;
     if (memory_eviction_) {
@@ -1264,6 +1222,7 @@ MasterService::~MasterService() {
     ha_journal_.Stop();
     job_dispatch_active_.store(false, std::memory_order_release);
     periodic_scheduler_.Stop();
+    storage_pool_.Stop();
     graceful_unmount_scheduler_.Stop();
     StopReplicaCleanupWorker();
 
@@ -1292,7 +1251,7 @@ MasterService::~MasterService() {
     // release their capacity contribution so the process-lifetime
     // MasterMetricManager stays consistent when the next leadership term
     // constructs a fresh MasterService and the clients remount.
-    segment_pool_.ReleaseCapacityMetrics();
+    storage_pool_.ReleaseCapacityMetrics();
 
     client_sessions_.Reset();
 }
@@ -1322,7 +1281,7 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
         // across the snapshot so a concurrent restore cannot swap the standby
         // accounting between the mount snapshot and the merge below.
         std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
-        snapshot.memory = segment_pool_.GetMemoryUsageSnapshot();
+        snapshot = storage_pool_.UsageSnapshot();
         // Standby-restored memory is not mounted yet, so it has no allocator
         // in the segment pool. Account for it from the restore bookkeeping
         // until ReMountSegment folds it into the mounted allocators.
@@ -1333,9 +1292,6 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
                 snapshot.memory.segments[segment].used_bytes += used;
             });
     }
-    snapshot.nof = segment_pool_.GetNoFUsageSnapshot();
-    snapshot.dfs = kvcs_manager_.IsEnabled() ? kvcs_manager_.Usage()
-                                             : dfs_manager_.Usage();
     return snapshot;
 }
 
@@ -1366,12 +1322,11 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
         {
             std::shared_lock<std::shared_mutex> snapshot_lock(
                 master_state_mutex_);
-            auto segment_access = segment_pool_.AcquireWriteAccess();
             LOG(INFO) << "client_id=" << client_id
                       << ", action=mount_segment, segment_name="
                       << segment.name;
-            mount_result =
-                segment_access.MountSegment(segment, registration->Session());
+            mount_result = storage_pool_.ApplyTopology(
+                StoragePool::Mount{segment, registration->Session()});
         }
         if (mount_result != ErrorCode::OK &&
             mount_result != ErrorCode::SEGMENT_ALREADY_EXISTS) {
@@ -1402,13 +1357,12 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
                << ", error=nof_pool_disabled";
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
-    auto nof_segment_access = segment_pool_.AcquireWriteAccess();
-
     LOG(INFO) << "NoF segment mount: "
               << "client_id=" << client_id
               << ", action=mount_segment, segment_name=" << segment.name;
 
-    auto err = nof_segment_access.MountNoFSegment(segment, client_id);
+    auto err =
+        storage_pool_.ApplyTopology(StoragePool::MountNoF{segment, client_id});
     if (err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
         // Return OK because this is an idempotent operation
         return {};
@@ -1461,41 +1415,30 @@ MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
     std::unordered_map<const OrphanedSegment*, std::vector<size_t>>
         orphan_groups;
     {
-        auto segment_access = segment_pool_.AcquireWriteAccess();
         for (const auto& segment : segments) {
             auto standby_err = orphaned_segments_.Validate(segment);
             if (standby_err != ErrorCode::OK) {
                 return tl::make_unexpected(standby_err);
             }
-            auto seg_err =
-                segment_access.ValidateRemountSegment(segment, client_id);
-            if (seg_err != ErrorCode::OK) {
-                return tl::make_unexpected(seg_err);
-            }
         }
+        auto current = storage_pool_.PrepareRemount(segments, client_id);
+        if (!current) return tl::make_unexpected(current.error());
         if (!remount.NeedsRemount()) {
             LOG(WARNING) << "client_id=" << client_id
                          << ", warn=client_already_remounted";
-            remount.Commit();
             return RemountPrepareStatus::kAlreadyRemounted;
         }
 
         plans.reserve(segments.size());
         for (size_t i = 0; i < segments.size(); ++i) {
             RemountSegmentPlan plan;
-            if (const auto* mounted =
-                    segment_access.Catalog().Find(segments[i].id)) {
-                plan.segment = mounted->segment;
-                plan.old_allocator =
-                    segment_access.GetAllocator(segments[i].id);
-            } else {
-                plan.segment = segments[i];
-            }
+            plan.segment = std::move((*current)[i].segment);
+            plan.mounted_generation = (*current)[i].generation;
             if (const auto* orphan = orphaned_segments_.Find(plan.segment)) {
                 // Re-adopting an orphan mounts its imported allocator directly;
                 // replacing an already-mounted live allocator would risk
                 // dropping concurrent allocations made against it.
-                if (plan.old_allocator != nullptr) {
+                if (plan.mounted_generation) {
                     LOG(ERROR) << "segment_name=" << plan.segment.name
                                << ", error=orphan_segment_already_mounted";
                     return tl::make_unexpected(
@@ -1510,17 +1453,17 @@ MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
         // Fast path: no segment re-adopts a standby orphan, so mount directly
         // under shared master_state_mutex_ without ever taking unique_lock.
         if (orphan_groups.empty()) {
-            std::vector<SegmentPool::WriteAccess::RemountSegmentSpec> specs;
+            std::vector<RemountSegmentSpec> specs;
             specs.reserve(segments.size());
-            for (const auto& segment : segments) {
-                specs.push_back({&segment, nullptr, nullptr});
-            }
-            auto err =
-                segment_access.ApplyRemountSegments(specs, remount.Session());
-            if (err != ErrorCode::OK) {
-                return tl::make_unexpected(err);
-            }
-            remount.Commit();
+            for (size_t i = 0; i < segments.size(); ++i)
+                specs.push_back({&segments[i], nullptr, nullptr,
+                                 plans[i].mounted_generation});
+            auto result = storage_pool_.ApplyTopology(
+                StoragePool::Remount{specs, remount.Session()});
+            if (!result) return tl::make_unexpected(result.error());
+            if (!*result)
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             return RemountPrepareStatus::kCommittedFastPath;
         }
     }
@@ -1599,22 +1542,16 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
     }
 
     {
-        auto segment_access = segment_pool_.AcquireWriteAccess();
-        std::vector<SegmentPool::WriteAccess::RemountSegmentSpec> specs;
+        std::vector<RemountSegmentSpec> specs;
         specs.reserve(plans.size());
         for (size_t i = 0; i < plans.size(); ++i) {
-            if (segment_access.GetAllocator(segments[i].id) !=
-                plans[i].old_allocator) {
-                return false;  // segment mounted/unmounted concurrently; retry
-            }
-            specs.push_back(
-                {&segments[i], plans[i].restored_allocator, &plans[i].buffers});
+            auto& plan = plans[i];
+            specs.push_back({&segments[i], plan.restored_allocator,
+                             &plan.buffers, plan.mounted_generation});
         }
-        auto err =
-            segment_access.ApplyRemountSegments(specs, remount.Session());
-        if (err != ErrorCode::OK) {
-            return tl::make_unexpected(err);
-        }
+        auto result = storage_pool_.ApplyTopology(
+            StoragePool::Remount{specs, remount.Session()});
+        if (!result || !*result) return result;
     }
 
     // Rebind every surviving replica and refresh its lease under a single
@@ -1647,7 +1584,6 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
     for (const auto& plan : plans) {
         orphaned_segments_.Adopt(plan.segment);
     }
-    remount.Commit();
     return true;
 }
 
@@ -1682,7 +1618,11 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                 break;
             }
         }
-        for (;;) {
+        constexpr int kMaxRemountAttempts = 3;
+        for (int attempt = 0;; ++attempt) {
+            if (attempt == kMaxRemountAttempts)
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             std::vector<RemountSegmentPlan> plans;
             auto status =
                 PrepareRemountPlans(segments, client_id, *remount, plans);
@@ -1690,9 +1630,11 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                 return tl::make_unexpected(status.error());
             }
             if (*status == RemountPrepareStatus::kAlreadyRemounted) {
+                remount->Commit();
                 return {};
             }
             if (*status == RemountPrepareStatus::kCommittedFastPath) {
+                remount->Commit();
                 break;
             }
             // Phase 2: build imported allocators outside master_state_mutex_.
@@ -1707,6 +1649,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                 return tl::make_unexpected(committed.error());
             }
             if (*committed) {
+                remount->Commit();
                 break;
             }
         }
@@ -1730,8 +1673,8 @@ auto MasterService::ReMountNoFSegment(const std::vector<NoFSegment>& segments,
                << ", error=nof_pool_disabled";
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
-    auto nof_segment_access = segment_pool_.AcquireWriteAccess();
-    ErrorCode err = nof_segment_access.ReMountNoFSegments(segments, client_id);
+    ErrorCode err = storage_pool_.ApplyTopology(
+        StoragePool::RemountNoF{segments, client_id});
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
@@ -1770,25 +1713,9 @@ tl::expected<TenantId, ErrorCode> MasterService::ResolveTenantIdForWrite(
     return tenant_id;
 }
 
-uint64_t MasterService::AllocatableMemoryBytes() {
-    uint64_t capacity = 0;
-    auto read_access = segment_pool_.AcquireReadAccess();
-    for (const auto& mounted : read_access.Catalog().Regions()) {
-        if (!IsMemoryRegionKind(mounted.kind)) {
-            continue;
-        }
-        if (capacity >
-            std::numeric_limits<uint64_t>::max() - mounted.segment.size) {
-            return std::numeric_limits<uint64_t>::max();
-        }
-        capacity += mounted.segment.size;
-    }
-    return capacity;
-}
-
 void MasterService::NotifyPolicyRestored() {
-    if (policy_ != nullptr) {
-        policy_->OnRestored();
+    if (tenant_quota_policy_) {
+        tenant_quota_policy_->OnRestored(namespaces_);
     }
 }
 
@@ -1798,28 +1725,23 @@ void MasterService::NotifyPolicyCapacityChanged() {
     }
 }
 
-void MasterService::PolicyStoreAccess::VisitNamespaces(
-    const std::function<void(const TenantId&, route::ObjectRoute&)>& fn) {
-    service_.namespaces_.Visit(
-        [&](const TenantId& tenant_id, metadata::Namespace& ns) {
-            fn(tenant_id, ns.objects);
-        });
+tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
+MasterService::DeleteTenantQuotaPolicy(const TenantId& tenant_id) {
+    if (!tenant_quota_policy_)
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    return tenant_quota_policy_->DeletePolicy(tenant_id, namespaces_);
 }
 
-size_t MasterService::PolicyStoreAccess::ObjectCount(
-    const TenantId& tenant_id) const {
-    const metadata::Namespace* ns = service_.namespaces_.Lookup(tenant_id);
-    return ns == nullptr ? 0 : ns->objects.ObjectCount();
-}
-
-uint64_t MasterService::PolicyStoreAccess::AllocatableMemoryBytes() const {
-    return service_.AllocatableMemoryBytes();
-}
-
-StoreControl::EvictionResult
-MasterService::PolicyStoreAccess::EvictNamespaceMemory(
-    const TenantId& tenant_id, uint64_t target_bytes) {
-    return service_.EvictNamespaceMemory(tenant_id, target_bytes);
+void MasterService::RunTenantEviction() {
+    if (!tenant_quota_policy_) return;
+    for (const auto& target : tenant_quota_policy_->CollectEvictionTargets(
+             std::chrono::steady_clock::now())) {
+        const auto result =
+            EvictNamespaceMemory(target.tenant_id, target.target_bytes);
+        VLOG(1) << "[TENANT-EVICT-DONE] tenant=" << target.tenant_id
+                << " freed_bytes=" << result.freed_bytes
+                << " evicted_objects=" << result.evicted_objects;
+    }
 }
 
 WeightMetadataStore::Result<WeightRevisionMetadata>
@@ -2140,9 +2062,10 @@ size_t MasterService::EraseReplicasWithCacheTotalAccounting(
     dynamic_replication_.RecordReplicaRemoval(metadata, erased_ids);
     // Release SSD/local-disk usage for any local-disk replicas being removed.
     // No-op for memory/noF replicas, so it is safe to call unconditionally.
-    ReleaseLocalDiskUsage(erased_replicas);
-    dfs_manager_.FreeReplicas(accessor.GetKey(), erased_replicas);
-    return erased_replicas.size();
+    storage_pool_.ReleaseReplicas(accessor.GetKey(), erased_replicas);
+    const auto count = erased_replicas.size();
+    accessor.Guard().Retire(std::move(erased_replicas));
+    return count;
 }
 
 void MasterService::FinalizeRemovedReplicasAfterDurable(
@@ -2178,8 +2101,8 @@ void MasterService::FinalizeRemovedReplicasAfterDurable(
         erased_replica_ids.push_back(replica.id());
     }
     dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
-    ReleaseLocalDiskUsage(erased_replicas);
-    dfs_manager_.FreeReplicas(accessor.GetKey(), erased_replicas);
+    storage_pool_.ReleaseReplicas(accessor.GetKey(), erased_replicas);
+    accessor.Guard().Retire(std::move(erased_replicas));
     CancelPromotionTaskForRemovedReplicas(accessor, erased_replica_ids);
     if (!metadata.IsValid()) {
         accessor.Erase();
@@ -2219,8 +2142,7 @@ void MasterService::FinalizeExpiredProcessingReplicasAfterDurable(
     auto replicas = PopReplicasWithCacheTotalAccounting(
         metadata, &Replica::fn_is_processing);
     if (!replicas.empty()) {
-        ReleaseLocalDiskUsage(replicas);
-        dfs_manager_.FreeReplicas(accessor.GetKey(), replicas);
+        storage_pool_.ReleaseReplicas(accessor.GetKey(), replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(std::move(replicas), ttl);
     }
@@ -2272,8 +2194,7 @@ void MasterService::FinalizeExpiredReplicationTaskAfterDurable(
                               dynamic_replication_version_epoch != 0;
     dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
     if (!replicas.empty()) {
-        dfs_manager_.FreeReplicas(accessor.GetKey(), replicas);
-        ReleaseLocalDiskUsage(replicas);
+        storage_pool_.ReleaseReplicas(accessor.GetKey(), replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(std::move(replicas), ttl);
     }
@@ -2486,34 +2407,12 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
     // hold its slot toward the candidate limit until the retry loop reached it.
     promotion_candidates_.EraseLocked(tenant_id, key, state);
 
-    ReleaseLocalDiskUsage(metadata.GetAllReplicas());
-    dfs_manager_.FreeReplicas(key, metadata.GetAllReplicas());
+    storage_pool_.ReleaseReplicas(key, metadata.GetAllReplicas());
     AccountCacheTotalRemoval(metadata);
     if (metadata.GetCommittedSoftPinTimeout()) {
         soft_pin_deadline_index_.Remove(tenant_id.MakeScopedKey(key));
     }
     hold.TearDown();
-}
-
-void MasterService::ReleaseLocalDiskUsage(std::span<const Replica> replicas) {
-    std::unordered_map<UUID, int64_t, boost::hash<UUID>> bytes_by_client;
-    for (const auto& replica : replicas) {
-        if (!replica.is_local_disk_replica()) {
-            continue;
-        }
-        const auto descriptor =
-            replica.get_descriptor().get_local_disk_descriptor();
-        if (descriptor.object_size > 0) {
-            bytes_by_client[descriptor.client_id] += descriptor.object_size;
-        }
-    }
-    if (bytes_by_client.empty()) {
-        return;
-    }
-
-    for (const auto& [client_id, bytes] : bytes_by_client) {
-        local_ssd_manager_.AdjustUsedBytes(client_id, -bytes);
-    }
 }
 
 void MasterService::SoftPinDeadlineIndex::MaybeCompactLocked() {
@@ -2762,11 +2661,14 @@ void MasterService::ClearInvalidHandlesLocked() {
     });
 }
 
-void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
+void MasterService::ClearLocalDiskHandlesOwnedBy(
+    const UUID& owner, const LocalSsdManager::Mount& mount) {
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
-    (void)ClearStaleHandles([&owner](const Replica& replica) {
+    (void)ClearStaleHandles([&](const Replica& replica) {
         return replica.is_local_disk_replica() && replica.is_completed() &&
-               replica.get_local_disk_client_id() == owner;
+               replica.get_local_disk_client_id() == owner &&
+               (!replica.local_disk_data().mount ||
+                replica.local_disk_data().mount == mount);
     });
 }
 
@@ -2927,21 +2829,15 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
             // Prepare whatever the client still owns and this job has not
             // prepared yet. The segments are enumerated again on every attempt
             // instead of being carried in the job.
-            auto segment_access = segment_pool_.AcquireWriteAccess();
-            std::vector<Segment> segments;
-            for (const auto& mounted :
-                 segment_access.Catalog().ClientRegions(job.client_id)) {
-                if (IsMemoryRegionKind(mounted.kind)) {
-                    segments.push_back(mounted.segment);
-                }
-            }
+            auto segments = storage_pool_.ClientSegments(job.client_id);
             bool unprepared_segment = false;
             for (const auto& segment : segments) {
                 if (prepared_segment_ids.contains(segment.id)) {
                     continue;
                 }
-                auto txn = segment_access.PrepareUnmount(
-                    segment.id, job.client_id, RegionMedia::MEMORY);
+                auto txn =
+                    storage_pool_.ApplyTopology(StoragePool::PrepareUnmount{
+                        segment.id, job.client_id, RegionMedia::MEMORY});
                 if (txn.has_value()) {
                     job.prepared_segments.push_back(
                         {.segment_id = segment.id,
@@ -2977,8 +2873,11 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                         return false;
                     }
                     if (replica.is_local_disk_replica()) {
-                        return replica.get_local_disk_client_id() ==
-                               job.client_id;
+                        // Restored descriptors can predate session binding.
+                        if (!replica.getClientSession())
+                            return replica.get_local_disk_client_id() ==
+                                   job.client_id;
+                        return replica.isAffiliatedWith(job.retired_session);
                     }
                     return replica.is_memory_replica() &&
                            replica.isAffiliatedWith(job.retired_session);
@@ -3016,9 +2915,8 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
              it != job.prepared_segments.end();) {
             ErrorCode commit_result = ErrorCode::OK;
             if (it->unmount_txn) {
-                auto segment_access = segment_pool_.AcquireWriteAccess();
-                commit_result = it->unmount_txn->Commit(
-                    segment_access, /*retain_name_registration=*/true);
+                commit_result = storage_pool_.ApplyTopology(
+                    StoragePool::CommitUnmount{*it->unmount_txn, true});
             }
             if (commit_result != ErrorCode::OK &&
                 commit_result != ErrorCode::SEGMENT_NOT_FOUND) {
@@ -3051,9 +2949,8 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
 
             cleanupHttpMetadata(it->segment_name);
             {
-                auto segment_access = segment_pool_.AcquireWriteAccess();
-                segment_access.ReleaseUnmountedSegmentName(it->segment_id,
-                                                           it->segment_name);
+                storage_pool_.ApplyTopology(
+                    StoragePool::ReleaseName{it->segment_id, it->segment_name});
             }
             LOG(INFO) << "client_id=" << job.client_id
                       << ", segment_name=" << it->segment_name
@@ -3136,9 +3033,8 @@ auto MasterService::UnmountSegmentImpl(
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // 1. Prepare to unmount the segment by invalidating its lifetime
     {
-        auto segment_access = segment_pool_.AcquireWriteAccess();
-        const auto* mounted = segment_access.Catalog().Find(segment_id);
-        if (mounted == nullptr ||
+        const auto mounted = storage_pool_.LookupRegion(segment_id);
+        if (!mounted ||
             !MatchesRegionMedia(mounted->kind, RegionMedia::MEMORY)) {
             return {};  // Unmount is idempotent for a missing segment.
         }
@@ -3162,12 +3058,9 @@ auto MasterService::UnmountSegmentImpl(
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
         }
-        auto txn = expected_graceful_generation.has_value()
-                       ? segment_access.PrepareGracefulUnmountCompletion(
-                             segment_id, client_id,
-                             *expected_graceful_generation, RegionMedia::MEMORY)
-                       : segment_access.PrepareUnmount(segment_id, client_id,
-                                                       RegionMedia::MEMORY);
+        auto txn = storage_pool_.ApplyTopology(StoragePool::PrepareUnmount{
+            segment_id, client_id, RegionMedia::MEMORY, mounted->generation,
+            expected_graceful_generation.has_value()});
         if (!txn) {
             if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND ||
                 (expected_graceful_generation.has_value() &&
@@ -3194,13 +3087,14 @@ auto MasterService::UnmountSegmentImpl(
 
     // 3. Commit the unmount operation
     {
-        auto segment_access = segment_pool_.AcquireWriteAccess();
-        auto err = unmount_txn->Commit(segment_access);
+        auto err = storage_pool_.ApplyTopology(
+            StoragePool::CommitUnmount{*unmount_txn});
         if (err != ErrorCode::OK) {
             return tl::make_unexpected(err);
         }
     }
 
+    shared_lock.unlock();
     if (entry) {
         auto persisted = PersistSegmentOpForHA(
             "UnmountSegment", std::move(*reservation), *entry,
@@ -3215,36 +3109,17 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
                                            const UUID& client_id,
                                            uint64_t grace_period_ms)
     -> tl::expected<void, ErrorCode> {
-    {
-        std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
-        auto segment_access = segment_pool_.AcquireWriteAccess();
-
-        auto generation = segment_access.BeginGracefulUnmount(
-            segment_id, client_id, RegionMedia::MEMORY);
-        if (!generation) {
-            if (generation.error() == ErrorCode::SEGMENT_NOT_FOUND) {
-                return {};
-            }
-            if (generation.error() == ErrorCode::INVALID_PARAMS) {
-                const auto regions =
-                    segment_access.Catalog().ClientRegions(client_id);
-                const bool has_memory_region =
-                    std::any_of(regions.begin(), regions.end(),
-                                [](const MountedRegion& mounted) {
-                                    return IsMemoryRegionKind(mounted.kind);
-                                });
-                if (!has_memory_region) {
-                    return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-                }
-            }
-            return tl::make_unexpected(generation.error());
-        }
-
-        const auto expire_time = TimerScheduler::Clock::now() +
-                                 std::chrono::milliseconds(grace_period_ms);
-        graceful_unmount_deadlines_.Schedule(
-            {segment_id, client_id, *generation}, expire_time);
-    }
+    auto generation = [&] {
+        std::shared_lock lock(master_state_mutex_);
+        return storage_pool_.ApplyTopology(
+            StoragePool::GracefulUnmount{segment_id, client_id});
+    }();
+    if (!generation) return tl::make_unexpected(generation.error());
+    if (!*generation) return {};
+    const auto expire_time = TimerScheduler::Clock::now() +
+                             std::chrono::milliseconds(grace_period_ms);
+    graceful_unmount_deadlines_.Schedule({segment_id, client_id, **generation},
+                                         expire_time);
     graceful_unmount_scheduler_.Start();
     return {};
 }
@@ -3262,9 +3137,8 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
 
     // 1. Prepare to unmount the segment by invalidating its lifetime
     {
-        auto segment_access = segment_pool_.AcquireWriteAccess();
-        auto txn = segment_access.PrepareUnmount(segment_id, client_id,
-                                                 RegionMedia::NOF);
+        auto txn = storage_pool_.ApplyTopology(StoragePool::PrepareUnmount{
+            segment_id, client_id, RegionMedia::NOF});
         if (!txn) {
             if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND) {
                 // Return OK because this is an idempotent operation
@@ -3279,8 +3153,8 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
     ClearInvalidHandlesLocked();
 
     // 3. Commit the unmount operation
-    auto segment_access = segment_pool_.AcquireWriteAccess();
-    auto err = unmount_txn->Commit(segment_access);
+    auto err =
+        storage_pool_.ApplyTopology(StoragePool::CommitUnmount{*unmount_txn});
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
@@ -3443,21 +3317,12 @@ auto MasterService::GetAllKeys(const TenantId& tenant_id)
 
 auto MasterService::GetAllSegments()
     -> tl::expected<std::vector<std::string>, ErrorCode> {
-    auto segment_access = segment_pool_.AcquireReadAccess();
-    std::vector<std::string> all_segments;
-    for (const auto& mounted : segment_access.Catalog().Regions()) {
-        if (IsMemoryRegionKind(mounted.kind) &&
-            mounted.status == SegmentStatus::OK) {
-            all_segments.push_back(mounted.segment.name);
-        }
-    }
-    return all_segments;
+    return storage_pool_.ActiveMemorySegments();
 }
 
 auto MasterService::GetAllNoFSegments()
     -> tl::expected<std::vector<NoFSegment>, ErrorCode> {
-    auto mounted_segments =
-        segment_pool_.AcquireReadAccess().SnapshotNoFRegions();
+    auto mounted_segments = storage_pool_.NoFRegions();
 
     std::vector<NoFSegment> result;
     result.reserve(mounted_segments.size());
@@ -3470,8 +3335,7 @@ auto MasterService::GetAllNoFSegments()
 
 auto MasterService::GetNoFSegmentsByName(const std::string& segment_name)
     -> tl::expected<std::vector<NoFSegmentOwnerInfo>, ErrorCode> {
-    const auto owners =
-        segment_pool_.AcquireReadAccess().GetNoFRegionOwners(segment_name);
+    const auto owners = storage_pool_.NoFOwners(segment_name);
     if (owners.empty()) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
@@ -3485,37 +3349,21 @@ auto MasterService::GetNoFSegmentsByName(const std::string& segment_name)
 
 auto MasterService::GetSegmentsDetail()
     -> tl::expected<std::vector<SegmentDetailInfo>, ErrorCode> {
-    auto segment_access = segment_pool_.AcquireReadAccess();
-
     std::vector<SegmentDetailInfo> result;
-    for (const auto& mounted : segment_access.Catalog().Regions()) {
-        if (!IsMemoryRegionKind(mounted.kind)) {
-            continue;
-        }
+    for (const auto& mounted : storage_pool_.MemorySegments()) {
         const Segment& segment = mounted.segment;
         SegmentDetailInfo info;
         info.segment_name = segment.name;
         info.segment_id = segment.id;
-        info.client_id = mounted.client_id;
+        info.client_id = mounted.client;
         info.base_address = segment.base;
         info.size_bytes = segment.size;
         info.te_endpoint = segment.te_endpoint;
         info.protocol = segment.protocol;
 
-        // Query segment status
-        if (const auto* preferred =
-                segment_access.Catalog().FindPreferredByName(
-                    segment.name, RegionMedia::MEMORY)) {
-            info.status = preferred->status;
-        }
-
-        // Query allocator used/capacity
-        size_t used = 0, capacity = 0;
-        (void)segment_access.QueryMemorySegmentUsage(segment.name, used,
-                                                     capacity);
-        info.allocator_used_bytes = used;
-        info.allocator_capacity_bytes = capacity;
-
+        info.status = mounted.status;
+        info.allocator_used_bytes = mounted.usage.used_bytes;
+        info.allocator_capacity_bytes = mounted.usage.capacity_bytes;
         result.push_back(std::move(info));
     }
 
@@ -3524,30 +3372,21 @@ auto MasterService::GetSegmentsDetail()
 
 auto MasterService::QuerySegments(const std::string& segment)
     -> tl::expected<std::pair<size_t, size_t>, ErrorCode> {
-    auto segment_access = segment_pool_.AcquireReadAccess();
-    size_t used = 0, capacity = 0;
-    auto err = segment_access.QueryMemorySegmentUsage(segment, used, capacity);
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
-    }
-    return std::make_pair(used, capacity);
+    auto usage = storage_pool_.MemoryUsage(segment);
+    if (!usage) return tl::make_unexpected(usage.error());
+    return std::make_pair(usage->used_bytes, usage->capacity_bytes);
 }
 
 auto MasterService::QuerySegmentStatus(const std::string& segment_name)
     -> tl::expected<SegmentStatus, ErrorCode> {
-    auto segment_access = segment_pool_.AcquireReadAccess();
-    const auto* mounted = segment_access.Catalog().FindPreferredByName(
-        segment_name, RegionMedia::MEMORY);
-    if (!mounted) {
-        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-    }
-    return mounted->status;
+    auto status = storage_pool_.MemoryStatus(segment_name);
+    if (!status) return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    return *status;
 }
 
 auto MasterService::QuerySegmentStatusById(const UUID& segment_id)
     -> tl::expected<SegmentStatus, ErrorCode> {
-    auto segment_access = segment_pool_.AcquireReadAccess();
-    const auto* mounted = segment_access.Catalog().Find(segment_id);
+    auto mounted = storage_pool_.LookupRegion(segment_id);
     if (!mounted || !IsMemoryRegionKind(mounted->kind)) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
@@ -3865,7 +3704,7 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                     ctx.owners.FindOrCreate(local_disk_desc.client_id)));
             } else if (desc.is_dfs_replica()) {
                 const auto& dfs_desc = desc.get_dfs_descriptor();
-                if (!kvcs_manager_.IsEnabled() ||
+                if (!storage_pool_.Distributed().keyed_objects ||
                     dfs_desc.object_size != standby_meta.size) {
                     NoteLegacyStandbyRejection(ctx, entry,
                                                "invalid_dfs_descriptor");
@@ -3979,29 +3818,8 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
 
 tl::expected<void, ErrorCode> MasterService::SetSegmentStatus(
     const std::string& segment_name, SegmentStatus status) {
-    if (status != SegmentStatus::OK && status != SegmentStatus::DRAINING) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    auto segment_access = segment_pool_.AcquireWriteAccess();
-    if (segment_access.IsDrainSourceFenced(segment_name)) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-
-    const auto* mounted = segment_access.Catalog().FindPreferredByName(
-        segment_name, RegionMedia::MEMORY);
-    if (!mounted) {
-        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-    }
-    if (mounted->status != SegmentStatus::OK &&
-        mounted->status != SegmentStatus::DRAINING) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    auto err = segment_access.SetSegmentStatusByName(segment_name, status);
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
-    }
-    return {};
+    return storage_pool_.ApplyTopology(
+        StoragePool::SetStatus{segment_name, status});
 }
 
 tl::expected<void, ErrorCode> MasterService::RestoreFromStandbySnapshot(
@@ -4171,7 +3989,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
     std::optional<ReplicaID> expected_max_replica_id,
     const WeightMetadataSnapshot* legacy_weight_metadata) {
-    if (dfs_manager_.IsEnabled()) {
+    if (storage_pool_.Distributed().requires_allocator) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: DFS allocator state "
                       "restoration is not supported";
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -4261,8 +4079,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         // would make the replica report the stale endpoint and look readable
         // before the new endpoint remounts.
         const bool already_mounted =
-            segment_pool_.AcquireReadAccess().HasSegmentByEndpoint(
-                seg.transport_endpoint);
+            storage_pool_.HasMemoryEndpoint(seg.transport_endpoint);
         OrphanedSegment orphan;
         orphan.info = seg;
         if (const auto* previous =
@@ -4462,7 +4279,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         restore.FindOrCreate(local_disk_desc.client_id)));
                 } else if (desc.is_dfs_replica()) {
                     const auto& dfs_desc = desc.get_dfs_descriptor();
-                    if (!kvcs_manager_.IsEnabled() ||
+                    if (!storage_pool_.Distributed().keyed_objects ||
                         dfs_desc.object_size != standby_meta.size) {
                         LOG(ERROR)
                             << "RestoreFromStandbySnapshot: invalid DFS "
@@ -4747,14 +4564,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
 
 auto MasterService::QueryIp(const UUID& client_id)
     -> tl::expected<std::vector<std::string>, ErrorCode> {
-    auto segment_access = segment_pool_.AcquireReadAccess();
-    std::vector<Segment> segments;
-    for (const auto& mounted :
-         segment_access.Catalog().ClientRegions(client_id)) {
-        if (IsMemoryRegionKind(mounted.kind)) {
-            segments.push_back(mounted.segment);
-        }
-    }
+    auto segments = storage_pool_.ClientSegments(client_id);
     if (segments.empty()) {
         VLOG(1) << "QueryIp: client_id=" << client_id
                 << " not found or has no segments";
@@ -5110,9 +4920,7 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                                     ReadFollowUps& follow_ups)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
     auto replica_list = GetReadableReplicaDescriptors(metadata);
-    if (dfs_manager_.IsEnabled()) {
-        dfs_manager_.TouchReplicas(key, replica_list);
-    }
+    storage_pool_.Touch(key, replica_list);
 
     if (replica_list.empty()) {
         if (metadata.AllReplicas([](const Replica& replica) {
@@ -5270,250 +5078,26 @@ MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
     return results;
 }
 
-tl::expected<std::vector<Replica>, ErrorCode>
-MasterService::AllocateMemoryReplicas(const ReplicaAllocationRequest& request,
-                                      PlacementDiagnostics* diagnostics) const {
-    switch (allocation_strategy_type_) {
-        case AllocationStrategyType::FREE_RATIO_FIRST:
-            return segment_pool_.AllocateReplicas(
-                request, FreeRatioFirstPlacementPolicy{}, diagnostics);
-        case AllocationStrategyType::CXL:
-            return segment_pool_.AllocateReplicas(
-                request,
-                PreferredOnlyPlacementPolicy(AllocationCandidateKind::CXL),
-                diagnostics);
-        case AllocationStrategyType::SSD_FREE_RATIO_FIRST:
-            return segment_pool_.AllocateReplicas(
-                request,
-                SsdFreeRatioFirstPlacementPolicy{
-                    LocalSSDMetricsView(local_ssd_manager_)},
-                diagnostics);
-        case AllocationStrategyType::LOCAL_FIRST:
-        case AllocationStrategyType::RANDOM:
-        default:
-            return segment_pool_.AllocateReplicas(
-                request, RandomPlacementPolicy{}, diagnostics);
-    }
-}
-
-tl::expected<Replica, ErrorCode> MasterService::AllocateInMemorySegment(
-    std::string_view segment_name, size_t size,
-    std::span<const std::string> preferred_hca_names) const {
-    if (allocation_strategy_type_ == AllocationStrategyType::CXL) {
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-    }
-    return segment_pool_.AllocateInSegment(
-        segment_name, AllocationCandidateKind::NATIVE, size,
-        ReplicaType::MEMORY, preferred_hca_names);
-}
-
-#ifdef USE_NOF
-tl::expected<std::vector<Replica>, ErrorCode>
-MasterService::AllocateNoFReplicas(
-    const ReplicaAllocationRequest& request) const {
-    switch (allocation_strategy_type_) {
-        case AllocationStrategyType::FREE_RATIO_FIRST:
-            return segment_pool_.AllocateReplicas(
-                request, FreeRatioFirstPlacementPolicy{});
-        case AllocationStrategyType::LOCAL_FIRST:
-        case AllocationStrategyType::CXL:
-        case AllocationStrategyType::SSD_FREE_RATIO_FIRST:
-        case AllocationStrategyType::RANDOM:
-        default:
-            return segment_pool_.AllocateReplicas(request,
-                                                  RandomPlacementPolicy{});
-    }
-}
-#endif
-
-auto MasterService::AllocateReplicas(const std::string& key,
+auto MasterService::AllocateReplicas(MetadataAccessorRW& accessor,
                                      uint64_t value_length,
                                      const ReplicateConfig& config,
                                      const std::string& writer_host_id,
                                      bool require_exact_memory_replicas)
     -> tl::expected<std::vector<Replica>, AllocationError> {
     std::vector<Replica> replicas;
-    const auto write_mode = DetermineReplicaWriteMode(config);
-    size_t allocated_memory_replicas = 0;
-    size_t allocated_nof_replicas = 0;
-    bool should_request_memory_eviction = false;
-
-    if (config.replica_num > 0) {
-        auto resolved = ResolvePlacementRequest(config);
-        if (!resolved) {
-            return tl::make_unexpected(resolved.error());
-        }
-        ReplicaAllocationRequest request;
-        request.replicas.size = value_length;
-        request.replicas.count = config.replica_num;
-        request.replicas.type = ReplicaType::MEMORY;
-        request.replicas.candidate_kind = AllocationCandidateKind::NATIVE;
-        if (!config.preferred_segment.empty()) {
-            request.placement.preferred_segment_name = config.preferred_segment;
-        } else {
-            request.placement.preferred_segment_names =
-                config.preferred_segments;
-        }
-        if (StoreHcaAffinityEnabled() && config.preferred_hca_names) {
-            request.placement.preferred_hca_names = *config.preferred_hca_names;
-        }
-        request.placement.fabric_domain = resolved->fabric_domain;
-        request.placement.requester = std::move(resolved->requester);
-        if (!writer_host_id.empty() && !config.fabric_domain &&
-            !config.requester_placement && !config.requester_self_id) {
-            request.host_affinity.writer_host_id = writer_host_id;
-            request.host_affinity.object_key = key;
-        }
-
-        PlacementDiagnostics diagnostics;
-        auto allocation_result = AllocateMemoryReplicas(request, &diagnostics);
-        should_request_memory_eviction =
-            diagnostics.has_sufficient_active_entry_count &&
-            diagnostics.has_serving_capacity_for_size;
-
-        if (!allocation_result.has_value()) {
-            VLOG(1) << "Failed to allocate replicas for key=" << key
-                    << ", error: " << allocation_result.error();
-            if (allocation_result.error() == ErrorCode::INVALID_PARAMS) {
-                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-            }
-            if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
-                MasterMetricManager::instance().inc_put_start_alloc_failures();
-                if (should_request_memory_eviction) {
-                    need_mem_eviction_ = true;
-                    if (eviction_ratio_ > 0.0) {
-                        memory_eviction_->coordinator
-                            .NotifyMemoryAllocFailure();
-                    }
-                }
-                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-            }
-        } else {
-            allocated_memory_replicas = allocation_result->size();
-            replicas = std::move(allocation_result.value());
-        }
+    auto result = storage_pool_.AllocateReplicas(
+        replicas, accessor.GetKey(), value_length, config, writer_host_id,
+        require_exact_memory_replicas);
+    if (!result) {
+        accessor.Guard().Retire(std::move(replicas));
+        if (eviction_ratio_ > 0 && NeedsMemoryEviction())
+            memory_eviction_->coordinator.NotifyMemoryAllocFailure();
+        return tl::make_unexpected(result.error());
     }
-
-#ifdef USE_NOF
-    if (config.nof_replica_num > 0 && segment_pool_.HasNoFRegions()) {
-        ReplicaAllocationRequest nof_request;
-        nof_request.replicas.size = value_length;
-        nof_request.replicas.count = config.nof_replica_num;
-        nof_request.replicas.type = ReplicaType::NOF_SSD;
-        nof_request.replicas.candidate_kind = AllocationCandidateKind::NOF;
-        nof_request.placement.preferred_segment_names =
-            config.preferred_nof_segments;
-
-        auto allocation_result = AllocateNoFReplicas(nof_request);
-
-        if (!allocation_result.has_value()) {
-            VLOG(1) << "Failed to allocate nof replicas for key=" << key
-                    << ", error: " << allocation_result.error();
-            if (allocation_result.error() == ErrorCode::INVALID_PARAMS) {
-                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-            }
-            if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
-                MasterMetricManager::instance().inc_put_start_alloc_failures();
-                need_nof_eviction_ = true;
-                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-            }
-        } else {
-            allocated_nof_replicas = allocation_result->size();
-            for (auto& replica : allocation_result.value()) {
-                replicas.push_back(std::move(replica));
-            }
-        }
-    }
-#endif
-
-    const bool satisfied =
-        require_exact_memory_replicas
-            ? (allocated_memory_replicas == config.replica_num &&
-               allocated_nof_replicas == config.nof_replica_num)
-            : HasExpectedReplicaAllocation(config, allocated_memory_replicas,
-                                           allocated_nof_replicas);
-    if (!satisfied) {
-        if ((config.replica_num > 0 &&
-             allocated_memory_replicas != config.replica_num) ||
-            (config.nof_replica_num > 0 &&
-             allocated_nof_replicas != config.nof_replica_num)) {
-            MasterMetricManager::instance().inc_put_start_alloc_failures();
-            if (config.replica_num > 0 &&
-                allocated_memory_replicas != config.replica_num &&
-                should_request_memory_eviction) {
-                need_mem_eviction_ = true;
-                if (eviction_ratio_ > 0.0) {
-                    memory_eviction_->coordinator.NotifyMemoryAllocFailure();
-                }
-            }
-            if (config.nof_replica_num > 0 &&
-                allocated_nof_replicas != config.nof_replica_num) {
-                need_nof_eviction_ = true;
-            }
-        }
-        VLOG(1) << "Failed to satisfy replica allocation requirement for key="
-                << key << ", requested_memory_replicas=" << config.replica_num
-                << ", allocated_memory_replicas=" << allocated_memory_replicas
-                << ", requested_nof_replicas=" << config.nof_replica_num
-                << ", allocated_nof_replicas=" << allocated_nof_replicas;
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-    }
-
-    // Best-effort / flexible modes may pass the check above with fewer
-    // replicas than requested (see HasExpectedReplicaAllocation). Surface
-    // the degradation so callers and operators can detect the reduced
-    // redundancy instead of failing silently.
-    if (allocated_memory_replicas < config.replica_num ||
-        allocated_nof_replicas < config.nof_replica_num) {
-        MasterMetricManager::instance().inc_put_start_partial_allocations();
-        LOG(WARNING) << "key=" << key << ", action=put_start_partial_allocation"
-                     << ", requested_memory_replicas=" << config.replica_num
-                     << ", allocated_memory_replicas="
-                     << allocated_memory_replicas
-                     << ", requested_nof_replicas=" << config.nof_replica_num
-                     << ", allocated_nof_replicas=" << allocated_nof_replicas;
-    }
-
-    if (use_disk_replica_) {
-        std::string file_path =
-            FileUtil::ResolvePathFromKey(key, root_fs_dir_, cluster_id_);
-        replicas.emplace_back(file_path, value_length,
-                              ReplicaStatus::PROCESSING);
-    }
-
-    if (config.dfs_replica_num > 0) {
-        if (kvcs_manager_.IsEnabled()) {
-            replicas.emplace_back(kvcs_manager_.MakeDescriptor(value_length),
-                                  ReplicaStatus::PROCESSING);
-        } else {
-            auto alloc = dfs_manager_.Allocate(key, value_length);
-            if (!alloc) {
-                return tl::make_unexpected(alloc.error());
-            }
-            replicas.emplace_back(std::move(*alloc), ReplicaStatus::PROCESSING);
-        }
-    }
-
-    // Publish only after the client confirms the complete physical Store.
-    if (config.shared_nvme_kv_replica_num > 0) {
-        auto allocation_id = shared_kv_id_allocator_.Allocate();
-        if (!allocation_id) {
-            dfs_manager_.FreeReplicas(key, replicas);
-            LOG(ERROR) << "Shared KV ID allocation failed: "
-                       << toString(allocation_id.error());
-            return tl::make_unexpected(allocation_id.error());
-        }
-
-        replicas.emplace_back(SharedKvDescriptor{value_length, *allocation_id},
-                              ReplicaStatus::PROCESSING);
-    }
-
-    if (allocated_memory_replicas > 0 &&
-        segment_pool_.GetMemoryUsage().used_ratio() >
-            eviction_high_watermark_ratio_) {
+    if (config.replica_num &&
+        storage_pool_.Usage(RegionMedia::MEMORY).used_ratio() >
+            eviction_high_watermark_ratio_)
         memory_eviction_->coordinator.NotifyMemoryHighWatermark();
-    }
-
     return replicas;
 }
 
@@ -5597,8 +5181,6 @@ auto MasterService::AllocateAndInsertMetadata(
         committed_soft_pin_timeout)
     -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
     assert(!accessor.IsPublished());
-    const std::string& key = accessor.GetKey();
-
     auto grown =
         accessor.Grow(SaturatingMultiply(value_length, config.replica_num));
     if (!grown) {
@@ -5606,7 +5188,7 @@ auto MasterService::AllocateAndInsertMetadata(
     }
 
     auto allocation_result =
-        AllocateReplicas(key, value_length, config, writer_host_id);
+        AllocateReplicas(accessor, value_length, config, writer_host_id);
     if (!allocation_result) {
         return tl::make_unexpected(allocation_result.error());
     }
@@ -5658,8 +5240,7 @@ auto MasterService::PrepareWriteStart(
                    << ", error=dfs_currently_requires_default_tenant";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (config.dfs_replica_num > 0 && !kvcs_manager_.IsEnabled() &&
-        !dfs_manager_.IsEnabled()) {
+    if (config.dfs_replica_num > 0 && !storage_pool_.Distributed().enabled) {
         LOG(ERROR) << "key=" << key
                    << ", dfs_replica_num=" << config.dfs_replica_num
                    << ", error=dfs_service_unavailable";
@@ -5761,22 +5342,45 @@ auto MasterService::CleanupStaleBeforeWrite(const char* why,
 }
 
 template <typename Admit>
-auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
+auto MasterService::AdmitWithDfsRecovery(const ObjectIdentity& object_id,
+                                         const WriteStartPlan& plan,
+                                         uint64_t size,
+                                         const ReplicateConfig& config,
                                          const Admit& admit)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    auto attempt_write = [&]()
+        -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
+        std::unique_lock<std::mutex> group_lock;
+        if (!plan.group_id.empty() &&
+            weight_manager_.IsManagedGroup(plan.group_id)) {
+            group_lock =
+                weight_manager_.LockGroup(object_id.tenant_id, plan.group_id);
+            if (!weight_manager_.AllowsGroupMemberMutation(plan.group_id))
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        auto tier = weight_manager_.ResolveImportMemberTier(
+            object_id.tenant_id, plan.group_id, object_id.user_key, size,
+            plan.residency_affinity_id, config.data_type);
+        if (!tier) return tl::make_unexpected(tier.error());
+        auto result = admit(*tier, group_lock.owns_lock());
+        if (result && group_lock)
+            weight_manager_.RecordImportWrite(object_id.tenant_id,
+                                              plan.group_id);
+        return result;
+    };
+
     // Reclaim at most twice: once behind any concurrent bucket eviction already
     // in flight, then once more if the newly freed bucket was claimed first.
     constexpr size_t kMaxRecoveryAttempts = 2;
-    auto result = admit();
+    auto result = attempt_write();
     for (size_t attempt = 0; attempt < kMaxRecoveryAttempts && !result &&
-                             result.error().dfs_exhaustion_epoch.has_value() &&
                              config.dfs_replica_num > 0;
          ++attempt) {
-        if (!dfs_manager_.TryReclaimOnExhaustion(
-                *result.error().dfs_exhaustion_epoch)) {
+        if (!storage_pool_.RecoverAllocation(result.error())) {
             break;
         }
-        result = admit();
+        result = attempt_write();
     }
     if (!result) {
         return tl::make_unexpected(result.error().code);
@@ -5797,8 +5401,7 @@ void MasterService::DiscardProcessingReplicasLocked(
     auto processing_replicas = PopReplicasWithCacheTotalAccounting(
         metadata, &Replica::fn_is_processing);
     if (!processing_replicas.empty()) {
-        dfs_manager_.FreeReplicas(accessor.GetKey(), processing_replicas);
-        ReleaseLocalDiskUsage(processing_replicas);
+        storage_pool_.ReleaseReplicas(accessor.GetKey(), processing_replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(std::move(processing_replicas),
                                          release_deadline);
@@ -5890,7 +5493,7 @@ auto MasterService::BeginPieceWriteLocked(
         return tl::make_unexpected(grown.error());
     }
     auto allocation_result = AllocateReplicas(
-        accessor.GetKey(), target.total_size, config, plan.writer_host_id,
+        accessor, target.total_size, config, plan.writer_host_id,
         /*require_exact_memory_replicas=*/true);
     if (!allocation_result || allocation_result->size() != config.replica_num) {
         return tl::make_unexpected(allocation_result
@@ -5958,7 +5561,7 @@ auto MasterService::StartPiecePut(const UUID& client_id,
     MetadataAccessorRW accessor(
         this, object_id,
         MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
-    if (auto admitted = accessor.Grow(0); !admitted) {
+    if (auto admitted = accessor.AdmitWrite(); !admitted) {
         return tl::make_unexpected(admitted.error());
     }
     if (accessor.IsPublished() && accessor.GetPieceWrite() == nullptr) {
@@ -6215,67 +5818,23 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
     if (!plan) {
         return tl::make_unexpected(plan.error());
     }
-    std::optional<std::unique_lock<std::mutex>> weight_group_operation_lock;
-    if (!plan->group_id.empty() &&
-        weight_manager_.IsManagedGroup(plan->group_id)) {
-        weight_group_operation_lock.emplace(
-            weight_manager_.LockGroup(object_id.tenant_id, plan->group_id));
-        if (!weight_manager_.AllowsGroupMemberMutation(plan->group_id)) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
-    }
-
-    auto member_tier = weight_manager_.ResolveImportMemberTier(
-        object_id.tenant_id, plan->group_id, key, slice_length,
-        plan->residency_affinity_id, config.data_type);
-    if (!member_tier) return tl::make_unexpected(member_tier.error());
-    if (*member_tier == WeightResidencyState::COLD &&
-        (config.replica_num != 1 || config.nof_replica_num != 0 ||
-         config.dfs_replica_num != 0 ||
-         config.shared_nvme_kv_replica_num != 0)) {
-        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-    }
-
-    struct ColdOwnerGuard {
-        UUID owner;
-        ClientSessionRegistry::SessionGuard session;
-    };
-    std::vector<ColdOwnerGuard> cold_owner_guards;
-    if (*member_tier == WeightResidencyState::COLD) {
-        // Discovery precedes session acquisition. A client can remount
-        // before we lock it, so resolve its endpoint only at reservation.
-        auto owners = local_ssd_manager_.GetWriteEndpointClients();
-        std::sort(owners.begin(), owners.end());
-        cold_owner_guards.reserve(owners.size());
-        for (const auto& owner : owners) {
-            auto guard = client_sessions_.TryAcquireRetainingSession(owner);
-            if (guard) {
-                cold_owner_guards.push_back(
-                    ColdOwnerGuard{owner, std::move(*guard)});
-            }
-        }
-    }
-
-    auto admit = [&]()
-        -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
+    using Admission =
+        tl::expected<std::vector<Replica::Descriptor>, AllocationError>;
+    auto publish = [&](const UUID& owner, const ClientSessionSharedPtr& session,
+                       bool& retry) -> Admission {
         auto now = std::chrono::system_clock::now();
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        std::vector<LocalSsdMountLock::SharedGuard> cold_mount_locks;
-        if (*member_tier == WeightResidencyState::COLD) {
-            cold_mount_locks.reserve(cold_owner_guards.size());
-            for (const auto& candidate : cold_owner_guards) {
-                cold_mount_locks.push_back(
-                    local_ssd_mount_lock_.LockShared(candidate.owner));
-            }
-        }
+        std::optional<StoragePool::LocalSsdWrite> mount_lock;
+        if (session) mount_lock.emplace(storage_pool_, owner);
         // The accessor holds the key across the stale cleanup and the
         // create, so no other writer of the key lands in between.
-        MetadataAccessorRW accessor(this, object_id,
-                                    MetadataAccessorRW::CreateKey{});
-        if (auto admitted = accessor.Grow(0); !admitted) {
+        MetadataAccessorRW accessor(
+            this, object_id,
+            MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
+        if (auto admitted = accessor.AdmitWrite(); !admitted) {
             return tl::make_unexpected(admitted.error());
         }
+        if (accessor.IsPublished()) CleanupInvalidMemoryReplicas(accessor);
         if (auto cleaned =
                 CleanupStaleBeforeWrite("PutStart(stale cleanup)", accessor);
             !cleaned) {
@@ -6297,8 +5856,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                     metadata.GrantReadLease(
                         std::chrono::milliseconds(default_kv_lease_ttl_));
                 }
-                if (*member_tier == WeightResidencyState::COLD &&
-                    !HasReadableReplica(metadata))
+                if (mount_lock && !HasReadableReplica(metadata))
                     return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
             }
@@ -6312,32 +5870,18 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
             DiscardExpiredProcessingObjectLocked(accessor);
         }
 
-        if (*member_tier == WeightResidencyState::COLD) {
-            std::vector<const ColdOwnerGuard*> ordered;
-            ordered.reserve(cold_owner_guards.size());
-            for (const auto& entry : cold_owner_guards) {
-                ordered.push_back(&entry);
+        if (mount_lock) {
+            auto reservation = mount_lock->Reserve(slice_length, session);
+            if (!reservation) {
+                retry = true;
+                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
-            std::stable_partition(ordered.begin(), ordered.end(),
-                                  [&](const ColdOwnerGuard* entry) {
-                                      return entry->owner == client_id;
-                                  });
-            for (const ColdOwnerGuard* candidate : ordered) {
-                auto endpoint = local_ssd_manager_.TryReserveColdWrite(
-                    candidate->owner, slice_length);
-                if (!endpoint) {
-                    continue;
-                }
-                std::vector<Replica> replicas;
-                replicas.emplace_back(
-                    candidate->owner, slice_length, std::move(*endpoint),
-                    ReplicaStatus::PROCESSING, candidate->session.Session());
-                return InsertMetadata(
-                    accessor, client_id, slice_length, config, plan->group_id,
-                    plan->residency_affinity_id, now, plan->soft_pin_request,
-                    std::move(replicas), std::nullopt);
-            }
-            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            std::vector<Replica> replicas;
+            replicas.emplace_back(std::move(*reservation));
+            return InsertMetadata(accessor, client_id, slice_length, config,
+                                  plan->group_id, plan->residency_affinity_id,
+                                  now, plan->soft_pin_request,
+                                  std::move(replicas), std::nullopt);
         }
         return AllocateAndInsertMetadata(
             accessor, client_id, slice_length, config, plan->writer_host_id,
@@ -6345,23 +5889,47 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
             plan->soft_pin_request, std::nullopt);
     };
 
+    auto admit = [&](WeightResidencyState tier, bool) -> Admission {
+        bool retry = false;
+        if (tier != WeightResidencyState::COLD)
+            return publish(client_id, {}, retry);
+        if (config.replica_num != 1 || config.nof_replica_num != 0 ||
+            config.dfs_replica_num != 0 ||
+            config.shared_nvme_kv_replica_num != 0)
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+
+        // Prefer the writer. Each attempt releases its key, mount and session
+        // before trying another client. Only a failed reservation is retryable.
+        for (const auto& owner : storage_pool_.ColdWriteCandidates(client_id)) {
+            auto guard = client_sessions_.TryAcquireRetainingSession(owner);
+            if (!guard) continue;
+            retry = false;
+            auto result = publish(owner, guard->Session(), retry);
+            if (!retry) return result;
+        }
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    };
+
     // Tenant over-quota remains a background-eviction concern. Bucket-count
     // exhaustion is different: see AdmitWithDfsRecovery.
-    auto result = AdmitWithDfsRecovery(config, admit);
-    if (result && weight_group_operation_lock) {
-        weight_manager_.RecordImportWrite(object_id.tenant_id, plan->group_id);
-    }
-    return result;
+    return AdmitWithDfsRecovery(object_id, *plan, slice_length, config, admit);
 }
 
 tl::expected<std::string, ErrorCode> MasterService::ValidateColdWrite(
     const ColdWriteRequest& request) {
     std::shared_lock lock(master_state_mutex_);
-    if (!HasMountedLocalDiskSegment(request.owner))
+    auto mount_lock = storage_pool_.LockLocalSsd(request.owner);
+    if (!mount_lock.mount())
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     MetadataAccessorRW accessor(
         this,
         MakeObjectIdentityForRequest(request.key, TenantId(request.tenant)));
+    return ValidateColdWriteLocked(request, accessor, mount_lock.mount());
+}
+
+tl::expected<std::string, ErrorCode> MasterService::ValidateColdWriteLocked(
+    const ColdWriteRequest& request, MetadataAccessorRW& accessor,
+    const LocalSsdManager::Mount& mount) {
     if (!accessor.Exists())
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     auto& metadata = accessor.Get();
@@ -6380,6 +5948,8 @@ tl::expected<std::string, ErrorCode> MasterService::ValidateColdWrite(
                                  .time_since_epoch())
                              .count())) &&
                    replica.is_local_disk_replica() &&
+                   replica.local_disk_data().mount == mount &&
+                   !replica.has_stale_local_disk_client() &&
                    replica.get_local_disk_client_id() == request.owner;
         }))
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
@@ -6417,20 +5987,26 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
     if (recovery->has_operation)
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     const auto token = recovery->token;
+    if (token.current_owner != owner &&
+        storage_pool_.HasLocalSsd(token.current_owner) &&
+        client_sessions_.TryAcquireRetainingSession(token.current_owner))
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     auto owner_guard = client_sessions_.TryAcquireRetainingSession(owner);
     if (!owner_guard)
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     const TenantId tenant(identity.tenant_id);
+    const auto session = owner_guard->Session();
+    const auto other_live_owner = [&](const Replica& replica) {
+        const auto other = replica.get_local_disk_client_id();
+        return other && *other != owner &&
+               !replica.has_stale_local_disk_client();
+    };
+    LocalSsdManager::Mount mount;
     {
         std::shared_lock lock(master_state_mutex_);
-        // An unmounted disk has already relinquished its routes. Otherwise
-        // recovery must wait for the old incarnation's terminal fence.
-        if (token.current_owner != owner &&
-            HasMountedLocalDiskSegment(token.current_owner) &&
-            client_sessions_.TryAcquireRetainingSession(token.current_owner))
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        if (!local_ssd_manager_.GetWriteEndpoint(owner))
+        auto write = storage_pool_.LockLocalSsd(owner);
+        mount = write.mount();
+        if (!write.Endpoint())
             return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
         MetadataAccessorRO accessor(this,
                                     MakeObjectIdentity(request.key, tenant));
@@ -6441,24 +6017,24 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
                 metadata.client_id != token.writer ||
                 metadata.GetPart(0).checksum() != token.checksum)
                 return tl::make_unexpected(ErrorCode::INVALID_WRITE);
-            for (const auto& replica : metadata.GetAllReplicas()) {
-                const auto other = replica.get_local_disk_client_id();
-                if (other && *other != owner &&
-                    client_sessions_.TryAcquireRetainingSession(*other))
-                    return tl::make_unexpected(
-                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-            }
+            if (metadata.HasReplica(other_live_owner))
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
     }
+    owner_guard.reset();
     // Persist the owner CAS before publishing its route. A crash between the
     // two leaves a retryable token, never a second live owner.
     auto rebound = weight_manager_.ReattachColdReplica(
-        identity, token.reservation, token.current_owner, owner);
+        identity, token.reservation, token.current_owner, owner, group_lock);
     if (!rebound) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    auto retained = client_sessions_.TryAcquireRetainingSession(owner);
+    if (!retained || retained->Session() != session)
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     std::shared_lock lock(master_state_mutex_);
-    auto mount_lock = local_ssd_mount_lock_.LockShared(owner);
-    const auto write_endpoint = local_ssd_manager_.GetWriteEndpoint(owner);
-    if (!write_endpoint)
+    auto mount_lock = storage_pool_.LockLocalSsd(owner);
+    const auto write_endpoint = mount_lock.Endpoint();
+    if (!write_endpoint || !mount || mount != mount_lock.mount())
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     auto current = weight_manager_.GetColdReplica(request.group_id, request.key,
                                                   request.reservation);
@@ -6479,15 +6055,20 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
     auto& metadata = accessor.Get();
     if (metadata.group_id != request.group_id ||
         metadata.TotalLength() != token.size ||
-        metadata.client_id != token.writer)
+        metadata.client_id != token.writer ||
+        metadata.GetPart(0).checksum() != token.checksum)
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    if (metadata.HasReplica(other_live_owner))
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     if (metadata.HasReplica([&](const Replica& replica) {
             return replica.is_completed() &&
-                   replica.get_local_disk_client_id() == owner;
+                   replica.get_local_disk_client_id() == owner &&
+                   replica.local_disk_data().mount == mount;
         }))
         return {};
     Replica recovered(owner, token.size, *write_endpoint,
-                      ReplicaStatus::COMPLETE, owner_guard->Session());
+                      ReplicaStatus::COMPLETE, session);
+    recovered.bindLocalDiskMount(mount);
     if (ha_journal_.IsActive()) {
         std::vector<Replica::Descriptor> post;
         for (const auto& replica : metadata.GetAllReplicas())
@@ -6501,22 +6082,32 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
     }
     auto removed = PopReplicasWithCacheTotalAccounting(
         metadata, &Replica::fn_is_local_disk_replica);
-    ReleaseLocalDiskUsage(removed);
+    storage_pool_.ReleaseReplicas(request.key, removed);
+    accessor.Guard().Retire(std::move(removed));
     std::vector<Replica> replicas;
     replicas.emplace_back(std::move(recovered));
     metadata.AddReplicas(std::move(replicas));
     SyncCacheTotalAccounting(metadata);
-    local_ssd_manager_.AdjustUsedBytes(owner, token.size);
+    mount_lock.Charge(token.size);
     return {};
 }
 
 tl::expected<void, ErrorCode> MasterService::FinishColdWrite(
     const ColdWriteRequest& request) {
-    auto valid = ValidateColdWrite(request);
+    // A preflight is advisory. A remount must not land between the final
+    // reservation check and publication, even when the UUID stays the same.
+    std::shared_lock lock(master_state_mutex_);
+    auto write = storage_pool_.LockLocalSsd(request.owner);
+    if (!write.mount())
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    MetadataAccessorRW accessor(
+        this,
+        MakeObjectIdentityForRequest(request.key, TenantId(request.tenant)));
+    auto valid = ValidateColdWriteLocked(request, accessor, write.mount());
     if (!valid) return tl::make_unexpected(valid.error());
-    return PutEnd(request.writer, ObjectMeta{request.key, request.checksum},
-                  TenantId(request.tenant), ReplicaType::LOCAL_DISK,
-                  request.reservation);
+    return PutEndLocked(accessor, request.writer,
+                        ObjectMeta{request.key, request.checksum},
+                        ReplicaType::LOCAL_DISK, request.reservation);
 }
 
 auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
@@ -6526,7 +6117,50 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     const auto& key = object_meta.key;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
+    // A direct LOCAL_DISK completion has no owner in its arguments. Read
+    // the owner first, release the key, then take the mount gate above it.
+    if (replica_type == ReplicaType::LOCAL_DISK || cold_reservation) {
+        if (replica_type != ReplicaType::LOCAL_DISK)
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        std::optional<UUID> owner;
+        {
+            MetadataAccessorRO lookup(this, object_id);
+            if (!lookup.Exists())
+                return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+            for (const auto& replica : lookup.Get().GetAllReplicas()) {
+                if (!replica.is_local_disk_replica() ||
+                    (cold_reservation && replica.id() != *cold_reservation))
+                    continue;
+                owner = replica.get_local_disk_client_id();
+                cold_reservation = replica.id();
+                break;
+            }
+        }
+        if (!owner) return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        auto write = storage_pool_.LockLocalSsd(*owner);
+        MetadataAccessorRW accessor(this, object_id);
+        if (!write.mount() || !accessor.Exists() ||
+            !accessor.Get().HasReplica([&](const Replica& replica) {
+                return replica.id() == *cold_reservation &&
+                       replica.is_local_disk_replica() &&
+                       replica.local_disk_data().mount == write.mount() &&
+                       !replica.has_stale_local_disk_client() &&
+                       (replica.is_processing() || replica.is_completed());
+            }))
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        return PutEndLocked(accessor, client_id, object_meta, replica_type,
+                            cold_reservation);
+    }
     MetadataAccessorRW accessor(this, object_id);
+    return PutEndLocked(accessor, client_id, object_meta, replica_type,
+                        std::nullopt);
+}
+
+tl::expected<void, ErrorCode> MasterService::PutEndLocked(
+    MetadataAccessorRW& accessor, const UUID& client_id,
+    const ObjectMeta& object_meta, ReplicaType replica_type,
+    std::optional<ReplicaID> cold_reservation) {
+    const auto& key = object_meta.key;
     if (!accessor.Exists()) {
         LOG(ERROR) << "key=" << key << ", error=object_not_found";
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
@@ -6549,16 +6183,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             object_meta.shared_kv_allocation_id) {
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
-    if (cold_reservation && !metadata.HasReplica([&](const Replica& replica) {
-            return replica.id() == *cold_reservation &&
-                   replica.is_local_disk_replica() &&
-                   (replica.is_processing() || replica.is_completed()) &&
-                   HasMountedLocalDiskSegment(
-                       replica.get_local_disk_client_id().value());
-        }))
-        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
-
-    auto is_target_replica = [replica_type](const Replica& replica) {
+    auto is_target_replica = [replica_type,
+                              cold_reservation](const Replica& replica) {
+        if (cold_reservation) return replica.id() == *cold_reservation;
         if (replica_type == ReplicaType::ALL) {
             return (replica.is_memory_replica() &&
                     !replica.has_invalid_mem_handle()) ||
@@ -6603,21 +6230,15 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
 
     // Do not take the group lock while holding the object shard. The guard
     // arbitrates timeout admission without holding a lock across durability.
-    auto import_write = weight_manager_.TrackImportWrite(object_id.tenant_id,
+    auto import_write = weight_manager_.TrackImportWrite(accessor.GetTenantId(),
                                                          metadata.group_id);
     if (!import_write) {
         return tl::make_unexpected(import_write.error());
     }
 
-    if (dfs_manager_.UsesImmutableBuckets() &&
-        (replica_type == ReplicaType::ALL ||
-         replica_type == ReplicaType::DFS)) {
-        auto committed =
-            dfs_manager_.CommitPendingReplicas(key, metadata.GetAllReplicas());
-        if (!committed) {
-            return tl::make_unexpected(committed.error());
-        }
-    }
+    auto committed = storage_pool_.CommitReplicas(key, replica_type,
+                                                  metadata.GetAllReplicas());
+    if (!committed) return tl::make_unexpected(committed.error());
 
     const bool had_completed_replica =
         metadata.HasReplica(&Replica::fn_is_completed);
@@ -6638,7 +6259,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             metadata.CommitSessionTag(replica.id());
             replica.mark_complete();
             if (replica.is_dfs_replica()) {
-                dfs_manager_.Touch(key, replica.get_dfs_descriptor());
+                storage_pool_.Touch(key, replica.get_dfs_descriptor());
             }
         });
 
@@ -6667,7 +6288,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     if (ha_journal_.IsActive()) {
         std::string payload = SerializeMetadataForOpLog(metadata);
         auto result = AppendOpLogVisibleBeforeDurable(
-            OpType::PUT_END, object_id.tenant_id.value(), key, payload);
+            OpType::PUT_END, accessor.GetTenantId().value(), key, payload);
         if (!result) {
             LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
                          << ", err=" << static_cast<int>(result.error());
@@ -6737,6 +6358,21 @@ auto MasterService::AddReplica(const UUID& client_id, const std::string& key,
     return AddReplicaForRetainedClient(client_id, key, tenant_id, replica);
 }
 
+namespace {
+// A durable removal owns its replica ID until finalization. A rescan can
+// refresh a live reservation only on the mount that issued it.
+bool ConflictsWithLocalDiskReport(const ObjectMetadata& metadata,
+                                  const Replica& incoming) {
+    return metadata.HasReplica([&](const Replica& existing) {
+        if (!existing.is_local_disk_replica()) return false;
+        return existing.status() == ReplicaStatus::REMOVED ||
+               (existing.is_processing() &&
+                existing.local_disk_data().mount !=
+                    incoming.local_disk_data().mount);
+    });
+}
+}  // namespace
+
 auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
                                                 const std::string& key,
                                                 const TenantId& tenant_id,
@@ -6760,12 +6396,12 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     // registration check and the KeySlot write below, so a concurrent
     // UnmountLocalDiskSegment cannot land its deregistration + sweep in
     // between without blocking unrelated clients.
-    LocalSsdMountLock::SharedGuard mount_lock;
-    if (offload_config_.enable_offload) {
-        mount_lock = local_ssd_mount_lock_.LockShared(client_id);
-    }
+    auto mount_lock = storage_pool_.LockLocalSsd(client_id);
+    const auto& mount = mount_lock.mount();
     if (offload_config_.enable_offload &&
-        !HasMountedLocalDiskSegment(client_id)) {
+        (!mount ||
+         (replica.is_local_disk_replica() && replica.local_disk_data().mount &&
+          replica.local_disk_data().mount != mount))) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
     const ObjectIdentity object_id{normalized_tenant, key};
@@ -6788,6 +6424,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    replica.bindLocalDiskMount(mount);
+    if (ConflictsWithLocalDiskReport(metadata, replica))
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     const bool replacing_existing =
         metadata.HasReplica(&Replica::fn_is_local_disk_replica);
 
@@ -6830,6 +6469,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     }
 
     if (!replacing_existing) {
+        mount_lock.Charge(replica.local_disk_data().object_size);
         std::vector<Replica> replicas;
         replicas.emplace_back(std::move(replica));
         metadata.AddReplicas(std::move(replicas));
@@ -6843,17 +6483,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
                    rep.get_descriptor().get_local_disk_descriptor().client_id ==
                        client_id;
         },
-        [&replica](Replica& rep) {
-            rep.get_descriptor()
-                .get_local_disk_descriptor()
-                .transport_endpoint = replica.get_descriptor()
-                                          .get_local_disk_descriptor()
-                                          .transport_endpoint;
-            rep.get_descriptor().get_local_disk_descriptor().object_size =
-                replica.get_descriptor()
-                    .get_local_disk_descriptor()
-                    .object_size;
-        });
+        [&](Replica& rep) { mount_lock.Update(rep, replica); });
     return false;
 }
 
@@ -7044,36 +6674,21 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     if (!plan) {
         return tl::make_unexpected(plan.error());
     }
-    std::optional<std::unique_lock<std::mutex>> weight_group_operation_lock;
-    if (!plan->group_id.empty() &&
-        weight_manager_.IsManagedGroup(plan->group_id)) {
-        weight_group_operation_lock.emplace(
-            weight_manager_.LockGroup(object_id.tenant_id, plan->group_id));
-        if (!weight_manager_.AllowsGroupMemberMutation(plan->group_id)) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
-    }
     const std::string& writer_host_id = plan->writer_host_id;
     const std::string& group_id = plan->group_id;
     const std::string& residency_affinity_id = plan->residency_affinity_id;
     const ResolvedSoftPinRequest& soft_pin_request = plan->soft_pin_request;
 
-    auto member_tier = weight_manager_.ResolveImportMemberTier(
-        object_id.tenant_id, group_id, key, slice_length, residency_affinity_id,
-        config.data_type);
-    if (!member_tier) return tl::make_unexpected(member_tier.error());
-    if (*member_tier == WeightResidencyState::COLD)
-        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-
-    ReplicateConfig allocation_config = config;
-    std::string allocation_group_id = group_id;
-    std::string allocation_session_id;
-    std::string allocation_residency_affinity_id = residency_affinity_id;
-    std::optional<std::chrono::system_clock::time_point>
-        allocation_committed_soft_pin_timeout;
-    auto admit = [&]()
+    auto admit = [&](WeightResidencyState tier, bool group_locked)
         -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
+        if (tier == WeightResidencyState::COLD)
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        ReplicateConfig allocation_config = config;
+        std::string allocation_group_id = group_id;
+        std::string allocation_session_id;
+        std::string allocation_residency_affinity_id = residency_affinity_id;
+        std::optional<std::chrono::system_clock::time_point>
+            allocation_committed_soft_pin_timeout;
         auto now = std::chrono::system_clock::now();
         {
             // --- Lock acquisition ---
@@ -7086,7 +6701,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             MetadataAccessorRW accessor(
                 this, object_id,
                 MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
-            if (auto admitted = accessor.Grow(0); !admitted) {
+            if (auto admitted = accessor.AdmitWrite(); !admitted) {
                 return tl::make_unexpected(admitted.error());
             }
 
@@ -7115,7 +6730,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
 
             // Managed writes must acquire the group lock before the shard
             // lock. Require an explicit group before any stale cleanup.
-            if (accessor.IsPublished() && !weight_group_operation_lock &&
+            if (accessor.IsPublished() && !group_locked &&
                 weight_manager_.IsManagedGroup(accessor.Get().group_id)) {
                 return tl::make_unexpected(
                     ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -7191,20 +6806,9 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // or modifying metadata; callers can explicitly replace
                 // instead.
                 if (metadata.TotalLength() == slice_length) {
-                    auto access = segment_pool_.AcquireReadAccess();
-                    if (metadata.HasReplica([&](const Replica& replica) {
-                            if (!replica.is_completed() ||
-                                !replica.is_memory_replica())
-                                return false;
-                            for (const auto& name :
-                                 replica.get_segment_names()) {
-                                if (name &&
-                                    !access.IsFabricEligible(
-                                        *name, placement->fabric_domain))
-                                    return true;
-                            }
-                            return false;
-                        }))
+                    if (!storage_pool_.IsFabricEligible(
+                            metadata.GetAllReplicas(),
+                            placement->fabric_domain))
                         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                 }
 
@@ -7294,7 +6898,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         const size_t existing_nof_replicas =
                             metadata.CountReplicas(&Replica::fn_is_nof_replica);
                         restore_missing_bucket_dfs =
-                            dfs_manager_.UsesImmutableBuckets() &&
+                            storage_pool_.Distributed().immutable_extents &&
                             existing_memory_replicas == config.replica_num &&
                             existing_nof_replicas == config.nof_replica_num &&
                             existing_dfs_replicas == 0 &&
@@ -7330,7 +6934,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 }
 
                 const bool has_bucket_dfs_replica =
-                    dfs_manager_.UsesImmutableBuckets() &&
+                    storage_pool_.Distributed().immutable_extents &&
                     metadata.HasReplica(&Replica::fn_is_dfs_replica);
                 if (metadata.TotalLength() == slice_length && !has_read_lease &&
                     !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
@@ -7414,8 +7018,9 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     if (!grown) {
                         return tl::make_unexpected(grown.error());
                     }
-                    auto allocation_result = AllocateReplicas(
-                        key, slice_length, allocation_config, writer_host_id);
+                    auto allocation_result =
+                        AllocateReplicas(accessor, slice_length,
+                                         allocation_config, writer_host_id);
                     if (!allocation_result) {
                         return tl::make_unexpected(allocation_result.error());
                     }
@@ -7438,7 +7043,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 auto old_replicas =
                     PopReplicasWithCacheTotalAccounting(metadata);
                 if (!old_replicas.empty()) {
-                    dfs_manager_.FreeReplicas(key, old_replicas);
+                    storage_pool_.ReleaseReplicas(key, old_replicas);
                     std::lock_guard lock(discarded_replicas_mutex_);
                     discarded_replicas_.emplace_back(std::move(old_replicas),
                                                      release_at);
@@ -7479,11 +7084,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     // Over-quota is rejected outright. Making room is the namespace policy's
     // maintenance pass, not the write path's: this write fails, the evictor
     // builds headroom, the next one succeeds.
-    auto result = AdmitWithDfsRecovery(config, admit);
-    if (result && weight_group_operation_lock) {
-        weight_manager_.RecordImportWrite(object_id.tenant_id, group_id);
-    }
-    return result;
+    return AdmitWithDfsRecovery(object_id, *plan, slice_length, config, admit);
 }
 
 auto MasterService::UpsertEnd(const UUID& client_id,
@@ -7605,9 +7206,9 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
-    const bool supports_dfs_condition = replica_type == ReplicaType::DFS &&
-                                        expected_replica_id != nullptr &&
-                                        kvcs_manager_.IsEnabled();
+    const bool supports_dfs_condition =
+        replica_type == ReplicaType::DFS && expected_replica_id != nullptr &&
+        storage_pool_.Distributed().keyed_objects;
     if (replica_type != ReplicaType::DISK &&
         replica_type != ReplicaType::LOCAL_DISK && !supports_dfs_condition) {
         LOG(ERROR) << "key=" << key
@@ -7615,7 +7216,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    auto target_pred = [this, replica_type, &client_id,
+    auto target_pred = [replica_type, &client_id,
                         expected_replica_id](const Replica& r) {
         if (replica_type == ReplicaType::DISK) {
             return r.is_disk_replica();
@@ -7624,8 +7225,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
                    r.get_descriptor().get_local_disk_descriptor().client_id ==
                        client_id;
         } else if (replica_type == ReplicaType::DFS) {
-            return kvcs_manager_.IsEnabled() &&
-                   expected_replica_id != nullptr && r.is_dfs_replica() &&
+            return expected_replica_id != nullptr && r.is_dfs_replica() &&
                    r.id() == *expected_replica_id;
         }
         return false;
@@ -7898,21 +7498,11 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     if (!dynamic_copy) {
-        auto segment_access = segment_pool_.AcquireReadAccess();
-        for (const auto& tgt_segment : tgt_segments) {
-            if (!segment_access.ExistsMemorySegmentName(tgt_segment)) {
-                LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                           << ", error=target_segment_not_found";
-                return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-            }
-            if (!segment_access.IsMemorySegmentAllocatable(tgt_segment)) {
-                LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                           << ", error=target_segment_not_allocatable";
-                return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-            }
-        }
+        auto valid = storage_pool_.ValidateTargets(tgt_segments);
+        if (!valid) return tl::make_unexpected(valid.error());
     }
+    // Partial targets must outlive the key guard on every early return.
+    std::vector<Replica> replicas;
     MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
         LOG(ERROR) << "key=" << key << ", object not found";
@@ -7951,20 +7541,8 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
     if (dynamic_copy) {
-        auto segment_access = segment_pool_.AcquireReadAccess();
-        for (const auto& tgt_segment : tgt_segments) {
-            if (!segment_access.ExistsMemorySegmentName(tgt_segment)) {
-                LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                           << ", error=target_segment_not_found";
-                return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-            }
-            if (!segment_access.IsMemorySegmentAllocatable(tgt_segment)) {
-                LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                           << ", error=target_segment_not_allocatable";
-                return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-            }
-        }
+        auto valid = storage_pool_.ValidateTargets(tgt_segments);
+        if (!valid) return tl::make_unexpected(valid.error());
     }
 
     auto source = metadata.GetReplicaBySegmentName(src_segment);
@@ -7986,7 +7564,6 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
         return tl::make_unexpected(grown.error());
     }
 
-    std::vector<Replica> replicas;
     replicas.reserve(new_replica_count);
     std::vector<std::string> new_target_segments;
     new_target_segments.reserve(new_replica_count);
@@ -8004,13 +7581,12 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
             // Skip used segments.
             continue;
         }
-        if (!segment_pool_.AcquireReadAccess().CanCopyWithinFabric(
-                src_segment, tgt_segment)) {
+        if (!storage_pool_.CanCopyWithinFabric(src_segment, tgt_segment)) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
 
-        auto replica =
-            AllocateInMemorySegment(tgt_segment, metadata.TotalLength());
+        auto replica = storage_pool_.AllocateInMemorySegment(
+            tgt_segment, metadata.TotalLength());
         if (!replica.has_value()) {
             LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
                        << ", failed to allocate replica";
@@ -8305,20 +7881,12 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     {
-        auto segment_access = segment_pool_.AcquireReadAccess();
-        if (!segment_access.ExistsMemorySegmentName(tgt_segment)) {
-            LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                       << ", error=target_segment_not_found";
-            return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-        }
-        if (!segment_access.IsMemorySegmentAllocatable(tgt_segment)) {
-            LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                       << ", error=target_segment_not_allocatable";
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
+        auto valid = storage_pool_.ValidateTargets({&tgt_segment, 1});
+        if (!valid) return tl::make_unexpected(valid.error());
     }
 
+    // Partial targets must outlive the key guard on every early return.
+    std::vector<Replica> replicas;
     MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
         LOG(ERROR) << "key=" << key << ", object not found";
@@ -8353,13 +7921,11 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
 
-    std::vector<Replica> replicas;
     // See CopyStart: target allocation owns its own Client guard and must not
     // be nested under the source executor's guard. The key's lock keeps
     // terminal cleanup ordered after this already-admitted MoveStart.
     serving_guard.reset();
-    if (!segment_pool_.AcquireReadAccess().CanCopyWithinFabric(src_segment,
-                                                               tgt_segment)) {
+    if (!storage_pool_.CanCopyWithinFabric(src_segment, tgt_segment)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const bool needs_target = target == nullptr;
@@ -8369,8 +7935,8 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
         return tl::make_unexpected(grown.error());
     }
     if (needs_target) {
-        auto replica =
-            AllocateInMemorySegment(tgt_segment, metadata.TotalLength());
+        auto replica = storage_pool_.AllocateInMemorySegment(
+            tgt_segment, metadata.TotalLength());
         if (!replica.has_value()) {
             LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
                        << ", failed to allocate replica";
@@ -8578,7 +8144,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
                 return replica.id() == source_id;
             });
         if (!source_replica.empty()) {
-            dfs_manager_.FreeReplicas(key, source_replica);
+            storage_pool_.ReleaseReplicas(key, source_replica);
             std::lock_guard lock(discarded_replicas_mutex_);
             discarded_replicas_.emplace_back(std::move(source_replica),
                                              release_at);
@@ -9118,21 +8684,22 @@ MasterService::GetStorageConfig() const {
 void MasterService::RegisterLocalSsdClient(const UUID& client_id,
                                            bool enable_offloading,
                                            const std::string& write_endpoint) {
-    auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
-    local_ssd_manager_.RegisterClient(client_id, write_endpoint);
+    auto mount_lock = storage_pool_.ApplyTopology(
+        StoragePool::MountLocalSsd{client_id, write_endpoint});
     local_ssd_task_dispatcher_.RegisterClient(client_id, enable_offloading);
 }
 
 std::optional<MasterService::LocalSsdUnregisterResult>
 MasterService::UnregisterLocalSsdClient(const UUID& client_id) {
-    auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
-    auto capacity = local_ssd_manager_.UnregisterClient(client_id);
+    auto [mount_lock, mount, capacity] =
+        storage_pool_.ApplyTopology(StoragePool::UnmountLocalSsd{client_id});
     auto ended = local_ssd_task_dispatcher_.UnregisterClient(client_id);
     if (!capacity && !ended) {
         return std::nullopt;
     }
     DCHECK_EQ(capacity.has_value(), ended.has_value());
     return LocalSsdUnregisterResult{
+        .mount = std::move(mount),
         .reported_capacity = capacity.value_or(0),
         .ended_offloads = std::move(ended).value_or(
             std::vector<LocalSsdTaskDispatcher::EndedOffload>{})};
@@ -9203,15 +8770,11 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
     // Explicit unmount removes this owner's disk replicas even while its
     // session still retains resources; generic stale-session cleanup would
     // deliberately preserve them.
-    ClearLocalDiskHandlesOwnedBy(client_id);
+    ClearLocalDiskHandlesOwnedBy(client_id, unregistered->mount);
 
     LOG(INFO) << "client_id=" << client_id
               << ", action=unmount_local_disk_segment_by_request";
     return {};
-}
-
-bool MasterService::HasMountedLocalDiskSegment(const UUID& client_id) {
-    return local_ssd_manager_.HasClient(client_id);
 }
 
 auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
@@ -9279,27 +8842,8 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    auto capacity =
-        local_ssd_manager_.ReportCapacity(client_id, ssd_total_capacity_bytes);
-    if (!capacity) {
-        if (capacity.error() == ErrorCode::SEGMENT_NOT_FOUND) {
-            LOG(ERROR) << "Local disk segment not found with client id = "
-                       << client_id;
-        }
-        return tl::make_unexpected(capacity.error());
-    }
-    int64_t old_capacity = capacity->previous_bytes;
-    if (ssd_total_capacity_bytes != old_capacity) {
-        if (old_capacity > 0) {
-            MasterMetricManager::instance().dec_total_file_capacity(
-                old_capacity);
-        }
-        if (ssd_total_capacity_bytes > 0) {
-            MasterMetricManager::instance().inc_total_file_capacity(
-                ssd_total_capacity_bytes);
-        }
-    }
-    return {};
+    return storage_pool_.LockLocalSsd(client_id).ReportCapacity(
+        ssd_total_capacity_bytes);
 }
 
 auto MasterService::NotifyOffloadSuccess(
@@ -9397,7 +8941,6 @@ auto MasterService::NotifyOffloadSuccess(
                         metadata.transport_endpoint, ReplicaStatus::COMPLETE,
                         owner_session);
         bool handled_existing_object = false;
-        bool added_new_local_disk_replica = false;
         {
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
@@ -9410,12 +8953,11 @@ auto MasterService::NotifyOffloadSuccess(
             // metadata write below, so the check and write cannot straddle
             // UnmountLocalDiskSegment's exclusive deregistration without
             // stalling unrelated clients.
-            LocalSsdMountLock::SharedGuard mount_lock;
-            if (offload_config_.enable_offload) {
-                mount_lock = local_ssd_mount_lock_.LockShared(client_id);
-            }
-            const bool segment_mounted = !offload_config_.enable_offload ||
-                                         HasMountedLocalDiskSegment(client_id);
+            auto mount_lock = storage_pool_.LockLocalSsd(client_id);
+            const auto& mount = mount_lock.mount();
+            replica.bindLocalDiskMount(mount);
+            const bool segment_mounted =
+                !offload_config_.enable_offload || mount;
             MetadataAccessorRW accessor(this, request_object_id);
             if (accessor.Exists()) {
                 auto& obj_metadata = accessor.Get();
@@ -9459,6 +9001,10 @@ auto MasterService::NotifyOffloadSuccess(
                         // The offload bookkeeping above still ran; only the
                         // registration is refused.
                         refused_unmounted = true;
+                    } else if (ConflictsWithLocalDiskReport(obj_metadata,
+                                                            replica)) {
+                        batch_error = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+                        break;
                     } else if (!obj_metadata.HasReplica(
                                    &Replica::fn_is_local_disk_replica)) {
                         std::vector<Replica> replicas;
@@ -9467,7 +9013,7 @@ auto MasterService::NotifyOffloadSuccess(
                         SyncCacheTotalAccounting(obj_metadata);
                         MasterMetricManager::instance().inc_offload_completed(
                             UuidToString(client_id));
-                        added_new_local_disk_replica = true;
+                        mount_lock.Charge(metadata.data_size);
                     } else {
                         obj_metadata.VisitReplicas(
                             [client_id](const Replica& rep) {
@@ -9476,19 +9022,8 @@ auto MasterService::NotifyOffloadSuccess(
                                                .get_local_disk_descriptor()
                                                .client_id == client_id;
                             },
-                            [&replica](Replica& rep) {
-                                rep.get_descriptor()
-                                    .get_local_disk_descriptor()
-                                    .transport_endpoint =
-                                    replica.get_descriptor()
-                                        .get_local_disk_descriptor()
-                                        .transport_endpoint;
-                                rep.get_descriptor()
-                                    .get_local_disk_descriptor()
-                                    .object_size =
-                                    replica.get_descriptor()
-                                        .get_local_disk_descriptor()
-                                        .object_size;
+                            [&](Replica& rep) {
+                                mount_lock.Update(rep, replica);
                             });
                     }
                     // Under the key's lock, so the release that publishes
@@ -9546,10 +9081,6 @@ auto MasterService::NotifyOffloadSuccess(
                 batch_error = res.error();
                 break;
             }
-            added_new_local_disk_replica = res.value();
-        }
-        if (metadata.data_size > 0 && added_new_local_disk_replica) {
-            local_ssd_manager_.AdjustUsedBytes(client_id, metadata.data_size);
         }
     }
     if (tracked_ended) {
@@ -9597,9 +9128,7 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushOffloadingQueue(
     if (!source_session) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    const auto client_id =
-        segment_pool_.AcquireReadAccess().Catalog().FindOwnerClientId(
-            segment_name, RegionMedia::MEMORY);
+    const auto client_id = storage_pool_.MemoryOwner(segment_name);
     if (!client_id) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
@@ -9610,9 +9139,7 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushOffloadingQueue(
     }
     tl::expected<uint64_t, ErrorCode> queued;
     {
-        auto read_access = segment_pool_.AcquireReadAccess();
-        if (read_access.Catalog().FindOwnerClientId(
-                segment_name, RegionMedia::MEMORY) != client_id ||
+        if (storage_pool_.MemoryOwner(segment_name) != client_id ||
             !TryGetReadableReplicaDescriptor(replica, source_descriptor)) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -9933,9 +9460,8 @@ MasterService::SubmitReplicaActionProposalLocked(
 
     std::optional<DynamicReplicationController::Plan> plan;
     {
-        auto segment_access = segment_pool_.AcquireReadAccess();
         plan = dynamic_replication_.SelectPlan(
-            segment_access, accessor.View(),
+            storage_pool_.MemorySegments(), accessor.View(),
             [this](const Replica& replica) {
                 return IsReplicaReadable(replica);
             },
@@ -9978,9 +9504,7 @@ tl::expected<UUID, ErrorCode> MasterService::SubmitDynamicReplicaCopyTask(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     const UUID& source_client = source_session->ClientId();
-    auto segment_access = segment_pool_.AcquireReadAccess();
-    auto current_source_client = segment_access.Catalog().FindOwnerClientId(
-        plan.source_segment, RegionMedia::MEMORY);
+    auto current_source_client = storage_pool_.MemoryOwner(plan.source_segment);
     if (!current_source_client) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
@@ -10022,7 +9546,8 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
     // Watermark gate: don't promote if DRAM is already under eviction
     // pressure. The check is best-effort (state can change between this
     // sample and the actual allocation in PromotionAllocStart).
-    const double used_ratio = segment_pool_.GetMemoryUsage().used_ratio();
+    const double used_ratio =
+        storage_pool_.Usage(RegionMedia::MEMORY).used_ratio();
     if (used_ratio >= eviction_high_watermark_ratio_) {
         MasterMetricManager::instance().inc_promotion_rejected_watermark();
         if (record_candidate && !force) {
@@ -10345,11 +9870,12 @@ auto MasterService::PromotionAllocStart(
         request.placement.preferred_segment_names = preferred_segments;
     }
     PlacementDiagnostics diagnostics;
-    auto allocation_result = AllocateMemoryReplicas(request, &diagnostics);
+    auto allocation_result =
+        storage_pool_.AllocateMemoryReplicas(request, &diagnostics);
     auto request_memory_eviction_if_helpful = [&]() {
         if (diagnostics.has_sufficient_active_entry_count &&
             diagnostics.has_serving_capacity_for_size) {
-            need_mem_eviction_ = true;
+            storage_pool_.RecordAllocationFailure(RegionMedia::MEMORY);
             if (eviction_ratio_ > 0.0) {
                 memory_eviction_->coordinator.NotifyMemoryAllocFailure();
             }
@@ -10395,7 +9921,7 @@ auto MasterService::PromotionAllocStart(
     // during which the reaper's erase-by-allocation branch is a no-op.
     promotion_task->alloc_id = new_id;
     promotion_task->start_time = std::chrono::system_clock::now();
-    if (segment_pool_.GetMemoryUsage().used_ratio() >
+    if (storage_pool_.Usage(RegionMedia::MEMORY).used_ratio() >
         eviction_high_watermark_ratio_) {
         memory_eviction_->coordinator.NotifyMemoryHighWatermark();
     }
@@ -10618,8 +10144,7 @@ void MasterService::EvictionThreadFunc() {
     auto& coordinator = memory_eviction_->coordinator;
     auto needs_mem_eviction = [this, &coordinator](double ratio) {
         return ratio > eviction_high_watermark_ratio_ ||
-               (need_mem_eviction_.load(std::memory_order_relaxed) &&
-                eviction_ratio_ > 0.0 &&
+               (NeedsMemoryEviction() && eviction_ratio_ > 0.0 &&
                 !coordinator.IsInMemoryAllocCooldown());
     };
     auto last_discard_time = std::chrono::system_clock::now();
@@ -10639,7 +10164,8 @@ void MasterService::EvictionThreadFunc() {
         }
 
         const auto now = std::chrono::system_clock::now();
-        double used_ratio = segment_pool_.GetMemoryUsage().used_ratio();
+        double used_ratio =
+            storage_pool_.Usage(RegionMedia::MEMORY).used_ratio();
         bool mem_freed = false;
         if (offload_async_) {
             // Async offload-on-evict: judged on usage less what is in flight
@@ -10653,7 +10179,7 @@ void MasterService::EvictionThreadFunc() {
                 used_ratio > eviction_high_watermark_ratio_;
             LOG(INFO) << "[EVICT-TRIGGER] memory_ratio=" << used_ratio
                       << " high_watermark=" << eviction_high_watermark_ratio_
-                      << " need_mem_eviction=" << need_mem_eviction_
+                      << " need_mem_eviction=" << NeedsMemoryEviction()
                       << " eviction_ratio=" << eviction_ratio_;
             double evict_ratio_target = std::max(
                 eviction_ratio_,
@@ -10664,7 +10190,7 @@ void MasterService::EvictionThreadFunc() {
             mem_freed = BatchEvict(evict_ratio_target, evict_ratio_lowerbound)
                             .freed_memory;
             const bool above_hwm_after =
-                segment_pool_.GetMemoryUsage().used_ratio() >
+                storage_pool_.Usage(RegionMedia::MEMORY).used_ratio() >
                 eviction_high_watermark_ratio_;
             coordinator.RecordMemoryRound(
                 mem_freed,
@@ -10681,15 +10207,16 @@ void MasterService::EvictionThreadFunc() {
         // The namespace policy's own round, such as a tenant over its OWN
         // watermark while the pool is still under the pool-wide one, so it is
         // not gated on the pool-level condition having fired.
-        if (policy_ != nullptr) {
-            policy_->OnMaintenance();
-        }
+        RunTenantEviction();
 
 #ifdef USE_NOF
         if (std::chrono::steady_clock::now() >= next_nof_eviction_time) {
-            double nof_used_ratio = segment_pool_.GetNoFUsage().used_ratio();
+            double nof_used_ratio =
+                storage_pool_.Usage(RegionMedia::NOF).used_ratio();
             if (nof_used_ratio > nof_eviction_high_watermark_ratio_ ||
-                (need_nof_eviction_ && nof_eviction_ratio_ > 0.0)) {
+                (storage_pool_.AllocationFailures(RegionMedia::NOF) !=
+                     handled_nof_failures_.load(std::memory_order_relaxed) &&
+                 nof_eviction_ratio_ > 0.0)) {
                 double nof_evict_ratio_target = std::max(
                     nof_eviction_ratio_,
                     nof_used_ratio - nof_eviction_high_watermark_ratio_ +
@@ -10711,7 +10238,7 @@ void MasterService::EvictionThreadFunc() {
         }
 
         const bool keep_draining =
-            mem_freed && segment_pool_.GetMemoryUsage().used_ratio() >
+            mem_freed && storage_pool_.Usage(RegionMedia::MEMORY).used_ratio() >
                              eviction_high_watermark_ratio_;
         coordinator.WaitForNextCycle(keep_draining);
     }
@@ -10812,8 +10339,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             metadata.ClearPendingSoftPinIfNoViableReplica();
             metadata.ClearSessionTagIfNoViableReplica();
             if (!replicas.empty()) {
-                ReleaseLocalDiskUsage(replicas);
-                dfs_manager_.FreeReplicas(key, replicas);
+                storage_pool_.ReleaseReplicas(key, replicas);
                 discarded_replicas.emplace_back(std::move(replicas), ttl);
             }
             if (!metadata.IsValid()) {
@@ -10896,7 +10422,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             task->dynamic_replication_version_epoch != 0;
         dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
         if (!replicas.empty()) {
-            dfs_manager_.FreeReplicas(key, replicas);
+            storage_pool_.ReleaseReplicas(key, replicas);
             discarded_replicas.emplace_back(std::move(replicas), ttl);
         }
         if (dynamic_task) {
@@ -11176,10 +10702,11 @@ size_t MasterService::EndExpiredOffloads(
 MasterService::BatchEvictResult MasterService::BatchEvict(
     double evict_ratio_target, double evict_ratio_lowerbound,
     bool watermark_pressure, bool queue_offloads) {
-    // Consume the allocation-pressure signal before this round. A new failure
+    // Only acknowledge failures seen at the start of the round. A failure
     // during the round remains visible to the next iteration.
+    const auto failures = storage_pool_.AllocationFailures(RegionMedia::MEMORY);
     const bool allocation_pressure =
-        need_mem_eviction_.exchange(false, std::memory_order_relaxed);
+        failures != handled_memory_failures_.load(std::memory_order_relaxed);
 
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Writes that expired before they finished, and replicas whose release
@@ -11219,9 +10746,9 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
         !has_pending_async_reclaim &&
         (report.released_bytes > 0 || released_discarded > 0 ||
          freed_expired_bytes > 0);
-    if (allocation_pressure && !report.stopped && !made_progress &&
-        report.filed > 0) {
-        need_mem_eviction_.store(true, std::memory_order_relaxed);
+    if (allocation_pressure && (!queue_offloads || report.stopped ||
+                                made_progress || report.filed == 0)) {
+        handled_memory_failures_.store(failures, std::memory_order_relaxed);
     }
 
     // Counted here, not by the evictor's observers: releasing discarded
@@ -11250,6 +10777,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
     }
 
     auto now = std::chrono::system_clock::now();
+    const auto failures = storage_pool_.AllocationFailures(RegionMedia::NOF);
     long evicted_count = 0;
     long object_count = 0;
     uint64_t total_freed_size = 0;
@@ -11378,7 +10906,9 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             continue;
         }
 
-        const size_t erased = metadata.EraseReplicas(is_evictable_nof_replica);
+        auto retired = metadata.PopReplicas(is_evictable_nof_replica);
+        const size_t erased = retired.size();
+        accessor.Guard().Retire(std::move(retired));
         if (erased == 0) {
             continue;
         }
@@ -11391,14 +10921,14 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
     }
 
     if (evicted_count > 0) {
-        need_nof_eviction_ = false;
+        handled_nof_failures_.store(failures, std::memory_order_relaxed);
         MasterMetricManager::instance().inc_eviction_success(evicted_count,
                                                              total_freed_size);
         MasterMetricManager::instance().inc_nof_eviction_success(
             evicted_count, total_freed_size);
     } else {
         if (object_count == 0) {
-            need_nof_eviction_ = false;
+            handled_nof_failures_.store(failures, std::memory_order_relaxed);
         }
         MasterMetricManager::instance().inc_eviction_fail();
         MasterMetricManager::instance().inc_nof_eviction_fail();
@@ -11441,9 +10971,9 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     std::optional<RegionUnmountTxn> unmount_txn;
     {
-        auto nof_segment_access = segment_pool_.AcquireWriteAccess();
-        auto txn = nof_segment_access.PrepareUnmount(
-            snapshot.segment_id, snapshot.client_id, RegionMedia::NOF);
+        auto txn = storage_pool_.ApplyTopology(
+            StoragePool::PrepareUnmount{snapshot.segment_id, snapshot.client_id,
+                                        RegionMedia::NOF, snapshot.generation});
         if (!txn) {
             if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND ||
                 txn.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
@@ -11467,8 +10997,8 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
     ClearInvalidHandlesLocked();
 
     {
-        auto nof_segment_access = segment_pool_.AcquireWriteAccess();
-        ErrorCode err = unmount_txn->Commit(nof_segment_access);
+        ErrorCode err = storage_pool_.ApplyTopology(
+            StoragePool::CommitUnmount{*unmount_txn});
         if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_NOT_FOUND) {
             LOG(ERROR) << "segment_id=" << snapshot.segment_id
                        << ", segment_name=" << snapshot.segment.name
@@ -11502,8 +11032,7 @@ TimerScheduler::Duration MasterService::RunNofHeartbeatTick() {
     }
 
     auto now = std::chrono::steady_clock::now();
-    auto mounted_segments =
-        segment_pool_.AcquireReadAccess().SnapshotNoFRegions();
+    auto mounted_segments = storage_pool_.NoFRegions();
 
     std::vector<MountedNoFSegmentSnapshot> ok_segments;
     ok_segments.reserve(mounted_segments.size());
@@ -11528,7 +11057,9 @@ TimerScheduler::Duration MasterService::RunNofHeartbeatTick() {
             auto [it, inserted] =
                 nof_heartbeat_states_.try_emplace(snapshot.segment_id);
             auto& state = it->second;
-            if (inserted) {
+            if (inserted || state.generation != snapshot.generation) {
+                state = {};
+                state.generation = snapshot.generation;
                 int64_t spread_ms = 0;
                 if (!ok_segments.empty()) {
                     spread_ms = static_cast<int64_t>((interval_ms.count() * i) /
@@ -11659,9 +11190,7 @@ MasterService::ValidateDynamicReplicaPendingForCopyStart(
         return valid;
     }
     // The pending task names this source segment; only its owner may copy.
-    auto segment_access = segment_pool_.AcquireReadAccess();
-    auto source_client = segment_access.Catalog().FindOwnerClientId(
-        source_segment, RegionMedia::MEMORY);
+    auto source_client = storage_pool_.MemoryOwner(source_segment);
     if (!source_client) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
@@ -11696,20 +11225,9 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
         }
 
         const auto& metadata = accessor.Get();
-        auto segment_accessor = segment_pool_.AcquireReadAccess();
-        for (const auto& target : targets) {
-            if (!segment_accessor.ExistsMemorySegmentName(target)) {
-                LOG(ERROR) << "key=" << key << ", target_segment=" << target
-                           << ", error=target_segment_not_mounted";
-                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-            }
-            if (!segment_accessor.IsMemorySegmentAllocatable(target)) {
-                LOG(ERROR) << "key=" << key << ", target_segment=" << target
-                           << ", error=target_segment_not_allocatable";
-                return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-            }
-        }
+        auto valid =
+            storage_pool_.ValidateTargets(targets, ErrorCode::INVALID_PARAMS);
+        if (!valid) return tl::make_unexpected(valid.error());
 
         metadata.VisitReplicas(
             [this](const Replica& replica) {
@@ -11720,8 +11238,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
                     if (!segment_name) {
                         continue;
                     }
-                    auto owner = segment_accessor.Catalog().FindOwnerClientId(
-                        *segment_name, RegionMedia::MEMORY);
+                    auto owner = storage_pool_.MemoryOwner(*segment_name);
                     if (owner) {
                         const auto source_session = replica.getClientSession();
                         if (source_session) {
@@ -11754,10 +11271,8 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     const auto& metadata = submission_metadata.Get();
-    auto submission_access = segment_pool_.AcquireReadAccess();
-    auto current_source_client = submission_access.Catalog().FindOwnerClientId(
-        selected_source_segment, RegionMedia::MEMORY);
-    if (!current_source_client || *current_source_client != select_client ||
+    if (!storage_pool_.CanSubmitTransfer(selected_source_segment, select_client,
+                                         targets) ||
         !metadata.HasReplica(
             [this, &selected_source_segment](const Replica& replica) {
                 if (!IsReplicaReadable(replica)) {
@@ -11771,12 +11286,6 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
                     });
             })) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    for (const auto& target : targets) {
-        if (!submission_access.IsMemorySegmentAllocatable(target)) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
     }
     return task_manager_.get_write_access()
         .submit_task_typed<TaskType::REPLICA_COPY>(
@@ -11822,18 +11331,9 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
         }
 
         const auto& metadata = accessor.Get();
-        auto segment_accessor = segment_pool_.AcquireReadAccess();
-        if (!segment_accessor.ExistsMemorySegmentName(target)) {
-            LOG(ERROR) << "key=" << key << ", target_segment=" << target
-                       << ", error=target_segment_not_mounted";
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        if (!segment_accessor.IsMemorySegmentAllocatable(target)) {
-            LOG(ERROR) << "key=" << key << ", target_segment=" << target
-                       << ", error=target_segment_not_allocatable";
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
+        auto valid = storage_pool_.ValidateTargets({&target, 1},
+                                                   ErrorCode::INVALID_PARAMS);
+        if (!valid) return tl::make_unexpected(valid.error());
 
         metadata.VisitReplicas(
             [](const Replica&) { return true; },
@@ -11869,8 +11369,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
             // replicas still belong to earlier registrations.
             select_client = source_session->ClientId();
         } else {
-            const auto owner = segment_accessor.Catalog().FindOwnerClientId(
-                source, RegionMedia::MEMORY);
+            const auto owner = storage_pool_.MemoryOwner(source);
             if (!owner) {
                 LOG(ERROR) << "key=" << key << ", segment_name=" << source
                            << ", error=client_id_not_found";
@@ -11899,15 +11398,12 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
                               : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     const auto& metadata = submission_metadata.Get();
-    auto submission_access = segment_pool_.AcquireReadAccess();
-    std::optional<UUID> current_source_client;
-    if (!retained_by_drain) {
-        current_source_client = submission_access.Catalog().FindOwnerClientId(
-            source, RegionMedia::MEMORY);
-    }
-    if ((!retained_by_drain &&
-         (!current_source_client || *current_source_client != select_client)) ||
-        !submission_access.IsMemorySegmentAllocatable(target) ||
+    const bool ready =
+        retained_by_drain
+            ? storage_pool_.ValidateTargets({&target, 1}).has_value()
+            : storage_pool_.CanSubmitTransfer(source, select_client,
+                                              {&target, 1});
+    if (!ready ||
         !metadata.HasReplica([this, &source, &source_session,
                               retained_by_drain](const Replica& replica) {
             if (!IsReplicaReadable(replica) ||
@@ -12023,56 +11519,6 @@ bool MasterService::DrainJobStopRequested(const DrainJob& job) {
            DrainStopReason::NONE;
 }
 
-tl::expected<void, ErrorCode> MasterService::ValidateDrainRequestLocked(
-    const SegmentPool::WriteAccess& segment_access,
-    const CreateDrainJobRequest& request) {
-    if (request.segments.empty() || request.max_concurrency == 0) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    std::unordered_set<std::string> unique_segments(request.segments.begin(),
-                                                    request.segments.end());
-    if (unique_segments.size() != request.segments.size()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    for (const auto& segment_name : request.segments) {
-        if (segment_name.empty()) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        if (segment_access.IsDrainSourceFenced(segment_name)) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
-        const auto* mounted = segment_access.Catalog().FindPreferredByName(
-            segment_name, RegionMedia::MEMORY);
-        if (!mounted) {
-            return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-        }
-        if (mounted->status != SegmentStatus::OK &&
-            mounted->status != SegmentStatus::DRAINING &&
-            mounted->status != SegmentStatus::DRAINED) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
-    }
-
-    for (const auto& target_segment : request.target_segments) {
-        if (target_segment.empty() ||
-            unique_segments.contains(target_segment)) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        if (!segment_access.ExistsMemorySegmentName(target_segment)) {
-            return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-        }
-        if (!segment_access.IsMemorySegmentAllocatable(target_segment)) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
-    }
-    return {};
-}
-
 tl::expected<UUID, ErrorCode> MasterService::CreateDrainJob(
     const CreateDrainJobRequest& request) {
     return CreateTimedDrainJob(request, 0);
@@ -12094,17 +11540,11 @@ tl::expected<UUID, ErrorCode> MasterService::CreateTimedDrainJob(
         deadline =
             now + std::chrono::milliseconds(static_cast<int64_t>(timeout_ms));
     }
-    {
-        auto segment_access = segment_pool_.AcquireWriteAccess();
-        auto valid = ValidateDrainRequestLocked(segment_access, request);
-        if (!valid.has_value()) {
-            return tl::make_unexpected(valid.error());
-        }
-
-        for (const auto& segment_name : request.segments) {
-            segment_access.FenceDrainSource(segment_name);
-        }
-    }
+    if (!request.max_concurrency)
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    auto fenced = storage_pool_.ApplyTopology(
+        StoragePool::FenceDrain{request.segments, request.target_segments});
+    if (!fenced) return tl::make_unexpected(fenced.error());
 
     auto job = std::make_shared<DrainJob>();
     do {
@@ -12317,14 +11757,9 @@ void MasterService::FinishDrainJobCancellation(DrainJob& job) {
 
     const bool timed_out = job.stop_reason.load(std::memory_order_relaxed) ==
                            DrainStopReason::TIMEOUT;
-    auto segments = segment_pool_.AcquireWriteAccess();
-    for (const auto& name : job.request.segments) {
-        // Timed-out sources keep their status so a new job can resume.
-        if (!timed_out) {
-            segments.SetDrainSourceStatus(name, SegmentStatus::OK);
-        }
-        segments.ReleaseDrainSourceFence(name);
-    }
+    // Timed-out sources keep their status so a new job can resume.
+    storage_pool_.ApplyTopology(
+        StoragePool::FinishDrain{job.request.segments, !timed_out});
     job.status = timed_out ? JobStatus::TIMED_OUT : JobStatus::CANCELED;
     job.last_updated_at = std::chrono::system_clock::now();
     job.message = timed_out ? "Drain job timed out" : "Drain job canceled";
@@ -12334,20 +11769,11 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
     const std::vector<std::string>& existing_segments, size_t object_size,
     const std::string& source_segment, const CreateDrainJobRequest& request,
     const std::unordered_set<std::string>* failed_targets) {
-    auto segment_access = segment_pool_.AcquireReadAccess();
-    std::vector<std::string> candidate_segments = request.target_segments;
-    if (candidate_segments.empty()) {
-        for (const auto& mounted : segment_access.Catalog().Regions()) {
-            if (IsMemoryRegionKind(mounted.kind) &&
-                mounted.status == SegmentStatus::OK) {
-                candidate_segments.push_back(mounted.segment.name);
-            }
-        }
-    }
-
+    auto candidates = storage_pool_.SnapshotDrainCandidates(
+        source_segment, request.target_segments);
     double best_util = std::numeric_limits<double>::max();
     std::optional<std::string> best_target;
-    for (const auto& candidate : candidate_segments) {
+    for (const auto& [candidate, usage] : candidates) {
         if (failed_targets && failed_targets->contains(candidate)) {
             continue;
         }
@@ -12359,18 +11785,11 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
                       candidate) != existing_segments.end()) {
             continue;
         }
-        if (!segment_access.IsMemorySegmentAllocatable(candidate) ||
-            !segment_access.CanCopyWithinFabric(source_segment, candidate)) {
+        if (usage.capacity_bytes == 0 ||
+            usage.used_bytes > usage.capacity_bytes ||
+            object_size > usage.capacity_bytes - usage.used_bytes)
             continue;
-        }
-        size_t used = 0, capacity = 0;
-        if (segment_access.QueryMemorySegmentUsage(candidate, used, capacity) !=
-                ErrorCode::OK ||
-            capacity == 0 || used > capacity || object_size > capacity - used) {
-            continue;
-        }
-        const double util =
-            static_cast<double>(used) / static_cast<double>(capacity);
+        const double util = usage.used_ratio();
         if (util < best_util) {
             best_util = util;
             best_target = candidate;
@@ -12677,14 +12096,13 @@ bool MasterService::MaybeCompleteDrainJob(DrainJob& job) {
     std::vector<size_t> sources_to_scan;
     bool all_idle = true;
     {
-        auto segments = segment_pool_.AcquireReadAccess();
         for (size_t i = 0; i < plan.sources.size(); ++i) {
             const auto& source = plan.sources[i];
             all_idle &= source.outstanding == 0;
             if (needs_scan(source) &&
                 (source.state == DrainSourceState::kPendingScan ||
                  source.verify_after <= now ||
-                 !segments.HasAllocatedMemory(job.request.segments[i]))) {
+                 !storage_pool_.HasAllocatedMemory(job.request.segments[i]))) {
                 sources_to_scan.push_back(i);
             }
         }
@@ -12708,7 +12126,6 @@ bool MasterService::MaybeCompleteDrainJob(DrainJob& job) {
 
     bool all_drained;
     {
-        auto segments = segment_pool_.AcquireWriteAccess();
         const auto verify_after =
             std::chrono::steady_clock::now() + kDrainSourceVerificationInterval;
         for (size_t index : sources_to_scan) {
@@ -12718,11 +12135,11 @@ bool MasterService::MaybeCompleteDrainJob(DrainJob& job) {
                 source.state = DrainSourceState::kPendingScan;
             } else if (has_exhausted[index]) {
                 source.state = DrainSourceState::kExhausted;
-            } else if (segments.HasAllocatedMemory(name)) {
+            } else if (!storage_pool_.ApplyTopology(
+                           StoragePool::MarkDrained{name})) {
                 source.state = DrainSourceState::kAwaitingReclamation;
                 source.verify_after = verify_after;
             } else {
-                segments.SetDrainSourceStatus(name, SegmentStatus::DRAINED);
                 source.state = DrainSourceState::kDrained;
                 source.exhausted_attempts.clear();
             }
@@ -12741,12 +12158,8 @@ bool MasterService::MaybeCompleteDrainJob(DrainJob& job) {
                         [](const DrainSourceProgress& source) {
                             return source.state == DrainSourceState::kDrained;
                         });
-        for (const auto& name : job.request.segments) {
-            if (!all_drained) {
-                segments.SetDrainSourceStatus(name, SegmentStatus::OK);
-            }
-            segments.ReleaseDrainSourceFence(name);
-        }
+        storage_pool_.ApplyTopology(
+            StoragePool::FinishDrain{job.request.segments, !all_drained});
         job.status = all_drained ? JobStatus::SUCCEEDED : JobStatus::FAILED;
     }
     job.plan.reset();

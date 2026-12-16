@@ -115,7 +115,7 @@ void DfsManager::Start() {
     VLOG(1) << "action=start_dfs_maintenance_thread";
 }
 
-void DfsManager::Stop() {
+void DfsManager::RequestStop() {
     {
         std::lock_guard<std::mutex> lock(thread_mutex_);
         if (!running_ && !maintenance_thread_.joinable()) {
@@ -124,6 +124,10 @@ void DfsManager::Stop() {
         running_ = false;
     }
     thread_cv_.notify_all();
+}
+
+void DfsManager::Stop() {
+    RequestStop();
     if (maintenance_thread_.joinable()) {
         maintenance_thread_.join();
         VLOG(1) << "action=stop_dfs_maintenance_thread";
@@ -230,27 +234,44 @@ bool DfsManager::TryReclaimOnExhaustion(uint64_t observed_epoch) {
         return false;
     }
     ScopedWaiter waiter(bucket_recovery_waiters_);
-    std::lock_guard<std::mutex> lock(recovery_mutex_);
-    if (reclaim_epoch_.load(std::memory_order_acquire) != observed_epoch) {
-        return true;
+    return ReclaimBuckets(observed_epoch);
+}
+
+bool DfsManager::ReclaimBuckets(std::optional<uint64_t> observed_epoch) {
+    {
+        std::unique_lock lock(recovery_mutex_);
+        if (!observed_epoch && recovering_) return false;
+        recovery_done_.wait(lock, [this] { return !recovering_; });
+        if (observed_epoch &&
+            reclaim_epoch_.load(std::memory_order_acquire) != *observed_epoch)
+            return true;
+        recovering_ = true;
     }
-    LOG(WARNING) << "DFS bucket allocation exhausted; forcing one validated "
-                    "whole-bucket eviction";
-    if (!RunBucketEvictionInternal(/*force_one=*/true)) {
-        return false;
-    }
+
+    // No recovery lock spans metadata callbacks, retry or physical unlink.
+    struct Finish {
+        DfsManager& manager;
+        ~Finish() {
+            {
+                std::lock_guard lock(manager.recovery_mutex_);
+                manager.recovering_ = false;
+            }
+            manager.recovery_done_.notify_all();
+        }
+    } finish{*this};
+    if (!RunBucketEvictionInternal(observed_epoch.has_value())) return false;
     reclaim_epoch_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
-tl::expected<int, ErrorCode> DfsManager::GetShardCount() const {
+tl::expected<int, ErrorCode> DfsShardAdmin::GetShardCount() const {
     if (!shard_allocator_ || !shard_allocator_->IsInitialized()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
     return shard_allocator_->GetShardCount();
 }
 
-tl::expected<int, ErrorCode> DfsManager::ExpandShards(int target_count) {
+tl::expected<int, ErrorCode> DfsShardAdmin::ExpandShards(int target_count) {
     if (!shard_allocator_ || !shard_allocator_->IsInitialized()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
@@ -263,10 +284,7 @@ void DfsManager::RunEviction() {
         return;
     }
     if (bucket_allocator_ != nullptr) {
-        std::lock_guard<std::mutex> lock(recovery_mutex_);
-        if (RunBucketEvictionInternal(/*force_one=*/false)) {
-            reclaim_epoch_.fetch_add(1, std::memory_order_release);
-        }
+        (void)ReclaimBuckets(std::nullopt);
         return;
     }
     RunShardEviction();

@@ -41,12 +41,16 @@ class KvcsManager final {
         eviction::Reclaimer& metadata_reclaimer, bool allow_eviction);
 
     void Start();
+    void RequestStop();
     void Stop();
 
     [[nodiscard]] bool IsEnabled() const noexcept { return enabled_; }
     [[nodiscard]] DistributedFSDescriptor MakeDescriptor(
         uint64_t size) const noexcept;
     [[nodiscard]] DfsUsageSnapshot Usage() const;
+    // Check under the key lock before publishing a new write. KVCS deletes
+    // by logical key, so this fence survives a concurrent metadata removal.
+    [[nodiscard]] bool IsDeleting(const std::string& key) const;
 
     // Test-only helpers.
     void ConfigureForTesting(

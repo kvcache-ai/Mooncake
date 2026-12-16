@@ -25,10 +25,24 @@ class DfsAllocatorInterface;
 class ImmutableBucketAllocator;
 class ShardAllocator;
 
+// Borrowed by the admin RPCs. Only DfsManager installs or resets the
+// allocator, whose lifetime is bounded by that of the manager.
+class DfsShardAdmin {
+   public:
+    // Admin RPCs (return UNAVAILABLE_IN_CURRENT_MODE outside shard mode).
+    [[nodiscard]] tl::expected<int, ErrorCode> GetShardCount() const;
+    [[nodiscard]] tl::expected<int, ErrorCode> ExpandShards(int target_count);
+
+   protected:
+    DfsShardAdmin() = default;
+    ~DfsShardAdmin() = default;
+    ShardAllocator* shard_allocator_{nullptr};
+};
+
 // Owns filesystem DFS allocators (shard / immutable-bucket), closed-loop
 // periodic eviction, and single-flight bucket exhaustion recovery. Holds zero
 // KVCS state and stops its maintenance thread on Stop().
-class DfsManager final {
+class DfsManager final : public DfsShardAdmin {
    public:
     DfsManager();
     ~DfsManager();
@@ -42,6 +56,7 @@ class DfsManager final {
         const DistributedStorageConfig& config, StorageEvictionHost host);
 
     void Start();
+    void RequestStop();
     void Stop();
 
     [[nodiscard]] bool IsEnabled() const noexcept {
@@ -83,10 +98,6 @@ class DfsManager final {
     // recovery_mutex_.
     [[nodiscard]] bool TryReclaimOnExhaustion(uint64_t observed_epoch);
 
-    // Admin RPCs (return UNAVAILABLE_IN_CURRENT_MODE outside shard mode).
-    [[nodiscard]] tl::expected<int, ErrorCode> GetShardCount() const;
-    [[nodiscard]] tl::expected<int, ErrorCode> ExpandShards(int target_count);
-
     // Test-only helpers.
     void RunEvictionForTesting();
     [[nodiscard]] size_t BucketRecoveryWaitersForTesting() const noexcept {
@@ -97,16 +108,18 @@ class DfsManager final {
     void Reset() noexcept;
     void RunEviction();
     void RunShardEviction();
+    bool ReclaimBuckets(std::optional<uint64_t> observed_epoch);
     bool RunBucketEvictionInternal(bool force_one);
     void ThreadFunc();
 
     StorageEvictionHost host_;
     std::unique_ptr<DfsAllocatorInterface> allocator_;
-    ShardAllocator* shard_allocator_{nullptr};
     ImmutableBucketAllocator* bucket_allocator_{nullptr};
 
     // Serializes whole-bucket exhaustion recovery across concurrent writers.
     std::mutex recovery_mutex_;
+    std::condition_variable recovery_done_;
+    bool recovering_{false};  // protected by recovery_mutex_
     std::atomic<uint64_t> reclaim_epoch_{0};
     std::atomic<size_t> bucket_recovery_waiters_{0};
 

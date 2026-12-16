@@ -61,7 +61,7 @@
 #include "promotion_candidate_tracker.h"
 #include "rpc_types.h"
 #include "replica.h"
-#include "shared_nvme_kv_id_allocator.h"
+#include "storage/storage_pool.h"
 #include "storage/dfs_manager.h"
 #include "storage/kvcs_manager.h"
 #include "ha/ha_types.h"
@@ -98,7 +98,7 @@ class PrefetchTaskMasterTest;
  * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
  *    the tenant quota policy's policy lock)
  * 3. master_state_mutex_
- * 4. local_ssd_mount_lock_ (per-client shared/exclusive mount lock)
+ * 4. StoragePool per-client shared/exclusive SSD mount gate
  * 5. one key of a namespace (additional bucket keys by try-lock only)
  * 6. the tenant quota policy's recompute lock
  * 7. the quota table's shard locks or SegmentPool::pool_mutex_ (and leaf
@@ -140,6 +140,8 @@ class MasterService {
 
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
     // Whether requests name their tenant, which multi-tenancy turns on.
+    tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
+    DeleteTenantQuotaPolicy(const TenantId& tenant_id);
     bool IsTenantQuotaEnabled() const {
         return tenant_quota_policy_ != nullptr;
     }
@@ -804,10 +806,10 @@ class MasterService {
      * The replica sweep targets exactly this owner (see
      * ClearLocalDiskHandlesOwnedBy), and the deregistration runs under
      * master_state_mutex_ (shared) and
-     * local_ssd_mount_lock_.LockExclusive(client_id) so no registration
+     * the exclusive StoragePool mount gate so no registration
      * admitted against the old mount can land after the sweep:
      * NotifyOffloadSuccess checks the registration and writes the replica
-     * inside one local_ssd_mount_lock_.LockShared(client_id) section, which
+     * inside one StoragePool::LockLocalSsd(client_id) section, which
      * therefore falls entirely before the deregistration (registered, then
      * swept) or entirely after (refused with SEGMENT_NOT_FOUND).
      */
@@ -1246,10 +1248,14 @@ class MasterService {
                                 bool queue_offloads = true);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
-    using NamespaceEvictionResult = StoreControl::EvictionResult;
+    void RunTenantEviction();
+    struct NamespaceEvictionResult {
+        uint64_t freed_bytes{0};
+        uint64_t evicted_objects{0};
+    };
     // Evicts memory replicas of one namespace's objects, oldest lease first,
     // until `target_bytes` are freed or nothing more qualifies (see
-    // eviction::Evictor); what a policy asks for through StoreControl.
+    // eviction::Evictor).
     NamespaceEvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
                                                  uint64_t target_bytes);
 
@@ -1265,7 +1271,8 @@ class MasterService {
     void ClearInvalidHandlesLocked();
     // Clear completed LOCAL_DISK replicas owned by exactly this client during
     // explicit unmount, even if its session still retains resources.
-    void ClearLocalDiskHandlesOwnedBy(const UUID& owner);
+    void ClearLocalDiskHandlesOwnedBy(const UUID& owner,
+                                      const LocalSsdManager::Mount& mount);
     // Walk shared by the two sweeps above; removes completed replicas
     // matching is_stale, erasing a key when no valid replica remains. Each
     // tenant is first read to pick the objects that match, and only those are
@@ -1289,23 +1296,7 @@ class MasterService {
         std::string user_key;
     };
 
-    // What the namespace policy may see and ask of this service.
-    class PolicyStoreAccess final : public StoreControl {
-       public:
-        explicit PolicyStoreAccess(MasterService& service)
-            : service_(service) {}
-        void VisitNamespaces(
-            const std::function<void(const TenantId&, route::ObjectRoute&)>& fn)
-            override;
-        size_t ObjectCount(const TenantId& tenant_id) const override;
-        uint64_t AllocatableMemoryBytes() const override;
-        EvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
-                                            uint64_t target_bytes) override;
-
-       private:
-        MasterService& service_;
-    };
-    PolicyStoreAccess policy_store_access_{*this};
+    StoragePool storage_pool_;
     // Multi-tenancy, when enabled; the namespace policy below points at it.
     std::unique_ptr<TenantQuotaPolicy> tenant_quota_policy_;
     // The policy every namespace is created under; null without one. Set in
@@ -1443,7 +1434,6 @@ class MasterService {
     bool QueueManagedWeightMemberOffload(const WeightRevisionMetadata& metadata,
                                          const std::string& member_key);
 
-    void ReleaseLocalDiskUsage(std::span<const Replica> replicas);
     // How an erase is published to KV-event subscribers: as the object's
     // removal, or, when an upsert replaces it under the same lock, as the
     // state the replacement starts from.
@@ -1451,9 +1441,6 @@ class MasterService {
         kFull,
         kReplace,
     };
-    // The memory every segment mounted on this service adds up to,
-    // saturating at the 64-bit range; what tenant quotas are carved from.
-    uint64_t AllocatableMemoryBytes();
     // Restore: lets the namespace policy rebuild what it derives from the
     // restored metadata.
     void NotifyPolicyRestored();
@@ -1552,34 +1539,12 @@ class MasterService {
         MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& is_stale);
 
-    // True when client_id currently has a LOCAL_DISK registration.
-    // Momentarily takes the LocalSsdManager registry lock, so callers must not
-    // hold it; call before taking a key's lock. Callers that need the
-    // answer to stay true across a later metadata write must hold
-    // master_state_mutex_ (shared) and
-    // local_ssd_mount_lock_.LockShared(client_id) across both --
-    // UnmountLocalDiskSegment deregisters the client under
-    // local_ssd_mount_lock_.LockExclusive(client_id), so the check and the
-    // write cannot straddle a deregistration.
-    bool HasMountedLocalDiskSegment(const UUID& client_id);
-
-    // Internal write-admission error carrying optional DFS bucket exhaustion
-    // context so AdmitWithDfsRecovery can reclaim after releasing key locks.
-    struct AllocationError {
-        ErrorCode code{ErrorCode::OK};
-        std::optional<uint64_t> dfs_exhaustion_epoch;
-
-        constexpr AllocationError(
-            ErrorCode c, std::optional<uint64_t> epoch = std::nullopt) noexcept
-            : code(c), dfs_exhaustion_epoch(epoch) {}
-        constexpr AllocationError(const DfsManager::AllocateError& err) noexcept
-            : code(err.code), dfs_exhaustion_epoch(err.exhaustion_epoch) {}
-    };
+    using AllocationError = StoragePool::AllocationError;
 
     // Allocate the physical replicas without changing object metadata.  This
     // is used by leased upserts to prove that replacement storage is available
     // before the old metadata is removed.
-    auto AllocateReplicas(const std::string& key, uint64_t value_length,
+    auto AllocateReplicas(MetadataAccessorRW& accessor, uint64_t value_length,
                           const ReplicateConfig& config,
                           const std::string& writer_host_id,
                           bool require_exact_memory_replicas = false)
@@ -1656,6 +1621,13 @@ class MasterService {
                         const TenantId& tenant_id)
         -> tl::expected<void, ErrorCode>;
     void DiscardExpiredProcessingObjectLocked(MetadataAccessorRW& accessor);
+    tl::expected<std::string, ErrorCode> ValidateColdWriteLocked(
+        const ColdWriteRequest& request, MetadataAccessorRW& accessor,
+        const LocalSsdManager::Mount& mount);
+    tl::expected<void, ErrorCode> PutEndLocked(
+        MetadataAccessorRW& accessor, const UUID& client_id,
+        const ObjectMeta& object_meta, ReplicaType replica_type,
+        std::optional<ReplicaID> cold_reservation);
     void FinishWritePublicationLocked(MetadataAccessorRW& accessor,
                                       ReplicaType replica_type);
     // The checks and setup PutStart and UpsertStart share before they take the
@@ -1674,13 +1646,12 @@ class MasterService {
     // with OBJECT_ALREADY_EXISTS.
     auto CleanupStaleBeforeWrite(const char* why, MetadataAccessorRW& accessor)
         -> tl::expected<void, ErrorCode>;
-    // Runs a write's admission, which reports a DFS bucket exhaustion reclaim
-    // epoch if bucket allocation hits NO_AVAILABLE_HANDLE. Only then is the
-    // admission retried after DfsManager::TryReclaimOnExhaustion() releases key
-    // locks and reclaims one frozen bucket via single-flight recovery. Each
-    // attempt takes the key afresh, since recovery evicts other keys.
+    // Each retry revalidates the group and key. Neither guard spans
+    // single-flight DFS recovery, which may evict other keys and unlink files.
     template <typename Admit>
-    auto AdmitWithDfsRecovery(const ReplicateConfig& config, const Admit& admit)
+    auto AdmitWithDfsRecovery(const ObjectIdentity& object_id,
+                              const WriteStartPlan& plan, uint64_t size,
+                              const ReplicateConfig& config, const Admit& admit)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
     // The first step of an accessor that holds a key by name: drops the held
     // object's memory replicas whose segment is gone, and the object with them
@@ -1695,7 +1666,7 @@ class MasterService {
     void ConfigureKvcsForTesting(std::unique_ptr<KvcsCapacityProvider> provider,
                                  bool eviction_enabled, double high_watermark,
                                  double low_watermark);
-    void InitDfsAllocatorFromEnvironment(const MasterServiceConfig& config);
+    void InitDfsAllocatorFromEnvironment();
     /**
      * @brief Helper to release space of expired discarded replicas.
      * @return Number of released objects that have memory replicas
@@ -1763,12 +1734,13 @@ class MasterService {
     size_t EndExpiredOffloads(std::chrono::system_clock::time_point now);
 
     struct LocalSsdUnregisterResult {
+        LocalSsdManager::Mount mount;
         int64_t reported_capacity = 0;
         std::vector<LocalSsdTaskDispatcher::EndedOffload> ended_offloads;
     };
     // Caller holds master_state_mutex_ (shared or unique). Atomically
     // registers/unregisters a client across LocalSsdManager and
-    // LocalSsdTaskDispatcher under local_ssd_mount_lock_.LockExclusive.
+    // LocalSsdTaskDispatcher under the pool's exclusive mount gate.
     void RegisterLocalSsdClient(const UUID& client_id, bool enable_offloading,
                                 const std::string& write_endpoint);
     std::optional<LocalSsdUnregisterResult> UnregisterLocalSsdClient(
@@ -1875,10 +1847,13 @@ class MasterService {
     const KVCacheKindPolicy kv_cache_kind_policy_;
 
     // Eviction related members
-    std::atomic<bool> need_mem_eviction_{
-        false};  // Set to trigger memory eviction when allocation fails
-    std::atomic<bool> need_nof_eviction_{
-        false};  // Set to trigger NoF eviction when allocation fails
+    // Only acknowledge the failures observed at the beginning of a round.
+    std::atomic<uint64_t> handled_memory_failures_{0};
+    std::atomic<uint64_t> handled_nof_failures_{0};
+    bool NeedsMemoryEviction() const {
+        return storage_pool_.AllocationFailures(RegionMedia::MEMORY) !=
+               handled_memory_failures_.load(std::memory_order_relaxed);
+    }
     const double eviction_ratio_;                     // in range [0.0, 1.0]
     const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
     const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
@@ -1896,8 +1871,6 @@ class MasterService {
     std::atomic<bool> eviction_running_{false};
     static constexpr uint64_t kEvictionThreadSleepMs =
         10;  // 10 ms sleep between eviction checks
-
-    SharedNvmeKvIdAllocator shared_kv_id_allocator_;
 
     // Shared lightweight periodic timers (drain dispatch + task cleanup)
     // and isolated blocking-capable periodic timers.
@@ -2012,6 +1985,15 @@ class MasterService {
         // the namespace admits writes. Only while a key is held. A caller that
         // fails after growing needs no rollback: releasing the key settles the
         // account to what the object holds then, which gives the growth back.
+        // Check the remote delete fence under the key before any write
+        // admission, including replacement and piece assembly.
+        [[nodiscard]] tl::expected<void, ErrorCode> AdmitWrite() const {
+            if (!service_->storage_pool_.CanWrite(ns_->id(), guard_->key()))
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            return Grow(0);
+        }
+
         [[nodiscard]] tl::expected<void, ErrorCode> Grow(uint64_t bytes) const {
             return ns_->Grow(*guard_, bytes);
         }
@@ -2198,6 +2180,7 @@ class MasterService {
     const uint32_t nof_heartbeat_failures_threshold_;
 
     struct NoFHeartbeatState {
+        uint64_t generation{0};
         std::chrono::steady_clock::time_point next_probe_at{};
         std::chrono::steady_clock::time_point last_success_at{};
         uint32_t consecutive_failures{0};
@@ -2328,13 +2311,8 @@ class MasterService {
     // for the remote case it enqueues to the async cleanup worker.
     void cleanupHttpMetadata(const std::string& segment_name);
 
-    bool use_disk_replica_{false};
-
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
-    SegmentPool segment_pool_;
-    LocalSsdMountLock local_ssd_mount_lock_;
-    LocalSsdManager local_ssd_manager_;
     LocalSsdTaskDispatcher local_ssd_task_dispatcher_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
@@ -2342,17 +2320,6 @@ class MasterService {
     // or CXL) does not support BatchPiecePutStart.
     std::optional<std::string> piece_put_unsupported_reason_;
     AbortedPieceWriteFence aborted_piece_writes_;
-
-    tl::expected<std::vector<Replica>, ErrorCode> AllocateMemoryReplicas(
-        const ReplicaAllocationRequest& request,
-        PlacementDiagnostics* diagnostics = nullptr) const;
-    tl::expected<Replica, ErrorCode> AllocateInMemorySegment(
-        std::string_view segment_name, size_t size,
-        std::span<const std::string> preferred_hca_names = {}) const;
-#ifdef USE_NOF
-    tl::expected<std::vector<Replica>, ErrorCode> AllocateNoFReplicas(
-        const ReplicaAllocationRequest& request) const;
-#endif
 
     mutable std::shared_mutex master_state_mutex_;
 
@@ -2492,9 +2459,6 @@ class MasterService {
 
     static bool IsDrainJobTerminal(JobStatus status);
     static bool DrainJobStopRequested(const DrainJob& job);
-    tl::expected<void, ErrorCode> ValidateDrainRequestLocked(
-        const SegmentPool::WriteAccess& segment_access,
-        const CreateDrainJobRequest& request);
     tl::expected<UUID, ErrorCode> CreateMoveTaskInternal(
         const std::string& key, const TenantId& tenant_id,
         const std::string& source, const std::string& target,
@@ -2638,7 +2602,7 @@ class MasterService {
         };
 
         Segment segment;
-        std::shared_ptr<BufferAllocatorBase> old_allocator;
+        std::optional<uint64_t> mounted_generation;
         bool expects_orphan = false;
         std::vector<ReplicaTarget> targets;
         std::vector<AllocatedBuffer::Descriptor> descriptors;
@@ -2706,12 +2670,8 @@ class MasterService {
     // Join before destroying the registry or the resources offboarding uses.
     ClientOffboardingWorker client_offboarding_worker_;
 
-    // Declared last so exception unwinding in MasterService's ctor destroys
-    // and joins these background-thread managers before any host member
-    // (namespaces_, memory_eviction_, master_state_mutex_, lifecycle_state_,
-    // kv_event_publisher_, etc.) is torn down.
-    DfsManager dfs_manager_;
-    KvcsManager kvcs_manager_;
+    // Unwind the workers before the metadata host, including on failed startup.
+    StoragePool::WorkerLifetime storage_workers_{storage_pool_};
 };
 
 }  // namespace mooncake

@@ -1,6 +1,7 @@
 #pragma once
 
-#include <array>
+#include <condition_variable>
+#include <vector>
 #include <mutex>
 #include <memory>
 #include <shared_mutex>
@@ -51,11 +52,13 @@ class WeightStoreManager {
         uint64_t reservation) const {
         return weight_metadata_.GetColdReplica(group_id, key, reservation);
     }
-    // The caller holds the group lock and fences the old/new owner sessions.
+    // The caller passes the owning group lock. While waiting for durability
+    // only this group's mutations are fenced. Returns with the lock held.
     WeightMetadataStore::Result<WeightRevisionMetadata> ReattachColdReplica(
         const WeightRevisionIdentity& identity, uint64_t reservation,
         const std::pair<uint64_t, uint64_t>& expected_current_owner,
-        const std::pair<uint64_t, uint64_t>& new_owner);
+        const std::pair<uint64_t, uint64_t>& new_owner,
+        std::unique_lock<std::mutex>& group_lock);
     // Configure before starting the master workers; this is not a live setter.
     void SetImportIdleTimeoutMs(uint64_t timeout_ms) {
         import_idle_timeout_ms_ = timeout_ms;
@@ -93,11 +96,7 @@ class WeightStoreManager {
         return weight_metadata_.AllowsGroupMemberMutation(group);
     }
     std::unique_lock<std::mutex> LockGroup(const TenantId& tenant,
-                                           const std::string& group) {
-        const auto key = tenant.MakeScopedKey(group);
-        return std::unique_lock(
-            group_locks_[std::hash<std::string>{}(key) % group_locks_.size()]);
-    }
+                                           const std::string& group);
 
     WeightMetadataStore::Result<WeightRevisionLease> AcquireWeightRevisionLease(
         const AcquireWeightRevisionLeaseRequest& request);
@@ -164,7 +163,17 @@ class WeightStoreManager {
         import_activity_;
     WeightMetadataStore weight_metadata_;
     std::shared_mutex mutation_mutex_;
-    std::array<std::mutex, 4096> group_locks_;
+    struct GroupStripe {
+        std::mutex mutex;
+        std::condition_variable ready;
+        // Protected by mutex, keyed by the full tenant-scoped group ID.
+        std::unordered_set<std::string> reattaching;
+    };
+    GroupStripe& StripeFor(const std::string& key) {
+        return group_locks_[std::hash<std::string>{}(key) %
+                            group_locks_.size()];
+    }
+    std::vector<GroupStripe> group_locks_{4096};
     size_t weight_reconciliation_offset_{0};
     bool expire_leases_on_unit_budget_{true};
     std::mutex reconciliation_mutex_;

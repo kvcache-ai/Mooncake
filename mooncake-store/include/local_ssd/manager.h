@@ -1,6 +1,8 @@
 #pragma once
 
 #include <boost/functional/hash.hpp>
+#include <atomic>
+#include <memory>
 #include <cstdint>
 #include <optional>
 #include <shared_mutex>
@@ -27,6 +29,11 @@ namespace mooncake {
 //   in-flight offload tracking, decoupled from storage capacity accounting.
 class LocalSsdManager {
    public:
+    // A mount survives endpoint updates but never an unregister/register
+    // cycle, even if the same client session immediately registers again.
+    using Mount = std::shared_ptr<const std::atomic<bool>>;
+    Mount FindMount(const UUID& client_id) const;
+
     struct CapacityChange {
         int64_t previous_bytes;
         int64_t current_bytes;
@@ -53,7 +60,8 @@ class LocalSsdManager {
     // Reserve only on a writable mount and return its current endpoint.
     std::optional<std::string> TryReserveColdWrite(const UUID& client_id,
                                                    uint64_t bytes);
-    bool AdjustUsedBytes(const UUID& client_id, int64_t delta);
+    bool AdjustUsedBytes(const UUID& client_id, int64_t delta,
+                         const Mount& expected = {});
 
     std::optional<std::string> GetWriteEndpoint(const UUID& client_id) const;
     std::vector<UUID> GetWriteEndpointClients() const;
@@ -62,6 +70,8 @@ class LocalSsdManager {
     struct ClientRecord {
         // Registration and the endpoint are protected by mutex_. Operations
         // on different clients can update their stats independently.
+        std::shared_ptr<std::atomic<bool>> mounted =
+            std::make_shared<std::atomic<bool>>(true);
         std::string write_endpoint;
         mutable Mutex stats_mutex;
         int64_t total_capacity_bytes GUARDED_BY(stats_mutex){0};

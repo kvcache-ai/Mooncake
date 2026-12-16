@@ -14,6 +14,8 @@
 // The capacity callback runs under the recompute lock and must take nothing
 // above it.
 
+#include <atomic>
+#include <shared_mutex>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -57,12 +59,16 @@ class TenantQuotaManager {
     // The stable account of one tenant, created closed on first use.
     TenantQuotaAccount& AccountFor(const TenantId& tenant_id);
 
+    uint64_t AllocatableCapacityBytes() const {
+        return allocatable_capacity_();
+    }
+
     // Whether writes to the tenant are admitted.
     bool IsTenantRegistered(const TenantId& tenant_id) const;
     // Held across a tenant's admission check and the write it admits, so a
     // concurrent policy delete cannot land in between.
-    [[nodiscard]] std::unique_lock<std::mutex> LockPolicy() const {
-        return std::unique_lock<std::mutex>(policy_mutex_);
+    [[nodiscard]] std::shared_lock<std::shared_mutex> LockPolicy() const {
+        return std::shared_lock<std::shared_mutex>(policy_mutex_);
     }
 
     std::vector<TenantQuotaSnapshot> ListSnapshots() const;
@@ -94,7 +100,11 @@ class TenantQuotaManager {
 
     const CapacityFn allocatable_capacity_;
     std::unique_ptr<TenantQuotaPolicyStore> policy_store_;
-    mutable std::mutex policy_mutex_;
+    // Admissions can run concurrently. A deletion takes exclusive access
+    // only to disable the account, never while saving the policy.
+    mutable std::shared_mutex policy_mutex_;
+    // Only admin writers wait for the previous persisted snapshot.
+    std::atomic_flag updating_ = ATOMIC_FLAG_INIT;
     // Serializes a capacity snapshot with the table update derived from it.
     mutable std::mutex recompute_mutex_;
     ShardedTenantQuotaTable<1024> table_;

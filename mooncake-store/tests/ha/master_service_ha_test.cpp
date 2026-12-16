@@ -869,8 +869,7 @@ class MasterServiceHATest : public ::testing::Test {
     }
 
     static bool NeedMemoryEvictionForTesting(const MasterService& service) {
-        return MasterServiceTestPeer::NeedMemEviction(service).load(
-            std::memory_order_relaxed);
+        return MasterServiceTestPeer::NeedMemEviction(service);
     }
 
     static tl::expected<uint64_t, ErrorCode> AppendVisibleForTesting(
@@ -913,11 +912,11 @@ class MasterServiceHATest : public ::testing::Test {
 
     static void SetNeedMemEvictionForTesting(MasterService& service,
                                              bool value) {
-        MasterServiceTestPeer::NeedMemEviction(service).store(value);
+        MasterServiceTestPeer::SetNeedMemEviction(service, value);
     }
 
     static bool NeedMemEvictionForTesting(const MasterService& service) {
-        return MasterServiceTestPeer::NeedMemEviction(service).load();
+        return MasterServiceTestPeer::NeedMemEviction(service);
     }
 
     static void ClearInvalidHandlesForTesting(MasterService& service) {
@@ -1250,6 +1249,135 @@ class MasterServiceHATest : public ::testing::Test {
 };
 
 class MasterServiceBatchRecordE2ETest : public MasterServiceHATest {};
+
+TEST_F(MasterServiceHATest, ColdReattachReleasesGroupStripeDuringDurability) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_enable_offload(true)
+                      .set_weight_management_oplog_capability_confirmed(true)
+                      .set_cluster_id("cold-reattach")
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    config.offload_config.offload_on_evict = true;
+    MasterService service(config);
+    const WeightRevisionIdentity identity{"default", "test", "model",
+                                          "revision", 1};
+    const auto group = MakeWeightPayloadGroupId(identity);
+    const UUID old_owner{3, 4}, owner{5, 6};
+    WeightMetadataSnapshot snapshot{
+        .metadata = {WeightRevisionMetadata{
+            .identity = identity,
+            .manifest = {.manifest_key = MakeWeightManifestKey(identity),
+                         .manifest_sha256 = std::string(64, 'a'),
+                         .payload_group_id = group,
+                         .payload_keys_sha256 = std::string(64, 'b'),
+                         .payload_count = 1,
+                         .logical_bytes = 128},
+            .policy = {},
+            .availability = WeightAvailabilityState::READY,
+            .residency = WeightResidencyState::COLD,
+            .operation_id = std::nullopt,
+            .affinity_count = 1,
+            .affinity_digest = std::string(64, 'c'),
+            .metadata_generation = 2,
+            .created_at_ms = 100,
+            .updated_at_ms = 200,
+            .import_layout = {},
+            .committed_cold_replicas = {{.key = "tensor",
+                                         .size = 128,
+                                         .writer = {1, 2},
+                                         .original_owner = old_owner,
+                                         .reservation = 9,
+                                         .checksum = 17,
+                                         .affinity_id = "tensor",
+                                         .current_owner = old_owner}}}},
+        .leases = {},
+        .operations = {},
+        .next_lease_id = 1,
+        .next_operation_id = 1};
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, snapshot));
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "new"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 1024));
+    auto& manager = MasterServiceTestPeer::WeightManager(service);
+    auto* stripe = manager.LockGroup(kDefaultTenant, group).mutex();
+    ASSERT_TRUE(writer->PauseCallbacksAfter(0));
+    ColdWriteRequest request{{1, 2}, old_owner, 9,  "default", "tensor",
+                             128,    INT64_MAX, 17, false,     group};
+    auto reattach = std::async(std::launch::async, [&] {
+        return service.ReattachColdWrite(owner, request);
+    });
+    const bool submitted =
+        writer->WaitForSubmittedCount(1, std::chrono::seconds(3));
+    {
+        // Unrelated groups sharing this stripe must not wait for the journal.
+        std::unique_lock lock(*stripe, std::try_to_lock);
+        EXPECT_TRUE(lock.owns_lock());
+    }
+    auto before = manager.GetColdReplica(group, "tensor", 9);
+    writer->ResumeCallbacks();
+    ASSERT_TRUE(submitted);
+    ASSERT_TRUE(before);
+    EXPECT_EQ(before->token.current_owner, old_owner);
+    ASSERT_TRUE(reattach.get());
+    auto current = manager.GetColdReplica(group, "tensor", 9);
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->token.current_owner, owner);
+}
+
+TEST_F(MasterServiceHATest, RescanWaitsForPreviousMountRemoval) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_enable_offload(true)
+                      .set_cluster_id("ssd-rescan")
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    config.offload_config.offload_on_evict = true;
+    MasterService service(config);
+    auto* writer = InstallGatedWriter(service, backend);
+    const UUID owner{8, 9};
+    const std::string key = "same";
+    auto mount = [&](std::string name) {
+        ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, name));
+        ASSERT_TRUE(service.ReportSsdCapacity(owner, 1024));
+    };
+    auto report = [&](std::string name) {
+        OffloadTaskItem task{
+            .tenant_id = "default", .key = key, .size = 128, .token = {}};
+        StorageObjectMetadata meta;
+        meta.data_size = 128;
+        meta.transport_endpoint = name;
+        return service.NotifyOffloadSuccess(owner, {task}, {meta});
+    };
+    mount("old");
+    ASSERT_TRUE(report("old"));
+    ASSERT_TRUE(writer->PauseCallbacksAfter(1));
+    ASSERT_TRUE(service.GetReplicaList(key, kDefaultTenant));
+    ASSERT_TRUE(service.UnmountLocalDiskSegment(owner));
+    ASSERT_TRUE(writer->WaitForSubmittedCount(2, std::chrono::seconds(2)));
+    mount("new");
+    auto result = report("new");
+    auto& ssd = MasterServiceTestPeer::LocalSsdManager(service);
+
+    EXPECT_FALSE(result);
+    if (!result) {
+        EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    auto before = ssd.GetUsage(owner);
+    ASSERT_TRUE(before);
+    EXPECT_EQ(before->used_bytes, 0);
+    ASSERT_TRUE(writer->RunCallbacksThrough(2, std::chrono::seconds(3)));
+    ASSERT_TRUE(report("new"));
+    ASSERT_TRUE(writer->RunCallbacksThrough(3, std::chrono::seconds(3)));
+    ASSERT_TRUE(service.GetReplicaList(key, kDefaultTenant));
+    auto usage = ssd.GetUsage(owner);
+    ASSERT_TRUE(usage);
+    EXPECT_EQ(usage->used_bytes, 128);
+}
 
 TEST_F(MasterServiceHATest, PutStartWithoutMemorySegmentsDoesNotArmEviction) {
     MasterService service(MasterServiceConfig::builder()

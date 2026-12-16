@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <future>
 #include <memory>
 #include <string>
@@ -49,7 +50,9 @@ class TestBufferAllocator final
         return nullptr;
     }
 
+    std::function<void()> on_deallocate;
     void deallocate(AllocatedBuffer* handle) override {
+        if (on_deallocate) on_deallocate();
         used_.fetch_sub(handle->size(), std::memory_order_relaxed);
     }
     size_t capacity() const override { return capacity_; }

@@ -522,7 +522,7 @@ TEST_F(OffloadOnEvictAsyncTest, AFailedCopyCanStillBeDroppedUnderPressure) {
     ASSERT_EQ(Take(*service, owner), std::vector<std::string>{"k"});
     Land(*service, owner, {"k"}, /*ok=*/false);
 
-    MasterServiceTestPeer::NeedMemEviction(*service) = true;
+    MasterServiceTestPeer::SetNeedMemEviction(*service, true);
     peer.RunBatchEvictForTesting(1.0, 1.0);
     EXPECT_FALSE(Inspect(*service, "k").exists);
     EXPECT_TRUE(Take(*service, owner).empty());
@@ -661,16 +661,16 @@ TEST_F(OffloadOnEvictAsyncTest, AFailedAllocationWaitsForTheLandingsInFlight) {
     ASSERT_EQ(peer.OffloadsInFlight().objects(), 2u);  // 2 MiB in flight
 
     const int64_t waits = Metrics().get_offload_evict_waited_for_frees();
-    MasterServiceTestPeer::NeedMemEviction(*service) = true;
+    MasterServiceTestPeer::SetNeedMemEviction(*service, true);
     EXPECT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(),
               Tick::kWaitForLandings);
-    EXPECT_FALSE(MasterServiceTestPeer::NeedMemEviction(*service).load());
+    EXPECT_FALSE(MasterServiceTestPeer::NeedMemEviction(*service));
     EXPECT_EQ(peer.OffloadsInFlight().objects(), 2u);
     EXPECT_EQ(Metrics().get_offload_evict_waited_for_frees(), waits + 1);
 
     // With less in flight than a round frees, the failed allocation runs one.
     Land(*service, owner, Take(*service, owner));
-    MasterServiceTestPeer::NeedMemEviction(*service) = true;
+    MasterServiceTestPeer::SetNeedMemEviction(*service, true);
     EXPECT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(), Tick::kRan);
     EXPECT_GT(peer.OffloadsInFlight().objects(), 0u);
     EXPECT_EQ(Metrics().get_offload_evict_waited_for_frees(), waits + 1);
@@ -784,7 +784,7 @@ TEST_F(OffloadOnEvictAsyncTest, WaitingForLandingsStillFreesWhatIsOnDisk) {
     ASSERT_EQ(peer.OffloadsInFlight().objects(), 2u);
     ExpireLease(*service, "on_disk");  // the read's lease ends
 
-    MasterServiceTestPeer::NeedMemEviction(*service) = true;
+    MasterServiceTestPeer::SetNeedMemEviction(*service, true);
     EXPECT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(),
               Tick::kWaitForLandings);
     EXPECT_EQ(Inspect(*service, "on_disk").memory, 0u);
@@ -805,7 +805,7 @@ TEST_F(OffloadOnEvictAsyncTest, AWaitWithNoLandingsGivesUp) {
     peer.RunBatchEvictForTesting(0.5, 0.5);
     ASSERT_EQ(peer.OffloadsInFlight().objects(), 2u);
 
-    MasterServiceTestPeer::NeedMemEviction(*service) = true;
+    MasterServiceTestPeer::SetNeedMemEviction(*service, true);
     EXPECT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(),
               Tick::kWaitForLandings);
     // The failed allocations go on; once the store has been quiet for the
@@ -813,7 +813,7 @@ TEST_F(OffloadOnEvictAsyncTest, AWaitWithNoLandingsGivesUp) {
     Tick tick = Tick::kWaitForLandings;
     EXPECT_TRUE(WaitFor([&] {
         EXPECT_TRUE(peer.WaitOutEvictionBackoffForTesting());
-        MasterServiceTestPeer::NeedMemEviction(*service) = true;
+        MasterServiceTestPeer::SetNeedMemEviction(*service, true);
         tick = peer.RunAsyncOffloadEvictionTickForTesting();
         return tick != Tick::kWaitForLandings;
     }));
@@ -889,7 +889,7 @@ TEST_F(OffloadOnEvictAsyncTest, ForceEvictDropsOnlyUnderPressure) {
 
     // The kept keys kept their rank: the next round under pressure meets
     // them at once.
-    MasterServiceTestPeer::NeedMemEviction(*service) = true;
+    MasterServiceTestPeer::SetNeedMemEviction(*service, true);
     peer.RunBatchEvictForTesting(1.0, 1.0);
     EXPECT_TRUE(Inspect(*service, "k0").offloading);
     EXPECT_FALSE(Inspect(*service, "k1").exists);
@@ -904,7 +904,7 @@ TEST_F(OffloadOnEvictAsyncTest, WithoutForceEvictPressureNeverDrops) {
     const Owner owner = MountOwner(*service, "seg_a", 0x300000000);
     PutAll(*service, owner, "k", 2);
 
-    MasterServiceTestPeer::NeedMemEviction(*service) = true;
+    MasterServiceTestPeer::SetNeedMemEviction(*service, true);
     peer.RunBatchEvictForTesting(1.0, 1.0);
     EXPECT_TRUE(Inspect(*service, "k0").offloading);
     EXPECT_EQ(Inspect(*service, "k1").memory, 1u);

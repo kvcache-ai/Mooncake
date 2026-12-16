@@ -11,6 +11,15 @@
 #include "eviction/evictor.h"
 #include "master_service.h"
 
+namespace mooncake {
+struct StoragePool::TestAccess {
+    static auto& Segments(auto& pool) { return pool.segment_pool_; }
+    static auto& Dfs(auto& pool) { return pool.dfs_manager_; }
+    static auto& Kvcs(auto& pool) { return pool.kvcs_manager_; }
+    static auto& LocalSsd(auto& pool) { return pool.local_ssd_manager_; }
+    static auto& MountLock(auto& pool) { return pool.local_ssd_mount_lock_; }
+};
+}  // namespace mooncake
 namespace mooncake::test {
 
 // The single test access boundary for MasterService. Keep test-only inspection,
@@ -195,8 +204,8 @@ class MasterServiceTestPeer {
     // Stops and joins the eviction thread, so a test drives every round.
     void StopEvictionThreadForTesting() {
         service_.eviction_running_.store(false, std::memory_order_relaxed);
-        service_.dfs_manager_.Stop();
-        service_.kvcs_manager_.Stop();
+        StoragePool::TestAccess::Dfs(service_.storage_pool_).Stop();
+        StoragePool::TestAccess::Kvcs(service_.storage_pool_).Stop();
         if (service_.eviction_thread_.joinable()) {
             service_.eviction_thread_.join();
         }
@@ -260,10 +269,10 @@ class MasterServiceTestPeer {
     size_t SoftPinRegistrationCount() const;
 
     static SegmentPool& GetSegmentPool(MasterService& service) {
-        return service.segment_pool_;
+        return StoragePool::TestAccess::Segments(service.storage_pool_);
     }
     static const SegmentPool& GetSegmentPool(const MasterService& service) {
-        return service.segment_pool_;
+        return StoragePool::TestAccess::Segments(service.storage_pool_);
     }
 
     static auto* BatchOplogStorage(MasterService& service) {
@@ -312,15 +321,16 @@ class MasterServiceTestPeer {
     }
 
     static bool EnableDfs(const MasterService& service) {
-        return service.dfs_manager_.IsEnabled() ||
-               service.kvcs_manager_.IsEnabled();
+        return StoragePool::TestAccess::Dfs(service.storage_pool_)
+                   .IsEnabled() ||
+               StoragePool::TestAccess::Kvcs(service.storage_pool_).IsEnabled();
     }
     static bool FilesystemDfsEnabled(const MasterService& service) {
-        return service.dfs_manager_.IsEnabled();
+        return StoragePool::TestAccess::Dfs(service.storage_pool_).IsEnabled();
     }
 
     static bool UsesKvcs(const MasterService& service) {
-        return service.kvcs_manager_.IsEnabled();
+        return StoragePool::TestAccess::Kvcs(service.storage_pool_).IsEnabled();
     }
 
     static auto& EnableOplog(MasterService& service) {
@@ -346,16 +356,16 @@ class MasterServiceTestPeer {
 
     static void StopEvictionForTesting(MasterService& service) {
         service.eviction_running_.store(false, std::memory_order_relaxed);
-        service.dfs_manager_.Stop();
-        service.kvcs_manager_.Stop();
+        StoragePool::TestAccess::Dfs(service.storage_pool_).Stop();
+        StoragePool::TestAccess::Kvcs(service.storage_pool_).Stop();
         if (service.eviction_thread_.joinable()) {
             service.eviction_thread_.join();
         }
     }
 
     static void StartEvictionForTesting(MasterService& service) {
-        service.dfs_manager_.Start();
-        service.kvcs_manager_.Start();
+        StoragePool::TestAccess::Dfs(service.storage_pool_).Start();
+        StoragePool::TestAccess::Kvcs(service.storage_pool_).Start();
         if (service.eviction_thread_.joinable()) {
             return;
         }
@@ -365,17 +375,18 @@ class MasterServiceTestPeer {
     }
 
     static size_t DfsBucketRecoveryWaiters(const MasterService& service) {
-        return service.dfs_manager_.BucketRecoveryWaitersForTesting();
+        return StoragePool::TestAccess::Dfs(service.storage_pool_)
+            .BucketRecoveryWaitersForTesting();
     }
 
     static auto& LocalSsdManager(MasterService& service) {
-        return service.local_ssd_manager_;
+        return StoragePool::TestAccess::LocalSsd(service.storage_pool_);
     }
     static const auto& LocalSsdManager(const MasterService& service) {
-        return service.local_ssd_manager_;
+        return StoragePool::TestAccess::LocalSsd(service.storage_pool_);
     }
     static const auto& LocalSsdMountLock(const MasterService& service) {
-        return service.local_ssd_mount_lock_;
+        return StoragePool::TestAccess::MountLock(service.storage_pool_);
     }
 
     void UnregisterLocalSsdClient(const UUID& client_id) {
@@ -416,11 +427,15 @@ class MasterServiceTestPeer {
         service_.EraseMetadata(ns, guard);
     }
 
-    static auto& NeedMemEviction(MasterService& service) {
-        return service.need_mem_eviction_;
+    static bool NeedMemEviction(const MasterService& service) {
+        return service.NeedsMemoryEviction();
     }
-    static const auto& NeedMemEviction(const MasterService& service) {
-        return service.need_mem_eviction_;
+    static void SetNeedMemEviction(MasterService& service, bool value) {
+        if (value)
+            service.storage_pool_.RecordAllocationFailure(RegionMedia::MEMORY);
+        else
+            service.handled_memory_failures_ =
+                service.storage_pool_.AllocationFailures(RegionMedia::MEMORY);
     }
 
     static auto* OrderedOplogWriter(MasterService& service) {
@@ -623,10 +638,12 @@ class MasterServiceTestPeer {
         service_.dynamic_replication_.ClearPendingLocked(tenant_id, key, state);
     }
 
-    void ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
-        service_.ClearLocalDiskHandlesOwnedBy(owner);
+    void ClearLocalDiskHandlesOwnedBy(
+        const UUID& owner, const mooncake::LocalSsdManager::Mount& mount) {
+        service_.ClearLocalDiskHandlesOwnedBy(owner, mount);
     }
 
+    void NotifyPolicyRestored() { service_.NotifyPolicyRestored(); }
     void ClearInvalidHandles() { service_.ClearInvalidHandles(); }
 
     void DiscardExpiredProcessingReplicas(

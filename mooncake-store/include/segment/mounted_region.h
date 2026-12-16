@@ -24,6 +24,7 @@ struct MountedNoFSegmentSnapshot {
     UUID client_id;
     NoFSegment segment;
     SegmentStatus status;
+    uint64_t generation{0};
 };
 
 struct NoFRegionOwner {

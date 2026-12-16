@@ -50,6 +50,7 @@
 #include "random.h"
 #include "types.h"
 #include "master_service_test_fixture.h"
+#include "test_buffer_allocator.h"
 
 namespace mooncake::test {
 
@@ -117,6 +118,7 @@ struct KvcsWatermarkDriverState {
     bool fail_delete{false};
     int stat_calls{0};
     std::function<void()> on_get_stats;
+    std::function<void()> on_delete;
 };
 
 class KvcsWatermarkDriver final : public KvcsDriver {
@@ -145,6 +147,7 @@ class KvcsWatermarkDriver final : public KvcsDriver {
         return Errors(requests.size(), ErrorCode::NOT_SUPPORTED);
     }
     KvcsIoResults BatchDelete(std::span<const ObjectKey> keys) override {
+        if (state_->on_delete) state_->on_delete();
         KvcsIoResults results;
         results.reserve(keys.size());
         for (const auto& key : keys) {
@@ -179,6 +182,178 @@ TEST_F(MasterServiceTest,
     EXPECT_TRUE(MasterServiceTestPeer::EnableDfs(service));
     EXPECT_FALSE(MasterServiceTestPeer::FilesystemDfsEnabled(service));
     EXPECT_TRUE(MasterServiceTestPeer::UsesKvcs(service));
+}
+
+TEST_F(MasterServiceTest, FailedCopyUnlocksKeyBeforeFreeingPartialTargets) {
+    std::promise<void> freeing, release;
+    MasterService service(MasterServiceConfig{});
+    const auto source = PrepareSimpleSegment(service, "copy-source");
+    const auto key =
+        PutObjectOnSegment(service, source.client_id, "copy-source");
+    auto session =
+        MasterServiceTestPeer(service).FindClientRecord(source.client_id);
+    ASSERT_TRUE(session);
+    auto& pool = MasterServiceTestPeer::GetSegmentPool(service);
+    auto adopt = [&](const std::string& name, size_t index, bool fail) {
+        auto segment = MakeSegment(
+            name, kDefaultSegmentBase + index * kDefaultSegmentSize);
+        auto allocator = std::make_shared<TestBufferAllocator>(
+            name, segment.te_endpoint, segment.size, segment.base,
+            segment.protocol);
+        if (fail) {
+            allocator->SetAlwaysFail();
+        } else {
+            allocator->on_deallocate = [&] {
+                freeing.set_value();
+                release.get_future().wait();
+            };
+        }
+        ASSERT_EQ(pool.AcquireWriteAccess().AdoptSegment(
+                      {segment, source.client_id, SegmentStatus::OK,
+                       RegionKind::HOST_MEMORY, 0, session},
+                      allocator, true),
+                  ErrorCode::OK);
+    };
+    adopt("first", 1, false);
+    adopt("second", 2, true);
+    auto copy = std::async(std::launch::async, [&] {
+        return service.CopyStart(source.client_id, key, TenantId::Default(),
+                                 "copy-source", {"first", "second"});
+    });
+    if (freeing.get_future().wait_for(std::chrono::seconds(5)) !=
+        std::future_status::ready) {
+        release.set_value();
+        FAIL() << "Expected the first allocation to be rolled back";
+    }
+    auto read = std::async(std::launch::async, [&] {
+        return service.GetReplicaList(key, TenantId::Default());
+    });
+    const auto status = read.wait_for(std::chrono::seconds(3));
+    release.set_value();
+    EXPECT_FALSE(copy.get());
+    EXPECT_EQ(status, std::future_status::ready);
+    auto result = read.get();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->replicas.size(), 1u);
+}
+
+TEST_F(MasterServiceTest, KvcsRechecksSoftPinsBeforeFallback) {
+    ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
+    ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
+    ScopedEnvVar clear_adapter("MOONCAKE_DFS_FS_ADAPTER");
+
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.max_kv_soft_pin_ttl = 60000;
+    config.allow_evict_soft_pinned_objects = true;
+    config.default_kv_soft_pin_ttl = 0;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    MasterServiceTestPeer peer(service);
+    MasterServiceTestPeer::StopEvictionForTesting(service);
+
+    auto driver_state = std::make_shared<KvcsWatermarkDriverState>();
+    peer.ConfigureKvcsCapacityForTesting(
+        std::make_unique<KvcsCapacityProvider>(
+            1, "target-mp",
+            std::make_unique<KvcsWatermarkDriver>(driver_state)),
+        true, 0.9, 0.7);
+
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    replicate.dfs_replica_num = 1;
+    std::vector<std::string> keys;
+    for (int i = 0; i < 8; ++i) {
+        keys.emplace_back("pin-" + std::to_string(i));
+        ASSERT_TRUE(service.PutStart(context.client_id, keys.back(),
+                                     TenantId::Default(), 15, replicate));
+        ASSERT_TRUE(service.PutEnd(context.client_id, keys.back(),
+                                   TenantId::Default(), ReplicaType::ALL));
+    }
+    // A 25-byte goal selects two 15-byte objects. Pin the oldest objects
+    // during the first delete, leaving two ordinary candidates.
+    driver_state->on_delete = [&] {
+        if (!driver_state->deleted_keys.empty()) return;
+        for (int i = 0; i < 6; ++i) {
+            auto pin = service.BatchUpdateSoftPin({keys[i]},
+                                                  TenantId::Default(), 60000);
+            ASSERT_TRUE(pin.front());
+        }
+    };
+    peer.RefreshKvcsDfsUsageForTesting();
+    ASSERT_EQ(driver_state->deleted_keys.size(), 2u);
+
+    for (int i = 0; i < 6; ++i)
+        EXPECT_NE(driver_state->deleted_keys[1], EncodeKvcsKey(keys[i]));
+}
+
+TEST_F(MasterServiceTest, KvcsDeleteReleasesLocksAndFencesReplacement) {
+    ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
+    ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
+    ScopedEnvVar clear_adapter("MOONCAKE_DFS_FS_ADAPTER");
+
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.default_kv_soft_pin_ttl = 0;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    MasterServiceTestPeer peer(service);
+    MasterServiceTestPeer::StopEvictionForTesting(service);
+
+    auto driver_state = std::make_shared<KvcsWatermarkDriverState>();
+    peer.ConfigureKvcsCapacityForTesting(
+        std::make_unique<KvcsCapacityProvider>(
+            1, "target-mp",
+            std::make_unique<KvcsWatermarkDriver>(driver_state)),
+        true, 0.9, 0.7);
+
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    replicate.dfs_replica_num = 1;
+    constexpr std::string_view key = "kvcs-watermark";
+    ASSERT_TRUE(service.PutStart(context.client_id, std::string(key),
+                                 TenantId::Default(), 64, replicate));
+    ASSERT_TRUE(service.PutEnd(context.client_id, std::string(key),
+                               TenantId::Default(), ReplicaType::ALL));
+
+    std::promise<void> entered, release;
+    driver_state->on_delete = [&] {
+        entered.set_value();
+        release.get_future().wait();
+    };
+    auto eviction = std::async(std::launch::async,
+                               [&] { peer.RefreshKvcsDfsUsageForTesting(); });
+    if (entered.get_future().wait_for(std::chrono::seconds(5)) !=
+        std::future_status::ready) {
+        release.set_value();
+        FAIL() << "KVCS eviction never reached the provider";
+    }
+    {
+        std::unique_lock lock(MasterServiceTestPeer::MasterStateMutex(service),
+                              std::try_to_lock);
+        EXPECT_TRUE(lock.owns_lock());
+    }
+    auto access = std::async(std::launch::async, [&] {
+        auto readable =
+            service.GetReplicaList(std::string(key), TenantId::Default());
+        ASSERT_TRUE(readable);
+        ASSERT_EQ(readable->replicas.size(), 1U);
+        EXPECT_TRUE(readable->replicas.front().is_memory_replica());
+        auto replacement =
+            service.UpsertStart(context.client_id, std::string(key),
+                                TenantId::Default(), 64, replicate);
+        ASSERT_FALSE(replacement);
+        EXPECT_EQ(replacement.error(),
+                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    });
+    EXPECT_EQ(access.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    release.set_value();
+    eviction.get();
+    access.get();
+    driver_state->on_delete = nullptr;
+    EXPECT_TRUE(service.UpsertStart(context.client_id, std::string(key),
+                                    TenantId::Default(), 128, replicate));
 }
 
 TEST_F(MasterServiceTest,
@@ -4726,8 +4901,7 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
         std::chrono::system_clock::now() -
             std::chrono::seconds(master_config.put_start_release_timeout_sec +
                                  5)));
-    MasterServiceTestPeer::NeedMemEviction(*service_).store(
-        false, std::memory_order_relaxed);
+    MasterServiceTestPeer::SetNeedMemEviction(*service_, false);
     MasterServiceTestPeer::StartEvictionForTesting(*service_);
 
     // Put key_2 again, should fail because eviction has not been triggered. And
@@ -4743,7 +4917,7 @@ TEST_F(MasterServiceTest, PutStartExpiringTest) {
     EXPECT_FALSE(put_start_result.has_value());
     EXPECT_EQ(put_start_result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 
-    // The failed PutStart above sets need_mem_eviction_, and the eviction
+    // The failed PutStart above signals allocation pressure, and the eviction
     // thread answers with an asynchronous BatchEvict. Polling PutStart alone
     // cannot distinguish that path from the periodic fallback, whereas the
     // periodic path never touches the attempt counter.

@@ -3,6 +3,7 @@
 
 #include "master_metric_manager.h"
 
+#include <cassert>
 #include <chrono>
 #include <algorithm>
 #include <condition_variable>
@@ -240,10 +241,17 @@ WeightStoreManager::WeightStoreManager(WeightStoreBackend& backend,
 
 std::unique_lock<std::mutex> WeightStoreManager::LockGroup(
     const WeightRevisionIdentity& identity) {
-    const auto key = TenantId(identity.tenant_id)
-                         .MakeScopedKey(MakeWeightPayloadGroupId(identity));
-    return std::unique_lock(
-        group_locks_[std::hash<std::string>{}(key) % group_locks_.size()]);
+    return LockGroup(TenantId(identity.tenant_id),
+                     MakeWeightPayloadGroupId(identity));
+}
+
+std::unique_lock<std::mutex> WeightStoreManager::LockGroup(
+    const TenantId& tenant, const std::string& group) {
+    const auto key = tenant.MakeScopedKey(group);
+    auto& stripe = StripeFor(key);
+    std::unique_lock lock(stripe.mutex);
+    stripe.ready.wait(lock, [&] { return !stripe.reattaching.contains(key); });
+    return lock;
 }
 
 WeightMetadataStore::Result<WeightRevisionMetadata>
@@ -324,11 +332,34 @@ WeightMetadataStore::Result<WeightRevisionMetadata>
 WeightStoreManager::ReattachColdReplica(
     const WeightRevisionIdentity& identity, uint64_t reservation,
     const std::pair<uint64_t, uint64_t>& expected_current_owner,
-    const std::pair<uint64_t, uint64_t>& new_owner) {
+    const std::pair<uint64_t, uint64_t>& new_owner,
+    std::unique_lock<std::mutex>& group_lock) {
     auto mutation = weight_metadata_.PrepareReattachColdReplica(
         identity, reservation, expected_current_owner, new_owner,
         WeightNowMs());
     if (!mutation) return tl::make_unexpected(mutation.error());
+    if (mutation->no_op || !backend_.IsOpLogEnabled())
+        return PersistAndPublishWeightMutation(*mutation);
+
+    // A second mutation of this revision must not be prepared from the
+    // pre-CAS owner. Leave the stripe available to unrelated groups, then
+    // reacquire it before the caller revalidates the owner and publishes.
+    const auto key = TenantId(identity.tenant_id)
+                         .MakeScopedKey(MakeWeightPayloadGroupId(identity));
+    auto& stripe = StripeFor(key);
+    assert(group_lock.owns_lock() && group_lock.mutex() == &stripe.mutex);
+    stripe.reattaching.insert(key);
+    struct ResumeGroup {
+        GroupStripe& stripe;
+        const std::string& key;
+        std::unique_lock<std::mutex>& lock;
+        ~ResumeGroup() {
+            lock.lock();
+            stripe.reattaching.erase(key);
+            stripe.ready.notify_all();
+        }
+    } resume{stripe, key, group_lock};
+    group_lock.unlock();
     return PersistAndPublishWeightMutation(*mutation);
 }
 

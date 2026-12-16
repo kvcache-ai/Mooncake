@@ -451,6 +451,9 @@ struct LocalDiskReplicaData {
     // set before the replica is published and not changed while readers can
     // see it, so it needs no atomic access.
     ClientSessionSharedPtr owner_session;
+    // Like owner_session this is process local. Restored replicas carry no
+    // charge against any newly registered disk.
+    std::shared_ptr<const std::atomic<bool>> mount{};
 };
 
 struct DistributedFSDescriptor {
@@ -728,7 +731,9 @@ class Replica {
         if (const auto* local =
                 std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_)) {
             const auto* record = (*local)->owner_session.get();
-            return record != nullptr && record->IsServing();
+            return record != nullptr && record->IsServing() &&
+                   (!(*local)->mount ||
+                    (*local)->mount->load(std::memory_order_acquire));
         }
         return true;
     }
@@ -877,7 +882,9 @@ class Replica {
         if (const auto* local =
                 std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_)) {
             const auto& record = (*local)->owner_session;
-            return !record || !record->ShouldRetainResources();
+            return !record || !record->ShouldRetainResources() ||
+                   ((*local)->mount &&
+                    !(*local)->mount->load(std::memory_order_acquire));
         }
         return false;
     }
@@ -892,6 +899,24 @@ class Replica {
             return LocalDiskData(data_).client_id;
         }
         return std::nullopt;
+    }
+
+    const LocalDiskReplicaData& local_disk_data() const {
+        return LocalDiskData(data_);
+    }
+
+    void bindLocalDiskMount(std::shared_ptr<const std::atomic<bool>> mount) {
+        LocalDiskData(data_).mount = std::move(mount);
+    }
+
+    void updateLocalDisk(const Replica& source) {
+        auto& disk = LocalDiskData(data_);
+        const auto& replacement = source.local_disk_data();
+        MasterMetricManager::instance().dec_allocated_file_size(
+            disk.object_size);
+        disk = replacement;
+        MasterMetricManager::instance().inc_allocated_file_size(
+            disk.object_size);
     }
 
     // Memory replicas get their session only through the segment lifetime.

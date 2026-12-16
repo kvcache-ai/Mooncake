@@ -123,6 +123,7 @@ SegmentPool::ReadAccess::SnapshotNoFRegions() const {
             .client_id = mounted.client_id,
             .segment = ToNoFSegment(mounted.segment),
             .status = mounted.status,
+            .generation = mounted.generation,
         });
     }
     return snapshots;

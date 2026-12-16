@@ -3,6 +3,8 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <atomic>
+#include <functional>
 #include <limits>
 #include <utility>
 
@@ -19,53 +21,133 @@
 namespace mooncake {
 namespace {
 
-// Provider deletion and metadata eviction share the object's key lock so a
-// concurrent Put/Upsert cannot publish a replacement in between. A failed
-// provider delete leaves metadata intact for the next capacity refresh.
-class ProviderDeleteReclaimer final : public eviction::Reclaimer {
+// Select in the same index order as the other eviction paths. Only keep
+// publication identities across the state-lock boundary. An actual delete
+// requires a fresh lease, policy and replica check under the key lock.
+class DeleteCandidates final : public eviction::Reclaimer {
    public:
-    ProviderDeleteReclaimer(KvcsCapacityProvider& provider,
-                            eviction::Reclaimer& metadata_reclaimer)
-        : provider_(provider), metadata_(metadata_reclaimer) {}
-
     tl::expected<eviction::Effect, ErrorCode> Apply(
-        metadata::Namespace& ns, const route::WriteGuard& hold,
-        const eviction::Plan& plan, const eviction::Report& report) override {
-        auto deleted = provider_.DeleteObject(hold.key());
-        if (deleted) {
-            return metadata_.Apply(ns, hold, plan, report);
+        metadata::Namespace&, const route::WriteGuard& hold,
+        const eviction::Plan& plan, const eviction::Report&) override {
+        eviction::Effect effect;
+        if (remaining == 0) {
+            effect.exhausted = true;
+            return effect;
         }
-        ++failures_;
-        LOG(ERROR) << "KVCS DFS watermark provider delete failed, key="
-                   << hold.key() << ", error=" << toString(deleted.error());
-        return tl::make_unexpected(deleted.error());
+        objects.push_back({hold.ref(), plan});
+        const uint64_t bytes = hold.metadata().TotalLength();
+        remaining -= std::min(remaining, bytes);
+        effect.exhausted = remaining == 0;
+        return effect;
     }
-
-    void TearDown(metadata::Namespace& ns,
-                  const route::WriteGuard& hold) override {
-        metadata_.TearDown(ns, hold);
+    void TearDown(metadata::Namespace&, const route::WriteGuard&) override {
+        LOG(FATAL) << "KVCS candidate selection cannot tear down metadata";
     }
-
-    size_t TakeFailures() noexcept { return std::exchange(failures_, 0); }
-
-   private:
-    KvcsCapacityProvider& provider_;
-    eviction::Reclaimer& metadata_;
-    size_t failures_{0};
+    struct Candidate {
+        route::ObjectRef ref;
+        eviction::Plan plan;
+    };
+    std::vector<Candidate> objects;
+    uint64_t remaining{0};
 };
 
 }  // namespace
 
 struct KvcsManager::EvictionState {
-    EvictionState(KvcsCapacityProvider& provider, StorageEvictionHost& host,
-                  eviction::Reclaimer& metadata_reclaimer)
-        : reclaimer(provider, metadata_reclaimer),
-          evictor(*host.namespaces, *host.policy, reclaimer, {&metrics}) {}
+    EvictionState(StorageEvictionHost& host, eviction::Reclaimer& reclaimer)
+        : metadata(reclaimer),
+          selector(*host.namespaces, *host.policy, candidates, {}) {}
 
-    ProviderDeleteReclaimer reclaimer;
-    eviction::MetricsObserver metrics;
-    eviction::Evictor evictor;
+    // Only the serial refresh worker mutates pending. Publish the hash
+    // under the victim's KeySlot. Unrelated writers need no shared lock,
+    // even while provider I/O is in flight. Verify collisions by key.
+    eviction::Reclaimer& metadata;
+    DeleteCandidates candidates;
+    eviction::Evictor selector;
+    static size_t Fingerprint(const std::string& key) {
+        return std::hash<std::string>{}(key) | size_t{1};
+    }
+    std::atomic<size_t> pending_hash{0};
+    std::mutex fence_mutex;  // protects pending's lifetime on exact checks
+    std::optional<DeleteCandidates::Candidate> pending;
+    bool deleted{false};
+
+    bool Begin(StorageEvictionHost& host,
+               DeleteCandidates::Candidate& candidate) {
+        auto* ns = host.namespaces->Lookup(TenantId::Default());
+        if (!ns) return false;
+        auto hold = ns->objects.Write(candidate.ref);
+        if (!hold || hold->state().is_processing) return false;
+        auto& object = hold->metadata();
+        const auto now = std::chrono::system_clock::now();
+        if (object.IsHardPinned() || !object.IsLeaseExpired(now)) return false;
+        auto current = host.policy->Decide(
+            {ns->View(*hold), now, candidate.plan.fallback});
+        if (!current || current->release != candidate.plan.release)
+            return false;
+        for (auto& replica : object.MutablePart(0).replicas()) {
+            if (std::find(current->release.begin(), current->release.end(),
+                          replica.id()) != current->release.end())
+                replica.mark_removed();
+        }
+        std::lock_guard lock(fence_mutex);
+        pending.emplace(std::move(candidate));
+        pending_hash.store(Fingerprint(pending->ref.key),
+                           std::memory_order_release);
+        return true;
+    }
+
+    // A failure restores visibility only for the original publication and
+    // replica IDs. A replacement must not inherit the old deletion.
+    bool Finish(StorageEvictionHost& host, eviction::Report& report) {
+        if (!pending) return true;
+        eviction::Effect effect;
+        bool retry_retirement = false;
+        if (!host.with_state_read_lock([&] {
+                auto* ns = host.namespaces->Lookup(TenantId::Default());
+                if (!ns) return;
+                auto hold = ns->objects.Write(pending->ref);
+                if (!hold) return;
+                const auto& plan = pending->plan;
+                if (!deleted) {
+                    for (auto& replica :
+                         hold->metadata().MutablePart(0).replicas()) {
+                        if (replica.status() == ReplicaStatus::REMOVED &&
+                            std::find(plan.release.begin(), plan.release.end(),
+                                      replica.id()) != plan.release.end())
+                            replica.cancel_remove();
+                    }
+                    return;
+                }
+                auto removed = metadata.Apply(*ns, *hold, plan, report);
+                if (!removed) {
+                    // The remote key is gone. Keep writers fenced until the
+                    // next refresh finishes retiring this publication.
+                    retry_retirement = true;
+                    LOG(ERROR) << "KVCS metadata retirement failed for "
+                               << hold->key() << ", error=" << removed.error();
+                    return;
+                }
+                effect = std::move(*removed);
+                report.Add(effect);
+                if (effect.needs_teardown) metadata.TearDown(*ns, *hold);
+            }) ||
+            retry_retirement)
+            return false;
+        std::lock_guard lock(fence_mutex);
+        pending_hash.store(0, std::memory_order_release);
+        pending.reset();
+        return true;
+    }
 };
+
+bool KvcsManager::IsDeleting(const std::string& key) const {
+    if (!eviction_) return false;
+    const auto hash = eviction_->pending_hash.load(std::memory_order_acquire);
+    if (!hash || hash != EvictionState::Fingerprint(key)) return false;
+    std::lock_guard lock(eviction_->fence_mutex);
+    return eviction_->pending && eviction_->pending->ref.key == key;
+}
 
 KvcsManager::KvcsManager() = default;
 
@@ -125,8 +207,8 @@ tl::expected<void, ErrorCode> KvcsManager::Init(
     high_watermark_ = config.eviction_high_watermark;
     low_watermark_ = config.eviction_low_watermark;
     check_interval_ = config.eviction_check_interval;
-    eviction_ =
-        std::make_unique<EvictionState>(*provider_, host_, metadata_reclaimer);
+    if (allow_eviction_ && eviction_enabled_)
+        eviction_ = std::make_unique<EvictionState>(host_, metadata_reclaimer);
 
     LOG(INFO) << "KVCS distributed object storage initialized without "
                  "DFS extent allocator, config={"
@@ -147,7 +229,7 @@ void KvcsManager::Start() {
     VLOG(1) << "action=start_kvcs_capacity_refresh_thread";
 }
 
-void KvcsManager::Stop() {
+void KvcsManager::RequestStop() {
     {
         std::lock_guard<std::mutex> lock(thread_mutex_);
         if (!running_ && !refresh_thread_.joinable()) {
@@ -156,6 +238,10 @@ void KvcsManager::Stop() {
         running_ = false;
     }
     thread_cv_.notify_all();
+}
+
+void KvcsManager::Stop() {
+    RequestStop();
     if (refresh_thread_.joinable()) {
         refresh_thread_.join();
         VLOG(1) << "action=stop_kvcs_capacity_refresh_thread";
@@ -183,6 +269,11 @@ void KvcsManager::RefreshAndEvict() {
     if (!provider_ || !host_.admits_workers || !host_.admits_workers()) {
         return;
     }
+
+    // A restore window may have suspended the metadata half of a delete.
+    // Complete it before considering another victim, even below watermark.
+    eviction::Report resumed;
+    if (eviction_ && !eviction_->Finish(host_, resumed)) return;
 
     // Never hold usage_mutex_ or host read lock across provider I/O.
     auto capacity = provider_->GetCapacity();
@@ -227,16 +318,55 @@ void KvcsManager::RunEviction(const DfsUsageSnapshot& usage) {
     const uint64_t target_bytes = usage.used_bytes - low_bytes;
 
     eviction::Report report;
-    const bool admitted = host_.with_state_read_lock([&] {
-        report = eviction_->evictor.Run(
-            TenantId::Default(),
-            eviction::ByteGoal{.target_bytes = target_bytes});
-    });
-    if (!admitted) {
-        return;
-    }
+    auto& candidates = eviction_->candidates;
+    // A previously ordinary candidate can become pinned during another
+    // delete. Refill once through the normal selector before giving up until
+    // the next refresh. Never promote such a candidate to fallback in place.
+    constexpr unsigned kMaxPasses = 2;
+    size_t failed = 0;
+    for (unsigned pass = 0;
+         pass < kMaxPasses && report.released_bytes < target_bytes; ++pass) {
+        candidates.objects.clear();
+        candidates.remaining = target_bytes - report.released_bytes;
+        if (!host_.with_state_read_lock([&] {
+                auto selected = eviction_->selector.Run(
+                    TenantId::Default(),
+                    eviction::ByteGoal{.target_bytes = candidates.remaining});
+                report.filed = std::max(report.filed, selected.filed);
+            }))
+            break;
 
-    const size_t failed = eviction_->reclaimer.TakeFailures();
+        bool skipped = false;
+        bool stopped = false;
+        for (auto& candidate : candidates.objects) {
+            bool ready = false;
+            if (!host_.with_state_read_lock(
+                    [&] { ready = eviction_->Begin(host_, candidate); })) {
+                stopped = true;
+                break;
+            }
+            if (!ready) {
+                skipped = true;
+                continue;
+            }
+            auto deleted = provider_->DeleteObject(eviction_->pending->ref.key);
+            eviction_->deleted = deleted.has_value();
+            if (!deleted) {
+                ++failed;
+                LOG(ERROR) << "KVCS provider delete failed, key="
+                           << eviction_->pending->ref.key
+                           << ", error=" << toString(deleted.error());
+            }
+            if (!eviction_->Finish(host_, report) || !deleted) {
+                stopped = true;
+                break;
+            }
+        }
+        if (stopped || !skipped) break;
+    }
+    candidates.objects.clear();
+    eviction::MetricsObserver{}.OnRunEnd(
+        eviction::Scope::Of(TenantId::Default()), report);
     auto& metrics = MasterMetricManager::instance();
     if (report.MadeProgress()) {
         metrics.inc_eviction_success(
@@ -290,9 +420,9 @@ void KvcsManager::ConfigureForTesting(
     high_watermark_ = high_watermark;
     low_watermark_ = low_watermark;
     check_interval_ = check_interval;
-    if (provider_ && host_.Valid() && host_.policy != nullptr) {
-        eviction_ = std::make_unique<EvictionState>(*provider_, host_,
-                                                    metadata_reclaimer);
+    if (provider_ && allow_eviction_ && eviction_enabled_ && host_.Valid() &&
+        host_.policy != nullptr) {
+        eviction_ = std::make_unique<EvictionState>(host_, metadata_reclaimer);
     }
 }
 

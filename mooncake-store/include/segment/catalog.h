@@ -53,6 +53,8 @@ class RegionCatalog final {
         return std::ranges::subrange(first, last, std::distance(first, last));
     }
 
+    ErrorCode ValidateRemountSegment(const Segment& segment,
+                                     const UUID& client_id) const;
     ErrorCode Register(const MountedRegion& mounted);
     bool Erase(const UUID& segment_id);
     bool SetStatus(const UUID& segment_id, SegmentStatus status);

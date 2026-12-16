@@ -7,6 +7,27 @@
 #include <utility>
 
 namespace mooncake {
+namespace {
+
+// Serialize read/modify/save of the whole connector snapshot. Admissions,
+// usage changes and capacity recomputations never wait on connector I/O.
+class PolicyUpdate {
+   public:
+    explicit PolicyUpdate(std::atomic_flag& busy) : busy_(busy) {
+        while (busy_.test_and_set(std::memory_order_acquire))
+            busy_.wait(true, std::memory_order_relaxed);
+    }
+    ~PolicyUpdate() {
+        busy_.clear(std::memory_order_release);
+        busy_.notify_one();
+    }
+    PolicyUpdate(const PolicyUpdate&) = delete;
+    PolicyUpdate& operator=(const PolicyUpdate&) = delete;
+
+   private:
+    std::atomic_flag& busy_;
+};
+}  // namespace
 
 TenantQuotaManager::TenantQuotaManager(CapacityFn allocatable_capacity)
     : allocatable_capacity_(std::move(allocatable_capacity)) {}
@@ -26,7 +47,7 @@ void TenantQuotaManager::LoadPoliciesOrThrow() {
         throw std::runtime_error(
             "tenant quota policy store is not initialized");
     }
-    std::lock_guard<std::mutex> policy_lock(policy_mutex_);
+    PolicyUpdate update(updating_);
     auto snapshot = policy_store_->Load();
     if (!snapshot) {
         throw std::runtime_error("failed to load tenant quota policy: " +
@@ -61,7 +82,7 @@ tl::expected<TenantQuotaSnapshot, ErrorCode> TenantQuotaManager::UpsertPolicy(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    std::lock_guard<std::mutex> policy_lock(policy_mutex_);
+    PolicyUpdate update(updating_);
     auto policy = BuildPolicySnapshot();
     policy.tenant_quotas[tenant_id.value()] = requested_quota_bytes;
     auto save_result = policy_store_->Save(policy);
@@ -83,7 +104,7 @@ TenantQuotaManager::DeletePolicy(
     const TenantId& tenant_id,
     const std::function<bool(const TenantId&)>& tenant_has_objects) {
     assert(tenant_id.IsValid());
-    std::lock_guard<std::mutex> policy_lock(policy_mutex_);
+    PolicyUpdate update(updating_);
     auto policy = BuildPolicySnapshot();
     auto policy_it = policy.tenant_quotas.find(tenant_id.value());
     if (policy_it == policy.tenant_quotas.end()) {
@@ -101,7 +122,9 @@ TenantQuotaManager::DeletePolicy(
         }
     };
 
+    std::unique_lock admission_lock(policy_mutex_);
     auto disable_result = table_.DisableTenantPolicyIfEmpty(tenant_id);
+    admission_lock.unlock();
     if (!disable_result) {
         return tl::make_unexpected(disable_result.error() ==
                                            TenantQuotaError::kTenantNotEmpty

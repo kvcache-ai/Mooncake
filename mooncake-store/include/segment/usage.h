@@ -4,8 +4,20 @@
 #include <string>
 
 #include "storage_usage.h"
+#include "segment/status.h"
+#include "types.h"
 
 namespace mooncake {
+
+// Value snapshot for placement and administration. No catalog reference
+// or allocator escapes the segment read section.
+struct MemorySegmentSnapshot {
+    Segment segment;
+    UUID client;
+    SegmentStatus status;
+    StorageUsage usage;
+    bool allocatable;
+};
 
 struct StorageUsageSnapshot : StorageUsage {
     std::map<std::string, StorageUsage> segments;

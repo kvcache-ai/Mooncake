@@ -21,6 +21,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <span>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -40,7 +41,7 @@
 #include "metadata/object_view.h"
 #include "object_metadata.h"
 #include "rpc_types.h"
-#include "segment/pool_read_access.h"
+#include "segment/usage.h"
 #include "tenant_id.h"
 #include "types.h"
 
@@ -115,7 +116,7 @@ class DynamicReplicationController {
     // Picks a source among the readable MEMORY replicas and a target segment
     // with room to spare, preferring another host.
     std::optional<Plan> SelectPlan(
-        const SegmentPool::ReadAccess& segment_access,
+        std::span<const MemorySegmentSnapshot> segments,
         const metadata::ObjectView& object,
         const std::function<bool(const Replica&)>& is_readable,
         const std::optional<std::string>& preferred_target_segment,

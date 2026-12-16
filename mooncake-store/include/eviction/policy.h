@@ -46,6 +46,8 @@ struct Candidate {
 // The replicas to take off the candidate.
 struct Plan {
     std::vector<ReplicaID> release;
+    // Deferred reclaimers must revalidate with the original selection mode.
+    bool fallback{false};
 };
 
 enum class SkipReason : uint8_t {

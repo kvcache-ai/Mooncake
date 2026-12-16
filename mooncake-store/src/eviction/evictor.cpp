@@ -313,6 +313,7 @@ class Evictor::Pass {
             auto plan = evictor_.policy_.Decide(
                 Candidate{ns_.View(hold), now_, fallback});
             if (plan) {
+                plan->fallback = fallback;
                 return plan;
             }
             reason = plan.error();

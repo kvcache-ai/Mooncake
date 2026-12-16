@@ -15,6 +15,12 @@ ErrorCode LocalSsdManager::RegisterClient(const UUID& client_id,
     return inserted ? ErrorCode::OK : ErrorCode::SEGMENT_ALREADY_EXISTS;
 }
 
+LocalSsdManager::Mount LocalSsdManager::FindMount(const UUID& client_id) const {
+    std::shared_lock lock(mutex_);
+    auto it = clients_.find(client_id);
+    return it == clients_.end() ? nullptr : it->second.mounted;
+}
+
 bool LocalSsdManager::HasClient(const UUID& client_id) const {
     std::shared_lock lock(mutex_);
     return clients_.contains(client_id);
@@ -24,6 +30,8 @@ std::optional<int64_t> LocalSsdManager::UnregisterClient(
     const UUID& client_id) {
     std::unique_lock lock(mutex_);
     auto node = clients_.extract(client_id);
+    if (!node.empty())
+        node.mapped().mounted->store(false, std::memory_order_release);
     lock.unlock();
     if (node.empty()) {
         return std::nullopt;
@@ -82,10 +90,11 @@ std::optional<std::string> LocalSsdManager::TryReserveColdWrite(
     return record.write_endpoint;
 }
 
-bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
+bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta,
+                                      const Mount& expected) {
     std::shared_lock lock(mutex_);
     auto it = clients_.find(client_id);
-    if (it == clients_.end()) {
+    if (it == clients_.end() || (expected && it->second.mounted != expected)) {
         return false;
     }
     auto& record = it->second;

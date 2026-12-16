@@ -15,6 +15,7 @@
 
 #include "client_liveness.h"
 #include "master_metric_manager.h"
+#include "storage/storage_pool.h"
 #include "segment/pool_read_access.h"
 #include "segment/pool_write_access.h"
 #include "test_buffer_allocator.h"
@@ -93,6 +94,111 @@ size_t CountRegionsByName(const RegionCatalog& catalog, std::string_view name) {
 }
 
 }  // namespace
+
+TEST(StoragePoolTest, UnmountCannotRetireAReplacementWithTheSameId) {
+    StoragePool pool(Drivers());
+    const auto session = SessionFor(generate_uuid());
+    auto memory = MakeSegment(0, "memory");
+    auto mount = StoragePool::Mount{memory, session};
+    ASSERT_EQ(pool.ApplyTopology(mount), ErrorCode::OK);
+    auto original = pool.LookupRegion(memory.id);
+    ASSERT_TRUE(original);
+    StoragePool::PrepareUnmount remove{memory.id, session->ClientId(),
+                                       RegionMedia::MEMORY,
+                                       original->generation};
+    auto txn = pool.ApplyTopology(remove);
+    ASSERT_TRUE(txn);
+    EXPECT_FALSE(pool.AllocateInMemorySegment(memory.name, 4096));
+    EXPECT_EQ(pool.ApplyTopology(StoragePool::CommitUnmount{*txn}),
+              ErrorCode::OK);
+    ASSERT_EQ(pool.ApplyTopology(mount), ErrorCode::OK);
+    EXPECT_FALSE(pool.ApplyTopology(remove));
+    EXPECT_TRUE(pool.AllocateInMemorySegment(memory.name, 4096));
+    EXPECT_EQ(pool.AllocatableMemoryBytes(), memory.size);
+}
+
+TEST(StoragePoolTest, RemountRejectsEntireBatchOnChangedGeneration) {
+    StoragePool pool(Drivers());
+    const auto session = SessionFor(generate_uuid());
+    const std::vector<Segment> segments{MakeSegment(0, "new"),
+                                        MakeSegment(1, "raced")};
+    auto prepared = pool.PrepareRemount(segments, session->ClientId());
+    ASSERT_TRUE(prepared);
+    ASSERT_EQ(prepared->size(), 2u);
+    std::vector<RemountSegmentSpec> specs;
+    for (const auto& entry : *prepared)
+        specs.push_back({&entry.segment, nullptr, nullptr, entry.generation});
+    ASSERT_EQ(pool.ApplyTopology(StoragePool::Mount{segments.back(), session}),
+              ErrorCode::OK);
+    auto result = pool.ApplyTopology(StoragePool::Remount{specs, session});
+    ASSERT_TRUE(result);
+    EXPECT_FALSE(*result);
+    EXPECT_FALSE(pool.LookupRegion(segments.front().id));
+    EXPECT_TRUE(pool.LookupRegion(segments.back().id));
+}
+
+TEST(StoragePoolTest, DrainCandidatesExcludeFencedTargetsAndOwnTheirSnapshot) {
+    StoragePool pool(Drivers());
+    const auto session = SessionFor(generate_uuid());
+    const auto source = MakeSegment(0, "source");
+    const auto target = MakeSegment(1, "target");
+    ASSERT_EQ(pool.ApplyTopology(StoragePool::Mount{source, session}),
+              ErrorCode::OK);
+    ASSERT_EQ(pool.ApplyTopology(StoragePool::Mount{target, session}),
+              ErrorCode::OK);
+    const std::vector<std::string> targets{target.name, "missing"};
+    auto candidates = pool.SnapshotDrainCandidates(source.name, targets);
+    ASSERT_EQ(candidates.size(), 1u);
+    ASSERT_TRUE(
+        pool.ApplyTopology(StoragePool::FenceDrain{{&target.name, 1}, {}}));
+    EXPECT_TRUE(pool.SnapshotDrainCandidates(source.name, targets).empty());
+    EXPECT_EQ(candidates.front().name, target.name);
+    EXPECT_EQ(candidates.front().usage.capacity_bytes, target.size);
+}
+
+TEST(StoragePoolTest, RejectsInvalidDrainBeforeFencingAnySource) {
+    StoragePool pool(Drivers());
+    const auto session = SessionFor(generate_uuid());
+    const auto source = MakeSegment(0, "source");
+    const auto target = MakeSegment(1, "target");
+    ASSERT_EQ(pool.ApplyTopology(StoragePool::Mount{source, session}),
+              ErrorCode::OK);
+    const std::vector<std::string> sources{source.name}, targets{target.name};
+    auto fence = StoragePool::FenceDrain{sources, targets};
+    auto rejected = pool.ApplyTopology(fence);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), ErrorCode::SEGMENT_NOT_FOUND);
+    ASSERT_EQ(pool.ApplyTopology(StoragePool::Mount{target, session}),
+              ErrorCode::OK);
+    ASSERT_TRUE(pool.ApplyTopology(fence));
+    EXPECT_FALSE(pool.ApplyTopology(fence));
+    EXPECT_FALSE(pool.ApplyTopology(
+        StoragePool::SetStatus{source.name, SegmentStatus::OK}));
+    pool.ApplyTopology(StoragePool::FinishDrain{sources, true});
+    EXPECT_TRUE(pool.ApplyTopology(
+        StoragePool::SetStatus{source.name, SegmentStatus::OK}));
+}
+
+TEST(StoragePoolTest, PartialAllocationLivesUntilCallerReleasesIt) {
+    StoragePool pool(Drivers());
+    auto memory = MakeSegment(0, "memory");
+    ASSERT_EQ(pool.ApplyTopology(
+                  StoragePool::Mount{memory, SessionFor(generate_uuid())}),
+              ErrorCode::OK);
+    ReplicateConfig request;
+    request.replica_num = 1;
+    request.dfs_replica_num = 1;
+    std::vector<Replica> partial;
+    auto allocated = pool.AllocateReplicas(partial, "mixed", 4096, request, "");
+    ASSERT_FALSE(allocated);
+    EXPECT_EQ(allocated.error().code, ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    ASSERT_EQ(partial.size(), 1U);
+    EXPECT_GT(pool.Usage(RegionMedia::MEMORY).used_bytes, 0U);
+    EXPECT_EQ(pool.AllocationFailures(RegionMedia::MEMORY), 0U);
+    partial.clear();
+    EXPECT_EQ(pool.Usage(RegionMedia::MEMORY).used_bytes, 0U);
+    EXPECT_EQ(pool.UsageSnapshot().memory.used_bytes, 0U);
+}
 
 TEST(SegmentPoolTest, ClassifiesOnlyCxlProtocolAsCxl) {
     SegmentPool pool(Drivers(true));
@@ -1531,15 +1637,14 @@ TEST(SegmentPoolTest, ApplyRemountSegmentsReturnsExactErrorAndRollsBack) {
     auto invalid_retained = MakeSegment(3, retained.name);
     {
         auto access = pool.AcquireWriteAccess();
-        std::vector<SegmentPool::WriteAccess::RemountSegmentSpec> cxl_specs{
+        std::vector<RemountSegmentSpec> cxl_specs{
             {&valid, nullptr, nullptr}, {&invalid_cxl, nullptr, nullptr}};
         EXPECT_EQ(access.ApplyRemountSegments(cxl_specs, session),
                   ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
         EXPECT_EQ(access.Catalog().Find(valid.id), nullptr);
 
-        std::vector<SegmentPool::WriteAccess::RemountSegmentSpec>
-            retained_specs{{&valid, nullptr, nullptr},
-                           {&invalid_retained, nullptr, nullptr}};
+        std::vector<RemountSegmentSpec> retained_specs{
+            {&valid, nullptr, nullptr}, {&invalid_retained, nullptr, nullptr}};
         EXPECT_EQ(access.ApplyRemountSegments(retained_specs, session),
                   ErrorCode::INVALID_PARAMS);
         EXPECT_EQ(access.Catalog().Find(valid.id), nullptr);

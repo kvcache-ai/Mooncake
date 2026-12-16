@@ -12,7 +12,6 @@
 // or lock another key.
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 
 #include <ylt/util/tl/expected.hpp>
@@ -46,33 +45,6 @@ struct PolicyContext {
     const TenantId& tenant_id;
     PolicyAttachment* attachment;
     const route::WriteGuard& guard;
-};
-
-// What the core offers a policy, and what its background pass may ask of it,
-// outside any object lock. The policy is handed one when it is built.
-class StoreControl {
-   public:
-    virtual ~StoreControl() = default;
-
-    // Runs `fn(tenant_id, route)` for every namespace. The route may be walked
-    // with a cursor; while restoring, a write cursor may also reset each key's
-    // policy words.
-    virtual void VisitNamespaces(
-        const std::function<void(const TenantId&, route::ObjectRoute&)>&
-            fn) = 0;
-    // Objects the namespace holds right now; zero when it does not exist.
-    virtual size_t ObjectCount(const TenantId& tenant_id) const = 0;
-    // The memory every namespace's share is carved from.
-    virtual uint64_t AllocatableMemoryBytes() const = 0;
-
-    struct EvictionResult {
-        uint64_t freed_bytes{0};
-        uint64_t evicted_objects{0};
-    };
-    // Evicts memory replicas of `tenant_id`'s objects, oldest lease first,
-    // until `target_bytes` are freed or nothing more qualifies.
-    virtual EvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
-                                                uint64_t target_bytes) = 0;
 };
 
 class NamespacePolicy {
@@ -121,16 +93,9 @@ class NamespacePolicy {
     // key may hold an object or none. Cannot fail.
     virtual void OnWriteRelease(const PolicyContext& ctx) { (void)ctx; }
 
-    // Metadata was restored (a standby taking over as primary) and no write
-    // is in flight yet.
-    virtual void OnRestored() {}
-
     // The allocatable memory changed (a segment mounted or went away); runs
     // outside every core lock.
     virtual void OnCapacityChanged() {}
-
-    // One round of the eviction thread, outside every core lock.
-    virtual void OnMaintenance() {}
 };
 
 }  // namespace mooncake

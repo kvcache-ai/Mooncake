@@ -340,6 +340,7 @@ class Guard {
     Guard(Guard&& other) noexcept
         : route_(std::exchange(other.route_, nullptr)),
           slot_(std::move(other.slot_)),
+          retired_(std::move(other.retired_)),
           lock_(std::move(other.lock_)),
           handed_out_(other.handed_out_) {}
     Guard(const Guard&) = delete;
@@ -375,6 +376,18 @@ class Guard {
     template <typename... Args>
     Generation Publish(Args&&... metadata_args) const
         requires kWrite;
+
+    // Release physical buffers only after the key is unlocked. There is
+    // normally just one batch, moved without copying its elements.
+    void Retire(std::vector<Replica>&& replicas) const
+        requires kWrite
+    {
+        if (retired_.empty())
+            retired_ = std::move(replicas);
+        else
+            std::move(replicas.begin(), replicas.end(),
+                      std::back_inserter(retired_));
+    }
 
     // Ends the publication this guard holds: drops its group membership and
     // the record. The caller gives back whatever hangs off the object first,
@@ -423,6 +436,9 @@ class Guard {
     Route* route_;
     // Declared before the lock so it is destroyed after it.
     SlotHandle slot_;
+    struct Empty {};
+    [[no_unique_address]] mutable std::conditional_t<
+        kWrite, std::vector<Replica>, Empty> retired_;
     Lock lock_;
     bool handed_out_ = false;
 };
@@ -676,6 +692,7 @@ void Guard<kMode>::TearDown() const
     if (handed_out_ && route_->observer_ != nullptr) {
         route_->observer_->OnBeforeTearDown(*this);
     }
+    if (!metadata().GetAllReplicas().empty()) Retire(metadata().PopReplicas());
     route_->TearDownLocked(*slot_);
 }
 

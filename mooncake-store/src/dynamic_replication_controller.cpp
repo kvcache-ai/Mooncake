@@ -285,7 +285,7 @@ DynamicReplicationController::FindReusableLease(
 
 std::optional<DynamicReplicationController::Plan>
 DynamicReplicationController::SelectPlan(
-    const SegmentPool::ReadAccess& segment_access,
+    std::span<const MemorySegmentSnapshot> segments,
     const metadata::ObjectView& object,
     const std::function<bool(const Replica&)>& is_readable,
     const std::optional<std::string>& preferred_target_segment,
@@ -299,15 +299,9 @@ DynamicReplicationController::SelectPlan(
         source_session_by_segment;
     size_t memory_replicas = 0;
 
-    std::vector<Segment> segments;
-    std::unordered_map<std::string, Segment> segments_by_name;
-    for (const auto& mounted : segment_access.Catalog().Regions()) {
-        if (!IsMemoryRegionKind(mounted.kind)) {
-            continue;
-        }
-        segments.push_back(mounted.segment);
-        segments_by_name.emplace(mounted.segment.name, mounted.segment);
-    }
+    std::unordered_map<std::string_view, std::string_view> hosts;
+    for (const auto& entry : segments)
+        hosts.emplace(entry.segment.name, entry.segment.host_id);
 
     metadata.VisitReplicas(
         [&is_readable](const Replica& replica) {
@@ -323,11 +317,9 @@ DynamicReplicationController::SelectPlan(
                 existing_segments.insert(*segment_name);
                 source_segments.push_back(*segment_name);
                 source_session_by_segment[*segment_name] = session;
-                auto segment_it = segments_by_name.find(*segment_name);
-                if (segment_it != segments_by_name.end() &&
-                    !segment_it->second.host_id.empty()) {
-                    existing_hosts.insert(segment_it->second.host_id);
-                }
+                auto host = hosts.find(*segment_name);
+                if (host != hosts.end() && !host->second.empty())
+                    existing_hosts.emplace(host->second);
             }
         });
 
@@ -346,35 +338,18 @@ DynamicReplicationController::SelectPlan(
             return StableScore(object_key, lhs) < StableScore(object_key, rhs);
         });
 
-    auto is_valid_target = [&](const Segment& segment) {
-        if (existing_segments.contains(segment.name) ||
-            !segment_access.IsMemorySegmentAllocatable(segment.name)) {
-            return false;
-        }
-        size_t used = 0;
-        size_t capacity = 0;
-        if (segment_access.QueryMemorySegmentUsage(segment.name, used,
-                                                   capacity) != ErrorCode::OK ||
-            capacity == 0 || used >= capacity ||
-            capacity - used < metadata.TotalLength()) {
-            return false;
-        }
-        const double util_after =
-            static_cast<double>(used + metadata.TotalLength()) /
-            static_cast<double>(capacity);
-        return util_after < kTargetHighWatermark;
+    auto is_valid_target = [&](const MemorySegmentSnapshot& entry) {
+        const auto& [used, capacity] = entry.usage;
+        return entry.allocatable &&
+               !existing_segments.contains(entry.segment.name) &&
+               capacity > used && capacity - used >= metadata.TotalLength() &&
+               static_cast<double>(used + metadata.TotalLength()) / capacity <
+                   kTargetHighWatermark;
     };
 
-    auto target_score = [&](const Segment& segment) {
-        size_t used = 0;
-        size_t capacity = 0;
-        if (segment_access.QueryMemorySegmentUsage(segment.name, used,
-                                                   capacity) != ErrorCode::OK ||
-            capacity == 0) {
-            return std::tuple<bool, double, uint64_t>(
-                false, std::numeric_limits<double>::max(),
-                std::numeric_limits<uint64_t>::max());
-        }
+    auto target_score = [&](const MemorySegmentSnapshot& entry) {
+        const auto& segment = entry.segment;
+        const auto& [used, capacity] = entry.usage;
         const bool different_host = segment.host_id.empty() ||
                                     existing_hosts.empty() ||
                                     !existing_hosts.contains(segment.host_id);
@@ -387,11 +362,12 @@ DynamicReplicationController::SelectPlan(
     std::optional<std::string> target_segment;
     if (preferred_target_segment.has_value()) {
         const auto preferred = std::find_if(
-            segments.begin(), segments.end(), [&](const Segment& entry) {
-                return entry.name == *preferred_target_segment;
+            segments.begin(), segments.end(),
+            [&](const MemorySegmentSnapshot& entry) {
+                return entry.segment.name == *preferred_target_segment;
             });
         if (preferred != segments.end() && is_valid_target(*preferred)) {
-            target_segment = preferred->name;
+            target_segment = preferred->segment.name;
         }
     }
     if (!target_segment.has_value()) {
@@ -409,7 +385,7 @@ DynamicReplicationController::SelectPlan(
                  std::get<1>(score) == std::get<1>(*best_score) &&
                  std::get<2>(score) < std::get<2>(*best_score))) {
                 best_score = score;
-                target_segment = segment.name;
+                target_segment = segment.segment.name;
             }
         }
     }
