@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # Match the existing XPU development environment; no GPU is needed.
-    container: &xpu-image intel/pytorch:xpu-2.13.0-ubuntu24.04-20260907@sha256:7366f264bd7aaa7f0df7d1bfba43be7c84c126df21ba448ae5445a34c2def4f9
+    container: &xpu-image intel/pytorch:xpu-2.15.0-ubuntu24.04-20261105@sha256:e1e946cf920cce9d85917e3bfce649558414cab4752b5831cdba84e092122108
     defaults:
       run:
         shell: bash

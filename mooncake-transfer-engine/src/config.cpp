@@ -129,14 +129,13 @@ static bool peerMemoryModuleLoaded() {
 }
 
 void loadGlobalConfig(GlobalConfig& config) {
-    if (const char* value = std::getenv("MC_ASCEND_STANDALONE_SINGLE_SEGMENT");
+    if (const char* value = std::getenv("MC_ASCEND_STANDALONE_PAIRWISE");
         value != nullptr && value[0] != '\0') {
-        parseBoolConfigEnv(value, "MC_ASCEND_STANDALONE_SINGLE_SEGMENT",
-                           config.ascend_standalone_single_segment);
-    } else if (const char* legacy =
-                   std::getenv("ASCEND_STANDALONE_SINGLE_SEGMENT")) {
-        parseBoolConfigEnv(legacy, "ASCEND_STANDALONE_SINGLE_SEGMENT",
-                           config.ascend_standalone_single_segment);
+        parseBoolConfigEnv(value, "MC_ASCEND_STANDALONE_PAIRWISE",
+                           config.ascend_standalone_pairwise);
+    } else if (const char* legacy = std::getenv("ASCEND_STANDALONE_PAIRWISE")) {
+        parseBoolConfigEnv(legacy, "ASCEND_STANDALONE_PAIRWISE",
+                           config.ascend_standalone_pairwise);
     }
     // Without a peer-memory module, ibv_reg_mr() fails with EFAULT at the
     // first GPU buffer, so the dma_buf export is the default there;
@@ -775,6 +774,12 @@ void loadGlobalConfig(GlobalConfig& config) {
         else
             LOG(WARNING) << "Ignore value from environment variable "
                             "MC_RDMA_NOTIFY_CONNECT_TIMEOUT_MS";
+    }
+
+    const char* maca_host_transport_env = std::getenv("MC_MACA_HOST_TRANSPORT");
+    if (maca_host_transport_env) {
+        parseBoolConfigEnv(maca_host_transport_env, "MC_MACA_HOST_TRANSPORT",
+                           config.maca_host_transport);
     }
 
     const char* enable_parallel_reg_mr =

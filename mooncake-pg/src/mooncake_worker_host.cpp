@@ -7,13 +7,66 @@
 #include <thread>
 #include <utility>
 
+#include <glog/logging.h>
 #include <mooncake_worker.cuh>
 #include <mooncake_worker_kernels.cuh>
 
 #include "collective_chunk_pipeline.h"
+#include "collective_peer_mappings.h"
 #include "error_types.h"
 
 namespace mooncake {
+namespace {
+
+#if defined(USE_CUDA)
+// Prepares the copies of this rank's pieces of one staged chunk into the
+// receive buffers of the local rank and of mapped same-host peers. Returns the
+// in-group ranks they cover; the host worker sends the remaining pieces
+// through Transfer Engine.
+uint64_t preparePeerCopies(OpType op, int64_t root,
+                           const TransferGroupMeta& meta,
+                           const CollectivePeerTable& peers, int bufferOffset,
+                           size_t chunkBytes, PeerCopyParams& params) {
+    if (collectiveSkipsData(op, meta.rank, root)) return 0;
+
+    params.src = reinterpret_cast<const char*>(
+        meta.segmentInfos[meta.rank].send_buffer[bufferOffset]);
+    params.bytes = chunkBytes;
+    params.replacedAt = peers.replacedAt;
+    params.tableVersion = peers.version;
+    const uint64_t target_offset =
+        collectiveTargetOffset(op, meta.rank, chunkBytes);
+    uint64_t covered_ranks = 0;
+    for (int peer = 0; peer < meta.maxGroupSize; ++peer) {
+        if (!meta.activeRanks[peer] || !collectiveSendsTo(op, peer, root)) {
+            continue;
+        }
+        auto* recv_buffer =
+            static_cast<char*>(peers.recvBuffers[peer][bufferOffset]);
+        if (!recv_buffer) continue;
+        const uint32_t target = params.numTargets++;
+        params.dst[target] = recv_buffer + target_offset;
+        params.srcOffset[target] = collectiveSourceOffset(op, peer, chunkBytes);
+        params.peer[target] = static_cast<uint8_t>(peer);
+        if (peer != meta.rank) params.remoteTargets |= uint64_t{1} << target;
+        covered_ranks |= uint64_t{1} << peer;
+    }
+    return covered_ranks;
+}
+
+bool launchPeerCopies(const PeerCopyParams& params, cudaStream_t stream) {
+    const auto error = launchPeerCopyKernel(params, stream);
+    if (error == cudaSuccess) return true;
+    // Transfer Engine sends the pieces instead, so the failed launch is not
+    // left to the caller's next CUDA call.
+    (void)cudaGetLastError();
+    LOG(ERROR) << "[PG] Peer-copy launch failed (" << cudaGetErrorString(error)
+               << "); the chunk goes through Transfer Engine";
+    return false;
+}
+#endif
+
+}  // namespace
 
 void launchReduceKernel(void* dst, DataType dataType, size_t pos,
                         size_t realSize, void* src, size_t numRanks,
@@ -56,6 +109,10 @@ void launchReduceKernel(void* dst, DataType dataType, size_t pos,
         case DataType::Bool:
             launchReduceKernel_bool((bool*)ptr, (bool*)src, num, numRanks,
                                     (int)op, activeRanks, stream);
+            break;
+        case DataType::Float16:
+            launchReduceKernel_fp16(ptr, src, num, numRanks, (int)op,
+                                    activeRanks, stream);
             break;
         case DataType::Bfloat16:
             launchReduceKernel_bf16(ptr, src, num, numRanks, (int)op,
@@ -172,6 +229,10 @@ MooncakeWorker::MooncakeWorker(int cuda_device_index)
         tasks_[i].submitSequence = 0;
         tasks_[i].failedRanksHint = nullptr;
         tasks_[i].resetFailedRanksHint = false;
+        tasks_[i].peerCopyMask = 0;
+        tasks_[i].peerTableVersion = 0;
+        tasks_[i].peerCopyAllowed = 0;
+        tasks_[i].peerCopyPhase = kPeerCopyPending;
         submitted_task_sequence_[i].store(0, std::memory_order_relaxed);
     }
 }
@@ -227,6 +288,8 @@ std::unique_ptr<WorkCompletion> MooncakeWorker::putTaskCpu(
         tasks_[taskId].submitSequence = 0;
         tasks_[taskId].failedRanksHint = failed_ranks_hint;
         tasks_[taskId].resetFailedRanksHint = state->currentPos == 0;
+        tasks_[taskId].peerCopyMask = 0;
+        tasks_[taskId].peerTableVersion = 0;
         tasks_[taskId].transferGroupMeta = meta.get();
         copyToSendBuffer(
             (void*)meta->segmentInfos[meta->rank].send_buffer[bufferOffset],
@@ -296,6 +359,12 @@ void MooncakeWorker::putTaskCuda(
     } else {
         meta->pipelineCallerStream = issueStream;
     }
+
+    // Resolve the peer copies once so that every chunk of this collective
+    // uses the same mappings.
+    CollectivePeerTable peers;
+    if (meta->peerMappings) meta->peerMappings->resolve(is_capturing, peers);
+
     auto event_start_result = GpuEvent::create(issue_stream.deviceIndex());
     PG_ASSERT(event_start_result.has_value(),
               "create CUDA worker entry event failed: ",
@@ -312,12 +381,46 @@ void MooncakeWorker::putTaskCuda(
             next_cuda_task_sequence_.fetch_add(1, std::memory_order_relaxed);
         submitted_tasks.push_back(
             {.task_id = taskId, .sequence = taskSequence});
+
+        // The host worker signals the ranks that peer copies store into without
+        // moving their data. A peer may still be reading the half's last run,
+        // so copies that include peers are held behind the enqueue kernel until
+        // the worker has checked their read counts (AWAITING_READERS); a copy
+        // of the local piece alone goes first.
+        uint64_t peer_copy_mask = 0;
+        bool holds_peer_copies = false;
+#if defined(USE_CUDA)
+        PeerCopyParams copies;
+        if (peers.replacedAt) {
+            peer_copy_mask =
+                preparePeerCopies(opType, broadcastRoot, *meta, peers,
+                                  chunk.half, chunk.size, copies);
+            holds_peer_copies = copies.remoteTargets != 0;
+            if (peer_copy_mask != 0 && !holds_peer_copies &&
+                !launchPeerCopies(copies, enq_stream.get())) {
+                peer_copy_mask = 0;
+            }
+        }
+#endif
+
         hasCallback_[taskId] = false;
+
         launchEnqueueTaskKernel(
             (int)opType, chunk.size, broadcastRoot, chunk.half, taskSequence,
-            failed_ranks_hint, chunk.offset == 0, meta.get(),
-            meta->activeRanksDevice, meta->activeRanksMirrorDevice,
-            meta->maxGroupSize, tasks_device_, taskId, enq_stream.get());
+            failed_ranks_hint, chunk.offset == 0, peer_copy_mask, peers.version,
+            holds_peer_copies, meta.get(), meta->activeRanksDevice,
+            meta->activeRanksMirrorDevice, meta->maxGroupSize, tasks_device_,
+            taskId, enq_stream.get());
+#if defined(USE_CUDA)
+        if (holds_peer_copies) {
+            copies.allowed = &tasks_device_[taskId].peerCopyAllowed;
+            const bool launched = launchPeerCopies(copies, enq_stream.get());
+            launchPeerCopyStoredKernel(launched, meta->activeRanksDevice,
+                                       meta->activeRanksMirrorDevice,
+                                       meta->maxGroupSize, tasks_device_,
+                                       taskId, enq_stream.get());
+        }
+#endif
     };
     const auto pack = [&](const CollectiveChunk& chunk,
                           const GpuStream& stream) {
@@ -366,6 +469,8 @@ void MooncakeWorker::putTaskCuda(
             [&](const CollectiveChunk& chunk) {
                 PG_ASSERT_OK(enq_stream.waitEvent(packed[chunk.half]));
                 submit(chunk);
+                // The stored marker for remote peer copies must also precede
+                // copy-out.
                 PG_ASSERT_OK(received[chunk.half].record(enq_stream));
             },
             [&](const CollectiveChunk& chunk) {

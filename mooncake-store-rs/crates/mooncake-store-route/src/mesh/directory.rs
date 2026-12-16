@@ -465,6 +465,39 @@ impl EmbeddedWrhRouteDirectory {
         )
     }
 
+    fn read_authority_batches<T>(
+        &self,
+        batches: &[(&ClientLease, &[ObjectKey])],
+        local_read: impl Fn(&ClientLease, &[ObjectKey]) -> Result<Vec<Result<T>>>,
+        remote_read: impl Fn(&[(&ClientLease, &[ObjectKey])]) -> Vec<Result<Vec<Result<T>>>>,
+    ) -> Vec<Result<Vec<Result<T>>>> {
+        let local = batches
+            .iter()
+            .map(|(authority, keys)| {
+                self.authority_is_local(authority)
+                    .then(|| local_read(authority, keys))
+            })
+            .collect::<Vec<_>>();
+        let remote = batches
+            .iter()
+            .zip(&local)
+            .filter_map(|(batch, outcome)| outcome.is_none().then_some(*batch))
+            .collect::<Vec<_>>();
+        let mut replies = remote_read(&remote).into_iter();
+        local
+            .into_iter()
+            .map(|outcome| {
+                outcome.unwrap_or_else(|| {
+                    replies.next().unwrap_or_else(|| {
+                        Err(StoreError::Transport(
+                            "route authority batch reply missing".to_string(),
+                        ))
+                    })
+                })
+            })
+            .collect()
+    }
+
     fn get_allocation_route_references_from_authority(
         &self,
         authority: &ClientLease,
@@ -944,12 +977,37 @@ impl EmbeddedWrhRouteDirectory {
             return Ok(false);
         }
 
-        for (_, (authority, indices)) in groups {
-            let batch_keys = indices
+        let groups = groups
+            .into_values()
+            .map(|(authority, indices)| {
+                let batch_keys = indices
+                    .iter()
+                    .map(|index| keys[*index].clone())
+                    .collect::<Vec<_>>();
+                (authority, indices, batch_keys)
+            })
+            .collect::<Vec<_>>();
+        let mut replies = (groups.len() > 1).then(|| {
+            let batches = groups
                 .iter()
-                .map(|index| keys[*index].clone())
+                .map(|(authority, _, keys)| (authority, keys.as_slice()))
                 .collect::<Vec<_>>();
-            match self.contains_authority_batch(&authority, &batch_keys) {
+            self.read_authority_batches(
+                &batches,
+                |authority, keys| self.contains_authority_batch(authority, keys),
+                |remote| {
+                    self.authority_client
+                        .batch_contains_routes_many(&self.namespace, remote)
+                },
+            )
+            .into_iter()
+        });
+        for (authority, indices, batch_keys) in groups {
+            let outcome = replies
+                .as_mut()
+                .and_then(Iterator::next)
+                .unwrap_or_else(|| self.contains_authority_batch(&authority, &batch_keys));
+            match outcome {
                 Ok(results) => {
                     if results.len() != batch_keys.len() {
                         if let Some(retry) = probe.retry_on_error.as_deref_mut() {
@@ -1051,12 +1109,37 @@ impl EmbeddedWrhRouteDirectory {
             return Ok(false);
         }
 
-        for (_, (authority, indices)) in groups {
-            let batch_keys = indices
+        let groups = groups
+            .into_values()
+            .map(|(authority, indices)| {
+                let batch_keys = indices
+                    .iter()
+                    .map(|index| keys[*index].clone())
+                    .collect::<Vec<_>>();
+                (authority, indices, batch_keys)
+            })
+            .collect::<Vec<_>>();
+        let mut replies = (groups.len() > 1).then(|| {
+            let batches = groups
                 .iter()
-                .map(|index| keys[*index].clone())
+                .map(|(authority, _, keys)| (authority, keys.as_slice()))
                 .collect::<Vec<_>>();
-            match self.read_authority_batch(&authority, &batch_keys) {
+            self.read_authority_batches(
+                &batches,
+                |authority, keys| self.read_authority_batch(authority, keys),
+                |remote| {
+                    self.authority_client
+                        .batch_get_routes_many(&self.namespace, remote)
+                },
+            )
+            .into_iter()
+        });
+        for (authority, indices, batch_keys) in groups {
+            let outcome = replies
+                .as_mut()
+                .and_then(Iterator::next)
+                .unwrap_or_else(|| self.read_authority_batch(&authority, &batch_keys));
+            match outcome {
                 Ok(results) => {
                     for ((index, key), result) in indices.into_iter().zip(batch_keys).zip(results) {
                         let source_rank = options
@@ -1568,8 +1651,27 @@ impl EmbeddedWrhRouteDirectory {
                 entry.2.push((index, rank));
             }
         }
-        for (authority, batch_keys, assignments) in groups.into_values() {
-            let outcome = self.presence_authority_batch(&authority, &batch_keys);
+        let groups = groups.into_values().collect::<Vec<_>>();
+        let mut replies = (groups.len() > 1).then(|| {
+            let batches = groups
+                .iter()
+                .map(|(authority, keys, _)| (authority, keys.as_slice()))
+                .collect::<Vec<_>>();
+            self.read_authority_batches(
+                &batches,
+                |authority, keys| self.presence_authority_batch(authority, keys),
+                |remote| {
+                    self.authority_client
+                        .batch_get_route_presence_many(&self.namespace, remote)
+                },
+            )
+            .into_iter()
+        });
+        for (authority, batch_keys, assignments) in groups {
+            let outcome = replies
+                .as_mut()
+                .and_then(Iterator::next)
+                .unwrap_or_else(|| self.presence_authority_batch(&authority, &batch_keys));
             match outcome {
                 Ok(results) => {
                     if results.len() != batch_keys.len() {

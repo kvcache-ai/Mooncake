@@ -85,13 +85,30 @@ inline uint32_t syncFlagWordCount(uint64_t word) {
     return static_cast<uint32_t>(word);
 }
 
+// A rank's read counts, which peers read from its send_sync[0].
+struct ReadCounts {
+    // Reads of each half so far (see TransferGroupMeta::halfReads).
+    uint32_t halfReads[2];
+    // For each half, the runs that the rank had started when it applied the
+    // view that last admitted a rank, as syncFlagWord(tag, count): halfReads
+    // reaches the count once the rank has read them all. The tag is the low
+    // 32 bits of the view's epoch, and tags are compared by their signed
+    // difference. A rank admitted at that view reads the words with halfReads.
+    uint64_t admissionHalfRuns[2];
+};
+// The host worker reads a peer's halfReads alone from the head of its
+// ReadCounts, or the whole ReadCounts, and tests/transfer_fault_preload.cpp
+// knows the two READs by their lengths.
+static_assert(offsetof(ReadCounts, halfReads) == 0);
+static_assert(sizeof(ReadCounts::halfReads) == 8 && sizeof(ReadCounts) == 24);
+
 // What a rank receives for a half.
 struct HalfRecvSync {
     // Two sets of flags, used by the half's consecutive runs in turn (see
     // TransferGroupMeta::bufferHalfRuns). A set has one flag per sending rank.
     SyncFlag flags[2][kMaxNumRanks];
-    // Where the host worker reads a peer's counts into, one pair per peer.
-    uint32_t readCountsIn[kMaxNumRanks][2];
+    // Where the host worker reads a peer's counts into, one per peer.
+    ReadCounts readCountsIn[kMaxNumRanks];
 };
 // The region is allocated as an int32_t array.
 static_assert(alignof(HalfRecvSync) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
@@ -102,12 +119,58 @@ struct HalfSendSync {
     SyncFlag flags[2];
     // This rank's read counts for both halves. Only half 0's copy is used:
     // peers read it at send_sync[0].
-    uint32_t halfReads[2];
+    ReadCounts readCounts;
 };
 // A CPU communicator allocates the region as an int32_t array.
 static_assert(alignof(HalfSendSync) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
 
+class CollectivePeerMappings;
 class MooncakeCommunicator;
+
+// Data routing of one collective chunk: which peers receive this rank's
+// piece, and where the piece lives in the send and receive buffers.
+
+// True when this rank contributes no chunk data and only exchanges
+// synchronization flags.
+inline bool collectiveSkipsData(OpType op, InGroupRank rank, int64_t root) {
+    return ((op == OpType::Broadcast || op == OpType::Scatter) &&
+            rank != root) ||
+           op == OpType::Barrier;
+}
+
+// True when a rank that contributes chunk data sends it to `peer`.
+inline bool collectiveSendsTo(OpType op, InGroupRank peer, int64_t root) {
+    return (op != OpType::Gather && op != OpType::Reduce) || peer == root;
+}
+
+// Offset of the piece for `peer` within this rank's staged send chunk.
+inline uint64_t collectiveSourceOffset(OpType op, InGroupRank peer,
+                                       size_t chunk_bytes) {
+    switch (op) {
+        case OpType::AllToAll:
+        case OpType::ReduceScatter:
+        case OpType::Scatter:
+            return static_cast<uint64_t>(peer) * chunk_bytes;
+        default:
+            return 0;
+    }
+}
+
+// Offset of this rank's piece within a peer's receive chunk.
+inline uint64_t collectiveTargetOffset(OpType op, InGroupRank rank,
+                                       size_t chunk_bytes) {
+    switch (op) {
+        case OpType::AllReduce:
+        case OpType::AllGather:
+        case OpType::AllToAll:
+        case OpType::ReduceScatter:
+        case OpType::Reduce:
+        case OpType::Gather:
+            return static_cast<uint64_t>(rank) * chunk_bytes;
+        default:
+            return 0;
+    }
+}
 
 class WorkCompletion {
    public:
@@ -193,10 +256,19 @@ struct TransferGroupMeta {
     // read them. A run flag says that a rank's data landed, not that the
     // receiver read it. So before a rank stores into a peer's half again, that
     // peer's count for the half must have passed the count that its flag of the
-    // half's last run carried. halfReadsDevice is the device's view of the
-    // counts.
+    // half's last run carried. A rank admitted since took no part in the runs
+    // before, so it waits instead for the count to reach the runs the peer
+    // had started when it applied the admission (see ReadCounts).
+    // halfReadsDevice is the device's view of the counts.
     uint32_t* halfReads = nullptr;
     uint32_t* halfReadsDevice = nullptr;
+    // The tag (see ReadCounts) of the view that last admitted this rank into
+    // an existing group, or 0: the founding members of a group are not
+    // admitted (see PeerReads::admissionAwaited).
+    std::atomic<uint32_t> admissionTag{0};
+    // The admission that the host worker has taken note of. Only the worker
+    // uses it.
+    uint32_t admissionTagSeen = 0;
     // What the host worker knows about a peer's reads. Only the worker uses it.
     // The knowledge belongs to one process: the worker forgets it when a new
     // process takes the peer's slot, which has a new rank epoch and counts
@@ -208,9 +280,13 @@ struct TransferGroupMeta {
         uint32_t known[2];
         bool knownValid[2];
         // The count the peer must reach before this rank stores into its half
-        // again: one more than its flag of the half's last run carried.
+        // again: one more than its flag of the half's last run carried, or
+        // the runs it had started when this rank was admitted.
         uint32_t needed[2];
         bool awaited[2];
+        // This rank has been admitted and has not yet read how many runs the
+        // peer had started then: no flag told it of the runs it missed.
+        bool admissionAwaited[2];
     };
     PeerReads peerReads[kMaxNumRanks]{};
 
@@ -231,6 +307,13 @@ struct TransferGroupMeta {
     const size_t* collectiveTimeoutUs = nullptr;
     MooncakeCommunicator* communicator = nullptr;
     bool autoSyncOnFailure = true;
+
+    // Peer copies of collective chunks. Both are null when every chunk goes
+    // through Transfer Engine. peerReplacedAt (mapped host memory, indexed by
+    // in-group rank) tells the worker whether a peer's mapping was retired
+    // after a task's copies were resolved.
+    CollectivePeerMappings* peerMappings = nullptr;
+    uint64_t* peerReplacedAt = nullptr;
 };
 
 void launchReduceKernel(void* dst, DataType datatype, size_t pos,

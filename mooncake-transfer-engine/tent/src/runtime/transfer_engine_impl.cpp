@@ -115,7 +115,7 @@ struct PreservedTentConfigOverrides {
     std::optional<bool> ascend_agent_mode;
     std::optional<bool> ascend_store_te_init;
     std::optional<bool> ascend_fabric_mem;
-    std::optional<bool> ascend_standalone_single_segment;
+    std::optional<bool> ascend_standalone_pairwise;
     std::optional<bool> memfabric_store_te_init;
 };
 
@@ -254,8 +254,8 @@ PreservedTentConfigOverrides captureExplicitTransferEngineConfig(
         config, "transports/ascend_direct/store_te_init", false);
     preserved.ascend_fabric_mem = captureExplicitConfigValue(
         config, "transports/ascend_direct/fabric_mem", false);
-    preserved.ascend_standalone_single_segment = captureExplicitConfigValue(
-        config, "transports/ascend_direct/standalone_single_segment", false);
+    preserved.ascend_standalone_pairwise = captureExplicitConfigValue(
+        config, "transports/ascend_direct/standalone_pairwise", false);
     preserved.memfabric_store_te_init = captureExplicitConfigValue(
         config, "transports/memfabric/store_te_init", false);
     return preserved;
@@ -302,9 +302,9 @@ void restoreExplicitTransferEngineConfig(
                                preserved.ascend_store_te_init);
     restoreExplicitConfigValue(config, "transports/ascend_direct/fabric_mem",
                                preserved.ascend_fabric_mem);
-    restoreExplicitConfigValue(
-        config, "transports/ascend_direct/standalone_single_segment",
-        preserved.ascend_standalone_single_segment);
+    restoreExplicitConfigValue(config,
+                               "transports/ascend_direct/standalone_pairwise",
+                               preserved.ascend_standalone_pairwise);
     restoreExplicitConfigValue(config, "transports/memfabric/store_te_init",
                                preserved.memfabric_store_te_init);
 }
@@ -2242,6 +2242,7 @@ struct TransferEngineImpl::PreparedSubmit {
     std::chrono::steady_clock::time_point submit_time{};
     LogicalTransferRuntimePolicy runtime_policy;
     bool require_post_submit_cancellation{false};
+    bool identity_requests{false};
     std::vector<Task> tasks;
     std::vector<Owner> owners;
 };
@@ -2264,6 +2265,51 @@ MergeResult makePassThroughMergeResult(const std::vector<Request>& requests) {
     }
     return result;
 }
+
+// With fewer than two fully registered requests, can_merge always fails.
+bool hasMergeablePair(const std::vector<RequestBoundaryInfo>& boundaries) {
+    bool found = false;
+    for (const auto& b : boundaries) {
+        if (!b.source_key || !b.target_key) continue;
+        if (found) return true;
+        found = true;
+    }
+    return false;
+}
+
+// Preserve findBuffer's first-match rule for overlapping registrations. Only
+// reuse a hit when the segment is ordered and its buffers are disjoint.
+class CachedBufferLookup {
+   public:
+    explicit CachedBufferLookup(SegmentDesc* desc) : desc_(desc) {
+        if (desc->type != SegmentType::Memory) return;
+        const auto& buffers = desc->getMemory().buffers;
+        // Bound the scan even for a single request to a large segment.
+        if (buffers.size() > 64) return;
+        for (size_t i = 1; i < buffers.size(); ++i) {
+            const auto& prev = buffers[i - 1];
+            if (buffers[i].addr < prev.addr ||
+                buffers[i].addr - prev.addr < prev.length)
+                return;
+        }
+        disjoint_ = true;
+    }
+
+    BufferDesc* find(uint64_t addr, size_t length) {
+        // A zero-length range may match both sides of a shared endpoint.
+        if (last_ && length && addr >= last_->addr && length <= last_->length &&
+            addr - last_->addr <= last_->length - length)
+            return last_;
+        auto* buffer = desc_->findBuffer(addr, length);
+        if (disjoint_) last_ = buffer;
+        return buffer;
+    }
+
+   private:
+    SegmentDesc* desc_;
+    BufferDesc* last_ = nullptr;
+    bool disjoint_ = false;
+};
 
 uint64_t requestSourceAddr(const Request& request) {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(request.source));
@@ -2388,25 +2434,26 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
     auto local_desc = metadata->segmentManager().getLocal();
 
     if (local_desc) {
-        for (size_t i = 0; i < requests.size(); ++i) {
-            auto source_addr = static_cast<uint64_t>(
-                reinterpret_cast<uintptr_t>(requests[i].source));
-            boundaries[i].source_key = toBufferKey(
-                local_desc->findBuffer(source_addr, requests[i].length));
+        const bool skip_empty_local = local_desc->type == SegmentType::Memory &&
+                                      local_desc->getMemory().buffers.empty();
+        if (!skip_empty_local) {
+            CachedBufferLookup local_lookup(local_desc.get());
+            for (size_t i = 0; i < requests.size(); ++i) {
+                auto source_addr = static_cast<uint64_t>(
+                    reinterpret_cast<uintptr_t>(requests[i].source));
+                boundaries[i].source_key = toBufferKey(
+                    local_lookup.find(source_addr, requests[i].length));
+            }
         }
     }
 
-    std::unordered_map<SegmentID, std::vector<size_t>> by_target;
-    for (size_t i = 0; i < requests.size(); ++i) {
-        by_target[requests[i].target_id].push_back(i);
-    }
-
-    for (auto& [target_id, idxs] : by_target) {
-        if (unreachable.count(target_id)) continue;
+    auto resolve_target_group = [&](SegmentID target_id, size_t count,
+                                    auto&& for_each_index) {
+        if (unreachable.count(target_id)) return;
         metadata->segmentManager().withCachedSegment(
             target_id, [&](SegmentDesc* target_desc) {
                 auto hp_tcp_limit = hp_tcp_config.params.max_transfer_bytes;
-                if (hp_tcp_config.enabled && idxs.size() > 1 &&
+                if (hp_tcp_config.enabled && count > 1 &&
                     target_desc->type == SegmentType::Memory) {
                     const auto* encoded =
                         target_desc->getMemory().getTransportAttrs(HP_TCP);
@@ -2418,8 +2465,9 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
                             std::min(hp_tcp_limit, endpoint.max_transfer_bytes);
                     }
                 }
+                CachedBufferLookup target_lookup(target_desc);
                 bool any_missing = false;
-                for (size_t i : idxs) {
+                for_each_index([&](size_t i) {
                     const auto& r = requests[i];
                     // UNSPEC may select HP TCP after merging. Respect both
                     // endpoints' limits without changing explicit other hints.
@@ -2428,14 +2476,14 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
                         boundaries[i].max_merge_bytes = hp_tcp_limit;
                     }
                     auto* buffer =
-                        target_desc->findBuffer(r.target_offset, r.length);
+                        target_lookup.find(r.target_offset, r.length);
                     if (!buffer) {
                         any_missing = true;
                         boundaries[i].target_key = std::nullopt;
                     } else {
                         boundaries[i].target_key = toBufferKey(buffer);
                     }
-                }
+                });
                 // Invariant: when this lambda returns NeedsRefreshCache, all
                 // writes it made in this pass are wiped before it returns.
                 // Reason: withCachedSegment will invalidate the cache and try
@@ -2446,15 +2494,49 @@ std::vector<RequestBoundaryInfo> resolveRequestBoundaries(
                 // and the retry pass (if it does run) repopulates from the
                 // fresh desc so the wipe is harmless.
                 if (any_missing) {
-                    for (size_t i : idxs) {
+                    for_each_index([&](size_t i) {
                         boundaries[i].target_key = std::nullopt;
-                    }
+                    });
                     return Status::NeedsRefreshCache(
                         "Requested address is not in registered "
                         "buffer" LOC_MARK);
                 }
                 return Status::OK();
             });
+    };
+
+    bool single_target = !requests.empty();
+    const SegmentID first_target = single_target ? requests[0].target_id : 0;
+    for (size_t i = 1; i < requests.size(); ++i) {
+        if (requests[i].target_id != first_target) {
+            single_target = false;
+            break;
+        }
+    }
+    if (single_target) {
+        resolve_target_group(first_target, requests.size(), [&](auto&& fn) {
+            for (size_t i = 0; i < requests.size(); ++i) fn(i);
+        });
+    } else {
+        std::unordered_map<SegmentID, std::vector<size_t>> by_target;
+        SegmentID last_tid = 0;
+        std::vector<size_t>* last_tid_vec = nullptr;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            const SegmentID tid = requests[i].target_id;
+            if (last_tid_vec != nullptr && tid == last_tid) {
+                last_tid_vec->push_back(i);
+            } else {
+                auto& vec = by_target[tid];
+                vec.push_back(i);
+                last_tid = tid;
+                last_tid_vec = &vec;
+            }
+        }
+        for (auto& [target_id, idxs] : by_target) {
+            resolve_target_group(target_id, idxs.size(), [&](auto&& fn) {
+                for (size_t i : idxs) fn(i);
+            });
+        }
     }
     return boundaries;
 }
@@ -2750,8 +2832,15 @@ Status TransferEngineImpl::prepareSubmit(
             ? resolveRequestBoundaries(metadata_.get(), request_list,
                                        hp_tcp_transport_config_, unreachable)
             : std::vector<RequestBoundaryInfo>{};
-    auto merged =
-        mergeRequests(request_list, merge_boundaries, merge_requests_);
+    // Queue admission observes the sorted owner order even without merges.
+    const bool pass_through =
+        !merge_requests_ || merge_boundaries.size() != request_list.size() ||
+        (!runtime_queue_config_.enabled && !hasMergeablePair(merge_boundaries));
+    prepared.identity_requests = pass_through;
+    MergeResult merged;
+    if (!pass_through) {
+        merged = mergeRequests(request_list, merge_boundaries, true);
+    }
 
     // Limit only oversized merges that would use standard TCP. In
     // particular, an UNSPEC request selected for RDMA/HP TCP keeps its own
@@ -2759,7 +2848,7 @@ Status TransferEngineImpl::prepareSubmit(
     // or allocation here, and a too-large single request remains independent.
     // This bounds initial TCP selection only. A later route change/failover
     // to TCP can still reject an oversized owner; it is not split on retry.
-    if (merged.request_list.size() < request_list.size()) {
+    if (!pass_through && merged.request_list.size() < request_list.size()) {
         std::vector<bool> tcp_limited;
         for (size_t i = 0; i < merged.request_list.size(); ++i) {
             const auto& request = merged.request_list[i];
@@ -2788,8 +2877,9 @@ Status TransferEngineImpl::prepareSubmit(
         }
     }
 
-    prepared.owners.reserve(merged.request_list.size());
-    for (const auto& request : merged.request_list) {
+    const auto& requests = pass_through ? request_list : merged.request_list;
+    prepared.owners.reserve(requests.size());
+    for (const auto& request : requests) {
         PreparedSubmit::Owner owner;
         owner.request = request;
         owner.unreachable = unreachable.count(owner.request.target_id) != 0;
@@ -2828,10 +2918,13 @@ Status TransferEngineImpl::prepareSubmit(
         prepared.owners.push_back(std::move(owner));
     }
 
-    prepared.tasks.reserve(merged.task_lookup.size());
-    for (size_t public_task_index = 0;
-         public_task_index < merged.task_lookup.size(); ++public_task_index) {
-        const size_t merged_task_index = merged.task_lookup[public_task_index];
+    const size_t public_count = request_list.size();
+    prepared.tasks.reserve(public_count);
+    for (size_t public_task_index = 0; public_task_index < public_count;
+         ++public_task_index) {
+        const size_t merged_task_index =
+            pass_through ? public_task_index
+                         : merged.task_lookup[public_task_index];
         const size_t task_id = start_task_id + public_task_index;
         auto& owner = prepared.owners[merged_task_index];
         if (!owner.has_owner_task_id) {
@@ -2858,9 +2951,9 @@ void TransferEngineImpl::attachProgressNotifier(
         };
 }
 
-Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
-                                                const PreparedSubmit& prepared,
-                                                QueueOwnerKind owner_kind) {
+Status TransferEngineImpl::commitPreparedSubmit(
+    Batch* batch, const PreparedSubmit& prepared, QueueOwnerKind owner_kind,
+    const std::vector<Request>* original_requests) {
     if (!batch) return Status::InvalidArgument("Invalid batch" LOC_MARK);
     if (batch->task_list.size() > batch->max_size ||
         prepared.tasks.size() > batch->max_size - batch->task_list.size()) {
@@ -2869,32 +2962,21 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
     }
 
     std::vector<size_t> physical_task_id_list[kSupportedTransportTypes];
-    std::unordered_map<size_t, TaskInfo> merged_task_id_map;
+    const size_t start_task_id = batch->task_list.size();
+    batch->task_list.resize(start_task_id + prepared.tasks.size());
 
-    batch->task_list.insert(batch->task_list.end(), prepared.tasks.size(),
-                            TaskInfo{});
-
-    std::unordered_map<size_t, size_t> owner_task_id_by_merged_task;
-    std::unordered_map<size_t, std::vector<size_t>>
-        public_tasks_by_physical_owner;
+    // prepareSubmit assigns ownership to the first public task in input order.
     for (const auto& task_plan : prepared.tasks) {
         size_t task_id = task_plan.task_id;
         size_t merged_task_id = task_plan.merged_task_index;
         auto& task = batch->task_list[task_id];
         const auto& owner = prepared.owners[merged_task_id];
         auto& merged_request = owner.request;
-        if (merged_task_id_map.count(merged_task_id)) {
-            task = merged_task_id_map[merged_task_id];
+        if (task_id != owner.owner_task_id) {
+            task = batch->task_list[owner.owner_task_id];
             task.derived = true;
             task.public_length = task_plan.public_length;
-            auto owner_it = owner_task_id_by_merged_task.find(merged_task_id);
-            if (owner_it != owner_task_id_by_merged_task.end()) {
-                task.physical_owner_task_id = owner_it->second;
-                if (task.type != UNSPEC) {
-                    public_tasks_by_physical_owner[owner_it->second].push_back(
-                        task_id);
-                }
-            }
+            task.physical_owner_task_id = owner.owner_task_id;
             continue;
         }
 
@@ -2912,11 +2994,9 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
         task.device_mask = owner.route.device_mask;
         if (owner.route.qp_pool) task.qp_pool = *owner.route.qp_pool;
         task.physical_owner_task_id = task_id;
-        owner_task_id_by_merged_task[merged_task_id] = task_id;
         if (task.type == UNSPEC) {
             LOG(WARNING) << "Unable to find registered buffer for request: "
                          << printRequest(merged_request);
-            merged_task_id_map[merged_task_id] = task;
             continue;
         }
 
@@ -2935,7 +3015,6 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
             } else {
                 task.post_time = std::chrono::steady_clock::now();
             }
-            merged_task_id_map[merged_task_id] = task;
             continue;
         }
 
@@ -2953,7 +3032,6 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                 task.status = FAILED;
                 task.failure_stage = 0;
                 task.suppress_failover = true;
-                merged_task_id_map[merged_task_id] = task;
                 continue;
             }
             attachProgressNotifier(batch, batch->sub_batch[task.type]);
@@ -2962,18 +3040,24 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
         task.sub_task_id = -1;
         task.derived = false;
         physical_task_id_list[task.type].push_back(task_id);
-        public_tasks_by_physical_owner[task_id].push_back(task_id);
-        merged_task_id_map[merged_task_id] = task;
     }
+
+    auto forEachPublicTask = [&](size_t physical_task_id, auto&& fn) {
+        fn(physical_task_id);
+        const size_t rel_idx = physical_task_id - start_task_id;
+        const auto& owner =
+            prepared.owners[prepared.tasks[rel_idx].merged_task_index];
+        for (const auto derived_id : owner.derived_task_ids) {
+            fn(derived_id);
+        }
+    };
 
     // Staging-internal submissions are physical implementation details of an
     // already-counted user request. Count only user-visible owner tasks as
     // logical requests, after their TaskInfo state is fully published and
     // before any transport attempt can complete.
-    for (const auto& [merged_task_id, owner_task_id] :
-         owner_task_id_by_merged_task) {
-        (void)merged_task_id;
-        auto& task = batch->task_list[owner_task_id];
+    for (const auto& owner : prepared.owners) {
+        auto& task = batch->task_list[owner.owner_task_id];
         if (owner_kind == QueueOwnerKind::User) {
             startLogicalRequestObservability(task);
         }
@@ -3005,7 +3089,7 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                 submit_groups[it->second].push_back(task_id);
             }
         } else {
-            submit_groups.push_back(physical_task_id_list[type]);
+            submit_groups.push_back(std::move(physical_task_id_list[type]));
         }
 
         for (const auto& group : submit_groups) {
@@ -3019,11 +3103,10 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
             // synchronous failure handling still sees a consistent mapping.
             int next_sub_task_id = static_cast<int>(sub_batch->size());
             for (const auto physical_task_id : group) {
-                for (const auto public_task_id :
-                     public_tasks_by_physical_owner.at(physical_task_id)) {
+                forEachPublicTask(physical_task_id, [&](size_t public_task_id) {
                     batch->task_list[public_task_id].sub_task_id =
                         next_sub_task_id;
-                }
+                });
                 ++next_sub_task_id;
             }
 
@@ -3033,10 +3116,18 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                 if (type == RDMA) sub_batch->qp_pool = first_task.qp_pool;
             }
 
+            const bool reuse_original_requests =
+                original_requests != nullptr && prepared.identity_requests &&
+                submit_groups.size() == 1 &&
+                group.size() == original_requests->size();
             std::vector<Request> requests;
-            requests.reserve(group.size());
-            for (const auto task_id : group)
-                requests.push_back(batch->task_list[task_id].request);
+            const std::vector<Request>* submit_requests = original_requests;
+            if (!reuse_original_requests) {
+                requests.reserve(group.size());
+                for (const auto task_id : group)
+                    requests.push_back(batch->task_list[task_id].request);
+                submit_requests = &requests;
+            }
 
             auto attempt_start = std::chrono::steady_clock::now();
             for (const auto task_id : group) {
@@ -3044,7 +3135,8 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                                       static_cast<TransportType>(type),
                                       attempt_start);
             }
-            auto status = transport->submitTransferTasks(sub_batch, requests);
+            auto status =
+                transport->submitTransferTasks(sub_batch, *submit_requests);
             if (!status.ok()) {
                 auto attempt_end = std::chrono::steady_clock::now();
                 // failure_stage must be marked in this first segment, before
@@ -3052,12 +3144,12 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                 // recovers and later fails at poll must still attribute its
                 // root cause to submit.
                 for (const auto physical_task_id : group) {
-                    for (const auto public_task_id :
-                         public_tasks_by_physical_owner.at(physical_task_id)) {
-                        auto& task = batch->task_list[public_task_id];
-                        if (task.failure_stage < 0) task.failure_stage = 0;
-                        finishTransportAttempt(task, FAILED, attempt_end);
-                    }
+                    forEachPublicTask(
+                        physical_task_id, [&](size_t public_task_id) {
+                            auto& task = batch->task_list[public_task_id];
+                            if (task.failure_stage < 0) task.failure_stage = 0;
+                            finishTransportAttempt(task, FAILED, attempt_end);
+                        });
                 }
                 // Recover by failing over to the remaining candidate
                 // transports instead of terminal-failing the tasks. Only
@@ -3072,16 +3164,16 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                 // the same transport and sub-batch slot as the owner.
                 for (const auto physical_task_id : group) {
                     const auto& owner_task = batch->task_list[physical_task_id];
-                    for (const auto public_task_id :
-                         public_tasks_by_physical_owner.at(physical_task_id)) {
-                        if (public_task_id == physical_task_id) continue;
-                        auto& task = batch->task_list[public_task_id];
-                        task.type = owner_task.type;
-                        task.sub_task_id = owner_task.sub_task_id;
-                        task.status = owner_task.status;
-                        task.failover_count = owner_task.failover_count;
-                        task.xport_priority = owner_task.xport_priority;
-                    }
+                    forEachPublicTask(
+                        physical_task_id, [&](size_t public_task_id) {
+                            if (public_task_id == physical_task_id) return;
+                            auto& task = batch->task_list[public_task_id];
+                            task.type = owner_task.type;
+                            task.sub_task_id = owner_task.sub_task_id;
+                            task.status = owner_task.status;
+                            task.failover_count = owner_task.failover_count;
+                            task.xport_priority = owner_task.xport_priority;
+                        });
                 }
             }
         }
@@ -3564,8 +3656,8 @@ Status TransferEngineImpl::submitTransfer(
             }
             notifyRuntimeQueueReady();
         } else {
-            CHECK_STATUS(
-                commitPreparedSubmit(batch_ref.get(), prepared, owner_kind));
+            CHECK_STATUS(commitPreparedSubmit(batch_ref.get(), prepared,
+                                              owner_kind, &request_list));
         }
 
         if (notifi) {

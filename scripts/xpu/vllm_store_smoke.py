@@ -62,6 +62,7 @@ PROMPT_PARAGRAPH = (
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--model", required=True, help="HF model id or local path")
+    parser.add_argument("--revision", default=None, help="HF model revision or commit")
     parser.add_argument(
         "--master", default="127.0.0.1:50051", help="mooncake_master address"
     )
@@ -212,6 +213,7 @@ def main() -> int:
     try:
         llm = LLM(
             model=args.model,
+            revision=args.revision,
             max_model_len=args.max_model_len,
             gpu_memory_utilization=args.gpu_memory_utilization,
             enable_prefix_caching=False,
