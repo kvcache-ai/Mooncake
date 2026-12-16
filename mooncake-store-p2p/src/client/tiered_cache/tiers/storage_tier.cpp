@@ -50,15 +50,15 @@ tl::expected<v1::BucketStorageConfig, ErrorCode> ParseStorageConfig(
 
     using StorageVariables = FileStorageEnvironmentVariables;
     using BucketVariables = BucketBackendEnvironmentVariables;
-    config.total_keys_limit = Environ::ReadOr(
-        StorageVariables::MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT,
-        config.total_keys_limit);
+    config.total_keys_limit =
+        Environ::ReadOr(StorageVariables::MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT,
+                        config.total_keys_limit);
     config.total_size_limit = Environ::ReadOr(
         StorageVariables::MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES,
         config.total_size_limit);
-    config.bucket_keys_limit = Environ::ReadOr(
-        BucketVariables::MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT,
-        config.bucket_keys_limit);
+    config.bucket_keys_limit =
+        Environ::ReadOr(BucketVariables::MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT,
+                        config.bucket_keys_limit);
     config.bucket_size_limit = Environ::ReadOr(
         BucketVariables::MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES,
         config.bucket_size_limit);

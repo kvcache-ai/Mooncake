@@ -41,8 +41,8 @@ class ScopedStorageEnvVar {
     }
 
     ~ScopedStorageEnvVar() {
-        const int result = previous_ ? setenv(name_, previous_->c_str(), 1)
-                                     : unsetenv(name_);
+        const int result =
+            previous_ ? setenv(name_, previous_->c_str(), 1) : unsetenv(name_);
         EXPECT_EQ(result, 0) << "Failed to restore " << name_;
     }
 
@@ -176,8 +176,8 @@ TEST_F(StorageTierTest, ParsesCompleteStorageLimitIntegers) {
         const auto logs = testing::internal::GetCapturedStderr();
         ASSERT_TRUE(result.has_value()) << logs;
         EXPECT_EQ(tier.GetCapacity(), static_cast<size_t>(expected_capacity));
-        for (const char* name : {kTotalKeysEnv, kTotalBytesEnv, kBucketKeysEnv,
-                                 kBucketBytesEnv}) {
+        for (const char* name :
+             {kTotalKeysEnv, kTotalBytesEnv, kBucketKeysEnv, kBucketBytesEnv}) {
             EXPECT_EQ(logs.find(name) != std::string::npos, warns) << name;
         }
     }
