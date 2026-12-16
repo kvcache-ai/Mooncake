@@ -112,9 +112,12 @@ struct FabricTask {
     BatchID progress_batch_id{0};
     std::function<void(BatchID)> notify_progress;
     std::shared_ptr<void> local_buffer;  // keeps local MRs alive
-    // Tasks of the local buffer the provider may still access; decremented
-    // once the last op has returned.
+    // Released on planning rollback or when the last op completes.
     std::atomic<uint64_t>* local_active = nullptr;
+
+    ~FabricTask() {
+        if (local_active) local_active->fetch_sub(1, std::memory_order_acq_rel);
+    }
 
     void ref() { refs.fetch_add(1, std::memory_order_relaxed); }
     void unref();
@@ -143,6 +146,8 @@ void freeFabricDomains(std::vector<FabricDomainInfo>& domains);
 // One libfabric domain + RDM endpoint + CQ + AV, driven by one worker
 // thread that posts queued ops and polls the CQ.
 class FabricContext {
+    friend class FabricContextTestPeer;
+
    public:
     FabricContext() = default;
     ~FabricContext();

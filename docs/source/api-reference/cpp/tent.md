@@ -466,6 +466,13 @@ Status unregisterLocalMemory(std::vector<void*> addr_list,
 
 Unregisters previously registered memory.
 
+When the Fabric backend removes a local registration, it stops admitting new
+locally submitted transfers that use that registration and waits for already
+admitted local transfers to finish planning and any provider operations to
+complete. If unregistration times out, confirm the outstanding transfers have
+finished before freeing or reusing the memory. A successful unregistration retry
+alone does not confirm that those transfers have finished.
+
 - `addr`: Starting address of the memory region.
 - `size`: Size in bytes (optional, can be 0 if the engine tracks it).
 - Return value: `Status::OK()` on success; otherwise a non-OK status.

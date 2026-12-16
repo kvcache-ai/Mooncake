@@ -1092,6 +1092,10 @@ if(TARGET tent_xport_fabric)
                                                            tent_link_group)
   target_include_directories(tent_fabric_transport_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  add_test(NAME tent_fabric_buffer_lifetime_test
+           COMMAND tent_fabric_transport_test
+                   --gtest_filter=FabricBufferLifetimeTest.*)
+  set_tests_properties(tent_fabric_buffer_lifetime_test PROPERTIES TIMEOUT 60)
   foreach(
     case
     WriteThenRead

@@ -144,6 +144,10 @@ void FabricTask::opDone(bool ok, size_t bytes) {
         failed.store(true, std::memory_order_relaxed);
     }
     if (pending.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (local_active) {
+        local_active->fetch_sub(1, std::memory_order_acq_rel);
+        local_active = nullptr;
+    }
     // Store bytes before status: a reader who acquires the terminal status
     // also sees the final transferred value.
     if (failed.load(std::memory_order_relaxed)) {
@@ -152,7 +156,6 @@ void FabricTask::opDone(bool ok, size_t bytes) {
         transferred.store(length, std::memory_order_release);
         status.store(TransferStatusEnum::COMPLETED, std::memory_order_release);
     }
-    if (local_active) local_active->fetch_sub(1, std::memory_order_acq_rel);
     if (notify_progress) notify_progress(progress_batch_id);
 }
 

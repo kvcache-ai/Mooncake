@@ -45,12 +45,11 @@ struct FabricLocalBuffer {
     };
     uint64_t addr = 0;
     uint64_t length = 0;
-    bool published = false;
     std::vector<Chunk> chunks;
     std::vector<FabricChunkRange> ranges;
     std::vector<FabricContext*> contexts;
     std::atomic<bool> released{false};
-    // Tasks whose ops the provider may still be running on this buffer.
+    // Tasks being planned or whose ops the provider may still be running.
     std::atomic<uint64_t> active{0};
 
     ~FabricLocalBuffer() { release(); }
@@ -67,6 +66,8 @@ struct FabricSubBatch : public Transport::SubBatch {
 // endpoint names live in the segment attrs and keys in the buffer attrs, so
 // there is no bootstrap RPC.
 class FabricTransport : public Transport {
+    friend class FabricTransportTestPeer;
+
    public:
     FabricTransport();
     ~FabricTransport();
@@ -137,6 +138,7 @@ class FabricTransport : public Transport {
     std::vector<int> nearNics(const std::vector<int>& nics, uint64_t addr,
                               const std::string& location,
                               int cuda_device) const;
+    // Reserves active under buffers_mutex_; the caller transfers it to a task.
     std::shared_ptr<FabricLocalBuffer> findLocalBuffer(uint64_t addr,
                                                        uint64_t length);
     Status resolveTarget(const Request& request, Target& target);
