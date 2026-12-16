@@ -38,8 +38,6 @@ namespace mooncake {
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
 class ClassicRdmaCongestionControl {
    public:
-    using SliceList = std::vector<Transport::Slice *>;
-
     explicit ClassicRdmaCongestionControl(
         adaptive_congestion_control::Config config);
     ~ClassicRdmaCongestionControl();
@@ -53,11 +51,12 @@ class ClassicRdmaCongestionControl {
     }
     adaptive_congestion_control::Mode mode() const { return mode_; }
     void prepare(Transport::Slice *slice, const std::string &peer_nic_path);
-    void prepare(SliceList &slices, const std::string &peer_nic_path);
+    void prepare(const RdmaPendingSlices &slices,
+                 const std::string &peer_nic_path);
     void bindEndpoint(Transport::Slice *slice, RdmaEndPoint *endpoint);
     void retireEndpoint(const std::string &peer_nic_path,
                         RdmaEndPoint *endpoint);
-    size_t gate(SliceList &queued);
+    size_t gate(RdmaPendingSlices &queued);
     void observeUnavailable(
         Transport::Slice *slice, const std::string &peer_nic_path,
         TaskCongestionFailureScope scope,
@@ -103,10 +102,10 @@ class WorkerPool {
     // Add slices to queue, called by Transport
     int submitPostSend(const std::vector<Transport::Slice *> &slice_list);
 
-    void trackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
-                           size_t first, size_t count);
-    void untrackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
-                             size_t first, size_t count);
+    void trackPostedSlices(const RdmaPendingSlices &slice_list, size_t first,
+                           size_t count);
+    void untrackPostedSlices(const RdmaPendingSlices &slice_list, size_t first,
+                             size_t count);
 
    private:
     using SliceList = std::vector<Transport::Slice *>;
@@ -233,7 +232,7 @@ class WorkerPool {
     std::mutex cond_mutex_;
     std::condition_variable cond_var_;
 
-    std::vector<std::unordered_map<std::string, SliceList>>
+    std::vector<std::unordered_map<std::string, RdmaPendingSlices>>
         collective_slice_queue_;
     std::vector<std::unordered_map<std::string, SliceList>> worker_slice_queue_;
     std::vector<std::mutex> worker_slice_queue_lock_;

@@ -194,11 +194,11 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     // Submit some work requests to HW
     // Submitted tasks (success/failed) are removed in slice_list
     // Failed tasks (which must be submitted) are inserted in failed_slice_list
-    int submitPostSend(std::vector<Transport::Slice *> &slice_list,
+    int submitPostSend(RdmaPendingSlices &slice_list,
                        std::vector<Transport::Slice *> &failed_slice_list);
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
     int submitPostSendLimited(
-        std::vector<Transport::Slice *> &slice_list,
+        RdmaPendingSlices &slice_list,
         std::vector<Transport::Slice *> &failed_slice_list, size_t max_count);
 #endif
 

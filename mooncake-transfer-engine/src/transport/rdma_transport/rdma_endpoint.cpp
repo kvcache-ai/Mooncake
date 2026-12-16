@@ -1335,18 +1335,18 @@ size_t RdmaEndPoint::collectPostedCompletions(
 
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
 int RdmaEndPoint::submitPostSend(
-    std::vector<Transport::Slice *> &slice_list,
+    RdmaPendingSlices &slice_list,
     std::vector<Transport::Slice *> &failed_slice_list) {
     return submitPostSendLimited(slice_list, failed_slice_list,
                                  slice_list.size());
 }
 
 int RdmaEndPoint::submitPostSendLimited(
-    std::vector<Transport::Slice *> &slice_list,
+    RdmaPendingSlices &slice_list,
     std::vector<Transport::Slice *> &failed_slice_list, size_t max_count) {
 #else
 int RdmaEndPoint::submitPostSend(
-    std::vector<Transport::Slice *> &slice_list,
+    RdmaPendingSlices &slice_list,
     std::vector<Transport::Slice *> &failed_slice_list) {
 #endif
     RWSpinlock::WriteGuard guard(lock_);
@@ -1358,7 +1358,8 @@ int RdmaEndPoint::submitPostSend(
                                  slice_list.begin() + requested);
         slice_list.erase(slice_list.begin(), slice_list.begin() + requested);
 #else
-        for (auto &slice : slice_list) failed_slice_list.push_back(slice);
+        failed_slice_list.insert(failed_slice_list.end(), slice_list.begin(),
+                                 slice_list.end());
         slice_list.clear();
 #endif
         return 0;
@@ -1379,14 +1380,10 @@ int RdmaEndPoint::submitPostSend(
     const bool use_fifo = signal_interval > 1;
     const int period = rdmaSignalPeriod(signal_interval, max_wr_depth_);
 
-    // Charge every posted WR to CQ depth. A failed/flushed WR generates a
-    // CQE even without IBV_SEND_SIGNALED, so unsignaled posts cannot exceed
-    // max_cqe. The unsignaled win is fewer CQEs on the success path.
-    size_t max_postable_per_qp =
-        std::min({(size_t)max_wr_depth_, (size_t)cq_remaining, requested});
-    std::vector<ibv_send_wr> wr_list(max_postable_per_qp, ibv_send_wr{});
-    std::vector<ibv_sge> sge_list(max_postable_per_qp);
-    size_t total_posted = 0;
+    // Allocate scratch space once a QP can accept work and reuse it across
+    // QPs in this round.
+    std::vector<ibv_send_wr> wr_list;
+    std::vector<ibv_sge> sge_list;
     size_t cursor = 0;
 
     for (size_t qp_index = 0;
@@ -1400,12 +1397,18 @@ int RdmaEndPoint::submitPostSend(
         size_t remaining_slices = requested - cursor;
         size_t chunk = (remaining_slices + remaining_qps - 1) / remaining_qps;
         size_t start = cursor;
-        size_t end = std::min(start + chunk, requested);
-        int assigned_count = (int)(end - start);
-
-        int wr_count = std::min(assigned_count, qp_avail);
-        wr_count = std::min(wr_count, cq_remaining);
-        if (wr_count <= 0) continue;
+        // A failed/flushed WR still generates a CQE when unsignaled, so
+        // every WR consumes CQ credit.
+        const int wr_count =
+            static_cast<int>(std::min({chunk, static_cast<size_t>(qp_avail),
+                                       static_cast<size_t>(cq_remaining)}));
+        if (wr_list.empty()) {
+            const size_t capacity =
+                std::min({static_cast<size_t>(max_wr_depth_),
+                          static_cast<size_t>(cq_remaining), requested});
+            wr_list.resize(capacity);
+            sge_list.resize(capacity);
+        }
 
         // All WRs of this chain go out in one ibv_post_send below, so stamp
         // them with one clock read rather than one per WR under lock_.
@@ -1470,17 +1473,11 @@ int RdmaEndPoint::submitPostSend(
                 slice_list.begin() + static_cast<ptrdiff_t>(start + posted));
             if (rc) beginDestroyLocked();
         }
-        if (rc) {
-            total_posted += wr_count;
-            cursor += wr_count;
-            break;
-        }
-        total_posted += wr_count;
         cursor += wr_count;
+        if (rc) break;
         cq_remaining -= wr_count;
     }
-    slice_list.erase(slice_list.begin(),
-                     slice_list.begin() + (ptrdiff_t)total_posted);
+    slice_list.erase(slice_list.begin(), slice_list.begin() + cursor);
     return 0;
 }
 
