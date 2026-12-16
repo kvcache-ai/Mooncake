@@ -16,6 +16,13 @@ operation raises; there is no silent software retry.
 The original `STORE_USE_KV_CODEC` flag and `put_kv`, `get_kv`, `put_kv_batch`,
 `get_kv_batch` and `kv_storage_key` names remain compatibility aliases.
 
+The C++ API in `compression/block_codec.h` accepts arbitrary byte strings.
+`mooncake::compression::Encode` and `Decode` return
+`tl::expected<std::string, ErrorCode>`. Check the result before accessing it.
+In particular, an oversized output returns `BUFFER_OVERFLOW` and a CRC mismatch
+returns `CHECKSUM_MISMATCH`. The Python bindings translate errors to exceptions.
+The codec does not infer tensor layout, dtype, or quantization parameters.
+
 ## Namespace
 
 Encoded objects use `__mc_codec__/deflate-raw-v1/<key>`, the same reserved
@@ -87,8 +94,8 @@ store.remove(store.compressed_storage_key("a"))
 `get_compressed` returns `None` when no object is returned. Malformed records raise,
 including inside a batch.
 
-If a KV operation is active, `close()` raises `RuntimeError` without tearing
-down the client. Retry after all KV calls have returned.
+If a compression operation is active, `close()` raises `RuntimeError` without
+tearing down the client. Retry after all calls have returned.
 
 Both `put_compressed` and `put_compressed_batch` accept the optional `config` argument used
 by `put`. For example, pass a `ReplicateConfig` with `replica_num = 2` to
@@ -105,13 +112,66 @@ If the driver assigns DC instances under a different process section, set
 `MC_QAT_PROCESS_SECTION` to its name before starting the process. The default
 is `SHIM`; for example, the Intel UIO setup tested here uses `SSL`.
 
-Set `MC_QAT_QUEUE_DEPTH` before starting the process to submit up to 1..16
-chunks of the same object per batch (default: 1). Each slot reserves two
-64 KiB DMA buffers plus driver metadata per initialized process. Depth changes
-neither the stored frame nor the number of DC instances. A single-chunk
-object cannot benefit from within-object concurrency.
+## QAT concurrency
 
-A terminal polling error or five seconds without completing a submitted batch
-disables the QAT codec for the rest of the process. Its single session and DMA
-buffers are retained because the driver may still access them. Restart the
-process to recover; the CPU codec does not use this session.
+Set these before starting each process. Neither setting affects the wire format.
+
+- `MC_QAT_NUM_INSTANCES` (default 1): number of DC instances to initialize,
+  no more than `cpaDcGetNumInstances()` reports for this process. Each has a
+  separate session and DMA slots. The pool lock protects checkout and return,
+  not copies, submission or polling. Other callers wait if all sessions are busy.
+- `MC_QAT_QUEUE_DEPTH` (1 to 16, default 1): chunks of one object submitted
+  together on a single instance. This does not parallelize independent calls.
+  Each slot reserves two 64 KiB DMA buffers plus driver metadata. Four instances
+  at depth eight reserve 4 MiB of payload buffers per process.
+
+A terminal poll error or a five-second batch completion timeout fails that
+call and quarantines its session. A timeout does **not** prove DMA has stopped.
+The session, callback tags and DMA buffers are never freed or reused in this
+process, and global service shutdown is skipped. Other healthy sessions remain
+available. If none remain, callers fail instead of waiting. Restart the process
+after device recovery to rebuild the pool. The CPU backend is independent.
+
+## Concurrent Store benchmark
+
+With a dedicated TCP loopback master running, put the build's `_store` on
+`PYTHONPATH`. From the repository root, run each pool size in a fresh process:
+
+```bash
+export MC_QAT_QUEUE_DEPTH=8
+for instances in 1 4; do
+  MC_QAT_NUM_INSTANCES=$instances python3 mooncake-store/benchmarks/kv_store_bench.py \
+    --master 127.0.0.1:49620 --master-pid "$MASTER_PID" \
+    --threads 1 2 4 8 16 --samples 100 --rounds 3 \
+    --backends raw cpu qat --shapes bf16 entropy --sizes 32768 262144 1048576 \
+    > "store-${instances}.csv"
+done
+```
+
+Use `--backends raw cpu` without QAT. Set `MC_BENCH_QAT_LIBRARY` if the linked
+library is not `libqat.so`. Without `--threads` the original cross-process,
+two-replica benchmark runs instead. The threaded mode shares one client and
+uses single-replica writes to unique keys. `--samples` is the total number of
+operations per case, not per thread. Reads are prefilled; mixed cases are
+half reads and half writes. Validation and cleanup are outside the timer.
+CSV reports aggregate logical MiB/s, separate Put/Get latency percentiles in
+microseconds, process CPU seconds (client plus master), and hardware completion
+deltas summed across configured instances.
+
+### Codec-only scaling check
+
+On a host exposing 32 DC instances (process section `SSL`, depth 8), a native
+microbenchmark measured the following median logical MiB/s over three runs
+per configuration. These are **not Store Put/Get or model serving results**.
+
+| Worker threads | 1 instance | 4 instances |
+| ---: | ---: | ---: |
+| 1 | 1,223 | 1,222 |
+| 4 | 1,620 | 4,047 |
+
+The Release build used one 256 KiB input (`std::mt19937` seed 6022, each
+byte modulo 32), one warm-up encode, then 128 encode/decode pairs divided
+evenly among workers. Each worker verified every decoded object. Throughput
+counts both directions (64 MiB per timed run) with mandatory CRC enabled.
+The timing starts at the worker barrier and ends after joining all workers.
+Instance counts ran in order 1, 4, 4, 1, 1, 4. No RPC or replication was timed.
