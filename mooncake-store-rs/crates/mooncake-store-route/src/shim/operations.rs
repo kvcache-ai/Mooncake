@@ -138,6 +138,34 @@ impl RouteOperations {
             .compare_and_swap_object_routes(&self.observer, requests)
     }
 
+    pub fn publish_route_with_dispatch(
+        &self,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: &ObjectRoute,
+        not_dispatched: &mut bool,
+    ) -> Result<CasResult> {
+        self.directory.compare_and_swap_object_route_with_dispatch(
+            &self.observer,
+            key,
+            expected,
+            Some(next),
+            not_dispatched,
+        )
+    }
+
+    pub fn publish_routes_with_dispatch(
+        &self,
+        requests: &[RouteCasRequest],
+        not_dispatched: &mut dyn FnMut(usize),
+    ) -> Result<Vec<Result<CasResult>>> {
+        self.directory.compare_and_swap_object_routes_with_dispatch(
+            &self.observer,
+            requests,
+            not_dispatched,
+        )
+    }
+
     pub fn repair_route(
         &self,
         key: &ObjectKey,
