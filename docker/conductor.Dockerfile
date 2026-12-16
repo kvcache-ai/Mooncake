@@ -116,7 +116,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         libcurl4 \
-        libgoogle-glog0v6 \
+        libgoogle-glog0v5 \
         libibverbs1 \
         libjsoncpp25 \
         libssl3 \
