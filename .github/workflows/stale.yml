@@ -36,6 +36,6 @@ jobs:
           days-before-pr-close: 30
           stale-issue-label: 'stale'
           stale-pr-label: 'stale'
-          exempt-issue-labels: 'pinned,security,RFC'
+          exempt-issue-labels: 'pinned,security,RFC,e2e-status'
           exempt-pr-labels: 'pinned,work-in-progress'
           operations-per-run: 100

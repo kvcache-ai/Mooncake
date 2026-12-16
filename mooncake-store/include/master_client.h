@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cold_write.h"
+
 #include <atomic>
 #include <csignal>
 #include <memory>
@@ -18,7 +20,8 @@
 #include "config/rpc_protocol_config.h"
 #include "config/rpc_timeout_config.h"
 #include "replica.h"
-#include "segment.h"
+#include "segment/status.h"
+#include "segment/usage.h"
 #include "types.h"
 #include "rpc_types.h"
 #include "engram_coordinator.h"
@@ -263,6 +266,13 @@ class MasterClient {
     BatchGetReplicaListReadOnly(const std::vector<std::string>& object_keys,
                                 const std::string& tenant_id);
 
+    [[nodiscard]] std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchPiecePutFinish(const std::vector<PiecePutFinishRequest>& items);
+
     /**
      * @brief Starts a put operation
      * @param key Object key
@@ -290,6 +300,13 @@ class MasterClient {
                   const std::vector<std::vector<uint64_t>>& slice_lengths,
                   const ReplicateConfig& config);
 
+    tl::expected<std::string, ErrorCode> ValidateColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> FinishColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> ReattachColdWrite(
+        const UUID& owner, const ColdWriteRequest& request);
+
     /**
      * @brief Ends a put operation
      * @param object_meta Object key and optional checksum
@@ -315,7 +332,8 @@ class MasterClient {
      * @return tl::expected<void, ErrorCode> indicating success/failure
      */
     [[nodiscard]] tl::expected<void, ErrorCode> PutRevoke(
-        const std::string& key, ReplicaType replica_type);
+        const std::string& key, ReplicaType replica_type,
+        uint64_t shared_allocation_id = 0);
 
     /**
      * @brief Revokes a put operation for a batch of objects
@@ -324,7 +342,8 @@ class MasterClient {
      */
     [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const std::vector<std::string>& keys,
-        ReplicaType replica_type = ReplicaType::ALL);
+        ReplicaType replica_type = ReplicaType::ALL,
+        const std::vector<uint64_t>& shared_allocation_ids = {});
 
     /**
      * @brief Starts an upsert operation (insert or update)
@@ -364,6 +383,10 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<void, ErrorCode> Remove(const std::string& key,
                                                        bool force = false);
+
+    // Literal prefix union; empty prefixes are invalid.
+    [[nodiscard]] tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false);
 
     /**
      * @brief Removes objects from the master whose keys match a regex pattern.
@@ -504,7 +527,8 @@ class MasterClient {
      * @param enable_offloading If true, enables offloading (write-to-file).
      */
     [[nodiscard]] tl::expected<void, ErrorCode> MountLocalDiskSegment(
-        const UUID& client_id, bool enable_offloading);
+        const UUID& client_id, bool enable_offloading,
+        const std::string& write_endpoint = "");
 
     /**
      * @brief Deregisters this client's local disk segment from the master,
@@ -794,6 +818,17 @@ class MasterClient {
         const TaskCompleteRequest& task_complete);
 
     /**
+     * @brief Report a definite shared NVMe KV miss to Master.
+     * @param key Logical object key.
+     * @param expected_allocation_id Allocation ID from the queried replica.
+     * @return Success for invalidated, absent, or superseded shared replicas;
+     *         otherwise an RPC or service error.
+     * @note Only matching metadata is removed; physical data and peers remain.
+     */
+    tl::expected<void, ErrorCode> InvalidateSharedKv(
+        const std::string& key, uint64_t expected_allocation_id);
+
+    /**
      * @brief Notify master that a disk replica was evicted locally
      * @param key The evicted object key
      * @param replica_type DISK or LOCAL_DISK
@@ -840,7 +875,8 @@ class MasterClient {
    private:
     /**
      * @brief Generic RPC invocation helper for single-result operations
-     * @tparam ServiceMethod Pointer to WrappedMasterService member function
+     * @tparam ServiceMethod Pointer to MasterRpcContract or sibling service
+     * member function
      * @tparam ReturnType The expected return type of the RPC call
      * @tparam Args Parameter types for the RPC call
      * @param args Arguments to pass to the RPC call
@@ -862,7 +898,8 @@ class MasterClient {
 
     /**
      * @brief Generic RPC invocation helper for batch operations
-     * @tparam ServiceMethod Pointer to WrappedMasterService member function
+     * @tparam ServiceMethod Pointer to MasterRpcContract or sibling service
+     * member function
      * @tparam ResultType The expected return type of the RPC call
      * @tparam Args Parameter types for the RPC call
      * @param input_size Size of input batch for error handling

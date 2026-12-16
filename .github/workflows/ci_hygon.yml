@@ -1,6 +1,13 @@
 name: 'Hygon HCU Build & Test'
 
 on:
+  workflow_call:
+    inputs:
+      checkout_ref:
+        description: 'Immutable 40-character commit SHA to build and test'
+        required: false
+        type: string
+        default: ''
   workflow_dispatch: {}
 
 permissions:
@@ -26,10 +33,10 @@ jobs:
       CI: "false"
       FREE_BUILD_DIR: "0"
     steps:
-      - name: Checkout dispatched main revision
+      - name: Checkout tested source revision
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.checkout_ref || github.sha }}
           fetch-depth: 1
           persist-credentials: false
           submodules: recursive
@@ -144,10 +151,10 @@ jobs:
     env:
       TEST_IMAGE: harbor.sourcefind.cn:5443/hcu/admin/base/dtk:26.04-ubuntu22.04-mpi5.0-gcc11.4-cmake3.29-py3.10
     steps:
-      - name: Checkout dispatched main test scripts
+      - name: Checkout trusted test scripts
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 1
           persist-credentials: false
           path: ci-control
@@ -224,10 +231,10 @@ jobs:
     env:
       TEST_IMAGE: harbor.sourcefind.cn:5443/hcu/admin/base/dtk:26.04-ubuntu22.04-mpi5.0-gcc11.4-cmake3.29-py3.10
     steps:
-      - name: Checkout dispatched main test scripts
+      - name: Checkout trusted test scripts
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 1
           persist-credentials: false
           path: ci-control

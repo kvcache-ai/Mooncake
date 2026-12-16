@@ -219,6 +219,14 @@ class RdmaContext {
    public:
     bool nativeNotifyEnabled() const { return native_notify_enabled_; }
 
+    // Non-blocking completion channel of the notification CQs: notify_cq_
+    // here and the CtrlChannel CQs of rdma_twosided. Their workers sleep on
+    // its fd. Null when notifications are off or it could not be created;
+    // the workers then poll.
+    ibv_comp_channel *notifyChannel() const { return notify_channel_; }
+    // Acknowledges the events queued on notifyChannel().
+    void ackNotifyEvents();
+
     // EndPoint Management
     std::shared_ptr<RdmaEndPoint> endpoint(const std::string &peer_nic_path);
     std::shared_ptr<RdmaEndPoint> endpoint(const std::string &peer_nic_path,
@@ -424,11 +432,15 @@ class RdmaContext {
     std::mutex notify_mutex_;
     // One fixed-size notification CQ per device, separate from the data CQs.
     ibv_cq *notify_cq_ = nullptr;
+    ibv_comp_channel *notify_channel_ = nullptr;
     std::unordered_map<uint32_t, std::weak_ptr<RdmaEndPoint>> notify_endpoints_;
     void registerNotifyQp(uint32_t qp_num,
                           const std::weak_ptr<RdmaEndPoint> &endpoint);
     void unregisterNotifyQp(uint32_t qp_num);
     int pollNotificationCq();
+    // Acknowledges the queued events and requests one on notifyChannel() for
+    // the next completion of notify_cq_.
+    bool armNotificationCq();
     void dispatchNotificationCompletion(
         const ibv_wc &wc, std::vector<TransferMetadata::NotifyDesc> &received);
 

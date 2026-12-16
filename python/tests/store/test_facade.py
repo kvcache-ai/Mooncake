@@ -33,12 +33,16 @@ def _run_python(
 
 
 _CPP_PUBLIC_NAMES = {
+    "NOF_ENABLED",
     "RangedReadSnapshot",
     "KeyProber",
     "ObjectDataType",
+    "KVCacheKind",
     "SoftPinAction",
     "ReplicateConfig",
     "ExistOptions",
+    "PieceTarget",
+    "PutItem",
     "PhysicalPlacement",
     "ReplicaStatus",
     "MemoryDescriptor",
@@ -110,7 +114,11 @@ sys.modules[native.__name__] = native
 store = importlib.import_module("mooncake.store")
 assert store._BACKEND == "cpp"
 assert set(expected) == set(store.__all__)
-assert all(getattr(store, name) is getattr(native, name) for name in expected if name != "EngramStore")
+assert all(
+    getattr(store, name) is getattr(native, name)
+    for name in expected
+    if name != "EngramStore"
+)
 from mooncake.engram import EngramStore
 assert store.EngramStore is EngramStore
 assert not hasattr(store, "EngramStoreConfig")
@@ -246,6 +254,8 @@ for name in (
     "_serialize_tensor",
     "_tensor_metadata_size",
     "_deserialize_tensor",
+    "PieceTarget",
+    "PutItem",
     "PhysicalPlacement",
 ):
     try:
@@ -253,7 +263,7 @@ for name in (
     except AttributeError as error:
         assert "C++ Store API" in str(error)
     else:
-        raise AssertionError(f"Store-RS must reject C++ internal helper {name}")
+        raise AssertionError(f"Store-RS must reject C++-only Store API {name}")
 """,
         backend="rs",
     )

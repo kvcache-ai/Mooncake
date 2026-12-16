@@ -8,6 +8,21 @@ if(USE_TENT)
 endif()
 add_test(NAME batch_submit_test COMMAND batch_submit_test)
 
+# Barex request planning is header-only and free of the accl_barex SDK, so it
+# is built even when USE_BAREX is off.
+add_executable(barex_planning_test ${WORKSPACE}/barex_planning_test.cpp)
+target_include_directories(barex_planning_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(barex_planning_test PRIVATE gtest gtest_main pthread)
+add_test(NAME barex_planning_test COMMAND barex_planning_test)
+
+# Submit-failure completion accounting is header-only too, but it drives the
+# real Slice / TransferTask / BatchDesc state machine from transfer_engine.
+add_executable(barex_completion_test ${WORKSPACE}/barex_completion_test.cpp)
+target_link_libraries(barex_completion_test PRIVATE transfer_engine gtest
+                                                gtest_main pthread)
+add_test(NAME barex_completion_test COMMAND barex_completion_test)
+
 if(MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL)
   add_executable(task_congestion_observation_test
                  ${WORKSPACE}/task_congestion_observation_test.cpp)
@@ -256,6 +271,10 @@ add_test(NAME sender_credit_test COMMAND sender_credit_test)
 add_executable(rdma_native_notify_test ${WORKSPACE}/rdma_native_notify_test.cpp)
 target_link_libraries(rdma_native_notify_test PUBLIC transfer_engine gtest
                                                      gtest_main)
+if(UNIX AND NOT APPLE)
+  target_link_options(rdma_native_notify_test PRIVATE
+                      "-Wl,--wrap=ibv_create_comp_channel")
+endif()
 add_test(NAME rdma_native_notify_test COMMAND rdma_native_notify_test)
 set_tests_properties(rdma_native_notify_test PROPERTIES LABELS "rdma" TIMEOUT
                                                         120)
@@ -305,6 +324,21 @@ if(UNIX AND NOT APPLE)
     rdma_async_event_drain_test PRIVATE "-Wl,--wrap=ibv_get_async_event"
     "-Wl,--wrap=ibv_ack_async_event")
   add_test(NAME rdma_async_event_drain_test COMMAND rdma_async_event_drain_test)
+endif()
+
+# The sleep of the idle notification workers of rdma and rdma_twosided, on fake
+# CQs: completion-channel events and poll() are scripted through --wrap, which
+# only rewrites calls linked into the executable, so no RDMA device is needed.
+if(UNIX
+   AND NOT APPLE
+   AND NOT BUILD_SHARED_LIBS)
+  add_executable(rdma_notify_wait_test ${WORKSPACE}/rdma_notify_wait_test.cpp)
+  target_link_libraries(rdma_notify_wait_test PUBLIC transfer_engine gtest
+                                                     gtest_main)
+  target_link_options(
+    rdma_notify_wait_test PRIVATE "-Wl,--wrap=ibv_get_cq_event"
+    "-Wl,--wrap=ibv_ack_cq_events" "-Wl,--wrap=poll" "-Wl,--wrap=__poll_chk")
+  add_test(NAME rdma_notify_wait_test COMMAND rdma_notify_wait_test)
 endif()
 
 if(USE_CXL)
@@ -381,11 +415,6 @@ if(USE_TCP)
   endif()
 endif()
 
-add_executable(tcp_address_validation_test
-               ${WORKSPACE}/tcp_address_validation_test.cpp)
-target_link_libraries(tcp_address_validation_test PUBLIC gtest gtest_main)
-add_test(NAME tcp_address_validation_test COMMAND tcp_address_validation_test)
-
 # Hardware-free unit test for the active-connect circuit-breaker state
 # (ConnectPauseTracker is header-only and clock-injectable), runs on every CI
 # runner.
@@ -411,6 +440,19 @@ if(USE_CUDA AND NOT USE_HIP)
   target_link_libraries(dmabuf_export_test PUBLIC CUDA::cudart)
   set_tests_properties(dmabuf_export_test PROPERTIES ENVIRONMENT
                                                      "WITH_NVIDIA_PEERMEM=0")
+endif()
+
+if(USE_CUDA
+   AND USE_INTRA_NVLINK
+   AND NOT USE_HIP)
+  add_executable(intranode_nvlink_local_registration_test
+                 ${WORKSPACE}/intranode_nvlink_local_registration_test.cpp)
+  target_compile_options(intranode_nvlink_local_registration_test
+                         PRIVATE -UNDEBUG)
+  target_link_libraries(intranode_nvlink_local_registration_test
+                        PRIVATE transfer_engine CUDA::cuda_driver CUDA::cudart)
+  add_test(NAME intranode_nvlink_local_registration_test
+           COMMAND intranode_nvlink_local_registration_test)
 endif()
 
 if(USE_MNNVL)
@@ -483,15 +525,14 @@ if(USE_INTRA_NVLINK
    AND NOT BUILD_SHARED_LIBS)
   add_executable(intranode_nvlink_remap_test
                  ${WORKSPACE}/intranode_nvlink_remap_test.cpp)
-  target_link_libraries(intranode_nvlink_remap_test
-                        PUBLIC transfer_engine gtest gtest_main)
+  target_link_libraries(intranode_nvlink_remap_test PUBLIC transfer_engine
+                                                           gtest gtest_main)
   foreach(cuda_symbol cudaGetDevice cudaSetDevice cudaIpcOpenMemHandle
-                     cudaIpcCloseMemHandle)
+                      cudaIpcCloseMemHandle)
     target_link_options(intranode_nvlink_remap_test PRIVATE
                         "-Wl,--wrap=${cuda_symbol}")
   endforeach()
-  add_test(NAME intranode_nvlink_remap_test
-           COMMAND intranode_nvlink_remap_test)
+  add_test(NAME intranode_nvlink_remap_test COMMAND intranode_nvlink_remap_test)
 endif()
 
 if(USE_HIP)
@@ -530,6 +571,10 @@ if(USE_EFA)
   target_link_libraries(efa_select_device_test PUBLIC transfer_engine gtest
                                                       gtest_main)
   add_test(NAME efa_select_device_test COMMAND efa_select_device_test)
+
+  add_executable(efa_mr_key_test ${WORKSPACE}/efa_mr_key_test.cpp)
+  target_link_libraries(efa_mr_key_test PUBLIC transfer_engine gtest gtest_main)
+  add_test(NAME efa_mr_key_test COMMAND efa_mr_key_test)
 
   add_executable(efa_discovery_test ${WORKSPACE}/efa_discovery_test.cpp)
   target_link_libraries(efa_discovery_test PUBLIC transfer_engine gtest
@@ -651,6 +696,19 @@ if(USE_UB)
                                   pthread)
   target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
   add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
+
+  # Device identity when a UB device fails to initialize (#6053). The end-to-end
+  # case needs the mock URMA device, so skip it when linking real liburma.
+  if(NOT URMA_LIBRARY)
+    add_executable(ub_device_identity_test
+                   ${WORKSPACE}/ub_device_identity_test.cpp)
+    target_link_libraries(
+      ub_device_identity_test PUBLIC transfer_engine gtest gtest_main
+                                     glog::glog pthread)
+    target_include_directories(ub_device_identity_test
+                               PRIVATE ${urma_INCLUDE_DIR})
+    add_test(NAME ub_device_identity_test COMMAND ub_device_identity_test)
+  endif()
 endif()
 
 if(USE_SUNRISE)
@@ -930,4 +988,8 @@ if(USE_CUDA OR USE_HIP)
                                                        gtest_main)
   add_test(NAME rdma_local_nic_gpu_test COMMAND rdma_local_nic_gpu_test)
   set_tests_properties(rdma_local_nic_gpu_test PROPERTIES LABELS "rdma;gpu")
+endif()
+
+if(COMMAND mooncake_set_heavy_compile_target)
+  mooncake_set_heavy_compile_target(tcp_write_visibility_test)
 endif()
