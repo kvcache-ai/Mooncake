@@ -31,6 +31,7 @@
 #include <ylt/util/expected.hpp>
 #include <ylt/util/tl/expected.hpp>
 
+#include "aborted_piece_write_fence.h"
 #include "background_worker.h"
 #include "client_liveness.h"
 #include "client_offboarding.h"
@@ -434,6 +435,19 @@ class MasterService {
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
                                 const TenantId& tenant_id);
+
+    // Multi-producer PiecePut batch write RPCs. Unlike whole-object
+    // PutStart/PutEnd/PutRevoke, each PieceTarget item claims a byte piece
+    // within a shared write_id and settles it via commit or abort in
+    // BatchPiecePutFinish.
+    std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const UUID& client_id, const TenantId& tenant_id,
+                       const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPiecePutFinish(
+        const UUID& client_id, const TenantId& tenant_id,
+        const std::vector<PiecePutFinishRequest>& items);
 
     /**
      * @brief Start a put operation for an object
@@ -1247,6 +1261,8 @@ class MasterService {
     tl::expected<void, ErrorCode> ClearStaleHandles(
         const std::function<bool(const Replica&)>& is_stale);
     bool ProcessClientOffboardingJob(ClientOffboardingJob& job);
+    bool AbortAffiliatedPieceWritesAndCheckProcessingLocked(
+        const ClientOffboardingJob& job);
     // We need to clean up finished tasks periodically to avoid memory leak
     // And also we can add some task ttl mechanism in the future
     void TaskCleanupThreadFunc();
@@ -1527,14 +1543,27 @@ class MasterService {
     // write cannot straddle a deregistration.
     bool HasMountedLocalDiskSegment(const UUID& client_id);
 
+    // Internal write-admission error carrying optional DFS bucket exhaustion
+    // context so AdmitWithDfsRecovery can reclaim after releasing key locks.
+    struct AllocationError {
+        ErrorCode code{ErrorCode::OK};
+        std::optional<uint64_t> dfs_exhaustion_epoch;
+
+        constexpr AllocationError(
+            ErrorCode c, std::optional<uint64_t> epoch = std::nullopt) noexcept
+            : code(c), dfs_exhaustion_epoch(epoch) {}
+        constexpr AllocationError(const DfsManager::AllocateError& err) noexcept
+            : code(err.code), dfs_exhaustion_epoch(err.exhaustion_epoch) {}
+    };
+
     // Allocate the physical replicas without changing object metadata.  This
     // is used by leased upserts to prove that replacement storage is available
     // before the old metadata is removed.
-    auto AllocateReplicas(
-        const std::string& key, uint64_t value_length,
-        const ReplicateConfig& config, const std::string& writer_host_id,
-        std::optional<uint64_t>* dfs_exhaustion_epoch = nullptr)
-        -> tl::expected<std::vector<Replica>, ErrorCode>;
+    auto AllocateReplicas(const std::string& key, uint64_t value_length,
+                          const ReplicateConfig& config,
+                          const std::string& writer_host_id,
+                          bool require_exact_memory_replicas = false)
+        -> tl::expected<std::vector<Replica>, AllocationError>;
 
     // Publishes a new object under the key `accessor` holds, which must hold
     // none.
@@ -1560,9 +1589,8 @@ class MasterService {
         const std::chrono::system_clock::time_point& now,
         const ResolvedSoftPinRequest& soft_pin_request,
         std::optional<std::chrono::system_clock::time_point>
-            committed_soft_pin_timeout = std::nullopt,
-        std::optional<uint64_t>* dfs_exhaustion_epoch = nullptr)
-        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+            committed_soft_pin_timeout = std::nullopt)
+        -> tl::expected<std::vector<Replica::Descriptor>, AllocationError>;
 
     // What PutStart and UpsertStart settle before they take the key.
     struct WriteStartPlan {
@@ -1572,6 +1600,44 @@ class MasterService {
         std::string group_id;
         std::string residency_affinity_id;
     };
+
+    // PiecePut write lifecycle helpers. Active assembly state lives in
+    // ObjectState::piece_write under the key write guard while
+    // ObjectState::is_processing is true.
+    bool IsProcessingWriteExpired(
+        const std::chrono::system_clock::time_point& put_start_time,
+        const std::chrono::system_clock::time_point& now) const noexcept;
+    void DiscardProcessingReplicasLocked(
+        MetadataAccessorRW& accessor,
+        std::chrono::system_clock::time_point release_deadline);
+    void RecordAbortedPieceWriteLocked(
+        MetadataAccessorRW& accessor, ErrorCode reason,
+        std::chrono::system_clock::time_point now);
+    void AbortPieceWriteLocked(
+        MetadataAccessorRW& accessor,
+        std::chrono::system_clock::time_point release_deadline,
+        std::optional<ErrorCode> abort_reason = std::nullopt);
+    void PublishPieceWriteLocked(
+        MetadataAccessorRW& accessor,
+        const std::chrono::system_clock::time_point& now);
+    auto BeginPieceWriteLocked(MetadataAccessorRW& accessor,
+                               const UUID& client_id,
+                               const PiecePutStartItem& item,
+                               const ReplicateConfig& config,
+                               const WriteStartPlan& plan,
+                               const PieceWriteSpec& spec,
+                               const std::chrono::system_clock::time_point& now)
+        -> tl::expected<PieceWriteState*, ErrorCode>;
+    auto StartPiecePut(const UUID& client_id, const PiecePutStartItem& item,
+                       const ReplicateConfig& config, const TenantId& tenant_id)
+        -> tl::expected<PiecePutStartResponse, ErrorCode>;
+    auto FinishPiecePut(const UUID& client_id,
+                        const PiecePutFinishRequest& request,
+                        const TenantId& tenant_id)
+        -> tl::expected<void, ErrorCode>;
+    void DiscardExpiredProcessingObjectLocked(MetadataAccessorRW& accessor);
+    void FinishWritePublicationLocked(MetadataAccessorRW& accessor,
+                                      ReplicaType replica_type);
     // The checks and setup PutStart and UpsertStart share before they take the
     // key: validates `config` for a write of `slice_length` bytes, records the
     // client's host, resolves the soft pin, the writer's host and the group,
@@ -1883,6 +1949,10 @@ class MasterService {
             return IsPublished() && guard_->state().is_processing;
         }
 
+        PieceWriteState* GetPieceWrite() {
+            return IsPublished() ? guard_->state().piece_write() : nullptr;
+        }
+
         bool HasReplicationTask() const {
             return IsPublished() && guard_->state().replication_task();
         }
@@ -1950,6 +2020,7 @@ class MasterService {
         void EraseFromProcessing() {
             if (IsPublished()) {
                 guard_->state().is_processing = false;
+                guard_->state().ClearPieceWrite();
             }
         }
 
@@ -2231,6 +2302,10 @@ class MasterService {
         cold_write_endpoints_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
+    // Non-empty when the master's immutable runtime mode (OpLog, disk replica,
+    // or CXL) does not support BatchPiecePutStart.
+    std::optional<std::string> piece_put_unsupported_reason_;
+    AbortedPieceWriteFence aborted_piece_writes_;
 
     tl::expected<std::vector<Replica>, ErrorCode> AllocateMemoryReplicas(
         const ReplicaAllocationRequest& request,

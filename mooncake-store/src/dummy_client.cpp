@@ -19,6 +19,7 @@
 #include "uds_transport.h"
 #include "common/result.h"
 #include "common/scoped_vlog_timer.h"
+#include "piece_put_validation.h"
 #include "rpc_helper.h"
 #include "rpc_types.h"
 #include "types.h"
@@ -1958,6 +1959,115 @@ std::vector<int> DummyClient::batch_put_from_multi_buffers(
         ObserveTransferMetric(TransferOperationKind::kWrite,
                               "batch_put_from_multi_buffers", successful_bytes,
                               elapsed_us_since(start_time), true);
+    }
+    return results;
+}
+
+std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
+                                        const ReplicateConfig& config) {
+    if (items.empty()) {
+        return {};
+    }
+    if (const auto validation = detail::ValidatePiecePutConfig(config);
+        !validation.ok()) {
+        VLOG(1) << "DummyClient::batch_put rejected: "
+                << toString(validation.error)
+                << ", reason=" << validation.reason;
+        return std::vector<int>(items.size(), toInt(validation.error));
+    }
+    if (config.HasPerKeyHints() &&
+        !config.HasValidBatchPerKeyHints(items.size())) {
+        return std::vector<int>(items.size(), toInt(ErrorCode::INVALID_PARAMS));
+    }
+
+    std::vector<int> results(items.size(), toInt(ErrorCode::INVALID_PARAMS));
+    std::vector<size_t> active_indices;
+    std::vector<std::string> keys;
+    std::vector<std::vector<uint64_t>> dummy_all_buffers;
+    std::vector<std::vector<size_t>> all_sizes;
+    std::vector<PieceTarget> targets;
+    std::vector<PreparedBuffer> prepared_buffers;
+
+    active_indices.reserve(items.size());
+    keys.reserve(items.size());
+    dummy_all_buffers.reserve(items.size());
+    all_sizes.reserve(items.size());
+    targets.reserve(items.size());
+
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        const auto length = item.buffer.ValidatedTotalBytes();
+        if (!length || detail::ValidatePiecePutStartItem(
+                           item.key, *length, item.target) != ErrorCode::OK) {
+            continue;
+        }
+
+        std::vector<PreparedBuffer> item_prepared;
+        std::vector<uint64_t> item_dummy_ptrs;
+        std::vector<size_t> item_sizes;
+        item_prepared.reserve(item.buffer.size());
+        item_dummy_ptrs.reserve(item.buffer.size());
+        item_sizes.reserve(item.buffer.size());
+
+        bool item_ok = true;
+        for (const auto& slice : item.buffer.slices) {
+            auto prepared = prepare_buffer(slice.ptr, slice.size, true);
+            if (!prepared) {
+                item_ok = false;
+                break;
+            }
+            item_dummy_ptrs.push_back(
+                reinterpret_cast<uint64_t>(prepared->dummy));
+            item_sizes.push_back(slice.size);
+            item_prepared.emplace_back(std::move(*prepared));
+        }
+        if (!item_ok) {
+            results[i] = toInt(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+
+        for (auto& buf : item_prepared) {
+            prepared_buffers.emplace_back(std::move(buf));
+        }
+        active_indices.push_back(i);
+        keys.push_back(item.key);
+        dummy_all_buffers.push_back(std::move(item_dummy_ptrs));
+        all_sizes.push_back(std::move(item_sizes));
+        targets.push_back(item.target);
+    }
+
+    if (active_indices.empty()) {
+        return results;
+    }
+
+    std::optional<ReplicateConfig> subset_config;
+    if (active_indices.size() != items.size() && config.HasPerKeyHints()) {
+        subset_config = config.ForKeySubset(active_indices);
+    }
+    const ReplicateConfig& rpc_config = subset_config ? *subset_config : config;
+
+    const auto start_time = std::chrono::steady_clock::now();
+    auto internal_results =
+        invoke_batch_rpc<&RealClient::batch_put_dummy_helper, void>(
+            keys.size(), keys, dummy_all_buffers, all_sizes, targets,
+            rpc_config, device_id_, client_id_);
+    auto active_results = expected_results_to_py<int>(internal_results);
+    if (active_results.size() != active_indices.size()) {
+        LOG(ERROR) << "batch_put response size mismatch: expected "
+                   << active_indices.size() << ", got "
+                   << active_results.size();
+    }
+    for (size_t i = 0; i < active_indices.size(); ++i) {
+        results[active_indices[i]] = i < active_results.size()
+                                         ? active_results[i]
+                                         : toInt(ErrorCode::RPC_FAIL);
+    }
+    const size_t successful_bytes =
+        sum_successful_nested_sizes(active_results, all_sizes);
+    if (successful_bytes > 0) {
+        ObserveTransferMetric(TransferOperationKind::kWrite, "batch_put",
+                              successful_bytes, elapsed_us_since(start_time),
+                              true);
     }
     return results;
 }

@@ -28,6 +28,70 @@ struct SharedKvObjectRef {
 };
 YLT_REFL(SharedKvObjectRef, key, allocation_id);
 
+inline constexpr size_t kMaxPieceWriteIdLength = 256;
+
+// Contiguous multi-producer PiecePut target: the first producer allocates one
+// contiguous MEMORY object of `total_size` bytes; each producer writes a
+// disjoint piece `[offset, offset + size)` sharing `write_id`. Once every byte
+// is committed, the object becomes an ordinary single-part object.
+struct PieceTarget {
+    uint64_t offset{0};
+    uint64_t total_size{0};
+    std::string write_id;
+
+    [[nodiscard]] ErrorCode ValidateBounds(uint64_t length) const noexcept {
+        if (write_id.empty() || write_id.size() > kMaxPieceWriteIdLength ||
+            total_size == 0 || length == 0 || offset >= total_size ||
+            length > total_size - offset) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        return ErrorCode::OK;
+    }
+
+    bool operator==(const PieceTarget&) const = default;
+};
+YLT_REFL(PieceTarget, offset, total_size, write_id);
+
+// Write token minted by BatchPiecePutStart and returned verbatim to
+// BatchPiecePutFinish. Monotonic `replica_ids` and `view_version` scope
+// commit/abort to this exact allocation incarnation and master view epoch.
+// Future extensions (e.g., multi-part `part_index`/`part_count`) should be
+// appended via `struct_pack::compatible<..., N>` to preserve wire
+// compatibility without reordering fields or introducing a variant.
+struct WriteToken {
+    std::string key;
+    PieceTarget target;
+    std::vector<ReplicaID> replica_ids;
+    ViewVersionId view_version{0};
+
+    bool operator==(const WriteToken&) const = default;
+};
+YLT_REFL(WriteToken, key, target, replica_ids, view_version);
+
+// Per-item descriptor for BatchPiecePutStart. Batch-shared replication
+// settings and optional per-key hints (group_ids, session_ids,
+// residency_affinity_ids, per_key_preferred_hca_names) live in the single
+// ReplicateConfig passed alongside the item list. Future extensions should be
+// appended via `struct_pack::compatible<..., N>`.
+struct PiecePutStartItem {
+    std::string key;
+    uint64_t size{0};
+    PieceTarget target;
+};
+YLT_REFL(PiecePutStartItem, key, size, target);
+
+struct PiecePutStartResponse {
+    std::vector<Replica::Descriptor> replicas;
+    WriteToken token;
+};
+YLT_REFL(PiecePutStartResponse, replicas, token);
+
+struct PiecePutFinishRequest {
+    WriteToken token;
+    bool commit{true};  // true = commit piece, false = rollback piece
+};
+YLT_REFL(PiecePutFinishRequest, token, commit);
+
 enum class ReplicaActionType {
     ADD = 0,
 };
