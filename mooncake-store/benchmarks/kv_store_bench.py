@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import _store
@@ -153,13 +154,134 @@ def check_mutable_inputs(store, prefix):
         assert store.remove(store.compressed_storage_key(key), True) == 0
 
 
+def concurrent_run(store, args, value, mode, workload, threads):
+    prefix = uuid.uuid4().hex
+    keys = [f"{prefix}:{index}" for index in range(args.samples)]
+    reads = [
+        workload == "get" or (workload == "mixed" and index % 2 == 0)
+        for index in range(args.samples)
+    ]
+
+    def put(key):
+        if mode == "raw":
+            return store.put(key, value)
+        return store.put_compressed(key, value, mode)
+
+    def get(key):
+        if mode == "raw":
+            return store.get(key)
+        return store.get_compressed(key, len(value), mode)
+
+    start = threading.Barrier(threads + 1, timeout=30)
+
+    def run(worker_id):
+        results = []
+        start.wait()
+        for index in range(worker_id, len(keys), threads):
+            operation = get if reads[index] else put
+            begin = time.perf_counter_ns()
+            result = operation(keys[index])
+            results.append((index, time.perf_counter_ns() - begin, result))
+        return results
+
+    physical = (
+        keys if mode == "raw" else [store.compressed_storage_key(key) for key in keys]
+    )
+    warm = prefix + ":warm"
+    assert put(warm) == 0 and get(warm) == value
+    assert (
+        store.remove(
+            warm if mode == "raw" else store.compressed_storage_key(warm), True
+        )
+        == 0
+    )
+    for key, read in zip(keys, reads):
+        if read:
+            assert put(key) == 0
+    pids = (args.master_pid, os.getpid())
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        futures = [pool.submit(run, index) for index in range(threads)]
+        before = completions() if mode == "qat" else (0, 0)
+        cpu = cpu_seconds(pids)
+        begin = time.perf_counter()
+        start.wait()
+        rows = [row for future in futures for row in future.result()]
+        elapsed = time.perf_counter() - begin
+        cpu = cpu_seconds(pids) - cpu
+        after = completions() if mode == "qat" else (0, 0)
+    latencies = [[], []]
+    for index, duration, result in rows:
+        if reads[index]:
+            assert result == value
+        else:
+            assert result == 0 and get(keys[index]) == value
+        latencies[reads[index]].append(duration)
+    for key in physical:
+        assert store.remove(key, True) == 0
+    return [
+        round(len(rows) * len(value) / elapsed / 2**20, 2),
+        round(cpu, 3),
+        *(
+            metric
+            for group in latencies
+            for metric in (percentiles(group) if group else [None, None])
+        ),
+        *(end - initial for end, initial in zip(after, before)),
+    ]
+
+
+def concurrent_matrix(store, args):
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(
+        "round shape bytes mode threads workload MiBs cpu_s put_p50_us put_p99_us get_p50_us get_p99_us comp_done decomp_done".split()
+    )
+    for shape in args.shapes:
+        for size in args.sizes:
+            value = payload(shape, size)
+            for run in range(args.rounds):
+                for mode in args.backends:
+                    for threads in args.threads:
+                        for workload in ("put", "get", "mixed"):
+                            metrics = concurrent_run(
+                                store, args, value, mode, workload, threads
+                            )
+                            writer.writerow(
+                                [run, shape, size, mode, threads, workload, *metrics]
+                            )
+                            sys.stdout.flush()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--master", required=True)
     parser.add_argument("--master-pid", type=int, required=True)
     parser.add_argument("--samples", type=int, default=100)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--threads", nargs="+", type=int, choices=range(1, 17))
+    parser.add_argument(
+        "--backends",
+        nargs="+",
+        choices=["raw", "cpu", "qat"],
+        default=["raw", "cpu", "qat"],
+    )
+    parser.add_argument(
+        "--shapes",
+        nargs="+",
+        choices=["bf16", "fp16", "entropy"],
+        default=["bf16", "entropy"],
+    )
+    parser.add_argument(
+        "--sizes",
+        nargs="+",
+        type=int,
+        choices=[32768, 262144, 1048576],
+        default=[32768, 262144, 1048576],
+    )
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("run with Python assertions enabled")
+    if args.threads and (args.samples < max(args.threads) or args.samples % 2):
+        parser.error("concurrent samples must be even and at least the thread count")
     if not 1 <= args.samples <= 200 or args.rounds < 1:
         parser.error("samples must be 1..200 and rounds positive")
     ctx = multiprocessing.get_context("spawn")
@@ -168,6 +290,9 @@ def main():
     workers = []
     try:
         check_mutable_inputs(store, prefix)
+        if args.threads:
+            concurrent_matrix(store, args)
+            return
         for segment in (512 << 20, 0):
             parent, child = ctx.Pipe()
             process = ctx.Process(target=worker, args=(args.master, segment, child))
