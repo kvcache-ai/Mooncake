@@ -9193,31 +9193,31 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
+    return batch_get_into_multi_buffers(
+        keys, all_buffers, all_sizes, prefer_alloc_in_same_node, std::nullopt);
+}
+
+std::vector<int> RealClient::batch_get_into_multi_buffers(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    bool prefer_alloc_in_same_node,
+    std::optional<std::span<const size_t>> src_offsets) {
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() {
-                return batch_get_into_multi_buffers_internal(
-                    keys, all_buffers, all_sizes, prefer_alloc_in_same_node);
+                return batch_get_into_multi_buffers_impl(
+                    keys, all_buffers, all_sizes, prefer_alloc_in_same_node,
+                    src_offsets);
             },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
-                std::vector<int> py_results;
-                py_results.reserve(ret.size());
-                for (const auto &item : ret) {
-                    py_results.push_back(to_py_ret(item));
-                }
                 client_->ObserveTransferOperation(
                     TransferOperationKind::kRead,
                     "batch_get_into_multi_buffers",
-                    sum_positive_results(py_results), latency_us);
+                    sum_positive_results(ToPyResults(ret)), latency_us);
             });
-    std::vector<int> results;
-    results.reserve(internal_results.size());
-
-    for (const auto &result : internal_results) {
-        results.push_back(to_py_ret(result));
-    }
-    return results;
+    return ToPyResults(internal_results);
 }
 
 void RealClient::KickPrefetchForDiskHeadedKeys(
@@ -9255,6 +9255,17 @@ RealClient::batch_get_into_multi_buffers_internal(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
+    return batch_get_into_multi_buffers_impl(
+        keys, all_buffers, all_sizes, prefer_alloc_in_same_node, std::nullopt);
+}
+
+std::vector<tl::expected<int64_t, ErrorCode>>
+RealClient::batch_get_into_multi_buffers_impl(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    bool prefer_alloc_in_same_node,
+    std::optional<std::span<const size_t>> src_offsets) {
     // Validate preconditions
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
@@ -9264,7 +9275,8 @@ RealClient::batch_get_into_multi_buffers_internal(
     const bool group_by_target = GroupMultiBufferTransfers(
         client_->GetProtocol(), prefer_alloc_in_same_node);
 
-    if (keys.size() != all_buffers.size() || keys.size() != all_sizes.size()) {
+    if (keys.size() != all_buffers.size() || keys.size() != all_sizes.size() ||
+        (src_offsets && keys.size() != src_offsets->size())) {
         LOG(ERROR) << "Input vector sizes mismatch: keys=" << keys.size()
                    << ", buffers=" << all_buffers.size()
                    << ", sizes=" << all_sizes.size();
@@ -9273,13 +9285,11 @@ RealClient::batch_get_into_multi_buffers_internal(
     }
 
     const size_t num_keys = keys.size();
-    std::vector<tl::expected<int64_t, ErrorCode>> results;
-    results.reserve(num_keys);
-    if (num_keys == 0) {
-        return results;
-    }
+    if (num_keys == 0) return {};
     // Query metadata for all keys
     const auto query_results = client_->BatchQuery(keys);
+    std::vector<tl::expected<int64_t, ErrorCode>> results;
+    results.reserve(num_keys);
     // Process each key individually and prepare for batch transfer
     struct ValidKeyInfo {
         std::string key;
@@ -9316,7 +9326,9 @@ RealClient::batch_get_into_multi_buffers_internal(
     std::vector<DuplicateDiskOp> duplicate_disk_ops;
     valid_operations.reserve(num_keys);
     auto local_endpoints = client_->GetLocalEndpoints();
-    KickPrefetchForDiskHeadedKeys(keys, query_results, local_endpoints);
+    if (!src_offsets) {
+        KickPrefetchForDiskHeadedKeys(keys, query_results, local_endpoints);
+    }
     for (size_t i = 0; i < num_keys; ++i) {
         const auto &key = keys[i];
         // Handle query failures
@@ -9336,24 +9348,50 @@ RealClient::batch_get_into_multi_buffers_internal(
             results.emplace_back(tl::unexpected(ErrorCode::INVALID_REPLICA));
             continue;
         }
-        // Select best replica: prefer local MEMORY, any MEMORY, local NOF,
-        // any NOF, LOCAL_DISK, DFS, then DISK. Master may return multiple
-        // replicas in any order, so always scan.
         const auto *best_replica =
-            SelectBestReplica(query_result_values.replicas, local_endpoints);
+            src_offsets ? SelectCompleteMemoryReplica(
+                              query_result_values.replicas, local_endpoints)
+                        : SelectBestReplica(query_result_values.replicas,
+                                            local_endpoints);
         if (!best_replica) {
             LOG(ERROR) << "No usable replica for key: " << key;
             results.emplace_back(tl::unexpected(ErrorCode::INVALID_REPLICA));
             continue;
         }
-        const auto replica = *best_replica;
-        uint64_t total_size = calculate_total_size(replica);
+        const auto &replica = *best_replica;
+        const uint64_t total_size = calculate_total_size(replica);
         const auto &sizes = all_sizes[i];
-        uint64_t dst_total_size = 0;
-        for (auto &size : sizes) {
-            dst_total_size += size;
+        const auto &buffers = all_buffers[i];
+        if (buffers.size() != sizes.size()) {
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            continue;
         }
-        if (dst_total_size < total_size) {
+        uint64_t dst_total_size = 0;
+        bool valid = true;
+        for (size_t j = 0; j < sizes.size(); ++j) {
+            if (src_offsets) {
+                auto region = resolve_writable_buffer_region(buffers[j]);
+                if (!region || sizes[j] > region->size - region->offset ||
+                    sizes[j] >
+                        std::numeric_limits<int>::max() - dst_total_size) {
+                    valid = false;
+                    break;
+                }
+            }
+            dst_total_size += sizes[j];
+        }
+        if (src_offsets) {
+            const auto offset = (*src_offsets)[i];
+            if (!valid ||
+                is_object_range_overflow(offset, dst_total_size, total_size)) {
+                results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+                continue;
+            }
+            if (dst_total_size == 0) {
+                results.emplace_back(0);
+                continue;
+            }
+        } else if (dst_total_size < total_size) {
             LOG(ERROR) << "Buffer too small for key '" << key
                        << "': required=" << total_size
                        << ", available=" << dst_total_size;
@@ -9361,17 +9399,12 @@ RealClient::batch_get_into_multi_buffers_internal(
             continue;
         }
         // Create slices for this key's buffer
-        const auto &buffers = all_buffers[i];
         std::vector<Slice> key_slices;
-        key_slices.reserve(buffers.size());
         if (replica.is_memory_replica() || replica.is_nof_replica() ||
             replica.is_shared_kv_replica() ||
             (replica.is_dfs_replica() &&
              can_use_direct_dfs_read(replica, buffers))) {
-            // Pass caller buffers directly to Client::BatchGet.
-            for (size_t j = 0; j < buffers.size(); ++j) {
-                key_slices.emplace_back(Slice{buffers[j], sizes[j]});
-            }
+            key_slices = SlicesFromBuffers(buffers, sizes);
         } else if (replica.is_local_disk_replica() ||
                    replica.is_disk_replica() || replica.is_dfs_replica()) {
             // LOCAL_DISK: GPU buffers passed directly as scatter-gather slices
@@ -9407,14 +9440,16 @@ RealClient::batch_get_into_multi_buffers_internal(
             continue;
         }
 
+        const auto bytes = src_offsets ? dst_total_size : total_size;
         valid_operations.push_back(
             {.key = key,
              .original_index = i,
-             .query_result = FilterQueryResult(query_result_values, replica),
+             .query_result = FilterQueryResult(
+                 query_result_values, replica,
+                 /*include_object_checksum=*/bytes == total_size),
              .slices = std::move(key_slices),
-             .total_size = total_size});
-        // Set success result (actual bytes transferred)
-        results.emplace_back(static_cast<int64_t>(total_size));
+             .total_size = bytes});
+        results.emplace_back(static_cast<int64_t>(bytes));
     }
     // Early return if no valid operations
     if (valid_operations.empty() && valid_local_disk_ops.empty()) {
@@ -9423,27 +9458,26 @@ RealClient::batch_get_into_multi_buffers_internal(
 
     // ---- Memory/NOF replica: existing BatchGet path ----
     if (!valid_operations.empty()) {
-        std::vector<std::string> batch_keys;
-        std::vector<QueryResult> batch_query_results;
-        std::unordered_map<std::string, std::vector<Slice>> batch_slices;
-        batch_keys.reserve(valid_operations.size());
-        batch_query_results.reserve(valid_operations.size());
-        // The slice map is keyed by string, so duplicate keys would collapse
-        // onto one destination. Transfer each unique key once (first
-        // occurrence as primary) and fan the verified bytes out locally.
-        const auto dedup = PlanDuplicateKeys(valid_operations);
-        for (const size_t op_idx : dedup.primaries) {
-            const auto &op = valid_operations[op_idx];
-            batch_keys.push_back(op.key);
-            batch_query_results.push_back(op.query_result);
-            batch_slices[op.key] = op.slices;
+        // Only whole-object reads can fan out one result by key. Ranges of
+        // the same key may differ in both offset and length.
+        const auto dedup = src_offsets ? DuplicateKeyPlan{}
+                                       : PlanDuplicateKeys(valid_operations);
+        const auto count =
+            src_offsets ? valid_operations.size() : dedup.primaries.size();
+        auto primary = [&](size_t i) -> ValidKeyInfo & {
+            return valid_operations[src_offsets ? i : dedup.primaries[i]];
+        };
+        std::vector<Client::BatchRead> reads;
+        reads.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto &op = primary(i);
+            reads.push_back({op.key, op.query_result, &op.slices});
+            if (src_offsets)
+                reads.back().src_offset = (*src_offsets)[op.original_index];
         }
-
-        auto batch_get_results = client_->BatchGet(
-            batch_keys, batch_query_results, batch_slices, group_by_target);
-
+        auto batch_get_results = client_->BatchGet(reads, group_by_target);
         for (size_t j = 0; j < batch_get_results.size(); ++j) {
-            const auto &op = valid_operations[dedup.primaries[j]];
+            const auto &op = primary(j);
             if (!batch_get_results[j]) {
                 const auto error = batch_get_results[j].error();
                 LOG(ERROR) << "BatchGet failed for key '" << op.key

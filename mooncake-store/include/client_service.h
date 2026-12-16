@@ -1106,6 +1106,17 @@ class Client {
    private:
     friend class RealClient;
 
+    // Borrowed for the duration of BatchGet. A key can have several
+    // destinations and source ranges within one batch.
+    struct BatchRead {
+        const std::string& key;
+        const QueryResult& query;
+        std::vector<Slice>* slices;
+        std::optional<size_t> src_offset = std::nullopt;
+    };
+    std::vector<tl::expected<void, ErrorCode>> BatchGet(
+        std::span<const BatchRead> reads, bool group_by_target);
+
     struct CreateFailure {
         ErrorCode code;
         bool retryable_on_new_endpoint = false;

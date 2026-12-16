@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -205,7 +206,16 @@ class RealClient : public PyClient {
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
-        bool prefer_alloc_in_same_node);
+        bool prefer_alloc_in_same_node) override;
+
+    // Each offset selects a contiguous range of sum(all_sizes[i]) bytes
+    // from a memory replica. An explicit zero can read just the prefix.
+    std::vector<int> batch_get_into_multi_buffers(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        bool prefer_alloc_in_same_node,
+        std::optional<std::span<const size_t>> src_offsets);
 
     /**
      * @brief Put object data directly from a pre-allocated buffer
@@ -1483,6 +1493,14 @@ class RealClient : public PyClient {
     static constexpr uint64_t kDummyClientMonitorSleepMs =
         1000;  // 1000 ms sleep between client monitor checks
    private:
+    std::vector<tl::expected<int64_t, ErrorCode>>
+    batch_get_into_multi_buffers_impl(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        bool prefer_alloc_in_same_node,
+        std::optional<std::span<const size_t>> src_offsets);
+
     friend class RealClientHeartbeatTestPeer;
     struct DummyClientHeartbeat {
         std::chrono::steady_clock::time_point last_seen;

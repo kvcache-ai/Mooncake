@@ -3264,20 +3264,43 @@ def batch_put_from_multi_buffers(self, keys: List[str], all_buffer_ptrs: List[Li
 
 #### batch_get_into_multi_buffers()
 
-Retrieve multiple objects into multiple pre-registered buffers (zero-copy).
+Read each object into a list of registered buffers, in order.
 
 ```python
-def batch_get_into_multi_buffers(self, keys: List[str], all_buffer_ptrs: List[List[int], all_sizes: List[List[int]) ->
-List[int]
+def batch_get_into_multi_buffers(
+    self,
+    keys: List[str],
+    all_buffer_ptrs: List[List[int]],
+    all_sizes: List[List[int]],
+    prefer_alloc_in_same_node: bool = False,
+    *,
+    src_offsets: Optional[List[int]] = None,
+) -> List[int]: ...
 ```
 
-**Parameters:**
-- `keys` (List[str]): List of object identifiers
-- `all_buffer_ptrs` (List[int]): List of memory addresses
-- `all_sizes` (List[int]): List of buffer sizes
+Omit `src_offsets` to read whole objects. Each row must have room for the
+entire object. Existing callers can continue to pass
+`prefer_alloc_in_same_node` as the fourth positional argument.
 
-**Returns:**
-- `List[int]`: List of bytes read for each operation (positive = success, negative = error)
+With `src_offsets`, the native C++ client reads one contiguous range per
+key from a memory replica. Row `i` starts at byte `src_offsets[i]` and
+reads exactly `sum(all_sizes[i])` bytes. Use zero to read a prefix.
+Each size corresponds to one destination address. The same key can appear
+more than once with different offsets. Range reads bypass the whole-object
+hot cache. The client verifies the object checksum only when the range covers
+the entire object. The grouping option applies to both modes.
+
+For example, to read bytes 8 through 15 into two separate buffers, use
+
+```python
+results = store.batch_get_into_multi_buffers(
+    ["key"], [[ptr_a, ptr_b]], [[3, 5]], src_offsets=[8]
+)
+```
+
+The result contains the number of bytes read or a negative error code for
+each key. An out-of-bounds range fails only its row. The outer lists must
+all have the same length.
 
 ⚠️ **Store-managed Buffer Required**: All buffers must resolve to Store-managed registered memory before batch zero-copy operations.
 

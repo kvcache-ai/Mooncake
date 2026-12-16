@@ -105,6 +105,20 @@ class ReplicaSelectionTest : public ::testing::Test {
     std::optional<std::string> original_env_;
 };
 
+TEST(ReplicaDescriptorTest, InvalidMemoryRangeLeavesDescriptorUnchanged) {
+    auto replica = MakeMemory("remote", "rdma");
+    auto& buffer = replica.get_memory_descriptor().buffer_descriptor;
+    EXPECT_FALSE(replica.try_slice_memory(1023, 2));
+    EXPECT_EQ(buffer.buffer_address_, 0x1000u);
+    EXPECT_EQ(buffer.size_, 1024u);
+
+    buffer.buffer_address_ = UINTPTR_MAX - 1;
+    EXPECT_FALSE(replica.try_slice_memory(2, 1));
+    EXPECT_EQ(buffer.buffer_address_, UINTPTR_MAX - 1);
+    EXPECT_EQ(buffer.size_, 1024u);
+    EXPECT_FALSE(MakeDisk("file").try_slice_memory(0, 1));
+}
+
 TEST_F(ReplicaSelectionTest, SharedKvPrecedesFileFallbacksRegardlessOfOrder) {
     Replica::Descriptor shared;
     shared.descriptor_variant = SharedKvDescriptor{1024, 7};

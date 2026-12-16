@@ -129,6 +129,58 @@ class TestStandaloneStoreE2E(unittest.TestCase):
         finally:
             self.assertEqual(self.store.unregister_buffer(ptr), 0)
 
+    def test_multi_buffer_source_offsets(self) -> None:
+        key = f"offsets_{os.getpid()}_{time.time_ns()}"
+        self.assertEqual(self.store.put(key, b"0123456789"), 0)
+        dst = ctypes.create_string_buffer(b"." * 24)
+        ptr = ctypes.addressof(dst)
+        self.assertEqual(self.store.register_buffer(ptr, len(dst)), 0)
+        try:
+            read = self.store.batch_get_into_multi_buffers
+            # The same key may supply different windows in a single batch.
+            result = read(
+                [key, key, key, key],
+                [[ptr, ptr + 6], [ptr + 10], [ptr + 14], [ptr + 18]],
+                [[2, 3], [2], [3], [2]],
+                src_offsets=[5, 0, 8, 1],
+            )
+            self.assertEqual(result[:2], [5, 2])
+            self.assertLess(result[2], 0)
+            self.assertEqual(result[3], 2)
+            self.assertEqual(dst.value, b"56....789.01......12....")
+            self.assertEqual(read([], [], [], src_offsets=[]), [])
+            self.assertLess(read([key], [[ptr]], [[1]], src_offsets=[])[0], 0)
+            # Reject source overflow, an unregistered destination, and a
+            # destination spanning the end of the registered region.
+            other = ctypes.create_string_buffer(4)
+            errors = read(
+                [key] * 4,
+                [[ptr], [ctypes.addressof(other)], [ptr + len(dst) - 1], [ptr]],
+                [[2], [2], [2], [1, 1]],
+                src_offsets=[2**64 - 1, 0, 0, 0],
+            )
+            self.assertEqual(len(errors), 4)
+            self.assertTrue(all(code < 0 for code in errors))
+            self.assertEqual(dst.value, b"56....789.01......12....")
+            # A full read and two different ranges can share a transfer.
+            result = read(
+                [key] * 4,
+                [[ptr], [ptr + 10, ptr + 15], [ptr + 17], [ptr + 20]],
+                [[10], [3, 2], [2], [2]],
+                True,
+                src_offsets=[0, 5, 9, 0],
+            )
+            self.assertEqual(result[:2], [10, 5])
+            self.assertLess(result[2], 0)
+            self.assertEqual(result[3], 2)
+            self.assertEqual(dst.value, b"0123456789567..89.1201..")
+            # Omitting offsets must still read the entire object.
+            self.assertLess(read([key], [[ptr]], [[2]])[0], 0)
+            self.assertEqual(read([key], [[ptr]], [[10]], True), [10])
+            self.assertEqual(dst.raw[:10], b"0123456789")
+        finally:
+            self.assertEqual(self.store.unregister_buffer(ptr), 0)
+
     def test_session_ranges_put_get(self) -> None:
         num_layers = 4
         page_size = 4096

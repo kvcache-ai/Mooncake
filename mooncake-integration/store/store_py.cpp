@@ -4240,17 +4240,28 @@ NB_MODULE(_store, m) {
                const std::vector<std::string> &keys,
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
-               bool prefer_alloc_in_same_node = false) {
+               bool prefer_alloc_in_same_node,
+               const std::optional<std::vector<size_t>> &src_offsets) {
                 py::gil_scoped_release release;
+                if (src_offsets) {
+                    if (self.use_dummy_client_ || !self.real_client_) {
+                        return std::vector<int>(
+                            keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                    }
+                    return self.real_client_->batch_get_into_multi_buffers(
+                        keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
+                        prefer_alloc_in_same_node, *src_offsets);
+                }
                 return self.store_->batch_get_into_multi_buffers(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
                     prefer_alloc_in_same_node);
             },
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
-            py::arg("prefer_alloc_in_same_node") = false,
-            "Get object data directly into multiple pre-allocated buffers for "
-            "multiple "
-            "keys")
+            py::arg("prefer_alloc_in_same_node") = false, py::kw_only(),
+            py::arg("src_offsets") = py::none(),
+            "Read whole objects into registered buffers, or read exactly "
+            "sum(all_sizes[i]) bytes starting at src_offsets[i] in each "
+            "memory object.")
         .def(
             "batch_get_session_start",
             [](MooncakeStorePyWrapper &self,

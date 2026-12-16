@@ -1072,6 +1072,19 @@ class Replica {
             throw std::runtime_error("Expected MemoryDescriptor");
         }
 
+        // Restrict a transfer descriptor without changing the allocation.
+        [[nodiscard]] bool try_slice_memory(uint64_t offset, uint64_t length) {
+            if (!is_memory_replica()) return false;
+            auto& buf = get_memory_descriptor().buffer_descriptor;
+            if (offset > buf.size_ || length > buf.size_ - offset ||
+                offset > UINTPTR_MAX - buf.buffer_address_) {
+                return false;
+            }
+            buf.buffer_address_ += offset;
+            buf.size_ = length;
+            return true;
+        }
+
         NoFDescriptor& get_nof_descriptor() {
             if (auto* desc = std::get_if<NoFDescriptor>(&descriptor_variant)) {
                 return *desc;
@@ -1315,14 +1328,9 @@ inline Replica::Descriptor Replica::get_descriptor() const {
 inline Replica::Descriptor Replica::get_sliced_descriptor(
     uint64_t offset, uint64_t length) const {
     auto desc = get_descriptor();
-    DCHECK(desc.is_memory_replica());
-    if (desc.is_memory_replica()) {
-        auto& buf = desc.get_memory_descriptor().buffer_descriptor;
-        DCHECK_LE(offset, buf.size_);
-        DCHECK_LE(length, buf.size_ - offset);
-        buf.buffer_address_ += offset;
-        buf.size_ = length;
-    }
+    // PiecePut validates the range before requesting descriptors.
+    [[maybe_unused]] const bool sliced = desc.try_slice_memory(offset, length);
+    DCHECK(sliced);
     return desc;
 }
 
