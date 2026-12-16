@@ -95,6 +95,7 @@ class FileStorage {
 
     struct LocalBatchResult {
         std::vector<uint64_t> pointers;
+        bool from_pinned_arena = false;
 
        private:
         friend class FileStorage;
@@ -122,14 +123,14 @@ class FileStorage {
         const std::vector<int64_t>& object_sizes);
 
     tl::expected<LocalBatchResult, ErrorCode> BatchGetLocal(
-        const std::vector<std::string>& keys,
-        const std::vector<int64_t>& sizes);
+        const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
+        bool prefer_pinned = true);
 
     tl::expected<LocalBatchResult, ErrorCode> BatchGetLocalRanges(
         const std::vector<std::string>& keys,
         const std::vector<int64_t>& offsets,
         const std::vector<int64_t>& lengths,
-        const std::vector<int64_t>& object_sizes);
+        const std::vector<int64_t>& object_sizes, bool prefer_pinned = true);
 
     [[nodiscard]] bool HasPinnedRestoreArena() const {
         return pinned_restore_arena_allocator_ != nullptr;
@@ -266,6 +267,7 @@ class FileStorage {
         std::unordered_map<std::string, Slice> slices;
         std::vector<uint64_t> pointers;
         uint64_t total_size;
+        bool from_pinned_arena = false;
 
         AllocatedBatch() : batch_id(0), total_size(0) {}
         AllocatedBatch(AllocatedBatch&&) = default;

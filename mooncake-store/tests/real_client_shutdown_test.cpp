@@ -45,12 +45,36 @@ class FileStorageShutdownTestPeer {
     static void SetRescan(FileStorage& storage, std::future<void> future) {
         storage.rescan_future_ = std::move(future);
     }
+    static tl::expected<void, ErrorCode> OffloadObjects(
+        FileStorage& storage, const std::vector<OffloadTaskItem>& tasks) {
+        return storage.OffloadObjects(tasks);
+    }
 };
 class RealClientShutdownTestPeer {
    public:
     static std::unique_ptr<RpcDrainGuard::ScopedCall> Enter(RealClient& c) {
         return std::make_unique<RpcDrainGuard::ScopedCall>(
             c.offload_rpc_drain_);
+    }
+    static void StopOffloadRpcServer(RealClient& c) {
+        if (c.offload_rpc_server_) {
+            c.offload_rpc_server_->stop();
+            c.offload_rpc_server_.reset();
+        }
+    }
+    static void DrainOffloadRpc(RealClient& c) {
+        (void)c.offload_rpc_drain_.drain_for(std::chrono::seconds(1));
+    }
+    static tl::expected<size_t, ErrorCode> FlushPendingOffload(RealClient& c) {
+        std::vector<OffloadTaskItem> tasks;
+        auto hb = c.client_->OffloadObjectHeartbeat(true, tasks);
+        if (!hb) return tl::unexpected(hb.error());
+        if (!tasks.empty()) {
+            auto res = FileStorageShutdownTestPeer::OffloadObjects(
+                *c.file_storage_, tasks);
+            if (!res) return tl::unexpected(res.error());
+        }
+        return tasks.size();
     }
 };
 namespace {
@@ -245,6 +269,104 @@ TEST(FileStorageShutdownTest, UnregistersStagingWithAnExternalTransferEngine) {
     engine.reset();
     master.Stop();
     std::filesystem::remove_all(path);
+}
+
+TEST(RealClientLocalFastpathTest,
+     SameProcessReadUsesBatchGetLocalWithoutLoopbackRpc) {
+    struct ScopedEnv {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnv(std::string k, const char* val) : key(std::move(k)) {
+            if (const char* cur = std::getenv(key.c_str())) prev = cur;
+            setenv(key.c_str(), val, 1);
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                setenv(key.c_str(), prev->c_str(), 1);
+            } else {
+                unsetenv(key.c_str());
+            }
+        }
+    };
+    ScopedEnv bucket_keys("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "2");
+    ScopedEnv local_buf("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES", "8388608");
+
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_offload_on_evict(false)
+                                 .build()));
+    const auto dir =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_local_fast_" + std::to_string(getFreeTcpPort()));
+    std::filesystem::create_directories(dir);
+
+    auto local_client = std::make_unique<RealClient>();
+    const auto addr = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    ASSERT_EQ(local_client->setup_real(addr, "P2PHANDSHAKE", 0, 8 * 1024 * 1024,
+                                       "tcp", "", master.master_address(),
+                                       nullptr, "", true, dir.string()),
+              0);
+
+    // Mount a temporary DRAM segment, write keys, offload them to LOCAL_DISK,
+    // then unmount the DRAM segment so reads must hit LOCAL_DISK.
+    constexpr size_t kSegBytes = 16 * 1024 * 1024;
+    void* seg_raw = nullptr;
+    ASSERT_EQ(posix_memalign(&seg_raw, 4096, kSegBytes), 0);
+    std::unique_ptr<void, decltype(&std::free)> seg_buf(seg_raw, &std::free);
+    std::vector<std::string> seg_ids;
+    ASSERT_EQ(local_client->mountSegment(seg_buf.get(), kSegBytes, "tcp",
+                                         "cpu:0", seg_ids),
+              0);
+    ASSERT_FALSE(seg_ids.empty());
+
+    std::string payload_a(16384, 'L');
+    std::string payload_b(16384, 'R');
+    ReplicateConfig cfg;
+    cfg.replica_num = 1;
+    std::vector<std::vector<void*>> put_ptrs{{payload_a.data()},
+                                             {payload_b.data()}};
+    std::vector<std::vector<size_t>> put_sizes{{payload_a.size()},
+                                               {payload_b.size()}};
+    auto put_rc = local_client->batch_put_from_multi_buffers(
+        {"local_fast_a", "local_fast_b"}, put_ptrs, put_sizes, cfg);
+    ASSERT_EQ(put_rc.size(), 2u);
+    ASSERT_EQ(put_rc[0], 0);
+    ASSERT_EQ(put_rc[1], 0);
+
+    auto flushed =
+        RealClientShutdownTestPeer::FlushPendingOffload(*local_client);
+    ASSERT_TRUE(flushed.has_value());
+    ASSERT_EQ(*flushed, 2u);
+    ASSERT_EQ(local_client->unmountSegment(seg_ids, 0), 0);
+
+    // Stop the offload RPC listener so any loopback RPC would fail immediately.
+    RealClientShutdownTestPeer::StopOffloadRpcServer(*local_client);
+
+    std::string read_a(payload_a.size(), '\0');
+    std::string read_b(payload_b.size(), '\0');
+    std::vector<std::vector<void*>> get_ptrs{{read_a.data()}, {read_b.data()}};
+    std::vector<std::vector<size_t>> get_sizes{{read_a.size()},
+                                               {read_b.size()}};
+    auto get_rc = local_client->batch_get_into_multi_buffers(
+        {"local_fast_a", "local_fast_b"}, get_ptrs, get_sizes, true);
+    ASSERT_EQ(get_rc.size(), 2u);
+    EXPECT_EQ(get_rc[0], static_cast<int>(payload_a.size()));
+    EXPECT_EQ(get_rc[1], static_cast<int>(payload_b.size()));
+    EXPECT_EQ(read_a, payload_a);
+    EXPECT_EQ(read_b, payload_b);
+
+    // Once offload_rpc_drain_ is drained, local reads must reject cleanly.
+    RealClientShutdownTestPeer::DrainOffloadRpc(*local_client);
+    auto drained_rc = local_client->batch_get_into_multi_buffers(
+        {"local_fast_a"}, {{read_a.data()}}, {{read_a.size()}}, true);
+    ASSERT_EQ(drained_rc.size(), 1u);
+    EXPECT_LT(drained_rc[0], 0);
+
+    EXPECT_EQ(local_client->tearDownAll(), 0);
+    local_client.reset();
+    master.Stop();
+    std::filesystem::remove_all(dir);
 }
 }  // namespace
 }  // namespace mooncake
