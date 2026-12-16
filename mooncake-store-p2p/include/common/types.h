@@ -383,13 +383,12 @@ struct P2PWriteRouteConfig {
     static constexpr size_t RETURN_ALL_CANDIDATES = 0;
 
     size_t max_candidates = 2;
-    P2PClientSelectionStrategy strategy =
-        P2PClientSelectionStrategy::CAPACITY_PRIORITY;
-    // Remote-write weight in [0, 1]. Controls local-vs-remote routing via
-    // multiplicative scoring on the master side:
+    P2PClientSelectionStrategy strategy = P2PClientSelectionStrategy::RANDOM;
+    // Remote-write weight in [0, 1]. The master computes each candidate's
+    // score for all strategies:
     //   score = free_ratio * (is_local ? (1 - remote_weight) : remote_weight)
     //   0   -> local only  (client writes locally);
-    //   0.5 -> pure capacity order (local and remote weighted equally);
+    //   0.5 -> local and remote weighted equally;
     //   1   -> remote only (master never returns the local client).
     double remote_weight = 0.5;
 
