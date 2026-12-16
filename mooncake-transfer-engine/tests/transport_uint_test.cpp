@@ -431,7 +431,6 @@ TEST(TransferEngineAutoDiscoverTest, UbInstallCoversEmptyProtocolInUbBuilds) {
 }
 #endif
 
-
 TEST(TransferEngineAutoDiscoverTest, OtherProtocolsDoNotSelectUb) {
     for (const char* protocol : {"", "rdma", "tcp", "efa"}) {
         TransferEngineImpl engine(false);
