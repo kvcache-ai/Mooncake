@@ -1386,6 +1386,7 @@ name = "mooncake-store-route"
 version = "0.1.0"
 dependencies = [
  "dashmap",
+ "hashbrown 0.17.2",
  "hashlink",
  "mooncake-store-core",
  "mooncake-store-rs-metadata",
