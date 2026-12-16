@@ -726,23 +726,39 @@ def _allreduce_dtypes_worker(ctx: MooncakePGWorkerContext) -> None:
 
     The inputs change every round, so a round that reads a buffer half's data
     from an earlier round fails. The last tensor is larger than a buffer half,
-    so one collective runs in several chunks over both halves.
+    so one collective runs in several chunks over both halves. A dtype that
+    the GPU of some rank cannot reduce, float64 without fp64 (such as the Arc
+    A-series) or float16 without fp16, is skipped on every rank;
+    pg_xpu_runtime_test covers such a GPU.
     """
-    ctx.init_group()
+    device = ctx.init_group()
+    props = torch.xpu.get_device_properties(device)
+    supported = torch.tensor(
+        [props.has_fp64, props.has_fp16], dtype=torch.int32, device=device
+    )
+    dist.all_reduce(supported, op=dist.ReduceOp.MIN)
+    has_fp64, has_fp16 = supported.tolist()
+    dtypes = [
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float32,
+        torch.float64,
+        torch.bool,
+        torch.float16,
+        torch.bfloat16,
+    ]
+    skipped = []
+    if not has_fp64:
+        skipped.append(torch.float64)
+    if not has_fp16:
+        skipped.append(torch.float16)
+    dtypes = [dtype for dtype in dtypes if dtype not in skipped]
     cases = 0
     for round_index in range(3):
-        for dtype in (
-            torch.uint8,
-            torch.int8,
-            torch.int16,
-            torch.int32,
-            torch.int64,
-            torch.float32,
-            torch.float64,
-            torch.bool,
-            torch.float16,
-            torch.bfloat16,
-        ):
+        for dtype in dtypes:
             for count in (1, 1000, 65539):
                 for op, reduce in _REDUCE_OPS.values():
                     tensor = _allreduce_input(
@@ -774,7 +790,7 @@ def _allreduce_dtypes_worker(ctx: MooncakePGWorkerContext) -> None:
         dist.all_reduce(large)
         expected = sum(peer + round_index for peer in range(ctx.world_size))
         assert bool(torch.all(large == expected)), (round_index, ctx.rank)
-    ctx.record_result({"cases": cases})
+    ctx.record_result({"cases": cases, "skipped": len(skipped)})
 
 
 def _work_wait_on_another_stream_worker(
@@ -1180,7 +1196,9 @@ class TestMooncakePGCollectivesXPU(
         rows = self.spawn_backend_and_collect(_allreduce_dtypes_worker, timeout_s=60.0)
         self.assert_all_ok(rows)
         for row in rows:
-            self.assertEqual(row["cases"], 360)
+            # 3 rounds x 3 sizes x 4 operations for each of the 10 dtypes the
+            # GPUs of both ranks can reduce.
+            self.assertEqual(row["cases"], 36 * (10 - row["skipped"]))
 
     def test_work_wait_does_not_block_the_cpu(self) -> None:
         spawn_ctx = mp.get_context("spawn")
