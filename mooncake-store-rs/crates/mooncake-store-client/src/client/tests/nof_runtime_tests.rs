@@ -690,6 +690,70 @@ fn physical_nof_watermark_uses_provider_capacity_and_existing_gc() {
 }
 
 #[test]
+fn physical_nof_eviction_publishes_cold_backing_and_stays_readable() {
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let backend = Arc::new(FakePhysicalNof::with_capacity(1024));
+    let target = NofTargetConfig::new(
+        "nof-physical-evict",
+        NofBackend::new(backend.clone()).expect("physical NoF backend should build"),
+    )
+    .expect("physical NoF target should build");
+    let client = StoreClientBuilder::new(
+        Arc::new(InMemoryMetadataBackend::new()),
+        "nof-physical-evict-runtime",
+    )
+    .state(ClientLifecycleState::Active)
+    .label("storage", "true")
+    .transport(Arc::new(TestTransport::new("nof-physical-evict-segment")))
+    .local_memory(storage_config_with_bytes(1024))
+    .nof_target(target)
+    .build(test_future_expiry_ms())
+    .expect("physical NoF client should build");
+    client
+        .register_local_memory()
+        .expect("physical NoF local memory should register");
+    let payloads = (0..3u8).map(|index| vec![index; 100]).collect::<Vec<_>>();
+    let keys = (0..3u8)
+        .map(|index| format!("physical-nof-evict-{index}"))
+        .collect::<Vec<_>>();
+    let writes = keys
+        .iter()
+        .zip(payloads.iter())
+        .map(|(key, payload)| PutRequest::new(key.as_str(), payload.as_slice()))
+        .collect::<Vec<_>>();
+    client
+        .batch_put(&writes)
+        .expect("physical NoF batch put should succeed");
+    let result = client
+        .debug_evict_all()
+        .expect("physical NoF eviction should run");
+    assert!(result.completed, "{result:?}");
+    assert_eq!(result.dropped_without_cold, 0, "{result:?}");
+    assert_eq!(backend.records.lock().len(), 3);
+    for index in 0..3u8 {
+        let key = format!("physical-nof-evict-{index}");
+        let route = client
+            .query_route(&key)
+            .expect("physical NoF route query should succeed")
+            .expect("physical NoF route should exist");
+        assert!(route.replicas.is_empty(), "{route:?}");
+        let backing = route
+            .cold_backing
+            .clone()
+            .expect("physical NoF eviction must publish cold_backing");
+        assert_eq!(backing.cold_tier_id, "nof-physical-evict");
+        assert_eq!(
+            backing.state,
+            mooncake_store_core::ColdBackingState::Materialized
+        );
+        let read = client
+            .batch_get(&[ObjectRef::new(&key)])
+            .expect("evicted physical NoF object should read back")
+            .remove(0);
+        assert_eq!(read, vec![index; 100]);
+    }
+}
+
 fn managed_nof_persists_route_reads_cold_and_releases_locator() {
     let _cold_tier_env = enable_cold_tier_for_test();
     let metadata = Arc::new(InMemoryMetadataBackend::new());

@@ -18,7 +18,7 @@ mod sdk_ffi {
 }
 
 use sdk_ffi::{
-    kvcs_client_t as KvcsClient, kvcs_ll_batch_delete, kvcs_ll_batch_get,
+    kvcs_client_t as KvcsClient, kvcs_ll_batch_delete, kvcs_ll_batch_get_into,
     kvcs_ll_batch_opts_t as KvcsLlBatchOptions, kvcs_ll_batch_put,
     kvcs_ll_config_t as KvcsLlConfig, kvcs_ll_create, kvcs_ll_get_item_t as KvcsLlGetItem,
     kvcs_ll_mp_stat, kvcs_ll_put_item_t as KvcsLlPutItem,

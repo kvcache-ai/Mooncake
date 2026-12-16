@@ -320,7 +320,6 @@ mod low_level {
     //! KVCS Low-Level SDK executor for the provider-addressed physical KV contract.
 
     use std::collections::BTreeSet;
-    use std::sync::Mutex;
 
     use mooncake_store_core::{Result, StoreError};
 
@@ -390,64 +389,6 @@ mod low_level {
         }
 
         fn get_records_dynamic(&self, keys: &[&OpaquePhysicalKey]) -> Vec<Result<Option<Vec<u8>>>> {
-            struct DynamicGets {
-                values: Vec<Option<Vec<u8>>>,
-                statuses: Vec<c_int>,
-                seen: Vec<bool>,
-                malformed: bool,
-                max_value_size: usize,
-            }
-
-            unsafe extern "C" fn capture(
-                count: c_int,
-                data_ptrs: *const *const std::ffi::c_void,
-                data_lens: *const libc::size_t,
-                statuses: *const c_int,
-                context: *mut std::ffi::c_void,
-            ) {
-                if count < 0 || context.is_null() || statuses.is_null() {
-                    return;
-                }
-                let output = unsafe { &*context.cast::<Mutex<DynamicGets>>() };
-                let Ok(mut output) = output.lock() else {
-                    return;
-                };
-                let count = count as usize;
-                if count != output.values.len() {
-                    output.malformed = true;
-                }
-                for index in 0..count.min(output.values.len()) {
-                    output.seen[index] = true;
-                    let status = unsafe { *statuses.add(index) };
-                    if status <= 0 {
-                        // The SDK may invoke the callback more than once while falling back from
-                        // local to remote storage. A later miss must not erase an earlier hit.
-                        if output.statuses[index] <= 0 {
-                            output.statuses[index] = status;
-                        }
-                        continue;
-                    }
-                    output.statuses[index] = status;
-                    if data_lens.is_null() || data_ptrs.is_null() {
-                        output.statuses[index] = -libc::EIO;
-                        continue;
-                    }
-                    let length = unsafe { *data_lens.add(index) };
-                    if length > output.max_value_size {
-                        output.statuses[index] = -libc::E2BIG;
-                        continue;
-                    }
-                    let data = unsafe { *data_ptrs.add(index) };
-                    if data.is_null() {
-                        output.statuses[index] = -libc::EIO;
-                        continue;
-                    }
-                    output.values[index] = Some(
-                        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) }.to_vec(),
-                    );
-                }
-            }
-
             let max_key_size = self.tuning.key_size();
             let (mut results, valid) =
                 prepare_positional(keys, |key| encode_physical_key(key, max_key_size));
@@ -462,21 +403,25 @@ mod low_level {
                 .iter()
                 .map(|(_, key)| KvcsLlGetItem { key: key.as_ptr() })
                 .collect::<Vec<_>>();
-            let output = Mutex::new(DynamicGets {
-                values: vec![None; valid.len()],
-                statuses: vec![0; valid.len()],
-                seen: vec![false; valid.len()],
-                malformed: false,
-                max_value_size: usize::try_from(self.max_value_size).unwrap_or(usize::MAX),
-            });
+            let cap = usize::try_from(self.max_value_size).unwrap_or(usize::MAX);
+            let mut buffers = vec![vec![0u8; cap]; valid.len()];
+            let pointers = buffers
+                .iter_mut()
+                .map(|buffer| buffer.as_mut_ptr().cast::<std::ffi::c_void>())
+                .collect::<Vec<_>>();
+            let caps = vec![cap; valid.len()];
+            let mut statuses = vec![0; valid.len()];
+            let mut data_lens = vec![0usize; valid.len()];
             let options = self.low_level_options();
             let status = unsafe {
-                kvcs_ll_batch_get(
+                kvcs_ll_batch_get_into(
                     client,
                     items.as_ptr(),
                     count,
-                    Some(capture),
-                    std::ptr::from_ref(&output).cast_mut().cast(),
+                    pointers.as_ptr(),
+                    caps.as_ptr(),
+                    statuses.as_mut_ptr(),
+                    data_lens.as_mut_ptr(),
                     self.tuning.deadline_ns(),
                     &options,
                 )
@@ -484,36 +429,27 @@ mod low_level {
             if status != 0 {
                 return fail_positional_results(results, map_call_status(status, "low-level get"));
             }
-            let output = output
-                .into_inner()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if output.malformed || output.seen.iter().any(|seen| !seen) {
-                return fail_positional_results(
-                    results,
-                    StoreError::InvalidState(
-                        "KVCS low-level get callback omitted positional results".to_string(),
-                    ),
-                );
-            }
-            for ((request_index, _), (status, value)) in valid
-                .iter()
-                .zip(output.statuses.into_iter().zip(output.values))
+            for (((request_index, _), item_status), length) in
+                valid.iter().zip(statuses).zip(data_lens)
             {
-                results[*request_index] = Some(if status < 0 {
-                    let err = map_item_status(status, "low-level get item", false);
+                results[*request_index] = Some(if item_status < 0 {
+                    let err = map_item_status(item_status, "low-level get item", false);
                     if matches!(err, StoreError::NotFound(_)) {
                         Ok(None)
                     } else {
                         Err(err)
                     }
-                } else if status == 0 {
+                } else if item_status == 0 {
                     Ok(None)
-                } else {
-                    value.map(Some).ok_or_else(|| {
+                } else if length > cap {
+                    return fail_positional_results(
+                        results,
                         StoreError::InvalidState(
-                            "KVCS low-level get callback omitted a value".to_string(),
-                        )
-                    })
+                            "KVCS low-level get returned a value above the buffer".to_string(),
+                        ),
+                    );
+                } else {
+                    Ok(Some(buffers[*request_index][..length].to_vec()))
                 });
             }
             finish_positional_results(results)
@@ -679,25 +615,7 @@ mod low_level {
                 )));
             }
             stats.truncate(count);
-            let Some(stat) = stats
-                .iter()
-                .find(|stat| stat.index == self.config.mountpoint_index)
-            else {
-                return Ok(NofStorageHealth::default());
-            };
-            if stat.total_bytes == 0 {
-                return Ok(NofStorageHealth::default());
-            }
-            if stat.used_bytes > stat.total_bytes {
-                return Err(StoreError::InvalidState(format!(
-                    "KVCS mountpoint {} reports used bytes {} above total bytes {}",
-                    stat.index, stat.used_bytes, stat.total_bytes
-                )));
-            }
-            Ok(NofStorageHealth {
-                capacity_bytes: Some(stat.total_bytes),
-                available_bytes: Some(stat.total_bytes - stat.used_bytes),
-            })
+            mountpoint_health_from_stats(&stats, self.config.mountpoint_index)
         }
     }
 
@@ -750,10 +668,89 @@ mod low_level {
         }
     }
 
+    fn mountpoint_health_from_stats(
+        stats: &[KvcsMountpointStat],
+        mountpoint_index: u32,
+    ) -> Result<NofStorageHealth> {
+        // Index 0 is the SDK pool aggregate, not this mount's capacity. Deleting this
+        // target's objects cannot move that shared number, so watermark eviction stays
+        // with the provider.
+        if mountpoint_index == 0 {
+            return Ok(NofStorageHealth::default());
+        }
+        let mut matches = stats.iter().filter(|stat| stat.index == mountpoint_index);
+        let Some(stat) = matches.next() else {
+            return Ok(NofStorageHealth::default());
+        };
+        if matches.next().is_some() || stat.total_bytes == 0 || stat.used_bytes > stat.total_bytes {
+            return Ok(NofStorageHealth::default());
+        }
+        Ok(NofStorageHealth {
+            capacity_bytes: Some(stat.total_bytes),
+            available_bytes: Some(stat.total_bytes - stat.used_bytes),
+        })
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         use crate::client::cold_tier::nof::NofBacking;
+
+        fn stat(index: u32, total_bytes: u64, used_bytes: u64) -> KvcsMountpointStat {
+            let mut item: KvcsMountpointStat = unsafe { std::mem::zeroed() };
+            item.index = index;
+            item.total_bytes = total_bytes;
+            item.used_bytes = used_bytes;
+            item
+        }
+
+        #[test]
+        fn pool_aggregate_row_is_not_target_capacity() {
+            let stats = [stat(0, 974 << 20, 75 << 20)];
+            let health = super::mountpoint_health_from_stats(&stats, 0).unwrap();
+            assert_eq!(health.capacity_bytes, None);
+            assert_eq!(health.available_bytes, None);
+        }
+
+        #[test]
+        fn configured_mountpoint_reads_its_own_row() {
+            let stats = [stat(0, 974 << 20, 75 << 20), stat(1, 488 << 20, 8 << 20)];
+            let health = super::mountpoint_health_from_stats(&stats, 1).unwrap();
+            assert_eq!(health.capacity_bytes, Some(488 << 20));
+            assert_eq!(health.available_bytes, Some(480 << 20));
+        }
+
+        #[test]
+        fn missing_duplicate_and_inconsistent_rows_are_unknown() {
+            let missing = [stat(2, 488 << 20, 8 << 20)];
+            assert_eq!(
+                super::mountpoint_health_from_stats(&missing, 1)
+                    .unwrap()
+                    .capacity_bytes,
+                None
+            );
+            let duplicate = [stat(1, 488 << 20, 8 << 20), stat(1, 244 << 20, 4 << 20)];
+            assert_eq!(
+                super::mountpoint_health_from_stats(&duplicate, 1)
+                    .unwrap()
+                    .capacity_bytes,
+                None
+            );
+            let empty = [stat(1, 0, 0)];
+            assert_eq!(
+                super::mountpoint_health_from_stats(&empty, 1)
+                    .unwrap()
+                    .capacity_bytes,
+                None
+            );
+            let inconsistent = [stat(1, 488 << 20, 512 << 20)];
+            assert_eq!(
+                super::mountpoint_health_from_stats(&inconsistent, 1)
+                    .unwrap()
+                    .capacity_bytes,
+                None
+            );
+        }
 
         #[test]
         fn pipeline_window_honors_explicit_batch_size_and_defaults_zero() {
