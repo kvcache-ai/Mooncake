@@ -192,6 +192,63 @@ class ReplicaConfigTest(unittest.TestCase):
                         store.close.assert_called_once()
 
 
+class ZcopyBufferCopyTest(unittest.TestCase):
+    def setUp(self):
+        pool = bench.ZcopyBufferPool(object(), FakeBufferPool, 512, 2, 1024)
+        self.addCleanup(pool.close)
+        self.view = bench.ZcopyBufferView(pool, 0, 2)
+
+    def test_write_copies_only_changed_payloads(self):
+        first, second = b"a" * 512, b"b" * 512
+        with patch.object(bench.ctypes, "memmove", wraps=ctypes.memmove) as copy:
+            self.view.fill_write_buffers([first, first])
+            self.view.fill_write_buffers([first, first])
+            self.assertEqual(copy.call_count, 2)
+            self.view.fill_write_buffers([first, second])
+            self.assertEqual(copy.call_count, 3)
+        self.assertEqual(self.view.read_bytes(0, 512), first)
+        self.assertEqual(self.view.read_bytes(1, 512), second)
+
+    def test_write_after_read_restores_the_payload(self):
+        payload = b"a" * 512
+        self.view.fill_write_buffers([payload])
+        (ptr,) = self.view.prepare_read_buffers(1, clear=False)
+        self.assertEqual(self.view.read_bytes(0, 512), payload)
+        ctypes.memset(ptr, 0xFF, 512)  # What a read of another object does.
+        self.view.fill_write_buffers([payload])
+        self.assertEqual(self.view.read_bytes(0, 512), payload)
+        self.view.prepare_read_buffers(1, clear=True)
+        self.assertEqual(self.view.read_bytes(0, 512), bytes(512))
+
+    def test_unverified_reads_do_not_copy_into_python(self):
+        args = bench.build_parser().parse_args(
+            [
+                "--scenario=read_perf",
+                "--io-api=zcopy",
+                "--value-size=512",
+                "--batch-size=2",
+                "--pattern=x",
+            ]
+        )
+        store = Mock()
+        store.batch_get_into.side_effect = lambda keys, ptrs, sizes: [
+            ctypes.memmove(ptr, b"x" * 512, 512) and 512 for ptr in ptrs
+        ]
+        session = bench.StoreSession.__new__(bench.StoreSession)
+        session.args = args
+        session.store = store
+        session.payload_factory = bench.PayloadFactory(512, b"x")
+        session._zcopy = self.view
+        for verify, reads in ((False, 0), (True, 2)):
+            with self.subTest(verify=verify), patch.object(
+                self.view, "read_bytes", wraps=self.view.read_bytes
+            ) as read_bytes:
+                result = session.get_ids([0, 1], verify)
+                self.assertEqual(result.kv_successes, 2)
+                self.assertEqual(result.bytes_processed, 1024)
+                self.assertEqual(read_bytes.call_count, reads)
+
+
 class MetadataWorkloadModelTest(unittest.TestCase):
     def test_percentages_and_lane_choices_are_deterministic(self):
         weights = {"put": 40, "get": 30, "exist": 20, "remove": 10}

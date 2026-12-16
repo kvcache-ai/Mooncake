@@ -638,7 +638,7 @@ class StoreSession:
                 kv_successes += 1
         else:
             assert self._zcopy is not None
-            lengths = self._get_lengths_zcopy(keys, len(object_ids))
+            lengths = self._get_lengths_zcopy(keys, len(object_ids), clear=verify)
             for slot, (object_id, length) in enumerate(zip(object_ids, lengths)):
                 if length < 0:
                     if self.store.is_exist(keys[slot]) == 0:
@@ -647,12 +647,12 @@ class StoreSession:
                     else:
                         errors[length] += 1
                     continue
-                payload = self._zcopy.read_bytes(slot, length)
                 if verify:
                     if length != self.args.value_size:
                         verify_failures += 1
                         errors["VERIFY_SIZE_MISMATCH"] += 1
                         continue
+                    payload = self._zcopy.read_bytes(slot, length)
                     if not self.payload_factory.verify_payload(object_id, payload):
                         verify_failures += 1
                         errors["VERIFY_FAIL"] += 1
@@ -795,9 +795,11 @@ class StoreSession:
             return [self.store.get(keys[0])]
         return list(self.store.get_batch(keys))
 
-    def _get_lengths_zcopy(self, keys: List[str], slot_count: int) -> List[int]:
+    def _get_lengths_zcopy(
+        self, keys: List[str], slot_count: int, *, clear: bool
+    ) -> List[int]:
         assert self._zcopy is not None
-        ptrs = self._zcopy.prepare_read_buffers(slot_count)
+        ptrs = self._zcopy.prepare_read_buffers(slot_count, clear=clear)
         sizes = [self.args.value_size] * slot_count
         if slot_count == 1 and self.args.batch_size == 1:
             return [self.store.get_into(keys[0], ptrs[0], sizes[0])]
@@ -881,6 +883,9 @@ class ZcopyBufferView:
         self.pool = pool
         self.slot_offset = slot_offset
         self.slots = slots
+        # Payload each slot currently holds, so that writing the same payload
+        # again does not copy it again inside the timed request.
+        self._slot_payloads: List[Optional[bytes]] = [None] * slots
 
     def _slot_ptr(self, slot: int) -> int:
         if slot < 0 or slot >= self.slots:
@@ -897,15 +902,19 @@ class ZcopyBufferView:
                     f"Payload size {len(payload)} exceeds slot size {self.pool.value_size}"
                 )
             ptr = self._slot_ptr(slot)
-            ctypes.memmove(ptr, payload, len(payload))
+            if self._slot_payloads[slot] is not payload:
+                ctypes.memmove(ptr, payload, len(payload))
+                self._slot_payloads[slot] = payload
             ptrs.append(ptr)
         return ptrs
 
-    def prepare_read_buffers(self, slot_count: int) -> List[int]:
+    def prepare_read_buffers(self, slot_count: int, *, clear: bool) -> List[int]:
         ptrs: List[int] = []
         for slot in range(slot_count):
             ptr = self._slot_ptr(slot)
-            ctypes.memset(ptr, 0, self.pool.value_size)
+            self._slot_payloads[slot] = None  # The read overwrites the slot.
+            if clear:
+                ctypes.memset(ptr, 0, self.pool.value_size)
             ptrs.append(ptr)
         return ptrs
 
