@@ -244,6 +244,9 @@ jobs:
     - name: Free up disk space
       uses: ./.github/actions/free-disk-space
 
+    - name: Set up swap space
+      uses: ./.github/actions/setup-swap
+
     - name: Install CUDA Toolkit
       uses: Jimver/cuda-toolkit@v0.2.24
       with:
@@ -296,6 +299,7 @@ jobs:
           -DSTORE_USE_ETCD=ON \
           -DSTORE_USE_REDIS=ON \
           -DCMAKE_BUILD_TYPE=Release \
+          -DMOONCAKE_RELEASE_OPT_LEVEL=2 \
           -DBUILD_UNIT_TESTS=ON \
           -DBUILD_EXAMPLES=OFF \
           -DENABLE_DEBUG_SYMBOLS=OFF \
@@ -305,7 +309,7 @@ jobs:
 
     - name: Build project and unit tests
       run: |
-        cmake --build build --parallel 2
+        cmake --build build --parallel "$(nproc)"
         sudo -E cmake --install build
       shell: bash
 
@@ -398,7 +402,7 @@ jobs:
     if: *run-ci-for-source-changes
     uses: ./.github/workflows/ci_xpu.yml
     with:
-      checkout_ref: ${{ (github.event_name != 'push' && github.event_name != 'schedule') && inputs.checkout_ref || '' }}
+      checkout_ref: ${{ inputs.checkout_ref }}
 
   tent-ci:
     if: inputs.tent
@@ -430,8 +434,10 @@ jobs:
         persist-credentials: false
 
     - name: Free up disk space
-      if: matrix.need_cuda
       uses: ./.github/actions/free-disk-space
+
+    - name: Set up swap space
+      uses: ./.github/actions/setup-swap
 
     - name: Install CUDA Toolkit
       if: matrix.need_cuda
@@ -486,7 +492,7 @@ jobs:
       if: matrix.need_cuda
       run: |
         cd build-tent
-        cmake --build .
+        cmake --build . --parallel "$(nproc)"
         sudo cmake --install .
       shell: bash
 

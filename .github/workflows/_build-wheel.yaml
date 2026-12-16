@@ -54,7 +54,7 @@ env:
 
 jobs:
   build:
-    runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
+    runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 120
     # manylinux2_28 keeps the x86 wheel's libstdc++/glibc floor compatible with
     # RHEL/Rocky/Alma 8+. The CUDA image is also the toolchain for non-CUDA builds.
