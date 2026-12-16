@@ -17,6 +17,8 @@
 #include <pybind11/chrono.h>
 #include <pybind11/functional.h>
 
+#include <optional>
+
 namespace py = pybind11;
 
 namespace mooncake {
@@ -166,6 +168,10 @@ PYBIND11_MODULE(_ep, m) {
 #endif
 
 #ifdef MOONCAKE_EP_HAS_ELASTIC
+    py::class_<device::NcclInplaceConfig>(m, "NcclInplaceConfig")
+        .def(py::init<int, bool>(), py::arg("lsa_size"),
+             py::arg("is_nccl_inplace_joiner") = false);
+
     py::class_<MooncakeElasticBuffer>(m, "ElasticBuffer")
         .def(py::init<int, int, int64_t, int64_t, int64_t, int64_t, bool, bool,
                       bool, bool, bool, int, int, int, int, std::string,
@@ -183,7 +189,8 @@ PYBIND11_MODULE(_ep, m) {
         .def(py::init<int, int, int, int, int64_t, int64_t, int64_t, int64_t,
                       bool, bool, bool, bool, bool, int, int, int, int,
                       std::string, std::vector<int32_t>, std::vector<int32_t>,
-                      std::function<bool(bool)>>(),
+                      std::function<bool(bool)>,
+                      std::optional<device::NcclInplaceConfig>>(),
              py::arg("transport_rank"), py::arg("capacity_ranks"),
              py::arg("logical_rank"), py::arg("logical_num_ranks"),
              py::arg("num_buffer_bytes"), py::arg("num_max_tokens_per_rank"),
@@ -195,6 +202,7 @@ PYBIND11_MODULE(_ep, m) {
              py::arg("num_gpu_timeout_secs"), py::arg("transport"),
              py::arg("nccl_unique_id"), py::arg("logical_to_transport_slots"),
              py::arg("init_status_callback") = std::function<bool(bool)>{},
+             py::arg("inplace_config") = py::none(),
              py::call_guard<py::gil_scoped_release>())
         .def("destroy", &MooncakeElasticBuffer::destroy,
              py::call_guard<py::gil_scoped_release>())
@@ -212,6 +220,15 @@ PYBIND11_MODULE(_ep, m) {
         .def("reconfigure_nccl", &MooncakeElasticBuffer::reconfigure_nccl)
         .def("reconfigure_nccl_membership",
              &MooncakeElasticBuffer::reconfigure_nccl_membership)
+        .def("create_nccl_admission_id",
+             &MooncakeElasticBuffer::create_nccl_admission_id,
+             py::call_guard<py::gil_scoped_release>())
+        .def("shrink_nccl_inplace", &MooncakeElasticBuffer::shrink_nccl_inplace,
+             py::call_guard<py::gil_scoped_release>())
+        .def("grow_nccl_inplace", &MooncakeElasticBuffer::grow_nccl_inplace,
+             py::call_guard<py::gil_scoped_release>())
+        .def("nccl_joiner_ready", &MooncakeElasticBuffer::nccl_joiner_ready,
+             py::call_guard<py::gil_scoped_release>())
         .def("set_ibgda_membership",
              &MooncakeElasticBuffer::set_ibgda_membership)
         .def("update_local_qpns", &MooncakeElasticBuffer::update_local_qpns)

@@ -157,6 +157,16 @@ class NcclDeviceTransportImpl final : public NcclTransport {
             LOG(ERROR) << "[Device NCCL] invalid communicator configuration";
             return -1;
         }
+        if (config.inplace) {
+            const int lsa_size = config.inplace->lsa_size;
+            if (lsa_size <= 0 || config.num_ranks % lsa_size != 0 ||
+                status_callback_.expired()) {
+                LOG(ERROR)
+                    << "[Device NCCL] in-place membership requires fixed "
+                       "LSA teams and an external status callback";
+                return -1;
+            }
+        }
 
         ncclUniqueId id{};
         if (!decodeUniqueId(unique_id, &id)) {
@@ -186,12 +196,11 @@ class NcclDeviceTransportImpl final : public NcclTransport {
             return -1;
         }
 
-        if (reportNcclError(
-                ncclCommInitRank(&comm_, config.num_ranks, id, config.rank),
-                "ncclCommInitRank") != 0) {
+        if (initializeHostComm(config, id) != 0) {
             comm_ = nullptr;
             return -1;
         }
+
         // Establish the smallest possible rank-wide status path immediately
         // after communicator creation. While this CUDA/NCCL control path stays
         // healthy, subsequent capability decisions can be made uniformly.
@@ -269,6 +278,7 @@ class NcclDeviceTransportImpl final : public NcclTransport {
         const bool local_dev_comm_valid =
             reportNcclError(ncclDevCommCreate(comm_, &requirements, &dev_comm_),
                             "ncclDevCommCreate") == 0;
+
         // Record rank-local ownership before group agreement so the abort path
         // destroys a successful local create even if another rank failed.
         dev_comm_created_ = local_dev_comm_valid;
@@ -352,6 +362,58 @@ class NcclDeviceTransportImpl final : public NcclTransport {
                   << " gin_connections=" << properties_.gin_connection_count
                   << " gin_contexts=" << properties_.gin_context_count;
         return 0;
+    }
+
+    std::vector<int32_t> createAdmissionId() override {
+        ncclUniqueId id{};
+        ncclCommGetUniqueIdConfig_t options =
+            NCCL_COMM_GET_UNIQUE_ID_CONFIG_INITIALIZER;
+        options.flags = NCCL_UNIQUE_ID_PERSISTENT | NCCL_UNIQUE_ID_INPLACE;
+        if (reportNcclError(ncclCommGetUniqueIdConfig(comm_, &id, &options),
+                            "ncclCommGetUniqueIdConfig") != 0) {
+            return {};
+        }
+        std::vector<int32_t> encoded(sizeof(id) / sizeof(int32_t));
+        std::memcpy(encoded.data(), &id, sizeof(id));
+        return encoded;
+    }
+
+    int shrinkInplace(std::vector<int> excluded_ranks) override {
+        return reportNcclError(
+            ncclCommShrink(comm_, excluded_ranks.data(),
+                           static_cast<int>(excluded_ranks.size()), nullptr,
+                           nullptr, NCCL_SHRINK_INPLACE),
+            "ncclCommShrink");
+    }
+
+    int growInplace(const std::vector<int32_t>& admission_id,
+                    const std::vector<int>& joining_ranks) override {
+        ncclUniqueId id{};
+        if (!decodeUniqueId(admission_id, &id)) return -1;
+        ncclCommGrowConfig_t options = NCCL_COMM_GROW_CONFIG_INITIALIZER;
+        options.joinRanksList = joining_ranks.data();
+        options.joinRanksCount = static_cast<int>(joining_ranks.size());
+        // A null newcomm makes NCCL grow the existing communicator in place.
+        return reportNcclError(
+            ncclCommGrowConfig(comm_, properties_.num_ranks, &id, -1, nullptr,
+                               nullptr, &options),
+            "ncclCommGrowConfig");
+    }
+
+    int joinerReady() override {
+        // The pending communicator already identifies the admission ID and slot.
+        return reportNcclError(
+            ncclCommGrow(comm_, 0, nullptr, 0, nullptr, nullptr),
+            "ncclCommGrow (joiner)");
+    }
+
+    int activeRankCount() override {
+        int count = -1;
+        if (reportNcclError(ncclCommMaskCountActive(comm_, &count),
+                            "ncclCommMaskCountActive") != 0) {
+            return -1;
+        }
+        return count;
     }
 
     bool allRanksSucceeded(bool local_success) override {
@@ -669,6 +731,31 @@ class NcclDeviceTransportImpl final : public NcclTransport {
     }
 
    private:
+    int initializeHostComm(const NcclTransportConfig& config, ncclUniqueId id) {
+        if (config.inplace) {
+            ncclConfig_t nccl_config = NCCL_CONFIG_INITIALIZER;
+            nccl_config.blocking = 1;
+            if (!config.inplace->is_nccl_inplace_joiner) {
+                nccl_config.nRanksMax = config.num_ranks;
+                nccl_config.topologyLsaSize = config.inplace->lsa_size;
+                nccl_config.collectivesOptimization = NCCL_LAZY_OPTIMIZATION;
+            }
+            const auto result = ncclCommInitRankConfig(
+                &comm_, config.num_ranks, id, config.rank, &nccl_config);
+            // NCCL_COMM_BLOCKING can override nccl_config.blocking.
+            if (result == ncclInProgress) {
+                LOG(ERROR) << "[Device NCCL] in-place membership requires "
+                              "NCCL_COMM_BLOCKING=1";
+                reportNcclError(ncclCommAbort(comm_), "ncclCommAbort");
+                return -1;
+            }
+            return reportNcclError(result, "ncclCommInitRankConfig");
+        }
+        return reportNcclError(
+            ncclCommInitRank(&comm_, config.num_ranks, id, config.rank),
+            "ncclCommInitRank");
+    }
+
     struct WindowRecord {
         ncclWindow_t window;
         void* ptr;
