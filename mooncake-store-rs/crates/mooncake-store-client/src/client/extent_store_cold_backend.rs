@@ -38,6 +38,14 @@ impl ExtentStoreStorageBackend {
             segment_size,
         )?))
     }
+
+    #[cfg(test)]
+    pub(in crate::client) fn new_with_segment_size_for_test(
+        root: impl Into<std::path::PathBuf>,
+        segment_size: u64,
+    ) -> Result<Self> {
+        Self::new_with_segment_size(root, segment_size)
+    }
 }
 
 impl ExtentStoreStorageBackend {

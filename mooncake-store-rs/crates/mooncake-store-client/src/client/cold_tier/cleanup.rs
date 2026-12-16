@@ -134,6 +134,13 @@ impl StorageOwnerState {
             if !backend.wants_orphan_sweep() {
                 continue;
             }
+            // The route snapshot must not overlap a materialization that has
+            // written payload but has not published or rolled it back yet.
+            #[cfg(test)]
+            self.pending_offloads.note_orphan_sweep_wait();
+            let _publication_guard = self.pending_offloads.publication_gate.write();
+            #[cfg(test)]
+            self.pending_offloads.note_orphan_sweep_acquired();
             let live = match self.extent_store_live_index(&device.device_id) {
                 Ok(live) => live,
                 Err(error) => {

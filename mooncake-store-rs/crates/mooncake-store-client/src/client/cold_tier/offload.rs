@@ -843,6 +843,10 @@ pub(in super::super) fn materialize_prepared_pending_offload_batch(
             return Err(error);
         }
     };
+    // Keep the sweep's live-index snapshot outside this batch's allocation,
+    // write, publication, rollback, and settlement window. Concurrent
+    // materialization batches can still share read access.
+    let _publication_guard = storage_owner.pending_offloads.publication_gate.read();
     if let Err(error) = reserve_pending_offload_batch(storage_owner, pending) {
         retry_pending_offload_batch(storage_owner, pending);
         return Err(error);
@@ -1658,7 +1662,47 @@ impl ColdTierOffloadManager {
             queue: Mutex::new(PendingOffloadQueue::new(priority)),
             materializing: AtomicBool::new(false),
             settling_backings: Mutex::new(BTreeMap::new()),
+            publication_gate: parking_lot::RwLock::new(()),
+            #[cfg(test)]
+            orphan_sweep_waiters: Mutex::new(0),
+            #[cfg(test)]
+            orphan_sweep_waiters_changed: parking_lot::Condvar::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn note_orphan_sweep_wait(&self) {
+        let mut waiters = self.orphan_sweep_waiters.lock();
+        *waiters += 1;
+        self.orphan_sweep_waiters_changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn note_orphan_sweep_acquired(&self) {
+        let mut waiters = self.orphan_sweep_waiters.lock();
+        *waiters = waiters.saturating_sub(1);
+        self.orphan_sweep_waiters_changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(in crate::client) fn wait_for_orphan_sweep_wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut waiters = self.orphan_sweep_waiters.lock();
+        while *waiters == 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if self
+                .orphan_sweep_waiters_changed
+                .wait_for(&mut waiters, remaining)
+                .timed_out()
+                && *waiters == 0
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub(in super::super) fn try_begin_materialization(
