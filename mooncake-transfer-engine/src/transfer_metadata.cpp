@@ -24,8 +24,10 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <unordered_map>
 #include <utility>
 
@@ -33,6 +35,7 @@
 #include "config.h"
 #include "error.h"
 #include "transfer_metadata_plugin.h"
+#include "transport/batch_registration.h"
 
 namespace mooncake {
 
@@ -175,6 +178,17 @@ static std::vector<std::string> splitProtocols(const std::string &protocols) {
     return result;
 }
 #endif
+
+static bool includesRdma(const std::string &protocol) {
+#ifdef ENABLE_MULTI_PROTOCOL
+    if (protocol.find(',') != std::string::npos) {
+        const auto protocols = splitProtocols(protocol);
+        return std::find(protocols.begin(), protocols.end(), "rdma") !=
+               protocols.end();
+    }
+#endif
+    return protocol == "rdma";
+}
 
 static inline std::string extractProtocolFromConnString(
     const std::string &conn_string) {
@@ -1365,23 +1379,103 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
     return desc;
 }
 
+std::shared_ptr<const TransferMetadata::Watch> TransferMetadata::watchSegment(
+    const std::string &name) {
+    static thread_local std::random_device random;
+    auto watch = std::make_shared<Watch>();
+    watch->token = (uint64_t(random()) << 32) | random();
+    RWSpinlock::WriteGuard guard(segment_lock_);
+    if (auto it = segment_name_to_id_map_.find(name);
+        it != segment_name_to_id_map_.end()) {
+        const auto &desc = segment_id_to_desc_map_.at(it->second);
+        if (desc->watch && !desc->stale()) return desc->watch;
+    }
+    // Failed opens and evicted segments have no descriptor holding a watch.
+    if (watches_.size() >= getHandshakeMaxNotifyEntries()) {
+        std::erase_if(watches_,
+                      [](const auto &entry) { return entry.second.expired(); });
+        if (watches_.size() >= getHandshakeMaxNotifyEntries()) return nullptr;
+    }
+    watches_[watch->token] = watch;
+    return watch;
+}
+
 int TransferMetadata::receivePeerMetadata(const Json::Value &peer_json,
                                           Json::Value &local_json) {
-    // TODO: save to local cache
-    // auto peer_desc = decodeSegmentDesc(peer_json,
-    // peer_json["name"].asString());
+    if (!peer_json.isObject()) return ERR_INVALID_ARGUMENT;
+    if (peer_json.isMember("invalidate_watch")) {
+        const auto &tokens = peer_json["invalidate_watch"];
+        if (!tokens.isArray() || tokens.size() > getHandshakeMaxNotifyEntries())
+            return ERR_INVALID_ARGUMENT;
+        RWSpinlock::WriteGuard guard(segment_lock_);
+        for (const auto &token : tokens) {
+            if (!token.isUInt64()) return ERR_INVALID_ARGUMENT;
+            auto it = watches_.find(token.asUInt64());
+            if (it == watches_.end()) continue;
+            if (auto watch = it->second.lock()) watch->invalidated = true;
+            watches_.erase(it);
+        }
+        local_json["ack"] = true;
+        return 0;
+    }
+
     std::shared_ptr<SegmentDesc> local_desc;
     {
-        RWSpinlock::ReadGuard guard(segment_lock_);
+        // Install the one-shot subscription atomically with the snapshot.
+        RWSpinlock::WriteGuard guard(segment_lock_);
         auto it = segment_id_to_desc_map_.find(LOCAL_SEGMENT_ID);
         if (it == segment_id_to_desc_map_.end() || !it->second) {
             LOG(ERROR) << "Local segment descriptor not found";
             return ERR_METADATA;
         }
         local_desc = it->second;
+        if (includesRdma(local_desc->protocol) &&
+            peer_json["watch_token"].isUInt64() &&
+            peer_json["watch_host"].isString() &&
+            peer_json["watch_port"].isUInt() &&
+            subscribers_.size() < getHandshakeMaxNotifyEntries()) {
+            const auto port = peer_json["watch_port"].asUInt();
+            if (port && port <= UINT16_MAX &&
+                !peer_json["watch_host"].asString().empty()) {
+                subscribers_.try_emplace(peer_json["watch_token"].asUInt64(),
+                                         peer_json["watch_host"].asString(),
+                                         port);
+            }
+        }
     }
     int ret = encodeSegmentDesc(*local_desc.get(), local_json);
     return ret;
+}
+
+void TransferMetadata::notifySubscribers() {
+    decltype(subscribers_) subscribers;
+    {
+        RWSpinlock::WriteGuard guard(segment_lock_);
+        if (subscribers_.empty()) return;
+        subscribers.swap(subscribers_);
+    }
+    // One RPC per endpoint, including concurrent first opens and aliases.
+    // Keep all their tokens: overwriting a late subscription could otherwise
+    // strand a newer cached descriptor. Never hold segment_lock_ across I/O.
+    using Endpoint = std::pair<std::string, uint16_t>;
+    std::map<Endpoint, Json::Value> requests;
+    for (const auto &[token, endpoint] : subscribers)
+        requests[endpoint]["invalidate_watch"].append(Json::UInt64(token));
+    std::vector<decltype(requests)::const_iterator> peers;
+    for (auto it = requests.cbegin(); it != requests.cend(); ++it)
+        peers.push_back(it);
+    constexpr size_t kMaxConcurrentInvalidations = 8;
+    runBoundedBatch(peers.size(), kMaxConcurrentInvalidations, [&](size_t i) {
+        const auto &[endpoint, request] = *peers[i];
+        Json::Value reply;
+        if (handshake_plugin_->exchangeMetadata(endpoint.first, endpoint.second,
+                                                request, reply) ||
+            !reply.isObject() || reply["ack"] != Json::Value(true)) {
+            LOG_EVERY_N(WARNING, 100)
+                << "P2P metadata invalidation not acknowledged";
+        }
+        return 0;
+    });
 }
 
 std::shared_ptr<TransferMetadata::SegmentDesc> TransferMetadata::getSegmentDesc(
@@ -1395,6 +1489,7 @@ TransferMetadata::getSegmentDescInternal(const std::string &segment_name,
                                          GetResult *status) {
     Json::Value peer_json;
 
+    std::shared_ptr<const Watch> watch;
     if (p2p_handshake_mode_) {
         auto [ip, port] = parseHostNameWithPort(segment_name);
         Json::Value local_json;
@@ -1413,6 +1508,14 @@ TransferMetadata::getSegmentDescInternal(const std::string &segment_name,
         if (ret) {
             if (status) *status = GetResult::kUnavailable;
             return nullptr;
+        }
+        if (globalConfig().metacache && local_rpc_meta_.rpc_port &&
+            includesRdma(desc->protocol)) {
+            watch = watchSegment(segment_name);
+            if (watch) {
+                local_json["watch_token"] = Json::UInt64(watch->token);
+                local_json["watch_port"] = local_rpc_meta_.rpc_port;
+            }
         }
         ret = handshake_plugin_->exchangeMetadata(ip, port, local_json,
                                                   peer_json);
@@ -1438,6 +1541,7 @@ TransferMetadata::getSegmentDescInternal(const std::string &segment_name,
     }
     if (status) *status = GetResult::kFound;
 
+    result->watch = std::move(watch);
     // Compatibility for descriptors published before tcp_data_host was part
     // of SegmentDesc. Freeze the legacy RPC location into this descriptor
     // before it enters the segment cache, so startTransfer() still consumes a
@@ -1607,8 +1711,8 @@ int TransferMetadata::syncSegmentCacheImpl(const std::string &segment_name,
             const auto old_desc = current_it == segment_id_to_desc_map_.end()
                                       ? nullptr
                                       : current_it->second;
-            if (!shouldInstallFetchedSegmentDesc(name, segment_id, old_desc,
-                                                 desc)) {
+            if (desc->stale() || !shouldInstallFetchedSegmentDesc(
+                                     name, segment_id, old_desc, desc)) {
                 ++skipped_count;
                 continue;
             }
@@ -1620,7 +1724,8 @@ int TransferMetadata::syncSegmentCacheImpl(const std::string &segment_name,
 
             if (!changed) {
                 if (old_desc &&
-                    desc->metadata_version > old_desc->metadata_version) {
+                    (old_desc->stale() ||
+                     desc->metadata_version > old_desc->metadata_version)) {
                     segment_id_to_desc_map_[segment_id] = desc;
                     updated_names.push_back(name);
                 }
@@ -1730,104 +1835,76 @@ int TransferMetadata::syncSegmentCacheImpl(const std::string &segment_name,
 std::shared_ptr<TransferMetadata::SegmentDesc>
 TransferMetadata::getSegmentDescByName(const std::string &segment_name,
                                        bool force_update) {
-    if (globalConfig().metacache && !force_update) {
-        RWSpinlock::ReadGuard guard(segment_lock_);
-        auto iter = segment_name_to_id_map_.find(segment_name);
-        if (iter != segment_name_to_id_map_.end())
-            return segment_id_to_desc_map_[iter->second];
-    }
-
-    // Check if it's LOCAL_SEGMENT_ID
     {
         RWSpinlock::ReadGuard guard(segment_lock_);
-        auto iter = segment_name_to_id_map_.find(segment_name);
-        if (iter != segment_name_to_id_map_.end() &&
-            iter->second == LOCAL_SEGMENT_ID) {
-            return segment_id_to_desc_map_[iter->second];
+        auto it = segment_name_to_id_map_.find(segment_name);
+        if (it != segment_name_to_id_map_.end()) {
+            const auto &desc = segment_id_to_desc_map_.at(it->second);
+            if (it->second == LOCAL_SEGMENT_ID ||
+                (globalConfig().metacache && !force_update && !desc->stale()))
+                return desc;
         }
     }
-
-    // Fetch segment descriptor without holding lock (may involve network I/O)
-    auto segment_desc = this->getSegmentDesc(segment_name);
-    if (!segment_desc) return nullptr;
-
-    // Update cache with write lock
-    RWSpinlock::WriteGuard guard(segment_lock_);
-    auto iter = segment_name_to_id_map_.find(segment_name);
-    SegmentID segment_id;
-    if (iter != segment_name_to_id_map_.end()) {
-        segment_id = iter->second;
-        auto old_iter = segment_id_to_desc_map_.find(segment_id);
-        auto old_desc = old_iter == segment_id_to_desc_map_.end()
-                            ? nullptr
-                            : old_iter->second;
-        if (!shouldInstallFetchedSegmentDesc(segment_name, segment_id, old_desc,
-                                             segment_desc)) {
-            return old_desc;
-        }
-    } else {
-        segment_id = next_segment_id_.fetch_add(1);
-    }
-    segment_id_to_desc_map_[segment_id] = segment_desc;
-    segment_name_to_id_map_[segment_name] = segment_id;
-    return segment_desc;
+    return fetchAndCache(segment_name, kInvalidSegmentID);
 }
 
 std::shared_ptr<TransferMetadata::SegmentDesc>
 TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
-    if (segment_id != LOCAL_SEGMENT_ID &&
-        (!globalConfig().metacache || force_update)) {
-        // Get segment name without holding lock during network I/O
-        std::string segment_name;
-        {
-            RWSpinlock::ReadGuard guard(segment_lock_);
-            if (!segment_id_to_desc_map_.count(segment_id)) return nullptr;
-            segment_name = segment_id_to_desc_map_[segment_id]->name;
-        }
-
-        // Fetch segment descriptor without holding lock (may involve network
-        // I/O)
-        auto segment_desc = getSegmentDesc(segment_name);
-        if (!segment_desc) return nullptr;
-
-        // Update cache with write lock
-        RWSpinlock::WriteGuard guard(segment_lock_);
-        auto old_iter = segment_id_to_desc_map_.find(segment_id);
-        if (old_iter == segment_id_to_desc_map_.end()) return nullptr;
-        auto old_desc = old_iter->second;
-        if (!shouldInstallFetchedSegmentDesc(segment_name, segment_id, old_desc,
-                                             segment_desc)) {
-            return old_desc;
-        }
-        segment_id_to_desc_map_[segment_id] = segment_desc;
-        return segment_id_to_desc_map_[segment_id];
-    } else {
+    std::string name;
+    {
         RWSpinlock::ReadGuard guard(segment_lock_);
-        if (!segment_id_to_desc_map_.count(segment_id)) return nullptr;
-        return segment_id_to_desc_map_[segment_id];
+        auto it = segment_id_to_desc_map_.find(segment_id);
+        if (it == segment_id_to_desc_map_.end()) return nullptr;
+        if (segment_id == LOCAL_SEGMENT_ID ||
+            (globalConfig().metacache && !force_update && !it->second->stale()))
+            return it->second;
+        name = it->second->name;
     }
+    return fetchAndCache(name, segment_id);
+}
+
+// An invalidation can arrive before its metadata reply. In that case use
+// another reader's fresh snapshot or retry without holding the cache lock.
+std::shared_ptr<TransferMetadata::SegmentDesc> TransferMetadata::fetchAndCache(
+    const std::string &name, SegmentID expected_id) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        auto desc = getSegmentDesc(name);
+        if (!desc) return nullptr;
+
+        RWSpinlock::WriteGuard guard(segment_lock_);
+        auto id = expected_id;
+        if (id == kInvalidSegmentID) {
+            auto it = segment_name_to_id_map_.find(name);
+            if (it != segment_name_to_id_map_.end()) id = it->second;
+        }
+        if (id == kInvalidSegmentID) {
+            if (desc->stale()) continue;
+            id = next_segment_id_.fetch_add(1);
+            segment_name_to_id_map_[name] = id;
+        } else {
+            auto it = segment_id_to_desc_map_.find(id);
+            if (it == segment_id_to_desc_map_.end()) return nullptr;
+            const auto &old = it->second;
+            if (id == LOCAL_SEGMENT_ID) return old;
+            if (desc->stale()) {
+                if (!old->stale()) return old;
+                continue;
+            }
+            if (!shouldInstallFetchedSegmentDesc(name, id, old, desc))
+                return old->stale() ? nullptr : old;
+        }
+        segment_id_to_desc_map_[id] = desc;
+        return desc;
+    }
+    return nullptr;
 }
 
 TransferMetadata::SegmentID TransferMetadata::getSegmentID(
     const std::string &segment_name) {
-    {
-        RWSpinlock::ReadGuard guard(segment_lock_);
-        if (segment_name_to_id_map_.count(segment_name))
-            return segment_name_to_id_map_[segment_name];
-    }
-
-    // Fetch segment descriptor without holding lock (may involve network I/O)
-    auto segment_desc = this->getSegmentDesc(segment_name);
-    if (!segment_desc) return -1;
-
-    // Update cache with write lock, double-check to avoid duplicate
-    RWSpinlock::WriteGuard guard(segment_lock_);
-    if (segment_name_to_id_map_.count(segment_name))
-        return segment_name_to_id_map_[segment_name];
-    SegmentID id = next_segment_id_.fetch_add(1);
-    segment_id_to_desc_map_[id] = segment_desc;
-    segment_name_to_id_map_[segment_name] = id;
-    return id;
+    auto id = getCachedSegmentID(segment_name);
+    if (id != kInvalidSegmentID) return id;
+    if (!getSegmentDescByName(segment_name)) return kInvalidSegmentID;
+    return getCachedSegmentID(segment_name);
 }
 
 int TransferMetadata::updateLocalSegmentDesc(uint64_t segment_id) {
@@ -1844,6 +1921,7 @@ int TransferMetadata::updateLocalSegmentDesc(uint64_t segment_id) {
     }
 
     if (p2p_handshake_mode_) {
+        if (segment_id == LOCAL_SEGMENT_ID) notifySubscribers();
         return 0;
     }
 

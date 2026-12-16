@@ -589,6 +589,130 @@ TEST(TransferMetadataInvalidationTest, RejectsLocalAndPreservesDescriptor) {
     EXPECT_EQ(metadata.getSegmentDescByName(local_name), local_desc);
 }
 
+static std::string startRdmaPeer(TransferMetadata &metadata) {
+    TransferMetadata::RpcMetaDesc rpc;
+    rpc.rpc_port = findAvailableTcpPort(rpc.sockfd);
+    rpc.ip_or_host_name = globalConfig().use_ipv6 ? "::1" : "127.0.0.1";
+    const auto name =
+        maybeWrapIpV6(rpc.ip_or_host_name) + ":" + std::to_string(rpc.rpc_port);
+    EXPECT_NE(rpc.rpc_port, 0);
+    EXPECT_EQ(metadata.addLocalSegment(LOCAL_SEGMENT_ID, name,
+                                       makeRdmaSegmentDesc(name, 0x1000)),
+              0);
+    EXPECT_EQ(metadata.addRpcMetaEntry(name, rpc), 0);
+    return name;
+}
+
+TEST(TransferMetadataInvalidationTest,
+     P2PReregistrationRefreshesOnlyChangedPeer) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    TransferMetadata sender(P2PHANDSHAKE), receiver(P2PHANDSHAKE),
+        other(P2PHANDSHAKE);
+    startRdmaPeer(sender);
+    auto target = startRdmaPeer(receiver);
+    auto untouched = startRdmaPeer(other);
+    const auto id = sender.getSegmentID(target);
+    auto old = sender.getSegmentDescByID(id);
+    ASSERT_NE(old, nullptr);
+    auto stable = sender.getSegmentDescByName(untouched);
+    ASSERT_NE(stable, nullptr);
+
+    // No address or size change to trigger the transport's range-miss retry.
+    for (uint32_t key : {3, 4}) {
+        auto mr = makeRdmaBufferDesc(0x1000);
+        mr.rkey[0] = key;
+        ASSERT_EQ(receiver.removeLocalMemoryBuffer(
+                      reinterpret_cast<void *>(mr.addr), false),
+                  0);
+        ASSERT_EQ(receiver.updateLocalSegmentDesc(), 0);
+        ASSERT_EQ(receiver.addLocalMemoryBuffer(mr, true), 0);
+        auto fresh = sender.getSegmentDescByID(id);
+        ASSERT_NE(fresh, nullptr);
+        ASSERT_EQ(fresh->buffers.size(), 1U);
+        EXPECT_EQ(fresh->buffers[0].rkey[0], key);
+        EXPECT_EQ(sender.getSegmentID(target), id);
+        EXPECT_EQ(sender.getSegmentDescByName(target), fresh);
+        EXPECT_EQ(sender.getSegmentDescByName(untouched), stable);
+    }
+    EXPECT_EQ(old->buffers[0].rkey[0], 2U);
+    std::vector<TransferMetadata::NotifyDesc> pending;
+    EXPECT_EQ(sender.getNotifies(pending), 0);
+    EXPECT_TRUE(pending.empty());
+}
+
+TEST(TransferMetadataInvalidationTest,
+     P2PInvalidationOvertakesFirstMetadataReply) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    TransferMetadata sender(P2PHANDSHAKE);
+    const auto [host, client_port] =
+        parseHostNameWithPort(startRdmaPeer(sender));
+    int fd = -1;
+    const auto port = findAvailableTcpPort(fd);
+    ASSERT_NE(port, 0);
+    const auto target = maybeWrapIpV6(host) + ":" + std::to_string(port);
+    std::atomic<int> fetches{0};
+    auto peer = HandShakePlugin::Create(P2PHANDSHAKE);
+    peer->registerOnMetadataCallBack([&](const Json::Value &request,
+                                         Json::Value &reply) {
+        const auto attempt = ++fetches;
+        if (attempt == 1) {
+            Json::Value invalidate, ack;
+            invalidate["invalidate_watch"].append(request["watch_token"]);
+            EXPECT_EQ(
+                peer->exchangeMetadata(host, client_port, invalidate, ack), 0);
+            EXPECT_EQ(ack["ack"], Json::Value(true));
+        }
+        reply = request;
+        reply["name"] = target;
+        reply["buffers"][0]["rkey"][0] = attempt;
+        return 0;
+    });
+    ASSERT_EQ(peer->startDaemon(port, fd), 0);
+
+    auto desc = sender.getSegmentDescByID(sender.getSegmentID(target));
+    ASSERT_NE(desc, nullptr);
+    ASSERT_EQ(desc->buffers.size(), 1U);
+    ASSERT_EQ(desc->buffers[0].rkey.size(), 1U);
+    EXPECT_EQ(desc->buffers[0].rkey[0], 2U);
+    EXPECT_EQ(fetches.load(), 2);
+}
+
+TEST(TransferMetadataInvalidationTest,
+     P2PRefreshDuringUnregisterSubscribesAgain) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    TransferMetadata sender(P2PHANDSHAKE), receiver(P2PHANDSHAKE);
+    startRdmaPeer(sender);
+    const auto target = startRdmaPeer(receiver);
+    auto mr = makeRdmaBufferDesc(0x3000);
+    ASSERT_EQ(receiver.addLocalMemoryBuffer(mr, true), 0);
+    const auto id = sender.getSegmentID(target);
+    ASSERT_NE(id, static_cast<TransferMetadata::SegmentID>(-1));
+
+    // A departed subscriber must not prevent delivery to the live peer.
+    {
+        TransferMetadata departed(P2PHANDSHAKE);
+        startRdmaPeer(departed);
+        ASSERT_NE(departed.getSegmentDescByName(target), nullptr);
+    }
+
+    // A poll between the two publications sees just the unaffected buffer.
+    ASSERT_EQ(receiver.removeLocalMemoryBuffer(
+                  reinterpret_cast<void *>(mr.addr), true),
+              0);
+    ASSERT_EQ(sender.refreshCachedSegment(target), 0);
+    auto partial = sender.getSegmentDescByName(target);
+    ASSERT_NE(partial, nullptr);
+    ASSERT_EQ(partial->buffers.size(), 1U);
+
+    mr.rkey[0] = 42;
+    ASSERT_EQ(receiver.addLocalMemoryBuffer(mr, true), 0);
+    auto restored = sender.getSegmentDescByName(target);
+    ASSERT_NE(restored, nullptr);
+    ASSERT_EQ(restored->buffers.size(), 2U);
+    EXPECT_EQ(restored->buffers.back().rkey[0], 42U);
+    EXPECT_EQ(sender.getSegmentDescByID(id), restored);
+}
+
 TEST(TransferMetadataInvalidationTest,
      RefetchesUpdatedPeerAndPreservesAuthoritativeDescriptor) {
     constexpr uint64_t kInitialAddr = 0x1000;
