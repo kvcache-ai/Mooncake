@@ -178,12 +178,11 @@ jobs:
           fi
 
           ENV_INFO="ARTIFACT_ID=${artifact_id} GIT_REPO=${{ github.repository }}"
-          # T-One needs this branch to load the corresponding test scripts.
-          if [ "${{ inputs.testpypi_version != '' || inputs.run-store-rs || inputs.run-store-p2p }}" = "true" ]; then
-            ENV_INFO="${ENV_INFO} BRANCH=${{ github.ref_name }}"
-          fi
           if [ -n "$PR_ID" ]; then
             ENV_INFO="${ENV_INFO} PR_ID=${PR_ID}"
+          elif [ "${{ inputs.testpypi_version != '' || inputs.run-store-rs || inputs.run-store-p2p }}" = "true" ]; then
+            # Without a PR, T-One needs the branch containing the test scripts.
+            ENV_INFO="${ENV_INFO} BRANCH=${{ github.ref_name }}"
           fi
           # TENT job: propagate the runtime selector to the tone test
           # environment (same mechanism as ARTIFACT_ID) and use a distinct

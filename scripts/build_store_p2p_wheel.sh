@@ -1,92 +1,44 @@
 #!/usr/bin/env bash
 
-# Stage P2P artifacts from a configured legacy build, then package them with
-# the ordinary Mooncake wheel. Build the selected host wheel targets first.
-set -euo pipefail
-
-ROOT_DIR=$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-cd "$ROOT_DIR"
-BUILD_DIR=${BUILD_DIR:-build}
-PYTHON_VERSION=${PYTHON_VERSION:-${1:-$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')}}
-OUTPUT_DIR=${OUTPUT_DIR:-${2:-dist-store-p2p}}
-CMAKE_CACHE="${BUILD_DIR}/CMakeCache.txt"
-
-if [[ ! -f "$CMAKE_CACHE" ]]; then
-    echo "P2P wheel build requires a configured CMake tree: ${BUILD_DIR}" >&2
-    exit 1
-fi
-for option in WITH_STORE_P2P WITH_TE; do
-    if ! grep -Eiq "^${option}:BOOL=(ON|TRUE|YES|Y|1)$" "$CMAKE_CACHE"; then
-        echo "The legacy P2P wheel requires -D${option}=ON: ${CMAKE_CACHE}" >&2
-        exit 1
-    fi
-done
-
-if ! grep -Eiq '^WITH_CONDUCTOR:BOOL=(ON|TRUE|YES|Y|1)$' "$CMAKE_CACHE"; then
-    echo "The legacy P2P wheel requires -DWITH_CONDUCTOR=ON: ${CMAKE_CACHE}" >&2
-    exit 1
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    set -e
+    cd -- "$(dirname "${BASH_SOURCE[0]}")/.."
+    export INCLUDE_STORE_P2P=1
+    exec ./scripts/build_wheel.sh "${1:-}" "${2:-dist-store-p2p}"
 fi
 
-wheel_builder=./scripts/build_wheel.sh
-if grep -Eiq '^WITH_STORE_RS:BOOL=(ON|TRUE|YES|Y|1)$' "$CMAKE_CACHE"; then
-    wheel_builder=./scripts/build_store_rs_wheel.sh
-fi
-
-STORE_P2P_PYTHON_PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/mooncake-store-p2p-wheel.XXXXXX")
-cleanup() {
-    local status=$?
-    if [[ -f "${STORE_P2P_PYTHON_PREFIX}/mooncake/libtent_metrics.so" ]]; then
-        rm -f "${ROOT_DIR}/mooncake-wheel/mooncake/libtent_metrics.so"
-    fi
-    rm -rf "$STORE_P2P_PYTHON_PREFIX"
-    rm -f "${ROOT_DIR}"/mooncake-wheel/mooncake/_store_p2p*.so \
-        "${ROOT_DIR}"/mooncake-wheel/mooncake/{mooncake_p2p_master,mooncake_p2p_client,libmooncake_store_p2p.so}
-    exit "$status"
+check_store_p2p_config() {
+    require_cmake_options WITH_STORE_P2P
 }
-trap cleanup EXIT
 
-cmake --build "$BUILD_DIR" --target build_store_p2p \
-    --parallel "${BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
-cmake --install "${BUILD_DIR}/mooncake-store-p2p" \
-    --component python --prefix "$STORE_P2P_PYTHON_PREFIX"
+prepare_store_p2p() {
+    local build_dir="$1" prefix="$2" package_dir="$3"
+    local installed="$prefix/mooncake"
+    local command
 
-if [[ -f "${STORE_P2P_PYTHON_PREFIX}/mooncake/libmooncake_store_p2p.so" ]]; then
-    for library in mooncake-transfer-engine/src/libtransfer_engine.so \
-        mooncake-common/src/libmooncake_common.so; do
-        if [[ ! -f "${BUILD_DIR}/${library}" ]]; then
-            echo "The shared P2P Store requires ${BUILD_DIR}/${library}" >&2
-            exit 1
+    cmake --install "$build_dir/mooncake-store-p2p" --component python --prefix "$prefix"
+
+    stage_store_extension "$installed" _store_p2p "$package_dir"
+    for command in mooncake_p2p_master mooncake_p2p_client; do
+        if [[ ! -x "$installed/$command" ]]; then
+            echo "Error: expected executable $installed/$command" >&2
+            return 1
         fi
+        cp -a "$installed/$command" "$package_dir/"
     done
-fi
-if grep -Eiq '^STORE_USE_ETCD:BOOL=(ON|TRUE|YES|Y|1)$' "$CMAKE_CACHE" &&
-   [[ ! -f "${BUILD_DIR}/mooncake-common/etcd/libetcd_wrapper.so" ]]; then
-    echo "The P2P Store requires ${BUILD_DIR}/mooncake-common/etcd/libetcd_wrapper.so" >&2
-    exit 1
-fi
+    if cmake_option_enabled BUILD_SHARED_LIBS "$build_dir/CMakeCache.txt" || [[ -f "$installed/libmooncake_store_p2p.so" ]]; then
+        cp -a "$installed/libmooncake_store_p2p.so" "$package_dir/"
+    fi
+    cp -R "$installed/store/p2p/conf" "$package_dir/store/p2p/"
+}
 
-if [[ "${MEMFABRIC_BUILD:-0}" != "1" ]] &&
-   grep -Eiq '^USE_TENT:BOOL=(ON|TRUE|YES|Y|1)$' "$CMAKE_CACHE"; then
-    cp "${BUILD_DIR}/mooncake-transfer-engine/tent/src/metrics/libtent_metrics.so" \
-        "${STORE_P2P_PYTHON_PREFIX}/mooncake/"
-fi
-
-# Rewrite the installed copies in place. The wrapper leaves the shared NPU
-# and Memfabric repair passes in charge of those variants.
-if [[ "${NPU_BUILD:-0}" != "1" && "${MEMFABRIC_BUILD:-0}" != "1" ]]; then
-    cat > "${STORE_P2P_PYTHON_PREFIX}/wheel-rpath.cmake" <<'CMAKE'
-foreach(program mooncake_p2p_master mooncake_p2p_client)
-    file(RPATH_CHANGE FILE "${PACKAGE_DIR}/${program}"
-         OLD_RPATH "$ORIGIN/../lib" NEW_RPATH "$ORIGIN")
-endforeach()
-CMAKE
-    cmake "-DPACKAGE_DIR=${STORE_P2P_PYTHON_PREFIX}/mooncake" \
-        -P "${STORE_P2P_PYTHON_PREFIX}/wheel-rpath.cmake"
-fi
-
-INCLUDE_STORE_P2P=1 \
-STORE_P2P_PYTHON_PREFIX="$STORE_P2P_PYTHON_PREFIX" \
-PYTHON_VERSION="$PYTHON_VERSION" \
-OUTPUT_DIR="$OUTPUT_DIR" \
-BUILD_DIR="$BUILD_DIR" \
-    "$wheel_builder"
+add_store_p2p_metadata() {
+    sed -i '/^transfer_engine_bench = /a\mooncake_p2p_master = "mooncake._launcher:store_p2p_master"\nmooncake_p2p_client = "mooncake._launcher:store_p2p_client"' pyproject.toml
+    sed -i 's|"transfer_engine_bench",|"transfer_engine_bench", "mooncake_p2p_master", "mooncake_p2p_client", "store/p2p/conf/*.json", "store/p2p/conf/*.yaml",|' pyproject.toml
+    if ! grep -q '^mooncake_p2p_master = ' pyproject.toml ||
+       ! grep -q '^mooncake_p2p_client = ' pyproject.toml ||
+       ! grep -Fq '"store/p2p/conf/*.yaml"' pyproject.toml; then
+        echo "Error: failed to add P2P metadata to the legacy wheel" >&2
+        return 1
+    fi
+}

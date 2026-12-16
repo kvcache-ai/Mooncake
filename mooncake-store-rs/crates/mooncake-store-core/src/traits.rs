@@ -11,10 +11,9 @@ use crate::nof::NofBackingRouteFilter;
 use crate::route::{
     CasResult, ClientLease, ObjectKey, ObjectRoute, ReplicaRoute, RouteCasRequest, RoutePolicy,
     RoutePolicyDomain, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    SegmentReservation, TenantObjectAccounting, TenantPolicy, TenantPolicyScope,
-    TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest,
-    TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaReservationRequest,
-    TenantQuotaState,
+    TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
+    TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
+    TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
 };
 use std::sync::Arc;
 
@@ -154,22 +153,12 @@ pub trait MetadataBackend: Send + Sync {
         next: SegmentLifecycleState,
     ) -> Result<()>;
 
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> Result<SegmentReservation>;
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> Result<()>;
-
     fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>>;
+
+    /// Returns one route or miss per input key, in input order.
+    fn get_object_routes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<ObjectRoute>>> {
+        keys.iter().map(|key| self.get_object_route(key)).collect()
+    }
 
     fn list_object_routes(&self) -> Result<Vec<ObjectRoute>>;
 
@@ -776,23 +765,6 @@ mod tests {
         ) -> Result<()> {
             Ok(())
         }
-        fn reserve_segment(
-            &self,
-            _owner: &ClientRuntimeId,
-            _segment: &SegmentName,
-            _length_bytes: u64,
-        ) -> Result<SegmentReservation> {
-            Err(crate::StoreError::Unsupported("test".to_string()))
-        }
-        fn release_segment(
-            &self,
-            _owner: &ClientRuntimeId,
-            _segment: &SegmentName,
-            _offset_bytes: u64,
-            _length_bytes: u64,
-        ) -> Result<()> {
-            Ok(())
-        }
         fn get_object_route(&self, _key: &ObjectKey) -> Result<Option<ObjectRoute>> {
             Ok(None)
         }
@@ -975,6 +947,7 @@ mod tests {
 
     fn sample_route(key: &str) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key),
             namespace: None,
             logical_key: None,

@@ -19,8 +19,17 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       "${CMAKE_CXX_FLAGS_RELEASE} -fno-tree-slp-vectorize")
 endif()
 
-set(CMAKE_C_FLAGS_RELEASE "-O3")
-set(CMAKE_CXX_FLAGS_RELEASE "-O3")
+set(MOONCAKE_RELEASE_OPT_LEVEL
+    "3"
+    CACHE STRING "Optimization level for Release builds (e.g., 2 or 3)")
+if(NOT MOONCAKE_RELEASE_OPT_LEVEL MATCHES "^(0|1|2|3|s|z|g|fast)$")
+  message(
+    FATAL_ERROR
+      "Invalid MOONCAKE_RELEASE_OPT_LEVEL='${MOONCAKE_RELEASE_OPT_LEVEL}'; expected one of 0, 1, 2, 3, s, z, g, fast"
+  )
+endif()
+set(CMAKE_C_FLAGS_RELEASE "-O${MOONCAKE_RELEASE_OPT_LEVEL}")
+set(CMAKE_CXX_FLAGS_RELEASE "-O${MOONCAKE_RELEASE_OPT_LEVEL}")
 
 set(CMAKE_C_FLAGS_DEBUG "-O0")
 set(CMAKE_CXX_FLAGS_DEBUG "-O0")
@@ -64,6 +73,7 @@ if(SCCACHE AND ENABLE_SCCACHE)
   message(STATUS "Building with SCCACHE enabled")
   set(CMAKE_C_COMPILER_LAUNCHER ${SCCACHE})
   set(CMAKE_CXX_COMPILER_LAUNCHER ${SCCACHE})
+  set(CMAKE_CUDA_COMPILER_LAUNCHER ${SCCACHE})
 endif()
 
 add_compile_definitions(GLOG_USE_GLOG_EXPORT)
@@ -815,11 +825,6 @@ endif()
 if(USE_3FS)
   add_compile_definitions(USE_3FS)
   message(STATUS "3FS storage backend is enabled")
-endif()
-
-if(EXISTS "/usr/include/boost1.78")
-  include_directories(SYSTEM "/usr/include/boost1.78")
-  link_directories("/usr/lib64/boost1.78")
 endif()
 
 set(GFLAGS_USE_TARGET_NAMESPACE "true")

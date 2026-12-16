@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -108,6 +109,12 @@ class MultiTransport {
     // See TransferEngine::drainCompletions().
     Status drainCompletions(std::vector<BatchCompletion> &out);
 
+    // Passed to the rdma or rdma_twosided transport installed afterwards; see
+    // TransferEngine::setRdmaNotifyEnabled().
+    void setRdmaNotifyEnabled(std::optional<bool> enabled) {
+        rdma_notify_enabled_ = enabled;
+    }
+
     Transport *installTransport(const std::string &proto,
                                 std::shared_ptr<Topology> topo);
 
@@ -125,6 +132,10 @@ class MultiTransport {
     std::vector<Transport *> listTransports();
 
     void *getBaseAddr();
+
+    // Conservative peer routes, without constructing/routing a descriptor
+    // batch.
+    bool supportsParallelBatchSubmit(Transport::SegmentID peer);
 
    private:
     Status freeBatchID(BatchID batch_id,
@@ -154,6 +165,10 @@ class MultiTransport {
     // True while the metrics record tasks.
     static bool metricsEnabled();
 
+    // Batch teardown accounting. No-ops when metrics are disabled.
+    static void recordBatchFreeGraceRecovered();
+    static void recordBatchFreeDeferred(bool pin_pending);
+
     // If `allows_reuse` is non-null it is written on every return. True means
     // this segment's transport is a function of `target_id` only, so the
     // caller may reuse the returned pointer for later requests with the same
@@ -162,8 +177,13 @@ class MultiTransport {
     Status selectTransport(const TransferRequest &entry, Transport *&transport,
                            bool *allows_reuse = nullptr);
 
+    // `pin_pending`, when non-null, is set on every return. True only when
+    // every task has published a terminal status and the only thing keeping
+    // the descriptor alive is an in-flight Slice::CompletionCallbackPin
+    // (i.e. not a transfer that is still running).
     Status tryFreeBatchID(BatchID batch_id,
-                          const std::function<void()> &before_delete);
+                          const std::function<void()> &before_delete,
+                          bool *pin_pending = nullptr);
 
     void deferredCleanupLoop();
 
@@ -184,6 +204,7 @@ class MultiTransport {
    private:
     std::shared_ptr<TransferMetadata> metadata_;
     std::string local_server_name_;
+    std::optional<bool> rdma_notify_enabled_;
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;
@@ -210,7 +231,6 @@ class MultiTransport {
     // Single consumer. false when the consumer has observed an empty queue.
     // Drops the queue's ref on the previous tail.
     bool popCompletion(BatchCompletion &out);
-    void releaseCompletionRecord(CompletionRecord *record);
 };
 }  // namespace mooncake
 

@@ -115,7 +115,8 @@ route_exists = subprocess.check_output(
     text=True,
 ).strip()
 assert route_exists == "0"
-assert store.is_exist("py-key") is True
+exists = store.is_exist("py-key")
+assert type(exists) is int and exists == 1
 assert store.get_size("py-key") == len(b"hello-python")
 assert store.batch_is_exist(["py-key", "missing-key"]) == [1, 0]
 assert store.get_hostname().startswith("127.0.0.1:")
@@ -275,7 +276,8 @@ segments = store.list_segments()
 assert len(segments) >= 1
 
 assert store.remove("py-key") == 0
-assert store.is_exist("py-key") is False
+missing = store.is_exist("py-key")
+assert type(missing) is int and missing == 0
 assert store.get_size("py-key") == 0
 assert store.query_route("py-key") is None
 assert store.batch_remove(["put-batch-a", "put-batch-b"]) == [0, 0]

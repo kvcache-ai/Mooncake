@@ -9,7 +9,16 @@ CLASSIC_SHIM=${MOONCAKE_CLASSIC_SHIM_LIB_PATH:?MOONCAKE_CLASSIC_SHIM_LIB_PATH mu
 TENT_SHIM=${MOONCAKE_TENT_SHIM_LIB_PATH:?MOONCAKE_TENT_SHIM_LIB_PATH must name the CMake-built TENT shim}
 BUILD_PYTHON_BIN=${MOONCAKE_PYTHON_BIN:-python3}
 TRANSPORT_BACKEND_LIST=${MC_STORE_RS_TRANSPORT_BACKENDS:-${MC_STORE_RS_TRANSPORT_BACKEND:-classic-te}}
+CHECK_CPP_FACADE=${MC_STORE_RS_CHECK_CPP_FACADE:-true}
 read -r -a TRANSPORT_BACKENDS <<< "${TRANSPORT_BACKEND_LIST}"
+
+case "${CHECK_CPP_FACADE}" in
+  true | false) ;;
+  *)
+    echo "MC_STORE_RS_CHECK_CPP_FACADE must be true or false" >&2
+    exit 1
+    ;;
+esac
 
 [[ "${#TRANSPORT_BACKENDS[@]}" -gt 0 ]] || {
   echo "at least one Store-RS transport backend is required" >&2
@@ -69,6 +78,13 @@ RS_EXTENSIONS=("${PACKAGE_DIR}"/_store_rs.*.so)
   echo "expected one installed Store-RS extension, found ${#RS_EXTENSIONS[@]}" >&2
   exit 1
 }
+if [[ "${CHECK_CPP_FACADE}" == "true" ]]; then
+  CENTRALIZED_EXTENSIONS=("${PACKAGE_DIR}"/_store.cpython-*.so)
+  [[ "${#CENTRALIZED_EXTENSIONS[@]}" -eq 1 ]] || {
+    echo "expected one installed centralized Store extension, found ${#CENTRALIZED_EXTENSIONS[@]}" >&2
+    exit 1
+  }
+fi
 
 echo "==> Store-RS Rust unit tests"
 (
@@ -109,6 +125,24 @@ unset MOONCAKE_CLASSIC_TE_LIB_PATH MOONCAKE_TENT_LIB_PATH MOONCAKE_SKIP_NATIVE_B
 unset MOONCAKE_ROOT_DIR MOONCAKE_STORE_RS_DIR
 export PYTHONNOUSERSITE=1
 export PATH="${VENV_DIR}/bin:${PATH}"
+
+if [[ "${CHECK_CPP_FACADE}" == "true" ]]; then
+  env -u MOONCAKE_STORE_BACKEND "${PYTHON_BIN}" -I - <<'PY'
+from pathlib import Path
+import sys
+
+import mooncake
+import mooncake.store as store
+import mooncake._store as native
+
+assert Path(mooncake.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+assert store._BACKEND == "centralized"
+assert store.MooncakeDistributedStore is native.MooncakeDistributedStore
+print("default facade selects the installed centralized Store extension")
+PY
+else
+  echo "==> Skipping centralized Store facade check; this build contains Store-RS only"
+fi
 
 MOONCAKE_STORE_BACKEND=rs "${PYTHON_BIN}" -I - <<'PY'
 import mooncake.store as store

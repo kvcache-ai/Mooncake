@@ -2,15 +2,358 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "master_metric_manager.h"
 #include "weight_management.h"
+#include "weight_store_manager.h"
 
 namespace mooncake::test {
 namespace {
+
+// Offloads remain pending until the backend reports a cold replica.
+class PendingWeightOffloadBackend : public WeightStoreBackend {
+   public:
+    std::vector<WeightGroupMemberSnapshot> members;
+    std::vector<std::string> offload_attempts;
+    bool disappear_on_offload{false};
+    bool absent{false};
+    bool fail_offload{false};
+    PromotionQueueResult promotion_result{PromotionQueueResult::kQueued};
+    std::vector<std::string> promotion_attempts;
+    std::vector<std::string> removals;
+
+    bool CanPublishWeightMutations() const override { return true; }
+    PromotionQueueResult PromoteWeightObject(const TenantId&,
+                                             const std::string& key) override {
+        promotion_attempts.push_back(key);
+        return promotion_result;
+    }
+    std::vector<std::string> GetGroupMemberKeys(
+        const TenantId&, const std::string&) const override {
+        std::vector<std::string> keys;
+        for (const auto& member : members) keys.push_back(member.key);
+        return keys;
+    }
+    tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
+                                               const TenantId&, bool,
+                                               bool) override {
+        removals.push_back(key);
+        std::erase_if(members,
+                      [&](const auto& member) { return member.key == key; });
+        absent = members.empty();
+        return {};
+    }
+    bool QueueManagedWeightMemberOffload(const WeightRevisionMetadata&,
+                                         const std::string& key) override {
+        offload_attempts.push_back(key);
+        absent = disappear_on_offload;
+        return !disappear_on_offload && !fail_offload;
+    }
+    void EvictManagedWeightMembersToCold(
+        const WeightRevisionMetadata&,
+        const std::vector<std::string>&) override {}
+    bool IsOpLogEnabled() const override { return false; }
+    bool IsTenantSupported(const std::string&) const override { return true; }
+    tl::expected<OpLogEntry, ErrorCode> AppendOpLogWithDurableFinalize(
+        OpType, const std::string&, const std::string&, const std::string&,
+        DurableFinalize) override {
+        ADD_FAILURE() << "OpLog is disabled";
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    WeightMetadataStore::Result<std::vector<WeightGroupMemberSnapshot>>
+    SnapshotWeightGroup(const WeightRevisionIdentity&,
+                        const std::string&) const override {
+        if (absent) {
+            return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+        }
+        return members;
+    }
+};
+
+class WeightManagerReconciliationTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        identity_ = {.tenant_id = "default",
+                     .name_space = "production",
+                     .resource_id = "llama-70b",
+                     .revision = "pending-offload",
+                     .weight_generation = 7};
+        const std::vector<WeightAffinityMappingEntry> layout{
+            {"payload-a", 1024, "a"}, {"payload-b", 1024, "b"}};
+        auto importing = manager_.BeginWeightImport({
+            .identity = identity_,
+            .expected_payload_count = 2,
+            .expected_logical_bytes = 2048,
+            .policy =
+                WeightStoragePolicy{
+                    .preferred_residency = WeightResidencyState::HOT,
+                    .migration_mode = WeightMigrationMode::MANUAL},
+            .affinity_summary = {.affinity_count = 2,
+                                 .affinity_digest =
+                                     ComputeWeightAffinityMappingSha256(
+                                         layout)},
+        });
+        ASSERT_TRUE(importing);
+        for (const auto& entry : layout) {
+            backend_.members.push_back(
+                {.key = entry.key,
+                 .residency_affinity_id = entry.affinity_id,
+                 .size = entry.size,
+                 .data_type = ObjectDataType::WEIGHT,
+                 .readable = true,
+                 .has_memory = true});
+        }
+        backend_.members.push_back({.key = MakeWeightManifestKey(identity_),
+                                    .size = 128,
+                                    .data_type = ObjectDataType::METADATA,
+                                    .readable = true,
+                                    .has_memory = true});
+        auto ready = manager_.CommitWeightImport({
+            .identity = identity_,
+            .expected_metadata_generation = importing->metadata_generation,
+            .manifest = {.manifest_key = MakeWeightManifestKey(identity_),
+                         .manifest_sha256 = std::string(64, 'a'),
+                         .payload_group_id =
+                             importing->manifest.payload_group_id,
+                         .payload_keys_sha256 = ComputeWeightPayloadKeysSha256(
+                             {"payload-a", "payload-b"}),
+                         .payload_count = 2,
+                         .logical_bytes = 2048},
+        });
+        ASSERT_TRUE(ready);
+        auto started = manager_.StartWeightResidencyOperation({
+            .identity = identity_,
+            .expected_metadata_generation = ready->metadata_generation,
+            .target_residency = WeightResidencyState::COLD,
+        });
+        ASSERT_TRUE(started);
+        operation_id_ = started->operation_id;
+    }
+
+    void StartFromCold(WeightResidencyState target) {
+        for (auto& member : backend_.members) {
+            if (member.data_type == ObjectDataType::WEIGHT) {
+                member.has_memory = false;
+                member.has_cold = true;
+            }
+        }
+        const auto cold =
+            manager_.ReconcileWeightRevision({.identity = identity_});
+        ASSERT_TRUE(cold);
+        const auto started = manager_.StartWeightResidencyOperation({
+            .identity = identity_,
+            .expected_metadata_generation = cold->metadata_generation,
+            .target_residency = target,
+            .mixed_hot_ratio = target == WeightResidencyState::MIXED
+                                   ? std::optional<double>(0.5)
+                                   : std::nullopt,
+        });
+        ASSERT_TRUE(started);
+        operation_id_ = started->operation_id;
+    }
+
+    PendingWeightOffloadBackend backend_;
+    WeightStoreManager manager_{backend_, 1, 1024};
+    WeightRevisionIdentity identity_;
+    uint64_t operation_id_{0};
+};
+
+TEST_F(WeightManagerReconciliationTest, PublicRoundsRotatePendingOffloads) {
+    for (int round = 0; round < 4; ++round) {
+        ASSERT_TRUE(manager_.ReconcileWeightRevision({.identity = identity_}));
+    }
+    EXPECT_EQ((std::vector<std::string>{"payload-a", "payload-b", "payload-a",
+                                        "payload-b"}),
+              backend_.offload_attempts);
+}
+
+TEST_F(WeightManagerReconciliationTest,
+       GroupDisappearingDuringOffloadPublishesAbsentAndFailure) {
+    backend_.disappear_on_offload = true;
+    const auto observed =
+        manager_.ReconcileWeightRevision({.identity = identity_});
+    ASSERT_TRUE(observed);
+    EXPECT_EQ(WeightAvailabilityState::DEGRADED, observed->availability);
+    EXPECT_EQ(WeightResidencyState::ABSENT, observed->residency);
+    const auto operation =
+        manager_.QueryWeightOperation({.operation_id = operation_id_});
+    ASSERT_TRUE(operation);
+    EXPECT_EQ("cold replica write failed", operation->message);
+}
+
+TEST_F(WeightManagerReconciliationTest,
+       PromotionFailuresAreObservableAndRetryable) {
+    StartFromCold(WeightResidencyState::HOT);
+    for (const bool manifest : {false, true}) {
+        for (auto& member : backend_.members) {
+            member.has_memory =
+                manifest ? member.data_type == ObjectDataType::WEIGHT
+                         : member.data_type == ObjectDataType::METADATA;
+        }
+        for (const auto result : {PromotionQueueResult::kDisabled,
+                                  PromotionQueueResult::kFrequencyRejected,
+                                  PromotionQueueResult::kWatermarkRejected,
+                                  PromotionQueueResult::kQueueCapRejected,
+                                  PromotionQueueResult::kNoLocalDiskSource,
+                                  PromotionQueueResult::kNotFound,
+                                  PromotionQueueResult::kPushFailed}) {
+            SCOPED_TRACE(static_cast<int>(result));
+            SCOPED_TRACE(manifest);
+            backend_.promotion_result = result;
+            backend_.promotion_attempts.clear();
+            ASSERT_TRUE(
+                manager_.ReconcileWeightRevision({.identity = identity_}));
+            ASSERT_FALSE(backend_.promotion_attempts.empty());
+            const auto operation =
+                manager_.QueryWeightOperation({.operation_id = operation_id_});
+            ASSERT_TRUE(operation);
+            EXPECT_EQ("hot replica promotion failed", operation->message);
+            EXPECT_EQ(WeightOperationKind::MIGRATING, operation->kind);
+        }
+    }
+    backend_.promotion_result = PromotionQueueResult::kQueued;
+    ASSERT_TRUE(manager_.ReconcileWeightRevision({.identity = identity_}));
+    auto operation =
+        manager_.QueryWeightOperation({.operation_id = operation_id_});
+    ASSERT_TRUE(operation);
+    EXPECT_EQ("hot replica promotion failed", operation->message);
+    for (auto& member : backend_.members) member.has_memory = true;
+    ASSERT_TRUE(manager_.ReconcileWeightRevision({.identity = identity_}));
+    operation = manager_.QueryWeightOperation({.operation_id = operation_id_});
+    ASSERT_TRUE(operation);
+    EXPECT_EQ("completed", operation->message);
+}
+
+TEST_F(WeightManagerReconciliationTest, PendingPromotionsAreNotFailures) {
+    StartFromCold(WeightResidencyState::HOT);
+    for (const bool manifest : {false, true}) {
+        for (auto& member : backend_.members) {
+            member.has_memory =
+                manifest ? member.data_type == ObjectDataType::WEIGHT
+                         : member.data_type == ObjectDataType::METADATA;
+        }
+        for (const auto result :
+             {PromotionQueueResult::kQueued,
+              PromotionQueueResult::kAlreadyInFlight,
+              PromotionQueueResult::kMemoryReplicaPresent}) {
+            SCOPED_TRACE(static_cast<int>(result));
+            SCOPED_TRACE(manifest);
+            backend_.promotion_result = result;
+            backend_.promotion_attempts.clear();
+            ASSERT_TRUE(
+                manager_.ReconcileWeightRevision({.identity = identity_}));
+            ASSERT_FALSE(backend_.promotion_attempts.empty());
+            const auto operation =
+                manager_.QueryWeightOperation({.operation_id = operation_id_});
+            ASSERT_TRUE(operation);
+            EXPECT_TRUE(operation->message.empty());
+            EXPECT_EQ(WeightOperationKind::MIGRATING, operation->kind);
+        }
+    }
+}
+
+TEST_F(WeightManagerReconciliationTest,
+       MixedDirectionFailuresAreBothObservable) {
+    StartFromCold(WeightResidencyState::MIXED);
+    backend_.members.back().has_memory = false;
+    for (auto& member : backend_.members) {
+        if (member.data_type == ObjectDataType::WEIGHT) {
+            member.has_memory = true;
+            member.has_cold = false;
+        }
+    }
+    backend_.promotion_result = PromotionQueueResult::kPushFailed;
+    backend_.fail_offload = true;
+    ASSERT_TRUE(manager_.ReconcileWeightRevision({.identity = identity_}));
+    const auto operation =
+        manager_.QueryWeightOperation({.operation_id = operation_id_});
+    ASSERT_TRUE(operation);
+    EXPECT_EQ("cold replica write failed; hot replica promotion failed",
+              operation->message);
+}
+
+TEST_F(WeightManagerReconciliationTest, DeleteUsesConfiguredMemberBudget) {
+    const auto view = manager_.GetWeightRevision({.identity = identity_});
+    ASSERT_TRUE(view);
+    const auto deleting = manager_.DeleteWeightRevision({
+        .identity = identity_,
+        .expected_metadata_generation = view->metadata.metadata_generation,
+    });
+    ASSERT_TRUE(deleting);
+    EXPECT_EQ(WeightAvailabilityState::DELETING, deleting->availability);
+    EXPECT_EQ(1, backend_.removals.size());
+    ASSERT_EQ(2, backend_.members.size());
+    EXPECT_EQ(ObjectDataType::METADATA, backend_.members.back().data_type);
+}
+
+TEST_F(WeightManagerReconciliationTest, DeleteBudgetCanExceedDefault) {
+    PendingWeightOffloadBackend backend;
+    WeightStoreManager manager(backend, 65, 1024);
+    std::vector<WeightAffinityMappingEntry> layout;
+    std::vector<std::string> payload_keys;
+    for (int i = 0; i < 66; ++i) {
+        const auto key = "payload-" + std::to_string(i);
+        layout.push_back({key, 1024, "a"});
+        payload_keys.push_back(key);
+    }
+    const auto importing = manager.BeginWeightImport({
+        .identity = identity_,
+        .expected_payload_count = 66,
+        .expected_logical_bytes = 66 * 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+    });
+    ASSERT_TRUE(importing) << static_cast<int>(importing.error());
+    for (const auto& entry : layout) {
+        backend.members.push_back({.key = entry.key,
+                                   .residency_affinity_id = entry.affinity_id,
+                                   .size = entry.size,
+                                   .data_type = ObjectDataType::WEIGHT,
+                                   .readable = true,
+                                   .has_memory = true});
+    }
+    backend.members.push_back({.key = MakeWeightManifestKey(identity_),
+                               .size = 128,
+                               .data_type = ObjectDataType::METADATA,
+                               .readable = true,
+                               .has_memory = true});
+    const auto ready = manager.CommitWeightImport({
+        .identity = identity_,
+        .expected_metadata_generation = importing->metadata_generation,
+        .manifest = {.manifest_key = MakeWeightManifestKey(identity_),
+                     .manifest_sha256 = std::string(64, 'a'),
+                     .payload_group_id = importing->manifest.payload_group_id,
+                     .payload_keys_sha256 =
+                         ComputeWeightPayloadKeysSha256(payload_keys),
+                     .payload_count = 66,
+                     .logical_bytes = 66 * 1024},
+    });
+    ASSERT_TRUE(ready) << static_cast<int>(ready.error());
+    const auto deleting = manager.DeleteWeightRevision({
+        .identity = identity_,
+        .expected_metadata_generation = ready->metadata_generation,
+    });
+    ASSERT_TRUE(deleting) << static_cast<int>(deleting.error());
+    EXPECT_EQ(WeightAvailabilityState::DELETING, deleting->availability);
+    EXPECT_EQ(65, backend.removals.size());
+    ASSERT_EQ(2, backend.members.size());
+    EXPECT_EQ(ObjectDataType::METADATA, backend.members.back().data_type);
+    const auto deleted =
+        manager.ReconcileWeightRevision({.identity = identity_});
+    ASSERT_TRUE(deleted) << static_cast<int>(deleted.error());
+    EXPECT_EQ(WeightAvailabilityState::DELETED, deleted->availability);
+    ASSERT_EQ(67, backend.removals.size());
+    EXPECT_EQ(MakeWeightManifestKey(identity_), backend.removals.back());
+}
 
 class WeightReconciliationTest : public MasterServiceTest {
    protected:
