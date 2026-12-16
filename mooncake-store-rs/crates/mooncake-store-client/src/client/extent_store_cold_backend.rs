@@ -89,9 +89,20 @@ impl ExtentStoreStorageBackend {
         if !ExtentStoreEngine::is_extent_store_locator(&manifest.object_locator) {
             return Ok(());
         }
-        match self.engine.contains(&manifest.object_locator, manifest.length) {
+        match self
+            .engine
+            .contains(&manifest.object_locator, manifest.length)
+        {
             Ok(true) => {}
-            Ok(false) | Err(StoreError::NotFound(_)) => return Ok(()),
+            Ok(false) | Err(StoreError::NotFound(_)) => {
+                if self
+                    .engine
+                    .payload_freed(&manifest.object_locator, manifest.length)?
+                {
+                    self.remove_manifest(&manifest.object_locator)?;
+                }
+                return Ok(());
+            }
             Err(error) => return Err(error),
         }
         recovered.push(RecoveredColdObject {
@@ -545,9 +556,8 @@ impl PersistentStorageBackend for ExtentStoreStorageBackend {
 
     fn delete_object(&self, cold_backing: &mooncake_store_core::ColdBackingRoute) -> Result<bool> {
         if ExtentStoreEngine::is_extent_store_locator(&cold_backing.object_locator) {
-            let deleted = self.engine.delete(&cold_backing.object_locator)?;
-            let _ = self.remove_manifest(&cold_backing.object_locator);
-            return Ok(deleted);
+            self.remove_manifest(&cold_backing.object_locator)?;
+            return self.engine.delete(&cold_backing.object_locator);
         }
         Ok(false)
     }
