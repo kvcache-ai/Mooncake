@@ -9,6 +9,8 @@
 #include "client/tiered_cache/copier_registry.h"
 #include "common/client_buffer_allocation.h"
 #include "common/utils.h"
+#include "environ.h"
+#include "environment_variables.h"
 
 namespace mooncake {
 
@@ -45,14 +47,21 @@ tl::expected<v1::BucketStorageConfig, ErrorCode> ParseStorageConfig(
     v1::BucketStorageConfig config;
     config.storage_filepath = GetEnvStringOr(
         "MOONCAKE_OFFLOAD_FILE_STORAGE_PATH", config.storage_filepath);
-    config.total_keys_limit = GetEnvOr<int64_t>(
-        "MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT", config.total_keys_limit);
-    config.total_size_limit = GetEnvOr<int64_t>(
-        "MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES", config.total_size_limit);
-    config.bucket_keys_limit = GetEnvOr<int64_t>(
-        "MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", config.bucket_keys_limit);
-    config.bucket_size_limit = GetEnvOr<int64_t>(
-        "MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES", config.bucket_size_limit);
+
+    using StorageVariables = FileStorageEnvironmentVariables;
+    using BucketVariables = BucketBackendEnvironmentVariables;
+    config.total_keys_limit =
+        Environ::ReadOr(StorageVariables::MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT,
+                        config.total_keys_limit);
+    config.total_size_limit = Environ::ReadOr(
+        StorageVariables::MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES,
+        config.total_size_limit);
+    config.bucket_keys_limit =
+        Environ::ReadOr(BucketVariables::MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT,
+                        config.bucket_keys_limit);
+    config.bucket_size_limit = Environ::ReadOr(
+        BucketVariables::MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES,
+        config.bucket_size_limit);
 
     if (tier_config.isMember("storage_filepath")) {
         config.storage_filepath = tier_config["storage_filepath"].asString();

@@ -2,9 +2,12 @@
 #include <glog/logging.h>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <string>
 #include <fstream>
 #include <thread>
 #include <vector>
@@ -19,6 +22,39 @@
 
 namespace fs = std::filesystem;
 namespace mooncake::test {
+
+namespace {
+
+constexpr char kTotalKeysEnv[] = "MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT";
+constexpr char kTotalBytesEnv[] = "MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES";
+constexpr char kBucketKeysEnv[] = "MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT";
+constexpr char kBucketBytesEnv[] = "MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES";
+
+class ScopedStorageEnvVar {
+   public:
+    ScopedStorageEnvVar(const char* name, const char* value) : name_(name) {
+        if (const char* previous = std::getenv(name_)) {
+            previous_ = previous;
+        }
+        const int result = value ? setenv(name_, value, 1) : unsetenv(name_);
+        EXPECT_EQ(result, 0) << "Failed to set " << name_;
+    }
+
+    ~ScopedStorageEnvVar() {
+        const int result =
+            previous_ ? setenv(name_, previous_->c_str(), 1) : unsetenv(name_);
+        EXPECT_EQ(result, 0) << "Failed to restore " << name_;
+    }
+
+    ScopedStorageEnvVar(const ScopedStorageEnvVar&) = delete;
+    ScopedStorageEnvVar& operator=(const ScopedStorageEnvVar&) = delete;
+
+   private:
+    const char* name_;
+    std::optional<std::string> previous_;
+};
+
+}  // namespace
 
 class StorageTierTest : public ::testing::Test {
    protected:
@@ -44,6 +80,18 @@ class StorageTierTest : public ::testing::Test {
     }
 
     fs::path accounting_path_;
+
+    Json::Value MakeStorageLimitConfig(const UUID& id) {
+        accounting_path_ =
+            fs::temp_directory_path() /
+            ("mooncake_storage_limits_" + std::to_string(id.first) + "_" +
+             std::to_string(id.second));
+        Json::Value config;
+        config["storage_backend_type"] = "bucket_storage_backend";
+        config["storage_filepath"] = accounting_path_.string();
+        config["staging_buffer_capacity"] = Json::UInt64(4096);
+        return config;
+    }
 
     std::unique_ptr<char[]> CreateTestBuffer(size_t size) {
         auto buffer = std::make_unique<char[]>(size);
@@ -93,6 +141,79 @@ class StorageTierTest : public ::testing::Test {
         return count;
     }
 };
+
+TEST_F(StorageTierTest, ParsesCompleteStorageLimitIntegers) {
+    const auto id = generate_uuid();
+    const auto config = MakeStorageLimitConfig(id);
+    const v1::BucketStorageConfig defaults;
+    struct TestCase {
+        const char* value;
+        int64_t expected_capacity;
+        bool warns;
+    };
+    const TestCase cases[] = {
+        {nullptr, defaults.total_size_limit, false},
+        {" \t+8388608\r\n", 8388608, false},
+        {"9223372036854775807", std::numeric_limits<int64_t>::max(), false},
+        {"", defaults.total_size_limit, true},
+        {" \t", defaults.total_size_limit, true},
+        {"-1junk", defaults.total_size_limit, true},
+        {"8MB", defaults.total_size_limit, true},
+        {"1 2", defaults.total_size_limit, true},
+        {"+-1", defaults.total_size_limit, true},
+        {"9223372036854775808", defaults.total_size_limit, true},
+        {"-9223372036854775809", defaults.total_size_limit, true},
+    };
+    for (const auto& [value, expected_capacity, warns] : cases) {
+        SCOPED_TRACE(value ? value : "unset");
+        ScopedStorageEnvVar total_keys(kTotalKeysEnv, value);
+        ScopedStorageEnvVar total_bytes(kTotalBytesEnv, value);
+        ScopedStorageEnvVar bucket_keys(kBucketKeysEnv, value);
+        ScopedStorageEnvVar bucket_bytes(kBucketBytesEnv, value);
+        StorageTier tier(id, {});
+        testing::internal::CaptureStderr();
+        const auto result = tier.Init(nullptr, nullptr, config);
+        const auto logs = testing::internal::GetCapturedStderr();
+        ASSERT_TRUE(result.has_value()) << logs;
+        EXPECT_EQ(tier.GetCapacity(), static_cast<size_t>(expected_capacity));
+        for (const char* name :
+             {kTotalKeysEnv, kTotalBytesEnv, kBucketKeysEnv, kBucketBytesEnv}) {
+            EXPECT_EQ(logs.find(name) != std::string::npos, warns) << name;
+        }
+    }
+}
+
+TEST_F(StorageTierTest, AppliesTierOverridesBeforeCheckingBucketLimits) {
+    const auto id = generate_uuid();
+    auto config = MakeStorageLimitConfig(id);
+    ScopedStorageEnvVar total_keys(kTotalKeysEnv, "123junk");
+    ScopedStorageEnvVar total_bytes(kTotalBytesEnv, "8388608");
+    ScopedStorageEnvVar bucket_keys(kBucketKeysEnv, "-9223372036854775808");
+    ScopedStorageEnvVar bucket_bytes(kBucketBytesEnv, "0");
+
+    for (const char* limit : {"bucket_size_limit", "bucket_keys_limit"}) {
+        SCOPED_TRACE(limit);
+        auto partial = config;
+        partial[limit] = Json::Int64(7);
+        StorageTier tier(id, {});
+        const auto result = tier.Init(nullptr, nullptr, partial);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
+    }
+
+    config["bucket_size_limit"] = "1MB";
+    config["bucket_keys_limit"] = Json::Int64(7);
+    {
+        StorageTier tier(id, {});
+        ASSERT_TRUE(tier.Init(nullptr, nullptr, config).has_value());
+        EXPECT_EQ(tier.GetCapacity(), 8 * 1024 * 1024);
+    }
+
+    config["total_size_limit"] = "4MB";
+    StorageTier tier(id, {});
+    ASSERT_TRUE(tier.Init(nullptr, nullptr, config).has_value());
+    EXPECT_EQ(tier.GetCapacity(), 4 * 1024 * 1024);
+}
 
 TEST_F(StorageTierTest, StagingAllocationAccountingAndRecovery) {
     const auto id = generate_uuid();
